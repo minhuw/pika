@@ -1,0 +1,302 @@
+pub mod catalog;
+pub mod fold;
+pub mod gc;
+pub mod ingest;
+pub mod memory_search;
+pub mod pdx;
+pub mod pjl;
+pub mod pricing;
+pub mod read_pin;
+pub mod redact;
+pub mod reprice;
+pub mod requests;
+pub mod seal;
+pub mod search_index;
+pub mod search_seam;
+pub mod tokenizer;
+pub mod traits;
+pub mod util;
+pub mod ws_state;
+
+use std::fmt;
+
+use anyhow::bail;
+use serde::{Deserialize, Serialize};
+
+pub use traits::{ObjResult, ObjectsError};
+
+pub const DEFAULT_MAX_BATCH_LINES: usize = 4_096;
+pub const DEFAULT_CLIENT_MAX_BATCH_BYTES: usize = 8 << 20;
+pub const DEFAULT_RPC_MAX_BATCH_BYTES: usize = 32 << 20;
+pub const DEFAULT_FLUSH_HOT_BYTES: usize = 4 << 20;
+pub const DEFAULT_FAN_IN: usize = 4;
+pub const DEFAULT_MAX_SPLIT_DOCS: usize = 250_000;
+pub const DEFAULT_MAX_PDC_FETCHES: usize = 64;
+pub const DEFAULT_HOT_SCAN_BUDGET_BYTES: usize = 16 << 20;
+pub const DEFAULT_HOT_SCAN_BUDGET_MS: u64 = 200;
+pub const DEFAULT_PIN_TTL_MS: i64 = 600_000;
+pub const DEFAULT_INTENT_TTL_MS: i64 = 7_200_000;
+pub const DEFAULT_GRACE_DELETE_MS: i64 = 900_000;
+pub const DEFAULT_FOLLOWUP_SWEEP_MS: i64 = 1_800_000;
+pub const DEFAULT_MAX_STREAM_INLINE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_BATCH_INLINE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_DOCUMENT_INLINE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_INLINE_TAIL_BYTES: usize = 512 * 1024;
+pub const DEFAULT_LARGE_LINE_EXTRACT_BYTES: usize = 256 * 1024;
+pub const DEFAULT_REPRICE_BATCH_LIMIT: usize = 50;
+pub const DEFAULT_TOMBSTONE_REWRITE_AGE_MS: i64 = 18 * 3_600_000;
+pub const DEFAULT_TOMBSTONE_ALERT_AGE_MS: i64 = 22 * 3_600_000;
+pub const DEFAULT_TOMBSTONE_DEAD_RATIO_PCT: u8 = 20;
+pub const DEFAULT_FLUSH_LEASE_TTL_MS: i64 = 900_000;
+
+pub const DEFAULT_UID: &str = "default";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineConfig {
+    pub max_batch_lines: usize,
+    pub max_batch_bytes: usize,
+    pub flush_hot_bytes: usize,
+    pub fan_in: usize,
+    pub max_split_docs: usize,
+    pub max_pdc_fetches: usize,
+    pub hot_scan_budget_bytes: usize,
+    pub hot_scan_budget_ms: u64,
+    pub pin_ttl_ms: i64,
+    pub intent_ttl_ms: i64,
+    pub grace_delete_ms: i64,
+    pub followup_sweep_ms: i64,
+    pub max_stream_inline_bytes: usize,
+    pub max_batch_inline_bytes: usize,
+    pub max_document_inline_bytes: usize,
+    pub max_inline_tail_bytes: usize,
+    pub large_line_extract_bytes: usize,
+    pub reprice_batch_limit: usize,
+    pub tombstone_rewrite_age_ms: i64,
+    pub tombstone_alert_age_ms: i64,
+    pub tombstone_dead_ratio_pct: u8,
+    pub flush_lease_ttl_ms: i64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_lines: DEFAULT_MAX_BATCH_LINES,
+            max_batch_bytes: DEFAULT_CLIENT_MAX_BATCH_BYTES,
+            flush_hot_bytes: DEFAULT_FLUSH_HOT_BYTES,
+            fan_in: DEFAULT_FAN_IN,
+            max_split_docs: DEFAULT_MAX_SPLIT_DOCS,
+            max_pdc_fetches: DEFAULT_MAX_PDC_FETCHES,
+            hot_scan_budget_bytes: DEFAULT_HOT_SCAN_BUDGET_BYTES,
+            hot_scan_budget_ms: DEFAULT_HOT_SCAN_BUDGET_MS,
+            pin_ttl_ms: DEFAULT_PIN_TTL_MS,
+            intent_ttl_ms: DEFAULT_INTENT_TTL_MS,
+            grace_delete_ms: DEFAULT_GRACE_DELETE_MS,
+            followup_sweep_ms: DEFAULT_FOLLOWUP_SWEEP_MS,
+            max_stream_inline_bytes: DEFAULT_MAX_STREAM_INLINE_BYTES,
+            max_batch_inline_bytes: DEFAULT_MAX_BATCH_INLINE_BYTES,
+            max_document_inline_bytes: DEFAULT_MAX_DOCUMENT_INLINE_BYTES,
+            max_inline_tail_bytes: DEFAULT_MAX_INLINE_TAIL_BYTES,
+            large_line_extract_bytes: DEFAULT_LARGE_LINE_EXTRACT_BYTES,
+            reprice_batch_limit: DEFAULT_REPRICE_BATCH_LIMIT,
+            tombstone_rewrite_age_ms: DEFAULT_TOMBSTONE_REWRITE_AGE_MS,
+            tombstone_alert_age_ms: DEFAULT_TOMBSTONE_ALERT_AGE_MS,
+            tombstone_dead_ratio_pct: DEFAULT_TOMBSTONE_DEAD_RATIO_PCT,
+            flush_lease_ttl_ms: DEFAULT_FLUSH_LEASE_TTL_MS,
+        }
+    }
+}
+
+impl EngineConfig {
+    pub fn rpc_default() -> Self {
+        Self {
+            max_batch_bytes: DEFAULT_RPC_MAX_BATCH_BYTES,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CoreError {
+    PayloadTooLarge(String),
+    Conflict(String),
+    NotFound(String),
+    ServiceUnavailable(String),
+    BadRequest(String),
+    Internal(anyhow::Error),
+}
+
+pub type CoreResult<T> = std::result::Result<T, CoreError>;
+
+impl CoreError {
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::PayloadTooLarge(_) => 413,
+            Self::Conflict(_) => 409,
+            Self::NotFound(_) => 404,
+            Self::ServiceUnavailable(_) => 503,
+            Self::BadRequest(_) => 400,
+            Self::Internal(_) => 500,
+        }
+    }
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge(msg) => write!(f, "payload too large: {msg}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::ServiceUnavailable(msg) => write!(f, "service unavailable: {msg}"),
+            Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
+            Self::Internal(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Internal(err) => Some(err.root_cause()),
+            _ => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for CoreError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Internal(err)
+    }
+}
+
+impl From<std::num::TryFromIntError> for CoreError {
+    fn from(err: std::num::TryFromIntError) -> Self {
+        Self::BadRequest(format!("integer conversion overflow: {err}"))
+    }
+}
+
+impl From<ObjectsError> for CoreError {
+    fn from(err: ObjectsError) -> Self {
+        match err {
+            ObjectsError::NotFound(msg) => Self::NotFound(msg),
+            ObjectsError::Conflict(msg) => Self::Conflict(msg),
+            ObjectsError::InvalidInput(msg) => Self::BadRequest(msg),
+            ObjectsError::Transient(err) => Self::ServiceUnavailable(format!("{err:#}")),
+        }
+    }
+}
+
+pub fn validate_uid(uid: &str) -> anyhow::Result<&str> {
+    if uid.is_empty() || uid.len() > 128 || matches!(uid, "." | "..") {
+        bail!("invalid user id: {uid:?}");
+    }
+    if uid
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+    {
+        bail!("invalid user id characters: {uid:?}");
+    }
+    Ok(uid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamBucket {
+    Session,
+    Herder,
+}
+
+impl StreamBucket {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Session => "s",
+            Self::Herder => "h",
+        }
+    }
+}
+
+pub fn stream_prefix(uid: &str, bucket: StreamBucket, sid: u32) -> String {
+    format!("u/{uid}/{}/{sid:08x}/", bucket.code())
+}
+
+pub fn segment_pjl_key(
+    uid: &str,
+    bucket: StreamBucket,
+    sid: u32,
+    start_off: u64,
+    ulid: &str,
+) -> String {
+    format!("u/{uid}/{}/{sid:08x}/j/{start_off:016x}-{ulid}.pjl", bucket.code())
+}
+
+pub fn segment_pdx_key(
+    uid: &str,
+    bucket: StreamBucket,
+    sid: u32,
+    start_off: u64,
+    ulid: &str,
+) -> String {
+    format!("u/{uid}/{}/{sid:08x}/d/{start_off:016x}-{ulid}.pdx", bucket.code())
+}
+
+pub fn staging_key(uid: &str, ulid: &str) -> String {
+    format!("u/{uid}/staging/{ulid}")
+}
+
+pub fn overflow_key(uid: &str, ulid: &str) -> String {
+    format!("u/{uid}/overflow/{ulid}")
+}
+
+pub fn index_triplet_keys(uid: &str, ulid: &str) -> (String, String, String) {
+    (
+        format!("u/{uid}/idx/{ulid}.pix"),
+        format!("u/{uid}/idx/{ulid}.ppos"),
+        format!("u/{uid}/idx/{ulid}.pdc"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_builders_and_uid_validation() {
+        assert_eq!(validate_uid(DEFAULT_UID).unwrap(), "default");
+        assert_eq!(validate_uid("alice-01_x").unwrap(), "alice-01_x");
+        for bad in ["", ".", "..", "a/b", "a\\b", "a b", "a\nb"] {
+            assert!(validate_uid(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            stream_prefix("default", StreamBucket::Session, 0x1a),
+            "u/default/s/0000001a/"
+        );
+        assert_eq!(
+            segment_pjl_key("u1", StreamBucket::Session, 42, 1024, "01TESTULID"),
+            "u/u1/s/0000002a/j/0000000000000400-01TESTULID.pjl"
+        );
+        assert_eq!(
+            segment_pdx_key("u1", StreamBucket::Herder, 42, 0, "01TESTULID"),
+            "u/u1/h/0000002a/d/0000000000000000-01TESTULID.pdx"
+        );
+        assert_eq!(staging_key("default", "01STG"), "u/default/staging/01STG");
+        assert_eq!(overflow_key("default", "01OVF"), "u/default/overflow/01OVF");
+        assert_eq!(
+            index_triplet_keys("default", "01IDX"),
+            (
+                "u/default/idx/01IDX.pix".to_owned(),
+                "u/default/idx/01IDX.ppos".to_owned(),
+                "u/default/idx/01IDX.pdc".to_owned(),
+            )
+        );
+    }
+
+    #[test]
+    fn default_config_matches_spec() {
+        let cfg = EngineConfig::default();
+        assert!(cfg.max_batch_lines >= 4_096);
+        assert_eq!(cfg.max_batch_bytes, 8 << 20);
+        assert_eq!(EngineConfig::rpc_default().max_batch_bytes, 32 << 20);
+        assert_eq!(cfg.pin_ttl_ms, 600_000);
+        assert_eq!(cfg.intent_ttl_ms, 7_200_000);
+        assert_eq!(cfg.grace_delete_ms, 900_000);
+        assert_eq!(cfg.followup_sweep_ms, 1_800_000);
+    }
+}

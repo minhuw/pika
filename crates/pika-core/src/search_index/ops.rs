@@ -1,0 +1,1253 @@
+//! CAS `'flush'`, size-tiered `'merge'`, tombstone rewrite planning, and `<= 24 h`
+//! zero-R2-read tombstone purge (`RFC-001` §1.2.2–3, `RFC-003` §4.3, §4.5).
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::{
+    self, IndexSegmentRow, ObjectIntentRow, SETTING_FLUSHED_HOT_SEQ, SETTING_TOMBSTONE_GEN,
+    SearchHotRow,
+};
+use crate::search_seam::{DocKey, SearchKind};
+use crate::traits::{Clock, IdGen, Meta, MetaRead, MetaTx, Objects, ZstdCodec, put_object_bytes};
+use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys};
+
+use super::codec::{
+    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PdcReader, PdcWriter, PixReader,
+    SplitInputDoc, TermMeta, TermPostingWriter, decode_ppos_block,
+    decode_posting_block, decode_skip_table, finalize_pix_after_postings, is_doc_dead,
+    write_split_triplet,
+};
+
+fn downcast_core_err(err: anyhow::Error) -> CoreError {
+    err.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexSegmentInfo {
+    pub id: String,
+    pub byte_size: u64,
+    pub min_key: DocKey,
+    pub max_key: DocKey,
+    pub docs: u32,
+    pub tokens: u64,
+    pub sid_bitmap: RoaringBitmap,
+    pub rules_ver: u32,
+    pub built_gen: u64,
+}
+
+impl IndexSegmentInfo {
+    pub fn from_row(row: &IndexSegmentRow) -> CoreResult<Self> {
+        let sid_bitmap = RoaringBitmap::deserialize_from(&row.sid_bitmap[..])
+            .map_err(|e| CoreError::BadRequest(format!("invalid sid_bitmap for {}: {e}", row.id)))?;
+        Ok(Self {
+            id: row.id.clone(),
+            byte_size: row.byte_size,
+            min_key: DocKey::from_be_bytes(&row.min_key),
+            max_key: DocKey::from_be_bytes(&row.max_key),
+            docs: row.docs,
+            tokens: row.tokens,
+            sid_bitmap,
+            rules_ver: row.rules_ver,
+            built_gen: row.built_gen,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneGcStatus {
+    pub oldest_tombstone_age_ms: Option<i64>,
+    pub alert_over_22h: bool,
+    pub rewrite_needed_ids: Vec<String>,
+    pub dead_upto_count: usize,
+    pub dead_doc_count: usize,
+}
+
+/// Zero-R2-read tombstone purge (`RFC-001` §1.2.3, `RFC-003` §4.5):
+/// purges `(sid, gen)` from `index_dead_upto` / `index_dead_doc` iff:
+/// 1. Zero open (unexpired) `flush_leases` have `lease_gen < gen`, AND
+/// 2. Every `index_segments` row whose `sid_bitmap` contains `sid` has `built_gen >= gen`.
+pub fn purge_eligible_tombstones(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<usize> {
+    catalog::purge_expired_flush_leases(tx, now_ms)?;
+    let min_open_lease_gen = catalog::min_open_lease_gen(tx)?;
+    let seg_rows = catalog::list_index_segments(tx)?;
+    let mut segs = Vec::with_capacity(seg_rows.len());
+    for row in &seg_rows {
+        segs.push(IndexSegmentInfo::from_row(row)?);
+    }
+
+    let is_eligible = |sid: u32, dead_gen: u64| -> bool {
+        if min_open_lease_gen.is_some_and(|lg| lg < dead_gen) {
+            return false;
+        }
+        !segs
+            .iter()
+            .any(|seg| seg.built_gen < dead_gen && seg.sid_bitmap.contains(sid))
+    };
+
+    let dead_upto = catalog::list_dead_upto(tx)?;
+    let dead_doc = catalog::list_dead_doc(tx)?;
+
+    let upto_sids: Vec<u32> = dead_upto
+        .into_iter()
+        .filter(|d| is_eligible(d.sid, d.dead_gen))
+        .map(|d| d.sid)
+        .collect();
+    let doc_keys: Vec<(u32, u32, u16)> = dead_doc
+        .into_iter()
+        .filter(|d| is_eligible(d.sid, d.dead_gen))
+        .map(|d| (d.sid, d.seq, d.part))
+        .collect();
+
+    let purged_upto = catalog::delete_dead_upto_sids(tx, &upto_sids)?;
+    let purged_doc = catalog::delete_dead_doc_keys(tx, &doc_keys)?;
+    Ok(purged_upto + purged_doc)
+}
+
+type TombstonePrecheckResult = (
+    Vec<(IndexSegmentInfo, bool)>,
+    HashMap<u32, (u32, u64)>,
+    HashMap<(u32, u32, u16), u64>,
+);
+
+/// Evaluates catalog-only tombstone rewrite triggers (`>= 18 h` age or provable sole-sid full
+/// delete) and identifies which remaining segments need `.pix` `DocMeta` page inspection to
+/// determine exact dead-doc ratio (`> cfg.tombstone_dead_ratio_pct`). Performs ZERO R2 reads.
+fn tombstone_rewrite_precheck(
+    cfg: &EngineConfig,
+    r: &dyn MetaRead,
+    now_ms: i64,
+) -> CoreResult<TombstonePrecheckResult> {
+    let seg_rows = catalog::list_index_segments(r)?;
+    let dead_upto = catalog::list_dead_upto(r)?;
+    let dead_doc = catalog::list_dead_doc(r)?;
+    if seg_rows.is_empty() || (dead_upto.is_empty() && dead_doc.is_empty()) {
+        return Ok((Vec::new(), HashMap::new(), HashMap::new()));
+    }
+    let busy = active_merge_input_ids(r, now_ms)?;
+    let age_cutoff = now_ms.saturating_sub(cfg.tombstone_rewrite_age_ms);
+    let pct = u64::from(cfg.tombstone_dead_ratio_pct);
+
+    let mut dead_upto_map: HashMap<u32, (u32, u64)> = HashMap::with_capacity(dead_upto.len());
+    for d in &dead_upto {
+        dead_upto_map.insert(d.sid, (d.upto_seq, d.dead_gen));
+    }
+    let mut dead_doc_map: HashMap<(u32, u32, u16), u64> = HashMap::with_capacity(dead_doc.len());
+    for d in &dead_doc {
+        dead_doc_map.insert((d.sid, d.seq, d.part), d.dead_gen);
+    }
+
+    let mut candidates = Vec::new();
+    for row in seg_rows {
+        if busy.contains(&row.id) {
+            continue;
+        }
+        let seg = IndexSegmentInfo::from_row(&row)?;
+        let mut immediate = false;
+        let mut has_relevant_upto = false;
+        let mut sole_sid_full_delete = false;
+
+        for d in &dead_upto {
+            if seg.built_gen < d.dead_gen && seg.sid_bitmap.contains(d.sid) {
+                if d.at <= age_cutoff {
+                    immediate = true;
+                    break;
+                }
+                if d.upto_seq == u32::MAX && seg.sid_bitmap.len() == 1 {
+                    sole_sid_full_delete = true;
+                }
+                has_relevant_upto = true;
+            }
+        }
+        if !immediate && sole_sid_full_delete && seg.docs > 0 && 100 > pct {
+            immediate = true;
+        }
+
+        let mut non_overlapping_doc_bound = 0u64;
+        if !immediate {
+            for d in &dead_doc {
+                if seg.built_gen < d.dead_gen && seg.sid_bitmap.contains(d.sid) {
+                    if d.at <= age_cutoff {
+                        immediate = true;
+                        break;
+                    }
+                    let covered_by_upto = dead_upto_map
+                        .get(&d.sid)
+                        .is_some_and(|&(upto_seq, upto_gen)| {
+                            seg.built_gen < upto_gen && d.seq <= upto_seq
+                        });
+                    if !covered_by_upto {
+                        non_overlapping_doc_bound += 1;
+                    }
+                }
+            }
+        }
+
+        if immediate {
+            candidates.push((seg, true));
+        } else if seg.docs > 0
+            && (has_relevant_upto || non_overlapping_doc_bound * 100 > u64::from(seg.docs) * pct)
+        {
+            candidates.push((seg, false));
+        }
+    }
+
+    Ok((candidates, dead_upto_map, dead_doc_map))
+}
+
+/// Computes tombstone GC SLA status (`18 h` rewrite trigger, `22 h` alert metric) with zero R2 reads.
+pub fn tombstone_gc_status(
+    cfg: &EngineConfig,
+    r: &dyn MetaRead,
+    now_ms: i64,
+) -> CoreResult<TombstoneGcStatus> {
+    let dead_upto = catalog::list_dead_upto(r)?;
+    let dead_doc = catalog::list_dead_doc(r)?;
+    let mut oldest_at: Option<i64> = None;
+    for d in &dead_upto {
+        oldest_at = Some(oldest_at.map_or(d.at, |cur| cur.min(d.at)));
+    }
+    for d in &dead_doc {
+        oldest_at = Some(oldest_at.map_or(d.at, |cur| cur.min(d.at)));
+    }
+    let oldest_tombstone_age_ms = oldest_at.map(|at| now_ms.saturating_sub(at));
+    let alert_over_22h =
+        oldest_tombstone_age_ms.is_some_and(|age| age >= cfg.tombstone_alert_age_ms);
+    let (candidates, _, _) = tombstone_rewrite_precheck(cfg, r, now_ms)?;
+    let rewrite_needed_ids = candidates
+        .into_iter()
+        .filter_map(|(seg, immediate)| immediate.then_some(seg.id))
+        .collect();
+    Ok(TombstoneGcStatus {
+        oldest_tombstone_age_ms,
+        alert_over_22h,
+        rewrite_needed_ids,
+        dead_upto_count: dead_upto.len(),
+        dead_doc_count: dead_doc.len(),
+    })
+}
+
+fn active_merge_input_ids(r: &dyn MetaRead, now_ms: i64) -> CoreResult<BTreeSet<String>> {
+    let leases = catalog::list_flush_leases(r)?;
+    let mut busy = BTreeSet::new();
+    for lease in leases {
+        if lease.kind == "merge" && lease.expires_at > now_ms {
+            if let Some(raw) = lease.input_ids {
+                let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                busy.extend(ids);
+            }
+        }
+    }
+    Ok(busy)
+}
+
+/// Identifies splits that require a tombstone rewrite because:
+/// - Any tombstone in `index_dead_upto` / `index_dead_doc` touching `seg.sid_bitmap` with
+///   `seg.built_gen < tombstone.gen` is `>= cfg.tombstone_rewrite_age_ms` (`18 h`) old, OR
+/// - Combined actual dead docs (union of `index_dead_upto` `doc.seq <= upto_seq` and
+///   `index_dead_doc` `(sid, seq, part)`, without double-counting overlaps) exceeds
+///   `cfg.tombstone_dead_ratio_pct` (`dead_docs * 100 > seg.docs * pct`, `> 20%`).
+///
+/// Performs ZERO R2 reads when no `< 18 h` tombstones can push a split over the dead-doc ratio.
+pub async fn plan_tombstone_rewrites(
+    cfg: &EngineConfig,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    uid: &str,
+    now_ms: i64,
+) -> CoreResult<Vec<String>> {
+    let (candidates, dead_upto_map, dead_doc_map) = meta
+        .read(|r| Ok(tombstone_rewrite_precheck(cfg, r, now_ms)?))
+        .map_err(downcast_core_err)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pct = u64::from(cfg.tombstone_dead_ratio_pct);
+    let mut out = Vec::new();
+
+    for (seg, immediate) in candidates {
+        if immediate {
+            out.push(seg.id);
+            continue;
+        }
+        let (pix_key, _, _) = index_triplet_keys(uid, &seg.id);
+        let mut pix = match PixReader::open(objs, &pix_key).await {
+            Ok(p) => p,
+            Err(CoreError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        let page_count = pix.footer.meta_page_offsets.len().saturating_sub(1);
+        let mut dead_docs = 0u64;
+        let mut needs_rewrite = false;
+
+        'pages: for page_idx in 0..page_count {
+            let page = match pix.get_meta_page(objs, page_idx).await {
+                Ok(p) => p,
+                Err(CoreError::NotFound(_)) => {
+                    needs_rewrite = false;
+                    break 'pages;
+                }
+                Err(e) => return Err(e),
+            };
+            for m in page {
+                let dead_by_upto = dead_upto_map
+                    .get(&m.sid)
+                    .is_some_and(|&(upto_seq, dead_gen)| {
+                        seg.built_gen < dead_gen && m.seq <= upto_seq
+                    });
+                let dead_by_doc = !dead_by_upto
+                    && dead_doc_map
+                        .get(&(m.sid, m.seq, m.part))
+                        .is_some_and(|&dead_gen| seg.built_gen < dead_gen);
+                if dead_by_upto || dead_by_doc {
+                    dead_docs += 1;
+                    if dead_docs * 100 > u64::from(seg.docs) * pct {
+                        needs_rewrite = true;
+                        break 'pages;
+                    }
+                }
+            }
+        }
+        if needs_rewrite {
+            out.push(seg.id);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Selects groups of `>= cfg.fan_in` comparable-size splits whose `sum(docs) <= cfg.max_split_docs`
+/// for size-tiered compaction (`RFC-003` §4.3).
+pub fn plan_size_tiered_merges(
+    cfg: &EngineConfig,
+    r: &dyn MetaRead,
+    now_ms: i64,
+) -> CoreResult<Vec<Vec<String>>> {
+    let seg_rows = catalog::list_index_segments(r)?;
+    let busy = active_merge_input_ids(r, now_ms)?;
+    let fan_in = cfg.fan_in.max(2);
+
+    // Group by coarse log2 tier (`byte_size` within ~4x bucket: `ilog2 / 2`).
+    let mut tiers: BTreeMap<u32, Vec<IndexSegmentRow>> = BTreeMap::new();
+    for row in seg_rows {
+        if busy.contains(&row.id) {
+            continue;
+        }
+        let tier = row.byte_size.max(1).ilog2() / 2;
+        tiers.entry(tier).or_default().push(row);
+    }
+
+    let mut groups = Vec::new();
+    for (_, mut segs) in tiers {
+        if segs.len() < fan_in {
+            continue;
+        }
+        // Merge oldest/smallest runs together first while respecting max_split_docs.
+        segs.sort_by(|a, b| a.max_key.cmp(&b.max_key).then_with(|| a.id.cmp(&b.id)));
+        let mut cur_ids = Vec::new();
+        let mut cur_docs = 0usize;
+        for seg in segs {
+            let docs = seg.docs as usize;
+            if !cur_ids.is_empty() && cur_docs + docs > cfg.max_split_docs {
+                if cur_ids.len() >= fan_in {
+                    groups.push(std::mem::take(&mut cur_ids));
+                    cur_docs = 0;
+                } else {
+                    cur_ids.clear();
+                    cur_docs = 0;
+                }
+            }
+            if docs <= cfg.max_split_docs {
+                cur_ids.push(seg.id);
+                cur_docs += docs;
+                if cur_ids.len() >= fan_in {
+                    groups.push(std::mem::take(&mut cur_ids));
+                    cur_docs = 0;
+                }
+            }
+        }
+        if cur_ids.len() >= fan_in {
+            groups.push(cur_ids);
+        }
+    }
+    Ok(groups)
+}
+
+fn search_hot_to_input_doc(row: SearchHotRow) -> CoreResult<SplitInputDoc> {
+    let kind = SearchKind::from_u8(row.kind)
+        .map_err(|e| CoreError::BadRequest(format!("invalid search_hot kind: {e}")))?;
+    Ok(SplitInputDoc {
+        key: DocKey {
+            at_ms: row.at_ms,
+            sid: row.sid,
+            seq: row.seq,
+            part: row.part,
+        },
+        kind,
+        entry_id: row.entry_id,
+        rules_ver: row.rules_ver,
+        text: row.text,
+    })
+}
+
+/// Flushes `search_hot` rows `(flushed_hot_seq, max_hot_seq]` under a single-writer `'flush'`
+/// lease CAS-fenced on `settings.flushed_hot_seq`.
+pub async fn flush_search_hot(
+    cfg: &EngineConfig,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    uid: &str,
+    force_all: bool,
+) -> CoreResult<Option<IndexSegmentInfo>> {
+    let now_ms = clock.now_ms();
+    let lease_id = id_gen.next_ulid(now_ms);
+    let split_ulid = id_gen.next_ulid(now_ms);
+
+    let acquired = meta.tx(|tx| -> anyhow::Result<Option<(i64, i64, u64, Vec<SearchHotRow>)>> {
+        let start_hot_seq = i64::try_from(
+            catalog::get_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ)?.unwrap_or(0),
+        )?;
+        let lease_gen = catalog::get_u64_setting(tx, SETTING_TOMBSTONE_GEN)?.unwrap_or(0);
+        let budget = if force_all {
+            usize::MAX
+        } else {
+            cfg.flush_hot_bytes
+        };
+        let rows = catalog::list_search_hot_after(tx, start_hot_seq, budget, cfg.max_split_docs)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let max_hot_seq = rows.last().unwrap().hot_seq;
+        let ok = catalog::try_acquire_flush_lease(
+            tx,
+            &lease_id,
+            start_hot_seq,
+            max_hot_seq,
+            lease_gen,
+            now_ms + cfg.flush_lease_ttl_ms,
+            now_ms,
+        )?;
+        if !ok {
+            return Ok(None);
+        }
+        Ok(Some((start_hot_seq, max_hot_seq, lease_gen, rows)))
+    })?;
+
+    let Some((start_hot_seq, max_hot_seq, lease_gen, rows)) = acquired else {
+        return Ok(None);
+    };
+
+    let result = async {
+        // Deduplicate by DocKey (keeping latest hot_seq in case of re-ingest).
+        let mut by_key: BTreeMap<[u8; 18], SplitInputDoc> = BTreeMap::new();
+        for row in rows {
+            let doc = search_hot_to_input_doc(row)?;
+            by_key.insert(doc.key.to_be_bytes(), doc);
+        }
+        let docs: Vec<SplitInputDoc> = by_key.into_values().collect();
+        let built = write_split_triplet(codec, docs)?;
+        let (pix_key, ppos_key, pdc_key) = index_triplet_keys(uid, &split_ulid);
+        let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
+
+        meta.tx(|tx| {
+            catalog::insert_object_intents(
+                tx,
+                &[
+                    ObjectIntentRow {
+                        key: pix_key.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                    ObjectIntentRow {
+                        key: ppos_key.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                    ObjectIntentRow {
+                        key: pdc_key.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                ],
+            )
+        })?;
+
+        let total_bytes =
+            u64::try_from(built.pix_bytes.len() + built.ppos_bytes.len() + built.pdc_bytes.len())?;
+        put_object_bytes(objs, &pix_key, built.pix_bytes).await?;
+        put_object_bytes(objs, &ppos_key, built.ppos_bytes).await?;
+        put_object_bytes(objs, &pdc_key, built.pdc_bytes).await?;
+
+        let commit_now = clock.now_ms();
+        let seg_row = IndexSegmentRow {
+            id: split_ulid.clone(),
+            byte_size: total_bytes,
+            min_key: built.min_key,
+            max_key: built.max_key,
+            docs: built.doc_count,
+            tokens: built.total_tokens,
+            sid_bitmap: built.sid_bitmap_bytes.clone(),
+            rules_ver: built.min_rules_ver,
+            built_gen: lease_gen,
+        };
+
+        let info = meta
+            .tx(|tx| -> anyhow::Result<IndexSegmentInfo> {
+                let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
+                    .is_some_and(|l| l.kind == "flush" && l.expires_at > commit_now);
+                let cur_flushed =
+                    catalog::get_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ)?.unwrap_or(0);
+                if !lease_ok || cur_flushed != u64::try_from(start_hot_seq)? {
+                    let _ = catalog::delete_flush_lease(tx, &lease_id);
+                    return Err(CoreError::Conflict("flush CAS fence failed".into()).into());
+                }
+                let intents_ok = catalog::consume_unexpired_intents(
+                    tx,
+                    &[pix_key.clone(), ppos_key.clone(), pdc_key.clone()],
+                    commit_now,
+                )?;
+                if !intents_ok {
+                    let _ = catalog::delete_flush_lease(tx, &lease_id);
+                    return Err(CoreError::Conflict("flush object_intents expired".into()).into());
+                }
+                catalog::set_u64_setting(
+                    tx,
+                    SETTING_FLUSHED_HOT_SEQ,
+                    u64::try_from(max_hot_seq)?,
+                )?;
+                catalog::insert_index_segment(tx, &seg_row)?;
+                catalog::delete_search_hot_upto(tx, max_hot_seq)?;
+                catalog::delete_flush_lease(tx, &lease_id)?;
+                catalog::bump_catalog_rev(tx)?;
+                purge_eligible_tombstones(tx, commit_now)?;
+                Ok(IndexSegmentInfo::from_row(&seg_row)?)
+            })
+            .map_err(downcast_core_err)?;
+        Ok(Some(info))
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = meta.tx(|tx| {
+            let _ = catalog::delete_flush_lease(tx, &lease_id);
+            Ok(())
+        });
+    }
+    result
+}
+
+const MERGE_READ_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const MERGE_PDC_BATCH_FRAMES: u32 = 32;
+
+/// Sequential read-ahead buffer for monotonic ascending `get_range` scans (`.pix` postings & `.ppos`).
+struct SequentialRangeReader {
+    key: String,
+    total_end: u64,
+    buf_start: u64,
+    buf: Vec<u8>,
+}
+
+impl SequentialRangeReader {
+    fn new(key: String, total_end: u64) -> Self {
+        Self {
+            key,
+            total_end,
+            buf_start: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    async fn read_range(&mut self, objs: &impl Objects, start: u64, end: u64) -> CoreResult<&[u8]> {
+        if start == end {
+            return Ok(&[]);
+        }
+        if start > end || end > self.total_end {
+            return Err(CoreError::BadRequest(format!(
+                "sequential read range {start}..{end} out of bounds (total_end={}) on {}",
+                self.total_end, self.key
+            )));
+        }
+        let cur_end = self.buf_start + self.buf.len() as u64;
+        if !(start >= self.buf_start && end <= cur_end) {
+            if start >= self.buf_start && start < cur_end {
+                let drop_n = (start - self.buf_start) as usize;
+                self.buf.drain(..drop_n);
+                self.buf_start = start;
+                let have_end = self.buf_start + self.buf.len() as u64;
+                let want_end = end.max(
+                    start
+                        .saturating_add(MERGE_READ_CHUNK_BYTES as u64)
+                        .min(self.total_end),
+                );
+                if want_end > have_end {
+                    let more = objs.get_range(&self.key, have_end, want_end).await?;
+                    self.buf.extend_from_slice(&more);
+                }
+            } else {
+                self.buf_start = start;
+                let want_end = end.max(
+                    start
+                        .saturating_add(MERGE_READ_CHUNK_BYTES as u64)
+                        .min(self.total_end),
+                );
+                self.buf = objs.get_range(&self.key, start, want_end).await?;
+            }
+        }
+        let s = (start - self.buf_start) as usize;
+        let e = (end - self.buf_start) as usize;
+        if e > self.buf.len() {
+            return Err(CoreError::BadRequest(format!(
+                "short sequential range read on {} ({start}..{end} > {})",
+                self.key,
+                self.buf_start + self.buf.len() as u64
+            )));
+        }
+        Ok(&self.buf[s..e])
+    }
+}
+
+/// Streams a k-way merge of `input_ids` splits under a `'merge'` lease, physically dropping any
+/// documents covered by `index_dead_upto` / `index_dead_doc` at `lease_gen`, rewriting `.pdc`
+/// `1:1` in `local_ord` order, and retiring old objects (`+grace_delete_ms`).
+pub async fn merge_index_segments(
+    cfg: &EngineConfig,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    uid: &str,
+    input_ids: &[String],
+) -> CoreResult<Option<IndexSegmentInfo>> {
+    if input_ids.is_empty() {
+        return Ok(None);
+    }
+    let unique_ids: Vec<String> = input_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let now_ms = clock.now_ms();
+    let lease_id = id_gen.next_ulid(now_ms);
+    let out_ulid = id_gen.next_ulid(now_ms);
+
+    #[allow(clippy::type_complexity)]
+    let setup = meta
+        .tx(|tx| -> anyhow::Result<Option<(u64, Vec<IndexSegmentRow>, HashMap<u32, u32>, BTreeSet<(u32, u32, u16)>)>> {
+            if catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len() {
+                return Ok(None);
+            }
+            let lease_gen = catalog::get_u64_setting(tx, SETTING_TOMBSTONE_GEN)?.unwrap_or(0);
+            let ok = catalog::try_acquire_merge_lease(
+                tx,
+                &lease_id,
+                &unique_ids,
+                lease_gen,
+                now_ms + cfg.flush_lease_ttl_ms,
+                now_ms,
+            )?;
+            if !ok {
+                return Ok(None);
+            }
+            let all_segs = catalog::list_index_segments(tx)?;
+            let wanted: BTreeSet<&str> = unique_ids.iter().map(String::as_str).collect();
+            let inputs: Vec<IndexSegmentRow> = all_segs
+                .into_iter()
+                .filter(|s| wanted.contains(s.id.as_str()))
+                .collect();
+            let dead_upto: HashMap<u32, u32> = catalog::list_dead_upto(tx)?
+                .into_iter()
+                .map(|d| (d.sid, d.upto_seq))
+                .collect();
+            let dead_docs: BTreeSet<(u32, u32, u16)> = catalog::list_dead_doc(tx)?
+                .into_iter()
+                .map(|d| (d.sid, d.seq, d.part))
+                .collect();
+            Ok(Some((lease_gen, inputs, dead_upto, dead_docs)))
+        })
+        .map_err(downcast_core_err)?;
+
+    let Some((lease_gen, input_segs, dead_upto, dead_docs)) = setup else {
+        return Ok(None);
+    };
+
+    let result = async {
+        let mut pix_readers = Vec::with_capacity(input_segs.len());
+        let mut pdc_readers = Vec::with_capacity(input_segs.len());
+        let mut min_rules_ver = u32::MAX;
+        for seg in &input_segs {
+            min_rules_ver = min_rules_ver.min(seg.rules_ver);
+            let (pix_key, _, pdc_key) = index_triplet_keys(uid, &seg.id);
+            let pix_r = PixReader::open(objs, &pix_key).await?;
+            if pix_r.footer.doc_count != seg.docs {
+                return Err(CoreError::BadRequest(format!(
+                    "pix footer doc_count {} mismatches segment docs {}",
+                    pix_r.footer.doc_count, seg.docs
+                )));
+            }
+            let doc_count_usize = usize::try_from(pix_r.footer.doc_count)?;
+            let expected_pages = doc_count_usize.div_ceil(META_PAGE_DOCS);
+            let page_count = pix_r.footer.meta_page_offsets.len().saturating_sub(1);
+            if page_count != expected_pages {
+                return Err(CoreError::BadRequest(format!(
+                    "pix footer meta page count {page_count} mismatches expected {expected_pages}"
+                )));
+            }
+            if pix_r.footer.post_end > pix_r.footer.meta_start
+                || pix_r.footer.meta_start > pix_r.footer.dict_start
+            {
+                return Err(CoreError::BadRequest("corrupt pix section ordering".into()));
+            }
+            for w in pix_r.footer.meta_page_offsets.windows(2) {
+                if w[0] < pix_r.footer.meta_start
+                    || w[1] > pix_r.footer.dict_start
+                    || (w[1] - w[0]) < 65
+                {
+                    return Err(CoreError::BadRequest("corrupt pix meta page bounds".into()));
+                }
+            }
+            pix_readers.push(pix_r);
+            pdc_readers.push(PdcReader::open(objs, &pdc_key).await?);
+        }
+
+        // Phase A: K-way descending DocKey merge across input metadata pages + batched .pdc rewrite.
+        struct InputCursor {
+            next_ord: u32,
+            doc_count: u32,
+            cached_page_idx: Option<usize>,
+            cached_page: Vec<DocMeta>,
+            cached_pdc_frames: Vec<(u32, Vec<PdcDoc>)>,
+        }
+
+        let mut cursors: Vec<InputCursor> = pix_readers
+            .iter()
+            .map(|r| InputCursor {
+                next_ord: 0,
+                doc_count: r.footer.doc_count,
+                cached_page_idx: None,
+                cached_page: Vec::new(),
+                cached_pdc_frames: Vec::new(),
+            })
+            .collect();
+
+        let mut ord_maps: Vec<Vec<u32>> = cursors
+            .iter()
+            .map(|c| vec![u32::MAX; c.doc_count as usize])
+            .collect();
+
+        #[derive(Clone, Eq, PartialEq)]
+        struct HeapDoc {
+            key_be: [u8; 18],
+            input_idx: Reverse<usize>,
+            old_ord: u32,
+            meta: DocMeta,
+        }
+        impl Ord for HeapDoc {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.key_be
+                    .cmp(&other.key_be)
+                    .then_with(|| self.input_idx.cmp(&other.input_idx))
+            }
+        }
+        impl PartialOrd for HeapDoc {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        async fn load_ord(
+            cur: &mut InputCursor,
+            pix: &mut PixReader,
+            objs: &impl Objects,
+            ord: u32,
+        ) -> CoreResult<DocMeta> {
+            let page_idx = (ord as usize) / META_PAGE_DOCS;
+            let slot = (ord as usize) % META_PAGE_DOCS;
+            if cur.cached_page_idx != Some(page_idx) {
+                let page = pix.get_meta_page(objs, page_idx).await?.to_vec();
+                cur.cached_page = page;
+                cur.cached_page_idx = Some(page_idx);
+            }
+            cur.cached_page.get(slot).copied().ok_or_else(|| {
+                CoreError::BadRequest(format!("merge ord {ord} out of bounds"))
+            })
+        }
+
+        let mut heap: BinaryHeap<HeapDoc> = BinaryHeap::new();
+        for (idx, cur) in cursors.iter_mut().enumerate() {
+            if cur.next_ord < cur.doc_count {
+                let ord = cur.next_ord;
+                cur.next_ord += 1;
+                let meta = load_ord(cur, &mut pix_readers[idx], objs, ord).await?;
+                heap.push(HeapDoc {
+                    key_be: meta.doc_key().to_be_bytes(),
+                    input_idx: Reverse(idx),
+                    old_ord: ord,
+                    meta,
+                });
+            }
+        }
+
+        let mut pdc_writer = PdcWriter::new(codec);
+        let mut new_metas: Vec<DocMeta> = Vec::new();
+        let mut new_bitmap = RoaringBitmap::new();
+        let mut new_total_tokens = 0u64;
+        let mut prev_live_key: Option<[u8; 18]> = None;
+        let mut max_key: Option<[u8; 18]> = None;
+        let mut min_key: Option<[u8; 18]> = None;
+
+        while let Some(top) = heap.pop() {
+            let idx = top.input_idx.0;
+            if cursors[idx].next_ord < cursors[idx].doc_count {
+                let ord = cursors[idx].next_ord;
+                cursors[idx].next_ord += 1;
+                let meta = load_ord(&mut cursors[idx], &mut pix_readers[idx], objs, ord).await?;
+                heap.push(HeapDoc {
+                    key_be: meta.doc_key().to_be_bytes(),
+                    input_idx: Reverse(idx),
+                    old_ord: ord,
+                    meta,
+                });
+            }
+
+            if prev_live_key == Some(top.key_be) {
+                continue;
+            }
+            if is_doc_dead(
+                top.meta.sid,
+                top.meta.seq,
+                top.meta.part,
+                &dead_upto,
+                &dead_docs,
+            ) {
+                continue;
+            }
+            prev_live_key = Some(top.key_be);
+
+            // Read source PdcDoc using batched read-ahead frame cache on input `idx`.
+            let cur = &mut cursors[idx];
+            if !cur
+                .cached_pdc_frames
+                .iter()
+                .any(|(b, _)| *b == top.meta.pdc_block)
+            {
+                let total_frames = pdc_readers[idx].frame_offsets.len().saturating_sub(1);
+                let max_frame = u32::try_from(total_frames.saturating_sub(1)).unwrap_or(0);
+                let end_block = top
+                    .meta
+                    .pdc_block
+                    .saturating_add(MERGE_PDC_BATCH_FRAMES - 1)
+                    .min(max_frame);
+                cur.cached_pdc_frames = pdc_readers[idx]
+                    .read_frames(objs, codec, top.meta.pdc_block, end_block)
+                    .await?;
+            }
+            let src_doc = cur
+                .cached_pdc_frames
+                .iter()
+                .find(|(b, _)| *b == top.meta.pdc_block)
+                .and_then(|(_, docs)| docs.get(top.meta.pdc_slot as usize))
+                .ok_or_else(|| {
+                    CoreError::BadRequest(format!(
+                        "missing pdc slot {} in block {}",
+                        top.meta.pdc_slot, top.meta.pdc_block
+                    ))
+                })?;
+
+            let new_ord = u32::try_from(new_metas.len())?;
+            let slot = ord_maps[idx]
+                .get_mut(top.old_ord as usize)
+                .ok_or_else(|| CoreError::BadRequest("merge old_ord out of bounds".into()))?;
+            *slot = new_ord;
+            let (new_pdc_block, new_pdc_slot) = pdc_writer.push(src_doc)?;
+            new_metas.push(DocMeta {
+                sid: top.meta.sid,
+                at_ms: top.meta.at_ms,
+                seq: top.meta.seq,
+                part: top.meta.part,
+                dl: top.meta.dl,
+                pdc_block: new_pdc_block,
+                pdc_slot: new_pdc_slot,
+            });
+            new_bitmap.insert(top.meta.sid);
+            new_total_tokens = new_total_tokens.saturating_add(u64::from(top.meta.dl));
+            if max_key.is_none() {
+                max_key = Some(top.key_be);
+            }
+            min_key = Some(top.key_be);
+        }
+
+        // If every doc in the merged splits was dead, swap old splits out with 0 replacement splits.
+        if new_metas.is_empty() {
+            let commit_now = clock.now_ms();
+            let delete_after = commit_now + cfg.grace_delete_ms;
+            meta.tx(|tx| -> anyhow::Result<()> {
+                let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
+                    .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
+                if !lease_ok
+                    || catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len()
+                {
+                    let _ = catalog::delete_flush_lease(tx, &lease_id);
+                    return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
+                }
+                catalog::delete_index_segments(tx, &unique_ids)?;
+                for old_id in &unique_ids {
+                    let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
+                    for k in [pix_k, ppos_k, pdc_k] {
+                        catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
+                    }
+                }
+                catalog::delete_flush_lease(tx, &lease_id)?;
+                catalog::bump_catalog_rev(tx)?;
+                purge_eligible_tombstones(tx, commit_now)?;
+                Ok(())
+            })
+            .map_err(downcast_core_err)?;
+            return Ok(None);
+        }
+
+        let new_pdc_bytes = pdc_writer.finish()?;
+
+        // Phase B: Streaming k-way dictionary + postings + positions merge (`O(1)` per-term RAM).
+        let mut dict_cursors: Vec<DictStreamCursor> = pix_readers
+            .iter()
+            .map(|r| {
+                DictStreamCursor::new(
+                    r.pix_key.clone(),
+                    r.footer.dict_start,
+                    r.footer.dict_index_rel_off,
+                )
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+
+        #[derive(Clone, Eq, PartialEq)]
+        struct TermHeapItem {
+            term: Vec<u8>,
+            input_idx: usize,
+            meta: TermMeta,
+        }
+        impl Ord for TermHeapItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other
+                    .term
+                    .cmp(&self.term)
+                    .then_with(|| other.input_idx.cmp(&self.input_idx))
+            }
+        }
+        impl PartialOrd for TermHeapItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut term_heap: BinaryHeap<TermHeapItem> = BinaryHeap::new();
+        for (idx, dc) in dict_cursors.iter_mut().enumerate() {
+            if let Some((term, meta)) = dc.advance(objs).await? {
+                term_heap.push(TermHeapItem {
+                    term,
+                    input_idx: idx,
+                    meta,
+                });
+            }
+        }
+
+        let mut pix_seq_readers: Vec<SequentialRangeReader> = Vec::with_capacity(input_segs.len());
+        let mut ppos_seq_readers: Vec<SequentialRangeReader> = Vec::with_capacity(input_segs.len());
+        for (idx, seg) in input_segs.iter().enumerate() {
+            let (pix_key, ppos_key, _) = index_triplet_keys(uid, &seg.id);
+            pix_seq_readers.push(SequentialRangeReader::new(
+                pix_key,
+                pix_readers[idx].footer.post_end,
+            ));
+            let ppos_size = objs.head_size(&ppos_key).await?;
+            ppos_seq_readers.push(SequentialRangeReader::new(ppos_key, ppos_size));
+        }
+
+        let mut new_pix_bytes = Vec::new();
+        let mut new_ppos_bytes = Vec::new();
+        let mut new_dict_entries: Vec<(Vec<u8>, TermMeta)> = Vec::new();
+
+        while let Some(first) = term_heap.pop() {
+            let cur_term = first.term.clone();
+            let mut term_sources = vec![(first.input_idx, first.meta)];
+            if let Some((next_term, next_meta)) = dict_cursors[first.input_idx].advance(objs).await?
+            {
+                term_heap.push(TermHeapItem {
+                    term: next_term,
+                    input_idx: first.input_idx,
+                    meta: next_meta,
+                });
+            }
+            while term_heap.peek().is_some_and(|h| h.term == cur_term) {
+                let item = term_heap.pop().unwrap();
+                let idx = item.input_idx;
+                term_sources.push((idx, item.meta));
+                if let Some((next_term, next_meta)) = dict_cursors[idx].advance(objs).await? {
+                    term_heap.push(TermHeapItem {
+                        term: next_term,
+                        input_idx: idx,
+                        meta: next_meta,
+                    });
+                }
+            }
+
+            // Stream surviving postings + positions for `cur_term` across `term_sources`.
+            let mut merged_postings: Vec<(u32, Vec<u32>)> = Vec::new();
+            for (idx, tmeta) in term_sources {
+                if tmeta.ppos_range.start > tmeta.ppos_range.end
+                    || tmeta.ppos_range.end > ppos_seq_readers[idx].total_end
+                {
+                    return Err(CoreError::BadRequest(
+                        "merge term ppos_range out of bounds".into(),
+                    ));
+                }
+                let post_bytes = pix_seq_readers[idx]
+                    .read_range(objs, tmeta.post_range.start, tmeta.post_range.end)
+                    .await?;
+                let (skips, blocks_base) = decode_skip_table(post_bytes)?;
+                let mut prev_last_ord = None::<u32>;
+                for (b_idx, skip) in skips.iter().enumerate() {
+                    if let Some(prev) = prev_last_ord
+                        && prev >= skip.last_ord
+                    {
+                        return Err(CoreError::BadRequest(
+                            "non-monotonic skip last_ord in merge".into(),
+                        ));
+                    }
+                    let expected_min = match prev_last_ord {
+                        None => 0,
+                        Some(p) => p
+                            .checked_add(1)
+                            .ok_or_else(|| CoreError::BadRequest("skip last_ord overflow".into()))?,
+                    };
+                    let b_start = blocks_base
+                        .checked_add(usize::try_from(skip.post_block_rel_off)?)
+                        .ok_or_else(|| {
+                            CoreError::BadRequest("merge posting block start overflow".into())
+                        })?;
+                    let b_end = match skips.get(b_idx + 1) {
+                        Some(s) => blocks_base
+                            .checked_add(usize::try_from(s.post_block_rel_off)?)
+                            .ok_or_else(|| {
+                                CoreError::BadRequest("merge posting block end overflow".into())
+                            })?,
+                        None => post_bytes.len(),
+                    };
+                    if b_start > b_end || b_end > post_bytes.len() {
+                        return Err(CoreError::BadRequest(
+                            "corrupt merge posting block offset".into(),
+                        ));
+                    }
+                    let blk = decode_posting_block(&post_bytes[b_start..b_end], expected_min)?;
+                    prev_last_ord = Some(skip.last_ord);
+
+                    // Validate all `old_ord` values and skip decoding `.ppos` if all docs are dead.
+                    let mut any_live = false;
+                    for &old_ord in &blk.ords {
+                        let mapped = ord_maps[idx]
+                            .get(old_ord as usize)
+                            .copied()
+                            .ok_or_else(|| {
+                                CoreError::BadRequest("merge posting old_ord out of bounds".into())
+                            })?;
+                        if mapped != u32::MAX {
+                            any_live = true;
+                        }
+                    }
+                    if !any_live {
+                        continue;
+                    }
+
+                    let ppos_start = tmeta
+                        .ppos_range
+                        .start
+                        .checked_add(skip.ppos_block_rel_off)
+                        .ok_or_else(|| CoreError::BadRequest("merge ppos_start overflow".into()))?;
+                    let ppos_end = match skips.get(b_idx + 1) {
+                        Some(s) => tmeta
+                            .ppos_range
+                            .start
+                            .checked_add(s.ppos_block_rel_off)
+                            .ok_or_else(|| CoreError::BadRequest("merge ppos_end overflow".into()))?,
+                        None => tmeta.ppos_range.end,
+                    };
+                    if ppos_start > ppos_end || ppos_end > tmeta.ppos_range.end {
+                        return Err(CoreError::BadRequest(
+                            "corrupt merge ppos_block_rel_off".into(),
+                        ));
+                    }
+                    let ppos_blk_bytes = ppos_seq_readers[idx]
+                        .read_range(objs, ppos_start, ppos_end)
+                        .await?;
+                    let doc_positions = decode_ppos_block(ppos_blk_bytes, &blk.tfs)?;
+                    for (old_ord, positions) in blk.ords.into_iter().zip(doc_positions) {
+                        let new_ord = *ord_maps[idx]
+                            .get(old_ord as usize)
+                            .ok_or_else(|| {
+                                CoreError::BadRequest("merge posting old_ord out of bounds".into())
+                            })?;
+                        if new_ord != u32::MAX {
+                            merged_postings.push((new_ord, positions));
+                        }
+                    }
+                }
+            }
+
+            if merged_postings.is_empty() {
+                continue;
+            }
+            merged_postings.sort_by_key(|(ord, _)| *ord);
+            merged_postings.dedup_by_key(|(ord, _)| *ord);
+
+            let df = u32::try_from(merged_postings.len())?;
+            let mut pw = TermPostingWriter::begin(&mut new_pix_bytes, &mut new_ppos_bytes, df)?;
+            for (ord, positions) in merged_postings {
+                pw.push_doc(ord, &positions)?;
+            }
+            let out_tm = pw.finish()?;
+            new_dict_entries.push((cur_term, out_tm));
+        }
+
+        let doc_count = u32::try_from(new_metas.len())?;
+        let min_key = min_key.unwrap();
+        let max_key = max_key.unwrap();
+        finalize_pix_after_postings(
+            &mut new_pix_bytes,
+            &new_metas,
+            &new_dict_entries,
+            doc_count,
+            new_total_tokens,
+            min_key,
+            max_key,
+        )?;
+
+        let mut sid_bitmap_bytes = Vec::with_capacity(new_bitmap.serialized_size());
+        new_bitmap
+            .serialize_into(&mut sid_bitmap_bytes)
+            .map_err(|e| CoreError::Internal(e.into()))?;
+
+        let (out_pix, out_ppos, out_pdc) = index_triplet_keys(uid, &out_ulid);
+        let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
+        meta.tx(|tx| {
+            catalog::insert_object_intents(
+                tx,
+                &[
+                    ObjectIntentRow {
+                        key: out_pix.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                    ObjectIntentRow {
+                        key: out_ppos.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                    ObjectIntentRow {
+                        key: out_pdc.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                ],
+            )
+        })?;
+
+        let total_bytes =
+            u64::try_from(new_pix_bytes.len() + new_ppos_bytes.len() + new_pdc_bytes.len())?;
+        put_object_bytes(objs, &out_pix, new_pix_bytes).await?;
+        put_object_bytes(objs, &out_ppos, new_ppos_bytes).await?;
+        put_object_bytes(objs, &out_pdc, new_pdc_bytes).await?;
+
+        let commit_now = clock.now_ms();
+        let delete_after = commit_now + cfg.grace_delete_ms;
+        let out_row = IndexSegmentRow {
+            id: out_ulid.clone(),
+            byte_size: total_bytes,
+            min_key,
+            max_key,
+            docs: doc_count,
+            tokens: new_total_tokens,
+            sid_bitmap: sid_bitmap_bytes,
+            rules_ver: min_rules_ver,
+            built_gen: lease_gen,
+        };
+
+        let info = meta
+            .tx(|tx| -> anyhow::Result<IndexSegmentInfo> {
+                let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
+                    .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
+                if !lease_ok
+                    || catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len()
+                {
+                    let _ = catalog::delete_flush_lease(tx, &lease_id);
+                    return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
+                }
+                let intents_ok = catalog::consume_unexpired_intents(
+                    tx,
+                    &[out_pix.clone(), out_ppos.clone(), out_pdc.clone()],
+                    commit_now,
+                )?;
+                if !intents_ok {
+                    let _ = catalog::delete_flush_lease(tx, &lease_id);
+                    return Err(CoreError::Conflict("merge object_intents expired".into()).into());
+                }
+                catalog::delete_index_segments(tx, &unique_ids)?;
+                catalog::insert_index_segment(tx, &out_row)?;
+                for old_id in &unique_ids {
+                    let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
+                    for k in [pix_k, ppos_k, pdc_k] {
+                        catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
+                    }
+                }
+                catalog::delete_flush_lease(tx, &lease_id)?;
+                catalog::bump_catalog_rev(tx)?;
+                purge_eligible_tombstones(tx, commit_now)?;
+                Ok(IndexSegmentInfo::from_row(&out_row)?)
+            })
+            .map_err(downcast_core_err)?;
+        Ok(Some(info))
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = meta.tx(|tx| {
+            let _ = catalog::delete_flush_lease(tx, &lease_id);
+            Ok(())
+        });
+    }
+    result
+}
+
+/// Runs tombstone rewrite merges + size-tiered merges and purges eligible tombstones.
+pub async fn sweep_search_tombstones(
+    cfg: &EngineConfig,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    uid: &str,
+) -> CoreResult<usize> {
+    let now_ms = clock.now_ms();
+    let rewrite_ids = plan_tombstone_rewrites(cfg, meta, objs, uid, now_ms).await?;
+    for id in rewrite_ids {
+        let _ = merge_index_segments(cfg, meta, objs, codec, clock, id_gen, uid, &[id]).await?;
+    }
+    let tier_groups: Vec<Vec<String>> = meta
+        .read(|r| Ok(plan_size_tiered_merges(cfg, r, now_ms)?))
+        .map_err(downcast_core_err)?;
+    for group in tier_groups {
+        let _ = merge_index_segments(cfg, meta, objs, codec, clock, id_gen, uid, &group).await?;
+    }
+    let purged = meta
+        .tx(|tx| Ok(purge_eligible_tombstones(tx, clock.now_ms())?))
+        .map_err(downcast_core_err)?;
+    Ok(purged)
+}

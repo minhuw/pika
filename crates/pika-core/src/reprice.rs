@@ -1,0 +1,173 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::catalog;
+use crate::fold::{
+    PricedCallTuple, SessionDayAgg, decode_priced_calls_chunk, pack_priced_calls_chunks,
+};
+use crate::pricing::{ESTIMATED, PriceTable, RECORDED, UNPRICED};
+use crate::traits::{MetaTx, SqlVal, ZstdCodec};
+use crate::{CoreError, CoreResult};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepriceChunkResult {
+    pub processed: usize,
+    pub changed_calls: usize,
+    pub has_more: bool,
+}
+
+/// Synchronously reprices a single session using `session_priced_calls` (zero `.pdx`/R2 reads).
+/// Updates `session_priced_calls`, `sessions.cost`, and `session_day` (`cost`, `estimated_cost`,
+/// `unpriced_requests`). Returns the number of calls whose cost or pricing state changed.
+pub fn reprice_session(
+    tx: &mut dyn MetaTx,
+    codec: &dyn ZstdCodec,
+    table: &PriceTable,
+    sid: u32,
+) -> CoreResult<usize> {
+    let sid_i64 = i64::from(sid);
+    let chunks = catalog::list_session_priced_calls(tx, sid_i64)?;
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+
+    let mut changed_calls = 0usize;
+    let mut cost_delta = 0.0f64;
+    let mut day_deltas: BTreeMap<(i64, String), (f64, f64, i64)> = BTreeMap::new();
+    let mut all_tuples: Vec<PricedCallTuple> = Vec::new();
+
+    for (_chunk_idx, zst) in &chunks {
+        let mut tuples = decode_priced_calls_chunk(codec, zst)?;
+        for t in &mut tuples {
+            if t.pricing_state != RECORDED as u8 {
+                let (new_cost, new_state) = match t.model.as_deref().and_then(|m| table.get(m)) {
+                    Some(price) => (
+                        price.cost(t.tokens[0], t.tokens[1], t.tokens[2], t.tokens[3]),
+                        ESTIMATED as u8,
+                    ),
+                    None => (0.0, UNPRICED as u8),
+                };
+                if new_cost != t.prev_cost || new_state != t.pricing_state {
+                    let old_est = if t.pricing_state == ESTIMATED as u8 {
+                        t.prev_cost
+                    } else {
+                        0.0
+                    };
+                    let new_est = if new_state == ESTIMATED as u8 {
+                        new_cost
+                    } else {
+                        0.0
+                    };
+                    let old_unp = i64::from(t.pricing_state == UNPRICED as u8);
+                    let new_unp = i64::from(new_state == UNPRICED as u8);
+
+                    let dcost = new_cost - t.prev_cost;
+                    cost_delta += dcost;
+                    let model_key = t.model.clone().unwrap_or_default();
+                    let entry = day_deltas.entry((t.day, model_key)).or_insert((0.0, 0.0, 0));
+                    entry.0 += dcost;
+                    entry.1 += new_est - old_est;
+                    entry.2 += new_unp - old_unp;
+
+                    t.prev_cost = new_cost;
+                    t.pricing_state = new_state;
+                    changed_calls += 1;
+                }
+            }
+        }
+        all_tuples.extend(tuples);
+    }
+
+    if changed_calls == 0 {
+        return Ok(0);
+    }
+
+    // Re-pack `session_priced_calls` cleanly within 256 KiB chunks.
+    tx.execute(
+        "DELETE FROM session_priced_calls WHERE sid = ?1",
+        &[SqlVal::Int(sid_i64)],
+    )?;
+    for (chunk_idx, comp) in pack_priced_calls_chunks(codec, 0, &all_tuples)? {
+        catalog::upsert_session_priced_calls_chunk(tx, sid_i64, chunk_idx, &comp)?;
+    }
+
+    // Update `sessions.cost` preserving any non-model summary usage costs and unchanged calls.
+    if let Some(row) = tx.query_opt(
+        "SELECT cost FROM sessions WHERE sid = ?1",
+        &[SqlVal::Int(sid_i64)],
+    )? {
+        let cur_cost = row.get_f64(0)?;
+        let updated_cost = (cur_cost + cost_delta).max(0.0);
+        tx.execute(
+            "UPDATE sessions SET cost = ?2 WHERE sid = ?1",
+            &[SqlVal::Int(sid_i64), SqlVal::Real(updated_cost)],
+        )?;
+    }
+
+    // Apply deltas to `session_day` (`bucket_kind = 1`).
+    for ((day, model), (dcost, dest, dunp)) in day_deltas {
+        if let Some(bytes) = catalog::get_session_day_agg(tx, day, sid_i64, 1, &model)? {
+            let mut agg = SessionDayAgg::decode(&bytes)?;
+            agg.cost = (agg.cost + dcost).max(0.0);
+            agg.estimated_cost = (agg.estimated_cost + dest).max(0.0);
+            agg.unpriced_requests = (agg.unpriced_requests + dunp).max(0);
+            catalog::upsert_session_day_agg(tx, day, sid_i64, 1, &model, &agg.encode())?;
+        }
+    }
+
+    Ok(changed_calls)
+}
+
+/// Resumable background reprice step: processes up to `limit` (default `50`) sessions whose
+/// `price_gen < target_price_gen` inside one `Meta::tx`, updating `sessions.price_gen` and
+/// bumping `settings.derived_generation` whenever any call changed.
+pub fn reprice_chunk(
+    tx: &mut dyn MetaTx,
+    codec: &dyn ZstdCodec,
+    table: &PriceTable,
+    target_price_gen: u64,
+    limit: usize,
+) -> CoreResult<RepriceChunkResult> {
+    let target_i64 = i64::try_from(target_price_gen)
+        .map_err(|_| CoreError::BadRequest("target_price_gen exceeds i64".to_owned()))?;
+    let limit_i64 = i64::try_from(limit.max(1))
+        .map_err(|_| CoreError::BadRequest("reprice limit exceeds i64".to_owned()))?;
+
+    let rows = tx.query(
+        "SELECT sid FROM sessions WHERE price_gen < ?1 ORDER BY sid ASC LIMIT ?2",
+        &[SqlVal::Int(target_i64), SqlVal::Int(limit_i64)],
+    )?;
+
+    let mut processed = 0usize;
+    let mut changed_calls = 0usize;
+    for row in rows {
+        let sid = row.get_u32(0)?;
+        let changed = reprice_session(tx, codec, table, sid)?;
+        tx.execute(
+            "UPDATE sessions SET price_gen = ?2 WHERE sid = ?1",
+            &[SqlVal::Int(i64::from(sid)), SqlVal::Int(target_i64)],
+        )?;
+        processed += 1;
+        changed_calls += changed;
+    }
+
+    if changed_calls > 0 {
+        catalog::bump_derived_generation(tx)?;
+    }
+
+    let has_more = tx
+        .query_opt(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
+            &[SqlVal::Int(target_i64)],
+        )?
+        .map(|r| r.get_bool(0))
+        .transpose()?
+        .unwrap_or(false);
+
+    Ok(RepriceChunkResult {
+        processed,
+        changed_calls,
+        has_more,
+    })
+}
