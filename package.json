@@ -1,0 +1,72 @@
+{
+	"name": "pika",
+	"version": "0.2.0",
+	"private": true,
+	"description": "Standalone Pika workspace — Rust server, Cloudflare Worker, local node daemon, headless agent modules, web UI, and desktop app",
+	"type": "module",
+	"license": "MIT",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"scripts": {
+		"test": "vitest run tests/collection-manifest.test.ts tests/agent-modules-headless.test.ts packages/agent-modules/magpie-provider packages/agent-modules/goal/tests packages/agent-modules/molt packages/agent-modules/language packages/agent-modules/soul packages/agent-modules/spokesman packages/agent-modules/delegation packages/agent-modules/selfdrive packages/agent-modules/benchmark packages/agent-modules/autoresearch packages/agent-modules/council packages/agent-modules/pika packages/agent-modules/workspace packages/agent-modules/agent-browser packages/agent-modules/agents-md packages/agent-modules/fff packages/agent-modules/processes packages/agent-modules/session-name packages/agent-modules/ui-sdk packages/agent-modules/agent-desktop packages/agent-modules/commit packages/agent-modules/continue-session packages/agent-modules/recap packages/agent-modules/quality packages/agent-modules/writer && npm run test:subagents && npm run test:herder",
+		"test:agent-browser": "vitest run packages/agent-modules/agent-browser",
+		"test:agent-desktop": "vitest run packages/agent-modules/agent-desktop",
+		"test:agents-md": "vitest run packages/agent-modules/agents-md",
+		"test:ui-sdk": "vitest run packages/agent-modules/ui-sdk",
+		"test:fff": "vitest run packages/agent-modules/fff",
+		"test:processes": "vitest run packages/agent-modules/processes",
+		"test:council": "vitest run packages/agent-modules/council",
+		"test:workspace": "vitest run packages/agent-modules/workspace",
+		"test:magpie-provider": "vitest run packages/agent-modules/magpie-provider",
+		"test:commit": "vitest run packages/agent-modules/commit",
+		"test:continue-session": "vitest run packages/agent-modules/continue-session",
+		"test:recap": "vitest run packages/agent-modules/recap",
+		"test:quality": "vitest run packages/agent-modules/quality",
+		"test:simplify": "npm run test:quality",
+		"test:writer": "vitest run packages/agent-modules/writer",
+		"test:goal": "vitest run packages/agent-modules/goal/tests",
+		"test:molt": "vitest run packages/agent-modules/molt",
+		"test:language": "vitest run packages/agent-modules/language",
+		"test:soul": "vitest run packages/agent-modules/soul",
+		"test:delegation": "vitest run packages/agent-modules/delegation",
+		"test:selfdrive": "vitest run packages/agent-modules/selfdrive",
+		"test:spokesman": "vitest run packages/agent-modules/spokesman",
+		"test:session-name": "vitest run packages/agent-modules/session-name",
+		"test:benchmark": "vitest run packages/agent-modules/benchmark",
+		"test:autoresearch": "vitest run packages/agent-modules/autoresearch",
+		"test:subagents": "vitest run --config packages/agent-modules/subagents/vitest.config.ts",
+		"test:pika": "vitest run packages/agent-modules/pika/",
+		"test:relay": "vitest run packages/agent-modules/pika/tests/relay",
+		"test:recall": "vitest run packages/agent-modules/pika/tests/recall",
+		"test:herder": "vitest run --config packages/agent-modules/herder/vitest.config.ts",
+		"typecheck": "tsc -p tsconfig.json && npm run typecheck:subagents",
+		"typecheck:subagents": "tsc -p packages/agent-modules/subagents/tsconfig.json"
+	},
+	"dependencies": {
+		"@ff-labs/fff-node": "0.11.0",
+		"agent-desktop": "1.3.1",
+		"croner": "^10.0.1",
+		"diff": "^8.0.4",
+		"nanoid": "^5.1.16",
+		"unbash": "^6.0.4"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-agent-core": "^1.6.0",
+		"@earendil-works/pi-ai": "^1.6.0",
+		"@earendil-works/pi-coding-agent": "^1.6.0",
+		"@earendil-works/pi-tui": "^1.6.0",
+		"@types/node": "^24.12.0",
+		"@types/ws": "^8.18.2",
+		"typebox": "^1.3.27",
+		"typescript": "^5.9.3",
+		"vitest": "^4.1.11",
+		"ws": "^8.22.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": ">=1.3.0",
+		"@earendil-works/pi-coding-agent": ">=1.3.0",
+		"@earendil-works/pi-tui": ">=1.3.0",
+		"typebox": "*"
+	}
+}
