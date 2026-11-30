@@ -1,0 +1,201 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust-workspace:
+    name: Rust workspace (pika-core + pika-server)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        env:
+          PIKA_PRICES: off
+        run: cargo test --locked --workspace
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  pika-worker:
+    name: Cloudflare Worker (pika-worker + wasm32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/pika-worker
+
+      - name: Run worker host tests
+        run: cargo test --locked --manifest-path crates/pika-worker/Cargo.toml
+
+      - name: Check wasm32 target
+        run: cargo check --locked --target wasm32-unknown-unknown --manifest-path crates/pika-worker/Cargo.toml
+
+      - name: Run clippy
+        run: cargo clippy --locked --manifest-path crates/pika-worker/Cargo.toml --all-targets -- -D warnings
+
+  agent-modules:
+    name: Agent modules & headless gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run offline test suite
+        run: npm test
+
+  pika-node:
+    name: pika-node daemon
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: packages/pika-node
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: packages/pika-node/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check node-pty spawns a PTY
+        run: node --experimental-strip-types --no-warnings=ExperimentalWarning scripts/preflight.ts
+
+      - name: Run tests
+        run: npm test
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+  web:
+    name: Web app (Dashboard + Deck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+  desktop:
+    name: Desktop shell (Electron)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            apps/desktop/package-lock.json
+
+      - name: Build web dist for desktop bundle
+        working-directory: apps/web
+        run: npm ci && npm run build
+
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Typecheck desktop
+        working-directory: apps/desktop
+        run: npm run typecheck
+
+      - name: Run desktop unit tests
+        working-directory: apps/desktop
+        run: npm test
+
+      - name: Build desktop
+        working-directory: apps/desktop
+        run: npm run build
+
+  e2e-types:
+    name: E2E & perf typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            e2e/package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install E2E dependencies
+        working-directory: e2e
+        run: npm ci
+
+      - name: Typecheck e2e and e2e/perf
+        run: |
+          npx tsc --noEmit -p e2e/tsconfig.json
+          npx tsc --noEmit -p e2e/perf/tsconfig.json
+
+      - name: Check script syntax
+        run: bash -n scripts/e2e.sh scripts/perf.sh
