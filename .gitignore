@@ -1,0 +1,22 @@
+# Rust
+target/
+**/target/
+
+# Node / Web / Desktop
+**/node_modules/
+apps/web/dist/
+apps/desktop/out/
+apps/desktop/dist/
+apps/desktop/test-results/
+apps/desktop/playwright-report/
+packages/pika-node/.node-path
+packages/pika-node/.node-path.tmp
+*.tsbuildinfo
+
+# Local runtime / test scratch
+.pi/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo

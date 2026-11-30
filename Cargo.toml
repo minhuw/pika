@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/pika-core", "crates/pika-server"]
+exclude = ["crates/pika-worker"]
+resolver = "3"
+
+# Password hashing is far too slow unoptimized; tests log in many times.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

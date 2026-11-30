@@ -1,0 +1,31 @@
+# pika at https://pika.example.com
+# Server: PIKA_TRUST_PROXY=1 pika serve --bind 127.0.0.1:7171   (base path /)
+# Devices: "url": "https://pika.example.com"
+{
+	servers {
+		timeouts {
+			# Device uploads are gzip batches of up to 8 MiB; allow slow links.
+			read_body 2m
+		}
+	}
+}
+
+pika.example.com {
+	# At least the server's --max-body (32 MiB by default).
+	request_body {
+		max_size 32MiB
+	}
+
+	# Optional: authenticate in the proxy instead of a pika password, and run pika
+	# with PIKA_AUTH=proxy. Devices use bearer tokens for ingest, relay, and the agent
+	# read API, node daemons use bearer credentials for /api/node/*, pairing devices
+	# have no login yet, and health checks are anonymous, so leave those out.
+	# Hash with `caddy hash-password`. (Caddy < 2.8 calls the directive basicauth.)
+	# @browser not path /api/ingest/* /api/pair/* /api/relay/* /api/node/* /api/agent/* /api/health /api/public/* /public /public/* /docs /docs/* /assets/*
+	# basic_auth @browser {
+	# 	me $2a$14$replace-with-the-hash
+	# }
+
+	# Caddy sends X-Forwarded-For and X-Forwarded-Proto; run pika with PIKA_TRUST_PROXY=1.
+	reverse_proxy 127.0.0.1:7171
+}
