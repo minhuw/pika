@@ -1,0 +1,547 @@
+@import "tailwindcss" source(none);
+/* Deck's own design system, scoped under [data-deck]. */
+@import "./nodes/deck/deck.css";
+@source "./";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/*
+ * pika's brand wordmark type: Aileron (CC0, see assets/fonts/LICENSE-Aileron.txt), served from the app's own files so
+ * it works offline and under any base path. Weight 600 answers only 600 so `font-medium` (500) stays true medium.
+ */
+@font-face {
+	font-family: "Aileron";
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url("./assets/fonts/aileron-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+	font-family: "Aileron";
+	font-style: italic;
+	font-weight: 400;
+	font-display: swap;
+	src: url("./assets/fonts/aileron-latin-400-italic.woff2") format("woff2");
+}
+@font-face {
+	font-family: "Aileron";
+	font-style: normal;
+	font-weight: 600;
+	font-display: swap;
+	src: url("./assets/fonts/aileron-latin-600-normal.woff2") format("woff2");
+}
+@font-face {
+	font-family: "Aileron";
+	font-style: normal;
+	font-weight: 700;
+	font-display: swap;
+	src: url("./assets/fonts/aileron-latin-700-normal.woff2") format("woff2");
+}
+/*
+ * Nerd Font icons for the Nodes terminal and editor: Symbols Nerd Font Mono (MIT and the icon sets' licenses, see
+ * assets/fonts/LICENSE-SymbolsNerdFont.txt), cut to the Private Use Area. pi's footer and other TUIs print these
+ * icons, which no system monospace font has. The unicode-range keeps the face off every other character, so it
+ * only fills in after the monospace fonts and never replaces text. One file answers every weight, so bold icons are
+ * not smeared by synthetic bold; `block` hides an icon rather than flashing tofu while the file loads.
+ */
+@font-face {
+	font-family: "Symbols Nerd Font Mono";
+	font-style: normal;
+	font-weight: 100 900;
+	font-display: block;
+	src: url("./assets/fonts/symbols-nerd-font-mono-pua.woff2") format("woff2");
+	unicode-range: U+E000-F8FF, U+F0000-FFFFD;
+}
+
+@theme {
+	--font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	--font-brand: "Aileron", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	--font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+	/* Cool-slate grounds, elevated sheets, ink, and structural hairlines (1:1 with Deck). */
+	--color-page: #fcfcfd;
+	--color-sidebar: #f1f3f5;
+	--color-soft: #eceff2;
+	--color-hover: #e6eaef;
+	--color-code: #eceff2;
+	--color-raised: #ffffff;
+	--color-ink: #161a1f;
+	--color-muted: #4f5863;
+	--color-subtle: #626a74;
+	--color-line: #dde1e6;
+	--color-line-strong: #c3c9d0;
+	--color-menu-line: rgb(22 26 31 / 0.16);
+	--color-menu-hi: rgb(90 70 200 / 0.13);
+	--color-tip: #23282e;
+	--color-tip-ink: #f1f3f5;
+	--color-chip: #161a1f;
+	--color-skeleton: #dde1e6;
+
+	/* The app masthead band: cool-slate chrome aligned with sidebars and Deck's app bar. */
+	--color-band: #f1f3f5;
+	--color-band-ink: #161a1f;
+	--color-band-muted: #4f5863;
+	--color-band-hover: #e4e8ee;
+
+	/* Indigo-violet primary accent for selection, focus, and primary controls; 4 reserved status hues. */
+	--color-accent: #5a46c8;
+	--color-on-accent: #ffffff;
+	--color-accent-soft: rgb(90 70 200 / 0.11);
+
+	--color-blue: #22609e;
+	--color-blue-glyph: #2b71b8;
+	--color-blue-soft: rgb(43 113 184 / 0.12);
+
+	--color-green: #16703b;
+	--color-green-glyph: #1d8a4a;
+	--color-green-soft: rgb(29 138 74 / 0.12);
+
+	--color-yellow: #8f4b00;
+	--color-yellow-glyph: #b25e00;
+	--color-yellow-soft: rgb(178 94 0 / 0.13);
+
+	--color-red: #b02a19;
+	--color-red-glyph: #c4321f;
+	--color-on-red: #ffffff;
+	--color-red-soft: rgb(196 50 31 / 0.11);
+
+	/*
+	 * Record-kind colours: one per kind of record, harmonized with cool-slate surfaces. Write uses crisp teal so
+	 * normal file edits never read as error red. Each `-ink` token keeps at least 4.5:1 contrast against the fill.
+	 */
+	--color-k-user: #336fa3;
+	--color-k-user-ink: #ffffff;
+	--color-k-llm: #9d3b96;
+	--color-k-llm-ink: #ffffff;
+	--color-k-thinking: #d4b2d3;
+	--color-k-shell: #eab336;
+	--color-k-shell-ink: #161a1f;
+	--color-k-read: #158046;
+	--color-k-read-ink: #ffffff;
+	--color-k-write: #0d9488;
+	--color-k-write-ink: #0b0b0b;
+	--color-k-other: #626a74;
+	--color-k-other-ink: #ffffff;
+	--color-k-agent: #e86420;
+	--color-k-agent-ink: #111417;
+	--color-k-compaction: #8b5e34;
+	--color-k-compaction-ink: #ffffff;
+	--color-k-error: #c4321f;
+	--color-k-error-ink: #ffffff;
+
+	/*
+	 * Model makers' own colours, for a model's name beside its maker's mark: darkened here and lightened in the dark
+	 * theme for at least 4.5:1 against the page and a hovered row. Makers with black-and-white marks have none.
+	 */
+	--color-model-claude: #ad4e2c;
+	--color-model-gemini: #1a66d9;
+	--color-model-deepseek: #3a57e8;
+	--color-model-openai: #10a37f;
+	--color-model-kimi: #1783ff;
+	--color-model-grok: #736cd3;
+	--color-model-qwen: #e05d00;
+	--color-model-minimax: #eb3568;
+	--color-model-mistral: #f32e02;
+	--color-model-zai: #0e9aa7;
+
+	--radius-sm: 4px;
+	--radius-md: 6px;
+	--radius-lg: 8px;
+	--shadow-float: 0 12px 32px -8px rgb(16 20 24 / 0.22), 0 3px 8px -2px rgb(16 20 24 / 0.1);
+}
+
+[data-theme="dark"] {
+	--color-page: #111417;
+	--color-sidebar: #171a1e;
+	--color-soft: #1d2126;
+	--color-hover: #22272e;
+	--color-code: #1d2126;
+	--color-raised: #1f2328;
+	--color-ink: #e4e7eb;
+	--color-muted: #a6aeb8;
+	--color-subtle: #8a929c;
+	--color-line: #262b31;
+	--color-line-strong: #383f47;
+	--color-menu-line: #383f47;
+	--color-menu-hi: rgb(165 150 255 / 0.2);
+	--color-tip: #e4e7eb;
+	--color-tip-ink: #111417;
+	--color-chip: #e4e7eb;
+	--color-skeleton: #262b31;
+
+	--color-band: #171a1e;
+	--color-band-ink: #e4e7eb;
+	--color-band-muted: #a6aeb8;
+	--color-band-hover: #22272e;
+
+	--color-accent: #a596ff;
+	--color-on-accent: #111417;
+	--color-accent-soft: rgb(165 150 255 / 0.16);
+
+	--color-blue: #6cb0ea;
+	--color-blue-glyph: #6cb0ea;
+	--color-blue-soft: rgb(108 176 234 / 0.15);
+
+	--color-green: #4fc47f;
+	--color-green-glyph: #4fc47f;
+	--color-green-soft: rgb(79 196 127 / 0.15);
+
+	--color-yellow: #f2a33a;
+	--color-yellow-glyph: #f2a33a;
+	--color-yellow-soft: rgb(242 163 58 / 0.16);
+
+	--color-red: #ff7a6b;
+	--color-red-glyph: #ff7a6b;
+	--color-on-red: #111417;
+	--color-red-soft: rgb(255 122 107 / 0.15);
+
+	--color-k-user: #6cb0ea;
+	--color-k-user-ink: #111417;
+	--color-k-llm: #c776bf;
+	--color-k-llm-ink: #111417;
+	--color-k-thinking: #6e486b;
+	--color-k-shell: #f2be49;
+	--color-k-shell-ink: #111417;
+	--color-k-read: #4fc47f;
+	--color-k-read-ink: #111417;
+	--color-k-write: #2dd4bf;
+	--color-k-write-ink: #111417;
+	--color-k-other: #969fa9;
+	--color-k-other-ink: #111417;
+	--color-k-agent: #f48449;
+	--color-k-agent-ink: #111417;
+	--color-k-compaction: #bf8b54;
+	--color-k-compaction-ink: #111417;
+	--color-k-error: #ff7a6b;
+	--color-k-error-ink: #111417;
+
+	--color-model-claude: #d97757;
+	--color-model-gemini: #3186ff;
+	--color-model-deepseek: #8c9dff;
+	--color-model-openai: #19c37d;
+	--color-model-kimi: #4a9dff;
+	--color-model-grok: #9d97ec;
+	--color-model-qwen: #ff8a3d;
+	--color-model-minimax: #f25c86;
+	--color-model-mistral: #ff5a33;
+	--color-model-zai: #2cc3cf;
+
+	--shadow-float: 0 14px 36px -8px rgb(0 0 0 / 0.55), 0 3px 10px -2px rgb(0 0 0 / 0.35);
+	color-scheme: dark;
+}
+
+@layer base {
+	html,
+	body,
+	#root {
+		height: 100%;
+	}
+
+	body {
+		background: var(--color-page);
+		color: var(--color-ink);
+		caret-color: var(--color-accent);
+		accent-color: var(--color-accent);
+		font-family: var(--font-sans);
+		font-size: 13.5px;
+		line-height: 1.5;
+		font-variant-numeric: tabular-nums;
+		-webkit-font-smoothing: antialiased;
+		-moz-osx-font-smoothing: grayscale;
+	}
+
+	::selection {
+		background: var(--color-accent-soft);
+		color: var(--color-ink);
+	}
+
+	* {
+		scrollbar-width: thin;
+		scrollbar-color: color-mix(in srgb, var(--color-ink) 22%, transparent) transparent;
+	}
+
+	a {
+		text-underline-offset: 3px;
+	}
+
+	button {
+		cursor: pointer;
+	}
+
+	:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 2px;
+		border-radius: var(--radius-sm);
+	}
+
+	/* The search field's clear button is the browser's blue cross unless it is drawn here, in the muted ink of a control. */
+	input[type="search"]::-webkit-search-cancel-button {
+		-webkit-appearance: none;
+		appearance: none;
+		width: 10px;
+		height: 10px;
+		margin-left: 4px;
+		background-color: var(--color-muted);
+		-webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1 1l8 8M9 1l-8 8' stroke='black' stroke-width='1.6'/%3E%3C/svg%3E") center / contain no-repeat;
+		mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1 1l8 8M9 1l-8 8' stroke='black' stroke-width='1.6'/%3E%3C/svg%3E") center / contain no-repeat;
+		cursor: pointer;
+	}
+
+	input[type="search"]::-webkit-search-cancel-button:hover {
+		background-color: var(--color-ink);
+	}
+
+	/* Inside the scrolling navigation band, keep focus rings inset so overflow-x does not clip them. */
+	[data-sign-band] :focus-visible {
+		outline-color: var(--color-accent);
+		outline-offset: -2px;
+	}
+
+	/* Electron macOS hiddenInset draggable window region; keep interactive controls clickable. */
+	[data-electron-drag] {
+		-webkit-app-region: drag;
+	}
+	[data-electron-drag] :is(button, a, input, select, textarea, [role="button"], [role="tab"], [role="menuitem"]) {
+		-webkit-app-region: no-drag;
+	}
+}
+
+@layer components {
+	.mono {
+		font-family: var(--font-mono);
+		font-size: 12.5px;
+		line-height: 1.55;
+	}
+
+	.code-chip {
+		font-family: var(--font-mono);
+		font-size: 85%;
+		padding: 0.1em 0.35em;
+		border-radius: var(--radius-sm);
+		background: var(--color-code);
+		color: var(--color-chip);
+	}
+
+	.prose-pika {
+		overflow-wrap: anywhere;
+		line-height: 1.6;
+	}
+	.prose-pika > * + * {
+		margin-top: 0.7em;
+	}
+	.prose-pika h1,
+	.prose-pika h2,
+	.prose-pika h3,
+	.prose-pika h4 {
+		font-weight: 600;
+		line-height: 1.3;
+		margin-top: 1.2em;
+	}
+	.prose-pika h1 {
+		font-size: 1.4em;
+	}
+	.prose-pika h2 {
+		font-size: 1.22em;
+	}
+	.prose-pika h3 {
+		font-size: 1.08em;
+	}
+	.prose-pika ul {
+		list-style: disc;
+		padding-left: 1.4em;
+	}
+	.prose-pika ol {
+		list-style: decimal;
+		padding-left: 1.4em;
+	}
+	.prose-pika li + li {
+		margin-top: 0.2em;
+	}
+	.prose-pika a {
+		color: inherit;
+		text-decoration: underline;
+		text-decoration-color: var(--color-muted);
+	}
+	.prose-pika a:hover {
+		text-decoration-color: var(--color-ink);
+	}
+	.prose-pika blockquote {
+		border-left: 2px solid var(--color-line-strong);
+		padding-left: 0.9em;
+		color: var(--color-muted);
+	}
+	.prose-pika hr {
+		border: 0;
+		border-top: 1px solid var(--color-line);
+	}
+	.prose-pika table {
+		border-collapse: collapse;
+		font-size: 0.93em;
+	}
+	.prose-pika th,
+	.prose-pika td {
+		border: 1px solid var(--color-line);
+		padding: 0.3em 0.6em;
+		text-align: left;
+		overflow-wrap: normal;
+		word-break: normal;
+	}
+	.prose-pika th {
+		font-weight: 600;
+		background: var(--color-soft);
+		white-space: nowrap;
+	}
+	.prose-pika input[type="checkbox"] {
+		margin-right: 0.4em;
+		accent-color: var(--color-accent);
+	}
+
+	.code-block {
+		font-family: var(--font-mono);
+		font-size: 12.5px;
+		line-height: 1.55;
+		background: var(--color-soft);
+		border: 1px solid var(--color-line);
+		border-radius: var(--radius-sm);
+		padding: 0.7rem 0.85rem;
+		overflow: auto;
+		white-space: pre;
+		tab-size: 4;
+	}
+	.code-block.wrap {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	.tnum {
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* A ledger row that just arrived in a live session. */
+	.row-in {
+		animation: pika-row-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
+	}
+
+	.skeleton {
+		background: var(--color-skeleton);
+		border-radius: var(--radius-sm);
+		animation: pika-pulse 1.6s ease-in-out infinite;
+	}
+}
+
+@keyframes pika-row-in {
+	from {
+		opacity: 0;
+		translate: 0 4px;
+	}
+}
+
+/* A menu drops a few pixels from its button as it appears. */
+.menu-in {
+	animation: pika-menu-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes pika-menu-in {
+	from {
+		opacity: 0;
+		translate: 0 -4px;
+	}
+}
+
+@keyframes pika-running {
+	50% {
+		opacity: 0.3;
+	}
+}
+
+.running-dot {
+	animation: pika-running 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.row-in,
+	.menu-in,
+	.running-dot,
+	.skeleton {
+		animation: none;
+	}
+	* {
+		transition-duration: 0ms !important;
+	}
+}
+
+@keyframes pika-pulse {
+	50% {
+		opacity: 0.45;
+	}
+}
+
+/* highlight.js tokens: a quiet scheme that stays clear of the line colours. */
+.hljs-comment,
+.hljs-quote {
+	color: var(--color-muted);
+	font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-built_in {
+	color: #4b3f99;
+}
+.hljs-string,
+.hljs-addition,
+.hljs-regexp {
+	color: #2f5d7a;
+}
+.hljs-number,
+.hljs-symbol {
+	color: #8a4b1f;
+}
+.hljs-title,
+.hljs-section,
+.hljs-title.function_ {
+	color: var(--color-ink);
+	font-weight: 600;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-property {
+	color: #6b4e2e;
+}
+.hljs-type,
+.hljs-class .hljs-title {
+	color: #4b3f99;
+}
+.hljs-deletion {
+	color: var(--color-red);
+}
+.hljs-meta {
+	color: var(--color-muted);
+}
+
+[data-theme="dark"] .hljs-keyword,
+[data-theme="dark"] .hljs-selector-tag,
+[data-theme="dark"] .hljs-literal,
+[data-theme="dark"] .hljs-built_in,
+[data-theme="dark"] .hljs-type,
+[data-theme="dark"] .hljs-class .hljs-title {
+	color: #b3a8f0;
+}
+[data-theme="dark"] .hljs-string,
+[data-theme="dark"] .hljs-addition,
+[data-theme="dark"] .hljs-regexp {
+	color: #93c1dc;
+}
+[data-theme="dark"] .hljs-number,
+[data-theme="dark"] .hljs-symbol {
+	color: #e0a77a;
+}
+[data-theme="dark"] .hljs-attr,
+[data-theme="dark"] .hljs-attribute,
+[data-theme="dark"] .hljs-variable,
+[data-theme="dark"] .hljs-template-variable,
+[data-theme="dark"] .hljs-property {
+	color: #d4b48c;
+}

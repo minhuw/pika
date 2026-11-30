@@ -1,0 +1,510 @@
+import { createContext, useContext } from "react";
+import { withBase } from "./base";
+import type {
+	AuthMode,
+	BrowserSession,
+	Device,
+	Entry,
+	ExtensionUsage,
+	Facets,
+	Health,
+	Me,
+	MemoryBatch,
+	MemoryNote,
+	MemoryRevision,
+	MemoryScopeSummary,
+	ModelRequest,
+	Page,
+	OnlineSession,
+	Pairing,
+	PairingApproval,
+	RelayEvent,
+	RelayRoom,
+	RelayRoomBoards,
+	RelayRoomDetail,
+	RelaySendResult,
+	RunDetail,
+	RunSummary,
+	SearchHit,
+	SessionDetail,
+	SessionMatches,
+	SessionSummary,
+	SessionTrace,
+	SessionTree,
+	SessionUpdates,
+	Turn,
+	UsageReport,
+	UsageStatistics,
+} from "./types";
+
+export class ApiError extends Error {
+	constructor(
+		readonly status: number,
+		message: string,
+		readonly body?: unknown,
+		/** Seconds to wait, from a 429's `retryAfter` or its `Retry-After` header. */
+		readonly retryAfter?: number,
+	) {
+		super(message);
+		this.name = "ApiError";
+	}
+}
+
+/** The server error code in an `ApiError`'s body (its `error` string field), if any. */
+export function apiErrorCode(cause: unknown): string | undefined {
+	if (!(cause instanceof ApiError) || !cause.body || typeof cause.body !== "object") return undefined;
+	const error = (cause.body as { error?: unknown }).error;
+	return typeof error === "string" ? error : undefined;
+}
+
+/** The server's auth mode; servers older than 0.2 report only whether a password is required. */
+export function authModeOf(me: Me | undefined): AuthMode | undefined {
+	if (!me) return undefined;
+	return me.authMode ?? (me.passwordRequired ? "password" : "none");
+}
+
+function retryAfterOf(body: unknown, header: string | null): number | undefined {
+	const fromBody = body && typeof body === "object" && "retryAfter" in body ? (body as { retryAfter: unknown }).retryAfter : undefined;
+	const value = Number(fromBody ?? header ?? Number.NaN);
+	return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Where the browser-session routes live. The contract's `GET sessions` is already the pi session
+ * list, so they sit under `auth/`.
+ */
+const BROWSER_SESSIONS = "auth/sessions";
+
+type Params = Record<string, string | number | boolean | null | undefined>;
+
+export type VisitorView = { page: "gallery"; project?: string } | { page: "session"; sessionId: string };
+
+export interface VisitorOrigins {
+	mode: "off" | "auto" | "direct" | "proxy" | "cloudflare";
+	days: 30;
+	views: number;
+	dailyVisitors: number;
+	daily: { date: string; views: number; dailyVisitors: number }[];
+	countries: { country: string | null; views: number; dailyVisitors: number }[];
+	projects: { project: string; views: number; dailyVisitors: number }[];
+}
+
+export interface PublishingSettings {
+	/** `hiddenCount` counts the sessions hidden from the public view; missing from servers before deletion and hiding. */
+	projects: { project: string; sessionCount: number; hiddenCount?: number; published: boolean }[];
+}
+
+/** What a deletion removed, or would remove. */
+export interface Deletion {
+	deletedSessions: number;
+	deletedHerderRuns: number;
+}
+
+/** What Deck asks a project key for: one checkout's repository and project name on a node (SPEC.md, "Deck"). */
+export interface DeckKeyItem {
+	repository?: string;
+	project?: string;
+	node: string;
+}
+
+/** How the owner presents one Deck project; keys without a row have `name: null`, `collapsed: false`. */
+export interface DeckProjectRow {
+	key: string;
+	name: string | null;
+	collapsed: boolean;
+	updatedAt: string;
+}
+
+export type SearchSort = "newest" | "relevance";
+
+export interface SessionFilters {
+	device?: string;
+	project?: string;
+	model?: string;
+	from?: string;
+	to?: string;
+	root?: boolean;
+}
+
+function query(params: Params): string {
+	const search = new URLSearchParams();
+	for (const [key, value] of Object.entries(params)) {
+		if (value === undefined || value === null || value === "") continue;
+		search.set(key, String(value));
+	}
+	const text = search.toString();
+	return text ? `?${text}` : "";
+}
+
+export class PikaApi {
+	private readonly unauthorizedListeners = new Set<() => void>();
+	readonly origin: string;
+
+	constructor(
+		readonly base: string,
+		private readonly fetchImpl: typeof fetch = (...args) => fetch(...args),
+		readonly publicView = false,
+		origin = "",
+		readonly desktopMode = false,
+	) {
+		this.origin = origin.replace(/\/+$/, "");
+	}
+
+	/** A separate client for anonymous browsing, retaining the configured base path, origin, and transport. */
+	forPublic(): PikaApi {
+		return new PikaApi(this.base, this.fetchImpl, true, this.origin, this.desktopMode);
+	}
+
+	/** Called on every 401 except a failed login. Returns an unsubscribe function. */
+	onUnauthorized(listener: () => void): () => void {
+		this.unauthorizedListeners.add(listener);
+		return () => this.unauthorizedListeners.delete(listener);
+	}
+
+	private fullUrl(pathAndQuery: string): string {
+		return this.origin ? `${this.origin}${pathAndQuery}` : pathAndQuery;
+	}
+
+	/** Absolute URL path (with origin when configured) of a read API route, e.g. `url("sessions")`. */
+	url(path: string, params: Params = {}): string {
+		return this.fullUrl(withBase(this.base, `${this.publicView ? "api/public/v1" : "api/v1"}/${path.replace(/^\/+/, "")}`) + query(params));
+	}
+
+	private request<T>(path: string, params: Params = {}, init?: RequestInit): Promise<T> {
+		return this.fetchJson(this.url(path, params), path, init);
+	}
+
+	private async fetchJson<T>(url: string, path: string, init?: RequestInit): Promise<T> {
+		const desktop = this.desktopMode || (typeof window !== "undefined" && Boolean(window.electronAPI));
+		const response = await this.fetchImpl(url, {
+			credentials: this.publicView || desktop ? "omit" : "same-origin",
+			...(this.publicView ? { cache: "no-store" as const } : {}),
+			...init,
+			headers: { Accept: "application/json", ...(init?.headers ?? {}) },
+		});
+		if (!response.ok) {
+			let body: unknown;
+			try {
+				body = await response.json();
+			} catch {
+				body = undefined;
+			}
+			const detail =
+				body && typeof body === "object" && "error" in body ? String((body as { error: unknown }).error) : response.statusText;
+			if (response.status === 401 && path !== "login") for (const listener of this.unauthorizedListeners) listener();
+			const retryAfter = response.status === 429 ? retryAfterOf(body, response.headers.get("Retry-After")) : undefined;
+			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter);
+		}
+		const text = await response.text();
+		return (text ? JSON.parse(text) : undefined) as T;
+	}
+
+	/** A state-changing call: DELETE, or POST or PATCH with a JSON body (the server rejects form posts). */
+	private send<T>(path: string, method: "POST" | "PATCH" | "DELETE", body?: unknown): Promise<T> {
+		if (method === "DELETE") return this.request(path, {}, { method });
+		return this.request(path, {}, {
+			method,
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body ?? {}),
+		});
+	}
+
+	/** `{base}/api/health`, outside the read API; it is always open. */
+	health(): Promise<Health> {
+		return this.fetchJson(this.fullUrl(withBase(this.base, "api/health")), "health");
+	}
+
+	visitorView(view: VisitorView): Promise<void> {
+		return this.send("visitor-view", "POST", view);
+	}
+
+	statistics(days: number | "all" = 30, excludeUnpublished = false): Promise<UsageStatistics> {
+		return this.request("statistics", { days, excludeUnpublished });
+	}
+
+	usage(params: {
+		days?: number | "all";
+		from?: string;
+		to?: string;
+		interval?: UsageReport["interval"];
+		by?: "model" | "project";
+		excludeUnpublished?: boolean;
+	}): Promise<UsageReport> {
+		return this.request("usage", params);
+	}
+
+	/** Owner only: there is no public variant. */
+	extensionUsage(days = 90): Promise<ExtensionUsage> {
+		return this.request("extension-usage", { days });
+	}
+
+	visitorOrigins(): Promise<VisitorOrigins> {
+		return this.request("visitor-origins");
+	}
+
+	publishing(): Promise<PublishingSettings> {
+		return this.request("settings/publishing");
+	}
+
+	setPublished(project: string, published: boolean): Promise<PublishingSettings> {
+		return this.send("settings/publishing", "PATCH", { project, published });
+	}
+
+	/** Counts what deleting the session (with its recorded descendants) would delete. */
+	sessionDeletion(id: string): Promise<Deletion> {
+		return this.request(`sessions/${encodeURIComponent(id)}/deletion`);
+	}
+
+	/** Deletes the session and its recorded descendants for good. */
+	deleteSession(id: string): Promise<Deletion> {
+		return this.send(`sessions/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** Hides the session, and so its descendants, from the public view, or shows it again. */
+	setSessionHidden(id: string, hidden: boolean): Promise<SessionSummary> {
+		return this.send(`sessions/${encodeURIComponent(id)}`, "PATCH", { hidden });
+	}
+
+	/** Counts what deleting the project would delete. */
+	projectDeletion(project: string): Promise<Deletion> {
+		return this.request(`projects/${encodeURIComponent(project)}/deletion`);
+	}
+
+	/** Deletes the project's sessions, their descendants, and its Herder runs, and unpublishes it. */
+	deleteProject(project: string): Promise<Deletion> {
+		return this.send(`projects/${encodeURIComponent(project)}`, "DELETE");
+	}
+
+	facets(): Promise<Facets> {
+		return this.request("facets");
+	}
+
+	sessions(filters: SessionFilters, cursor?: string, limit?: number): Promise<Page<SessionSummary>> {
+		return this.request("sessions", { ...filters, root: filters.root ? true : undefined, cursor, limit });
+	}
+
+	session(id: string): Promise<SessionDetail> {
+		return this.request(`sessions/${encodeURIComponent(id)}`);
+	}
+
+	turns(id: string, cursor?: string, limit?: number): Promise<Page<Turn>> {
+		return this.request(`sessions/${encodeURIComponent(id)}/turns`, { cursor, limit });
+	}
+
+	entries(id: string, range: { from?: number; to?: number; limit?: number }): Promise<{ items: Entry[] }> {
+		return this.request(`sessions/${encodeURIComponent(id)}/entries`, range);
+	}
+
+	/** The session's records for the trajectory view, without raw entries. */
+	trace(id: string): Promise<SessionTrace> {
+		return this.request(`sessions/${encodeURIComponent(id)}/trace`);
+	}
+
+	/** The session's whole family: its topmost recorded ancestor and every descendant. */
+	tree(id: string): Promise<SessionTree> {
+		return this.request(`sessions/${encodeURIComponent(id)}/tree`);
+	}
+
+	updates(id: string, since: number): Promise<SessionUpdates> {
+		return this.request(`sessions/${encodeURIComponent(id)}/updates`, { since });
+	}
+
+	rawEntryUrl(id: string, seq: number): string {
+		return this.url(`sessions/${encodeURIComponent(id)}/entries/${seq}/raw`);
+	}
+
+	exportUrl(id: string): string {
+		return this.url(`sessions/${encodeURIComponent(id)}/export`);
+	}
+
+	modelRequest(id: string): Promise<ModelRequest> {
+		return this.request(`requests/${encodeURIComponent(id)}`);
+	}
+
+	herderRuns(cursor?: string, limit?: number): Promise<Page<RunSummary>> {
+		return this.request("herder/runs", { cursor, limit });
+	}
+
+	herderRun(id: string): Promise<RunDetail> {
+		return this.request(`herder/runs/${encodeURIComponent(id)}`);
+	}
+
+	/** Every memory scope, user scope first; owner only. */
+	memoryScopes(): Promise<{ scopes: MemoryScopeSummary[] }> {
+		return this.request("memory");
+	}
+
+	/** The scope's live notes in index order; owner only. */
+	memoryNotes(scope: string): Promise<{ notes: MemoryNote[] }> {
+		return this.request("memory/notes", { scope });
+	}
+
+	/** The note's saves, forgets, and reverts, oldest first; owner only. */
+	memoryRevisions(id: string): Promise<{ revisions: MemoryRevision[] }> {
+		return this.request(`memory/notes/${encodeURIComponent(id)}/revisions`);
+	}
+
+	/** The scope's dream batches, newest first; owner only. */
+	memoryBatches(scope: string): Promise<{ batches: MemoryBatch[] }> {
+		return this.request("memory/batches", { scope });
+	}
+
+	/**
+	 * Restores every note the batch touched to its state before it; a 409 `revert_conflict` names the notes changed
+	 * since, and nothing is written.
+	 */
+	revertMemoryBatch(id: string): Promise<{ batch: MemoryBatch }> {
+		return this.send(`memory/batches/${encodeURIComponent(id)}/revert`, "POST");
+	}
+
+	/** Sessions matching `q`, with their top hits; the word being typed also matches as a prefix. */
+	searchSessions(params: {
+		q: string;
+		device?: string;
+		project?: string;
+		sort?: SearchSort;
+		cursor?: string;
+		limit?: number;
+	}): Promise<Page<SessionMatches>> {
+		const { q, device, project, sort, cursor, limit } = params;
+		return this.request("search", { q, device, project, group: "session", prefix: true, sort, cursor, limit });
+	}
+
+	/** Flat search hits matching `q`; the word being typed also matches as a prefix. */
+	searchEntries(params: {
+		q: string;
+		device?: string;
+		project?: string;
+		sort?: SearchSort;
+		cursor?: string;
+		limit?: number;
+	}): Promise<Page<SearchHit>> {
+		const { q, device, project, sort, cursor, limit } = params;
+		return this.request("search", { q, device, project, group: "entry", prefix: true, sort, cursor, limit });
+	}
+
+	me(): Promise<Me> {
+		return this.request("me");
+	}
+
+	login(password: string): Promise<unknown> {
+		return this.send("login", "POST", { password });
+	}
+
+	logout(): Promise<unknown> {
+		return this.send("logout", "POST");
+	}
+
+	browserSessions(): Promise<{ items: BrowserSession[] }> {
+		return this.request(BROWSER_SESSIONS);
+	}
+
+	deleteBrowserSession(id: string): Promise<void> {
+		return this.send(`${BROWSER_SESSIONS}/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** Signs out every browser, this one included. */
+	revokeAllBrowserSessions(): Promise<unknown> {
+		return this.send(`${BROWSER_SESSIONS}/revoke-all`, "POST");
+	}
+
+	devices(): Promise<{ items: Device[] }> {
+		return this.request("devices");
+	}
+
+	/** Revokes a device's token, by id. */
+	revokeDevice(id: string): Promise<void> {
+		return this.send(`devices/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	renameDevice(id: string, name: string): Promise<{ id: string; name: string }> {
+		return this.send(`devices/${encodeURIComponent(id)}`, "PATCH", { name });
+	}
+
+	/** Grants or withdraws the device's agents' read access to every trajectory. */
+	setDeviceReadAccess(id: string, readAccess: boolean): Promise<{ id: string; name: string; readAccess: boolean }> {
+		return this.send(`devices/${encodeURIComponent(id)}`, "PATCH", { readAccess });
+	}
+
+	pairings(): Promise<{ items: Pairing[] }> {
+		return this.request("pairings");
+	}
+
+	/**
+	 * Approves a pending pairing. `continues` is the id of the existing device the machine continues (its current token
+	 * stops working), or `null` for a new device.
+	 */
+	approvePairing(code: string, body: { name: string; continues: string | null }): Promise<PairingApproval> {
+		return this.send(`pairings/${encodeURIComponent(code)}/approve`, "POST", body);
+	}
+
+	denyPairing(code: string): Promise<void> {
+		return this.send(`pairings/${encodeURIComponent(code)}/deny`, "POST");
+	}
+
+	relaySessions(): Promise<{ items: OnlineSession[] }> {
+		return this.request("relay/sessions");
+	}
+
+	/** The relay's recent messages, newest first; the server keeps at most 500. */
+	relayEvents(limit?: number): Promise<{ items: RelayEvent[] }> {
+		return this.request("relay/events", { limit });
+	}
+
+	/** Sends a message from the user to a session or a chatroom; a refusal is an `ApiError` whose message is the reason. */
+	sendRelayMessage(body: { to?: string; room?: string; mentions?: string[]; text: string; urgent: boolean; replyTo?: string }): Promise<RelaySendResult> {
+		return this.send("relay/messages", "POST", body);
+	}
+
+	relayRooms(): Promise<{ items: RelayRoom[] }> {
+		return this.request("relay/rooms");
+	}
+
+	relayRoom(name: string, limit?: number, after?: number): Promise<RelayRoomDetail> {
+		return this.request(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}`, { limit, after });
+	}
+
+	relayRoomBoards(name: string): Promise<RelayRoomBoards> {
+		return this.request(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}/boards`);
+	}
+
+	saveRelayRoom(body: { name: string; topic?: string | null; members?: string[] }): Promise<RelayRoomDetail> {
+		return this.send("relay/rooms", "POST", body);
+	}
+
+	setRelayRoomMember(
+		name: string,
+		body: { sessionId: string; action: "add" | "remove" | "represent" | "unrepresent" },
+	): Promise<RelayRoomDetail> {
+		return this.send(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}/members`, "POST", body);
+	}
+
+	deleteRelayRoom(name: string): Promise<void> {
+		return this.send(`relay/rooms/${encodeURIComponent(name.replace(/^#/, ""))}`, "DELETE");
+	}
+
+	/** One project key per item, in order (`null`: no key); 1–1,024 items. */
+	deckProjectKeys(items: readonly DeckKeyItem[]): Promise<{ keys: (string | null)[] }> {
+		return this.send("deck/project-keys", "POST", { items });
+	}
+
+	deckProjects(): Promise<{ projects: DeckProjectRow[] }> {
+		return this.request("deck/projects");
+	}
+
+	patchDeckProject(key: string, body: { name?: string | null; collapsed?: boolean }): Promise<DeckProjectRow> {
+		return this.send(`deck/projects/${encodeURIComponent(key)}`, "PATCH", body);
+	}
+
+	deleteDeckProject(key: string): Promise<{ deleted: boolean }> {
+		return this.send(`deck/projects/${encodeURIComponent(key)}`, "DELETE");
+	}
+}
+
+export const ApiContext = createContext<PikaApi | null>(null);
+
+export function useApi(): PikaApi {
+	const api = useContext(ApiContext);
+	if (!api) throw new Error("useApi needs an ApiContext provider");
+	return api;
+}

@@ -1,0 +1,871 @@
+// Read API shapes from the pika spec (`{base}/api/v1/`).
+
+export interface Tokens {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+/** Anonymous usage aggregates from GET statistics. Dates are inclusive UTC dates. */
+export interface UsageCounts {
+	sessions: number;
+	requests: number;
+	tokens: Tokens;
+	cost: number;
+}
+
+export interface UsageDay extends UsageCounts {
+	date: string;
+}
+
+export interface UsageRequestMetrics {
+	completed: number;
+	failed: number;
+	aborted: number;
+	unknown: number;
+	ttftMs: number | null;
+	tokensPerSecond: number | null;
+	ttftCalls: number;
+	rateCalls: number;
+}
+
+export interface UsageBreakdown extends UsageCounts {
+	kind: "project" | "unpublished" | "model" | "other-usage";
+	name: string | null;
+	metrics: UsageRequestMetrics;
+}
+
+export interface UsageStatistics {
+	from: string;
+	to: string;
+	excludeUnpublished: boolean;
+	totals: UsageCounts & {
+		activeDays: number;
+		/** The part of `cost` pika estimated from model prices for calls that recorded none; older servers omit it. */
+		estimatedCost?: number;
+		/** Calls with tokens but neither a recorded cost nor a known price; older servers omit it. */
+		unpricedRequests?: number;
+	};
+	daily: UsageDay[];
+	/** Older servers omit the breakdowns and request metrics. */
+	projects?: UsageBreakdown[];
+	models?: UsageBreakdown[];
+	requestMetrics?: UsageRequestMetrics;
+}
+
+/** GET usage: usage per day, week, or month, optionally split by model or project. Dates are inclusive UTC days. */
+export interface UsageFigures {
+	requests: number;
+	/** Input, output, cache read, and cache write together. */
+	tokens: number;
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+}
+
+export interface UsageGroup extends UsageFigures {
+	/** A bare model name or a project; `null` is usage without a recorded model, or activity outside published projects. */
+	name: string | null;
+}
+
+export interface UsagePeriod extends UsageFigures {
+	start: string;
+	end: string;
+	groups?: UsageGroup[];
+}
+
+export interface UsageReport {
+	from: string;
+	to: string;
+	interval: "day" | "week" | "month" | "total";
+	by: "model" | "project" | null;
+	excludeUnpublished: boolean;
+	total: UsageFigures;
+	groups?: UsageGroup[];
+	periods: UsagePeriod[];
+}
+
+/** `GET /api/v1/extension-usage`: tool calls and slash commands over the last `days` days, since `since` (Unix ms). */
+export interface ExtensionUsage {
+	days: number;
+	since: number;
+	tools: ToolUsage[];
+	commands: CommandUsage[];
+}
+
+export interface ToolUsage {
+	name: string;
+	calls: number;
+	sessions: number;
+	errors: number;
+	lastAt: number | null;
+}
+
+export interface CommandUsage {
+	command: string;
+	kind: "extension" | "template" | "skill";
+	extension: string | null;
+	uses: number;
+	sessions: number;
+	lastAt: number | null;
+}
+
+export interface HerderLink {
+	runId: string;
+	stepKey: string;
+	stepId: string;
+	task?: string;
+	role: string;
+	attempt: number;
+	launch: number;
+	repo?: string;
+}
+
+export interface SessionLink {
+	kind: "subagent" | "herder-step" | (string & {});
+	parentSessionId?: string;
+	parentSessionFile?: string;
+	parentToolCallId?: string;
+	agentId?: string;
+	parentAgentId?: string;
+	workflowId?: string;
+	agentType?: string;
+	description?: string;
+	herder?: HerderLink;
+	/** A superagent ticket's child: `{ ticketId, branch, title }`, as its creator wrote it; read it with `linkTicket`. */
+	superagent?: unknown;
+}
+
+/** A superagent ticket's metadata, validated. */
+export interface TicketInfo {
+	id: number;
+	branch?: string;
+	title?: string;
+}
+
+/** A `superagent-report` turn's report header: `#<ticketId> <kind> · <title>`. */
+export interface TraceTurnReport {
+	ticketId: number;
+	kind: string;
+	title: string;
+}
+
+export interface SessionSummary {
+	id: string;
+	/** The device id. */
+	device: string;
+	/** The device's display name; missing from servers older than 0.4, so show the id instead. */
+	deviceName?: string;
+	project: string;
+	cwd: string;
+	title: string;
+	startedAt: string;
+	lastAt: string;
+	durationMs: number;
+	entryCount: number;
+	models: string[];
+	tokens: Tokens;
+	cost: number;
+	parentSessionId?: string;
+	link?: SessionLink;
+	childCount: number;
+	herderRunId?: string;
+	/**
+	 * The web URL of the session's git repository, without credentials; missing from older servers, for sessions outside
+	 * git or without a usable remote, and when the client did not send it.
+	 */
+	repository?: string;
+	/**
+	 * Owner views only: whether the session, or a recorded ancestor, is hidden from the public view. Public responses
+	 * never have it.
+	 */
+	hidden?: boolean;
+	/** Owner views only: the hidden session that hides this one; its own id when it is hidden itself. */
+	hiddenBy?: string;
+}
+
+export type ChildSession = SessionSummary & { parentToolCallId?: string };
+
+export interface SessionDetail extends SessionSummary {
+	children: ChildSession[];
+}
+
+/** A session in its family tree, `depth` hops below the root. */
+export type TreeNode = ChildSession & { depth: number };
+
+/** `GET sessions/:id/tree`: the root and its descendants, depth-first in pre-order. */
+export interface SessionTree {
+	rootId: string;
+	nodes: TreeNode[];
+	/** Set when the server left sessions out at its node or depth limit. */
+	truncated?: boolean;
+}
+
+export interface Page<T> {
+	items: T[];
+	nextCursor?: string | null;
+}
+
+/** A device as filters list it: the id is the filter value, the name its label. */
+export interface DeviceRef {
+	id: string;
+	name: string;
+}
+
+export interface Facets {
+	devices: DeviceRef[];
+	projects: string[];
+	models: string[];
+}
+
+export interface Turn {
+	index: number;
+	startSeq: number;
+	endSeq: number;
+	userText: string;
+	at: string;
+	durationMs: number;
+	modelCalls: number;
+	toolCalls: number;
+	toolErrors: number;
+	cost: number;
+	tokens: Tokens;
+	finalText: string;
+	/** The `customType` of the `custom_message` that started the turn, such as `relay-message`; absent for user prompts. */
+	customType?: string;
+}
+
+export interface Entry {
+	seq: number;
+	offset: number;
+	id: string | null;
+	parentId: string | null;
+	type: string;
+	timestamp: string | null;
+	raw: RawEntry;
+	requestId?: string;
+	truncated?: boolean;
+}
+
+export interface ModelRequest {
+	id: string;
+	sessionId: string;
+	fidelity: "payload" | "context";
+	api?: string;
+	model?: string;
+	at: string;
+	complete: boolean;
+	payload: unknown;
+}
+
+export interface RunSummary {
+	runId: string;
+	device: string;
+	deviceName?: string;
+	repo: string;
+	title: string;
+	status: string;
+	verdict?: string;
+	startedAt: string;
+	lastAt: string;
+	stepCount: number;
+	/** The orchestrating pi session. */
+	sessionId?: string;
+}
+
+export interface RunEvent {
+	seq: number;
+	t: string;
+	at: string;
+	/** The journal event; field names follow Herder's journal. */
+	data: unknown;
+}
+
+export interface RunStep {
+	key: string;
+	id: string;
+	task?: string;
+	role: string;
+	label?: string;
+	phase?: string;
+	status: string;
+	attempts: number;
+	sessionId?: string;
+	commit?: string;
+	startedAt?: string;
+	endedAt?: string;
+}
+
+export interface RunDetail {
+	run: RunSummary;
+	goal?: string;
+	plan?: string;
+	events: RunEvent[];
+	steps: RunStep[];
+}
+
+/** A memory scope: the single user scope, or a project's. */
+export interface MemoryScope {
+	key: string;
+	kind: "user" | "project";
+	label: string;
+}
+
+/** Whether a note is pinned in the prompt index or stored only for search (`"pinned"` when absent). */
+export type MemoryTier = "pinned" | "archival";
+
+/** A scope as `GET memory` lists it: its live notes, pinned budget usage, and its last save or forget. */
+export interface MemoryScopeSummary extends MemoryScope {
+	noteCount: number;
+	updatedAt: string | null;
+	pinnedCount?: number;
+	archivalCount?: number;
+	indexBytes?: number;
+	indexLines?: number;
+	limitBytes?: number;
+	limitLines?: number;
+}
+
+/** Who wrote a note's revision: an agent's memory tool, a dream, or the owner undoing a dream. */
+export type MemoryProvenance = "agent" | "dream" | "owner";
+
+/** The session entry a note was drawn from. */
+export interface MemorySource {
+	sessionId: string;
+	seq: number;
+}
+
+/** A memory note's current state; `deviceId` and `sessionId` are its last writer's. */
+export interface MemoryNote {
+	id: string;
+	scope: MemoryScope;
+	category: string;
+	title: string;
+	hook: string;
+	body: string;
+	provenance: MemoryProvenance;
+	/** The latest revision's sources; empty for notes saved before dreaming. */
+	sources: MemorySource[];
+	revision: number;
+	createdAt: string;
+	updatedAt: string;
+	deletedAt: string | null;
+	deviceId: string | null;
+	sessionId: string | null;
+	/** When an agent last marked it used; absent from servers before schema version 17. */
+	lastUsedAt?: string | null;
+	/** `"pinned"` when absent. */
+	tier?: MemoryTier;
+}
+
+/** A note as one save, forget, or revert left it. */
+export interface MemoryRevision {
+	revision: number;
+	action: "save" | "forget" | "revert";
+	provenance: MemoryProvenance;
+	sources: MemorySource[];
+	/** The dream batch that wrote it, if a dream did. */
+	batchId: string | null;
+	category: string;
+	title: string;
+	hook: string;
+	body: string;
+	at: string;
+	deviceId: string | null;
+	sessionId: string | null;
+	reason: string | null;
+	/** `"pinned"` when absent. */
+	tier?: MemoryTier;
+}
+
+/** One note a dream batch saved or forgot, at the revision it left. */
+export interface MemoryBatchChange {
+	noteId: string;
+	revision: number;
+	action: "save" | "forget";
+	title: string;
+	/** Whether the batch created the note. */
+	created: boolean;
+}
+
+/** What one dream committed for a project scope; the owner can revert it once. */
+export interface MemoryBatch {
+	id: string;
+	leaseId: string;
+	scope: MemoryScope;
+	mode: "auto" | "manual";
+	at: string;
+	deviceId: string;
+	sessionId: string | null;
+	dreamSessionId: string | null;
+	summary: string | null;
+	/** The sessions it consolidated. */
+	sessions: string[];
+	changes: MemoryBatchChange[];
+	revertedAt: string | null;
+}
+
+export interface SearchHit {
+	sessionId: string;
+	sessionTitle: string;
+	seq: number;
+	entryId: string | null;
+	kind: "user" | "assistant" | "tool-call" | "tool-result" | "title";
+	snippet: string;
+	at: string;
+}
+
+/** A session of `GET search?group=session`: its matches and those of its subagents and steps. */
+export interface SessionMatches {
+	sessionId: string;
+	sessionTitle: string;
+	/** How many of the newest matches are in the session or its descendants. */
+	matches: number;
+	/** The newest few, each naming the session it is in. */
+	hits: SearchHit[];
+}
+
+/** A turn as `GET sessions/:id/trace` lists it; times are epoch milliseconds, omitted when unknown. */
+export interface TraceTurn {
+	index: number;
+	startSeq: number;
+	endSeq: number;
+	at?: number;
+	durationMs: number;
+	userText: string;
+	customType?: string;
+	modelCalls: number;
+	toolCalls: number;
+	toolErrors: number;
+	cost: number;
+	tokens: Tokens;
+	/** For a `superagent-report` turn, every report's header, read from the whole text; older servers omit it. */
+	reports?: TraceTurnReport[];
+}
+
+/** A model call: `start` is the assistant message's timestamp, `end` its entry's. */
+export interface TraceLlmRecord {
+	kind: "llm";
+	seq: number;
+	turn?: number;
+	start?: number;
+	end?: number;
+	model?: string;
+	stopReason?: string;
+	error?: string;
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	requestId?: string;
+	/** The first ≤160 characters of the assistant's text. */
+	text?: string;
+	thinking?: boolean;
+	toolCalls?: number;
+	/** Epoch ms the request was handed to the transport; absent for older sessions and uncaptured calls, as are the next three. */
+	sentAt?: number;
+	/** Epoch ms the response headers arrived. */
+	responseAt?: number;
+	/** Epoch ms the first streamed text, thinking, or tool-call delta arrived. */
+	firstTokenAt?: number;
+	firstToken?: "text" | "thinking" | "toolCall";
+}
+
+/** A tool call; `seq` is the assistant entry that made it and `resultSeq` its result's. */
+export interface TraceToolRecord {
+	kind: "tool";
+	seq: number;
+	resultSeq?: number;
+	turn?: number;
+	callId: string;
+	/** Omitted when the call was not recorded; `toolName` reads it. */
+	name?: string;
+	start?: number;
+	end?: number;
+	durationMs?: number;
+	isError: boolean;
+	/** Computed from the arguments: a command's first line, a path, a pattern, a URL, … */
+	summary?: string;
+	outputSize?: number;
+	childSessionId?: string;
+}
+
+export interface TraceCompactionRecord {
+	kind: "compaction";
+	seq: number;
+	turn?: number;
+	at?: number;
+	tokensBefore?: number;
+}
+
+export interface TraceBranchSummaryRecord {
+	kind: "branch-summary";
+	seq: number;
+	turn?: number;
+	at?: number;
+}
+
+export type TraceRecord = TraceLlmRecord | TraceToolRecord | TraceCompactionRecord | TraceBranchSummaryRecord;
+
+export interface TraceChild {
+	sessionId: string;
+	parentToolCallId?: string;
+	agentType?: string;
+	description?: string;
+	kind: "subagent" | "herder-step" | (string & {});
+	/** Both omitted while the child has no entries, as a subagent that just started. */
+	startedAt?: number;
+	lastAt?: number;
+	entryCount: number;
+	tokens: Tokens;
+	cost: number;
+	title: string;
+	/** A superagent ticket's metadata from its link; owner namespace only. */
+	ticket?: TicketInfo;
+}
+
+/**
+ * `GET sessions/:id/trace`: the session's shape without its raw entries. Records are sorted by `seq`. The server
+ * omits what it does not know, never inventing it: the bounds of a session without entries, a turn's or record's
+ * times, a tool's name.
+ */
+export interface SessionTrace {
+	sessionId: string;
+	startedAt?: number;
+	lastAt?: number;
+	turns: TraceTurn[];
+	records: TraceRecord[];
+	children: TraceChild[];
+}
+
+/**
+ * `GET sessions/:id/updates?since=<seq>`. `session`, `turns`, and `truncated` are present only when
+ * `lastSeq > since`; `turns` holds every turn with `endSeq > since` (at most 50, ascending), and
+ * `truncated` is set when more qualified.
+ */
+export interface SessionUpdates {
+	lastSeq: number;
+	lastAt?: string | null;
+	session?: SessionSummary;
+	turns?: Turn[];
+	truncated?: boolean;
+}
+
+export type AuthMode = "password" | "proxy" | "none";
+
+export interface Me {
+	authenticated: boolean;
+	passwordRequired: boolean;
+	/** Missing from servers older than 0.2. */
+	authMode?: AuthMode;
+}
+
+/** A signed-in browser, from `GET auth/sessions`. `id` is the first 12 hex characters of the id hash. */
+export interface BrowserSession {
+	id: string;
+	createdAt: string;
+	lastSeenAt: string;
+	expiresAt: string;
+	userAgent?: string;
+	ip?: string;
+	current: boolean;
+}
+
+/** A device with a token, from `GET devices`. `createdAt` and `createdVia` describe its token. */
+export interface Device {
+	/** Identity; never changes. Legacy devices use their old name. */
+	id: string;
+	/** Display label; need not be unique. */
+	name: string;
+	createdAt: string;
+	createdVia: "cli" | "pairing" | (string & {});
+	lastSeenAt?: string | null;
+	lastHost?: string | null;
+	/** Whether a device key recognizes the machine when it pairs again. */
+	hasKey: boolean;
+	/** Whether pi agents holding this device's token may search and read every trajectory (scrubbed). */
+	readAccess: boolean;
+}
+
+/** The device a pending pairing was recognized as when it started. */
+export interface PairingMatch {
+	id: string;
+	name: string;
+	by: "token" | "key";
+	/** Whether that device has a token, which approving stops. */
+	active: boolean;
+}
+
+/** A pending pairing request, from `GET pairings`. */
+export interface Pairing {
+	code: string;
+	/** The requested device name. */
+	name: string;
+	host?: string | null;
+	ip?: string | null;
+	pikaVersion?: string | null;
+	requestedAt: string;
+	expiresAt: string;
+	match?: PairingMatch;
+}
+
+/** `POST pairings/:code/approve`. */
+export interface PairingApproval {
+	/** The id the token will belong to. */
+	device: string;
+	name: string;
+	continued: boolean;
+}
+
+/** `GET {base}/api/health`. `features` is missing from servers older than 0.3. */
+export interface Health {
+	ok: boolean;
+	version: string;
+	basePath: string;
+	features?: string[];
+	/** The commit the server was built from, 7 hex digits; missing when its build did not record one, as up to 0.3.0. */
+	revision?: string;
+}
+
+// Relay shapes (docs/RELAY.md).
+
+export type RelaySessionState = "idle" | "busy";
+
+/** A pi session holding an open relay connection, from `GET relay/sessions`. */
+export interface OnlineSession {
+	id: string;
+	device: string;
+	deviceName?: string;
+	host: string;
+	name?: string;
+	title?: string;
+	cwd: string;
+	project: string;
+	model?: string;
+	state: RelaySessionState;
+	piVersion?: string;
+	connectedAt: string;
+	stateSince: string;
+	lastSeenAt: string;
+	/** Whether pika has the session's transcript. */
+	recorded: boolean;
+}
+
+export type RelaySender =
+	| { kind: "session"; sessionId: string; device: string; deviceName?: string; name?: string; title?: string; project?: string }
+	| { kind: "web" };
+
+export interface RelayTarget {
+	sessionId: string;
+	device?: string;
+	deviceName?: string;
+	name?: string;
+	title?: string;
+	project?: string;
+}
+
+export type RelayStatus = "queued" | "delivered" | "expired" | "rejected";
+
+/** Why the server refused a message; `self` and `not_member` come only from sessions. */
+export type RelayRejection =
+	| "invalid"
+	| "self"
+	| "too_large"
+	| "rate_limited"
+	| "unknown_session"
+	| "unknown_room"
+	| "not_member"
+	| "mailbox_full"
+	| (string & {});
+
+/** One message on the dashboard, from `GET relay/events`, updated in place as its status changes. */
+export interface RelayEvent {
+	id: string;
+	at: string;
+	from: RelaySender;
+	to: RelayTarget;
+	room?: string;
+	mentions?: string[];
+	status: RelayStatus;
+	reason?: RelayRejection;
+	deliveredAt?: string;
+	urgent: boolean;
+	replyTo?: string;
+	hops: number;
+	text: string;
+}
+
+/** `POST relay/messages` when the server accepted the message. */
+export interface RelaySendResult {
+	id: string;
+	status: "delivered" | "queued";
+	to: RelayTarget;
+	room?: string;
+	notified?: RelayTarget[];
+	/** Room posts only: mention tokens that matched no member. */
+	unmatched?: string[];
+}
+
+export interface RelayRoomMember {
+	sessionId: string;
+	device?: string;
+	deviceName?: string;
+	name?: string;
+	title?: string;
+	project?: string;
+	model?: string;
+	state: "idle" | "busy" | "offline";
+	online: boolean;
+	joinedAt: string;
+}
+
+export interface RelayRoomMessage {
+	id: string;
+	seq: number;
+	room: string;
+	from: RelaySender;
+	text: string;
+	mentions: string[];
+	notified: RelayTarget[];
+	urgent: boolean;
+	replyTo?: string;
+	hops: number;
+	at: string;
+}
+
+export interface RelayRoom {
+	name: string;
+	topic?: string;
+	createdAt: string;
+	updatedAt: string;
+	messageCount: number;
+	members: RelayRoomMember[];
+	/** The session id of the member that represents the user in the room; absent when none. */
+	representative?: string;
+	lastMessage?: RelayRoomMessage;
+}
+
+export interface RelayRoomDetail {
+	room: RelayRoom;
+	messages: RelayRoomMessage[];
+}
+
+export type SwarmCardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
+
+/** One card of a coordinator session's swarm board (see "Boards" in `docs/RELAY.md`). */
+export interface SwarmCard {
+	id: string;
+	title: string;
+	status: SwarmCardStatus;
+	agentId?: string;
+	agent?: string;
+	note?: string;
+	createdBy: string;
+	updatedBy: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface SwarmBoard {
+	sessionId: string;
+	device: string;
+	deviceName: string;
+	name?: string;
+	title?: string;
+	project?: string;
+	online?: boolean;
+	/** When the coordinator last changed the board. */
+	updatedAt: string;
+	/** When the server stored the snapshot. */
+	receivedAt: string;
+	cards: SwarmCard[];
+}
+
+export interface RelayRoomBoards {
+	room: string;
+	items: SwarmBoard[];
+}
+
+// pi session entry and message shapes (session-format.md, message-types.md).
+
+export interface TextContent {
+	type: "text";
+	text: string;
+}
+
+export interface ImageContent {
+	type: "image";
+	data: string;
+	mimeType: string;
+	src?: string;
+}
+
+export interface ThinkingContent {
+	type: "thinking";
+	thinking: string;
+	redacted?: boolean;
+}
+
+export interface ToolCall {
+	type: "toolCall";
+	id: string;
+	name: string;
+	arguments: Record<string, unknown>;
+}
+
+export type ContentBlock = TextContent | ImageContent | ThinkingContent | ToolCall;
+
+export interface Usage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens?: number;
+	cost?: { total?: number };
+}
+
+export interface AssistantMessage {
+	role: "assistant";
+	content: ContentBlock[];
+	api?: string;
+	provider?: string;
+	model?: string;
+	usage?: Usage;
+	stopReason?: string;
+	errorMessage?: string;
+	thinkingLevel?: string;
+	timestamp: number;
+}
+
+export interface ToolResultMessage {
+	role: "toolResult";
+	toolCallId: string;
+	toolName: string;
+	content: (TextContent | ImageContent)[];
+	details?: unknown;
+	isError: boolean;
+	timestamp: number;
+}
+
+export interface BashExecutionMessage {
+	role: "bashExecution";
+	command: string;
+	output: string;
+	exitCode: number | undefined;
+	cancelled: boolean;
+	truncated: boolean;
+	fullOutputPath?: string;
+	timestamp: number;
+}
+
+export interface RawEntry {
+	type: string;
+	id?: string;
+	parentId?: string | null;
+	timestamp?: string;
+	[key: string]: unknown;
+}

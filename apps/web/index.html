@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<title>pika</title>
+		<!--
+			No inline script: with nodes on, the server's Content-Security-Policy allows only same-origin script files, and
+			`base-uri 'none'` forbids a base element. The server rewrites these relative src and href URLs to absolute ones under
+			its base path (src/http/ui.rs), so nested routes load the same files, and the app reads its base path from the
+			injected `pika-base` meta.
+		-->
+		<script vite-ignore src="./boot.js"></script>
+	</head>
+	<body>
+		<div id="root"></div>
+		<script type="module" src="./src/main.tsx"></script>
+	</body>
+</html>
