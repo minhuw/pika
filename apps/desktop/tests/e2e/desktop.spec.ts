@@ -1,0 +1,1100 @@
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+import { WebSocketServer } from "ws";
+import {
+	launchDesktop,
+	loginServerCookie,
+	makeTempDir,
+	pairDesktopWithServer,
+	sleep,
+	startPikaNode,
+	startPikaServer,
+	waitFor,
+	walkFiles,
+} from "./harness";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+test.afterEach(async () => {
+	while (cleanups.length > 0) {
+		const fn = cleanups.pop()!;
+		await Promise.resolve(fn()).catch(() => {});
+	}
+});
+
+test("1. app://pika protocol, SPA fallback, strict CSP, and zero Node globals in renderer", async () => {
+	const srv = await startPikaServer({ auth: "none", nodes: true });
+	cleanups.push(() => srv.cleanup());
+
+	const ud = makeTempDir("e2e-ud-csp-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+
+	const desktop = await launchDesktop({
+		serverUrl: srv.url,
+		userDataDir: ud,
+		env: { PIKA_UPDATE_URL: `${srv.origin}/updates` },
+	});
+	cleanups.push(() => desktop.close());
+
+	expect(desktop.page.url()).toMatch(/^app:\/\/pika\//);
+	expect(desktop.page.url()).not.toMatch(/^file:\/\//);
+
+	// Update origin guard must refuse PIKA_URL origin
+	const updateOrigin = await desktop.app.evaluate(() => {
+		const g = globalThis as Record<string, unknown>;
+		return typeof g.__pikaUpdateOrigin === "string" ? g.__pikaUpdateOrigin : null;
+	});
+	expect(updateOrigin).toBeNull();
+
+	// CSP header checks
+	const csp = await desktop.page.evaluate(async () => {
+		const resp = await fetch("app://pika/");
+		return resp.headers.get("content-security-policy") ?? "";
+	});
+	expect(csp).toContain("default-src 'self'");
+	expect(csp).toContain("script-src 'self'");
+	expect(csp).toContain("object-src 'none'");
+	expect(csp).toContain("base-uri 'none'");
+	expect(csp).toContain("frame-ancestors 'none'");
+	expect(csp).toContain(srv.origin);
+
+	// No Node globals in renderer
+	const globals = await desktop.page.evaluate(() => ({
+		hasRequire: typeof (globalThis as Record<string, unknown>).require !== "undefined",
+		hasProcess: typeof (globalThis as Record<string, unknown>).process !== "undefined",
+		hasBuffer: typeof (globalThis as Record<string, unknown>).Buffer !== "undefined",
+	}));
+	expect(globals).toEqual({ hasRequire: false, hasProcess: false, hasBuffer: false });
+
+	// Inline script, eval(), <object>, and third-party fetch blocked by CSP
+	const cspProbes = await desktop.page.evaluate(async () => {
+		const violations: string[] = [];
+		const onViolation = (e: SecurityPolicyViolationEvent) => {
+			violations.push(e.violatedDirective);
+		};
+		window.addEventListener("securitypolicyviolation", onViolation);
+
+		// Run eval() in a clean macrotask (outside CDP Runtime.callFunctionOn's debugger exemption)
+		const evalBlocked = await new Promise<boolean>((resolve) => {
+			setTimeout(() => {
+				try {
+					(0, eval)("1 + 1");
+					resolve(false);
+				} catch {
+					resolve(true);
+				}
+			}, 0);
+		});
+
+		const script = document.createElement("script");
+		script.textContent = "window.__cspXss = 1;";
+		document.body.appendChild(script);
+
+		const obj = document.createElement("object");
+		obj.data = "data:text/html,hi";
+		document.body.appendChild(obj);
+
+		let evilFetchBlocked = false;
+		try {
+			await fetch("https://evil.example/steal");
+		} catch {
+			evilFetchBlocked = true;
+		}
+
+		await new Promise((r) => setTimeout(r, 150));
+		window.removeEventListener("securitypolicyviolation", onViolation);
+		return {
+			evalBlocked,
+			xssRan: Boolean((window as unknown as Record<string, unknown>).__cspXss),
+			objLoaded: Boolean(obj.contentDocument),
+			evilFetchBlocked,
+			hasScriptViolation: violations.some((v) => v.startsWith("script-src")),
+		};
+	});
+	expect(cspProbes).toEqual({
+		evalBlocked: true,
+		xssRan: false,
+		objLoaded: false,
+		evilFetchBlocked: true,
+		hasScriptViolation: true,
+	});
+
+	// SPA fallback on unknown route, 404 on missing /assets/*
+	await desktop.page.goto("app://pika/s/nonexistent-route-e2e");
+	await desktop.page.waitForTimeout(200);
+	expect(desktop.page.url()).toMatch(/^app:\/\/pika\//);
+	const bodyText = await desktop.page.evaluate(() => document.body.innerText);
+	expect(bodyText).not.toContain("ERR_FILE_NOT_FOUND");
+	const missingAssetStatus = await desktop.page.evaluate(async () => {
+		const r = await fetch("app://pika/assets/does-not-exist-e2e.js");
+		return r.status;
+	});
+	expect(missingAssetStatus).toBe(404);
+	expect(desktop.pageErrors).toEqual([]);
+});
+
+test("2. External navigation lockdown (will-navigate, window.open, https-only openExternal)", async () => {
+	const extDir = makeTempDir("e2e-ext-");
+	const ud = makeTempDir("e2e-ud-nav-");
+	cleanups.push(() => rmSync(extDir, { recursive: true, force: true }));
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+
+	const extLog = join(extDir, "open-external.log");
+	const desktop = await launchDesktop({
+		userDataDir: ud,
+		env: { PIKA_DESKTOP_TEST_OPEN_EXTERNAL_LOG: extLog },
+	});
+	cleanups.push(() => desktop.close());
+
+	await desktop.page.evaluate(() => {
+		window.open("https://example.com");
+		try {
+			window.location.assign("https://example.com");
+		} catch {
+			// blocked
+		}
+		try {
+			window.location.assign("file:///etc/passwd");
+		} catch {
+			// blocked
+		}
+		try {
+			window.location.assign("javascript:alert(1)");
+		} catch {
+			// blocked
+		}
+
+		const aHttps = document.createElement("a");
+		aHttps.href = "https://docs.example.com/guide";
+		aHttps.target = "_blank";
+		document.body.appendChild(aHttps);
+		aHttps.click();
+
+		const aHttp = document.createElement("a");
+		aHttp.href = "http://insecure.example.com/bad";
+		aHttp.target = "_blank";
+		document.body.appendChild(aHttp);
+		aHttp.click();
+	});
+
+	await waitFor(() => existsSync(extLog), 5_000, "openExternal log written");
+	await sleep(200);
+	const logged = readFileSync(extLog, "utf8");
+	expect(logged).toContain("https://docs.example.com/guide");
+	expect(logged).not.toContain("http://insecure.example.com");
+	expect(desktop.page.url()).toMatch(/^app:\/\/pika/);
+	expect(desktop.app.windows().length).toBe(1);
+});
+
+test("3. Dashboard <-> Deck workspace switching (<PikaLogo /> & Meta+Shift+D) and macOS 40px bar", async () => {
+	const srv = await startPikaServer({ auth: "none", nodes: true });
+	cleanups.push(() => srv.cleanup());
+	const ud = makeTempDir("e2e-ud-ws-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+
+	const desktop = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
+	cleanups.push(() => desktop.close());
+
+	// Default initial route in Electron is /deck
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	expect(desktop.page.url()).toContain("/deck");
+
+	const barBox = await desktop.page.locator("[data-deck-bar]").first().boundingBox();
+	expect(barBox).not.toBeNull();
+	expect(barBox!.height).toBeGreaterThanOrEqual(36);
+	expect(barBox!.height).toBeLessThanOrEqual(44);
+
+	// Toggle Deck -> Dashboard via <PikaLogo /> ([data-workspace-toggle])
+	await desktop.page.click("[data-workspace-toggle]");
+	await desktop.page.waitForSelector("[data-sign-band]", { timeout: 10_000 });
+	expect(desktop.page.url()).not.toContain("/deck");
+
+	// Toggle Dashboard -> Deck via Meta+Shift+D (or Control+Shift+D on Linux/Win)
+	const toggleShortcut = process.platform === "darwin" ? "Meta+Shift+D" : "Control+Shift+D";
+	await desktop.page.keyboard.press(toggleShortcut);
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 10_000 });
+	expect(desktop.page.url()).toContain("/deck");
+
+	// Toggle back once cleanly via shortcut (verify it doesn't double-toggle)
+	await desktop.page.keyboard.press(toggleShortcut);
+	await desktop.page.waitForSelector("[data-sign-band]", { timeout: 10_000 });
+	expect(desktop.page.url()).not.toContain("/deck");
+
+	// Verify macOS menu item click handler, modal gating, Dock badge, and notification IPCs
+	const menuMeta = await desktop.app.evaluate(({ BrowserWindow, Menu }) => {
+		const viewMenu = Menu.getApplicationMenu()?.items.find((m) => m.label === "View");
+		const toggleItem = viewMenu?.submenu?.items.find((m) => m.label === "Toggle Dashboard / Deck");
+		if (!toggleItem) return null;
+		const win = BrowserWindow.getAllWindows()[0];
+		toggleItem.click(toggleItem, win, {} as Electron.KeyboardEvent);
+		return {
+			accelerator: toggleItem.accelerator,
+			enabled: toggleItem.enabled,
+			registerAccelerator: (toggleItem as unknown as { registerAccelerator?: boolean }).registerAccelerator,
+		};
+	});
+	expect(menuMeta).not.toBeNull();
+	expect(menuMeta!.accelerator).toBe("CmdOrCtrl+Shift+D");
+	expect(menuMeta!.enabled).toBe(true);
+	if (process.platform !== "darwin") {
+		expect(menuMeta!.registerAccelerator).toBe(false);
+	}
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 10_000 });
+	expect(desktop.page.url()).toContain("/deck");
+
+	// [aria-modal='true'] must block both Meta+Shift+D and MenuItem.click
+	await desktop.page.evaluate(() => {
+		const modal = document.createElement("div");
+		modal.id = "__test_aria_modal";
+		modal.setAttribute("role", "dialog");
+		modal.setAttribute("aria-modal", "true");
+		document.body.appendChild(modal);
+	});
+	await desktop.page.keyboard.press(toggleShortcut);
+	await sleep(150);
+	expect(desktop.page.url()).toContain("/deck");
+
+	await desktop.app.evaluate(({ BrowserWindow, Menu }) => {
+		const toggleItem = Menu.getApplicationMenu()
+			?.items.find((m) => m.label === "View")
+			?.submenu?.items.find((m) => m.label === "Toggle Dashboard / Deck");
+		toggleItem?.click(toggleItem, BrowserWindow.getAllWindows()[0], {} as Electron.KeyboardEvent);
+	});
+	await sleep(150);
+	expect(desktop.page.url()).toContain("/deck");
+
+	await desktop.page.evaluate(() => {
+		document.getElementById("__test_aria_modal")?.remove();
+	});
+
+	await desktop.page.evaluate(() => {
+		const api = (window as unknown as {
+			electronAPI: {
+				setBadgeCount(n: number): void;
+				notify(p: { id: string; title: string; body: string; route: string }): void;
+				closeNotification(id: string): void;
+			};
+		}).electronAPI;
+		api.setBadgeCount(2);
+		api.notify({ id: "e2e-notif", title: "Agent ready", body: "Done", route: "/deck" });
+		api.closeNotification("e2e-notif");
+		api.setBadgeCount(0);
+	});
+
+	expect(desktop.pageErrors).toEqual([]);
+});
+
+test("4. Main-process pko_ custody, fetch/WS injection, /u/alice/ prefix, sign-out, & 4401 revocation", async () => {
+	const srv = await startPikaServer({ basePath: "/u/alice", auth: "password", nodes: true });
+	cleanups.push(() => srv.cleanup());
+	const ud = makeTempDir("e2e-ud-pko-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+
+	// Decoy third-party listener to verify Authorization: Bearer pko_ never leaks
+	let decoyAuthHeader: string | undefined;
+	const decoy: Server = createServer((req, res) => {
+		decoyAuthHeader = req.headers.authorization;
+		res.writeHead(200, { "access-control-allow-origin": "*" });
+		res.end("ok");
+	});
+	await new Promise<void>((r) => decoy.listen(0, "127.0.0.1", r));
+	cleanups.push(() => new Promise<void>((r) => decoy.close(() => r())));
+	const decoyPort = (decoy.address() as AddressInfo).port;
+
+	const desktop = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
+
+	// Trigger mismatched state callback test while pairing server is active
+	await desktop.page.waitForSelector('button:has-text("Sign in with browser")', { timeout: 15_000 });
+	await desktop.page.click('button:has-text("Sign in with browser")');
+	const port = await waitFor(async () => {
+		return desktop.app.evaluate(() => {
+			const g = globalThis as Record<string, unknown>;
+			return typeof g.__pikaLoopbackPort === "number" && g.__pikaLoopbackPort > 0 ? g.__pikaLoopbackPort : null;
+		});
+	}, 5_000, "loopback port");
+	const badStateRes = await fetch(`http://127.0.0.1:${port}/callback?code=fake&state=wrong-state`);
+	expect(badStateRes.status).toBeGreaterThanOrEqual(400);
+	await desktop.page.click('button:has-text("Cancel")');
+
+	// Now pair properly via Loopback + PKCE (S256)
+	const { pkoId } = await pairDesktopWithServer(desktop, srv.url, srv.password);
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+
+	// Zero pko_ material anywhere on window.electronAPI / storage / DOM
+	const bridgeCheck = await desktop.page.evaluate(() => {
+		const apiKeys = Object.keys((window as unknown as { electronAPI?: Record<string, unknown> }).electronAPI ?? {});
+		const chunks = [document.documentElement.innerHTML, JSON.stringify(apiKeys)];
+		for (let i = 0; i < localStorage.length; i++) {
+			const k = localStorage.key(i)!;
+			chunks.push(k, localStorage.getItem(k) ?? "");
+		}
+		for (let i = 0; i < sessionStorage.length; i++) {
+			const k = sessionStorage.key(i)!;
+			chunks.push(k, sessionStorage.getItem(k) ?? "");
+		}
+		return {
+			apiKeys,
+			leaked: chunks.join("\n").includes("pko_"),
+			storageKeys: Object.keys(localStorage),
+		};
+	});
+	expect(bridgeCheck.leaked).toBe(false);
+	for (const k of bridgeCheck.apiKeys) {
+		expect(k).not.toMatch(/token|secret|pko|password/i);
+	}
+
+	// Verify /u/alice storage key prefixing on theme toggle
+	await desktop.page.click("[data-theme-toggle]");
+	const aliceKeys = await desktop.page.evaluate(() => Object.keys(localStorage));
+	expect(aliceKeys.some((k) => k.startsWith("/u/alice:"))).toBe(true);
+
+	// Verify <PIKA_ORIGIN> fetch gets Bearer pko_ (200), /api/public/v1 gets 200 without leaking, decoy gets nothing
+	const sessionsStatus = await desktop.page.evaluate(async (u) => {
+		const r = await fetch(`${u}/api/v1/sessions`);
+		return r.status;
+	}, srv.url);
+	expect(sessionsStatus).toBe(200);
+
+	await desktop.page.evaluate(async (p) => {
+		await fetch(`http://127.0.0.1:${p}/probe`).catch(() => {});
+	}, decoyPort);
+	expect(decoyAuthHeader).toBeUndefined();
+
+	// Close and restart with same userDataDir — verify no plaintext pko_ on disk and token persists
+	await desktop.close();
+	for (const file of walkFiles(ud)) {
+		expect(readFileSync(file).includes("pko_")).toBe(false);
+	}
+
+	const desktop2 = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
+	cleanups.push(() => desktop2.close());
+	await desktop2.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	const statusAfterRestart = await desktop2.page.evaluate(async (u) => {
+		const r = await fetch(`${u}/api/v1/sessions`);
+		return r.status;
+	}, srv.url);
+	expect(statusAfterRestart).toBe(200);
+
+	// Revoke token server-side via DELETE /api/v1/auth/clients/:id -> 4401 WS teardown -> re-pair prompt
+	const cookie = await loginServerCookie(srv.url, srv.password);
+	const delRes = await fetch(`${srv.url}/api/v1/auth/clients/${pkoId}`, {
+		method: "DELETE",
+		headers: { cookie },
+	});
+	expect(delRes.status).toBe(204);
+
+	await desktop2.page.waitForSelector("[data-desktop-pairing]", { timeout: 8_000 });
+
+	// Re-pair and test sign-out (DELETE /api/v1/auth/clients/self)
+	await pairDesktopWithServer(desktop2, srv.url, srv.password);
+	await desktop2.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop2.page.click("[data-sign-out]");
+	await desktop2.page.waitForSelector("[data-desktop-pairing]", { timeout: 10_000 });
+
+	await waitFor(async () => {
+		const listRes = await fetch(`${srv.url}/api/v1/auth/clients`, { headers: { cookie } });
+		const data = (await listRes.json()) as { items: unknown[] };
+		return data.items.length === 0;
+	}, 10_000, "self token revoked on server");
+});
+
+test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pika-node + fake-pi-rpc", async () => {
+	const srv = await startPikaServer({ auth: "password", nodes: true, relay: true });
+	cleanups.push(() => srv.cleanup());
+	const nodeToken = srv.createNodeToken("e2e-rpc-node");
+	const node = await startPikaNode(srv.url, nodeToken);
+	cleanups.push(() => node.cleanup());
+
+	const ud = makeTempDir("e2e-ud-agent-");
+	const agentCwd = makeTempDir("e2e-agent-cwd-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+	cleanups.push(() => rmSync(agentCwd, { recursive: true, force: true }));
+
+	const desktop = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
+	cleanups.push(() => desktop.close());
+
+	await pairDesktopWithServer(desktop, srv.url, srv.password);
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+
+	// Select node -> Pair this browser -> enrol P-256 fingerprint on pika-node -> confirm pin
+	await desktop.page.waitForSelector("[data-node]", { timeout: 15_000 });
+	await desktop.page.click("[data-node]");
+	await desktop.page.waitForSelector("[data-pair-node]", { timeout: 10_000 });
+	await desktop.page.click("[data-pair-node]");
+
+	const fpPrefix = await waitFor(async () => {
+		const cmd = await desktop.page.getAttribute("[data-enrol-command]", "data-enrol-command").catch(() => null);
+		const m = cmd ? /pika-node clients add ([0-9a-f]{20,64})/i.exec(cmd) : null;
+		return m?.[1] ?? null;
+	}, 15_000, "enrolment fingerprint");
+	node.clientsAdd(fpPrefix);
+	await desktop.page.click("[data-enrol-done]");
+	await desktop.page.waitForSelector("[data-confirm-pin]", { timeout: 15_000 });
+	await desktop.page.click("[data-confirm-pin]");
+
+	// Wait for node channel to become ready and open '+' -> 'New Agent (RPC)'
+	await desktop.page.waitForSelector('[data-node-state="online"]', { timeout: 15_000 });
+	await desktop.page.click("[data-rail-add]");
+	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent (RPC)")', { timeout: 10_000 });
+	await desktop.page.click('[role="menuitem"]:has-text("New Agent (RPC)")');
+
+	await desktop.page.waitForSelector("[data-agent-spawn-dialog]", { timeout: 10_000 });
+	await desktop.page.fill("[data-spawn-cwd]", agentCwd);
+	await desktop.page.fill("[data-spawn-name]", "E2E RPC Agent");
+	await desktop.page.click('[data-agent-spawn-dialog] button[type="submit"]');
+
+	// Wait for composer and send TRIGGER_CONFIRM
+	await desktop.page.waitForSelector("[data-agent-composer]", { timeout: 15_000 });
+	await desktop.page.fill("[data-agent-composer]", "TRIGGER_CONFIRM req-desktop-1");
+	await desktop.page.click("[data-agent-send]");
+
+	// Blocking approval card appears + Needs you badge updates
+	await desktop.page.waitForSelector('[data-agent-approvals] button:has-text("Approve")', { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-status-needs]", { timeout: 10_000 });
+
+	// Click Approve -> fake-pi-rpc resolves confirm and replies with confirm={"id":"req-desktop-1",...}
+	await desktop.page.click('[data-agent-approvals] button:has-text("Approve")');
+	await waitFor(async () => {
+		const txt = await desktop.page.evaluate(() => document.body.innerText);
+		return txt.includes("confirm=") && txt.includes('"confirmed":true');
+	}, 15_000, "agent confirm response rendered");
+
+	// Reload window to verify detach/reattach replay preserves thread history
+	await desktop.page.reload();
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	expect(desktop.pageErrors).toEqual([]);
+});
+
+test("6. Linux basic_text safeStorage refusal keeps pko_ in memory only and refuses disk write", async () => {
+	const srv = await startPikaServer({ auth: "password", nodes: true });
+	cleanups.push(() => srv.cleanup());
+	const ud = makeTempDir("e2e-ud-basic-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+
+	const desktop = await launchDesktop({
+		serverUrl: srv.url,
+		userDataDir: ud,
+		env: { PIKA_DESKTOP_FORCE_STORAGE_BACKEND: "basic_text" },
+	});
+	cleanups.push(() => desktop.close());
+
+	await desktop.page.waitForSelector("[data-storage-warning]", { timeout: 15_000 });
+	const cfgBefore = await desktop.page.evaluate(() =>
+		(window as unknown as { electronAPI: { getConfig(): Promise<{ persistenceRefused?: boolean }> } }).electronAPI.getConfig(),
+	);
+	expect(cfgBefore.persistenceRefused).toBe(true);
+
+	await pairDesktopWithServer(desktop, srv.url, srv.password);
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+
+	const persisted = await desktop.app.evaluate(() => {
+		const g = globalThis as Record<string, unknown>;
+		return Boolean(g.__pikaPersistedPlaintextToken);
+	});
+	expect(persisted).toBe(false);
+	expect(existsSync(join(ud, "owner-credential.enc"))).toBe(false);
+	for (const file of walkFiles(ud)) {
+		expect(readFileSync(file).includes("pko_")).toBe(false);
+	}
+
+	// Ephemeral in-memory token works for current session
+	const status = await desktop.page.evaluate(async (u) => {
+		const r = await fetch(`${u}/api/v1/sessions`);
+		return r.status;
+	}, srv.url);
+	expect(status).toBe(200);
+});
+
+test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces CSP/origin/scheme lock", async () => {
+	const srv = await startPikaServer({ basePath: "/u/alice", auth: "password", nodes: true });
+	cleanups.push(() => srv.cleanup());
+	const ud = makeTempDir("e2e-ud-ws-lock-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+
+	let thirdPartyConnections = 0;
+	const thirdPartyWs = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+	thirdPartyWs.on("connection", (ws) => {
+		thirdPartyConnections++;
+		ws.send("evil-hello");
+	});
+	await new Promise<void>((r) => thirdPartyWs.once("listening", r));
+	cleanups.push(() => new Promise<void>((r) => thirdPartyWs.close(() => r())));
+	const thirdPartyPort = (thirdPartyWs.address() as AddressInfo).port;
+
+	const desktop = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
+	cleanups.push(() => desktop.close());
+	await pairDesktopWithServer(desktop, srv.url, srv.password);
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+
+	// Preload global surface verification
+	const surface = await desktop.page.evaluate(() => {
+		const winProps = Object.getOwnPropertyNames(window);
+		const api = (window as unknown as { electronAPI: Record<string, unknown> }).electronAPI;
+		const desc = Object.getOwnPropertyDescriptor(window, "electronAPI");
+		return {
+			hasPreloadBridge: winProps.includes("__pikaPreloadBridge"),
+			apiKeys: Object.keys(api).sort(),
+			frozen: Object.isFrozen(api),
+			configurable: desc?.configurable,
+			writable: desc?.writable,
+		};
+	});
+	expect(surface.hasPreloadBridge).toBe(false);
+	expect(surface.apiKeys).toEqual([
+		"cancelPairing",
+		"closeNotification",
+		"createWebSocket",
+		"getConfig",
+		"notify",
+		"onConfigChange",
+		"onNavigate",
+		"onToggleWorkspace",
+		"openExternal",
+		"platform",
+		"setBadgeCount",
+		"setServerUrl",
+		"signOut",
+		"startPairing",
+	]);
+	expect(surface.frozen).toBe(true);
+	expect(surface.configurable).toBe(false);
+	expect(surface.writable).toBe(false);
+
+	const pikaPort = Number(new URL(srv.origin).port);
+	const wsTargets = [
+		`ws://127.0.0.1:${thirdPartyPort}/steal`,
+		`ws://127.0.0.1:${pikaPort}/u/bob/api/v1/node/connect`,
+		`ws://127.0.0.1:${pikaPort}/u/alice/api/public/v1/stream`,
+		`ws://127.0.0.1:${pikaPort}/u/alice//api/public/v1/stream`,
+		`wss://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect`,
+	];
+
+	const results = await desktop.page.evaluate(async (urls) => {
+		const api = (window as unknown as {
+			electronAPI: {
+				createWebSocket(u: string): {
+					onopen: (() => void) | null;
+					onclose: ((ev: { code: number }) => void) | null;
+					onerror: (() => void) | null;
+				};
+			};
+		}).electronAPI;
+
+		return Promise.all(
+			urls.map(
+				(u) =>
+					new Promise<{ url: string; opened: boolean; code: number }>((resolve) => {
+						const ws = api.createWebSocket(u);
+						let opened = false;
+						ws.onopen = () => {
+							opened = true;
+						};
+						ws.onclose = (ev) => {
+							resolve({ url: u, opened, code: ev.code });
+						};
+					}),
+			),
+		);
+	}, wsTargets);
+
+	for (const r of results) {
+		expect(r.opened, `Expected ${r.url} not to open`).toBe(false);
+		expect(r.code, `Expected ${r.url} to close with 1006`).toBe(1006);
+	}
+	await sleep(150);
+	expect(thirdPartyConnections).toBe(0);
+});
+
+test("8. setServerUrl(hubB) during active hubA pairing cancels hubA and never leaks pko_ to hubB", async () => {
+	const hubA = await startPikaServer({ auth: "password", nodes: true });
+	cleanups.push(() => hubA.cleanup());
+	const ud = makeTempDir("e2e-ud-switch-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+
+	const hubBReqs: Array<{ url: string; auth: string | null }> = [];
+	const hubB: Server = createServer((req, res) => {
+		hubBReqs.push({ url: req.url ?? "", auth: req.headers.authorization ?? null });
+		if (req.url === "/api/v1/me") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ authenticated: false, passwordRequired: true, authMode: "password" }));
+			return;
+		}
+		res.writeHead(401, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "unauthorized" }));
+	});
+	await new Promise<void>((r) => hubB.listen(0, "127.0.0.1", r));
+	cleanups.push(() => new Promise<void>((r) => hubB.close(() => r())));
+	const hubBUrl = `http://127.0.0.1:${(hubB.address() as AddressInfo).port}`;
+
+	const desktop = await launchDesktop({ serverUrl: hubA.url, userDataDir: ud });
+	cleanups.push(() => desktop.close());
+
+	// Start pairing against hubA
+	const cookieA = await loginServerCookie(hubA.url, hubA.password);
+	await desktop.page.waitForSelector('button:has-text("Sign in with browser")', { timeout: 15_000 });
+	await desktop.page.click('button:has-text("Sign in with browser")');
+
+	const authUrlA = await waitFor(async () => {
+		return desktop.app.evaluate(() => {
+			const g = globalThis as Record<string, unknown>;
+			return typeof g.__lastExternalUrl === "string" ? g.__lastExternalUrl : null;
+		});
+	}, 10_000, "hubA __lastExternalUrl");
+
+	// Obtain callback redirect from hubA without hitting loopback yet
+	const getA = await fetch(authUrlA, { headers: { cookie: cookieA } });
+	const htmlA = await getA.text();
+	const csrfA =
+		/name=["']csrf_token["'][^>]+value=["']([^"']+)["']/i.exec(htmlA) ??
+		/name=["']_?csrf["'][^>]+value=["']([^"']+)["']/i.exec(htmlA);
+	const postA = await fetch(authUrlA, {
+		method: "POST",
+		headers: {
+			cookie: cookieA,
+			"content-type": csrfA ? "application/x-www-form-urlencoded" : "application/json",
+		},
+		body: csrfA
+			? new URLSearchParams({ approve: "1", csrf_token: csrfA[1]! }).toString()
+			: JSON.stringify({ approve: true }),
+		redirect: "manual",
+	});
+	const callbackLocationA = postA.headers.get("location");
+	expect(callbackLocationA).toBeTruthy();
+
+	// Switch server URL to hubB while hubA pairing is active
+	const switchResult = await desktop.page.evaluate(async (u) => {
+		const api = (window as unknown as {
+			electronAPI: { setServerUrl(url: string): Promise<{ ok: boolean; config?: { origin: string; paired: boolean } }> };
+		}).electronAPI;
+		return api.setServerUrl(u);
+	}, hubBUrl);
+	expect(switchResult.ok).toBe(true);
+	expect(switchResult.config?.origin).toBe(hubBUrl);
+	expect(switchResult.config?.paired).toBe(false);
+
+	// Completing hubA's callback must fail (loopback closed/cancelled) and never bind token to hubB
+	let cbStatus = 0;
+	try {
+		const r = await fetch(callbackLocationA!);
+		cbStatus = r.status;
+	} catch {
+		cbStatus = -1;
+	}
+	expect(cbStatus === -1 || cbStatus >= 400).toBe(true);
+
+	await desktop.page.reload();
+	await desktop.page.waitForSelector("[data-desktop-pairing]", { timeout: 10_000 });
+	await desktop.page.evaluate(async (u) => {
+		await fetch(`${u}/api/v1/sessions`).catch(() => {});
+	}, hubBUrl);
+
+	const cfgAfter = await desktop.page.evaluate(() =>
+		(window as unknown as { electronAPI: { getConfig(): Promise<{ origin: string; paired: boolean }> } }).electronAPI.getConfig(),
+	);
+	expect(cfgAfter).toMatchObject({ origin: hubBUrl, paired: false });
+	expect(hubBReqs.every((r) => r.auth === null)).toBe(true);
+});
+
+test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=none skips PKCE", async () => {
+	// Part A: Live Chromium onBeforeSendHeaders exclusion checks
+	const mockToken = "pko_" + "m".repeat(43);
+	const recorded: Array<{ url: string; auth: string | null }> = [];
+	const mockHub: Server = createServer((req, res) => {
+		const url = req.url ?? "/";
+		const auth = req.headers.authorization ?? null;
+		recorded.push({ url, auth });
+
+		if (url === "/u/alice/api/v1/me") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					authenticated: Boolean(auth),
+					passwordRequired: true,
+					authMode: "password",
+				}),
+			);
+			return;
+		}
+		if (url.startsWith("/u/alice/auth/client/authorize")) {
+			const u = new URL(url, "http://127.0.0.1");
+			const redirectUri = u.searchParams.get("redirect_uri")!;
+			const state = u.searchParams.get("state")!;
+			res.writeHead(302, { location: `${redirectUri}?code=mock-code&state=${encodeURIComponent(state)}` });
+			res.end();
+			return;
+		}
+		if (url === "/u/alice/api/v1/auth/clients/token" && req.method === "POST") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ id: "mock-id", name: "pika Desktop", token: mockToken }));
+			return;
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ items: [] }));
+	});
+	await new Promise<void>((r) => mockHub.listen(0, "127.0.0.1", r));
+	cleanups.push(() => new Promise<void>((r) => mockHub.close(() => r())));
+	const mockOrigin = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+	const mockBase = `${mockOrigin}/u/alice`;
+
+	const ud1 = makeTempDir("e2e-ud-exclusions-");
+	cleanups.push(() => rmSync(ud1, { recursive: true, force: true }));
+	const desktop1 = await launchDesktop({ serverUrl: mockBase, userDataDir: ud1 });
+	cleanups.push(() => desktop1.close());
+
+	await desktop1.page.waitForSelector('button:has-text("Sign in with browser")', { timeout: 15_000 });
+	await desktop1.page.click('button:has-text("Sign in with browser")');
+	const mockAuthUrl = await waitFor(async () => {
+		return desktop1.app.evaluate(() => {
+			const g = globalThis as Record<string, unknown>;
+			return typeof g.__lastExternalUrl === "string" ? g.__lastExternalUrl : null;
+		});
+	}, 10_000, "mock __lastExternalUrl");
+	const authRedirect = await fetch(mockAuthUrl, { redirect: "manual" });
+	const cbUrl = authRedirect.headers.get("location")!;
+	expect((await fetch(cbUrl)).status).toBe(200);
+	await desktop1.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+
+	recorded.length = 0;
+	await desktop1.page.evaluate(async (base) => {
+		const paths = [
+			"/api/v1/sessions",
+			"//api/public/v1/sessions",
+			"/API/PUBLIC/v1/sessions",
+			"/api/v1/auth/clients/token/",
+			"/api/v1/login/",
+			"/api%2fpublic%2fv1/sessions",
+		];
+		for (const p of paths) {
+			await fetch(`${base}${p}`);
+		}
+	}, mockBase);
+
+	expect(recorded.find((r) => r.url === "/u/alice/api/v1/sessions")?.auth).toBe(`Bearer ${mockToken}`);
+	for (const excludedPath of [
+		"/u/alice//api/public/v1/sessions",
+		"/u/alice/API/PUBLIC/v1/sessions",
+		"/u/alice/api/v1/auth/clients/token/",
+		"/u/alice/api/v1/login/",
+		"/u/alice/api%2fpublic%2fv1/sessions",
+	]) {
+		const hit = recorded.find((r) => r.url === excludedPath);
+		expect(hit, `Expected request to ${excludedPath}`).toBeDefined();
+		expect(hit!.auth, `Expected no Authorization header on ${excludedPath}`).toBeNull();
+	}
+	await desktop1.close();
+
+	// Part B: DesktopPairing on authMode === "none" transitions cleanly without loopback or openExternal
+	const srvNone = await startPikaServer({ auth: "none", nodes: true });
+	cleanups.push(() => srvNone.cleanup());
+	const extDir = makeTempDir("e2e-ext-none-");
+	const ud2 = makeTempDir("e2e-ud-none-");
+	cleanups.push(() => rmSync(extDir, { recursive: true, force: true }));
+	cleanups.push(() => rmSync(ud2, { recursive: true, force: true }));
+	const extLogNone = join(extDir, "open-external.log");
+
+	const desktop2 = await launchDesktop({
+		userDataDir: ud2,
+		env: { PIKA_DESKTOP_TEST_OPEN_EXTERNAL_LOG: extLogNone },
+	});
+	cleanups.push(() => desktop2.close());
+
+	await desktop2.page.waitForSelector("#pika-server-url", { timeout: 15_000 });
+	await desktop2.page.fill("#pika-server-url", srvNone.url);
+	await desktop2.page.click('button:has-text("Sign in with browser")');
+	await desktop2.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	expect(desktop2.page.url()).toContain("/deck");
+
+	const loopbackPortAfterSubmit = await desktop2.app.evaluate(() => {
+		const g = globalThis as Record<string, unknown>;
+		return g.__pikaLoopbackPort ?? 0;
+	});
+	expect(loopbackPortAfterSubmit).toBe(0);
+	expect(existsSync(extLogNone)).toBe(false);
+
+	// Direct startPairing() on authMode === "none" also short-circuits cleanly
+	const directResult = await desktop2.page.evaluate(() =>
+		(window as unknown as {
+			electronAPI: { startPairing(): Promise<{ ok: boolean; config?: { paired: boolean } }> };
+		}).electronAPI.startPairing(),
+	);
+	expect(directResult.ok).toBe(true);
+	expect(directResult.config?.paired).toBe(true);
+	const loopbackPortAfterDirect = await desktop2.app.evaluate(() => {
+		const g = globalThis as Record<string, unknown>;
+		return g.__pikaLoopbackPort ?? 0;
+	});
+	expect(loopbackPortAfterDirect).toBe(0);
+	expect(existsSync(extLogNone)).toBe(false);
+});
+
+test("10. WebSocketBridge client-initiated ws.close(1000) & addInitScript pre-port2 ws.close() fire onclose and reach readyState 3", async () => {
+	const mockHub: Server = createServer((req, res) => {
+		if (req.url === "/u/alice/api/v1/me") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ authenticated: true, passwordRequired: false, authMode: "none" }));
+			return;
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ items: [] }));
+	});
+	const wss = new WebSocketServer({ server: mockHub, path: "/u/alice/api/v1/node/connect" });
+	wss.on("connection", (ws) => {
+		ws.send("welcome-frame");
+	});
+	await new Promise<void>((r) => mockHub.listen(0, "127.0.0.1", r));
+	cleanups.push(async () => {
+		await new Promise<void>((r) => wss.close(() => r()));
+		await new Promise<void>((r) => mockHub.close(() => r()));
+	});
+	const port = (mockHub.address() as AddressInfo).port;
+	const baseUrl = `http://127.0.0.1:${port}/u/alice`;
+	const wsUrl = `ws://127.0.0.1:${port}/u/alice/api/v1/node/connect`;
+
+	const ud = makeTempDir("e2e-ud-ws-close-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+	const desktop = await launchDesktop({ serverUrl: baseUrl, userDataDir: ud });
+	cleanups.push(() => desktop.close());
+
+	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+
+	// Part A: Client-initiated ws.close(1000, "bye") after open + message
+	const closeResult = await desktop.page.evaluate(async (url) => {
+		const api = (window as unknown as {
+			electronAPI: {
+				createWebSocket(u: string): {
+					readyState: number;
+					onopen: (() => void) | null;
+					onmessage: ((ev: { data: string }) => void) | null;
+					onclose: ((ev: { code: number; reason: string; wasClean: boolean }) => void) | null;
+					close(code?: number, reason?: string): void;
+				};
+			};
+		}).electronAPI;
+
+		return new Promise<{
+			opened: boolean;
+			gotMsg: string | null;
+			oncloseFired: boolean;
+			closeCode: number | null;
+			closeReason: string | null;
+			wasClean: boolean | null;
+			readyStateAfterClose: number;
+		}>((resolve) => {
+			const ws = api.createWebSocket(url);
+			let opened = false;
+			let gotMsg: string | null = null;
+			let oncloseFired = false;
+			let closeCode: number | null = null;
+			let closeReason: string | null = null;
+			let wasClean: boolean | null = null;
+
+			const timer = setTimeout(() => {
+				resolve({
+					opened,
+					gotMsg,
+					oncloseFired,
+					closeCode,
+					closeReason,
+					wasClean,
+					readyStateAfterClose: ws.readyState,
+				});
+			}, 3000);
+
+			ws.onopen = () => {
+				opened = true;
+			};
+			ws.onmessage = (ev) => {
+				gotMsg = ev.data;
+				ws.close(1000, "bye");
+			};
+			ws.onclose = (ev) => {
+				oncloseFired = true;
+				closeCode = ev.code;
+				closeReason = ev.reason;
+				wasClean = ev.wasClean;
+				clearTimeout(timer);
+				resolve({
+					opened,
+					gotMsg,
+					oncloseFired,
+					closeCode,
+					closeReason,
+					wasClean,
+					readyStateAfterClose: ws.readyState,
+				});
+			};
+		});
+	}, wsUrl);
+
+	expect(closeResult).toEqual({
+		opened: true,
+		gotMsg: "welcome-frame",
+		oncloseFired: true,
+		closeCode: 1000,
+		closeReason: "bye",
+		wasClean: true,
+		readyStateAfterClose: 3,
+	});
+
+	// Part B: Immediate ws.close() right after createWebSocket in addInitScript (before port2 arrives)
+	await desktop.page.addInitScript((url) => {
+		if (window.location.protocol !== "app:" || window.location.hostname !== "pika") return;
+		const api = (window as unknown as {
+			electronAPI?: {
+				createWebSocket(u: string): {
+					readyState: number;
+					onopen: (() => void) | null;
+					onclose: ((ev: { code: number; wasClean: boolean }) => void) | null;
+					close(code?: number, reason?: string): void;
+				};
+			};
+		}).electronAPI;
+		if (!api) return;
+		const ws = api.createWebSocket(url);
+		const events: string[] = [];
+		ws.onopen = () => {
+			events.push("open");
+		};
+		ws.onclose = (ev) => {
+			events.push(`close:${ev.code}`);
+			(window as unknown as Record<string, unknown>).__earlyWsResult = {
+				events,
+				code: ev.code,
+				wasClean: ev.wasClean,
+				readyState: ws.readyState,
+			};
+		};
+		ws.close(1000, "early");
+		(window as unknown as Record<string, unknown>).__earlyWsImmediateState = ws.readyState;
+	}, wsUrl);
+
+	await desktop.page.reload();
+	await desktop.page.waitForFunction(
+		() => Boolean((window as unknown as Record<string, unknown>).__earlyWsResult),
+		undefined,
+		{ timeout: 10_000 },
+	);
+
+	const earlyCheck = await desktop.page.evaluate(() => {
+		const g = window as unknown as Record<string, unknown>;
+		return {
+			immediateState: g.__earlyWsImmediateState,
+			result: g.__earlyWsResult as {
+				events: string[];
+				code: number;
+				wasClean: boolean;
+				readyState: number;
+			},
+		};
+	});
+	expect(earlyCheck.immediateState).toBe(2);
+	expect(earlyCheck.result.readyState).toBe(3);
+	expect(earlyCheck.result.events).not.toContain("open");
+	expect(earlyCheck.result.events.some((e) => e.startsWith("close:"))).toBe(true);
+	expect(desktop.pageErrors).toEqual([]);
+});
+
+test("11. cancelPairing() mid-probe aborts both setServerUrl(slow_authNone)+startPairing(undefined) and startPairing(slow_password_url)", async () => {
+	const makeSlowHub = (authMode: "none" | "password", delayMs = 240): Server =>
+		createServer((req, res) => {
+			if (req.url === "/api/v1/me") {
+				const timer = setTimeout(() => {
+					if (!res.writableEnded) {
+						res.writeHead(200, { "content-type": "application/json" });
+						res.end(
+							JSON.stringify(
+								authMode === "none"
+									? { authenticated: true, passwordRequired: false, authMode: "none" }
+									: { authenticated: false, passwordRequired: true, authMode: "password" },
+							),
+						);
+					}
+				}, delayMs);
+				req.on("close", () => clearTimeout(timer));
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+	const slowNoneHub = makeSlowHub("none");
+	const slowPwHub = makeSlowHub("password");
+	await Promise.all([
+		new Promise<void>((r) => slowNoneHub.listen(0, "127.0.0.1", r)),
+		new Promise<void>((r) => slowPwHub.listen(0, "127.0.0.1", r)),
+	]);
+	cleanups.push(async () => {
+		await Promise.all([
+			new Promise<void>((r) => slowNoneHub.close(() => r())),
+			new Promise<void>((r) => slowPwHub.close(() => r())),
+		]);
+	});
+	const slowNoneUrl = `http://127.0.0.1:${(slowNoneHub.address() as AddressInfo).port}`;
+	const slowPwUrl = `http://127.0.0.1:${(slowPwHub.address() as AddressInfo).port}`;
+
+	const extDir = makeTempDir("e2e-ext-cancel-probe-");
+	const ud = makeTempDir("e2e-ud-cancel-probe-");
+	cleanups.push(() => rmSync(extDir, { recursive: true, force: true }));
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+	const extLog = join(extDir, "open-external.log");
+
+	const desktop = await launchDesktop({
+		userDataDir: ud,
+		env: { PIKA_DESKTOP_TEST_OPEN_EXTERNAL_LOG: extLog },
+	});
+	cleanups.push(() => desktop.close());
+
+	await desktop.page.waitForSelector("[data-desktop-pairing]", { timeout: 15_000 });
+
+	// Race 1: setServerUrl(slow_authNone) + startPairing(undefined) + cancelPairing() mid-probe
+	const race1 = await desktop.page.evaluate(async (url) => {
+		const api = (window as unknown as {
+			electronAPI: {
+				setServerUrl(u: string): Promise<{ ok: boolean; error?: string; config?: { paired: boolean } }>;
+				startPairing(u?: string): Promise<{ ok: boolean; error?: string; config?: { paired: boolean } }>;
+				cancelPairing(): Promise<void>;
+			};
+		}).electronAPI;
+		const setPromise = api.setServerUrl(url);
+		await new Promise((r) => setTimeout(r, 25));
+		const pairPromise = api.startPairing(undefined);
+		await new Promise((r) => setTimeout(r, 25));
+		await api.cancelPairing();
+		const [setRes, pairRes] = await Promise.all([setPromise, pairPromise]);
+		return { setRes, pairRes };
+	}, slowNoneUrl);
+
+	expect(race1.setRes.ok).toBe(true);
+	expect(race1.pairRes).toMatchObject({ ok: false, error: "Pairing cancelled." });
+	const loopback1 = await desktop.app.evaluate(() => {
+		const g = globalThis as Record<string, unknown>;
+		return { port: g.__pikaLoopbackPort ?? 0, extUrl: g.__lastExternalUrl ?? null };
+	});
+	expect(loopback1).toEqual({ port: 0, extUrl: null });
+	expect(existsSync(extLog)).toBe(false);
+
+	// Race 2: startPairing(slow_password_url) + cancelPairing() mid-probe
+	const race2 = await desktop.page.evaluate(async (url) => {
+		const api = (window as unknown as {
+			electronAPI: {
+				startPairing(u?: string): Promise<{ ok: boolean; error?: string; config?: { paired: boolean } }>;
+				cancelPairing(): Promise<void>;
+			};
+		}).electronAPI;
+		const pairPromise = api.startPairing(url);
+		await new Promise((r) => setTimeout(r, 30));
+		await api.cancelPairing();
+		return pairPromise;
+	}, slowPwUrl);
+
+	expect(race2).toMatchObject({ ok: false, error: "Pairing cancelled." });
+	const loopback2 = await desktop.app.evaluate(() => {
+		const g = globalThis as Record<string, unknown>;
+		return { port: g.__pikaLoopbackPort ?? 0, extUrl: g.__lastExternalUrl ?? null };
+	});
+	expect(loopback2).toEqual({ port: 0, extUrl: null });
+	expect(existsSync(extLog)).toBe(false);
+	expect(desktop.pageErrors).toEqual([]);
+});

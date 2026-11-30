@@ -1,0 +1,23 @@
+appId: dev.pika.desktop
+productName: pika
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**/*
+  - build/icon.png
+  - package.json
+asar: true
+mac:
+  category: public.app-category.developer-tools
+  identity: null
+  hardenedRuntime: false
+  target:
+    - dir
+linux:
+  target:
+    - dir
+win:
+  target:
+    - dir
+npmRebuild: false
