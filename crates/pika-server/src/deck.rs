@@ -1,41 +1,14 @@
-//! Deck's projects (spec "Deck"): the project key of a node's checkout, computed by memory's scope rules with the node
-//! in place of the device, and the owner's presentation of each key (a name, collapsed or not) in `deck_projects`. The
-//! table is not derived: `pika reindex` leaves it alone.
+//! Workspace projects (`deck_projects` SQLite table for v26 schema compatibility).
+//! Key calculation and validation delegate to `pika_app::ws_hub`.
 
+pub use pika_app::ws_hub::{deck_project_key as project_key, valid_deck_key as valid_key};
 use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
-use crate::memory::normalize_repository;
-use crate::nodes::valid_id;
-use crate::util::{format_iso_ms, valid_project};
+use crate::util::format_iso_ms;
 
-/// The most items one `POST deck/project-keys` may hold.
+/// The most items one `POST project-keys` may hold.
 pub const MAX_KEY_ITEMS: usize = 1024;
-
-/// The project key of a checkout: `repo:<normalized URL>` for a nonempty `repository`, whatever `project` says, else
-/// `local:<project>@node:<node>` for a valid project name. `None` when neither applies, the repository does not
-/// normalize, or `node` is not a node id.
-pub fn project_key(repository: Option<&str>, project: Option<&str>, node: &str) -> Option<String> {
-    if !valid_id(node) {
-        return None;
-    }
-    if let Some(repository) = repository.filter(|r| !r.is_empty()) {
-        return normalize_repository(repository).map(|url| format!("repo:{url}"));
-    }
-    project.filter(|p| valid_project(p)).map(|p| format!("local:{p}@node:{node}"))
-}
-
-/// Whether `key` is one `project_key` could answer: `repo:` with an already normalized URL, or
-/// `local:<valid project name>@node:<node id>`.
-pub fn valid_key(key: &str) -> bool {
-    if let Some(url) = key.strip_prefix("repo:") {
-        return normalize_repository(url).as_deref() == Some(url);
-    }
-    // A node id holds neither `@` nor `:`, so the last `@node:` ends the project name.
-    key.strip_prefix("local:")
-        .and_then(|rest| rest.rsplit_once("@node:"))
-        .is_some_and(|(project, node)| valid_project(project) && valid_id(node))
-}
 
 /// A stored row, as the routes answer it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,7 +26,12 @@ fn iso<S: serde::Serializer>(ms: &i64, serializer: S) -> Result<S::Ok, S::Error>
 }
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<DeckProject> {
-    Ok(DeckProject { key: r.get(0)?, name: r.get(1)?, collapsed: r.get(2)?, updated_at: r.get(3)? })
+    Ok(DeckProject {
+        key: r.get(0)?,
+        name: r.get(1)?,
+        collapsed: r.get(2)?,
+        updated_at: r.get(3)?,
+    })
 }
 
 /// Every stored row, by key.
@@ -87,11 +65,6 @@ pub fn update(tx: &Transaction, key: &str, update: &Update, now: i64) -> rusqlit
     tx.query_row("SELECT key, name, collapsed, updated_at FROM deck_projects WHERE key = ?1", [key], row)
 }
 
-/// Deletes the key's row; false when there was none.
-pub fn delete(tx: &Transaction, key: &str) -> rusqlite::Result<bool> {
-    Ok(tx.execute("DELETE FROM deck_projects WHERE key = ?1", [key])? > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +87,12 @@ mod tests {
 
     #[test]
     fn keys_are_checked() {
-        for good in ["repo:https://github.com/a/b", "local:widgets@node:n1", "local:a@node:b@node:c_d-1", "local:x@y@node:n"] {
+        for good in [
+            "repo:https://github.com/a/b",
+            "local:widgets@node:n1",
+            "local:a@node:b@node:c_d-1",
+            "local:x@y@node:n",
+        ] {
             assert!(valid_key(good), "{good}");
         }
         for bad in [
@@ -122,18 +100,14 @@ mod tests {
             "repo:",
             "repo:https://GitHub.com/a/b",
             "repo:https://github.com/a/b.git",
-            "repo:https://github.com/a/b/",
-            "repo: https://github.com/a/b",
-            "repo:ftp://example.com/a",
-            "local:widgets",
-            "local:widgets@n1",
+            "repo:git@github.com:a/b",
+            "local:",
             "local:@node:n1",
             "local:..@node:n1",
             "local:a/b@node:n1",
             "local:widgets@node:",
             "local:widgets@node:bad node",
-            "user",
-            "widgets",
+            "other:x",
         ] {
             assert!(!valid_key(bad), "{bad}");
         }

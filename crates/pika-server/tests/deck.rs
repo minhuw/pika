@@ -396,3 +396,33 @@ async fn reindex_leaves_deck_projects_alone() {
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].name.as_deref(), rows[0].collapsed, rows[0].updated_at), (Some("Widgets"), true, 1_000));
 }
+
+#[tokio::test]
+async fn workspace_routes_match_legacy_deck_alias() {
+    let app = app().await;
+    let (status, body) = app
+        .owner(
+            Method::POST,
+            "/api/v1/workspace/project-keys",
+            Some(json!({ "items": [{ "node": "n1", "repository": "https://GitHub.com/acme/widgets.git" }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let key = body["keys"][0].as_str().unwrap();
+    assert_eq!(key, "repo:https://github.com/acme/widgets");
+
+    let encoded = format!("/api/v1/workspace/projects/{}", encode(key));
+    let (status, patched) = app.owner(Method::PATCH, &encoded, Some(json!({ "name": "Widgets", "collapsed": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(patched["name"], "Widgets");
+    assert_eq!(patched["collapsed"], true);
+
+    let (status, listed) = app.owner(Method::GET, "/api/v1/workspace/projects", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["projects"][0]["key"], key);
+
+    let (status, deleted) = app.owner(Method::DELETE, &encoded, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted, json!({ "deleted": true }));
+}

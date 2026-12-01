@@ -1,14 +1,12 @@
 //! Read API: `ReadPin` two-pass object reads, `.pdx` + `tail_chunks` assembly, rollups, and search.
 
 pub mod entries;
-pub mod extension_usage;
 pub mod herder;
 pub mod publishing;
 pub mod redaction;
 pub mod search;
 pub mod sessions;
 pub mod spokesman;
-pub mod statistics;
 pub mod stream_data;
 pub mod trace;
 

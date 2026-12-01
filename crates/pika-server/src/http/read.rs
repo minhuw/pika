@@ -9,6 +9,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use pika_app::platform::SystemClock;
+use pika_app::read::{
+    ReadError as AppReadError, StatisticsQuery, UsageQuery, handle_extension_usage,
+    handle_get_publishing, handle_statistics, handle_usage,
+};
 use pika_core::read_pin::ReadScope;
 use pika_core::search_index::pipeline::ReadScope as SearchScope;
 use serde::Serialize;
@@ -327,17 +332,33 @@ fn json_maybe_gzip(value: &impl Serialize, gzip: bool) -> Response {
     }
 }
 
+fn app_read_response(res: Result<Result<serde_json::Value, AppReadError>, anyhow::Error>) -> Response {
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) if err.status >= 500 => internal_error(err.message.unwrap_or_else(|| err.error.to_owned())),
+        Ok(Err(err)) => {
+            let mut body = serde_json::json!({ "error": err.error });
+            if let Some(message) = err.message {
+                body["message"] = serde_json::json!(message);
+            }
+            (
+                StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(body),
+            )
+                .into_response()
+        }
+        Err(e) => internal_error(format!("{e:#}")),
+    }
+}
+
 async fn get_publishing(Extension(handle): Extension<Arc<UserHandle>>) -> Response {
     let meta = Arc::clone(&handle.meta);
-    let res = run_blocking(move || {
-        meta.with_reader(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            Ok(publishing::settings(&tx)?)
-        })
-        .map_err(ApiReadError::from)
+    let res = blocking(move || {
+        Ok(handle_get_publishing(meta.as_ref())
+            .and_then(|v| serde_json::to_value(v).map_err(|e| AppReadError::from_err(e.into()))))
     })
     .await;
-    json_response(res)
+    app_read_response(res)
 }
 
 #[derive(serde::Deserialize)]
@@ -364,9 +385,26 @@ async fn statistics(
     Extension(scope): Extension<ScopeCfg>,
     Query(params): QueryParams,
 ) -> Response {
+    let p = Params(params);
+    let exclude_unpublished = match p.bool("excludeUnpublished") {
+        Ok(v) => v,
+        Err(e) => return ApiReadError::from(e).into_response(),
+    };
+    let query = StatisticsQuery {
+        days: p.0.get("days").cloned(),
+        exclude_unpublished,
+    };
     let meta = Arc::clone(&handle.meta);
-    let res = run_blocking(move || server_read::statistics::statistics_scoped(&meta, &Params(params), scope.public)).await;
-    json_response(res)
+    let res = blocking(move || {
+        Ok(handle_statistics(
+            meta.as_ref(),
+            &SystemClock,
+            scope.read_scope,
+            query,
+        ))
+    })
+    .await;
+    app_read_response(res)
 }
 
 async fn usage(
@@ -374,18 +412,47 @@ async fn usage(
     Extension(scope): Extension<ScopeCfg>,
     Query(params): QueryParams,
 ) -> Response {
+    let p = Params(params);
+    let exclude_unpublished = match p.bool("excludeUnpublished") {
+        Ok(v) => v,
+        Err(e) => return ApiReadError::from(e).into_response(),
+    };
+    let query = UsageQuery {
+        days: p.get("days").map(str::to_owned),
+        from: p.get("from").map(str::to_owned),
+        to: p.get("to").map(str::to_owned),
+        interval: p.get("interval").map(str::to_owned),
+        by: p.get("by").map(str::to_owned),
+        exclude_unpublished,
+    };
     let meta = Arc::clone(&handle.meta);
-    let res = run_blocking(move || server_read::statistics::usage_scoped(&meta, &Params(params), scope.public)).await;
-    json_response(res)
+    let res = blocking(move || {
+        Ok(handle_usage(
+            meta.as_ref(),
+            &SystemClock,
+            scope.read_scope,
+            query,
+        ))
+    })
+    .await;
+    app_read_response(res)
 }
 
 async fn extension_usage(
     Extension(handle): Extension<Arc<UserHandle>>,
     Query(params): QueryParams,
 ) -> Response {
+    let days = params.get("days").cloned();
     let meta = Arc::clone(&handle.meta);
-    let res = run_blocking(move || server_read::extension_usage::extension_usage(&meta, &Params(params))).await;
-    json_response(res)
+    let res = blocking(move || {
+        Ok(handle_extension_usage(
+            meta.as_ref(),
+            &SystemClock,
+            days.as_deref(),
+        ))
+    })
+    .await;
+    app_read_response(res)
 }
 
 async fn facets(

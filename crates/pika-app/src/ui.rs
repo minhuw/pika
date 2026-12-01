@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use pika_core::util::escape_html;
 
-pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// The Content-Security-Policy of every UI response while nodes are on (see "Server hardening" in `docs/specs/NODE.md`).
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
-pub const PLACEHOLDER_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>pika</title></head><body><div id=\"root\"></div></body></html>";
+pub const PLACEHOLDER_HTML: &str = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>pika</title></head>\n<body style=\"font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; color: #37352f\">\n<div id=\"root\"></div>\n<h1 style=\"font-weight: 600\">pika</h1>\n<p>The server is running, but this build does not include the web UI. Build <code>apps/web</code> and rebuild the binary.</p>\n</body>\n</html>\n";
 
 #[derive(Debug, Clone)]
 pub struct UiAsset {
@@ -161,8 +162,9 @@ pub fn user_mount_base(app_base: &str, uid: &str, is_explicit_user_mount: bool) 
 
 /// Inject `<meta name="pika-base" content="...">` right after `<head>` (without adding `<base>`).
 pub fn inject_base(html: &str, base: &str) -> String {
-    let base = normalize_base(base);
-    let escaped = escape_html(&base);
+    let norm = normalize_base(base);
+    let meta_base = if norm.is_empty() { "/" } else { norm.as_str() };
+    let escaped = escape_html(meta_base);
     let meta = format!(r#"<meta name="pika-base" content="{escaped}">"#);
     let lower = html.to_ascii_lowercase();
     // Strip any existing <meta name="pika-base" ...> or <base ...> tags to keep rewriting idempotent.
@@ -230,21 +232,10 @@ pub fn absolute_urls(html: &str, base: &str) -> String {
 
 fn is_relative_asset_url(val: &str) -> bool {
     let trimmed = val.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("blob:")
-        || trimmed.starts_with("mailto:")
-        || trimmed.starts_with("javascript:")
-        || trimmed.starts_with("ws:")
-        || trimmed.starts_with("wss:")
-    {
-        return false;
-    }
-    true
+    let has_scheme = trimmed.split_once(':').is_some_and(|(scheme, _)| {
+        !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    !(trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('#') || has_scheme)
 }
 
 fn rewrite_attr_urls(html: &str, needle: &str, quote: char, prefix: &str) -> String {
@@ -266,7 +257,7 @@ fn rewrite_attr_urls(html: &str, needle: &str, quote: char, prefix: &str) -> Str
         if let Some(end_rel) = html[val_start..].find(quote) {
             let val = &html[val_start..val_start + end_rel];
             if is_boundary && is_relative_asset_url(val) {
-                let cleaned = val.trim_start_matches("./");
+                let cleaned = val.strip_prefix("./").unwrap_or(val);
                 out.push_str(prefix);
                 out.push_str(cleaned);
             } else {
@@ -310,6 +301,8 @@ pub fn content_type_for_path(rel_path: &str) -> &'static str {
         "image/png"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
     } else if lower.ends_with(".webp") {
         "image/webp"
     } else if lower.ends_with(".ico") {
@@ -320,6 +313,10 @@ pub fn content_type_for_path(rel_path: &str) -> &'static str {
         "font/woff2"
     } else if lower.ends_with(".woff") {
         "font/woff"
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
+    } else if lower.ends_with(".wasm") {
+        "application/wasm"
     } else if lower.ends_with(".txt") {
         "text/plain; charset=utf-8"
     } else {
@@ -332,6 +329,22 @@ pub fn serve_ui(
     rel_path: &str,
     mount_base: &str,
     nodes_enabled: bool,
+    assets: Option<&dyn UiAssetStore>,
+) -> UiResponse {
+    let mut resp = serve_ui_inner(method, rel_path, mount_base, assets);
+    if nodes_enabled {
+        resp.headers.push((
+            "content-security-policy".to_owned(),
+            CONTENT_SECURITY_POLICY.to_owned(),
+        ));
+    }
+    resp
+}
+
+fn serve_ui_inner(
+    method: &str,
+    rel_path: &str,
+    mount_base: &str,
     assets: Option<&dyn UiAssetStore>,
 ) -> UiResponse {
     if method != "GET" && method != "HEAD" {
@@ -386,7 +399,7 @@ pub fn serve_ui(
         );
     }
 
-    // Direct non-HTML static files (e.g. favicon.ico, manifest.json) if explicitly present
+    // Direct non-HTML static files (e.g. boot.js, favicon.ico, manifest.json) if explicitly present.
     if !trimmed.is_empty()
         && !trimmed.ends_with(".html")
         && let Some(asset) = assets.and_then(|s| s.get_asset(trimmed))
@@ -397,7 +410,7 @@ pub fn serve_ui(
             if is_head { Vec::new() } else { asset.bytes },
         );
         resp.headers
-            .push(("cache-control".to_owned(), "public, max-age=3600".to_owned()));
+            .push(("cache-control".to_owned(), "no-cache".to_owned()));
         return resp;
     }
 
@@ -420,12 +433,6 @@ pub fn serve_ui(
         .push(("cache-control".to_owned(), "no-cache".to_owned()));
     resp.headers
         .push(("x-content-type-options".to_owned(), "nosniff".to_owned()));
-    if nodes_enabled {
-        resp.headers.push((
-            "content-security-policy".to_owned(),
-            CONTENT_SECURITY_POLICY.to_owned(),
-        ));
-    }
     resp
 }
 

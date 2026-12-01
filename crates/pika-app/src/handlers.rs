@@ -27,7 +27,7 @@ use crate::auth::{
     CanonicalPairStartReq, CanonicalPollOutcome, LoginRequest, OwnerPrincipal, PairingContinues,
     PkceTokenExchangeRequest, WorkerConfig, AUTHORIZE_CSP, SESSION_COOKIE_NAME,
 };
-use crate::durable_object::{
+use crate::maintenance::{
     record_search_hot_activity, request_search_busy_flush, IDLE_FLUSH_HOT_MS,
 };
 use crate::jobs::JobMessage;
@@ -897,6 +897,8 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         }
         if (path == "/api/v1/nodes"
             || path.starts_with("/api/v1/nodes/")
+            || path == "/api/v1/workspace"
+            || path.starts_with("/api/v1/workspace/")
             || path == "/api/v1/deck"
             || path.starts_with("/api/v1/deck/"))
             && !worker_cfg.nodes_enabled
@@ -3403,7 +3405,7 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Err(e) => map_hub_err(e),
             };
         }
-        ("POST", "/deck/project-keys") => {
+        ("POST", "/workspace/project-keys") | ("POST", "/deck/project-keys") => {
             let body: Value = match parse_json_body(req) {
                 Ok(v) => v,
                 Err(r) => return r,
@@ -3413,13 +3415,13 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Err(e) => map_hub_err(e),
             };
         }
-        ("GET", "/deck/projects") => {
+        ("GET", "/workspace/projects") | ("GET", "/deck/projects") => {
             return match http_deck_projects_list(meta) {
                 Ok(v) => HttpResponse::json(200, &v).with_no_store(),
                 Err(e) => map_hub_err(e),
             };
         }
-        ("POST", "/deck/projects") => {
+        ("POST", "/workspace/projects") | ("POST", "/deck/projects") => {
             let body: DeckProjectInput = match parse_json_body(req) {
                 Ok(v) => v,
                 Err(r) => return r,
@@ -3429,8 +3431,14 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Err(e) => map_hub_err(e),
             };
         }
-        ("PATCH", s) if s.starts_with("/deck/projects/") => {
-            let key = pct_decode(s.strip_prefix("/deck/projects/").unwrap_or(""));
+        ("PATCH", s)
+            if s.starts_with("/workspace/projects/") || s.starts_with("/deck/projects/") =>
+        {
+            let raw_key = s
+                .strip_prefix("/workspace/projects/")
+                .or_else(|| s.strip_prefix("/deck/projects/"))
+                .unwrap_or("");
+            let key = pct_decode(raw_key);
             let body: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(_) => return HttpResponse::err(400, "invalid"),
@@ -3440,8 +3448,14 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Err(e) => map_hub_err(e),
             };
         }
-        ("DELETE", s) if s.starts_with("/deck/projects/") => {
-            let key = pct_decode(s.strip_prefix("/deck/projects/").unwrap_or(""));
+        ("DELETE", s)
+            if s.starts_with("/workspace/projects/") || s.starts_with("/deck/projects/") =>
+        {
+            let raw_key = s
+                .strip_prefix("/workspace/projects/")
+                .or_else(|| s.strip_prefix("/deck/projects/"))
+                .unwrap_or("");
+            let key = pct_decode(raw_key);
             return match http_deck_project_delete(meta, &key) {
                 Ok(deleted) => {
                     HttpResponse::json(200, &json!({ "deleted": deleted })).with_no_store()

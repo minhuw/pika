@@ -15,6 +15,7 @@ flate2 = "1.1.10"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 hex = "0.4.3"
+pika-app = { path = "../pika-app" }
 pika-core = { path = "../pika-core" }
 regex = "1"
 rpassword = "7.5.4"

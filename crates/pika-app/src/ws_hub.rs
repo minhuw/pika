@@ -2085,7 +2085,7 @@ fn valid_node_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn deck_project_key(repository: Option<&str>, project: Option<&str>, node: &str) -> Option<String> {
+pub fn deck_project_key(repository: Option<&str>, project: Option<&str>, node: &str) -> Option<String> {
     if !valid_node_id(node) {
         return None;
     }
@@ -2097,7 +2097,7 @@ fn deck_project_key(repository: Option<&str>, project: Option<&str>, node: &str)
         .map(|p| format!("local:{p}@node:{node}"))
 }
 
-fn valid_deck_key(key: &str) -> bool {
+pub fn valid_deck_key(key: &str) -> bool {
     if let Some(url) = key.strip_prefix("repo:") {
         return normalize_repository(url).as_deref() == Some(url);
     }
@@ -4000,7 +4000,7 @@ pub struct DeckProjectInput {
 pub fn http_deck_projects_list<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
     meta.read(|tx| {
         let rows = tx.query(
-            "SELECT key, name, collapsed, updated_at FROM deck_projects ORDER BY key ASC LIMIT 500",
+            "SELECT key, name, collapsed, updated_at FROM deck_projects ORDER BY key ASC",
             &[],
         )?;
         let projects: Vec<Value> = rows

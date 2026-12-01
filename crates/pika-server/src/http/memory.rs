@@ -1,4 +1,4 @@
-//! Agent and owner memory routes (`GET /api/agent/v1/memory/search` via `pika_core::memory_search`).
+//! Agent and owner memory routes, delegating to `pika_app::memory`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -9,20 +9,21 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pika_core::CoreError;
-use pika_core::memory_search::{MemorySearchQuery, search_memory};
-use pika_core::traits::Meta;
-use serde::Serialize;
+use pika_app::memory::{
+    DreamCommitRequest, DreamLeaseRequest, DreamReleaseRequest, ForgetNoteRequest, MemoryError,
+    SaveNoteRequest, UsedNotesRequest, ViewMode, handle_acquire_dream_lease,
+    handle_commit_dream_lease, handle_forget_note, handle_list_batches, handle_list_revisions,
+    handle_owner_scope_notes, handle_owner_scopes, handle_release_dream_lease,
+    handle_renew_dream_lease, handle_revert_batch, handle_save_note, handle_search_memory,
+    handle_used_notes, handle_view_memory,
+};
+use pika_app::platform::{CryptoIdGen, SystemClock};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::AppState;
 use crate::http::auth::DeviceAuth;
-use crate::http::{RoutePath, blocking, error, internal_error};
-use crate::memory::dream::{self, DreamError};
-use crate::memory::{self, LIMIT_BYTES, LIMIT_LINES, MemoryError, Overfull};
-use crate::meta::SqliteDb;
-use crate::util::{format_iso_ms, now_ms};
+use crate::http::{RoutePath, blocking, internal_error};
 use crate::users::UserHandle;
 
 pub fn agent_routes() -> Router<AppState> {
@@ -48,60 +49,22 @@ pub fn owner_routes() -> Router<AppState> {
 }
 
 fn bad_request(message: impl std::fmt::Display) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_request", "message": message.to_string() }))).into_response()
-}
-
-fn memory_full(full: Overfull) -> Response {
     (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({
-            "error": "memory_full",
-            "budget": "per_scope",
-            "indexBytes": full.bytes,
-            "indexLines": full.lines,
-            "limitBytes": LIMIT_BYTES,
-            "limitLines": LIMIT_LINES,
-            "project": full.project,
-        })),
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "bad_request", "message": message.to_string() })),
     )
         .into_response()
 }
 
-fn conflict(body: Value) -> Response {
-    (StatusCode::CONFLICT, Json(body)).into_response()
-}
-
-fn respond<T: Serialize>(result: anyhow::Result<Result<T, MemoryError>>) -> Response {
+fn respond(result: anyhow::Result<Result<Value, MemoryError>>) -> Response {
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(MemoryError::BadRequest(message))) => bad_request(message),
-        Ok(Err(MemoryError::NotFound)) => error(StatusCode::NOT_FOUND, "not_found"),
-        Ok(Err(MemoryError::Conflict(note))) => conflict(json!({ "error": "revision_conflict", "note": note })),
-        Ok(Err(MemoryError::Full(full))) => memory_full(full),
-        Ok(Err(MemoryError::Internal(e))) => internal_error(format!("{e:#}")),
-        Err(e) => internal_error(format!("{e:#}")),
-    }
-}
-
-fn respond_dream<T: Serialize>(result: anyhow::Result<Result<T, DreamError>>) -> Response {
-    match result {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(DreamError::BadRequest(message))) => bad_request(message),
-        Ok(Err(DreamError::Busy { expires_at })) => {
-            conflict(json!({ "error": "dream_busy", "expiresAt": format_iso_ms(expires_at) }))
-        }
-        Ok(Err(DreamError::NotDue { reason, retry_at })) => {
-            conflict(json!({ "error": "dream_not_due", "reason": reason, "retryAt": retry_at.map(format_iso_ms) }))
-        }
-        Ok(Err(DreamError::LeaseLost)) => conflict(json!({ "error": "lease_lost" })),
-        Ok(Err(DreamError::Conflict { note, change })) => {
-            conflict(json!({ "error": "revision_conflict", "note": note, "change": change }))
-        }
-        Ok(Err(DreamError::Full(full))) => memory_full(full),
-        Ok(Err(DreamError::NotFound)) => error(StatusCode::NOT_FOUND, "not_found"),
-        Ok(Err(DreamError::AlreadyReverted)) => conflict(json!({ "error": "already_reverted" })),
-        Ok(Err(DreamError::RevertConflict(notes))) => conflict(json!({ "error": "revert_conflict", "notes": notes })),
-        Ok(Err(DreamError::Internal(e))) => internal_error(format!("{e:#}")),
+        Ok(Err(err)) if err.status >= 500 => internal_error(err.body.to_string()),
+        Ok(Err(err)) => (
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(err.body),
+        )
+            .into_response(),
         Err(e) => internal_error(format!("{e:#}")),
     }
 }
@@ -117,18 +80,20 @@ async fn view(
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
     let mode = match params.get("view").map(String::as_str) {
-        None | Some("") | Some("full") => memory::ViewMode::Full,
-        Some("index") => memory::ViewMode::Index,
+        None | Some("") | Some("full") => ViewMode::Full,
+        Some("index") => ViewMode::Index,
         Some(_) => return bad_request("view must be full or index"),
     };
     let meta = Arc::clone(&handle.meta);
     respond(
         blocking(move || {
-            meta.with_reader(|conn| {
-                let project = params.get("project").map(String::as_str);
-                let repository = params.get("repository").map(String::as_str);
-                Ok(memory::view(conn, &device, project, repository, mode))
-            })
+            Ok(handle_view_memory(
+                meta.as_ref(),
+                &device,
+                params.get("project").map(String::as_str),
+                params.get("repository").map(String::as_str),
+                mode,
+            ))
         })
         .await,
     )
@@ -147,28 +112,22 @@ async fn search(
         },
     };
     let meta = Arc::clone(&handle.meta);
-    let res = blocking(move || {
-        let q = MemorySearchQuery {
-            q: params.get("q").map(String::as_str).unwrap_or(""),
-            project: params.get("project").map(String::as_str),
-            repository: params.get("repository").map(String::as_str),
-            scope: params.get("scope").map(String::as_str),
-            category: params.get("category").map(String::as_str),
-            tier: params.get("tier").map(String::as_str),
-            limit,
-        };
-        meta.read(|r| Ok(search_memory(r, &device, &q)?))
-    })
-    .await;
-    match res {
-        Ok(view) => Json(view).into_response(),
-        Err(e) => match e.downcast::<CoreError>() {
-            Ok(CoreError::BadRequest(msg)) => bad_request(msg),
-            Ok(CoreError::NotFound(_)) => error(StatusCode::NOT_FOUND, "not_found"),
-            Ok(other) => internal_error(format!("{other}")),
-            Err(other) => internal_error(format!("{other:#}")),
-        },
-    }
+    respond(
+        blocking(move || {
+            Ok(handle_search_memory(
+                meta.as_ref(),
+                &device,
+                params.get("q").map(String::as_str).unwrap_or(""),
+                params.get("scope").map(String::as_str),
+                params.get("category").map(String::as_str),
+                params.get("tier").map(String::as_str),
+                params.get("repository").map(String::as_str),
+                params.get("project").map(String::as_str),
+                limit,
+            ))
+        })
+        .await,
+    )
 }
 
 async fn save(
@@ -176,12 +135,24 @@ async fn save(
     DeviceAuth { device, .. }: DeviceAuth,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request: memory::Save = match parse(body) {
+    let request: SaveNoteRequest = match parse(body) {
         Ok(request) => request,
         Err(response) => return *response,
     };
     let meta = Arc::clone(&handle.meta);
-    respond(blocking(move || Ok(meta.write_sql(|tx| memory::save(tx, &device, request)))).await)
+    respond(
+        blocking(move || {
+            Ok(handle_save_note(
+                meta.as_ref(),
+                &SystemClock,
+                &CryptoIdGen,
+                &device,
+                "agent",
+                request,
+            ))
+        })
+        .await,
+    )
 }
 
 async fn forget(
@@ -190,12 +161,23 @@ async fn forget(
     RoutePath(id): RoutePath<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request: memory::Forget = match parse(body) {
+    let request: ForgetNoteRequest = match parse(body) {
         Ok(request) => request,
         Err(response) => return *response,
     };
     let meta = Arc::clone(&handle.meta);
-    respond(blocking(move || Ok(meta.write_sql(|tx| memory::forget(tx, &device, &id, request)))).await)
+    respond(
+        blocking(move || {
+            Ok(handle_forget_note(
+                meta.as_ref(),
+                &SystemClock,
+                &device,
+                &id,
+                request,
+            ))
+        })
+        .await,
+    )
 }
 
 async fn used(
@@ -203,12 +185,22 @@ async fn used(
     DeviceAuth { device, .. }: DeviceAuth,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request: memory::Used = match parse(body) {
+    let request: UsedNotesRequest = match parse(body) {
         Ok(request) => request,
         Err(response) => return *response,
     };
     let meta = Arc::clone(&handle.meta);
-    respond(blocking(move || Ok(meta.write_sql(|tx| memory::used(tx, &device, request)))).await)
+    respond(
+        blocking(move || {
+            Ok(handle_used_notes(
+                meta.as_ref(),
+                &SystemClock,
+                &device,
+                request,
+            ))
+        })
+        .await,
+    )
 }
 
 async fn dream_lease(
@@ -216,13 +208,22 @@ async fn dream_lease(
     DeviceAuth { device, .. }: DeviceAuth,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request: dream::LeaseRequest = match parse(body) {
+    let request: DreamLeaseRequest = match parse(body) {
         Ok(request) => request,
         Err(response) => return *response,
     };
     let meta = Arc::clone(&handle.meta);
-    respond_dream(
-        blocking(move || Ok(meta.write_sql(|tx| dream::lease(tx, &device, request, now_ms())))).await,
+    respond(
+        blocking(move || {
+            Ok(handle_acquire_dream_lease(
+                meta.as_ref(),
+                &SystemClock,
+                &CryptoIdGen,
+                &device,
+                request,
+            ))
+        })
+        .await,
     )
 }
 
@@ -232,9 +233,14 @@ async fn dream_renew(
     RoutePath(id): RoutePath<String>,
 ) -> Response {
     let meta = Arc::clone(&handle.meta);
-    respond_dream(
+    respond(
         blocking(move || {
-            Ok(meta.write_sql(|tx| dream::renew(tx, &device, &id, now_ms()).map(|lease| json!({ "lease": lease }))))
+            Ok(handle_renew_dream_lease(
+                meta.as_ref(),
+                &SystemClock,
+                &device,
+                &id,
+            ))
         })
         .await,
     )
@@ -246,13 +252,23 @@ async fn dream_commit(
     RoutePath(id): RoutePath<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request: dream::Commit = match parse(body) {
+    let request: DreamCommitRequest = match parse(body) {
         Ok(request) => request,
         Err(response) => return *response,
     };
     let meta = Arc::clone(&handle.meta);
-    respond_dream(
-        blocking(move || Ok(meta.write_sql(|tx| dream::commit(tx, &device, &id, request, now_ms())))).await,
+    respond(
+        blocking(move || {
+            Ok(handle_commit_dream_lease(
+                meta.as_ref(),
+                &SystemClock,
+                &CryptoIdGen,
+                &device,
+                &id,
+                request,
+            ))
+        })
+        .await,
     )
 }
 
@@ -262,14 +278,20 @@ async fn dream_release(
     RoutePath(id): RoutePath<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let request: dream::Release = match parse(body) {
+    let request: DreamReleaseRequest = match parse(body) {
         Ok(request) => request,
         Err(response) => return *response,
     };
     let meta = Arc::clone(&handle.meta);
-    respond_dream(
+    respond(
         blocking(move || {
-            Ok(meta.write_sql(|tx| dream::release(tx, &device, &id, request, now_ms()).map(|lease| json!({ "lease": lease }))))
+            Ok(handle_release_dream_lease(
+                meta.as_ref(),
+                &SystemClock,
+                &device,
+                &id,
+                request,
+            ))
         })
         .await,
     )
@@ -277,7 +299,7 @@ async fn dream_release(
 
 async fn scopes(Extension(handle): Extension<Arc<UserHandle>>) -> Response {
     let meta = Arc::clone(&handle.meta);
-    respond(blocking(move || meta.with_reader(|conn| Ok(Ok(json!({ "scopes": memory::scopes(conn)? }))))).await)
+    respond(blocking(move || Ok(handle_owner_scopes(meta.as_ref()))).await)
 }
 
 async fn scope_notes(
@@ -288,16 +310,7 @@ async fn scope_notes(
         return bad_request("scope is required");
     };
     let meta = Arc::clone(&handle.meta);
-    respond(
-        blocking(move || {
-            meta.with_reader(|conn| {
-                Ok(memory::scope_notes(conn, &key)?
-                    .map(|notes| json!({ "notes": notes }))
-                    .ok_or(MemoryError::NotFound))
-            })
-        })
-        .await,
-    )
+    respond(blocking(move || Ok(handle_owner_scope_notes(meta.as_ref(), &key))).await)
 }
 
 async fn revisions(
@@ -305,16 +318,7 @@ async fn revisions(
     RoutePath(id): RoutePath<String>,
 ) -> Response {
     let meta = Arc::clone(&handle.meta);
-    respond(
-        blocking(move || {
-            meta.with_reader(|conn| {
-                Ok(memory::revisions(conn, &id)?
-                    .map(|revisions| json!({ "revisions": revisions }))
-                    .ok_or(MemoryError::NotFound))
-            })
-        })
-        .await,
-    )
+    respond(blocking(move || Ok(handle_list_revisions(meta.as_ref(), &id))).await)
 }
 
 async fn batches(
@@ -325,16 +329,7 @@ async fn batches(
         return bad_request("scope is required");
     };
     let meta = Arc::clone(&handle.meta);
-    respond_dream(
-        blocking(move || {
-            meta.with_reader(|conn| {
-                Ok(dream::batches(conn, &key)?
-                    .map(|batches| json!({ "batches": batches }))
-                    .ok_or(DreamError::NotFound))
-            })
-        })
-        .await,
-    )
+    respond(blocking(move || Ok(handle_list_batches(meta.as_ref(), &key))).await)
 }
 
 async fn revert(
@@ -343,10 +338,5 @@ async fn revert(
     Json(_): Json<Value>,
 ) -> Response {
     let meta = Arc::clone(&handle.meta);
-    respond_dream(
-        blocking(move || {
-            Ok(meta.write_sql(|tx| dream::revert(tx, &id, now_ms()).map(|batch| json!({ "batch": batch }))))
-        })
-        .await,
-    )
+    respond(blocking(move || Ok(handle_revert_batch(meta.as_ref(), &SystemClock, &id))).await)
 }

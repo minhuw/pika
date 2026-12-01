@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pika-core", "crates/pika-server"]
+members = ["crates/pika-core", "crates/pika-app", "crates/pika-server"]
 resolver = "3"
 
 # Password hashing is far too slow unoptimized; tests log in many times.
