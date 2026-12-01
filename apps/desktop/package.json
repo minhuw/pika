@@ -12,7 +12,9 @@
 		"typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.test.json --noEmit",
 		"test": "vitest run",
 		"test:e2e": "playwright test",
-		"pack:local": "pnpm run build && electron-builder --dir -c electron-builder.yml"
+		"pack:local": "pnpm run build && electron-builder --dir -c electron-builder.yml",
+		"pack:mac:signed": "pnpm run build && node scripts/build-mac.mjs --mode dir",
+		"dist:mac": "pnpm run build && node scripts/build-mac.mjs --mode dist"
 	},
 	"dependencies": {
 		"@pika/protocol": "workspace:*",

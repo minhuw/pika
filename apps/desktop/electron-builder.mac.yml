@@ -1,0 +1,35 @@
+# Signed macOS Developer ID build configuration for electron-builder v26.
+# Keep apps/desktop/electron-builder.yml strictly unsigned for local dev and Playwright E2E.
+# Invoked via scripts/build-mac.mjs (pack:mac:signed and dist:mac).
+appId: dev.pika.desktop
+productName: pika
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**/*
+  - build/icon.png
+  - package.json
+asar: true
+afterPack: scripts/after-pack.mjs
+forceCodeSigning: true
+mac:
+  category: public.app-category.developer-tools
+  # identity is intentionally omitted so electron-builder auto-discovers a valid
+  # "Developer ID Application" certificate from the Keychain (or honors CSC_NAME / CSC_LINK).
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  strictVerify: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  # Disabled by default in YAML; scripts/build-mac.mjs explicitly sets
+  # -c.mac.notarize=true|false based on mode, CLI flags, and notarization env vars.
+  notarize: false
+  target:
+    - dmg
+    - zip
+dmg:
+  # electron-builder notarizes and staples the .app before packaging the .dmg;
+  # signing the outer DMG is unnecessary and discouraged by electron-builder v26.
+  sign: false
+npmRebuild: false
