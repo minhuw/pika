@@ -25,7 +25,7 @@ import type { TerminalHandle } from "./panes/slot-contract";
 import { UploadCancelled, uploadFiles, uploadName, type UploadItem, type UploadProgress } from "./upload";
 import { applyWidths } from "./widths";
 
-/** Workspace's ground and ink (`deck/tokens.ts`), so the terminal reads as part of the page in either theme. */
+/** Workspace's ground and ink (`styles.css`), so the terminal reads as part of the page in either theme. */
 const THEMES: Record<Theme, ITheme> = {
 	light: { background: WORKSPACE_TOKENS.light.ground, foreground: WORKSPACE_TOKENS.light.ink, cursor: WORKSPACE_TOKENS.light.ink, cursorAccent: WORKSPACE_TOKENS.light.ground, selectionBackground: blend(WORKSPACE_TOKENS.light.accent, WORKSPACE_TOKENS.light.ground, 0.2) },
 	dark: { background: WORKSPACE_TOKENS.dark.ground, foreground: WORKSPACE_TOKENS.dark.ink, cursor: WORKSPACE_TOKENS.dark.ink, cursorAccent: WORKSPACE_TOKENS.dark.ground, selectionBackground: blend(WORKSPACE_TOKENS.dark.accent, WORKSPACE_TOKENS.dark.ground, 0.3) },

@@ -4,7 +4,7 @@ import { Icon, type IconName } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
 import { TicketBadge } from "../components/Ticket";
 import { cx } from "../components/ui";
-import { copyText } from "../lib/clipboard";
+import { useCopyFeedback } from "../lib/clipboard";
 import { linkTicket } from "../lib/tickets";
 import { deviceLabel } from "../lib/devices";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
@@ -27,22 +27,14 @@ function Chip({ icon, children, title, className }: { icon: IconName; children: 
 }
 
 function CopyPath({ path }: { path: string }) {
-	const [copied, setCopied] = useState(false);
-	const copy = async () => {
-		if (await copyText(path)) {
-			setCopied(true);
-			setTimeout(() => setCopied(false), 1500);
-		} else {
-			setCopied(false);
-		}
-	};
+	const { copied, copy } = useCopyFeedback();
 	return (
 		<span className="group inline-flex h-6 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-[12.5px] text-muted hover:bg-hover" title={path} data-cwd="">
 			<Icon name="terminal" size={13} className="shrink-0 opacity-80" />
 			<span className="mono truncate text-[12px] text-ink/80">{middleTruncate(path, 44)}</span>
 			<button
 				type="button"
-				onClick={() => void copy()}
+				onClick={() => void copy(path)}
 				className="shrink-0 rounded-sm text-muted opacity-0 group-hover:opacity-100 hover:text-ink focus-visible:opacity-100"
 				aria-label="Copy the working directory"
 			>

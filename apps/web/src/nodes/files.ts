@@ -1,6 +1,13 @@
 import type { NodeChannel } from "./channel";
 import { fromBase64Url, LIMITS, type NodeEvent, type Requests, type RequestType, type Results } from "./contract";
 
+/** `~` and `~/…` on the node, under its home; an absolute path as it is; anything else is undefined. */
+export function expandHome(path: string, home: string): string | undefined {
+	if (path === "~") return home;
+	if (path.startsWith("~/")) return `${home === "/" ? "" : home}/${path.slice(2)}`;
+	return path.startsWith("/") ? path : undefined;
+}
+
 export type ChangeKind = "change" | "rename" | "gone";
 
 interface WatchEntry {

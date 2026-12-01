@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type Key
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { cx } from "../components/ui";
 import { useApi } from "../lib/api";
-import { storageKey } from "../lib/storage";
+import { readLocal, writeLocal } from "../lib/storage";
 import { dataId } from "../lib/dataId";
 import { useMediaQuery } from "../lib/hooks";
 import { isTypingTarget } from "../lib/keyboard";
@@ -43,12 +43,8 @@ const SPLIT_DEFAULT = 56;
 const REDUCED_STEP_MS = 650;
 
 function storedTab(): InspectorTab {
-	try {
-		const value = localStorage.getItem(storageKey(TAB_KEY));
-		return value === "input" || value === "output" || value === "context" || value === "raw" ? value : "rendered";
-	} catch {
-		return "rendered";
-	}
+	const value = readLocal(TAB_KEY);
+	return value === "input" || value === "output" || value === "context" || value === "raw" ? value : "rendered";
 }
 
 function clampSplit(value: number): number {
@@ -56,14 +52,10 @@ function clampSplit(value: number): number {
 }
 
 function storedSplit(): number {
-	try {
-		const raw = localStorage.getItem(storageKey(SPLIT_KEY));
-		if (!raw) return SPLIT_DEFAULT;
-		const parsed = Number(raw);
-		return Number.isFinite(parsed) ? clampSplit(parsed) : SPLIT_DEFAULT;
-	} catch {
-		return SPLIT_DEFAULT;
-	}
+	const raw = readLocal(SPLIT_KEY);
+	if (!raw) return SPLIT_DEFAULT;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) ? clampSplit(parsed) : SPLIT_DEFAULT;
 }
 
 /** Below this viewport width the inspector is a slide-over. */
@@ -199,11 +191,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 
 	const setTab = useCallback((next: InspectorTab) => {
 		setTabState(next);
-		try {
-			localStorage.setItem(storageKey(TAB_KEY), next);
-		} catch {
-			// Not remembered without storage.
-		}
+		writeLocal(TAB_KEY, next);
 	}, []);
 
 	// Records that arrived with this trace, for the ledger's fade-in; expanding or filtering reveals no new records.
@@ -672,11 +660,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 	const setLedgerShare = useCallback((next: number) => {
 		const clamped = clampSplit(next);
 		setLedgerShareState(clamped);
-		try {
-			localStorage.setItem(storageKey(SPLIT_KEY), String(Math.round(clamped * 10) / 10));
-		} catch {
-			// Not remembered without storage.
-		}
+		writeLocal(SPLIT_KEY, String(Math.round(clamped * 10) / 10));
 	}, []);
 
 	const onSplitterPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {

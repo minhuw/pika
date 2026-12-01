@@ -1,6 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useId, useMemo, type ReactNode, type RefObject } from "react";
 import { Link } from "react-router";
-import { copyText } from "../../lib/clipboard";
+import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, formatRelative, plural } from "../../lib/format";
 import { formatBytes, messageShape, plainLine, previewSource, sessionLabel, shortId } from "../../lib/relay";
 import { Icon } from "../icons";
@@ -42,11 +42,7 @@ function MessageRecord({
 }) {
 	const bodyId = useId();
 	const readLabelId = useId();
-	const [copied, setCopied] = useState(false);
-	const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	useEffect(() => () => {
-		if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-	}, []);
+	const { copied, copy } = useCopyFeedback(1_600);
 	const shape = useMemo(() => messageShape(message.text), [message.text]);
 	const whole = !shape.long || (!readerMode && expanded);
 	const where = senderWhere(message.from);
@@ -55,14 +51,7 @@ function MessageRecord({
 	const readLabel = readerMode ? (selected ? "Close reader" : "Read in full") : expanded ? "Show less" : "Show all";
 
 	const handleCopy = () => {
-		void copyText(message.text)
-			.then((ok) => {
-				if (!ok) return;
-				setCopied(true);
-				if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-				copyTimerRef.current = setTimeout(() => setCopied(false), 1_600);
-			})
-			.catch(() => {});
+		void copy(message.text);
 	};
 
 	return (

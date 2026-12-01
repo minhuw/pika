@@ -22,22 +22,6 @@ export interface DesktopNotificationPayload {
 	route: string;
 }
 
-export interface WebSocketLike {
-	readonly readyState: number;
-	readonly CONNECTING?: number;
-	readonly OPEN?: number;
-	readonly CLOSING?: number;
-	readonly CLOSED?: number;
-	send(text: string): void;
-	close(code?: number, reason?: string): void;
-	addEventListener?: (type: string, listener: (event: unknown) => void) => void;
-	removeEventListener?: (type: string, listener: (event: unknown) => void) => void;
-	onopen: ((event: Event) => void) | null;
-	onmessage: ((event: MessageEvent) => void) | null;
-	onclose: ((event: CloseEvent) => void) | null;
-	onerror: ((event: Event) => void) | null;
-}
-
 export type WsBridgeEvent =
 	| { id: string; kind: "open" }
 	| { id: string; kind: "message"; data: string }

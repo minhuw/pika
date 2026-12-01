@@ -1,17 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { storageKey } from "./storage";
+import { readLocal, writeLocal } from "./storage";
 
 export type Theme = "light" | "dark";
 
 export const THEME_STORAGE_KEY = "pika-theme";
 
 function storedTheme(): Theme | null {
-	try {
-		const value = localStorage.getItem(storageKey(THEME_STORAGE_KEY));
-		return value === "light" || value === "dark" ? value : null;
-	} catch {
-		return null;
-	}
+	const value = readLocal(THEME_STORAGE_KEY);
+	return value === "light" || value === "dark" ? value : null;
 }
 
 function systemTheme(): Theme {
@@ -44,11 +40,7 @@ export function useTheme(): { theme: Theme; toggle: () => void } {
 	const toggle = useCallback(() => {
 		setTheme((current) => {
 			const next: Theme = current === "dark" ? "light" : "dark";
-			try {
-				localStorage.setItem(storageKey(THEME_STORAGE_KEY), next);
-			} catch {
-				// Storage can be unavailable in private windows; the toggle still applies.
-			}
+			writeLocal(THEME_STORAGE_KEY, next);
 			return next;
 		});
 	}, []);

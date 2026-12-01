@@ -16,7 +16,7 @@ import {
 	shortUserAgent,
 } from "../lib/devices";
 import { formatDateTime, formatRelative } from "../lib/format";
-import { copyText } from "../lib/clipboard";
+import { useCopyFeedback } from "../lib/clipboard";
 import { LAYOUT_GUARD_MS, useNow, useSettling } from "../lib/hooks";
 import type { BrowserSession, Device, Pairing } from "../lib/types";
 
@@ -495,12 +495,7 @@ export const DEVICE_ID_SHOWN = 8;
 
 /** A device's id, shortened to its first characters, with the whole id in its title and a button that copies it. */
 function DeviceId({ id, name }: { id: string; name: string }) {
-	const [copied, setCopied] = useState(false);
-	useEffect(() => {
-		if (!copied) return;
-		const timer = setTimeout(() => setCopied(false), 1_500);
-		return () => clearTimeout(timer);
-	}, [copied]);
+	const { copied, copy } = useCopyFeedback();
 	const short = [...id].length > DEVICE_ID_SHOWN ? `${[...id].slice(0, DEVICE_ID_SHOWN).join("")}…` : id;
 	return (
 		<span className="flex items-center gap-1 text-[11.5px] text-muted">
@@ -509,7 +504,7 @@ function DeviceId({ id, name }: { id: string; name: string }) {
 			</span>
 			<button
 				type="button"
-				onClick={() => void copyText(id).then(setCopied)}
+				onClick={() => void copy(id)}
 				title={copied ? "Copied" : "Copy id"}
 				aria-label={copied ? `Copied the id of ${name}` : `Copy the id of ${name}`}
 				className="rounded-sm p-0.5 text-muted opacity-60 hover:bg-hover hover:opacity-100 focus-visible:opacity-100"

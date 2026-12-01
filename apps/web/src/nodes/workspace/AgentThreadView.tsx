@@ -3,7 +3,7 @@ import { Icon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { classifyImageContent } from "../../lib/safe-image";
-import { agentLabel, homePath, type AgentEventRecord, type AgentThreadState } from "../client";
+import { agentLabel, homePath, parsePendingAgentUIRequest, type AgentEventRecord, type AgentThreadState } from "../client";
 import {
 	LIMITS,
 	sanitize,
@@ -78,53 +78,6 @@ function extractTextFromContent(content: unknown): { text: string; thinking: str
 		}
 	}
 	return { text: textParts.join(""), thinking: thinkingParts.join("\n"), images };
-}
-
-function parseUiRequestFromEvent(event: Record<string, unknown>, seq: number): PendingAgentUIRequest | undefined {
-	const id = typeof event.id === "string" ? event.id : undefined;
-	const method = typeof event.method === "string" ? event.method : undefined;
-	if (!id || !method) return undefined;
-	const title = sanitize(typeof event.title === "string" ? event.title : "");
-	const timeout = typeof event.timeout === "number" ? event.timeout : undefined;
-	switch (method) {
-		case "confirm":
-			return {
-				id,
-				method: "confirm",
-				title,
-				message: sanitize(typeof event.message === "string" ? event.message : ""),
-				...(timeout !== undefined ? { timeout } : {}),
-				createdAt: seq,
-			};
-		case "select":
-			return {
-				id,
-				method: "select",
-				title,
-				options: Array.isArray(event.options) ? event.options.filter((opt): opt is string => typeof opt === "string").map((opt) => sanitize(opt)) : [],
-				...(timeout !== undefined ? { timeout } : {}),
-				createdAt: seq,
-			};
-		case "input":
-			return {
-				id,
-				method: "input",
-				title,
-				...(typeof event.placeholder === "string" ? { placeholder: sanitize(event.placeholder) } : {}),
-				...(timeout !== undefined ? { timeout } : {}),
-				createdAt: seq,
-			};
-		case "editor":
-			return {
-				id,
-				method: "editor",
-				title,
-				...(typeof event.prefill === "string" ? { prefill: sanitize(event.prefill) } : {}),
-				createdAt: seq,
-			};
-		default:
-			return undefined;
-	}
 }
 
 export function parseAgentEvents(events: readonly AgentEventRecord[]): ParsedThread {
@@ -318,7 +271,7 @@ export function parseAgentEvents(events: readonly AgentEventRecord[]): ParsedThr
 			continue;
 		}
 		if (type === "extension_ui_request") {
-			const parsed = parseUiRequestFromEvent(event, seq);
+			const parsed = parsePendingAgentUIRequest(event, seq);
 			if (parsed) {
 				pendingFromEvents.set(parsed.id, parsed);
 			} else if (event.method === "notify" && typeof event.message === "string") {

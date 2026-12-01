@@ -11,7 +11,7 @@ import { bareModelOf } from "../lib/model";
 import { cx, EmptyState, ErrorState, Page, PageTitle, Pill, Skeleton } from "../components/ui";
 import { ApiError, useApi, type SessionFilters } from "../lib/api";
 import { deviceLabel, deviceOptions } from "../lib/devices";
-import { Tag } from "../components/Tag";
+import { Badge } from "../components/ui-shadcn/badge";
 import { TicketBadge } from "../components/Ticket";
 import { linkTicket } from "../lib/tickets";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
@@ -174,25 +174,28 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					<TicketBadge ticket={linkTicket(session.link)} />
 					{orphan && (
 						<span className="flex shrink-0" data-parent-missing="">
-							<Tag color="yellow" icon="alert" title="pika has no record of the session that started this one: it was not uploaded, or not yet">
-								parent not recorded
-							</Tag>
+							<Badge variant="yellow" className="max-w-[240px] shrink-0" title="pika has no record of the session that started this one: it was not uploaded, or not yet">
+								<Icon name="alert" size={11} className="shrink-0 opacity-75" />
+								<span className="truncate">parent not recorded</span>
+							</Badge>
 						</span>
 					)}
 					{herder?.task && (
-						<Tag icon="tag" title="Herder task">
-							{herder.task}
-						</Tag>
+						<Badge className="max-w-[240px] shrink-0" title="Herder task">
+							<Icon name="tag" size={11} className="shrink-0 opacity-75" />
+							<span className="truncate">{herder.task}</span>
+						</Badge>
 					)}
 					{herder && herder.attempt > 1 && (
-						<Tag color="yellow" title="Herder ran this step again after an earlier attempt">
-							attempt {herder.attempt}
-						</Tag>
+						<Badge variant="yellow" className="max-w-[240px] shrink-0" title="Herder ran this step again after an earlier attempt">
+							<span className="truncate">attempt {herder.attempt}</span>
+						</Badge>
 					)}
 					{session.link?.workflowId && (
-						<Tag icon="branch" title={`Workflow ${session.link.workflowId}`}>
-							workflow
-						</Tag>
+						<Badge className="max-w-[240px] shrink-0" title={`Workflow ${session.link.workflowId}`}>
+							<Icon name="branch" size={11} className="shrink-0 opacity-75" />
+							<span className="truncate">workflow</span>
+						</Badge>
 					)}
 				</span>
 				<span className={cx("flex min-w-0 items-center gap-x-2.5 text-[12px] text-muted", tree && "pl-6")}>

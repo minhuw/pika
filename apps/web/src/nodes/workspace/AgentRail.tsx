@@ -525,23 +525,14 @@ export function AgentRail(props: AgentRailProps) {
 
 	// The rail's keys (`rail.*` in keys.ts), on the row with focus.
 	const focusedRow = () => (document.activeElement instanceof HTMLElement ? document.activeElement.closest<HTMLElement>("[data-sidebar-row]") : null);
-	const latest = useRef({ props, prefs, renaming });
-	latest.current = { props, prefs, renaming };
-	useEffect(() => {
-		const commands = props.commands?.current;
-		if (!commands) return;
-		const focusFilter = () => {
-			filterField.current?.focus();
-			filterField.current?.select();
-		};
-		commands["rail.filter"] = focusFilter;
-		commands["rail.find"] = focusFilter;
-		commands["rail.rename"] = () => {
+	const railActions = useRef({ rename: (): boolean | void => false, remove: (): boolean | void => false });
+	railActions.current = {
+		rename: () => {
 			const row = focusedRow();
 			const id = row?.dataset.sidebarRow;
 			if (!row || !id || !ops) return false;
 			if (row.hasAttribute("data-agent-row")) {
-				const node = latest.current.props.agents.get(id)?.node.info.id;
+				const node = props.agents.get(id)?.node.info.id;
 				if (!node || !can(node, "term.rename") || !connected(node)) return false;
 				setRenaming(id);
 				return;
@@ -553,8 +544,8 @@ export function AgentRail(props: AgentRailProps) {
 				if (!project || (!project.serverKey && (project.checkouts.length !== 1 || !canCheckouts(parsed.node)))) return false;
 			} else if (!findCheckout(parsed.node, parsed.rest) || !canCheckouts(parsed.node)) return false;
 			setRenaming(id);
-		};
-		commands["rail.remove"] = () => {
+		},
+		remove: () => {
 			const parsed = parseRow(focusedRow()?.dataset.sidebarRow ?? "");
 			if (!ops || !parsed || !canCheckouts(parsed.node) || !connected(parsed.node)) return false;
 			if (parsed.kind === "project") {
@@ -570,11 +561,23 @@ export function AgentRail(props: AgentRailProps) {
 				if (!info?.worktree.linked) return false;
 				ops.removeWorktree(parsed.node, info.checkout.checkout, info.worktree);
 			}
+		},
+	};
+	useEffect(() => {
+		const commands = props.commands?.current;
+		if (!commands) return;
+		const focusFilter = () => {
+			filterField.current?.focus();
+			filterField.current?.select();
 		};
+		commands["rail.filter"] = focusFilter;
+		commands["rail.find"] = focusFilter;
+		commands["rail.rename"] = () => railActions.current.rename();
+		commands["rail.remove"] = () => railActions.current.remove();
 		return () => {
 			for (const action of ["rail.filter", "rail.find", "rail.rename", "rail.remove"] as const) delete commands[action];
 		};
-	});
+	}, [props.commands]);
 
 	const viewProps = {
 		...props,
@@ -775,15 +778,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 						)}
 						{...tip(`${view.info.name}: ${NODE_STATE_LABELS[state]}${view.info.host ? ` (${view.info.host})` : ""}`)}
 						onClick={() => onNode(view.info.id)}
-						onContextMenu={(event) => {
-							event.preventDefault();
-							onNodeMenu(view.info.id, menuAtPointer(event), false);
-						}}
-						onKeyDown={(event) => {
-							if (!isMenuKey(event)) return;
-							event.preventDefault();
-							onNodeMenu(view.info.id, menuBelow(event.currentTarget), false);
-						}}
+						{...menuEvents((at) => onNodeMenu(view.info.id, at, false))}
 						data-node={view.info.id}
 						data-node-state={state}
 					>
@@ -1295,15 +1290,7 @@ function AgentRow({
 				)}
 				{...tip(homePath(cwd, home))}
 				onClick={() => onAgent(key)}
-				onContextMenu={(event) => {
-					event.preventDefault();
-					onRowMenu(key, menuAtPointer(event));
-				}}
-				onKeyDown={(event) => {
-					if (!isMenuKey(event)) return;
-					event.preventDefault();
-					onRowMenu(key, menuBelow(event.currentTarget));
-				}}
+				{...menuEvents((at) => onRowMenu(key, at))}
 				data-sidebar-row={key}
 				data-sidebar-parent={parent}
 				data-agent-row={rowId}

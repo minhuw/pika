@@ -8,7 +8,7 @@ import {
 import { PkcePairingController, probeServerAuthMode, revokeSelfToken } from "./auth";
 import type { MacOsIntegration } from "./macos";
 import type { WebSocketBridge } from "./network";
-import { parseServerUrl, resolveSafeUpdateOrigin, safeOpenExternal } from "./security";
+import { formatServerUrl, openExternalWithEnv, parseServerUrl, resolveSafeUpdateOrigin } from "./security";
 import type { TokenStore } from "./tokenStore";
 
 export class DesktopStateController {
@@ -27,28 +27,36 @@ export class DesktopStateController {
 		private readonly getMainWindow: () => BrowserWindow | null,
 	) {}
 
+	private async probeAuthMode(origin: string, basePath: string, gen: number): Promise<boolean> {
+		let stale = false;
+		const probePromise = (async () => {
+			const mode = await probeServerAuthMode(origin, basePath);
+			if (this.configGeneration !== gen) {
+				stale = true;
+				return;
+			}
+			this.authModeNone = mode === "none";
+			if (this.authModeNone) {
+				this.pairing.cancel();
+			}
+		})();
+		this.pendingProbe = { gen, promise: probePromise };
+		try {
+			await probePromise;
+		} finally {
+			if (this.pendingProbe?.gen === gen) {
+				this.pendingProbe = null;
+			}
+		}
+		return !stale && this.configGeneration === gen;
+	}
+
 	async initializeAuthState(): Promise<void> {
 		this.tokenStore.load();
 		const gen = ++this.configGeneration;
 		const serverCfg = this.tokenStore.getServerConfig();
 		if (serverCfg.origin && !this.tokenStore.hasToken()) {
-			const probePromise = (async () => {
-				const mode = await probeServerAuthMode(serverCfg.origin, serverCfg.basePath);
-				if (this.configGeneration === gen) {
-					this.authModeNone = mode === "none";
-					if (this.authModeNone) {
-						this.pairing.cancel();
-					}
-				}
-			})();
-			this.pendingProbe = { gen, promise: probePromise };
-			try {
-				await probePromise;
-			} finally {
-				if (this.pendingProbe?.gen === gen) {
-					this.pendingProbe = null;
-				}
-			}
+			await this.probeAuthMode(serverCfg.origin, serverCfg.basePath, gen);
 		} else {
 			this.pendingProbe = null;
 			this.authModeNone = false;
@@ -115,27 +123,7 @@ export class DesktopStateController {
 			parsed.origin,
 		);
 		if (!this.tokenStore.hasToken()) {
-			let stale = false;
-			const probePromise = (async () => {
-				const mode = await probeServerAuthMode(parsed.origin, parsed.basePath);
-				if (this.configGeneration !== gen) {
-					stale = true;
-					return;
-				}
-				this.authModeNone = mode === "none";
-				if (this.authModeNone) {
-					this.pairing.cancel();
-				}
-			})();
-			this.pendingProbe = { gen, promise: probePromise };
-			try {
-				await probePromise;
-			} finally {
-				if (this.pendingProbe?.gen === gen) {
-					this.pendingProbe = null;
-				}
-			}
-			if (stale || this.configGeneration !== gen) {
+			if (!(await this.probeAuthMode(parsed.origin, parsed.basePath, gen))) {
 				return { ok: true, config: this.getConfig() };
 			}
 		} else {
@@ -213,7 +201,7 @@ export class DesktopStateController {
 		const pairingGen = ++this.pairingGeneration;
 		const targetOrigin = server.origin;
 		const targetBasePath = server.basePath;
-		const targetServerUrl = targetBasePath === "/" ? targetOrigin : `${targetOrigin}${targetBasePath}`;
+		const targetServerUrl = formatServerUrl(targetOrigin, targetBasePath);
 
 		const outcome = await this.pairing.startPairing({
 			origin: targetOrigin,
@@ -283,11 +271,7 @@ export class DesktopStateController {
 		});
 		ipcMain.handle(IPC_CHANNELS.signOut, () => this.signOut());
 		ipcMain.handle(IPC_CHANNELS.openExternal, async (_event, url: string) => {
-			await safeOpenExternal(url, {
-				openExternal: (target) => shell.openExternal(target),
-				logPath: process.env.PIKA_DESKTOP_TEST_OPEN_EXTERNAL_LOG,
-				disableOpenExternal: process.env.PIKA_DESKTOP_DISABLE_OPEN_EXTERNAL === "1",
-			});
+			await openExternalWithEnv(url, (target) => shell.openExternal(target));
 		});
 
 		ipcMain.on(IPC_CHANNELS.setBadgeCount, (_event, count: number) => {

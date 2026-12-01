@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { normalizeBasePath, parseServerUrl } from "./security";
+import { formatServerUrl, normalizeBasePath, parseServerUrl } from "./security";
 
 export interface SafeStorageAdapter {
 	isEncryptionAvailable(): boolean;
@@ -68,10 +68,7 @@ export class TokenStore {
 	}
 
 	getServerUrl(): string {
-		if (!this.serverConfig.origin) return "";
-		return this.serverConfig.basePath === "/"
-			? this.serverConfig.origin
-			: `${this.serverConfig.origin}${this.serverConfig.basePath}`;
+		return formatServerUrl(this.serverConfig.origin, this.serverConfig.basePath);
 	}
 
 	getToken(): string | null {

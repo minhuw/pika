@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { storageKey } from "../lib/storage";
+import { readLocal, writeLocal } from "../lib/storage";
 import type { TraceLlmRecord } from "../lib/types";
 import { formatPhase } from "./format";
 import { llmPhases } from "./kinds";
@@ -17,13 +17,7 @@ const SLANT = 6;
 
 export const LADDER_OPEN_KEY = "pika-ladder";
 
-function storedOpen(): boolean {
-	try {
-		return localStorage.getItem(storageKey(LADDER_OPEN_KEY)) === "open";
-	} catch {
-		return false;
-	}
-}
+const storedOpen = (): boolean => readLocal(LADDER_OPEN_KEY) === "open";
 
 interface Arrow {
 	name: string;
@@ -67,11 +61,7 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 	if (!phases) return null;
 	const toggle = () => {
 		setOpen(!open);
-		try {
-			localStorage.setItem(storageKey(LADDER_OPEN_KEY), open ? "closed" : "open");
-		} catch {
-			// Not remembered without storage.
-		}
+		writeLocal(LADDER_OPEN_KEY, open ? "closed" : "open");
 	};
 	const { request, headers, firstToken, end, ttft, streaming } = phases;
 	const arrows: Arrow[] = [

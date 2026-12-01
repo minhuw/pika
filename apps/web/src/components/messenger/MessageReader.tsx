@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { copyText } from "../../lib/clipboard";
+import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, plural } from "../../lib/format";
 import { formatBytes, messageShape, reasonMessage, senderLabel, sessionLabel } from "../../lib/relay";
 import { Icon } from "../icons";
@@ -20,15 +20,15 @@ export function MessageReader({
 	hasParentInStream: boolean;
 }) {
 	const [view, setView] = useState<"rendered" | "raw">("rendered");
-	const [copied, setCopied] = useState<boolean | null>(null);
+	const { copied, failed, copy, reset } = useCopyFeedback();
 	const [headings, setHeadings] = useState<string[]>([]);
 	const bodyRef = useRef<HTMLDivElement>(null);
 	const shape = useMemo(() => messageShape(message.text), [message.text]);
 
 	useEffect(() => {
-		setCopied(null);
+		reset();
 		bodyRef.current?.scrollTo({ top: 0 });
-	}, [message.id]);
+	}, [message.id, reset]);
 
 	useLayoutEffect(() => {
 		const nodes = bodyRef.current?.querySelectorAll("h1, h2, h3") ?? [];
@@ -88,12 +88,12 @@ export function MessageReader({
 				/>
 				<button
 					type="button"
-					onClick={() => void copyText(message.text).then(setCopied, () => setCopied(false))}
+					onClick={() => void copy(message.text)}
 					data-imessage-copy=""
 					className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-sm border border-line-strong bg-raised px-2.5 text-[12.5px] font-medium whitespace-nowrap text-ink hover:bg-hover"
 				>
 					<Icon name={copied ? "check" : "copy"} size={14} />
-					{copied ? "Copied" : copied === false ? "Copy failed" : "Copy text"}
+					{copied ? "Copied" : failed ? "Copy failed" : "Copy text"}
 				</button>
 			</div>
 			{headings.length > 1 && (

@@ -3,7 +3,7 @@ import { Button } from "../../components/ui-shadcn/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
 import { Input } from "../../components/ui-shadcn/input";
 import { LIMITS, type Requests } from "../contract";
-import { expandHome } from "../chrome/RailDialogs";
+import { expandHome } from "../files";
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 

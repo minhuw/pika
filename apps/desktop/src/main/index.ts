@@ -9,10 +9,10 @@ import { setupNetworkAuth, WebSocketBridge } from "./network";
 import { handleAppProtocolRequest } from "./protocol";
 import {
 	isAllowedRendererUrl,
+	openExternalWithEnv,
 	parseServerUrl,
 	resolveDevRendererUrl,
 	resolveSafeUpdateOrigin,
-	safeOpenExternal,
 } from "./security";
 import { TokenStore } from "./tokenStore";
 
@@ -100,11 +100,7 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 	});
 
 	win.webContents.setWindowOpenHandler(({ url }) => {
-		void safeOpenExternal(url, {
-			openExternal: (target) => shell.openExternal(target),
-			logPath: process.env.PIKA_DESKTOP_TEST_OPEN_EXTERNAL_LOG,
-			disableOpenExternal: process.env.PIKA_DESKTOP_DISABLE_OPEN_EXTERNAL === "1",
-		});
+		void openExternalWithEnv(url, (target) => shell.openExternal(target));
 		return { action: "deny" };
 	});
 

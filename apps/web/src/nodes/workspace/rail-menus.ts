@@ -1,7 +1,7 @@
 /**
  * The agent rail's menus, as data: what each kind of row offers (an agent, a project heading, a checkout, a worktree
  * card, the "Other" card, a node, the "+" button).
- * The rail draws them with the shared menu (`deck/Menu.tsx`).
+ * The rail draws them with the shared menu (`components/ui-shadcn/dropdown-menu.tsx`).
  *
  * The rules every builder keeps:
  * - A menu is never a list of disabled items. What cannot apply here is left out; a disabled item stays only when

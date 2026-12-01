@@ -2,7 +2,7 @@ import { memo, useId, useMemo, useState } from "react";
 import { ModelName } from "../components/ModelName";
 import { cx } from "../components/ui";
 import { plural } from "../lib/format";
-import { storageKey } from "../lib/storage";
+import { readLocal, writeLocal } from "../lib/storage";
 import type { SessionTrace } from "../lib/types";
 import type { Interval } from "./axis";
 import { buildBreakdown, type Breakdown, type BreakdownFamily, type BreakdownItem, type SubagentMode } from "./breakdown";
@@ -17,21 +17,11 @@ export const BREAKDOWN_OPEN_KEY = "pika-breakdown-details";
 const ITEMS_SHOWN = 8;
 
 function stored<T extends string>(key: string, values: readonly T[], fallback: T): T {
-	try {
-		const value = localStorage.getItem(storageKey(key));
-		return values.find((candidate) => candidate === value) ?? fallback;
-	} catch {
-		return fallback;
-	}
+	const value = readLocal(key);
+	return values.find((candidate) => candidate === value) ?? fallback;
 }
 
-function remember(key: string, value: string) {
-	try {
-		localStorage.setItem(storageKey(key), value);
-	} catch {
-		// Not remembered without storage.
-	}
-}
+const remember = writeLocal;
 
 const share = (ms: number, total: number) => (total > 0 ? ms / total : 0);
 

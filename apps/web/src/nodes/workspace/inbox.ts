@@ -245,7 +245,6 @@ export const flatLayout = (layout: InboxLayout): string[] => SECTIONS.flatMap((s
 
 export const inboxKey = (node: string, terminalId: string): string => `${node}\n${terminalId}`;
 export const agentInboxKey = (node: string, agentId: string): string => `${node}\nagent:${agentId}`;
-export const isAgentInboxKey = (key: string): boolean => splitKey(key).terminalId.startsWith("agent:");
 export const agentIdOfKey = (key: string): string | undefined => {
 	const { terminalId } = splitKey(key);
 	return terminalId.startsWith("agent:") ? terminalId.slice("agent:".length) : undefined;

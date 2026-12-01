@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useState, type RefObject } from "react";
 import { Link } from "react-router";
 import { useApi } from "../../lib/api";
-import { copyText } from "../../lib/clipboard";
+import { useCopyFeedback } from "../../lib/clipboard";
 import { plural } from "../../lib/format";
 import { RELAY_ROOMS_KEY, relayRoomKey, sessionLabel, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
@@ -266,18 +266,10 @@ export function DmHeader({
 	dm: DmThread;
 	onBack: () => void;
 }) {
-	const [copiedDmId, setCopiedDmId] = useState(false);
-	const dmCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-	const [prevSessionId, setPrevSessionId] = useState(dm.sessionId);
-	if (prevSessionId !== dm.sessionId) {
-		setPrevSessionId(dm.sessionId);
-		setCopiedDmId(false);
-	}
-
-	useEffect(() => () => {
-		if (dmCopyTimerRef.current) clearTimeout(dmCopyTimerRef.current);
-	}, []);
+	const { copied: copiedDmId, copy: copyDmId, reset: resetCopy } = useCopyFeedback(1_600);
+	useEffect(() => {
+		resetCopy();
+	}, [dm.sessionId, resetCopy]);
 
 	return (
 		<div data-imessage-header="" className="shrink-0 border-b border-line bg-page px-5 py-3 max-sm:px-4">
@@ -320,16 +312,7 @@ export function DmHeader({
 				)}
 				<button
 					type="button"
-					onClick={() =>
-						void copyText(dm.sessionId)
-							.then((ok) => {
-								if (!ok) return;
-								setCopiedDmId(true);
-								if (dmCopyTimerRef.current) clearTimeout(dmCopyTimerRef.current);
-								dmCopyTimerRef.current = setTimeout(() => setCopiedDmId(false), 1_600);
-							})
-							.catch(() => {})
-					}
+					onClick={() => void copyDmId(dm.sessionId)}
 					title={`Copy session ID ${dm.sessionId}`}
 					aria-label={copiedDmId ? "Copied session ID" : `Copy session ID ${dm.sessionId}`}
 					className="mono inline-flex items-center gap-1 rounded-sm border border-line bg-raised px-2 py-0.5 !text-[12px] text-muted hover:border-line-strong hover:bg-hover hover:text-ink"

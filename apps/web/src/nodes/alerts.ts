@@ -1,6 +1,5 @@
 import { agentLabel, paneLabel, type NodeView } from "./client";
 import { sanitize, type AgentInfo, type TerminalInfo } from "./contract";
-import { agentRawSection, rawSection } from "./workspace/inbox";
 
 export interface PaneAlert {
 	node: string;
@@ -96,20 +95,6 @@ export function paneCounts(nodes: readonly NodeView[]): { waiting: number; done:
 		}
 	}
 	return { waiting: waitingCount, done: doneCount };
-}
-
-/** Failed terminals and managed agents across all nodes. */
-export function failedCount(nodes: readonly NodeView[]): number {
-	let count = 0;
-	for (const view of nodes) {
-		for (const terminal of view.terminals) {
-			if (rawSection(terminal) === "failed") count++;
-		}
-		for (const agent of view.agents ?? []) {
-			if (agentRawSection(agent) === "failed") count++;
-		}
-	}
-	return count;
 }
 
 /**

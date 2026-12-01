@@ -1,7 +1,6 @@
 import { ipcRenderer, webFrame } from "electron";
 import {
 	IPC_CHANNELS,
-	type DesktopConfig,
 	type DesktopNotificationPayload,
 	type DesktopPlatform,
 	type WsBridgeEvent,
@@ -35,20 +34,30 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 		}
 		port1.postMessage({ type: "wsEvent", payload });
 	};
-	const onConfigChanged = (_event: Electron.IpcRendererEvent, config: DesktopConfig) => {
-		port1.postMessage({ type: "event", event: "configChanged", payload: config });
-	};
-	const onNavigate = (_event: Electron.IpcRendererEvent, route: string) => {
-		port1.postMessage({ type: "event", event: "navigate", payload: route });
-	};
-	const onToggleWorkspace = () => {
-		port1.postMessage({ type: "event", event: "toggleWorkspace" });
-	};
+	const forwardedEvents: Array<[string, (_event: Electron.IpcRendererEvent, payload?: unknown) => void]> = [
+		[IPC_CHANNELS.wsEvent, onWsEvent as (_event: Electron.IpcRendererEvent, payload?: unknown) => void],
+		...(
+			[
+				[IPC_CHANNELS.configChanged, "configChanged"],
+				[IPC_CHANNELS.navigate, "navigate"],
+				[IPC_CHANNELS.toggleWorkspace, "toggleWorkspace"],
+			] as const
+		).map(([channel, event]) => [
+			channel,
+			(_e: Electron.IpcRendererEvent, payload?: unknown) => port1.postMessage({ type: "event", event, payload }),
+		] as [string, (_event: Electron.IpcRendererEvent, payload?: unknown) => void]),
+	];
+	for (const [channel, listener] of forwardedEvents) {
+		ipcRenderer.on(channel, listener);
+	}
 
-	ipcRenderer.on(IPC_CHANNELS.wsEvent, onWsEvent);
-	ipcRenderer.on(IPC_CHANNELS.configChanged, onConfigChanged);
-	ipcRenderer.on(IPC_CHANNELS.navigate, onNavigate);
-	ipcRenderer.on(IPC_CHANNELS.toggleWorkspace, onToggleWorkspace);
+	const closePort = (p: MessagePort) => {
+		try {
+			p.close();
+		} catch {
+			// Ignore close errors.
+		}
+	};
 
 	let cleanedUp = false;
 	const cleanup = () => {
@@ -58,16 +67,11 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 			ipcRenderer.send(IPC_CHANNELS.wsClose, id, 1001, "pagehide");
 		}
 		activeWsIds.clear();
-		ipcRenderer.removeListener(IPC_CHANNELS.wsEvent, onWsEvent);
-		ipcRenderer.removeListener(IPC_CHANNELS.configChanged, onConfigChanged);
-		ipcRenderer.removeListener(IPC_CHANNELS.navigate, onNavigate);
-		ipcRenderer.removeListener(IPC_CHANNELS.toggleWorkspace, onToggleWorkspace);
-		port1.onmessage = null;
-		try {
-			port1.close();
-		} catch {
-			// Ignore close errors.
+		for (const [channel, listener] of forwardedEvents) {
+			ipcRenderer.removeListener(channel, listener);
 		}
+		port1.onmessage = null;
+		closePort(port1);
 	};
 
 	window.addEventListener("pagehide", cleanup, { once: true });
@@ -170,9 +174,11 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
   let nextWsId = 1;
   const pendingResolvers = new Map();
   const wsHandlers = new Map();
-  const configListeners = new Set();
-  const navigateListeners = new Set();
-  const toggleListeners = new Set();
+  const eventListeners = {
+    configChanged: new Set(),
+    navigate: new Set(),
+    toggleWorkspace: new Set()
+  };
 
   const sendOrQueue = (msg) => {
     if (port) {
@@ -208,17 +214,14 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
       return;
     }
     if (msg.type === "event") {
-      if (msg.event === "configChanged") {
-        for (const fn of [...configListeners]) {
-          try { fn(msg.payload); } catch (err) { console.error(err); }
-        }
-      } else if (msg.event === "navigate") {
-        for (const fn of [...navigateListeners]) {
-          try { fn(msg.payload); } catch (err) { console.error(err); }
-        }
-      } else if (msg.event === "toggleWorkspace") {
-        for (const fn of [...toggleListeners]) {
-          try { fn(); } catch (err) { console.error(err); }
+      const listeners = Object.prototype.hasOwnProperty.call(eventListeners, msg.event) ? eventListeners[msg.event] : null;
+      if (!listeners) return;
+      for (const fn of [...listeners]) {
+        try {
+          if (msg.event === "toggleWorkspace") fn();
+          else fn(msg.payload);
+        } catch (err) {
+          console.error(err);
         }
       }
     }
@@ -335,7 +338,7 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
   const electronAPI = Object.freeze({
     platform: PLATFORM,
     getConfig: () => invoke("getConfig"),
-    onConfigChange: (listener) => subscribe(configListeners, listener),
+    onConfigChange: (listener) => subscribe(eventListeners.configChanged, listener),
     setServerUrl: (url) => invoke("setServerUrl", String(url)),
     startPairing: (serverUrl, clientName) => invoke("startPairing", serverUrl, clientName),
     cancelPairing: () => invoke("cancelPairing"),
@@ -355,8 +358,8 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
     },
     closeNotification: (id) => sendOrQueue({ type: "send", method: "closeNotification", args: [String(id ?? "")] }),
     openExternal: (url) => invoke("openExternal", String(url)),
-    onNavigate: (listener) => subscribe(navigateListeners, listener),
-    onToggleWorkspace: (listener) => subscribe(toggleListeners, listener)
+    onNavigate: (listener) => subscribe(eventListeners.navigate, listener),
+    onToggleWorkspace: (listener) => subscribe(eventListeners.toggleWorkspace, listener)
   });
 
   Object.defineProperty(window, "electronAPI", {
@@ -372,11 +375,7 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 		(ready) => {
 			if (!ready) {
 				cleanup();
-				try {
-					port2.close();
-				} catch {
-					// Ignore close errors.
-				}
+				closePort(port2);
 				return;
 			}
 			const targetOrigin =
@@ -385,11 +384,7 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 		},
 		() => {
 			cleanup();
-			try {
-				port2.close();
-			} catch {
-				// Ignore close errors.
-			}
+			closePort(port2);
 		},
 	);
 }

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 import { PikaLink as Link } from "../components/PikaLink";
 import { ErrorBoundary } from "../components/ErrorBoundary";
@@ -8,7 +8,7 @@ import { MessageDialog } from "../components/MessageDialog";
 import { BUTTON, Callout, cx, ErrorState, Pill, Skeleton, SkeletonLines } from "../components/ui";
 import { ContextButton, ContextDrawerProvider } from "../context/ContextDrawer";
 import { ApiError, useApi } from "../lib/api";
-import { storageKey } from "../lib/storage";
+import { readLocal, writeLocal } from "../lib/storage";
 import { useOnlineSessions } from "../lib/relay";
 import type { OnlineSession, SessionTrace } from "../lib/types";
 import { ViewStateProvider } from "../lib/viewState";
@@ -29,22 +29,6 @@ const HIDDEN_STORAGE_KEY = "pika-show-hidden";
 /** The session page's two layouts: the full-width trajectory and agent tree, and the transcript's reading column. */
 export const TRAJECTORY_COLUMN = "w-full px-6";
 export const TRANSCRIPT_COLUMN = "mx-auto w-full max-w-[1100px] px-8";
-
-function readStored(key: string): string | null {
-	try {
-		return localStorage.getItem(storageKey(key));
-	} catch {
-		return null;
-	}
-}
-
-function store(key: string, value: string) {
-	try {
-		localStorage.setItem(storageKey(key), value);
-	} catch {
-		// Not remembered without storage.
-	}
-}
 
 function parseView(value: string | null): SessionViewMode | undefined {
 	return value === "trajectory" || value === "transcript" || value === "agents" ? value : undefined;
@@ -164,21 +148,13 @@ export function SessionViewPage() {
 	);
 }
 
-function ActionButton({ children, ...props }: { children: ReactNode } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
-	return (
-		<button type="button" {...props} className={BUTTON.primary}>
-			{children}
-		</button>
-	);
-}
-
 function SessionPage({ id }: { id: string }) {
 	const api = useApi();
 	const [params, setParams] = useSearchParams();
-	const [showHidden, setShowHiddenState] = useState(() => readStored(HIDDEN_STORAGE_KEY) === "1");
+	const [showHidden, setShowHiddenState] = useState(() => readLocal(HIDDEN_STORAGE_KEY) === "1");
 	const setShowHidden = (value: boolean) => {
 		setShowHiddenState(value);
-		store(HIDDEN_STORAGE_KEY, value ? "1" : "0");
+		writeLocal(HIDDEN_STORAGE_KEY, value ? "1" : "0");
 	};
 	const session = useQuery({ queryKey: ["session", id], queryFn: () => api.session(id) });
 	useLiveUpdates(id, session.data);
@@ -188,9 +164,9 @@ function SessionPage({ id }: { id: string }) {
 	// A snapshot, so the composer stays open if the session goes offline meanwhile.
 	const [messaging, setMessaging] = useState<OnlineSession | null>(null);
 
-	const view: SessionViewMode = parseView(params.get("view")) ?? parseView(readStored(VIEW_STORAGE_KEY)) ?? "trajectory";
+	const view: SessionViewMode = parseView(params.get("view")) ?? parseView(readLocal(VIEW_STORAGE_KEY)) ?? "trajectory";
 	const setView = (next: SessionViewMode) => {
-		store(VIEW_STORAGE_KEY, next);
+		writeLocal(VIEW_STORAGE_KEY, next);
 		setParams(
 			(current) => {
 				const updated = new URLSearchParams(current);
@@ -285,10 +261,10 @@ function SessionPage({ id }: { id: string }) {
 						</label>
 					)}
 					{online && (
-						<ActionButton onClick={() => setMessaging(online)} aria-label="Message this session">
+						<button type="button" onClick={() => setMessaging(online)} aria-label="Message this session" className={BUTTON.primary}>
 							<Icon name="message" size={13} />
 							Message
-						</ActionButton>
+						</button>
 					)}
 					<SessionManageActions session={session.data} exportUrl={!api.publicView ? api.exportUrl(id) : undefined} />
 					<div className="ml-0.5">
@@ -367,10 +343,9 @@ function SessionPage({ id }: { id: string }) {
 						)}
 						<TurnList key={id} sessionId={id} showHidden={showHidden} focusSeq={focusSeq} onFocusHandled={clearFocus} />
 					</div>
-					{messaging && <MessageDialog session={messaging} onClose={() => setMessaging(null)} />}
 				</div>
 			)}
-			{shown !== "transcript" && messaging && <MessageDialog session={messaging} onClose={() => setMessaging(null)} />}
+			{messaging && <MessageDialog session={messaging} onClose={() => setMessaging(null)} />}
 		</SessionViewContext.Provider>
 	);
 }

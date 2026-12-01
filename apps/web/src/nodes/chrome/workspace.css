@@ -10,15 +10,8 @@
 	--color-hover: rgb(22 26 31 / 0.055);
 	--color-soft: var(--color-sidebar);
 
-	font-family: var(--font-sans);
 	font-size: 13px;
 	line-height: 1.45;
-	background: var(--color-page);
-	color: var(--color-ink);
-	caret-color: var(--color-accent);
-	accent-color: var(--color-accent);
-	-webkit-font-smoothing: antialiased;
-	-moz-osx-font-smoothing: grayscale;
 	/* Desktop chrome: arrow cursor everywhere, nothing selects by accident. */
 	cursor: default;
 	-webkit-user-select: none;
@@ -35,10 +28,6 @@
 }
 
 @layer base {
-	[data-workspace] :focus-visible {
-		outline-color: var(--color-accent);
-	}
-
 	/* Rings for the keyboard only: a click never leaves one. */
 	[data-workspace] :focus:not(:focus-visible) {
 		outline: none;
@@ -61,11 +50,6 @@
 	[data-workspace] ::selection {
 		background: var(--color-accent-soft);
 		color: inherit;
-	}
-
-	[data-workspace] * {
-		scrollbar-color: color-mix(in srgb, var(--color-ink) 22%, transparent) transparent;
-		scrollbar-width: thin;
 	}
 }
 

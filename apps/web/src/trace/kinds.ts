@@ -406,38 +406,6 @@ export function turnStart(
 	return { glyph: "extension", label: "Extension message" };
 }
 
-const EXTENSION_COLORS: Record<string, string> = {
-	ts: "#3178c6",
-	tsx: "#3178c6",
-	js: "#c9a227",
-	jsx: "#c9a227",
-	mjs: "#c9a227",
-	rs: "#c46a3a",
-	py: "#3a75a8",
-	go: "#00a0c6",
-	md: "#8a8a86",
-	json: "#9a8d3e",
-	toml: "#8b6b9b",
-	yaml: "#8b6b9b",
-	yml: "#8b6b9b",
-	css: "#6b5bd6",
-	html: "#d0573a",
-	sh: "#4e9a2b",
-	sql: "#c06c9a",
-	txt: "#8a8a86",
-};
-
-/** A small, stable color for a file's extension, for path chips. */
-export function extensionColor(path: string): string | undefined {
-	const match = /\.([A-Za-z0-9]{1,8})(?::[\d-]+)?$/.exec(path.trim());
-	if (!match) return undefined;
-	const ext = match[1].toLowerCase();
-	if (EXTENSION_COLORS[ext]) return EXTENSION_COLORS[ext];
-	let hash = 0;
-	for (const char of ext) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-	return `hsl(${hash % 360} 35% 52%)`;
-}
-
 /** Whether a tool's summary is a file path, so it renders as a path chip. */
 export function summaryIsPath(record: TraceRecord): boolean {
 	if (record.kind !== "tool") return false;

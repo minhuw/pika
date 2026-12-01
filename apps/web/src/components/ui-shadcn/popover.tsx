@@ -11,14 +11,6 @@ function Popover(props: PopoverPrimitive.Root.Props) {
 	return <PopoverPrimitive.Root data-slot="popover" {...props} />;
 }
 
-function PopoverTrigger(props: PopoverPrimitive.Trigger.Props) {
-	return <PopoverPrimitive.Trigger data-slot="popover-trigger" {...props} />;
-}
-
-function PopoverClose(props: PopoverPrimitive.Close.Props) {
-	return <PopoverPrimitive.Close data-slot="popover-close" {...props} />;
-}
-
 const POPOVER_POPUP =
 	"z-50 max-h-(--available-height) overflow-y-auto rounded-[6px] border border-line-strong bg-raised text-[13px] text-ink shadow-float outline-none";
 
@@ -52,4 +44,4 @@ function PopoverContent({
 	);
 }
 
-export { Popover, PopoverClose, PopoverContent, PopoverTrigger };
+export { Popover, PopoverContent };

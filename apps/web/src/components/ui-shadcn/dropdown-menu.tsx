@@ -16,6 +16,10 @@ function DropdownMenu(props: MenuPrimitive.Root.Props) {
 	return <MenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
 }
 
+function DropdownMenuTrigger(props: MenuPrimitive.Trigger.Props) {
+	return <MenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />;
+}
+
 const POPUP =
 	"z-50 max-h-(--available-height) min-w-[220px] max-w-[380px] overflow-x-hidden overflow-y-auto rounded-[6px] border border-menu-line bg-raised p-1 text-[13px] leading-4 text-ink shadow-float outline-none";
 
@@ -140,4 +144,5 @@ export {
 	DropdownMenuSub,
 	DropdownMenuSubContent,
 	DropdownMenuSubTrigger,
+	DropdownMenuTrigger,
 };

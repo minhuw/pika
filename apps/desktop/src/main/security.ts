@@ -33,6 +33,12 @@ export function normalizeBasePath(value: string | null | undefined): string {
 	return stripped === "" ? "/" : stripped;
 }
 
+/** Formats an origin and normalized basePath as a full server URL, or `""` if origin is empty. */
+export function formatServerUrl(origin: string, basePath: string): string {
+	if (!origin) return "";
+	return basePath === "/" ? origin : `${origin}${basePath}`;
+}
+
 export function parseServerUrl(raw: string | undefined | null): ParsedServerUrl {
 	const trimmed = (raw ?? "").trim();
 	if (!trimmed) return { ok: false, error: "Server URL is required." };
@@ -50,8 +56,7 @@ export function parseServerUrl(raw: string | undefined | null): ParsedServerUrl 
 		return { ok: false, error: "Server URL must not include embedded credentials." };
 	}
 	const basePath = normalizeBasePath(parsed.pathname);
-	const serverUrl = basePath === "/" ? parsed.origin : `${parsed.origin}${basePath}`;
-	return { ok: true, origin: parsed.origin, basePath, serverUrl };
+	return { ok: true, origin: parsed.origin, basePath, serverUrl: formatServerUrl(parsed.origin, basePath) };
 }
 
 export function isAllowedExternalUrl(raw: string): boolean {
@@ -249,21 +254,21 @@ export interface OpenExternalDeps {
 }
 
 export async function safeOpenExternal(rawUrl: string, deps: OpenExternalDeps = {}): Promise<boolean> {
-	if (!rawUrl || CONTROL_CHAR_RE.test(rawUrl)) return false;
-	let parsed: URL;
-	try {
-		parsed = new URL(rawUrl);
-	} catch {
-		return false;
+	let allowed = isAllowedExternalUrl(rawUrl);
+	if (!allowed && deps.allowConfiguredHttpOrigin && rawUrl && !CONTROL_CHAR_RE.test(rawUrl)) {
+		try {
+			const parsed = new URL(rawUrl);
+			allowed =
+				parsed.protocol === "http:" &&
+				!parsed.username &&
+				!parsed.password &&
+				parsed.origin === deps.allowConfiguredHttpOrigin &&
+				(parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+		} catch {
+			allowed = false;
+		}
 	}
-	if (parsed.username || parsed.password) return false;
-	const isHttps = parsed.protocol === "https:";
-	const isConfiguredLoopbackHttp =
-		parsed.protocol === "http:" &&
-		Boolean(deps.allowConfiguredHttpOrigin) &&
-		parsed.origin === deps.allowConfiguredHttpOrigin &&
-		(parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
-	if (!isHttps && !isConfiguredLoopbackHttp) return false;
+	if (!allowed) return false;
 
 	if (deps.logPath) {
 		mkdirSync(dirname(deps.logPath), { recursive: true });
@@ -273,4 +278,17 @@ export async function safeOpenExternal(rawUrl: string, deps: OpenExternalDeps = 
 		await deps.openExternal(rawUrl);
 	}
 	return true;
+}
+
+export function openExternalWithEnv(
+	rawUrl: string,
+	openExternal: (url: string) => Promise<void> | void,
+	allowConfiguredHttpOrigin?: string,
+): Promise<boolean> {
+	return safeOpenExternal(rawUrl, {
+		openExternal,
+		logPath: process.env.PIKA_DESKTOP_TEST_OPEN_EXTERNAL_LOG,
+		disableOpenExternal: process.env.PIKA_DESKTOP_DISABLE_OPEN_EXTERNAL === "1",
+		...(allowConfiguredHttpOrigin ? { allowConfiguredHttpOrigin } : {}),
+	});
 }

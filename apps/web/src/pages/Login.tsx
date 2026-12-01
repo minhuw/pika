@@ -45,11 +45,6 @@ export function resolveFullPageAuthNext(target: string, base: string): string | 
 	return null;
 }
 
-/** Whether `target` targets the server-rendered `/auth/client/authorize` endpoint (at root or under `base`). */
-export function isFullPageAuthNext(target: string, base: string): boolean {
-	return resolveFullPageAuthNext(target, base) !== null;
-}
-
 export function loginErrorMessage(cause: unknown): string {
 	if (cause instanceof ApiError && cause.status === 401) return "Wrong password";
 	if (cause instanceof ApiError && cause.status === 429) {

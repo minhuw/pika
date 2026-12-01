@@ -1,10 +1,10 @@
-import { Children, isValidElement, useEffect, useRef, useState, type ReactNode } from "react";
+import { Children, isValidElement, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link } from "react-router";
 import { CodeBlock } from "../components/code";
 import { Icon } from "../components/icons";
-import { copyText } from "../lib/clipboard";
+import { useCopyFeedback } from "../lib/clipboard";
 import { resolveDocHref, resolveDocImage } from "./links";
 import { remarkDocHeadings } from "./markdown";
 import type { DocPage } from "./types";
@@ -69,24 +69,7 @@ function renderCliTokens(code: string): ReactNode[] {
 }
 
 export function DocCode({ code, language }: { code: string; language?: string }) {
-	const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
-	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-	const mounted = useRef(true);
-	useEffect(() => {
-		mounted.current = true;
-		return () => { mounted.current = false; clearTimeout(timer.current); };
-	}, []);
-	async function copy() {
-		clearTimeout(timer.current);
-		const copied = await copyText(code);
-		if (!mounted.current) return;
-		if (copied) {
-			setStatus("copied");
-			timer.current = setTimeout(() => setStatus("idle"), 2500);
-		} else {
-			setStatus("failed");
-		}
-	}
+	const { status, copy } = useCopyFeedback(2500);
 	const normLang = (language ?? "").toLowerCase();
 	const displayLang = language && !["text", "plaintext", "txt"].includes(normLang) ? language : undefined;
 	const useCliHighlighter = CLI_LANGS.has(normLang);
@@ -94,7 +77,7 @@ export function DocCode({ code, language }: { code: string; language?: string })
 		<div className="docs-code-tools">
 			{displayLang ? <span className="docs-code-lang">{displayLang}</span> : null}
 			<span className="docs-code-status" role="status">{status === "failed" ? "Select and copy the code below" : status === "copied" ? "Code copied" : ""}</span>
-			<button type="button" onClick={copy} aria-label="Copy code"><Icon name={status === "copied" ? "check" : "copy"} size={13} /><span>{status === "copied" ? "Copied" : "Copy"}</span></button>
+			<button type="button" onClick={() => void copy(code)} aria-label="Copy code"><Icon name={status === "copied" ? "check" : "copy"} size={13} /><span>{status === "copied" ? "Copied" : "Copy"}</span></button>
 		</div>
 		<div className="docs-code-scroll" role="region" aria-label="Code example" tabIndex={0}>
 			{useCliHighlighter ? (

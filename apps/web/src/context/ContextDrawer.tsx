@@ -5,7 +5,7 @@ import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
 import { BUTTON, Callout, cx, ErrorState, Pill, SkeletonLines, Toggle } from "../components/ui";
 import { useApi, type PikaApi } from "../lib/api";
-import { copyText } from "../lib/clipboard";
+import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount, formatDateTime, plural } from "../lib/format";
 import type { Entry, ModelRequest } from "../lib/types";
 import { useScrollMargin } from "../lib/virtual";
@@ -485,16 +485,13 @@ function ToolList({ tools }: { tools: ToolDeclaration[] }) {
 function RawJson({ payload }: { payload: unknown }) {
 	const text = useMemo(() => JSON.stringify(payload, null, 2) ?? "", [payload]);
 	const [all, setAll] = useState(false);
-	const [copied, setCopied] = useState(false);
-	const copy = async () => {
-		setCopied(await copyText(text));
-	};
+	const { copied, copy } = useCopyFeedback();
 	const shown = text.length > RAW_LIMIT && !all ? text.slice(0, RAW_LIMIT) : text;
 	return (
 		<div data-raw-json="">
 			<div className="mb-1 flex items-center gap-2 text-[12px] text-muted">
 				<span>{formatCount(text.length)} characters</span>
-				<button type="button" onClick={() => void copy()} className={cx(BUTTON.secondary, "ml-auto h-7")}>
+				<button type="button" onClick={() => void copy(text)} className={cx(BUTTON.secondary, "ml-auto h-7")}>
 					{copied ? "Copied" : "Copy JSON"}
 				</button>
 			</div>

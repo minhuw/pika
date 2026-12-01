@@ -1,6 +1,6 @@
 import { Icon } from "../components/icons";
-import { Tag } from "../components/Tag";
 import { cx } from "../components/ui";
+import { Badge } from "../components/ui-shadcn/badge";
 import { childLabel } from "../lib/labels";
 import { linkTicket } from "../lib/tickets";
 import type { ChildSession } from "../lib/types";
@@ -121,9 +121,10 @@ export function TreeStub({ from, tone }: { from: number; tone: LineTone }) {
 /** A session's kind as a small ink tag: `main`, its agent type, or its Herder role. */
 export function KindPill({ kind, children }: { kind: Kind; children: string }) {
 	return (
-		<Tag icon={kind === "herder" ? "herder" : undefined}>
-			{children}
-		</Tag>
+		<Badge className="max-w-[240px] shrink-0">
+			{kind === "herder" && <Icon name="herder" size={11} className="shrink-0 opacity-75" />}
+			<span className="truncate">{children}</span>
+		</Badge>
 	);
 }
 

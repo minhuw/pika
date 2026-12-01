@@ -5,7 +5,7 @@ import { formatDateTime, formatRelative } from "../lib/format";
 import { isRelayDisabled, RELAY_POLL_MS, relayRoomBoardsKey, sessionLabel } from "../lib/relay";
 import type { SwarmBoard, SwarmCard, SwarmCardStatus } from "../lib/types";
 import { useSigningOut } from "./Layout";
-import { Tag } from "./Tag";
+import { Badge } from "./ui-shadcn/badge";
 import { ErrorState, SkeletonLines } from "./ui";
 
 /** The board's columns; failed and dropped cards sit under Done with a marker. */
@@ -25,8 +25,8 @@ function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 		>
 			<div className="flex items-start gap-1.5">
 				<p className="min-w-0 flex-1 text-[13px] leading-5 font-medium break-words text-ink">{card.title}</p>
-				{card.status === "failed" && <Tag color="red">Failed</Tag>}
-				{card.status === "dropped" && <Tag>Dropped</Tag>}
+				{card.status === "failed" && <Badge variant="red" className="shrink-0">Failed</Badge>}
+				{card.status === "dropped" && <Badge className="shrink-0">Dropped</Badge>}
 			</div>
 			{card.note && <p className="mt-1 line-clamp-3 text-[12.5px] leading-[18px] break-words text-muted">{card.note}</p>}
 			<div className="mt-1.5 flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">

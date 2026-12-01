@@ -1,4 +1,3 @@
-import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link, Outlet, useLocation, useMatch, useNavigate, useResolvedPath } from "react-router";
@@ -11,7 +10,7 @@ import { useTheme, type Theme } from "../lib/theme";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { useMe } from "./AuthGate";
 import { Icon, PikaLogo, type IconName } from "./icons";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator } from "./ui-shadcn/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui-shadcn/dropdown-menu";
 import { cx } from "./ui";
 
 export const ScrollRootContext = createContext<HTMLElement | null>(null);
@@ -38,7 +37,7 @@ export const BAND_CONTROL =
 	"flex h-7 shrink-0 items-center gap-1.5 rounded-sm px-1.5 text-[13px] font-medium text-band-muted transition-colors duration-150 hover:bg-band-hover hover:text-band-ink sm:px-2";
 
 /**
- * The app masthead: a crisp 44px cool-slate chrome bar aligned with Deck and sidebars. It carries the brand wordmark,
+ * The app masthead: a crisp 44px cool-slate chrome bar aligned with Workspace and sidebars. It carries the brand wordmark,
  * primary navigation, search, and shared session controls.
  */
 export function SignBand({ home, children, controls }: { home: string; children?: ReactNode; controls?: ReactNode }) {
@@ -313,7 +312,7 @@ function MoreMenu() {
 
 	return (
 		<DropdownMenu>
-			<MenuPrimitive.Trigger
+			<DropdownMenuTrigger
 				type="button"
 				aria-current={active ? "true" : undefined}
 				data-more-menu=""
@@ -342,7 +341,7 @@ function MoreMenu() {
 						strokeLinejoin="round"
 					/>
 				</svg>
-			</MenuPrimitive.Trigger>
+			</DropdownMenuTrigger>
 			<DropdownMenuContent
 				align="start"
 				sideOffset={4}

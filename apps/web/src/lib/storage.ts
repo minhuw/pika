@@ -28,3 +28,21 @@ export function indexedDbName(base: string = readStorageBase()): string {
 	const normalized = normalizeBase(base);
 	return normalized === "/" ? "pika-nodes" : `pika-nodes:${normalized}`;
 }
+
+/** Reads a base-scoped `localStorage` entry, returning `null` if unavailable or unset. */
+export function readLocal(key: string): string | null {
+	try {
+		return localStorage.getItem(storageKey(key));
+	} catch {
+		return null;
+	}
+}
+
+/** Writes a base-scoped `localStorage` entry, ignoring quota/private-mode errors. */
+export function writeLocal(key: string, value: string): void {
+	try {
+		localStorage.setItem(storageKey(key), value);
+	} catch {
+		// Private browsing or quota full; continue with in-memory state.
+	}
+}

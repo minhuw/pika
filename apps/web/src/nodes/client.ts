@@ -132,14 +132,15 @@ export function cleanTerminal(info: TerminalInfo): TerminalInfo {
 	return { ...rest, title: sanitize(info.title), cwd: sanitize(info.cwd), ...(label ? { label } : {}) };
 }
 
-function cleanPendingRequest(req: PendingAgentUIRequest): PendingAgentUIRequest | undefined {
-	if (!req || typeof req !== "object") return undefined;
+export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0): PendingAgentUIRequest | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const req = raw as Record<string, unknown>;
 	const id = typeof req.id === "string" ? req.id : "";
 	const method = req.method;
 	if (!id || typeof method !== "string") return undefined;
 	const title = sanitize(typeof req.title === "string" ? req.title : "");
-	const createdAt = typeof req.createdAt === "number" ? req.createdAt : 0;
-	const timeout = "timeout" in req && typeof req.timeout === "number" ? req.timeout : undefined;
+	const createdAt = typeof req.createdAt === "number" ? req.createdAt : fallbackCreatedAt;
+	const timeout = typeof req.timeout === "number" ? req.timeout : undefined;
 	switch (method) {
 		case "select": {
 			const options = Array.isArray(req.options)
@@ -169,7 +170,7 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 	const name = typeof info.name === "string" ? sanitize(info.name).trim() : "";
 	const { name: _rawName, provider, model, thinking, sessionId, sessionFile, worktreePath, ...rest } = info;
 	const pendingRequests = Array.isArray(info.pendingRequests)
-		? info.pendingRequests.map(cleanPendingRequest).filter((req): req is PendingAgentUIRequest => req !== undefined)
+		? info.pendingRequests.map((req) => parsePendingAgentUIRequest(req)).filter((req): req is PendingAgentUIRequest => req !== undefined)
 		: [];
 	return {
 		...rest,
@@ -670,13 +671,13 @@ export class NodesClient {
 		);
 	}
 
-	#drop(entry: NodeEntry, code: string): void {
+	#drop(entry: NodeEntry, code?: string): void {
 		const channel = entry.channel;
 		entry.channel = undefined;
 		entry.files?.dispose();
 		entry.files = undefined;
 		this.#markThreadsDetached(entry);
-		channel?.close(code);
+		if (code !== undefined) channel?.close(code);
 	}
 
 	#channelState(node: string, channel: NodeChannel, state: ChannelState): void {
@@ -696,10 +697,7 @@ export class NodesClient {
 			}
 		}
 		if (state.kind === "closed") {
-			entry.channel = undefined;
-			entry.files?.dispose();
-			entry.files = undefined;
-			this.#markThreadsDetached(entry);
+			this.#drop(entry);
 			// A transient close reconnects once the node is back; `#sync` does it now if it already is.
 			if (TRANSIENT.has(state.code)) queueMicrotask(() => this.#sync());
 		}

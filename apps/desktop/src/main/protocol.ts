@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { extname, posix, resolve, sep } from "node:path";
 import type { DesktopConfig } from "../shared/ipc";
-import { buildCspHeader, isWithinAppOrigin, normalizeBasePath } from "./security";
+import { buildCspHeader, formatServerUrl, isWithinAppOrigin, normalizeBasePath } from "./security";
 
 const MIME_TYPES: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
@@ -35,12 +35,7 @@ function escapeHtmlAttr(value: string): string {
 
 export function injectDesktopMeta(html: string, config: DesktopConfig): string {
 	const basePath = normalizeBasePath(config.basePath);
-	const apiBase =
-		config.paired && config.origin
-			? basePath === "/"
-				? config.origin
-				: `${config.origin}${basePath}`
-			: "";
+	const apiBase = config.paired ? formatServerUrl(config.origin, basePath) : "";
 
 	const cleaned = html
 		.replace(/(src|href)=(["'])\.\//gi, "$1=$2/")

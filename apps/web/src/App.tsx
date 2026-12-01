@@ -260,15 +260,19 @@ export function AppRoutes() {
 	);
 }
 
-function AutoDesktopProvider({ queryClient, children }: { queryClient: QueryClient; children: ReactNode }) {
+function useDesktopController(queryClient: QueryClient, initialDesktopConfig?: DesktopConfig) {
 	const bridge = getDesktopBridge();
+	const metaApi = parseApiBaseMeta();
 	const [config, setConfigState] = useState<DesktopConfig | undefined>(() => {
+		if (initialDesktopConfig) {
+			syncDesktopMeta(initialDesktopConfig);
+			return initialDesktopConfig;
+		}
 		if (!bridge) return undefined;
-		const meta = parseApiBaseMeta();
-		return meta ? { origin: meta.origin, basePath: meta.basePath, paired: false } : undefined;
+		return metaApi ? { origin: metaApi.origin, basePath: metaApi.basePath, paired: false } : undefined;
 	});
 	const configRef = useRef<DesktopConfig | undefined>(config);
-	const [loading, setLoading] = useState(() => Boolean(bridge));
+	const [loading, setLoading] = useState(() => Boolean(bridge) && !initialDesktopConfig);
 
 	const applyConfig = useCallback(
 		(next: DesktopConfig) => {
@@ -297,16 +301,18 @@ function AutoDesktopProvider({ queryClient, children }: { queryClient: QueryClie
 			return;
 		}
 		let active = true;
-		void bridge
-			.getConfig()
-			.then((next) => {
-				if (!active) return;
-				applyConfig(next);
-				setLoading(false);
-			})
-			.catch(() => {
-				if (active) setLoading(false);
-			});
+		if (!initialDesktopConfig) {
+			void bridge
+				.getConfig()
+				.then((next) => {
+					if (!active) return;
+					applyConfig(next);
+					setLoading(false);
+				})
+				.catch(() => {
+					if (active) setLoading(false);
+				});
+		}
 		const unsub = bridge.onConfigChange((next) => {
 			if (!active) return;
 			applyConfig(next);
@@ -316,7 +322,7 @@ function AutoDesktopProvider({ queryClient, children }: { queryClient: QueryClie
 			active = false;
 			unsub();
 		};
-	}, [applyConfig, bridge]);
+	}, [applyConfig, bridge, initialDesktopConfig]);
 
 	const state = useMemo<DesktopState>(
 		() => ({
@@ -329,6 +335,11 @@ function AutoDesktopProvider({ queryClient, children }: { queryClient: QueryClie
 		[applyConfig, bridge, config, loading, markUnpaired],
 	);
 
+	return { bridge, metaApi, config, state };
+}
+
+function AutoDesktopProvider({ queryClient, children }: { queryClient: QueryClient; children: ReactNode }) {
+	const { state } = useDesktopController(queryClient);
 	return <DesktopContext.Provider value={state}>{children}</DesktopContext.Provider>;
 }
 
@@ -361,82 +372,14 @@ export function AppProviders({
 }
 
 export function App({ base, initialDesktopConfig }: { base: string; initialDesktopConfig?: DesktopConfig }) {
-	const bridge = getDesktopBridge();
-	const metaApi = parseApiBaseMeta();
-	const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | undefined>(() => {
-		if (initialDesktopConfig) {
-			syncDesktopMeta(initialDesktopConfig);
-			return initialDesktopConfig;
-		}
-		if (!bridge) return undefined;
-		return metaApi ? { origin: metaApi.origin, basePath: metaApi.basePath, paired: false } : undefined;
-	});
-	const configRef = useRef<DesktopConfig | undefined>(desktopConfig);
-	const [desktopLoading, setDesktopLoading] = useState(() => Boolean(bridge) && !initialDesktopConfig);
 	const [queryClient] = useState(createQueryClient);
-
-	const applyConfig = useCallback(
-		(next: DesktopConfig) => {
-			const prev = configRef.current;
-			configRef.current = next;
-			if (desktopConfigChanged(prev, next)) {
-				queryClient.removeQueries();
-			}
-			setDesktopConfig(next);
-			syncDesktopMeta(next);
-		},
-		[queryClient],
-	);
-
-	const markUnpaired = useCallback(() => {
-		setApiBaseMeta("", "/");
-		const prev = configRef.current;
-		const next = prev ? { ...prev, paired: false } : { origin: "", basePath: "/", paired: false };
-		configRef.current = next;
-		setDesktopConfig(next);
-	}, []);
-
-	useEffect(() => {
-		if (!bridge) return;
-		let active = true;
-		if (!initialDesktopConfig) {
-			void bridge
-				.getConfig()
-				.then((next) => {
-					if (!active) return;
-					applyConfig(next);
-					setDesktopLoading(false);
-				})
-				.catch(() => {
-					if (active) setDesktopLoading(false);
-				});
-		}
-		const unsub = bridge.onConfigChange((next) => {
-			if (!active) return;
-			applyConfig(next);
-			setDesktopLoading(false);
-		});
-		return () => {
-			active = false;
-			unsub();
-		};
-	}, [applyConfig, bridge, initialDesktopConfig]);
+	const { bridge, metaApi, config: desktopConfig, state: desktopState } = useDesktopController(queryClient, initialDesktopConfig);
 
 	const effectiveOrigin = desktopConfig?.origin || metaApi?.origin || "";
 	const effectiveBase = desktopConfig?.basePath || (bridge && metaApi?.basePath) || base;
 	const api = useMemo(
 		() => new PikaApi(effectiveBase, undefined, false, effectiveOrigin, Boolean(bridge)),
 		[bridge, effectiveBase, effectiveOrigin],
-	);
-	const desktopState = useMemo<DesktopState>(
-		() => ({
-			...(bridge ? { bridge } : {}),
-			...(desktopConfig ? { config: desktopConfig } : {}),
-			loading: desktopLoading,
-			setConfig: applyConfig,
-			markUnpaired,
-		}),
-		[applyConfig, bridge, desktopConfig, desktopLoading, markUnpaired],
 	);
 
 	return (

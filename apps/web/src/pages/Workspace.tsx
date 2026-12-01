@@ -5,7 +5,7 @@ import { ModelMark } from "../components/ModelName";
 import { BUTTON, Callout, cx } from "../components/ui";
 import { PortalContainer } from "../components/ui-shadcn/portal";
 import { useApi, type PikaApi } from "../lib/api";
-import { copyText } from "../lib/clipboard";
+import { useCopyFeedback } from "../lib/clipboard";
 import { useDesktop } from "../lib/desktop";
 import { bareModelOf } from "../lib/model";
 import { whenIdle } from "../lib/onDemand";
@@ -1402,11 +1402,11 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	return (
 		<WorkspaceFrame bar={bar} status={status}>
 			{subView === "active" ? (
-				<div className="min-h-0 flex-1 overflow-y-auto bg-canvas text-ink" data-workspace-subview="active">
+				<div className="min-h-0 flex-1 overflow-y-auto bg-page text-ink" data-workspace-subview="active">
 					<ActiveSessionsPage chatroomsPath="/workspace/chatrooms" embedded />
 				</div>
 			) : subView === "chatrooms" ? (
-				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas text-ink" data-workspace-subview="chatrooms">
+				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
 					<ChatroomsPage baseRoute="/workspace/chatrooms" />
 				</div>
 			) : (
@@ -1924,11 +1924,11 @@ function Fingerprint({ label, value, attr }: { label: string; value: string; att
 }
 
 function CommandLine({ command }: { command: string }) {
-	const [copied, setCopied] = useState(false);
+	const { copied, copy } = useCopyFeedback();
 	return (
 		<div className="mt-2 flex items-stretch rounded-sm border border-line bg-code" data-enrol-command={command}>
 			<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[13px] whitespace-nowrap select-all">{command}</code>
-			<button type="button" className="shrink-0 border-l border-line px-3 text-[12.5px] text-muted hover:text-ink" onClick={() => void copyText(command).then(setCopied)}>
+			<button type="button" className="shrink-0 border-l border-line px-3 text-[12.5px] text-muted hover:text-ink" onClick={() => void copy(command)}>
 				{copied ? "Copied" : "Copy"}
 			</button>
 		</div>

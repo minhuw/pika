@@ -58,7 +58,7 @@
 	--font-brand: "Aileron", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 	--font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-	/* Cool-slate grounds, elevated sheets, ink, and structural hairlines (1:1 with Deck). */
+	/* Cool-slate grounds, elevated sheets, ink, and structural hairlines shared with Workspace. */
 	--color-page: #fcfcfd;
 	--color-sidebar: #f1f3f5;
 	--color-soft: #eceff2;
@@ -293,7 +293,6 @@
 
 	/* Inside the scrolling navigation band, keep focus rings inset so overflow-x does not clip them. */
 	[data-sign-band] :focus-visible {
-		outline-color: var(--color-accent);
 		outline-offset: -2px;
 	}
 

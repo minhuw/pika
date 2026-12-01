@@ -1,7 +1,33 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { normalizeBasePath, safeOpenExternal } from "./security";
+import { normalizeBasePath, openExternalWithEnv } from "./security";
+
+function sendLoopbackResponse(
+	res: ServerResponse,
+	status: number,
+	body: string,
+	contentType = "text/plain; charset=utf-8",
+): void {
+	if (res.headersSent || res.writableEnded) return;
+	res.writeHead(status, {
+		"content-type": contentType,
+		"cache-control": "no-store",
+		connection: "close",
+	});
+	res.end(body);
+}
+
+function closeLoopbackServer(server: Server): void {
+	(globalThis as Record<string, unknown>).__pikaLoopbackPort = 0;
+	(globalThis as Record<string, unknown>).__lastExternalUrl = null;
+	try {
+		server.close();
+		server.closeIdleConnections?.();
+	} catch {
+		// Ignore close errors.
+	}
+}
 
 export interface PkcePair {
 	codeVerifier: string;
@@ -95,91 +121,45 @@ export class PkcePairingController {
 					this.active = null;
 				}
 				clearTimeout(timer);
-				(globalThis as Record<string, unknown>).__pikaLoopbackPort = 0;
-			(globalThis as Record<string, unknown>).__lastExternalUrl = null;
-				try {
-					server.close();
-					server.closeIdleConnections?.();
-				} catch {
-					// Ignore close errors.
-				}
+				closeLoopbackServer(server);
 				resolve(outcome);
 			};
 
 			const server = createServer(async (req, res) => {
 				if (settled || cancelled) {
-					if (!res.headersSent && !res.writableEnded) {
-						res.writeHead(410, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end("Pairing no longer active.");
-					}
+					sendLoopbackResponse(res, 410, "Pairing no longer active.");
 					return;
 				}
 				try {
 					if (req.method !== "GET") {
-						res.writeHead(405, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end("Method Not Allowed");
+						sendLoopbackResponse(res, 405, "Method Not Allowed");
 						return;
 					}
 					let reqUrl: URL;
 					try {
 						reqUrl = new URL(req.url ?? "/", redirectUri || "http://127.0.0.1");
 					} catch {
-						if (!res.headersSent && !res.writableEnded) {
-							res.writeHead(400, {
-								"content-type": "text/plain; charset=utf-8",
-								"cache-control": "no-store",
-								connection: "close",
-							});
-							res.end("Bad Request");
-						}
+						sendLoopbackResponse(res, 400, "Bad Request");
 						return;
 					}
 					if (reqUrl.pathname !== "/callback") {
-						res.writeHead(404, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end("Not Found");
+						sendLoopbackResponse(res, 404, "Not Found");
 						return;
 					}
 					const code = reqUrl.searchParams.get("code");
 					const cbState = reqUrl.searchParams.get("state");
 					if (!verifyStateEqual(cbState, state)) {
-						res.writeHead(400, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end("Invalid state parameter.");
+						sendLoopbackResponse(res, 400, "Invalid state parameter.");
 						return;
 					}
 					if (!code) {
 						const errParam = reqUrl.searchParams.get("error") ?? "missing_code";
-						res.writeHead(400, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end(`Authorization failed: ${errParam}`);
+						sendLoopbackResponse(res, 400, `Authorization failed: ${errParam}`);
 						finish({ ok: false, error: `Authorization failed: ${errParam}` });
 						return;
 					}
 					if (exchanging) {
-						res.writeHead(409, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end("Authorization already in progress.");
+						sendLoopbackResponse(res, 409, "Authorization already in progress.");
 						return;
 					}
 					exchanging = true;
@@ -207,36 +187,22 @@ export class PkcePairingController {
 						if (tokenResp.ok && typeof body?.token === "string" && body.token.startsWith("pko_")) {
 							void revokeSelfToken(params.origin, params.basePath, body.token);
 						}
-						if (!res.headersSent && !res.writableEnded) {
-							res.writeHead(409, {
-								"content-type": "text/html; charset=utf-8",
-								"cache-control": "no-store",
-								connection: "close",
-							});
-							res.end(CANCELLED_HTML);
-						}
+						sendLoopbackResponse(res, 409, CANCELLED_HTML, "text/html; charset=utf-8");
 						return;
 					}
 
 					if (!tokenResp.ok || typeof body?.token !== "string" || !body.token.startsWith("pko_")) {
 						const errMsg = typeof body?.error === "string" ? body.error : `Token exchange failed (${tokenResp.status})`;
-						res.writeHead(400, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end("Pairing failed. You may close this tab.");
+						sendLoopbackResponse(res, 400, "Pairing failed. You may close this tab.");
 						finish({ ok: false, error: errMsg });
 						return;
 					}
 
-					res.writeHead(200, {
-						"content-type": "text/html; charset=utf-8",
-						"cache-control": "no-store",
-						connection: "close",
-					});
-					res.end(
+					sendLoopbackResponse(
+						res,
+						200,
 						"<!doctype html><html><body style='font-family:system-ui,sans-serif;padding:2rem'><h1>Paired</h1><p>Paired — you may close this tab.</p></body></html>",
+						"text/html; charset=utf-8",
 					);
 					finish({
 						ok: true,
@@ -246,24 +212,10 @@ export class PkcePairingController {
 					});
 				} catch (err) {
 					if (settled || cancelled) {
-						if (!res.headersSent && !res.writableEnded) {
-							res.writeHead(409, {
-								"content-type": "text/html; charset=utf-8",
-								"cache-control": "no-store",
-								connection: "close",
-							});
-							res.end(CANCELLED_HTML);
-						}
+						sendLoopbackResponse(res, 409, CANCELLED_HTML, "text/html; charset=utf-8");
 						return;
 					}
-					if (!res.headersSent && !res.writableEnded) {
-						res.writeHead(500, {
-							"content-type": "text/plain; charset=utf-8",
-							"cache-control": "no-store",
-							connection: "close",
-						});
-						res.end("Internal pairing error.");
-					}
+					sendLoopbackResponse(res, 500, "Internal pairing error.");
 					finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
 				}
 			});
@@ -322,12 +274,7 @@ export class PkcePairingController {
 						});
 						(globalThis as Record<string, unknown>).__lastExternalUrl = authUrl;
 
-						const opened = await safeOpenExternal(authUrl, {
-							openExternal: params.openExternal,
-							logPath: process.env.PIKA_DESKTOP_TEST_OPEN_EXTERNAL_LOG,
-							disableOpenExternal: process.env.PIKA_DESKTOP_DISABLE_OPEN_EXTERNAL === "1",
-							allowConfiguredHttpOrigin: params.origin,
-						});
+						const opened = await openExternalWithEnv(authUrl, params.openExternal, params.origin);
 						if (!opened && !settled && !cancelled) {
 							finish({ ok: false, error: "Refused to open invalid authorization URL." });
 						}
@@ -352,14 +299,7 @@ export class PkcePairingController {
 			current.settled = true;
 			current.cancelAbort();
 			clearTimeout(current.timer);
-			(globalThis as Record<string, unknown>).__pikaLoopbackPort = 0;
-			(globalThis as Record<string, unknown>).__lastExternalUrl = null;
-			try {
-				current.server.close();
-				current.server.closeIdleConnections?.();
-			} catch {
-				// Ignore close errors.
-			}
+			closeLoopbackServer(current.server);
 			current.resolve({ ok: false, error: "Pairing cancelled." });
 		}
 	}
