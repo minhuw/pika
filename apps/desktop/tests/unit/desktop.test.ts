@@ -23,10 +23,12 @@ import { handleAppProtocolRequest, injectDesktopMeta, resolveSafeDistFile } from
 import {
 	buildCspHeader,
 	isAllowedExternalUrl,
+	isAllowedRendererUrl,
 	isAuthorizedPikaUrl,
 	isWithinAppOrigin,
 	normalizeBasePath,
 	parseServerUrl,
+	resolveDevRendererUrl,
 	resolveSafeUpdateOrigin,
 	safeOpenExternal,
 } from "../../src/main/security";
@@ -270,6 +272,18 @@ describe("Update origin guard & URL/navigation security filters", () => {
 		expect(isWithinAppOrigin("https://example.com")).toBe(false);
 		expect(isWithinAppOrigin("file:///etc/passwd")).toBe(false);
 
+		expect(resolveDevRendererUrl("http://127.0.0.1:5173/workspace", false)).toBe("http://127.0.0.1:5173");
+		expect(resolveDevRendererUrl("http://localhost:5173", false)).toBe("http://localhost:5173");
+		expect(resolveDevRendererUrl("http://127.0.0.1:5173", true)).toBeNull();
+		expect(resolveDevRendererUrl("http://127.0.0.1", false)).toBeNull();
+		expect(resolveDevRendererUrl("https://localhost:5173", false)).toBeNull();
+		expect(resolveDevRendererUrl("http://evil.example:5173", false)).toBeNull();
+		expect(resolveDevRendererUrl("http://user:pass@127.0.0.1:5173", false)).toBeNull();
+		expect(isAllowedRendererUrl("app://pika/workspace", null)).toBe(true);
+		expect(isAllowedRendererUrl("http://127.0.0.1:5173/workspace", null)).toBe(false);
+		expect(isAllowedRendererUrl("http://127.0.0.1:5173/workspace", "http://127.0.0.1:5173")).toBe(true);
+		expect(isAllowedRendererUrl("http://127.0.0.1:9999/workspace", "http://127.0.0.1:5173")).toBe(false);
+
 		const logFile = join(makeTempDir("ext-log-"), "ext.log");
 		expect(await safeOpenExternal("http://bad.example", { logPath: logFile })).toBe(false);
 		expect(await safeOpenExternal("https://user:pass@bad.example/docs", { logPath: logFile })).toBe(false);
@@ -306,7 +320,7 @@ describe("app://pika protocol & SPA fallback", () => {
 
 		const cfg = () => ({ origin: "https://pika.example.com", basePath: "/u/alice", paired: true });
 
-		const spaResp = handleAppProtocolRequest(new Request("app://pika/s/nonexistent"), dist, cfg);
+		const spaResp = await handleAppProtocolRequest(new Request("app://pika/s/nonexistent"), dist, cfg);
 		expect(spaResp.status).toBe(200);
 		expect(spaResp.headers.get("content-security-policy")).toContain("connect-src 'self' https://pika.example.com wss://pika.example.com");
 		const html = await spaResp.text();
@@ -314,16 +328,20 @@ describe("app://pika protocol & SPA fallback", () => {
 		expect(html).toContain('<meta name="pika-storage-base" content="/u/alice" />');
 		expect(html).toContain('<meta name="pika-api-base" content="https://pika.example.com/u/alice" />');
 
-		const missingAsset = handleAppProtocolRequest(new Request("app://pika/assets/missing.js"), dist, cfg);
+		const assetResp = await handleAppProtocolRequest(new Request("app://pika/assets/app.js"), dist, cfg);
+		expect(assetResp.status).toBe(200);
+		expect(await assetResp.text()).toBe("console.log('ok');");
+
+		const missingAsset = await handleAppProtocolRequest(new Request("app://pika/assets/missing.js"), dist, cfg);
 		expect(missingAsset.status).toBe(404);
 
-		const badMethod = handleAppProtocolRequest(new Request("app://pika/", { method: "POST" }), dist, cfg);
+		const badMethod = await handleAppProtocolRequest(new Request("app://pika/", { method: "POST" }), dist, cfg);
 		expect(badMethod.status).toBe(405);
 
-		const badHost = handleAppProtocolRequest(new Request("app://other/"), dist, cfg);
+		const badHost = await handleAppProtocolRequest(new Request("app://other/"), dist, cfg);
 		expect(badHost.status).toBe(404);
 
-		const badPort = handleAppProtocolRequest(new Request("app://pika:8080/workspace"), dist, cfg);
+		const badPort = await handleAppProtocolRequest(new Request("app://pika:8080/workspace"), dist, cfg);
 		expect(badPort.status).toBe(404);
 
 		const injected = injectDesktopMeta(

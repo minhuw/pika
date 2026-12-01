@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { extname, posix, resolve, sep } from "node:path";
 import type { DesktopConfig } from "../shared/ipc";
 import { buildCspHeader, isWithinAppOrigin, normalizeBasePath } from "./security";
@@ -20,6 +20,7 @@ const MIME_TYPES: Record<string, string> = {
 	".woff": "font/woff",
 	".woff2": "font/woff2",
 	".ttf": "font/ttf",
+	".wasm": "application/wasm",
 	".txt": "text/plain; charset=utf-8",
 	".map": "application/json; charset=utf-8",
 };
@@ -78,11 +79,19 @@ export function resolveSafeDistFile(webDistDir: string, urlPathname: string): st
 	return candidate;
 }
 
-export function handleAppProtocolRequest(
+async function isRegularFile(path: string): Promise<boolean> {
+	try {
+		return (await stat(path)).isFile();
+	} catch {
+		return false;
+	}
+}
+
+export async function handleAppProtocolRequest(
 	request: Request,
 	webDistDir: string,
 	getConfig: () => DesktopConfig,
-): Response {
+): Promise<Response> {
 	if (request.method !== "GET" && request.method !== "HEAD") {
 		return new Response("Method Not Allowed", {
 			status: 405,
@@ -113,17 +122,17 @@ export function handleAppProtocolRequest(
 	}
 
 	const isAssetRoute = parsed.pathname === "/assets" || parsed.pathname.startsWith("/assets/");
-	if (existsSync(safePath) && statSync(safePath).isFile()) {
+	if (await isRegularFile(safePath)) {
 		const ext = extname(safePath).toLowerCase();
 		const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
 		if (ext === ".html") {
-			const html = injectDesktopMeta(readFileSync(safePath, "utf8"), config);
+			const html = injectDesktopMeta(await readFile(safePath, "utf8"), config);
 			return new Response(request.method === "HEAD" ? null : html, {
 				status: 200,
 				headers: { ...baseHeaders, "content-type": contentType, "cache-control": "no-store" },
 			});
 		}
-		const bytes = readFileSync(safePath);
+		const bytes = await readFile(safePath);
 		return new Response(request.method === "HEAD" ? null : bytes, {
 			status: 200,
 			headers: {
@@ -143,13 +152,13 @@ export function handleAppProtocolRequest(
 	}
 
 	const indexPath = resolve(webDistDir, "index.html");
-	if (!existsSync(indexPath)) {
+	if (!(await isRegularFile(indexPath))) {
 		return new Response("Renderer bundle missing", {
 			status: 500,
 			headers: { ...baseHeaders, "content-type": "text/plain; charset=utf-8" },
 		});
 	}
-	const html = injectDesktopMeta(readFileSync(indexPath, "utf8"), config);
+	const html = injectDesktopMeta(await readFile(indexPath, "utf8"), config);
 	return new Response(request.method === "HEAD" ? null : html, {
 		status: 200,
 		headers: {

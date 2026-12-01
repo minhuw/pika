@@ -8,8 +8,9 @@ import { MacOsIntegration } from "./macos";
 import { setupNetworkAuth, WebSocketBridge } from "./network";
 import { handleAppProtocolRequest } from "./protocol";
 import {
-	isWithinAppOrigin,
+	isAllowedRendererUrl,
 	parseServerUrl,
+	resolveDevRendererUrl,
 	resolveSafeUpdateOrigin,
 	safeOpenExternal,
 } from "./security";
@@ -69,7 +70,7 @@ function updateGlobalUpdateOrigin(pikaOrigin: string | null | undefined): void {
 
 let mainWindow: BrowserWindow | null = null;
 
-function createMainWindow(): BrowserWindow {
+function createMainWindow(devOrigin: string | null): BrowserWindow {
 	const icon = resolveAppIconPath();
 	const win = new BrowserWindow({
 		width: 1280,
@@ -93,7 +94,7 @@ function createMainWindow(): BrowserWindow {
 	});
 
 	win.webContents.on("will-navigate", (event, targetUrl) => {
-		if (!isWithinAppOrigin(targetUrl)) {
+		if (!isAllowedRendererUrl(targetUrl, devOrigin)) {
 			event.preventDefault();
 		}
 	});
@@ -150,6 +151,9 @@ void app.whenReady().then(async () => {
 	await stateController.initializeAuthState();
 	updateGlobalUpdateOrigin(stateController.getConfig().origin || null);
 
+	const devOrigin = resolveDevRendererUrl(process.env.PIKA_DESKTOP_DEV_URL, app.isPackaged);
+	const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
+
 	const webDistDir = resolveWebDistDir();
 	protocol.handle("app", (request) =>
 		handleAppProtocolRequest(request, webDistDir, () => stateController.getConfig()),
@@ -158,10 +162,10 @@ void app.whenReady().then(async () => {
 	setupNetworkAuth(session.defaultSession, tokenStore);
 
 	session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-		callback(isWithinAppOrigin(webContents.getURL()) && permission === "notifications");
+		callback(isAllowedRendererUrl(webContents.getURL(), devOrigin) && permission === "notifications");
 	});
 	session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
-		return isWithinAppOrigin(requestingOrigin) && permission === "notifications";
+		return isAllowedRendererUrl(requestingOrigin, devOrigin) && permission === "notifications";
 	});
 
 	stateController.registerIpcHandlers();
@@ -177,13 +181,13 @@ void app.whenReady().then(async () => {
 		}
 	}
 
-	mainWindow = createMainWindow();
-	await mainWindow.loadURL("app://pika/");
+	mainWindow = createMainWindow(devOrigin);
+	await mainWindow.loadURL(startUrl);
 
 	app.on("activate", () => {
 		if (BrowserWindow.getAllWindows().length === 0) {
-			mainWindow = createMainWindow();
-			void mainWindow.loadURL("app://pika/");
+			mainWindow = createMainWindow(devOrigin);
+			void mainWindow.loadURL(startUrl);
 		} else {
 			macosIntegration?.focusWindow();
 		}

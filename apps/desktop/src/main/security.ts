@@ -80,6 +80,42 @@ export function isWithinAppOrigin(raw: string): boolean {
 	}
 }
 
+/**
+ * Validates an opt-in local Vite dev server URL (`PIKA_DESKTOP_DEV_URL`) for unpackaged development HMR.
+ * Always returns `null` when packaged, and accepts only explicit-port `http://127.0.0.1:<port>` or
+ * `http://localhost:<port>` without credentials.
+ */
+export function resolveDevRendererUrl(raw: string | undefined | null, isPackaged: boolean): string | null {
+	if (isPackaged) return null;
+	const trimmed = (raw ?? "").trim();
+	if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== "http:") return null;
+	if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") return null;
+	if (!parsed.port || parsed.username || parsed.password) return null;
+	return parsed.origin;
+}
+
+/**
+ * Checks whether a navigation or permission origin belongs to the app's trusted renderer (`app://pika`, or
+ * an explicit unpackaged loopback dev origin from `resolveDevRendererUrl`).
+ */
+export function isAllowedRendererUrl(raw: string, devOrigin?: string | null): boolean {
+	if (isWithinAppOrigin(raw)) return true;
+	if (!devOrigin || !raw || CONTROL_CHAR_RE.test(raw)) return false;
+	try {
+		const parsed = new URL(raw);
+		return !parsed.username && !parsed.password && parsed.origin === devOrigin;
+	} catch {
+		return false;
+	}
+}
+
 function normalizePathname(rawPath: string): string | null {
 	if (rawPath.includes("\0") || rawPath.includes("\\")) return null;
 	const collapsed = (rawPath.startsWith("/") ? rawPath : `/${rawPath}`).replace(/\/{2,}/g, "/");

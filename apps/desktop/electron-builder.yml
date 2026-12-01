@@ -8,6 +8,7 @@ files:
   - build/icon.png
   - package.json
 asar: true
+afterPack: scripts/after-pack.mjs
 mac:
   category: public.app-category.developer-tools
   identity: null
