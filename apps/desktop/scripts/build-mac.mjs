@@ -1,20 +1,103 @@
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const MAC_CONFIG_FILE = "electron-builder.mac.yml";
 
+export const API_KEY_SOURCE_ENV_VARS = Object.freeze(["APPLE_API_KEY", "APPLE_API_KEY_CONTENT", "APPLE_API_KEY_BASE64"]);
+export const API_KEY_METADATA_ENV_VARS = Object.freeze(["APPLE_API_KEY_ID", "APPLE_API_ISSUER"]);
 export const API_KEY_ENV_VARS = Object.freeze(["APPLE_API_KEY", "APPLE_API_KEY_ID", "APPLE_API_ISSUER"]);
 export const APPLE_ID_ENV_VARS = Object.freeze(["APPLE_ID", "APPLE_APP_SPECIFIC_PASSWORD", "APPLE_TEAM_ID"]);
 export const KEYCHAIN_PROFILE_ENV_VARS = Object.freeze(["APPLE_KEYCHAIN_PROFILE", "APPLE_KEYCHAIN"]);
 
 const VALID_MODES = new Set(["dir", "dist"]);
 const VALID_ARCHES = new Set(["arm64", "x64", "universal"]);
+const BEGIN_PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----";
+const END_PRIVATE_KEY = "-----END PRIVATE KEY-----";
+const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+const DEFAULT_SCRIPT_PATH = fileURLToPath(import.meta.url);
+const DEFAULT_APP_ROOT = resolve(dirname(DEFAULT_SCRIPT_PATH), "..");
+const DEFAULT_REPO_ROOT = resolve(DEFAULT_APP_ROOT, "../..");
 
 function hasEnv(env, key) {
 	const value = env[key];
 	return typeof value === "string" && value.trim().length > 0;
+}
+
+function isTruthyFlag(value) {
+	if (typeof value !== "string") return false;
+	const normalized = value.trim().toLowerCase();
+	return normalized === "true" || normalized === "1";
+}
+
+/**
+ * Returns true when running in CI (GitHub Actions or generic CI=true / CI=1).
+ * CI runs must strictly bypass local 1Password CLI resolution.
+ */
+export function isCiEnv(env = process.env) {
+	return isTruthyFlag(env.CI) || isTruthyFlag(env.GITHUB_ACTIONS);
+}
+
+/**
+ * Resolve the path to the `.env.op` secret reference file.
+ * Matches `scripts/with-secrets.sh`: absolute `PIKA_OP_ENV_FILE` is used as-is;
+ * relative `PIKA_OP_ENV_FILE` is checked against `cwd` first, then `repoRoot`.
+ */
+export function resolveOnePasswordEnvFile(env = process.env, options = {}) {
+	const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+	const cwd = options.cwd ?? process.cwd();
+	const fileExists = options.exists ?? existsSync;
+
+	if (hasEnv(env, "PIKA_OP_ENV_FILE")) {
+		const raw = env.PIKA_OP_ENV_FILE.trim();
+		if (isAbsolute(raw)) {
+			return raw;
+		}
+		const cwdCandidate = resolve(cwd, raw);
+		if (fileExists(cwdCandidate)) {
+			return cwdCandidate;
+		}
+		return resolve(repoRoot, raw);
+	}
+
+	return resolve(repoRoot, ".env.op");
+}
+
+/**
+ * Pure predicate deciding whether `build-mac.mjs` should re-exec itself through
+ * `scripts/with-secrets.sh --scope macos` to inject missing local 1Password secrets.
+ */
+export function shouldUseOnePassword(parsed = {}, env = process.env, paths = {}) {
+	if (parsed.help || parsed.noOp) {
+		return false;
+	}
+	if (isCiEnv(env) || isTruthyFlag(env.PIKA_NO_OP) || isTruthyFlag(env.PIKA_SECRETS_LOADED)) {
+		return false;
+	}
+
+	const repoRoot = paths.repoRoot ?? DEFAULT_REPO_ROOT;
+	const fileExists = paths.exists ?? existsSync;
+	const withSecretsScript = paths.withSecretsScript ?? resolve(repoRoot, "scripts", "with-secrets.sh");
+	const envFile = paths.envFile ?? resolveOnePasswordEnvFile(env, { repoRoot, cwd: paths.cwd, exists: fileExists });
+
+	return fileExists(withSecretsScript) && fileExists(envFile);
+}
+
+/**
+ * Build arguments for re-executing this script through `scripts/with-secrets.sh --scope macos`.
+ * Passes `--no-op` to the inner invocation as defense-in-depth against re-exec loops when
+ * all macOS credentials are already set in the caller's environment.
+ */
+export function buildOnePasswordReexecArgs({ scriptPath = DEFAULT_SCRIPT_PATH, argv = [], envFile = null, nodePath = process.execPath }) {
+	const args = ["--scope", "macos"];
+	if (envFile !== null) {
+		args.push("--env-file", envFile);
+	}
+	args.push("--", nodePath, scriptPath, "--no-op", ...argv);
+	return args;
 }
 
 /**
@@ -24,6 +107,7 @@ function hasEnv(env, key) {
  * - `--mode <dir|dist>` / `--mode=<dir|dist>` / `--dir` / `--dist` (default: `dist`)
  * - `--require-notarize`
  * - `--no-notarize`
+ * - `--no-op`
  * - `--dry-run`
  * - `--arm64` | `--x64` | `--universal`
  * - `-h` | `--help`
@@ -32,6 +116,7 @@ export function parseCliArgs(argv) {
 	let mode = "dist";
 	let requireNotarize = false;
 	let noNotarize = false;
+	let noOp = false;
 	let dryRun = false;
 	let arch = null;
 	let help = false;
@@ -85,6 +170,10 @@ export function parseCliArgs(argv) {
 			noNotarize = true;
 			continue;
 		}
+		if (arg === "--no-op") {
+			noOp = true;
+			continue;
+		}
 		if (arg === "--dry-run") {
 			dryRun = true;
 			continue;
@@ -100,24 +189,135 @@ export function parseCliArgs(argv) {
 		throw new Error("Cannot combine --require-notarize and --no-notarize.");
 	}
 
-	return { mode, requireNotarize, noNotarize, dryRun, arch, help };
+	return { mode, requireNotarize, noNotarize, noOp, dryRun, arch, help };
+}
+
+function validatePrivateKeyPem(pemText, source) {
+	if (pemText.includes("\0") || pemText.includes("op://")) {
+		throw new Error(`Invalid ${source}: expected a PKCS#8 private key PEM containing "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}".`);
+	}
+
+	const lines = pemText.split("\n").map((line) => line.trim());
+	if (lines.length < 3 || lines[0] !== BEGIN_PRIVATE_KEY || lines[lines.length - 1] !== END_PRIVATE_KEY) {
+		throw new Error(`Invalid ${source}: expected a PKCS#8 private key PEM containing "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}".`);
+	}
+
+	const bodyLines = lines.slice(1, -1).filter((line) => line.length > 0);
+	if (bodyLines.length === 0) {
+		throw new Error(`Invalid ${source}: private key PEM body between "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}" is empty.`);
+	}
+
+	if (bodyLines.some((line) => line.includes("-----BEGIN ") || line.includes("-----END "))) {
+		throw new Error(`Invalid ${source}: expected a single PKCS#8 private key PEM block.`);
+	}
+
+	return `${[BEGIN_PRIVATE_KEY, ...bodyLines, END_PRIVATE_KEY].join("\n")}\n`;
+}
+
+/**
+ * Decode, normalize, and validate an inline App Store Connect `.p8` private key from
+ * `APPLE_API_KEY_CONTENT` (raw multi-line PEM or single-line `\n`-escaped PEM) or
+ * `APPLE_API_KEY_BASE64` (base64-encoded PEM). Never echoes secret content in errors.
+ */
+export function parseInlineAppleApiKey(source, rawValue) {
+	if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+		throw new Error(`Invalid ${source}: value is empty.`);
+	}
+
+	if (source === "APPLE_API_KEY_CONTENT") {
+		const normalized = rawValue
+			.replace(/\\r\\n/g, "\n")
+			.replace(/\\n/g, "\n")
+			.replace(/\r\n/g, "\n")
+			.replace(/\r/g, "\n")
+			.trim();
+		return validatePrivateKeyPem(normalized, source);
+	}
+
+	if (source === "APPLE_API_KEY_BASE64") {
+		const compact = rawValue.replace(/\s+/g, "");
+		if (compact.length === 0 || compact.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+			throw new Error(`Invalid ${source}: value is not valid base64-encoded .p8 PEM data.`);
+		}
+		const decoded = Buffer.from(compact, "base64").toString("utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+		return validatePrivateKeyPem(decoded, source);
+	}
+
+	throw new Error(`Unsupported inline API key source: ${source}.`);
+}
+
+/**
+ * Validate and materialize an inline `.p8` private key into a `0600` file inside a
+ * fresh `0700` temporary directory. Caller must always invoke `cleanup()`.
+ */
+export function materializeAppleApiKeyFile(source, rawValue, options = {}) {
+	const pem = parseInlineAppleApiKey(source, rawValue);
+	const baseDir = options.baseDir ?? tmpdir();
+	const dirPath = mkdtempSync(join(baseDir, "pika-apple-api-key-"));
+	let cleaned = false;
+
+	const cleanup = () => {
+		if (cleaned) return;
+		cleaned = true;
+		try {
+			rmSync(dirPath, { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup during exit/signal handling
+		}
+	};
+
+	try {
+		chmodSync(dirPath, 0o700);
+		const keyPath = join(dirPath, "AuthKey.p8");
+		writeFileSync(keyPath, pem, { encoding: "utf8", mode: 0o600 });
+		chmodSync(keyPath, 0o600);
+		return { dirPath, keyPath, cleanup };
+	} catch (error) {
+		cleanup();
+		throw error;
+	}
 }
 
 /**
  * Inspect notarization environment variables for `electron-builder` v26 (`notarytool`).
  *
- * Fails fast on partial or conflicting credential sets so misconfigured local shells
- * or CI jobs fail before building.
+ * Fails fast on partial, malformed, or conflicting credential sets so misconfigured
+ * local shells or CI jobs fail before building.
  */
 export function detectNotarizationConfig(env = process.env) {
-	const apiPresent = API_KEY_ENV_VARS.filter((key) => hasEnv(env, key));
-	const apiMissing = API_KEY_ENV_VARS.filter((key) => !hasEnv(env, key));
-	if (apiPresent.length > 0 && apiMissing.length > 0) {
+	const apiSourcesPresent = API_KEY_SOURCE_ENV_VARS.filter((key) => hasEnv(env, key));
+	if (apiSourcesPresent.length > 1) {
 		throw new Error(
-			`Incomplete App Store Connect API key notarization credentials: set ${apiPresent.join(", ")}, missing ${apiMissing.join(", ")}.`,
+			`Conflicting App Store Connect API key sources configured (${apiSourcesPresent.join(", ")}). ` +
+				"Provide only one of APPLE_API_KEY, APPLE_API_KEY_CONTENT, or APPLE_API_KEY_BASE64.",
 		);
 	}
-	const apiKeyComplete = apiMissing.length === 0;
+
+	const apiMetaPresent = API_KEY_METADATA_ENV_VARS.filter((key) => hasEnv(env, key));
+	const apiMetaMissing = API_KEY_METADATA_ENV_VARS.filter((key) => !hasEnv(env, key));
+	const hasAnyApiVar = apiSourcesPresent.length > 0 || apiMetaPresent.length > 0;
+
+	if (hasAnyApiVar) {
+		if (apiSourcesPresent.length === 0) {
+			const missing = ["APPLE_API_KEY", ...apiMetaMissing];
+			throw new Error(
+				`Incomplete App Store Connect API key notarization credentials: set ${apiMetaPresent.join(", ")}, ` +
+					`missing ${missing.join(", ")} (or provide APPLE_API_KEY_CONTENT / APPLE_API_KEY_BASE64 instead of APPLE_API_KEY).`,
+			);
+		}
+		if (apiMetaMissing.length > 0) {
+			const present = [...apiSourcesPresent, ...apiMetaPresent];
+			throw new Error(
+				`Incomplete App Store Connect API key notarization credentials: set ${present.join(", ")}, missing ${apiMetaMissing.join(", ")}.`,
+			);
+		}
+	}
+
+	const apiKeySource = apiSourcesPresent.length === 1 && apiMetaMissing.length === 0 ? apiSourcesPresent[0] : null;
+	const apiKeyComplete = apiKeySource !== null;
+	if (apiKeyComplete && (apiKeySource === "APPLE_API_KEY_CONTENT" || apiKeySource === "APPLE_API_KEY_BASE64")) {
+		parseInlineAppleApiKey(apiKeySource, env[apiKeySource]);
+	}
 
 	const appleIdPresent = APPLE_ID_ENV_VARS.filter((key) => hasEnv(env, key));
 	const appleIdMissing = APPLE_ID_ENV_VARS.filter((key) => !hasEnv(env, key));
@@ -146,10 +346,12 @@ export function detectNotarizationConfig(env = process.env) {
 
 	const configured = [];
 	if (apiKeyComplete) {
+		const vars = [apiKeySource, ...API_KEY_METADATA_ENV_VARS];
 		configured.push({
 			mode: "api-key",
-			label: "App Store Connect API key (APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER)",
-			vars: [...API_KEY_ENV_VARS],
+			apiKeySource,
+			label: `App Store Connect API key (${vars.join(", ")})`,
+			vars,
 		});
 	}
 	if (appleIdComplete) {
@@ -216,6 +418,7 @@ export function resolveBuildPlan(options, env = process.env) {
 
 	let notarize = false;
 	let notarizeMode = "none";
+	let apiKeySource = null;
 	let reason = "";
 	let credentialVars = [];
 
@@ -233,7 +436,7 @@ export function resolveBuildPlan(options, env = process.env) {
 			if (requireNotarize) {
 				throw new Error(
 					"Notarization is required (--require-notarize), but no notarization credentials are set. " +
-						"Set App Store Connect API key env vars (APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER), " +
+						"Set App Store Connect API key env vars (APPLE_API_KEY, APPLE_API_KEY_CONTENT, or APPLE_API_KEY_BASE64, plus APPLE_API_KEY_ID and APPLE_API_ISSUER), " +
 						"Apple ID env vars (APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID), " +
 						"or APPLE_KEYCHAIN_PROFILE.",
 				);
@@ -241,10 +444,11 @@ export function resolveBuildPlan(options, env = process.env) {
 			notarize = false;
 			notarizeMode = "none";
 			reason =
-				"no notarization credentials set (set APPLE_API_KEY/APPLE_API_KEY_ID/APPLE_API_ISSUER or APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID to enable)";
+				"no notarization credentials set (set APPLE_API_KEY|APPLE_API_KEY_CONTENT|APPLE_API_KEY_BASE64 + APPLE_API_KEY_ID + APPLE_API_ISSUER, or APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID to enable)";
 		} else {
 			notarize = true;
 			notarizeMode = detected.mode;
+			apiKeySource = detected.apiKeySource ?? null;
 			reason = `enabled via ${detected.label}`;
 			credentialVars = detected.vars;
 		}
@@ -257,13 +461,118 @@ export function resolveBuildPlan(options, env = process.env) {
 		configFile: MAC_CONFIG_FILE,
 		notarize,
 		notarizeMode,
+		apiKeySource,
 		reason,
 		credentialVars,
 		args,
 	};
 }
 
-function formatUsage() {
+/**
+ * Prepare a child environment for `electron-builder`, materializing inline `.p8`
+ * keys into a temporary `0600` file inside a `0700` directory when needed, and
+ * guaranteeing cleanup on completion, error, or process exit.
+ */
+export async function withPreparedBuildEnv(plan, env, runner, options = {}) {
+	const childEnv = { ...env };
+	let materializedKey = null;
+
+	const onProcessExit = () => {
+		materializedKey?.cleanup();
+	};
+
+	try {
+		if (plan.notarize && plan.notarizeMode === "api-key") {
+			if (plan.apiKeySource === "APPLE_API_KEY") {
+				const keyPath = env.APPLE_API_KEY.trim();
+				if (keyPath.includes("-----BEGIN ") || keyPath.includes("\n")) {
+					throw new Error(
+						"APPLE_API_KEY must be a path to a .p8 file on disk. Use APPLE_API_KEY_CONTENT for raw PEM text or APPLE_API_KEY_BASE64 for base64-encoded PEM.",
+					);
+				}
+				if (!existsSync(keyPath)) {
+					throw new Error(`APPLE_API_KEY file not found at ${keyPath}. APPLE_API_KEY must point to the .p8 key file on disk.`);
+				}
+			} else if (plan.apiKeySource === "APPLE_API_KEY_CONTENT" || plan.apiKeySource === "APPLE_API_KEY_BASE64") {
+				materializedKey = materializeAppleApiKeyFile(plan.apiKeySource, env[plan.apiKeySource], {
+					baseDir: options.tempBaseDir,
+				});
+				process.once("exit", onProcessExit);
+				childEnv.APPLE_API_KEY = materializedKey.keyPath;
+				delete childEnv.APPLE_API_KEY_CONTENT;
+				delete childEnv.APPLE_API_KEY_BASE64;
+			}
+		}
+
+		return await runner(childEnv, materializedKey?.cleanup);
+	} finally {
+		process.off("exit", onProcessExit);
+		materializedKey?.cleanup();
+	}
+}
+
+function runChildProcess(bin, args, { cwd, env, label, onCleanup }) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn(bin, args, {
+			cwd,
+			env,
+			stdio: "inherit",
+		});
+
+		let settled = false;
+		let forwarded = false;
+		const signalHandlers = new Map();
+
+		const detachHandlers = () => {
+			for (const [sig, handler] of signalHandlers) {
+				process.off(sig, handler);
+			}
+			signalHandlers.clear();
+		};
+
+		const finish = (fn) => {
+			if (settled) return;
+			settled = true;
+			detachHandlers();
+			onCleanup?.();
+			fn();
+		};
+
+		for (const sig of FORWARDED_SIGNALS) {
+			const handler = () => {
+				onCleanup?.();
+				if (child.exitCode === null && child.signalCode === null) {
+					try {
+						child.kill(forwarded ? "SIGKILL" : sig);
+						forwarded = true;
+					} catch {
+						// Child may already have exited
+					}
+				}
+			};
+			signalHandlers.set(sig, handler);
+			process.on(sig, handler);
+		}
+
+		child.once("error", (error) => {
+			finish(() => {
+				rejectPromise(new Error(`Failed to launch ${label} (${bin}): ${error.message}`));
+			});
+		});
+
+		child.once("close", (code, signal) => {
+			finish(() => {
+				if (signal) {
+					rejectPromise(new Error(`${label} terminated by signal ${signal}`));
+					return;
+				}
+				resolvePromise(code ?? 1);
+			});
+		});
+	});
+}
+
+export function formatUsage() {
 	return [
 		"Usage: node scripts/build-mac.mjs [options]",
 		"",
@@ -273,6 +582,7 @@ function formatUsage() {
 		"  --dist               Shorthand for --mode dist (dist:mac)",
 		"  --require-notarize   Require notarization credentials and fail fast if missing/partial",
 		"  --no-notarize        Skip notarization even when APPLE_* env vars are present",
+		"  --no-op              Skip local 1Password (.env.op) secret injection and use current env vars only",
 		"  --dry-run            Validate flags & credentials and print the build plan without running electron-builder",
 		"  --arm64|--x64|--universal  Override target macOS architecture (defaults to host arch)",
 		"  -h, --help           Show this help message",
@@ -284,16 +594,34 @@ function resolveElectronBuilderBin(appRoot) {
 	return existsSync(localBin) ? localBin : "electron-builder";
 }
 
-function main(argv = process.argv.slice(2), env = process.env) {
+export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
 	const parsed = parseCliArgs(argv);
 	if (parsed.help) {
 		console.log(formatUsage());
 		return 0;
 	}
 
+	const scriptPath = options.scriptPath ?? DEFAULT_SCRIPT_PATH;
+	const appRoot = options.appRoot ?? resolve(dirname(scriptPath), "..");
+	const repoRoot = options.repoRoot ?? resolve(appRoot, "../..");
+	const cwd = options.cwd ?? process.cwd();
+	const withSecretsScript = options.withSecretsScript ?? resolve(repoRoot, "scripts", "with-secrets.sh");
+	const envFile = options.envFile ?? resolveOnePasswordEnvFile(env, { repoRoot, cwd });
+
+	if (shouldUseOnePassword(parsed, env, { repoRoot, cwd, withSecretsScript, envFile })) {
+		const reexecArgs = buildOnePasswordReexecArgs({
+			scriptPath,
+			argv,
+			envFile: hasEnv(env, "PIKA_OP_ENV_FILE") || options.envFile !== undefined ? envFile : null,
+		});
+		return await runChildProcess(withSecretsScript, reexecArgs, {
+			cwd: appRoot,
+			env,
+			label: "with-secrets.sh",
+		});
+	}
+
 	const plan = resolveBuildPlan(parsed, env);
-	const here = dirname(fileURLToPath(import.meta.url));
-	const appRoot = resolve(here, "..");
 
 	console.log(`[build-mac] mode=${plan.mode} config=${plan.configFile} arch=${plan.arch ?? `${process.arch} (host)`}`);
 	console.log(`[build-mac] notarization=${plan.notarize ? "enabled" : "skipped"} (${plan.reason})`);
@@ -304,8 +632,9 @@ function main(argv = process.argv.slice(2), env = process.env) {
 		return 0;
 	}
 
-	if (process.platform !== "darwin") {
-		throw new Error(`Signed macOS builds must run on macOS (current platform: ${process.platform}).`);
+	const platform = options.platform ?? process.platform;
+	if (platform !== "darwin") {
+		throw new Error(`Signed macOS builds must run on macOS (current platform: ${platform}).`);
 	}
 
 	const mainEntry = resolve(appRoot, "out", "main", "index.js");
@@ -314,36 +643,30 @@ function main(argv = process.argv.slice(2), env = process.env) {
 		throw new Error(`Missing built desktop bundle in ${resolve(appRoot, "out")}. Run 'pnpm --filter @pika/desktop run build' first.`);
 	}
 
-	if (plan.notarize && plan.notarizeMode === "api-key") {
-		const keyPath = env.APPLE_API_KEY.trim();
-		if (!existsSync(keyPath)) {
-			throw new Error(`APPLE_API_KEY file not found at ${keyPath}. APPLE_API_KEY must point to the .p8 key file on disk.`);
-		}
-	}
-
-	const builderBin = resolveElectronBuilderBin(appRoot);
-	const result = spawnSync(builderBin, plan.args, {
-		cwd: appRoot,
+	const builderBin = options.builderBin ?? resolveElectronBuilderBin(appRoot);
+	return await withPreparedBuildEnv(
+		plan,
 		env,
-		stdio: "inherit",
-	});
-
-	if (result.error) {
-		throw new Error(`Failed to launch electron-builder (${builderBin}): ${result.error.message}`);
-	}
-	if (result.signal) {
-		throw new Error(`electron-builder terminated by signal ${result.signal}`);
-	}
-	return result.status ?? 1;
+		(childEnv, cleanup) =>
+			runChildProcess(builderBin, plan.args, {
+				cwd: appRoot,
+				env: childEnv,
+				label: "electron-builder",
+				onCleanup: cleanup,
+			}),
+		{ tempBaseDir: options.tempBaseDir },
+	);
 }
 
-const isDirectExecution = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isDirectExecution = process.argv[1] !== undefined && resolve(process.argv[1]) === DEFAULT_SCRIPT_PATH;
 if (isDirectExecution) {
-	try {
-		process.exitCode = main();
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		console.error(`[build-mac] Error: ${message}`);
-		process.exitCode = 1;
-	}
+	main()
+		.then((exitCode) => {
+			process.exitCode = exitCode;
+		})
+		.catch((error) => {
+			const message = error instanceof Error ? error.message : String(error);
+			console.error(`[build-mac] Error: ${message}`);
+			process.exitCode = 1;
+		});
 }
