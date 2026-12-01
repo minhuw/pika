@@ -81,69 +81,64 @@ mod wasm_do {
                 .set_alarm(ScheduledTime::new(date))
                 .await
         }
+
+        fn close_ws(&self, ws: &WebSocket) {
+            if let Ok(Some(att)) = ws.deserialize_attachment::<crate::ws_hub::WsAttachment>() {
+                let ws_transport = WasmWsTransport { state: &self.state };
+                let _ = crate::ws_hub::on_ws_close(&self.meta, &ws_transport, &att.conn_id);
+            }
+        }
     }
 
     struct WasmWsTransport<'a> {
         state: &'a State,
     }
 
-    impl<'a> crate::ws_hub::WsTransport for WasmWsTransport<'a> {
+    impl WasmWsTransport<'_> {
+        fn sockets_for_conn(&self, conn_id: &str) -> Vec<WebSocket> {
+            self.state.get_websockets_with_tag(&format!("conn:{conn_id}"))
+        }
+
+        fn collect_attachments(sockets: Vec<WebSocket>) -> Vec<(String, crate::ws_hub::WsAttachment)> {
+            sockets
+                .into_iter()
+                .filter_map(|ws| ws.deserialize_attachment::<crate::ws_hub::WsAttachment>().ok().flatten())
+                .map(|att| (att.conn_id.clone(), att))
+                .collect()
+        }
+    }
+
+    impl crate::ws_hub::WsTransport for WasmWsTransport<'_> {
         fn send_text(&self, conn_id: &str, text: &str) -> bool {
-            let tag = format!("conn:{conn_id}");
-            for ws in self.state.get_websockets_with_tag(&tag) {
-                if ws.send_with_str(text).is_ok() {
-                    return true;
-                }
-            }
-            false
+            self.sockets_for_conn(conn_id)
+                .into_iter()
+                .any(|ws| ws.send_with_str(text).is_ok())
         }
 
         fn close_conn(&self, conn_id: &str, code: u16, reason: &str) -> bool {
-            let tag = format!("conn:{conn_id}");
-            let mut closed = false;
-            for ws in self.state.get_websockets_with_tag(&tag) {
-                if ws.close(Some(code), Some(reason)).is_ok() {
-                    closed = true;
-                }
-            }
-            closed
+            self.sockets_for_conn(conn_id)
+                .into_iter()
+                .fold(false, |closed, ws| ws.close(Some(code), Some(reason)).is_ok() || closed)
         }
 
         fn update_attachment(&self, conn_id: &str, att: &crate::ws_hub::WsAttachment) {
-            let tag = format!("conn:{conn_id}");
-            for ws in self.state.get_websockets_with_tag(&tag) {
+            for ws in self.sockets_for_conn(conn_id) {
                 let _ = ws.serialize_attachment(att);
             }
         }
 
         fn get_attachment(&self, conn_id: &str) -> Option<crate::ws_hub::WsAttachment> {
-            let tag = format!("conn:{conn_id}");
-            for ws in self.state.get_websockets_with_tag(&tag) {
-                if let Ok(Some(att)) = ws.deserialize_attachment::<crate::ws_hub::WsAttachment>() {
-                    return Some(att);
-                }
-            }
-            None
+            self.sockets_for_conn(conn_id)
+                .into_iter()
+                .find_map(|ws| ws.deserialize_attachment().ok().flatten())
         }
 
         fn list_conns(&self) -> Vec<(String, crate::ws_hub::WsAttachment)> {
-            let mut out = Vec::new();
-            for ws in self.state.get_websockets() {
-                if let Ok(Some(att)) = ws.deserialize_attachment::<crate::ws_hub::WsAttachment>() {
-                    out.push((att.conn_id.clone(), att));
-                }
-            }
-            out
+            Self::collect_attachments(self.state.get_websockets())
         }
 
         fn list_conns_with_tag(&self, tag: &str) -> Vec<(String, crate::ws_hub::WsAttachment)> {
-            let mut out = Vec::new();
-            for ws in self.state.get_websockets_with_tag(tag) {
-                if let Ok(Some(att)) = ws.deserialize_attachment::<crate::ws_hub::WsAttachment>() {
-                    out.push((att.conn_id.clone(), att));
-                }
-            }
-            out
+            Self::collect_attachments(self.state.get_websockets_with_tag(tag))
         }
     }
 
@@ -392,18 +387,12 @@ mod wasm_do {
             _reason: String,
             _was_clean: bool,
         ) -> Result<()> {
-            if let Ok(Some(att)) = ws.deserialize_attachment::<crate::ws_hub::WsAttachment>() {
-                let ws_transport = WasmWsTransport { state: &self.state };
-                let _ = crate::ws_hub::on_ws_close(&self.meta, &ws_transport, &att.conn_id);
-            }
+            self.close_ws(&ws);
             Ok(())
         }
 
         async fn websocket_error(&self, ws: WebSocket, _error: worker::Error) -> Result<()> {
-            if let Ok(Some(att)) = ws.deserialize_attachment::<crate::ws_hub::WsAttachment>() {
-                let ws_transport = WasmWsTransport { state: &self.state };
-                let _ = crate::ws_hub::on_ws_close(&self.meta, &ws_transport, &att.conn_id);
-            }
+            self.close_ws(&ws);
             Ok(())
         }
     }

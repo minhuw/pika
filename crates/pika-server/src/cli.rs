@@ -192,20 +192,30 @@ fn auth_err(e: auth::AuthError) -> anyhow::Error {
     }
 }
 
-fn resolve_device_id(store: &RusqliteMeta, selector: &str, action: &str) -> Result<(String, String)> {
-    let devices = list_devices(store).map_err(auth_err)?;
-    if let Some(d) = devices.iter().find(|d| d.id == selector) {
-        return Ok((d.id.clone(), d.name.clone()));
+fn resolve_named_id(
+    kind: &str,
+    items: &[(&str, &str)],
+    selector: &str,
+    action: &str,
+) -> Result<(String, String)> {
+    if let Some(&(id, name)) = items.iter().find(|&&(id, _)| id == selector) {
+        return Ok((id.to_owned(), name.to_owned()));
     }
-    let matches: Vec<_> = devices.iter().filter(|d| d.name == selector).collect();
+    let matches: Vec<_> = items.iter().filter(|&&(_, name)| name == selector).collect();
     match matches.as_slice() {
-        [only] => Ok((only.id.clone(), only.name.clone())),
-        [] => bail!("no device {selector:?}"),
+        [(id, name)] => Ok(((*id).to_owned(), (*name).to_owned())),
+        [] => bail!("no {kind} {selector:?}"),
         many => {
-            let ids = many.iter().map(|d| d.id.as_str()).collect::<Vec<_>>().join(", ");
-            bail!("multiple devices named {selector:?}; pass an id to {action}: {ids}");
+            let ids = many.iter().map(|&&(id, _)| id).collect::<Vec<_>>().join(", ");
+            bail!("multiple {kind}s named {selector:?}; pass an id to {action}: {ids}");
         }
     }
+}
+
+fn resolve_device_id(store: &RusqliteMeta, selector: &str, action: &str) -> Result<(String, String)> {
+    let devices = list_devices(store).map_err(auth_err)?;
+    let pairs: Vec<(&str, &str)> = devices.iter().map(|d| (d.id.as_str(), d.name.as_str())).collect();
+    resolve_named_id("device", &pairs, selector, action)
 }
 
 struct NodeRow {
@@ -247,18 +257,8 @@ fn list_node_rows(store: &RusqliteMeta) -> Result<Vec<NodeRow>> {
 
 fn resolve_node_id(store: &RusqliteMeta, selector: &str, action: &str) -> Result<String> {
     let nodes = list_node_rows(store)?;
-    if let Some(n) = nodes.iter().find(|n| n.id == selector) {
-        return Ok(n.id.clone());
-    }
-    let matches: Vec<_> = nodes.iter().filter(|n| n.name == selector).collect();
-    match matches.as_slice() {
-        [only] => Ok(only.id.clone()),
-        [] => bail!("no node {selector:?}"),
-        many => {
-            let ids = many.iter().map(|n| n.id.as_str()).collect::<Vec<_>>().join(", ");
-            bail!("multiple nodes named {selector:?}; pass an id to {action}: {ids}");
-        }
-    }
+    let pairs: Vec<(&str, &str)> = nodes.iter().map(|n| (n.id.as_str(), n.name.as_str())).collect();
+    Ok(resolve_named_id("node", &pairs, selector, action)?.0)
 }
 
 fn display_node_fingerprint(public_key: &str) -> Option<String> {

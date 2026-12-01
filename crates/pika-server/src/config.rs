@@ -129,8 +129,6 @@ pub struct NodesConfig {
     pub enabled: bool,
     pub insecure: bool,
     pub public_origin: Option<String>,
-    pub heartbeat: Duration,
-    pub dead_after: Duration,
     pub revalidate: Duration,
 }
 
@@ -140,8 +138,6 @@ impl Default for NodesConfig {
             enabled: false,
             insecure: false,
             public_origin: None,
-            heartbeat: Duration::from_secs(20),
-            dead_after: Duration::from_secs(45),
             revalidate: Duration::from_secs(2),
         }
     }

@@ -36,10 +36,6 @@ impl UserRegistry {
         }
     }
 
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
     pub fn db_path(&self, uid: &str) -> PathBuf {
         self.data_dir.join("users").join(format!("{uid}.sqlite"))
     }
@@ -115,36 +111,7 @@ impl UserRegistry {
 
     /// Discovers existing `<dataDir>/users/<uid>.sqlite` files on disk.
     pub fn known_uids(&self) -> Result<Vec<String>> {
-        let dir = self.data_dir.join("users");
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-        };
-        let mut uids = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("sqlite")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && validate_uid(stem).is_ok()
-            {
-                uids.push(stem.to_owned());
-            }
-        }
-        uids.sort();
-        Ok(uids)
-    }
-
-    pub fn evict_user(&self, uid: &str) {
-        let removed = self
-            .users
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(uid);
-        if let Some(handle) = removed {
-            handle.ws.close_all(WS_CLOSE_GOING_AWAY, "user evicted");
-        }
+        list_user_db_uids(&self.data_dir)
     }
 
     pub fn shutdown(&self) {
@@ -152,4 +119,26 @@ impl UserRegistry {
             handle.ws.close_all(WS_CLOSE_GOING_AWAY, "going away");
         }
     }
+}
+
+/// Discovers existing `<dataDir>/users/<uid>.sqlite` files on disk.
+pub fn list_user_db_uids(data_dir: &Path) -> Result<Vec<String>> {
+    let dir = data_dir.join("users");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut uids = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("sqlite")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && validate_uid(stem).is_ok()
+        {
+            uids.push(stem.to_owned());
+        }
+    }
+    uids.sort();
+    Ok(uids)
 }

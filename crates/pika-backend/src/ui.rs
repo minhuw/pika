@@ -166,8 +166,6 @@ pub fn inject_base(html: &str, base: &str) -> String {
     let meta_base = if norm.is_empty() { "/" } else { norm.as_str() };
     let escaped = escape_html(meta_base);
     let meta = format!(r#"<meta name="pika-base" content="{escaped}">"#);
-    let lower = html.to_ascii_lowercase();
-    // Strip any existing <meta name="pika-base" ...> or <base ...> tags to keep rewriting idempotent.
     let cleaned = strip_base_tags(html);
     let cleaned_lower = cleaned.to_ascii_lowercase();
     if let Some(pos) = cleaned_lower.find("<head")
@@ -180,7 +178,7 @@ pub fn inject_base(html: &str, base: &str) -> String {
         out.push_str(&cleaned[insert_at..]);
         return out;
     }
-    if lower.starts_with("<!doctype")
+    if cleaned_lower.starts_with("<!doctype")
         && let Some(gt) = cleaned.find('>')
     {
         let insert_at = gt + 1;

@@ -15,7 +15,6 @@
 			"!**/node_modules",
 			"!**/test-results",
 			"!**/pnpm-lock.yaml",
-			"!**/crates/pika-server/tests/fixtures",
 			"!**/apps/web/public",
 			"!**/packages/agent-modules/herder/templates",
 			"!**/packages/agent-modules/subagents/examples"

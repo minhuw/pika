@@ -1,10 +1,10 @@
-use pika_core::catalog::{self, SETTING_TOMBSTONE_GEN};
+use pika_core::catalog;
 use pika_core::gc::{GcStats, sweep_gc};
 use pika_core::pricing::PriceTable;
 use pika_core::reprice::{RepriceChunkResult, reprice_chunk};
 use pika_core::seal::{SealOutcome, seal_stream};
 use pika_core::search_index::ops::{
-    self, TombstoneGcStatus, flush_search_hot, merge_index_segments, plan_size_tiered_merges,
+    TombstoneGcStatus, flush_search_hot, merge_index_segments, plan_size_tiered_merges,
     plan_tombstone_rewrites, purge_eligible_tombstones, tombstone_gc_status,
 };
 use pika_core::traits::{Clock, IdGen, Meta, Objects, ZstdCodec};
@@ -136,9 +136,6 @@ pub(crate) async fn run_compact_step<M: Meta, O: Objects>(
         })
         .map_err(downcast_core_err)?;
     let purged_tombstones = explicit_purged.max(dead_before.saturating_sub(dead_after));
-
-    let _ = ops::IndexSegmentInfo::from_row;
-    let _ = SETTING_TOMBSTONE_GEN;
 
     Ok(CompactOutcome {
         merges_run,

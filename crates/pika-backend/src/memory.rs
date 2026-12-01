@@ -52,7 +52,19 @@ pub struct MemoryError {
     pub body: Value,
 }
 
+impl std::fmt::Display for MemoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "memory error {}", self.status)
+    }
+}
+
+impl std::error::Error for MemoryError {}
+
 impl MemoryError {
+    fn from_tx(err: anyhow::Error) -> Self {
+        err.downcast::<Self>().unwrap_or_else(Self::from_err)
+    }
+
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: 400,
@@ -148,11 +160,6 @@ pub struct Overfull {
     pub bytes: usize,
     pub lines: usize,
     pub project: Option<MemoryScope>,
-}
-
-fn bail_app(app_err: &mut Option<MemoryError>, err: MemoryError) -> anyhow::Error {
-    *app_err = Some(err);
-    anyhow::anyhow!("memory_app_error")
 }
 
 fn map_core_err(e: pika_core::CoreError) -> MemoryError {
@@ -872,49 +879,41 @@ impl Budget {
         })
     }
 
-    fn check(&self, r: &dyn MetaRead, app_err: &mut Option<MemoryError>) -> anyhow::Result<()> {
+    fn check(&self, r: &dyn MetaRead) -> anyhow::Result<()> {
         let user = scope_part_size(r, &MemoryScope::user())?;
         if user.overgrown(self.user) {
-            return Err(bail_app(
-                app_err,
-                MemoryError::memory_full(&Overfull {
-                    bytes: user.bytes,
-                    lines: user.lines,
-                    project: None,
-                }),
-            ));
+            return Err(MemoryError::memory_full(&Overfull {
+                bytes: user.bytes,
+                lines: user.lines,
+                project: None,
+            })
+            .into());
         }
         if let Some(project) = &self.project {
             let own = scope_part_size(r, project)?;
             if own.overgrown(self.own) {
-                return Err(bail_app(
-                    app_err,
-                    MemoryError::memory_full(&Overfull {
-                        bytes: own.bytes,
-                        lines: own.lines,
-                        project: Some(project.clone()),
-                    }),
-                ));
+                return Err(MemoryError::memory_full(&Overfull {
+                    bytes: own.bytes,
+                    lines: own.lines,
+                    project: Some(project.clone()),
+                })
+                .into());
             }
         }
         let user_archival = archival_count(r, USER_SCOPE_KEY)?;
         if user_archival > MAX_ARCHIVAL_NOTES_PER_SCOPE && user_archival > self.user_archival {
-            return Err(bail_app(
-                app_err,
-                MemoryError::bad_request(format!(
-                    "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
-                )),
-            ));
+            return Err(MemoryError::bad_request(format!(
+                "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
+            ))
+            .into());
         }
         if let Some(project) = &self.project {
             let own_archival = archival_count(r, &project.key)?;
             if own_archival > MAX_ARCHIVAL_NOTES_PER_SCOPE && own_archival > self.own_archival {
-                return Err(bail_app(
-                    app_err,
-                    MemoryError::bad_request(format!(
-                        "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
-                    )),
-                ));
+                return Err(MemoryError::bad_request(format!(
+                    "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
+                ))
+                .into());
             }
         }
         Ok(())
@@ -956,17 +955,16 @@ fn put_note(
     expected: i64,
     fields: Fields,
     author: &Author<'_>,
-    app_err: &mut Option<MemoryError>,
 ) -> anyhow::Result<MemoryNote> {
     let note = match id {
         Some(id) => {
             let Some(current) = get_note(tx, id)?
                 .filter(|n| n.deleted_at.is_none() && n.scope.key == target.key)
             else {
-                return Err(bail_app(app_err, MemoryError::not_found()));
+                return Err(MemoryError::not_found().into());
             };
             if current.revision != expected {
-                return Err(bail_app(app_err, MemoryError::revision_conflict(&current)));
+                return Err(MemoryError::revision_conflict(&current).into());
             }
             let tier = fields.tier.unwrap_or_else(|| current.tier.clone());
             MemoryNote {
@@ -986,10 +984,7 @@ fn put_note(
         }
         None => {
             if expected != 0 {
-                return Err(bail_app(
-                    app_err,
-                    MemoryError::bad_request("a new note needs expectedRevision 0"),
-                ));
+                return Err(MemoryError::bad_request("a new note needs expectedRevision 0").into());
             }
             MemoryNote {
                 id: new_note_id(tx, id_gen)?,
@@ -1021,7 +1016,6 @@ fn remove_note(
     expected: i64,
     project: Option<&MemoryScope>,
     author: &Author<'_>,
-    app_err: &mut Option<MemoryError>,
 ) -> anyhow::Result<MemoryNote> {
     let Some(current) = get_note(tx, id)?
         .filter(|n| n.deleted_at.is_none())
@@ -1029,10 +1023,10 @@ fn remove_note(
             n.scope.key == USER_SCOPE_KEY || project.is_some_and(|p| p.key == n.scope.key)
         })
     else {
-        return Err(bail_app(app_err, MemoryError::not_found()));
+        return Err(MemoryError::not_found().into());
     };
     if current.revision != expected {
-        return Err(bail_app(app_err, MemoryError::revision_conflict(&current)));
+        return Err(MemoryError::revision_conflict(&current).into());
     }
     let note = MemoryNote {
         provenance: author.provenance.to_owned(),
@@ -1169,38 +1163,34 @@ pub fn handle_save_note<M: Meta>(
     };
 
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
-    let res = meta.tx(|tx| {
-        let project = project_opt.map(|p| stored_scope(tx, p)).transpose()?;
-        let target = stored_scope(tx, target_raw)?;
-        let budget = Budget::measure(tx, project.clone())?;
-        let author = Author {
-            device: Some(device_id),
-            session_id,
-            provenance,
-            sources: Vec::new(),
-            batch_id: None,
-            reason,
-            now,
-        };
-        let note = put_note(
-            tx,
-            id_gen,
-            target,
-            req.id.as_deref(),
-            req.expected_revision,
-            fields,
-            &author,
-            &mut app_err,
-        )?;
-        budget.check(tx, &mut app_err)?;
-        written_response(tx, note, project)
-    });
-
-    match res {
-        Ok(written) => serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into())),
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+    let written = meta
+        .tx(|tx| {
+            let project = project_opt.map(|p| stored_scope(tx, p)).transpose()?;
+            let target = stored_scope(tx, target_raw)?;
+            let budget = Budget::measure(tx, project.clone())?;
+            let author = Author {
+                device: Some(device_id),
+                session_id,
+                provenance,
+                sources: Vec::new(),
+                batch_id: None,
+                reason,
+                now,
+            };
+            let note = put_note(
+                tx,
+                id_gen,
+                target,
+                req.id.as_deref(),
+                req.expected_revision,
+                fields,
+                &author,
+            )?;
+            budget.check(tx)?;
+            written_response(tx, note, project)
+        })
+        .map_err(MemoryError::from_tx)?;
+    serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into()))
 }
 
 pub fn handle_forget_note<M: Meta>(
@@ -1218,32 +1208,22 @@ pub fn handle_forget_note<M: Meta>(
             .map_err(map_core_err)?;
 
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
-    let res = meta.tx(|tx| {
-        let author = Author {
-            device: Some(device_id),
-            session_id,
-            provenance: AGENT,
-            sources: Vec::new(),
-            batch_id: None,
-            reason,
-            now,
-        };
-        let note = remove_note(
-            tx,
-            id,
-            req.expected_revision,
-            project.as_ref(),
-            &author,
-            &mut app_err,
-        )?;
-        written_response(tx, note, project)
-    });
-
-    match res {
-        Ok(written) => serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into())),
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+    let written = meta
+        .tx(|tx| {
+            let author = Author {
+                device: Some(device_id),
+                session_id,
+                provenance: AGENT,
+                sources: Vec::new(),
+                batch_id: None,
+                reason,
+                now,
+            };
+            let note = remove_note(tx, id, req.expected_revision, project.as_ref(), &author)?;
+            written_response(tx, note, project)
+        })
+        .map_err(MemoryError::from_tx)?;
+    serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into()))
 }
 
 pub fn handle_owner_delete_note<M: Meta>(
@@ -1252,43 +1232,40 @@ pub fn handle_owner_delete_note<M: Meta>(
     id: &str,
 ) -> Result<Value, MemoryError> {
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
-    let res = meta.tx(|tx| {
-        let Some(current) = get_note(tx, id)?.filter(|n| n.deleted_at.is_none()) else {
-            return Err(bail_app(&mut app_err, MemoryError::not_found()));
-        };
-        let author = Author {
-            device: None,
-            session_id: None,
-            provenance: OWNER,
-            sources: Vec::new(),
-            batch_id: None,
-            reason: Some("owner".to_owned()),
-            now,
-        };
-        let note = MemoryNote {
-            provenance: OWNER.to_owned(),
-            sources: Vec::new(),
-            revision: current.revision + 1,
-            updated_at: now,
-            deleted_at: Some(now),
-            device_id: None,
-            session_id: None,
-            ..current
-        };
-        record_note(tx, &note, "forget", &author)?;
-        let project = if note.scope.kind == USER_SCOPE_KEY {
-            None
-        } else {
-            Some(note.scope.clone())
-        };
-        written_response(tx, note, project)
-    });
-
-    match res {
-        Ok(written) => serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into())),
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+    let written = meta
+        .tx(|tx| {
+            let Some(current) = get_note(tx, id)?.filter(|n| n.deleted_at.is_none()) else {
+                return Err(MemoryError::not_found().into());
+            };
+            let author = Author {
+                device: None,
+                session_id: None,
+                provenance: OWNER,
+                sources: Vec::new(),
+                batch_id: None,
+                reason: Some("owner".to_owned()),
+                now,
+            };
+            let note = MemoryNote {
+                provenance: OWNER.to_owned(),
+                sources: Vec::new(),
+                revision: current.revision + 1,
+                updated_at: now,
+                deleted_at: Some(now),
+                device_id: None,
+                session_id: None,
+                ..current
+            };
+            record_note(tx, &note, "forget", &author)?;
+            let project = if note.scope.kind == USER_SCOPE_KEY {
+                None
+            } else {
+                Some(note.scope.clone())
+            };
+            written_response(tx, note, project)
+        })
+        .map_err(MemoryError::from_tx)?;
+    serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into()))
 }
 
 pub fn handle_used_notes<M: Meta>(
@@ -1365,17 +1342,10 @@ fn load_lease(r: &dyn MetaRead, id: &str) -> anyhow::Result<Option<Lease>> {
         .transpose()
 }
 
-fn held_lease(
-    r: &dyn MetaRead,
-    device: &str,
-    id: &str,
-    now: i64,
-    app_err: &mut Option<MemoryError>,
-) -> anyhow::Result<Lease> {
-    let Some(lease) = load_lease(r, id)?.filter(|l| l.device_id == device && l.live(now)) else {
-        return Err(bail_app(app_err, MemoryError::lease_lost()));
-    };
-    Ok(lease)
+fn held_lease(r: &dyn MetaRead, device: &str, id: &str, now: i64) -> anyhow::Result<Lease> {
+    load_lease(r, id)?
+        .filter(|l| l.device_id == device && l.live(now))
+        .ok_or_else(|| MemoryError::lease_lost().into())
 }
 
 const SCOPE_REPOSITORIES_SQL: &str = "WITH RECURSIVE repos(repository) AS (
@@ -1511,113 +1481,100 @@ pub fn handle_acquire_dream_lease<M: Meta>(
         .ok_or_else(|| MemoryError::bad_request("project or repository is required"))?;
 
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
-
-    let res = meta.tx(|tx| {
-        let scope = stored_scope(tx, scope_raw)?;
-        let busy: Option<i64> = tx
-            .query_opt(
-                "SELECT MAX(expires_at) FROM memory_dream_leases WHERE scope_key = ?1 AND released_at IS NULL AND expires_at > ?2",
-                &[SqlVal::Text(scope.key.clone()), SqlVal::Int(now)],
-            )?
-            .and_then(|r| r.get_opt_i64(0).ok().flatten());
-        if let Some(expires_at) = busy {
-            return Err(bail_app(&mut app_err, MemoryError::dream_busy(expires_at)));
-        }
-        if auto {
-            let completed: Option<i64> = tx
+    let granted = meta
+        .tx(|tx| {
+            let scope = stored_scope(tx, scope_raw)?;
+            let busy: Option<i64> = tx
                 .query_opt(
-                    "SELECT MAX(released_at) FROM memory_dream_leases WHERE scope_key = ?1 AND outcome = 'completed'",
-                    &[SqlVal::Text(scope.key.clone())],
+                    "SELECT MAX(expires_at) FROM memory_dream_leases WHERE scope_key = ?1 AND released_at IS NULL AND expires_at > ?2",
+                    &[SqlVal::Text(scope.key.clone()), SqlVal::Int(now)],
                 )?
                 .and_then(|r| r.get_opt_i64(0).ok().flatten());
-            if let Some(retry_at) = completed
-                .map(|at| at + AUTO_COOLDOWN_MS)
-                .filter(|retry_at| now < *retry_at)
-            {
-                return Err(bail_app(
-                    &mut app_err,
-                    MemoryError::dream_not_due("cooldown", Some(retry_at)),
-                ));
+            if let Some(expires_at) = busy {
+                return Err(MemoryError::dream_busy(expires_at).into());
             }
-            let today = now - now.rem_euclid(DAY_MS);
-            let granted = tx
-                .query_opt(
-                    "SELECT COUNT(*) FROM memory_dream_leases l
-                     WHERE l.scope_key = ?1 AND l.mode = 'auto' AND l.granted_at >= ?2
-                       AND (l.outcome IS NOT 'aborted' OR EXISTS (SELECT 1 FROM memory_dream_batches b WHERE b.lease_id = l.id))",
-                    &[SqlVal::Text(scope.key.clone()), SqlVal::Int(today)],
-                )?
-                .map(|r| r.get_i64(0))
-                .transpose()?
-                .unwrap_or(0);
-            if granted >= AUTO_DAILY_LIMIT {
-                return Err(bail_app(
-                    &mut app_err,
-                    MemoryError::dream_not_due("quota", Some(today + DAY_MS)),
-                ));
+            if auto {
+                let completed: Option<i64> = tx
+                    .query_opt(
+                        "SELECT MAX(released_at) FROM memory_dream_leases WHERE scope_key = ?1 AND outcome = 'completed'",
+                        &[SqlVal::Text(scope.key.clone())],
+                    )?
+                    .and_then(|r| r.get_opt_i64(0).ok().flatten());
+                if let Some(retry_at) = completed
+                    .map(|at| at + AUTO_COOLDOWN_MS)
+                    .filter(|retry_at| now < *retry_at)
+                {
+                    return Err(MemoryError::dream_not_due("cooldown", Some(retry_at)).into());
+                }
+                let today = now - now.rem_euclid(DAY_MS);
+                let granted = tx
+                    .query_opt(
+                        "SELECT COUNT(*) FROM memory_dream_leases l
+                         WHERE l.scope_key = ?1 AND l.mode = 'auto' AND l.granted_at >= ?2
+                           AND (l.outcome IS NOT 'aborted' OR EXISTS (SELECT 1 FROM memory_dream_batches b WHERE b.lease_id = l.id))",
+                        &[SqlVal::Text(scope.key.clone()), SqlVal::Int(today)],
+                    )?
+                    .map(|r| r.get_i64(0))
+                    .transpose()?
+                    .unwrap_or(0);
+                if granted >= AUTO_DAILY_LIMIT {
+                    return Err(MemoryError::dream_not_due("quota", Some(today + DAY_MS)).into());
+                }
             }
-        }
-        let sessions = scope_sessions(tx, &scope.key)?;
-        if auto && sessions.is_empty() {
-            return Err(bail_app(
-                &mut app_err,
-                MemoryError::dream_not_due("no_activity", None),
-            ));
-        }
-        tx.execute(
-            "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
-             ON CONFLICT (key) DO NOTHING",
-            &[
-                SqlVal::Text(scope.key.clone()),
-                SqlVal::Text(scope.kind.clone()),
-                SqlVal::Text(scope.label.clone()),
-                SqlVal::Int(now),
-            ],
-        )?;
-        let lease_id = new_dream_id(tx, id_gen, "memory_dream_leases")?;
-        let leased_sessions: Vec<Leased> = sessions
-            .iter()
-            .map(|s| Leased {
-                id: s.id.clone(),
-                from_seq: s.from_seq,
-                to_seq: s.to_seq,
-            })
-            .collect();
-        let lease = Lease {
-            id: lease_id,
-            scope,
-            mode: req.mode,
-            device_id: device_id.to_owned(),
-            session_id,
-            granted_at: now,
-            expires_at: now + LEASE_TTL_MS,
-            released_at: None,
-            outcome: None,
-            sessions: leased_sessions,
-        };
-        let sessions_json = serde_json::to_string(&lease.sessions)?;
-        tx.execute(
-            "INSERT INTO memory_dream_leases (id, scope_key, mode, device_id, session_id, granted_at, expires_at, sessions)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            &[
-                SqlVal::Text(lease.id.clone()),
-                SqlVal::Text(lease.scope.key.clone()),
-                SqlVal::Text(lease.mode.clone()),
-                SqlVal::Text(lease.device_id.clone()),
-                lease.session_id.clone().into(),
-                SqlVal::Int(lease.granted_at),
-                SqlVal::Int(lease.expires_at),
-                SqlVal::Text(sessions_json),
-            ],
-        )?;
-        Ok(Granted { lease, sessions })
-    });
-
-    match res {
-        Ok(granted) => serde_json::to_value(&granted).map_err(|e| MemoryError::from_err(e.into())),
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+            let sessions = scope_sessions(tx, &scope.key)?;
+            if auto && sessions.is_empty() {
+                return Err(MemoryError::dream_not_due("no_activity", None).into());
+            }
+            tx.execute(
+                "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT (key) DO NOTHING",
+                &[
+                    SqlVal::Text(scope.key.clone()),
+                    SqlVal::Text(scope.kind.clone()),
+                    SqlVal::Text(scope.label.clone()),
+                    SqlVal::Int(now),
+                ],
+            )?;
+            let lease_id = new_dream_id(tx, id_gen, "memory_dream_leases")?;
+            let leased_sessions: Vec<Leased> = sessions
+                .iter()
+                .map(|s| Leased {
+                    id: s.id.clone(),
+                    from_seq: s.from_seq,
+                    to_seq: s.to_seq,
+                })
+                .collect();
+            let lease = Lease {
+                id: lease_id,
+                scope,
+                mode: req.mode,
+                device_id: device_id.to_owned(),
+                session_id,
+                granted_at: now,
+                expires_at: now + LEASE_TTL_MS,
+                released_at: None,
+                outcome: None,
+                sessions: leased_sessions,
+            };
+            let sessions_json = serde_json::to_string(&lease.sessions)?;
+            tx.execute(
+                "INSERT INTO memory_dream_leases (id, scope_key, mode, device_id, session_id, granted_at, expires_at, sessions)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                &[
+                    SqlVal::Text(lease.id.clone()),
+                    SqlVal::Text(lease.scope.key.clone()),
+                    SqlVal::Text(lease.mode.clone()),
+                    SqlVal::Text(lease.device_id.clone()),
+                    lease.session_id.clone().into(),
+                    SqlVal::Int(lease.granted_at),
+                    SqlVal::Int(lease.expires_at),
+                    SqlVal::Text(sessions_json),
+                ],
+            )?;
+            Ok(Granted { lease, sessions })
+        })
+        .map_err(MemoryError::from_tx)?;
+    serde_json::to_value(&granted).map_err(|e| MemoryError::from_err(e.into()))
 }
 
 pub fn handle_renew_dream_lease<M: Meta>(
@@ -1627,23 +1584,21 @@ pub fn handle_renew_dream_lease<M: Meta>(
     lease_id: &str,
 ) -> Result<Value, MemoryError> {
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
-    let res = meta.tx(|tx| {
-        let lease = held_lease(tx, device_id, lease_id, now, &mut app_err)?;
-        let expires_at = now + LEASE_TTL_MS;
-        tx.execute(
-            "UPDATE memory_dream_leases SET expires_at = ?2 WHERE id = ?1",
-            &[SqlVal::Text(lease_id.to_owned()), SqlVal::Int(expires_at)],
-        )?;
-        Ok(Lease {
-            expires_at,
-            ..lease
+    let lease = meta
+        .tx(|tx| {
+            let lease = held_lease(tx, device_id, lease_id, now)?;
+            let expires_at = now + LEASE_TTL_MS;
+            tx.execute(
+                "UPDATE memory_dream_leases SET expires_at = ?2 WHERE id = ?1",
+                &[SqlVal::Text(lease_id.to_owned()), SqlVal::Int(expires_at)],
+            )?;
+            Ok(Lease {
+                expires_at,
+                ..lease
+            })
         })
-    });
-    match res {
-        Ok(lease) => Ok(json!({ "lease": lease })),
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+        .map_err(MemoryError::from_tx)?;
+    Ok(json!({ "lease": lease }))
 }
 
 pub fn handle_release_dream_lease<M: Meta>(
@@ -1660,32 +1615,30 @@ pub fn handle_release_dream_lease<M: Meta>(
         )));
     }
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
-    let res = meta.tx(|tx| {
-        let Some(lease) = load_lease(tx, lease_id)?.filter(|l| l.device_id == device_id) else {
-            return Err(bail_app(&mut app_err, MemoryError::lease_lost()));
-        };
-        if lease.released_at.is_some() {
-            return Ok(lease);
-        }
-        tx.execute(
-            "UPDATE memory_dream_leases SET released_at = ?2, outcome = ?3 WHERE id = ?1",
-            &[
-                SqlVal::Text(lease_id.to_owned()),
-                SqlVal::Int(now),
-                SqlVal::Text(req.outcome.clone()),
-            ],
-        )?;
-        Ok(Lease {
-            released_at: Some(now),
-            outcome: Some(req.outcome),
-            ..lease
+    let lease = meta
+        .tx(|tx| {
+            let Some(lease) = load_lease(tx, lease_id)?.filter(|l| l.device_id == device_id) else {
+                return Err(MemoryError::lease_lost().into());
+            };
+            if lease.released_at.is_some() {
+                return Ok(lease);
+            }
+            tx.execute(
+                "UPDATE memory_dream_leases SET released_at = ?2, outcome = ?3 WHERE id = ?1",
+                &[
+                    SqlVal::Text(lease_id.to_owned()),
+                    SqlVal::Int(now),
+                    SqlVal::Text(req.outcome.clone()),
+                ],
+            )?;
+            Ok(Lease {
+                released_at: Some(now),
+                outcome: Some(req.outcome),
+                ..lease
+            })
         })
-    });
-    match res {
-        Ok(lease) => Ok(json!({ "lease": lease })),
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+        .map_err(MemoryError::from_tx)?;
+    Ok(json!({ "lease": lease }))
 }
 
 fn validate_commit_id(id: Option<&str>) -> Result<Option<String>, MemoryError> {
@@ -1764,15 +1717,12 @@ fn check_sources(
     sources: &[MemorySource],
     min: usize,
     change_idx: usize,
-    app_err: &mut Option<MemoryError>,
 ) -> anyhow::Result<()> {
     if sources.len() < min || sources.len() > MAX_SOURCES {
-        return Err(bail_app(
-            app_err,
-            MemoryError::bad_request(format!(
-                "changes[{change_idx}]: sources must be {min} to {MAX_SOURCES} entries"
-            )),
-        ));
+        return Err(MemoryError::bad_request(format!(
+            "changes[{change_idx}]: sources must be {min} to {MAX_SOURCES} entries"
+        ))
+        .into());
     }
     for source in sources {
         let found = r.query_opt(
@@ -1783,13 +1733,11 @@ fn check_sources(
             ],
         )?;
         if found.is_none() {
-            return Err(bail_app(
-                app_err,
-                MemoryError::bad_request(format!(
-                    "changes[{change_idx}]: source {}#{} names no entry of a recorded session",
-                    source.session_id, source.seq
-                )),
-            ));
+            return Err(MemoryError::bad_request(format!(
+                "changes[{change_idx}]: source {}#{} names no entry of a recorded session",
+                source.session_id, source.seq
+            ))
+            .into());
         }
     }
     Ok(())
@@ -1815,21 +1763,36 @@ fn wrap_change_err(change_idx: usize, err: MemoryError) -> MemoryError {
     err
 }
 
+fn map_dream_note_err(
+    r: &dyn MetaRead,
+    note_id: Option<&str>,
+    change_idx: usize,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    match err.downcast::<MemoryError>() {
+        Ok(me) if me.status == 409 => {
+            if let Some(n) = note_id.and_then(|id| get_note(r, id).ok().flatten()) {
+                MemoryError::dream_revision_conflict(&n, change_idx).into()
+            } else {
+                me.into()
+            }
+        }
+        Ok(me) => wrap_change_err(change_idx, me).into(),
+        Err(other) => other,
+    }
+}
+
 fn check_forgotten_conflict(
     r: &dyn MetaRead,
     note_id: &str,
     project_key: &str,
     change_idx: usize,
-    app_err: &mut Option<MemoryError>,
 ) -> anyhow::Result<()> {
     if let Some(n) = get_note(r, note_id)?
         && n.deleted_at.is_some()
         && (n.scope.key == USER_SCOPE_KEY || n.scope.key == project_key)
     {
-        return Err(bail_app(
-            app_err,
-            MemoryError::dream_revision_conflict(&n, change_idx),
-        ));
+        return Err(MemoryError::dream_revision_conflict(&n, change_idx).into());
     }
     Ok(())
 }
@@ -1844,289 +1807,226 @@ pub fn handle_commit_dream_lease<M: Meta>(
 ) -> Result<Value, MemoryError> {
     let commit_id = validate_commit_id(req.commit_id.as_deref())?;
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
 
-    let res = meta.tx(|tx| {
-        if let Some(cid) = &commit_id
-            && let Some(batch) = committed_batch(tx, device_id, lease_id, cid)?
-        {
+    let committed = meta
+        .tx(|tx| {
+            if let Some(cid) = &commit_id
+                && let Some(batch) = committed_batch(tx, device_id, lease_id, cid)?
+            {
+                let index = Index::new(&pinned_groups(
+                    tx,
+                    request_scopes(tx, Some(batch.scope.clone()))?,
+                )?);
+                return Ok(Committed { batch, index });
+            }
+
+            let lease = held_lease(tx, device_id, lease_id, now)?;
+            if req.sessions.is_empty() && req.changes.is_empty() {
+                return Err(
+                    MemoryError::bad_request("a commit needs sessions or changes").into(),
+                );
+            }
+            if req.changes.len() > MAX_CHANGES {
+                return Err(MemoryError::bad_request(format!(
+                    "a commit has at most {MAX_CHANGES} changes"
+                ))
+                .into());
+            }
+            let dream_session_id =
+                validate_session_id(req.dream_session_id.as_deref()).map_err(|_| {
+                    anyhow::Error::from(MemoryError::bad_request(
+                        "dreamSessionId must be at most 256 bytes without control characters",
+                    ))
+                })?;
+            let summary = req
+                .summary
+                .as_deref()
+                .map(|s| scrubbed(s, true))
+                .filter(|s| !s.is_empty());
+            if summary
+                .as_ref()
+                .is_some_and(|s| s.chars().count() > MAX_SUMMARY)
+            {
+                return Err(MemoryError::bad_request(format!(
+                    "summary must be at most {MAX_SUMMARY} characters"
+                ))
+                .into());
+            }
+
+            let mut seen = BTreeSet::new();
+            let mut sessions = Vec::new();
+            for session in req.sessions {
+                let Some(leased) = lease.sessions.iter().find(|l| l.id == session) else {
+                    return Err(MemoryError::bad_request(format!(
+                        "session {session} is not in the lease"
+                    ))
+                    .into());
+                };
+                if seen.insert(session) {
+                    sessions.push(leased.clone());
+                }
+            }
+
+            let batch_id = new_dream_id(tx, id_gen, "memory_dream_batches")?;
+            let project = stored_scope(tx, lease.scope.clone())?;
+            let budget = Budget::measure(tx, Some(project.clone()))?;
+            let mut changes = Vec::new();
+
+            for (i, change) in req.changes.into_iter().enumerate() {
+                let mut author = Author {
+                    device: Some(device_id),
+                    session_id: dream_session_id.clone().or_else(|| lease.session_id.clone()),
+                    provenance: DREAM,
+                    sources: Vec::new(),
+                    batch_id: Some(&batch_id),
+                    reason: None,
+                    now,
+                };
+
+                let note = match change {
+                    DreamChange::Save(save) => {
+                        check_revision(save.expected_revision)
+                            .map_err(|e| wrap_change_err(i, e))?;
+                        let fields = validate_fields(
+                            &save.category,
+                            save.tier.as_deref(),
+                            &save.title,
+                            &save.hook,
+                            &save.body,
+                        )
+                        .map_err(|e| wrap_change_err(i, e))?;
+                        author.reason = validate_reason(save.reason.as_deref())
+                            .map_err(|e| wrap_change_err(i, e))?;
+                        check_sources(tx, &save.sources, 1, i)?;
+                        author.sources = save.sources;
+                        let target = match save.scope.as_str() {
+                            "user" => stored_scope(tx, MemoryScope::user())?,
+                            "project" => project.clone(),
+                            _ => {
+                                return Err(MemoryError::bad_request(format!(
+                                    "changes[{i}]: scope must be user or project"
+                                ))
+                                .into());
+                            }
+                        };
+                        if let Some(id) = &save.id {
+                            check_forgotten_conflict(tx, id, &project.key, i)?;
+                        }
+                        put_note(
+                            tx,
+                            id_gen,
+                            target,
+                            save.id.as_deref(),
+                            save.expected_revision,
+                            fields,
+                            &author,
+                        )
+                        .map_err(|e| map_dream_note_err(tx, save.id.as_deref(), i, e))?
+                    }
+                    DreamChange::Forget(forget) => {
+                        check_revision(forget.expected_revision)
+                            .map_err(|e| wrap_change_err(i, e))?;
+                        author.reason = validate_reason(forget.reason.as_deref())
+                            .map_err(|e| wrap_change_err(i, e))?;
+                        check_sources(tx, &forget.sources, 0, i)?;
+                        author.sources = forget.sources;
+                        check_forgotten_conflict(tx, &forget.id, &project.key, i)?;
+                        remove_note(
+                            tx,
+                            &forget.id,
+                            forget.expected_revision,
+                            Some(&project),
+                            &author,
+                        )
+                        .map_err(|e| map_dream_note_err(tx, Some(&forget.id), i, e))?
+                    }
+                };
+
+                let action = if note.deleted_at.is_some() {
+                    "forget"
+                } else {
+                    "save"
+                };
+                changes.push(BatchChange {
+                    note_id: note.id,
+                    revision: note.revision,
+                    action: action.to_owned(),
+                    title: note.title,
+                    created: action == "save" && note.revision == 1,
+                });
+            }
+
+            budget.check(tx)?;
             let index = Index::new(&pinned_groups(
                 tx,
-                request_scopes(tx, Some(batch.scope.clone()))?,
+                request_scopes(tx, Some(project.clone()))?,
             )?);
-            return Ok(Committed { batch, index });
-        }
 
-        let lease = held_lease(tx, device_id, lease_id, now, &mut app_err)?;
-        if req.sessions.is_empty() && req.changes.is_empty() {
-            return Err(bail_app(
-                &mut app_err,
-                MemoryError::bad_request("a commit needs sessions or changes"),
-            ));
-        }
-        if req.changes.len() > MAX_CHANGES {
-            return Err(bail_app(
-                &mut app_err,
-                MemoryError::bad_request(format!(
-                    "a commit has at most {MAX_CHANGES} changes"
-                )),
-            ));
-        }
-        let dream_session_id = match validate_session_id(req.dream_session_id.as_deref()) {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(bail_app(
-                    &mut app_err,
-                    MemoryError::bad_request(
-                        "dreamSessionId must be at most 256 bytes without control characters",
-                    ),
-                ));
-            }
-        };
-        let summary = req
-            .summary
-            .as_deref()
-            .map(|s| scrubbed(s, true))
-            .filter(|s| !s.is_empty());
-        if summary
-            .as_ref()
-            .is_some_and(|s| s.chars().count() > MAX_SUMMARY)
-        {
-            return Err(bail_app(
-                &mut app_err,
-                MemoryError::bad_request(format!(
-                    "summary must be at most {MAX_SUMMARY} characters"
-                )),
-            ));
-        }
-
-        let mut seen = BTreeSet::new();
-        let mut sessions = Vec::new();
-        for session in req.sessions {
-            let Some(leased) = lease.sessions.iter().find(|l| l.id == session) else {
-                return Err(bail_app(
-                    &mut app_err,
-                    MemoryError::bad_request(format!(
-                        "session {session} is not in the lease"
-                    )),
-                ));
-            };
-            if seen.insert(session) {
-                sessions.push(leased.clone());
-            }
-        }
-
-        let batch_id = new_dream_id(tx, id_gen, "memory_dream_batches")?;
-        let project = stored_scope(tx, lease.scope.clone())?;
-        let budget = Budget::measure(tx, Some(project.clone()))?;
-        let mut changes = Vec::new();
-
-        for (i, change) in req.changes.into_iter().enumerate() {
-            let mut author = Author {
-                device: Some(device_id),
-                session_id: dream_session_id.clone().or_else(|| lease.session_id.clone()),
-                provenance: DREAM,
-                sources: Vec::new(),
-                batch_id: Some(&batch_id),
-                reason: None,
-                now,
-            };
-
-            let mut local_err: Option<MemoryError> = None;
-            let note = match change {
-                DreamChange::Save(save) => {
-                    if let Err(e) = check_revision(save.expected_revision) {
-                        return Err(bail_app(&mut app_err, wrap_change_err(i, e)));
-                    }
-                    let fields = match validate_fields(
-                        &save.category,
-                        save.tier.as_deref(),
-                        &save.title,
-                        &save.hook,
-                        &save.body,
-                    ) {
-                        Ok(f) => f,
-                        Err(e) => return Err(bail_app(&mut app_err, wrap_change_err(i, e))),
-                    };
-                    author.reason = match validate_reason(save.reason.as_deref()) {
-                        Ok(r) => r,
-                        Err(e) => return Err(bail_app(&mut app_err, wrap_change_err(i, e))),
-                    };
-                    check_sources(tx, &save.sources, 1, i, &mut app_err)?;
-                    author.sources = save.sources;
-                    let target = match save.scope.as_str() {
-                        "user" => stored_scope(tx, MemoryScope::user())?,
-                        "project" => project.clone(),
-                        _ => {
-                            return Err(bail_app(
-                                &mut app_err,
-                                MemoryError::bad_request(format!(
-                                    "changes[{i}]: scope must be user or project"
-                                )),
-                            ));
-                        }
-                    };
-                    if let Some(id) = &save.id {
-                        check_forgotten_conflict(tx, id, &project.key, i, &mut app_err)?;
-                    }
-                    match put_note(
-                        tx,
-                        id_gen,
-                        target,
-                        save.id.as_deref(),
-                        save.expected_revision,
-                        fields,
-                        &author,
-                        &mut local_err,
-                    ) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            if let Some(me) = local_err {
-                                let mapped = if me.status == 409 {
-                                    if let Some(n) =
-                                        save.id.as_deref().and_then(|id| get_note(tx, id).ok().flatten())
-                                    {
-                                        MemoryError::dream_revision_conflict(&n, i)
-                                    } else {
-                                        me
-                                    }
-                                } else {
-                                    wrap_change_err(i, me)
-                                };
-                                return Err(bail_app(&mut app_err, mapped));
-                            }
-                            return Err(e);
-                        }
-                    }
+            let mut kept = Vec::new();
+            for leased in sessions {
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM sessions WHERE id = ?1",
+                        &[SqlVal::Text(leased.id.clone())],
+                    )?
+                    .is_some()
+                {
+                    kept.push(leased);
                 }
-                DreamChange::Forget(forget) => {
-                    if let Err(e) = check_revision(forget.expected_revision) {
-                        return Err(bail_app(&mut app_err, wrap_change_err(i, e)));
-                    }
-                    author.reason = match validate_reason(forget.reason.as_deref()) {
-                        Ok(r) => r,
-                        Err(e) => return Err(bail_app(&mut app_err, wrap_change_err(i, e))),
-                    };
-                    check_sources(tx, &forget.sources, 0, i, &mut app_err)?;
-                    author.sources = forget.sources;
-                    check_forgotten_conflict(tx, &forget.id, &project.key, i, &mut app_err)?;
-                    match remove_note(
-                        tx,
-                        &forget.id,
-                        forget.expected_revision,
-                        Some(&project),
-                        &author,
-                        &mut local_err,
-                    ) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            if let Some(me) = local_err {
-                                let mapped = if me.status == 409 {
-                                    if let Some(n) = get_note(tx, &forget.id).ok().flatten() {
-                                        MemoryError::dream_revision_conflict(&n, i)
-                                    } else {
-                                        me
-                                    }
-                                } else {
-                                    wrap_change_err(i, me)
-                                };
-                                return Err(bail_app(&mut app_err, mapped));
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            };
-
-            let action = if note.deleted_at.is_some() {
-                "forget"
-            } else {
-                "save"
-            };
-            changes.push(BatchChange {
-                note_id: note.id,
-                revision: note.revision,
-                action: action.to_owned(),
-                title: note.title,
-                created: action == "save" && note.revision == 1,
-            });
-        }
-
-        budget.check(tx, &mut app_err)?;
-        let index = Index::new(&pinned_groups(
-            tx,
-            request_scopes(tx, Some(project.clone()))?,
-        )?);
-
-        let mut kept = Vec::new();
-        for leased in sessions {
-            if tx
-                .query_opt(
-                    "SELECT 1 FROM sessions WHERE id = ?1",
-                    &[SqlVal::Text(leased.id.clone())],
-                )?
-                .is_some()
-            {
-                kept.push(leased);
             }
-        }
-        for leased in &kept {
+            for leased in &kept {
+                tx.execute(
+                    "INSERT INTO memory_checkpoints (scope_key, session_id, seq) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (scope_key, session_id) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                    &[
+                        SqlVal::Text(project.key.clone()),
+                        SqlVal::Text(leased.id.clone()),
+                        SqlVal::Int(leased.to_seq),
+                    ],
+                )?;
+            }
+
+            let batch = Batch {
+                id: batch_id,
+                lease_id: lease.id,
+                scope: project,
+                mode: lease.mode,
+                at: now,
+                device_id: device_id.to_owned(),
+                session_id: lease.session_id,
+                dream_session_id,
+                commit_id,
+                summary,
+                sessions: kept.into_iter().map(|l| l.id).collect(),
+                changes,
+                reverted_at: None,
+            };
+            let sessions_json = serde_json::to_string(&batch.sessions)?;
+            let changes_json = serde_json::to_string(&batch.changes)?;
             tx.execute(
-                "INSERT INTO memory_checkpoints (scope_key, session_id, seq) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (scope_key, session_id) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                "INSERT INTO memory_dream_batches
+                 (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes, commit_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 &[
-                    SqlVal::Text(project.key.clone()),
-                    SqlVal::Text(leased.id.clone()),
-                    SqlVal::Int(leased.to_seq),
+                    SqlVal::Text(batch.id.clone()),
+                    SqlVal::Text(batch.lease_id.clone()),
+                    SqlVal::Text(batch.scope.key.clone()),
+                    SqlVal::Text(batch.mode.clone()),
+                    SqlVal::Int(batch.at),
+                    SqlVal::Text(batch.device_id.clone()),
+                    batch.session_id.clone().into(),
+                    batch.dream_session_id.clone().into(),
+                    batch.summary.clone().into(),
+                    SqlVal::Text(sessions_json),
+                    SqlVal::Text(changes_json),
+                    batch.commit_id.clone().into(),
                 ],
             )?;
-        }
+            Ok(Committed { batch, index })
+        })
+        .map_err(MemoryError::from_tx)?;
 
-        let batch = Batch {
-            id: batch_id,
-            lease_id: lease.id,
-            scope: project,
-            mode: lease.mode,
-            at: now,
-            device_id: device_id.to_owned(),
-            session_id: lease.session_id,
-            dream_session_id,
-            commit_id,
-            summary,
-            sessions: kept.into_iter().map(|l| l.id).collect(),
-            changes,
-            reverted_at: None,
-        };
-        let sessions_json = serde_json::to_string(&batch.sessions)?;
-        let changes_json = serde_json::to_string(&batch.changes)?;
-        tx.execute(
-            "INSERT INTO memory_dream_batches
-             (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes, commit_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            &[
-                SqlVal::Text(batch.id.clone()),
-                SqlVal::Text(batch.lease_id.clone()),
-                SqlVal::Text(batch.scope.key.clone()),
-                SqlVal::Text(batch.mode.clone()),
-                SqlVal::Int(batch.at),
-                SqlVal::Text(batch.device_id.clone()),
-                batch.session_id.clone().into(),
-                batch.dream_session_id.clone().into(),
-                batch.summary.clone().into(),
-                SqlVal::Text(sessions_json),
-                SqlVal::Text(changes_json),
-                batch.commit_id.clone().into(),
-            ],
-        )?;
-        Ok(Committed { batch, index })
-    });
-
-    match res {
-        Ok(committed) => {
-            serde_json::to_value(&committed).map_err(|e| MemoryError::from_err(e.into()))
-        }
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+    serde_json::to_value(&committed).map_err(|e| MemoryError::from_err(e.into()))
 }
 
 // =========================================================================
@@ -2261,98 +2161,95 @@ pub fn handle_revert_batch<M: Meta>(
     batch_id: &str,
 ) -> Result<Value, MemoryError> {
     let now = clock.now_ms();
-    let mut app_err: Option<MemoryError> = None;
-
-    let res = meta.tx(|tx| {
-        let Some(batch) = load_batch(tx, batch_id)? else {
-            return Err(bail_app(&mut app_err, MemoryError::not_found()));
-        };
-        if batch.reverted_at.is_some() {
-            return Err(bail_app(&mut app_err, MemoryError::already_reverted()));
-        }
-
-        let mut touched: Vec<(String, bool, i64, i64)> = Vec::new();
-        for change in &batch.changes {
-            match touched.iter_mut().find(|(id, ..)| *id == change.note_id) {
-                Some((.., last)) => *last = (*last).max(change.revision),
-                None => touched.push((
-                    change.note_id.clone(),
-                    change.created,
-                    change.revision - 1,
-                    change.revision,
-                )),
-            }
-        }
-
-        let mut current = Vec::new();
-        let mut changed = Vec::new();
-        for (id, created, before, last) in touched {
-            match get_note(tx, &id)? {
-                Some(n) if n.revision == last => current.push((n, created, before)),
-                _ => changed.push(id),
-            }
-        }
-        if !changed.is_empty() {
-            return Err(bail_app(&mut app_err, MemoryError::revert_conflict(changed)));
-        }
-
-        let author = Author {
-            device: None,
-            session_id: None,
-            provenance: OWNER,
-            sources: Vec::new(),
-            batch_id: None,
-            reason: None,
-            now,
-        };
-        for (n, created, before) in current {
-            let revision = n.revision + 1;
-            let restored = if created {
-                MemoryNote {
-                    deleted_at: n.deleted_at.or(Some(now)),
-                    ..n
-                }
-            } else {
-                let prior = tx
-                    .query_opt(
-                        "SELECT category, title, hook, body, tier FROM memory_revisions WHERE note_id = ?1 AND revision = ?2",
-                        &[SqlVal::Text(n.id.clone()), SqlVal::Int(before)],
-                    )?
-                    .ok_or_else(|| anyhow::anyhow!("missing prior revision for {}", n.id))?;
-                MemoryNote {
-                    category: prior.get_str(0)?.to_owned(),
-                    title: prior.get_str(1)?.to_owned(),
-                    hook: prior.get_str(2)?.to_owned(),
-                    body: prior.get_str(3)?.to_owned(),
-                    tier: prior.get_str(4)?.to_owned(),
-                    deleted_at: None,
-                    ..n
-                }
+    let batch = meta
+        .tx(|tx| {
+            let Some(batch) = load_batch(tx, batch_id)? else {
+                return Err(MemoryError::not_found().into());
             };
-            let restored = MemoryNote {
-                provenance: OWNER.to_owned(),
-                sources: Vec::new(),
-                revision,
-                updated_at: now,
-                device_id: None,
+            if batch.reverted_at.is_some() {
+                return Err(MemoryError::already_reverted().into());
+            }
+
+            let mut touched: Vec<(String, bool, i64, i64)> = Vec::new();
+            for change in &batch.changes {
+                match touched.iter_mut().find(|(id, ..)| *id == change.note_id) {
+                    Some((.., last)) => *last = (*last).max(change.revision),
+                    None => touched.push((
+                        change.note_id.clone(),
+                        change.created,
+                        change.revision - 1,
+                        change.revision,
+                    )),
+                }
+            }
+
+            let mut current = Vec::new();
+            let mut changed = Vec::new();
+            for (id, created, before, last) in touched {
+                match get_note(tx, &id)? {
+                    Some(n) if n.revision == last => current.push((n, created, before)),
+                    _ => changed.push(id),
+                }
+            }
+            if !changed.is_empty() {
+                return Err(MemoryError::revert_conflict(changed).into());
+            }
+
+            let author = Author {
+                device: None,
                 session_id: None,
-                ..restored
+                provenance: OWNER,
+                sources: Vec::new(),
+                batch_id: None,
+                reason: None,
+                now,
             };
-            record_note(tx, &restored, "revert", &author)?;
-        }
+            for (n, created, before) in current {
+                let revision = n.revision + 1;
+                let restored = if created {
+                    MemoryNote {
+                        deleted_at: n.deleted_at.or(Some(now)),
+                        ..n
+                    }
+                } else {
+                    let prior = tx
+                        .query_opt(
+                            "SELECT category, title, hook, body, tier FROM memory_revisions WHERE note_id = ?1 AND revision = ?2",
+                            &[SqlVal::Text(n.id.clone()), SqlVal::Int(before)],
+                        )?
+                        .ok_or_else(|| anyhow::anyhow!("missing prior revision for {}", n.id))?;
+                    MemoryNote {
+                        category: prior.get_str(0)?.to_owned(),
+                        title: prior.get_str(1)?.to_owned(),
+                        hook: prior.get_str(2)?.to_owned(),
+                        body: prior.get_str(3)?.to_owned(),
+                        tier: prior.get_str(4)?.to_owned(),
+                        deleted_at: None,
+                        ..n
+                    }
+                };
+                let restored = MemoryNote {
+                    provenance: OWNER.to_owned(),
+                    sources: Vec::new(),
+                    revision,
+                    updated_at: now,
+                    device_id: None,
+                    session_id: None,
+                    ..restored
+                };
+                record_note(tx, &restored, "revert", &author)?;
+            }
 
-        tx.execute(
-            "UPDATE memory_dream_batches SET reverted_at = ?2 WHERE id = ?1",
-            &[SqlVal::Text(batch.id.clone()), SqlVal::Int(now)],
-        )?;
-        Ok(Batch {
-            reverted_at: Some(now),
-            ..batch
+            tx.execute(
+                "UPDATE memory_dream_batches SET reverted_at = ?2 WHERE id = ?1",
+                &[SqlVal::Text(batch.id.clone()), SqlVal::Int(now)],
+            )?;
+            Ok(Batch {
+                reverted_at: Some(now),
+                ..batch
+            })
         })
-    });
+        .map_err(MemoryError::from_tx)?;
 
-    match res {
-        Ok(batch) => Ok(json!({ "batch": batch })),
-        Err(e) => Err(app_err.unwrap_or_else(|| MemoryError::from_err(e))),
-    }
+    Ok(json!({ "batch": batch }))
 }

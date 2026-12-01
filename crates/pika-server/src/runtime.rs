@@ -1,13 +1,13 @@
-//! Concrete `pika_core` codec/clock/id implementations and bounded `LocalSet` worker pool.
+//! Native `ZstdCodec` and bounded `LocalSet` worker pool over `pika_backend::platform`.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
-use pika_core::traits::{Clock, IdGen, ZstdCodec};
+pub use pika_backend::platform::{CryptoIdGen as UlidIdGen, SystemClock};
+use pika_core::traits::ZstdCodec;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 
@@ -25,35 +25,9 @@ impl ZstdCodec for RealZstd {
     }
 }
 
-/// Wall-clock `pika_core::traits::Clock` implementation via `SystemTime`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> i64 {
-        let dur = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
-    }
-}
-
-/// Cryptographic random `pika_core::traits::IdGen` implementation via `getrandom`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UlidIdGen;
-
-impl IdGen for UlidIdGen {
-    fn random_u128(&self) -> u128 {
-        let mut buf = [0u8; 16];
-        getrandom::fill(&mut buf).expect("getrandom failed");
-        u128::from_le_bytes(buf)
-    }
-}
-
 type LocalJob = Box<dyn FnOnce() + Send + 'static>;
 
-/// Bounded OS-thread `LocalSet` pool for executing `!Send` `pika-core` async workflows
-/// (`ingest`, `seal`, `read_pin`, `gc`, `reprice`, `search_index`).
+/// Bounded OS-thread `LocalSet` pool for executing `!Send` `pika-core` async workflows.
 #[derive(Clone)]
 pub struct CorePool {
     inner: Arc<PoolInner>,
@@ -66,11 +40,6 @@ struct PoolInner {
 }
 
 impl CorePool {
-    /// Creates a `CorePool` with `worker_count` OS threads (clamped to `>= 1`).
-    pub fn new(worker_count: usize) -> Result<Self> {
-        Self::new_named(worker_count, "pika-core")
-    }
-
     /// Creates a `CorePool` with `worker_count` OS threads named `<prefix>-<idx>`.
     pub fn new_named(worker_count: usize, prefix: &str) -> Result<Self> {
         let count = worker_count.max(1);
@@ -107,15 +76,9 @@ impl CorePool {
         })
     }
 
-    /// Creates a `CorePool` sized cleanly for the host CPU count (`2..=8`).
-    pub fn with_default_threads() -> Result<Self> {
-        Self::with_default_named("pika-core")
-    }
-
     /// Creates a named `CorePool` sized cleanly for the host CPU count (`2..=8`).
     pub fn with_default_named(prefix: &str) -> Result<Self> {
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get().clamp(2, 8));
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self::new_named(threads, prefix)
     }
 

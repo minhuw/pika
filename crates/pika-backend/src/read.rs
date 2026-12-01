@@ -5,8 +5,8 @@ use std::io::Write;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use pika_core::catalog::{
-    chunk_params, get_blob_setting, get_published_projects, get_u64_setting,
-    list_session_priced_calls, placeholders, set_published_projects, SETTING_CATALOG_REV,
+    get_blob_setting, get_published_projects, get_u64_setting, list_session_priced_calls,
+    placeholders, set_published_projects, SETTING_CATALOG_REV,
 };
 use pika_core::fold::{
     content_text, decode_priced_calls_chunk, extract_line, is_memory_tool,
@@ -24,20 +24,11 @@ use pika_core::read_pin::{
     redact_entries_batch, redact_raw_line, PublicTrace, PublicTraceChild, PublicTraceRecord,
     PublicTraceTurn, ReadPin, ReadScope,
 };
-use pika_core::redact::{scrub_content, scrub_cut_text, Scope, RULES_VERSION};
+use pika_core::redact::{scrub_content, scrub_cut_text, Scope};
 use pika_core::requests::{FIRST_TOKEN_KINDS, MAX_TIME_MS};
-use pika_core::search_index::pipeline::{
-    begin_search, finalize_search, is_search_busy, parse_search_request, resolve_groups,
-    run_search, CandidateWindow, GroupMode, GroupResolution, ObjectSearchIndex, ProjectedEntry,
-    ProjectedHits, ProjectionPlan, ResolvedGroup, SearchIndex, SearchPage, SearchPlan,
-    SearchRequestParams, SearchResults, SessionMeta, SortOrder, MAX_TREE_DEPTH as SEARCH_MAX_DEPTH,
-    RECENCY_SECS,
-};
+use pika_core::search_index::pipeline::{is_search_busy, run_search, SearchRequestParams};
 use pika_core::search_index::ReadScope as SearchScope;
-use pika_core::tokenizer::parse_search_query;
-use pika_core::traits::{
-    assert_bind_limit, Clock, Meta, MetaRead, Objects, SqlRow, SqlVal, ZstdCodec,
-};
+use pika_core::traits::{Clock, Meta, MetaRead, Objects, SqlRow, SqlVal, ZstdCodec};
 use pika_core::util::{
     bare_model, base64_decode, base64url_encode, cut_chars, format_iso_ms, parse_iso_ms,
     parse_json_lenient, sha256_hex,
@@ -79,18 +70,22 @@ impl ReadError {
         }
     }
 
+    pub fn with_message(status: u16, error: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            error,
+            message: Some(message.into()),
+            retry_after_secs: None,
+            busy_search: false,
+        }
+    }
+
     pub fn not_found() -> Self {
         Self::new(404, "not_found")
     }
 
     pub fn from_err(err: anyhow::Error) -> Self {
-        Self {
-            status: 500,
-            error: "internal_error",
-            message: Some(err.to_string()),
-            retry_after_secs: None,
-            busy_search: false,
-        }
+        Self::with_message(500, "internal_error", err.to_string())
     }
 }
 
@@ -989,28 +984,12 @@ pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadE
     .map_err(ReadError::from_err)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TreeNodeInternal {
-    id: String,
-    device: String,
-    device_name: String,
-    project: String,
-    cwd: String,
-    title: String,
-    started_at: Option<String>,
-    last_at: Option<String>,
-    duration_ms: i64,
-    entry_count: i64,
-    models: Vec<String>,
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_write: i64,
-    cost: f64,
-    parent_session_id: Option<String>,
-    child_count: i64,
-    herder_run_id: Option<String>,
-    repository: Option<String>,
+    #[serde(flatten)]
+    summary: SessionSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
     parent_tool_call_id: Option<String>,
     depth: usize,
 }
@@ -1043,34 +1022,42 @@ fn tree_node_from_row(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
     Ok(TreeNodeInternal {
-        id: r.get_str(0)?.to_owned(),
-        device,
-        device_name,
-        project: r.get_opt_str(2)?.unwrap_or("").to_owned(),
-        cwd: r.get_opt_str(3)?.unwrap_or("").to_owned(),
-        title: r.get_opt_str(4)?.unwrap_or("").to_owned(),
-        started_at: if has_time {
-            started_at_ms.map(format_iso_ms)
-        } else {
-            None
+        summary: SessionSummary {
+            id: r.get_str(0)?.to_owned(),
+            device,
+            device_name,
+            project: r.get_opt_str(2)?.unwrap_or("").to_owned(),
+            cwd: r.get_opt_str(3)?.unwrap_or("").to_owned(),
+            title: r.get_opt_str(4)?.unwrap_or("").to_owned(),
+            started_at: if has_time {
+                started_at_ms.map(format_iso_ms)
+            } else {
+                None
+            },
+            last_at: if has_time {
+                Some(format_iso_ms(last_at_ms))
+            } else {
+                None
+            },
+            duration_ms,
+            entry_count,
+            models,
+            tokens: Tokens {
+                input: r.get_i64(9)?,
+                output: r.get_i64(10)?,
+                cache_read: r.get_i64(11)?,
+                cache_write: r.get_i64(12)?,
+            },
+            cost: r.get_f64(13)?,
+            parent_session_id: r.get_opt_str(14)?.map(str::to_owned),
+            link: None,
+            child_count: r.get_i64(15)?,
+            herder_run_id: r.get_opt_str(16)?.map(str::to_owned),
+            repository: r.get_opt_str(17)?.map(str::to_owned),
+            hidden: None,
+            hidden_by: None,
+            last_at_ms,
         },
-        last_at: if has_time {
-            Some(format_iso_ms(last_at_ms))
-        } else {
-            None
-        },
-        duration_ms,
-        entry_count,
-        models,
-        input: r.get_i64(9)?,
-        output: r.get_i64(10)?,
-        cache_read: r.get_i64(11)?,
-        cache_write: r.get_i64(12)?,
-        cost: r.get_f64(13)?,
-        parent_session_id: r.get_opt_str(14)?.map(str::to_owned),
-        child_count: r.get_i64(15)?,
-        herder_run_id: r.get_opt_str(16)?.map(str::to_owned),
-        repository: r.get_opt_str(17)?.map(str::to_owned),
         parent_tool_call_id: r.get_opt_str(18)?.map(str::to_owned),
         depth,
     })
@@ -1137,9 +1124,9 @@ pub fn handle_tree<M: Meta>(
             else {
                 return Ok(None);
             };
-            let mut path: HashSet<String> = HashSet::from([root.id.clone()]);
+            let mut path: HashSet<String> = HashSet::from([root.summary.id.clone()]);
             let mut truncated = false;
-            while let Some(parent_id) = root.parent_session_id.clone() {
+            while let Some(parent_id) = root.summary.parent_session_id.clone() {
                 if path.contains(&parent_id) {
                     break;
                 }
@@ -1155,7 +1142,7 @@ pub fn handle_tree<M: Meta>(
                 path.insert(parent_id);
                 root = parent_node;
             }
-            let root_id = root.id.clone();
+            let root_id = root.summary.id.clone();
             let mut visited: HashSet<String> = HashSet::new();
             let mut nodes: Vec<TreeNodeInternal> = Vec::new();
 
@@ -1169,13 +1156,13 @@ pub fn handle_tree<M: Meta>(
                 visited: &mut HashSet<String>,
                 nodes: &mut Vec<TreeNodeInternal>,
                 truncated: &mut bool,
-                mut node: TreeNodeInternal,
+                node: TreeNodeInternal,
             ) -> anyhow::Result<()> {
-                let id = node.id.clone();
+                let id = node.summary.id.clone();
                 let depth = node.depth;
                 visited.insert(id.clone());
                 let idx = nodes.len();
-                nodes.push(node.clone());
+                nodes.push(node);
                 let child_rows = tx.query(
                     "SELECT s.id, s.device, s.project, s.cwd, s.title, s.started_at, s.last_at, \
                      s.entry_count, s.models, s.input, s.output, s.cache_read, s.cache_write, s.cost, \
@@ -1197,13 +1184,13 @@ pub fn handle_tree<M: Meta>(
                     visible_children.push(tree_node_from_row(&r, names, depth + 1)?);
                 }
                 if scope != ReadScope::Owner {
-                    nodes[idx].child_count = visible_children.len() as i64;
+                    nodes[idx].summary.child_count = visible_children.len() as i64;
                 }
                 for child in visible_children {
-                    if visited.contains(&child.id) {
+                    if visited.contains(&child.summary.id) {
                         continue;
                     }
-                    if !path.contains(&child.id)
+                    if !path.contains(&child.summary.id)
                         && (child.depth > MAX_TREE_DEPTH || nodes.len() >= MAX_TREE_NODES)
                     {
                         *truncated = true;
@@ -1213,7 +1200,6 @@ pub fn handle_tree<M: Meta>(
                         tx, published, names, scope, path, visited, nodes, truncated, child,
                     )?;
                 }
-                let _ = &mut node;
                 Ok(())
             }
 
@@ -1230,68 +1216,27 @@ pub fn handle_tree<M: Meta>(
             )?;
 
             if scope != ReadScope::Owner {
-                let visible_ids: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+                let visible_ids: HashSet<String> =
+                    nodes.iter().map(|n| n.summary.id.clone()).collect();
                 let mut s = Scope::new();
                 for node in &mut nodes {
-                    s.cut_text(&mut node.title, TITLE_CHARS);
+                    s.cut_text(&mut node.summary.title, TITLE_CHARS);
                 }
                 s.finish();
                 for node in &mut nodes {
-                    if let Some(ref pid) = node.parent_session_id
+                    if let Some(ref pid) = node.summary.parent_session_id
                         && !visible_ids.contains(pid)
                     {
-                        node.parent_session_id = None;
+                        node.summary.parent_session_id = None;
                         node.parent_tool_call_id = None;
                     }
-                    node.herder_run_id = None;
+                    node.summary.herder_run_id = None;
                 }
             }
 
-            let nodes_json: Vec<Value> = nodes
-                .into_iter()
-                .map(|n| {
-                    let mut obj = Map::new();
-                    obj.insert("id".to_owned(), json!(n.id));
-                    obj.insert("device".to_owned(), json!(n.device));
-                    obj.insert("deviceName".to_owned(), json!(n.device_name));
-                    obj.insert("project".to_owned(), json!(n.project));
-                    obj.insert("cwd".to_owned(), json!(n.cwd));
-                    obj.insert("title".to_owned(), json!(n.title));
-                    obj.insert("startedAt".to_owned(), json!(n.started_at));
-                    obj.insert("lastAt".to_owned(), json!(n.last_at));
-                    obj.insert("durationMs".to_owned(), json!(n.duration_ms));
-                    obj.insert("entryCount".to_owned(), json!(n.entry_count));
-                    obj.insert("models".to_owned(), json!(n.models));
-                    obj.insert(
-                        "tokens".to_owned(),
-                        json!({
-                            "input": n.input,
-                            "output": n.output,
-                            "cacheRead": n.cache_read,
-                            "cacheWrite": n.cache_write,
-                        }),
-                    );
-                    obj.insert("cost".to_owned(), json!(n.cost));
-                    if let Some(p) = n.parent_session_id {
-                        obj.insert("parentSessionId".to_owned(), json!(p));
-                    }
-                    obj.insert("childCount".to_owned(), json!(n.child_count));
-                    if let Some(hr) = n.herder_run_id {
-                        obj.insert("herderRunId".to_owned(), json!(hr));
-                    }
-                    if let Some(repo) = n.repository {
-                        obj.insert("repository".to_owned(), json!(repo));
-                    }
-                    if let Some(ptc) = n.parent_tool_call_id {
-                        obj.insert("parentToolCallId".to_owned(), json!(ptc));
-                    }
-                    obj.insert("depth".to_owned(), json!(n.depth));
-                    Value::Object(obj)
-                })
-                .collect();
             let mut out = json!({
                 "rootId": root_id,
-                "nodes": nodes_json,
+                "nodes": nodes,
             });
             if truncated {
                 out["truncated"] = json!(true);
@@ -3268,13 +3213,7 @@ fn parse_trace_timing(
     )
 }
 
-fn trace_one_line(s: &str) -> String {
-    let blank = |c: char| c.is_whitespace() || c.is_control();
-    s.trim_matches(blank)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
+use pika_core::util::one_line as trace_one_line;
 
 fn trace_assistant_facts(line: &str) -> (Option<String>, bool, Option<f64>) {
     let Ok(v) = serde_json::from_str::<Value>(line).or_else(|_| parse_json_lenient(line)) else {
@@ -4293,17 +4232,7 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
                 derived_gen_hex,
             )))
         })
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("not found")
-                || msg.contains("not publicly visible")
-                || msg.contains("was deleted")
-            {
-                ReadError::not_found()
-            } else {
-                ReadError::from_err(e)
-            }
-        })??;
+        .map_err(ReadError::from_err)??;
 
     let (started_at, last_at, entry_count, last_at_raw) = sess_meta;
     let wants_gzip = scope == ReadScope::Owner && accepts_gzip(accept_encoding);
@@ -4425,55 +4354,90 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
         })
         .collect();
 
+    #[derive(Serialize)]
+    #[serde(tag = "kind", rename_all = "kebab-case")]
     enum RecKind {
+        #[serde(rename_all = "camelCase")]
         Tool {
             seq: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
             result_seq: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             turn: Option<i64>,
             call_id: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
             name: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             start: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             end: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             duration_ms: Option<i64>,
             is_error: bool,
             summary: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
             output_size: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             child_session_id: Option<String>,
+            #[serde(skip)]
             pt_idx: usize,
         },
+        #[serde(rename_all = "camelCase")]
         Llm {
             seq: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
             turn: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             start: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             end: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             sent_at: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             response_at: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             first_token_at: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             first_token: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             model: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             stop_reason: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             error: Option<String>,
             input: i64,
             output: i64,
             cache_read: i64,
             cache_write: i64,
             cost: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
             request_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             text: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             thinking: Option<bool>,
             tool_calls: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
             spokesman_seq: Option<i64>,
+            #[serde(skip)]
             pt_idx: usize,
         },
+        #[serde(rename_all = "camelCase")]
         Compaction {
             seq: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
             turn: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             at: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             tokens_before: Option<i64>,
         },
+        #[serde(rename_all = "camelCase")]
         BranchSummary {
             seq: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
             turn: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             at: Option<i64>,
         },
     }
@@ -4708,188 +4672,37 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
         })
         .collect();
 
-    let records_json: Vec<Value> = rec_meta
+    let records_json: Vec<RecKind> = rec_meta
         .into_iter()
-        .map(|(_, _, kind)| match kind {
-            RecKind::Tool {
-                seq,
-                result_seq,
-                turn,
-                call_id,
-                name,
-                start,
-                end,
-                duration_ms,
-                is_error,
-                summary,
-                output_size,
-                child_session_id,
-                pt_idx,
-            } => {
-                let final_summary = if redact {
-                    match pt_records.get(pt_idx) {
-                        Some(PublicTraceRecord::Tool { summary: s, .. }) => s.clone(),
-                        _ => String::new(),
+        .map(|(_, _, mut kind)| {
+            match &mut kind {
+                RecKind::Tool { summary, pt_idx, .. } => {
+                    *summary = if redact {
+                        match pt_records.get(*pt_idx) {
+                            Some(PublicTraceRecord::Tool { summary: s, .. }) => s.clone(),
+                            _ => String::new(),
+                        }
+                    } else {
+                        cut_chars(summary, SUMMARY_CHARS).to_owned()
+                    };
+                }
+                RecKind::Llm { text, error, pt_idx, .. } => {
+                    if redact {
+                        if let Some(PublicTraceRecord::Llm { text: t, error: e }) =
+                            pt_records.get(*pt_idx)
+                        {
+                            *text = t.clone();
+                            *error = e.clone();
+                        }
+                    } else {
+                        *text = text
+                            .take()
+                            .map(|t| cut_chars(&trace_one_line(&t), SUMMARY_CHARS).to_owned());
                     }
-                } else {
-                    cut_chars(&summary, SUMMARY_CHARS).to_owned()
-                };
-                let mut obj = json!({
-                    "kind": "tool",
-                    "seq": seq,
-                    "callId": call_id,
-                    "isError": is_error,
-                    "summary": final_summary,
-                });
-                if let Some(v) = result_seq {
-                    obj["resultSeq"] = json!(v);
                 }
-                if let Some(v) = turn {
-                    obj["turn"] = json!(v);
-                }
-                if let Some(v) = name {
-                    obj["name"] = json!(v);
-                }
-                if let Some(v) = start {
-                    obj["start"] = json!(v);
-                }
-                if let Some(v) = end {
-                    obj["end"] = json!(v);
-                }
-                if let Some(v) = duration_ms {
-                    obj["durationMs"] = json!(v);
-                }
-                if let Some(v) = output_size {
-                    obj["outputSize"] = json!(v);
-                }
-                if let Some(v) = child_session_id {
-                    obj["childSessionId"] = json!(v);
-                }
-                obj
+                RecKind::Compaction { .. } | RecKind::BranchSummary { .. } => {}
             }
-            RecKind::Llm {
-                seq,
-                turn,
-                start,
-                end,
-                sent_at,
-                response_at,
-                first_token_at,
-                first_token,
-                model,
-                stop_reason,
-                error,
-                input,
-                output,
-                cache_read,
-                cache_write,
-                cost,
-                request_id,
-                text,
-                thinking,
-                tool_calls,
-                spokesman_seq,
-                pt_idx,
-            } => {
-                let (final_text, final_err) = if redact {
-                    match pt_records.get(pt_idx) {
-                        Some(PublicTraceRecord::Llm { text: t, error: e }) => (t.clone(), e.clone()),
-                        _ => (text, error),
-                    }
-                } else {
-                    (
-                        text.map(|t| cut_chars(&trace_one_line(&t), SUMMARY_CHARS).to_owned()),
-                        error,
-                    )
-                };
-                let mut obj = json!({
-                    "kind": "llm",
-                    "seq": seq,
-                    "input": input,
-                    "output": output,
-                    "cacheRead": cache_read,
-                    "cacheWrite": cache_write,
-                    "cost": cost,
-                    "toolCalls": tool_calls,
-                });
-                if let Some(v) = turn {
-                    obj["turn"] = json!(v);
-                }
-                if let Some(v) = start {
-                    obj["start"] = json!(v);
-                }
-                if let Some(v) = end {
-                    obj["end"] = json!(v);
-                }
-                if let Some(v) = sent_at {
-                    obj["sentAt"] = json!(v);
-                }
-                if let Some(v) = response_at {
-                    obj["responseAt"] = json!(v);
-                }
-                if let Some(v) = first_token_at {
-                    obj["firstTokenAt"] = json!(v);
-                }
-                if let Some(v) = first_token {
-                    obj["firstToken"] = json!(v);
-                }
-                if let Some(v) = model {
-                    obj["model"] = json!(v);
-                }
-                if let Some(v) = stop_reason {
-                    obj["stopReason"] = json!(v);
-                }
-                if let Some(v) = final_err {
-                    obj["error"] = json!(v);
-                }
-                if let Some(v) = request_id {
-                    obj["requestId"] = json!(v);
-                }
-                if let Some(v) = final_text {
-                    obj["text"] = json!(v);
-                }
-                if let Some(v) = thinking {
-                    obj["thinking"] = json!(v);
-                }
-                if let Some(v) = spokesman_seq {
-                    obj["spokesmanSeq"] = json!(v);
-                }
-                obj
-            }
-            RecKind::Compaction {
-                seq,
-                turn,
-                at,
-                tokens_before,
-            } => {
-                let mut obj = json!({
-                    "kind": "compaction",
-                    "seq": seq,
-                });
-                if let Some(v) = turn {
-                    obj["turn"] = json!(v);
-                }
-                if let Some(v) = at {
-                    obj["at"] = json!(v);
-                }
-                if let Some(v) = tokens_before {
-                    obj["tokensBefore"] = json!(v);
-                }
-                obj
-            }
-            RecKind::BranchSummary { seq, turn, at } => {
-                let mut obj = json!({
-                    "kind": "branch-summary",
-                    "seq": seq,
-                });
-                if let Some(v) = turn {
-                    obj["turn"] = json!(v);
-                }
-                if let Some(v) = at {
-                    obj["at"] = json!(v);
-                }
-                obj
-            }
+            kind
         })
         .collect();
 
@@ -5034,364 +4847,6 @@ pub struct SearchQuery {
     pub cursor: Option<String>,
 }
 
-fn load_hidden_sids_tx(r: &dyn MetaRead) -> Result<BTreeSet<u32>, CoreError> {
-    let mut hidden = BTreeSet::new();
-    for row in r
-        .query(
-            "SELECT sid FROM session_hidden UNION SELECT s.sid FROM sessions s JOIN hidden_sessions h ON h.id = s.id",
-            &[],
-        )
-        .map_err(CoreError::Internal)?
-    {
-        hidden.insert(row.get_u32(0).map_err(CoreError::Internal)?);
-    }
-    Ok(hidden)
-}
-
-fn root_of_scoped(
-    r: &dyn MetaRead,
-    sid: u32,
-    published: Option<&BTreeSet<String>>,
-    hidden_sids: &BTreeSet<u32>,
-    roots: &mut HashMap<u32, u32>,
-) -> Result<u32, CoreError> {
-    if let Some(&root) = roots.get(&sid) {
-        return Ok(root);
-    }
-    let mut path = vec![sid];
-    let root = loop {
-        let current = *path.last().unwrap();
-        if path.len() > SEARCH_MAX_DEPTH {
-            break current;
-        }
-        let Some(row) = r
-            .query_opt(
-                "SELECT s.sid, s.project FROM sessions c
-                 JOIN sessions s ON s.id = c.parent_session_id
-                 WHERE c.sid = ?1",
-                &[SqlVal::Int(i64::from(current))],
-            )
-            .map_err(CoreError::Internal)?
-        else {
-            break current;
-        };
-        let up_sid = row.get_u32(0).map_err(CoreError::Internal)?;
-        if hidden_sids.contains(&up_sid) {
-            break current;
-        }
-        if let Some(pub_set) = published {
-            let Some(proj) = row.get_opt_str(1).map_err(CoreError::Internal)? else {
-                break current;
-            };
-            if !pub_set.contains(proj) {
-                break current;
-            }
-        }
-        if let Some(&root) = roots.get(&up_sid) {
-            break root;
-        }
-        if path.contains(&up_sid) {
-            break current;
-        }
-        path.push(up_sid);
-    };
-    for s in path {
-        roots.insert(s, root);
-    }
-    Ok(root)
-}
-
-fn load_session_metas_tx(
-    r: &dyn MetaRead,
-    sids: &BTreeSet<u32>,
-) -> Result<HashMap<u32, SessionMeta>, CoreError> {
-    let mut out = HashMap::with_capacity(sids.len());
-    if sids.is_empty() {
-        return Ok(out);
-    }
-    let sid_vec: Vec<u32> = sids.iter().copied().collect();
-    for chunk in chunk_params(&sid_vec, 0, 1) {
-        let sql = format!(
-            "SELECT sid, id, title, project, last_at, entry_count FROM sessions WHERE sid IN ({})",
-            placeholders(1, chunk.len())
-        );
-        let params: Vec<SqlVal> = chunk.iter().map(|&s| SqlVal::Int(i64::from(s))).collect();
-        assert_bind_limit(&params).map_err(CoreError::Internal)?;
-        for row in r.query(&sql, &params).map_err(CoreError::Internal)? {
-            let sid = row.get_u32(0).map_err(CoreError::Internal)?;
-            out.insert(
-                sid,
-                SessionMeta {
-                    sid,
-                    id: row.get_str(1).map_err(CoreError::Internal)?.to_owned(),
-                    title: row
-                        .get_opt_str(2)
-                        .map_err(CoreError::Internal)?
-                        .unwrap_or_default()
-                        .to_owned(),
-                    project: row
-                        .get_opt_str(3)
-                        .map_err(CoreError::Internal)?
-                        .map(str::to_owned),
-                    last_at: row.get_i64(4).map_err(CoreError::Internal)?,
-                    entry_count: row.get_i64(5).map_err(CoreError::Internal)?,
-                },
-            );
-        }
-    }
-    Ok(out)
-}
-
-fn resolve_groups_scoped(
-    r: &dyn MetaRead,
-    plan: &SearchPlan,
-    window: &CandidateWindow,
-    hidden_sids: &BTreeSet<u32>,
-) -> Result<(GroupResolution, ProjectionPlan), CoreError> {
-    if plan.req.group == GroupMode::Entry {
-        return resolve_groups(r, plan, window);
-    }
-
-    let current_rev = get_u64_setting(r, SETTING_CATALOG_REV)
-        .map_err(CoreError::Internal)?
-        .unwrap_or(0);
-    if current_rev != plan.catalog_rev {
-        return Err(CoreError::Conflict("catalog_rev changed".into()));
-    }
-
-    let published = if plan.req.scope == SearchScope::Public {
-        Some(get_published_projects(r).map_err(CoreError::Internal)?)
-    } else {
-        None
-    };
-    let mut roots: HashMap<u32, u32> = HashMap::new();
-    let mut group_idx: HashMap<u32, usize> = HashMap::new();
-    let mut groups: Vec<ResolvedGroup> = Vec::new();
-
-    for cand in &window.candidates {
-        let root_sid = root_of_scoped(r, cand.key.sid, published.as_ref(), hidden_sids, &mut roots)?;
-        let idx = *group_idx.entry(root_sid).or_insert_with(|| {
-            groups.push(ResolvedGroup {
-                root_sid,
-                newest: cand.key,
-                best_rank: cand.rank,
-                members: Vec::new(),
-            });
-            groups.len() - 1
-        });
-        let g = &mut groups[idx];
-        if cand.key.to_be_bytes() > g.newest.to_be_bytes() {
-            g.newest = cand.key;
-        }
-        g.best_rank = g.best_rank.min(cand.rank);
-        g.members.push(cand.clone());
-    }
-
-    if let Some(exclude_id) = &plan.req.exclude {
-        let row = r
-            .query_opt(
-                "SELECT s.sid, s.project FROM sessions s WHERE s.id = ?1",
-                &[SqlVal::Text(exclude_id.clone())],
-            )
-            .map_err(CoreError::Internal)?;
-        if let Some(row) = row {
-            let ex_sid = row.get_u32(0).map_err(CoreError::Internal)?;
-            let allowed_ex = !hidden_sids.contains(&ex_sid)
-                && match &published {
-                    Some(pub_set) => row
-                        .get_opt_str(1)
-                        .map_err(CoreError::Internal)?
-                        .is_some_and(|p| pub_set.contains(p)),
-                    None => true,
-                };
-            if allowed_ex {
-                let excluded_root =
-                    root_of_scoped(r, ex_sid, published.as_ref(), hidden_sids, &mut roots)?;
-                groups.retain(|g| g.root_sid != excluded_root);
-            }
-        }
-    }
-
-    if plan.req.sort == SortOrder::Relevance {
-        let now_secs = plan.now_ms.div_euclid(1000);
-        let group_score = |g: &ResolvedGroup| {
-            let newest_secs = g.newest.at_ms.div_euclid(1000);
-            let age_secs = (now_secs - newest_secs).max(0) as f64;
-            g.best_rank / (1.0 + age_secs / RECENCY_SECS)
-        };
-        groups.sort_by(|a, b| {
-            group_score(a)
-                .total_cmp(&group_score(b))
-                .then_with(|| b.newest.to_be_bytes().cmp(&a.newest.to_be_bytes()))
-        });
-        for g in &mut groups {
-            g.members.sort_by(|a, b| {
-                a.rank
-                    .total_cmp(&b.rank)
-                    .then_with(|| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()))
-            });
-        }
-    } else {
-        groups.sort_by_key(|a| Reverse(a.newest.to_be_bytes()));
-    }
-
-    let mut needed_sids: BTreeSet<u32> = BTreeSet::new();
-    for g in &groups {
-        needed_sids.insert(g.root_sid);
-        for m in &g.members {
-            needed_sids.insert(m.key.sid);
-        }
-    }
-    let session_meta = load_session_metas_tx(r, &needed_sids)?;
-    let res = GroupResolution {
-        groups: groups.clone(),
-        session_meta,
-    };
-    let picks = ProjectionPlan::Sessions {
-        limit: plan.req.limit,
-        groups,
-    };
-    Ok((res, picks))
-}
-
-async fn run_scoped_search<M: Meta, O: Objects, Z: ZstdCodec>(
-    cfg: &EngineConfig,
-    meta: &M,
-    objs: &O,
-    codec: &Z,
-    clock: &dyn Clock,
-    uid: &str,
-    params: &SearchRequestParams<'_>,
-) -> Result<SearchResults, CoreError> {
-    let base_req = parse_search_request(params)?;
-    let parsed_q = base_req
-        .q
-        .as_deref()
-        .and_then(|q| parse_search_query(q, base_req.prefix));
-
-    let Some(q) = parsed_q else {
-        return Ok(match base_req.group {
-            GroupMode::Entry => SearchResults::Entries(SearchPage {
-                items: Vec::new(),
-                next_cursor: None,
-            }),
-            GroupMode::Session => SearchResults::Sessions(SearchPage {
-                items: Vec::new(),
-                next_cursor: None,
-            }),
-        });
-    };
-
-    let idx = ObjectSearchIndex::new(objs, codec);
-    let mut attempts = 0usize;
-    'retry: loop {
-        attempts += 1;
-        let mut req = base_req.clone();
-        let mut acc_entries: Vec<ProjectedEntry> = Vec::new();
-        let mut last_plan: Option<SearchPlan> = None;
-        let mut last_groups: Option<GroupResolution> = None;
-        let mut backfill_rounds = 0usize;
-
-        let res = 'backfill: loop {
-            let (plan, hidden_sids) = meta
-                .read(|r| {
-                    let mut plan = begin_search(r, cfg, clock, uid, &req, Some(&q))?;
-                    let hidden_sids = load_hidden_sids_tx(r)?;
-                    for &sid in &hidden_sids {
-                        plan.allowed_sids.remove(sid);
-                    }
-                    plan.active_segments
-                        .retain(|seg| !seg.sid_bitmap.is_disjoint(&plan.allowed_sids));
-                    plan.hot_docs
-                        .retain(|h| plan.allowed_sids.contains(h.key.sid));
-                    plan.hot_siblings
-                        .retain(|&(sid, _), _| plan.allowed_sids.contains(sid));
-                    plan.has_stale_rules_ver = plan
-                        .active_segments
-                        .iter()
-                        .any(|s| s.rules_ver < RULES_VERSION)
-                        || plan.hot_docs.iter().any(|h| h.rules_ver < RULES_VERSION);
-                    Ok((plan, hidden_sids))
-                })
-                .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
-            let window = idx.collect(&plan, &q).await?;
-            let (groups, mut picks) = match meta
-                .read(|r| Ok(resolve_groups_scoped(r, &plan, &window, &hidden_sids)?))
-                .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))
-            {
-                Ok(v) => v,
-                Err(CoreError::Conflict(_)) if attempts < 4 => {
-                    continue 'retry;
-                }
-                Err(e) => return Err(e),
-            };
-            if let ProjectionPlan::Entries { ref mut limit, .. } = picks {
-                let remaining = base_req.limit.saturating_sub(acc_entries.len());
-                *limit = remaining;
-            }
-            let projected = idx.project(&plan, &q, &picks).await?;
-            match projected {
-                ProjectedHits::Entries {
-                    mut hits,
-                    has_more,
-                    need_backfill_cursor,
-                } => {
-                    acc_entries.append(&mut hits);
-                    if acc_entries.len() <= base_req.limit
-                        && let Some(next_cur) = need_backfill_cursor
-                    {
-                        backfill_rounds += 1;
-                        if backfill_rounds > cfg.max_pdc_fetches.max(1) && plan.has_stale_rules_ver
-                        {
-                            return Err(CoreError::ServiceUnavailable(
-                                "max_pdc_fetches exceeded during stale rules_ver backfill".into(),
-                            ));
-                        }
-                        req.cursor = Some(next_cur);
-                        last_plan = Some(plan);
-                        last_groups = Some(groups);
-                        continue 'backfill;
-                    }
-                    let mut final_groups = last_groups.unwrap_or(groups);
-                    let missing_sids: BTreeSet<u32> = acc_entries
-                        .iter()
-                        .map(|e| e.sid)
-                        .filter(|s| !final_groups.session_meta.contains_key(s))
-                        .collect();
-                    if !missing_sids.is_empty() {
-                        let extra = meta
-                            .read(|r| Ok(load_session_metas_tx(r, &missing_sids)?))
-                            .map_err(|e| {
-                                e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
-                            })?;
-                        final_groups.session_meta.extend(extra);
-                    }
-                    let final_has_more = has_more || acc_entries.len() > base_req.limit;
-                    acc_entries.truncate(base_req.limit);
-                    let final_plan = last_plan.unwrap_or(plan);
-                    break 'backfill finalize_search(
-                        &final_plan,
-                        &final_groups,
-                        ProjectedHits::Entries {
-                            hits: acc_entries,
-                            has_more: final_has_more,
-                            need_backfill_cursor: None,
-                        },
-                    );
-                }
-                ProjectedHits::Sessions { groups: pgroups } => {
-                    break 'backfill finalize_search(
-                        &plan,
-                        &groups,
-                        ProjectedHits::Sessions { groups: pgroups },
-                    );
-                }
-            }
-        };
-        return Ok(res);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
     cfg: &EngineConfig,
@@ -5421,13 +4876,9 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
         limit: query.limit,
         cursor: query.cursor.as_deref(),
         scope: search_scope,
+        exclude_hidden: scope != ReadScope::Owner,
     };
-    let search_res = if scope == ReadScope::Owner {
-        run_search(cfg, meta, objs, codec, clock, uid, &params).await
-    } else {
-        run_scoped_search(cfg, meta, objs, codec, clock, uid, &params).await
-    };
-    let mut res = match search_res {
+    let res = match run_search(cfg, meta, objs, codec, clock, uid, &params).await {
         Ok(r) => r,
         Err(err) => {
             if is_search_busy(&err) {
@@ -5440,60 +4891,22 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
                 });
             }
             return Err(match err {
-                CoreError::ServiceUnavailable(msg) => ReadError {
-                    status: 503,
-                    error: "service_unavailable",
-                    message: Some(msg),
-                    retry_after_secs: None,
-                    busy_search: false,
-                },
-                CoreError::Internal(e) => ReadError {
-                    status: 500,
-                    error: "internal_error",
-                    message: Some(format!("{e:#}")),
-                    retry_after_secs: None,
-                    busy_search: false,
-                },
-                CoreError::NotFound(msg) => ReadError {
-                    status: 404,
-                    error: "not_found",
-                    message: Some(msg),
-                    retry_after_secs: None,
-                    busy_search: false,
-                },
-                CoreError::Conflict(msg) => ReadError {
-                    status: 503,
-                    error: "service_unavailable",
-                    message: Some(msg),
-                    retry_after_secs: None,
-                    busy_search: false,
-                },
-                CoreError::PayloadTooLarge(msg) => ReadError {
-                    status: 413,
-                    error: "too_large",
-                    message: Some(msg),
-                    retry_after_secs: None,
-                    busy_search: false,
-                },
-                CoreError::BadRequest(msg) => ReadError {
-                    status: 400,
-                    error: "bad_request",
-                    message: Some(msg),
-                    retry_after_secs: None,
-                    busy_search: false,
-                },
+                CoreError::ServiceUnavailable(msg) | CoreError::Conflict(msg) => {
+                    ReadError::with_message(503, "service_unavailable", msg)
+                }
+                CoreError::Internal(e) => {
+                    ReadError::with_message(500, "internal_error", format!("{e:#}"))
+                }
+                CoreError::NotFound(msg) => ReadError::with_message(404, "not_found", msg),
+                CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg),
+                CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg),
             });
         }
     };
 
-    // Enforce Scope scrubbing across all returned values as defense in depth
     let mut val = serde_json::to_value(&res).map_err(|_| ReadError::new(500, "internal_error"))?;
     if scope != ReadScope::Owner {
-        let mut s = Scope::new();
-        s.content(&mut val);
-        s.finish();
         scrub_content(&mut val);
     }
-    let _ = &mut res;
     Ok(val)
 }

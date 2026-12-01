@@ -30,23 +30,12 @@ pub fn sync_user_price_gen(handle: &UserHandle, prices: &PriceState) -> Result<(
     let snap = prices.snapshot();
     handle.meta.tx(|tx| {
         let cur_gen = catalog::get_u64_setting(tx, SETTING_PRICE_GEN)?.unwrap_or(0);
-        let cur_sig = tx
-            .query_opt(
-                "SELECT value FROM settings WHERE key = ?1",
-                &[SqlVal::Text(SETTING_PRICE_SIG.to_owned())],
-            )?
-            .and_then(|r| r.get_opt_blob(0).ok().flatten().map(|b| b.to_vec()));
+        let cur_sig = catalog::get_blob_setting(tx, SETTING_PRICE_SIG)?;
 
         let target_gen = if cur_sig.as_deref() != Some(snap.signature.as_slice()) {
             let next_gen = cur_gen.saturating_add(1).max(1);
             catalog::set_u64_setting(tx, SETTING_PRICE_GEN, next_gen)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                &[
-                    SqlVal::Text(SETTING_PRICE_SIG.to_owned()),
-                    SqlVal::Blob(snap.signature.clone()),
-                ],
-            )?;
+            catalog::set_blob_setting(tx, SETTING_PRICE_SIG, &snap.signature)?;
             next_gen
         } else {
             cur_gen

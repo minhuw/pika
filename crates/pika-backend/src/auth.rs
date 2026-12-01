@@ -12,8 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
-use crate::ui::normalize_base;
-
 pub const OWNER_TOKEN_PREFIX: &str = "pko_";
 pub const SESSION_COOKIE_NAME: &str = "pika_session";
 pub const SETTING_PASSWORD_HASH: &str = "password_hash";
@@ -136,7 +134,6 @@ pub struct WorkerConfig {
     pub relay_heartbeat_ms: i64,
     pub agent_enabled: bool,
     pub public_enabled: bool,
-    pub max_upload_bytes: usize,
     pub ingest_max_body_bytes: usize,
 }
 
@@ -160,7 +157,6 @@ impl Default for WorkerConfig {
             relay_heartbeat_ms: 20_000,
             agent_enabled: true,
             public_enabled: true,
-            max_upload_bytes: 50 * 1024 * 1024,
             ingest_max_body_bytes: 32 * 1024 * 1024,
         }
     }
@@ -274,10 +270,10 @@ pub fn verify_password(stored: &str, candidate: &str) -> bool {
         if iters == 0 || iters > 2_000_000 {
             return false;
         }
-        let Some(salt) = decode_b64_any(salt_b64) else {
+        let Some(salt) = base64_decode(salt_b64) else {
             return false;
         };
-        let Some(expected) = decode_b64_any(hash_b64) else {
+        let Some(expected) = base64_decode(hash_b64) else {
             return false;
         };
         if expected.is_empty() {
@@ -332,17 +328,6 @@ pub fn clear_stored_password<M: Meta>(meta: &M) -> anyhow::Result<Option<usize>>
     })
 }
 
-fn decode_b64_any(s: &str) -> Option<Vec<u8>> {
-    if let Some(v) = base64_decode(s) {
-        return Some(v);
-    }
-    let mut normalized = s.replace('-', "+").replace('_', "/");
-    while !normalized.len().is_multiple_of(4) {
-        normalized.push('=');
-    }
-    base64_decode(&normalized)
-}
-
 pub fn parse_cookie(cookie_header: Option<&str>, name: &str) -> Option<String> {
     let header = cookie_header?;
     for part in header.split(';') {
@@ -393,17 +378,11 @@ pub fn generate_owner_token(id_gen: &dyn IdGen) -> String {
 }
 
 pub fn session_cookie_path(app_base: &str, uid: &str, explicit_user_mount: bool) -> String {
-    let base = normalize_base(app_base);
-    if explicit_user_mount {
-        if base.is_empty() {
-            format!("/u/{uid}/")
-        } else {
-            format!("{base}/u/{uid}/")
-        }
-    } else if base.is_empty() {
+    let mount = crate::ui::user_mount_base(app_base, uid, explicit_user_mount);
+    if mount.is_empty() {
         "/".to_owned()
     } else {
-        format!("{base}/")
+        format!("{mount}/")
     }
 }
 
@@ -419,11 +398,7 @@ pub fn build_set_session_cookie(raw_token: &str, path: &str, max_age_secs: i64, 
 }
 
 pub fn build_clear_session_cookie(path: &str, secure: bool) -> String {
-    let mut s = format!("{SESSION_COOKIE_NAME}=; Path={path}; HttpOnly; SameSite=Lax; Max-Age=0");
-    if secure {
-        s.push_str("; Secure");
-    }
-    s
+    build_set_session_cookie("", path, 0, secure)
 }
 
 fn origin_authority(raw_url: &str) -> Option<(String, String)> {
@@ -665,6 +640,34 @@ pub fn authenticate_device<M: Meta>(
     dev.ok_or_else(|| AuthError::new(401, "unauthorized"))
 }
 
+fn prune_ip_windows(map: &mut BTreeMap<String, Vec<i64>>, cutoff: i64) {
+    map.retain(|_, ts| {
+        ts.retain(|&t| t > cutoff);
+        !ts.is_empty()
+    });
+}
+
+fn retry_after_if_limited(ts: &[i64], max_attempts: u32, window_ms: i64, now_ms: i64) -> Option<u64> {
+    if ts.len() < max_attempts as usize {
+        return None;
+    }
+    let oldest = ts.iter().copied().min().unwrap_or(now_ms);
+    let retry_ms = (oldest + window_ms - now_ms).max(1000);
+    Some((retry_ms as u64).div_ceil(1000))
+}
+
+fn push_ip_capped(map: &mut BTreeMap<String, Vec<i64>>, ip: String, now_ms: i64) {
+    map.entry(ip).or_default().push(now_ms);
+    if map.len() > 256
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.last().copied().unwrap_or(0))
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LoginRateState {
     pub ip_failures: BTreeMap<String, Vec<i64>>,
@@ -673,11 +676,7 @@ pub struct LoginRateState {
 
 impl LoginRateState {
     fn prune(&mut self, now_ms: i64) {
-        let ip_cutoff = now_ms - LOGIN_IP_WINDOW_MS;
-        self.ip_failures.retain(|_, ts| {
-            ts.retain(|&t| t > ip_cutoff);
-            !ts.is_empty()
-        });
+        prune_ip_windows(&mut self.ip_failures, now_ms - LOGIN_IP_WINDOW_MS);
         let global_cutoff = now_ms - LOGIN_GLOBAL_WINDOW_MS;
         self.global_failures.retain(|&t| t > global_cutoff);
     }
@@ -685,33 +684,22 @@ impl LoginRateState {
     fn check(&mut self, ip: &str, now_ms: i64) -> Option<u64> {
         self.prune(now_ms);
         if let Some(ts) = self.ip_failures.get(ip)
-            && ts.len() >= LOGIN_IP_MAX_ATTEMPTS as usize
+            && let Some(secs) = retry_after_if_limited(ts, LOGIN_IP_MAX_ATTEMPTS, LOGIN_IP_WINDOW_MS, now_ms)
         {
-            let oldest = ts.iter().copied().min().unwrap_or(now_ms);
-            let retry_ms = (oldest + LOGIN_IP_WINDOW_MS - now_ms).max(1000);
-            return Some((retry_ms as u64).div_ceil(1000));
+            return Some(secs);
         }
-        if self.global_failures.len() >= LOGIN_GLOBAL_MAX_ATTEMPTS as usize {
-            let oldest = self.global_failures.iter().copied().min().unwrap_or(now_ms);
-            let retry_ms = (oldest + LOGIN_GLOBAL_WINDOW_MS - now_ms).max(1000);
-            return Some((retry_ms as u64).div_ceil(1000));
-        }
-        None
+        retry_after_if_limited(
+            &self.global_failures,
+            LOGIN_GLOBAL_MAX_ATTEMPTS,
+            LOGIN_GLOBAL_WINDOW_MS,
+            now_ms,
+        )
     }
 
     fn record_failure(&mut self, ip: &str, now_ms: i64) {
         self.prune(now_ms);
-        self.ip_failures.entry(ip.to_owned()).or_default().push(now_ms);
+        push_ip_capped(&mut self.ip_failures, ip.to_owned(), now_ms);
         self.global_failures.push(now_ms);
-        if self.ip_failures.len() > 256
-            && let Some(oldest_key) = self
-                .ip_failures
-                .iter()
-                .min_by_key(|(_, v)| v.last().copied().unwrap_or(0))
-                .map(|(k, _)| k.clone())
-        {
-            self.ip_failures.remove(&oldest_key);
-        }
     }
 
     fn clear_ip(&mut self, ip: &str, now_ms: i64) {
@@ -736,29 +724,14 @@ pub fn check_and_record_pair_start_rate_limit<M: Meta>(
             let mut state: PairRateState = get_blob_setting(tx, SETTING_PAIR_LIMITS)?
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
-            let cutoff = now_ms - PAIR_IP_WINDOW_MS;
-            state.ip_attempts.retain(|_, v| {
-                v.retain(|&t| t > cutoff);
-                !v.is_empty()
-            });
+            prune_ip_windows(&mut state.ip_attempts, now_ms - PAIR_IP_WINDOW_MS);
             if let Some(ts) = state.ip_attempts.get(&ip_key)
-                && ts.len() >= PAIR_IP_MAX_ATTEMPTS as usize
+                && let Some(retry_s) =
+                    retry_after_if_limited(ts, PAIR_IP_MAX_ATTEMPTS, PAIR_IP_WINDOW_MS, now_ms)
             {
-                let oldest = ts.iter().copied().min().unwrap_or(now_ms);
-                let retry_s =
-                    ((oldest + PAIR_IP_WINDOW_MS - now_ms).max(1000) as u64).div_ceil(1000);
                 return Ok(Err(retry_s));
             }
-            state.ip_attempts.entry(ip_key).or_default().push(now_ms);
-            if state.ip_attempts.len() > 256
-                && let Some(oldest_k) = state
-                    .ip_attempts
-                    .iter()
-                    .min_by_key(|(_, v)| v.last().copied().unwrap_or(0))
-                    .map(|(k, _)| k.clone())
-            {
-                state.ip_attempts.remove(&oldest_k);
-            }
+            push_ip_capped(&mut state.ip_attempts, ip_key, now_ms);
             let raw = serde_json::to_vec(&state)?;
             set_blob_setting(tx, SETTING_PAIR_LIMITS, &raw)?;
             Ok(Ok(()))
@@ -1636,28 +1609,16 @@ pub fn device_name(input: &str) -> Option<&str> {
     ((1..=64).contains(&count) && !name.chars().any(forbidden)).then_some(name)
 }
 
-pub fn device_key_hash(key: &str) -> Option<String> {
-    let valid = key.len() == 64
-        && key
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    valid.then(|| sha256_hex(key.as_bytes()))
+fn mint_pika_token(id_gen: &dyn IdGen) -> (String, String) {
+    let mut tok_bytes = [0u8; 32];
+    random_bytes(id_gen, &mut tok_bytes);
+    let raw_token = format!("pika_{}", hex::encode(tok_bytes));
+    let tok_hash = sha256_hex(raw_token.as_bytes());
+    (raw_token, tok_hash)
 }
 
-fn new_uuid_v4(id_gen: &dyn IdGen) -> String {
-    let mut bytes = [0u8; 16];
-    random_bytes(id_gen, &mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let h = hex::encode(bytes);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    )
+pub fn device_key_hash(key: &str) -> Option<String> {
+    pika_core::util::is_hash(key).then(|| sha256_hex(key.as_bytes()))
 }
 
 pub fn format_pairing_code(code: &str) -> String {
@@ -1704,10 +1665,7 @@ pub fn pair_bind<M: Meta>(
 ) -> Result<PairBindResult, AuthError> {
     let now = clock.now_ms();
     let code_norm = code.trim().to_ascii_uppercase();
-    let mut tok_bytes = [0u8; 32];
-    random_bytes(id_gen, &mut tok_bytes);
-    let raw_token = format!("pika_{}", hex::encode(tok_bytes));
-    let tok_hash = sha256_hex(raw_token.as_bytes());
+    let (raw_token, tok_hash) = mint_pika_token(id_gen);
     let new_device_id = uuid_v4(id_gen);
     let override_clean = label_override
         .map(str::trim)
@@ -1902,10 +1860,7 @@ pub fn create_device<M: Meta>(
     } else {
         clean.chars().take(64).collect()
     };
-    let mut tok_bytes = [0u8; 32];
-    random_bytes(id_gen, &mut tok_bytes);
-    let raw_token = format!("pika_{}", hex::encode(tok_bytes));
-    let tok_hash = sha256_hex(raw_token.as_bytes());
+    let (raw_token, tok_hash) = mint_pika_token(id_gen);
     let now = clock.now_ms();
     let id = uuid_v4(id_gen);
     let id_c = id.clone();
@@ -2197,10 +2152,7 @@ pub fn canonical_pair_poll<M: Meta>(
         }
         Some(_) => {}
     }
-    let mut tok_bytes = [0u8; 32];
-    random_bytes(id_gen, &mut tok_bytes);
-    let raw_token = format!("pika_{}", hex::encode(tok_bytes));
-    let tok_hash = sha256_hex(raw_token.as_bytes());
+    let (raw_token, tok_hash) = mint_pika_token(id_gen);
 
     meta.tx(|tx| {
         let Some(r) = tx.query_opt(
@@ -2415,7 +2367,7 @@ pub fn approve_pairing<M: Meta>(
     };
     let now = clock.now_ms();
     let name_arg = name.map(str::to_owned);
-    let fresh_id = new_uuid_v4(id_gen);
+    let fresh_id = uuid_v4(id_gen);
     meta.tx(|tx| {
         let Some(row) = tx.query_opt(
             "SELECT device, matched FROM pairings WHERE code = ?1 AND status = 'pending' AND expires_at > ?2",

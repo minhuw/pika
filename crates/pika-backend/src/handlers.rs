@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pika_core::fold::refresh_hidden_and_dream;
-use pika_core::gc::{delete_project_tx, delete_session_tx};
+use pika_core::gc::{delete_project_tx, delete_session_tx, plan_project, plan_session};
 use pika_core::ingest::{commit_batch_tx, prepare_batch, Batch, CommitOutcome, PrepareOutcome};
 use pika_core::pricing::PriceTable;
 use pika_core::read_pin::ReadScope;
@@ -40,7 +40,7 @@ use crate::memory::{
     DreamReleaseRequest, ForgetNoteRequest, MemoryError, SaveNoteRequest, UsedNotesRequest,
     ViewMode,
 };
-use crate::platform::{decode_gzip_body, EdgeSemaphores};
+use crate::platform::{decode_gzip_body, BodyDecodeError, EdgeSemaphores};
 use crate::read::{
     handle_extension_usage, handle_facets, handle_get_publishing, handle_get_session,
     handle_herder_run_detail, handle_herder_runs, handle_list_sessions, handle_patch_publishing,
@@ -82,10 +82,9 @@ pub struct HttpRequest {
 
 impl HttpRequest {
     pub fn header(&self, name: &str) -> Option<&str> {
-        let target = name.to_ascii_lowercase();
         self.headers
             .iter()
-            .find(|(k, _)| k.to_ascii_lowercase() == target)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 
@@ -114,7 +113,7 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
-    pub fn json(status: u16, val: &Value) -> Self {
+    pub fn json<T: serde::Serialize + ?Sized>(status: u16, val: &T) -> Self {
         let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
         Self {
             status,
@@ -137,11 +136,24 @@ impl HttpResponse {
         }
     }
 
+    fn ws_accept(attachment: WsAttachment, initial_frames: Vec<String>) -> Self {
+        let tags = attachment.tags();
+        Self {
+            status: 101,
+            headers: Vec::new(),
+            body: Vec::new(),
+            ws_accept: Some(WsAcceptPlan {
+                attachment,
+                tags,
+                initial_frames,
+            }),
+        }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
-        let target = name.to_ascii_lowercase();
         self.headers
             .iter()
-            .find(|(k, _)| k.to_ascii_lowercase() == target)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 
@@ -172,31 +184,45 @@ impl DispatchEffects {
     }
 }
 
-fn map_auth_err(e: AuthError) -> HttpResponse {
-    let mut val = json!({ "error": e.error });
-    if let Some(ref msg) = e.message {
+fn error_json_response(
+    status: u16,
+    error: &str,
+    message: Option<&str>,
+    retry_after_secs: Option<u64>,
+    retry_in_body: bool,
+) -> HttpResponse {
+    let mut val = json!({ "error": error });
+    if let Some(msg) = message {
         val["message"] = json!(msg);
     }
-    if let Some(ra) = e.retry_after_secs {
+    if retry_in_body && let Some(ra) = retry_after_secs {
         val["retryAfter"] = json!(ra);
     }
-    let mut resp = HttpResponse::json(e.status, &val);
-    if let Some(ra) = e.retry_after_secs {
+    let mut resp = HttpResponse::json(status, &val);
+    if let Some(ra) = retry_after_secs {
         resp = resp.with_header("retry-after", ra.to_string());
     }
     resp
 }
 
+fn map_auth_err(e: AuthError) -> HttpResponse {
+    error_json_response(
+        e.status,
+        e.error,
+        e.message.as_deref(),
+        e.retry_after_secs,
+        true,
+    )
+}
+
 fn map_read_err(e: ReadError) -> HttpResponse {
-    let mut val = json!({ "error": e.error });
-    if let Some(ref msg) = e.message {
-        val["message"] = json!(msg);
-    }
-    let mut resp = HttpResponse::json(e.status, &val);
-    if let Some(ra) = e.retry_after_secs {
-        resp = resp.with_header("retry-after", ra.to_string());
-    }
-    resp
+    error_json_response(
+        e.status,
+        e.error,
+        e.message.as_deref(),
+        e.retry_after_secs,
+        false,
+    )
 }
 
 fn map_memory_err(e: MemoryError) -> HttpResponse {
@@ -205,22 +231,29 @@ fn map_memory_err(e: MemoryError) -> HttpResponse {
 
 #[allow(clippy::result_large_err)]
 fn parse_memory_json<T: serde::de::DeserializeOwned>(req: &HttpRequest) -> Result<T, HttpResponse> {
-    let value: Value = serde_json::from_slice(&req.body).map_err(|e| {
+    serde_json::from_slice(&req.body).map_err(|e| {
         HttpResponse::json(
             400,
             &json!({ "error": "bad_request", "message": format!("invalid json: {e}") }),
-        )
-    })?;
-    serde_json::from_value(value).map_err(|e| {
-        HttpResponse::json(
-            400,
-            &json!({ "error": "bad_request", "message": format!("invalid body: {e}") }),
         )
     })
 }
 
 fn map_hub_err(e: HubHttpError) -> HttpResponse {
     HttpResponse::err(e.status, e.error)
+}
+
+fn check_csrf(req: &HttpRequest, cfg: &WorkerConfig, uses_bearer: bool) -> Result<(), AuthError> {
+    check_api_v1_csrf(
+        &req.method,
+        req.header("content-type"),
+        req.header("origin"),
+        req.header("referer"),
+        req.header("sec-fetch-site"),
+        req.header("host"),
+        is_https(req, cfg),
+        uses_bearer,
+    )
 }
 
 fn client_ip(req: &HttpRequest, cfg: &WorkerConfig) -> String {
@@ -402,7 +435,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 body.label.as_deref(),
                 body.target.as_deref(),
             ) {
-                Ok(res) => HttpResponse::json(200, &json!(res)),
+                Ok(res) => HttpResponse::json(200, &res),
                 Err(e) => map_auth_err(e),
             }
         } else {
@@ -430,7 +463,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 bearer_token: bearer,
             };
             match canonical_pair_start(meta, clock, id_gen, &client_ip(req, worker_cfg), c_req) {
-                Ok(res) => HttpResponse::json(200, &json!(res)),
+                Ok(res) => HttpResponse::json(200, &res),
                 Err(e) => map_auth_err(e),
             }
         };
@@ -454,7 +487,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 Err(_) => return (HttpResponse::err(400, "invalid_json"), effects),
             };
             match pair_poll(meta, clock, &body.code, &body.claim_secret) {
-                Ok(res) => HttpResponse::json(200, &json!(res)),
+                Ok(res) => HttpResponse::json(200, &res),
                 Err(e) => map_auth_err(e),
             }
         } else {
@@ -540,16 +573,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 Err(e) => (map_auth_err(e), effects),
             };
         }
-        if let Err(e) = check_api_v1_csrf(
-            method,
-            req.header("content-type"),
-            req.header("origin"),
-            req.header("referer"),
-            req.header("sec-fetch-site"),
-            req.header("host"),
-            is_https(req, worker_cfg),
-            req.header("authorization").is_some(),
-        ) {
+        if let Err(e) = check_csrf(req, worker_cfg, req.header("authorization").is_some()) {
             return (map_auth_err(e), effects);
         }
         let ip = client_ip(req, worker_cfg);
@@ -634,16 +658,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 effects,
             );
         }
-        if let Err(e) = check_api_v1_csrf(
-            method,
-            req.header("content-type"),
-            req.header("origin"),
-            req.header("referer"),
-            req.header("sec-fetch-site"),
-            req.header("host"),
-            is_https(req, worker_cfg),
-            true,
-        ) {
+        if let Err(e) = check_csrf(req, worker_cfg, true) {
             return (map_auth_err(e), effects);
         }
         let body: PkceTokenExchangeRequest = match parse_json_body(req) {
@@ -651,7 +666,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             Err(r) => return (r, effects),
         };
         let resp = match exchange_pkce_code(meta, clock, id_gen, body) {
-            Ok(issued) => HttpResponse::json(200, &json!(issued)).with_no_store(),
+            Ok(issued) => HttpResponse::json(200, &issued).with_no_store(),
             Err(e) => map_auth_err(e).with_no_store(),
         };
         return (resp, effects);
@@ -799,16 +814,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 Err(e) => return (map_auth_err(e).with_no_store(), effects),
             }
         }
-        if let Err(e) = check_api_v1_csrf(
-            method,
-            req.header("content-type"),
-            req.header("origin"),
-            req.header("referer"),
-            req.header("sec-fetch-site"),
-            req.header("host"),
-            is_https(req, worker_cfg),
-            false,
-        ) {
+        if let Err(e) = check_csrf(req, worker_cfg, false) {
             return (map_auth_err(e), effects);
         }
         let body: LoginRequest = if req.body.is_empty() && worker_cfg.auth_mode != AuthMode::Password
@@ -851,16 +857,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             return (HttpResponse::err(405, "method_not_allowed"), effects);
         }
         let uses_bearer = parse_bearer_token(req.header("authorization")).is_some();
-        if let Err(e) = check_api_v1_csrf(
-            method,
-            req.header("content-type"),
-            req.header("origin"),
-            req.header("referer"),
-            req.header("sec-fetch-site"),
-            req.header("host"),
-            is_https(req, worker_cfg),
-            uses_bearer,
-        ) {
+        if let Err(e) = check_csrf(req, worker_cfg, uses_bearer) {
             return (map_auth_err(e), effects);
         }
         let ip = client_ip(req, worker_cfg);
@@ -901,16 +898,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
 
     if path == "/api/v1" || path.starts_with("/api/v1/") {
         let uses_bearer = parse_bearer_token(req.header("authorization")).is_some();
-        if let Err(e) = check_api_v1_csrf(
-            method,
-            req.header("content-type"),
-            req.header("origin"),
-            req.header("referer"),
-            req.header("sec-fetch-site"),
-            req.header("host"),
-            is_https(req, worker_cfg),
-            uses_bearer,
-        ) {
+        if let Err(e) = check_csrf(req, worker_cfg, uses_bearer) {
             return (map_auth_err(e), effects);
         }
         if (path == "/api/v1/nodes"
@@ -1006,23 +994,7 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
         } else if let Ok(dev) = authenticate_device(meta, worker_cfg, auth_hdr) {
             device_name = dev.device_id;
         } else {
-            let hash = pika_core::util::sha256_hex(bearer.as_bytes());
-            let legacy_name = meta
-                .read(|tx| {
-                    Ok(tx
-                        .query_opt(
-                            "SELECT name FROM tokens WHERE hash = ?1",
-                            &[SqlVal::Text(hash)],
-                        )?
-                        .and_then(|r| r.get_str(0).ok().map(str::to_owned)))
-                })
-                .ok()
-                .flatten();
-            if let Some(name) = legacy_name {
-                device_name = name;
-            } else {
-                return HttpResponse::err(401, "unauthorized");
-            }
+            return HttpResponse::err(401, "unauthorized");
         }
     } else if worker_cfg.auth_mode == AuthMode::Password
         && parse_cookie(req.header("cookie"), SESSION_COOKIE_NAME).is_none()
@@ -1051,13 +1023,8 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
         };
         match decode_gzip_body(&req.body, worker_cfg.ingest_max_body_bytes) {
             Ok(b) => b,
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("limit") || msg.contains("large") || msg.contains("exceed") {
-                    return HttpResponse::err(413, "payload_too_large");
-                }
-                return HttpResponse::err(400, "invalid_gzip");
-            }
+            Err(BodyDecodeError::TooLarge) => return HttpResponse::err(413, "payload_too_large"),
+            Err(BodyDecodeError::InvalidGzip(_)) => return HttpResponse::err(400, "invalid_gzip"),
         }
     } else {
         req.body.clone()
@@ -1382,9 +1349,6 @@ fn handle_relay_device_routes<M: Meta>(
     req: &HttpRequest,
     path: &str,
 ) -> HttpResponse {
-    if !worker_cfg.relay_enabled {
-        return HttpResponse::err(404, "relay_disabled");
-    }
     let dev = match authenticate_device(meta, worker_cfg, req.header("authorization")) {
         Ok(d) => d,
         Err(e) => return map_auth_err(e),
@@ -1480,9 +1444,6 @@ fn handle_relay_ws_connect<M: Meta>(
     req: &HttpRequest,
     effects: &mut DispatchEffects,
 ) -> HttpResponse {
-    if !worker_cfg.relay_enabled {
-        return HttpResponse::err(404, "relay_disabled");
-    }
     let auth_hdr = req.header("authorization");
     let now = clock.now_ms();
     let conn_id = id_gen.next_ulid(now);
@@ -1574,17 +1535,7 @@ fn handle_relay_ws_connect<M: Meta>(
     }
 
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
-    let tags = att.tags();
-    HttpResponse {
-        status: 101,
-        headers: Vec::new(),
-        body: Vec::new(),
-        ws_accept: Some(WsAcceptPlan {
-            attachment: att,
-            tags,
-            initial_frames: Vec::new(),
-        }),
-    }
+    HttpResponse::ws_accept(att, Vec::new())
 }
 
 fn handle_node_agent_ws_connect<M: Meta>(
@@ -1627,17 +1578,7 @@ fn handle_node_agent_ws_connect<M: Meta>(
         owner_session_hash: None,
     };
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
-    let tags = att.tags();
-    HttpResponse {
-        status: 101,
-        headers: Vec::new(),
-        body: Vec::new(),
-        ws_accept: Some(WsAcceptPlan {
-            attachment: att,
-            tags,
-            initial_frames: Vec::new(),
-        }),
-    }
+    HttpResponse::ws_accept(att, Vec::new())
 }
 
 fn handle_node_browser_ws_connect<M: Meta>(
@@ -1712,42 +1653,20 @@ fn handle_node_browser_ws_connect<M: Meta>(
         owner_session_hash,
     };
     effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
-    let tags = att.tags();
     let initial_frames = build_node_browser_initial_frames(meta, ws_transport);
-    HttpResponse {
-        status: 101,
-        headers: Vec::new(),
-        body: Vec::new(),
-        ws_accept: Some(WsAcceptPlan {
-            attachment: att,
-            tags,
-            initial_frames,
-        }),
-    }
+    HttpResponse::ws_accept(att, initial_frames)
 }
 
 #[allow(clippy::result_large_err)]
-fn parse_opt_i64(qp: &BTreeMap<String, String>, key: &str) -> Result<Option<i64>, HttpResponse> {
-    match qp.get(key) {
-        None => Ok(None),
-        Some(s) => s
-            .trim()
-            .parse::<i64>()
-            .map(Some)
-            .map_err(|_| HttpResponse::err(400, "bad_request")),
-    }
-}
-
-#[allow(clippy::result_large_err)]
-fn parse_opt_usize(
+fn parse_opt<T: std::str::FromStr>(
     qp: &BTreeMap<String, String>,
     key: &str,
-) -> Result<Option<usize>, HttpResponse> {
+) -> Result<Option<T>, HttpResponse> {
     match qp.get(key) {
         None => Ok(None),
         Some(s) => s
             .trim()
-            .parse::<usize>()
+            .parse::<T>()
             .map(Some)
             .map_err(|_| HttpResponse::err(400, "bad_request")),
     }
@@ -1773,7 +1692,7 @@ fn parse_session_list_query(req: &HttpRequest) -> Result<SessionListQuery, HttpR
         .map(|s| parse_time_str("to", s))
         .transpose()
         .map_err(map_read_err)?;
-    let limit = parse_opt_i64(&q, "limit")?;
+    let limit = parse_opt(&q, "limit")?;
     Ok(SessionListQuery {
         root: root.unwrap_or(false),
         project: q.get("project").cloned(),
@@ -1798,8 +1717,8 @@ fn parse_entries_query(
         None => default_omit_memory,
         Some(v) => parse_bool_param("omit_memory", v).map_err(map_read_err)?,
     };
-    let from = parse_opt_i64(&q, "from")?;
-    let to = parse_opt_i64(&q, "to")?;
+    let from = parse_opt(&q, "from")?;
+    let to = parse_opt(&q, "to")?;
     let after = if let Some(v) = q.get("after").or_else(|| q.get("offset")) {
         Some(
             v.trim()
@@ -1809,7 +1728,7 @@ fn parse_entries_query(
     } else {
         None
     };
-    let limit = parse_opt_usize(&q, "limit")?.unwrap_or(200);
+    let limit = parse_opt(&q, "limit")?.unwrap_or(200);
     Ok(EntriesQuery {
         from,
         to,
@@ -1884,7 +1803,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             Err(r) => return Some(r),
         };
         return Some(match handle_list_sessions(meta, scope, q) {
-            Ok(v) => HttpResponse::json(200, &serde_json::to_value(v).unwrap()),
+            Ok(v) => HttpResponse::json(200, &v),
             Err(e) => map_read_err(e),
         });
     }
@@ -1924,7 +1843,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     }
     if subpath == "/search" {
         let qp = req.query_params();
-        let limit = match parse_opt_i64(&qp, "limit") {
+        let limit = match parse_opt(&qp, "limit") {
             Ok(v) => v,
             Err(r) => return Some(r),
         };
@@ -1962,7 +1881,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     }
     if subpath == "/herder/runs" && scope != ReadScope::Public {
         let qp = req.query_params();
-        let limit = match parse_opt_i64(&qp, "limit") {
+        let limit = match parse_opt(&qp, "limit") {
             Ok(v) => v,
             Err(r) => return Some(r),
         };
@@ -1972,7 +1891,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             repo: qp.get("repo").cloned(),
         };
         return Some(match handle_herder_runs(meta, scope, q) {
-            Ok(v) => HttpResponse::json(200, &serde_json::to_value(v).unwrap()),
+            Ok(v) => HttpResponse::json(200, &v),
             Err(e) => map_read_err(e),
         });
     }
@@ -1986,7 +1905,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             match handle_herder_run_detail(cfg, meta, objs, codec, clock, sems, scope, &run_id)
                 .await
             {
-                Ok(v) => HttpResponse::json(200, &serde_json::to_value(v).unwrap()),
+                Ok(v) => HttpResponse::json(200, &v),
                 Err(e) => map_read_err(e),
             },
         );
@@ -2003,7 +1922,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         match tail {
             None => {
                 return Some(match handle_get_session(meta, scope, &sid) {
-                    Ok(v) => HttpResponse::json(200, &serde_json::to_value(v).unwrap()),
+                    Ok(v) => HttpResponse::json(200, &v),
                     Err(e) => map_read_err(e),
                 });
             }
@@ -2151,14 +2070,14 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     )
                     .await
                     {
-                        Ok(v) => HttpResponse::json(200, &serde_json::to_value(v).unwrap()),
+                        Ok(v) => HttpResponse::json(200, &v),
                         Err(e) => map_read_err(e),
                     },
                 );
             }
             Some("turns") => {
                 let qp = req.query_params();
-                let limit = match parse_opt_i64(&qp, "limit") {
+                let limit = match parse_opt(&qp, "limit") {
                     Ok(v) => v,
                     Err(r) => return Some(r),
                 };
@@ -2172,7 +2091,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     )
                     .await
                     {
-                        Ok(v) => HttpResponse::json(200, &serde_json::to_value(v).unwrap()),
+                        Ok(v) => HttpResponse::json(200, &v),
                         Err(e) => map_read_err(e),
                     },
                 );
@@ -2978,10 +2897,6 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         };
     }
 
-    if subpath.starts_with("/requests/") {
-        return HttpResponse::err(404, "not_found");
-    }
-
     let mount_base = user_mount_base(&worker_cfg.base_path, uid, req.explicit_user_mount);
     if let Some(resp) = dispatch_read_routes(
         engine_cfg,
@@ -3512,93 +3427,17 @@ fn plan_session_counts_read(
     r: &dyn pika_core::traits::MetaRead,
     id: &str,
 ) -> anyhow::Result<Option<(u64, u64)>> {
-    let recorded = r
-        .query_opt(
-            "SELECT sid FROM sessions WHERE id = ?1",
-            &[SqlVal::Text(id.to_owned())],
-        )?
-        .is_some();
-    if !recorded {
-        return Ok(None);
-    }
-    let mut found = BTreeSet::new();
-    let mut stack = vec![id.to_owned()];
-    while let Some(cur) = stack.pop() {
-        if !found.insert(cur.clone()) {
-            continue;
-        }
-        for row in r.query(
-            "SELECT id FROM sessions WHERE parent_session_id = ?1",
-            &[SqlVal::Text(cur)],
-        )? {
-            stack.push(row.get_str(0)?.to_owned());
-        }
-    }
-    Ok(Some((found.len() as u64, 0)))
+    Ok(plan_session(r, id)?.map(|p| (p.sessions.len() as u64, 0)))
 }
 
 fn plan_project_counts_read(
     r: &dyn pika_core::traits::MetaRead,
     project_name: &str,
 ) -> anyhow::Result<Option<(u64, u64)>> {
-    let mut stack: Vec<String> = r
-        .query(
-            "SELECT id FROM sessions WHERE project = ?1",
-            &[SqlVal::Text(project_name.to_owned())],
-        )?
-        .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    let herder_runs: BTreeSet<String> = r
-        .query(
-            "SELECT run_id FROM herder_runs WHERE repo = ?1",
-            &[SqlVal::Text(project_name.to_owned())],
-        )?
-        .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<anyhow::Result<BTreeSet<_>>>()?;
-
-    for run in &herder_runs {
-        let step_sessions = r.query(
-            "SELECT id FROM sessions WHERE herder_run_id = ?1
-             UNION
-             SELECT s.id FROM herder_steps t
-             JOIN herder_runs r ON r.rid = t.rid
-             JOIN sessions s ON s.id = t.session_id
-             WHERE r.run_id = ?1",
-            &[SqlVal::Text(run.clone())],
-        )?;
-        for row in step_sessions {
-            stack.push(row.get_str(0)?.to_owned());
-        }
-    }
-
-    let mut sessions = BTreeSet::new();
-    while let Some(cur) = stack.pop() {
-        if !sessions.insert(cur.clone()) {
-            continue;
-        }
-        for row in r.query(
-            "SELECT id FROM sessions WHERE parent_session_id = ?1",
-            &[SqlVal::Text(cur)],
-        )? {
-            stack.push(row.get_str(0)?.to_owned());
-        }
-    }
-
-    let has_memory_scopes = r
-        .query_opt(
-            "SELECT 1 FROM memory_scopes WHERE kind = 'project' AND label = ?1 LIMIT 1",
-            &[SqlVal::Text(project_name.to_owned())],
-        )?
-        .is_some();
-
-    let published = pika_core::catalog::get_published_projects(r)?;
-    let selected = published.contains(project_name);
-
-    if !selected && sessions.is_empty() && herder_runs.is_empty() && !has_memory_scopes {
+    let plan = plan_project(r, project_name)?;
+    let selected = pika_core::catalog::get_published_projects(r)?.contains(project_name);
+    if !selected && plan.is_empty() {
         return Ok(None);
     }
-    Ok(Some((sessions.len() as u64, herder_runs.len() as u64)))
+    Ok(Some((plan.sessions.len() as u64, plan.herder_runs.len() as u64)))
 }

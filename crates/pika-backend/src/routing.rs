@@ -85,10 +85,8 @@ pub fn resolve_worker_request(
         path
     } else if path == base {
         "/"
-    } else if let Some(rest) = path.strip_prefix(&format!("{base}/")) {
-        let offset = base.len();
-        let _ = rest;
-        &path[offset..]
+    } else if path.starts_with(&base) && path.as_bytes().get(base.len()) == Some(&b'/') {
+        &path[base.len()..]
     } else {
         return Err(RouteError::NotFound);
     };

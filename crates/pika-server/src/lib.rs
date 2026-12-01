@@ -223,20 +223,7 @@ pub async fn reindex_user(
 
 /// Lists user ids present under `<dataDir>/users/*.sqlite` (falling back to `DEFAULT_UID`).
 pub fn discover_or_default_uids(data_dir: &Path) -> Result<Vec<String>> {
-    let dir = data_dir.join("users");
-    let mut uids = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("sqlite")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && validate_uid(stem).is_ok()
-            {
-                uids.push(stem.to_owned());
-            }
-        }
-    }
-    uids.sort();
+    let mut uids = crate::users::list_user_db_uids(data_dir)?;
     if uids.is_empty() {
         uids.push(DEFAULT_UID.to_owned());
     }

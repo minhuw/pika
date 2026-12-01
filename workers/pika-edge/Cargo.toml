@@ -12,32 +12,26 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1.0.104"
-base64ct = { version = "1.8.3", features = ["alloc"] }
-flate2 = "1.1.10"
-futures-util = "0.3.34"
-hex = "0.4.3"
-http = "1.5.0"
 pika-backend = { path = "../../crates/pika-backend" }
 pika-core = { path = "../../crates/pika-core" }
-serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
-sha2 = "0.11.1"
 structured-zstd = { version = "0.4.4", default-features = false, features = ["std", "hash", "kernel-scalar"] }
-ulid = { version = "1.2.1", default-features = false }
-url = "2.5.8"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-util = "0.3.34"
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
+http = "1.5.0"
 js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 worker = { version = "0.9.0", features = ["http", "queue"] }
 worker-sys = "0.9.0"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-getrandom = "0.4.3"
-
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+flate2 = "1.1.10"
+hex = "0.4.3"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
+sha2 = "0.11.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+url = "2.5.8"
 zstd = "0.14.3"

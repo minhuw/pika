@@ -15,6 +15,13 @@ pub const HEADER_EXPLICIT_MOUNT: &str = "x-pika-explicit-mount";
 pub const INTERNAL_JOB_HEADER_VALUE: &str = "1";
 
 #[cfg(target_arch = "wasm32")]
+fn env_bool_default_true(env: &worker::Env, name: &str) -> bool {
+    env.var(name)
+        .map(|v| !matches!(v.to_string().trim(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     let mut cfg = auth::WorkerConfig::default();
     if let Ok(v) = env.var("PIKA_BASE_PATH") {
@@ -47,24 +54,16 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     if let Ok(v) = env.var("PIKA_COOKIE_SECURE") {
         cfg.cookie_secure = auth::CookieSecure::from_env_str(&v.to_string());
     }
-    if let Ok(v) = env.var("PIKA_NODES_ENABLED") {
-        cfg.nodes_enabled = !matches!(v.to_string().trim(), "0" | "false" | "off");
-    }
+    cfg.nodes_enabled = env_bool_default_true(env, "PIKA_NODES_ENABLED");
     if let Ok(v) = env.var("PIKA_NODES_INSECURE") {
         cfg.nodes_insecure = matches!(
             v.to_string().trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         );
     }
-    if let Ok(v) = env.var("PIKA_RELAY_ENABLED") {
-        cfg.relay_enabled = !matches!(v.to_string().trim(), "0" | "false" | "off");
-    }
-    if let Ok(v) = env.var("PIKA_AGENT_ENABLED") {
-        cfg.agent_enabled = !matches!(v.to_string().trim(), "0" | "false" | "off");
-    }
-    if let Ok(v) = env.var("PIKA_PUBLIC_ENABLED") {
-        cfg.public_enabled = !matches!(v.to_string().trim(), "0" | "false" | "off");
-    }
+    cfg.relay_enabled = env_bool_default_true(env, "PIKA_RELAY_ENABLED");
+    cfg.agent_enabled = env_bool_default_true(env, "PIKA_AGENT_ENABLED");
+    cfg.public_enabled = env_bool_default_true(env, "PIKA_PUBLIC_ENABLED");
     cfg
 }
 
