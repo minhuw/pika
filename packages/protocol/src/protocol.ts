@@ -1,5 +1,5 @@
 /**
- * The pika nodes v1 wire contract (`services/pika/docs/NODE.md`): routing frames between nodes, browsers, and
+ * The pika nodes v1 wire contract (`docs/specs/NODE.md`): routing frames between nodes, browsers, and
  * the server; end-to-end channel bodies; inner messages; and the bridge socket. No imports, no I/O: the daemon,
  * the web UI (by relative path), and tests share this file, and the bridge copies its socket subset.
  */

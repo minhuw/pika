@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   rust-workspace:
-    name: Rust workspace (pika-core + pika-server)
+    name: Rust workspace (pika-core + pika-app + pika-server)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -36,8 +36,8 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-  pika-worker:
-    name: Cloudflare Worker (pika-worker + wasm32)
+  pika-edge:
+    name: Cloudflare Worker (workers/pika-edge + wasm32)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -50,90 +50,116 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/pika-worker
+          workspaces: workers/pika-edge
 
       - name: Run worker host tests
-        run: cargo test --locked --manifest-path crates/pika-worker/Cargo.toml
+        run: cargo test --locked --manifest-path workers/pika-edge/Cargo.toml
 
       - name: Check wasm32 target
-        run: cargo check --locked --target wasm32-unknown-unknown --manifest-path crates/pika-worker/Cargo.toml
+        run: cargo check --locked --target wasm32-unknown-unknown --manifest-path workers/pika-edge/Cargo.toml
 
       - name: Run clippy
-        run: cargo clippy --locked --manifest-path crates/pika-worker/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path workers/pika-edge/Cargo.toml --all-targets -- -D warnings
+
+  lint-and-typecheck:
+    name: Biome lint, TS typecheck & shell checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint with Biome
+        run: pnpm run lint
+
+      - name: Typecheck all TS packages
+        run: pnpm run typecheck
+
+      - name: Check script syntax
+        run: bash -n scripts/e2e.sh scripts/perf.sh
 
   agent-modules:
-    name: Agent modules & headless gates
+    name: Protocol, agent modules & headless gates
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
+      - uses: pnpm/action-setup@v4
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22.19.0
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm --filter . --filter @pika/protocol --filter @pika/agent-modules install --frozen-lockfile
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Run architecture gates
+        run: pnpm run test:gates
 
-      - name: Run offline test suite
-        run: npm test
+      - name: Run protocol tests
+        run: pnpm run test:protocol
+
+      - name: Run agent-modules offline test suite
+        run: pnpm run test:agent-modules
 
   pika-node:
     name: pika-node daemon
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: packages/pika-node
     steps:
       - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v7
         with:
           node-version: 22.19.0
-          cache: npm
-          cache-dependency-path: packages/pika-node/package-lock.json
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm --filter @pika/node... install --frozen-lockfile
 
       - name: Check node-pty spawns a PTY
-        run: node --experimental-strip-types --no-warnings=ExperimentalWarning scripts/preflight.ts
+        run: node --experimental-strip-types --no-warnings=ExperimentalWarning packages/pika-node/scripts/preflight.ts
 
       - name: Run tests
-        run: npm test
-
-      - name: Typecheck
-        run: npx tsc --noEmit
+        run: pnpm run test:node
 
   web:
-    name: Web app (Dashboard + Deck)
+    name: Web app (Dashboard + Workspace)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: apps/web
     steps:
       - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v7
         with:
           node-version: 22.19.0
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm --filter @pika/web... install --frozen-lockfile
 
       - name: Run tests
-        run: npm test
+        run: pnpm run test:web
 
       - name: Build
-        run: npm run build
+        run: pnpm run build:web
 
   desktop:
     name: Desktop shell (Electron)
@@ -142,60 +168,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: pnpm/action-setup@v4
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22.19.0
-          cache: npm
-          cache-dependency-path: |
-            apps/web/package-lock.json
-            apps/desktop/package-lock.json
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm --filter @pika/web... --filter @pika/desktop... install --frozen-lockfile
 
       - name: Build web dist for desktop bundle
-        working-directory: apps/web
-        run: npm ci && npm run build
-
-      - name: Install desktop dependencies
-        working-directory: apps/desktop
-        run: npm ci
+        run: pnpm run build:web
 
       - name: Typecheck desktop
-        working-directory: apps/desktop
-        run: npm run typecheck
+        run: pnpm --filter @pika/desktop typecheck
 
       - name: Run desktop unit tests
-        working-directory: apps/desktop
-        run: npm test
+        run: pnpm run test:desktop
 
       - name: Build desktop
-        working-directory: apps/desktop
-        run: npm run build
-
-  e2e-types:
-    name: E2E & perf typecheck
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22.19.0
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            e2e/package-lock.json
-
-      - name: Install root dependencies
-        run: npm ci
-
-      - name: Install E2E dependencies
-        working-directory: e2e
-        run: npm ci
-
-      - name: Typecheck e2e and e2e/perf
-        run: |
-          npx tsc --noEmit -p e2e/tsconfig.json
-          npx tsc --noEmit -p e2e/perf/tsconfig.json
-
-      - name: Check script syntax
-        run: bash -n scripts/e2e.sh scripts/perf.sh
+        run: pnpm run build:desktop

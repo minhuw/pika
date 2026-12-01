@@ -4,24 +4,33 @@
 #   docker run -d -p 127.0.0.1:7171:7171 -v pika-data:/data -e PIKA_TRUST_PROXY=1 pika
 
 FROM node:22-bookworm-slim AS web
-WORKDIR /src/apps/web
-COPY apps/web/package.json apps/web/package-lock.json ./
-RUN npm ci
-COPY apps/web/ ./
-# Deck imports the pika-node contract (src/{protocol,crypto}.ts) and brand icon by relative path.
-COPY packages/pika-node/src/ /src/packages/pika-node/src/
-COPY assets/ /src/assets/
+WORKDIR /src
+RUN corepack enable && corepack prepare pnpm@10.16.0 --activate
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/agent-modules/package.json packages/agent-modules/package.json
+COPY packages/pika-node/package.json packages/pika-node/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY apps/desktop/package.json apps/desktop/package.json
+COPY e2e/package.json e2e/package.json
+RUN pnpm --filter @pika/web... install --frozen-lockfile
+# Workspace imports the zero-dep protocol package (@pika/protocol) and brand icon.
+COPY packages/protocol/ packages/protocol/
+COPY apps/web/ apps/web/
+COPY assets/ assets/
 # Preserve repository-relative Markdown paths for the docs build's content whitelist.
-COPY README.md /src/README.md
-COPY docs/ /src/docs/
-COPY packages/agent-modules/ /src/packages/agent-modules/
-COPY crates/pika-server/README.md /src/crates/pika-server/README.md
-RUN npm run build
+# Dockerfile.dockerignore filters packages/agent-modules/ down to package.json and */README.md.
+COPY README.md ./
+COPY docs/ docs/
+COPY packages/agent-modules/ packages/agent-modules/
+COPY crates/pika-server/README.md crates/pika-server/README.md
+RUN pnpm --filter @pika/web build
 
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/pika-core/ crates/pika-core/
+COPY crates/pika-app/ crates/pika-app/
 COPY crates/pika-server/ crates/pika-server/
 COPY docs/specs/project-names.json docs/specs/project-names.json
 # Release builds embed apps/web/dist, including the public documentation.

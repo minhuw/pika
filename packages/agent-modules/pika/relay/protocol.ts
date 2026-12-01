@@ -1,5 +1,5 @@
 /**
- * The relay v1 wire contract as the extension speaks it (`services/pika/docs/RELAY.md`), plus the
+ * The relay v1 wire contract as the extension speaks it (`docs/specs/RELAY.md`), plus the
  * texts sessions receive. Nothing here touches pi or the network.
  */
 

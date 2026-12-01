@@ -9,6 +9,22 @@
 **/.impeccable
 **/.pi
 
+# Exclude workspace packages not needed by the pika server container image.
+workers
+tests
+scripts
+apps/desktop/*
+!apps/desktop/package.json
+packages/pika-node/*
+!packages/pika-node/package.json
+e2e/*
+!e2e/package.json
+packages/agent-modules/*/*
+!packages/agent-modules/*/README.md
+packages/agent-modules/*.ts
+packages/agent-modules/*.json
+!packages/agent-modules/package.json
+
 # Local runtime data, credentials, and environment files.
 **/pika-data
 **/data

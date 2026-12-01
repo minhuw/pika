@@ -333,7 +333,7 @@ export function Icon({ name, ...props }: IconProps & { name: IconName }) {
 
 /**
  * The pika logo, inlined so it renders under any base path. The source of truth is
- * services/pika/resource/pika-icon.svg; keep these shapes in step with it.
+ * assets/pika-icon.svg; keep these shapes in step with it.
  */
 export function PikaLogo({ size = 20, ...props }: SVGProps<SVGSVGElement> & { size?: number }) {
 	return (

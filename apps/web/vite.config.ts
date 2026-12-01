@@ -27,7 +27,7 @@ export default defineConfig(({ mode }) => ({
 			mode === "mock"
 				? undefined
 				: {
-						// `ws` for Deck's socket, `/api/v1/node/connect`.
+						// `ws` for Workspace's socket, `/api/v1/node/connect`.
 						"/api": { target: "http://127.0.0.1:7171", ws: true },
 					},
 	},

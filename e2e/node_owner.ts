@@ -274,7 +274,7 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 		return res.stdout.trim();
 	};
 
-	const c3 = await mintLoopbackPkce(url, api.authCookie, "e2e-node-deck");
+	const c3 = await mintLoopbackPkce(url, api.authCookie, "e2e-node-workspace");
 	let ws3: WebSocket | undefined;
 	try {
 		runNode(["server", url], `${nodeCredential}\n`);
@@ -282,7 +282,7 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 		const nodeFp = runNode(["identity"]).split(/\r?\n/).at(-1)!.trim();
 
 		const probe3 = await openWs(wsUrl, { authorization: `Bearer ${c3.token}`, origin: "app://pika" });
-		checkEqual(probe3.status, 101, "node deck WS connected");
+		checkEqual(probe3.status, 101, "node workspace WS connected");
 		ws3 = probe3.ws!;
 		await waitFor(
 			() => probe3.messages.some((m) => m.type === "nodes" && m.items.some((n) => n.id === nodeId && n.online)),

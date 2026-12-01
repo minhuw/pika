@@ -173,7 +173,7 @@ export const hasHerderTrailer = (message: string) => /^herder-[\w-]*\s*:/im.test
  * linked worktree), else the common dir's own name without one trailing `.git` (bare repositories, submodules). Both `/`
  * and `\` separate folders on every platform. Undefined when the name is blank, `.` or `..`, holds a C0/C1 control
  * character or path separator, or exceeds 255 bytes. pika's `projectFromCommonDir` follows the same rule;
- * `services/pika/docs/project-names.json` holds the shared cases.
+ * `docs/specs/project-names.json` holds the shared cases.
  */
 export function repositoryName(commonDir: string): string | undefined {
 	const base = win32.basename(commonDir);
@@ -187,7 +187,7 @@ function validName(name: string): string | undefined {
 
 /**
  * The `project` of a pika `project.json` (a JSON object, optionally after a byte order mark), when it is a valid name.
- * pika's `parseProjectConfig` reads it the same way; `services/pika/docs/project-config.json` holds the shared cases.
+ * pika's `parseProjectConfig` reads it the same way; `docs/specs/project-config.json` holds the shared cases.
  */
 export function projectNameFromConfig(text: string): string | undefined {
 	let value: unknown;

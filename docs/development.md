@@ -1,11 +1,12 @@
 # Development
 
-Use Node.js **22.19.0 or newer**. Development dependencies target the **Pi 1.6.0 SDK**; the agent modules retain runtime support for **Pi 1.3.0 or newer**. Run agent-module commands from the repository root:
+Use Node.js **22.19.0 or newer** and **pnpm 10 or newer** (`corepack enable`). Development dependencies target the **Pi 1.6.0 SDK**; the agent modules retain runtime support for **Pi 1.3.0 or newer**. Run workspace commands from the repository root:
 
 ```bash
-npm ci
-npm test
-npm run typecheck
+pnpm install --frozen-lockfile
+pnpm run lint
+pnpm run typecheck
+pnpm test
 ```
 
 ## Verify the changed behavior
@@ -13,35 +14,34 @@ npm run typecheck
 Run the affected module's suite and the type checker first. For a Benchmark change:
 
 ```bash
-npm run test:benchmark
-npm run typecheck
+pnpm --filter @pika/agent-modules run test:benchmark
+pnpm run typecheck
 ```
 
-Run the full agent-module suite before handing off changes that cross module boundaries. [AGENTS.md](../AGENTS.md#verification-commands) lists scoped checks; each module README under `packages/agent-modules/` explains its coverage. The default suite is offline.
+Run the full suite before handing off changes that cross module boundaries. [AGENTS.md](../AGENTS.md#verification-commands) lists scoped checks; each module README under `packages/agent-modules/` explains its coverage. The default suite is offline.
 
 Choose checks that exercise the behavior you changed. Loading a prompt and checking its expansion does not establish that a live model follows it; label those kinds of evidence separately. The [Code review guide](guides/code-review.md) explains cleanup, bug review, verification, and commit preparation.
 
 ## Server, Worker, Node daemon, Web UI, and Desktop toolchains
 
-The root `npm test` covers the agent modules under `packages/agent-modules/`, not the Rust crates, Node daemon, React web UI, or Electron desktop shell. Use stable Rust **1.89 or newer**, locked Cargo dependencies, and a shared target directory for Rust workspace work:
+The root `pnpm test` covers all JS/TS packages (`tests/` gates, `@pika/protocol`, `@pika/agent-modules`, `@pika/node`, `@pika/web`, and `@pika/desktop` unit tests), while Rust crates use stable Rust **1.89 or newer** (`>=1.92` + `wasm32-unknown-unknown` for `workers/pika-edge`), locked Cargo dependencies, and a shared target directory:
 
 ```bash
-CARGO_TARGET_DIR="$HOME/.cache/pika-target" cargo test --locked --workspace
+pnpm run rust:test
+pnpm run worker:test && pnpm run worker:check
 ```
 
 Build and test the web UI from a full repository checkout:
 
 ```bash
-cd apps/web
-npm ci
-npm test
-npm run build
+pnpm run test:web
+pnpm run build:web
 ```
 
 The web build reads repository Markdown, so copying only `apps/web` is insufficient. It writes `apps/web/dist`. Back at the repository root, build the release binary after the web build:
 
 ```bash
-CARGO_TARGET_DIR="$HOME/.cache/pika-target" cargo build --release --locked --workspace
+CARGO_TARGET_DIR="$HOME/.cache/pika-target" cargo build --release --locked --bin pika
 ```
 
 Release builds embed `apps/web/dist` in the `pika` binary. Debug builds and Rust tests can run without it and serve a placeholder when no UI build exists. For the local API, Vite server, and end-to-end checks, follow [pika development](../crates/pika-server/README.md#development).

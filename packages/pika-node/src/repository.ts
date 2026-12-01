@@ -29,7 +29,7 @@ export function validProjectName(name: string): string | undefined {
 /**
  * The repository name for git's common dir: its parent's folder for a `.git` dir, else its own name without one
  * trailing `.git`. Both `/` and `\` separate folders on every platform, as in the server's worktree-path fallback.
- * Herder's `repositoryName` follows the same rule; `services/pika/docs/project-names.json` holds the shared cases.
+ * Herder's `repositoryName` follows the same rule; `docs/specs/project-names.json` holds the shared cases.
  */
 export function projectFromCommonDir(commonDir: string): string | undefined {
     const base = win32.basename(commonDir);
@@ -133,7 +133,7 @@ export interface ProjectConfig { remote?: string | null; project?: string }
 
 /**
  * The identity a `project.json` holds, or undefined when it is no JSON object; invalid fields are left out. Herder's
- * `projectNameFromConfig` reads `project` the same way; `services/pika/docs/project-config.json` holds the shared cases.
+ * `projectNameFromConfig` reads `project` the same way; `docs/specs/project-config.json` holds the shared cases.
  */
 export function parseProjectConfig(text: string): ProjectConfig | undefined {
     let value: unknown;

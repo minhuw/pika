@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Deterministic fake `pi --mode rpc` binary for `services/pika-node` tests.
+ * Deterministic fake `pi --mode rpc` binary for `packages/pika-node` tests.
  * Speaks LF-delimited NDJSON on stdin/stdout without calling any live LLM provider.
  */
 import { writeFileSync } from "node:fs";

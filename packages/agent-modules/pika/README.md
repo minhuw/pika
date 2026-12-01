@@ -1,6 +1,6 @@
 # pika
 
-pika captures your Pi sessions and model requests on a self-hosted [server](../../services/pika/README.md), where you can search and read them in a web UI. It is designed for one user working across several machines. The same server connection powers [relay](#relay), which lets running Pi sessions message each other, and [recall](#recall), which lets the agent search past sessions and Herder runs, and [memory](#memory), which lets the agent keep durable notes for you and each project and consolidates them in background [dreams](#dreaming).
+pika captures your Pi sessions and model requests on a self-hosted [server](../../../crates/pika-server/README.md), where you can search and read them in a web UI. It is designed for one user working across several machines. The same server connection powers [relay](#relay), which lets running Pi sessions message each other, and [recall](#recall), which lets the agent search past sessions and Herder runs, and [memory](#memory), which lets the agent keep durable notes for you and each project and consolidates them in background [dreams](#dreaming).
 
 > [!WARNING]
 > Trajectories contain everything the model saw: file contents, command output, and any secret that a tool printed. Send them only to a server you control, over a network you trust or through TLS.
@@ -18,8 +18,8 @@ pika does not collect transport request headers or read Pi's auth and settings f
 
 pika is included in this collection and listed last in `pi.extensions`, so its `before_provider_request` handler sees the payload after the other extensions have changed it. Capture starts only after configuration. Relay, recall, and memory are included; they need no separate installation or login.
 
-1. Run the server. See the [server README](../../services/pika/README.md) for building, Docker, and the reverse proxy.
-2. Install the collection on each machine: `pi install git:github.com/minhuw/pi-extensions` (see the [root README](../../README.md#install)).
+1. Run the server. See the [server README](../../../crates/pika-server/README.md) for building, Docker, and the reverse proxy.
+2. Install the collection on each machine: `pi install git:github.com/minhuw/pi-extensions` (see the [root README](../../../README.md)).
 3. In pi, run `/pika login`, enter the server URL, and approve the displayed code on the server's Devices page (see [Log in](#log-in)). The current session starts uploading immediately; run `/pika` to check its status. You can also create a token with `pika token create "<name>"` and write `~/.pi/agent/pika.json` by hand, as shown below.
 
 To load only pika, including relay, recall, and memory, select its extension in `~/.pi/agent/settings.json`. Set `skills` and `prompts` to empty lists because Pi loads every resource of a type whose filter is omitted.
@@ -143,7 +143,7 @@ If pika is loaded twice in one session, for example from the package and again t
 
 ### Projects and repositories
 
-Each session is filed under a project: the name of the git repository holding its working directory, wherever Pi runs in it. pika asks git for the repository's common directory (`git rev-parse --git-common-dir`); for a `.git` directory the name is the folder holding it, the main checkout's folder, so a session in a subdirectory, in a linked `git worktree`, in a Herder step's worktree, or in a Subagents `isolation: "worktree"` child is filed under the same name as one at the repository's root. A bare repository is named after its directory without one trailing `.git`, a submodule after its directory under `.git/modules`. Both `/` and `\` separate folders. A name that is blank, `.` or `..`, holds a control character or path separator, or exceeds 255 bytes is no name; [`project-names.json`](../../services/pika/docs/project-names.json) lists the cases, which Herder's `repo` shares. git older than 2.31, which lacks `--path-format=absolute`, is asked again without it, within the same 2 s. Outside git, or when git is missing or does not answer within 2 s, the server keeps the basename of the working directory. For older uploads without repository metadata, the server also recognizes `<repo>/.git/superagent/worktrees/<ticket>` and `<repo>/.git/herder/worktrees/<run>/<step>` (including their subdirectories) and uses `<repo>` instead of the ticket or step folder. Existing sessions in these layouts are corrected once when the updated server opens its database, without reuploading or reindexing. Other old worktree paths still need client metadata to identify their repository.
+Each session is filed under a project: the name of the git repository holding its working directory, wherever Pi runs in it. pika asks git for the repository's common directory (`git rev-parse --git-common-dir`); for a `.git` directory the name is the folder holding it, the main checkout's folder, so a session in a subdirectory, in a linked `git worktree`, in a Herder step's worktree, or in a Subagents `isolation: "worktree"` child is filed under the same name as one at the repository's root. A bare repository is named after its directory without one trailing `.git`, a submodule after its directory under `.git/modules`. Both `/` and `\` separate folders. A name that is blank, `.` or `..`, holds a control character or path separator, or exceeds 255 bytes is no name; [`project-names.json`](../../../docs/specs/project-names.json) lists the cases, which Herder's `repo` shares. git older than 2.31, which lacks `--path-format=absolute`, is asked again without it, within the same 2 s. Outside git, or when git is missing or does not answer within 2 s, the server keeps the basename of the working directory. For older uploads without repository metadata, the server also recognizes `<repo>/.git/superagent/worktrees/<ticket>` and `<repo>/.git/herder/worktrees/<run>/<step>` (including their subdirectories) and uses `<repo>` instead of the ticket or step folder. Existing sessions in these layouts are corrected once when the updated server opens its database, without reuploading or reindexing. Other old worktree paths still need client metadata to identify their repository.
 
 pika also uploads the repository's web URL, which the web UI links to from the session page. It comes from the `origin` remote, or the only remote when there is no `origin`, after git's `url.<base>.insteadOf` rewriting: scp-like `git@host:path`, `ssh://`, and `git://` URLs become `https://host/path` without the port, and `https://` and `http://` URLs keep their scheme and port. Credentials (a user, password, or token before the `@`), query, fragment, a trailing `/`, and `.git` are removed. Local paths, `file://` URLs, hosts other than plain names or IPv4 addresses, and URLs with whitespace or control characters give no URL.
 
@@ -159,7 +159,7 @@ The rule above leaves some repositories to guesswork: one with several remotes a
 ```
 
 - `remote` names the remote whose URL identifies the repository, instead of `origin` or the only remote. `null` gives it no URL, so it is `project` on this device whatever remotes are added later. Without the field, the rule above picks the remote.
-- `project` is the name pika files the repository under, instead of its main checkout's folder. Herder's `herder:run` `repo` uses it too, so `recall_herder` finds the runs under the same project. [`project-config.json`](../../services/pika/docs/project-config.json) lists the cases both read.
+- `project` is the name pika files the repository under, instead of its main checkout's folder. Herder's `herder:run` `repo` uses it too, so `recall_herder` finds the runs under the same project. [`project-config.json`](../../../docs/specs/project-config.json) lists the cases both read.
 
 A top-level TUI session that pika uploads asks when it starts in such a repository with no `project.json`, or when the saved remote is gone or has no web URL: a list of the remotes with web URLs and "None of these: give the project a name", or, without such remotes, a name with the folder's name prefilled (Enter keeps it). Picking a remote keeps a saved name; giving a name pins the repository to no remote. The question opens once git answered, without holding up the session, and once per repository at a time in a pi process. Dismissing it writes nothing: the rule's identity applies, and pika asks again in the next pi process. RPC, print, and JSON sessions, child sessions, and sessions pika does not upload never ask. `/pika project` shows how pika files the current repository and, with a UI, asks again, also when nothing is open.
 
@@ -281,7 +281,7 @@ relay lets running Pi sessions send text messages to each other across your mach
 
 Codex desktop threads can join through the [Pika Relay for Codex](../../plugins/pika-relay/README.md) plugin; they appear as sessions named `codex-…` and use the same tools.
 
-The server is the only route between sessions, including two sessions on the same machine. The wire contract is [`services/pika/docs/RELAY.md`](../../services/pika/docs/RELAY.md).
+The server is the only route between sessions, including two sessions on the same machine. The wire contract is [`docs/specs/RELAY.md`](../../../docs/specs/RELAY.md).
 
 ### Requirements
 
@@ -350,7 +350,7 @@ The footer's `relay-rooms` status lists this session's joined rooms in sorted or
 
 ### Swarm boards
 
-A coordinator session that runs a swarm publishes its kanban board in process on `globalThis[Symbol.for("pi-extensions.swarm-boards")]` (`board.ts`; pika creates the registry with `??=` when it loads first). pika uploads the board of each top-level session it captures (TUI or RPC mode, no parent session) to `PUT /api/relay/v1/boards/<sessionId>` with the device token: the full snapshot, at most one request per board per second, always the latest one, and the last one again when the session ends (waiting at most 2 s). The web UI's chatroom view shows the boards of the room's members. A failed upload is recorded once as `/pika`'s last error: a network error, 429, or 5xx retries after 5 s, doubling up to 60 s; a refusal (400, 401, 403, 404, 413) stops that board's uploads until the login changes. Contract: "Boards" in [RELAY.md](../../services/pika/docs/RELAY.md).
+A coordinator session that runs a swarm publishes its kanban board in process on `globalThis[Symbol.for("pi-extensions.swarm-boards")]` (`board.ts`; pika creates the registry with `??=` when it loads first). pika uploads the board of each top-level session it captures (TUI or RPC mode, no parent session) to `PUT /api/relay/v1/boards/<sessionId>` with the device token: the full snapshot, at most one request per board per second, always the latest one, and the last one again when the session ends (waiting at most 2 s). The web UI's chatroom view shows the boards of the room's members. A failed upload is recorded once as `/pika`'s last error: a network error, 429, or 5xx retries after 5 s, doubling up to 60 s; a refusal (400, 401, 403, 404, 413) stops that board's uploads until the login changes. Contract: "Boards" in [RELAY.md](../../../docs/specs/RELAY.md).
 
 ### Representatives
 
@@ -409,7 +409,7 @@ Top-level sessions in the TUI or RPC mode get four tools; print and JSON session
 
 recall lets the agent search and read the sessions and Herder runs pika has uploaded from every machine and project. It can look up earlier decisions, solutions to past errors, and the steps and outcome of a Herder run. Use [`/continue-session <session ID> [instructions]`](../continue-session/README.md) to read a recorded session and continue its work in the current session.
 
-It reads through the server's agent read API (`{base}/api/agent/v1/`, "Agent read API" in [`services/pika/docs/SPEC.md`](../../services/pika/docs/SPEC.md)), which sees every recorded session and Herder run, published or not, with credentials scrubbed as in public responses.
+It reads through the server's agent read API (`{base}/api/agent/v1/`, "Agent read API" in [`docs/specs/SPEC.md`](../../../docs/specs/SPEC.md)), which sees every recorded session and Herder run, published or not, with credentials scrubbed as in public responses.
 
 ### Requirements
 
@@ -441,7 +441,7 @@ A call fails, and the model reads why, when:
 
 ## Memory
 
-memory lets the agent keep durable notes on the pika server, shared by every machine: what you want, your corrections and preferences, confirmed pitfalls, decisions, and pointers to references. The server stores each note with its history and renders an index of their titles and hooks ("Memory" in [`services/pika/docs/SPEC.md`](../../services/pika/docs/SPEC.md)); you can read them, with their history, under the server's owner API.
+memory lets the agent keep durable notes on the pika server, shared by every machine: what you want, your corrections and preferences, confirmed pitfalls, decisions, and pointers to references. The server stores each note with its history and renders an index of their titles and hooks ("Memory" in [`docs/specs/SPEC.md`](../../../docs/specs/SPEC.md)); you can read them, with their history, under the server's owner API.
 
 ### Scopes and tiers
 
@@ -503,7 +503,7 @@ It reads the session's entries, so it works offline and after `/resume`, and onl
 
 ## Deployment
 
-The server is one Rust binary with the web UI embedded, published as the multi-arch image `ghcr.io/minhuw/pika` (amd64 and arm64). Its [README](../../services/pika/README.md) is the reference for image tags, building, the CLI, backups, and the [deployment examples](../../services/pika/deploy/). The short version:
+The server is one Rust binary with the web UI embedded, published as the multi-arch image `ghcr.io/minhuw/pika` (amd64 and arm64). Its [README](../../../crates/pika-server/README.md) is the reference for image tags, building, the CLI, backups, and the [deployment examples](../../../deploy/). The short version:
 
 ```bash
 docker run --rm -it -v pika-data:/data ghcr.io/minhuw/pika:latest password set
@@ -511,7 +511,7 @@ docker run -d --name pika --restart unless-stopped -p 127.0.0.1:7171:7171 -v pik
   -e PIKA_BASE_PATH=/pika -e PIKA_TRUST_PROXY=1 ghcr.io/minhuw/pika:latest
 ```
 
-The first command stores the web UI's password (at least 12 characters) in the volume. Since 0.2, the default password mode refuses to start without one. Use `PIKA_AUTH=proxy` when the reverse proxy authenticates viewers; `PIKA_AUTH=none` disables viewer authentication and is intended for local development. The image runs as a non-root user with `/data` as its volume and a health check on `/api/health`. To build it yourself, run `docker build -f services/pika/Dockerfile -t pika .` from the repository root and use `pika` as the image.
+The first command stores the web UI's password (at least 12 characters) in the volume. Since 0.2, the default password mode refuses to start without one. Use `PIKA_AUTH=proxy` when the reverse proxy authenticates viewers; `PIKA_AUTH=none` disables viewer authentication and is intended for local development. The image runs as a non-root user with `/data` as its volume and a health check on `/api/health`. To build it yourself, run `docker build -t pika .` from the repository root and use `pika` as the image.
 
 Behind nginx under a path prefix, forward the path unchanged, allow bodies up to the server's `--max-body`, and pass the client's address and scheme, which pika trusts with `PIKA_TRUST_PROXY=1`:
 
@@ -543,10 +543,10 @@ Then run `/pika login https://homelab.example/pika` on each machine and pair it,
 ## Tests
 
 ```bash
-npm ci
-npm run test:pika
+pnpm install --frozen-lockfile
+pnpm --filter @pika/agent-modules run test:pika
 ```
 
-`npm run test:pika` runs offline Vitest suites against real Pi runtimes and a mock ingest server with the server's append, gap, conflict, and idempotency rules. `/pika login` and `/pika logout` run through a scripted UI, in both RPC and TUI mode, with pairing against the mock server's pairing API. One test runs a real pi TUI in `tmux` (skipped when `tmux` is not installed): it types and pastes a token, checks the captured screen never shows it, and pairs. Payload capture goes through Pi's real `openai-completions` implementation against a local mock endpoint. No live providers are used. `npm test` includes it.
+`test:pika` runs offline Vitest suites against real Pi runtimes and a mock ingest server with the server's append, gap, conflict, and idempotency rules. `/pika login` and `/pika logout` run through a scripted UI, in both RPC and TUI mode, with pairing against the mock server's pairing API. One test runs a real pi TUI in `tmux` (skipped when `tmux` is not installed): it types and pastes a token, checks the captured screen never shows it, and pairs. Payload capture goes through Pi's real `openai-completions` implementation against a local mock endpoint. No live providers are used. `pnpm run test:agent-modules` includes it.
 
-`npm run test:pika` also covers relay, recall, and memory; memory's tests (`extensions/pika/tests/memory/`) run real pi runtimes on the faux provider against a fake pika server, including dreams: the idle trigger, `/memory` and `/memory log`, staging and commits, caps, preemption, and a real dream child session. `npm run test:relay` runs only relay's part of it: a fake relay server built on the `ws` package, real pi sessions on Pi's faux provider, the real pika extension for its credentials, and a real Subagents child that must stay offline. `npm run test:recall` runs only recall's part, offline, against real pi runtimes on the faux provider and a fake pika server. The cross-component test against the real server is `bash services/pika/scripts/e2e.sh`.
+`test:pika` also covers relay, recall, and memory; memory's tests (`packages/agent-modules/pika/tests/memory/`) run real pi runtimes on the faux provider against a fake pika server, including dreams: the idle trigger, `/memory` and `/memory log`, staging and commits, caps, preemption, and a real dream child session. `test:relay` runs only relay's part of it: a fake relay server built on the `ws` package, real pi sessions on Pi's faux provider, the real pika extension for its credentials, and a real Subagents child that must stay offline. `test:recall` runs only recall's part, offline, against real pi runtimes on the faux provider and a fake pika server. The cross-component test against the real server is `bash scripts/e2e.sh`.

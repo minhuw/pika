@@ -1,6 +1,6 @@
 # pika performance check
 
-`bash services/pika/scripts/perf.sh` checks AC-7: with one year of data from five machines, the filtered session
+`bash scripts/perf.sh` checks AC-7: with one year of data from five machines, the filtered session
 list answers in p95 < 100 ms, the first page of a 5,000-entry session in p95 < 200 ms per request, the session's
 trace in p95 < 200 ms, and search, search for a word being typed, and search grouped by session each in p95 < 300 ms.
 It needs about 14 GiB of free disk in `$TMPDIR` and takes about 16 minutes on an Apple Silicon Mac, most of it loading.

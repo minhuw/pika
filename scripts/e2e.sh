@@ -98,12 +98,15 @@ step() {
   step_pid=""
 }
 
-ensure_npm() {
-  local dir="$1"
-  if [[ -d "$dir/node_modules" && "${PIKA_E2E_FORCE_INSTALL:-}" != 1 ]]; then
+ensure_pnpm() {
+  if [[ -d "$repo/node_modules" && "${PIKA_E2E_FORCE_INSTALL:-}" != 1 ]]; then
     return 0
   fi
-  step npm ci --prefix "$dir" --no-audit --no-fund
+  if [[ "${PIKA_E2E_SKIP_DESKTOP:-}" == 1 ]]; then
+    step env ELECTRON_SKIP_BINARY_DOWNLOAD=1 pnpm --dir "$repo" install --frozen-lockfile
+  else
+    step env electron_config_cache="$host_electron_cache" pnpm --dir "$repo" install --frozen-lockfile
+  fi
 }
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -113,12 +116,10 @@ else
 fi
 
 if [[ "${PIKA_E2E_SKIP_BUILD:-}" != 1 ]]; then
-  echo "e2e: ensuring dependencies"
-  ensure_npm "$repo"
-  ensure_npm "$repo/apps/web"
-  ensure_npm "$repo/e2e"
+  echo "e2e: ensuring workspace dependencies"
+  ensure_pnpm
   echo "e2e: building the web UI"
-  step npm run build --prefix "$repo/apps/web"
+  step pnpm --dir "$repo" run build:web
   echo "e2e: building the release binary"
   # The commit the binary reports when built from a git checkout; the browser checks verify it if set.
   pika_rev="$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)"
@@ -128,7 +129,6 @@ if [[ "${PIKA_E2E_SKIP_BUILD:-}" != 1 ]]; then
   step cargo build --release --locked --manifest-path "$repo/Cargo.toml" --bin pika
   if [[ -d "$repo/packages/pika-node" ]]; then
     echo "e2e: preparing pika-node"
-    ensure_npm "$repo/packages/pika-node"
     step node --experimental-strip-types --no-warnings=ExperimentalWarning "$repo/packages/pika-node/scripts/preflight.ts"
     node_exec="$(node -p 'process.execPath')"
     printf '%s\n' "$node_exec" >"$repo/packages/pika-node/.node-path.tmp"
@@ -136,19 +136,15 @@ if [[ "${PIKA_E2E_SKIP_BUILD:-}" != 1 ]]; then
   fi
   if [[ "${PIKA_E2E_SKIP_DESKTOP:-}" != 1 && -d "$repo/apps/desktop" ]]; then
     echo "e2e: building apps/desktop"
-    if [[ ! -d "$repo/apps/desktop/node_modules" || "${PIKA_E2E_FORCE_INSTALL:-}" == 1 ]]; then
-      step env electron_config_cache="$host_electron_cache" npm ci --prefix "$repo/apps/desktop" --no-audit --no-fund
-    fi
     if [[ -f "$repo/apps/desktop/node_modules/electron/install.js" && ! -d "$repo/apps/desktop/node_modules/electron/dist" ]]; then
       step env electron_config_cache="$host_electron_cache" node "$repo/apps/desktop/node_modules/electron/install.js"
     fi
-    step npm run build --prefix "$repo/apps/desktop"
+    step pnpm --dir "$repo" run build:desktop
   fi
 fi
 
 echo "e2e: type-checking e2e and e2e/perf"
-step "$repo/node_modules/.bin/tsc" -p "$repo/e2e/tsconfig.json"
-step "$repo/node_modules/.bin/tsc" -p "$repo/e2e/perf/tsconfig.json"
+step pnpm --dir "$repo" --filter @pika/e2e typecheck
 
 pika="$CARGO_TARGET_DIR/release/pika"
 [[ -x "$pika" ]] || { echo "e2e: missing binary $pika" >&2; exit 1; }
@@ -281,5 +277,5 @@ if [[ "${PIKA_E2E_SKIP_DESKTOP:-}" != 1 && -d "$repo/apps/desktop" ]]; then
     PIKA_BIN="$pika" \
     PIKA_E2E_BIN="$pika" \
     PIKA_PRICES=off \
-    npm run test:e2e --prefix "$repo/apps/desktop"
+    pnpm --dir "$repo" run test:desktop:e2e
 fi

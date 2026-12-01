@@ -1,6 +1,6 @@
 ---
-name: Deck
-description: Deck's own design system, for /deck/* (terminals, files and agents on the owner's nodes); applies to web/src/pages/Deck.tsx and web/src/nodes/**, scoped under the [data-deck] root. Excludes /docs/* (DESIGN.md) and the rest of the pika dashboard.
+name: Workspace
+description: Workspace's design system, for /workspace/* (terminals, files and agents on the owner's nodes); applies to apps/web/src/pages/Workspace.tsx and apps/web/src/nodes/**, scoped under the [data-workspace] root on top of the unified semantic tokens in apps/web/src/styles.css. Excludes /docs/* (DESIGN.md) and the rest of the pika dashboard.
 colors:
   dk-ground: "#fcfcfd"
   dk-chrome: "#f1f3f5"
@@ -147,17 +147,17 @@ components:
     rounded: "{rounded.dk-bar-control}"
 ---
 
-# Design System: Deck
+# Design System: Workspace
 
 ## Overview
 
 **Creative North Star: "The work is the ground; only status speaks in colour."**
 
-Deck (`/deck/*`) is the owner's agents on every node, in one rail sorted by what they need, beside split tab groups of terminals, files and diffs, with the Explorer and Changes on the right. It is an Operate surface used for hours at a time, next to a real editor and terminal, in both themes, and it should feel like a desktop app (Zed, VS Code, Orca) rather than a web page: it fills the window with its own frame, and its chrome behaves like native chrome. It takes the density and calm of an IDE, one accent for "where you are", and four status colours that mean exactly one thing each.
+Workspace (`/workspace/*`; legacy `/deck/*` redirects) is the owner's agents on every node, in one rail sorted by what they need, beside split tab groups of terminals, files and diffs, with the Explorer and Changes on the right. It is an Operate surface used for hours at a time, next to a real editor and terminal, in both themes, and it should feel like a desktop app (Zed, VS Code, Orca) rather than a web page: it fills the window with its own frame, and its chrome behaves like native chrome. It takes the density and calm of an IDE, one accent for "where you are", and four status colours that mean exactly one thing each.
 
-It is scoped. `services/pika/DESIGN.md` (Swiss Typographic Concordance) owns `/docs/*`; the rest of the pika dashboard keeps its monochrome identity, where red is the only colour. Nothing here applies outside the Deck root, and nothing from those systems applies inside it except the shared `Icon` set and the shared buttons, which the root re-tones.
+It is scoped. `docs/specs/DESIGN.md` (Swiss Typographic Concordance) owns `/docs/*`; the rest of the pika dashboard keeps its monochrome identity, where red is the only colour. Both Dashboard and Workspace share one semantic token set in `apps/web/src/styles.css` and one stock Base UI primitive layer in `apps/web/src/components/ui-shadcn/`; `[data-workspace]` in `apps/web/src/nodes/chrome/workspace.css` adds only the Workspace desktop-chrome overrides (font, cursor/selection, status ring, compact control height).
 
-**Name in one place.** The name "Deck" lives in `web/src/nodes/deck/tokens.ts` (`DECK`), the token prefix is `--dk-` in `web/src/nodes/deck/deck.css`, and the root attribute is `data-deck` (`DECK_ROOT`). The route is `/deck` and the dashboard band's tab says "Deck"; "node" stays the word for a machine.
+**Name in one place.** The name "Workspace" lives in `apps/web/src/nodes/chrome/tokens.ts` (`WORKSPACE`), the scoped chrome stylesheet is `apps/web/src/nodes/chrome/workspace.css`, and the root attribute is `data-workspace` (`WORKSPACE_ROOT`). The route is `/workspace` and the dashboard band's tab says "Workspace"; "node" stays the word for a machine.
 
 **Key characteristics**
 
@@ -184,9 +184,9 @@ Restrained strategy: tinted neutrals plus one accent; colour does the status job
 
 Contrast, measured against ground and chrome: ink 17.0 / 15.7, ink-2 7.0 / 6.5, ink-3 5.3 / 4.9, accent 6.5 / 6.0, the `-ink` status tones ≥ 5.5 in light; in dark every text token is ≥ 5.5 on both grounds. White on the light accent is 6.7:1, ground on the dark accent 7.4:1.
 
-Inside the root the shared names (`--color-page`, `--color-sidebar`, `--color-ink`, `--color-muted`, `--color-line`, `--color-hover`, `--color-red`, …) are pointed at Deck tokens, so the page's existing classes take this palette; new code uses the `dk-` utilities (`text-dk-needs-ink`, `bg-dk-accent-soft`, …). Text selection is `dk-accent-soft`; focus rings are `dk-accent`; scrollbars are ink at 22%.
+Inside the root, semantic tokens (`--color-page`, `--color-chrome`, `--color-ink`, `--color-muted`, `--color-line`, `--color-accent`, `--color-needs`, `--color-failed`, `--color-done`, `--color-working`, …) live centrally in `apps/web/src/styles.css` with desktop-chrome overrides under `[data-workspace]` in `apps/web/src/nodes/chrome/workspace.css`. Text selection uses the soft accent; focus rings use the accent; scrollbars are ink at 22%.
 
-The terminal and Monaco take the same values as literals from `DK_TOKENS` (`tokens.ts`); `tests/node-rail.test.tsx` fails if they drift from the CSS. Terminal selection is the accent over ground at 20% (light) / 30% (dark); search matches at 22%, the active match at 50%. Monaco adds the accent cursor and focus border, the chrome as current-line highlight, and line numbers at ink-2 over ground at 70%.
+The terminal and Monaco take the same values as literals from `WORKSPACE_TOKENS` (`apps/web/src/nodes/chrome/tokens.ts`); `tests/node-rail.test.tsx` fails if they drift from the CSS. Terminal selection is the accent over ground at 20% (light) / 30% (dark); search matches at 22%, the active match at 50%. Monaco adds the accent cursor and focus border, the chrome as current-line highlight, and line numbers at ink-2 over ground at 70%.
 
 **Named rule — Status Is Reserved.** Amber, red, green and blue appear only on a status glyph, a status label, the attention line under a row, or a count of those. A control, a selection, a link, or decoration never uses them. The accent never means a status.
 
@@ -216,7 +216,7 @@ No uppercase tracking, no eyebrow labels. Times and counts are `tabular-nums` so
 
 ### Status view (the default): the inbox
 
-One list for every agent on every node, in sections by what the user has to do (`web/src/nodes/workspace/inbox.ts`):
+One list for every agent on every node, in sections by what the user has to do (`apps/web/src/nodes/workspace/inbox.ts`):
 
 | Section | An agent is here when | Right slot | Second line |
 | --- | --- | --- | --- |
@@ -239,11 +239,11 @@ One list for every agent on every node, in sections by what the user has to do (
 
 ### Projects view
 
-The toggle in the rail header switches to Orca's levels: node → project → checkout → worktree card → agents (`NODE.md`, "Checkouts"). A node reports checkouts (a repository's common dir with its worktrees, or a plain folder); the server's project key (`POST deck/project-keys`, asked in batches and kept for the page) groups them, so clones of one remote are one project and a fork is another. A checkout whose key is not known yet joins the others of its repository for now; one with no key is a project of its own.
+The toggle in the rail header switches to Orca's levels: node → project → checkout → worktree card → agents (`NODE.md`, "Checkouts"). A node reports checkouts (a repository's common dir with its worktrees, or a plain folder); the server's project key (`POST workspace/project-keys`, asked in batches and kept for the page) groups them, so clones of one remote are one project and a fork is another. A checkout whose key is not known yet joins the others of its repository for now; one with no key is a project of its own.
 
 - **Node header:** link glyph and state; folds in this browser.
-- **Project heading (28px, 13px/600):** chevron, the server's name for the project (`deck/projects`) else its first checkout's name, the path of its only checkout, and, folded, its strongest status glyph and agent count (T3's aggregated dot). A click folds it; the server keeps folding for every browser (a project without a key folds in this browser). F2 or Rename Project… names it on the server. Its menu: New Worktree… (a submenu of checkouts when there are several; only checkouts that can make worktrees, git with a main worktree, so never a folder or a bare repository), Rename Project…, Collapse, Copy Repository URL; with one checkout, that checkout's items too.
-- **Checkout row (24px, monospace path in ink-2):** only when the node has two or more checkouts of the project; otherwise the heading stands for it. Menu: Rename on <node>…, Worktree Settings… (where new worktrees go, the base, a setup script; not for a folder or a bare repository), Reveal in Explorer, Copy Path, Keep in Deck (one found on its own), Remove from Deck (hidden on the node, with a five-second Undo).
+- **Project heading (28px, 13px/600):** chevron, the server's name for the project (`workspace/projects`) else its first checkout's name, the path of its only checkout, and, folded, its strongest status glyph and agent count (T3's aggregated dot). A click folds it; the server keeps folding for every browser (a project without a key folds in this browser). F2 or Rename Project… names it on the server. Its menu: New Worktree… (a submenu of checkouts when there are several; only checkouts that can make worktrees, git with a main worktree, so never a folder or a bare repository), Rename Project…, Collapse, Copy Repository URL; with one checkout, that checkout's items too.
+- **Checkout row (24px, monospace path in ink-2):** only when the node has two or more checkouts of the project; otherwise the heading stands for it. Menu: Rename on <node>…, Worktree Settings… (where new worktrees go, the base, a setup script; not for a folder or a bare repository), Reveal in Explorer, Copy Path, Keep in Workspace (one found on its own), Remove from Workspace (hidden on the node, with a five-second Undo).
 - **Worktree card (two lines):** the folder's name with `detached`, `locked`, `prunable` markers, then the branch (or short commit) in monospace with a branch glyph; the main worktree first. A click shows its workspace. Menu: New Terminal, New pi Agent, Reveal in Explorer, Copy Path, Copy Branch Name, Remove Worktree… (linked ones only).
 - **Agents** sit under the card of the worktree their node places them in (the shell's live cwd), in the inbox's order. Terminals in no listed worktree go under the node's "Other" card.
 - **Shown:** projects with agents, the one on screen, and checkouts added by hand; the rest wait behind "N more projects". The filter matches agents and project names, paths, and branches.
@@ -266,9 +266,9 @@ The working ring turns in twelve steps per second, every ring in phase (Orca's d
 
 ## The frame
 
-Deck is an app of its own inside pika: its route renders outside the dashboard's `Layout`, so the black sign band and the colophon are gone and nothing scrolls the page (`web/src/nodes/deck/Chrome.tsx`).
+Workspace is an app of its own inside pika: its route renders outside the dashboard's `Layout`, so the black sign band and the colophon are gone and nothing scrolls the page (`apps/web/src/nodes/chrome/Chrome.tsx`).
 
-- **App bar (40px, chrome):** the app menu on the left (the pika mark, "Deck", a chevron), opening every other pika section, Settings, Documentation, Keyboard shortcuts and Sign out; "Go to file…" with its shortcut in the middle (quick open, disabled until a node is connected); on the right the agent-list and explorer toggles (a window glyph whose panel fills while it shows; the list's toggle carries the inbox badge while hidden), a hairline, shortcuts `?`, and the theme.
+- **App bar (40px, chrome):** the app menu on the left (the pika mark, "Workspace", a chevron), opening every other pika section, Settings, Documentation, Keyboard shortcuts and Sign out; "Go to file…" with its shortcut in the middle (quick open, disabled until a node is connected); on the right the agent-list and explorer toggles (a window glyph whose panel fills while it shows; the list's toggle carries the inbox badge while hidden), a hairline, shortcuts `?`, and the theme.
 - **Status bar (24px, chrome, meta type):** the browser socket (Connected, Connecting…, Reconnecting…), nodes online, "N need you" in needs ink and "N working", then "Turn on notifications" until the browser has been asked, and the server's build.
 - **Workspace breadcrumb (36px):** the place (`branch · project`) is a menu button listing the node's worktrees under their projects (checked) and "Other terminals"; then the node, the pane's session, the focused pane's state; New terminal as a `+` icon button with its shortcut in the tooltip.
 - **Rail header:** "Agents" and the Status/Projects switch; the shortcuts button and socket state moved to the bars.
@@ -277,7 +277,7 @@ Deck is an app of its own inside pika: its route renders outside the dashboard's
 
 - **Cursor and selection:** the arrow everywhere, including buttons, tabs, rows and tree items; the I-beam only over text fields and selectable text. Chrome does not select: the root sets `user-select: none`, and inputs, code, `kbd`, and anything marked `data-selectable` select again (commands, fingerprints, the build).
 - **Focus:** rings for the keyboard only (`:focus-visible`); a click leaves none.
-- **Primitives:** menus, tooltips, dialogs, confirmations, the Add Repository completion list, the undo notice, buttons inside dialogs, text fields and checkboxes are shadcn/ui components on Base UI (`@base-ui/react`), copied into `web/src/components/ui-shadcn/` and restyled with the `dk-*` utilities; Base UI does the keyboard, focus, dismissal, placement and ARIA. They portal into the Deck root (`PortalContainer`), so the tokens reach them. Nothing hand-rolls a menu, a bubble or a modal frame any more.
+- **Primitives:** menus, tooltips, dialogs, confirmations, the Add Repository completion list, the undo notice, buttons, badges, skeletons, collapsibles, toggle groups, text fields and checkboxes are stock shadcn/ui components on Base UI (`@base-ui/react`) in `apps/web/src/components/ui-shadcn/`, styled with the shared semantic tokens from `apps/web/src/styles.css`; Base UI does the keyboard, focus, dismissal, placement and ARIA. They portal into the Workspace root (`PortalContainer`), so `[data-workspace]` overrides reach them. Nothing hand-rolls a menu, a bubble or a modal frame any more.
 - **One menu (`Menu.tsx`, data drawn by `ui-shadcn/dropdown-menu.tsx`)** for every context menu and drop-down, drawn like a native one (macOS, Zed, VS Code):
   - **Sheet:** `dk-raised`, a 1px `dk-menu-line` hairline, 6px radius, the soft two-layer `dk-shadow`, 4px inside; 220–380px wide.
   - **Rows:** 26px, 13px text in full ink, 6px/8px side padding, 4px radius. A 16px icon column always comes first (the item's 14px icon in ink-2, the check of a chosen one, or blank), then the label, a hint in ink-3 at 12px that truncates first (a worktree's path), the shortcut right-aligned in ink-3 tabular figures, and a chevron for a submenu.
@@ -290,8 +290,8 @@ Deck is an app of its own inside pika: its route renders outside the dashboard's
   - **The rail's "+"** targets a node: the node on screen (or the only connected one) without asking, under a header naming where things land ("atlas · main · mac") when there is a worktree on screen or another node; the worktree on screen is the default, and New Worktree… (of its checkout) appears only there. Other connected nodes follow as submenus under "Other nodes". With no node on screen and up to four connected, each is a group under its name, so one choice picks node and action; beyond four, one submenu per node. With none connected, it offers "Pair <node>…" for each unpaired node, or says which nodes are not connected.
 - **Buttons:** 28px, 4px radius. In dialogs they are `ui-shadcn/button.tsx` (`default` the accent, as a desktop's default button: Add Repository, Create Worktree; `outline` framed in `dk-line-strong` on `dk-raised`; `ghost` quiet; `destructive` a `dk-failed` fill with `dk-on-failed` text: Kill, Remove Worktree, Forget the Key). Elsewhere the shared `BUTTON` set is re-toned to the same look through its `ui-button*` names. Text fields are 28px, `dk-line-strong`, turning accent with a soft accent ring on focus; checkboxes are 14px boxes filled with the accent when checked.
 - **Tooltips (`Tooltips.tsx`)** replace `title`: an inverse bubble (`dk-tip`) after 600ms, at once while another just showed, with the action's shortcut beside the name; hidden on press, key, scroll, or leaving; never on touch. One Base UI tooltip, anchored to the control under the pointer, serves every `data-tip`: below it, above at the window's bottom, kept 4px inside the window. The bubble is `aria-hidden`; every control keeps its own accessible name.
-- **Dialogs** are sheets like the menus (8px radius, `dk-raised` framed in `dk-line-strong`, the same shadow) over a 30% (dark: 50%) backdrop, named by their title and described by their first line. Focus goes to the first field, or to Cancel in a confirmation, stays inside, and returns when they close; Deck's shortcuts stand still while one is open (the popup says `aria-modal`). Escape cancels unless an action is in flight. A press on the backdrop cancels a dialog but not a confirmation (`role="alertdialog"`: kill, close unsaved, remove a worktree, forget a key). New Worktree shows the branch (as typed) and the folder it lands in (`<location>/<repo>-<slug>`) as the name is typed, starts from the checkout's base, and opens the setup script's terminal when the node starts one (see "Setup terminals"). Remove Worktree keeps the branch unless "Also delete branch" is checked; when terminals run in it, the node refuses and the button becomes "Stop N terminals and Remove"; git's refusal (changes, untracked files, a lock) shows in place. Add Repository lists the node's folders under its field (Base UI Autocomplete): arrows pick, Tab or Enter or a click completes, Enter with nothing picked adds the path.
-- **The undo notice** (after Remove from Deck) is a Base UI toast at the bottom left, above the status bar: the message, Undo in the accent, five seconds held while the pointer or focus is on it, announced politely; a failed undo replaces the message.
+- **Dialogs** are sheets like the menus (8px radius, raised surface framed in strong line, the same shadow) over a 30% (dark: 50%) backdrop, named by their title and described by their first line. Focus goes to the first field, or to Cancel in a confirmation, stays inside, and returns when they close; Workspace's shortcuts stand still while one is open (the popup says `aria-modal`). Escape cancels unless an action is in flight. A press on the backdrop cancels a dialog but not a confirmation (`role="alertdialog"`: kill, close unsaved, remove a worktree, forget a key). New Worktree shows the branch (as typed) and the folder it lands in (`<location>/<repo>-<slug>`) as the name is typed, starts from the checkout's base, and opens the setup script's terminal when the node starts one (see "Setup terminals"). Remove Worktree keeps the branch unless "Also delete branch" is checked; when terminals run in it, the node refuses and the button becomes "Stop N terminals and Remove"; git's refusal (changes, untracked files, a lock) shows in place. Add Repository lists the node's folders under its field (Base UI Autocomplete): arrows pick, Tab or Enter or a click completes, Enter with nothing picked adds the path.
+- **The undo notice** (after Remove from Workspace) is a Base UI toast at the bottom left, above the status bar: the message, Undo in the accent, five seconds held while the pointer or focus is on it, announced politely; a failed undo replaces the message.
 - **Glyphs** are drawn SVG (chevrons, the panel toggles, the diff arrows), never Unicode triangles or arrows.
 - **Scrollbars** are thin, ink at 22%.
 
@@ -341,7 +341,7 @@ A worktree's setup script runs in a terminal the node marks `role: "setup"` (`NO
 
 **Do**
 
-- Keep every Deck rule inside `[data-deck]`; read tokens from CSS, and from `DK_TOKENS` only where a canvas or Monaco needs literals.
+- Keep every Workspace desktop-chrome override inside `[data-workspace]`; read semantic tokens from `apps/web/src/styles.css`, and from `WORKSPACE_TOKENS` only where a canvas or Monaco needs literals.
 - Give every status both its colour and its shape; keep times tabular.
 - Let quiet things recede (ink-3, regular weight) and let attention carry weight.
 
@@ -350,8 +350,8 @@ A worktree's setup script runs in a terminal the node marks `role: "setup"` (`NO
 - Don't use status colours for controls, selection or decoration, or the accent for status.
 - Don't add spinners, gradients, glass, coloured side stripes, pills for states, or shadows for structure.
 - Don't reorder rows under the pointer or yank a row the user just opened.
-- Don't apply these tokens to `/docs/*` or the rest of the dashboard.
+- Don't apply `[data-workspace]` desktop-chrome overrides to `/docs/*` or the rest of the dashboard.
 
 ## Sources
 
-Ported, with headers naming the source: T3 Code (`apps/web/src/lib/sidebarTree.ts` → `rail-tree.ts`; inbox ordering and grace semantics from `packages/client-runtime/src/state/threadInbox.ts`), MIT © 2026 T3 Tools Inc., notice in `web/src/nodes/workspace/T3-LICENSE`. Orca (short ages, the stepped working ring, glyph set and badge behaviour), MIT © 2026 Lovecast Inc., notice in `web/src/nodes/workspace/ORCA-LICENSE`. shadcn/ui (the Base UI flavour of `dropdown-menu`, `tooltip`, `dialog`, `alert-dialog`, `button`, `input`, `checkbox`, `toast`, and its combobox for the autocomplete), MIT © 2023 shadcn, notice in `web/src/components/ui-shadcn/SHADCN-LICENSE`, which also records the dependencies: Base UI (`@base-ui/react`, MIT © 2019 Material-UI SAS), clsx and tailwind-merge (MIT), class-variance-authority (Apache-2.0).
+Ported, with headers naming the source: T3 Code (`apps/web/src/lib/sidebarTree.ts` → `rail-tree.ts`; inbox ordering and grace semantics from `packages/client-runtime/src/state/threadInbox.ts`), MIT © 2026 T3 Tools Inc., notice in `apps/web/src/nodes/workspace/T3-LICENSE`. Orca (short ages, the stepped working ring, glyph set and badge behaviour), MIT © 2026 Lovecast Inc., notice in `apps/web/src/nodes/workspace/ORCA-LICENSE`. shadcn/ui (the Base UI flavour of `dropdown-menu`, `tooltip`, `dialog`, `alert-dialog`, `button`, `badge`, `skeleton`, `collapsible`, `toggle-group`, `input`, `checkbox`, `toast`, and its combobox for the autocomplete), MIT © 2023 shadcn, notice in `apps/web/src/components/ui-shadcn/SHADCN-LICENSE`, which also records the dependencies: Base UI (`@base-ui/react`, MIT © 2019 Material-UI SAS), clsx and tailwind-merge (MIT), class-variance-authority (Apache-2.0).

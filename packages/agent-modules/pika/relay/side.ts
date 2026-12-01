@@ -1,5 +1,5 @@
 /**
- * Side answers (`services/pika/docs/RELAY.md`, Side answers): a message from another session that a busy session
+ * Side answers (`docs/specs/RELAY.md`, Side answers): a message from another session that a busy session
  * has not read within `sideAnswerSeconds` is answered by one model request beside the turn. The request repeats the
  * turn's last model request, so it reads that request's cached prefix, and adds what the turn produced since. Tool
  * calls it returns are never run. Nothing here touches the relay connection.

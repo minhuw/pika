@@ -1,6 +1,6 @@
 # pika server
 
-`pika` is a Rust server for the Pi sessions captured across your machines. It accepts uploads from the [pika extension](../../extensions/pika/README.md), preserves each session line verbatim in SQLite, and stores large content and request blocks once in a compressed blob store.
+`pika` is a Rust server for the Pi sessions captured across your machines. It accepts uploads from the [pika extension](../../packages/agent-modules/pika/README.md), preserves each session line verbatim in SQLite, and stores large content and request blocks once in a compressed blob store.
 
 The embedded web UI lets you filter and search sessions, inspect transcripts and captured model requests, and follow turns, model calls, and tool calls on a zoomable timeline. Session views include per-tool rendering, inline subagents, and time to first token. The session list can show children as a tree; a separate agent tree shows the whole family with timing and costs. Herder run views show orchestrated work. A read API exposes the recorded data, and [Relay](#relay) connects running Pi sessions across your machines.
 
@@ -10,20 +10,20 @@ pika is designed for one user in a homelab. It serves plain HTTP behind a revers
 
 The public `/docs` pages bring together the [collection overview](../../README.md), extension references, and [installation](../../docs/installation.md), [configuration](../../docs/configuration.md), [development](../../docs/development.md), and workflow guides. They require no pika login and use the UI's base path: with `PIKA_BASE_PATH=/pika`, open `/pika/docs`.
 
-The web build compiles an explicit whitelist of repository Markdown into `web/dist`. Release binaries embed this content alongside the session viewer; the documentation needs no separate runtime server or database. Build from a full repository checkout so the root README, extension READMEs, and guides are available. When using proxy authentication, leave the docs routes and shared assets public as described under [Reverse proxy](#reverse-proxy).
+The web build compiles an explicit whitelist of repository Markdown into `apps/web/dist`. Release binaries embed this content alongside the session viewer; the documentation needs no separate runtime server or database. Build from a full repository checkout so the root README, agent module READMEs, and guides are available. When using proxy authentication, leave the docs routes and shared assets public as described under [Reverse proxy](#reverse-proxy).
 
 ## Build
 
-Requirements: stable Rust 1.89 or newer (the locked dependencies need it), Node 22.19.0 or newer for the web UI, and a full checkout of this repository. SQLite and zstd are compiled in; there are no system library dependencies. Start from the repository root:
+Requirements: stable Rust 1.89 or newer (the locked dependencies need it), Node 22.19.0 or newer with `pnpm` 10 or newer for the web UI, and a full checkout of this repository. SQLite and zstd are compiled in; there are no system library dependencies. Start from the repository root:
 
 ```bash
-cd services/pika
-(cd web && npm ci && npm run build)   # writes web/dist
-cargo build --release --locked        # embeds web/dist
+pnpm install --frozen-lockfile
+pnpm run build:web                    # writes apps/web/dist
+cargo build --release --locked --bin pika  # embeds apps/web/dist
 ./target/release/pika --help
 ```
 
-Build the web UI first: release builds embed `web/dist` at compile time. Without it the binary still builds and runs, but serves a placeholder page instead of the UI. Debug builds read `web/dist` from disk at run time, so `cargo run` picks up a fresh `npm run build` without recompiling.
+Build the web UI first: release builds embed `apps/web/dist` at compile time. Without it the binary still builds and runs, but serves a placeholder page instead of the UI. Debug builds read `apps/web/dist` from disk at run time, so `cargo run` picks up a fresh `pnpm run build:web` without recompiling.
 
 ## CLI
 
@@ -104,12 +104,12 @@ Every route is under the base path:
 - `GET api/relay/v1/connect` (a WebSocket) and `GET api/relay/v1/sessions` are the relay's device routes, with `Authorization: Bearer <token>`.
 - `GET api/node/v1/connect` (a WebSocket) is the `pika-node` daemons' route, with `Authorization: Bearer <node credential>` (see [Nodes](#nodes)).
 - `api/agent/v1/*` is the read API for pi agents on devices with read access, with `Authorization: Bearer <token>` and credentials scrubbed (see [Agent read access](#agent-read-access)).
-- `api/v1/*` is the read API used by the UI (including the owner-only `extension-usage` aggregate of tool calls and extension commands), plus login, browser sessions (`auth/sessions`), devices, pairing approval, the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), and Deck's projects (`deck/project-keys`, `deck/projects`).
+- `api/v1/*` is the read API used by the UI (including the owner-only `extension-usage` aggregate of tool calls and extension commands), plus login, browser sessions (`auth/sessions`), devices, pairing approval, the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), and Workspace projects (`workspace/project-keys`, `workspace/projects`, plus legacy `deck/*` aliases).
 - `api/public/v1/*` provides anonymous read access to published projects only (see [Publishing projects](#publishing-projects)), plus anonymous usage aggregates that any site may query (see [Usage API for other sites](#usage-api-for-other-sites)).
 - `docs` and `docs/*` serve the public documentation without a pika login.
 - Every other path serves the UI. The server injects `<meta name="pika-base">` into `index.html`, so one build works under any base path.
 
-The protocol and the read API are specified in [`docs/SPEC.md`](docs/SPEC.md).
+The protocol and the read API are specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md).
 
 ### First run
 
@@ -136,7 +136,7 @@ The protocol and the read API are specified in [`docs/SPEC.md`](docs/SPEC.md).
    { "url": "https://homelab.example/pika", "token": "pika_…" }
    ```
 
-   `/pika` in pi shows whether uploads work. See the [extension README](../../extensions/pika/README.md#configuration) for every field, `PIKA_URL`/`PIKA_TOKEN`/`PIKA_DISABLED`, and the exclude list.
+   `/pika` in pi shows whether uploads work. See the [extension README](../../packages/agent-modules/pika/README.md#configuration) for every field, `PIKA_URL`/`PIKA_TOKEN`/`PIKA_DISABLED`, and the exclude list.
 
 ### Logins, sessions, and devices
 
@@ -214,7 +214,7 @@ The rules are ported from [magpie](https://github.com/yetone/magpie) (MIT Licens
 
 The owner's view under `api/v1/`, the stored lines, entries, and blobs, and what devices upload are unchanged. The one exception is search: its index holds scrubbed text, so search, the owner's included, cannot find a credential by its value, and its snippets and session titles show the markers instead.
 
-With proxy authentication, leave `/public`, `/public/*`, `/api/public/*`, and `/assets/*` open (including your base path), while keeping `/api/v1/*` and owner pages authenticated. The [deployment examples](deploy/) include these rules. With pika's built-in password, no proxy changes are needed.
+With proxy authentication, leave `/public`, `/public/*`, `/api/public/*`, and `/assets/*` open (including your base path), while keeping `/api/v1/*` and owner pages authenticated. The [deployment examples](../../deploy/) include these rules. With pika's built-in password, no proxy changes are needed.
 
 ### Visitor origins
 
@@ -234,7 +234,7 @@ The database stores a keyed digest, view totals, country and published project, 
 
 ### Relay
 
-Relay lets a running Pi session send a text message to any other running Pi session on any machine logged into this server, and the UI's **Active sessions** page lists every online session and lets you message one. The [pika extension](../../extensions/pika/), which includes relay and recall, connects each top-level Pi session over a WebSocket, using its existing device token; there is no separate key or login. The protocol is specified in [`docs/RELAY.md`](docs/RELAY.md).
+Relay lets a running Pi session send a text message to any other running Pi session on any machine logged into this server, and the UI's **Active sessions** page lists every online session and lets you message one. The [pika extension](../../packages/agent-modules/pika/README.md), which includes relay and recall, connects each top-level Pi session over a WebSocket, using its existing device token; there is no separate key or login. The protocol is specified in [`docs/specs/RELAY.md`](../../docs/specs/RELAY.md).
 
 - **Open by default:** relay is on unless you start the server with `PIKA_RELAY=off`. Any device token may connect, so **a device token now also lets that device see and message every online session**, not only upload. Revoke a device to cut it off; its relay connections close at once.
 - **Messages:** up to 32 KiB of text each, queued until the target session accepts them or 5 minutes pass. Online presence lives in memory; chatrooms (members, representatives, and the last 200 messages per room), the last 500 relay events, and unexpired queued messages are persisted in SQLite across restarts and spared by `pika reindex`. Session transcripts, which pika already stores, are the permanent record. Messages carry an informational hop count, with no hop-based chain limit. Each sending session may send 60 messages a minute and each device 300 a minute across its sessions; the server keeps at most 100 queued messages per target and 10,000 in total.
@@ -247,32 +247,32 @@ Relay lets a running Pi session send a text message to any other running Pi sess
 
 pi agents can search and read your past trajectories, from every machine and project, to recall how something was done before, earlier decisions, and past errors and their fixes. They use the token pika's extension already has, so every device can read by default, with no extra step. You can turn it off per device: turn off **Agents can read** for the device on the Devices page, or run `pika token read-access <device> off` (`pika token create <name> --no-read-access` creates a device without it). Revoking a device's token stops its agents, as the token is gone, but leaves the switch as it was; a pairing that continues a device keeps it.
 
-Agents read under `api/agent/v1/`: the session list, sessions, their trees, turns, entries, and traces, and search, as the UI reads them under `api/v1/`, unpublished and hidden trajectories included. Every text is scrubbed of credentials as on the public pages (see [Redaction](#redaction)), and images come without their bytes. A device whose read access is off gets 403 `{ "error": "read_access_denied" }`; a missing or revoked token gets 401. These routes always take device tokens, whatever `PIKA_AUTH` says, so an authenticating proxy must leave `/api/agent/` open (see [Reverse proxy](#reverse-proxy)). The switch is stored in schema version 13, which the server adds when it first opens the database, on for every existing device and without a reindex; older binaries cannot open the database afterwards. The API is specified in [`docs/SPEC.md`](docs/SPEC.md#agent-read-api).
+Agents read under `api/agent/v1/`: the session list, sessions, their trees, turns, entries, and traces, and search, as the UI reads them under `api/v1/`, unpublished and hidden trajectories included. Every text is scrubbed of credentials as on the public pages (see [Redaction](#redaction)), and images come without their bytes. A device whose read access is off gets 403 `{ "error": "read_access_denied" }`; a missing or revoked token gets 401. These routes always take device tokens, whatever `PIKA_AUTH` says, so an authenticating proxy must leave `/api/agent/` open (see [Reverse proxy](#reverse-proxy)). The switch is stored in schema version 13, which the server adds when it first opens the database, on for every existing device and without a reindex; older binaries cannot open the database afterwards. The API is specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md#agent-read-api).
 
 ### Nodes
 
-Nodes let you use terminals, files, and pi pane status on your machines from the UI's **Deck** (`/deck`), which fills the browser window like a desktop app. Each machine runs a `pika-node` daemon (see [`services/pika-node`](../pika-node/)), which owns the terminals; pika only authenticates the daemons and your browser, tracks which nodes are online, and forwards traffic between them. The browser and the daemon encrypt it end to end, so pika cannot read or type into a terminal. The protocol, and what a compromised server could still do, are in [`docs/NODE.md`](docs/NODE.md).
+Nodes let you use terminals, files, and pi pane status on your machines from the UI's **Workspace** (`/workspace`; legacy `/deck` redirects), which fills the browser window like a desktop app. Each machine runs a `pika-node` daemon (see [`packages/pika-node`](../../packages/pika-node/)), which owns the terminals; pika only authenticates the daemons and your browser, tracks which nodes are online, and forwards traffic between them. The browser and the daemon encrypt it end to end, so pika cannot read or type into a terminal. The protocol, and what a compromised server could still do, are in [`docs/specs/NODE.md`](../../docs/specs/NODE.md).
 
-- **Off by default:** start the server with `PIKA_NODES=on`. Health then lists `"nodes"`, the band shows the Deck tab, and every UI response carries a strict `Content-Security-Policy`.
+- **Off by default:** start the server with `PIKA_NODES=on`. Health then lists `"nodes"`, the band shows the Workspace tab, and every UI response carries a strict `Content-Security-Policy`.
 - **Credentials:** `pika node create <name>` prints a node credential (`pkn_…`) for the daemon. It is not a device token: node routes accept only node credentials, and ingest, relay, agent, and pairing routes refuse them. `pika node revoke` cuts a node off.
 - **The browser:** its node socket needs your login session and an `Origin` equal to pika's own. Behind a TLS proxy, run with `PIKA_TRUST_PROXY=1` or set `PIKA_PUBLIC_URL`, so that pika knows its HTTPS origin. Signing out closes the socket.
 - **Limits:** 32 online nodes, 64 open channels per node, 16 per browser tab, 30 channel opens a minute per tab, and 4 tabs per login session.
 - **Behind a proxy:** `/api/node/` must stay open to daemons and needs WebSocket upgrades, like `/api/relay/` (see [Reverse proxy](#reverse-proxy)). The browser's socket is under `api/v1/` and stays behind the proxy's login.
-- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Deck groups them into projects by a key the server computes with memory's rules (`POST api/v1/deck/project-keys`): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names and collapsed states you set in Deck are stored on the server (`api/v1/deck/projects`), so every browser shows them; `pika reindex` leaves them alone.
+- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`, with legacy `api/v1/deck/project-keys` alias): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names and collapsed states you set in Workspace are stored on the server (`api/v1/workspace/projects`, backed by the `deck_projects` SQLite table for v26 schema compatibility), so every browser shows them; `pika reindex` leaves them alone.
 
-Nodes are stored in schema version 21 and Deck's projects in version 22, which the server adds when it first opens the database, without a reindex; older binaries cannot open the database afterwards.
+Nodes are stored in schema version 21 and Workspace projects in version 22, which the server adds when it first opens the database, without a reindex; older binaries cannot open the database afterwards.
 
 ### Upgrading from 0.18
 
 - **Memory budgets, archival tier, and full-text search:** the `user` scope and each `project` scope now enforce their own independent 8 KiB / 200-line pinned index limits, so one full project no longer blocks saving user-wide notes. Notes gain a `tier` (`pinned` or `archival`, up to 500 archival notes per scope); archival notes stay out of `<memory>` and its budget while remaining searchable through `GET /api/agent/v1/memory/search` (FTS5 with `pika_cjk` and substring fallback). `GET /api/agent/v1/memory?view=index` fetches only the pinned index and archival counts at session start, and the Memory page shows per-scope budget bars and tier filters. Update the Pi extension alongside the server for tier support and full-text `memory_read({ query })`.
 - The database schema includes secondary indexes, `tier` columns, and `memory_notes_fts` without requiring a full reindex. Older binaries cannot open the upgraded database; keep a [backup](#backup) if you may need to roll back.
 - Redaction rules add `pkn_` node credentials, so existing search documents are rescrubbed in the background on first start while owner reads stay available.
-- Search adds relevance sorting and cursor pagination in the web UI, and Deck adds setup-terminal panes, restart for exited terminals, and Unicode grapheme width alignment with `pika-node`.
+- Search adds relevance sorting and cursor pagination in the web UI, and Workspace adds setup-terminal panes, restart for exited terminals, and Unicode grapheme width alignment with `pika-node`.
 
 ### Upgrading from 0.17
 
-- **Deck** adds remote terminals and files through `pika-node`, a checkout/worktree UI, and per-project names and collapsed states shared across browsers. Nodes remain off by default; set `PIKA_NODES=on` to enable them (see [Nodes](#nodes)).
-- The server adds schema version 21 for nodes and 22 for Deck's projects when it opens the database, without a reindex. Older binaries cannot open the upgraded database; keep a [backup](#backup) if you may need to roll back.
+- **Workspace** (originally introduced as Deck) adds remote terminals and files through `pika-node`, a checkout/worktree UI, and per-project names and collapsed states shared across browsers. Nodes remain off by default; set `PIKA_NODES=on` to enable them (see [Nodes](#nodes)).
+- The server adds schema version 21 for nodes and 22 for Workspace projects (`deck_projects`) when it opens the database, without a reindex. Older binaries cannot open the upgraded database; keep a [backup](#backup) if you may need to roll back.
 - Relay no longer limits message chains by hop count. Remove `--relay-max-hops` from launch commands; `PIKA_RELAY_MAX_HOPS` no longer has an effect. The existing rate limits remain: 60 messages per sending session and 300 per device per minute.
 
 ### Upgrading from 0.8.1
@@ -316,7 +316,7 @@ Nodes are stored in schema version 21 and Deck's projects in version 22, which t
 ### Upgrading from 0.2
 
 - [Relay](#relay) is new and on by default: every device token can now also message every online Pi session. Set `PIKA_RELAY=off` to keep 0.2's behavior.
-- Behind nginx, add the `api/relay/` location from the [`deploy/`](deploy/) examples, which passes WebSocket upgrades. If the proxy authenticates, also leave `/api/relay/` open.
+- Behind nginx, add the `api/relay/` location from the [`deploy/`](../../deploy/) examples, which passes WebSocket upgrades. If the proxy authenticates, also leave `/api/relay/` open.
 
 ### Upgrading from 0.1
 
@@ -402,21 +402,21 @@ docker run -d --name pika --restart unless-stopped \
 docker exec pika pika token list
 ```
 
-Instead of `password set`, mount the password as a file, such as a Docker or Compose secret, and point `PIKA_PASSWORD_FILE` at it (`-v /srv/secrets/pika-password:/run/secrets/pika_password:ro -e PIKA_PASSWORD_FILE=/run/secrets/pika_password`; the file must be readable by uid 10001). [`deploy/compose.yaml`](deploy/compose.yaml) does this with a Compose secret. With `-e PIKA_AUTH=proxy` the proxy authenticates instead. Without a password or `PIKA_AUTH`, the container exits at once and `docker logs pika` says why.
+Instead of `password set`, mount the password as a file, such as a Docker or Compose secret, and point `PIKA_PASSWORD_FILE` at it (`-v /srv/secrets/pika-password:/run/secrets/pika_password:ro -e PIKA_PASSWORD_FILE=/run/secrets/pika_password`; the file must be readable by uid 10001). [`deploy/compose.yaml`](../../deploy/compose.yaml) does this with a Compose secret. With `-e PIKA_AUTH=proxy` the proxy authenticates instead. Without a password or `PIKA_AUTH`, the container exits at once and `docker logs pika` says why.
 
 To upgrade, `docker pull` the tag and recreate the container with the same volume; the server migrates the database when it opens it. Coming from 0.1, read [Upgrading from 0.1](#upgrading-from-01) first.
 
-The bottom right corner of the UI shows the version and commit the server runs, such as `pika 0.3.0 (a1b2c3d)`; `docker exec pika pika --version` and `curl …/api/health` say the same. `edge` keeps the version of the last release, so compare the commit with the latest one on `master` to tell whether it is up to date.
+The bottom right corner of the UI shows the version and commit the server runs, such as `pika 0.3.0 (a1b2c3d)`; `docker exec pika pika --version` and `curl …/api/health` say the same. `edge` keeps the version of the last release, so compare the commit with the latest one on `main` to tell whether it is up to date.
 
 ### Building it yourself
 
-The [`Dockerfile`](Dockerfile) builds the web UI and documentation on `node:22-bookworm-slim`, builds the binary on `rust:1-bookworm` with `cargo build --release --locked` (embedding `web/dist`), and runs it on `debian:bookworm-slim` as the non-root user `pika` (uid 10001). Use the **repository root** as the build context so the web build can read the documentation sources:
+The [`Dockerfile`](../../Dockerfile) builds the web UI and documentation on `node:22-bookworm-slim` with `pnpm`, builds the binary on `rust:1-bookworm` with `cargo build --release --locked --bin pika` (embedding `apps/web/dist`), and runs it on `debian:bookworm-slim` as the non-root user `pika` (uid 10001). Use the **repository root** as the build context so the web build can read the documentation sources:
 
 ```bash
-docker build -f services/pika/Dockerfile -t pika .
+docker build -t pika .
 ```
 
-[`Dockerfile.dockerignore`](Dockerfile.dockerignore) excludes dependency directories, build output, local data, and credentials from this context. npm dependencies are installed before source and Markdown are copied, so content changes reuse the dependency layer. The frontend workspace is `/src/services/pika/web`; the Rust stage builds in `/src/services/pika`. To record a revision in `/api/health` and `--version`, pass `--build-arg PIKA_REVISION="$(git rev-parse HEAD)"` to the build command.
+[`Dockerfile.dockerignore`](../../Dockerfile.dockerignore) excludes dependency directories, build output, local data, credentials, and non-server workspace packages (filtering `packages/agent-modules/` down to `package.json` and `*/README.md`) from this context. Workspace `pnpm` dependencies are installed before source and Markdown are copied, so content changes reuse the dependency layer. To record a revision in `/api/health` and `--version`, pass `--build-arg PIKA_REVISION="$(git rev-parse HEAD)"` to the build command.
 
 Then use `pika` in place of `ghcr.io/minhuw/pika:latest` in the commands here.
 
@@ -439,18 +439,18 @@ docker run -d --name pika -p 127.0.0.1:7171:7171 -v /srv/pika:/data -e PIKA_BASE
   ghcr.io/minhuw/pika:latest
 ```
 
-[`deploy/compose.yaml`](deploy/compose.yaml) is the same setup for Docker Compose.
+[`deploy/compose.yaml`](../../deploy/compose.yaml) is the same setup for Docker Compose.
 
 ## Reverse proxy
 
-pika speaks plain HTTP and expects a reverse proxy in front of it for TLS. The examples in [`deploy/`](deploy/) are complete configurations; replace the host names and certificate paths.
+pika speaks plain HTTP and expects a reverse proxy in front of it for TLS. The examples in [`deploy/`](../../deploy/) are complete configurations; replace the host names and certificate paths.
 
 | File | Serves pika at | Run the server with |
 | --- | --- | --- |
-| [`deploy/Caddyfile.subdomain`](deploy/Caddyfile.subdomain) | `https://pika.example.com/` | default base path `/` |
-| [`deploy/Caddyfile.path`](deploy/Caddyfile.path) | `https://homelab.example/pika/` | `--base-path /pika` |
-| [`deploy/nginx-subdomain.conf`](deploy/nginx-subdomain.conf) | `https://pika.example.com/` | default base path `/` |
-| [`deploy/nginx-path.conf`](deploy/nginx-path.conf) | `https://homelab.example/pika/` | `--base-path /pika` |
+| [`deploy/Caddyfile.subdomain`](../../deploy/Caddyfile.subdomain) | `https://pika.example.com/` | default base path `/` |
+| [`deploy/Caddyfile.path`](../../deploy/Caddyfile.path) | `https://homelab.example/pika/` | `--base-path /pika` |
+| [`deploy/nginx-subdomain.conf`](../../deploy/nginx-subdomain.conf) | `https://pika.example.com/` | default base path `/` |
+| [`deploy/nginx-path.conf`](../../deploy/nginx-path.conf) | `https://homelab.example/pika/` | `--base-path /pika` |
 
 Every example:
 
@@ -514,29 +514,27 @@ The proxy can handle viewer authentication with basic auth, forward auth through
 ## Development
 
 ```bash
-cd services/pika
-cargo test --locked          # no web build needed; the UI routes serve the placeholder
+PIKA_PRICES=off cargo test --locked --workspace  # no web build needed; the UI routes serve the placeholder
 ```
 
-The `service-tests` check uses a shared target directory: `CARGO_TARGET_DIR="$HOME/.cache/pika-target" cargo test --locked --manifest-path services/pika/Cargo.toml`.
+Use a shared target directory when running from the repository root (`pnpm run rust:test` sets `CARGO_TARGET_DIR="$HOME/.cache/pika-target"`).
 
-The web UI is React, Vite, TypeScript, and Tailwind in [`web/`](web/). Keep the full repository checkout: its Vite build reads the whitelisted Markdown sources outside `web/` as well. Run the API and web dev server in separate terminals, starting each from `services/pika`:
+The web UI is React 19, Vite 8, TypeScript, and Tailwind v4 in [`apps/web/`](../../apps/web/). Keep the full repository checkout: its Vite build reads the whitelisted Markdown sources outside `apps/web/` as well. Run the API and web dev server in separate terminals from the repository root:
 
 ```bash
-PIKA_AUTH=none cargo run --locked -- serve  # API on 127.0.0.1:7171, base path /, no login
+PIKA_AUTH=none cargo run --locked --bin pika -- serve  # API on 127.0.0.1:7171, base path /, no login
 ```
 
 ```bash
-cd web
-npm ci
-npm run dev                           # Vite dev server; proxies /api to 127.0.0.1:7171
+pnpm install --frozen-lockfile
+pnpm run dev:web                                       # Vite dev server; proxies /api to 127.0.0.1:7171
 ```
 
-From `services/pika/web`, run the web checks and production build:
+From the repository root, run the web checks and production build:
 
 ```bash
-npm test                              # Vitest + jsdom
-npm run build                         # type-check, then write web/dist including docs
+pnpm run test:web                     # Vitest + jsdom
+pnpm run build:web                    # type-check, then write apps/web/dist including docs
 ```
 
 The dev server proxies `/api` to the server at `127.0.0.1:7171`, so run that server with the default base path `/`.
@@ -544,12 +542,12 @@ The dev server proxies `/api` to the server at `127.0.0.1:7171`, so run that ser
 End-to-end and performance checks run from the repository root:
 
 ```bash
-bash services/pika/scripts/e2e.sh     # real server, pi with the extension, and the UI in local Chrome
-bash services/pika/scripts/perf.sh    # one year of generated data from five machines; latency targets (PIKA_AUTH=none)
+bash scripts/e2e.sh     # real server, pi with the extension, and the UI in local Chrome
+bash scripts/perf.sh    # one year of generated data from five machines; latency targets (PIKA_AUTH=none)
 ```
 
 Neither calls a live provider or downloads a browser; the UI checks use a locally installed Chrome.
 
-`e2e.sh` installs and builds everything (`npm ci` at the root, in `web/`, and in `e2e/`, the web build, and the release binary), checks that the binary refuses to start without a password (status 2), serves it under `/pika` with a password, and runs [`e2e/driver.ts`](e2e/driver.ts): a real pi runtime with Subagents, Herder, and pika, pika last, against a mock OpenAI-compatible provider. It checks that every entry of the main, subagent, and Herder step sessions reaches the read API within 5 s and exports byte for byte, that every stored request equals the body the provider received (or the pi context, for a provider without a payload), the links to the Agent call and the Herder step, delivery after a server outage and a pi restart with no duplicate requests, and then drives the UI in Chrome, including a 5,000-entry session, in the light and dark themes. Then a second machine with its own agent dir runs `/pika login` and chooses pairing while the browser opens `/devices?pair=<code>`, denies the first request and approves the second; the machine saves the token with mode 0600 and uploads as the paired device. Revoking that device on the Devices page makes ingest refuse its token and `/pika` report the 401; signing out and signing out everywhere retire the session cookies; and, last, because every client shares 127.0.0.1, five wrong passwords on the login page lead to its "Too many attempts" message. Only those deliberate 401 and 429 answers are allowed; any other console error, page error, or failed request fails the run. It prints the directory with the screenshots. `PIKA_CHROME` selects the browser binary, `PIKA_E2E_SKIP_BUILD=1` reuses earlier installs and builds, and `PIKA_E2E_KEEP=1` keeps the temporary workspace and server data.
+`e2e.sh` installs workspace dependencies via `pnpm`, builds the web UI, release binary, `pika-node`, and `apps/desktop`, checks that the binary refuses to start without a password (status 2), serves it under `/pika` with a password, and runs [`e2e/driver.ts`](../../e2e/driver.ts): a real pi runtime with Subagents, Herder, and pika, pika last, against a mock OpenAI-compatible provider. It checks that every entry of the main, subagent, and Herder step sessions reaches the read API within 5 s and exports byte for byte, that every stored request equals the body the provider received (or the pi context, for a provider without a payload), the links to the Agent call and the Herder step, delivery after a server outage and a pi restart with no duplicate requests, and then drives the UI in Chrome, including a 5,000-entry session, in the light and dark themes. Then a second machine with its own agent dir runs `/pika login` and chooses pairing while the browser opens `/devices?pair=<code>`, denies the first request and approves the second; the machine saves the token with mode 0600 and uploads as the paired device. Revoking that device on the Devices page makes ingest refuse its token and `/pika` report the 401; signing out and signing out everywhere retire the session cookies; and, last, because every client shares 127.0.0.1, five wrong passwords on the login page lead to its "Too many attempts" message. Only those deliberate 401 and 429 answers are allowed; any other console error, page error, or failed request fails the run. It prints the directory with the screenshots. `PIKA_CHROME` selects the browser binary, `PIKA_E2E_SKIP_BUILD=1` reuses earlier installs and builds, and `PIKA_E2E_KEEP=1` keeps the temporary workspace and server data.
 
-The ingest protocol, request blocks, link entries, child-session hook, read API, and configuration are specified in [`docs/SPEC.md`](docs/SPEC.md).
+The ingest protocol, request blocks, link entries, child-session hook, read API, and configuration are specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md).

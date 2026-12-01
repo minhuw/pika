@@ -67,7 +67,7 @@ pika="$CARGO_TARGET_DIR/release/pika"
 [[ -x "$pika" ]] || { echo "perf: missing binary $pika" >&2; exit 1; }
 
 echo "perf: type-checking e2e/perf"
-step "$repo/node_modules/.bin/tsc" -p "$repo/e2e/perf/tsconfig.json"
+step pnpm --dir "$repo" --filter @pika/e2e exec tsc --noEmit -p perf/tsconfig.json
 
 mkdir -p "$work/data"
 token_laptop="$("$pika" --data-dir "$work/data" token create laptop 2>/dev/null)"

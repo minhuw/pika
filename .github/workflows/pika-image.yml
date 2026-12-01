@@ -9,12 +9,17 @@ on:
     paths:
       - Dockerfile
       - Dockerfile.dockerignore
+      - package.json
+      - pnpm-workspace.yaml
+      - pnpm-lock.yaml
+      - tsconfig.base.json
       - Cargo.toml
       - Cargo.lock
       - crates/pika-core/**
+      - crates/pika-app/**
       - crates/pika-server/**
       - apps/web/**
-      - packages/pika-node/src/**
+      - packages/protocol/**
       - packages/agent-modules/**/README.md
       - assets/**
       - README.md
@@ -28,12 +33,17 @@ on:
     paths:
       - Dockerfile
       - Dockerfile.dockerignore
+      - package.json
+      - pnpm-workspace.yaml
+      - pnpm-lock.yaml
+      - tsconfig.base.json
       - Cargo.toml
       - Cargo.lock
       - crates/pika-core/**
+      - crates/pika-app/**
       - crates/pika-server/**
       - apps/web/**
-      - packages/pika-node/src/**
+      - packages/protocol/**
       - packages/agent-modules/**/README.md
       - assets/**
       - README.md
@@ -49,7 +59,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  DESCRIPTION: Self-hosted store, viewer, relay, and Deck control plane for Pi coding-agent workflows
+  DESCRIPTION: Self-hosted store, viewer, relay, and Workspace control plane for Pi coding-agent workflows
 
 jobs:
   build:

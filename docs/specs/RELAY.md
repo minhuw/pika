@@ -2,9 +2,9 @@
 
 Relay lets a running pi session send text messages to any other running pi session on any machine logged into the same pika server, and shows every active session on a dashboard in the web UI. It is open by default and uses pika's existing device tokens; there is no separate key or login.
 
-- **Server:** `services/pika/` (Rust), a new `relay` module next to ingest. The server is the only route between sessions, including two sessions on the same machine.
-- **Extension:** `extensions/pika/relay/`, part of the pika extension (TypeScript pi extension). It reads pika's credentials through the `globalThis` registry that `extensions/pika/credentials.ts` publishes, so module copies loaded for other cwds share them.
-- **Web:** `services/pika/web/`, an "Active sessions" dashboard.
+- **Server:** `crates/pika-server/` (Rust), a `relay` module next to ingest. The server is the only route between sessions, including two sessions on the same machine.
+- **Extension:** `packages/agent-modules/pika/relay/`, part of the pika extension (TypeScript pi extension). It reads pika's credentials through the `globalThis` registry that `packages/agent-modules/pika/credentials.ts` publishes, so module copies loaded for other cwds share them.
+- **Web:** `apps/web/`, an "Active sessions" dashboard.
 
 Deferred, not in v1: addressing subagent and Herder child sessions, a same-machine shortcut, attachments, a blocking ask tool.
 
@@ -193,7 +193,7 @@ Use a WebSocket client (for example `tokio-tungstenite`) against the real router
 - boards: upload by the owner only, validation and the 200-card and 64 KiB caps, stale snapshots, the room and session reads, and deletion with the session;
 - room representatives: `represent` replacing and joining, `unrepresent` by others changing nothing, leaving, browser removal, and deletion clearing it, the `room` frame reaching exactly the online members, and the summaries in every room route.
 
-## Credentials registry (`extensions/pika/`, additive)
+## Credentials registry (`packages/agent-modules/pika/`, additive)
 
 pika publishes its active server credentials:
 
@@ -210,7 +210,7 @@ repository?: (cwd: string) => Promise<{ project?: string, repository?: string }>
 - `repository(cwd)` resolves the git repository of `cwd` the way pika names its sessions: `project` is the repository's name and `repository` its web URL without credentials, both absent outside git. It is cached per cwd, never rejects, and settles within a few seconds. pika sets it whether or not it is logged in; pika versions before it lack it, so callers fall back to the basename of `cwd`.
 - Either side may create the registry object first, using `??=`, so load order does not matter.
 
-## Extension (`extensions/pika/relay/`)
+## Extension (`packages/agent-modules/pika/relay/`)
 
 ### When a session connects
 
@@ -288,7 +288,7 @@ Register a message renderer for `relay-message` that shows one line, `✉ relay 
 
 ### Swarm boards
 
-Client-only (`extensions/pika/board.ts`). A coordinator's extension publishes its board in process:
+Client-only (`packages/agent-modules/pika/board.ts`). A coordinator's extension publishes its board in process:
 
 ```ts
 globalThis[Symbol.for("pi-extensions.swarm-boards")] ??= { version: 1, boards: new Map(), listeners: new Set() }
@@ -300,7 +300,7 @@ pika adds a listener while a top-level session (TUI or RPC mode, no `parentSessi
 
 ### Side answers
 
-Client-only (`extensions/pika/relay/side.ts`); the wire format is unchanged. A busy session that leaves a message from another session unread for `relay.sideAnswerSeconds` of `pika.json` (60 s; `relay.sideAnswers: false` or `/relay side off` turns it off) answers it with one model request beside the turn:
+Client-only (`packages/agent-modules/pika/relay/side.ts`); the wire format is unchanged. A busy session that leaves a message from another session unread for `relay.sideAnswerSeconds` of `pika.json` (60 s; `relay.sideAnswers: false` or `/relay side off` turns it off) answers it with one model request beside the turn:
 
 - **Request:** the messages of the turn's last `context_with_system` (pika loads last, so that is what the provider got), the non-error assistant messages and tool results since its `message_end`, a placeholder tool result ("still running for N") for each tool call without one, and a user message `[relay side request] …` holding the message and the answers already given in this run. It goes through `ctx.modelRegistry.streamSimple` with the session's model, `reasoning` set to its thinking level, and its session id, and no `toolChoice`, which on Anthropic would drop the cached messages. Tool calls in the response are never run. `timing.sideTimeoutMs` (120 s) bounds it.
 - **Outcomes:** `NO_REPLY` sends nothing. Text sends `[side answer] <preamble>\n\n<answer>`. `DEFER: <reason>`, an empty or tool-call-only response, a failure, or the timeout sends `[busy notice] …` with the run's duration, the oldest running top-level tool and its duration, when the message is read (after the current tool calls when steered, else when the turn ends), and the reason. Both are replies (`replyTo` the message, `hops` the message's plus one; in a room with `mentions: [sender]`) through the same `send` as the tools, without the unread check.
@@ -364,7 +364,7 @@ When the session is idle, the notice starts a turn, and its content ends with th
   - side answers: the repeated request and its placeholder tool results, each outcome, tool calls never run, the note steered into the turn, rooms, dropping an answer the turn read first, the timeout, the settings, and never answering the web UI or an automatic reply;
   - a real Subagents child staying offline.
 
-## Web (`services/pika/web/`)
+## Web (`apps/web/`)
 
 - **"Active sessions" page** at `/active`, linked in the sidebar above Devices, with a count badge of online sessions.
   - Online sessions are grouped by device id, each group headed by the device name. Each row shows the name or title, project, cwd, an idle or busy indicator, the model, how long it has been online, and the last activity.
@@ -378,7 +378,7 @@ When the session is idle, the notice starts a turn, and its content ends with th
 - **No relay:** when the server has relay off, or health lacks `"relay"`, the page explains that relay is off and the sidebar item is hidden.
 - Tests in the existing web suite, in the existing Notion-like style, in light and dark.
 
-## Reverse proxies (`services/pika/deploy/`)
+## Reverse proxies (`deploy/`)
 
 - **nginx:** add a `location /api/relay/` (and `/pika/api/relay/` in the path example) with `proxy_http_version 1.1`, `Upgrade $http_upgrade`, and `Connection "upgrade"`.
   - It must repeat `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto`, because a location with its own `proxy_set_header` inherits none from the server block.
@@ -386,7 +386,7 @@ When the session is idle, the notice starts a turn, and its content ends with th
   - The default 120 s read timeout is enough with the 20 s heartbeat.
 - **Caddy:** proxies WebSockets as is. Add `/api/relay/*` to the paths left open in the optional `basic_auth` matcher.
 
-## End to end (`services/pika/scripts/e2e.sh`)
+## End to end (`scripts/e2e.sh`)
 
 - Two real pi processes (RPC mode, faux or mock provider) logged into the real server.
 - A asks B something with `relay_send`; B's turn starts with the message, and B's reply reaches A.
