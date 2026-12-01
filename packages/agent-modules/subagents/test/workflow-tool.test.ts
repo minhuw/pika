@@ -716,9 +716,6 @@ describe("Workflow tool registration", () => {
 const inlineScript = 'export const meta = { name: "from-inline", description: "inline source" };\n';
 const fileScript = 'export const meta = { name: "from-file", description: "file source" };\n';
 
-/** Plain theme, so a rendered component can be asserted as text. */
-const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
-
 describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
   let hermetic: Hermetic;
   let booted: ReturnType<typeof makePi>;
@@ -1012,12 +1009,6 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     expect(textOf(result)).not.toMatch(/started/);
   });
 
-  it("names the workflow on the call line", () => {
-    const line = tools.get("SubagentWorkflow").renderCall({ script: inlineScript }, plainTheme, { isPartial: false }).text ?? "";
-    expect(String(line)).toContain("SubagentWorkflow");
-    expect(String(line)).toContain("from-inline");
-  });
-
   it("actually runs the script in the background and notifies through the agent channel", async () => {
     const script = `${inlineScript}log("scanned 3 files");\nreturn "done here";\n`;
     const result = await tools.get("SubagentWorkflow").execute("tc-run", { script }, undefined, undefined, workflowCtx());
@@ -1038,17 +1029,6 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     expect(sent[0].customType).toBe("subagent-notification");
     expect(sent[1]).toMatchObject({ deliverAs: "steer", triggerTurn: true });
     expect(String(sent[0].content)).toContain("<result>done here</result>");
-
-    // …and the inline card follows the background run rather than freezing at
-    // whatever `execute` returned.
-    const card = String(
-      tools.get("SubagentWorkflow")
-        .renderResult(result, { expanded: false, isPartial: false }, plainTheme, { isError: false })
-        .text ?? "",
-    );
-    expect(card).toContain("from-inline");
-    expect(card).toContain("scanned 3 files");
-    expect(card).toContain("done");
   });
 
   /** Wait for the completion notification a background run sends for `taskId`. */
@@ -1143,38 +1123,6 @@ describe("--subagents-workflow-file", () => {
       ...overrides,
     });
 
-  it("registers the fleet row as soon as a run starts, not when it settles", async () => {
-    // The regression this guards: a run's agents are owned by it, so their
-    // lifecycle callbacks no longer refresh the fleet — and nothing else did,
-    // which left a running workflow invisible in FleetView.
-    const booted = makePi();
-    subagentsExtension(booted.pi);
-    const context = uiCtx();
-    await booted.lifecycle.get("session_start")?.({}, context);
-    context.ui.setWidget.mockClear();
-
-    await booted.tools.get("SubagentWorkflow").execute(
-      "tc-fleet",
-      { script: inlineScript },
-      undefined, undefined, ctx({ cwd: hermetic.dir }),
-    );
-
-    const keys = context.ui.setWidget.mock.calls.map((call: any[]) => call[0]);
-    expect(keys, "the run has to claim its row before its first agent starts").toContain("fleet");
-  });
-
-  it("captures the UI at session_start, before any tool has executed", () => {
-    // A flag-launched workflow runs from session_start, so a UI captured only
-    // from tool_execution_start would leave it with no widget and no fleet row.
-    const booted = makePi();
-    subagentsExtension(booted.pi);
-    const context = uiCtx();
-
-    booted.lifecycle.get("session_start")?.({}, context);
-
-    expect(context.ui.onTerminalInput, "the fleet list only hooks input once it has a UI").toHaveBeenCalled();
-  });
-
   it("registers the flag at activation but does not read it there", () => {
     const booted = makePi({ [WORKFLOW_FILE_FLAG]: "ignored-at-activation.js" });
     subagentsExtension(booted.pi);
@@ -1255,37 +1203,6 @@ describe("--subagents-workflow-file", () => {
     expect(sent, "the run's outcome must reach the model").toBeTruthy();
     expect(sent![1]).toMatchObject({ deliverAs: "nextTurn" });
     expect(String(sent![0].content)).toContain("<result>all clear</result>");
-  });
-
-  it("renders the persisted entry through the shared workflow card layout", async () => {
-    const booted = makePi();
-    subagentsExtension(booted.pi);
-    const renderer = booted.entryRenderers.get(WORKFLOW_ENTRY_TYPE);
-    expect(renderer, "a custom entry with no renderer is silently dropped by the host").toBeTruthy();
-
-    const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
-    const rendered = renderer(
-      {
-        data: {
-          name: "from-file",
-          status: "completed",
-          startTime: 0,
-          endTime: 1000,
-          agentCount: 1,
-          totalTokens: 0,
-          progress: [
-            { type: "workflow_agent", index: 0, label: "step", state: "done", agentType: "recon" },
-          ],
-        },
-      },
-      { expanded: false },
-      theme,
-    );
-
-    const text = String(rendered.text ?? "");
-    expect(text).toContain("from-file");
-    expect(text).toContain("step");
-    expect(text).toContain("1/1 agent");
   });
 });
 

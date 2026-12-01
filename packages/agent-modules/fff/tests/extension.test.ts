@@ -9,12 +9,17 @@ import type {
 	ExtensionToolContext,
 	ExtensionUIContext,
 	RegisteredCommand,
-	Theme,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { type AutocompleteProvider, visibleWidth } from "@earendil-works/pi-tui";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type FffBackend, SHARED_BACKEND_KEY, SidecarFffBackend } from "../client.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	type FffBackend,
+	type FffIpcTransport,
+	getSharedFffBackend,
+	setSharedFffBackend,
+	SHARED_BACKEND_KEY,
+	SidecarFffBackend,
+} from "../client.ts";
 import fffExtension, {
 	CHILD_SESSION_HOOKS,
 	type ChildSessionHook,
@@ -48,18 +53,6 @@ interface SessionEntryRecord {
 interface NotificationRecord {
 	message: string;
 	type?: "info" | "warning" | "error";
-}
-
-function stripAnsi(value: string): string {
-	// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI CSI escape stripping for test assertions
-	return value.replace(/\x1b\[[0-9;]*m/g, "");
-}
-
-function createAnsiTheme(): Theme {
-	return {
-		fg: (_color: string, text: string) => `\x1b[36m${text}\x1b[39m`,
-		bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
-	} as unknown as Theme;
 }
 
 interface HarnessOptions {
@@ -112,29 +105,6 @@ function createSessionHarness(options: HarnessOptions) {
 		: ["read", "bash", "grep", "find"];
 
 	let autocompleteRegistrations = 0;
-	let autocompleteProvider: AutocompleteProvider = {
-		async getSuggestions(lines, cursorLine, cursorCol) {
-			fallbackSuggestionsCalls.push({ lines, cursorLine, cursorCol });
-			return {
-				items: [{ value: "@fallback-item", label: "fallback-item", description: "fallback" }],
-				prefix: (lines[cursorLine] ?? "").slice(0, cursorCol),
-			};
-		},
-		applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-			const currentLine = lines[cursorLine] ?? "";
-			const before = currentLine.slice(0, cursorCol - prefix.length);
-			const after = currentLine.slice(cursorCol);
-			const updated = `${before}${item.value}${after}`;
-			return {
-				lines: [...lines.slice(0, cursorLine), updated, ...lines.slice(cursorLine + 1)],
-				cursorLine,
-				cursorCol: before.length + item.value.length,
-			};
-		},
-		shouldTriggerFileCompletion() {
-			return true;
-		},
-	};
 
 	const mode: ExtensionMode = options.mode ?? "tui";
 	const noop = () => {};
@@ -146,9 +116,8 @@ function createSessionHarness(options: HarnessOptions) {
 		setStatus(key: string, text: string | undefined) {
 			statuses.set(key, text);
 		},
-		addAutocompleteProvider(factory: (current: AutocompleteProvider) => AutocompleteProvider) {
+		addAutocompleteProvider() {
 			autocompleteRegistrations += 1;
-			autocompleteProvider = factory(autocompleteProvider);
 		},
 		select: async () => undefined,
 		confirm: async () => false,
@@ -169,7 +138,7 @@ function createSessionHarness(options: HarnessOptions) {
 		getEditorText: () => "",
 		setEditorComponent: noop,
 		getEditorComponent: () => undefined,
-		theme: createAnsiTheme(),
+		theme: { fg: (_color: string, text: string) => text, bold: (text: string) => text },
 		getAllThemes: () => [],
 		getTheme: () => undefined,
 		setTheme: () => ({ success: false }),
@@ -297,7 +266,6 @@ function createSessionHarness(options: HarnessOptions) {
 		getRegisterToolCalls: () => registerToolCalls,
 		getHandlerCount: (eventName: string) => handlers.get(eventName)?.length ?? 0,
 		getAutocompleteRegistrations: () => autocompleteRegistrations,
-		getAutocompleteProvider: () => autocompleteProvider,
 		emit,
 		callTool,
 		runCommand,
@@ -379,7 +347,7 @@ describe("pi-fff extension integration", () => {
 				});
 				await topLevel.emit("session_start");
 
-				expect(topLevel.getAutocompleteRegistrations()).toBe(1);
+				expect(topLevel.getAutocompleteRegistrations()).toBe(0);
 				expect(topLevel.notifications).toEqual([]);
 
 				const initialPid = backend.getPid();
@@ -495,16 +463,10 @@ describe("pi-fff extension integration", () => {
 			expect((await uiSession.callTool("ffgrep", { pattern: "MODE_SEARCH_VALUE" })).text).toContain(
 				"src/search-target.ts",
 			);
-
-			const uiSuggestions = await uiSession
-				.getAutocompleteProvider()
-				.getSuggestions(["@search-target"], 0, 14, { signal: new AbortController().signal });
-			expect(uiSuggestions?.prefix).toBe("@search-target");
-			expect(uiSuggestions?.items.map((item) => item.value)).toContain("@src/search-target.ts");
-			expect(uiSession.fallbackSuggestionsCalls).toHaveLength(0);
+			expect(uiSession.getAutocompleteRegistrations()).toBe(0);
 			await uiSession.emit("session_shutdown");
 
-			// 2) tools-only: registers fffind + ffgrep, skips FFF @ autocomplete (delegates to fallback)
+			// 2) tools-only: registers fffind + ffgrep
 			const toolsOnlySession = createSessionHarness({
 				backend,
 				agentDir,
@@ -520,12 +482,7 @@ describe("pi-fff extension integration", () => {
 			expect(
 				(await toolsOnlySession.callTool("fffind", { pattern: "search-target" })).text,
 			).toContain("src/search-target.ts");
-
-			const skippedMention = await toolsOnlySession
-				.getAutocompleteProvider()
-				.getSuggestions(["@search-target"], 0, 14, { signal: new AbortController().signal });
-			expect(toolsOnlySession.fallbackSuggestionsCalls).toHaveLength(1);
-			expect(skippedMention?.items[0]?.value).toBe("@fallback-item");
+			expect(toolsOnlySession.getAutocompleteRegistrations()).toBe(0);
 			await toolsOnlySession.emit("session_shutdown");
 
 			// 3) override: registers find + grep (overriding built-ins) and prunes stale fffind/ffgrep
@@ -962,231 +919,64 @@ describe("pi-fff extension integration", () => {
 			await session.emit("session_shutdown");
 		});
 
-		it("extracts @query and @\"path with spaces\" prefixes, quotes spaced paths, and delegates to fallback when aborted or empty", async () => {
-			const repoDir = path.join(sandboxDir, "mentions-repo");
+		it("supports injecting a daemon-shared IPC FFF backend via Symbol.for('pi-extensions.fff.backend')", async () => {
+			const repoDir = path.join(sandboxDir, "ipc-injected-repo");
 			initGitRepo(repoDir, {
-				"src/router.ts": "export const router = true;\n",
-				"my docs/design notes.md": "# Design Notes\n",
+				"src/daemon.ts": "export const DAEMON_SHARED_FFF = true;\n",
 			});
 
-			const backend = trackBackend();
-			const session = createSessionHarness({
-				backend,
-				agentDir,
-				cwd: repoDir,
-				mode: "tui",
-			});
-			await session.emit("session_start");
-
-			const provider = session.getAutocompleteProvider();
-
-			// 1) @query prefix returns unquoted @path for paths without spaces
-			const plainLine = "please inspect @router";
-			const plainRes = await provider.getSuggestions(
-				[plainLine],
-				0,
-				plainLine.length,
-				{ signal: new AbortController().signal },
-			);
-			expect(plainRes?.prefix).toBe("@router");
-			expect(plainRes?.items).toEqual(
-				expect.arrayContaining([
-					expect.objectContaining({
-						value: "@src/router.ts",
-						label: "router.ts",
-						description: "src/router.ts",
-					}),
-				]),
-			);
-
-			// 2) @"path with spaces prefix extracts query without '@"' and quotes completion value
-			const spacedLine = 'compare @"my docs/design';
-			const spacedRes = await provider.getSuggestions(
-				[spacedLine],
-				0,
-				spacedLine.length,
-				{ signal: new AbortController().signal },
-			);
-			expect(spacedRes?.prefix).toBe('@"my docs/design');
-			const spacedItem = spacedRes?.items.find((item) =>
-				item.description === "my docs/design notes.md",
-			);
-			expect(spacedItem).toBeDefined();
-			expect(spacedItem?.value).toBe('@"my docs/design notes.md"');
-
-			const applied = provider.applyCompletion(
-				[spacedLine],
-				0,
-				spacedLine.length,
-				spacedItem!,
-				spacedRes!.prefix,
-			);
-			expect(applied.lines[0]).toBe('compare @"my docs/design notes.md"');
-
-			// 3) Delegates to fallback provider when signal is aborted
-			const callsBeforeAbort = session.fallbackSuggestionsCalls.length;
-			const abortedController = new AbortController();
-			abortedController.abort();
-			const abortedRes = await provider.getSuggestions(
-				["@router"],
-				0,
-				7,
-				{ signal: abortedController.signal },
-			);
-			expect(session.fallbackSuggestionsCalls.length).toBe(callsBeforeAbort + 1);
-			expect(abortedRes?.items[0]?.value).toBe("@fallback-item");
-
-			// 4) Delegates to fallback provider when FFF returns 0 matches
-			const callsBeforeEmpty = session.fallbackSuggestionsCalls.length;
-			const emptyRes = await provider.getSuggestions(
-				["@zzzz_nonexistent_token_987654"],
-				0,
-				30,
-				{ signal: new AbortController().signal },
-			);
-			expect(session.fallbackSuggestionsCalls.length).toBe(callsBeforeEmpty + 1);
-			expect(emptyRes?.items[0]?.value).toBe("@fallback-item");
-
-			await session.emit("session_shutdown");
-		});
-
-		it("renders compact and expanded call/result Components within narrow terminal widths", async () => {
-			process.env.PI_FFF_MULTIGREP = "1";
-
-			const repoDir = path.join(sandboxDir, "render-repo");
-			initGitRepo(repoDir, {
-				"src/index.ts": "export const renderMe = 1;\n",
-			});
-
-			const backend = trackBackend();
-			const session = createSessionHarness({
-				backend,
-				agentDir,
-				cwd: repoDir,
-				mode: "tui",
-			});
-			await session.emit("session_start");
-
-			const theme = createAnsiTheme();
-			const ffgrep = session.tools.get("ffgrep")!;
-			const fffind = session.tools.get("fffind")!;
-			const multiGrep = session.tools.get("fff-multi-grep")!;
-
-			const grepRowCtx = { isError: false, lastComponent: undefined } as never;
-			const callComponent = ffgrep.renderCall!(
-				{
-					pattern: "veryLongIdentifierPatternThatExceedsNarrowTerminalWidth",
-					path: "src/deeply/nested/subtrees",
-					limit: 10,
-					context: 3,
-					cursor: "fff_c1",
-				},
-				theme,
-				grepRowCtx,
-			);
-
-			for (const width of [80, 28, 12, 4]) {
-				const renderedCallLines = callComponent.render(width);
-				expect(renderedCallLines.length).toBeGreaterThan(0);
-				for (const line of renderedCallLines) {
-					expect(visibleWidth(line)).toBeLessThanOrEqual(width);
-				}
-			}
-			expect(stripAnsi(callComponent.render(160).join("\n"))).toContain(
-				"ffgrep /veryLongIdentifierPatternThatExceedsNarrowTerminalWidth/ in src/deeply/nested/subtrees (limit 10, context 3) (page)",
-			);
-
-			const findCallComponent = fffind.renderCall!(
-				{ pattern: "component.tsx", path: "src", limit: 15, cursor: "1" },
-				theme,
-				{ isError: false } as never,
-			);
-			expect(stripAnsi(findCallComponent.render(100).join("\n"))).toContain(
-				"fffind component.tsx in src (limit 15) (page)",
-			);
-			for (const line of findCallComponent.render(20)) {
-				expect(visibleWidth(line)).toBeLessThanOrEqual(20);
-			}
-
-			const sampleLines = Array.from(
-				{ length: 20 },
-				(_, idx) => `src/very/long/path/module-${idx + 1}.ts: match content on line ${idx + 1}`,
-			).join("\n");
-			const sampleResult: AgentToolResult<unknown> = {
-				content: [{ type: "text", text: sampleLines }],
-				details: {},
+			const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+			const transport: FffIpcTransport = {
+				call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+					calls.push({ method, params });
+					if (method === "ensure") return { root: repoDir, created: true };
+					if (method === "grep") {
+						return {
+							ok: true,
+							value: {
+								items: [
+									{
+										relativePath: "src/daemon.ts",
+										lineNumber: 1,
+										lineContent: "export const DAEMON_SHARED_FFF = true;",
+										gitStatus: "clean",
+									},
+								],
+								totalMatched: 1,
+								totalFiles: 1,
+								nextCursor: null,
+							},
+						};
+					}
+					return { ok: true, value: true };
+				}) as FffIpcTransport["call"],
+				getPid: () => 4242,
 			};
 
-			// Compact result: 1 line with "... (19 more lines)" suffix, clipped cleanly to narrow widths
-			const compactResult = ffgrep.renderResult!(
-				sampleResult,
-				{ expanded: false, isPartial: false },
-				theme,
-				grepRowCtx,
-			);
-			expect(stripAnsi(compactResult.render(120).join("\n"))).toContain("... (19 more lines)");
-			for (const width of [40, 28, 16]) {
-				const compactLines = compactResult.render(width);
-				expect(compactLines).toHaveLength(1);
-				expect(visibleWidth(compactLines[0]!)).toBeLessThanOrEqual(width);
+			const globalStore = globalThis as unknown as Record<symbol, unknown>;
+			const prev = globalStore[SHARED_BACKEND_KEY];
+			setSharedFffBackend(transport);
+			try {
+				const shared = getSharedFffBackend();
+				expect(shared.getPid()).toBe(4242);
+
+				const session = createSessionHarness({
+					backend: shared,
+					agentDir,
+					cwd: repoDir,
+					mode: "rpc",
+					extensionSetup: fffExtension,
+				});
+				await session.emit("session_start");
+				const out = await session.callTool("ffgrep", { pattern: "DAEMON_SHARED_FFF" });
+				expect(out.text).toContain("src/daemon.ts");
+				expect(calls.some((c) => c.method === "ensure")).toBe(true);
+				expect(calls.some((c) => c.method === "grep")).toBe(true);
+				await session.emit("session_shutdown");
+			} finally {
+				if (prev === undefined) delete globalStore[SHARED_BACKEND_KEY];
+				else globalStore[SHARED_BACKEND_KEY] = prev;
 			}
-
-			// Expanded result: shows all 20 lines and wraps within narrow width
-			const expandedResult = ffgrep.renderResult!(
-				sampleResult,
-				{ expanded: true, isPartial: false },
-				theme,
-				grepRowCtx,
-			);
-			const expandedWideText = stripAnsi(expandedResult.render(120).join("\n"));
-			expect(expandedWideText).toContain("module-1.ts");
-			expect(expandedWideText).toContain("module-20.ts");
-			for (const line of expandedResult.render(24)) {
-				expect(visibleWidth(line)).toBeLessThanOrEqual(24);
-			}
-
-			// Empty result renders "No output"
-			const emptyRendered = fffind.renderResult!(
-				{ content: [{ type: "text", text: "" }], details: {} },
-				{ expanded: false, isPartial: false },
-				theme,
-				{ isError: false } as never,
-			);
-			expect(stripAnsi(emptyRendered.render(40).join("\n")).trim()).toBe("No output");
-
-			// fff-multi-grep preview renderer caps at 15 lines when collapsed and expands all lines
-			const multiCall = multiGrep.renderCall!(
-				{ patterns: ["alpha_one", "alphaOne"], constraints: "*.ts", cursor: "fff_c2" },
-				theme,
-				{ isError: false } as never,
-			);
-			expect(stripAnsi(multiCall.render(100).join("\n"))).toContain(
-				'fff-multi-grep "alpha_one", "alphaOne" (*.ts) (page)',
-			);
-
-			const multiCollapsed = multiGrep.renderResult!(
-				sampleResult,
-				{ expanded: false, isPartial: false },
-				theme,
-				{ isError: false } as never,
-			);
-			const multiCollapsedText = stripAnsi(multiCollapsed.render(120).join("\n"));
-			expect(multiCollapsedText).toContain("module-15.ts");
-			expect(multiCollapsedText).not.toContain("module-16.ts");
-			expect(multiCollapsedText).toContain("... (5 more lines)");
-			for (const line of multiCollapsed.render(24)) {
-				expect(visibleWidth(line)).toBeLessThanOrEqual(24);
-			}
-
-			const multiExpanded = multiGrep.renderResult!(
-				sampleResult,
-				{ expanded: true, isPartial: false },
-				theme,
-				{ isError: false } as never,
-			);
-			expect(stripAnsi(multiExpanded.render(120).join("\n"))).toContain("module-20.ts");
-
-			await session.emit("session_shutdown");
 		});
 	});
 
@@ -1450,11 +1240,11 @@ describe("pi-fff extension integration", () => {
 				flags: { "fff-enable-home-scan": false },
 			});
 			await session.emit("session_start");
-			expect(session.getAutocompleteRegistrations()).toBe(1);
+			expect(session.getAutocompleteRegistrations()).toBe(0);
 
-			// Repeated session_start on the same UI context does not stack autocomplete wrappers.
+			// Repeated session_start on the same UI context does not register TUI autocomplete.
 			await session.emit("session_start");
-			expect(session.getAutocompleteRegistrations()).toBe(1);
+			expect(session.getAutocompleteRegistrations()).toBe(0);
 
 			// Cross-cwd tool invocations use ctx.cwd (repoB) rather than activeCwd (repoA).
 			const crossCtx = { ...session.ctx, cwd: repoB };

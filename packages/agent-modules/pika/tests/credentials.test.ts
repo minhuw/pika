@@ -1,26 +1,27 @@
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { HOST_CONFIG_KEY } from "../config.ts";
 import { CREDENTIALS, type CredentialsRegistry } from "../credentials.ts";
 import pikaExtension from "../index.ts";
-import { PASTE } from "../login.ts";
-import { MockIngest, TOKEN } from "./support/ingest-server.ts";
+import { TOKEN } from "./support/ingest-server.ts";
 import { startSession, Workspace } from "./support/runtime.ts";
 import { ScriptedUI } from "./support/ui.ts";
 
 let workspace: Workspace;
-let ingest: MockIngest;
+const TEST_URL = "https://pika.example.test/pika";
+const OTHER_URL = "https://other.example.test/pika";
+
 beforeEach(async () => {
-	delete (globalThis as Record<symbol, unknown>)[CREDENTIALS];
+	delete (globalThis as Record<PropertyKey, unknown>)[CREDENTIALS];
+	delete (globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY];
 	workspace = await Workspace.create();
-	ingest = await new MockIngest().start();
 });
 afterEach(async () => {
+	delete (globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY];
 	delete process.env.PIKA_DISABLED;
-	await ingest.stop();
 	await workspace.cleanup();
 });
 
-/** The registry as another extension sees it: created first, with a listener that counts changes. */
 function observe(): { registry: CredentialsRegistry; changes: (string | undefined)[] } {
 	const registry = ((globalThis as Record<symbol, CredentialsRegistry | undefined>)[CREDENTIALS] ??= { current: undefined, listeners: new Set() });
 	const changes: (string | undefined)[] = [];
@@ -36,63 +37,56 @@ async function run(ui: ScriptedUI, commands: string[]): Promise<void> {
 	} finally { await h.shutdown(); }
 }
 
-it("publishes the url, token, and exclude patterns when enabled, and notifies only on a change", async () => {
+it("publishes url, token, and exclude patterns from host-config and notifies only on change", async () => {
 	const { registry, changes } = observe();
 	const secret = join(workspace.root, "secret");
-	await workspace.enable(ingest.url, { exclude: [secret] });
+	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: TEST_URL, token: TOKEN, exclude: [secret] };
 	await run(new ScriptedUI(), []);
-	expect(registry.current).toMatchObject({ url: ingest.url, token: TOKEN });
+	expect(registry.current).toMatchObject({ url: TEST_URL, token: TOKEN });
 	expect(registry.current!.isExcluded(join(secret, "deep"))).toBe(true);
 	expect(registry.current!.isExcluded(workspace.cwd)).toBe(false);
-	expect(changes).toEqual([ingest.url]);
+	expect(changes).toEqual([TEST_URL]);
 
-	// Another session with the same configuration changes nothing.
 	const before = registry.current;
 	await run(new ScriptedUI(), []);
 	expect(registry.current).toBe(before);
-	expect(changes).toEqual([ingest.url]);
+	expect(changes).toEqual([TEST_URL]);
 
-	// A changed exclude list is a change.
-	await workspace.enable(ingest.url);
+	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: OTHER_URL, token: TOKEN };
 	await run(new ScriptedUI(), []);
-	expect(registry.current!.isExcluded(join(secret, "deep"))).toBe(false);
-	expect(changes).toEqual([ingest.url, ingest.url]);
+	expect(registry.current?.url).toBe(OTHER_URL);
+	expect(changes).toEqual([TEST_URL, OTHER_URL]);
 });
 
-it("leaves the registry empty when unconfigured and clears it when PIKA_DISABLED=1", async () => {
+it("leaves the registry empty when unconfigured and clears it when disabled", async () => {
 	const { registry, changes } = observe();
 	await run(new ScriptedUI(), []);
 	expect(registry.current).toBeUndefined();
 	expect(changes).toEqual([]);
 
-	await workspace.enable(ingest.url);
+	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: TEST_URL, token: TOKEN };
 	await run(new ScriptedUI(), []);
-	expect(registry.current?.url).toBe(ingest.url);
-	process.env.PIKA_DISABLED = "1";
+	expect(registry.current?.url).toBe(TEST_URL);
+
+	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: TEST_URL, token: TOKEN, disabled: true };
 	await run(new ScriptedUI(), []);
 	expect(registry.current).toBeUndefined();
-	expect(changes).toEqual([ingest.url, undefined]);
+	expect(changes).toEqual([TEST_URL, undefined]);
 });
 
-it("follows /pika login to another server and /pika logout", async () => {
-	const other = await new MockIngest().start();
-	try {
-		const { registry, changes } = observe();
-		await workspace.enable(ingest.url);
-		const ui = new ScriptedUI();
-		ui.inputs = [other.url, TOKEN];
-		ui.choices = [PASTE];
-		await run(ui, ["/pika login", "/pika logout"]);
-		expect(ui.messages.some((message) => message.startsWith(`Logged in to ${other.url}`))).toBe(true);
-		expect(changes).toEqual([ingest.url, other.url, undefined]);
-		expect(registry.current).toBeUndefined();
-	} finally { await other.stop(); }
+it("handles /pika logout headlessly and clears credentials", async () => {
+	const { registry } = observe();
+	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: TEST_URL, token: TOKEN };
+	const ui = new ScriptedUI();
+	await run(ui, ["/pika logout"]);
+	expect(ui.messages.some((message) => message.includes("Stopped pika uploads"))).toBe(true);
+	expect(registry.current).toBeUndefined();
 });
 
 it("lets the registry be created by either side first", async () => {
-	await workspace.enable(ingest.url);
+	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: TEST_URL, token: TOKEN };
 	await run(new ScriptedUI(), []);
 	const registry = (globalThis as Record<symbol, CredentialsRegistry | undefined>)[CREDENTIALS];
-	expect(registry?.current?.url).toBe(ingest.url);
+	expect(registry?.current?.url).toBe(TEST_URL);
 	expect(registry?.listeners).toBeInstanceOf(Set);
 });

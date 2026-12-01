@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, repositoryRoot, type LintFinding } from "./lint.ts";
-import { CHOICES, DEFAULT_CONTEXT, diffPatch, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
+import { CHOICES, DEFAULT_CONTEXT, diffPatch, hasStructuredUiBridge, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 /** selfdrive publishes its grants here while the user is away; read it, never import selfdrive. */
@@ -284,23 +284,30 @@ export async function reviewToolCall(toolName: string, input: unknown, ctx: Exte
 	const added = addedFindings(proposal.before, proposal.after, file, root);
 	const options = { signal: ctx.signal };
 	let choice: string | undefined;
-	if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
-		choice = await promptReviewDialog(
+	let note: string | undefined;
+	if (hasStructuredUiBridge()) {
+		const decision = await promptReviewDialog(
 			ctx,
 			{ path, tool: toolName, before: proposal.before, after: proposal.after, existed: proposal.existed, added },
 			ctx.signal,
 		);
+		choice = decision?.choice;
+		note = decision?.note;
 	} else {
 		const text = reviewText(path, toolName, proposal.before, proposal.after, added, proposal.existed);
 		try {
-			choice = await ctx.ui.select(text, [...REVIEW_CHOICES], options);
+			if (typeof ctx.ui.select === "function") {
+				choice = await ctx.ui.select(text, [...REVIEW_CHOICES], options);
+			} else if (typeof ctx.ui.confirm === "function") {
+				const approved = await ctx.ui.confirm(`Review ${path}`, text, options);
+				choice = approved ? CHOICES.apply : CHOICES.reject;
+			}
 		} catch {
 			choice = undefined;
 		}
 	}
 	if (choice === CHOICES.apply && !ctx.signal?.aborted) return undefined;
-	let note: string | undefined;
-	if (choice === CHOICES.note && !ctx.signal?.aborted) {
+	if (choice === CHOICES.note && note === undefined && !ctx.signal?.aborted) {
 		try {
 			note = await ctx.ui.input(`Why reject the change to ${path}?`, "a note for the agent", options);
 		} catch {

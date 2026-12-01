@@ -2,7 +2,6 @@
 // (gate.ts) shows the user every edit/write of one before it applies; `agents_md_lint` checks them offline (lint.ts).
 import { readFileSync, statSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { displayPath, registerGate, resolveToolPath, rootFor } from "./gate.ts";
 import { formatFinding, lintContextFile, repositoryContextFiles, type LintFinding } from "./lint.ts";
@@ -77,24 +76,6 @@ function registerLintTool(pi: ExtensionAPI): void {
 		async execute(_id, params, _signal, _update, ctx) {
 			const details = lintReport(ctx.cwd, params.path);
 			return { content: [{ type: "text" as const, text: formatReport(details) }], details };
-		},
-		renderCall(args, theme) {
-			const what = typeof args.path === "string" && args.path.trim() ? args.path : "all context files";
-			return new Text(`${theme.fg("toolTitle", theme.bold("agents_md_lint "))}${theme.fg("muted", what)}`, 0, 0);
-		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			if (isPartial) return new Text(theme.fg("dim", "linting…"), 0, 0);
-			if (context.isError) return new Text(theme.fg("error", text), 0, 0);
-			const files = (result.details as LintDetails | undefined)?.files ?? [];
-			const total = files.reduce((sum, file) => sum + file.findings.length, 0);
-			const flagged = files.filter((file) => file.findings.length > 0 || file.error).length;
-			const summary = files.length === 0
-				? theme.fg("dim", "no context files")
-				: flagged === 0
-					? theme.fg("success", `${plural(files.length, "file")}, no findings`)
-					: theme.fg("warning", `${plural(total, "finding")} in ${flagged} of ${plural(files.length, "file")}`);
-			return new Text(expanded ? `${summary}\n${theme.fg("dim", text)}` : summary, 0, 0);
 		},
 	});
 }

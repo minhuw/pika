@@ -1,6 +1,7 @@
 import { errorText } from "./util.ts";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { open, readFile, stat } from "node:fs/promises";
 import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -14,6 +15,11 @@ import { MAX_ACKED, Store, type RequestRecord, type SpooledRequest, type StreamK
 export const PIKA_VERSION = "0.4.0";
 /** Uncompressed batch body limit; the server accepts 32 MiB by default. */
 export const MAX_BATCH_BYTES = 8 * 1024 * 1024 - 64 * 1024;
+/** Single JSONL lines larger than this stream via `PUT /api/ingest/v1/stage-line` (RFC-007 §3.1.2). */
+export const STAGE_LINE_THRESHOLD_BYTES = 8 * 1024 * 1024;
+/** Maximum size of a single staged JSONL line supported by `PUT /api/ingest/v1/stage-line` (RFC-007 §3.1.2). */
+export const MAX_STAGED_LINE_BYTES = 32 * 1024 * 1024;
+const STAGE_LINE_SCAN_CHUNK_BYTES = 256 * 1024;
 const MIN_BATCH_BYTES = 256 * 1024;
 /** Consecutive accepted batches required before a reduced batch budget grows by one step. */
 export const BUDGET_RECOVERY_STREAK = 10;
@@ -50,6 +56,27 @@ const HASH = /^[0-9a-f]{64}$/;
 const gzipAsync = promisify(gzip);
 const execFileAsync = promisify(execFile);
 
+export interface StagedLineRef {
+	stagedKey: string;
+	rawBytes: number;
+	sha256: string;
+}
+
+export interface StageLineRequest {
+	url: string;
+	token: string;
+	streamKey: string;
+	offset: number;
+	path: string;
+	rawBytes: number;
+}
+
+export interface UploaderTransport {
+	postBatch(url: string, token: string, body: Buffer): Promise<{ status: number; text: string }>;
+	stageLine(request: StageLineRequest): Promise<{ status: number; text: string }>;
+	fetchHealth?(url: string, signal: AbortSignal): Promise<{ status: number; ok: boolean; json(): Promise<unknown> }>;
+}
+
 export interface UploaderOptions {
 	url: string;
 	token: string;
@@ -58,6 +85,12 @@ export interface UploaderOptions {
 	piVersion?: string;
 	/** This process as recorded in the requests it holds; tests substitute another one. */
 	owner?: OwnerProcess;
+	/** Override single-line staging threshold (defaults to `STAGE_LINE_THRESHOLD_BYTES`, 8 MiB). */
+	stageLineThresholdBytes?: number;
+	/** Override single-line staging ceiling (defaults to `MAX_STAGED_LINE_BYTES`, 32 MiB). */
+	maxStagedLineBytes?: number;
+	/** Optional custom HTTP transport (used by tests to avoid binding loopback sockets). */
+	transport?: UploaderTransport;
 }
 
 /** A process that holds requests: its pid, machine, and start time as `processStart` reports it, when known. */
@@ -131,14 +164,60 @@ type Item =
 	| { kind: "request"; id: string }
 	| { kind: "document"; key: string };
 
+interface BatchStream {
+	key: string;
+	kind: StreamKind;
+	offset: number;
+	lines: string[];
+	stagedLines?: StagedLineRef[];
+	pendingStage?: { path: string; offset: number; rawBytes: number };
+	path: string;
+	meta?: Record<string, unknown>;
+}
+
 interface Batch {
-	streams: { key: string; kind: StreamKind; offset: number; lines: string[]; path: string; meta?: Record<string, unknown> }[];
+	streams: BatchStream[];
 	ends: Map<string, number>;
 	documents: PendingDocument[];
 	blobs: { hash: string; data: string }[];
 	requests: SpooledRequest[];
 	units: number;
 	first?: Item;
+}
+
+export type MeasuredLine =
+	| { kind: "incomplete" }
+	| { kind: "line"; lineBytes: number; totalBytes: number }
+	| { kind: "too_large"; seenBytes: number };
+
+/**
+ * Streams through `[offset, end)` in bounded 256 KiB chunks to measure the byte length of the next
+ * complete newline-terminated line without buffering large lines in memory.
+ */
+export async function measureNextLine(path: string, offset: number, end: number, maxBytes = MAX_STAGED_LINE_BYTES): Promise<MeasuredLine> {
+	if (end <= offset) return { kind: "incomplete" };
+	const handle = await open(path, "r");
+	try {
+		const buf = Buffer.allocUnsafe(STAGE_LINE_SCAN_CHUNK_BYTES);
+		let pos = offset;
+		const limit = Math.min(end, offset + maxBytes + 1);
+		while (pos < limit) {
+			const want = Math.min(buf.length, limit - pos);
+			const { bytesRead } = await handle.read(buf, 0, want, pos);
+			if (bytesRead <= 0) return { kind: "incomplete" };
+			const nl = buf.subarray(0, bytesRead).indexOf(0x0a);
+			if (nl >= 0) {
+				const lineBytes = (pos - offset) + nl;
+				if (lineBytes > maxBytes) return { kind: "too_large", seenBytes: lineBytes };
+				return { kind: "line", lineBytes, totalBytes: lineBytes + 1 };
+			}
+			pos += bytesRead;
+		}
+		if (pos - offset > maxBytes) return { kind: "too_large", seenBytes: pos - offset };
+		return { kind: "incomplete" };
+	} finally {
+		await handle.close();
+	}
 }
 
 type Outcome = "progress" | "retry" | "stop";
@@ -262,6 +341,7 @@ export class Uploader {
 	private ackedAppends = 0;
 	private readonly parked = new Map<string, number>();
 	private readonly strikes = new Map<string, number>();
+	private readonly stagedCache = new Map<string, StagedLineRef>();
 	private readonly documents = new Map<string, PendingDocument>();
 	private readonly herderRuns = new Set<string>();
 	/** The server of the acknowledged hashes as loaded, which also acknowledged documents saved without `docsUrl`. */
@@ -398,10 +478,10 @@ export class Uploader {
 		run = (async () => {
 			try {
 				const url = `${this.options.url.replace(/\/+$/, "")}/api/health`;
-				const response = await fetch(url, {
-					signal: AbortSignal.any([AbortSignal.timeout(HEALTH_TIMEOUT_MS), controller.signal]),
-					redirect: "error",
-				});
+				const signal = AbortSignal.any([AbortSignal.timeout(HEALTH_TIMEOUT_MS), controller.signal]);
+				const response = this.options.transport?.fetchHealth
+					? await this.options.transport.fetchHealth(url, signal)
+					: await fetch(url, { signal, redirect: "error" });
 				if (this.closed) return;
 				if (response.status === 404) {
 					this.healthChecked = true;
@@ -856,6 +936,8 @@ export class Uploader {
 		const room = (bytes: number) => !(this.oneItem && batch.units > 0) && size + bytes <= this.budget;
 		const add = (bytes: number, item: Item, units = 1) => { size += bytes; batch.units += units; batch.first ??= item; };
 
+		const stageThreshold = this.options.stageLineThresholdBytes ?? STAGE_LINE_THRESHOLD_BYTES;
+		const maxStaged = this.options.maxStagedLineBytes ?? MAX_STAGED_LINE_BYTES;
 		for (const stream of this.streams.values()) {
 			const { state } = stream;
 			if (state.stopped) continue;
@@ -869,7 +951,35 @@ export class Uploader {
 			}
 			const overhead = STREAM_OVERHEAD + jsonBytes(state.path) + (state.meta ? jsonBytes(state.meta) : 0);
 			if (info.size === state.length || !room(overhead)) continue;
-			const lines = await readLines(state.path, state.length, info.size, Math.max(1, this.budget - size - overhead));
+			if (info.size - state.length > stageThreshold) {
+				const measured = await measureNextLine(state.path, state.length, info.size, maxStaged);
+				if (measured.kind === "incomplete") continue;
+				if (measured.kind === "too_large") {
+					state.stopped = `the line at byte ${state.length} exceeds the ${Math.round(maxStaged / (1024 * 1024))} MiB staged-line limit`;
+					state.updatedAt = new Date().toISOString();
+					await this.store.saveStream(state);
+					this.noteError(`${state.key}: ${state.stopped}`);
+					continue;
+				}
+				if (measured.lineBytes > stageThreshold) {
+					const stagedOverhead = overhead + 256;
+					if (!room(stagedOverhead)) continue;
+					batch.streams.push({
+						key: state.key,
+						kind: state.kind,
+						offset: state.length,
+						lines: [],
+						pendingStage: { path: state.path, offset: state.length, rawBytes: measured.lineBytes },
+						path: state.path,
+						...(state.meta ? { meta: state.meta } : {}),
+					});
+					batch.ends.set(state.key, state.length + measured.totalBytes);
+					add(stagedOverhead, { kind: "line", key: state.key, offset: state.length }, 1);
+					continue;
+				}
+			}
+			const readEnd = Math.min(info.size, state.length + stageThreshold + 1);
+			const lines = await readLines(state.path, state.length, readEnd, Math.max(1, Math.min(stageThreshold, this.budget - size - overhead)));
 			const taken: string[] = [];
 			let end = state.length;
 			let bytes = overhead;
@@ -947,6 +1057,9 @@ export class Uploader {
 	}
 
 	private post(body: Buffer): Promise<{ status: number; text: string }> {
+		if (this.options.transport) {
+			return this.options.transport.postBatch(this.options.url, this.options.token, body);
+		}
 		return new Promise((resolve, reject) => {
 			const url = new URL(`${this.options.url}/api/ingest/v1/batch`);
 			const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
@@ -974,10 +1087,116 @@ export class Uploader {
 		});
 	}
 
+	/** Streams a single large JSONL line (`> 8 MiB`, `<= 32 MiB`) to `PUT /api/ingest/v1/stage-line`. */
+	private putStageLine(req: StageLineRequest): Promise<{ status: number; text: string; computedSha256?: string }> {
+		if (this.options.transport) {
+			return this.options.transport.stageLine(req);
+		}
+		return new Promise((resolve, reject) => {
+			const url = new URL(`${req.url.replace(/\/+$/, "")}/api/ingest/v1/stage-line`);
+			const hash = createHash("sha256");
+			const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
+				method: "PUT",
+				timeout: REQUEST_TIMEOUT_MS,
+				headers: {
+					Authorization: `Bearer ${req.token}`,
+					"Content-Type": "application/octet-stream",
+					"Content-Length": req.rawBytes,
+					"X-Pika-Stream-Key": req.streamKey,
+					"X-Pika-Offset": String(req.offset),
+				},
+			}, (response) => {
+				const chunks: Buffer[] = [];
+				response.on("data", (chunk: Buffer) => chunks.push(chunk));
+				response.on("end", () => resolve({
+					status: response.statusCode ?? 0,
+					text: Buffer.concat(chunks).toString("utf8"),
+					computedSha256: hash.digest("hex"),
+				}));
+				response.on("error", reject);
+			});
+			this.inflight = request;
+			request.on("socket", (socket) => socket.unref());
+			request.on("timeout", () => request.destroy(new Error(`no response within ${REQUEST_TIMEOUT_MS / 1000} s`)));
+			request.on("error", reject);
+			request.on("close", () => { if (this.inflight === request) this.inflight = undefined; });
+
+			if (req.rawBytes <= 0) {
+				request.end();
+				return;
+			}
+			const source = createReadStream(req.path, {
+				start: req.offset,
+				end: req.offset + req.rawBytes - 1,
+				highWaterMark: STAGE_LINE_SCAN_CHUNK_BYTES,
+			});
+			source.on("data", (chunk: Buffer | string) => {
+				hash.update(chunk);
+			});
+			source.on("error", (error) => {
+				request.destroy(error);
+			});
+			source.pipe(request);
+		});
+	}
+
 	private async send(batch: Batch): Promise<Outcome> {
+		for (const stream of batch.streams) {
+			if (!stream.pendingStage) continue;
+			const cacheKey = `${stream.key}:${stream.offset}`;
+			let staged = this.stagedCache.get(cacheKey);
+			if (!staged) {
+				let stageResponse: { status: number; text: string; computedSha256?: string };
+				try {
+					stageResponse = await this.putStageLine({
+						url: this.options.url,
+						token: this.options.token,
+						streamKey: stream.key,
+						offset: stream.offset,
+						path: stream.pendingStage.path,
+						rawBytes: stream.pendingStage.rawBytes,
+					});
+				} catch (error) {
+					if (this.closed) return "stop";
+					this.noteError(`stage-line failed: ${errorText(error)}`);
+					return "retry";
+				}
+				if (this.closed) return "stop";
+				if (stageResponse.status === 401) {
+					this.halted = "the server rejected the token (401); uploads stopped until /pika login succeeds or a new session starts";
+					this.noteError(this.halted);
+					return "stop";
+				}
+				if (stageResponse.status === 413) return await this.tooLarge(batch);
+				if (stageResponse.status !== 200 && stageResponse.status !== 201) {
+					this.noteError(`stage-line answered ${stageResponse.status}${stageResponse.text ? `: ${stageResponse.text.slice(0, 200)}` : ""}`);
+					return "retry";
+				}
+				let stageParsed: Record<string, unknown> = {};
+				try {
+					const val: unknown = JSON.parse(stageResponse.text);
+					if (val && typeof val === "object") stageParsed = val as Record<string, unknown>;
+				} catch { /* not JSON */ }
+				const stagedKey = typeof stageParsed.stagedKey === "string" ? stageParsed.stagedKey.trim() : "";
+				const rawBytes = typeof stageParsed.rawBytes === "number" && Number.isFinite(stageParsed.rawBytes)
+					? stageParsed.rawBytes
+					: stream.pendingStage.rawBytes;
+				const digest = typeof stageParsed.sha256 === "string" && stageParsed.sha256.trim()
+					? stageParsed.sha256.trim()
+					: (stageResponse.computedSha256 ?? "");
+				if (!stagedKey || !digest) {
+					this.noteError(`${this.options.url} answered ${stageResponse.status} to stage-line without { stagedKey, rawBytes, sha256 }`);
+					return "retry";
+				}
+				staged = { stagedKey, rawBytes, sha256: digest };
+				this.stagedCache.set(cacheKey, staged);
+			}
+			stream.stagedLines = [staged];
+		}
+		const wireStreams = batch.streams.map(({ pendingStage: _, ...wire }) => wire);
 		const body = JSON.stringify({
 			client: clientInfo(this.options.piVersion),
-			...(batch.streams.length ? { streams: batch.streams } : {}),
+			...(wireStreams.length ? { streams: wireStreams } : {}),
 			...(batch.documents.length ? { documents: batch.documents.map(({ streamKey: _, ...document }) => document) } : {}),
 			...(batch.blobs.length ? { blobs: batch.blobs } : {}),
 			...(batch.requests.length ? { requests: batch.requests.map(wireRecord) } : {}),
@@ -1129,6 +1348,7 @@ export class Uploader {
 			const stream = this.streams.get(item.key);
 			if (!stream) continue;
 			this.strikes.delete(itemId({ kind: "line", key: item.key, offset: item.offset }));
+			this.stagedCache.delete(`${item.key}:${item.offset}`);
 			const reported = lengths[item.key]?.length;
 			const length = typeof reported === "number" ? reported : batch.ends.get(item.key)!;
 			if (length !== stream.state.length) progressed = true;

@@ -26,15 +26,15 @@
  */
 
 import { existsSync } from "node:fs";
-import { join, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { parseAgentFrontmatter } from "./custom-agents.js";
 import type { AgentConfig } from "./types.js";
 
 export type AgentFileLocation = "project" | "workspace" | "personal";
 
-export const projectAgentsDir = (cwd: string = process.cwd()) => join(cwd, ".pi", "agents");
-export const workspaceAgentsDir = (cwd: string = process.cwd()) => join(cwd, ".agents", "agents");
+export const projectAgentsDir = (cwd?: string) => join(resolve(cwd ?? "."), ".pi", "agents");
+export const workspaceAgentsDir = (cwd?: string) => join(resolve(cwd ?? "."), ".agents", "agents");
 export const personalAgentsDir = () => join(getAgentDir(), "agents");
 
 /**
@@ -45,11 +45,12 @@ export const personalAgentsDir = () => join(getAgentDir(), "agents");
  */
 export function findAgentFile(
   name: string,
-  cwd: string = process.cwd(),
+  cwd?: string,
 ): { path: string; location: AgentFileLocation } | undefined {
-  const projectPath = join(projectAgentsDir(cwd), `${name}.md`);
+  const dir = resolve(cwd ?? ".");
+  const projectPath = join(projectAgentsDir(dir), `${name}.md`);
   if (existsSync(projectPath)) return { path: projectPath, location: "project" };
-  const workspacePath = join(workspaceAgentsDir(cwd), `${name}.md`);
+  const workspacePath = join(workspaceAgentsDir(dir), `${name}.md`);
   if (existsSync(workspacePath)) return { path: workspacePath, location: "workspace" };
   const personalPath = join(personalAgentsDir(), `${name}.md`);
   if (existsSync(personalPath)) return { path: personalPath, location: "personal" };
@@ -81,13 +82,14 @@ export function findAgentFile(
 export function locateAgentFile(
   name: string,
   sourcePath: string | undefined,
-  cwd: string = process.cwd(),
+  cwd?: string,
   source?: AgentConfig["source"],
 ): { path: string; location: AgentFileLocation } | undefined {
+  const dir = resolve(cwd ?? ".");
   if (source !== "package" && sourcePath && existsSync(sourcePath)) {
-    return { path: sourcePath, location: classifyAgentDir(sourcePath, cwd) };
+    return { path: sourcePath, location: classifyAgentDir(sourcePath, dir) };
   }
-  return findAgentFile(name, cwd);
+  return findAgentFile(name, dir);
 }
 
 /**

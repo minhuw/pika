@@ -16,9 +16,6 @@ import { clearSessionModelOverrides, SUBAGENT_MODELS_FILENAME } from "../src/mod
 import { ctx, type Hermetic, hermeticDir, makePi } from "./helpers/boot-extension.js";
 
 const DEFAULT_RECON_MODEL = DEFAULT_AGENTS.get("recon")!.model!;
-const RESOLVED_DEFAULT_RECON_MODEL = DEFAULT_RECON_MODEL.includes("/")
-  ? DEFAULT_RECON_MODEL
-  : `magpie/${DEFAULT_RECON_MODEL}`;
 
 const AVAILABLE_MODELS = [
   { provider: "magpie", id: "deepseek-flash", name: "DeepSeek Flash", api: "openai-completions" },
@@ -324,88 +321,6 @@ describe("/agents model command & interactive Change model UI", () => {
       text: 'Council advisor "council-balthasar" has a pinned model and cannot be overridden.',
       level: "warning",
     });
-  });
-
-  it("supports interactive /agents -> Agent types -> recon -> Change model & Reset model override flows", async () => {
-    const { command } = boot();
-    const notes: Array<{ text: string; level?: string }> = [];
-    const detailMenusSeen: string[][] = [];
-    const modelPickersSeen: string[][] = [];
-    const renderedAgentLists: string[] = [];
-
-    let phase: "change" | "reset" = "change";
-    let rootVisited = false;
-    let listVisitInTrip = 0;
-
-    const context = ctx({
-      hasUI: true,
-      modelRegistry: makeRegistry(),
-      ui: {
-        setStatus: vi.fn(),
-        setWidget: vi.fn(),
-        notify: vi.fn((text: string, level?: string) => notes.push({ text, level })),
-        addAutocompleteProvider: vi.fn(),
-        select: vi.fn(async (title: string, options: string[]) => {
-          if (title === "Agents") {
-            if (rootVisited) return undefined;
-            rootVisited = true;
-            return options.find(opt => opt.startsWith("Agent types ("));
-          }
-          if (title === "recon") {
-            detailMenusSeen.push(options);
-            return phase === "change" ? "Change model" : "Reset model override";
-          }
-          if (title === "Select model for recon") {
-            modelPickersSeen.push(options);
-            return "magpie/deepseek-v3.2";
-          }
-          return undefined;
-        }),
-        custom: vi.fn(async (factory: (...args: any[]) => any) => {
-          let selectedId: string | undefined;
-          const tui = { requestRender: () => {} };
-          const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
-          const component = factory(tui, theme, {}, (val: string | undefined) => {
-            selectedId = val;
-          });
-          renderedAgentLists.push(component.render(140).join("\n"));
-          listVisitInTrip += 1;
-          if (listVisitInTrip === 1) {
-            // Highlighted row 0 is "recon" — press Enter to open showAgentDetail("recon")
-            component.handleInput("\r");
-          } else {
-            // Second render after returning from showAgentDetail — press Esc to exit
-            component.handleInput("\x1b");
-          }
-          return selectedId;
-        }),
-      },
-    });
-
-    // Trip 1: /agents -> Agent types -> recon -> Change model -> magpie/deepseek-v3.2
-    await command.handler("", context);
-
-    expect(detailMenusSeen[0]).toContain("Change model");
-    expect(detailMenusSeen[0]).not.toContain("Reset model override");
-    expect(modelPickersSeen[0]?.[0]).toBe(`${RESOLVED_DEFAULT_RECON_MODEL} (current)`);
-    expect(modelPickersSeen[0]).toContain("Inherit parent session model");
-    expect(modelPickersSeen[0]).not.toContain("Reset to agent default");
-    expect(getAgentConfig("recon")?.model).toBe("magpie/deepseek-v3.2");
-    // Re-rendered Agent types list after Change model shows [override] badge
-    expect(renderedAgentLists[1]).toContain("magpie/deepseek-v3.2 [override]");
-
-    // Trip 2: /agents -> Agent types -> recon -> Reset model override
-    phase = "reset";
-    rootVisited = false;
-    listVisitInTrip = 0;
-    await command.handler("", context);
-
-    const changeIdx = detailMenusSeen[1]?.indexOf("Change model") ?? -1;
-    const resetIdx = detailMenusSeen[1]?.indexOf("Reset model override") ?? -1;
-    expect(changeIdx).toBeGreaterThanOrEqual(0);
-    expect(resetIdx).toBe(changeIdx + 1);
-    expect(getAgentConfig("recon")?.model).toBe(DEFAULT_RECON_MODEL);
-    expect(existsSync(join(getAgentDir(), SUBAGENT_MODELS_FILENAME))).toBe(false);
   });
 
   it("supports interactive /agents model (no args) agent selector + picker", async () => {

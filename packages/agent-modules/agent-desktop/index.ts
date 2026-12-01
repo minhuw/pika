@@ -10,6 +10,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 export const AGENT_DESKTOP_STATUS_KEY = "agent-desktop";
 export const AGENT_DESKTOP_SHARED_KEY = Symbol.for("pi-extensions.agent-desktop");
 export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+export const DESKTOP_HUMAN_LEASE_KEY = Symbol.for("pi-pika.desktop-human-lease");
+export const HOST_CONFIG_KEY = Symbol.for("pi-pika.host-config");
+export const HUMAN_TAKEOVER_PAUSED_MESSAGE =
+	"Paused: owner holds live takeover in Workspace; ask them to click Hand Back to Agent when finished";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const EXIT_STDIO_GRACE_MS = 100;
@@ -62,6 +66,7 @@ export type AgentDesktopRunStatus =
 	| "timeout"
 	| "cancelled"
 	| "unavailable"
+	| "paused"
 	| "error";
 
 export interface AgentDesktopImage {
@@ -607,6 +612,78 @@ async function checkWorkingDirectoryError(cwd: string): Promise<string | undefin
 	}
 }
 
+export interface DesktopLeaseEntry {
+	active?: boolean;
+	expiresAt?: number | string;
+}
+
+interface HostConfigLike {
+	nodeHome?: string;
+	pikaNodeHome?: string;
+}
+
+function resolvePikaNodeHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const raw = (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
+	if (raw && typeof raw === "object") {
+		const cfg = raw as HostConfigLike;
+		const fromHost =
+			(typeof cfg.nodeHome === "string" && cfg.nodeHome.trim()) ||
+			(typeof cfg.pikaNodeHome === "string" && cfg.pikaNodeHome.trim()) ||
+			undefined;
+		if (fromHost) return fromHost;
+	}
+	const fromEnv = env.PIKA_NODE_HOME?.trim();
+	return fromEnv || undefined;
+}
+
+function parseLeaseExpiryMs(value: unknown): number | undefined {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim()) {
+		const num = Number(value);
+		if (Number.isFinite(num)) return num;
+		const parsed = Date.parse(value);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return undefined;
+}
+
+function isDesktopLeaseValueActive(value: unknown, nowMs: number): boolean {
+	if (value === true) return true;
+	if (!value || typeof value !== "object") return false;
+	const record = value as DesktopLeaseEntry;
+	if (record.active === false) return false;
+	const expiresAt = parseLeaseExpiryMs(record.expiresAt);
+	if (expiresAt !== undefined && expiresAt <= nowMs) return false;
+	return record.active === true || expiresAt !== undefined;
+}
+
+export async function isHumanDesktopLeaseActive(
+	options: { nodeHome?: string; nowMs?: number } = {},
+): Promise<boolean> {
+	const nowMs = options.nowMs ?? Date.now();
+	const globalLease = (globalThis as Record<symbol, unknown>)[DESKTOP_HUMAN_LEASE_KEY];
+	if (typeof globalLease === "function") {
+		try {
+			if (isDesktopLeaseValueActive((globalLease as () => unknown)(), nowMs)) return true;
+		} catch {
+			// Ignore malformed hook errors.
+		}
+	} else if (isDesktopLeaseValueActive(globalLease, nowMs)) {
+		return true;
+	}
+
+	const nodeHome = options.nodeHome ?? resolvePikaNodeHome();
+	if (!nodeHome) return false;
+
+	try {
+		const raw = await readFile(path.join(nodeHome, "run", "leases", "desktop.json"), "utf8");
+		const parsed = JSON.parse(raw) as unknown;
+		return isDesktopLeaseValueActive(parsed, nowMs);
+	} catch {
+		return false;
+	}
+}
+
 export async function runAgentDesktop(
 	options: RunAgentDesktopOptions,
 ): Promise<AgentDesktopRunResult> {
@@ -615,7 +692,8 @@ export async function runAgentDesktop(
 		normalizeOptionalString(process.env.AGENT_DESKTOP_BIN);
 	const bundled = explicitBinary === undefined ? resolveBundledAgentDesktop() : undefined;
 	const binary = explicitBinary ?? bundled?.binary ?? "agent-desktop";
-	const cwd = path.resolve(normalizeOptionalCwd(options.cwd) ?? process.cwd());
+	const normalizedCwd = normalizeOptionalCwd(options.cwd);
+	const cwd = path.resolve(normalizedCwd ?? ".");
 	const headed = Boolean(options.headed);
 	const cleanedArgv = normalizeArgv(options.argv);
 	const parsed = cleanedArgv.length > 0 ? parseAgentDesktopArgv(cleanedArgv) : undefined;
@@ -1107,7 +1185,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 
 		const closed = [...sessionsToClose];
 		if (closed.length > 0) {
-			const runCwd = targetCtx?.cwd ?? process.cwd();
+			const runCwd = targetCtx?.cwd ?? lastCtx?.cwd ?? os.tmpdir();
 			await Promise.all(
 				closed.map((s) =>
 					runAgentDesktop({
@@ -1166,6 +1244,31 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 			const parsed = parseAgentDesktopArgv(cleanedArgv);
 			const targetSession =
 				parsed.explicitSession ?? normalizeOptionalString(params.session) ?? piKey;
+
+			// RFC-005 full-surface Human Input Lease check (both headed: true AND headed: false, observation AND mutation).
+			if (await isHumanDesktopLeaseActive()) {
+				return {
+					content: [{ type: "text", text: HUMAN_TAKEOVER_PAUSED_MESSAGE }],
+					details: {
+						ok: false,
+						status: "paused" as const,
+						exitCode: null,
+						signal: null,
+						stdout: "",
+						stderr: "",
+						stdoutTruncated: false,
+						stderrTruncated: false,
+						binary: "agent-desktop",
+						cwd: ctx.cwd,
+						argv: cleanedArgv,
+						session: targetSession,
+						headed: Boolean(params.headed),
+						subcommand: parsed.subcommand,
+						message: HUMAN_TAKEOVER_PAUSED_MESSAGE,
+					},
+				};
+			}
+
 			const normalizedCwd = normalizeOptionalCwd(params.cwd);
 			const targetCwd = normalizedCwd ? path.resolve(ctx.cwd, normalizedCwd) : ctx.cwd;
 			const normalizedStdin = normalizeOptionalStdin(params.stdin);

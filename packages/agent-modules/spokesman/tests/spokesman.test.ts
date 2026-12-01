@@ -8,20 +8,14 @@ import {
 	type FauxResponseFactory,
 } from "@earendil-works/pi-ai/providers/faux";
 import type {
-	CustomEntry,
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionUIContext,
 	SessionManager,
-	Theme,
 } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
 import {
 	buildSpokesmanPrompt,
-	createSpokesmanEntryRenderer,
 	evaluateProseForSpokesman,
-	formatSpokesmanSeparator,
-	hasNerdFonts,
 	HIDDEN_ORIGINAL_MARKER,
 	isMainModelEnabled,
 	isSameAsMainModel,
@@ -63,15 +57,6 @@ const capture = (messages: Parameters<typeof getCurrentSystemPrompt>[0]): Captur
 		conversation: copy.filter((message) => message.role !== "system"),
 	};
 };
-
-const plainTheme = {
-	fg: (_token: string, text: string) => text,
-	bg: (_token: string, text: string) => text,
-	bold: (text: string) => text,
-	italic: (text: string) => text,
-	underline: (text: string) => text,
-	strikethrough: (text: string) => text,
-} as unknown as Theme;
 
 describe("filter.ts unit tests", () => {
 	it("stripNonProse removes fenced code blocks, inline code, URLs, file paths, and markdown tables while keeping prose", () => {
@@ -297,106 +282,6 @@ describe("summarizeToolArgs", () => {
 		expect(summarizeToolArgs("grep", { pattern: "   ", path: "src/index.ts" })).toBe(
 			"src/index.ts",
 		);
-	});
-});
-
-describe("ui.ts unit tests", () => {
-	afterEach(() => {
-		vi.unstubAllEnvs();
-	});
-
-	it("formatSpokesmanSeparator includes spokesman model name, respects width bounds, and toggles Nerd Font icon", () => {
-		vi.stubEnv("STATUSLINE_NERD_FONTS", "1");
-		expect(hasNerdFonts()).toBe(true);
-		const withIcon = formatSpokesmanSeparator(plainTheme, "gpt-5.4", hasNerdFonts(), 60);
-		expect(withIcon).toContain("\u{F05CB} Spokesman");
-		expect(withIcon).toContain("gpt-5.4");
-		expect(visibleWidth(withIcon)).toBeLessThanOrEqual(60);
-
-		vi.stubEnv("STATUSLINE_NERD_FONTS", "0");
-		expect(hasNerdFonts()).toBe(false);
-		const withoutIcon = formatSpokesmanSeparator(plainTheme, "gpt-5.4", hasNerdFonts(), 60);
-		expect(withoutIcon).not.toContain("\u{F05CB}");
-		expect(withoutIcon).toContain("Spokesman · gpt-5.4");
-		expect(visibleWidth(withoutIcon)).toBeLessThanOrEqual(60);
-
-		for (const width of [12, 24, 40, 72, 120]) {
-			const line = formatSpokesmanSeparator(plainTheme, "gpt-5.4", false, width);
-			expect(visibleWidth(line)).toBeLessThanOrEqual(width);
-		}
-	});
-
-	it("createSpokesmanEntryRenderer folds original response by default, toggles on mouse click, and respects options.expanded", () => {
-		vi.stubEnv("STATUSLINE_NERD_FONTS", "0");
-		const renderer = createSpokesmanEntryRenderer(1);
-		const entry: CustomEntry<SpokesmanRewriteData> = {
-			type: "custom",
-			id: "entry-rewrite-1",
-			parentId: null,
-			timestamp: new Date().toISOString(),
-			customType: SPOKESMAN_REWRITE_ENTRY,
-			data: {
-				targetEntryId: "msg-1",
-				originalText: "Cryptic original body from sol model.",
-				rewrittenText: "Clear rewritten explanation from spokesman.",
-				originalModel: "gpt-6-sol",
-				spokesmanModel: "gpt-5.4",
-				spokesmanProvider: "faux",
-				mode: "auto",
-				signals: ["noun-stacks"],
-				timestamp: Date.now(),
-			},
-		};
-
-		const component = renderer(entry, { expanded: false } as never, plainTheme)!;
-		expect(component).toBeDefined();
-
-		const collapsedText = component.render(80).join("\n");
-		expect(collapsedText).toContain("▸ Original response (gpt-6-sol)...");
-		expect(collapsedText).toContain("Spokesman · gpt-5.4");
-		expect(collapsedText).toContain("Clear rewritten explanation from spokesman.");
-		expect(collapsedText).not.toContain("Cryptic original body from sol model.");
-
-		// Click the fold line (y: 0) to expand
-		const clickEvent = {
-			type: "click" as const,
-			button: "left" as const,
-			x: 2,
-			y: 0,
-			screenX: 2,
-			screenY: 0,
-			width: 80,
-			height: 1,
-			shift: false,
-			alt: false,
-			ctrl: false,
-		};
-		const expandResult = component.handleMouse!(clickEvent);
-		expect(expandResult?.handled).toBe(true);
-
-		const expandedText = component.render(80).join("\n");
-		expect(expandedText).toContain("▾ Original response (gpt-6-sol):");
-		expect(expandedText).toContain("Cryptic original body from sol model.");
-		expect(expandedText).toContain("Spokesman · gpt-5.4");
-		expect(expandedText).toContain("Clear rewritten explanation from spokesman.");
-
-		// Click again to collapse back
-		const collapseResult = component.handleMouse!(clickEvent);
-		expect(collapseResult?.handled).toBe(true);
-
-		const recollapsedText = component.render(80).join("\n");
-		expect(recollapsedText).toContain("▸ Original response (gpt-6-sol)...");
-		expect(recollapsedText).not.toContain("Cryptic original body from sol model.");
-
-		// Passing options.expanded = true expands by default
-		const preExpanded = renderer(
-			{ ...entry, id: "entry-rewrite-2" },
-			{ expanded: true } as never,
-			plainTheme,
-		)!;
-		const preExpandedText = preExpanded.render(80).join("\n");
-		expect(preExpandedText).toContain("▾ Original response (gpt-6-sol):");
-		expect(preExpandedText).toContain("Cryptic original body from sol model.");
 	});
 });
 

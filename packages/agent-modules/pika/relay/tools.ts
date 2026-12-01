@@ -1,8 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, roomLine, roomMessageLine, type SentFrame, sessionLine } from "./protocol.ts";
-import { resultLine, sendCall, sentSummary } from "./render.ts";
+import { type OnlineSession, type RelayRoom, type RelayRoomDetail, roomLine, roomMessageLine, type SentFrame, sessionLine } from "./protocol.ts";
 import { guard, type RelayState, roomKey, SENT_SHOWN, type SendFn, statusLines } from "./state.ts";
 
 const TOOLS = ["relay_list", "relay_send", "relay_status", "relay_room"] as const;
@@ -87,9 +85,6 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				}, signal);
 				return { content: [{ type: "text", text: `${text} ${ANSWER_HINT}` }], details: answer };
 			},
-			renderCall: (args, theme, context) => sendCall(args, theme, context.expanded),
-			renderResult: (result, { expanded }, theme, context) =>
-				resultLine(result, expanded, context.isError, theme, () => sentSummary(result.details as Partial<Extract<SentFrame, { id: string }>> | undefined, theme)),
 		});
 		pi.registerTool({
 			name: "relay_status", label: "Relay Status",
@@ -161,19 +156,6 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				}, signal);
 				return { content: [{ type: "text", text: `${text} ${ANSWER_HINT}` }], details: { sent: answer } as RoomToolDetails };
 			},
-			renderCall: (args, theme, context) => {
-				if (args.action === "send") return sendCall({ ...args, room: args.room || "?" }, theme, context.expanded);
-				const room = headerField(args.room).replace(/^#/, "");
-				return new Text(`${theme.fg("accent", "✉ relay room")} ${headerField(args.action)}${room ? ` ${theme.bold(`#${room}`)}` : ""}`, 0, 0);
-			},
-			renderResult: (result, { expanded }, theme, context) => resultLine(result, expanded, context.isError, theme, () => {
-				const details = result.details as { detail?: Partial<RelayRoomDetail>; sent?: Extract<SentFrame, { id: string }> } | undefined;
-				if (context.args.action === "send") return sentSummary(details?.sent, theme);
-				const messages = details?.detail?.messages;
-				if (context.args.action !== "history" || !Array.isArray(messages)) return undefined;
-				const room = headerField(details?.detail?.room?.name) || headerField(context.args.room).replace(/^#/, "");
-				return `${theme.fg("accent", `#${room}`)} · ${messages.length} message${messages.length === 1 ? "" : "s"}`;
-			}),
 		});
 	}
 

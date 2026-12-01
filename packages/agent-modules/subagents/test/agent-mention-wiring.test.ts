@@ -293,46 +293,16 @@ describe("stacking the suggestion provider on pi's", () => {
       },
     });
 
-  it("registers exactly once, however often session_start fires", async () => {
-    // pi appends wrappers to a list it never prunes, so a second registration
-    // would layer a duplicate provider on top of the first.
+  it("does not register a TUI autocomplete provider in headless mode", async () => {
     const { lifecycle } = boot();
-    const first = uiCtx("tui");
-    const second = uiCtx("tui");
-
-    await lifecycle.get("session_start")({ type: "session_start" }, first);
-    await lifecycle.get("session_start")({ type: "session_start" }, second);
-
-    expect(first.ui.addAutocompleteProvider).toHaveBeenCalledTimes(1);
-    expect(second.ui.addAutocompleteProvider).not.toHaveBeenCalled();
-
-  });
-
-  it("stays out of non-TUI modes, which have no editor to complete into", async () => {
-    const { lifecycle } = boot();
+    const tui = uiCtx("tui");
     const rpc = uiCtx("rpc");
 
+    await lifecycle.get("session_start")({ type: "session_start" }, tui);
     await lifecycle.get("session_start")({ type: "session_start" }, rpc);
 
+    expect(tui.ui.addAutocompleteProvider).not.toHaveBeenCalled();
     expect(rpc.ui.addAutocompleteProvider).not.toHaveBeenCalled();
-
-  });
-
-  it("hands pi a provider that answers a live handle", async () => {
-    const { tools, lifecycle } = boot();
-    heldRun(fakeSession());
-    const tui = uiCtx("tui");
-
-    await lifecycle.get("session_start")({ type: "session_start" }, tui);
-    await spawnBackground(tools);
-    await flush();
-
-    const factory = vi.mocked(tui.ui.addAutocompleteProvider).mock.calls[0][0] as any;
-    const provider = factory({ getSuggestions: vi.fn().mockResolvedValue(null), applyCompletion: vi.fn() });
-    const result = await provider.getSuggestions(["@rec"], 0, 4, { signal: new AbortController().signal });
-
-    expect(result.items.map((i: any) => i.value)).toEqual(["@recon"]);
-
   });
 });
 
@@ -942,30 +912,6 @@ describe("input that is not a mention", () => {
 
     expect(await send(lifecycle, "@recon anything else?")).toEqual({ action: "continue" });
     expect(resumeAgent).not.toHaveBeenCalled();
-
-  });
-
-  it("the suggestion popup goes quiet too, so @ means only 'attach a file'", async () => {
-    const { tools, lifecycle } = boot({ agentMentions: false });
-    heldRun(fakeSession());
-    const tui = ctx({
-      mode: "tui",
-      hasUI: true,
-      ui: {
-        setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(),
-        onTerminalInput: vi.fn(() => vi.fn()), addAutocompleteProvider: vi.fn(),
-      },
-    });
-
-    await lifecycle.get("session_start")({ type: "session_start" }, tui);
-    await spawnBackground(tools);
-    await flush();
-
-    const factory = vi.mocked(tui.ui.addAutocompleteProvider).mock.calls[0][0] as any;
-    const files = { items: [{ value: "@src/x.ts", label: "src/x.ts" }], prefix: "@re" };
-    const provider = factory({ getSuggestions: vi.fn().mockResolvedValue(files), applyCompletion: vi.fn() });
-
-    expect(await provider.getSuggestions(["@rec"], 0, 4, { signal: new AbortController().signal })).toBe(files);
 
   });
 });

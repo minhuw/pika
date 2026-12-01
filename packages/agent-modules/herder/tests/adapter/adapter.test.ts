@@ -188,53 +188,55 @@ describe("herder_run", () => {
 		await expect(h.tool("herder_run", { action: "approve_goal" })).rejects.toThrow(/frozen/);
 	});
 
-	it("tells a dismissed TUI approval dialog from a deliberate no", async () => {
+	it("tells a dismissed structured approval dialog from a deliberate no", async () => {
 		const { h, run } = await started();
 		writeFileSync(run.paths.goal, VALID_GOAL);
-		const keys: string[] = [];
-		const keybindings = { matches: (data: string, binding: string) => (binding === "tui.select.cancel" && data === "\x1b") || (binding === "tui.select.confirm" && data === "\r") };
-		Object.assign(h.ctx, { mode: "tui" });
-		Object.assign(h.ctx.ui, { custom: vi.fn((factory: (...args: unknown[]) => { handleInput(data: string): void }) => new Promise((resolve) => {
-			factory({ requestRender() {}, terminal: { rows: 24 } }, { fg: (_color: string, text: string) => text, bold: (text: string) => text }, keybindings, resolve).handleInput(keys.shift()!);
-		})) });
-		keys.push("\x1b", "n", "y");
-		const dismissed = await h.tool("herder_run", { action: "approve_goal" });
-		expect(dismissed.details).toEqual({ approved: false, dismissed: true });
-		expect(dismissed.content[0].text).toMatch(/closed without an answer.*Do not revise it/);
-		const declined = await h.tool("herder_run", { action: "approve_goal" });
-		expect(declined.details).toEqual({ approved: false });
-		expect(declined.content[0].text).toMatch(/did not approve/);
-		expect(run.journal.read().filter((event) => event.t === "goal.approved")).toHaveLength(0);
-		await expect(h.tool("herder_run", { action: "approve_goal" })).resolves.toMatchObject({ details: { approved: true } });
-		expect(h.confirm).not.toHaveBeenCalled();
+		const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
+		const responses: unknown[] = [undefined, { decision: "reject" }, { decision: "approve" }];
+		(globalThis as Record<PropertyKey, unknown>)[STRUCTURED_UI_KEY] = {
+			request: vi.fn(async () => responses.shift()),
+		};
+		try {
+			const dismissed = await h.tool("herder_run", { action: "approve_goal" });
+			expect(dismissed.details).toEqual({ approved: false, dismissed: true });
+			expect(dismissed.content[0].text).toMatch(/closed without an answer.*Do not revise it/);
+			const declined = await h.tool("herder_run", { action: "approve_goal" });
+			expect(declined.details).toEqual({ approved: false });
+			expect(declined.content[0].text).toMatch(/did not approve/);
+			expect(run.journal.read().filter((event) => event.t === "goal.approved")).toHaveLength(0);
+			await expect(h.tool("herder_run", { action: "approve_goal" })).resolves.toMatchObject({ details: { approved: true } });
+			expect(h.confirm).not.toHaveBeenCalled();
+		} finally {
+			delete (globalThis as Record<PropertyKey, unknown>)[STRUCTURED_UI_KEY];
+		}
 	});
 
-	it("propagates a rejection note from the TUI goal review dialog", async () => {
+	it("propagates a rejection note from the structured goal review dialog", async () => {
 		const { h, run } = await started();
 		writeFileSync(run.paths.goal, VALID_GOAL);
-		const keys = ["e", "e", "a"];
-		const inputs: Array<string | undefined> = ["  Add a typecheck row to Checks  ", "   "];
-		const keybindings = { matches: (data: string, binding: string) => (binding === "tui.select.cancel" && data === "\x1b") || (binding === "tui.select.confirm" && data === "\r") };
-		const input = vi.fn(async () => inputs.shift());
-		Object.assign(h.ctx, { mode: "tui" });
-		Object.assign(h.ctx.ui, {
-			input,
-			custom: vi.fn((factory: (...args: unknown[]) => { handleInput(data: string): void }) => new Promise((resolve) => {
-				factory({ requestRender() {}, terminal: { rows: 24 } }, { fg: (_color: string, text: string) => text, bold: (text: string) => text }, keybindings, resolve).handleInput(keys.shift()!);
-			})),
-		});
+		const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
+		const responses: unknown[] = [
+			{ decision: "reject", note: "  Add a typecheck row to Checks  " },
+			{ decision: "reject", note: "   " },
+			{ decision: "approve" },
+		];
+		(globalThis as Record<PropertyKey, unknown>)[STRUCTURED_UI_KEY] = {
+			request: vi.fn(async () => responses.shift()),
+		};
+		try {
+			const withNote = await h.tool("herder_run", { action: "approve_goal" });
+			expect(withNote.details).toEqual({ approved: false, note: "Add a typecheck row to Checks" });
+			expect(withNote.content[0].text).toBe("The user did not approve the goal: Add a typecheck row to Checks. Revise goal.md accordingly and call approve_goal again.");
 
-		const withNote = await h.tool("herder_run", { action: "approve_goal" });
-		expect(withNote.details).toEqual({ approved: false, note: "Add a typecheck row to Checks" });
-		expect(withNote.content[0].text).toBe("The user did not approve the goal: Add a typecheck row to Checks. Revise goal.md accordingly and call approve_goal again.");
-		expect(input).toHaveBeenCalledWith("What should change in goal.md?", "a note for the agent", expect.objectContaining({ signal: expect.anything() }));
+			const blankNote = await h.tool("herder_run", { action: "approve_goal" });
+			expect(blankNote.details).toEqual({ approved: false });
+			expect(blankNote.content[0].text).toBe("The user did not approve the goal. Ask what to change, revise goal.md, and call approve_goal again.");
+			expect(run.journal.read().filter((event) => event.t === "goal.approved")).toHaveLength(0);
 
-		const blankNote = await h.tool("herder_run", { action: "approve_goal" });
-		expect(blankNote.details).toEqual({ approved: false });
-		expect(blankNote.content[0].text).toBe("The user did not approve the goal. Ask what to change, revise goal.md, and call approve_goal again.");
-		expect(run.journal.read().filter((event) => event.t === "goal.approved")).toHaveLength(0);
-
-		await expect(h.tool("herder_run", { action: "approve_goal" })).resolves.toMatchObject({ details: { approved: true } });
+			await expect(h.tool("herder_run", { action: "approve_goal" })).resolves.toMatchObject({ details: { approved: true } });
+		} finally {
+			delete (globalThis as Record<PropertyKey, unknown>)[STRUCTURED_UI_KEY];
+		}
 	});
 
 	it("refuses approval non-interactively", async () => {
@@ -265,32 +267,34 @@ describe("herder_run", () => {
 		const { h, run, runId } = await approved();
 		await h.tool("herder_workflow", { mode: "run", script: "return 1" });
 		writeFileSync(run.paths.goal, `${VALID_GOAL}\nchanged\n`);
-		const keys: string[] = [];
-		const keybindings = { matches: (data: string, binding: string) => (binding === "tui.select.cancel" && data === "\x1b") || (binding === "tui.select.confirm" && data === "\r") };
-		Object.assign(h.ctx, { mode: "tui" });
-		Object.assign(h.ctx.ui, { custom: vi.fn((factory: (...args: unknown[]) => { handleInput(data: string): void }) => new Promise((resolve) => {
-			factory({ requestRender() {}, terminal: { rows: 24 } }, { fg: (_color: string, text: string) => text, bold: (text: string) => text }, keybindings, resolve).handleInput(keys.shift()!);
-		})) });
-		keys.push("\x1b", "n", "y");
-		const dismissed = await h.tool("herder_run", { action: "abort" });
-		expect(dismissed.details).toEqual({ runId, aborted: false, dismissed: true });
-		expect(dismissed.content[0].text).toMatch(/closed without an answer.*still active/);
-		const declined = await h.tool("herder_run", { action: "abort" });
-		expect(declined.details).toEqual({ runId, aborted: false });
-		expect(declined.content[0].text).toMatch(/did not abort.*still active/);
-		expect(run.state().status).toBe("approved");
-		expect(readLock(run.paths.lock)).not.toBeNull();
-		const runtime = h.runtime();
-		const aborted = await h.tool("herder_run", { action: "abort" });
-		expect(aborted.details).toEqual({ runId, aborted: true });
-		expect(aborted.content[0].text).toBe(`Abandoned Herder run ${runId}.`);
-		expect(runtime.launches[0]!.stopped).toBe("run aborted");
-		expect(runtime.calls.at(-1)).toEqual(["abandon", "aborted by the user"]);
-		expect(run.state().status).toBe("abandoned");
-		expect(readLock(run.paths.lock)).toBeNull();
-		expect(h.statuses.has(STATUS_KEY)).toBe(false);
-		await expect(h.tool("herder_run", { action: "abort" })).rejects.toThrow(/No active Herder run/);
-		await expect(h.tool("herder_run", { action: "abort", runId })).rejects.toThrow(/abandoned/);
+		const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
+		const responses: unknown[] = [undefined, { decision: "reject" }, { decision: "approve" }];
+		(globalThis as Record<PropertyKey, unknown>)[STRUCTURED_UI_KEY] = {
+			request: vi.fn(async () => responses.shift()),
+		};
+		try {
+			const dismissed = await h.tool("herder_run", { action: "abort" });
+			expect(dismissed.details).toEqual({ runId, aborted: false, dismissed: true });
+			expect(dismissed.content[0].text).toMatch(/closed without an answer.*still active/);
+			const declined = await h.tool("herder_run", { action: "abort" });
+			expect(declined.details).toEqual({ runId, aborted: false });
+			expect(declined.content[0].text).toMatch(/did not abort.*still active/);
+			expect(run.state().status).toBe("approved");
+			expect(readLock(run.paths.lock)).not.toBeNull();
+			const runtime = h.runtime();
+			const aborted = await h.tool("herder_run", { action: "abort" });
+			expect(aborted.details).toEqual({ runId, aborted: true });
+			expect(aborted.content[0].text).toBe(`Abandoned Herder run ${runId}.`);
+			expect(runtime.launches[0]!.stopped).toBe("run aborted");
+			expect(runtime.calls.at(-1)).toEqual(["abandon", "aborted by the user"]);
+			expect(run.state().status).toBe("abandoned");
+			expect(readLock(run.paths.lock)).toBeNull();
+			expect(h.statuses.has(STATUS_KEY)).toBe(false);
+			await expect(h.tool("herder_run", { action: "abort" })).rejects.toThrow(/No active Herder run/);
+			await expect(h.tool("herder_run", { action: "abort", runId })).rejects.toThrow(/abandoned/);
+		} finally {
+			delete (globalThis as Record<PropertyKey, unknown>)[STRUCTURED_UI_KEY];
+		}
 	});
 });
 

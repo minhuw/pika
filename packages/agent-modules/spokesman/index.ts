@@ -17,17 +17,33 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import {
 	buildSpokesmanPrompt,
 	evaluateProseForSpokesman,
 	type SpokesmanMode,
 	type TurnWorkItem,
 } from "./filter.ts";
-import {
-	createSpokesmanEntryRenderer,
-	type SpokesmanRewriteData,
-} from "./ui.ts";
+
+export interface SpokesmanRewriteData {
+	targetEntryId?: string;
+	originalText: string;
+	rewrittenText: string;
+	originalModel: string;
+	spokesmanModel: string;
+	spokesmanProvider: string;
+	mode: SpokesmanMode;
+	signals: string[];
+	usage?: Usage;
+	provider?: string;
+	durationMs?: number;
+	timestamp: number;
+}
+
+interface AutocompleteItem {
+	value: string;
+	label: string;
+	description?: string;
+}
 
 export const SPOKESMAN_STATE_ENTRY = "spokesman";
 export const SPOKESMAN_REWRITE_ENTRY = "spokesman-rewrite";
@@ -39,12 +55,6 @@ export {
 	stripNonProse,
 	type TurnWorkItem,
 } from "./filter.ts";
-export {
-	createSpokesmanEntryRenderer,
-	formatSpokesmanSeparator,
-	hasNerdFonts,
-	type SpokesmanRewriteData,
-} from "./ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 const RESERVED_SUBCOMMANDS = new Set([
@@ -775,11 +785,6 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 		const mode = effectiveMode(state, configured);
 		setStatus(ctx, formatStatusLabel(active, mode, configured.mainModels, ctx));
 	}
-
-	pi.registerEntryRenderer(
-		SPOKESMAN_REWRITE_ENTRY,
-		createSpokesmanEntryRenderer(1, (entryId) => supersededRewriteEntryIds.has(entryId)),
-	);
 
 	pi.registerMarkdownTransformer((markdown, context) => {
 		if (context.messageType === "assistant") {

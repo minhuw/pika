@@ -1,7 +1,8 @@
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, Key, type KeybindingsManager, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import type { StandingApproval } from "./standing.ts";
+
+export const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
 
 const optional = (description: string) => Type.Optional(Type.String({ description }));
 const FindingSchema = Type.Object({
@@ -22,14 +23,30 @@ export const PickParameters = Type.Object({
 });
 export type Finding = Static<typeof FindingSchema>;
 /** `via: "standing"`: the user's standing authorization (self-driving mode) took the recommended set without asking. */
-interface PickDetails { selected: string[]; note?: string; cancelled: boolean; via: "picker" | "editor" | "standing"; grant?: string }
-/** Picker state shared across the picker instances of one interaction (each note edit reopens the picker). */
+export interface PickDetails { selected: string[]; note?: string; cancelled: boolean; via: "picker" | "editor" | "standing"; grant?: string }
+/** Picker state shared across interactions. */
 export interface PickState { title: string; findings: readonly Finding[]; selected: Set<string>; note?: string; cursor: number; offset: number }
 export type PickerAction = "confirm" | "cancel" | "note";
 
+export interface FindingsPickerPayload {
+	title: string;
+	findings: readonly Finding[];
+	recommendedIds: string[];
+}
+
+type StructuredUiRequestFn = (
+	kind: string,
+	payload: unknown,
+	options?: { signal?: AbortSignal },
+) => Promise<unknown>;
+
+type StructuredUiBridge =
+	| StructuredUiRequestFn
+	| {
+			request: StructuredUiRequestFn;
+	  };
+
 export const VISIBLE_ROWS = 12;
-const DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
-const HINTS = "↑↓ move · space/1-9 toggle · a all · n none · r recommended · e note · enter confirm · esc cancel";
 
 export function validateFindings(findings: readonly Finding[]): void {
 	const ids = new Set<string>();
@@ -83,103 +100,6 @@ export const initialState = (title: string, findings: readonly Finding[]): PickS
 const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 const needs = (finding: Finding) => finding.dependsOn?.length ? ` (needs ${finding.dependsOn.map(flat).join(", ")})` : "";
 const meta = (finding: Finding) => [finding.kind, finding.effort, finding.risk, finding.confidence].map((cell) => cell && flat(cell));
-const pad = (text: string, width: number) => text + " ".repeat(Math.max(0, width - visibleWidth(text)));
-
-/** Left and right on one line when both fit, otherwise each on its own line. */
-function spread(left: string, right: string, width: number): string[] {
-	const gap = width - visibleWidth(left) - visibleWidth(right) - 2;
-	return gap >= 1 ? [` ${left}${" ".repeat(gap)}${right} `] : [` ${left}`, ` ${right}`];
-}
-
-/** `text` wrapped after `prefix`, continuation lines indented under it. */
-function wrapAfter(prefix: string, text: string, width: number): string[] {
-	const indent = visibleWidth(prefix);
-	if (indent >= width / 2) return wrapTextWithAnsi(prefix + text, width);
-	return wrapTextWithAnsi(text, width - indent).map((line, index) => (index ? " ".repeat(indent) : prefix) + line);
-}
-
-export class FindingsPicker implements Component {
-	private cache: { width: number; lines: string[] } | undefined;
-	private message = "";
-	constructor(
-		private readonly state: PickState,
-		private readonly tui: { requestRender(): void },
-		private readonly theme: Theme,
-		private readonly keybindings: Pick<KeybindingsManager, "matches">,
-		private readonly done: (action: PickerAction) => void,
-	) {}
-
-	handleInput(data: string): void {
-		const { state, keybindings } = this;
-		const count = state.findings.length;
-		const digit = DIGITS.find((key) => matchesKey(data, key));
-		this.message = "";
-		if (keybindings.matches(data, "tui.select.confirm")) return this.done("confirm");
-		if (keybindings.matches(data, "tui.select.cancel")) return this.done("cancel");
-		if (matchesKey(data, "e")) return this.done("note");
-		if (keybindings.matches(data, "tui.select.up")) state.cursor = (state.cursor - 1 + count) % count;
-		else if (keybindings.matches(data, "tui.select.down")) state.cursor = (state.cursor + 1) % count;
-		else if (matchesKey(data, Key.space)) this.toggle(state.cursor);
-		else if (digit && Number(digit) <= count) this.toggle((state.cursor = Number(digit) - 1));
-		else if (matchesKey(data, "a")) state.selected = new Set(state.findings.map((finding) => finding.id));
-		else if (matchesKey(data, "n")) state.selected = new Set();
-		else if (matchesKey(data, "r")) state.selected = recommendedSet(state.findings);
-		else return;
-		this.invalidate();
-		this.tui.requestRender();
-	}
-
-	private toggle(index: number): void {
-		const { selected, added, removed } = toggle(this.state.findings, this.state.selected, this.state.findings[index]!.id);
-		this.state.selected = selected;
-		this.message = [added.length ? `also selected ${added.map((id) => `#${id}`).join(", ")}` : "", removed.length ? `also cleared ${removed.map((id) => `#${id}`).join(", ")}` : ""].filter(Boolean).join("; ");
-	}
-
-	invalidate(): void { this.cache = undefined; }
-
-	render(width: number): string[] {
-		if (this.cache?.width === width) return this.cache.lines;
-		const w = Math.max(1, width);
-		const { state, theme } = this;
-		const { findings } = state;
-		const rule = theme.fg("borderMuted", "─".repeat(w));
-		const lines = [
-			...spread(theme.fg("accent", theme.bold(flat(state.title))), theme.fg("muted", `${findings.length} findings · ${state.selected.size} selected`), w),
-			rule,
-		];
-		// Keep the highlighted row inside the visible window.
-		const rows = Math.min(VISIBLE_ROWS, findings.length);
-		state.offset = Math.min(Math.max(state.offset, state.cursor - rows + 1), state.cursor, findings.length - rows);
-		const columns = [0, 1, 2, 3].map((column) => Math.max(0, ...findings.map((finding) => visibleWidth(meta(finding)[column] ?? ""))));
-		const metaWidth = columns.filter(Boolean).reduce((sum, column) => sum + column + 2, 0);
-		const idWidth = Math.max(...findings.map((finding) => visibleWidth(flat(finding.id))));
-		const lead = 7 + idWidth + 2;
-		const showMeta = metaWidth > 0 && w - lead - metaWidth >= 16;
-		const titleWidth = Math.max(1, w - lead - (showMeta ? metaWidth : 0));
-		for (const [index, finding] of findings.entries()) {
-			if (index < state.offset || index >= state.offset + rows) continue;
-			const current = index === state.cursor;
-			const checked = state.selected.has(finding.id);
-			const color = current ? "accent" : "text";
-			const box = checked ? theme.fg("success", "[x]") : theme.fg("dim", "[ ]");
-			const title = pad(truncateToWidth(flat(finding.title) + needs(finding), titleWidth, "…"), titleWidth);
-			const cells = showMeta ? meta(finding).map((cell, column) => columns[column] ? `  ${pad(cell ?? "", columns[column]!)}` : "").join("") : "";
-			lines.push(truncateToWidth(`${theme.fg("accent", current ? " ▸ " : "   ")}${box} ${theme.fg(color, `${pad(flat(finding.id), idWidth)}  ${title}`)}${theme.fg("muted", cells)}`, w));
-		}
-		if (findings.length > rows) lines.push(theme.fg("dim", `   ${state.cursor + 1}/${findings.length}`));
-		if (this.message) lines.push(...wrapAfter("   ", theme.fg("dim", this.message), w));
-		const current = findings[state.cursor]!;
-		const id = flat(current.id);
-		// wrapTextWithAnsi splits embedded newlines, so multi-line summaries, evidence, and notes stay line-safe.
-		lines.push(rule, ...wrapAfter(` ${theme.fg("accent", `#${id}`)}  `, current.summary, w));
-		if (current.evidence) lines.push(...wrapAfter(" ".repeat(visibleWidth(` #${id}  `)), theme.fg("dim", current.evidence), w));
-		if (state.note) lines.push(...wrapAfter(` ${theme.fg("muted", "note:")} `, state.note, w));
-		lines.push(rule, ...wrapAfter(" ", theme.fg("dim", HINTS), w));
-		const fitted = lines.map((line) => truncateToWidth(line, w));
-		this.cache = { width, lines: fitted };
-		return fitted;
-	}
-}
 
 export function renderChecklist(title: string, findings: readonly Finding[], selected: ReadonlySet<string>, note?: string): string {
 	const row = (finding: Finding) => {
@@ -225,27 +145,56 @@ function unlessAborted<T>(promise: Promise<T | undefined>, signal: AbortSignal |
 	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
 }
 
-async function pickInTui(ctx: ExtensionContext, title: string, findings: readonly Finding[], signal: AbortSignal | undefined): Promise<PickDetails> {
+function getStructuredUiRequest(): StructuredUiRequestFn | undefined {
+	const raw = (globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] as StructuredUiBridge | undefined;
+	if (typeof raw === "function") return raw;
+	if (raw && typeof raw === "object" && typeof raw.request === "function") {
+		return raw.request.bind(raw);
+	}
+	return undefined;
+}
+
+function normalizeStructuredPickResponse(raw: unknown, findings: readonly Finding[]): PickDetails {
 	const cancelled: PickDetails = { selected: [], cancelled: true, via: "picker" };
-	const state = initialState(title, findings);
-	for (;;) {
-		if (signal?.aborted) return cancelled;
-		let onAbort: (() => void) | undefined;
-		// A fresh component per interaction; the shared state carries the selection across note edits.
-		const action = await ctx.ui.custom<PickerAction>((tui, theme, keybindings, done) => {
-			onAbort = () => done("cancel");
-			if (signal?.aborted) onAbort();
-			else signal?.addEventListener("abort", onAbort, { once: true });
-			return new FindingsPicker(state, tui, theme, keybindings, done);
-		}).finally(() => { if (onAbort) signal?.removeEventListener("abort", onAbort); });
-		if (signal?.aborted) return cancelled;
-		if (action === "note") {
-			const note = await unlessAborted(ctx.ui.editor("Note for the selected findings", state.note ?? ""), signal);
-			if (note !== undefined) state.note = note.trim() || undefined;
-			continue;
+	if (!raw || typeof raw !== "object") return cancelled;
+	const record = raw as { cancelled?: unknown; selected?: unknown; selectedIds?: unknown; note?: unknown };
+	if (record.cancelled === true) return cancelled;
+	const rawSelected = Array.isArray(record.selected)
+		? record.selected
+		: Array.isArray(record.selectedIds)
+			? record.selectedIds
+			: undefined;
+	if (!rawSelected) return cancelled;
+	const known = new Set(findings.map((finding) => finding.id));
+	const selected = new Set<string>();
+	for (const id of rawSelected) {
+		if (typeof id === "string" && known.has(id)) {
+			for (const dep of closure(findings, id, "needs")) selected.add(dep);
 		}
-		if (action !== "confirm") return cancelled;
-		return { selected: ordered(findings, state.selected), ...(state.note ? { note: state.note } : {}), cancelled: false, via: "picker" };
+	}
+	const note = typeof record.note === "string" && record.note.trim() ? record.note.trim() : undefined;
+	return { selected: ordered(findings, selected), ...(note ? { note } : {}), cancelled: false, via: "picker" };
+}
+
+async function pickViaStructuredUi(
+	request: StructuredUiRequestFn,
+	title: string,
+	findings: readonly Finding[],
+	signal: AbortSignal | undefined,
+): Promise<PickDetails> {
+	const cancelled: PickDetails = { selected: [], cancelled: true, via: "picker" };
+	if (signal?.aborted) return cancelled;
+	const payload: FindingsPickerPayload = {
+		title,
+		findings,
+		recommendedIds: ordered(findings, recommendedSet(findings)),
+	};
+	try {
+		const response = await request("findings_picker", payload, { signal });
+		if (signal?.aborted) return cancelled;
+		return normalizeStructuredPickResponse(response, findings);
+	} catch {
+		return cancelled;
 	}
 }
 
@@ -265,20 +214,10 @@ export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionCo
 			validateFindings(params.findings);
 			const grant = standing(ctx);
 			if (grant) return pickResult(params.findings.length, { selected: ordered(params.findings, recommendedSet(params.findings)), cancelled: false, via: "standing", grant: grant.id });
-			if (ctx.mode === "tui") return pickResult(params.findings.length, await pickInTui(ctx, params.title, params.findings, signal));
+			const structuredRequest = getStructuredUiRequest();
+			if (structuredRequest) return pickResult(params.findings.length, await pickViaStructuredUi(structuredRequest, params.title, params.findings, signal));
 			if (ctx.hasUI) return pickResult(params.findings.length, await pickInEditor(ctx, params.title, params.findings, signal));
 			throw new Error("herder_pick_findings needs an interactive session; ask the user in chat which findings to resolve.");
-		},
-		renderCall(args, theme) {
-			const count = Array.isArray(args.findings) ? args.findings.length : 0;
-			return new Text(theme.fg("toolTitle", theme.bold("pick findings: ")) + theme.fg("muted", `${args.title ?? ""} (${count})`), 0, 0);
-		},
-		renderResult(result, _options, theme, context) {
-			const first = result.content[0];
-			const line = (first?.type === "text" ? first.text : "").split("\n")[0]!;
-			// Pi renders thrown errors here too, without details.
-			const color = context.isError ? "error" : (result.details as PickDetails | undefined)?.cancelled ? "warning" : "success";
-			return new Text(theme.fg(color, line), 0, 0);
 		},
 	});
 }

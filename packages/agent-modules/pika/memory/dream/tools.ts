@@ -1,12 +1,11 @@
 import { errorText } from "../../util.ts";
 import { randomUUID } from "node:crypto";
 import { type AgentToolResult, defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { recallReadTool, recallSearchTool } from "../../recall/index.ts";
 import { MemoryServerError } from "../client.ts";
 import { BODY_LIMIT, bodyTooLong, type Category, type FullAnswer, formatFull, formatNote, type Note, type ScopeKind, type Tier } from "../format.ts";
-import { failure, FORGET_NOTE_FIELDS, memoryReadTool, noteId, renderForgetCall, renderSaveCall, renderTextResult, SAVE_NOTE_FIELDS } from "../tools.ts";
+import { failure, FORGET_NOTE_FIELDS, memoryReadTool, noteId, SAVE_NOTE_FIELDS } from "../tools.ts";
 import { type Change, type CommitAnswer, type CommitBody, type DreamRun, MAX_CHANGES, MAX_SOURCES, type Source } from "./run.ts";
 import { outcomeUnknown, send } from "./server.ts";
 
@@ -72,12 +71,6 @@ function dreamSaveTool(run: DreamRun, options: { supportsTiers?: boolean } = {})
 			const text = `Staged change ${position} (${what}${tierTag}) in the ${params.scope} scope: ${oneLine(params.title)} — ${oneLine(params.hook)}, with ${plural(params.sources.length, "source")}. ${plural(run.staged.length, "change")} staged. ${UNSAVED}`;
 			return { content: [{ type: "text", text }], details: { position, staged: run.staged.length } };
 		},
-		renderCall(args, theme) {
-			return renderSaveCall("dream_save", args, theme);
-		},
-		renderResult(result, options, theme, context) {
-			return renderTextResult(result, options, theme, context, "staging");
-		},
 	});
 }
 
@@ -97,12 +90,6 @@ function dreamForgetTool(run: DreamRun) {
 			const position = run.stage({ op: "forget", id, expectedRevision: params.expectedRevision, ...(params.reason ? { reason: params.reason } : {}), ...(sources.length ? { sources } : {}) });
 			const text = `Staged change ${position} (forget note ${id} at revision ${params.expectedRevision}). ${plural(run.staged.length, "change")} staged. ${UNSAVED}`;
 			return { content: [{ type: "text", text }], details: { position, staged: run.staged.length } };
-		},
-		renderCall(args, theme) {
-			return renderForgetCall("dream_forget", args, theme);
-		},
-		renderResult(result, options, theme, context) {
-			return renderTextResult(result, options, theme, context, "staging");
 		},
 	});
 }
@@ -256,12 +243,6 @@ function dreamCommitTool(run: DreamRun) {
 			} finally {
 				done();
 			}
-		},
-		renderCall(args, theme) {
-			return new Text(`${theme.fg("toolTitle", theme.bold("dream_commit "))}${theme.fg("muted", `${run.staged.length} staged`)}${theme.fg("dim", ` · ${(args.sessions ?? []).length} sessions`)}`, 0, 0);
-		},
-		renderResult(result, options, theme, context) {
-			return renderTextResult(result, options, theme, context, "committing");
 		},
 	});
 }

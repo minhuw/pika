@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getCurrentSystemPrompt, getCurrentTools, InMemoryCredentialStore, type AssistantMessage } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type ExtensionUIContext, type KeybindingHints, type Theme } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import extension from "../index.ts";
 import { approvalKey, type State } from "../campaign.ts";
@@ -325,21 +325,12 @@ it.each(["tui", "rpc", "print"] as const)("shows an empty /research-report as a 
 	} finally { await h.cleanup(); }
 }, 15_000);
 
-it("registers the display entry renderer at activation in every mode and still renders older display messages", async () => {
-	const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
-	const keys: KeybindingHints = { keyText: keybinding => keybinding, keyHint: (keybinding, description) => `${keybinding} ${description}` };
+it("does not register TUI renderers in headless mode", async () => {
 	for (const mode of ["tui", "rpc", "print"] as const) {
 		const h = await displaySession(mode);
 		try {
-			const entry = h.session.extensionRunner.getEntryRenderer(DISPLAY);
-			expect(entry).toBeTypeOf("function");
-			for (const expanded of [false, true]) {
-				const rendered = entry!({ type: "custom", customType: DISPLAY, id: "display", parentId: null, timestamp: "", data: { text: "Research target: compile faster\n\nState: paused" } } as never, { ...keys, expanded }, theme)!.render(80).join("\n");
-				expect(rendered).toContain("Research target: compile faster"); expect(rendered).toContain("State: paused");
-			}
-			const legacy = h.session.extensionRunner.getMessageRenderer(DISPLAY);
-			expect(legacy).toBeTypeOf("function");
-			expect(legacy!({ role: "custom", customType: DISPLAY, display: true, timestamp: 0, content: "Research target: an older session\nState: stopped" } as never, { ...keys, expanded: false, outputPad: 0 }, theme)!.render(80).join("\n")).toContain("Research target: an older session");
+			expect(h.session.extensionRunner.getEntryRenderer(DISPLAY)).toBeUndefined();
+			expect(h.session.extensionRunner.getMessageRenderer(DISPLAY)).toBeUndefined();
 		} finally { await h.cleanup(); }
 	}
 }, 15_000);

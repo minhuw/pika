@@ -23,14 +23,12 @@ const EXCLUDED_DIRS = new Set([
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 
 /**
- * Stage-1 ratchet baselines for RFC-004 headless refactoring.
- * Each ceiling MUST only move downward toward 0 as RFC-004 Phase 1 strips TUI code
- * and replaces ambient `process.cwd()` lookups with session-scoped `ctx.cwd`.
+ * Stage-1 ratchet baselines for RFC-004 headless refactoring — burned down to 0/0/0.
  */
 const STAGE1_RATCHET = {
-	piTuiImportingFiles: 30,
-	processCwdCalls: 36,
-	uiCustomCalls: 14,
+	piTuiImportingFiles: 0,
+	processCwdCalls: 0,
+	uiCustomCalls: 0,
 } as const;
 
 function collectProductionFiles(rootDir: string): string[] {

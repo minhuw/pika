@@ -1,10 +1,9 @@
 /**
- * `/memory log`: the memory activity of the current branch in the shared log viewer, oldest first: the index pinned
+ * `/memory log`: the memory activity of the current branch, oldest first: the index pinned
  * at the session's start, every `memory_read`, `memory_save`, and `memory_forget` call with its result, and how the
  * dreams this session asked for ended. Every string shown is stripped of terminal sequences and control characters.
  */
-import type { ExtensionCommandContext, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
-import { localTime, type LogView, type LogViewItem, showLog, size } from "../log-viewer.ts";
+import type { ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { headerField, sanitize } from "../relay/protocol.ts";
 import type { DreamMode, Outcome } from "./dream/run.ts";
 import { DREAM_ENTRY, type DreamRecord, type MemoryPin, PIN_ENTRY } from "./entries.ts";
@@ -95,140 +94,54 @@ export function memoryLogItems(entries: readonly SessionEntry[]): MemoryLogItem[
 export const indexNotes = (index: string): number => index.split("\n").filter((line) => line.startsWith("- ")).length;
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const OUTCOME_COLOR: Record<string, "success" | "warning" | "error"> = { completed: "success", aborted: "warning", failed: "error" };
-const NO_RESULT = "the call was aborted, or is still running";
 
-/** An argument on one line, in full; nothing for an empty one. */
-function argument(value: unknown): string | undefined {
-	if (value === undefined || value === null || value === "") return undefined;
-	if (isString(value)) return headerField(value) || undefined;
-	if (typeof value === "number" || typeof value === "boolean") return String(value);
-	if (Array.isArray(value)) return value.map(argument).filter(Boolean).join(", ") || undefined;
-	return headerField(JSON.stringify(value)) || undefined;
-}
-
-/** Each kind's arguments in the order its page lists them; a save's body goes under them, in full. */
-const ARGUMENTS: Record<MemoryTool, [key: string, name: string][]> = {
-	memory_read: [["ids", "Ids"], ["query", "Query"], ["category", "Category"], ["scope", "Scope"], ["tier", "Tier"]],
-	memory_save: [["scope", "Scope"], ["category", "Category"], ["tier", "Tier"], ["title", "Title"], ["hook", "Hook"], ["reason", "Reason"], ["id", "Id"], ["expectedRevision", "Expected revision"]],
-	memory_forget: [["id", "Id"], ["expectedRevision", "Expected revision"], ["reason", "Reason"]],
-};
-
-/** What a call came to: on its row briefly, on its page with the scope. */
-function outcome(theme: Theme, call: Call, full: boolean): string {
+function formatCallOutcome(call: Call): string {
 	const { result } = call;
-	if (!result) return theme.fg("warning", full ? `no result: ${NO_RESULT}` : "no result");
+	if (!result) return "no result";
 	const body = sanitize(result.text);
-	if (result.isError) return theme.fg("error", headerField(firstLine(body)) || "failed");
+	if (result.isError) return `error: ${headerField(firstLine(body)) || "failed"}`;
 	if (call.tool === "memory_read") {
 		const ids = (result.details as ReadDetails | undefined)?.noteIds;
-		if (!Array.isArray(ids)) return theme.fg("success", headerField(firstLine(body)));
-		return ids.length ? theme.fg("success", plural(ids.length, "note")) : theme.fg("dim", "no notes");
+		if (!Array.isArray(ids)) return headerField(firstLine(body));
+		return ids.length ? plural(ids.length, "note") : "no notes";
 	}
 	const action = call.tool === "memory_forget" ? "forgot" : saveAction(call.args);
-	return theme.fg("success", headerField(writeSummary(action, result.details, body, full)));
+	return headerField(writeSummary(action, result.details, body, true));
 }
 
-function callView(theme: Theme, call: Call): LogViewItem {
-	const { args, tool } = call;
-	const one = (key: string) => isString(args[key]) ? headerField(args[key]) : "";
-	let what: string;
-	if (tool === "memory_read") {
-		const ids = Array.isArray(args.ids) ? args.ids.filter(isString).map(headerField).filter(Boolean) : [];
-		what = theme.fg("muted", readFilters({ ids, query: one("query"), category: one("category"), scope: one("scope"), tier: one("tier") }) || "all notes");
-	} else if (tool === "memory_save") {
-		const tier = one("tier") === "archival" ? " · archival" : "";
-		what = `${theme.fg("muted", one("title"))}${theme.fg("dim", ` · ${one("scope") || "?"} · ${one("id") ? `update ${one("id")}` : "new"}${tier}`)}`;
-	} else what = theme.fg("muted", one("id"));
-	const line = `${theme.bold(tool)} ${what}`;
-	const known = new Set([...ARGUMENTS[tool].map(([key]) => key), "body"]);
-	const sections = tool === "memory_save" ? [`${theme.fg("dim", "Body:")}\n${sanitize(args.body) || "(empty)"}`] : [];
-	sections.push(`${theme.fg("dim", "Result:")}\n${call.result ? sanitize(call.result.text) || "(empty)" : `None: ${NO_RESULT}.`}`);
-	return {
-		at: call.at,
-		parts: [line, outcome(theme, call, false)],
-		heading: line,
-		fields: [
-			["Time", localTime(call.at, true)],
-			...ARGUMENTS[tool].map(([key, name]): [string, string | undefined] => [name, argument(args[key])]),
-			// Arguments the tool does not define, as the model sent them.
-			...Object.keys(args).filter((key) => !known.has(key)).map((key): [string, string | undefined] => [headerField(key), argument(args[key])]),
-			["Outcome", outcome(theme, call, true)],
-		],
-		text: sections.join("\n\n"),
-	};
+/** Formats memory log items as headless plain text for notifications and Workspace output. */
+export function formatMemoryLog(items: readonly MemoryLogItem[]): string {
+	return items.map((item) => {
+		if (item.kind === "pin") {
+			const idx = isString(item.pin.index) ? sanitize(item.pin.index) : null;
+			const notes = idx === null ? 0 : indexNotes(idx);
+			const summary = idx === null ? "no memory section" : idx ? plural(notes, "note") : "empty index";
+			return `[${item.at}] session start: ${summary}${item.pin.error ? ` (${headerField(item.pin.error)})` : ""}`;
+		}
+		if (item.kind === "dream") {
+			const { dream } = item;
+			return `[${item.at}] dream ${headerField(dream.outcome) || "ended"}: ${plural(dream.notesChanged, "note")} changed, ${dream.sessions.length} session(s) reviewed${dream.reason ? ` (${headerField(dream.reason)})` : ""}`;
+		}
+		const { args, tool } = item;
+		const one = (key: string) => isString(args[key]) ? headerField(args[key]) : "";
+		let detail: string;
+		if (tool === "memory_read") {
+			const ids = Array.isArray(args.ids) ? args.ids.filter(isString).map(headerField).filter(Boolean) : [];
+			detail = readFilters({ ids, query: one("query"), category: one("category"), scope: one("scope"), tier: one("tier") }) || "all notes";
+		} else if (tool === "memory_save") {
+			detail = `${one("title")} (${one("scope") || "?"})`;
+		} else {
+			detail = one("id");
+		}
+		return `[${item.at}] ${tool} ${detail} -> ${formatCallOutcome(item)}`;
+	}).join("\n");
 }
 
-function pinView(theme: Theme, at: string, pin: MemoryPin): LogViewItem {
-	const index = isString(pin.index) ? sanitize(pin.index) : null;
-	const notes = index === null ? 0 : indexNotes(index);
-	const summary = index === null ? theme.fg("warning", "· no memory section")
-		: index ? theme.fg("dim", `· ${plural(notes, "note")} · ${size(index)}`)
-		: theme.fg("dim", "· empty index, no memory section");
-	return {
-		at,
-		parts: [`${theme.bold("session start")} ${summary}`],
-		heading: index === null ? `${theme.bold("No memory section")}: no index was pinned when the session started`
-			: index ? `${theme.bold("Memory index")} pinned when the session started` : `${theme.bold("Empty memory index")} pinned when the session started, which adds no section`,
-		fields: [
-			["Fetched", localTime(at, true)],
-			["Project", headerField(pin.project)],
-			["Repository", headerField(pin.repository)],
-			["Notes", index === null ? undefined : String(notes)],
-			["Size", index === null ? undefined : size(index)],
-			["Error", headerField(pin.error)],
-		],
-		text: index === null ? "This session's system prompt has no memory section: pika pinned no index when it started, and it never gains one." : index.trimEnd() || "(empty)",
-	};
-}
-
-function dreamView(theme: Theme, at: string, dream: DreamItem): LogViewItem {
-	const result = headerField(dream.outcome) || "ended";
-	const head = `${theme.bold("dream")} ${theme.fg(OUTCOME_COLOR[result] ?? "muted", result)}`;
-	const changes = dream.changes.map((change) => {
-		const action = change.action === "forget" ? "forgot" : change.created ? "created" : "updated";
-		const title = headerField(change.title);
-		return `- ${action} [${headerField(change.noteId)}]${title ? ` ${title}` : ""} · rev ${change.revision}`;
-	});
-	const sessions = dream.sessions.map((id) => `- ${headerField(id)}`);
-	return {
-		at,
-		parts: [`${head} ${theme.fg("dim", `· ${plural(dream.notesChanged, "note")} changed`)}`],
-		heading: head,
-		fields: [
-			["Started", dream.startedAt ? localTime(dream.startedAt, true) : undefined],
-			["Ended", localTime(at, true)],
-			["Reason", headerField(dream.reason)],
-			["Mode", headerField(dream.mode)],
-			["Project", headerField(dream.scope)],
-			["Lease", headerField(dream.leaseId)],
-			["Sessions reviewed", String(dream.sessions.length)],
-			["Batches committed", String(dream.batches)],
-			["Notes changed", String(dream.notesChanged)],
-			["Discarded changes", String(dream.discarded)],
-			["Changes with unknown outcome", String(dream.uncertain)],
-			["Turns", String(dream.turns)],
-			["Budget tokens", String(dream.tokens)],
-			["Dream session", headerField(dream.childSessionId)],
-			["Model", headerField(dream.model)],
-		],
-		text: [
-			`${theme.fg("dim", "Changes:")}\n${changes.join("\n") || "none"}`,
-			`${theme.fg("dim", "Sessions reviewed:")}\n${sessions.join("\n") || "none"}`,
-		].join("\n\n"),
-	};
-}
-
-/** The memory log's items as the log viewer shows them. */
-export function memoryView(theme: Theme, items: readonly MemoryLogItem[]): LogView {
-	return {
-		title: "memory log",
-		noun: ["event", "events"],
-		items: items.map((item) => item.kind === "pin" ? pinView(theme, item.at, item.pin) : item.kind === "dream" ? dreamView(theme, item.at, item.dream) : callView(theme, item)),
-	};
-}
-
-/** Opens the memory log over the transcript until Esc or q closes it. */
+/** Headless `/memory log` display via `ctx.ui.notify`. */
 export async function showMemoryLog(context: ExtensionCommandContext, items: readonly MemoryLogItem[]): Promise<void> {
-	await showLog(context, (theme) => memoryView(theme, items));
+	if (!items.length) {
+		context.ui.notify("No memory activity on this branch.", "info");
+		return;
+	}
+	context.ui.notify(`Memory log (${plural(items.length, "event")}):\n${formatMemoryLog(items)}`, "info");
 }

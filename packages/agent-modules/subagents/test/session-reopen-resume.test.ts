@@ -3,7 +3,6 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/agent-runner.js", async () => {
@@ -15,8 +14,6 @@ import { getAgentConversation, resumeAgent, runAgent } from "../src/agent-runner
 import subagentsExtension from "../src/index.js";
 import { getRecordConversation, getRecordMessages, openViewerSession } from "../src/session-transcript.js";
 import type { AgentRecord } from "../src/types.js";
-import { ConversationViewer } from "../src/ui/conversation-viewer.js";
-import { FleetList, type FleetUICtx } from "../src/ui/fleet-list.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
@@ -132,44 +129,7 @@ describe("session-transcript on-demand reader", () => {
 
     const viewerSession = openViewerSession(record);
     expect(viewerSession).toBeDefined();
-
-    const plainTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s } as any;
-    const fakeTui = { mode: "regular", terminal: { rows: 40, columns: 120 }, requestRender: vi.fn() } as any;
-    const viewer = new ConversationViewer(fakeTui, viewerSession!, record, undefined, plainTheme, vi.fn());
-    const rendered = viewer.render(120).map(stripTerminalSequences).join("\n");
-    expect(rendered).toContain("Inspect src/index.ts and summarize exports");
-    expect(rendered).toContain("It exports the default subagents extension factory.");
-    viewer.dispose();
-
-    // FleetList lingers the completed sessionless record and opens ConversationViewer on Enter.
-    let openedOverlay = false;
-    let inputHandler: ((data: string) => any) | undefined;
-    const fleetUi: FleetUICtx = {
-      setWidget: vi.fn(),
-      onTerminalInput: (h) => { inputHandler = h; return () => {}; },
-      getEditorText: () => "",
-      notify: vi.fn(),
-      custom: ((factory: any) => {
-        openedOverlay = true;
-        factory(fakeTui, plainTheme, undefined, () => {});
-        return new Promise<undefined>(() => {});
-      }) as any,
-    };
-    const fakeManager = {
-      listAgents: () => [record],
-      abort: () => false,
-      steer: () => false,
-    } as any;
-    const fleet = new FleetList(fakeManager, new Map());
-    fleet.setEnabled(true);
-    fleet.setUICtx(fleetUi);
-    fleet.update();
-
-    inputHandler?.("\x1b[B"); // Down: activate on main
-    inputHandler?.("\x1b[B"); // Down: select lingering completed record
-    inputHandler?.("\r");     // Enter: open ConversationViewer from disk
-    expect(openedOverlay).toBe(true);
-    fleet.dispose();
+    expect(viewerSession!.messages).toHaveLength(4);
   });
 });
 

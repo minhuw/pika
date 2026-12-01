@@ -2,11 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { HOME_DIR } from "./paths.ts";
 
-export function normalizePathConstraint(pathConstraint: string, cwd = process.cwd()): string | null {
+export function normalizePathConstraint(pathConstraint: string, cwd?: string): string | null {
 	let trimmed = pathConstraint.trim();
 	if (!trimmed) return trimmed;
 
 	if (path.isAbsolute(trimmed)) {
+		if (!cwd) {
+			throw new Error(`Path constraint must be relative to the workspace: ${pathConstraint}`);
+		}
 		const relative = path.relative(cwd, trimmed).replaceAll(path.sep, "/");
 		if (relative === "") return null;
 		if (relative.startsWith("../") || relative === ".." || path.isAbsolute(relative)) {
@@ -50,7 +53,7 @@ export function normalizePathConstraint(pathConstraint: string, cwd = process.cw
 // Strip a leading `!` before normalizing so we never double-negate (`!!src/`).
 export function normalizeExcludes(
 	exclude: string | string[] | undefined,
-	cwd = process.cwd(),
+	cwd?: string,
 ): string[] {
 	if (!exclude) return [];
 	const list = Array.isArray(exclude) ? exclude : [exclude];
@@ -73,7 +76,7 @@ export function buildQuery(
 	pathConstraint: string | undefined,
 	pattern: string,
 	exclude?: string | string[],
-	cwd = process.cwd(),
+	cwd?: string,
 ): string {
 	const parts: string[] = [];
 	if (pathConstraint) {

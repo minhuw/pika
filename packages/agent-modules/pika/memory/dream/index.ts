@@ -9,11 +9,15 @@ import { DREAM_ENTRY, type DreamRecord } from "../entries.ts";
 import type { MemoryView, Note } from "../format.ts";
 import { memoryLogItems, showMemoryLog } from "../log.ts";
 import { cwdOf, where } from "../tools.ts";
-import { SESSION_LINK_TYPE, spawnDreamChild } from "./child.ts";
+import { READ_TOOLS, SESSION_LINK_TYPE, spawnDreamChild } from "./child.ts";
 import { kickoffText } from "./prompt.ts";
 import { credentialsChange, type DreamChild, type DreamMode, DreamRun, dreamLimits, type Grant, type SpawnOptions } from "./run.ts";
 import { type LeaseServer, send } from "./server.ts";
 import { dreamTools } from "./tools.ts";
+
+/** Reusable read-only dream child runner exports for `pika-node`'s daemon dream scheduler. */
+export { dreamTools, kickoffText, READ_TOOLS, SESSION_LINK_TYPE, spawnDreamChild, DreamRun, dreamLimits };
+export type { DreamChild, DreamMode, Grant, LeaseServer, SpawnOptions };
 
 /** How dreams spawn their child; tests replace it. */
 export const dreamRuntime: { spawn: (options: SpawnOptions) => Promise<DreamChild> } = { spawn: spawnDreamChild };
@@ -350,7 +354,6 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 				} else if (run) ctx.ui.notify("pika memory: the dream is stopping; it waits for its commit's answer.", "info");
 				else ctx.ui.notify("pika memory: no dream is running.", "info");
 			} else if (command === "log") {
-				if (ctx.mode !== "tui" || !ctx.hasUI) { ctx.ui.notify("/memory log opens only in the interactive TUI.", "info"); return; }
 				const items = memoryLogItems(ctx.sessionManager.getBranch());
 				if (!items.length) { ctx.ui.notify("No memory activity on this branch.", "info"); return; }
 				await showMemoryLog(ctx, items);

@@ -1,10 +1,8 @@
 /**
  * `/relay log`: the relay messages of the current branch, read from its `relay-received` and
- * `relay-sent` entries, in the shared log viewer. Also the labels the transcript renderers share
- * with it. Every field shown comes from another device or the model.
+ * `relay-sent` entries. Every field shown comes from another device or the model.
  */
-import type { ExtensionCommandContext, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
-import { localTime, type LogView, type LogViewItem, showLog, size } from "../log-viewer.ts";
+import type { ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { deviceLabel, headerField, RECEIVED_TYPE, sanitize } from "./protocol.ts";
 
 export const SENT_TYPE = "relay-sent";
@@ -48,37 +46,28 @@ export function logItems(entries: readonly SessionEntry[], live: (id: string) =>
 	return items;
 }
 
-const STATUS_COLOR: Record<string, "success" | "warning" | "error"> = { delivered: "success", queued: "warning", expired: "error" };
-
-/** The relay log's items as the log viewer shows them. */
-export function relayView(theme: Theme, items: readonly LogItem[]): LogView {
-	const who = (item: LogItem) => [item.peer && theme.bold(item.peer), item.room && theme.fg("accent", `#${item.room}`)].filter(Boolean).join(" ");
-	const status = (item: LogItem) => item.status ? theme.fg(STATUS_COLOR[item.status] ?? "muted", item.status) : "";
-	return {
-		title: "✉ relay log",
-		noun: ["message", "messages"],
-		items: items.map((item): LogViewItem => {
-			const arrow = item.incoming ? theme.fg("accent", "←") : theme.fg("muted", "→");
-			return {
-				at: item.at, icon: arrow,
-				parts: [who(item), status(item), theme.fg("dim", size(item.text))],
-				heading: `${arrow} ${item.incoming ? "from" : "to"} ${who(item)}`,
-				fields: [
-					["Time", localTime(item.at, true)],
-					["Id", item.id],
-					["Mentions", item.mentions?.join(", ")],
-					["Reply to", item.replyTo],
-					["Urgent", item.urgent ? theme.fg("warning", "yes") : undefined],
-					["Status", status(item)],
-					["Size", size(item.text)],
-				],
-				text: item.text,
-			};
-		}),
-	};
+/** Formats relay log items as headless plain text for notifications and Workspace output. */
+export function formatRelayLog(items: readonly LogItem[]): string {
+	return items.map((item) => {
+		const arrow = item.incoming ? "←" : "→";
+		const target = [item.peer, item.room ? `#${item.room}` : ""].filter(Boolean).join(" ");
+		const meta = [
+			item.at,
+			item.status,
+			item.urgent ? "urgent" : "",
+			item.mentions?.length ? `mentions: ${item.mentions.join(", ")}` : "",
+			item.replyTo ? `replyTo: ${item.replyTo}` : "",
+		].filter(Boolean).join(" · ");
+		const preview = item.text.replace(/\s+/g, " ").trim();
+		return `${arrow} ${target || "unknown"}${meta ? ` (${meta})` : ""}: ${preview}`;
+	}).join("\n");
 }
 
-/** Opens the log over the transcript until Esc or q closes it. */
+/** Headless `/relay log` display via `ctx.ui.notify`. */
 export async function showRelayLog(context: ExtensionCommandContext, items: readonly LogItem[]): Promise<void> {
-	await showLog(context, (theme) => relayView(theme, items));
+	if (!items.length) {
+		context.ui.notify("No relay messages on this branch.", "info");
+		return;
+	}
+	context.ui.notify(`Relay log (${items.length} message${items.length === 1 ? "" : "s"}):\n${formatRelayLog(items)}`, "info");
 }

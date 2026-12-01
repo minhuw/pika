@@ -12,21 +12,18 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { type AgentSession, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type AutocompleteItem, Container, isKeyRelease, matchesKey, type ScrollViewScrollbar, type SettingItem, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
-import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, assertValidSpawnCwd, isTopLevelAgent } from "./agent-manager.js";
 import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, reopenTarget, worktreeLost } from "./agent-record-entry.js";
 import { resolveChildSessionRoot } from "./agent-runner.js";
 import { validateReopenSessionFile } from "./reopen.js";
 import { validateLinkData } from "./child-session-hooks.js";
 import { getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveMaxTurns, resolvePinnedCouncilModel, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
-import { getRecordConversation, openViewerSession } from "./session-transcript.js";
-import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getEnabledTypes, getFallbackSubagent, isDefaultsDisabled, isModelVisible, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
+import { getRecordConversation } from "./session-transcript.js";
+import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getEnabledTypes, getFallbackSubagent, isDefaultsDisabled, isModelVisible, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { inChildSessionContext } from "./child-context.js";
 import { CompletionOutbox, NOTIFICATION_HOLD_MS } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers, type SendDelivery } from "./cross-extension-rpc.js";
@@ -39,7 +36,6 @@ import {
   MODEL_OVERRIDE_ERROR,
   MODEL_SELECTION_GUIDANCE,
   normalizeAgentToolParams,
-  normalizeOptionalString,
   type NormalizedAgentToolParams,
   resolveAgentInvocationConfig,
   resolveJoinMode,
@@ -65,23 +61,14 @@ import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import {
   applyAndEmitLoaded,
-  applySettings,
   defaultSettingsScope,
-  isNumericSettingKey,
   loadSettings,
-  SETTING_DEFAULTS,
   type SettingsAppliers,
-  type SettingsScope,
   type SubagentsSettings,
-  saveAndEmitChanged,
-  saveSettings,
-  settingSources,
-  settingsFilePath,
   type ToolDescriptionMode,
 } from "./settings.js";
 import { getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type JoinMode, type NotificationDetails, type SubagentType, THINKING_LEVELS, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
-import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import { modelSupportsServiceTier } from "./service-tier.js";
 import {
   type AgentActivity,
@@ -90,37 +77,24 @@ import {
   buildInvocationTags,
   buildRecordInvocation,
   describeActivity,
-  fgPreservingNestedStyles,
-  formatAgentIdentity,
   formatAge,
   formatCost,
   formatDuration,
   formatModelName,
   formatMs,
   formatTokens,
-  formatTokenUsage,
-  formatToolUses,
-  formatTurns,
-  getAgentStatsParts,
   getDisplayName,
   getPromptModeLabel,
   SPINNER,
-  type Theme,
   type UICtx,
 } from "./ui/agent-widget.js";
-import { createAgentsMenu } from "./ui/agents-menu.js";
-import { ConversationViewer, getConversationOverlayOptions, type ViewerBackgroundAction } from "./ui/conversation-viewer.js";
-import { ExternalAgentTracker, type ExternalAgentView, externalRecord } from "./external-agents.js";
-import { FleetList, type FleetUICtx, type FleetWorkflow } from "./ui/fleet-list.js";
-import { createSettingsPage, type SettingsPageDeps } from "./ui/settings-menu.js";
-import { renderWorkflowCard, renderWorkflowEntryCard } from "./ui/workflow-card.js";
-import { openWorkflowFromFleet, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
+import { ExternalAgentTracker } from "./external-agents.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool, toReportedUsage } from "./usage.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
 import { WORKFLOW_ENTRY_TYPE, type WorkflowEntryData, workflowEntryData } from "./workflow/entry.js";
 import { createWorkflowHost } from "./workflow/host.js";
 import { appendJournal, readJournal, type WorkflowJournalEntry } from "./workflow/journal.js";
-import { extractMeta, type WorkflowMeta, workflowCallName } from "./workflow/meta.js";
+import { extractMeta, type WorkflowMeta } from "./workflow/meta.js";
 import { elapsedMs } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
@@ -129,27 +103,14 @@ import { fullWorkflowToolDescription } from "./workflow/tool-description.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
 import { escapeXml } from "./xml.js";
 
+type CommandCompletionItem = { value: string; label: string; description?: string };
+
 // ---- Shared helpers ----
 
 /** Tool execute return value for a text response. */
 function textResult(msg: string, details?: AgentDetails) {
   return { content: [{ type: "text" as const, text: msg }], details: details as any };
 }
-
-export function renderRunningAgentStatus(
-  frame: string,
-  statsText: string,
-  activity: string,
-  theme: Pick<Theme, "fg">,
-): Container {
-  const container = new Container();
-  container.addChild(new Text(theme.fg("accent", frame) + (statsText ? " " + statsText : ""), 0, 0));
-  container.addChild(new Text(theme.fg("dim", `  ⎿  ${activity}`), 0, 0));
-  return container;
-}
-
-/** How long a foreground `Agent` call runs before its row offers ctrl+b. */
-const BACKGROUND_HINT_DELAY_MS = 2000;
 
 /** Format an agent's lifetime token total, or "" when zero. */
 function formatLifetimeTokens(o: { lifetimeUsage: LifetimeUsage }): string {
@@ -368,83 +329,6 @@ export default function (pi: ExtensionAPI) {
   // injected as scoped custom tools by the existing manager instead.
   if (inChildSessionContext()) return;
 
-  // ---- Register custom notification renderer ----
-  pi.registerMessageRenderer<NotificationDetails>(
-    "subagent-notification",
-    (message, { expanded }, theme) => {
-      const d = message.details;
-      if (!d) return undefined;
-
-      function renderOne(d: NotificationDetails): string {
-        const isError = d.status === "error" || d.status === "stopped" || d.status === "aborted";
-        const icon = isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
-        const statusText = isError ? d.status
-          : d.status === "steered" ? "completed (steered)"
-          : "completed";
-
-        // Line 1: icon + agent name/identity/description + status
-        const identity = d.identity ?? formatAgentIdentity({ modelName: d.modelName });
-        const identityTag = identity ? ` ${theme.fg("dim", `· ${identity}`)}` : "";
-        let line = `${icon} ${theme.bold(d.displayName)}${identityTag}  ${theme.fg("muted", d.description)} ${theme.fg("dim", statusText)}`;
-
-        // Line 2: remaining spawn flags + runtime stats
-        const parts: string[] = [];
-        if (d.invocationTags) parts.push(...d.invocationTags);
-        if (d.turnCount > 0) parts.push(formatTurns(d.turnCount, d.maxTurns));
-        if (d.toolUses > 0) parts.push(formatToolUses(d.toolUses));
-        if (d.totalTokens > 0) parts.push(formatTokenUsage(d.totalTokens));
-        if (showCost) {
-          const costText = formatCost(d.totalCost ?? 0);
-          if (costText) parts.push(costText);
-        }
-        if (d.durationMs > 0) parts.push(formatMs(d.durationMs));
-        if (parts.length) {
-          line += "\n  " + parts.map(p => theme.fg("dim", p)).join(" " + theme.fg("dim", "·") + " ");
-        }
-
-        // Line 3: result preview (collapsed) or full (expanded)
-        if (expanded) {
-          const lines = d.resultPreview.split("\n").slice(0, 30);
-          for (const l of lines) line += "\n" + theme.fg("dim", `  ${l}`);
-        } else {
-          const preview = d.resultPreview.split("\n")[0]?.slice(0, 80) ?? "";
-          line += "\n  " + theme.fg("dim", `⎿  ${preview}`);
-        }
-
-        // Line 4: output file link (if present)
-        if (d.outputFile) {
-          line += "\n  " + theme.fg("muted", `transcript: ${d.outputFile}`);
-        }
-
-        return line;
-      }
-
-      const all = [d, ...(d.others ?? [])];
-      const rendered = all.map(renderOne);
-      // A group of agents lands as one notification, and the number a user wants
-      // from it is what the batch cost — not four figures to add up by hand.
-      // Derived from the per-agent details rather than carried alongside them:
-      // one source, so the total can never disagree with the rows above it.
-      if (showCost && all.length > 1) {
-        const total = formatCost(all.reduce((sum, a) => sum + (a.totalCost ?? 0), 0));
-        if (total) {
-          const tokens = all.reduce((sum, a) => sum + a.totalTokens, 0);
-          rendered.unshift(theme.fg("dim", `${all.length} agents · ${formatTokens(tokens)} · ${total}`));
-        }
-      }
-      return new Text(rendered.join("\n"), 0, 0);
-    }
-  );
-
-  // ---- Workflow run rendered as a session entry ----
-  // A workflow launched from the CLI flag has no tool call to hang its result
-  // card on, so it renders here instead — through the SAME layout the tool
-  // result uses, not a second one. Custom entries with no registered renderer
-  // are silently dropped by the host, which is why this is registered at
-  // activation rather than lazily.
-  pi.registerEntryRenderer<WorkflowEntryData>(WORKFLOW_ENTRY_TYPE, (entry, _options, theme) =>
-    renderWorkflowEntryCard(entry.data, theme));
-
   // Registered at activation; READ from session_start. The host applies CLI
   // values after every extension factory has run, so `getFlag` here would only
   // ever hand back the registered default (see the read site below).
@@ -455,9 +339,12 @@ export default function (pi: ExtensionAPI) {
       "Use the `=` form — the space form consumes the next argument, which would swallow a following prompt.",
   });
 
+  // Track explicit session cwd (set on session_start / tool execution / command).
+  let activeCwd: string | undefined;
+
   // Read directly rather than waiting for applyAndEmitLoaded below: these decide
   // the initial load, which happens hundreds of lines before settings are applied.
-  const bootSettings = loadSettings(process.cwd());
+  const bootSettings = loadSettings(activeCwd);
   let strictAgentFiles = bootSettings.strictAgentFiles === true;
 
   // Seed the package gates from the same merged settings, before the first load
@@ -467,11 +354,11 @@ export default function (pi: ExtensionAPI) {
   setPackageWorkflowsGate(bootSettings.packageWorkflows);
   // And seed project trust from pi's saved decision, because the initial load is
   // the one the `Agent` tool description is built from — see `seedProjectTrust`.
-  seedProjectTrust(process.cwd());
+  seedProjectTrust(resolve(activeCwd ?? "."));
 
   /** Reload agents from package/global/project agent dirs and merge with defaults (called on init and each Agent invocation). */
-  const reloadCustomAgents = (strict = false) => {
-    const userAgents = loadCustomAgents(process.cwd(), strict);
+  const reloadCustomAgents = (strict = false, cwd?: string) => {
+    const userAgents = loadCustomAgents(resolve(cwd ?? activeCwd ?? "."), strict);
     registerAgents(userAgents);
   };
 
@@ -498,29 +385,14 @@ export default function (pi: ExtensionAPI) {
   /** Show `~$X` next to token counts in the subagent surfaces. */
   let showCost = false;
   function isShowCostEnabled(): boolean { return showCost; }
-  function setShowCost(b: boolean): void { showCost = b; widget.update(); fleet.update(); }
+  function setShowCost(b: boolean): void { showCost = b; widget.update(); }
   /** Preserve local compact model/thinking/tier identity unless explicitly hidden. */
   let showModel = true;
   function isShowModelEnabled(): boolean { return showModel; }
-  function setShowModel(b: boolean): void { showModel = b; widget.update(); fleet.update(); }
-  /**
-   * How much of the conversation viewer renders as Markdown. Read through a
-   * getter by the viewer rather than captured like `showCost`, because the
-   * viewer's `m` key writes back here while the overlay is on screen.
-   */
+  function setShowModel(b: boolean): void { showModel = b; widget.update(); }
   let viewerMarkdown: ViewerMarkdownMode = "assistant";
   function getViewerMarkdown(): ViewerMarkdownMode { return viewerMarkdown; }
   function setViewerMarkdown(mode: ViewerMarkdownMode): void { viewerMarkdown = mode; }
-  /**
-   * The viewer's `m` key, from either entry point: set the mode and persist it,
-   * so the key and `/agents → Settings` stay one setting rather than one per
-   * entry point. `ctx` carries only the warning a failed write notifies with,
-   * and the fleet list may be acting without one.
-   */
-  function chooseViewerMarkdown(mode: ViewerMarkdownMode, ctx?: ExtensionCommandContext): void {
-    setViewerMarkdown(mode);
-    persistSettings(ctx, `Viewer markdown set to ${mode}`);
-  }
   const pendingUsage = new PendingUsagePool();
 
   // ---- Completion delivery ----
@@ -544,7 +416,6 @@ export default function (pi: ExtensionAPI) {
   function sendIndividualNudge(record: AgentRecord) {
     agentActivity.delete(record.id);
     widget.markFinished(record.id);
-    fleet.onAgentFinished(record.id);
     if (record.notifyParent === false) { widget.update(); return; }
     // Built now, so a resume before the send cannot rewrite it. A record that
     // cannot be formatted is skipped, as a failed send always was.
@@ -583,7 +454,7 @@ export default function (pi: ExtensionAPI) {
   const groupJoin = new GroupJoinManager(
     (records: CapturedCompletion[], partial) => {
       for (const { record: r, executionId } of records) {
-        if (r.executionId === executionId) { agentActivity.delete(r.id); widget.markFinished(r.id); fleet.onAgentFinished(r.id); }
+        if (r.executionId === executionId) { agentActivity.delete(r.id); widget.markFinished(r.id); }
       }
 
       const members = records.flatMap(({ record, member }) =>
@@ -764,7 +635,7 @@ export default function (pi: ExtensionAPI) {
       }
       agentActivity.delete(record.id);
       widget.markFinished(record.id);
-      fleet.onAgentFinished(record.id);
+     
       widget.update();
       return;
     }
@@ -792,8 +663,6 @@ export default function (pi: ExtensionAPI) {
     if (currentCtx?.hasUI) {
       widget.ensureTimer();
       widget.update();
-      fleet.ensureTimer();
-      fleet.update();
     }
     // Emit started event when agent transitions to running (including from queue)
     // A resumed or reopened run's session is known here; a fresh spawn's is
@@ -1170,8 +1039,6 @@ export default function (pi: ExtensionAPI) {
   // (currentCtx would stay undefined → spawn always "No active session"). Gating
   // here makes a filtered session behave like an absent one (#142).
   let rpcHandle: RpcHandle | undefined;
-  /** Whether the `@handle` autocomplete wrapper has been stacked on pi's provider. */
-  let mentionProviderRegistered = false;
 
   // ---- Subagent scheduler ----
   // Session-scoped: store is constructed inside session_start once sessionId
@@ -1199,6 +1066,7 @@ export default function (pi: ExtensionAPI) {
   // bound session_start, so a filtered-out activation never advertises (#142).
   pi.on("session_start", async (_event, ctx) => {
     currentCtx = ctx;
+    activeCwd = ctx.cwd;
     hostRegistration ??= registerSubagentHost(host);
     updateActivity();
     // Pi resolves project trust before the first session starts, so this is the
@@ -1210,11 +1078,9 @@ export default function (pi: ExtensionAPI) {
     // that added a package the cached root list predates.
     invalidatePackageCache();
     clearSessionModelOverrides();
-    reloadCustomAgents();
+    reloadCustomAgents(false, ctx.cwd);
     if (ctx.hasUI) {
       widget.setUICtx(ctx.ui);
-      fleet.setUICtx(ctx.ui as any);
-      watchHandoffKey(ctx.ui);
     }
     externalAgentTracker.start();
     manager.clearCompleted(true);
@@ -1256,22 +1122,6 @@ export default function (pi: ExtensionAPI) {
       pi.events.emit("subagents:ready", {});
     }
     if (isSchedulingEnabled() && !scheduler.isActive()) startScheduler(ctx);
-    // Stack `@handle` suggestions on pi's built-in autocomplete. Registered at
-    // most once per activation: pi appends wrappers to a list it never prunes,
-    // so a second call would layer a duplicate provider on the first. TUI only
-    // — print mode has no such method, and RPC mode's is a no-op.
-    if (ctx.mode === "tui" && !mentionProviderRegistered) {
-      mentionProviderRegistered = true;
-      ctx.ui.addAutocompleteProvider(current =>
-        createMentionProvider(
-          current,
-          // Plain text, not renderAgentName: the same label FleetView and the
-          // widget show, but the autocomplete description cannot carry ANSI.
-          () => mentionRoster(manager, mentionTypes(), type => getConfig(type).displayName),
-          isAgentMentionsEnabled,
-        ),
-      );
-    }
     // Last, and only here: CLI flag values are applied by the host AFTER every
     // extension factory has run, so this is the earliest point the real value
     // exists. Detached inside — a workflow must not hold up session startup.
@@ -1285,17 +1135,13 @@ export default function (pi: ExtensionAPI) {
   // mention is the user starting the agent from this session, so the file does —
   // reloaded first, as the spawn reloads it, so a mid-session edit is not missed.
   const startMentioned = (ctx: ExtensionContext, type: string, message: string) => {
-    reloadCustomAgents();
+    reloadCustomAgents(false, ctx.cwd);
     return spawnTopLevel(pi, ctx, type, message, {
       description: describeMention(message),
       isBackground: true,
       inheritContext: getAgentConfig(type)?.inheritContext,
     });
   };
-
-  /** Agent types `@` can start, in the shape the roster wants. */
-  const mentionTypes = (): TypeInfo[] =>
-    getAvailableTypes().map(name => ({ name, description: getAgentConfig(name)?.description ?? name }));
 
   /**
    * `@handle message` typed at the prompt addresses that agent instead of the
@@ -1569,15 +1415,11 @@ export default function (pi: ExtensionAPI) {
     externalAgentTracker.dispose();
     widget.dispose();
     outbox.dispose();
-    fleet.dispose();
-    unsubHandoffKey?.();
-    unsubHandoffKey = undefined;
-    handoffKeyUi = undefined;
     // Awaited: it emits `session_shutdown` into every retained child session so
     // extensions bound there can release what they armed in `session_start` (#242).
     // pi awaits this handler, and the process exits right after — unawaited, those
     // handlers would never run. Internally bounded, so a hung one can't strand quit.
-    await manager.dispose(pi);
+    await manager.dispose(pi, activeCwd);
     // Every agent is stopped and every child session has shut down, so no more
     // `subagents:usage` can arrive. A ledger flushing in its own
     // `session_shutdown` may have run before this handler aborted the agents
@@ -1602,7 +1444,6 @@ export default function (pi: ExtensionAPI) {
     onChange: () => {
       if (currentCtx?.hasUI && externalAgentTracker.list().some(view => view.agent.status === "running")) widget.ensureTimer();
       widget.update();
-      fleet.update();
     },
   });
   const widget = new AgentWidget(manager, agentActivity, getWidgetMode, isShowCostEnabled, isShowModelEnabled, () => externalAgentTracker.list());
@@ -1611,96 +1452,13 @@ export default function (pi: ExtensionAPI) {
   /**
    * Foreground `Agent` calls whose run can be handed to the background, by
    * agent id. Each entry wakes its blocked tool call, which then returns as a
-   * background spawn would. Only the Agent tool registers here, so a spawn with
-   * no tool call to return — the agent generator, a workflow's agents — never
-   * offers the handoff.
+   * background spawn would.
    */
   const foregroundHandoffs = new Map<string, () => void>();
 
-  /** Hand these runs to the background and wake their tool calls; returns how many took. */
-  function sendForegroundToBackground(ids: Iterable<string>): number {
-    let sent = 0;
-    for (const id of [...ids]) {
-      const wake = foregroundHandoffs.get(id);
-      if (!wake || !manager.sendToBackground(id)) continue;
-      foregroundHandoffs.delete(id);
-      wake();
-      sent++;
-      // It is a background agent from here on, so announce it as one — as a
-      // detached resume re-announces an existing id.
-      const record = manager.getRecord(id);
-      if (record) {
-        pi.events.emit("subagents:created", {
-          id,
-          type: record.type,
-          description: record.description,
-          isBackground: true,
-        });
-      }
-    }
-    if (sent > 0) {
-      widget.ensureTimer();
-      widget.update();
-      fleet.ensureTimer();
-      fleet.update();
-    }
-    return sent;
-  }
-
-  /** The conversation viewer's `b`: hand just this run to the background. */
-  function backgroundActionFor(record: AgentRecord, notify: (message: string) => void): ViewerBackgroundAction {
-    return {
-      // Registered while the run is live, removed the moment its call returns.
-      available: () => foregroundHandoffs.has(record.id),
-      send: () => {
-        if (sendForegroundToBackground([record.id]) > 0) notify(`Sent "${record.description}" to the background.`);
-      },
-    };
-  }
-
-  // Claude Code's ctrl+b (`task:background`): hand every running foreground
-  // `Agent` call to the background. Claimed only while one is pending, so the
-  // rest of the time — and whenever the prompt editor is not focused — the key
-  // is still pi's cursor-left.
-  let handoffKeyUi: ExtensionContext["ui"] | undefined;
-  let unsubHandoffKey: (() => void) | undefined;
-  function watchHandoffKey(ui: ExtensionContext["ui"]): void {
-    if (ui === handoffKeyUi) return;
-    unsubHandoffKey?.();
-    handoffKeyUi = ui;
-    unsubHandoffKey = ui.onTerminalInput(data => {
-      // Kitty reports a release too, and matchesKey matches it — act on the
-      // press only, or a refused handoff would be retried by its own release.
-      if (isKeyRelease(data) || foregroundHandoffs.size === 0 || !matchesKey(data, "ctrl+b")) return undefined;
-      // Listeners run before the focused component, so a dialog or the
-      // viewer's composer would lose its ctrl+b (cursor-left). The viewer has
-      // its own `b`.
-      if (!fleet.editorHasFocus()) return undefined;
-      const sent = sendForegroundToBackground(foregroundHandoffs.keys());
-      if (sent > 0) ui.notify(`Sent ${sent === 1 ? "1 agent" : `${sent} agents`} to the background.`, "info");
-      return { consume: true };
-    });
-  }
-
-  /**
-   * pi's fullscreen scrollbar preference, read from the main session's live,
-   * trust-aware settings and normalized as pi's own `getFullscreenScrollbar()` does.
-   */
-  function getFullscreenScrollbar(): ScrollViewScrollbar {
-    const mode = pi.getSettings().fullscreenScrollbar;
-    return mode === "always" || mode === "hidden" ? mode : "auto";
-  }
-
-  // Claude Code-style FleetView: navigable list of main + subagents below the editor.
-  // The trailing arguments keep a conversation overlay opened here identical to
-  // one opened from `/agents`: same settings on the way in, same persist out.
-  const fleet = new FleetList(manager, agentActivity, isShowCostEnabled, getViewerMarkdown,
-    (mode) => chooseViewerMarkdown(mode, currentCtx as unknown as ExtensionCommandContext | undefined),
-    getFullscreenScrollbar, backgroundActionFor, isShowModelEnabled);
-  fleet.setExternalSource(() => externalAgentTracker.list());
   let fleetViewEnabled = false;
   function isFleetViewEnabled(): boolean { return fleetViewEnabled; }
-  function setFleetViewEnabled(b: boolean): void { fleetViewEnabled = b; fleet.setEnabled(b); }
+  function setFleetViewEnabled(b: boolean): void { fleetViewEnabled = b; }
 
   // Claude Code-style `@handle message` prompt mentions. Read live by both the
   // `input` hook and the stacked autocomplete provider, so the toggle applies
@@ -1820,7 +1578,7 @@ export default function (pi: ExtensionAPI) {
       if (captured) {
         deferredCompletions.delete(completionKey(members[0]));
         if (captured.record.executionId === captured.executionId) {
-          agentActivity.delete(captured.record.id); widget.markFinished(captured.record.id); fleet.onAgentFinished(captured.record.id);
+          agentActivity.delete(captured.record.id); widget.markFinished(captured.record.id);
         }
         if (!wasConsumed(captured) && captured.record.notifyParent !== false && captured.individual) {
           outbox.add({ ids: [members[0].id], executionIds: [members[0].executionId], build: () => captured.individual! });
@@ -1947,8 +1705,6 @@ export default function (pi: ExtensionAPI) {
     widget.markRunning(id);
     widget.ensureTimer();
     widget.update();
-    fleet.ensureTimer();
-    fleet.update();
 
     // Resume ignores subagent_type (the record keeps the type it was
     // spawned with), so report the record's own identity — a "created"
@@ -1966,9 +1722,8 @@ export default function (pi: ExtensionAPI) {
 
   // Grab UI context from first tool execution + clear lingering widget on new turn
   pi.on("tool_execution_start", async (_event, ctx) => {
+    activeCwd = ctx.cwd;
     widget.setUICtx(ctx.ui as UICtx);
-    fleet.setUICtx(ctx.ui as unknown as FleetUICtx);
-    watchHandoffKey(ctx.ui);
     widget.onTurnStart();
   });
 
@@ -2165,10 +1920,11 @@ Terse command-style prompts produce shallow, generic work.
   };
 
   const loadCustomToolDescription = (): string | undefined => {
-    for (const path of [
-      join(process.cwd(), ".pi", "agent-tool-description.md"),
+    const candidates = [
+      join(resolve(activeCwd ?? "."), ".pi", "agent-tool-description.md"),
       join(getAgentDir(), "agent-tool-description.md"),
-    ]) {
+    ];
+    for (const path of candidates) {
       try {
         if (!existsSync(path)) continue;
         const text = readFileSync(path, "utf-8").trim();
@@ -2264,139 +2020,10 @@ Terse command-style prompts produce shallow, generic work.
       ...scheduleParam,
     }),
 
-    // ---- Custom rendering: Claude Code style ----
-
-    renderCall(args, theme, context) {
-      // A badge closes its own background, which would clear the tool block's row tint
-      // for the rest of the line, so the badge restores it. The tint is opened here too:
-      // the TUI's Box paints it, but HTML export takes it from CSS, and restoring a
-      // background the line never opened is what banded the export before. The line is
-      // deliberately left open — Box.applyBackgroundToLine pads to width and *then*
-      // wraps, so closing here would leave that padding untinted, and HTML export closes
-      // any open span per line anyway. No badge means no tint, so an uncolored agent
-      // renders exactly the line it always did.
-      const rowBackground = hasAgentBadge(args.subagent_type)
-        ? theme.getBgAnsi(context.isPartial ? "toolPendingBg" : context.isError ? "toolErrorBg" : "toolSuccessBg")
-        : "";
-      const subagentType = args.subagent_type as string | undefined;
-      const config = subagentType ? getAgentConfig(subagentType) : undefined;
-      const desc = args.description ?? "";
-      const model = config?.model;
-      const thinking = config?.thinking ?? normalizeOptionalString(args.thinking);
-      const serviceTier = config?.serviceTier ?? normalizeOptionalString(args.service_tier);
-      const identity = formatAgentIdentity({
-        modelName: typeof model === "string" ? model : undefined,
-        thinking: typeof thinking === "string" ? thinking : undefined,
-        serviceTier: typeof serviceTier === "string" ? serviceTier : undefined,
-      });
-      const identityTag = identity ? ` ${theme.fg("dim", `· ${identity}`)}` : "";
-
-      const name = renderAgentName(args.subagent_type, theme, {
-        fallbackColor: "toolTitle",
-        restoreBackground: rowBackground,
-        bold: true,
-      });
-      return new Text(rowBackground + "▸ " + name + identityTag + (desc ? "  " + theme.fg("muted", desc) : ""), 0, 0);
-    },
-
-    renderResult(result, { expanded, isPartial }, theme, renderContext) {
-      const details = result.details as AgentDetails | undefined;
-      const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-      // Pi reports pre-execution failures (extension block, abort, argument
-      // validation) as `{ content: [reason], details: {} }` with isError set —
-      // no status to render, so show the reason instead of inventing one (#199).
-      if (renderContext.isError || !details?.status) {
-        return new Text(text, 0, 0);
-      }
-
-      const stats = (d: AgentDetails) => {
-        const parts = getAgentStatsParts(d);
-        const cost = showCost ? formatCost(d.cost ?? 0) : "";
-        if (cost) parts.push(cost);
-        return parts.map(p => fgPreservingNestedStyles(theme, "dim", p)).join(" " + theme.fg("dim", "·") + " ");
-      };
-
-      // ---- While running (streaming) ----
-      if (isPartial || details.status === "running") {
-        const frame = SPINNER[details.spinnerFrame ?? 0];
-        const s = stats(details);
-        const status = renderRunningAgentStatus(frame, s, details.activity ?? "thinking…", theme);
-        // Claude Code's hint, after the same 2s: a call that finishes quickly
-        // never flashes it.
-        if (details.backgroundHint && details.durationMs >= BACKGROUND_HINT_DELAY_MS) {
-          status.addChild(new Text(theme.fg("dim", "     (ctrl+b to run in background)"), 0, 0));
-        }
-        return status;
-      }
-
-      // ---- Background agent launched ----
-      if (details.status === "background") {
-        const s = stats(details);
-        return new Text(
-          (s ? theme.fg("dim", s) + "\n" : "")
-          + theme.fg("dim", `  ⎿  Running in background (ID: ${details.agentId})`),
-          0,
-          0,
-        );
-      }
-
-      // ---- Completed / Steered ----
-      if (details.status === "completed" || details.status === "steered") {
-        const duration = formatMs(details.durationMs);
-        const isSteered = details.status === "steered";
-        const icon = isSteered ? theme.fg("warning", "✓") : theme.fg("success", "✓");
-        const s = stats(details);
-        let line = icon + (s ? " " + s : "");
-        line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", duration);
-
-        if (expanded) {
-          const resultText = result.content[0]?.type === "text" ? result.content[0].text : "";
-          if (resultText) {
-            const lines = resultText.split("\n").slice(0, 50);
-            for (const l of lines) {
-              line += "\n" + theme.fg("dim", `  ${l}`);
-            }
-            if (resultText.split("\n").length > 50) {
-              line += "\n" + theme.fg("muted", "  ... (use get_subagent_result with verbose for full output)");
-            }
-          }
-        } else {
-          const doneText = isSteered ? "Wrapped up (turn limit)" : "Done";
-          line += "\n" + theme.fg("dim", `  ⎿  ${doneText}`);
-        }
-        return new Text(line, 0, 0);
-      }
-
-      // ---- Stopped (user-initiated abort) ----
-      if (details.status === "stopped") {
-        const s = stats(details);
-        let line = theme.fg("dim", "■") + (s ? " " + s : "");
-        line += "\n" + theme.fg("dim", "  ⎿  Stopped");
-        return new Text(line, 0, 0);
-      }
-
-      // Anything left ("queued", or a status added later) has no rendering of
-      // its own — the turn-limit wording below must not be the catch-all.
-      if (details.status !== "error" && details.status !== "aborted") {
-        return new Text(text, 0, 0);
-      }
-
-      // ---- Error / Aborted (hard max_turns) ----
-      const s = stats(details);
-      let line = theme.fg("error", "✗") + (s ? " " + s : "");
-
-      if (details.status === "error") {
-        line += "\n" + theme.fg("error", `  ⎿  Error: ${details.error ?? "unknown"}`);
-      } else {
-        line += "\n" + theme.fg("warning", "  ⎿  Aborted (max turns exceeded)");
-      }
-
-      return new Text(line, 0, 0);
-    },
-
     // ---- Execute ----
 
     execute: async (toolCallId, callParams, signal, onUpdate, ctx) => {
+      activeCwd = ctx.cwd;
       // Unknown keys survive stale/raw tool calls; refuse before scheduling or resuming.
       if ("model" in callParams) return { ...textResult(MODEL_OVERRIDE_ERROR), isError: true };
 
@@ -2748,8 +2375,6 @@ Terse command-style prompts produce shallow, generic work.
         agentActivity.set(existing.id, resumeState);
         widget.markRunning(existing.id);
         widget.ensureTimer();
-        fleet.ensureTimer();
-        fleet.update();
         let record: AgentRecord | undefined;
         try {
           record = await manager.resume(params.resume, params.prompt, signal, {
@@ -2773,7 +2398,7 @@ Terse command-style prompts produce shallow, generic work.
         } finally {
           agentActivity.delete(existing.id);
           widget.markFinished(existing.id);
-          fleet.onAgentFinished(existing.id);
+         
         }
         if (!record) {
           return textResult(`Failed to resume agent "${params.resume}".`);
@@ -2875,8 +2500,6 @@ Terse command-style prompts produce shallow, generic work.
         agentActivity.set(id, bgState);
         widget.ensureTimer();
         widget.update();
-        fleet.ensureTimer();
-        fleet.update();
 
         // Emit created event
         pi.events.emit("subagents:created", {
@@ -2959,8 +2582,6 @@ Terse command-style prompts produce shallow, generic work.
             fgId = a.id;
             agentActivity.set(a.id, fgState);
             widget.ensureTimer();
-            fleet.ensureTimer();
-            fleet.update();
             break;
           }
         }
@@ -3042,7 +2663,7 @@ Terse command-style prompts produce shallow, generic work.
         if (fgId && !backgrounded) {
           agentActivity.delete(fgId);
           widget.markFinished(fgId);
-          fleet.onAgentFinished(fgId);
+         
         }
       }
 
@@ -3111,30 +2732,6 @@ Terse command-style prompts produce shallow, generic work.
   // ---- Workflow tool ----
 
   /**
-   * Workflow runs as the fleet list wants them.
-   *
-   * Mapped here rather than handing `WorkflowTask` over the seam: the list is
-   * deliberately ignorant of the workflow engine, and a run's counters live in
-   * the progress log rather than on the record, so they are derived per call
-   * the same way the card derives them.
-   */
-  function fleetWorkflows(): FleetWorkflow[] {
-    // Cached counters only, no derivation: the fleet list calls this on a
-    // 200ms tick and reads the roster several times per update, so walking a
-    // run's progress log here would put O(log) work in the render loop.
-    return [...workflowTasks.values()].map(task => ({
-      id: task.id,
-      name: task.meta?.name ?? task.workflowName ?? task.id,
-      status: task.status,
-      doneCount: task.doneCount,
-      totalCount: task.agentCount,
-      startedAt: task.startTime,
-      ...(task.endTime !== undefined ? { completedAt: task.endTime } : {}),
-      tokens: task.totalTokens,
-    }));
-  }
-
-  /**
    * Run a task to completion against the real manager, settling the record
    * either way. Never rejects: a run that cannot start (bad `meta`, oversized
    * source, non-JSON `args`) is a failed workflow, and both callers here are
@@ -3183,7 +2780,6 @@ Terse command-style prompts produce shallow, generic work.
   function notifyWorkflowFinished(task: WorkflowTask) {
     if (shuttingDown) return;
     widget.update();
-    fleet.update();
     const result = workflowResultText(task);
     const message = {
       content: formatWorkflowNotification(task),
@@ -3261,39 +2857,6 @@ Terse command-style prompts produce shallow, generic work.
       ),
     }),
 
-    renderCall(args, theme) {
-      return new Text(
-        `${theme.fg("toolTitle", "▸ ")}${theme.bold(theme.fg("toolTitle", "SubagentWorkflow"))}  ${theme.fg("muted", workflowCallName(args))}`,
-        0,
-        0,
-      );
-    },
-
-    renderResult(result, _options, theme, renderContext) {
-      const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-      const taskId = (result.details as { taskId?: string } | undefined)?.taskId;
-      const task = taskId !== undefined ? workflowTasks.get(taskId) : undefined;
-      // No task means the run predates this session (a reloaded transcript) or
-      // the call never started one — show what `execute` said instead.
-      if (renderContext.isError || !task) return new Text(text, 0, 0);
-      return renderWorkflowCard(
-        {
-          progress: task.workflowProgress,
-          task: {
-            status: task.status,
-            workflowName: task.workflowName,
-            startTime: task.startTime,
-            endTime: task.endTime,
-            totalPausedMs: task.totalPausedMs,
-          },
-          meta: task.meta,
-          agentCount: task.agentCount,
-          totalTokens: task.totalTokens,
-        },
-        theme,
-      );
-    },
-
     execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
       const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks);
       if (resumeFrom !== undefined && !resumeFrom.ok) return textResult(resumeFrom.message);
@@ -3356,7 +2919,6 @@ Terse command-style prompts produce shallow, generic work.
       // surfaces — nothing else would register the widget for a run whose
       // first agent has not started yet.
       widget.update();
-      fleet.update();
 
       // Background, like Claude Code: the id comes back now and the run keeps
       // going without the tool call.
@@ -3435,7 +2997,6 @@ Terse command-style prompts produce shallow, generic work.
 
       workflowsEnabled = false; // not setWorkflowsEnabled: this is not the user pinning it
       widget.update();
-      fleet.update();
       warn(verdict.message);
 
       if (!verdict.withdraw) return;
@@ -3510,7 +3071,6 @@ Terse command-style prompts produce shallow, generic work.
     const task = createWorkflowTask({ id: workflowRunId(), script, scriptPath: path, meta });
     workflowTasks.set(task.id, task);
     widget.update();
-    fleet.update();
     report(`Running workflow ${meta.name}…`, "info");
 
     // Detached: session_start is awaited by the host, and a workflow can run for
@@ -3527,7 +3087,6 @@ Terse command-style prompts produce shallow, generic work.
         display: false,
       }, { deliverAs: "nextTurn" });
       widget.update();
-      fleet.update();
     });
   }
 
@@ -3712,72 +3271,6 @@ Terse command-style prompts produce shallow, generic work.
   // so they are reachable from tests — this command handler is only registered
   // through `registerCommand`, which every test mocks.
 
-  function getModelLabel(type: string, registry?: ModelRegistry): string {
-    const cfg = getAgentConfig(type);
-    if (!cfg?.model) return "inherit"; // no model configured → really inherits parent
-    const label = getModelLabelFromConfig(cfg.model);
-    if (!registry) return label;
-    const resolved = resolveModel(cfg.model, registry);
-    // Configured but unresolvable: the runtime silently falls back to the parent
-    // model, so flag it (and the fallback) rather than hiding the config.
-    if (typeof resolved === "string") return `${label} (unavailable, fallback: inherit)`;
-    // Surface what it actually resolved to when that differs from the config —
-    // e.g. a provider fallback or a looser version pin. Cosmetic separator/date
-    // differences are normalized away so an effectively-identical match stays quiet.
-    const resolvedFull = `${resolved.provider}/${resolved.id}`;
-    if (cfg.model.toLowerCase() === resolvedFull.toLowerCase()) return resolvedFull;
-    return `${label} (→ ${resolvedFull})`;
-  }
-
-  /** The live conversation of another extension's agent, read-only: no stop, steer, or background. */
-  async function viewExternalConversation(ctx: ExtensionCommandContext, view: ExternalAgentView) {
-    const { id, name, role, status, sessionFile } = view.agent;
-    const session = view.agent.session;
-    if (!session) {
-      ctx.ui.notify(sessionFile ? `${name} is ${status}; its transcript is at ${sessionFile}.` : `${name} is ${status} — no session available.`, "info");
-      return;
-    }
-    const record = externalRecord(() => externalAgentTracker.get(id), view);
-    let overlayOptions = getConversationOverlayOptions({ mode: "regular" });
-    await ctx.ui.custom<undefined>(
-      (tui, theme, keybindings, done) => {
-        overlayOptions = getConversationOverlayOptions(tui);
-        return new ConversationViewer(tui, session, record, view.activity, theme, done, undefined, keybindings, undefined, showCost,
-          getViewerMarkdown, (mode) => chooseViewerMarkdown(mode, ctx), getFullscreenScrollbar(), undefined, `${name} · ${role}`);
-      },
-      {
-        overlay: true,
-        overlayOptions: () => overlayOptions,
-      },
-    );
-  }
-
-  async function viewAgentConversation(ctx: ExtensionCommandContext, record: AgentRecord) {
-    const session = openViewerSession(record);
-    if (!session) {
-      ctx.ui.notify(`Agent is ${record.status === "queued" ? "queued" : "expired"} — no session available.`, "info");
-      return;
-    }
-    const activity = agentActivity.get(record.id);
-    let overlayOptions = getConversationOverlayOptions({ mode: "regular" });
-
-    await ctx.ui.custom<undefined>(
-      (tui, theme, keybindings, done) => {
-        overlayOptions = getConversationOverlayOptions(tui);
-        return new ConversationViewer(tui, session, record, activity, theme, done, () => {
-          if (manager.abort(record.id)) {
-            ctx.ui.notify(`Stopped "${record.description}".`, "info");
-          }
-        }, keybindings, (message: string) => manager.steer(record.id, message), showCost, getViewerMarkdown, (mode) => chooseViewerMarkdown(mode, ctx), getFullscreenScrollbar(),
-        backgroundActionFor(record, message => ctx.ui.notify(message, "info")));
-      },
-      {
-        overlay: true,
-        overlayOptions: () => overlayOptions,
-      },
-    );
-  }
-
   function formatOverrideBadge(name: string): string {
     const active = getActiveModelOverride(name);
     if (!active) return "";
@@ -3952,587 +3445,18 @@ Terse command-style prompts produce shallow, generic work.
   const _settingsSnapshotIsComplete: _NoMissingSettingsKeys = true;
   void _settingsSnapshotIsComplete;
 
-  // The settings as last persisted (or as loaded at startup). A save writes
-  // only the keys that differ from it, so a change here cannot revert what
-  // another pi session saved to the shared global file, and untouched
-  // defaults are never frozen into a file.
-  let savedSnapshot: SubagentsSettings = snapshotSettings();
-
-  /** Where a Settings-page change goes: the chosen file, and the setting it set. */
-  type SettingsTarget = { scope: SettingsScope; key?: keyof SubagentsSettings };
-
-  /** Persist + broadcast what changed since the last save; the toast to show. */
-  function saveSnapshot(successMsg: string, target?: SettingsTarget): { message: string; level: "info" | "warning" } {
+  /** Headless `/agents settings` summary via `ctx.ui.notify`. */
+  async function showSettings(ctx: ExtensionCommandContext): Promise<void> {
+    const scope = defaultSettingsScope(ctx.cwd);
     const snapshot = snapshotSettings();
-    const { persisted, ...toast } = saveAndEmitChanged(
-      snapshot,
-      savedSnapshot,
-      successMsg,
-      (event, payload) => pi.events.emit(event, payload),
-      process.cwd(),
-      target?.scope,
-      target?.key ? { [target.key]: snapshot[target.key] } : {},
-    );
-    // A failed write keeps the old baseline, so the next save retries this change.
-    if (persisted) savedSnapshot = snapshot;
-    return toast;
-  }
-
-  /**
-   * Whether a package gate lets anything through. `undefined` is the unset
-   * default and reads as `true`; an empty allowlist matches nothing, like
-   * `false`.
-   */
-  function gateAdmitsAnything(gate: ReturnType<typeof getPackageAgentsGate>): boolean {
-    if (gate === undefined || gate === true) return true;
-    if (gate === false) return false;
-    return gate.length > 0;
-  }
-
-  /**
-   * Settings-row description for a package gate, naming the configured allowlist
-   * when there is one. The row itself is on/off — an allowlist is hand-written in
-   * `subagents.json` — so the description is the only place it is visible, and a
-   * user about to toggle the row can see what they are about to replace.
-   */
-  function describeGateSetting(gate: ReturnType<typeof getPackageAgentsGate>, base: string): string {
-    if (!Array.isArray(gate)) return base;
-    return gate.length > 0
-      ? `${base} Currently limited to: ${gate.join(", ")}.`
-      : `${base} Currently limited to an empty list, so nothing loads.`;
-  }
-
-  // The setting a row shows: its id, except Join mode's.
-  const settingKeyOf = (id: string) => (id === "joinMode" ? "defaultJoinMode" : id) as keyof SubagentsSettings;
-
-  /**
-   * Put one setting back to `value`, the value loading gives once Del has
-   * removed it from a file; `undefined` unsets it. Carries the side effects
-   * the Settings rows carry when they change the same setting.
-   */
-  function resetSetting(key: keyof SubagentsSettings, value: unknown) {
-    if (value !== undefined) applySettings({ [key]: value } as SubagentsSettings, settingsAppliers);
-    else if (key === "fallbackSubagent") setFallbackSubagent(undefined);
-    else if (key === "packageAgents") setPackageAgentsGate(undefined);
-    else if (key === "packageWorkflows") setPackageWorkflowsGate(undefined);
-    else if (key === "workflowsEnabled") {
-      // Back to the local default (off), and no longer the user's answer.
-      workflowsEnabled = false;
-      workflowsPinned = false;
-    }
-    if (key === "packageAgents" || key === "packageWorkflows") reloadCustomAgents();
-    if (key === "schedulingEnabled" && !isSchedulingEnabled()) scheduler.stop();
-  }
-
-  /**
-   * `scope` is the file changes are written to. It starts at the default rule
-   * and Tab switches it; the list always shows the effective (merged) values.
-   */
-  async function showSettings(ctx: ExtensionCommandContext) {
-    let scope: SettingsScope = defaultSettingsScope(process.cwd());
-    function buildItems(): SettingItem[] {
-      const mc = manager.getMaxConcurrent();
-      const mcf = manager.getMaxConcurrentForeground();
-      const mcn = manager.getMaxConcurrentNested();
-      const dmt = getDefaultMaxTurns() ?? 0;
-      const gt = getGraceTurns();
-      const msd = getMaxSubagentDepth();
-      // Label what unset actually does — it targets worker even when
-      // that is unregistered (the permissive hardcoded tier), so showing "none"
-      // there would advertise strict dispatch for the most permissive state.
-      // `values` still offers only resolvable targets, so the user cannot
-      // persist a fallback that would hard-error on every dispatch.
-      const fallbackValue = getFallbackSubagent() ?? "worker";
-      const fallbackValues = [...new Set([...getAvailableTypes(), NO_FALLBACK])];
-
-      // Ordered by category, with no header rows (every row stays a setting the
-      // filter can match): limits, dispatch, features, agent files, display.
-      return [
-        {
-          id: "maxConcurrent",
-          label: "Max background concurrency",
-          description: "Max concurrent background agents; extras wait in a queue (Enter to type)",
-          currentValue: String(mc),
-          values: [String(mc)],
-        },
-        {
-          id: "maxConcurrentForeground",
-          label: "Max foreground concurrency",
-          description: "Max concurrent foreground (blocking) agents; extras wait in a queue (0 = unlimited, Enter to type)",
-          currentValue: String(mcf),
-          values: [String(mcf)],
-        },
-        {
-          id: "maxConcurrentNested",
-          label: "Max nested concurrency",
-          description: "Max concurrent nested agents (started by subagents); extras are refused (0 = unlimited, Enter to type)",
-          currentValue: String(mcn),
-          values: [String(mcn)],
-        },
-        {
-          id: "maxSubagentDepth",
-          label: "Nested depth",
-          description: "Hard cap on nested delegation — main is 0, its subagents 1 (0/1 = nesting off, even with allowed_subagents; Enter to type)",
-          currentValue: String(msd),
-          values: [String(msd)],
-        },
-        {
-          id: "defaultMaxTurns",
-          label: "Default max turns",
-          description: "Default max turns before wrap-up (0 = unlimited, Enter to type)",
-          currentValue: String(dmt),
-          values: [String(dmt)],
-        },
-        {
-          id: "graceTurns",
-          label: "Grace turns",
-          description: "Grace turns after wrap-up steer (Enter to type)",
-          currentValue: String(gt),
-          values: [String(gt)],
-        },
-        {
-          id: "joinMode",
-          label: "Join mode",
-          description: "smart = each completion at the parent's next boundary, as in Claude Code; group = one notification per turn's batch",
-          // `async` is an older name for `smart`; settings files may still hold it.
-          currentValue: getDefaultJoinMode() === "group" ? "group" : "smart",
-          values: ["smart", "group"],
-        },
-        {
-          id: "backgroundByDefault",
-          label: "Background by default",
-          description: "An Agent call that doesn't say runs detached (off = blocks the turn and returns inline)",
-          currentValue: getBackgroundByDefault() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "fallbackSubagent",
-          label: "Fallback agent",
-          description: `Agent used when subagent_type is unknown, disabled, or ambiguous; "${NO_FALLBACK}" rejects the call instead (strict dispatch)`,
-          currentValue: fallbackValue,
-          values: fallbackValues,
-        },
-        {
-          id: "disableDefaultAgents",
-          label: "Disable defaults",
-          description: "Hide built-in agents (recon, worker, analyst) — custom agents are unaffected",
-          currentValue: isDefaultsDisabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "scopeModels",
-          label: "Scope models",
-          description: "Validate subagent models against scoped models (/scoped-models)",
-          currentValue: isScopeModelsEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "toolDescriptionMode",
-          label: "Tool description",
-          description: "Agent tool description sent to the LLM: full (rich, default), compact (~75% fewer tokens, for small/local models), or custom (.pi/agent-tool-description.md with {{placeholders}})",
-          currentValue: getToolDescriptionMode(),
-          values: ["full", "compact", "custom"],
-        },
-        {
-          id: "schedulingEnabled",
-          label: "Scheduling",
-          description: "Schedule subagent feature (off removes `schedule` param from Agent tool spec on next pi session)",
-          currentValue: isSchedulingEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "workflowsEnabled",
-          label: "Workflows",
-          description:
-            "Scripted workflows are off by default pending reliability fixes "
-            + "(changing tool registration requires a reload)",
-          currentValue: isWorkflowsEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "worktreeIsolation",
-          label: "Worktree isolation",
-          description:
-            "Allow isolation: worktree to copy the repo. Off refuses worktrees on every path immediately — for repos where a copy costs too much time or disk — and drops the `isolation` param from the Agent tool spec on next pi session.",
-          currentValue: isWorktreeIsolationEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "agentMentions",
-          label: "Agent mentions",
-          description: "Route `@handle message` at the prompt to that agent. model = an off-screen clone of this conversation calls the Agent tool, so the agent gets a context-written prompt, a transcript and per-tool detail, and the chat stays clean; direct = started here from your text, no model call. Messaging and resuming are direct either way.",
-          currentValue: getAgentMentionMode(),
-          values: ["model", "direct", "off"],
-        },
-        {
-          id: "rememberAgents",
-          label: "Remember agents",
-          description: "Persist subagent sessions so `@handle` can resume one long after it finished (they also appear in /resume)",
-          currentValue: getRememberAgents() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "packageAgents",
-          label: "Package agents",
-          description: describeGateSetting(
-            getPackageAgentsGate(),
-            "Load agents declared by installed pi packages (`pi.subagents.agents` in their package.json). "
-            + "They rank below your global and project agents, so a same-named local file always wins.",
-          ),
-          currentValue: gateAdmitsAnything(getPackageAgentsGate()) ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "packageWorkflows",
-          label: "Package workflows",
-          description: describeGateSetting(
-            getPackageWorkflowsGate(),
-            "Resolve saved workflow names against scripts declared by installed pi packages "
-            + "(`pi.subagents.workflows`). Searched last, after your project, workspace and personal directories.",
-          ),
-          currentValue: gateAdmitsAnything(getPackageWorkflowsGate()) ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "strictAgentFiles",
-          label: "Strict agent files",
-          description: "Fail startup on an unreadable/unparseable agent .md instead of skipping it with a warning",
-          currentValue: strictAgentFiles ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "outputTranscript",
-          label: "Output transcript",
-          description: "Write each subagent's .output transcript by default. A custom agent's output_transcript frontmatter overrides this.",
-          currentValue: getOutputTranscriptDefault() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "widgetMode",
-          label: "Widget",
-          description: "Above-editor agent widget: all = every agent; background = hide foreground (they already render inline); off = hide the widget.",
-          currentValue: getWidgetMode(),
-          values: ["all", "background", "off"],
-        },
-        {
-          id: "fleetView",
-          label: "Fleet view",
-          description: "Claude Code-style main+subagents list below the editor (↓/← to navigate, Enter to view)",
-          currentValue: isFleetViewEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "showModel",
-          label: "Show model",
-          description:
-            "Name the model driving each agent, and the thinking level it is running at, on the widget's running rows and the fleet view rows. The Agent tool result and the conversation viewer show the pair either way — this adds it where the rows are already dense.",
-          currentValue: isShowModelEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "showCost",
-          label: "Show cost",
-          description:
-            "Show an estimated `~$0.0042` beside subagent token counts in the widget, fleet view, results and notifications. Priced by pi from the model's rates — omitted entirely for a model it has no rates for.",
-          currentValue: isShowCostEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-        {
-          id: "viewerMarkdown",
-          label: "Viewer markdown",
-          description:
-            "How much of the conversation viewer renders as Markdown. assistant = assistant text only (default); all = tool results too, for tools that emit Markdown — accepting that a Markdown pass over a diff or a log eats `#` comments, swallows a `---` line and re-fences indented output; off = everything verbatim. `m` in the viewer cycles the same setting (footer: raw / md / md+).",
-          currentValue: getViewerMarkdown(),
-          values: ["off", "assistant", "all"],
-        },
-        {
-          id: "reportUsage",
-          label: "Report usage to session",
-          description:
-            "Add subagent tokens and cost to this session's own totals, so pi's footer and /cost stop reading a delegating session as nearly free. Reported on the next tool result (agents that finish in the background are counted on the one after). Context-window % is unaffected.",
-          currentValue: isReportUsageEnabled() ? "on" : "off",
-          values: ["on", "off"],
-        },
-      ];
-    }
-
-    function applyValue(id: string, value: string) {
-      // The file the page is switched to. A typed row also names its setting:
-      // retyping the value in effect must still reach a file that stores a
-      // different one. Toggle and cycling rows always change their value.
-      const target: SettingsTarget = {
-        scope,
-        key: isNumericSettingKey(id) ? id : undefined,
-      };
-      if (id === "maxConcurrent") {
-        const n = parseInt(value, 10);
-        if (n >= 1) {
-          manager.setMaxConcurrent(n);
-          notifyApplied(ctx, target, `Max background concurrency set to ${n}`);
-        }
-      } else if (id === "maxConcurrentForeground") {
-        // 0 is meaningful here, unlike maxConcurrent above: it means unlimited.
-        const n = parseInt(value, 10);
-        if (n >= 0) {
-          manager.setMaxConcurrentForeground(n);
-          notifyApplied(ctx, target, n === 0
-            ? "Max foreground concurrency set to unlimited"
-            : `Max foreground concurrency set to ${n}`);
-        }
-      } else if (id === "maxConcurrentNested") {
-        const n = parseInt(value, 10);
-        if (n >= 0) {
-          manager.setMaxConcurrentNested(n);
-          notifyApplied(ctx, target, n === 0
-            ? "Max nested concurrency set to unlimited"
-            : `Max nested concurrency set to ${n}`);
-        }
-      } else if (id === "defaultMaxTurns") {
-        const n = parseInt(value, 10);
-        if (n === 0) {
-          setDefaultMaxTurns(undefined);
-          notifyApplied(ctx, target, "Default max turns set to unlimited");
-        } else if (n >= 1) {
-          setDefaultMaxTurns(n);
-          notifyApplied(ctx, target, `Default max turns set to ${n}`);
-        }
-      } else if (id === "graceTurns") {
-        const n = parseInt(value, 10);
-        if (n >= 1) {
-          setGraceTurns(n);
-          notifyApplied(ctx, target, `Grace turns set to ${n}`);
-        }
-      } else if (id === "maxSubagentDepth") {
-        const n = parseInt(value, 10);
-        if (n >= 0) {
-          setMaxSubagentDepth(n);
-          notifyApplied(
-            ctx,
-            target,
-            n <= 1
-              ? "Nested delegation disabled for every agent, including those with allowed_subagents"
-              : `Nested depth set to ${n}. Applies to agents started from now on.`,
-          );
-        }
-      } else if (id === "joinMode") {
-        setDefaultJoinMode(value as JoinMode);
-        notifyApplied(ctx, target, `Default join mode set to ${value}`);
-      } else if (id === "backgroundByDefault") {
-        const enabled = value === "on";
-        setBackgroundByDefault(enabled);
-        notifyApplied(
-          ctx,
-          target,
-          enabled
-            ? "Agent calls run in the background unless they pass run_in_background: false"
-            : "Agent calls block and return inline unless they pass run_in_background: true",
-        );
-      } else if (id === "schedulingEnabled") {
-        const enabled = value === "on";
-        if (enabled === isSchedulingEnabled()) {
-          ctx.ui.notify(`Scheduling already ${enabled ? "enabled" : "disabled"}.`, "info");
-        } else {
-          setSchedulingEnabled(enabled);
-          if (!enabled) scheduler.stop();  // immediate kill — outstanding fires stop ticking
-          notifyApplied(
-            ctx,
-            target,
-            `Scheduling ${enabled ? "enabled" : "disabled"}. Tool spec change takes effect on next pi session.`,
-          );
-        }
-      } else if (id === "workflowsEnabled") {
-        const enabled = value === "on";
-        if (enabled === isWorkflowsEnabled()) {
-          ctx.ui.notify(`Workflows already ${enabled ? "enabled" : "disabled"}.`, "info");
-        } else {
-          setWorkflowsEnabled(enabled);
-          // Runs already in flight keep going: the switch governs whether the
-          // tool is offered, and killing live agents on a settings toggle would
-          // lose work the user never asked to discard.
-          notifyApplied(
-            ctx,
-            target,
-            `Workflows ${enabled ? "enabled" : "disabled"}. Tool spec change takes effect on next pi session.`,
-          );
-        }
-      } else if (id === "scopeModels") {
-        const enabled = value === "on";
-        setScopeModelsEnabled(enabled);
-        notifyApplied(ctx, target, `Scope models ${enabled ? "enabled" : "disabled"}`);
-      } else if (id === "strictAgentFiles") {
-        const enabled = value === "on";
-        strictAgentFiles = enabled;
-        notifyApplied(ctx, target, `Strict agent files ${enabled ? "enabled" : "disabled"}. Takes effect on next pi session.`);
-      } else if (id === "disableDefaultAgents") {
-        const enabled = value === "on";
-        setDisableDefaultAgents(enabled);
-        notifyApplied(ctx, target, `Default agents ${enabled ? "disabled" : "enabled"}. Tool spec change takes effect on next pi session.`);
-      } else if (id === "fallbackSubagent") {
-        setFallbackSubagent(value);
-        notifyApplied(
-          ctx,
-          target,
-          value === NO_FALLBACK
-            ? "Unknown or disabled agent types will now be rejected"
-            : `Unknown agent types will fall back to ${value}`,
-        );
-      } else if (id === "outputTranscript") {
-        const enabled = value === "on";
-        setOutputTranscriptDefault(enabled);
-        notifyApplied(ctx, target, `Output transcript ${enabled ? "enabled" : "disabled"} by default`);
-      } else if (id === "worktreeIsolation") {
-        const enabled = value === "on";
-        setWorktreeIsolationEnabled(enabled);
-        // The refusal is live, but the tool schema is built at registration, so
-        // the isolation parameter only appears/disappears next session.
-        notifyApplied(
-          ctx,
-          target,
-          `Worktree isolation ${enabled ? "enabled" : "disabled"}. Tool parameter updates on next pi session.`,
-        );
-      } else if (id === "packageAgents" || id === "packageWorkflows") {
-        const enabled = value === "on";
-        const isAgents = id === "packageAgents";
-        const previous = isAgents ? getPackageAgentsGate() : getPackageWorkflowsGate();
-        (isAgents ? setPackageAgentsGate : setPackageWorkflowsGate)(enabled);
-        reloadCustomAgents();
-        const label = isAgents ? "Package agents" : "Package workflows";
-        // An allowlist cannot be expressed by an on/off row, so say plainly that
-        // it is gone rather than letting a toggle quietly widen the gate.
-        const replaced = Array.isArray(previous) && previous.length > 0
-          ? ` Replaced the allowlist (${previous.join(", ")}) — re-add it in .pi/subagents.json to narrow it again.`
-          : "";
-        // Same caveat every row that changes the advertised agent set carries:
-        // the `Agent` tool's description and schema are built at registration,
-        // so until the next session the model is reading a stale type list.
-        const specNote = isAgents ? " Tool spec change takes effect on next pi session." : "";
-        notifyApplied(ctx, target, `${label} ${enabled ? "enabled" : "disabled"}.${replaced}${specNote}`);
-      } else if (id === "toolDescriptionMode") {
-        setToolDescriptionMode(value as ToolDescriptionMode);
-        notifyApplied(ctx, target, `Tool description set to ${value}. Takes effect on next pi session.`);
-      } else if (id === "reportUsage") {
-        const enabled = value === "on";
-        setReportUsage(enabled);
-        notifyApplied(
-          ctx,
-          target,
-          enabled
-            ? "Subagent usage now counted in this session's totals"
-            : "Subagent usage no longer counted in this session's totals",
-        );
-      } else if (id === "showCost") {
-        const enabled = value === "on";
-        setShowCost(enabled);
-        notifyApplied(ctx, target, `Cost display ${enabled ? "enabled" : "disabled"}`);
-      } else if (id === "showModel") {
-        const enabled = value === "on";
-        setShowModel(enabled);
-        notifyApplied(ctx, target, `Model display ${enabled ? "enabled" : "disabled"}`);
-      } else if (id === "viewerMarkdown") {
-        setViewerMarkdown(value as ViewerMarkdownMode);
-        notifyApplied(ctx, target, `Viewer markdown set to ${value}`);
-      } else if (id === "fleetView") {
-        const enabled = value === "on";
-        setFleetViewEnabled(enabled);
-        notifyApplied(ctx, target, `Fleet view ${enabled ? "enabled" : "disabled"}`);
-      } else if (id === "agentMentions") {
-        const mode = value as AgentMentionMode;
-        setAgentMentionMode(mode);
-        notifyApplied(
-          ctx,
-          target,
-          mode === "off"
-            ? "Agent mentions disabled"
-            : mode === "model"
-              ? "Agent mentions on — a conversation clone starts a mentioned agent off-screen"
-              : "Agent mentions on — a mentioned agent starts here, with no model call",
-        );
-      } else if (id === "rememberAgents") {
-        const enabled = value === "on";
-        setRememberAgents(enabled);
-        notifyApplied(ctx, target, `Remember agents ${enabled ? "enabled" : "disabled"}`);
-      } else if (id === "widgetMode") {
-        setWidgetMode(value as WidgetMode);
-        notifyApplied(ctx, target, `Widget set to ${value}`);
-      }
-    }
-
-    // Remove the row's setting from the file its tag names. The row then
-    // shows what a restart would load: the other file's value, or the default.
-    const resetRow = (id: string) => {
-      const key = settingKeyOf(id);
-      const row = () => buildItems().find(item => item.id === id);
-      const label = row()?.label ?? id;
-      const cwd = process.cwd();
-      const source = settingSources(cwd)[key];
-      if (!source) {
-        ctx.ui.notify(`${label} is already at its default`, "info");
-        return;
-      }
-      if (!saveSettings({ [key]: undefined } as SubagentsSettings, cwd, source)) {
-        ctx.ui.notify(`${label}: failed to remove it from ${source} settings`, "warning");
-        return;
-      }
-      resetSetting(key, loadSettings(cwd)[key] ?? SETTING_DEFAULTS[key]);
-      // The file now agrees with memory for this key; a later save must not write it back.
-      const snapshot = snapshotSettings();
-      savedSnapshot = { ...savedSnapshot, [key]: snapshot[key] };
-      pi.events.emit("subagents:settings_changed", { settings: snapshot, persisted: true });
-      const still = settingSources(cwd)[key];
-      const value = row()?.currentValue;
-      ctx.ui.notify(
-        still
-          ? `${label} is now ${value} from ${still} settings (removed from ${source} settings)`
-          : `${label} reset to the default, ${value} (removed from ${source} settings)`,
-        "info",
-      );
-    };
-
-    const deps: SettingsPageDeps = {
-      buildItems,
-      fileTags: () => {
-        const sources = settingSources(process.cwd());
-        return id => sources[settingKeyOf(id)];
-      },
-      apply: applyValue,
-      reset: resetRow,
-      header: () => {
-        const path = settingsFilePath(scope, process.cwd());
-        const shown = scope === "project" ? ".pi/subagents.json" : path.replace(homedir(), "~");
-        const created = scope === "project" && !existsSync(path) ? " · created on first change" : "";
-        return { scope, file: `${shown}${created}` };
-      },
-      toggleScope: () => {
-        scope = scope === "global" ? "project" : "global";
-      },
-    };
-    await ctx.ui.custom<undefined>((tui, theme, kb, done) => createSettingsPage(deps, tui, theme, kb, () => done(undefined)));
-  }
-
-  // Persist the current snapshot, emit `subagents:settings_changed`, and surface
-  // the right toast. Successful saves show info; persistence failures downgrade
-  // to warning so users aren't silently reverted on restart. Event fires regardless
-  // of outcome so listeners see the in-memory change.
-  /**
-   * Persist + broadcast the settings, silent on success — for a change whose
-   * feedback is the UI it just changed: the viewer's `m` key, where a
-   * notification per press would talk over the overlay it is describing.
-   *
-   * A *failed* write still speaks. Every other settings path warns when the
-   * value is session-only, and swallowing it here would leave a preference
-   * looking persisted when the next session will not have it.
-   */
-  function persistSettings(ctx: ExtensionCommandContext | undefined, changeMsg: string): void {
-    const { message, level } = saveSnapshot(changeMsg);
-    // `ctx` is absent only on the fleet path between sessions, where
-    // `currentCtx` has been cleared and there is no UI to carry the warning to.
-    // The write still happens.
-    if (level === "warning") ctx?.ui.notify(message, level);
-  }
-
-  function notifyApplied(ctx: ExtensionCommandContext, target: SettingsTarget, successMsg: string) {
-    const { message, level } = saveSnapshot(successMsg, target);
-    ctx.ui.notify(message, level);
+    const summary = [
+      `Subagents settings (default scope: ${scope}):`,
+      `  maxConcurrent=${snapshot.maxConcurrent}, maxConcurrentForeground=${snapshot.maxConcurrentForeground}, maxConcurrentNested=${snapshot.maxConcurrentNested}`,
+      `  defaultMaxTurns=${snapshot.defaultMaxTurns ?? 0}, graceTurns=${snapshot.graceTurns}, maxSubagentDepth=${snapshot.maxSubagentDepth}`,
+      `  defaultJoinMode=${snapshot.defaultJoinMode}, backgroundByDefault=${snapshot.backgroundByDefault}, workflowsEnabled=${snapshot.workflowsEnabled}`,
+      `  schedulingEnabled=${snapshot.schedulingEnabled}, worktreeIsolation=${snapshot.worktreeIsolation}, widgetMode=${snapshot.widgetMode}`,
+    ].join("\n");
+    ctx.ui.notify(summary, "info");
   }
 
   function getVisibleNonCouncilAgents(): string[] {
@@ -4730,7 +3654,7 @@ Terse command-style prompts produce shallow, generic work.
     );
   }
 
-  function getAgentsArgumentCompletions(prefix: string): AutocompleteItem[] | null {
+  function getAgentsArgumentCompletions(prefix: string): CommandCompletionItem[] | null {
     const words = prefix.trimStart().split(/\s+/);
     const last = words.pop() ?? "";
     const lowerLast = last.toLowerCase();
@@ -4796,41 +3720,38 @@ Terse command-style prompts produce shallow, generic work.
     return null;
   }
 
-  /**
-   * What `/agents → Workflows` and the fleet list's `workflow` rows need from
-   * here. One object, built once: both entry points open the same inspector,
-   * and handing them different views of the session would let the two drift.
-   */
-  const workflowMenuDeps: WorkflowMenuDeps = {
-    tasks: workflowTasks,
-    getRecord: id => manager.getRecord(id),
-    viewAgentConversation,
-    // Read lazily: `currentCtx` is rebound on every session_start, and the
-    // fleet list may act between sessions, when there is none.
-    getCtx: () => currentCtx as unknown as ExtensionCommandContext | undefined,
-  };
+  /** Headless `/agents` summary via `ctx.ui.notify` (Workspace renders native fleet cards). */
+  async function showAgentsMenu(ctx: ExtensionCommandContext): Promise<void> {
+    activeCwd = ctx.cwd;
+    reloadCustomAgents(false, ctx.cwd);
+    const records = manager.listAgents();
+    const external = externalAgentTracker.list();
+    const types = getAvailableTypes();
+    const lines: string[] = [];
+    if (records.length > 0) {
+      lines.push(`Subagents (${records.length}):`);
+      for (const r of records) {
+        lines.push(`  - [${r.status}] ${r.id} (${r.type}): ${r.description}`);
+      }
+    } else {
+      lines.push("No active or recent subagents in this session.");
+    }
+    if (external.length > 0) {
+      lines.push(`External agents (${external.length}):`);
+      for (const v of external) {
+        lines.push(`  - [${v.agent.status}] ${v.agent.name} (${v.agent.role})`);
+      }
+    }
+    lines.push(`Available types (${types.length}): ${types.map(t => `${t}${formatOverrideBadge(t)}`).join(", ")}`);
+    lines.push("Use `/agents model [<agent> [<provider/model> | inherit | default]] [--session]` to manage model overrides.");
+    ctx.ui.notify(lines.join("\n"), "info");
+  }
 
-  fleet.setWorkflowSource(fleetWorkflows, id => openWorkflowFromFleet(id, workflowMenuDeps));
-
-  const { showAgentsMenu } = createAgentsMenu({
-    pi,
-    manager,
-    scheduler,
-    workflowMenuDeps,
-    isWorkflowsEnabled,
-    reloadCustomAgents,
-    getModelLabel,
-    viewAgentConversation,
-    showSettings,
-    listExternalAgents: () => externalAgentTracker.list(),
-    viewExternalConversation,
-    formatOverrideBadge,
-    promptAgentModelPicker: (ctx, name) => promptAgentModelPicker(ctx, name),
-  });
   pi.registerCommand("agents", {
     description: "Manage agents",
     getArgumentCompletions: getAgentsArgumentCompletions,
     handler: async (args, ctx) => {
+      activeCwd = ctx.cwd;
       pi.appendEntry("pi-extensions.command", { command: "agents", kind: "extension", extension: "subagents" });
       const trimmed = args.trim();
       if (!trimmed) {
@@ -4842,8 +3763,12 @@ Terse command-style prompts produce shallow, generic work.
         await handleAgentsModelCommand(tokens.slice(1), ctx);
         return;
       }
+      if (tokens[0].toLowerCase() === "settings") {
+        await showSettings(ctx);
+        return;
+      }
       ctx.ui.notify(
-        `Unknown /agents subcommand "${tokens[0]}". Usage: /agents [model [<agent> [<provider/model> | inherit | default]] [--session]]`,
+        `Unknown /agents subcommand "${tokens[0]}". Usage: /agents [model [<agent> [<provider/model> | inherit | default]] [--session] | settings]`,
         "warning",
       );
     },

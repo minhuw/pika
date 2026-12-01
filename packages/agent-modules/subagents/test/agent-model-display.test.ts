@@ -46,7 +46,7 @@ function ctx() {
   return {
     hasUI: false,
     ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
-    cwd: "/tmp",
+    cwd,
     model: { provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6" },
     modelRegistry: {
       find: vi.fn((provider: string, id: string) =>
@@ -72,17 +72,6 @@ const MODELS = [
 ];
 
 const MODEL_NAMES: Record<string, string> = Object.fromEntries(MODELS.map(m => [m.id, m.name]));
-
-const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as any;
-
-function render(tool: any, result: any, expanded = false): string {
-  return tool.renderResult(
-    { content: result.content, details: result.details },
-    { expanded, isPartial: false },
-    theme,
-    { isError: false },
-  ).render(200).join("\n");
-}
 
 /**
  * Write a real agent file. In-memory registration is not enough: the Agent tool
@@ -146,8 +135,7 @@ describe("Agent tool result — effective model", () => {
     );
 
     expect(result.details.modelName).toBe("anthropic/claude-opus-4-6");
-    expect(render(tool, result)).toContain("anthropic/claude-opus-4-6");
-    expect(render(tool, result, true)).toContain("anthropic/claude-opus-4-6");
+    expect(result.details.identity).toContain("anthropic/claude-opus-4-6");
   });
 
   it("names the inherited model while streaming, before a session exists", async () => {
@@ -173,8 +161,7 @@ describe("Agent tool result — effective model", () => {
 
     const streamed = onUpdate.mock.calls[0][0];
     expect(streamed.details.modelName).toBe("anthropic/claude-opus-4-6");
-    expect(tool.renderResult(streamed, { expanded: false, isPartial: true }, theme, { isError: false })
-      .render(200).join("\n")).toContain("anthropic/claude-opus-4-6");
+    expect(streamed.details.identity).toContain("anthropic/claude-opus-4-6");
   });
 
   it("does not label the replace-mode worker as a parent twin", async () => {
@@ -196,7 +183,6 @@ describe("Agent tool result — effective model", () => {
     );
 
     expect(result.details.tags).not.toContain("twin");
-    expect(render(tool, result)).not.toContain("twin");
   });
 
   it("reports the session's level, and what was asked for, when pi clamps it", async () => {
@@ -336,12 +322,12 @@ describe("Agent tool result — effective model", () => {
     );
 
     expect(result.details.identity).toContain("high");
-    expect(render(tool, result)).not.toContain("asked");
+    expect(result.details.identity).not.toContain("asked");
   });
 });
 
 describe("Agent tool result — resume", () => {
-  it("renders the reopened session's settings, not the resume call's", async () => {
+  it("reports the reopened session's settings, not the resume call's", async () => {
     // resumeAgent only prompts the existing session. A thinking parameter cannot
     // change it; the display must keep the existing model and thinking level.
     const s = session("anthropic", "claude-haiku-4-5", "low");
@@ -378,6 +364,6 @@ describe("Agent tool result — resume", () => {
 
     expect(resumed.details.modelName).toBe("anthropic/claude-haiku-4-5");
     expect(resumed.details.identity).toContain("low");
-    expect(render(tool, resumed)).not.toContain("anthropic/claude-opus-4-6");
+    expect(resumed.details.identity).not.toContain("anthropic/claude-opus-4-6");
   });
 });

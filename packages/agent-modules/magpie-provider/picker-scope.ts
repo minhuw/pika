@@ -12,7 +12,7 @@ function scoped(settings: unknown): boolean {
 export function hasConfiguredModelScope(
 	readSettings: () => unknown,
 	argv: readonly string[] = process.argv.slice(2),
-	cwd = process.cwd(),
+	cwd?: string,
 	agentDir = getAgentDir(),
 ): boolean {
 	const end = argv.indexOf("--");
@@ -21,7 +21,9 @@ export function hasConfiguredModelScope(
 	catch {
 		// getSettings is unavailable during initial discovery. Read only the scope
 		// setting; do not migrate settings or make assumptions about project trust.
-		for (const path of [join(agentDir, "settings.json"), join(cwd, ".pi", "settings.json")]) {
+		const paths = [join(agentDir, "settings.json")];
+		if (cwd) paths.push(join(cwd, ".pi", "settings.json"));
+		for (const path of paths) {
 			try {
 				if (scoped(JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")))) return true;
 			} catch (error) {

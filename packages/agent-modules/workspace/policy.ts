@@ -85,8 +85,10 @@ function resolveSymlinks(absPath: string, seen: Set<string>): string {
  */
 export function resolveCanonicalPath(targetPath: string, baseCwd?: string, seen = new Set<string>()): string {
 	const expanded = expandHomeTokens(targetPath);
-	const base = baseCwd !== undefined ? resolveCanonicalPath(baseCwd, undefined, seen) : process.cwd();
-	return resolveSymlinks(path.resolve(base, expanded), seen);
+	const resolved = baseCwd !== undefined
+		? path.resolve(resolveCanonicalPath(baseCwd, undefined, seen), expanded)
+		: path.resolve(expanded);
+	return resolveSymlinks(resolved, seen);
 }
 
 /**

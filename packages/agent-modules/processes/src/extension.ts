@@ -2,15 +2,14 @@
 // process (see state.ts); each extension instance subscribes for its session between session_start and shutdown.
 import { join } from "node:path";
 import { getAgentDir, getShellConfig, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
-import { announceChange, serveFooter } from "./footer.ts";
 import { registerBash } from "./bash.ts";
+import { registerPsCommand } from "./commands.ts";
+import { announceChange, serveFooter } from "./footer.ts";
 import { registerBashGuard } from "./guard.ts";
-import { createNotifier, MESSAGE_TYPE, type ProcessEventDetails } from "./notify.ts";
+import { createNotifier } from "./notify.ts";
 import { requireManager, sharedState } from "./state.ts";
 import { registerTools } from "./tools.ts";
 import type { ManagerOptions, ProcessManager } from "./types.ts";
-import { registerPsCommand } from "./ui.ts";
 
 export type CreateManager = (options: ManagerOptions) => ProcessManager;
 
@@ -36,11 +35,6 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 	registerPsCommand(pi, requireManager);
 	registerBash(pi, requireManager);
 	registerBashGuard(pi);
-	pi.registerMessageRenderer<ProcessEventDetails>(MESSAGE_TYPE, (message, { expanded }, theme) => {
-		const content = typeof message.content === "string" ? message.content : "";
-		const shown = expanded ? content : (message.details?.events.map((event) => event.text.split("\n")[0]!).join("\n") ?? content);
-		return new Text(theme.fg("muted", shown), 1, 0);
-	});
 
 	pi.on("session_start", (event, ctx) => {
 		const state = sharedState();

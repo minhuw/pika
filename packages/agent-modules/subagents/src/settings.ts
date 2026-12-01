@@ -584,18 +584,18 @@ function readSettingsFile(path: string): SubagentsSettings {
 export type SettingsScope = "global" | "project";
 
 /** The scope a save targets unless one is chosen: project if its file exists, else global (#391). */
-export function defaultSettingsScope(cwd: string = process.cwd()): SettingsScope {
-  return existsSync(projectPath(cwd)) ? "project" : "global";
+export function defaultSettingsScope(cwd?: string): SettingsScope {
+  return existsSync(projectPath(cwd ?? ".")) ? "project" : "global";
 }
 
 /** The file a scope reads and writes. */
-export function settingsFilePath(scope: SettingsScope, cwd: string = process.cwd()): string {
-  return scope === "project" ? projectPath(cwd) : globalPath();
+export function settingsFilePath(scope: SettingsScope, cwd?: string): string {
+  return scope === "project" ? projectPath(cwd ?? ".") : globalPath();
 }
 
 /** Load merged settings: global provides defaults, project overrides. */
-export function loadSettings(cwd: string = process.cwd()): SubagentsSettings {
-  return { ...readSettingsFile(globalPath()), ...readSettingsFile(projectPath(cwd)) };
+export function loadSettings(cwd?: string): SubagentsSettings {
+  return { ...readSettingsFile(globalPath()), ...readSettingsFile(projectPath(cwd ?? ".")) };
 }
 
 /**
@@ -603,10 +603,10 @@ export function loadSettings(cwd: string = process.cwd()): SubagentsSettings {
  * sets it (it wins on load), else `global`. A key absent from both is at its
  * shipped default. Invalid values are dropped before this, as on load.
  */
-export function settingSources(cwd: string = process.cwd()): Partial<Record<keyof SubagentsSettings, SettingsScope>> {
+export function settingSources(cwd?: string): Partial<Record<keyof SubagentsSettings, SettingsScope>> {
   const sources: Partial<Record<keyof SubagentsSettings, SettingsScope>> = {};
   for (const key of Object.keys(readSettingsFile(globalPath()))) sources[key as keyof SubagentsSettings] = "global";
-  for (const key of Object.keys(readSettingsFile(projectPath(cwd)))) sources[key as keyof SubagentsSettings] = "project";
+  for (const key of Object.keys(readSettingsFile(projectPath(cwd ?? ".")))) sources[key as keyof SubagentsSettings] = "project";
   return sources;
 }
 
@@ -639,7 +639,7 @@ export function changedSettings(previous: SubagentsSettings, next: SubagentsSett
  */
 export function saveSettings(
   changes: SubagentsSettings,
-  cwd: string = process.cwd(),
+  cwd?: string,
   scope: SettingsScope = defaultSettingsScope(cwd),
   applied: SubagentsSettings = {},
 ): SettingsScope | undefined {
@@ -721,7 +721,7 @@ export function persistToastFor(
 export function applyAndEmitLoaded(
   appliers: SettingsAppliers,
   emit: SettingsEmit,
-  cwd: string = process.cwd(),
+  cwd?: string,
 ): SubagentsSettings {
   const settings = loadSettings(cwd);
   applySettings(settings, appliers);
@@ -741,18 +741,19 @@ export function saveAndEmitChanged(
   previous: SubagentsSettings,
   successMsg: string,
   emit: SettingsEmit,
-  cwd: string = process.cwd(),
+  cwd?: string,
   target?: SettingsScope,
   applied: SubagentsSettings = {},
 ): { message: string; level: "info" | "warning"; persisted: boolean } {
+  const resolvedCwd = cwd ?? ".";
   const changes = changedSettings(previous, snapshot);
-  const scope = saveSettings(changes, cwd, target, applied);
+  const scope = saveSettings(changes, resolvedCwd, target, applied);
   const persisted = scope !== undefined;
   emit("subagents:settings_changed", { settings: snapshot, persisted });
   // A changed value saved to global that the project file overrides holds only
   // for this session; say so rather than let the next restart revert it
   // silently. An unchanged value is already what the next start loads.
-  const project = scope === "global" ? readSettingsFile(projectPath(cwd)) : {};
+  const project = scope === "global" ? readSettingsFile(projectPath(resolvedCwd)) : {};
   const shadowed = Object.keys(changes).some((key) => key in project);
   return { ...persistToastFor(successMsg, scope, shadowed), persisted };
 }

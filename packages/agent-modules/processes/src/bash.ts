@@ -191,7 +191,7 @@ function backgroundNotice({ process, reason }: Promotion): string {
 
 export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, timing: BashTiming = DEFAULT_TIMING): void {
 	const calls = new Set<Foreground>();
-	const base = createBashToolDefinition(process.cwd());
+	const base = createBashToolDefinition(".");
 
 	pi.registerTool({
 		...base,

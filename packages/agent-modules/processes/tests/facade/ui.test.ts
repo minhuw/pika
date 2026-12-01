@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { COALESCE_MS, createNotifier } from "../../src/notify.ts";
 import { sharedState } from "../../src/state.ts";
-import { ACTIONS, CLEAR, processLabel, registerPsCommand } from "../../src/ui.ts";
+import { ACTIONS, CLEAR, processLabel, registerPsCommand } from "../../src/commands.ts";
 import { createCtx, createPi, FakeManager, info, resetShared } from "./fakes.ts";
 
 beforeEach(resetShared);

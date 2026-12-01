@@ -1,6 +1,5 @@
 import { errorText } from "../util.ts";
-import { type AgentToolResult, defineTool, type ExtensionContext, type Theme, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { type AgentToolResult, defineTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { sanitize } from "../relay/protocol.ts";
 import { resolveRepository, type RepositoryInfo } from "../repository.ts";
@@ -52,30 +51,6 @@ export function failure(text: string): AgentToolResult<WriteDetails>;
 export function failure<D extends object = WriteDetails>(text: string, details: D): AgentToolResult<D & { error: string }>;
 export function failure<D extends object = WriteDetails>(text: string, details = {} as D): AgentToolResult<D & { error: string }> {
 	return { content: [{ type: "text", text }], details: { ...details, error: text }, isError: true };
-}
-
-export function renderSaveCall(toolName: string, args: { id?: unknown; title?: unknown; scope?: unknown; tier?: unknown }, theme: Theme): Text {
-	const what = args.id ? `update ${sanitize(String(args.id))}` : "new";
-	const tier = args.tier === "archival" ? " · archival" : "";
-	return new Text(`${theme.fg("toolTitle", theme.bold(`${toolName} `))}${theme.fg("muted", sanitize(String(args.title ?? "")))}${theme.fg("dim", ` · ${sanitize(String(args.scope ?? "?"))} · ${what}${tier}`)}`, 0, 0);
-}
-
-export function renderForgetCall(toolName: string, args: { id?: unknown }, theme: Theme): Text {
-	return new Text(`${theme.fg("toolTitle", theme.bold(`${toolName} `))}${theme.fg("muted", sanitize(String(args.id ?? "")))}`, 0, 0);
-}
-
-export function renderTextResult(
-	result: AgentToolResult<unknown>,
-	{ expanded, isPartial }: ToolRenderResultOptions,
-	theme: Theme,
-	context: { isError: boolean },
-	pending: string,
-	summary: (text: string) => string = firstLine,
-): Text {
-	const text = sanitize(result.content[0]?.type === "text" ? result.content[0].text : "");
-	if (isPartial) return new Text(theme.fg("dim", `${pending}…`), 0, 0);
-	if (context.isError) return new Text(theme.fg("error", expanded ? text : firstLine(text)), 0, 0);
-	return new Text(expanded ? text : theme.fg("success", summary(text)), 0, 0);
 }
 
 /**
@@ -237,17 +212,6 @@ export function memoryReadTool(options: { recordUse?: boolean } = {}) {
 				return failure(errorText(error));
 			}
 		},
-		renderCall(args, theme) {
-			return new Text(`${theme.fg("toolTitle", theme.bold("memory_read "))}${theme.fg("muted", readFilters(args) || "all notes")}`, 0, 0);
-		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const text = sanitize(result.content[0]?.type === "text" ? result.content[0].text : "");
-			if (isPartial) return new Text(theme.fg("dim", "reading…"), 0, 0);
-			if (context.isError) return new Text(theme.fg("error", text), 0, 0);
-			const count = (result.details as ReadDetails | undefined)?.noteIds.length ?? 0;
-			const summary = theme.fg(count ? "success" : "dim", count ? `${count} note${count === 1 ? "" : "s"}` : "no notes");
-			return new Text(expanded ? `${summary}\n${theme.fg("dim", text)}` : summary, 0, 0);
-		},
 	});
 }
 
@@ -295,13 +259,6 @@ export function memorySaveTool() {
 				return explain(error, { cwd, id, scope: params.scope as ScopeKind, expected: params.expectedRevision, tool: "memory_save", repository, signal });
 			}
 		},
-		renderCall(args, theme) {
-			return renderSaveCall("memory_save", args, theme);
-		},
-		renderResult(result, options, theme, context) {
-			// The call line shows the title already.
-			return renderTextResult(result, options, theme, context, "saving", (text) => writeSummary(saveAction(context.args ?? {}), result.details, text));
-		},
 	});
 }
 
@@ -327,12 +284,6 @@ export function memoryForgetTool() {
 			} catch (error) {
 				return explain(error, { cwd, id, expected: params.expectedRevision, tool: "memory_forget", repository, signal });
 			}
-		},
-		renderCall(args, theme) {
-			return renderForgetCall("memory_forget", args, theme);
-		},
-		renderResult(result, options, theme, context) {
-			return renderTextResult(result, options, theme, context, "forgetting", (text) => writeSummary("forgot", result.details, text));
 		},
 	});
 }

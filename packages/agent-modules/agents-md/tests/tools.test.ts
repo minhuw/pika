@@ -110,29 +110,3 @@ describe("formatReport", () => {
 		].join("\n"));
 	});
 });
-
-describe("renderers", () => {
-	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as never;
-	const textOf = (component: unknown) => (component as { text: string }).text;
-	const result = (details: LintDetails) => ({ content: [{ type: "text" as const, text: formatReport(details) }], details });
-	const renderContext = (isError = false) => ({ isError }) as never;
-
-	it("renders the call compactly", () => {
-		const { tool } = load();
-		expect(textOf(tool.renderCall!({}, theme, renderContext()))).toBe("agents_md_lint all context files");
-		expect(textOf(tool.renderCall!({ path: "sub/CLAUDE.md" }, theme, renderContext()))).toBe("agents_md_lint sub/CLAUDE.md");
-	});
-
-	it("summarizes the result in one line and shows the report when expanded", () => {
-		const { tool } = load();
-		const clean: LintDetails = { root: "/r", files: [{ path: "AGENTS.md", findings: [] }, { path: "b/AGENTS.md", findings: [] }] };
-		const dirty: LintDetails = { root: "/r", files: [{ path: "AGENTS.md", findings: [{ kind: "dead-path", line: 3, message: "`x/` names no file in the repository." }] }, { path: "b/AGENTS.md", findings: [] }] };
-		const render = (details: LintDetails, expanded = false) => textOf(tool.renderResult!(result(details), { expanded, isPartial: false }, theme, renderContext()));
-		expect(render(clean)).toBe("2 files, no findings");
-		expect(render(dirty)).toBe("1 finding in 1 of 2 files");
-		expect(render(dirty, true)).toBe("1 finding in 1 of 2 files\nAGENTS.md: 1 finding\n- line 3: `x/` names no file in the repository.\nb/AGENTS.md: no findings");
-		expect(render({ root: "/r", files: [] })).toBe("no context files");
-		expect(textOf(tool.renderResult!(result(clean), { expanded: false, isPartial: true }, theme, renderContext()))).toBe("linting…");
-		expect(textOf(tool.renderResult!({ content: [{ type: "text", text: "sub is not a file." }], details: undefined }, { expanded: false, isPartial: false }, theme, renderContext(true)))).toBe("sub is not a file.");
-	});
-});

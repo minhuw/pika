@@ -1,7 +1,5 @@
-// `/ps`: pick a process, then show its last lines, restart it, or stop it; or clear finished records. Stops and
-// restarts chosen here are reported to the owning session without starting a turn. Without a UI it prints the table.
-import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
-import { matchesKey, type TUI, truncateToWidth } from "@earendil-works/pi-tui";
+// `/ps`: headless process command — pick a process, show its last lines via notify, restart, stop, or clear finished.
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { cleanLine } from "./core/text.ts";
 import { exitDescription, isLive, processTable } from "./format.ts";
 import { withUserStop } from "./state.ts";
@@ -18,60 +16,11 @@ export function processLabel(process: ProcessInfo): string {
 		.join("  ");
 }
 
-/** The last lines of a log, scrolled with the arrow keys and closed with Esc or q. */
-class LogPane {
-	private scroll: number;
-
-	constructor(
-		private readonly tui: Pick<TUI, "requestRender"> & { terminal: { rows: number } },
-		private readonly theme: Theme,
-		private readonly title: string,
-		private readonly lines: string[],
-		private readonly done: () => void,
-	) {
-		this.scroll = Math.max(0, lines.length - this.height());
-	}
-
-	private height(): number {
-		return Math.max(3, Math.floor(this.tui.terminal.rows * 0.7) - 4);
-	}
-
-	invalidate(): void {}
-
-	handleInput(data: string): void {
-		const max = Math.max(0, this.lines.length - this.height());
-		let next = this.scroll;
-		if (matchesKey(data, "escape") || matchesKey(data, "q")) return this.done();
-		if (matchesKey(data, "up")) next--;
-		else if (matchesKey(data, "down")) next++;
-		else if (matchesKey(data, "pageUp")) next -= this.height();
-		else if (matchesKey(data, "pageDown")) next += this.height();
-		else return;
-		this.scroll = Math.max(0, Math.min(max, next));
-		this.tui.requestRender();
-	}
-
-	render(width: number): string[] {
-		const th = this.theme;
-		const visible = this.lines.slice(this.scroll, this.scroll + this.height());
-		const range = this.lines.length > 0 ? `lines ${this.scroll + 1}-${this.scroll + visible.length} of ${this.lines.length}` : "no output";
-		return [
-			th.fg("accent", this.title),
-			...visible.map((line) => line.replace(/\t/g, "   ")),
-			th.fg("dim", `${range} · ↑↓ scroll · Esc close`),
-		].map((line) => truncateToWidth(line, Math.max(1, width), "…"));
-	}
-}
-
 async function showLogs(ctx: ExtensionCommandContext, manager: ProcessManager, process: ProcessInfo): Promise<void> {
 	const read = await manager.logs(process.id, { tail: LOG_LINES });
 	const lines = read.lines.map(cleanLine);
 	const title = `${process.name} · ${process.logPath}`;
-	if (ctx.mode !== "tui") {
-		ctx.ui.notify(`${title}\n${lines.join("\n") || "(no output)"}`, "info");
-		return;
-	}
-	await ctx.ui.custom<undefined>((tui, theme, _keybindings, done) => new LogPane(tui, theme, title, lines, () => done(undefined)), { overlay: true });
+	ctx.ui.notify(`${title}\n${lines.join("\n") || "(no output)"}`, "info");
 }
 
 export function registerPsCommand(pi: ExtensionAPI, manager: () => ProcessManager): void {

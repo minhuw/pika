@@ -2,10 +2,22 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
+export const HOST_CONFIG_KEY = Symbol.for("pi-pika.host-config");
+
+export interface PikaHostConfig {
+	url?: string;
+	token?: string;
+	exclude?: string[];
+	disabled?: boolean;
+	spoolDir?: string;
+	nodeHome?: string;
+}
+
 export interface PikaConfig {
 	url: string;
 	token: string;
 	exclude: string[];
+	spoolDir?: string;
 }
 
 export type ConfigResult =
@@ -17,9 +29,60 @@ export type ConfigResult =
 		/** The file cannot be read or parsed; `reason` never embeds parser messages or file contents. */ unreadable?: true;
 	};
 
-/** Reads `<agentDir>/pika.json`; `PIKA_URL` and `PIKA_TOKEN` override it and `PIKA_DISABLED=1` always disables. */
+function readHostConfig(): PikaHostConfig | undefined {
+	const raw = (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	return raw as PikaHostConfig;
+}
+
+/**
+ * Reads Pika server credentials.
+ * In hosted RFC-004 `agent-host` workers, `{ url, token }` comes strictly from
+ * `Symbol.for("pi-pika.host-config")` (avoiding ambient `PIKA_TOKEN` env inheritance and legacy `pika.json` pairing).
+ * When `host-config` is absent, reads `<agentDir>/pika.json` with `PIKA_URL`/`PIKA_TOKEN` overrides.
+ */
 export function loadConfig(agentDir: string, env: NodeJS.ProcessEnv = process.env): ConfigResult {
 	const file = join(agentDir, "pika.json");
+	const hostConfig = readHostConfig();
+	if (hostConfig !== undefined) {
+		const url = typeof hostConfig.url === "string" ? hostConfig.url.trim() : "";
+		const token = typeof hostConfig.token === "string" ? hostConfig.token.trim() : "";
+		let validUrl: string | undefined;
+		let urlError: string | undefined;
+		if (url) {
+			try {
+				validUrl = normalizeUrl(url);
+			} catch (error) {
+				urlError = (error as Error).message;
+			}
+		}
+		const safeUrl = validUrl ? { url: validUrl } : {};
+		if (env.PIKA_DISABLED === "1") return { enabled: false, reason: "PIKA_DISABLED=1 is set", file, ...safeUrl };
+		if (hostConfig.disabled === true) return { enabled: false, reason: "disabled by host-config", file, ...safeUrl };
+		if (!url || !token) {
+			return { enabled: false, reason: "no server url and token configured in host-config", file, ...safeUrl, unconfigured: true };
+		}
+		if (urlError !== undefined) {
+			return { enabled: false, reason: `invalid server url in host-config: ${urlError}`, file };
+		}
+		const exclude = Array.isArray(hostConfig.exclude)
+			? hostConfig.exclude.filter((value): value is string => typeof value === "string" && value.length > 0)
+			: [];
+		const spoolDir =
+			(typeof hostConfig.spoolDir === "string" && hostConfig.spoolDir.trim()) ||
+			(typeof hostConfig.nodeHome === "string" && hostConfig.nodeHome.trim() ? join(hostConfig.nodeHome.trim(), "pika") : undefined);
+		return {
+			enabled: true,
+			config: {
+				url: validUrl!,
+				token,
+				exclude,
+				...(spoolDir ? { spoolDir } : {}),
+			},
+			file,
+		};
+	}
+
 	let raw: Record<string, unknown> = {};
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
@@ -50,7 +113,6 @@ export function loadConfig(agentDir: string, env: NodeJS.ProcessEnv = process.en
 	if (env.PIKA_DISABLED === "1") return { enabled: false, reason: "PIKA_DISABLED=1 is set", file, ...safeUrl };
 	if (raw.enabled === false) return { enabled: false, reason: `"enabled" is false in ${file}`, file, ...safeUrl };
 	if (!url || !token) return { enabled: false, reason: `no server url and token configured (${file}, PIKA_URL, PIKA_TOKEN)`, file, ...safeUrl, unconfigured: true };
-	// As `/pika login` checks it; the reason never repeats the URL, whose credentials would show wherever it is shown.
 	if (urlError !== undefined) {
 		return { enabled: false, reason: `invalid server url in ${env.PIKA_URL ? "PIKA_URL" : file}: ${urlError}`, file };
 	}

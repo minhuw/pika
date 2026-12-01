@@ -19,7 +19,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { worktreeLost } from "./agent-record-entry.js";
@@ -2064,7 +2064,7 @@ export class AgentManager {
    *   cannot be reached through a stored spawn argument at shutdown. Omitting
    *   it (tests, teardown of a manager that never spawned) skips the prune.
    */
-  async dispose(pi?: ExtensionAPI): Promise<void> {
+  async dispose(pi?: ExtensionAPI, cwd?: string): Promise<void> {
     clearInterval(this.cleanupInterval);
     const sessions = [...this.agents.values()].map(record => record.session);
     // Abort running agents and clear the queue (via dequeue, so anyone blocked
@@ -2085,7 +2085,7 @@ export class AgentManager {
       // shutdown below rather than after it, so the git calls have that window to
       // finish in instead of racing the process exit that follows.
       const prune = (repo: string) => { pruneWorktrees(pi, repo).catch(() => {}); };
-      prune(process.cwd());
+      prune(cwd ?? resolve("."));
       // Also prune repos that caller-supplied cwds created worktrees in — a clean
       // exit with in-flight agents would otherwise leave stale registrations there.
       for (const repo of this.worktreeRepos) prune(repo);

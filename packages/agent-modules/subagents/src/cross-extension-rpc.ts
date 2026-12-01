@@ -174,7 +174,7 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
         // resolved later, in agent-runner, and keep warn-and-proceed.
         const verdict = checkModelScope({
           model,
-          cwd: cwd ?? process.cwd(),
+          cwd: cwd ?? normalizedOptions.cwd ?? ".",
           modelRegistry,
           callerSupplied: true,
           agentLabel: type,

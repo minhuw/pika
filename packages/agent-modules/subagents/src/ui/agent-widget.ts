@@ -5,13 +5,43 @@
  * Uses the callback form of setWidget for themed rendering.
  */
 
-import { truncateToWidth } from "@earendil-works/pi-tui";
 import { renderAgentName, renderAgentNameLabel } from "../agent-color.js";
 import { type AgentManager, isTopLevelAgent } from "../agent-manager.js";
 import { getConfig } from "../agent-types.js";
 import { type ExternalAgentView, externalStatus } from "../external-agents.js";
 import type { AgentInvocation, AgentRecord, SubagentType, WidgetMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type SessionLike } from "../usage.js";
+
+/** Pure ANSI-aware truncation helper replacing `@earendil-works/pi-tui`'s `truncateToWidth`. */
+function truncateToWidth(text: string, maxWidth: number, ellipsis = "…"): string {
+  if (maxWidth <= 0) return "";
+  const ansiRe = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+  const plain = text.replace(ansiRe, "");
+  if ([...plain].length <= maxWidth) return text;
+  const target = Math.max(0, maxWidth - [...ellipsis].length);
+  let visible = 0;
+  let out = "";
+  let i = 0;
+  let hasAnsi = false;
+  while (i < text.length && visible < target) {
+    if (text[i] === "\x1b") {
+      ansiRe.lastIndex = i;
+      const match = ansiRe.exec(text);
+      if (match && match.index === i) {
+        out += match[0];
+        i += match[0].length;
+        hasAnsi = true;
+        continue;
+      }
+    }
+    const cp = text.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    out += ch;
+    i += ch.length;
+    visible++;
+  }
+  return out + ellipsis + (hasAnsi ? "\x1b[0m" : "");
+}
 
 // ---- Constants ----
 

@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import type { CustomEntry, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { publishGrant, repositoryOf, withdrawGrant } from "./grants.ts";
 import { bashBlockReason, canonical, registerGuard } from "./guard.ts";
@@ -514,17 +513,6 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 			},
 		});
 	}
-
-	pi.registerMessageRenderer<Details>(ENTRY, (message, { expanded }) => {
-		// Ledger text comes from the model, and session files can be edited: nothing reaches the terminal unsanitized.
-		const details = message.details;
-		if (details?.kind === "report" && Array.isArray(details.lines)) return new Text(details.lines.map(sanitize).join("\n"), 0, 0);
-		const head = details?.kind === "start"
-			? `🚗 self-driving started${details.focus ? ` · focus ${cap(details.focus) ?? ""}` : ""}`
-			: details?.kind === "continue" ? `🚗 self-driving · ${driverStarts(Number(details.run))} · ${cap(String(details.elapsed)) ?? ""}` : "🚗 self-driving";
-		const content = sanitize(message.content);
-		return new Text(expanded && content ? `${head}\n${content}` : head, 0, 0);
-	});
 
 	pi.registerCommand("selfdrive", {
 		description: "Self-driving mode 🚗, work on likely-wanted proposals while you are away: /selfdrive [on] [focus] | off | status | report",

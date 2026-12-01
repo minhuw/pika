@@ -1,9 +1,7 @@
 import { basename } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { credentialsRegistry } from "../credentials.ts";
-import { sanitize } from "../relay/protocol.ts";
 import { current, get, timing } from "./client.ts";
 import {
 	type Entry, formatEntries, formatOverview, formatRun, formatRuns, formatSearch, type RunDetail, type RunSummary, type SearchGroup,
@@ -26,7 +24,6 @@ export interface RunDetails { runId: string; events: number[]; next?: { fromEven
 const NO_RUNS = "the pika server's agent read API has no Herder runs (HTTP 404): it needs a newer pika. Ask the user to upgrade the server.";
 
 const cwdOf = (ctx: ExtensionContext) => ctx.sessionManager.getCwd() || ctx.cwd;
-const firstLine = (text: string) => text.split("\n").find((line) => line.trim() && !line.startsWith("[recall]"))?.trim() ?? "";
 
 /** Some models fill both optional numbers with zero; treat one zero as the unused placeholder. */
 function readMode(args: { seq?: number; fromTurn?: number }): "overview" | "entries" | "conflict" {
@@ -94,18 +91,6 @@ export function recallSearchTool() {
 			const details: SearchDetails = { query, ...(project ? { project } : {}), sort, limit, sessionIds: groups.map((group) => group.sessionId) };
 			return { content: [{ type: "text", text: formatSearch(groups, { query, project, sort }) }], details };
 		},
-		renderCall(args, theme) {
-			const where = args.project ? ` · project ${sanitize(String(args.project))}` : args.scope === "project" ? " · this project" : "";
-			return new Text(`${theme.fg("toolTitle", theme.bold("recall_search "))}${theme.fg("muted", JSON.stringify(sanitize(String(args.query ?? ""))))}${theme.fg("dim", where)}`, 0, 0);
-		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const text = sanitize(result.content[0]?.type === "text" ? result.content[0].text : "");
-			if (isPartial) return new Text(theme.fg("dim", "searching…"), 0, 0);
-			if (context.isError) return new Text(theme.fg("error", text), 0, 0);
-			const count = (result.details as SearchDetails | undefined)?.sessionIds.length ?? 0;
-			const summary = theme.fg(count ? "success" : "dim", count ? `${count} past session${count === 1 ? "" : "s"}` : "no past session matches");
-			return new Text(expanded ? `${summary}\n${theme.fg("dim", text)}` : summary, 0, 0);
-		},
 	});
 }
 
@@ -162,21 +147,6 @@ export function recallReadTool() {
 			const note = both ? "\n\n[recall] Both seq and fromTurn were supplied; seq: 0 was treated as an unused placeholder. Omit seq for an overview, or omit fromTurn to read entries around seq 0." : "";
 			return { content: [{ type: "text", text: text + note }], details };
 		},
-		renderCall(args, theme) {
-			const mode = readMode(args);
-			const at = mode === "entries" ? ` · seq ${args.seq}` : mode === "conflict" ? " · choose seq or fromTurn" : args.fromTurn ? ` · from turn ${args.fromTurn}` : "";
-			return new Text(`${theme.fg("toolTitle", theme.bold("recall_read "))}${theme.fg("muted", sanitize(String(args.sessionId ?? "")))}${theme.fg("dim", sanitize(at))}`, 0, 0);
-		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const text = sanitize(result.content[0]?.type === "text" ? result.content[0].text : "");
-			if (isPartial) return new Text(theme.fg("dim", "reading…"), 0, 0);
-			if (context.isError) return new Text(theme.fg("error", text), 0, 0);
-			const details = result.details as ReadDetails | undefined;
-			const turns = details?.turns;
-			const what = turns ? (turns.length ? `turns ${turns[0]}–${turns.at(-1)}` : "overview") : `entries around seq ${details?.seq ?? "?"}`;
-			const summary = `${theme.fg("success", firstLine(text))} ${theme.fg("dim", `· ${what}`)}`;
-			return new Text(expanded ? `${summary}\n${theme.fg("dim", text)}` : summary, 0, 0);
-		},
 	});
 }
 
@@ -223,28 +193,6 @@ function recallHerderTool() {
 			const more = typeof body.nextCursor === "string" && body.nextCursor !== "";
 			const details: RunsDetails = { ...(project ? { project } : {}), limit, runIds: runs.map((run) => run.runId) };
 			return { content: [{ type: "text", text: formatRuns(runs, { project, more }) }], details };
-		},
-		renderCall(args, theme) {
-			const title = theme.fg("toolTitle", theme.bold("recall_herder "));
-			if (args.runId) return new Text(`${title}${theme.fg("muted", sanitize(String(args.runId)))}${theme.fg("dim", args.fromEvent ? sanitize(` · from event ${args.fromEvent}`) : "")}`, 0, 0);
-			const where = args.project ? ` · project ${sanitize(String(args.project))}` : args.scope === "project" ? " · this project" : "";
-			return new Text(`${title}${theme.fg("muted", "runs")}${theme.fg("dim", where)}`, 0, 0);
-		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const text = sanitize(result.content[0]?.type === "text" ? result.content[0].text : "");
-			if (isPartial) return new Text(theme.fg("dim", "reading…"), 0, 0);
-			if (context.isError) return new Text(theme.fg("error", text), 0, 0);
-			const details = result.details as Partial<RunsDetails & RunDetails> | undefined;
-			let summary: string;
-			if (details?.runIds) {
-				const count = details.runIds.length;
-				summary = theme.fg(count ? "success" : "dim", count ? `${count} Herder run${count === 1 ? "" : "s"}` : "no Herder runs");
-			} else {
-				const events = details?.events ?? [];
-				const what = events.length ? `events ${events[0]}–${events.at(-1)}` : "no events";
-				summary = `${theme.fg("success", firstLine(text))} ${theme.fg("dim", `· ${what}`)}`;
-			}
-			return new Text(expanded ? `${summary}\n${theme.fg("dim", text)}` : summary, 0, 0);
 		},
 	});
 }

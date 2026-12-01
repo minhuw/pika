@@ -1,4 +1,3 @@
-import type { OverlayOptions } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentManager } from "../src/agent-manager.js";
 import {
@@ -11,8 +10,6 @@ import {
   externalStatus,
 } from "../src/external-agents.js";
 import { AgentWidget, type UICtx } from "../src/ui/agent-widget.js";
-import { ConversationViewer } from "../src/ui/conversation-viewer.js";
-import { FleetList, type FleetUICtx } from "../src/ui/fleet-list.js";
 
 const theme = { fg: (c: string, s: string) => `<${c}>${s}</${c}>`, bold: (s: string) => `*${s}*` };
 const plain = (row: string) => row.replace(/\u001b\[[0-9;]*m/g, "").replace(/<\/?[a-zA-Z]+>|\*/g, "");
@@ -235,51 +232,6 @@ describe("AgentWidget with external agents", () => {
     publish(reg, agent({ id: "live", session: fakeSession() }));
     expect(widget(() => t.list(), "off").render()).toEqual([]);
     w.dispose();
-    t.dispose();
-  });
-});
-
-describe("FleetList with external agents", () => {
-  it("lists running external agents with a session and opens a read-only viewer on Enter", () => {
-    const reg = registry();
-    const session = fakeSession();
-    const { t } = tracker(reg);
-    t.start();
-    publish(reg, agent({ session }));
-    publish(reg, agent({ id: "gating", name: "T2 · gates" }));
-
-    let widgetFactory: ((tui: any, theme: any) => { render(w: number): string[] }) | undefined;
-    let input: ((data: string) => { consume?: boolean } | undefined) | undefined;
-    let overlay: unknown;
-    const ui: FleetUICtx = {
-      setWidget: (_key, content) => { widgetFactory = content as any; },
-      onTerminalInput: handler => { input = handler; return () => { input = undefined; }; },
-      getEditorText: () => "",
-      notify: vi.fn(),
-      custom: ((factory: any, options?: { overlayOptions?: () => OverlayOptions }) => {
-        overlay = factory({ mode: "regular", requestRender() {}, terminal: { columns: 120, rows: 40 } }, theme, undefined, () => {});
-        options?.overlayOptions?.();
-        return new Promise(() => {});
-      }) as FleetUICtx["custom"],
-    };
-    const manager = { listAgents: () => [], abort: vi.fn(), steer: vi.fn() } as unknown as AgentManager;
-    const fleet = new FleetList(manager, new Map());
-    fleet.setExternalSource(() => t.list());
-    fleet.setUICtx(ui);
-    fleet.setEnabled(true);
-    const rows = widgetFactory!({ requestRender() {} }, theme).render(300).map(plain);
-    expect(rows.filter(row => row.includes("T1 · implement"))).toEqual([expect.stringMatching(/^ {2}○ T1 · implement · worker · gpt-x · high {2}Implement the parser\. +6\ds · \S+ 0$/)]);
-    expect(rows.join("\n")).not.toContain("T2 · gates");
-
-    input!("\x1b[B");
-    input!("\x1b[B");
-    input!("\r");
-    expect(overlay).toBeInstanceOf(ConversationViewer);
-    const header = (overlay as ConversationViewer).render(100).map(plain).find(line => line.includes("T1 · implement"))!;
-    expect(header).toContain("T1 · implement · worker");
-    expect(session.listeners.size).toBe(2);
-    expect((overlay as ConversationViewer).render(100).map(plain).join("\n")).not.toMatch(/stop/i);
-    fleet.dispose();
     t.dispose();
   });
 });

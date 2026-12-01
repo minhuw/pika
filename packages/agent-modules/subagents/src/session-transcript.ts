@@ -81,13 +81,13 @@ export function getRecordConversation(record: RecordSessionSource): string | und
  * Return `record.session` when live, or a lightweight read-only `AgentSession`
  * view backed by `SessionManager.open(record.sessionFile)` for `ConversationViewer`.
  */
-export function openViewerSession(record: RecordSessionSource): AgentSession | undefined {
+export function openViewerSession(record: RecordSessionSource, fallbackCwd = "."): AgentSession | undefined {
   if (record.session) return record.session;
   if (!record.sessionFile || !existsSync(record.sessionFile)) return undefined;
   try {
     const sessionManager = SessionManager.open(record.sessionFile);
     const messages = sessionManager.buildSessionContext().messages;
-    const cwd = sessionManager.getCwd() || process.cwd();
+    const cwd = sessionManager.getCwd() || fallbackCwd;
     let builtinTools: Record<string, ToolDefinition<any, any, any>> | undefined;
     const getToolDefinition = (name: string): ToolDefinition<any, any, any> | undefined => {
       if (!builtinTools) {

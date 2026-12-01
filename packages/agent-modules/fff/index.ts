@@ -10,23 +10,12 @@ import type {
 	AgentToolResult,
 	ExtensionAPI,
 	ExtensionContext,
-	Theme,
 	ToolDefinition,
-	ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
-import {
-	type AutocompleteItem,
-	type AutocompleteProvider,
-	type Component,
-	sliceByColumn,
-	Text,
-	visibleWidth,
-} from "@earendil-works/pi-tui";
 import type {
 	GrepCursor,
 	GrepMode,
 	GrepResult,
-	MixedItem,
 	SearchResult,
 } from "@ff-labs/fff-node";
 import { type Static, Type, type TSchema } from "typebox";
@@ -143,7 +132,6 @@ const GREP_PAGE_SIZE_MAX = 50;
 const GREP_MAX_MATCHES_PER_FILE = 200;
 const GREP_CONTEXT_MAX = 20;
 const GREP_MAX_LINE_LENGTH = 500;
-const MENTION_MAX_RESULTS = 20;
 
 // If we exceed 10 seconds for indexed grep - something is definitely off
 const GREP_TIME_BUDGET_MS = 10_000;
@@ -385,53 +373,6 @@ function formatFindOutput(
 }
 
 // ---------------------------------------------------------------------------
-// Mention autocomplete helpers
-// ---------------------------------------------------------------------------
-
-function extractAtPrefix(textBeforeCursor: string): string | null {
-	const match = textBeforeCursor.match(/(?:^|[ \t])(@(?:"[^"]*|[^\s]*))$/);
-	return match?.[1] ?? null;
-}
-
-function buildAtCompletionValue(path: string): string {
-	return path.includes(" ") ? `@"${path}"` : `@${path}`;
-}
-
-function createFffMentionProvider(
-	getItems: (query: string, signal: AbortSignal) => Promise<AutocompleteItem[]>,
-): AutocompleteProvider {
-	return {
-		async getSuggestions(lines, cursorLine, cursorCol, options) {
-			const currentLine = lines[cursorLine] || "";
-			const prefix = extractAtPrefix(currentLine.slice(0, cursorCol));
-			if (!prefix || options.signal.aborted) return null;
-
-			const query = prefix.startsWith('@"') ? prefix.slice(2) : prefix.slice(1);
-			const items = await getItems(query, options.signal);
-			return options.signal.aborted || items.length === 0
-				? null
-				: { items, prefix };
-		},
-		applyCompletion(_lines, cursorLine, cursorCol, item, prefix) {
-			const currentLine = _lines[cursorLine] || "";
-			const before = currentLine.slice(0, cursorCol - prefix.length);
-			const after = currentLine.slice(cursorCol);
-			const newLine = before + item.value + after;
-			const newCursorCol = cursorCol - prefix.length + item.value.length;
-			return {
-				lines: [
-					..._lines.slice(0, cursorLine),
-					newLine,
-					..._lines.slice(cursorLine + 1),
-				],
-				cursorLine,
-				cursorCol: newCursorCol,
-			};
-		},
-	};
-}
-
-// ---------------------------------------------------------------------------
 // Option parsing helpers
 // ---------------------------------------------------------------------------
 
@@ -446,120 +387,6 @@ function parseMode(value: unknown): FffMode | undefined {
 	return typeof value === "string" && VALID_MODES.includes(value as FffMode)
 		? (value as FffMode)
 		: undefined;
-}
-
-// ---------------------------------------------------------------------------
-// Shared render helpers
-// ---------------------------------------------------------------------------
-
-class CollapsedText implements Component {
-	private readonly preview: string;
-	private readonly suffix: string;
-	private readonly marker: string;
-
-	constructor(preview: string, suffix: string, marker: string) {
-		this.preview = preview;
-		this.suffix = suffix;
-		this.marker = marker;
-	}
-
-	render(width: number): string[] {
-		const availableWidth = Math.max(1, width);
-		if (!this.suffix) {
-			if (visibleWidth(this.preview) <= availableWidth) {
-				return [this.preview];
-			}
-			const markerWidth = visibleWidth(this.marker);
-			if (markerWidth >= availableWidth) {
-				return [sliceByColumn(this.marker, 0, availableWidth, true)];
-			}
-			return [
-				`${sliceByColumn(this.preview, 0, availableWidth - markerWidth, true)}${this.marker}`,
-			];
-		}
-
-		const suffixWidth = visibleWidth(this.suffix);
-		if (suffixWidth >= availableWidth) {
-			return [sliceByColumn(this.suffix, 0, availableWidth, true)];
-		}
-
-		const previewWidth = availableWidth - suffixWidth - 1;
-		if (visibleWidth(this.preview) <= previewWidth) {
-			return [`${this.preview} ${this.suffix}`];
-		}
-
-		const markerWidth = visibleWidth(this.marker);
-		return [
-			`${sliceByColumn(this.preview, 0, Math.max(0, previewWidth - markerWidth), true)}${this.marker} ${this.suffix}`,
-		];
-	}
-
-	invalidate(): void {}
-}
-
-// Pi wraps returned components in its own click-to-expand MouseRegion and passes
-// the toggled state via options.expanded, so no custom mouse handling is needed.
-function renderCompactTextResult(
-	result: { content?: { type: string; text?: string }[] },
-	renderOptions: { expanded?: boolean },
-	theme: Theme,
-	context: { isError?: boolean },
-): Component {
-	const output =
-		result.content?.find((c) => c.type === "text")?.text?.trim() ?? "";
-	if (!output) return new Text(theme.fg("muted", "No output"), 0, 0);
-
-	const lines = output.split("\n");
-	const color = context.isError ? "error" : "toolOutput";
-	if (renderOptions.expanded) {
-		return new Text(
-			lines.map((line) => theme.fg(color, line)).join("\n"),
-			0,
-			0,
-		);
-	}
-
-	const suffix =
-		lines.length > 1
-			? theme.fg("muted", `... (${lines.length - 1} more lines)`)
-			: "";
-	return new CollapsedText(
-		theme.fg(color, lines[0] ?? ""),
-		suffix,
-		theme.fg("muted", "..."),
-	);
-}
-
-function renderPreviewResult(
-	result: { content?: { type: string; text?: string }[] },
-	renderOptions: { expanded?: boolean },
-	theme: Theme,
-	context: { lastComponent?: Component },
-	maxLines = 15,
-): Component {
-	const text =
-		(context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-	const output =
-		result.content?.find((c) => c.type === "text")?.text?.trim() ?? "";
-	if (!output) {
-		text.setText(theme.fg("muted", "No output"));
-		return text;
-	}
-
-	const lines = output.split("\n");
-	const displayLines = lines.slice(
-		0,
-		renderOptions.expanded ? lines.length : maxLines,
-	);
-	let content = `\n${displayLines.map((line: string) => theme.fg("toolOutput", line)).join("\n")}`;
-	if (lines.length > displayLines.length) {
-		content += theme.fg(
-			"muted",
-			`\n... (${lines.length - displayLines.length} more lines)`,
-		);
-	}
-	text.setText(content);
-	return text;
 }
 
 // ---------------------------------------------------------------------------
@@ -648,9 +475,6 @@ const multiGrepSchema = Type.Object({
 });
 
 type ToolExecuteFn = ToolDefinition<TSchema, unknown, unknown>["execute"];
-type RenderCallContext<TState> = Parameters<
-	NonNullable<ToolDefinition<TSchema, unknown, TState>["renderCall"]>
->[2];
 
 type PendingToolDefinition<
 	TParams extends TSchema,
@@ -677,17 +501,6 @@ type PendingToolDefinition<
 		>[3],
 		ctx: Parameters<ToolExecuteFn>[4],
 	) => Promise<AgentToolResult<TDetails>>;
-	renderCall?: (
-		args: Static<TParams>,
-		theme: Theme,
-		context: RenderCallContext<TState>,
-	) => Component;
-	renderResult?: (
-		result: AgentToolResult<TDetails>,
-		renderOptions: ToolRenderResultOptions,
-		theme: Theme,
-		context: RenderCallContext<TState>,
-	) => Component;
 };
 
 // ---------------------------------------------------------------------------
@@ -750,11 +563,11 @@ export function createFffExtension(
 		sharedState.boundApis.add(pi);
 		const instanceToken = {};
 
-		const backend = options?.backend ?? getSharedFffBackend();
+		const resolveBackend = (): FffBackend => options?.backend ?? getSharedFffBackend();
 		const agentDir = options?.agentDir ?? piDataDir();
 		const config = loadConfig(agentDir);
 
-		let activeCwd = process.cwd();
+		let activeCwd = "";
 		let currentWorkspaceRoot: string | null = null;
 		let childSession = fromChildHook;
 		let startupConfigResolved = false;
@@ -867,10 +680,6 @@ export function createFffExtension(
 			return currentMode;
 		}
 
-		function shouldEnableMentions(): boolean {
-			return currentMode !== "tools-only";
-		}
-
 		// Set on session_start; the only handle to the UI outside an event handler.
 		// setStatus is TUI/RPC-only, hence optional.
 		let uiCtx: {
@@ -880,7 +689,6 @@ export function createFffExtension(
 			};
 		} | null = null;
 		let reportedDbFallback = false;
-		const registeredAutocompleteUis = new WeakSet<object>();
 		let homeScanTimer: ReturnType<typeof setInterval> | null = null;
 		let homeScanGeneration = 0;
 		let homeScanInFlight = false;
@@ -925,7 +733,7 @@ export function createFffExtension(
 				startupConfigResolved && resolvedDbPaths
 					? resolvedDbPaths
 					: resolveStartupConfig();
-			const res = await backend.ensureRoot(
+			const res = await resolveBackend().ensureRoot(
 				{
 					basePath,
 					kind,
@@ -983,7 +791,7 @@ export function createFffExtension(
 				if (gen !== homeScanGeneration || homeScanInFlight) return;
 				homeScanInFlight = true;
 				try {
-					const progress = await backend.getScanProgress(root);
+					const progress = await resolveBackend().getScanProgress(root);
 					if (gen !== homeScanGeneration) return;
 					if (!progress.ok || !progress.value.isScanning) {
 						stopHomeScanStatus();
@@ -1043,111 +851,9 @@ export function createFffExtension(
 			return { root: aux.root, query };
 		}
 
-		async function getMentionItems(
-			query: string,
-			signal: AbortSignal,
-		): Promise<AutocompleteItem[]> {
-			if (signal.aborted) return [];
-			const root = await ensureWorkspaceRoot(activeCwd, signal);
-			if (signal.aborted) return [];
-
-			const result = await backend.mixedSearch(
-				root,
-				query,
-				{ pageSize: MENTION_MAX_RESULTS },
-				signal,
-			);
-			if (!result.ok) return [];
-
-			return result.value.items
-				.slice(0, MENTION_MAX_RESULTS)
-				.map((mixed: MixedItem) => {
-					if (mixed.type === "directory") {
-						return {
-							value: buildAtCompletionValue(mixed.item.relativePath),
-							label: mixed.item.dirName,
-							description: mixed.item.relativePath,
-						};
-					}
-					return {
-						value: buildAtCompletionValue(mixed.item.relativePath),
-						label: mixed.item.fileName,
-						description: mixed.item.relativePath,
-					};
-				});
-		}
-
-		function registerAutocompleteProvider(ctx: {
-			ui: {
-				addAutocompleteProvider?: (
-					factory: (current: AutocompleteProvider) => AutocompleteProvider,
-				) => void;
-			};
-		}) {
-			// pi forks (e.g. omp) may not expose addAutocompleteProvider; skip UI wiring
-			// and let tools continue to work instead of failing session_start.
-			if (typeof ctx.ui.addAutocompleteProvider !== "function") return;
-			if (registeredAutocompleteUis.has(ctx.ui)) return;
-			registeredAutocompleteUis.add(ctx.ui);
-
-			ctx.ui.addAutocompleteProvider((current) => {
-				const mentionProvider = createFffMentionProvider(getMentionItems);
-
-				return {
-					async getSuggestions(lines, cursorLine, cursorCol, suggestOptions) {
-						if (shouldEnableMentions()) {
-							try {
-								const mentionResult = await mentionProvider.getSuggestions(
-									lines,
-									cursorLine,
-									cursorCol,
-									suggestOptions,
-								);
-								if (mentionResult) return mentionResult;
-							} catch {
-								// Delegate when FFF lookup is unavailable.
-							}
-						}
-
-						return current.getSuggestions(
-							lines,
-							cursorLine,
-							cursorCol,
-							suggestOptions,
-						);
-					},
-					applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-						return current.applyCompletion(
-							lines,
-							cursorLine,
-							cursorCol,
-							item,
-							prefix,
-						);
-					},
-					shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
-						return (
-							current.shouldTriggerFileCompletion?.(
-								lines,
-								cursorLine,
-								cursorCol,
-							) ?? true
-						);
-					},
-				};
-			});
-		}
-
 		const pendingTools: (() => string)[] = [];
 		const registeredToolNames = new Set<string>();
-		// A renderer is attached to a concrete registered name. Keep that name outside
-		// row state so old ffgrep rows retain their title after mode changes to override.
-		const renderToolNames = new WeakMap<object, string>();
 		let toolsRegistered = false;
-
-		function getRenderToolName(context: object, fallback: string): string {
-			return renderToolNames.get(context) ?? fallback;
-		}
 
 		function registerTool<
 			TParams extends TSchema,
@@ -1163,8 +869,6 @@ export function createFffExtension(
 			const {
 				promptGuidelines,
 				execute,
-				renderCall,
-				renderResult,
 				...tool
 			} = definition;
 			pi.registerTool<TSchema, TDetails, TState>({
@@ -1180,16 +884,6 @@ export function createFffExtension(
 						onUpdate,
 						ctx,
 					),
-				renderCall: renderCall
-					? (args, theme, context) => {
-							renderToolNames.set(context, resolvedName);
-							return renderCall(args as Static<TParams>, theme, context);
-						}
-					: undefined,
-				renderResult: renderResult
-					? (result, renderOptions, theme, context) =>
-							renderResult(result, renderOptions, theme, context)
-					: undefined,
 			});
 			registeredToolNames.add(resolvedName);
 			return resolvedName;
@@ -1336,9 +1030,7 @@ export function createFffExtension(
 			stopHomeScanStatus();
 			try {
 				prepareSession(ctx);
-				if (!childSession) {
-					registerAutocompleteProvider(ctx);
-				} else if (!hasAnyTool(pi, toolNameList(toolNames), true)) {
+				if (childSession && !hasAnyTool(pi, toolNameList(toolNames), true)) {
 					return;
 				}
 
@@ -1468,7 +1160,7 @@ export function createFffExtension(
 				// (case-insensitive when pattern is all lowercase).
 				const smartCase = params.caseSensitive !== true;
 
-				const grepResult = await backend.grep(
+				const grepResult = await resolveBackend().grep(
 					root,
 					query,
 					{
@@ -1505,7 +1197,7 @@ export function createFffExtension(
 					const lastSeg = params.path?.split(/[\\/]/).pop() ?? "";
 					const pathTargetsFile = /\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(lastSeg);
 					const fuzzyQuery = pathTargetsFile ? pattern : query;
-					const fuzzy = await backend.grep(
+					const fuzzy = await resolveBackend().grep(
 						root,
 						fuzzyQuery,
 						{
@@ -1551,33 +1243,6 @@ export function createFffExtension(
 						totalFiles: result.totalFiles,
 					},
 				};
-			},
-
-			renderCall(args, theme, context) {
-				const pattern = args?.pattern ?? "";
-				const path = args?.path ?? ".";
-				let content =
-					theme.fg(
-						"toolTitle",
-						theme.bold(getRenderToolName(context, toolNames.grep)),
-					) +
-					" " +
-					theme.fg("accent", `/${pattern}/`) +
-					theme.fg("toolOutput", ` in ${path}`);
-				const callOptions: string[] = [];
-				if (args?.limit !== undefined) callOptions.push(`limit ${args.limit}`);
-				if (args?.context !== undefined) {
-					callOptions.push(`context ${args.context}`);
-				}
-				if (callOptions.length > 0) {
-					content += theme.fg("toolOutput", ` (${callOptions.join(", ")})`);
-				}
-				if (args?.cursor) content += theme.fg("muted", " (page)");
-				return new CollapsedText(content, "", theme.fg("muted", "..."));
-			},
-
-			renderResult(result, renderOptions, theme, context) {
-				return renderCompactTextResult(result, renderOptions, theme, context);
 			},
 		});
 
@@ -1649,7 +1314,7 @@ export function createFffExtension(
 					auxRoot = aux?.root;
 				}
 
-				const searchResult = await backend.fileSearch(
+				const searchResult = await resolveBackend().fileSearch(
 					root,
 					query,
 					{
@@ -1704,28 +1369,6 @@ export function createFffExtension(
 					},
 				};
 			},
-
-			renderCall(args, theme, context) {
-				const pattern = args?.pattern ?? "";
-				const path = args?.path ?? ".";
-				let content =
-					theme.fg(
-						"toolTitle",
-						theme.bold(getRenderToolName(context, toolNames.find)),
-					) +
-					" " +
-					theme.fg("accent", pattern) +
-					theme.fg("toolOutput", ` in ${path}`);
-				if (args?.limit !== undefined) {
-					content += theme.fg("toolOutput", ` (limit ${args.limit})`);
-				}
-				if (args?.cursor) content += theme.fg("muted", " (page)");
-				return new CollapsedText(content, "", theme.fg("muted", "..."));
-			},
-
-			renderResult(result, renderOptions, theme, context) {
-				return renderCompactTextResult(result, renderOptions, theme, context);
-			},
 		});
 
 		// --- multi_grep tool ---
@@ -1758,7 +1401,7 @@ export function createFffExtension(
 					const pageSize = Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX);
 					const context = clampContext(params.context);
 
-					const grepResult = await backend.multiGrep(
+					const grepResult = await resolveBackend().multiGrep(
 						root,
 						{
 							patterns: params.patterns,
@@ -1798,36 +1441,6 @@ export function createFffExtension(
 							patterns: params.patterns,
 						},
 					};
-				},
-
-				renderCall(args, theme, context) {
-					const text =
-						(context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-					const patterns = args?.patterns ?? [];
-					const constraints = args?.constraints;
-					let content =
-						theme.fg(
-							"toolTitle",
-							theme.bold(getRenderToolName(context, toolNames.multiGrep)),
-						) +
-						" " +
-						theme.fg("accent", patterns.map((p: string) => `"${p}"`).join(", "));
-					if (constraints) {
-						content += theme.fg("toolOutput", ` (${constraints})`);
-					}
-					if (args?.cursor) content += theme.fg("muted", " (page)");
-					text.setText(content);
-					return text;
-				},
-
-				renderResult(result, renderOptions, theme, context) {
-					return renderPreviewResult(
-						result,
-						renderOptions,
-						theme,
-						context,
-						15,
-					);
 				},
 			});
 		}
@@ -1915,7 +1528,7 @@ export function createFffExtension(
 
 				let health: Awaited<ReturnType<FffBackend["healthCheck"]>>;
 				try {
-					health = await backend.healthCheck(root);
+					health = await resolveBackend().healthCheck(root);
 				} catch (error: unknown) {
 					ctx.ui.notify(
 						`Health check failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -1940,7 +1553,7 @@ export function createFffExtension(
 				];
 
 				try {
-					const progress = await backend.getScanProgress(root);
+					const progress = await resolveBackend().getScanProgress(root);
 					if (progress.ok) {
 						lines.push(
 							`Scanning: ${progress.value.isScanning ? "yes" : "no"} (${progress.value.scannedFilesCount} files)`,
@@ -1962,7 +1575,7 @@ export function createFffExtension(
 				if (root === undefined) return;
 
 				try {
-					const result = await backend.scanFiles(root);
+					const result = await resolveBackend().scanFiles(root);
 					if (!result.ok) {
 						ctx.ui.notify(`Rescan failed: ${result.error}`, "error");
 						return;

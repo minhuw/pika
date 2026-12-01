@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Type } from "typebox";
@@ -8,6 +10,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 export const AGENT_BROWSER_STATUS_KEY = "agent-browser";
 export const AGENT_BROWSER_SHARED_KEY = Symbol.for("pi-extensions.agent-browser");
 export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+export const BROWSER_HUMAN_LEASE_KEY = Symbol.for("pi-pika.browser-human-lease");
+export const HOST_CONFIG_KEY = Symbol.for("pi-pika.host-config");
+export const HUMAN_TAKEOVER_PAUSED_MESSAGE =
+	"Paused: owner holds live takeover in Workspace; ask them to click Hand Back to Agent when finished";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const EXIT_STDIO_GRACE_MS = 100;
@@ -34,6 +40,7 @@ export type AgentBrowserRunStatus =
 	| "timeout"
 	| "cancelled"
 	| "unavailable"
+	| "paused"
 	| "error";
 
 export interface AgentBrowserImage {
@@ -365,13 +372,188 @@ async function checkWorkingDirectoryError(cwd: string): Promise<string | undefin
 	}
 }
 
+export interface BrowserLeaseEntry {
+	active?: boolean;
+	sessionId?: string;
+	browserSession?: string;
+	expiresAt?: number | string;
+}
+
+export interface BrowserCdpRecord {
+	sessionId: string;
+	browserSession: string;
+	host: "127.0.0.1";
+	port: number;
+	pid?: number;
+	updatedAt: string;
+}
+
+interface HostConfigLike {
+	nodeHome?: string;
+	pikaNodeHome?: string;
+}
+
+function getHostConfig(): HostConfigLike | undefined {
+	const raw = (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
+	return raw && typeof raw === "object" ? (raw as HostConfigLike) : undefined;
+}
+
+export function resolvePikaNodeHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const hostCfg = getHostConfig();
+	const fromHost =
+		(typeof hostCfg?.nodeHome === "string" && hostCfg.nodeHome.trim()) ||
+		(typeof hostCfg?.pikaNodeHome === "string" && hostCfg.pikaNodeHome.trim()) ||
+		undefined;
+	if (fromHost) return fromHost;
+	const fromEnv = env.PIKA_NODE_HOME?.trim();
+	return fromEnv || undefined;
+}
+
+export function isHostedBrowserEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
+	return resolvePikaNodeHome(env) !== undefined || getHostConfig() !== undefined;
+}
+
+function sanitizeLeaseSegment(raw: string): string {
+	return raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
+}
+
+function parseLeaseExpiryMs(value: unknown): number | undefined {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim()) {
+		const num = Number(value);
+		if (Number.isFinite(num)) return num;
+		const parsed = Date.parse(value);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return undefined;
+}
+
+function isLeaseValueActive(value: unknown, nowMs: number, candidateIds: readonly string[]): boolean {
+	if (value === true) return true;
+	if (!value || typeof value !== "object") return false;
+	const record = value as BrowserLeaseEntry;
+	if (record.active === false) return false;
+	if (record.sessionId && !candidateIds.includes(record.sessionId) && record.sessionId !== "*") {
+		if (!record.browserSession || !candidateIds.includes(record.browserSession)) {
+			return false;
+		}
+	}
+	if (record.browserSession && !candidateIds.includes(record.browserSession) && record.browserSession !== "*") {
+		if (!record.sessionId || !candidateIds.includes(record.sessionId)) {
+			return false;
+		}
+	}
+	const expiresAt = parseLeaseExpiryMs(record.expiresAt);
+	if (expiresAt !== undefined && expiresAt <= nowMs) return false;
+	return record.active === true || expiresAt !== undefined || record.sessionId !== undefined || record.browserSession !== undefined;
+}
+
+export async function isHumanBrowserLeaseActive(
+	sessionIds: readonly string[],
+	options: { nodeHome?: string; nowMs?: number } = {},
+): Promise<boolean> {
+	const nowMs = options.nowMs ?? Date.now();
+	const candidates = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
+	const globalLease = (globalThis as Record<symbol, unknown>)[BROWSER_HUMAN_LEASE_KEY];
+
+	if (typeof globalLease === "function") {
+		for (const id of candidates) {
+			try {
+				const res = (globalLease as (sessionId: string) => unknown)(id);
+				if (isLeaseValueActive(res, nowMs, candidates)) return true;
+			} catch {
+				// Ignore malformed hook errors.
+			}
+		}
+	} else if (globalLease instanceof Map) {
+		for (const key of [...candidates, "*"]) {
+			if (globalLease.has(key) && isLeaseValueActive(globalLease.get(key), nowMs, candidates)) {
+				return true;
+			}
+		}
+	} else if (typeof globalLease === "boolean") {
+		if (globalLease) return true;
+	} else if (globalLease && typeof globalLease === "object") {
+		if (isLeaseValueActive(globalLease, nowMs, candidates)) return true;
+		const mapObj = globalLease as Record<string, unknown>;
+		for (const key of [...candidates, "*"]) {
+			if (key in mapObj && isLeaseValueActive(mapObj[key], nowMs, candidates)) {
+				return true;
+			}
+		}
+	}
+
+	const nodeHome = options.nodeHome ?? resolvePikaNodeHome();
+	if (!nodeHome) return false;
+
+	const leaseDir = path.join(nodeHome, "run", "leases");
+	const fileNames = new Set<string>();
+	for (const id of candidates) {
+		const clean = sanitizeLeaseSegment(id);
+		fileNames.add(`browser-${clean}.json`);
+		if (clean.startsWith("pi-")) {
+			fileNames.add(`browser-${clean.slice(3)}.json`);
+		} else {
+			fileNames.add(`browser-pi-${clean}.json`);
+		}
+	}
+
+	for (const fileName of fileNames) {
+		try {
+			const raw = await readFile(path.join(leaseDir, fileName), "utf8");
+			const parsed = JSON.parse(raw) as unknown;
+			if (isLeaseValueActive(parsed, nowMs, candidates)) return true;
+		} catch {
+			// ENOENT or unreadable lease file -> not active.
+		}
+	}
+
+	return false;
+}
+
+async function allocateLoopbackCdpPort(seed: string): Promise<number> {
+	try {
+		return await new Promise<number>((resolve, reject) => {
+			const server = net.createServer();
+			server.unref();
+			server.on("error", reject);
+			server.listen(0, "127.0.0.1", () => {
+				const addr = server.address();
+				const port = addr && typeof addr === "object" ? addr.port : 0;
+				server.close(() => {
+					if (port > 0) resolve(port);
+					else reject(new Error("Failed to bind loopback port"));
+				});
+			});
+		});
+	} catch {
+		const hash = createHash("sha256").update(seed).digest();
+		return 20_000 + (hash.readUInt16BE(0) % 25_000);
+	}
+}
+
+async function writeBrowserCdpRecord(nodeHome: string, record: BrowserCdpRecord): Promise<string> {
+	const dir = path.join(nodeHome, "run", "browsers");
+	await mkdir(dir, { recursive: true });
+	const filePath = path.join(dir, `${sanitizeLeaseSegment(record.sessionId)}.json`);
+	const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+	await writeFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+	await rename(tmpPath, filePath);
+	return filePath;
+}
+
+async function removeBrowserCdpRecord(nodeHome: string, sessionId: string): Promise<void> {
+	const filePath = path.join(nodeHome, "run", "browsers", `${sanitizeLeaseSegment(sessionId)}.json`);
+	await rm(filePath, { force: true }).catch(() => {});
+}
+
 export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<AgentBrowserRunResult> {
 	const binary =
 		options.binary?.trim() ||
 		process.env.AGENT_BROWSER_BIN?.trim() ||
 		"agent-browser";
 	const normalizedCwd = options.cwd?.trim() || undefined;
-	const cwd = path.resolve(normalizedCwd ?? process.cwd());
+	const cwd = path.resolve(normalizedCwd ?? ".");
 
 	const parsed =
 		Array.isArray(options.argv) &&
@@ -715,8 +897,17 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 	ensureChildSessionHook(true);
 
 	const activeByPiKey = new Map<string, Set<string>>();
+	const cdpPortsBySession = new Map<string, number>();
 	let lastCtx: ExtensionContext | undefined;
 	let lastPiKey: string | undefined;
+	let lastRawSessionId: string | undefined;
+
+	function rawSessionIdOf(ctx?: ExtensionContext): string {
+		const raw = ctx?.sessionManager?.getSessionId?.()?.trim();
+		if (raw) return raw;
+		const piKey = ctx ? deriveBrowserSessionId(ctx) : (lastPiKey ?? "pi-default");
+		return piKey.startsWith("pi-") ? piKey.slice(3) : piKey;
+	}
 
 	function getActiveSet(piKey: string): Set<string> {
 		let set = activeByPiKey.get(piKey);
@@ -743,6 +934,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 	): Promise<string[]> {
 		const targetCtx = ctx ?? lastCtx;
 		const piKey = targetCtx ? deriveBrowserSessionId(targetCtx) : (lastPiKey ?? "pi-default");
+		const rawSessionId = targetCtx ? rawSessionIdOf(targetCtx) : (lastRawSessionId ?? piKey);
 		const sessionsToClose = new Set<string>(explicitTargets ?? []);
 
 		const currentSet = activeByPiKey.get(piKey);
@@ -767,9 +959,10 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 			// Ignore UI errors in non-UI contexts.
 		}
 
+		const nodeHome = resolvePikaNodeHome();
 		const closed = [...sessionsToClose];
 		if (closed.length > 0) {
-			const runCwd = targetCtx?.cwd ?? process.cwd();
+			const runCwd = targetCtx?.cwd ?? lastCtx?.cwd ?? os.tmpdir();
 			await Promise.all(
 				closed.map((s) =>
 					runAgentBrowser({
@@ -780,6 +973,13 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 					}).catch(() => undefined),
 				),
 			);
+			for (const s of closed) cdpPortsBySession.delete(s);
+		}
+		if (nodeHome) {
+			await removeBrowserCdpRecord(nodeHome, rawSessionId);
+			if (lastRawSessionId && lastRawSessionId !== rawSessionId) {
+				await removeBrowserCdpRecord(nodeHome, lastRawSessionId);
+			}
 		}
 		return closed;
 	}
@@ -794,6 +994,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 		}
 		lastCtx = ctx;
 		lastPiKey = nextPiKey;
+		lastRawSessionId = rawSessionIdOf(ctx);
 		setUiStatus(ctx, nextPiKey);
 	});
 
@@ -821,26 +1022,103 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			lastCtx = ctx;
 			const piKey = deriveBrowserSessionId(ctx);
+			const rawSessionId = rawSessionIdOf(ctx);
 			lastPiKey = piKey;
+			lastRawSessionId = rawSessionId;
 
 			const parsed = parseAgentBrowserArgv(params.argv);
-			const targetSession =
-				parsed.explicitSession ?? (params.session?.trim() || undefined) ?? piKey;
+			const requestedSession =
+				parsed.explicitSession ?? (params.session?.trim() || undefined);
+			const hosted = isHostedBrowserEnvironment();
+			if (hosted && requestedSession && requestedSession !== piKey) {
+				const deniedMsg = `Cross-session browser access denied: hosted session "${piKey}" cannot target "${requestedSession}".`;
+				return {
+					content: [{ type: "text", text: deniedMsg }],
+					details: {
+						ok: false,
+						status: "error" as const,
+						exitCode: null,
+						signal: null,
+						stdout: "",
+						stderr: deniedMsg,
+						stdoutTruncated: false,
+						stderrTruncated: false,
+						binary: "agent-browser",
+						cwd: ctx.cwd,
+						argv: params.argv,
+						session: piKey,
+						subcommand: parsed.subcommand,
+						message: deniedMsg,
+					},
+				};
+			}
+
+			const targetSession = requestedSession ?? piKey;
+
+			// RFC-005 full-surface Human Browser Lease check (observation AND mutation).
+			if (await isHumanBrowserLeaseActive([rawSessionId, piKey, targetSession])) {
+				return {
+					content: [{ type: "text", text: HUMAN_TAKEOVER_PAUSED_MESSAGE }],
+					details: {
+						ok: false,
+						status: "paused" as const,
+						exitCode: null,
+						signal: null,
+						stdout: "",
+						stderr: "",
+						stdoutTruncated: false,
+						stderrTruncated: false,
+						binary: "agent-browser",
+						cwd: ctx.cwd,
+						argv: params.argv,
+						session: targetSession,
+						subcommand: parsed.subcommand,
+						message: HUMAN_TAKEOVER_PAUSED_MESSAGE,
+					},
+				};
+			}
+
 			const normalizedCwd = params.cwd?.trim() || undefined;
 			const targetCwd = normalizedCwd ? path.resolve(ctx.cwd, normalizedCwd) : ctx.cwd;
+
+			const nodeHome = resolvePikaNodeHome();
+			let cdpEnv: NodeJS.ProcessEnv | undefined;
+			let cdpPort: number | undefined;
+			if (nodeHome && parsed.subcommand !== "close") {
+				cdpPort = cdpPortsBySession.get(targetSession);
+				if (cdpPort === undefined) {
+					cdpPort = await allocateLoopbackCdpPort(targetSession);
+					cdpPortsBySession.set(targetSession, cdpPort);
+				}
+				cdpEnv = {
+					AGENT_BROWSER_CDP_HOST: "127.0.0.1",
+					AGENT_BROWSER_CDP_PORT: String(cdpPort),
+				};
+				await writeBrowserCdpRecord(nodeHome, {
+					sessionId: rawSessionId,
+					browserSession: targetSession,
+					host: "127.0.0.1",
+					port: cdpPort,
+					pid: process.pid,
+					updatedAt: new Date().toISOString(),
+				});
+			}
 
 			const result = await runAgentBrowser({
 				argv: params.argv,
 				session: targetSession,
 				cwd: targetCwd,
 				timeoutMs: params.timeoutMs,
+				...(cdpEnv ? { env: cdpEnv } : {}),
 				signal,
 			});
 
 			const activeSet = getActiveSet(piKey);
 			if (parsed.subcommand === "close") {
 				activeSet.delete(result.session);
+				cdpPortsBySession.delete(result.session);
 				if (activeSet.size === 0) activeByPiKey.delete(piKey);
+				if (nodeHome) await removeBrowserCdpRecord(nodeHome, rawSessionId);
 				setUiStatus(ctx, piKey);
 			} else if (result.ok && parsed.subcommand && !META_SUBCOMMANDS.has(parsed.subcommand)) {
 				activeSet.add(result.session);

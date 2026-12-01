@@ -172,47 +172,4 @@ describe("cost display", () => {
       expect(await notificationText(pi)).not.toContain("estimated_cost_usd");
     });
   });
-
-  describe("the completion notification", () => {
-    /** Render a notification through the extension's registered renderer. */
-    function render(pi: any, details: any): string {
-      const [, renderer] = pi.registerMessageRenderer.mock.calls[0];
-      const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
-      return renderer({ details }, { expanded: false }, theme).render().join("\n");
-    }
-
-    const agent = (description: string, totalTokens: number, totalCost: number) => ({
-      id: description, description, status: "completed", toolUses: 1, turnCount: 1,
-      totalTokens, totalCost, durationMs: 1000, resultPreview: "done",
-    });
-
-    it("totals a group, so nobody adds four figures by hand", () => {
-      const { pi } = boot({ showCost: true });
-      const out = render(pi, { ...agent("first", 1000, 0.01), others: [agent("second", 3000, 0.02)] });
-
-      expect(out).toContain("2 agents · 4.0k token · ~$0.03");
-    });
-
-    it("does not total a single agent — the line above already says it", () => {
-      const { pi } = boot({ showCost: true });
-      const out = render(pi, agent("only", 1000, 0.01));
-
-      expect(out).toContain("~$0.01");
-      expect(out).not.toContain("1 agents");
-    });
-
-    it("shows no total, and no per-agent cost, when unpriced", () => {
-      const { pi } = boot({ showCost: true });
-      const out = render(pi, { ...agent("first", 1000, 0), others: [agent("second", 3000, 0)] });
-
-      expect(out).not.toContain("$");
-    });
-
-    it("shows nothing when the setting is off", () => {
-      const { pi } = boot({ showCost: false });
-      const out = render(pi, { ...agent("first", 1000, 0.01), others: [agent("second", 3000, 0.02)] });
-
-      expect(out).not.toContain("$");
-    });
-  });
 });

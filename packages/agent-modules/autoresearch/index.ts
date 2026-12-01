@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { Type } from "typebox";
-import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Markdown } from "@earendil-works/pi-tui";
+import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Parameters, renderReport, SNAPSHOT, STATUS_KEY, summary, updateReport } from "./report.ts";
 import { fingerprint, measure, verifyHarness } from "../benchmark/core.ts";
 import { approvalKey, BaselineParameters, DISPATCH_LIMIT_MS, duration, emptyState, HARNESS_MESSAGES, ITERATION, ITERATION_LIMIT_MS, LIFETIME_MS, measuredReport, prompt, proposal, ranges, restoreState, SETUP_LIMIT_MS, terminal, type Benchmark, type State } from "./campaign.ts";
@@ -239,13 +238,7 @@ export default function autoresearchExtension(pi: ExtensionAPI): void {
 			return { content: [{ type: "text", text: `${renderReport(next.report)}\n\n${ranges(next, true)}` }], details: { report: next.report, measurement } };
 		},
 	});
-	pi.registerMessageRenderer(ITERATION, (message, { expanded }) => {
-		const content = typeof message.content === "string" ? message.content : "Autoresearch";
-		return new Markdown(expanded ? content : content.split("\n")[0]!, 0, 0, getMarkdownTheme());
-	});
-	// Displays stay outside model context: a transcript entry in TUI, a notification elsewhere. Older sessions stored them as messages.
-	pi.registerMessageRenderer(DISPLAY, message => new Markdown(typeof message.content === "string" ? message.content : "", 0, 0, getMarkdownTheme()));
-	pi.registerEntryRenderer<{ text?: unknown }>(DISPLAY, entry => new Markdown(typeof entry.data?.text === "string" ? entry.data.text : "", 0, 0, getMarkdownTheme()));
+	// Displays stay outside model context: a custom entry in TUI, a notification elsewhere. Older sessions stored them as messages.
 	const display = (r: Runtime, ctx: ExtensionContext) => {
 		const text = r.state.campaign?.benchmark
 			? `${proposal(r.state)}\n\nState: ${r.state.campaign.state}${r.state.campaign.reason ? ` — ${r.state.campaign.reason}` : ""}`

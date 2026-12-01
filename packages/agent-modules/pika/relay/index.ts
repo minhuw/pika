@@ -7,7 +7,6 @@ import { type ConnectionState, RelayConnection } from "./connection.ts";
 import { createMessaging } from "./messaging.ts";
 import { sessionModes } from "./modes.ts";
 import { cut, type HelloSession, MESSAGE_TYPE, RECEIVED_TYPE, RELAY_VERSION, timing } from "./protocol.ts";
-import { registerRenderers } from "./render.ts";
 import { ROLE_TYPE, roleUpdate } from "./roles.ts";
 import { createRoomManager } from "./rooms.ts";
 import { join, leave, shared, syncHook } from "./shared.ts";
@@ -280,6 +279,5 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		});
 	});
 
-	registerRenderers(pi);
 	registerRelayCommand(pi, state, { rooms, scheduler: messaging.scheduler, send: messaging.send, stay, evaluate });
 }

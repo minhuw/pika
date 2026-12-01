@@ -81,7 +81,6 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 	}
 
 	async function logCommand(context: ExtensionCommandContext): Promise<void> {
-		if (context.mode !== "tui" || !context.hasUI) { context.ui.notify("/relay log opens only in the interactive TUI.", "info"); return; }
 		const items = logItems(context.sessionManager.getBranch(), (id) => state.sent.find((record) => record.id === id)?.status);
 		if (!items.length) { context.ui.notify("No relay messages on this branch.", "info"); return; }
 		await showRelayLog(context, items);

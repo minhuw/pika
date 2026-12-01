@@ -7,8 +7,6 @@ import { isExcluded, loadConfig, type ConfigResult } from "./config.ts";
 import { publishCredentials } from "./credentials.ts";
 import { projectCommand, projectExtension } from "./project.ts";
 import { resolveRepository, type RepositoryInfo } from "./repository.ts";
-import { abortBinds, bindOnce } from "./device-key.ts";
-import { isPlainRemote, login, type LoginControl, readConfigFile, writeConfigFile } from "./login.ts";
 import memoryExtension from "./memory/index.ts";
 import recallExtension from "./recall/index.ts";
 import relayExtension from "./relay/index.ts";
@@ -17,8 +15,6 @@ import { usageExtension } from "./usage.ts";
 
 export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
 const SHUTDOWN_FLUSH_MS = 2_000;
-/** How long the last session's shutdown waits for the binds it aborted. */
-const SHUTDOWN_BIND_MS = 1_000;
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
 
 export interface ChildSessionHook {
@@ -31,28 +27,18 @@ const SHARED = Symbol.for("pi-extensions.pika");
 interface Shared {
 	/** Enabled pika instances whose session has started and not shut down, each with what stops its capture. */
 	members: Map<object, () => void>;
-	/** Members `/pika logout` stopped whose session is still open, each with what attaches it again after a login. */
+	/** Members `/pika logout` stopped whose session is still open, each with what attaches it again. */
 	detached: Map<object, () => void>;
 	hook?: ChildSessionHook;
 	/** One capture per session id, owned by the last pika instance that started in it. */
 	captures: Map<string, SessionCapture>;
 	/** Session ids and files of open excluded sessions; their children are excluded too. */
 	excluded: Set<string>;
-	/** The process's one unfinished `/pika login`; a newer login, a logout, or the end of its session cancels it. */
-	login?: LoginTicket;
-	/** Counts logins, so a replaced one can tell it is no longer current. */
-	logins: number;
-	/** pika instances whose session has started and not shut down, enabled or not; the last to shut down aborts pending binds. */
+	/** pika instances whose session has started and not shut down, enabled or not. */
 	open: Set<object>;
 }
-interface LoginTicket extends LoginControl {
-	generation: number;
-	/** The pika instance whose session started it. */
-	owner: object;
-	cancel(reason: string): void;
-}
 const global = globalThis as { [SHARED]?: Shared; [CHILD_SESSION_HOOKS]?: Set<ChildSessionHook> };
-const shared = (): Shared => global[SHARED] ??= { members: new Map(), detached: new Map(), captures: new Map(), excluded: new Set(), logins: 0, open: new Set() };
+const shared = (): Shared => global[SHARED] ??= { members: new Map(), detached: new Map(), captures: new Map(), excluded: new Set(), open: new Set() };
 const hooks = (): Set<ChildSessionHook> => global[CHILD_SESSION_HOOKS] ??= new Set();
 
 const USAGE = "Usage: /pika [status|login [url]|logout|project]";
@@ -124,8 +110,8 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 	const enabledConfig = () => config?.enabled ? config.config : undefined;
 
 	const uploaderOptions = (): UploaderOptions => {
-		const { url, token } = enabledConfig()!;
-		return { url, token, dir: join(getAgentDir(), "pika"), piVersion: VERSION };
+		const { url, token, spoolDir } = enabledConfig()!;
+		return { url, token, dir: spoolDir ?? join(getAgentDir(), "pika"), piVersion: VERSION };
 	};
 
 	function enroll(): Uploader {
@@ -170,9 +156,11 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		const state = shared();
 		for (const stop of state.members.values()) stop();
 		state.members.clear();
+		const openings = [...state.captures.values()].map((capture) => capture.opened).filter((p): p is Promise<void> => Boolean(p));
 		for (const capture of state.captures.values()) capture.settle();
 		state.captures.clear();
 		if (state.hook) hooks().delete(state.hook);
+		if (openings.length) await Promise.allSettled(openings);
 		const uploader = currentUploader();
 		if (uploader) await releaseUploader(uploader);
 	}
@@ -239,8 +227,6 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		config = loadConfig(getAgentDir());
 		publishCredentials(config);
 		if (!config.enabled) return;
-		// Once per process for each URL and token, in the background; it never holds up the session.
-		bindOnce(config.config.url, config.config.token, join(getAgentDir(), "pika"));
 		attachedCtx = ctx;
 		shared().detached.delete(self);
 		sessionId = ctx.sessionManager.getSessionId();
@@ -324,16 +310,7 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		ended = true;
-		const pending = shared().login;
-		if (pending?.owner === self) pending.cancel("the session ended");
-		// A bind still running must not keep a short-lived process, such as `pi -p`, alive after its last
-		// session, nor write its key file once the session is gone; one that is slow to settle is left behind.
 		shared().open.delete(self);
-		if (shared().open.size === 0) {
-			let timer: NodeJS.Timeout | undefined;
-			await Promise.race([abortBinds(), new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_BIND_MS); })]);
-			clearTimeout(timer);
-		}
 		// A stream still waiting for its repository opens before it closes and the uploader drains.
 		const opening = owned(ctx)?.opened;
 		if (opening) await opening;
@@ -364,107 +341,34 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		});
 	});
 
-	/** Cancels the process's unfinished login, if any; the line for the cancelling command's message. */
-	function cancelLogin(reason: string): string | undefined {
-		const pending = shared().login;
-		if (!pending) return undefined;
-		const waiting = pending.waiting;
-		pending.cancel(reason);
-		return waiting ? "Cancelled the earlier /pika login, which was waiting for its pairing code to be approved." : "Cancelled the earlier /pika login, which had not finished.";
-	}
-
-	/** Makes this login the process's current one, cancelling the one before. */
-	function startLogin(ctx: ExtensionCommandContext): LoginTicket {
-		const state = shared();
-		const controller = new AbortController();
-		const generation = ++state.logins;
-		const ticket: LoginTicket = {
-			generation, owner: self,
-			signal: ctx.signal ? AbortSignal.any([controller.signal, ctx.signal]) : controller.signal,
-			isCurrent: () => shared().login?.generation === generation && !ended,
-			isOpen: () => !ended,
-			cancel: (reason) => {
-				if (shared().login === ticket) shared().login = undefined;
-				controller.abort(reason);
-			},
-		};
-		state.login = ticket;
-		return ticket;
-	}
-
-	async function loginCommand(ctx: ExtensionCommandContext, arg: string | undefined): Promise<void> {
-		const note = cancelLogin("a newer /pika login started");
-		if (note) ctx.ui.notify(`pika: ${note}`, "info");
-		const ticket = startLogin(ctx);
-		const before = loadConfig(getAgentDir());
-		let saved: Awaited<ReturnType<typeof login>>;
-		try {
-			saved = await login(ctx, before.file, arg, before.enabled ? before.config.url : before.url, VERSION, ticket);
-		} finally {
-			if (shared().login === ticket) shared().login = undefined;
-		}
-		if (!saved) return;
-		// The token was just accepted, so the process starts a new uploader even with the same login,
-		// one a 401 or a long backoff stopped included. A session that had not joined joins now, and so
-		// do the other open sessions `/pika logout` stopped.
-		guard(() => {
-			config = loadConfig(getAgentDir());
-			publishCredentials(config);
-			if (!config.enabled) return;
-			if (currentUploader()) acquireUploader(uploaderOptions(), true);
-			// A session that shut down while the file was written keeps its old context out of the process.
-			if (!joined && !ended) attach(ctx);
-			const detached = shared().detached;
-			for (const [member, reattach] of [...detached]) {
-				detached.delete(member);
-				reattach();
-			}
-		});
+	async function loginCommand(ctx: ExtensionCommandContext): Promise<void> {
 		if (ended) return;
-		const continued = saved.device?.continued ? " This continues the existing device." : "";
-		const lines = [`Logged in to ${saved.url}${saved.device ? ` as ${saved.device.name}` : ""}; saved to ${saved.file}.${continued}${saved.reenabled ? ' Removed "enabled": false, so uploads are on again.' : ""}`];
-		const warnings: string[] = [];
-		if (isPlainRemote(saved.url)) warnings.push("The URL is plain http to another host, so the token travels unencrypted.");
-		const overridden = ["PIKA_URL", "PIKA_TOKEN"].filter((name) => process.env[name]);
-		if (overridden.length) warnings.push(`${overridden.join(" and ")} in the environment override${overridden.length === 1 ? "s" : ""} the saved value${overridden.length === 1 ? "" : "s"}.`);
-		const current = config;
-		if (process.env.PIKA_DISABLED === "1") warnings.push("The login is saved, but PIKA_DISABLED=1 keeps uploads off.");
-		else if (joined && !skipped && current?.enabled) lines.push(`This session now uploads to ${current.config.url}.`);
-		else if (skipped) lines.push(`This session is not captured: ${skipped}.`);
-		else if (current && !current.enabled) lines.push(`Uploads stay off: ${current.reason}.`);
-		lines.push("Other pi processes use it from their next session.");
-		ctx.ui.notify([...lines, ...warnings].join("\n"), warnings.length ? "warning" : "info");
+		config = loadConfig(getAgentDir());
+		publishCredentials(config);
+		if (config.enabled) {
+			if (currentUploader()) acquireUploader(uploaderOptions(), true);
+			if (!joined && !ended) attach(ctx);
+			ctx.ui.notify(`pika credentials are provided by pika-node host config (${config.config.url}).`, "info");
+			return;
+		}
+		ctx.ui.notify(
+			"pika login is managed by pika-node (run `pika-node join <PIKA_URL>` or configure Symbol.for(\"pi-pika.host-config\")).",
+			"info",
+		);
 	}
 
 	async function logoutCommand(ctx: ExtensionCommandContext): Promise<void> {
-		const file = loadConfig(getAgentDir()).file;
-		const env = ["PIKA_URL", "PIKA_TOKEN"].filter((name) => process.env[name]);
-		const envWarning = env.length ? `${env.join(" and ")} ${env.length === 1 ? "is" : "are"} set in the environment, so new sessions still use ${env.length === 1 ? "it" : "them"}.` : undefined;
-		const note = cancelLogin("/pika logout ran");
-		try {
-			const fields = await readConfigFile(file);
-			if (!fields || (!("url" in fields) && !("token" in fields))) {
-				ctx.ui.notify([`pika: nothing to log out; ${file} has no url or token.`, ...(note ? [note] : []), ...(envWarning ? [envWarning] : [])].join("\n"), "info");
-				return;
-			}
-			const { url: _url, token: _token, ...rest } = fields;
-			await writeConfigFile(file, rest);
-		} catch (error) {
-			ctx.ui.notify([`pika logout failed: ${errorText(error)}. Nothing changed.`, ...(note ? [note] : [])].join("\n"), "error");
-			return;
-		}
 		await stopProcess();
-		config = loadConfig(getAgentDir());
+		config = { enabled: false, reason: "logged out in this process", file: loadConfig(getAgentDir()).file };
 		guard(() => publishCredentials(config!));
-		const lines = [
-			`Logged out of pika: removed the url and token from ${file}. This process stopped uploading.`,
-			`Queued data stays in ${join(getAgentDir(), "pika")} and uploads after the next login.`,
-		];
-		ctx.ui.notify([...lines, ...(note ? [note] : []), ...(envWarning ? [envWarning] : [])].join("\n"), envWarning ? "warning" : "info");
+		ctx.ui.notify(
+			"Stopped pika uploads in this process. To revoke node credentials permanently, remove the node in Workspace or pika-node.",
+			"info",
+		);
 	}
 
 	pi.registerCommand("pika", {
-		description: "Show pika upload status, or log in to or out of a pika server",
+		description: "Show pika upload status, or manage pika node session state",
 		getArgumentCompletions: (prefix) => {
 			// Nothing to offer for a subcommand typed in full: an open menu takes the Enter that should run it.
 			const typed = prefix.trim();
@@ -475,7 +379,7 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 			pi.appendEntry("pi-extensions.command", { command: "pika", kind: "extension", extension: "pika" });
 			const [command = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 			if (command === "status" && !rest.length) ctx.ui.notify(statusText(config ?? loadConfig(getAgentDir()), joined, sessionId, skipped), "info");
-			else if (command === "login" && rest.length <= 1) await loginCommand(ctx, rest[0]);
+			else if (command === "login" && rest.length <= 1) await loginCommand(ctx);
 			else if (command === "logout" && !rest.length) await logoutCommand(ctx);
 			else if (command === "project" && !rest.length) await projectCommand(ctx, refresh);
 			else ctx.ui.notify(USAGE, "error");

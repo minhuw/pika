@@ -546,13 +546,98 @@ function killChildProcess(child: ChildProcess, signal: NodeJS.Signals): void {
 	}
 }
 
+export interface FffIpcTransport {
+	call<T = unknown>(
+		method: string,
+		params: Record<string, unknown>,
+		signal?: AbortSignal,
+	): Promise<T>;
+	getPid?: () => number | undefined;
+	dispose?: () => Promise<void>;
+}
+
+/**
+ * Wraps a daemon-owned IPC transport (e.g. `pika-node` main sharing one `sidecar.mjs`
+ * across all `agent-host` workers) as a standard `FffBackend`.
+ */
+export function createIpcFffBackend(transport: FffIpcTransport): FffBackend {
+	return {
+		ensureRoot(options, signal) {
+			return transport.call<EnsureRootResult>(
+				"ensure",
+				options as unknown as Record<string, unknown>,
+				signal,
+			);
+		},
+		getScanProgress(root, signal) {
+			return transport.call<Result<ScanProgress>>("getScanProgress", { root }, signal);
+		},
+		grep(root, query, options, signal) {
+			return transport.call<Result<GrepResult>>("grep", { root, query, options }, signal);
+		},
+		multiGrep(root, options, signal) {
+			return transport.call<Result<GrepResult>>("multiGrep", { root, options }, signal);
+		},
+		fileSearch(root, query, options, signal) {
+			return transport.call<Result<SearchResult>>("fileSearch", { root, query, options }, signal);
+		},
+		mixedSearch(root, query, options, signal) {
+			return transport.call<Result<MixedSearchResult>>("mixedSearch", { root, query, options }, signal);
+		},
+		healthCheck(root, signal) {
+			return transport.call<Result<FffHealth>>("healthCheck", { root }, signal);
+		},
+		scanFiles(root, signal) {
+			return transport.call<Result<boolean>>("scanFiles", { root }, signal);
+		},
+		getPid() {
+			return transport.getPid?.();
+		},
+		async dispose() {
+			await transport.dispose?.();
+		},
+	};
+}
+
 export const SHARED_BACKEND_KEY = Symbol.for("pi-extensions.fff.backend");
+
+function isFffBackend(value: unknown): value is FffBackend {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		typeof (value as FffBackend).ensureRoot === "function" &&
+		typeof (value as FffBackend).grep === "function" &&
+		typeof (value as FffBackend).fileSearch === "function"
+	);
+}
+
+function isFffIpcTransport(value: unknown): value is FffIpcTransport {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		typeof (value as FffIpcTransport).call === "function"
+	);
+}
+
+export function setSharedFffBackend(backend: FffBackend | FffIpcTransport | undefined): void {
+	const store = globalThis as unknown as Record<symbol, unknown>;
+	if (backend === undefined) {
+		delete store[SHARED_BACKEND_KEY];
+	} else {
+		store[SHARED_BACKEND_KEY] = isFffBackend(backend) ? backend : createIpcFffBackend(backend);
+	}
+}
 
 export function getSharedFffBackend(): FffBackend {
 	const store = globalThis as unknown as Record<symbol, unknown>;
-	const existing = store[SHARED_BACKEND_KEY] as FffBackend | undefined;
-	if (existing) {
+	const existing = store[SHARED_BACKEND_KEY];
+	if (isFffBackend(existing)) {
 		return existing;
+	}
+	if (isFffIpcTransport(existing)) {
+		const adapted = createIpcFffBackend(existing);
+		store[SHARED_BACKEND_KEY] = adapted;
+		return adapted;
 	}
 	const created = new SidecarFffBackend();
 	store[SHARED_BACKEND_KEY] = created;

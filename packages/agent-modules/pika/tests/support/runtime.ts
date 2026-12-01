@@ -61,7 +61,7 @@ export class Workspace {
 	}
 	async cleanup(): Promise<void> {
 		this.onCleanup?.();
-		await rm(this.root, { recursive: true, force: true });
+		await rm(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	}
 }
 
