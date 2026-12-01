@@ -16,6 +16,10 @@ packages/pika-node/.node-path.tmp
 # Local runtime / test scratch
 .pi/
 
+# Local 1Password secret reference files
+.env.op
+.env.op.local
+
 # Terraform & Cloudflare Edge
 .terraform/
 *.tfstate*

@@ -8,6 +8,7 @@ This directory provisions Pika's persistent Cloudflare infrastructure using an *
   - Optional Workers Custom Domain (`cloudflare_workers_custom_domain`, disabled by default until after the first deploy)
   - Single-source-of-truth `wrangler_toml` output rendered from `templates/wrangler.toml.tftpl` (no `local_file` resource)
 - **Wrangler** (`scripts/deploy-edge.sh`) syncs `workers/pika-edge/wrangler.toml` from Terraform remote state, builds `apps/web/dist`, and deploys the Rust WASM Worker, static assets (`ASSETS`), and SQLite Durable Object (`PikaDO`) migration.
+- **Credential layer** (`scripts/with-secrets.sh`, `scripts/tf-edge.sh`, `scripts/deploy-edge.sh`) resolves scoped 1Password `op://...` references from a gitignored repo-root `.env.op` locally while strictly bypassing 1Password in CI.
 
 ## Prerequisites
 
@@ -19,6 +20,7 @@ This directory provisions Pika's persistent Cloudflare infrastructure using an *
    - `wrangler` (`pnpm add -g wrangler` or `npm install -g wrangler`)
    - Node `>= 22.19`, `pnpm >= 10`
    - Rust `>= 1.92`, `rustup target add wasm32-unknown-unknown`, and `cargo install worker-build`
+   - Optional (recommended for local secret loading): 1Password CLI (`op`, e.g. `brew install --cask 1password-cli`) signed in or integrated with the 1Password desktop app
 3. **Scoped Cloudflare API Token (`CLOUDFLARE_API_TOKEN`)**
    - Create a custom API token with only these permissions:
      - `Account > Workers R2 Storage > Edit`
@@ -29,20 +31,57 @@ This directory provisions Pika's persistent Cloudflare infrastructure using an *
      - `Zone > Workers Routes > Edit`
      - `Zone > DNS > Edit`
      - `Zone > SSL and Certificates > Edit`
-4. **R2 S3 API Token (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) for Terraform state**
+4. **R2 S3 API Token (`R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`) for Terraform state**
    - In Cloudflare Dashboard → **R2** → **Manage R2 API Tokens**, create an **Object Read & Write** token scoped exclusively to the Terraform state bucket (`pika-tfstate`).
+   - `scripts/tf-edge.sh` and `scripts/deploy-edge.sh` automatically map `R2_ACCESS_KEY_ID` → `AWS_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` → `AWS_SECRET_ACCESS_KEY` when the `AWS_*` vars are not already set.
+
+## Local 1Password (`.env.op`) vs CI Environment Variables
+
+Pika uses the **same variable names** across local 1Password and GitHub Actions so local and CI workflows stay aligned 1-for-1:
+
+| Environment | Credential source | How it works |
+| --- | --- | --- |
+| **Local (1Password)** | Gitignored repo-root `.env.op` (copied from `.env.op.example`) | Stores **only** `op://Pika/...` secret references (zero plaintext secrets). `scripts/tf-edge.sh` and `scripts/deploy-edge.sh` automatically wrap via `scripts/with-secrets.sh --scope cloudflare`, resolving only missing Cloudflare/R2 keys via `op run` without writing secrets to disk. |
+| **Local (manual env)** | Shell environment variables + optional `backend.hcl` / `terraform.tfvars` | If `.env.op` does not exist, all matching env vars are already exported, or `--no-op` / `PIKA_NO_OP=1` is set, `op` is never invoked. Existing non-empty shell env vars always take precedence over `.env.op`. |
+| **CI (GitHub Actions)** | Repository Secrets & Variables (`.github/workflows/deploy-cloudflare.yml`) | Whenever `CI=true`, `CI=1`, or `GITHUB_ACTIONS=true` is set, `scripts/with-secrets.sh`, `scripts/tf-edge.sh`, and `scripts/deploy-edge.sh` strictly bypass 1Password and never invoke `op`. |
+
+### Setting up `.env.op` locally
+
+```bash
+cp .env.op.example .env.op
+```
+
+Edit `.env.op` (gitignored) so the Cloudflare section points to your 1Password vault/items (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_ENABLE_CUSTOM_DOMAIN`, `PIKA_AUTH_PASSWORD_HASH` / `PIKA_AUTH_PASSWORD`).
+
+You can verify what `with-secrets.sh` will resolve without invoking `op` or running a command:
+
+```bash
+./scripts/with-secrets.sh --scope cloudflare --dry-run -- env
+```
 
 ## 1. Create the Terraform State R2 Bucket (One-Time)
 
 Remote state uses Terraform `>= 1.10`'s native S3 backend lockfile (`use_lockfile = true`) directly on Cloudflare R2—no separate bootstrap Terraform stack or DynamoDB table is needed. Create the state bucket once:
 
 ```bash
+./scripts/with-secrets.sh --scope cloudflare -- wrangler r2 bucket create pika-tfstate
+# or without 1Password (with CLOUDFLARE_API_TOKEN exported):
 wrangler r2 bucket create pika-tfstate
 ```
 
 ## 2. Configure Backend and Variables
 
-Copy the example files (both targets are gitignored) and fill in your Cloudflare Account ID:
+- **With `.env.op` (recommended):** No separate `backend.hcl` or `terraform.tfvars` is required for standard deployments. `scripts/tf-edge.sh` maps:
+  - `R2_ACCESS_KEY_ID` → `AWS_ACCESS_KEY_ID`
+  - `R2_SECRET_ACCESS_KEY` → `AWS_SECRET_ACCESS_KEY`
+  - `CLOUDFLARE_ACCOUNT_ID` → `TF_VAR_account_id`
+  - `CLOUDFLARE_ZONE_ID` → `TF_VAR_zone_id`
+  - `PIKA_CUSTOM_DOMAIN` → `TF_VAR_custom_domain`
+  - `PIKA_ENABLE_CUSTOM_DOMAIN` → `TF_VAR_enable_custom_domain`
+
+  On `./scripts/tf-edge.sh init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and you do not pass `-backend=false` or `-backend-config`), it automatically passes `-backend-config` for `bucket`, `key` (`${TF_STATE_KEY:-pika/edge/terraform.tfstate}`), and the R2 S3 endpoint.
+
+- **Without `.env.op` (or to customize optional resource names/vars):** Copy the example files (both targets are gitignored) and fill in your Cloudflare Account ID:
 
 ```bash
 cp deploy/terraform/backend.hcl.example deploy/terraform/backend.hcl
@@ -52,6 +91,18 @@ cp deploy/terraform/terraform.tfvars.example deploy/terraform/terraform.tfvars
 Keep `enable_custom_domain = false` for the initial bootstrap so Terraform does not try to attach a custom domain before the Worker script exists.
 
 ## 3. Initial Provisioning (`terraform apply`)
+
+### Option A: Local 1Password wrapper (`scripts/tf-edge.sh`, recommended)
+
+```bash
+./scripts/tf-edge.sh init
+./scripts/tf-edge.sh plan
+./scripts/tf-edge.sh apply
+```
+
+If you also keep a local `deploy/terraform/backend.hcl` or `terraform.tfvars`, explicit flags still work seamlessly (e.g. `./scripts/tf-edge.sh init -backend-config=backend.hcl`). Pass `--no-op` to bypass `.env.op`.
+
+### Option B: Manual environment variables (without 1Password)
 
 Export your tokens via environment variables (never commit secrets or put them in `.tfvars` / `backend.hcl`):
 
@@ -71,12 +122,14 @@ terraform -chdir=deploy/terraform apply
 ./scripts/deploy-edge.sh
 ```
 
-`scripts/deploy-edge.sh` atomically writes `workers/pika-edge/wrangler.toml` from `terraform output -raw wrangler_toml`, runs `pnpm run build:web`, and runs `wrangler deploy` in `workers/pika-edge`.
+`scripts/deploy-edge.sh` automatically loads missing Cloudflare/R2 credentials via `scripts/with-secrets.sh --scope cloudflare` when run locally with `.env.op` (bypassed in CI or with `--no-op`), maps `R2_*` → `AWS_*`, atomically writes `workers/pika-edge/wrangler.toml` from `terraform output -raw wrangler_toml`, runs `pnpm run build:web`, and runs `wrangler deploy` in `workers/pika-edge`.
 
 Useful flags:
 
 - `--sync-only` — write `workers/pika-edge/wrangler.toml` without building or deploying
 - `--skip-web-build` — reuse an existing `apps/web/dist` build
+- `--sync-auth-secret` — pipe `PIKA_AUTH_PASSWORD_HASH` (preferred) or `PIKA_AUTH_PASSWORD` from env / `.env.op` into `wrangler secret put` via stdin without echoing the secret
+- `--no-op` — bypass local 1Password secret loading even if `.env.op` exists
 - `--dry-run` — verify Terraform output and print planned actions without modifying files or deploying
 - `--tf-bin <bin>` — override Terraform/OpenTofu binary (auto-detects `terraform`, then `tofu`)
 - `--tf-dir <dir>` — override Terraform directory (default `deploy/terraform`)
@@ -84,6 +137,18 @@ Useful flags:
 ## 5. Set Built-In Password Auth Secret
 
 `wrangler.toml` defaults to `PIKA_AUTH_MODE = "password"` so new deployments **fail closed** (`401` / `503 password_not_configured`) until you set a password secret via Wrangler. Never store passwords or hashes in Terraform state or git.
+
+### Option A: Sync from `.env.op` or shell env via `--sync-auth-secret`
+
+Uncomment `PIKA_AUTH_PASSWORD_HASH` (recommended) or `PIKA_AUTH_PASSWORD` in `.env.op` (or export it in your shell), then run:
+
+```bash
+./scripts/deploy-edge.sh --sync-auth-secret
+# Or rotate the secret without rebuilding/redeploying:
+./scripts/deploy-edge.sh --sync-only --sync-auth-secret
+```
+
+### Option B: Generate and push PBKDF2-SHA256 hash directly via `wrangler secret put`
 
 Recommended (`PIKA_AUTH_PASSWORD_HASH`, PBKDF2-SHA256 format accepted by `pika-backend`):
 
@@ -106,7 +171,7 @@ cd workers/pika-edge && wrangler secret put PIKA_AUTH_PASSWORD
 
 ## 6. Optional: Attach a Custom Domain (Second Apply)
 
-Once the first deploy succeeds and the Worker script exists in Cloudflare, enable the custom domain in `deploy/terraform/terraform.tfvars`:
+Once the first deploy succeeds and the Worker script exists in Cloudflare, enable the custom domain either via `.env.op` (`CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_ENABLE_CUSTOM_DOMAIN`) or in `deploy/terraform/terraform.tfvars`:
 
 ```hcl
 enable_custom_domain = true
@@ -119,7 +184,7 @@ zone_id              = "<32-char-cloudflare-zone-id>"
 Apply Terraform to attach `cloudflare_workers_custom_domain`, then re-sync and redeploy so `workers_dev` is updated:
 
 ```bash
-terraform -chdir=deploy/terraform apply
+./scripts/tf-edge.sh apply
 ./scripts/deploy-edge.sh
 ```
 
@@ -127,4 +192,4 @@ Because `routes` is intentionally omitted from `wrangler.toml`, Terraform remain
 
 ## CI / GitHub Actions
 
-See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`).
+See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_ENABLE_CUSTOM_DOMAIN`); 1Password is never invoked in CI.

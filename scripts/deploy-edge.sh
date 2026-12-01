@@ -10,13 +10,21 @@ tf_dir="$repo_root/deploy/terraform"
 worker_dir="$repo_root/workers/pika-edge"
 wrangler_toml="$worker_dir/wrangler.toml"
 web_dist_dir="$repo_root/apps/web/dist"
+with_secrets_bin="$script_dir/with-secrets.sh"
 
 tf_bin="${TF_BIN:-}"
 wrangler_bin="${WRANGLER_BIN:-wrangler}"
 sync_only=0
 skip_web_build=0
 dry_run=0
+sync_auth_secret=0
+no_op=0
 wrangler_args=()
+
+orig_args=()
+if (( $# > 0 )); then
+  orig_args=("$@")
+fi
 
 usage() {
   cat <<'EOF'
@@ -25,19 +33,31 @@ Usage: scripts/deploy-edge.sh [options] [-- <extra wrangler deploy args>]
 Syncs workers/pika-edge/wrangler.toml from Terraform output (`wrangler_toml`),
 builds apps/web/dist, and deploys workers/pika-edge with Wrangler.
 
+When run locally with a `.env.op` file (and not in CI), automatically wraps
+itself via `scripts/with-secrets.sh --scope cloudflare` to load missing
+Cloudflare/R2 credentials from 1Password.
+
 Options:
-  --tf-bin <bin>    Terraform/OpenTofu binary (default: $TF_BIN, else auto-detect terraform, then tofu)
-  --tf-dir <dir>    Terraform configuration directory (default: deploy/terraform)
-  --sync-only       Only write workers/pika-edge/wrangler.toml; skip web build and wrangler deploy
-  --skip-web-build  Skip `pnpm run build:web` (expects apps/web/dist to already exist)
-  --dry-run         Validate Terraform output and print planned actions without writing files or deploying
-  -h, --help        Show this help text
+  --tf-bin <bin>      Terraform/OpenTofu binary (default: $TF_BIN, else auto-detect terraform, then tofu)
+  --tf-dir <dir>      Terraform configuration directory (default: deploy/terraform)
+  --sync-only         Only write workers/pika-edge/wrangler.toml; skip web build and wrangler deploy
+  --skip-web-build    Skip `pnpm run build:web` (expects apps/web/dist to already exist)
+  --sync-auth-secret  Push PIKA_AUTH_PASSWORD_HASH (preferred) or PIKA_AUTH_PASSWORD via `wrangler secret put`
+  --no-op             Bypass local 1Password secret loading even if `.env.op` exists
+  --dry-run           Validate Terraform output and print planned actions without writing files or deploying
+  -h, --help          Show this help text
 
 Environment:
-  TF_BIN                 Fallback Terraform/OpenTofu binary when --tf-bin is omitted
-  WRANGLER_BIN           Wrangler binary name or path (default: wrangler)
-  CLOUDFLARE_API_TOKEN   Cloudflare API token used by wrangler deploy
-  CLOUDFLARE_ACCOUNT_ID  Cloudflare Account ID (optional if configured in wrangler/env)
+  TF_BIN                   Fallback Terraform/OpenTofu binary when --tf-bin is omitted
+  WRANGLER_BIN             Wrangler binary name or path (default: wrangler)
+  CLOUDFLARE_API_TOKEN     Cloudflare API token used by wrangler deploy
+  CLOUDFLARE_ACCOUNT_ID    Cloudflare Account ID (optional if configured in wrangler/env)
+  R2_ACCESS_KEY_ID         R2 S3 access key ID (mapped to AWS_ACCESS_KEY_ID if unset)
+  R2_SECRET_ACCESS_KEY     R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset)
+  PIKA_AUTH_PASSWORD_HASH  Optional PBKDF2/SHA-256 auth hash pushed by --sync-auth-secret
+  PIKA_AUTH_PASSWORD       Optional fallback plaintext password pushed by --sync-auth-secret
+  PIKA_NO_OP, CI           Bypass 1Password when set to 1/true
+  PIKA_OP_ENV_FILE         Override default `.env.op` path
 EOF
 }
 
@@ -53,6 +73,27 @@ require_arg() {
     echo "deploy-edge: missing value for $flag" >&2
     usage >&2
     exit 2
+  fi
+}
+
+is_truthy() {
+  case "${1:-}" in
+    1|true|TRUE|True) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_op_env_file() {
+  if [[ -n "${PIKA_OP_ENV_FILE:-}" ]]; then
+    if [[ "$PIKA_OP_ENV_FILE" == /* || -e "$PIKA_OP_ENV_FILE" ]]; then
+      printf '%s\n' "$PIKA_OP_ENV_FILE"
+    elif [[ -e "$repo_root/$PIKA_OP_ENV_FILE" ]]; then
+      printf '%s\n' "$repo_root/$PIKA_OP_ENV_FILE"
+    else
+      printf '%s\n' "$PIKA_OP_ENV_FILE"
+    fi
+  else
+    printf '%s\n' "$repo_root/.env.op"
   fi
 }
 
@@ -86,6 +127,14 @@ while (( $# > 0 )); do
       skip_web_build=1
       shift
       ;;
+    --sync-auth-secret)
+      sync_auth_secret=1
+      shift
+      ;;
+    --no-op)
+      no_op=1
+      shift
+      ;;
     --dry-run)
       dry_run=1
       shift
@@ -96,7 +145,9 @@ while (( $# > 0 )); do
       ;;
     --)
       shift
-      wrangler_args=("$@")
+      if (( $# > 0 )); then
+        wrangler_args=("$@")
+      fi
       break
       ;;
     *)
@@ -106,6 +157,38 @@ while (( $# > 0 )); do
       ;;
   esac
 done
+
+# Auto-wrap via `scripts/with-secrets.sh --scope cloudflare` locally when `.env.op` exists.
+if (( no_op == 0 )) \
+  && ! is_truthy "${PIKA_NO_OP:-}" \
+  && ! is_truthy "${CI:-}" \
+  && ! is_truthy "${GITHUB_ACTIONS:-}" \
+  && ! is_truthy "${PIKA_SECRETS_LOADED:-}"; then
+  op_env_file="$(resolve_op_env_file)"
+  if [[ -f "$op_env_file" && -x "$with_secrets_bin" ]]; then
+    exec "$with_secrets_bin" --scope cloudflare --env-file "$op_env_file" -- "$script_dir/deploy-edge.sh" ${orig_args[@]+"${orig_args[@]}"}
+  fi
+fi
+
+# Map unified R2 credentials for Terraform remote state without overwriting explicit AWS_* vars.
+if [[ -z "${AWS_ACCESS_KEY_ID:-}" && -n "${R2_ACCESS_KEY_ID:-}" ]]; then
+  export AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID"
+fi
+if [[ -z "${AWS_SECRET_ACCESS_KEY:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" ]]; then
+  export AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
+fi
+
+# Validate --sync-auth-secret credentials up front (fail fast before building/deploying).
+auth_secret_name=""
+if (( sync_auth_secret == 1 )); then
+  if [[ -n "${PIKA_AUTH_PASSWORD_HASH:-}" ]]; then
+    auth_secret_name="PIKA_AUTH_PASSWORD_HASH"
+  elif [[ -n "${PIKA_AUTH_PASSWORD:-}" ]]; then
+    auth_secret_name="PIKA_AUTH_PASSWORD"
+  else
+    die "--sync-auth-secret requires PIKA_AUTH_PASSWORD_HASH (recommended) or PIKA_AUTH_PASSWORD to be set in the environment or .env.op"
+  fi
+fi
 
 # Auto-detect terraform or tofu unless explicitly specified.
 if [[ -z "$tf_bin" ]]; then
@@ -123,12 +206,16 @@ fi
 [[ -d "$tf_dir" ]] || die "Terraform directory not found: $tf_dir"
 [[ -d "$worker_dir" ]] || die "Worker directory not found: $worker_dir"
 
-if (( sync_only == 0 && dry_run == 0 )); then
-  if (( skip_web_build == 0 )); then
-    command -v pnpm >/dev/null 2>&1 || die "'pnpm' not found in PATH (install pnpm >= 10 or pass --skip-web-build)"
+if (( dry_run == 0 )); then
+  if (( sync_only == 0 )); then
+    if (( skip_web_build == 0 )); then
+      command -v pnpm >/dev/null 2>&1 || die "'pnpm' not found in PATH (install pnpm >= 10 or pass --skip-web-build)"
+    fi
+    command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
+    command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
+  elif (( sync_auth_secret == 1 )); then
+    command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
   fi
-  command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
-  command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
 fi
 
 tmp_file=""
@@ -147,9 +234,23 @@ print_auth_reminder() {
 deploy-edge: reminder — configure built-in password auth via Wrangler secrets
 (never store passwords or hashes in Terraform state or commit them to git):
   cd workers/pika-edge && wrangler secret put PIKA_AUTH_PASSWORD_HASH
+  # or pass --sync-auth-secret when PIKA_AUTH_PASSWORD_HASH / PIKA_AUTH_PASSWORD is set in env or .env.op
   # or fallback plaintext password:
   cd workers/pika-edge && wrangler secret put PIKA_AUTH_PASSWORD
 EOF
+}
+
+sync_worker_auth_secret() {
+  echo "deploy-edge: syncing Worker auth secret $auth_secret_name via $wrangler_bin"
+  (
+    cd "$worker_dir"
+    if [[ "$auth_secret_name" == "PIKA_AUTH_PASSWORD_HASH" ]]; then
+      printf '%s' "$PIKA_AUTH_PASSWORD_HASH" | "$wrangler_bin" secret put PIKA_AUTH_PASSWORD_HASH
+    else
+      printf '%s' "$PIKA_AUTH_PASSWORD" | "$wrangler_bin" secret put PIKA_AUTH_PASSWORD
+    fi
+  )
+  echo "deploy-edge: synced Worker auth secret $auth_secret_name"
 }
 
 if (( dry_run == 1 )); then
@@ -162,7 +263,7 @@ fi
 
 echo "deploy-edge: reading wrangler_toml output via $tf_bin ($tf_dir)"
 if ! "$tf_bin" -chdir="$tf_dir" output -raw wrangler_toml > "$tmp_file"; then
-  die "failed to read Terraform output 'wrangler_toml' from $tf_dir (run '$tf_bin -chdir=$tf_dir init -backend-config=backend.hcl && $tf_bin -chdir=$tf_dir apply' first)"
+  die "failed to read Terraform output 'wrangler_toml' from $tf_dir (run './scripts/tf-edge.sh init && ./scripts/tf-edge.sh apply' or '$tf_bin -chdir=$tf_dir init -backend-config=backend.hcl && $tf_bin -chdir=$tf_dir apply' first)"
 fi
 
 if [[ ! -s "$tmp_file" ]] || ! grep -q '^name = ' "$tmp_file"; then
@@ -191,7 +292,11 @@ if (( dry_run == 1 )); then
   else
     echo "deploy-edge: [dry-run] --sync-only set; would skip web build and wrangler deploy"
   fi
-  print_auth_reminder
+  if (( sync_auth_secret == 1 )); then
+    echo "deploy-edge: [dry-run] would sync auth secret $auth_secret_name via $wrangler_bin secret put $auth_secret_name (from stdin)"
+  else
+    print_auth_reminder
+  fi
   exit 0
 fi
 
@@ -200,7 +305,11 @@ tmp_file=""
 echo "deploy-edge: synced $wrangler_toml"
 
 if (( sync_only == 1 )); then
-  print_auth_reminder
+  if (( sync_auth_secret == 1 )); then
+    sync_worker_auth_secret
+  else
+    print_auth_reminder
+  fi
   exit 0
 fi
 
@@ -221,4 +330,8 @@ echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
   "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
 )
 
-print_auth_reminder
+if (( sync_auth_secret == 1 )); then
+  sync_worker_auth_secret
+else
+  print_auth_reminder
+fi
