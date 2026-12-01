@@ -1,4 +1,5 @@
 import { parseMagpieGatewayOrigin } from "./gateway-url.ts";
+import { abortable as raceAbort, isRecord as object, readBoundedBytes } from "./http-stream.ts";
 
 export interface MagpieConnection { origin: string; apiKey: string }
 
@@ -36,9 +37,6 @@ export function isMagpieQuotaError(message: string): boolean {
 		|| /\bno (?:remaining )?(?:quota|allowance)\b/.test(text);
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 function cancelled(): Error {
 	return new DOMException("Magpie quota lookup cancelled.", "AbortError");
 }
@@ -53,18 +51,6 @@ function connectionOrigin(connection: MagpieConnection): string {
 	return parsed.origin;
 }
 
-// Race both headers and body reads, even when an underlying transport ignores abort.
-function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-	return new Promise((resolve, reject) => {
-		const abort = () => { signal.removeEventListener("abort", abort); reject(cancelled()); };
-		signal.addEventListener("abort", abort, { once: true });
-		if (signal.aborted) abort();
-		operation.then(value => { signal.removeEventListener("abort", abort); resolve(value); }, error => {
-			signal.removeEventListener("abort", abort); reject(error);
-		});
-	});
-}
-
 async function getJSON(connection: MagpieConnection, path: string, endpoint: "quotas" | "route", signal: AbortSignal): Promise<unknown> {
 	checkCancelled(signal);
 	const controller = new AbortController();
@@ -72,33 +58,38 @@ async function getJSON(connection: MagpieConnection, path: string, endpoint: "qu
 	signal.addEventListener("abort", abort, { once: true });
 	const timer = setTimeout(abort, REQUEST_TIMEOUT_MS);
 	let response: Response | undefined;
-	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 	let failure = "request failed; check gateway availability, API credentials, and sharing permissions";
 	try {
-		response = await abortable(fetch(`${connection.origin}${path}`, {
-			method: "GET", headers: { Authorization: `Bearer ${connection.apiKey}`, Accept: "application/json" },
-			signal: controller.signal, redirect: "error", cache: "no-store", credentials: "omit",
-		}), controller.signal);
+		response = await raceAbort(
+			fetch(`${connection.origin}${path}`, {
+				method: "GET",
+				headers: { Authorization: `Bearer ${connection.apiKey}`, Accept: "application/json" },
+				signal: controller.signal,
+				redirect: "error",
+				cache: "no-store",
+				credentials: "omit",
+			}),
+			controller.signal,
+			cancelled,
+		);
 		if (!response.ok) {
 			failure = `request failed (HTTP ${response.status}); check gateway availability, API credentials, and sharing permissions`;
 			throw new Error();
 		}
-		failure = "response exceeds 1 MiB; check gateway compatibility";
-		if (Number(response.headers.get("content-length")) > MAX_BODY_BYTES) throw new Error();
 		failure = "returned an invalid response; check gateway compatibility";
-		if (!response.body) throw new Error();
-		reader = response.body.getReader();
-		const chunks: Uint8Array[] = [];
-		let size = 0;
-		while (true) {
-			const { value, done } = await abortable(reader.read(), controller.signal);
-			if (done) break;
-			size += value.byteLength;
-			if (size > MAX_BODY_BYTES) { failure = "response exceeds 1 MiB; check gateway compatibility"; throw new Error(); }
-			chunks.push(value);
-		}
+		const bytes = await readBoundedBytes(response, {
+			maxBytes: MAX_BODY_BYTES,
+			signal: controller.signal,
+			overflow: "reject",
+			onTooLarge: () => {
+				failure = "response exceeds 1 MiB; check gateway compatibility";
+				return new Error();
+			},
+			onMissingBody: () => new Error(),
+			makeAbortError: cancelled,
+		});
 		checkCancelled(signal);
-		return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+		return JSON.parse(bytes.toString("utf8"));
 	} catch {
 		checkCancelled(signal);
 		if (controller.signal.aborted) throw new Error(`Magpie ${endpoint} request timed out after 15 seconds.`);
@@ -108,9 +99,7 @@ async function getJSON(connection: MagpieConnection, path: string, endpoint: "qu
 		clearTimeout(timer);
 		signal.removeEventListener("abort", abort);
 		controller.abort();
-		// Cancellation cleanup must not wait for the remote stream to close.
-		if (reader) { void reader.cancel().catch(() => {}); reader.releaseLock(); }
-		else if (response?.body) void response.body.cancel().catch(() => {});
+		if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {});
 	}
 }
 

@@ -1,3 +1,4 @@
+import { errorText } from "../util.ts";
 import { type AgentToolResult, defineTool, type ExtensionContext, type Theme, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -11,7 +12,6 @@ import {
 export interface ReadDetails { noteIds: string[]; total: number }
 export interface WriteDetails { note?: Note; index?: string; error?: string }
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 export const cwdOf = (ctx: ExtensionContext) => ctx.sessionManager.getCwd() || ctx.cwd;
 export const firstLine = (text: string) => text.split("\n").find((line) => line.trim())?.trim() ?? "";
 /** A note id as the model may copy it from the index, `[id]`, without its brackets. */

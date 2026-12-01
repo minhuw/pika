@@ -1,7 +1,6 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { createTempDir, freePort, removeDir, sleep, waitFor } from "./util.ts";
+import { sleep, waitFor } from "./util.ts";
 
 export interface ServerOptions {
 	bin: string;
@@ -24,12 +23,6 @@ export interface ServerOptions {
 	env?: Record<string, string>;
 }
 
-export interface CliResult {
-	status: number;
-	stdout: string;
-	stderr: string;
-}
-
 /** The `pika serve` the script started, which the driver stops and starts again on the same port and data dir. */
 export class PikaServer {
 	readonly options: ServerOptions;
@@ -41,11 +34,6 @@ export class PikaServer {
 	get url(): string {
 		const base = this.options.basePath === "/" ? "" : this.options.basePath.replace(/\/+$/, "");
 		return `http://127.0.0.1:${this.options.port}${base}`;
-	}
-
-	urlForUser(user = "default"): string {
-		if (user === "default") return this.url;
-		return `${this.url}/u/${encodeURIComponent(user)}`;
 	}
 
 	private pid(): number | undefined {
@@ -138,128 +126,4 @@ export class PikaServer {
 		}
 		throw new Error(`pika did not come back on port ${port}; see ${logFile}`);
 	}
-
-	static async spawnIsolated(options: Omit<ServerOptions, "port" | "pidFile" | "logFile" | "dataDir" | "basePath"> & {
-		basePath?: string;
-		dataDir?: string;
-	}): Promise<{ server: PikaServer; workDir: string; dataDir: string; cleanup: () => Promise<void> }> {
-		const workDir = createTempDir("pika-iso-");
-		const dataDir = options.dataDir ?? join(workDir, "data");
-		const port = await freePort();
-		const server = new PikaServer({
-			...options,
-			dataDir,
-			port,
-			basePath: options.basePath ?? "/",
-			pidFile: join(workDir, "server.pid"),
-			logFile: join(workDir, "server.log"),
-		});
-		await server.start();
-		return {
-			server,
-			workDir,
-			dataDir,
-			cleanup: async () => {
-				await server.stop().catch(() => {});
-				removeDir(workDir);
-			},
-		};
-	}
-}
-
-export function runPikaCli(
-	bin: string,
-	dataDir: string,
-	args: readonly string[],
-	opts: { stdin?: string; env?: NodeJS.ProcessEnv } = {},
-): CliResult {
-	const result = spawnSync(bin, ["--data-dir", dataDir, ...args], {
-		input: opts.stdin,
-		encoding: "utf8",
-		env: { ...process.env, ...opts.env },
-	});
-	return {
-		status: result.status ?? 1,
-		stdout: result.stdout ?? "",
-		stderr: result.stderr ?? "",
-	};
-}
-
-export function runPikaCliAsync(
-	bin: string,
-	dataDir: string,
-	args: readonly string[],
-	opts: { stdin?: string; env?: NodeJS.ProcessEnv } = {},
-): Promise<CliResult> {
-	return new Promise((resolve, reject) => {
-		const child = spawn(bin, ["--data-dir", dataDir, ...args], {
-			stdio: ["pipe", "pipe", "pipe"],
-			env: { ...process.env, ...opts.env },
-		});
-		const outChunks: Buffer[] = [];
-		const errChunks: Buffer[] = [];
-		child.stdout.on("data", (d: Buffer) => outChunks.push(d));
-		child.stderr.on("data", (d: Buffer) => errChunks.push(d));
-		child.on("error", reject);
-		child.on("close", (code) => {
-			resolve({
-				status: code ?? 1,
-				stdout: Buffer.concat(outChunks).toString("utf8"),
-				stderr: Buffer.concat(errChunks).toString("utf8"),
-			});
-		});
-		if (opts.stdin !== undefined) {
-			child.stdin.end(opts.stdin);
-		} else {
-			child.stdin.end();
-		}
-	});
-}
-
-export function pikaExport(bin: string, dataDir: string, sessionId: string): string {
-	const res = runPikaCli(bin, dataDir, ["export", sessionId]);
-	if (res.status !== 0) {
-		throw new Error(`pika export ${sessionId} exited ${res.status}: ${res.stderr}`);
-	}
-	return res.stdout;
-}
-
-export function pikaReindex(
-	bin: string,
-	dataDir: string,
-	extraArgs: readonly string[] = [],
-	opts: { env?: NodeJS.ProcessEnv } = {},
-): CliResult {
-	return runPikaCli(bin, dataDir, ["reindex", ...extraArgs], { env: opts.env });
-}
-
-export function pikaDelete(
-	bin: string,
-	dataDir: string,
-	target: "session" | "project",
-	idOrName: string,
-	opts: { yes?: boolean; extraArgs?: readonly string[] } = {},
-): CliResult {
-	const args = ["delete", target, idOrName];
-	if (opts.yes) args.push("--yes");
-	if (opts.extraArgs) args.push(...opts.extraArgs);
-	return runPikaCli(bin, dataDir, args);
-}
-
-export function pikaTokenCreate(
-	bin: string,
-	dataDir: string,
-	name: string,
-	opts: { noReadAccess?: boolean; user?: string } = {},
-): { id?: string; token: string; stderr: string } {
-	const args = ["token", "create", name];
-	if (opts.user) args.unshift("--user", opts.user);
-	if (opts.noReadAccess) args.push("--no-read-access");
-	const res = runPikaCli(bin, dataDir, args);
-	if (res.status !== 0) {
-		throw new Error(`pika token create ${name} exited ${res.status}: ${res.stderr}`);
-	}
-	const token = res.stdout.trim();
-	const idMatch = /^created device ([0-9a-f-]{36}) /.exec(res.stderr.trim());
-	return { id: idMatch?.[1], token, stderr: res.stderr };
 }

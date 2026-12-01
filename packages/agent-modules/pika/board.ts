@@ -1,3 +1,4 @@
+import { errorText } from "./util.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
 
@@ -49,7 +50,6 @@ const UPLOAD_TIMEOUT_MS = 10_000;
 /** Answers that the same snapshot would get again: the board waits for new credentials. */
 const PERMANENT = new Set([400, 401, 403, 404, 413]);
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export interface BoardSyncOptions {
 	/** Records a failure where `/pika` shows it. */

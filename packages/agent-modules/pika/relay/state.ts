@@ -144,7 +144,7 @@ export function createRelayState(): RelayState {
 // Relay never throws into pi.
 export const guard = (fn: () => void): void => { try { fn(); } catch { /* reported through /relay */ } };
 
-export const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+export { errorText } from "../util.ts";
 export const roomKey = (name: string): string => name.trim().replace(/^#/, "").trim();
 export const supportedMode = (context: ExtensionContext): boolean => context.mode === "tui" || context.mode === "rpc";
 export const cwdOf = (context: ExtensionContext): string => context.sessionManager.getCwd() || context.cwd;

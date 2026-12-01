@@ -105,7 +105,7 @@ url="http://$addr"
 curl -fsS "$url/api/health" >/dev/null
 echo "perf: serving on $url"
 
-step node --experimental-strip-types --no-warnings=ExperimentalWarning \
+step node \
   "$repo/e2e/perf/main.ts" all \
   --url "$url" \
   --data-dir "$work/data" \

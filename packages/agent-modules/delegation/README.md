@@ -59,6 +59,6 @@ Appending a message leaves Magpie's cached prefix intact; changing a section wou
 - The state is stored in the session file, so it survives `/reload` and resuming. `/tree` and forks take the state of the point they land on.
 - Subagents, Herder steps, and print and JSON modes are not affected; `/swarm` only warns there.
 
-While swarm mode is on, [Statusline Footer](../statusline-footer/README.md) shows `🐝 swarm` in its bar (or `🐝 swarm · N blocked` while `N` board cards are blocked), just before the compaction count.
+While swarm mode is on, the footer status bar shows `🐝 swarm` (or `🐝 swarm · N blocked` while `N` board cards are blocked), just before the compaction count.
 
 Run `npm run test:delegation` for offline tests that drive real Pi sessions on a local faux provider and check what the provider receives.

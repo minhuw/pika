@@ -80,17 +80,6 @@ export const timing = {
 // ---------------------------------------------------------------------------------------------------------------
 // Codes
 
-export const SOCKET_CLOSES: ReadonlyMap<number, string> = new Map([
-    [1001, "server shutting down, or silent too long"],
-    [1008, "outgoing buffer full"],
-    [4400, "bad frame"],
-    [4401, "credential or session revoked"],
-    [4408, "no hello in time"],
-    [4410, "replaced by a newer socket for the same node"],
-    [4429, "too many nodes, sockets, or channels"],
-    [4503, "nodes turned off"],
-]);
-
 export const CHANNEL_CLOSE_CODES = [
     "closed", "node_offline", "client_gone", "unknown_node", "too_many_channels", "handshake_timeout",
     "handshake_failed", "unsupported_version", "client_not_allowed", "client_removed", "node_key_changed",

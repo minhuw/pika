@@ -1,3 +1,4 @@
+import { errorText } from "../../util.ts";
 import type { CreateAgentSessionOptions, ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { credentialsRegistry, type PikaCredentials } from "../../credentials.ts";
 import { MemoryServerError } from "../client.ts";
@@ -135,7 +136,6 @@ export interface DreamRunOptions {
 	onEnd(run: DreamRun): void;
 }
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : word.endsWith("ch") ? "es" : "s"}`;
 
 /** Why a dream granted with `server` must stop, if pika's credentials no longer match it: logged out, switched, or excluded. */

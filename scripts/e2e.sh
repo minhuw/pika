@@ -129,7 +129,7 @@ if [[ "${PIKA_E2E_SKIP_BUILD:-}" != 1 ]]; then
   step cargo build --release --locked --manifest-path "$repo/Cargo.toml" --bin pika
   if [[ -d "$repo/packages/pika-node" ]]; then
     echo "e2e: preparing pika-node"
-    step node --experimental-strip-types --no-warnings=ExperimentalWarning "$repo/packages/pika-node/scripts/preflight.ts"
+    step node "$repo/packages/pika-node/scripts/preflight.ts"
     node_exec="$(node -p 'process.execPath')"
     printf '%s\n' "$node_exec" >"$repo/packages/pika-node/.node-path.tmp"
     mv -f "$repo/packages/pika-node/.node-path.tmp" "$repo/packages/pika-node/.node-path"
@@ -260,22 +260,21 @@ step env \
   GIT_AUTHOR_NAME="pika e2e" GIT_AUTHOR_EMAIL="e2e@pika.invalid" GIT_COMMITTER_NAME="pika e2e" GIT_COMMITTER_EMAIL="e2e@pika.invalid" \
   PI_OFFLINE=1 PIKA_PRICES=off \
   PIKA_E2E_WORK="$work" PIKA_E2E_TMP="$work/tmp" PIKA_E2E_BIN="$pika" PIKA_E2E_DATA="$data" \
-  PIKA_E2E_PORT="$port" PIKA_E2E_BASE_PATH="$base_path" PIKA_E2E_SERVER_URL="$url" \
+  PIKA_E2E_PORT="$port" PIKA_E2E_BASE_PATH="$base_path" \
   PIKA_E2E_PIDFILE="$pidfile" PIKA_E2E_SERVER_LOG="$work/server.log" \
   PIKA_E2E_TOKEN_LAPTOP="$token_laptop" PIKA_E2E_TOKEN_DESKTOP="$token_desktop" \
   PIKA_E2E_TOKEN_WORKSTATION="$token_workstation" PIKA_E2E_TOKEN_NOTEBOOK="$token_notebook" PIKA_E2E_PI_PIDS="$pi_pids" \
-  PIKA_E2E_ID_LAPTOP="$id_laptop" PIKA_E2E_ID_DESKTOP="$id_desktop" \
+  PIKA_E2E_ID_DESKTOP="$id_desktop" \
   PIKA_E2E_ID_WORKSTATION="$id_workstation" PIKA_E2E_ID_NOTEBOOK="$id_notebook" \
   PIKA_E2E_NODE_BIN="$node_bin" PIKA_E2E_NODE_CREDENTIAL="$node_cred" PIKA_E2E_NODE_ID="$node_id" \
   PIKA_E2E_CHROME="$chrome" PIKA_E2E_ARTIFACTS="$artifacts" \
-  node --experimental-strip-types --no-warnings=ExperimentalWarning "$repo/e2e/driver.ts" "$@"
+  node "$repo/e2e/driver.ts" "$@"
 
 if [[ "${PIKA_E2E_SKIP_DESKTOP:-}" != 1 && -d "$repo/apps/desktop" ]]; then
   echo "e2e: running apps/desktop Playwright E2E suite"
   step env \
     electron_config_cache="$host_electron_cache" \
     PIKA_BIN="$pika" \
-    PIKA_E2E_BIN="$pika" \
     PIKA_PRICES=off \
     pnpm --dir "$repo" run test:desktop:e2e
 fi

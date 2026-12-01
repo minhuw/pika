@@ -1,3 +1,4 @@
+import { errorText } from "./util.ts";
 import { join } from "node:path";
 import { getAgentDir, VERSION, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { boardExtension } from "./board.ts";
@@ -54,7 +55,6 @@ const global = globalThis as { [SHARED]?: Shared; [CHILD_SESSION_HOOKS]?: Set<Ch
 const shared = (): Shared => global[SHARED] ??= { members: new Map(), detached: new Map(), captures: new Map(), excluded: new Set(), logins: 0, open: new Set() };
 const hooks = (): Set<ChildSessionHook> => global[CHILD_SESSION_HOOKS] ??= new Set();
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const USAGE = "Usage: /pika [status|login [url]|logout|project]";
 const SUBCOMMANDS = ["status", "login", "logout", "project"];
 

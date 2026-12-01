@@ -279,7 +279,7 @@ Extension commands write their own entry as the first statement of their handler
 
 relay lets running Pi sessions send text messages to each other across your machines through the pika server. Connected sessions appear on the server's **Active sessions** page, where you can also send them messages.
 
-Codex desktop threads can join through the [Pika Relay for Codex](../../plugins/pika-relay/README.md) plugin; they appear as sessions named `codex-…` and use the same tools.
+Codex desktop threads can join through the Pika Relay for Codex plugin; they appear as sessions named `codex-…` and use the same tools.
 
 The server is the only route between sessions, including two sessions on the same machine. The wire contract is [`docs/specs/RELAY.md`](../../../docs/specs/RELAY.md).
 
@@ -346,7 +346,7 @@ One side request runs at a time. It is dropped when the model reads the message 
 
 A chatroom is a named group of sessions. Only you add a session to one: `/relay join <room> [topic]` (which creates the room if needed), `/relay represent <room>`, or the web UI; `/relay leave <room>` or the web UI removes it. The model cannot join, leave, or create rooms. A post needs an existing room (else `unknown_room`) and a member sender (else `not_member`), and a mention reaches only the room's members (`all` mentions every member): it never adds a session.
 
-The footer's `relay-rooms` status lists this session's joined rooms in sorted order, such as `#dev #ops`, whether or not they have a representative. It clears when the session has no joined rooms or shuts down; [statusline-footer](../statusline-footer/README.md) shows it alongside the representative status.
+The footer's `relay-rooms` status lists this session's joined rooms in sorted order, such as `#dev #ops`, whether or not they have a representative. It clears when the session has no joined rooms or shuts down; footer extensions show it alongside the representative status.
 
 ### Swarm boards
 
@@ -360,7 +360,7 @@ A chatroom can have one representative: a member session that talks to you for t
 - When swarm mode goes off in a representative, relay stops representing every room within half a second and tells you. Swarm mode leaves the registry at every shutdown, `/reload`'s too, and that is not turning it off: a session that quits or reloads stays the representative. Once it connects again and lists its rooms, it checks the mode and stops if swarm mode is off; so does a session the server names representative without it.
 - Each member learns its rooms' representatives when it connects and whenever one changes: the server pushes a `room` frame to every online member, and relay lists the rooms again (`GET /api/relay/v1/rooms`, whose rooms carry `representative`).
 - The model learns its role in each room from a hidden message at the start of a run. The representative is told to pass the members' results, questions, and decisions on to you, merged and without repeats, and to send your answers back to the members concerned. Another member is told that you do not read it and which session represents you, to post what you need to know or decide in the room, mentioning the representative, to end its turns with a one-line status, and to answer you if you write to it directly. The message is sent once when the role changes, and again only when the model can no longer see it: after a compaction drops it, or on a `/tree` branch without it. When a role ends, a one-line "You no longer …" message is sent once. A message for one room stays under 400 bytes.
-- The footer's `representative` status shows `📣 rep #room` in the representative and `→ rep <name or id> #room` in the other members; [statusline-footer](../statusline-footer/README.md) keeps it in its bar. `/relay` lists the rooms this session represents and who represents its other rooms.
+- The footer's `representative` status shows `📣 rep #room` in the representative and `→ rep <name or id> #room` in the other members. `/relay` lists the rooms this session represents and who represents its other rooms.
 
 ### In the transcript
 

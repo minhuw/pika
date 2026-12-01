@@ -1,6 +1,3 @@
-import { randomBytes } from "node:crypto";
-import { freePort, pkcePair } from "./util.ts";
-
 export interface ReadApiOptions {
 	bearerToken?: string;
 	origin?: string;
@@ -31,16 +28,6 @@ export class ReadApi {
 
 	static withBearer(base: string, token: string, options: Omit<ReadApiOptions, "bearerToken"> = {}): ReadApi {
 		return new ReadApi(base, "", { ...options, bearerToken: token });
-	}
-
-	forUser(user = "default"): ReadApi {
-		const root = this.base.replace(/\/u\/[^/]+$/, "");
-		const nextBase = user === "default" ? root : `${root}/u/${encodeURIComponent(user)}`;
-		const next = new ReadApi(nextBase, this.password, {
-			bearerToken: this.bearerToken,
-			origin: this.origin,
-		});
-		return next;
 	}
 
 	get authCookie(): string {
@@ -97,17 +84,6 @@ export class ReadApi {
 		return { status: response.status, body: parsed };
 	}
 
-	async patch<T>(path: string, body: unknown): Promise<{ status: number; body: T }> {
-		const response = await fetch(`${this.base}/api/v1/${path}`, {
-			method: "PATCH",
-			headers: this.authHeaders({ "content-type": "application/json" }),
-			body: JSON.stringify(body),
-		});
-		const text = await response.text();
-		const parsed = text ? (JSON.parse(text) as T) : (undefined as T);
-		return { status: response.status, body: parsed };
-	}
-
 	async del<T>(path: string, body?: unknown): Promise<{ status: number; body: T | undefined }> {
 		const headers = body !== undefined ? this.authHeaders({ "content-type": "application/json" }) : this.authHeaders();
 		const response = await fetch(`${this.base}/api/v1/${path}`, {
@@ -132,104 +108,10 @@ export class ReadApi {
 		return { status: response.status, body: (await response.json()) as HealthResponse };
 	}
 
-	async publicRaw(path: string, headers: Record<string, string> = {}): Promise<Response> {
-		return fetch(`${this.base}/api/public/v1/${path}`, { headers });
-	}
-
-	async publicGet<T>(path: string): Promise<T | undefined> {
-		const response = await this.publicRaw(path);
-		if (response.status === 404) return undefined;
-		if (response.status !== 200) throw new Error(`GET public/${path} answered ${response.status}: ${(await response.text()).slice(0, 200)}`);
-		return await response.json() as T;
-	}
-
 	async agentRaw(path: string, deviceToken: string): Promise<Response> {
 		return fetch(`${this.base}/api/agent/v1/${path}`, {
 			headers: { authorization: `Bearer ${deviceToken}` },
 		});
-	}
-
-	async agentGet<T>(path: string, deviceToken: string): Promise<T | undefined> {
-		const response = await this.agentRaw(path, deviceToken);
-		if (response.status === 404) return undefined;
-		if (response.status !== 200) throw new Error(`GET agent/${path} answered ${response.status}: ${(await response.text()).slice(0, 200)}`);
-		return await response.json() as T;
-	}
-
-	async agentPost<T>(path: string, deviceToken: string, body: unknown): Promise<{ status: number; body: T }> {
-		const response = await fetch(`${this.base}/api/agent/v1/${path}`, {
-			method: "POST",
-			headers: {
-				authorization: `Bearer ${deviceToken}`,
-				"content-type": "application/json",
-			},
-			body: JSON.stringify(body),
-		});
-		const text = await response.text();
-		return { status: response.status, body: (text ? JSON.parse(text) : undefined) as T };
-	}
-
-	async authorizePkceClient(opts: { clientName?: string; port?: number; state?: string } = {}): Promise<{
-		id: string;
-		name: string;
-		token: string;
-		verifier: string;
-		challenge: string;
-		redirectUri: string;
-		code: string;
-	}> {
-		const { verifier, challenge } = pkcePair();
-		const port = opts.port ?? (await freePort());
-		const redirectUri = `http://127.0.0.1:${port}/callback`;
-		const state = opts.state ?? randomBytes(12).toString("base64url");
-		const clientName = opts.clientName ?? "pika-desktop-e2e";
-		const qs = new URLSearchParams({
-			response_type: "code",
-			code_challenge: challenge,
-			code_challenge_method: "S256",
-			redirect_uri: redirectUri,
-			state,
-			client_name: clientName,
-		});
-		const authUrl = `${this.base}/auth/client/authorize?${qs.toString()}`;
-		const getResp = await fetch(authUrl, { headers: this.authHeaders(), redirect: "manual" });
-		const html = await getResp.text();
-		if (getResp.status !== 200) {
-			throw new Error(`GET /auth/client/authorize answered ${getResp.status}: ${html.slice(0, 200)}`);
-		}
-		const csrf =
-			/<input[^>]+name=["']_?csrf[_a-z]*["'][^>]+value=["']([^"']+)["']/i.exec(html)?.[1]
-			?? /<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']/i.exec(html)?.[1];
-		const postResp = csrf
-			? await fetch(authUrl, {
-				method: "POST",
-				headers: this.authHeaders({ "content-type": "application/x-www-form-urlencoded" }),
-				body: new URLSearchParams({ approve: "1", _csrf: csrf }).toString(),
-				redirect: "manual",
-			})
-			: await fetch(authUrl, {
-				method: "POST",
-				headers: this.authHeaders({ "content-type": "application/json" }),
-				body: JSON.stringify({ approve: true }),
-				redirect: "manual",
-			});
-		if (postResp.status !== 302) {
-			throw new Error(`POST /auth/client/authorize answered ${postResp.status}: ${(await postResp.text()).slice(0, 200)}`);
-		}
-		const location = postResp.headers.get("location") ?? "";
-		const locUrl = new URL(location);
-		const code = locUrl.searchParams.get("code") ?? "";
-		if (!code) throw new Error(`missing code in redirect location: ${location}`);
-		const tokResp = await fetch(`${this.base}/api/v1/auth/clients/token`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ code, code_verifier: verifier, redirect_uri: redirectUri }),
-		});
-		if (tokResp.status !== 200) {
-			throw new Error(`POST /api/v1/auth/clients/token answered ${tokResp.status}: ${(await tokResp.text()).slice(0, 200)}`);
-		}
-		const tokBody = (await tokResp.json()) as { id: string; name: string; token: string };
-		return { ...tokBody, verifier, challenge, redirectUri, code };
 	}
 }
 
@@ -277,14 +159,6 @@ export interface Turn {
 	finalText: string;
 	customType?: string;
 	spokesman?: unknown;
-}
-
-export interface ModelRequest {
-	id: string;
-	sessionId: string;
-	fidelity: string;
-	complete: boolean;
-	payload: unknown;
 }
 
 export interface RunDetail {

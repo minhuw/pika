@@ -115,4 +115,4 @@ The suite includes imported upstream regression tests and local compatibility te
 
 ## License
 
-[MIT](LICENSE), Copyright (c) 2026 tintinweb. Preserve the upstream license when distributing. Collection registration and local packaging are under the [repository MIT license](../../LICENSE).
+[MIT](LICENSE), Copyright (c) 2026 tintinweb. Preserve the upstream license when distributing. Collection registration and local packaging are also under the MIT license.

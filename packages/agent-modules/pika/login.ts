@@ -1,3 +1,4 @@
+import { errorText } from "./util.ts";
 import { mkdir, readFile, readlink, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
@@ -16,7 +17,6 @@ export const URL_TITLE = "pika server URL: the address you open the pika web UI 
 const URL_PLACEHOLDER = "https://pika.example.com";
 export const nameTitle = (suggested: string) => `Name for this machine in pika (any text up to 64 characters; blank uses ${suggested})`;
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** Whether a token sent to `url` travels unencrypted beyond this machine. */
 export function isPlainRemote(url: string): boolean {

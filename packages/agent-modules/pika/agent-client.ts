@@ -1,3 +1,4 @@
+import { errorText } from "./util.ts";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
 import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
@@ -26,7 +27,6 @@ export type AgentFetchResult<T> =
 export type AgentTransportFailure = Exclude<AgentFetchResult<never>, { ok: true } | { ok: false; kind: "http" }>;
 export type AgentHttpFailure = Extract<AgentFetchResult<never>, { ok: false; kind: "http" }>;
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** `text` with the user name and password taken out of every URL in it: fetch's errors repeat the URL they failed on. */
 export const withoutCredentials = (text: string) => text.replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#]*@/gi, "$1");

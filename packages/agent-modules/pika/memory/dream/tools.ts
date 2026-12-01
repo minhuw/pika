@@ -1,3 +1,4 @@
+import { errorText } from "../../util.ts";
 import { randomUUID } from "node:crypto";
 import { type AgentToolResult, defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -16,7 +17,6 @@ export interface StageDetails { position?: number; staged: number; error?: strin
 /** `unknown`: the commit got no definite answer, so the server may have written it; its changes stay staged. */
 export interface CommitDetails { batchId?: string; changes?: number; discarded?: number; unknown?: boolean; note?: Note; error?: string }
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const oneLine = (text: string) => text.replace(/[\r\n]+/g, " ");
 

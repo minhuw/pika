@@ -7,14 +7,14 @@ export interface CommandEntry {
 	/** The name without its leading slash; a skill's name without `skill:`. */
 	command: string;
 	kind: "extension" | "template" | "skill";
-	/** The `extensions/<dir>` directory that ships it. */
+	/** The `agent-modules/<dir>` (or legacy `extensions/<dir>`) directory that ships it. */
 	extension?: string;
 }
 
-/** The `<dir>` of the last `/extensions/<dir>/` in a path, if any. */
+/** The `<dir>` of the last `/agent-modules/<dir>/` or `/extensions/<dir>/` in a path, if any. */
 export function extensionDir(path: string | undefined): string | undefined {
 	if (!path) return undefined;
-	const matches = [...path.matchAll(/[\\/]extensions[\\/]([^\\/]+)[\\/]/g)];
+	const matches = [...path.matchAll(/[\\/](?:agent-modules|extensions)[\\/]([^\\/]+)[\\/]/g)];
 	return matches.at(-1)?.[1];
 }
 

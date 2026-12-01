@@ -69,7 +69,7 @@ Fast can increase API charges or subscription usage. For eligible models, the fo
 
 Quota auto-continue is **on by default in top-level TUI and RPC sessions**. After a Magpie request fails with a quota or rate-limit error, the extension queries authenticated `/v1/magpie/quotas` and the current session's `/v1/magpie/route`. It records the earliest future reset on exhausted subscription/plan windows belonging to the failed route's providers, waits another **30 seconds**, then starts one continuation of the interrupted task in the same conversation. Completed tool results stay in context. Successful calls do not trigger quota queries, and the wait makes no model calls or network polls.
 
-The footer shows `quota awaiting · retry in 2h 10m · Nov 12, 14:30`, refreshed at most every 30 seconds. [Statusline Footer](../statusline-footer/README.md) places it first on the full activity row and ahead of other workflow summaries in compact mode. Pi's default footer also receives the status. `quota paused` explains a missing reset or a failed lookup.
+The footer shows `quota awaiting · retry in 2h 10m · Nov 12, 14:30`, refreshed at most every 30 seconds. A statusline footer extension places it first on the full activity row and ahead of other workflow summaries in compact mode. Pi's default footer also receives the status. `quota paused` explains a missing reset or a failed lookup.
 
 | Command | Effect |
 | --- | --- |

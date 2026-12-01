@@ -1,3 +1,4 @@
+import { exceedsContentLength, readBoundedBytes } from "../http-stream.ts";
 import { createHash } from "node:crypto";
 import {
 	buildSessionContext,
@@ -650,11 +651,6 @@ function isAuthUnavailableStreamEvent(message: JsonObject): boolean {
 	);
 }
 
-function exceedsContentLength(response: Response, maxBytes: number): boolean {
-	const raw = response.headers.get("content-length")?.trim();
-	if (!raw || !/^\d+$/.test(raw)) return false;
-	return Number(raw) > maxBytes;
-}
 
 function abortError(signal?: AbortSignal): Error {
 	return signal?.reason instanceof Error ? signal.reason : new Error("Compaction aborted");
@@ -736,41 +732,14 @@ async function readBoundedErrorPrefix(
 	maxBytes: number,
 	signal?: AbortSignal,
 ): Promise<string> {
-	if (signal?.aborted) {
-		await response.body?.cancel(signal.reason).catch(() => {});
-		throw abortError(signal);
-	}
-	if (!response.body) return "";
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let totalBytes = 0;
-	const onAbort = () => {
-		void reader.cancel(signal?.reason).catch(() => {});
-	};
-	signal?.addEventListener("abort", onAbort, { once: true });
-	try {
-		while (totalBytes < maxBytes) {
-			if (signal?.aborted) throw abortError(signal);
-			const { value, done } = await waitForAbort(reader.read(), signal);
-			if (signal?.aborted) throw abortError(signal);
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			const remaining = maxBytes - totalBytes;
-			if (value.byteLength >= remaining) {
-				chunks.push(value.byteLength === remaining ? value : value.subarray(0, remaining));
-				totalBytes = maxBytes;
-				break;
-			}
-			chunks.push(value);
-			totalBytes += value.byteLength;
-		}
-		if (signal?.aborted) throw abortError(signal);
-		return new TextDecoder().decode(Buffer.concat(chunks, totalBytes));
-	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
+	const bytes = await readBoundedBytes(response, {
+		maxBytes,
+		signal,
+		overflow: "truncate",
+		makeAbortError: abortError,
+		awaitCancel: true,
+	});
+	return new TextDecoder().decode(bytes);
 }
 
 async function readBoundedText(
@@ -778,42 +747,15 @@ async function readBoundedText(
 	maxBytes: number,
 	signal?: AbortSignal,
 ): Promise<string> {
-	if (signal?.aborted) {
-		await response.body?.cancel(signal.reason).catch(() => {});
-		throw abortError(signal);
-	}
-	if (exceedsContentLength(response, maxBytes)) {
-		await response.body?.cancel().catch(() => {});
-		throw responseTooLargeError();
-	}
-	if (!response.body) return "";
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let totalBytes = 0;
-	const onAbort = () => {
-		void reader.cancel(signal?.reason).catch(() => {});
-	};
-	signal?.addEventListener("abort", onAbort, { once: true });
-	try {
-		while (true) {
-			if (signal?.aborted) throw abortError(signal);
-			const { value, done } = await waitForAbort(reader.read(), signal);
-			if (signal?.aborted) throw abortError(signal);
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			totalBytes += value.byteLength;
-			if (totalBytes > maxBytes) {
-				throw responseTooLargeError();
-			}
-			chunks.push(value);
-		}
-		if (signal?.aborted) throw abortError(signal);
-		return new TextDecoder().decode(Buffer.concat(chunks, totalBytes));
-	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
+	const bytes = await readBoundedBytes(response, {
+		maxBytes,
+		signal,
+		overflow: "reject",
+		onTooLarge: responseTooLargeError,
+		makeAbortError: abortError,
+		awaitCancel: true,
+	});
+	return new TextDecoder().decode(bytes);
 }
 
 async function readCompactResponse(response: Response, signal?: AbortSignal): Promise<CompactResponse> {

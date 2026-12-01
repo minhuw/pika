@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -27,37 +26,10 @@ export function checkEqual(actual: unknown, expected: unknown, message: string):
 	}
 }
 
-export function checkIncludes(haystack: string, needle: string, message: string): void {
-	if (!haystack.includes(needle)) {
-		const shown = haystack.length > 500 ? `${haystack.slice(0, 500)}…` : haystack;
-		throw new CheckFailed(`${message}\n  expected to include: ${JSON.stringify(needle)}\n  actual: ${JSON.stringify(shown)}`);
-	}
-}
-
 export function checkMatches(text: string, pattern: RegExp, message: string): void {
 	if (!pattern.test(text)) {
 		const shown = text.length > 500 ? `${text.slice(0, 500)}…` : text;
 		throw new CheckFailed(`${message}\n  expected to match: ${String(pattern)}\n  actual: ${JSON.stringify(shown)}`);
-	}
-}
-
-export async function checkRejects(fn: () => Promise<unknown>, pattern: RegExp | string, message: string): Promise<void> {
-	let caught: unknown;
-	let rejected = false;
-	try {
-		await fn();
-	} catch (error) {
-		rejected = true;
-		caught = error;
-	}
-	if (!rejected) throw new CheckFailed(`${message}\n  expected promise to reject, but it resolved`);
-	const text = caught instanceof Error ? caught.message : String(caught);
-	if (typeof pattern === "string") {
-		if (!text.includes(pattern)) {
-			throw new CheckFailed(`${message}\n  expected error to include: ${JSON.stringify(pattern)}\n  actual error: ${JSON.stringify(text)}`);
-		}
-	} else if (!pattern.test(text)) {
-		throw new CheckFailed(`${message}\n  expected error to match: ${String(pattern)}\n  actual error: ${JSON.stringify(text)}`);
 	}
 }
 
@@ -102,18 +74,6 @@ export function pkcePair(): { verifier: string; challenge: string } {
 	const verifier = base64Url(randomBytes(32));
 	const challenge = base64Url(createHash("sha256").update(verifier).digest());
 	return { verifier, challenge };
-}
-
-export async function freePort(): Promise<number> {
-	const server = createServer();
-	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(0, "127.0.0.1", () => resolve());
-	});
-	const address = server.address() as AddressInfo;
-	const port = address.port;
-	await new Promise<void>((resolve) => server.close(() => resolve()));
-	return port;
 }
 
 export function createTempDir(prefix = "pika-e2e-"): string {

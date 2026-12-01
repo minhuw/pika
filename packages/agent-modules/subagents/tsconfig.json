@@ -6,6 +6,5 @@
 		"esModuleInterop": true,
 		"allowImportingTsExtensions": true
 	},
-	"include": ["src/**/*.ts", "test/**/*.ts", "tests/**/*.ts"],
-	"exclude": ["test/perf/*.bench.ts"]
+	"include": ["src/**/*.ts", "test/**/*.ts", "tests/**/*.ts"]
 }

@@ -1,3 +1,4 @@
+import { errorText } from "../util.ts";
 import type { CustomEntry, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resolveRepository } from "../repository.ts";
 import { request, timing } from "./client.ts";
@@ -8,7 +9,6 @@ import { cwdOf, memoryForgetTool, memoryReadTool, memorySaveTool, where } from "
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 const isPin = (entry: SessionEntry): entry is CustomEntry<MemoryPin> => entry.type === "custom" && entry.customType === PIN_ENTRY;
 /**

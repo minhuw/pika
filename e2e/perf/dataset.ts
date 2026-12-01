@@ -2,7 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { Alias, Rng } from "./rng.ts";
-import { CJK_PHRASES, CROSS_SCRIPT_TOKENS, IDIOMS, SCRUB_MARKER, Vocab, makePkoToken } from "./text.ts";
+import { CJK_PHRASES, CROSS_SCRIPT_TOKENS, IDIOMS, SCRUB_MARKER, Vocab } from "./text.ts";
 
 export const SEED = 0x7069_6b61_7065_7266n;
 export const DAY_MS = 86_400_000;

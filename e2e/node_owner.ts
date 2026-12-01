@@ -263,7 +263,7 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 	const binDir = join(homeDir, "bin");
 	mkdirSync(binDir, { recursive: true });
 	const piShim = join(binDir, "pi");
-	writeFileSync(piShim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} --experimental-strip-types --no-warnings=ExperimentalWarning ${JSON.stringify(FAUX_PI_RPC_PATH)} "$@"\n`, "utf8");
+	writeFileSync(piShim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAUX_PI_RPC_PATH)} "$@"\n`, "utf8");
 	chmodSync(piShim, 0o755);
 
 	const nodeEnv: NodeJS.ProcessEnv = { ...process.env, PIKA_NODE_HOME: homeDir, PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}` };

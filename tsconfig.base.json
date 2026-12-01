@@ -1,6 +1,7 @@
 {
 	"compilerOptions": {
 		"strict": true,
+		"noUnusedLocals": true,
 		"noEmit": true,
 		"skipLibCheck": true,
 		"target": "ES2023"

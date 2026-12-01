@@ -115,7 +115,7 @@ export function worktreeSlug(name: string): string {
 /**
  * Where a new worktree of the main worktree `main` goes: `<location ?? parent of main>/<repo>-<slug>`, Orca's layout for
  * a repository on an SSH host (`computeRemoteWorktreePath`, orca `src/main/ipc/worktree-logic.ts`), which a node is to
- * Deck.
+ * Workspace.
  */
 export const worktreeTarget = (main: string, name: string, location?: string): string => join(location ?? dirname(main), `${basename(main)}-${worktreeSlug(name)}`);
 

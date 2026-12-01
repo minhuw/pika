@@ -1,3 +1,4 @@
+import { errorText } from "./util.ts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { open, readFile, stat } from "node:fs/promises";
@@ -48,7 +49,6 @@ const HASH = /^[0-9a-f]{64}$/;
 
 const gzipAsync = promisify(gzip);
 const execFileAsync = promisify(execFile);
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export interface UploaderOptions {
 	url: string;

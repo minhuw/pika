@@ -59,4 +59,4 @@ When a response is rewritten:
 - Like [`language`](../language/README.md), a session pins its default at its first prompt and stores switches on the session branch (`spokesman` custom entries), so `/reload`, session resume, `/tree`, and forks follow the branch state.
 - When the `language` extension is active on the branch, `spokesman` automatically instructs the spokesman model to write prose in the active response language while preserving code, identifiers, commands, and file paths.
 - Subagents, Herder steps, and print/JSON modes are unaffected.
-- [Statusline Footer](../statusline-footer/README.md) displays the active spokesman status (`spokesman` key).
+- Footer status bars display the active spokesman status (`spokesman` key).

@@ -1,3 +1,4 @@
+import { errorText } from "../../util.ts";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { checkCredentials } from "../../agent-client.ts";
 import { loadMemorySettings, type MemorySettings } from "../../config.ts";
@@ -44,7 +45,6 @@ const shared = (): Shared => (globalThis as { [SHARED]?: Shared })[SHARED] ??= {
 /** The running dream, or the last one; for tests and `/memory status`. */
 export const currentDream = (): DreamRun | undefined => shared().running ?? shared().last;
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** Waits for `promise`, at most `ms`; never rejects. */
 async function within(promise: Promise<unknown> | undefined, ms: number): Promise<void> {

@@ -1,3 +1,4 @@
+import { errorText } from "../util.ts";
 import { randomUUID } from "node:crypto";
 import {
 	BASE_REJECTIONS, CLOSE_REASONS, type HelloSession, type MessageFrame, type RoomFrame, type SentFrame, type StatusFrame, TERMINAL_CLOSES, timing, type Welcome, wsUrl,
@@ -43,7 +44,6 @@ export class RequestError extends Error {
 	}
 }
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export interface RelayHttpFetchOptions {
 	url: string;

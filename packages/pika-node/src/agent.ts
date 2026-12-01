@@ -345,7 +345,6 @@ export class AgentManager {
         this.#onChanged = options.onChanged ?? (() => {});
     }
 
-    get piPath(): string | undefined { return this.#piPath; }
     get count(): number { this.#pruneExpired(); return this.#agents.size; }
     get liveCount(): number {
         let count = 0;

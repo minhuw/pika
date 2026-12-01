@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { allEntries, type ReadApi } from "./api.ts";
 
@@ -51,14 +51,6 @@ export class SessionWatcher {
 
 	sessions(): { sessionId: string; path: string }[] {
 		return [...this.files.values()].flatMap((file) => (file.sessionId ? [{ sessionId: file.sessionId, path: file.path }] : []));
-	}
-
-	entriesOfFile(path: string): Record<string, unknown>[] {
-		if (!existsSync(path)) return [];
-		return readFileSync(path, "utf8")
-			.split("\n")
-			.filter(Boolean)
-			.map((line) => JSON.parse(line) as Record<string, unknown>);
 	}
 
 	scan(): void {

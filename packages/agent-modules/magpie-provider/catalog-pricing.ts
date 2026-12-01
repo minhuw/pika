@@ -3,6 +3,7 @@ import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ModelCost } from "@earendil-works/pi-ai";
+import { abortable, isRecord as object, readBoundedBytes } from "./http-stream.ts";
 import { magpieModelName, magpiePricingNames } from "./model-identity.ts";
 import type { MagpieCost } from "./pricing.ts";
 
@@ -13,9 +14,6 @@ export const PRICING_MAX_BYTES = 16 * 1024 * 1024;
 export type CatalogPricingResolver = (id: string) => MagpieCost | undefined;
 type Prices = Record<string, ModelCost | null>;
 const unavailable: MagpieCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" };
-function object(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 function rate(value: unknown): number {
 	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("Invalid price");
 	return value;
@@ -120,35 +118,15 @@ function snapshot(value: unknown): Snapshot {
 	}
 	return { version: 2, fetchedAt: value.fetchedAt, prices };
 }
-function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-	return new Promise((resolve, reject) => {
-		const abort = () => reject(signal.reason);
-		signal.addEventListener("abort", abort, { once: true });
-		if (signal.aborted) abort();
-		operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-	});
-}
 async function readBounded(response: Response, signal: AbortSignal): Promise<unknown> {
-	if (Number(response.headers.get("content-length")) > PRICING_MAX_BYTES) {
-		void response.body?.cancel().catch(() => {});
-		throw new Error("Catalog too large");
-	}
-	if (!response.body) throw new Error("Missing catalog body");
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	try {
-		while (true) {
-			signal.throwIfAborted();
-			const { value, done } = await abortable(reader.read(), signal);
-			if (done) break;
-			size += value.byteLength;
-			if (size > PRICING_MAX_BYTES) throw new Error("Catalog too large");
-			chunks.push(value);
-		}
-		signal.throwIfAborted();
-		return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-	} finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+	const bytes = await readBoundedBytes(response, {
+		maxBytes: PRICING_MAX_BYTES,
+		signal,
+		overflow: "reject",
+		onTooLarge: () => new Error("Catalog too large"),
+		onMissingBody: () => new Error("Missing catalog body"),
+	});
+	return JSON.parse(bytes.toString("utf8"));
 }
 async function persist(path: string, value: Snapshot, signal?: AbortSignal): Promise<void> {
 	const temporary = `${path}.${randomUUID()}.tmp`;

@@ -46,7 +46,7 @@ export interface RpcPiOptions {
 	logFile: string;
 	/** Override the Pi CLI script (e.g. `FAUX_PI_RPC_PATH` for deterministic offline RPC). */
 	cliPath?: string;
-	/** Extra Node/CLI flags placed before `cliPath` (defaults to `--experimental-strip-types` for `.ts` scripts). */
+	/** Extra Node/CLI flags placed before `cliPath`. */
 	cliArgs?: string[];
 	/** Extra environment variables for the child process. */
 	env?: Record<string, string>;
@@ -80,7 +80,7 @@ export class RpcPi {
 		const { cwd, agentDir, sessionDir, extensions, provider, model, name, pidFile, logFile, cliPath, cliArgs, env: extraEnv, inheritPikaEnv } = this.options;
 		for (const dir of [cwd, agentDir, sessionDir]) mkdirSync(dir, { recursive: true });
 		const targetCli = cliPath ?? CLI;
-		const prefixArgs = cliArgs ?? (targetCli.endsWith(".ts") ? ["--experimental-strip-types", "--no-warnings=ExperimentalWarning"] : []);
+		const prefixArgs = cliArgs ?? [];
 		const args = [
 			...prefixArgs,
 			targetCli, "--mode", "rpc", "--provider", provider, "--model", model, "--name", name, "--session-dir", sessionDir,
@@ -156,12 +156,6 @@ export class RpcPi {
 		});
 		check(response.success === true, `pi ${this.options.label}: ${command.type} failed: ${String(response.error)}`);
 		return response.data as T;
-	}
-
-	answerUi(id: string, response: { value?: string; confirmed?: boolean; cancelled?: true }): void {
-		const child = this.child;
-		check(child?.stdin && child.exitCode === null, `pi ${this.options.label} is not running`);
-		child.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id, ...response })}\n`);
 	}
 
 	/**

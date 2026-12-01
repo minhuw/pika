@@ -5,20 +5,6 @@ import { fileURLToPath } from "node:url";
 
 export const FAUX_PI_RPC_PATH = fileURLToPath(import.meta.url);
 
-export interface FauxPiConfig {
-	sessionId?: string;
-	sessionDir?: string;
-	name?: string;
-	provider?: string;
-	model?: string;
-	requireApproval?: boolean;
-	emitTiming?: boolean;
-}
-
-export function fauxPiSpawnArgs(extraArgs: string[] = []): string[] {
-	return ["--experimental-strip-types", "--no-warnings=ExperimentalWarning", FAUX_PI_RPC_PATH, ...extraArgs];
-}
-
 interface FauxCliOptions {
 	sessionId: string;
 	sessionDir?: string;
