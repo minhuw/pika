@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-    becameDone, CAPABILITIES, displayFingerprint, ERROR_CODES, isCheckout, isWorktree, encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, SETUP_ROLE,
+    becameDone, CAPABILITIES, displayFingerprint, ERROR_CODES, isAgentInfo, isCheckout, isCloneUrl, isOversizedSessionEntryStub, isWorktree,
+    encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SETUP_ROLE,
     parseBridgeMessage, parseChannelBody, parseClientMessage, parseClientToServer, parseDaemonToBridge, parseNodeMessage,
-    parseNodeToServer, parseProgramStatus, parseServerToClient, parseServerToNode, toBase64Url, utf8Length,
-    type BridgeStatus, type ProgramStatus,
+    parseNodeToServer, parseProgramStatus, parseServerToClient, parseServerToNode, toBase64Url, utf8Length, verifySdpSingleFingerprint,
+    type BridgeStatus, type ClientKey, type ProgramStatus,
 } from "../src/protocol.ts";
 
 const b64 = (length: number, fill = 7) => toBase64Url(new Uint8Array(length).fill(fill));
@@ -338,13 +339,77 @@ describe("checkouts", () => {
         expect(isWorktree({ ...main, path: "w" })).toBe(false);
     });
 
-    it("lists the checkouts and agent capabilities, and the busy error", () => {
-        expect(CAPABILITIES).toEqual(["terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart", "agent"]);
+    it("lists v2 capabilities, error codes, and RFC-004/005/006 limits", () => {
+        expect(PROTOCOL_VERSION).toBe(1);
+        expect(PROTOCOL_VERSIONS).toEqual([1]);
+        expect(LIMITS.maxRecordBytes).toBe(1024 * 1024);
+        expect(LIMITS.maxHostWorkers).toBe(32);
+        expect(LIMITS.maxAgents).toBe(32);
+        expect(LIMITS.maxCatalogAgents).toBe(512);
+        expect(LIMITS.maxEntryReadBytes).toBe(512 * 1024);
+        expect(LIMITS.oversizedEntryThreshold).toBe(256 * 1024);
+        expect(LIMITS.maxBrowserFrameBytes).toBe(256 * 1024);
+        expect(LIMITS.maxDiagnosticsLogBytes).toBe(64 * 1024);
+        expect(CAPABILITIES).toEqual([
+            "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
+            "agent", "models", "browser", "rtc", "diagnostics", "upgrade",
+        ]);
         expect(ERROR_CODES).toContain("busy");
+        expect(ERROR_CODES).toContain("forbidden");
+        expect(ERROR_CODES).toContain("origin_unavailable");
+        expect(ERROR_CODES).toContain("busy_queued");
     });
 
-    it("validates agent.* client requests and daemon events", () => {
+    it("supports outer WS v2 client-initiated ping, server pong, and welcome transportVersion", () => {
+        const wsLimits = { heartbeatSeconds: 20, maxFrameBytes: 2_097_152, maxChannels: 64 };
+        expect(parseClientToServer({ type: "ping" })).toEqual({ ok: true, message: { type: "ping" } });
+        expect(parseNodeToServer({ type: "ping" })).toEqual({ ok: true, message: { type: "ping" } });
+        expect(parseServerToClient({ type: "pong" })).toEqual({ ok: true, message: { type: "pong" } });
+        expect(parseServerToNode({ type: "pong" })).toEqual({ ok: true, message: { type: "pong" } });
+        expect(parseServerToClient({ type: "ping", at: now }).ok).toBe(true);
+        expect(parseServerToClient({ type: "ping" }).ok).toBe(false);
+        expect(parseServerToNode({ type: "ping", at: now }).ok).toBe(true);
+        expect(parseServerToNode({ type: "ping" }).ok).toBe(false);
+        expect(parseServerToClient({ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 2 })).toEqual({
+            ok: true,
+            message: { type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 2 },
+        });
+        expect(parseServerToClient({ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 1 }).ok).toBe(true);
+        expect(parseServerToClient({ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 3 }).ok).toBe(false);
+        expect(parseServerToNode({ type: "welcome", node: "n1", nodeName: "mac", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 2 }).ok).toBe(true);
+        expect(parseServerToNode({ type: "welcome", node: "n1", nodeName: "mac", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 0 }).ok).toBe(false);
+    });
+
+    it("validates clients.* admin messages and ClientKey roles", () => {
+        const fp = "ab".repeat(32);
+        const key: ClientKey = { fingerprint: fp, publicKey: SPKI, label: "Desktop", addedAt: now, role: "admin" };
+        expect(key.role).toBe("admin");
+        expect(parseClientMessage({ type: "clients.list", id: "c1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "clients.allow", id: "c2", fingerprint: fp, role: "admin", label: "MacBook" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "clients.allow", id: "c2", fingerprint: fp, role: "member" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "clients.allow", id: "c2", fingerprint: fp }).ok).toBe(true);
+        expect(parseClientMessage({ type: "clients.allow", id: "c2", fingerprint: "short" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "clients.allow", id: "c2", fingerprint: fp.toUpperCase() }).ok).toBe(false);
+        expect(parseClientMessage({ type: "clients.allow", id: "c2", fingerprint: fp, role: "owner" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "clients.allow", id: "c2", fingerprint: fp, label: "a\nb" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "clients.remove", id: "c3", fingerprint: fp }).ok).toBe(true);
+        expect(parseClientMessage({ type: "clients.remove", id: "c3", fingerprint: "bad" }).ok).toBe(false);
+        expect(parseNodeMessage({
+            type: "welcome", node: "n1", name: "mac", host: "mac.local", home: "/Users/u", version: "0.2.0", protocolVersion: 1,
+            role: "admin", capabilities: [...CAPABILITIES],
+            limits: { maxRecordBytes: LIMITS.maxRecordBytes, maxSnapshotBytes: LIMITS.maxSnapshotBytes, maxReadBytes: LIMITS.maxReadBytes, maxUploadBytes: LIMITS.maxUploadBytes, maxUploadChunkBytes: LIMITS.maxUploadChunkBytes },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "welcome", node: "n1", name: "mac", host: "mac.local", home: "/Users/u", version: "0.2.0", protocolVersion: 1,
+            role: "superuser", capabilities: [...CAPABILITIES],
+            limits: { maxRecordBytes: LIMITS.maxRecordBytes, maxSnapshotBytes: LIMITS.maxSnapshotBytes, maxReadBytes: LIMITS.maxReadBytes, maxUploadBytes: LIMITS.maxUploadBytes, maxUploadChunkBytes: LIMITS.maxUploadChunkBytes },
+        }).ok).toBe(false);
+    });
+
+    it("validates RFC-004 agent.* client requests, oversized stubs, and daemon events", () => {
         expect(parseClientMessage({ type: "agent.list", id: "1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.list", id: "1", includeArchived: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.list", id: "1", includeArchived: "yes" }).ok).toBe(false);
         expect(parseClientMessage({
             type: "agent.spawn",
             id: "2",
@@ -354,11 +419,10 @@ describe("checkouts", () => {
             model: "claude-sonnet-4-5",
             thinking: "high",
         }).ok).toBe(true);
-        // provider without model is rejected (pi CLI exits 1 on --provider without --model).
+        // provider without model is rejected.
         expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", provider: "anthropic" })).toEqual({
             ok: false, reason: "invalid", type: "agent.spawn", id: "2",
         });
-        // Leading `-` and shell metacharacters are rejected.
         for (const bad of ["-evil", "--model", "bad space", "a;rm", "a\0b", ""]) {
             expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", model: bad }).ok, bad).toBe(false);
             expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", provider: bad, model: "m" }).ok, bad).toBe(false);
@@ -368,50 +432,315 @@ describe("checkouts", () => {
         expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", name: "   " }).ok).toBe(false);
         expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", name: "a\nb" }).ok).toBe(false);
 
+        // Paged/ranged attach, entries, and entry_read.
         expect(parseClientMessage({ type: "agent.attach", id: "3", agentId: "a1" }).ok).toBe(true);
-        expect(parseClientMessage({ type: "agent.attach", id: "3", agentId: "a1", afterSeq: 0 }).ok).toBe(true);
-        expect(parseClientMessage({ type: "agent.attach", id: "3", agentId: "a1", afterSeq: -1 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.attach", id: "3", agentId: "a1", afterEntryId: "entry-1", limit: 200 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.attach", id: "3", agentId: "a1", afterEntryId: "../bad" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.attach", id: "3", agentId: "a1", limit: 0 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.attach", id: "3", agentId: "a1", limit: LIMITS.maxAgentPageLimit + 1 }).ok).toBe(false);
+
+        expect(parseClientMessage({ type: "agent.entries", id: "3b", agentId: "a1", beforeEntryId: "entry-9", limit: 100 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.entries", id: "3b", agentId: "a1", limit: 100 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.entries", id: "3b", agentId: "a1", beforeEntryId: "entry-9", limit: 0 }).ok).toBe(false);
+
+        expect(parseClientMessage({ type: "agent.entry_read", id: "3c", agentId: "a1", entryId: "entry-9", offset: 0, length: 524_288 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.entry_read", id: "3c", agentId: "a1", entryId: "entry-9", offset: -1, length: 100 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.entry_read", id: "3c", agentId: "a1", entryId: "entry-9", offset: 0, length: 0 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.entry_read", id: "3c", agentId: "a1", entryId: "entry-9", offset: 0, length: 524_289 }).ok).toBe(false);
+
         expect(parseClientMessage({ type: "agent.detach", id: "4", agentId: "a1" }).ok).toBe(true);
 
-        // Allowlisted agent.command types only.
-        expect(parseClientMessage({
-            type: "agent.command", id: "5", agentId: "a1",
-            command: { type: "prompt", message: "hello", streamingBehavior: "steer", images: [{ type: "image", data: "YWJj", mimeType: "image/png" }] },
-        }).ok).toBe(true);
-        expect(parseClientMessage({ type: "agent.command", id: "5", agentId: "a1", command: { type: "steer", message: "wait" } }).ok).toBe(true);
-        expect(parseClientMessage({ type: "agent.command", id: "5", agentId: "a1", command: { type: "follow_up", message: "next" } }).ok).toBe(true);
-        expect(parseClientMessage({ type: "agent.command", id: "5", agentId: "a1", command: { type: "abort" } }).ok).toBe(true);
+        // Oversized entry stub validation.
+        expect(isOversizedSessionEntryStub({
+            id: "entry-big", type: "toolResult", parentId: "entry-prev", oversized: true, byteLength: 300_000, preview: "stdout...",
+        })).toBe(true);
+        expect(isOversizedSessionEntryStub({
+            id: "entry-big", type: "toolResult", parentId: null, oversized: true, byteLength: 300_000, preview: "",
+        })).toBe(true);
+        expect(isOversizedSessionEntryStub({
+            id: "entry-big", type: "toolResult", parentId: null, oversized: false, byteLength: 300_000, preview: "",
+        })).toBe(false);
+
+        // All 10 allowlisted agent.command types.
+        const validCommands = [
+            { type: "prompt", message: "hello", streamingBehavior: "steer", images: [{ type: "image", data: "YWJj", mimeType: "image/png" }] },
+            { type: "steer", message: "wait" },
+            { type: "follow_up", message: "next" },
+            { type: "abort" },
+            { type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" },
+            { type: "set_thinking_level", level: "high" },
+            { type: "set_thinking_level", level: "max" },
+            { type: "compact" },
+            { type: "compact", customInstructions: "Keep API decisions" },
+            { type: "new_session" },
+            { type: "new_session", parentSession: "sess-1" },
+            { type: "fork", entryId: "entry-4" },
+            { type: "navigate_tree", targetId: "entry-2", summarize: true, customInstructions: "summary", replaceInstructions: false, label: "branch-a" },
+        ];
+        for (const cmd of validCommands) {
+            expect(parseClientMessage({ type: "agent.command", id: "5", agentId: "a1", command: cmd }).ok, JSON.stringify(cmd)).toBe(true);
+        }
         for (const cmd of [
             { type: "bash", command: "rm -rf /" },
             { type: "switch_session", sessionPath: "/etc/passwd" },
             { type: "export_html" },
             { type: "prompt", message: "" },
+            { type: "set_model", provider: "-evil", modelId: "m1" },
+            { type: "set_thinking_level", level: "extreme" },
+            { type: "fork", entryId: "../escape" },
+            { type: "navigate_tree" },
         ]) {
-            expect(parseClientMessage({ type: "agent.command", id: "5", agentId: "a1", command: cmd }).ok).toBe(false);
+            expect(parseClientMessage({ type: "agent.command", id: "5", agentId: "a1", command: cmd }).ok, JSON.stringify(cmd)).toBe(false);
         }
 
-        // agent.respond payloads.
+        // agent.respond payloads (standard + structured diff_review / findings_picker / herder_review).
         expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { confirmed: true } }).ok).toBe(true);
         expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { value: "opt" } }).ok).toBe(true);
         expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { cancelled: true } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { choice: "apply" } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { choice: "approve" } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { choice: "reject", note: "needs tests" } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { selected: ["1", "3"], note: "skip #2" } }).ok).toBe(true);
         expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { confirmed: true, value: "x" } }).ok).toBe(false);
         expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { cancelled: false } }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response: { choice: "maybe" } }).ok).toBe(false);
 
-        expect(parseClientMessage({ type: "agent.stop", id: "7", agentId: "a1" }).ok).toBe(true);
-        expect(parseClientMessage({ type: "agent.stop", id: "7", agentId: "a1", signal: "SIGKILL" }).ok).toBe(true);
-        expect(parseClientMessage({ type: "agent.stop", id: "7", agentId: "a1", signal: "SIGHUP" }).ok).toBe(false);
+        // archive, resume, delete, stop.
+        expect(parseClientMessage({ type: "agent.archive", id: "7a", agentId: "a1", archived: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.archive", id: "7a", agentId: "a1", archived: false, pinned: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.archive", id: "7a", agentId: "a1" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.resume", id: "7b", sessionId: "sess-123" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.resume", id: "7b", sessionId: "../sess" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.delete", id: "7c", sessionId: "sess-123" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.delete", id: "7c", sessionId: "" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "agent.stop", id: "7d", agentId: "a1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.stop", id: "7d", agentId: "a1", signal: "SIGKILL" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "agent.stop", id: "7d", agentId: "a1", signal: "SIGHUP" }).ok).toBe(false);
 
-        // NodeEvent agent messages.
-        const agent = {
-            agentId: "a1", cwd: "/w/repo", pid: 123, createdAt: now, status: "waiting_approval",
-            pendingRequests: [{ id: "req-1", method: "confirm", title: "Run?", message: "Allow?", createdAt: now }],
-            latestSeq: 5,
+        // NodeEvent AgentInfo across all 7 runStates + structured pendingRequests.
+        const baseAgent = {
+            agentId: "a1",
+            sessionId: "sess-1",
+            rootSessionId: "sess-1",
+            cwd: "/w/repo",
+            name: "Reviewer",
+            runState: "waiting_approval",
+            archived: false,
+            pinned: false,
+            generation: 2,
+            leafId: "entry-42",
+            pendingRequests: [
+                { id: "req-1", method: "confirm", title: "Run?", message: "Allow?", createdAt: now },
+                { id: "req-2", method: "diff_review", title: "Review AGENTS.md", payload: { path: "AGENTS.md", before: "a", after: "b", tool: "edit", existed: true }, createdAt: now },
+                { id: "req-3", method: "findings_picker", title: "Simplify", payload: { findings: [{ id: "1", title: "Remove dead code", summary: "Unused parser", recommended: true }] }, createdAt: now },
+                { id: "req-4", method: "herder_review", title: "Goal", payload: { kind: "goal", markdown: "# Goal", allowNote: true }, createdAt: now },
+            ],
+            pid: 123,
         };
-        expect(parseNodeMessage({ type: "agent.created", agent }).ok).toBe(true);
-        expect(parseNodeMessage({ type: "agent.status", agent: { ...agent, status: "exited", exited: { code: 0, signal: null }, pendingRequests: [] } }).ok).toBe(true);
+        expect(isAgentInfo(baseAgent)).toBe(true);
+        expect(parseNodeMessage({ type: "agent.created", agent: baseAgent }).ok).toBe(true);
+        for (const runState of ["idle", "running", "waiting_input", "waiting_approval", "interrupted", "hibernated", "queued"] as const) {
+            expect(parseNodeMessage({
+                type: "agent.status",
+                agent: { ...baseAgent, runState, pid: runState === "hibernated" ? undefined : 123, leafId: null, pendingRequests: [] },
+            }).ok, runState).toBe(true);
+        }
+        expect(parseNodeMessage({ type: "agent.status", agent: { ...baseAgent, runState: "exited" } }).ok).toBe(false);
         expect(parseNodeMessage({ type: "agent.removed", agentId: "a1" }).ok).toBe(true);
-        expect(parseNodeMessage({ type: "agent.event", agentId: "a1", seq: 1, event: { type: "message_update", delta: "hi" } }).ok).toBe(true);
-        expect(parseNodeMessage({ type: "agent.event", agentId: "a1", seq: 0, event: { type: "message_update" } }).ok).toBe(false);
+
+        // RFC-004 agent.event payloads (delta-only message_update, bash_execution_update, host_exit, subagents_telemetry, herder_run, processes_state, extension_ui_request).
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1", generation: 2,
+            event: { type: "message_update", agentId: "a1", messageId: "msg-1", contentIndex: 0, kind: "text", delta: "hi" },
+        }).ok).toBe(true);
+        // Full message echo on message_update MUST be rejected (delta-only invariant).
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1", generation: 2,
+            event: { type: "message_update", agentId: "a1", messageId: "msg-1", contentIndex: 0, kind: "text", delta: "hi", message: { role: "assistant" } },
+        }).ok).toBe(false);
+        // Mismatched event.agentId MUST be rejected.
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: { type: "message_update", agentId: "a2", messageId: "msg-1", contentIndex: 0, kind: "text", delta: "hi" },
+        }).ok).toBe(false);
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: { type: "bash_execution_update", agentId: "a1", toolCallId: "tc-1", delta: "ok\n", stream: "stdout" },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: { type: "host_exit", agentId: "a1", code: null, signal: "SIGKILL", lostRun: true },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: { type: "host_exit", agentId: "a1", code: 137, signal: null },
+        }).ok).toBe(false);
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: { type: "subagents_telemetry", agentId: "a1", payload: { status: "running", id: "w1" } },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: { type: "herder_run", agentId: "a1", runId: "run-1", payload: { repo: "pika", title: "Refactor" } },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: { type: "processes_state", agentId: "a1", processes: [{ id: "p1", kind: "service", state: "running" }] },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "agent.event", agentId: "a1",
+            event: {
+                type: "extension_ui_request",
+                agentId: "a1",
+                request: { id: "req-9", method: "diff_review", title: "AGENTS.md", payload: { path: "AGENTS.md", before: "", after: "# hi" }, createdAt: now },
+            },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "agent.event", agentId: "a1", seq: 0, event: { type: "turn_end" } }).ok).toBe(false);
+    });
+
+    it("validates models.*, checkout.clone/create, and node.upgrade/diagnostics", () => {
+        // models.*
+        expect(parseClientMessage({ type: "models.status", id: "m1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "models.login_start", id: "m2", providerId: "anthropic", authType: "oauth" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "models.login_start", id: "m2", providerId: "anthropic", authType: "cookie" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "models.login_respond", id: "m3", loginId: "l1", promptId: "p1", value: "sk-123" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "models.login_respond", id: "m3", loginId: "l1", promptId: "p1", cancelled: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "models.login_respond", id: "m3", loginId: "l1", promptId: "p1" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "models.login_respond", id: "m3", loginId: "l1", promptId: "p1", value: "x", cancelled: true }).ok).toBe(false);
+        expect(parseClientMessage({ type: "models.login_cancel", id: "m4", loginId: "l1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "models.logout", id: "m5", providerId: "openai" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "models.sync_magpie", id: "m6", apiKey: "secret-key", baseUrl: "https://magpie.example/v1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "models.sync_magpie", id: "m6", apiKey: "   " }).ok).toBe(false);
+        expect(parseClientMessage({ type: "models.sync_magpie", id: "m6", apiKey: "k", baseUrl: "file:///etc/passwd" }).ok).toBe(false);
+
+        expect(parseNodeMessage({ type: "models.login_event", loginId: "l1", event: { type: "auth_url", url: "https://auth.example/login", instructions: "Open" } }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "models.login_event", loginId: "l1", event: { type: "device_code", userCode: "ABCD-1234", verificationUri: "https://auth.example/device" } }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "models.login_event", loginId: "l1", event: { type: "complete", providerId: "anthropic", authType: "oauth" } }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "models.login_event", loginId: "l1", event: { type: "cancelled", reason: "user" } }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "models.login_event", loginId: "l1", event: { type: "auth_url", url: "javascript:alert(1)" } }).ok).toBe(false);
+        expect(parseNodeMessage({ type: "models.login_prompt", loginId: "l1", promptId: "p1", prompt: { type: "secret", message: "API Key" }, timeoutMs: 60_000 }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "models.login_prompt", loginId: "l1", promptId: "p2",
+            prompt: { type: "select", message: "Choose account", options: [{ id: "o1", label: "Personal" }] },
+        }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "models.login_prompt", loginId: "l1", promptId: "p2", prompt: { type: "select", message: "Empty", options: [] } }).ok).toBe(false);
+        expect(parseNodeMessage({ type: "models.login_prompt_cancel", loginId: "l1", promptId: "p1", reason: "callback_received" }).ok).toBe(true);
+
+        // checkout.clone & checkout.create
+        for (const goodUrl of ["https://github.com/org/repo.git", "ssh://git@github.com/org/repo.git", "git@github.com:org/repo.git"]) {
+            expect(isCloneUrl(goodUrl), goodUrl).toBe(true);
+            expect(parseClientMessage({ type: "checkout.clone", id: "cl1", url: goodUrl, targetPath: "/w/repo", branch: "main" }).ok, goodUrl).toBe(true);
+        }
+        for (const badUrl of [
+            "https://user:pass@github.com/org/repo.git",
+            "https://token@github.com/org/repo.git",
+            "ssh://user:pass@github.com/org/repo.git",
+            "user:pass@github.com:org/repo.git",
+            "-u./evil",
+            "--upload-pack=evil",
+            "ext::sh -c id",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "javascript:alert(1)",
+            "http://example.com/repo.git",
+            "git://github.com/org/repo.git",
+        ]) {
+            expect(isCloneUrl(badUrl), badUrl).toBe(false);
+            expect(parseClientMessage({ type: "checkout.clone", id: "cl1", url: badUrl, targetPath: "/w/repo" }).ok, badUrl).toBe(false);
+        }
+        expect(parseClientMessage({ type: "checkout.clone", id: "cl1", url: "https://github.com/org/repo.git", targetPath: "/w/repo", branch: "-evil" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "checkout.clone", id: "cl1", url: "https://github.com/org/repo.git", targetPath: "rel/repo" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "checkout.create", id: "cc1", targetPath: "/w/new-proj", name: "New Proj", initGit: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "checkout.create", id: "cc1", targetPath: "rel/new-proj" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "checkout.create", id: "cc1", targetPath: "/w/new-proj", name: "   " }).ok).toBe(false);
+
+        // node.upgrade & node.diagnostics
+        expect(parseClientMessage({ type: "node.upgrade", id: "u1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "node.upgrade", id: "u1", version: "0.2.1", force: false, drainTimeoutSec: 300 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "node.upgrade", id: "u1", version: "-evil" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "node.upgrade", id: "u1", drainTimeoutSec: -1 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "node.upgrade", id: "u1", drainTimeoutSec: 3_601 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "node.diagnostics", id: "d1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "node.diagnostics", id: "d1", includeLogs: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "node.diagnostics", id: "d1", includeLogs: "all" }).ok).toBe(false);
+    });
+
+    it("validates RFC-005 browser.*, rtc.*, DTLS single-fingerprint SDP, and term.input dedup", () => {
+        // browser.*
+        expect(parseClientMessage({ type: "browser.attach", id: "b1", agentId: "a1", maxWidth: 1280, maxHeight: 800, quality: 75 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.attach", id: "b1", agentId: "a1", quality: 101 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "browser.detach", id: "b2", agentId: "a1" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.ack", agentId: "a1", frameSeq: 1 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.ack", agentId: "a1", frameSeq: 0 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "browser.control", id: "b3", agentId: "a1", mode: "interactive", pauseRun: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.control", id: "b3", agentId: "a1", mode: "admin" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "mouse", action: "click", x: 100, y: 200, button: "left" } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "wheel", x: 10, y: 20, deltaX: 0, deltaY: -120 } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "key", action: "down", key: "Enter" } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "navigate", action: "goto", url: "https://example.com" } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "navigate", action: "reload" } }).ok).toBe(true);
+        expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "navigate", action: "goto" } }).ok).toBe(false);
+        expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "mouse", action: "click", x: Number.NaN, y: 0 } }).ok).toBe(false);
+
+        const maxFrameB64 = Buffer.from(new Uint8Array(LIMITS.maxBrowserFrameBytes)).toString("base64");
+        const overFrameB64 = Buffer.from(new Uint8Array(LIMITS.maxBrowserFrameBytes + 1)).toString("base64");
+        expect(parseNodeMessage({
+            type: "browser.frame", agentId: "a1", frameSeq: 1, mimeType: "image/jpeg",
+            data: maxFrameB64, width: 1280, height: 800, timestamp: now, url: "https://example.com",
+        }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "browser.frame", agentId: "a1", frameSeq: 2, mimeType: "image/jpeg",
+            data: overFrameB64, width: 1280, height: 800, timestamp: now,
+        }).ok).toBe(false);
+        expect(parseNodeMessage({
+            type: "browser.lease_state", agentId: "a1", mode: "interactive", active: true,
+            holderFingerprint: "ab".repeat(32), holderLabel: "Desktop", expiresAt: now + 300_000,
+        }).ok).toBe(true);
+
+        // rtc.*
+        const colonFp = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, "0").toUpperCase()).join(":");
+        const hexFp = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
+        const sdp = `v=0\r\na=fingerprint:sha-256 ${colonFp}\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 ${colonFp}\r\n`;
+        expect(verifySdpSingleFingerprint(sdp, colonFp)).toBe(true);
+        expect(verifySdpSingleFingerprint(sdp, hexFp)).toBe(true);
+        expect(verifySdpSingleFingerprint("v=0\r\nm=application 9\r\n", colonFp)).toBe(false);
+        expect(verifySdpSingleFingerprint(`v=0\r\na=fingerprint:sha-1 ${colonFp}\r\n`, colonFp)).toBe(false);
+        expect(verifySdpSingleFingerprint(`${sdp}a=fingerprint:sha-256 ${"FF:".repeat(31)}FF\r\n`, colonFp)).toBe(false);
+
+        expect(parseClientMessage({
+            type: "rtc.open", id: "r1",
+            iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "turns:turn.cloudflare.com:5349?transport=tcp"], username: "u", credential: "c" }],
+            targets: [{ kind: "terminal", id: "t1" }, { kind: "desktop" }],
+            desktopMode: "view_only",
+        }).ok).toBe(true);
+        expect(parseClientMessage({ type: "rtc.open", id: "r1", targets: [] }).ok).toBe(false);
+        expect(parseClientMessage({ type: "rtc.open", id: "r1", iceServers: [{ urls: "http://bad" }], targets: [{ kind: "desktop" }] }).ok).toBe(false);
+        expect(parseClientMessage({ type: "rtc.offer", rtcId: "rtc1", sdp, dtlsSha256: colonFp }).ok).toBe(true);
+        expect(parseClientMessage({ type: "rtc.answer", rtcId: "rtc1", sdp, dtlsSha256: hexFp }).ok).toBe(true);
+        expect(parseClientMessage({ type: "rtc.offer", rtcId: "rtc1", sdp, dtlsSha256: "not-a-fp" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "rtc.ice", rtcId: "rtc1", candidate: "candidate:1 1 UDP 2122252543 192.168.1.2 50000 typ host", sdpMid: "0", sdpMLineIndex: 0 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "rtc.close", id: "r2", rtcId: "rtc1", reason: "done" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "rtc.control", id: "r3", rtcId: "rtc1", mode: "interactive", pauseRun: true }).ok).toBe(true);
+        expect(parseClientMessage({ type: "rtc.clipboard", id: "r4", rtcId: "rtc1", text: "pasted text" }).ok).toBe(true);
+        expect(parseClientMessage({ type: "rtc.clipboard", id: "r4", rtcId: "rtc1", text: "x".repeat(LIMITS.maxInputBytes + 1) }).ok).toBe(false);
+
+        expect(parseNodeMessage({ type: "rtc.offer", rtcId: "rtc1", sdp, dtlsSha256: colonFp }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "rtc.answer", rtcId: "rtc1", sdp, dtlsSha256: colonFp }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "rtc.ice", rtcId: "rtc1", candidate: "", sdpMid: null, sdpMLineIndex: null }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "rtc.close", rtcId: "rtc1", reason: "revoked" }).ok).toBe(true);
+        expect(parseNodeMessage({
+            type: "rtc.state", rtcId: "rtc1", state: "connected", transport: "p2p",
+            desktopMode: "view_only", leaseActive: false, p2pBytes: 1024, turnBytes: 0,
+        }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "rtc.state", rtcId: "rtc1", state: "bogus" }).ok).toBe(false);
+
+        // term.input (writerEpoch, inSeq) + term.input_ack
+        expect(parseClientMessage({ type: "term.input", terminalId: "t1", data: "ls\r", writerEpoch: 1, inSeq: 42 }).ok).toBe(true);
+        expect(parseClientMessage({ type: "term.input", terminalId: "t1", data: "ls\r", writerEpoch: 1 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "term.input", terminalId: "t1", data: "ls\r", inSeq: 1 }).ok).toBe(false);
+        expect(parseClientMessage({ type: "term.input", terminalId: "t1", data: "ls\r", writerEpoch: -1, inSeq: 1 }).ok).toBe(false);
+        expect(parseNodeMessage({ type: "term.input_ack", terminalId: "t1", writerEpoch: 1, upToInSeq: 42 }).ok).toBe(true);
+        expect(parseNodeMessage({ type: "term.input_ack", terminalId: "t1", writerEpoch: 1, upToInSeq: -1 }).ok).toBe(false);
     });
 
     it("parses setup roles and restarts", () => {

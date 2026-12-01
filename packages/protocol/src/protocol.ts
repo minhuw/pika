@@ -45,7 +45,14 @@ export const LIMITS = {
     maxCols: 1_000,
     maxRows: 500,
     maxPathBytes: 4_096,
-    maxAgents: 16,
+    maxHostWorkers: 32,
+    maxAgents: 32,
+    maxCatalogAgents: 512,
+    maxEntryReadBytes: 512 * KiB,
+    oversizedEntryThreshold: 256 * KiB,
+    maxAgentPageLimit: 1_000,
+    maxBrowserFrameBytes: 256 * KiB,
+    maxDiagnosticsLogBytes: 64 * KiB,
     maxExitedAgents: 32,
     maxAgentRingEvents: 500,
     maxAgentRingBytes: 4 * MiB,
@@ -88,8 +95,9 @@ export const CHANNEL_CLOSE_CODES = [
 export type ChannelCloseCode = typeof CHANNEL_CLOSE_CODES[number];
 
 export const ERROR_CODES = [
-    "invalid", "unsupported", "not_found", "exists", "conflict", "too_large", "permission_denied",
-    "is_a_directory", "not_a_directory", "outside_roots", "exited", "busy", "limit", "io",
+    "invalid", "unsupported", "not_found", "exists", "conflict", "too_large", "permission_denied", "forbidden",
+    "is_a_directory", "not_a_directory", "outside_roots", "exited", "busy", "busy_queued", "origin_unavailable",
+    "limit", "io",
 ] as const;
 export type ErrorCode = typeof ERROR_CODES[number];
 
@@ -97,13 +105,20 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * What a daemon offers, in `welcome.capabilities`. Past `terminal`, `files`, and `status`, each names requests, notices,
  * or fields a client may use only when listed (an older daemon answers `unsupported`, or drops a notice): `checkouts`
  * (`checkouts.list`, `checkout.*`, `worktree.*`, `checkouts.changed`, `term.placed`, `TerminalInfo.checkoutId` and
- * `worktreePath`), `term.rename`, `pane.unread`, and `term.restart` (`term.restart`, `term.removed.replacedBy`).
+ * `worktreePath`), `term.rename`, `pane.unread`, `term.restart` (`term.restart`, `term.removed.replacedBy`), `agent`,
+ * `models`, `browser`, `rtc`, `diagnostics`, and `upgrade`.
  */
-export const CAPABILITIES = ["terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart", "agent"] as const;
+export const CAPABILITIES = [
+    "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
+    "agent", "models", "browser", "rtc", "diagnostics", "upgrade",
+] as const;
 export type Capability = typeof CAPABILITIES[number];
 
 // ---------------------------------------------------------------------------------------------------------------
 // 1–2. Routing frames (node ↔ server, client ↔ server)
+
+/** Outer WS transport version (`?v=2` client-initiated ping); decoupled from inner E2E `PROTOCOL_VERSION = 1`. */
+export type TransportVersion = 1 | 2;
 
 /** A channel body as the server sees it: an object it forwards without reading. */
 export type Body = Record<string, unknown>;
@@ -111,24 +126,26 @@ export type Body = Record<string, unknown>;
 export interface RouteFrame { type: "frame"; channel: string; body: Body }
 export interface RouteClose { type: "close"; channel: string; code: string; reason?: string }
 export interface Ping { type: "ping"; at: number }
+/** Outer WS v2 client/node-initiated constant ping (`{"type":"ping"}`) matched by DO WebSocket auto-response. */
+export interface ClientPing { type: "ping" }
 export interface Pong { type: "pong" }
 export interface Limits { heartbeatSeconds: number; maxFrameBytes: number; maxChannels: number }
 
 export interface NodeHello { type: "hello"; host: string; version: string; protocolVersions: number[]; publicKey: string }
-export interface NodeWelcome { type: "welcome"; node: string; nodeName: string; serverVersion: string; limits: Limits }
+export interface NodeWelcome { type: "welcome"; node: string; nodeName: string; serverVersion: string; limits: Limits; transportVersion?: TransportVersion }
 export interface RouteOpen { type: "open"; channel: string; client: { session: string; userAgent?: string; ip?: string } }
 
 export interface NodeInfo { id: string; name: string; host?: string; online: boolean; version?: string; publicKey?: string; connectedAt?: number; lastSeenAt?: number }
-export interface ClientWelcome { type: "welcome"; serverVersion: string; limits: Limits }
+export interface ClientWelcome { type: "welcome"; serverVersion: string; limits: Limits; transportVersion?: TransportVersion }
 export interface NodesFrame { type: "nodes"; items: NodeInfo[] }
 export interface ClientOpen { type: "open"; ref: string; node: string }
 export interface Opened { type: "opened"; ref: string; channel: string; node: string }
 export interface Refused { type: "refused"; ref: string; code: "unknown_node" | "node_offline" | "too_many_channels" }
 
-export type NodeToServer = NodeHello | RouteFrame | RouteClose | Pong;
-export type ServerToNode = NodeWelcome | RouteOpen | RouteFrame | RouteClose | Ping;
-export type ClientToServer = ClientOpen | RouteFrame | RouteClose | Pong;
-export type ServerToClient = ClientWelcome | NodesFrame | Opened | Refused | RouteFrame | RouteClose | Ping;
+export type NodeToServer = NodeHello | RouteFrame | RouteClose | ClientPing | Pong;
+export type ServerToNode = NodeWelcome | RouteOpen | RouteFrame | RouteClose | Ping | Pong;
+export type ClientToServer = ClientOpen | RouteFrame | RouteClose | ClientPing | Pong;
+export type ServerToClient = ClientWelcome | NodesFrame | Opened | Refused | RouteFrame | RouteClose | Ping | Pong;
 
 // ---------------------------------------------------------------------------------------------------------------
 // 3. End-to-end channel bodies
@@ -140,8 +157,9 @@ export type HsError = { t: "hs_error"; code: string; fingerprint?: string };
 export type Rec = { t: "rec"; n: number; ct: string };
 export type ChannelBody = Hs1 | Hs2 | Hs3 | HsError | Rec;
 
+export type ClientRole = "admin" | "member";
 /** `clients.json` and `pending.json` on a node. */
-export interface ClientKey { fingerprint: string; publicKey: string; label: string; addedAt: number }
+export interface ClientKey { fingerprint: string; publicKey: string; label: string; addedAt: number; role?: ClientRole }
 export interface ClientsFile { version: 1; clients: ClientKey[] }
 export interface PendingClient { fingerprint: string; publicKey: string; label: string; at: number }
 
@@ -280,42 +298,271 @@ export interface GitStatus {
     truncated: boolean;
 }
 
-export type AgentStatus = "running" | "waiting_input" | "waiting_approval" | "exited";
+export type AgentRunState =
+    | "idle"
+    | "running"
+    | "waiting_input"
+    | "waiting_approval"
+    | "interrupted"
+    | "hibernated"
+    | "queued";
 export type AgentSignal = "SIGTERM" | "SIGKILL";
+export type AgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface DiffReviewPayload {
+    path: string;
+    before: string;
+    after: string;
+    tool?: "edit" | "write";
+    existed?: boolean;
+    diff?: string;
+    findings?: Record<string, unknown>[];
+    lintError?: string;
+}
+export interface FindingsPickerItem {
+    id: string;
+    title: string;
+    summary: string;
+    kind?: string;
+    effort?: string;
+    risk?: string;
+    confidence?: string;
+    evidence?: string;
+    recommended?: boolean;
+    dependsOn?: string[];
+}
+export interface FindingsPickerPayload {
+    title?: string;
+    findings: FindingsPickerItem[];
+}
+export interface HerderReviewPayload {
+    kind?: "goal" | "delivery" | "confirm";
+    markdown?: string;
+    body?: string;
+    summary?: string;
+    footerNote?: string;
+    allowNote?: boolean;
+}
 export type PendingAgentUIRequest =
     | { id: string; method: "select"; title: string; options: string[]; timeout?: number; createdAt: number }
     | { id: string; method: "confirm"; title: string; message: string; timeout?: number; createdAt: number }
     | { id: string; method: "input"; title: string; placeholder?: string; timeout?: number; createdAt: number }
-    | { id: string; method: "editor"; title: string; prefill?: string; createdAt: number };
+    | { id: string; method: "editor"; title: string; prefill?: string; createdAt: number }
+    | { id: string; method: "diff_review"; title: string; payload: DiffReviewPayload; timeout?: number; createdAt: number }
+    | { id: string; method: "findings_picker"; title: string; payload: FindingsPickerPayload; timeout?: number; createdAt: number }
+    | { id: string; method: "herder_review"; title: string; payload: HerderReviewPayload; timeout?: number; createdAt: number };
+
 export interface AgentInfo {
     agentId: string;
-    name?: string;
+    sessionId: string;
+    rootSessionId: string;
     cwd: string;
-    pid: number;
-    createdAt: number;
+    name?: string;
+    runState: AgentRunState;
+    archived: boolean;
+    pinned: boolean;
+    generation: number;
+    leafId: string | null;
+    pendingRequests: PendingAgentUIRequest[];
+    pid?: number;
+    createdAt?: number;
+    updatedAt?: number;
     provider?: string;
     model?: string;
     thinking?: string;
-    sessionId?: string;
     sessionFile?: string;
-    status: AgentStatus;
     exited?: { code: number | null; signal: string | null };
-    pendingRequests: PendingAgentUIRequest[];
-    latestSeq: number;
     checkoutId?: string;
     worktreePath?: string;
 }
+export interface OversizedSessionEntryStub {
+    id: string;
+    type: string;
+    parentId: string | null;
+    oversized: true;
+    byteLength: number;
+    preview: string;
+}
+export type SessionEntryRecord = Record<string, unknown> & {
+    id: string;
+    type: string;
+    parentId?: string | null;
+};
+export type AgentAttachEntry = SessionEntryRecord | OversizedSessionEntryStub;
+
 export interface AgentImage { type: "image"; data: string; mimeType: string }
 export type AgentCommand =
     | { type: "prompt"; message: string; images?: AgentImage[]; streamingBehavior?: "steer" | "followUp" }
     | { type: "steer"; message: string; images?: AgentImage[] }
     | { type: "follow_up"; message: string; images?: AgentImage[] }
-    | { type: "abort" };
+    | { type: "abort" }
+    | { type: "set_model"; provider: string; modelId: string }
+    | { type: "set_thinking_level"; level: AgentThinkingLevel }
+    | { type: "compact"; customInstructions?: string }
+    | { type: "new_session"; parentSession?: string }
+    | { type: "fork"; entryId: string }
+    | { type: "navigate_tree"; targetId: string; summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string };
 export type AgentUIResponse =
     | { value: string }
     | { confirmed: boolean }
-    | { cancelled: true };
+    | { cancelled: true }
+    | { choice: "apply" | "approve" | "reject"; note?: string }
+    | { selected: string[]; note?: string };
 export interface AgentCommandResponse { command: string; data?: Record<string, unknown> }
+
+export interface AgentMessageUpdateEvent {
+    type: "message_update";
+    agentId: string;
+    messageId: string;
+    contentIndex: number;
+    kind: string;
+    delta: string;
+}
+export interface AgentBashExecutionUpdateEvent {
+    type: "bash_execution_update";
+    agentId: string;
+    toolCallId?: string;
+    command?: string;
+    delta: string;
+    stream?: "stdout" | "stderr";
+}
+export interface AgentHostExitEvent {
+    type: "host_exit";
+    agentId: string;
+    code: number | null;
+    signal: string | null;
+    lostRun: boolean;
+}
+export interface AgentSubagentsTelemetryEvent {
+    type: "subagents_telemetry";
+    agentId: string;
+    payload: Record<string, unknown>;
+}
+export interface AgentHerderRunEvent {
+    type: "herder_run";
+    agentId: string;
+    runId: string;
+    payload: Record<string, unknown>;
+}
+export interface AgentProcessesStateEvent {
+    type: "processes_state";
+    agentId: string;
+    processes: Record<string, unknown>[];
+}
+export interface AgentExtensionUIRequestEvent {
+    type: "extension_ui_request";
+    agentId: string;
+    request: PendingAgentUIRequest;
+}
+export type AgentEventPayload =
+    | AgentMessageUpdateEvent
+    | AgentBashExecutionUpdateEvent
+    | AgentHostExitEvent
+    | AgentSubagentsTelemetryEvent
+    | AgentHerderRunEvent
+    | AgentProcessesStateEvent
+    | AgentExtensionUIRequestEvent
+    | ({ type: string } & Record<string, unknown>);
+
+export type ModelAuthType = "api_key" | "oauth";
+export interface ModelProviderStatus {
+    providerId: string;
+    name: string;
+    authTypes: ModelAuthType[];
+    configured: boolean;
+    activeType?: ModelAuthType;
+    source?: string;
+    expiresAt?: number;
+    models?: Array<{ id: string; name?: string; reasoning?: boolean }>;
+}
+export interface ModelAuthInfoLink { url: string; label?: string }
+export type ModelLoginEventPayload =
+    | { type: "info"; message: string; links?: ModelAuthInfoLink[] }
+    | { type: "auth_url"; url: string; instructions?: string }
+    | {
+        type: "device_code";
+        userCode: string;
+        verificationUri: string;
+        openBrowserOnConfirm?: boolean;
+        copyCodeOnConfirm?: boolean;
+        intervalSeconds?: number;
+        expiresInSeconds?: number;
+    }
+    | { type: "progress"; message: string }
+    | { type: "complete"; providerId: string; authType: ModelAuthType }
+    | { type: "error"; code?: string; message: string }
+    | { type: "cancelled"; reason?: string };
+export interface ModelAuthPromptOption { id: string; label: string; description?: string }
+export type ModelLoginPromptSpec =
+    | { type: "text"; message: string; placeholder?: string }
+    | { type: "secret"; message: string; placeholder?: string }
+    | { type: "select"; message: string; options: ModelAuthPromptOption[] }
+    | { type: "manual_code"; message: string; placeholder?: string };
+
+export interface NodeDiskUsage {
+    path: string;
+    freeBytes: number;
+    totalBytes: number;
+    freePercent: number;
+    lowSpace: boolean;
+}
+export interface NodeWorkerDiagnostic {
+    agentId?: string;
+    rootSessionId: string;
+    pid: number;
+    rssBytes: number;
+    heapUsedBytes?: number;
+    runState: AgentRunState;
+    uptimeMs: number;
+}
+export interface NodeDiagnosticsResult {
+    os: string;
+    arch: string;
+    nodeVersion: string;
+    daemonVersion: string;
+    uptimeMs: number;
+    daemonRssBytes: number;
+    disks: NodeDiskUsage[];
+    workers: NodeWorkerDiagnostic[];
+    activeProcessesCount: number;
+    rttMs?: number;
+    iceCandidateType?: string;
+    rtcP2pBytes?: number;
+    rtcTurnBytes?: number;
+    rawSdkDeltas?: number;
+    coalescedWsFrames?: number;
+    logs?: {
+        daemonLog?: string;
+        workerStderr?: Record<string, string>;
+        truncated: boolean;
+        byteLength: number;
+    };
+}
+export interface NodeUpgradeResult {
+    status: "upgrading" | "up_to_date" | "drained" | "aborted";
+    currentVersion: string;
+    targetVersion?: string;
+    buildNumber?: number;
+    activeRuns?: number;
+    message?: string;
+}
+
+export type ControlMode = "view_only" | "interactive";
+export type BrowserInputEvent =
+    | { kind: "mouse"; action: "move" | "down" | "up" | "click"; x: number; y: number; button?: "left" | "middle" | "right"; clickCount?: number; modifiers?: number }
+    | { kind: "wheel"; x: number; y: number; deltaX: number; deltaY: number; modifiers?: number }
+    | { kind: "key"; action: "down" | "up" | "char"; key: string; code?: string; text?: string; modifiers?: number }
+    | { kind: "navigate"; action: "goto" | "back" | "forward" | "reload"; url?: string };
+
+export interface RtcIceServer {
+    urls: string | string[];
+    username?: string;
+    credential?: string;
+}
+export type RtcTargetKind = "terminal" | "browser" | "desktop" | "port" | "fs";
+export interface RtcTarget { kind: RtcTargetKind; id?: string }
+export type RtcSessionState = "opening" | "connecting" | "connected" | "suspended" | "closed" | "failed";
+export type DesktopCapability = "off" | "view" | "control";
 
 /** Client requests that carry an `id` and get exactly one `reply`. */
 export interface Requests {
@@ -327,15 +574,40 @@ export interface Requests {
     "term.cwd": { terminalId: string };
     "term.rename": { terminalId: string; label: string | null };
     "term.restart": { terminalId: string };
-    "agent.list": Record<never, never>;
+    "clients.list": Record<never, never>;
+    "clients.allow": { fingerprint: string; role?: ClientRole; label?: string };
+    "clients.remove": { fingerprint: string };
+    "agent.list": { includeArchived?: boolean };
     "agent.spawn": { cwd: string; name?: string; provider?: string; model?: string; thinking?: string };
-    "agent.attach": { agentId: string; afterSeq?: number };
+    "agent.attach": { agentId: string; afterEntryId?: string; limit?: number };
+    "agent.entries": { agentId: string; beforeEntryId: string; limit: number };
+    "agent.entry_read": { agentId: string; entryId: string; offset: number; length: number };
     "agent.detach": { agentId: string };
     "agent.command": { agentId: string; command: AgentCommand };
     "agent.respond": { agentId: string; requestId: string; response: AgentUIResponse };
+    "agent.archive": { agentId: string; archived: boolean; pinned?: boolean };
+    "agent.resume": { sessionId: string };
+    "agent.delete": { sessionId: string };
     "agent.stop": { agentId: string; signal?: AgentSignal };
+    "models.status": Record<never, never>;
+    "models.login_start": { providerId: string; authType: ModelAuthType };
+    "models.login_respond": { loginId: string; promptId: string; value?: string; cancelled?: true };
+    "models.login_cancel": { loginId: string };
+    "models.logout": { providerId: string };
+    "models.sync_magpie": { providerId?: string; apiKey: string; baseUrl?: string; env?: Record<string, string> };
+    "node.upgrade": { version?: string; force?: boolean; drainTimeoutSec?: number };
+    "node.diagnostics": { includeLogs?: boolean };
+    "browser.attach": { agentId: string; maxWidth?: number; maxHeight?: number; quality?: number };
+    "browser.detach": { agentId: string };
+    "browser.control": { agentId: string; mode: ControlMode; pauseRun?: boolean };
+    "rtc.open": { iceServers?: RtcIceServer[]; targets: RtcTarget[]; desktopMode?: ControlMode };
+    "rtc.close": { rtcId: string; reason?: string };
+    "rtc.control": { rtcId: string; mode: ControlMode; pauseRun?: boolean; displayId?: string };
+    "rtc.clipboard": { rtcId: string; text: string };
     "checkouts.list": Record<never, never>;
     "checkout.add": { path: string };
+    "checkout.clone": { url: string; targetPath: string; branch?: string };
+    "checkout.create": { targetPath: string; name?: string; initGit?: boolean };
     "checkout.hide": { checkoutId: string };
     "checkout.unhide": { checkoutId: string };
     "checkout.update": { checkoutId: string; name?: string | null; settings?: CheckoutSettings };
@@ -357,7 +629,7 @@ export interface Requests {
 export interface Results {
     "term.create": { terminal: TerminalInfo };
     "term.list": { terminals: TerminalInfo[] };
-    "term.attach": { terminal: TerminalInfo; snapshot: Snapshot };
+    "term.attach": { terminal: TerminalInfo; snapshot: Snapshot; writerEpoch?: number };
     "term.detach": Record<never, never>;
     "term.kill": Record<never, never>;
     /** The working directory of the terminal's shell now, which a `cd` changes (`TerminalInfo.cwd` is where it started). */
@@ -365,15 +637,61 @@ export interface Results {
     "term.rename": { terminal: TerminalInfo };
     /** The new terminal; the exited one it replaces is removed (`term.removed` with `replacedBy`). */
     "term.restart": { terminal: TerminalInfo };
-    "agent.list": { agents: AgentInfo[] };
+    "clients.list": { clients: ClientKey[]; pending: PendingClient[] };
+    "clients.allow": { client: ClientKey };
+    "clients.remove": { removed?: boolean };
+    "agent.list": { agents: AgentInfo[]; truncated?: boolean };
     "agent.spawn": { agent: AgentInfo };
-    "agent.attach": { agent: AgentInfo; truncated: boolean; latestSeq: number };
+    "agent.attach": {
+        generation: number;
+        sessionId: string;
+        leafId: string | null;
+        entries: AgentAttachEntry[];
+        hasMoreBefore: boolean;
+        resync: boolean;
+        inflight?: Record<string, unknown>;
+        runState: AgentRunState;
+        pendingRequests: PendingAgentUIRequest[];
+        agent?: AgentInfo;
+    };
+    "agent.entries": { generation: number; sessionId: string; entries: AgentAttachEntry[]; hasMoreBefore: boolean };
+    "agent.entry_read": { entryId: string; offset: number; byteLength: number; data: string; encoding?: Encoding; eof: boolean };
     "agent.detach": Record<never, never>;
     "agent.command": { response: AgentCommandResponse };
     "agent.respond": { agent: AgentInfo };
+    "agent.archive": { agent: AgentInfo };
+    "agent.resume": { agent: AgentInfo };
+    "agent.delete": { sessionId: string; deleted: boolean; deletedFiles?: number };
     "agent.stop": Record<never, never>;
+    "models.status": { providers: ModelProviderStatus[] };
+    "models.login_start": { loginId: string; providerId: string; authType: ModelAuthType };
+    "models.login_respond": Record<never, never>;
+    "models.login_cancel": Record<never, never>;
+    "models.logout": Record<never, never>;
+    "models.sync_magpie": { providerId: string; synced: boolean };
+    "node.upgrade": NodeUpgradeResult;
+    "node.diagnostics": NodeDiagnosticsResult;
+    "browser.attach": {
+        agentId: string;
+        attached: boolean;
+        mode: ControlMode;
+        width?: number;
+        height?: number;
+        url?: string;
+        title?: string;
+        leaseActive?: boolean;
+        leaseHeldBySelf?: boolean;
+    };
+    "browser.detach": Record<never, never>;
+    "browser.control": { agentId: string; mode: ControlMode; leaseHolder?: string; expiresAt?: number };
+    "rtc.open": { rtcId: string; generation: number; permittedTargets: RtcTarget[]; desktopCapability?: DesktopCapability };
+    "rtc.close": Record<never, never>;
+    "rtc.control": { rtcId: string; mode: ControlMode; leaseHolder?: string; expiresAt?: number };
+    "rtc.clipboard": Record<never, never>;
     "checkouts.list": { checkouts: Checkout[]; truncated: boolean };
     "checkout.add": { checkout: Checkout };
+    "checkout.clone": { checkout: Checkout };
+    "checkout.create": { checkout: Checkout };
     "checkout.hide": Record<never, never>;
     "checkout.unhide": { checkout: Checkout };
     "checkout.update": { checkout: Checkout };
@@ -399,10 +717,15 @@ export type Request<K extends RequestType = RequestType> = K extends RequestType
 
 /** Client messages without a reply. */
 export type Notice =
-    | { type: "term.input"; terminalId: string; data: string }
+    | { type: "term.input"; terminalId: string; data: string; writerEpoch?: number; inSeq?: number }
     | { type: "term.resize"; terminalId: string; cols: number; rows: number; claim?: boolean }
     | { type: "pane.seen"; terminalId: string }
-    | { type: "pane.unread"; terminalId: string };
+    | { type: "pane.unread"; terminalId: string }
+    | { type: "browser.ack"; agentId: string; frameSeq: number }
+    | { type: "browser.input"; agentId: string; event: BrowserInputEvent }
+    | { type: "rtc.offer"; rtcId: string; sdp: string; dtlsSha256: string }
+    | { type: "rtc.answer"; rtcId: string; sdp: string; dtlsSha256: string }
+    | { type: "rtc.ice"; rtcId: string; candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null };
 export type ClientMessage = Request | Notice;
 
 export interface ReplyError { code: ErrorCode | string; message: string; current?: Stat }
@@ -418,6 +741,7 @@ export interface Welcome {
     home: string;
     version: string;
     protocolVersion: number;
+    role?: ClientRole;
     capabilities: string[];
     limits: { maxRecordBytes: number; maxSnapshotBytes: number; maxReadBytes: number; maxUploadBytes: number; maxUploadChunkBytes: number };
 }
@@ -427,6 +751,7 @@ export type NodeEvent =
     | { type: "term.created"; terminal: TerminalInfo }
     | { type: "term.removed"; terminalId: string; replacedBy?: string }
     | { type: "term.output"; terminalId: string; seq: number; data: string }
+    | { type: "term.input_ack"; terminalId: string; writerEpoch: number; upToInSeq: number }
     | { type: "term.snapshot"; terminalId: string; snapshot: Snapshot }
     | { type: "term.resized"; terminalId: string; cols: number; rows: number; owned: boolean }
     | { type: "term.title"; terminalId: string; title: string }
@@ -441,7 +766,47 @@ export type NodeEvent =
     | { type: "agent.created"; agent: AgentInfo }
     | { type: "agent.status"; agent: AgentInfo }
     | { type: "agent.removed"; agentId: string }
-    | { type: "agent.event"; agentId: string; seq: number; event: Record<string, unknown> };
+    | { type: "agent.event"; agentId: string; generation?: number; seq?: number; event: AgentEventPayload }
+    | { type: "models.login_event"; loginId: string; event: ModelLoginEventPayload }
+    | { type: "models.login_prompt"; loginId: string; promptId: string; prompt: ModelLoginPromptSpec; timeoutMs?: number }
+    | { type: "models.login_prompt_cancel"; loginId: string; promptId: string; reason?: string }
+    | {
+        type: "browser.frame";
+        agentId: string;
+        frameSeq: number;
+        mimeType: "image/jpeg" | "image/png" | "image/webp";
+        data: string;
+        width: number;
+        height: number;
+        timestamp: number;
+        url?: string;
+        title?: string;
+    }
+    | {
+        type: "browser.lease_state";
+        agentId: string;
+        mode: ControlMode;
+        active: boolean;
+        holderFingerprint?: string;
+        holderLabel?: string;
+        expiresAt?: number;
+        reason?: string;
+    }
+    | { type: "rtc.offer"; rtcId: string; sdp: string; dtlsSha256: string }
+    | { type: "rtc.answer"; rtcId: string; sdp: string; dtlsSha256: string }
+    | { type: "rtc.ice"; rtcId: string; candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }
+    | { type: "rtc.close"; rtcId: string; reason?: string }
+    | {
+        type: "rtc.state";
+        rtcId: string;
+        state: RtcSessionState;
+        transport?: "p2p" | "relay" | "unknown";
+        desktopMode?: ControlMode;
+        leaseActive?: boolean;
+        reason?: string;
+        p2pBytes?: number;
+        turnBytes?: number;
+    };
 export type NodeMessage = Reply | NodeEvent;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -496,16 +861,22 @@ export function utf8Length(text: string): number {
 const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/;
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SOURCE = /^[A-Za-z0-9_.-]{1,64}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const B64URL = /^[A-Za-z0-9_-]*$/;
+const B64_ANY = /^[A-Za-z0-9+/_-]*={0,2}$/;
+const DTLS_COLON_SHA256 = /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){31}$/;
+const DTLS_HEX_SHA256 = /^[0-9a-fA-F]{64}$/;
 
 const str = (maxBytes: number): Check => value => typeof value === "string" && (value.length <= maxBytes / 3 || utf8Length(value) <= maxBytes);
 /** Nonblank single-line text of at most `max` UTF-16 units. */
 const label = (max: number): Check => value => typeof value === "string" && value.trim().length > 0 && value.length <= max && !CONTROL.test(value);
 const id: Check = value => typeof value === "string" && ID.test(value);
 const requestId: Check = value => typeof value === "string" && REQUEST_ID.test(value);
+const safeId: Check = value => typeof value === "string" && SAFE_ID.test(value) && !value.includes("..");
 const int = (min: number, max = Number.MAX_SAFE_INTEGER): Check => value => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+const finiteNum: Check = value => typeof value === "number" && Number.isFinite(value);
 const time = int(0);
 const bool: Check = value => typeof value === "boolean";
 const literal = (...values: unknown[]): Check => value => values.includes(value);
@@ -520,6 +891,40 @@ const b64url = (min: number, max: number): Check => value => {
     const bytes = Math.floor(value.length * 3 / 4);
     return bytes >= min && bytes <= max;
 };
+/** Standard or URL-safe base64 (optionally padded) whose decoded length lies in [min, max] bytes. */
+const b64Any = (min: number, max: number): Check => value => {
+    if (typeof value !== "string" || !B64_ANY.test(value)) return false;
+    const trimmed = value.replace(/=+$/, "");
+    if (trimmed.length % 4 === 1) return false;
+    const bytes = Math.floor(trimmed.length * 3 / 4);
+    return bytes >= min && bytes <= max;
+};
+const dtlsSha256: Check = value => typeof value === "string" && (DTLS_COLON_SHA256.test(value) || DTLS_HEX_SHA256.test(value));
+const normalizeSha256 = (value: string): string | undefined => {
+    if (DTLS_COLON_SHA256.test(value)) return value.replace(/:/g, "").toLowerCase();
+    if (DTLS_HEX_SHA256.test(value)) return value.toLowerCase();
+    return undefined;
+};
+/**
+ * RFC-005 §3.1.2 single-fingerprint SDP check: requires at least one `a=fingerprint:` attribute and ensures
+ * every session- and media-level `a=fingerprint:` attribute uses `sha-256` matching `expectedSha256`.
+ */
+export function verifySdpSingleFingerprint(sdp: string, expectedSha256: string): boolean {
+    const expected = normalizeSha256(expectedSha256);
+    if (!expected || typeof sdp !== "string" || sdp.length === 0) return false;
+    let count = 0;
+    for (const rawLine of sdp.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line.toLowerCase().startsWith("a=fingerprint:")) continue;
+        const match = /^a=fingerprint:(\S+)\s+(\S+)$/i.exec(line);
+        if (!match) return false;
+        if (match[1]!.toLowerCase() !== "sha-256") return false;
+        if (!DTLS_COLON_SHA256.test(match[2]!)) return false;
+        if (match[2]!.replace(/:/g, "").toLowerCase() !== expected) return false;
+        count++;
+    }
+    return count > 0;
+}
 const arrayOf = (check: Check, max: number, min = 0): Check => value => Array.isArray(value) && value.length >= min && value.length <= max && value.every(item => check(item));
 const object = (spec: Spec, refine?: Refine): Check => value => {
     const parsed = fields(spec, value);
@@ -577,33 +982,39 @@ const nodeInfo = object({
     "?connectedAt": time, "?lastSeenAt": time,
 });
 
+const transportVersion = literal(1, 2);
+
 export const parseNodeToServer = parser<NodeToServer>({
     hello: { host: label(255), version: label(64), protocolVersions: arrayOf(int(1), 16, 1), publicKey: spki },
     frame: routeFrame,
     close: routeClose,
+    ping: {},
     pong: {},
 });
 export const parseServerToNode = parser<ServerToNode>({
-    welcome: { node: id, nodeName: label(64), serverVersion: label(64), limits },
+    welcome: { node: id, nodeName: label(64), serverVersion: label(64), limits, "?transportVersion": transportVersion },
     open: { channel, client: object({ session: label(64), "?userAgent": label(512), "?ip": label(64) }) },
     frame: routeFrame,
     close: routeClose,
     ping: { at: time },
+    pong: {},
 });
 export const parseClientToServer = parser<ClientToServer>({
     open: { ref: requestId, node: id },
     frame: routeFrame,
     close: routeClose,
+    ping: {},
     pong: {},
 });
 export const parseServerToClient = parser<ServerToClient>({
-    welcome: { serverVersion: label(64), limits },
+    welcome: { serverVersion: label(64), limits, "?transportVersion": transportVersion },
     nodes: { items: arrayOf(nodeInfo, 1_000) },
     opened: { ref: requestId, channel, node: id },
     refused: { ref: requestId, code: literal("unknown_node", "node_offline", "too_many_channels") },
     frame: routeFrame,
     close: routeClose,
     ping: { at: time },
+    pong: {},
 });
 
 const P256_RAW = 65;
@@ -692,14 +1103,70 @@ const writeData = (message: Record<string, unknown>): boolean => message.encodin
     : b64url(0, LIMITS.maxReadBytes)(message.data);
 const AGENT_IDENT = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const agentIdent: Check = value => typeof value === "string" && AGENT_IDENT.test(value);
-const nonEmptyString: Check = value => typeof value === "string" && value.length > 0;
-const agentImage = object({ type: literal("image"), data: nonEmptyString, mimeType: label(128) });
+const nonEmptyBounded = (maxBytes: number): Check => value => typeof value === "string" && value.length > 0 && str(maxBytes)(value);
+const nonBlankString = (maxBytes: number): Check => value => typeof value === "string" && value.trim().length > 0 && str(maxBytes)(value);
+const clientRole = literal("admin", "member");
+const controlMode = literal("view_only", "interactive");
+const modelAuthType = literal("api_key", "oauth");
+const agentRunState = literal("idle", "running", "waiting_input", "waiting_approval", "interrupted", "hibernated", "queued");
+const agentThinkingLevel = literal("off", "minimal", "low", "medium", "high", "xhigh", "max");
+const httpUrl: Check = value => typeof value === "string" && /^https?:\/\/[^/\s]+/.test(value) && str(2_048)(value) && !CONTROL.test(value);
+const safeBranch: Check = value => label(255)(value) && !(value as string).startsWith("-");
+
+/**
+ * Validates a `checkout.clone` URL (RFC-004 §3.3.3): allows `https://` (no embedded userinfo), `ssh://`
+ * (no embedded password), or SCP-style `[user@]host:path` (no `:` in user); rejects leading `-`, `ext::`,
+ * `file://`, whitespace, and control characters.
+ */
+export const isCloneUrl: Check = value => {
+    if (typeof value !== "string" || value.length === 0 || !str(2_048)(value)) return false;
+    if (CONTROL.test(value) || /\s/.test(value) || value.startsWith("-")) return false;
+    const lower = value.toLowerCase();
+    if (lower.startsWith("ext::") || lower.startsWith("file://")) return false;
+    if (lower.startsWith("https://")) {
+        try {
+            const parsed = new URL(value);
+            if (parsed.protocol !== "https:" || !parsed.hostname) return false;
+            if (parsed.username !== "" || parsed.password !== "") return false;
+            return parsed.pathname.length > 1;
+        } catch { return false; }
+    }
+    if (lower.startsWith("ssh://")) {
+        try {
+            const parsed = new URL(value);
+            if (parsed.protocol !== "ssh:" || !parsed.hostname) return false;
+            if (parsed.password !== "" || parsed.username.includes(":")) return false;
+            return parsed.pathname.length > 1;
+        } catch { return false; }
+    }
+    const scp = /^(?:([A-Za-z0-9._-]+)@)?([A-Za-z0-9.-]+):([^\s:@]+)$/.exec(value);
+    if (scp) {
+        const [, user, host, repoPath] = scp;
+        if (user?.startsWith("-")) return false;
+        if (!host || host.startsWith("-") || host.startsWith(".") || (!user && !host.includes("."))) return false;
+        if (!repoPath || repoPath.startsWith("-") || repoPath.startsWith("//")) return false;
+        return true;
+    }
+    return false;
+};
+
+/** Validates an oversized `SessionEntry` stub (`> 256 KiB`) returned by `agent.attach` / `agent.entries`. */
+export const isOversizedSessionEntryStub: Check = object({
+    id: safeId,
+    type: label(64),
+    parentId: nullable(safeId),
+    oversized: literal(true),
+    byteLength: int(1),
+    preview: str(16 * KiB),
+});
+
+const agentImage = object({ type: literal("image"), data: nonEmptyBounded(LIMITS.maxAgentCommandBytes), mimeType: label(128) });
 const agentCommand: Check = value => {
     const type = data(value, "type");
     if (type === "prompt") {
         return fields({
             type: literal("prompt"),
-            message: nonEmptyString,
+            message: nonEmptyBounded(LIMITS.maxAgentCommandBytes),
             "?images": arrayOf(agentImage, LIMITS.maxAgentImages),
             "?streamingBehavior": literal("steer", "followUp"),
         }, value) !== undefined;
@@ -707,17 +1174,106 @@ const agentCommand: Check = value => {
     if (type === "steer" || type === "follow_up") {
         return fields({
             type: literal(type),
-            message: nonEmptyString,
+            message: nonEmptyBounded(LIMITS.maxAgentCommandBytes),
             "?images": arrayOf(agentImage, LIMITS.maxAgentImages),
         }, value) !== undefined;
     }
     if (type === "abort") return fields({ type: literal("abort") }, value) !== undefined;
+    if (type === "set_model") {
+        return fields({ type: literal("set_model"), provider: agentIdent, modelId: agentIdent }, value) !== undefined;
+    }
+    if (type === "set_thinking_level") {
+        return fields({ type: literal("set_thinking_level"), level: agentThinkingLevel }, value) !== undefined;
+    }
+    if (type === "compact") {
+        return fields({ type: literal("compact"), "?customInstructions": str(64 * KiB) }, value) !== undefined;
+    }
+    if (type === "new_session") {
+        return fields({ type: literal("new_session"), "?parentSession": safeId }, value) !== undefined;
+    }
+    if (type === "fork") {
+        return fields({ type: literal("fork"), entryId: safeId }, value) !== undefined;
+    }
+    if (type === "navigate_tree") {
+        return fields({
+            type: literal("navigate_tree"),
+            targetId: safeId,
+            "?summarize": bool,
+            "?customInstructions": str(64 * KiB),
+            "?replaceInstructions": bool,
+            "?label": label(256),
+        }, value) !== undefined;
+    }
     return false;
 };
 const agentUiResponse: Check = value =>
-    exactObject({ value: value => typeof value === "string" })(value)
+    exactObject({ value: str(LIMITS.maxAgentCommandBytes) })(value)
     || exactObject({ confirmed: bool })(value)
-    || exactObject({ cancelled: literal(true) })(value);
+    || exactObject({ cancelled: literal(true) })(value)
+    || exactObject({ choice: literal("apply", "approve", "reject"), "?note": str(64 * KiB) })(value)
+    || exactObject({ selected: arrayOf(label(64), 256), "?note": str(64 * KiB) })(value);
+
+const browserInputEvent: Check = value => {
+    const kind = data(value, "kind");
+    if (kind === "mouse") {
+        return object({
+            kind: literal("mouse"),
+            action: literal("move", "down", "up", "click"),
+            x: finiteNum,
+            y: finiteNum,
+            "?button": literal("left", "middle", "right"),
+            "?clickCount": int(1, 10),
+            "?modifiers": int(0, 63),
+        })(value);
+    }
+    if (kind === "wheel") {
+        return object({
+            kind: literal("wheel"),
+            x: finiteNum,
+            y: finiteNum,
+            deltaX: finiteNum,
+            deltaY: finiteNum,
+            "?modifiers": int(0, 63),
+        })(value);
+    }
+    if (kind === "key") {
+        return object({
+            kind: literal("key"),
+            action: literal("down", "up", "char"),
+            key: value => typeof value === "string" && value.length > 0 && str(128)(value),
+            "?code": label(64),
+            "?text": str(256),
+            "?modifiers": int(0, 63),
+        })(value);
+    }
+    if (kind === "navigate") {
+        return object({
+            kind: literal("navigate"),
+            action: literal("goto", "back", "forward", "reload"),
+            "?url": httpUrl,
+        }, event => event.action !== "goto" || event.url !== undefined)(value);
+    }
+    return false;
+};
+
+const rtcUrl: Check = value => typeof value === "string" && /^(?:stuns?|turns?):[^\s]+$/i.test(value) && str(2_048)(value) && !CONTROL.test(value);
+const rtcIceServer = object({
+    urls: value => rtcUrl(value) || arrayOf(rtcUrl, 16, 1)(value),
+    "?username": str(512),
+    "?credential": str(2_048),
+});
+const rtcTarget = object({ kind: literal("terminal", "browser", "desktop", "port", "fs"), "?id": safeId });
+const rtcOfferAnswerSpec: Spec = {
+    rtcId: id,
+    sdp: value => typeof value === "string" && value.length > 0 && str(256 * KiB)(value),
+    dtlsSha256,
+};
+const rtcIceSpec: Spec = {
+    rtcId: id,
+    candidate: str(4 * KiB),
+    "?sdpMid": nullable(label(64)),
+    "?sdpMLineIndex": nullable(int(0, 1_024)),
+};
 
 export const parseClientMessage = parser<ClientMessage>({
     "term.create": { id: requestId, cols, rows, "?cwd": isAbsolutePath, "?argv": arrayOf(label(4_096), LIMITS.maxArgv, 1), "?env": env },
@@ -726,21 +1282,51 @@ export const parseClientMessage = parser<ClientMessage>({
     "term.detach": { id: requestId, terminalId },
     "term.kill": { id: requestId, terminalId, "?signal": literal("SIGTERM", "SIGHUP", "SIGINT", "SIGKILL") },
     "term.cwd": { id: requestId, terminalId },
-    "term.input": { terminalId, data: str(LIMITS.maxInputBytes) },
+    "term.input": { terminalId, data: str(LIMITS.maxInputBytes), "?writerEpoch": int(0), "?inSeq": int(0) },
     "term.resize": { terminalId, cols, rows, "?claim": bool },
     "pane.seen": { terminalId },
     "pane.unread": { terminalId },
     "term.rename": { id: requestId, terminalId, label: nullable(label(TERMINAL_LABEL)) },
     "term.restart": { id: requestId, terminalId },
-    "agent.list": { id: requestId },
+    "clients.list": { id: requestId },
+    "clients.allow": { id: requestId, fingerprint: hex64, "?role": clientRole, "?label": label(64) },
+    "clients.remove": { id: requestId, fingerprint: hex64 },
+    "agent.list": { id: requestId, "?includeArchived": bool },
     "agent.spawn": { id: requestId, cwd: isAbsolutePath, "?name": label(LIMITS.maxAgentName), "?provider": agentIdent, "?model": agentIdent, "?thinking": agentIdent },
-    "agent.attach": { id: requestId, agentId: id, "?afterSeq": int(0) },
+    "agent.attach": { id: requestId, agentId: id, "?afterEntryId": safeId, "?limit": int(1, LIMITS.maxAgentPageLimit) },
+    "agent.entries": { id: requestId, agentId: id, beforeEntryId: safeId, limit: int(1, LIMITS.maxAgentPageLimit) },
+    "agent.entry_read": { id: requestId, agentId: id, entryId: safeId, offset: int(0), length: int(1, LIMITS.maxEntryReadBytes) },
     "agent.detach": { id: requestId, agentId: id },
     "agent.command": { id: requestId, agentId: id, command: agentCommand },
     "agent.respond": { id: requestId, agentId: id, requestId, response: agentUiResponse },
+    "agent.archive": { id: requestId, agentId: id, archived: bool, "?pinned": bool },
+    "agent.resume": { id: requestId, sessionId: safeId },
+    "agent.delete": { id: requestId, sessionId: safeId },
     "agent.stop": { id: requestId, agentId: id, "?signal": literal("SIGTERM", "SIGKILL") },
+    "models.status": { id: requestId },
+    "models.login_start": { id: requestId, providerId: agentIdent, authType: modelAuthType },
+    "models.login_respond": { id: requestId, loginId: id, promptId: requestId, "?value": str(16 * KiB), "?cancelled": literal(true) },
+    "models.login_cancel": { id: requestId, loginId: id },
+    "models.logout": { id: requestId, providerId: agentIdent },
+    "models.sync_magpie": { id: requestId, "?providerId": agentIdent, apiKey: nonBlankString(16 * KiB), "?baseUrl": httpUrl, "?env": env },
+    "node.upgrade": { id: requestId, "?version": agentIdent, "?force": bool, "?drainTimeoutSec": int(0, 3_600) },
+    "node.diagnostics": { id: requestId, "?includeLogs": bool },
+    "browser.attach": { id: requestId, agentId: id, "?maxWidth": int(64, 4_096), "?maxHeight": int(64, 4_096), "?quality": int(1, 100) },
+    "browser.detach": { id: requestId, agentId: id },
+    "browser.ack": { agentId: id, frameSeq: int(1) },
+    "browser.input": { agentId: id, event: browserInputEvent },
+    "browser.control": { id: requestId, agentId: id, mode: controlMode, "?pauseRun": bool },
+    "rtc.open": { id: requestId, "?iceServers": arrayOf(rtcIceServer, 16), targets: arrayOf(rtcTarget, 32, 1), "?desktopMode": controlMode },
+    "rtc.offer": rtcOfferAnswerSpec,
+    "rtc.answer": rtcOfferAnswerSpec,
+    "rtc.ice": rtcIceSpec,
+    "rtc.close": { id: requestId, rtcId: id, "?reason": str(512) },
+    "rtc.control": { id: requestId, rtcId: id, mode: controlMode, "?pauseRun": bool, "?displayId": label(64) },
+    "rtc.clipboard": { id: requestId, rtcId: id, text: str(LIMITS.maxInputBytes) },
     "checkouts.list": { id: requestId },
     "checkout.add": { id: requestId, path: isAbsolutePath },
+    "checkout.clone": { id: requestId, url: isCloneUrl, targetPath: isAbsolutePath, "?branch": safeBranch },
+    "checkout.create": { id: requestId, targetPath: isAbsolutePath, "?name": isCheckoutName, "?initGit": bool },
     "checkout.hide": { id: requestId, checkoutId: isCheckoutId },
     "checkout.unhide": { id: requestId, checkoutId: isCheckoutId },
     "checkout.update": { id: requestId, checkoutId: isCheckoutId, "?name": nullable(isCheckoutName), "?settings": isCheckoutSettings },
@@ -759,8 +1345,10 @@ export const parseClientMessage = parser<ClientMessage>({
     "fs.uploadFinish": { id: requestId, upload: id, hash: hex64 },
     "fs.uploadCancel": { id: requestId, upload: id },
 }, "type", {
+    "term.input": message => (message.writerEpoch === undefined) === (message.inSeq === undefined),
     "fs.write": writeData,
     "agent.spawn": message => message.provider === undefined || message.model !== undefined,
+    "models.login_respond": message => (message.value !== undefined) !== (message.cancelled === true),
 });
 
 const snapshot = object({ data: str(LIMITS.maxSnapshotBytes), cols, rows, outputSequence: int(0) });
@@ -774,32 +1362,158 @@ const terminalInfo = object({
     "?worktreePath": isAbsolutePath,
     "?role": label(32),
 });
+const diffReviewPayload = object({
+    path: str(LIMITS.maxPathBytes),
+    before: str(512 * KiB),
+    after: str(512 * KiB),
+    "?tool": literal("edit", "write"),
+    "?existed": bool,
+    "?diff": str(512 * KiB),
+    "?findings": arrayOf(anyObject, 256),
+    "?lintError": str(16 * KiB),
+});
+const findingsPickerItem = object({
+    id: label(64),
+    title: str(1_024),
+    summary: str(16 * KiB),
+    "?kind": str(128),
+    "?effort": str(64),
+    "?risk": str(64),
+    "?confidence": str(64),
+    "?evidence": str(4 * KiB),
+    "?recommended": bool,
+    "?dependsOn": arrayOf(label(64), 128),
+});
+const findingsPickerPayload = object({
+    "?title": str(1_024),
+    findings: arrayOf(findingsPickerItem, 256, 1),
+});
+const herderReviewPayload = object({
+    "?kind": literal("goal", "delivery", "confirm"),
+    "?markdown": str(256 * KiB),
+    "?body": str(256 * KiB),
+    "?summary": str(256 * KiB),
+    "?footerNote": str(4 * KiB),
+    "?allowNote": bool,
+});
 const pendingAgentUIRequest: Check = value => {
     const method = data(value, "method");
     if (method === "select") return object({ id: requestId, method: literal("select"), title: str(16 * KiB), options: arrayOf(str(4 * KiB), 512), "?timeout": int(0), createdAt: time })(value);
     if (method === "confirm") return object({ id: requestId, method: literal("confirm"), title: str(16 * KiB), message: str(64 * KiB), "?timeout": int(0), createdAt: time })(value);
     if (method === "input") return object({ id: requestId, method: literal("input"), title: str(16 * KiB), "?placeholder": str(4 * KiB), "?timeout": int(0), createdAt: time })(value);
     if (method === "editor") return object({ id: requestId, method: literal("editor"), title: str(16 * KiB), "?prefill": str(256 * KiB), createdAt: time })(value);
+    if (method === "diff_review") return object({ id: requestId, method: literal("diff_review"), title: str(16 * KiB), payload: diffReviewPayload, "?timeout": int(0), createdAt: time })(value);
+    if (method === "findings_picker") return object({ id: requestId, method: literal("findings_picker"), title: str(16 * KiB), payload: findingsPickerPayload, "?timeout": int(0), createdAt: time })(value);
+    if (method === "herder_review") return object({ id: requestId, method: literal("herder_review"), title: str(16 * KiB), payload: herderReviewPayload, "?timeout": int(0), createdAt: time })(value);
     return false;
 };
 const agentInfo = object({
     agentId: id,
-    "?name": label(LIMITS.maxAgentName),
+    sessionId: safeId,
+    rootSessionId: safeId,
     cwd: isAbsolutePath,
-    pid: int(0),
-    createdAt: time,
+    "?name": label(LIMITS.maxAgentName),
+    runState: agentRunState,
+    archived: bool,
+    pinned: bool,
+    generation: int(0),
+    leafId: nullable(safeId),
+    pendingRequests: arrayOf(pendingAgentUIRequest, 128),
+    "?pid": int(0),
+    "?createdAt": time,
+    "?updatedAt": time,
     "?provider": label(256),
     "?model": label(256),
     "?thinking": label(256),
-    "?sessionId": label(256),
     "?sessionFile": isAbsolutePath,
-    status: literal("running", "waiting_input", "waiting_approval", "exited"),
     "?exited": object({ code: nullable(int(-(2 ** 31), 2 ** 31)), signal: nullable(label(32)) }),
-    pendingRequests: arrayOf(pendingAgentUIRequest, 128),
-    latestSeq: int(0),
     "?checkoutId": isCheckoutId,
     "?worktreePath": isAbsolutePath,
 }, info => utf8Length(JSON.stringify(info)) <= LIMITS.maxAgentEventBytes);
+export const isAgentInfo: Check = agentInfo;
+
+const agentEventPayload: Check = value => {
+    const type = data(value, "type");
+    if (type === "message_update") {
+        // Delta-only invariant (RFC-004 §3.2): forbid full `message` echoes.
+        if (data(value, "message") !== undefined) return false;
+        return object({
+            type: literal("message_update"),
+            agentId: id,
+            messageId: safeId,
+            contentIndex: int(0),
+            kind: label(64),
+            delta: str(LIMITS.maxAgentEventBytes),
+        })(value);
+    }
+    if (type === "bash_execution_update") {
+        return object({
+            type: literal("bash_execution_update"),
+            agentId: id,
+            "?toolCallId": label(128),
+            "?command": str(16 * KiB),
+            delta: str(LIMITS.maxAgentEventBytes),
+            "?stream": literal("stdout", "stderr"),
+        })(value);
+    }
+    if (type === "host_exit") {
+        return object({
+            type: literal("host_exit"),
+            agentId: id,
+            code: nullable(int(-(2 ** 31), 2 ** 31)),
+            signal: nullable(label(32)),
+            lostRun: bool,
+        })(value);
+    }
+    if (type === "subagents_telemetry") {
+        return object({ type: literal("subagents_telemetry"), agentId: id, payload: anyObject })(value);
+    }
+    if (type === "herder_run") {
+        return object({ type: literal("herder_run"), agentId: id, runId: safeId, payload: anyObject })(value);
+    }
+    if (type === "processes_state") {
+        return object({ type: literal("processes_state"), agentId: id, processes: arrayOf(anyObject, 256) })(value);
+    }
+    if (type === "extension_ui_request") {
+        return object({ type: literal("extension_ui_request"), agentId: id, request: pendingAgentUIRequest })(value);
+    }
+    return object({ type: label(128) })(value);
+};
+
+const modelAuthInfoLink = object({ url: httpUrl, "?label": label(256) });
+const modelLoginEventPayload: Check = value => {
+    const type = data(value, "type");
+    if (type === "info") return object({ type: literal("info"), message: str(8 * KiB), "?links": arrayOf(modelAuthInfoLink, 16) })(value);
+    if (type === "auth_url") return object({ type: literal("auth_url"), url: httpUrl, "?instructions": str(8 * KiB) })(value);
+    if (type === "device_code") {
+        return object({
+            type: literal("device_code"),
+            userCode: label(128),
+            verificationUri: httpUrl,
+            "?openBrowserOnConfirm": bool,
+            "?copyCodeOnConfirm": bool,
+            "?intervalSeconds": int(1, 3_600),
+            "?expiresInSeconds": int(1, 86_400),
+        })(value);
+    }
+    if (type === "progress") return object({ type: literal("progress"), message: str(4 * KiB) })(value);
+    if (type === "complete") return object({ type: literal("complete"), providerId: agentIdent, authType: modelAuthType })(value);
+    if (type === "error") return object({ type: literal("error"), "?code": label(64), message: str(4 * KiB) })(value);
+    if (type === "cancelled") return object({ type: literal("cancelled"), "?reason": str(1_024) })(value);
+    return false;
+};
+const modelAuthPromptOption = object({ id: label(128), label: label(256), "?description": str(1_024) });
+const modelLoginPromptSpec: Check = value => {
+    const type = data(value, "type");
+    if (type === "text" || type === "secret" || type === "manual_code") {
+        return object({ type: literal(type), message: str(4 * KiB), "?placeholder": str(512) })(value);
+    }
+    if (type === "select") {
+        return object({ type: literal("select"), message: str(4 * KiB), options: arrayOf(modelAuthPromptOption, 128, 1) })(value);
+    }
+    return false;
+};
+
 const replyError = object({ code: label(64), message: str(4 * KiB), "?current": object({ size: time, mtimeMs: time, "?hash": hex64 }) });
 
 /** Validates node messages; `reply.result` is checked only for being an object, its shape is the request's. */
@@ -807,6 +1521,7 @@ export const parseNodeMessage = parser<NodeMessage>({
     reply: { id: requestId, "?result": anyObject, "?error": replyError },
     welcome: {
         node: id, name: label(64), host: label(255), home: isAbsolutePath, version: label(64), protocolVersion: int(1),
+        "?role": clientRole,
         capabilities: arrayOf(label(64), 64),
         limits: object({ maxRecordBytes: int(1), maxSnapshotBytes: int(1), maxReadBytes: int(1), maxUploadBytes: int(1), maxUploadChunkBytes: int(1) }),
     },
@@ -814,6 +1529,7 @@ export const parseNodeMessage = parser<NodeMessage>({
     "term.created": { terminal: terminalInfo },
     "term.removed": { terminalId, "?replacedBy": terminalId },
     "term.output": { terminalId, seq: int(1), data: str(LIMITS.maxOutputChunkBytes) },
+    "term.input_ack": { terminalId, writerEpoch: int(0), upToInSeq: int(0) },
     "term.snapshot": { terminalId, snapshot },
     "term.resized": { terminalId, cols, rows, owned: bool },
     "term.title": { terminalId, title: str(4 * KiB) },
@@ -828,8 +1544,51 @@ export const parseNodeMessage = parser<NodeMessage>({
     "agent.created": { agent: agentInfo },
     "agent.status": { agent: agentInfo },
     "agent.removed": { agentId: id },
-    "agent.event": { agentId: id, seq: int(1), event: object({ type: label(128) }) },
-}, "type", { reply: message => (message.result === undefined) !== (message.error === undefined) });
+    "agent.event": { agentId: id, "?generation": int(0), "?seq": int(1), event: agentEventPayload },
+    "models.login_event": { loginId: id, event: modelLoginEventPayload },
+    "models.login_prompt": { loginId: id, promptId: requestId, prompt: modelLoginPromptSpec, "?timeoutMs": int(1) },
+    "models.login_prompt_cancel": { loginId: id, promptId: requestId, "?reason": str(1_024) },
+    "browser.frame": {
+        agentId: id,
+        frameSeq: int(1),
+        mimeType: literal("image/jpeg", "image/png", "image/webp"),
+        data: b64Any(1, LIMITS.maxBrowserFrameBytes),
+        width: int(1, 8_192),
+        height: int(1, 8_192),
+        timestamp: time,
+        "?url": str(4 * KiB),
+        "?title": str(1_024),
+    },
+    "browser.lease_state": {
+        agentId: id,
+        mode: controlMode,
+        active: bool,
+        "?holderFingerprint": hex64,
+        "?holderLabel": label(64),
+        "?expiresAt": time,
+        "?reason": str(512),
+    },
+    "rtc.offer": rtcOfferAnswerSpec,
+    "rtc.answer": rtcOfferAnswerSpec,
+    "rtc.ice": rtcIceSpec,
+    "rtc.close": { rtcId: id, "?reason": str(512) },
+    "rtc.state": {
+        rtcId: id,
+        state: literal("opening", "connecting", "connected", "suspended", "closed", "failed"),
+        "?transport": literal("p2p", "relay", "unknown"),
+        "?desktopMode": controlMode,
+        "?leaseActive": bool,
+        "?reason": str(512),
+        "?p2pBytes": int(0),
+        "?turnBytes": int(0),
+    },
+}, "type", {
+    reply: message => (message.result === undefined) !== (message.error === undefined),
+    "agent.event": message => {
+        const eventAgentId = data(message.event, "agentId");
+        return eventAgentId === undefined || eventAgentId === message.agentId;
+    },
+});
 
 export const parseBridgeMessage = parser<BridgeMessage>({
     hello: { role: literal("bridge", "client"), "?paneId": id, "?pid": int(1), version: label(64), protocolVersion: int(1) },
