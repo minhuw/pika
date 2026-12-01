@@ -18,7 +18,7 @@ Standalone control plane, trajectory store, relay, local node daemon, headless a
 | [`apps/web`](apps/web/) | Unified React/Vite web application combining the trajectory Dashboard, Statistics, Relay, Docs, and end-to-end encrypted Deck. |
 | [`apps/desktop`](apps/desktop/) | Hardened Electron desktop shell bundling `apps/web`, native Loopback + PKCE `pko_` pairing, and local `pika-node` supervision. |
 | [`e2e`](e2e/) & [`scripts`](scripts/) | Real-stack end-to-end test suite (`scripts/e2e.sh`) and 1-year HTTP latency benchmark (`scripts/perf.sh`). |
-| [`docs/specs`](docs/specs/) & [`docs/rfcs`](docs/rfcs/) | Protocol & product specs (`SPEC`, `NODE`, `RELAY`, `PERF`, `DESIGN`, `PRODUCT`) and architectural RFCs (`RFC-001`..`RFC-006`, `RFC-501`). |
+| [`docs/specs`](docs/specs/) & [`docs/rfcs`](docs/rfcs/) | Protocol & product specs (`SPEC`, `NODE`, `RELAY`, `PERF`, `DESIGN`, `PRODUCT`) and architectural RFCs (`RFC-001`..`RFC-007`, `RFC-501`). |
 
 ## Quickstart
 
@@ -63,7 +63,7 @@ The `pika` server serves repository documentation publicly at `/docs` under its 
 - [Installation](docs/installation.md), [Configuration](docs/configuration.md), and [Development](docs/development.md)
 - Guides: [Performance](docs/guides/performance.md), [Delegation](docs/guides/delegation.md), and [Code review](docs/guides/code-review.md)
 - Server operations: [pika server README](crates/pika-server/README.md)
-- Architecture RFCs: [RFC-001](docs/rfcs/RFC-001.md) through [RFC-006](docs/rfcs/RFC-006.md) and [RFC-501](docs/rfcs/RFC-501.md)
+- Architecture RFCs: [RFC-001](docs/rfcs/RFC-001.md) through [RFC-007](docs/rfcs/RFC-007.md) and [RFC-501](docs/rfcs/RFC-501.md)
 
 ## Agent Modules
 
