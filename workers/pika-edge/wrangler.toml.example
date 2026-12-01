@@ -1,6 +1,12 @@
+# Example Wrangler configuration for `workers/pika-edge`.
+# For Terraform-managed deployments (`deploy/terraform`), `wrangler.toml` is
+# generated automatically by `scripts/deploy-edge.sh` and gitignored.
+# For manual deployments, copy this file to `wrangler.toml` and adjust values.
+
 name = "pika"
 main = "build/worker/shim.mjs"
 compatibility_date = "2025-09-06"
+workers_dev = true
 
 [build]
 command = "worker-build --release"
@@ -39,5 +45,13 @@ cpu_ms = 300000
 [vars]
 PIKA_BASE_PATH = "/"
 PIKA_SINGLE_USER = "default"
-# Set secrets via `wrangler secret put`:
-# - PIKA_SESSION_SECRET
+PIKA_AUTH_MODE = "password"
+PIKA_COOKIE_SECURE = "auto"
+PIKA_NODES_ENABLED = "true"
+PIKA_NODES_INSECURE = "false"
+PIKA_RELAY_ENABLED = "true"
+PIKA_AGENT_ENABLED = "true"
+PIKA_PUBLIC_ENABLED = "true"
+# Set built-in password auth secret via `wrangler secret put` (never commit secrets):
+# - PIKA_AUTH_PASSWORD_HASH (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
+# - PIKA_AUTH_PASSWORD      (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)

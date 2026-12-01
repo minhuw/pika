@@ -1,0 +1,35 @@
+# Copy to `terraform.tfvars` (gitignored) and fill in your values.
+# Provide CLOUDFLARE_API_TOKEN via environment variable (do not store secrets in tfvars).
+
+account_id = "<32-char-cloudflare-account-id>"
+
+# Optional resource naming and placement
+# worker_name            = "pika"
+# compatibility_date     = "2025-09-06"
+# r2_bucket_name         = "pika-objects"
+# r2_bucket_location     = "wnam" # wnam, enam, weur, eeur, apac, oc
+# create_preview_bucket  = true
+# r2_preview_bucket_name = "pika-objects-preview"
+# queue_name             = "pika-jobs"
+# dlq_name               = "pika-jobs-dlq"
+# queue_max_batch_size   = 1
+# queue_max_retries      = 3
+# worker_cpu_ms          = 300000
+
+# Optional Workers Custom Domain (keep false on initial bootstrap until the first
+# `scripts/deploy-edge.sh` deploy creates the Worker script, then set true and re-apply).
+enable_custom_domain = false
+# custom_domain      = "pika.example.com"
+# zone_id            = "<32-char-cloudflare-zone-id>"
+# workers_dev        = false # Defaults to !enable_custom_domain when null
+
+# Optional runtime [vars] written to workers/pika-edge/wrangler.toml
+# pika_base_path      = "/"
+# pika_single_user    = "default"
+# pika_auth_mode      = "password" # password, proxy, none
+# pika_cookie_secure  = "auto"     # auto, always, never
+# pika_nodes_enabled  = true
+# pika_nodes_insecure = false
+# pika_relay_enabled  = true
+# pika_agent_enabled  = true
+# pika_public_enabled = true

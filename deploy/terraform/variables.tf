@@ -1,0 +1,258 @@
+variable "account_id" {
+  description = "Cloudflare Account ID (32-character hex string) that owns the R2 buckets, Queues, and Worker."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[0-9a-fA-F]{32}$", var.account_id))
+    error_message = "account_id must be a 32-character hexadecimal Cloudflare Account ID."
+  }
+}
+
+variable "worker_name" {
+  description = "Cloudflare Worker script name written to wrangler.toml and referenced by optional custom domain attachment."
+  type        = string
+  default     = "pika"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.worker_name))
+    error_message = "worker_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
+
+variable "compatibility_date" {
+  description = "Cloudflare Workers runtime compatibility_date written to wrangler.toml."
+  type        = string
+  default     = "2025-09-06"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", var.compatibility_date))
+    error_message = "compatibility_date must be formatted as YYYY-MM-DD."
+  }
+}
+
+variable "r2_bucket_name" {
+  description = "Primary Cloudflare R2 bucket name bound as PIKA_OBJECTS."
+  type        = string
+  default     = "pika-objects"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.r2_bucket_name))
+    error_message = "r2_bucket_name must be 3-63 lowercase letters, digits, or hyphens and start/end with an alphanumeric character."
+  }
+}
+
+variable "r2_bucket_location" {
+  description = "Optional Cloudflare R2 location hint (wnam, enam, weur, eeur, apac, oc). Leave null or empty for automatic placement."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.r2_bucket_location == null ? true : (trimspace(var.r2_bucket_location) == "" ? true : contains(["wnam", "enam", "weur", "eeur", "apac", "oc"], lower(trimspace(var.r2_bucket_location))))
+    error_message = "r2_bucket_location must be null, empty, or one of: wnam, enam, weur, eeur, apac, oc."
+  }
+}
+
+variable "create_preview_bucket" {
+  description = "Whether to provision a separate R2 preview bucket for wrangler dev (preview_bucket_name)."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "r2_preview_bucket_name" {
+  description = "Preview Cloudflare R2 bucket name used when create_preview_bucket is true."
+  type        = string
+  default     = "pika-objects-preview"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.r2_preview_bucket_name))
+    error_message = "r2_preview_bucket_name must be 3-63 lowercase letters, digits, or hyphens and start/end with an alphanumeric character."
+  }
+}
+
+variable "queue_name" {
+  description = "Primary Cloudflare Queue name bound as PIKA_JOBS (producer and consumer)."
+  type        = string
+  default     = "pika-jobs"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.queue_name))
+    error_message = "queue_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
+
+variable "dlq_name" {
+  description = "Dead-letter Cloudflare Queue name for failed PIKA_JOBS messages."
+  type        = string
+  default     = "pika-jobs-dlq"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.dlq_name))
+    error_message = "dlq_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
+
+variable "queue_max_batch_size" {
+  description = "Maximum number of messages delivered per PIKA_JOBS queue consumer batch."
+  type        = number
+  default     = 1
+  nullable    = false
+
+  validation {
+    condition     = var.queue_max_batch_size >= 1 && var.queue_max_batch_size <= 100 && floor(var.queue_max_batch_size) == var.queue_max_batch_size
+    error_message = "queue_max_batch_size must be an integer between 1 and 100."
+  }
+}
+
+variable "queue_max_retries" {
+  description = "Maximum delivery retries before routing a failed PIKA_JOBS message to the dead-letter queue."
+  type        = number
+  default     = 3
+  nullable    = false
+
+  validation {
+    condition     = var.queue_max_retries >= 0 && var.queue_max_retries <= 100 && floor(var.queue_max_retries) == var.queue_max_retries
+    error_message = "queue_max_retries must be an integer between 0 and 100."
+  }
+}
+
+variable "worker_cpu_ms" {
+  description = "Cloudflare Worker CPU time limit in milliseconds ([limits] cpu_ms)."
+  type        = number
+  default     = 300000
+  nullable    = false
+
+  validation {
+    condition     = var.worker_cpu_ms >= 10 && var.worker_cpu_ms <= 300000 && floor(var.worker_cpu_ms) == var.worker_cpu_ms
+    error_message = "worker_cpu_ms must be an integer between 10 and 300000."
+  }
+}
+
+variable "enable_custom_domain" {
+  description = "Attach a Workers Custom Domain (cloudflare_workers_custom_domain). Keep false until the first wrangler deploy creates the Worker script, then set true with custom_domain and zone_id."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "custom_domain" {
+  description = "Hostname for the Workers Custom Domain (e.g. pika.example.com). Required when enable_custom_domain is true."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.custom_domain == null ? true : (trimspace(var.custom_domain) == "" ? true : can(regex("^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$", trimspace(var.custom_domain))))
+    error_message = "custom_domain must be a valid DNS hostname without scheme or path (e.g. pika.example.com)."
+  }
+}
+
+variable "zone_id" {
+  description = "Cloudflare Zone ID containing custom_domain. Required when enable_custom_domain is true."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.zone_id == null ? true : (trimspace(var.zone_id) == "" ? true : can(regex("^[0-9a-fA-F]{32}$", trimspace(var.zone_id))))
+    error_message = "zone_id must be a 32-character hexadecimal Cloudflare Zone ID."
+  }
+}
+
+variable "workers_dev" {
+  description = "Controls workers_dev in wrangler.toml. When null (default), resolves to !enable_custom_domain (true for *.workers.dev, false once a custom domain is attached)."
+  type        = bool
+  default     = null
+  nullable    = true
+}
+
+variable "pika_base_path" {
+  description = "PIKA_BASE_PATH Worker var (URL mount prefix, e.g. \"/\" or \"/pika\")."
+  type        = string
+  default     = "/"
+  nullable    = false
+
+  validation {
+    condition     = startswith(var.pika_base_path, "/")
+    error_message = "pika_base_path must start with \"/\"."
+  }
+}
+
+variable "pika_single_user" {
+  description = "PIKA_SINGLE_USER Worker var (default user ID for single-user routing)."
+  type        = string
+  default     = "default"
+  nullable    = false
+
+  validation {
+    condition     = trimspace(var.pika_single_user) != ""
+    error_message = "pika_single_user must be non-empty."
+  }
+}
+
+variable "pika_auth_mode" {
+  description = "PIKA_AUTH_MODE Worker var (\"password\", \"proxy\", or \"none\"). Defaults to \"password\" so deployments fail closed until PIKA_AUTH_PASSWORD_HASH or PIKA_AUTH_PASSWORD is set via wrangler secret put."
+  type        = string
+  default     = "password"
+  nullable    = false
+
+  validation {
+    condition     = contains(["password", "proxy", "none"], var.pika_auth_mode)
+    error_message = "pika_auth_mode must be one of: password, proxy, none."
+  }
+}
+
+variable "pika_cookie_secure" {
+  description = "PIKA_COOKIE_SECURE Worker var (\"auto\", \"always\", or \"never\")."
+  type        = string
+  default     = "auto"
+  nullable    = false
+
+  validation {
+    condition     = contains(["auto", "always", "never"], var.pika_cookie_secure)
+    error_message = "pika_cookie_secure must be one of: auto, always, never."
+  }
+}
+
+variable "pika_nodes_enabled" {
+  description = "PIKA_NODES_ENABLED Worker var (enable encrypted pika-node workspace channels)."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "pika_nodes_insecure" {
+  description = "PIKA_NODES_INSECURE Worker var (allow insecure node transport; keep false in production)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "pika_relay_enabled" {
+  description = "PIKA_RELAY_ENABLED Worker var (enable two-device relay)."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "pika_agent_enabled" {
+  description = "PIKA_AGENT_ENABLED Worker var (enable managed agent RPC endpoints)."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "pika_public_enabled" {
+  description = "PIKA_PUBLIC_ENABLED Worker var (enable public shared trajectory routes)."
+  type        = bool
+  default     = true
+  nullable    = false
+}

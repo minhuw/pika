@@ -16,6 +16,24 @@ packages/pika-node/.node-path.tmp
 # Local runtime / test scratch
 .pi/
 
+# Terraform & Cloudflare Edge
+.terraform/
+*.tfstate*
+*.tflock
+*.tfplan
+crash.log
+crash.*.log
+deploy/terraform/backend.hcl
+*.tfvars
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+workers/pika-edge/wrangler.toml
+workers/pika-edge/build/
+workers/pika-edge/.wrangler/
+
 # OS / Editor
 .DS_Store
 *.swp
