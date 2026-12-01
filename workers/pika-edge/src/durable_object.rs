@@ -1,4 +1,4 @@
-pub use pika_app::maintenance::*;
+pub use pika_backend::maintenance::*;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_do {
@@ -238,6 +238,7 @@ mod wasm_do {
                 body,
                 url_scheme: url.scheme().to_owned(),
                 explicit_user_mount: explicit_mount,
+                peer_ip: None,
             };
 
             let bucket = self.env.bucket("PIKA_OBJECTS")?;

@@ -1,11 +1,20 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use pika_core::catalog::{self, SETTING_PRICE_GEN, chunk_params, placeholders};
+use pika_core::catalog::{
+    self, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ, SETTING_PRICE_GEN,
+    SETTING_TOMBSTONE_GEN, chunk_params, placeholders,
+};
+use pika_core::fold::{
+    FoldState, extract_line, fold_herder_lines, fold_session_lines, refresh_hidden_and_dream,
+    rehydrate_line_facts_for_pdx,
+};
 use pika_core::gc::{GcStats, sweep_gc};
+use pika_core::pdx::PdxStreamKind;
 use pika_core::pricing::PriceTable;
-use pika_core::reprice::{RepriceChunkResult, reprice_chunk};
+use pika_core::read_pin::{ReadScope, acquire_read_pin, read_pinned_lines};
+use pika_core::reprice::{RepriceChunkResult, reprice_chunk, reprice_session};
 use pika_core::seal::{SealOutcome, seal_stream};
-use pika_core::search_index::ops::flush_search_hot;
+use pika_core::search_index::ops::{flush_search_hot, sweep_search_tombstones};
 use pika_core::traits::{
     Clock, IdGen, Meta, MetaTx, Objects, SqlVal, ZstdCodec, assert_bind_limit,
 };
@@ -634,4 +643,225 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
         alert_over_22h,
         next_alarm_ms,
     })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReindexStats {
+    pub streams: u64,
+    pub lines: u64,
+}
+
+/// Rebuilds every derived, rollup, and search index table for `uid` from its sealed
+/// `.pjl`/`.pdx` segments + `tail_chunks` without touching non-derived tables.
+#[allow(clippy::too_many_arguments)]
+pub async fn reindex_user<M: Meta, O: Objects>(
+    cfg: &EngineConfig,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    prices: &PriceTable,
+    uid: &str,
+) -> anyhow::Result<ReindexStats> {
+    validate_uid(uid).map_err(|e| anyhow::anyhow!("invalid uid {uid:?}: {e}"))?;
+
+    let streams: Vec<(i64, String, String, String, Option<String>)> = meta.read(|r| {
+        let rows = r.query(
+            "SELECT id, key, kind, device, meta FROM streams ORDER BY id ASC",
+            &[],
+        )?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.get_i64(0)?,
+                    row.get_str(1)?.to_owned(),
+                    row.get_str(2)?.to_owned(),
+                    row.get_str(3)?.to_owned(),
+                    row.get_opt_str(4)?.map(str::to_owned),
+                ))
+            })
+            .collect()
+    })?;
+
+    struct StreamSnapshot {
+        id: i64,
+        key: String,
+        kind: String,
+        device: String,
+        meta_json: Option<String>,
+        lines: Vec<String>,
+    }
+
+    let mut stream_lines: Vec<StreamSnapshot> = Vec::with_capacity(streams.len());
+    let mut stats = ReindexStats::default();
+    for (id, key, kind, device, meta_json) in streams {
+        let now = clock.now_ms();
+        let pin = meta.read(|r| Ok(acquire_read_pin(r, cfg, &key, ReadScope::Owner, now)?))?;
+        let lines = read_pinned_lines(
+            &pin,
+            meta,
+            objs,
+            codec,
+            clock,
+            0,
+            pin.snapshot_end_off,
+        )
+        .await?;
+        let mut raw_lines = Vec::with_capacity(lines.len());
+        for line in lines {
+            raw_lines.push(String::from_utf8(line.bytes)?);
+        }
+        stats.streams += 1;
+        stats.lines += raw_lines.len() as u64;
+        stream_lines.push(StreamSnapshot {
+            id,
+            key,
+            kind,
+            device,
+            meta_json,
+            lines: raw_lines,
+        });
+    }
+
+    let now = clock.now_ms();
+    let gen_bytes = id_gen.random_u128().to_le_bytes()[..8].to_vec();
+
+    meta.tx(|tx| {
+        let seg_rows = tx.query("SELECT id FROM index_segments", &[])?;
+        let delete_after = now + cfg.grace_delete_ms;
+        for row in seg_rows {
+            let seg_id = row.get_str(0)?;
+            let (pix, ppos, pdc) = pika_core::index_triplet_keys(uid, seg_id);
+            for k in [pix, ppos, pdc] {
+                catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
+            }
+        }
+
+        for table in [
+            "session_models",
+            "session_assistant_ids",
+            "stream_tool_calls",
+            "session_priced_calls",
+            "session_links",
+            "session_hidden",
+            "session_dream",
+            "sessions",
+            "herder_steps",
+            "herder_runs",
+            "session_day",
+            "session_activity_day",
+            "tool_day",
+            "session_commands",
+            "search_hot",
+            "index_segments",
+            "index_dead_upto",
+            "index_dead_doc",
+            "flush_leases",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), &[])?;
+        }
+        catalog::set_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ, 0)?;
+        catalog::set_u64_setting(tx, SETTING_TOMBSTONE_GEN, 0)?;
+        catalog::bump_catalog_rev(tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            &[
+                SqlVal::Text(SETTING_DERIVED_GENERATION.to_owned()),
+                SqlVal::Blob(gen_bytes.clone()),
+            ],
+        )?;
+
+        let mut hidden_root_ids: HashSet<String> = HashSet::new();
+        for row in tx.query("SELECT id FROM hidden_sessions", &[])? {
+            hidden_root_ids.insert(row.get_str(0)?.to_owned());
+        }
+
+        for StreamSnapshot {
+            id: stream_id,
+            key,
+            kind: kind_str,
+            device,
+            meta_json,
+            lines,
+        } in &stream_lines
+        {
+            let (kind, prefix) = match kind_str.as_str() {
+                "session" => (PdxStreamKind::Session, "session:"),
+                "herder-journal" => (PdxStreamKind::HerderJournal, "herder:"),
+                other => anyhow::bail!("unknown stream kind {other} on {key}"),
+            };
+            let name = key.strip_prefix(prefix).unwrap_or(key).to_owned();
+            let mut extracted = Vec::with_capacity(lines.len());
+            let mut off = 0u64;
+            for (seq, raw) in lines.iter().enumerate() {
+                let mut ex = extract_line(kind, seq as u32, off, raw, cfg);
+                rehydrate_line_facts_for_pdx(kind, raw, &mut ex.facts, cfg);
+                off += (raw.len() + 1) as u64;
+                extracted.push(ex);
+            }
+            let refs: Vec<&_> = extracted.iter().collect();
+            let mut fold = match kind {
+                PdxStreamKind::Session => {
+                    let mut fold = FoldState::new_session(name.clone(), device.clone());
+                    if let FoldState::Session(ref mut sf) = fold {
+                        fold_session_lines(
+                            tx,
+                            codec,
+                            *stream_id,
+                            meta_json.as_deref(),
+                            sf,
+                            &refs,
+                            now,
+                        )?;
+                    }
+                    fold
+                }
+                PdxStreamKind::HerderJournal => {
+                    let mut fold = FoldState::new_herder(name.clone(), device.clone());
+                    if let FoldState::Herder(ref mut hf) = fold {
+                        fold_herder_lines(tx, *stream_id, meta_json.as_deref(), hf, &refs)?;
+                    }
+                    fold
+                }
+            };
+            if let FoldState::Session(_) = &fold {
+                let sid_u32 = u32::try_from(*stream_id)?;
+                reprice_session(tx, codec, prices, sid_u32)?;
+            }
+            let fold_bytes = fold.encode_bounded()?;
+            tx.execute(
+                "UPDATE streams SET fold = ?2 WHERE id = ?1",
+                &[SqlVal::Int(*stream_id), SqlVal::Blob(fold_bytes)],
+            )?;
+        }
+
+        let all_session_ids: Vec<String> = tx
+            .query("SELECT id FROM sessions ORDER BY sid ASC", &[])?
+            .into_iter()
+            .map(|r| Ok(r.get_str(0)?.to_owned()))
+            .collect::<anyhow::Result<_>>()?;
+        for sid_str in all_session_ids {
+            if hidden_root_ids.contains(&sid_str) {
+                refresh_hidden_and_dream(tx, &sid_str, now)?;
+            } else {
+                let is_dream = tx
+                    .query_opt(
+                        "SELECT 1 FROM session_links l JOIN sessions s USING (sid) WHERE s.id = ?1 AND l.agent_type = 'memory-dream'",
+                        &[SqlVal::Text(sid_str.clone())],
+                    )?
+                    .is_some();
+                if is_dream {
+                    refresh_hidden_and_dream(tx, &sid_str, now)?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    let _ = flush_search_hot(cfg, meta, objs, codec, clock, id_gen, uid, true).await?;
+    let _ = sweep_search_tombstones(cfg, meta, objs, codec, clock, id_gen, uid).await?;
+    let _ = sweep_gc(cfg, meta, objs, clock, 1000).await?;
+
+    Ok(stats)
 }

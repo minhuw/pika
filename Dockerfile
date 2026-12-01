@@ -30,7 +30,7 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/pika-core/ crates/pika-core/
-COPY crates/pika-app/ crates/pika-app/
+COPY crates/pika-backend/ crates/pika-backend/
 COPY crates/pika-server/ crates/pika-server/
 COPY docs/specs/project-names.json docs/specs/project-names.json
 # Release builds embed apps/web/dist, including the public documentation.

@@ -47,7 +47,7 @@ impl LocalObjects {
     }
 
     fn next_ulid() -> String {
-        let now_ms = crate::util::now_ms();
+        let now_ms = pika_core::traits::Clock::now_ms(&crate::runtime::SystemClock);
         UlidIdGen.next_ulid(now_ms)
     }
 }
@@ -360,25 +360,24 @@ fn collect_keys(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<String>) ->
         let entry = entry?;
         let path = entry.path();
         let ft = entry.file_type()?;
-        if dir == root {
-            if let Some(name) = entry.file_name().to_str() {
-                if name == TMP_DIR || name == MULTIPART_DIR {
-                    continue;
-                }
-            }
+        if dir == root
+            && let Some(name) = entry.file_name().to_str()
+            && (name == TMP_DIR || name == MULTIPART_DIR)
+        {
+            continue;
         }
         if ft.is_dir() {
             collect_keys(root, &path, prefix, out)?;
-        } else if ft.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let key = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if key.starts_with(prefix) {
-                    out.push(key);
-                }
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let key = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if key.starts_with(prefix) {
+                out.push(key);
             }
         }
     }

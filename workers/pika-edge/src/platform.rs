@@ -1,4 +1,4 @@
-pub use pika_app::platform::*;
+pub use pika_backend::platform::*;
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, Debug, Default)]
@@ -14,4 +14,4 @@ impl pika_core::traits::Clock for WasmClock {
 #[cfg(target_arch = "wasm32")]
 pub type PlatformClock = WasmClock;
 #[cfg(not(target_arch = "wasm32"))]
-pub type PlatformClock = pika_app::platform::SystemClock;
+pub type PlatformClock = pika_backend::platform::SystemClock;

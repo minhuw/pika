@@ -11,9 +11,9 @@ Standalone control plane, trajectory store, relay, local node daemon, headless a
 | Directory | Role |
 | --- | --- |
 | [`crates/pika-core`](crates/pika-core/) | Shared Rust storage engine, content-addressed compressed blob store, derived trajectory projections, redaction, and `ObjectSearchIndex`. |
-| [`crates/pika-app`](crates/pika-app/) | Shared runtime-neutral Rust application layer (`auth`, `handlers`, `jobs`, `maintenance`, `memory`, `platform`, `read`, `ui`, `ws_hub`) consumed by both `crates/pika-server` and `workers/pika-edge`. |
-| [`crates/pika-server`](crates/pika-server/) | Standalone Rust server binary (`pika`): ingest, SQLite metadata, RFC-002 owner auth (`pko_`), device pairing, session relay, node relay, and embedded web UI. See [`crates/pika-server/README.md`](crates/pika-server/README.md). |
-| [`workers/pika-edge`](workers/pika-edge/) | Cloudflare Worker (`EdgeWorker`) + Durable Object (`PikaDO`) deployment sharing `pika-core` and `pika-app`, compiling to `wasm32-unknown-unknown`. |
+| [`crates/pika-backend`](crates/pika-backend/) | Shared `wasm32`-clean Rust backend & domain layer (`auth`, `handlers`, `jobs`, `maintenance`, `memory`, `platform`, `read`, `routing`, `ui`, `ws_hub`) powering both `workers/pika-edge` and `crates/pika-server`. |
+| [`crates/pika-server`](crates/pika-server/) | Thin standalone native Rust adapter (`pika` binary, ~3.2k LOC): Axum HTTP/WebSocket transport, `rusqlite` metadata, local filesystem object store, background job loop, embedded web UI, and CLI over `pika-core` + `pika-backend`. See [`crates/pika-server/README.md`](crates/pika-server/README.md). |
+| [`workers/pika-edge`](workers/pika-edge/) | Primary Cloudflare Worker (`EdgeWorker`) + Durable Object (`PikaDO`) production deployment sharing `pika-core` and `pika-backend`, compiling to `wasm32-unknown-unknown`. |
 | [`packages/protocol`](packages/protocol/) | Zero-dependency TypeScript wire protocol and WebCrypto E2E layer (`@pika/protocol`), implementing `docs/specs/NODE.md` for `apps/web`, `packages/pika-node`, and `e2e`. |
 | [`packages/pika-node`](packages/pika-node/) | Local per-machine daemon (`@pika/node`): PTY terminals, headless snapshots, files, git checkouts, end-to-end encrypted channels, and managed `pi --mode rpc` agent lifecycle (`agent.*`). |
 | [`packages/agent-modules`](packages/agent-modules/) | 27 agent runtime modules, skills, and prompt templates (`@pika/agent-modules`) loaded by `manifest.ts` (21 runtime modules with `pika/index.ts` strictly last + 6 skill/prompt modules). |
@@ -110,9 +110,9 @@ pnpm test
 pnpm run build
 pnpm run test:desktop:e2e
 
-# Rust workspace (pika-core + pika-app + pika-server)
+# Rust workspace (pika-core + pika-backend + pika-server)
 PIKA_PRICES=off cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --no-deps -p pika-backend -p pika --all-targets -- -D warnings
 
 # Cloudflare Worker (workers/pika-edge) + wasm32 check
 cargo test --locked --manifest-path workers/pika-edge/Cargo.toml

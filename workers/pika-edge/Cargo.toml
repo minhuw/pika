@@ -17,7 +17,7 @@ flate2 = "1.1.10"
 futures-util = "0.3.34"
 hex = "0.4.3"
 http = "1.5.0"
-pika-app = { path = "../../crates/pika-app" }
+pika-backend = { path = "../../crates/pika-backend" }
 pika-core = { path = "../../crates/pika-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }

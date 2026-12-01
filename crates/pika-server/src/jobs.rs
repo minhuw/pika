@@ -1,105 +1,34 @@
-//! Background job runner: sealing, hot-index flushing, compaction/tombstone sweeps,
-//! resumable repricing, and garbage collection.
+//! Thin background job scheduler delegating directly to `pika_backend::{jobs, maintenance, ws_hub}`.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use pika_core::catalog::{self, SETTING_FLUSHED_HOT_SEQ, SETTING_PRICE_GEN};
-use pika_core::gc::sweep_gc;
-use pika_core::pricing::PriceTable;
-use pika_core::reprice::reprice_chunk;
-use pika_core::seal::{SealOutcome, seal_stream};
-use pika_core::search_index::ops::{flush_search_hot, sweep_search_tombstones};
-use pika_core::traits::{Meta, SqlVal};
-use pika_core::{EngineConfig, DEFAULT_UID};
-use tokio::sync::{Notify, Semaphore, watch};
+use pika_backend::handlers::DispatchEffects;
+use pika_backend::jobs::{JobMessage, run_job};
+use pika_backend::maintenance::{job_outcome_needs_followup_alarm, run_alarm_tick};
+use pika_backend::ws_hub::on_alarm_ws_with_intervals;
+use pika_core::catalog::{self, SETTING_PRICE_GEN};
+use pika_core::traits::{Clock, Meta, SqlVal};
+use pika_core::EngineConfig;
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use super::objects::LocalObjects;
-use super::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
-use super::users::{UserHandle, UserRegistry};
+use crate::config::ServerConfig;
+use crate::objects::LocalObjects;
+use crate::pricing::PriceState;
+use crate::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
+use crate::users::{UserHandle, UserRegistry};
 
-const JOB_CONCURRENCY: usize = 8;
-const GC_BATCH_LIMIT: usize = 256;
-const PERIODIC_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
-pub(crate) const SETTING_PRICE_SIG: &str = "price_table_sig";
+const SETTING_PRICE_SIG: &str = "price_table_sig";
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum JobKey {
-    SealStream { uid: String, stream_id: i64 },
-    FlushSearchHot { uid: String },
-    SweepSearchIndex { uid: String },
-    RepriceUser { uid: String },
-    SweepGc { uid: String },
-}
-
-#[derive(Default)]
-struct JobFlags {
-    queued: bool,
-    running: bool,
-    rerun: bool,
-    force_flush: bool,
-}
-
-struct QueueState {
-    shutting_down: bool,
-    queued: VecDeque<JobKey>,
-    flags: HashMap<JobKey, JobFlags>,
-}
-
-/// Shared active price table and deterministic signature for resumable `reprice_chunk`.
-pub struct PriceState {
-    inner: RwLock<PriceSnapshot>,
-}
-
-#[derive(Clone)]
-pub struct PriceSnapshot {
-    pub table: Arc<PriceTable>,
-    pub signature: Vec<u8>,
-}
-
-impl PriceState {
-    pub fn new(table: PriceTable) -> Self {
-        let signature = compute_price_signature(&table);
-        Self {
-            inner: RwLock::new(PriceSnapshot {
-                table: Arc::new(table),
-                signature,
-            }),
-        }
-    }
-
-    pub fn snapshot(&self) -> PriceSnapshot {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub fn set(&self, table: PriceTable) {
-        let signature = compute_price_signature(&table);
-        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = PriceSnapshot {
-            table: Arc::new(table),
-            signature,
-        };
-    }
-}
-
-pub(crate) fn compute_price_signature(table: &PriceTable) -> Vec<u8> {
-    if table.is_empty() {
-        return b"off".to_vec();
-    }
-    let mut entries: Vec<_> = table.iter().collect();
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let json = serde_json::to_vec(&entries).unwrap_or_default();
-    crate::util::sha256_hex(&json).into_bytes()
-}
-
-/// Ensures `uid`'s `settings.price_gen` matches the active `PriceState` signature and returns the
-/// `(target_price_gen, needs_reprice)` pair.
+/// Ensures `uid`'s `settings.price_gen` matches the active `PriceState` signature and returns
+/// `(target_price_gen, needs_reprice)`.
 pub fn sync_user_price_gen(handle: &UserHandle, prices: &PriceState) -> Result<(u64, bool)> {
     let snap = prices.snapshot();
-    let uid = handle.uid.as_str();
-    let res = handle.meta.tx(|tx| {
+    handle.meta.tx(|tx| {
         let cur_gen = catalog::get_u64_setting(tx, SETTING_PRICE_GEN)?.unwrap_or(0);
         let cur_sig = tx
             .query_opt(
@@ -133,11 +62,7 @@ pub fn sync_user_price_gen(handle: &UserHandle, prices: &PriceState) -> Result<(
             false
         };
         Ok((target_gen, pending))
-    });
-    if let Err(ref e) = res {
-        tracing::warn!("sync_user_price_gen({uid}): {e:#}");
-    }
-    res
+    })
 }
 
 #[derive(Clone)]
@@ -146,414 +71,258 @@ pub struct JobScheduler {
 }
 
 struct SchedulerInner {
-    cfg: EngineConfig,
+    config: Arc<ServerConfig>,
+    engine_cfg: EngineConfig,
     users: Arc<UserRegistry>,
     objects: LocalObjects,
-    core_pool: CorePool,
+    job_pool: CorePool,
     prices: Arc<PriceState>,
-    state: Mutex<QueueState>,
-    wake: Notify,
-    permits: Arc<Semaphore>,
+    tx: mpsc::UnboundedSender<JobMessage>,
+    alarm_wake: Notify,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl JobScheduler {
     pub fn start(
-        cfg: EngineConfig,
+        config: Arc<ServerConfig>,
+        engine_cfg: EngineConfig,
         users: Arc<UserRegistry>,
         objects: LocalObjects,
-        core_pool: CorePool,
+        job_pool: CorePool,
         prices: Arc<PriceState>,
     ) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inner = Arc::new(SchedulerInner {
-            cfg,
+            config,
+            engine_cfg,
             users,
             objects,
-            core_pool,
+            job_pool,
             prices,
-            state: Mutex::new(QueueState {
-                shutting_down: false,
-                queued: VecDeque::new(),
-                flags: HashMap::new(),
-            }),
-            wake: Notify::new(),
-            permits: Arc::new(Semaphore::new(JOB_CONCURRENCY)),
+            tx,
+            alarm_wake: Notify::new(),
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
         });
-        let scheduler = Self {
-            inner: Arc::clone(&inner),
-        };
 
-        let dispatch_sched = scheduler.clone();
-        let mut dispatch_shutdown = shutdown_rx.clone();
-        let dispatch_handle = tokio::spawn(async move {
-            dispatch_loop(dispatch_sched, &mut dispatch_shutdown).await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let tasks = vec![
+                handle.spawn(run_job_loop(Arc::clone(&inner), rx, shutdown_rx.clone())),
+                handle.spawn(run_ws_tick_loop(Arc::clone(&inner), shutdown_rx.clone())),
+                handle.spawn(run_maintenance_loop(Arc::clone(&inner), shutdown_rx)),
+            ];
+            *inner.tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
+        }
 
-        let sweep_sched = scheduler.clone();
-        let mut sweep_shutdown = shutdown_rx;
-        let sweep_handle = tokio::spawn(async move {
-            periodic_sweep_loop(sweep_sched, &mut sweep_shutdown).await;
-        });
-
-        inner
-            .tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend([dispatch_handle, sweep_handle]);
-
-        scheduler
+        Self { inner }
     }
 
-    /// Enqueues `key` with deduplication and rerun-on-in-flight coalescing.
-    pub fn enqueue(&self, key: JobKey) {
-        self.enqueue_with_force(key, false);
+    pub fn enqueue(&self, msg: JobMessage) {
+        let _ = self.inner.tx.send(msg);
     }
 
-    pub fn enqueue_flush(&self, uid: &str, force_all: bool) {
-        self.enqueue_with_force(
-            JobKey::FlushSearchHot {
-                uid: uid.to_owned(),
-            },
-            force_all,
-        );
-    }
-
-    pub fn enqueue_with_force(&self, key: JobKey, force_flush: bool) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.shutting_down {
-            return;
-        }
-        let flags = st.flags.entry(key.clone()).or_default();
-        flags.force_flush |= force_flush;
-        if flags.running {
-            flags.rerun = true;
-            return;
-        }
-        if !flags.queued {
-            flags.queued = true;
-            st.queued.push_back(key);
-            drop(st);
-            self.inner.wake.notify_one();
-        }
-    }
-
-    /// Enqueues `key` after `delay` unless shutdown happens first.
-    pub fn enqueue_after(&self, key: JobKey, delay: Duration) {
-        if delay.is_zero() {
-            self.enqueue(key);
-            return;
-        }
-        let sched = self.clone();
-        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => sched.enqueue(key),
-                _ = shutdown_rx.changed() => {}
-            }
-        });
-    }
-
-    /// Syncs `price_gen` across known on-disk and loaded users and schedules `RepriceUser` where needed.
-    pub fn schedule_reprice_all(&self) {
-        let mut uids = self.inner.users.known_uids().unwrap_or_default();
-        for h in self.inner.users.loaded_handles() {
-            if !uids.contains(&h.uid) {
-                uids.push(h.uid.clone());
-            }
-        }
-        if uids.is_empty() {
-            uids.push(DEFAULT_UID.to_owned());
-        }
-        for uid in uids {
-            if let Ok(handle) = self.inner.users.get_or_open(&uid)
-                && let Ok((_, true)) = sync_user_price_gen(&handle, &self.inner.prices)
+    /// Dispatches jobs and alarm hints emitted by `pika_backend::handlers::handle_http_request`.
+    pub fn enqueue_effects(&self, effects: DispatchEffects) {
+        for (msg, delay_secs) in effects.queued_jobs {
+            if let Some(secs) = delay_secs.filter(|s| *s > 0)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                self.enqueue(JobKey::RepriceUser { uid });
+                let tx = self.inner.tx.clone();
+                handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                    let _ = tx.send(msg);
+                });
+            } else {
+                self.enqueue(msg);
             }
+        }
+        if effects.schedule_alarm_ms.is_some() {
+            self.inner.alarm_wake.notify_one();
         }
     }
 
-    /// Stops accepting new jobs, waits for active jobs (up to 10 s), and stops background loops.
-    pub async fn shutdown(&self) {
-        {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.shutting_down = true;
-            st.queued.clear();
-        }
-        let _ = self.inner.shutdown_tx.send(true);
-        self.inner.wake.notify_waiters();
+    /// Syncs `price_gen` across known user DBs and queues `RepriceChunk` where needed.
+    pub fn schedule_reprice_all(&self) {
+        let inner = Arc::clone(&self.inner);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn_blocking(move || {
+            let Ok(uids) = inner.users.known_uids() else {
+                return;
+            };
+            for uid in uids {
+                let Ok(user) = inner.users.get_or_open(&uid) else {
+                    continue;
+                };
+                if let Ok((target_price_gen, true)) = sync_user_price_gen(&user, &inner.prices) {
+                    let _ = inner.tx.send(JobMessage::RepriceChunk {
+                        uid,
+                        target_price_gen,
+                    });
+                }
+            }
+        });
+    }
 
-        let tasks: Vec<JoinHandle<()>> = {
+    pub async fn shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+        self.inner.alarm_wake.notify_waiters();
+        let handles: Vec<JoinHandle<()>> = {
             let mut guard = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        for task in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        for h in handles {
+            h.abort();
+            let _ = h.await;
         }
-        // Wait for active job permits to drain cleanly.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.inner.permits.acquire_many(JOB_CONCURRENCY as u32),
-        )
+    }
+}
+
+async fn run_job_loop(
+    inner: Arc<SchedulerInner>,
+    mut rx: mpsc::UnboundedReceiver<JobMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let msg = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            maybe = rx.recv() => match maybe {
+                Some(m) => m,
+                None => break,
+            }
+        };
+        let Ok(user) = inner.users.get_or_open_async(msg.uid()).await else {
+            continue;
+        };
+        let cfg = inner.engine_cfg.clone();
+        let objs = inner.objects.clone();
+        let prices = inner.prices.snapshot().table;
+        let msg_for_run = msg.clone();
+        let res = inner
+            .job_pool
+            .run(move || async move {
+                run_job(
+                    &cfg,
+                    user.meta.as_ref(),
+                    &objs,
+                    &RealZstd,
+                    &SystemClock,
+                    &UlidIdGen,
+                    &user.sems,
+                    prices.as_ref(),
+                    &msg_for_run,
+                )
+                .await
+            })
+            .await;
+
+        match res {
+            Ok(Ok(outcome)) => {
+                if job_outcome_needs_followup_alarm(&outcome) {
+                    let _ = inner.tx.send(msg);
+                }
+            }
+            Ok(Err(e)) => tracing::debug!("background job {msg:?} failed: {e}"),
+            Err(e) => tracing::debug!("background job pool error: {e:#}"),
+        }
+    }
+}
+
+async fn run_ws_tick_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Receiver<bool>) {
+    let tick_dur = inner
+        .config
+        .nodes
+        .revalidate
+        .min(inner.config.relay.heartbeat)
+        .clamp(Duration::from_millis(50), Duration::from_secs(2));
+    let heartbeat_ms = i64::try_from(inner.config.relay.heartbeat.as_millis()).unwrap_or(20_000);
+    let dead_after_ms = i64::try_from(inner.config.relay.dead_after.as_millis()).unwrap_or(45_000);
+
+    let mut interval = tokio::time::interval(tick_dur);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = interval.tick() => {}
+        }
+        let active: Vec<Arc<UserHandle>> = inner
+            .users
+            .loaded_handles()
+            .into_iter()
+            .filter(|h| h.ws.has_conns())
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let now_ms = SystemClock.now_ms();
+        let _ = tokio::task::spawn_blocking(move || {
+            for user in active {
+                let _ = on_alarm_ws_with_intervals(
+                    user.meta.as_ref(),
+                    user.ws.as_ref(),
+                    now_ms,
+                    heartbeat_ms,
+                    dead_after_ms,
+                );
+            }
+        })
         .await;
     }
 }
 
-async fn dispatch_loop(sched: JobScheduler, shutdown_rx: &mut watch::Receiver<bool>) {
+async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Receiver<bool>) {
     loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = inner.alarm_wake.notified() => {
+                // Coalesce bursty wakeups briefly before running a tick.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}
+        }
         if *shutdown_rx.borrow() {
             break;
         }
-        let popped = {
-            let mut st = sched.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.shutting_down {
-                break;
-            }
-            if let Some(key) = st.queued.pop_front() {
-                let flags = st.flags.entry(key.clone()).or_default();
-                flags.queued = false;
-                flags.running = true;
-                let force_flush = std::mem::take(&mut flags.force_flush);
-                Some((key, force_flush))
-            } else {
-                None
-            }
-        };
-
-        let Some((key, force_flush)) = popped else {
-            tokio::select! {
-                _ = sched.inner.wake.notified() => continue,
-                _ = shutdown_rx.changed() => break,
-            }
-        };
-
-        let permit = tokio::select! {
-            res = Arc::clone(&sched.inner.permits).acquire_owned() => match res {
-                Ok(p) => p,
-                Err(_) => break,
-            },
-            _ = shutdown_rx.changed() => {
-                let mut st = sched.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.flags.remove(&key);
-                break;
-            }
-        };
-
-        let job_sched = sched.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let mut should_rerun = run_job(&job_sched, &key, force_flush).await;
-
-            let mut st = job_sched.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.shutting_down {
-                st.flags.remove(&key);
-                return;
-            }
-            if let Some(flags) = st.flags.get_mut(&key) {
-                should_rerun |= flags.rerun;
-                flags.running = false;
-                flags.rerun = false;
-                if should_rerun {
-                    flags.queued = true;
-                    st.queued.push_back(key);
-                    drop(st);
-                    job_sched.inner.wake.notify_one();
-                } else {
-                    st.flags.remove(&key);
-                }
-            }
-        });
-    }
-}
-
-async fn periodic_sweep_loop(sched: JobScheduler, shutdown_rx: &mut watch::Receiver<bool>) {
-    let mut ticker = tokio::time::interval(PERIODIC_SWEEP_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker.tick().await;
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                let handles = sched.inner.users.loaded_handles();
-                for handle in handles {
-                    sched.enqueue(JobKey::SweepGc { uid: handle.uid.clone() });
-                    sched.enqueue(JobKey::SweepSearchIndex { uid: handle.uid.clone() });
-                }
-            }
-            _ = shutdown_rx.changed() => break,
+        let mut uids: HashSet<String> = inner
+            .users
+            .loaded_handles()
+            .into_iter()
+            .map(|h| h.uid.clone())
+            .collect();
+        if let Ok(disk_uids) = inner.users.known_uids() {
+            uids.extend(disk_uids);
         }
-    }
-}
-
-async fn run_job(sched: &JobScheduler, key: &JobKey, force_flush: bool) -> bool {
-    let cfg = sched.inner.cfg.clone();
-    let objs = sched.inner.objects.clone();
-    let pool = sched.inner.core_pool.clone();
-    let users = Arc::clone(&sched.inner.users);
-
-    match key {
-        JobKey::SealStream { uid, stream_id } => {
-            let Ok(handle) = users.get_or_open_async(uid).await else {
-                return false;
+        for uid in uids {
+            let Ok(user) = inner.users.get_or_open_async(&uid).await else {
+                continue;
             };
-            let meta = Arc::clone(&handle.meta);
-            let uid_owned = uid.clone();
-            let sid = *stream_id;
-            let res = pool
+            let cfg = inner.engine_cfg.clone();
+            let objs = inner.objects.clone();
+            let prices = inner.prices.snapshot().table;
+            let uid_c = uid.clone();
+            let res = inner
+                .job_pool
                 .run(move || async move {
-                    seal_stream(
+                    run_alarm_tick(
                         &cfg,
-                        &uid_owned,
-                        sid,
-                        meta.as_ref(),
+                        user.meta.as_ref(),
                         &objs,
                         &RealZstd,
                         &SystemClock,
                         &UlidIdGen,
-                    )
-                    .await
-                })
-                .await;
-            match res {
-                Ok(Ok(SealOutcome::RetryConcurrent)) => true,
-                Ok(Ok(_)) => false,
-                Ok(Err(e)) => {
-                    tracing::warn!("seal_stream(uid={uid}, stream={sid}) failed: {e}");
-                    false
-                }
-                Err(e) => {
-                    tracing::warn!("seal_stream pool error: {e:#}");
-                    false
-                }
-            }
-        }
-        JobKey::FlushSearchHot { uid } => {
-            let Ok(handle) = users.get_or_open_async(uid).await else {
-                return false;
-            };
-            let meta = Arc::clone(&handle.meta);
-            let meta_check = Arc::clone(&handle.meta);
-            let uid_owned = uid.clone();
-            let flush_hot_bytes = cfg.flush_hot_bytes;
-            let res = pool
-                .run(move || async move {
-                    flush_search_hot(
-                        &cfg,
-                        meta.as_ref(),
-                        &objs,
-                        &RealZstd,
-                        &SystemClock,
-                        &UlidIdGen,
-                        &uid_owned,
-                        force_flush,
-                    )
-                    .await
-                })
-                .await;
-            match res {
-                Ok(Ok(Some(_seg))) => {
-                    sched.enqueue(JobKey::SweepSearchIndex { uid: uid.clone() });
-                    let more = meta_check
-                        .read(|r| {
-                            let flushed = i64::try_from(
-                                catalog::get_u64_setting(r, SETTING_FLUSHED_HOT_SEQ)?.unwrap_or(0),
-                            )?;
-                            let row = r.query_opt(
-                                "SELECT COALESCE(SUM(LENGTH(text)), 0) FROM search_hot WHERE hot_seq > ?1",
-                                &[SqlVal::Int(flushed)],
-                            )?;
-                            let pending_bytes = row.map_or(0, |r| r.get_i64(0).unwrap_or(0));
-                            Ok(if force_flush {
-                                pending_bytes > 0
-                            } else {
-                                pending_bytes as usize >= flush_hot_bytes
-                            })
-                        })
-                        .unwrap_or(false);
-                    more
-                }
-                Ok(Ok(None)) => false,
-                Ok(Err(e)) => {
-                    tracing::warn!("flush_search_hot(uid={uid}) failed: {e}");
-                    false
-                }
-                Err(e) => {
-                    tracing::warn!("flush_search_hot pool error: {e:#}");
-                    false
-                }
-            }
-        }
-        JobKey::SweepSearchIndex { uid } => {
-            let Ok(handle) = users.get_or_open_async(uid).await else {
-                return false;
-            };
-            let meta = Arc::clone(&handle.meta);
-            let uid_owned = uid.clone();
-            let res = pool
-                .run(move || async move {
-                    sweep_search_tombstones(
-                        &cfg,
-                        meta.as_ref(),
-                        &objs,
-                        &RealZstd,
-                        &SystemClock,
-                        &UlidIdGen,
-                        &uid_owned,
+                        &user.sems,
+                        prices.as_ref(),
+                        &uid_c,
                     )
                     .await
                 })
                 .await;
             if let Ok(Err(e)) = res {
-                tracing::warn!("sweep_search_tombstones(uid={uid}) failed: {e}");
+                tracing::debug!("maintenance tick({uid}) failed: {e}");
             }
-            false
-        }
-        JobKey::RepriceUser { uid } => {
-            let Ok(handle) = users.get_or_open_async(uid).await else {
-                return false;
-            };
-            let Ok((target_gen, _)) = sync_user_price_gen(&handle, &sched.inner.prices) else {
-                return false;
-            };
-            if target_gen == 0 {
-                return false;
-            }
-            let snap = sched.inner.prices.snapshot();
-            let meta = Arc::clone(&handle.meta);
-            let limit = cfg.reprice_batch_limit;
-            let res = tokio::task::spawn_blocking(move || {
-                meta.tx(|tx| Ok(reprice_chunk(tx, &RealZstd, &snap.table, target_gen, limit)?))
-            })
-            .await;
-            match res {
-                Ok(Ok(out)) => out.has_more,
-                Ok(Err(e)) => {
-                    tracing::warn!("reprice_chunk(uid={uid}) failed: {e:#}");
-                    false
-                }
-                Err(e) => {
-                    tracing::warn!("reprice_chunk join error: {e:#}");
-                    false
-                }
-            }
-        }
-        JobKey::SweepGc { uid } => {
-            let Ok(handle) = users.get_or_open_async(uid).await else {
-                return false;
-            };
-            let meta = Arc::clone(&handle.meta);
-            let res = pool
-                .run(move || async move {
-                    sweep_gc(&cfg, meta.as_ref(), &objs, &SystemClock, GC_BATCH_LIMIT).await
-                })
-                .await;
-            if let Ok(Err(e)) = res {
-                tracing::warn!("sweep_gc(uid={uid}) failed: {e}");
-            }
-            false
         }
     }
 }

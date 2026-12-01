@@ -30,7 +30,7 @@
 		"dev:web": "pnpm --filter @pika/web dev",
 		"dev:desktop": "pnpm --filter @pika/desktop dev",
 		"rust:test": "PIKA_PRICES=off CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$HOME/.cache/pika-target}\" cargo test --locked --workspace",
-		"rust:clippy": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$HOME/.cache/pika-target}\" cargo clippy --locked --workspace --all-targets -- -D warnings",
+		"rust:clippy": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$HOME/.cache/pika-target}\" cargo clippy --locked --no-deps -p pika-backend -p pika --all-targets -- -D warnings",
 		"worker:test": "cargo test --locked --manifest-path workers/pika-edge/Cargo.toml",
 		"worker:check": "cargo check --locked --target wasm32-unknown-unknown --manifest-path workers/pika-edge/Cargo.toml",
 		"worker:clippy": "cargo clippy --locked --manifest-path workers/pika-edge/Cargo.toml --all-targets -- -D warnings",

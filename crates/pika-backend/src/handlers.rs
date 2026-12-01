@@ -19,7 +19,7 @@ use crate::auth::{
     create_device, delete_auth_session, delete_device, delete_pairing, deny_pairing,
     device_key_hash, enforce_owner_token_boundary, exchange_pkce_code,
     generate_authorize_csrf_token, handle_login, handle_logout,
-    is_same_origin, issue_pkce_code, list_auth_sessions, list_devices, list_owner_tokens,
+    is_same_origin_or_public, issue_pkce_code, list_auth_sessions, list_devices, list_owner_tokens,
     list_pairings, mint_owner_token, pair_bind, pair_poll, pair_start, parse_authorize_params,
     parse_bearer_token, parse_cookie, patch_device, render_pkce_authorize_html,
     revoke_all_auth_sessions, revoke_owner_token, session_cookie_path,
@@ -56,7 +56,7 @@ use crate::ws_hub::{
     authenticate_node, broadcast_nodes_to_browsers, build_node_browser_initial_frames,
     close_conns_by_tag, http_deck_project_create, http_deck_project_delete,
     http_deck_project_keys, http_deck_project_patch, http_deck_projects_list, http_node_create,
-    http_node_delete, http_nodes_list, http_relay_board_detail, http_relay_device_room_action,
+    http_node_delete, http_node_rename, http_nodes_list, http_relay_board_detail, http_relay_device_room_action,
     http_relay_events, http_relay_post_message, http_relay_put_board, http_relay_remembered,
     http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
     http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
@@ -77,6 +77,7 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
     pub url_scheme: String,
     pub explicit_user_mount: bool,
+    pub peer_ip: Option<String>,
 }
 
 impl HttpRequest {
@@ -222,20 +223,33 @@ fn map_hub_err(e: HubHttpError) -> HttpResponse {
     HttpResponse::err(e.status, e.error)
 }
 
-fn client_ip(req: &HttpRequest) -> String {
-    req.header("cf-connecting-ip")
-        .or_else(|| {
-            req.header("x-forwarded-for")
-                .and_then(|s| s.split(',').next())
-        })
+fn client_ip(req: &HttpRequest, cfg: &WorkerConfig) -> String {
+    if cfg.trust_proxy {
+        if let Some(ip) = req.header("cf-connecting-ip").map(str::trim).filter(|s| !s.is_empty()) {
+            return ip.to_owned();
+        }
+        if let Some(xff) = req.header("x-forwarded-for")
+            && let Some(ip) = xff.split(',').rev().map(str::trim).find(|s| !s.is_empty())
+        {
+            return ip.to_owned();
+        }
+    }
+    req.peer_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1")
-        .trim()
         .to_owned()
 }
 
 fn is_https(req: &HttpRequest, cfg: &WorkerConfig) -> bool {
+    let forwarded_proto = if cfg.trust_proxy {
+        req.header("x-forwarded-proto")
+    } else {
+        None
+    };
     cfg.cookie_secure
-        .is_secure(req.header("x-forwarded-proto"), &req.url_scheme)
+        .is_secure(forwarded_proto, &req.url_scheme)
 }
 
 fn has_ws_upgrade(req: &HttpRequest) -> bool {
@@ -318,21 +332,24 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         } else {
             mount_base.as_str()
         };
-        return (
-            HttpResponse::json(
-                200,
-                &json!({
-                    "ok": true,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "basePath": base_path,
-                    "status": "ok",
-                    "uid": uid,
-                    "auth_mode": worker_cfg.auth_mode.as_str(),
-                    "features": features,
-                }),
-            ),
-            effects,
-        );
+        let mut body = json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "basePath": base_path,
+            "status": "ok",
+            "uid": uid,
+            "auth_mode": worker_cfg.auth_mode.as_str(),
+            "features": features,
+        });
+        if let Some(rev) = worker_cfg
+            .revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["revision"] = json!(rev);
+        }
+        return (HttpResponse::json(200, &body), effects);
     }
 
     if method == "POST" && path == "/api/ingest/v1/batch" {
@@ -381,7 +398,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 meta,
                 clock,
                 id_gen,
-                &client_ip(req),
+                &client_ip(req, worker_cfg),
                 body.label.as_deref(),
                 body.target.as_deref(),
             ) {
@@ -412,7 +429,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
                 key: body.key.as_deref(),
                 bearer_token: bearer,
             };
-            match canonical_pair_start(meta, clock, id_gen, &client_ip(req), c_req) {
+            match canonical_pair_start(meta, clock, id_gen, &client_ip(req, worker_cfg), c_req) {
                 Ok(res) => HttpResponse::json(200, &json!(res)),
                 Err(e) => map_auth_err(e),
             }
@@ -535,7 +552,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         ) {
             return (map_auth_err(e), effects);
         }
-        let ip = client_ip(req);
+        let ip = client_ip(req, worker_cfg);
         let principal = match authenticate_owner(
             meta,
             worker_cfg,
@@ -675,6 +692,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         }
         let mount_base = user_mount_base(&worker_cfg.base_path, uid, req.explicit_user_mount);
         let resp = handle_public_routes(
+            worker_cfg,
             engine_cfg,
             meta,
             objs,
@@ -718,7 +736,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         if method != "GET" {
             return (HttpResponse::err(405, "method_not_allowed"), effects);
         }
-        let ip = client_ip(req);
+        let ip = client_ip(req, worker_cfg);
         let authenticated = if parse_bearer_token(req.header("authorization")).is_some() {
             match authenticate_owner(
                 meta,
@@ -765,7 +783,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             return (HttpResponse::err(405, "method_not_allowed"), effects);
         }
         if parse_bearer_token(req.header("authorization")).is_some() {
-            let ip = client_ip(req);
+            let ip = client_ip(req, worker_cfg);
             match authenticate_owner(
                 meta,
                 worker_cfg,
@@ -803,7 +821,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             }
         };
         let ua = req.header("user-agent");
-        match handle_login(meta, worker_cfg, clock, id_gen, &client_ip(req), ua, body) {
+        match handle_login(meta, worker_cfg, clock, id_gen, &client_ip(req, worker_cfg), ua, body) {
             Ok(Some((_sid, raw_token))) => {
                 let c_path =
                     session_cookie_path(&worker_cfg.base_path, uid, req.explicit_user_mount);
@@ -845,7 +863,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         ) {
             return (map_auth_err(e), effects);
         }
-        let ip = client_ip(req);
+        let ip = client_ip(req, worker_cfg);
         match authenticate_owner(
             meta,
             worker_cfg,
@@ -910,7 +928,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         {
             return (HttpResponse::err(404, "relay_disabled"), effects);
         }
-        let ip = client_ip(req);
+        let ip = client_ip(req, worker_cfg);
         let principal = match authenticate_owner(
             meta,
             worker_cfg,
@@ -1246,17 +1264,13 @@ fn handle_pkce_authorize_route<M: Meta>(
         {
             return HttpResponse::err(403, "forbidden_origin").with_no_store();
         }
-        if matches!(principal, OwnerPrincipal::Cookie { .. })
-            && req.header("origin").is_none()
-            && req.header("referer").is_none()
-        {
-            return HttpResponse::err(403, "forbidden_origin").with_no_store();
-        }
-        if let Err(e) = is_same_origin(
+        // Non-browser clients without Origin/Referer still verify the HMAC-signed CSRF token below.
+        if let Err(e) = is_same_origin_or_public(
             req.header("origin"),
             req.header("referer"),
             req.header("host"),
             is_https(req, worker_cfg),
+            worker_cfg.public_origin.as_deref(),
         ) {
             return map_auth_err(e).with_no_store();
         }
@@ -1521,11 +1535,12 @@ fn handle_relay_ws_connect<M: Meta>(
         if req.header("origin").is_none() {
             return HttpResponse::err(403, "forbidden_origin");
         }
-        if let Err(e) = is_same_origin(
+        if let Err(e) = is_same_origin_or_public(
             req.header("origin"),
             req.header("referer"),
             req.header("host"),
             is_https(req, worker_cfg),
+            worker_cfg.public_origin.as_deref(),
         ) {
             return map_auth_err(e);
         }
@@ -1657,11 +1672,12 @@ fn handle_node_browser_ws_connect<M: Meta>(
         if req.header("origin").is_none() {
             return HttpResponse::err(403, "forbidden_origin");
         }
-        if let Err(e) = is_same_origin(
+        if let Err(e) = is_same_origin_or_public(
             req.header("origin"),
             req.header("referer"),
             req.header("host"),
             is_https(req, worker_cfg),
+            worker_cfg.public_origin.as_deref(),
         ) {
             return map_auth_err(e);
         }
@@ -2237,6 +2253,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_public_routes<M: Meta, O: Objects, Z: ZstdCodec>(
+    worker_cfg: &WorkerConfig,
     cfg: &EngineConfig,
     meta: &M,
     objs: &O,
@@ -2273,6 +2290,9 @@ async fn handle_public_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     }
 
     if req.method == "POST" && subpath == "/visitor-view" {
+        if !worker_cfg.visitor_analytics_enabled {
+            return HttpResponse::empty(204);
+        }
         if req.body.len() > 4096 {
             return HttpResponse::err(413, "payload_too_large");
         }
@@ -2289,8 +2309,8 @@ async fn handle_public_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             meta,
             clock,
             id_gen,
-            req.header("cf-ipcountry"),
-            &client_ip(req),
+            if worker_cfg.trust_proxy { req.header("cf-ipcountry") } else { None },
+            &client_ip(req, worker_cfg),
             req.header("user-agent"),
             body,
         ) {
@@ -2910,6 +2930,25 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             body.hostname.as_deref(),
         ) {
             Ok(v) => HttpResponse::json(201, &v).with_no_store(),
+            Err(e) => map_hub_err(e),
+        };
+    }
+    if req.method == "PATCH" && subpath.starts_with("/nodes/") {
+        let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
+        #[derive(Deserialize)]
+        struct RenameNodeBody {
+            name: String,
+        }
+        let body: RenameNodeBody = match parse_json_body(req) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        return match http_node_rename(meta, &nid, &body.name) {
+            Ok(Some(name)) => {
+                broadcast_nodes_to_browsers(meta, ws_transport);
+                HttpResponse::json(200, &json!({ "id": nid, "name": name })).with_no_store()
+            }
+            Ok(None) => HttpResponse::err(404, "unknown_node"),
             Err(e) => map_hub_err(e),
         };
     }

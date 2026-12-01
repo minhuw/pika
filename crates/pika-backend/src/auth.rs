@@ -16,6 +16,8 @@ use crate::ui::normalize_base;
 
 pub const OWNER_TOKEN_PREFIX: &str = "pko_";
 pub const SESSION_COOKIE_NAME: &str = "pika_session";
+pub const SETTING_PASSWORD_HASH: &str = "password_hash";
+pub const MIN_PASSWORD_CHARS: usize = 12;
 pub const SETTING_LOGIN_LIMITS: &str = "worker_login_limits";
 pub const SETTING_PAIR_LIMITS: &str = "worker_pair_limits";
 pub const SETTING_PKCE_CODES: &str = "worker_pkce_codes";
@@ -42,6 +44,18 @@ fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
         out[offset..offset + take].copy_from_slice(&block[..take]);
         offset += take;
     }
+}
+
+/// Generates a lowercase RFC 4122 version 4 UUID from `IdGen`.
+pub fn uuid_v4(id_gen: &dyn IdGen) -> String {
+    let mut b = id_gen.random_u128().to_le_bytes();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +115,8 @@ impl CookieSecure {
     }
 }
 
+pub type BackendConfig = WorkerConfig;
+
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub base_path: String,
@@ -109,9 +125,15 @@ pub struct WorkerConfig {
     pub password_hash: Option<String>,
     pub session_ttl_ms: i64,
     pub cookie_secure: CookieSecure,
+    pub trust_proxy: bool,
+    pub public_origin: Option<String>,
+    pub revision: Option<String>,
+    pub visitor_analytics_enabled: bool,
     pub nodes_enabled: bool,
     pub nodes_insecure: bool,
     pub relay_enabled: bool,
+    pub relay_ttl_ms: i64,
+    pub relay_heartbeat_ms: i64,
     pub agent_enabled: bool,
     pub public_enabled: bool,
     pub max_upload_bytes: usize,
@@ -127,9 +149,15 @@ impl Default for WorkerConfig {
             password_hash: None,
             session_ttl_ms: 30 * 86_400 * 1000,
             cookie_secure: CookieSecure::Auto,
+            trust_proxy: true,
+            public_origin: None,
+            revision: None,
+            visitor_analytics_enabled: true,
             nodes_enabled: true,
             nodes_insecure: false,
             relay_enabled: true,
+            relay_ttl_ms: 300_000,
+            relay_heartbeat_ms: 20_000,
             agent_enabled: true,
             public_enabled: true,
             max_upload_bytes: 50 * 1024 * 1024,
@@ -265,6 +293,45 @@ pub fn verify_password(stored: &str, candidate: &str) -> bool {
     constant_time_eq(stored.as_bytes(), candidate.as_bytes())
 }
 
+pub fn stored_password_hash<M: Meta>(meta: &M) -> anyhow::Result<Option<String>> {
+    meta.read(|r| {
+        Ok(get_blob_setting(r, SETTING_PASSWORD_HASH)?
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.is_empty()))
+    })
+}
+
+pub fn set_stored_password<M: Meta>(
+    meta: &M,
+    id_gen: &dyn IdGen,
+    password: &str,
+) -> anyhow::Result<usize> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        anyhow::bail!("the password needs at least {MIN_PASSWORD_CHARS} characters");
+    }
+    let hash = hash_password_pbkdf2(password, id_gen, 100_000);
+    meta.tx(|tx| {
+        set_blob_setting(tx, SETTING_PASSWORD_HASH, hash.as_bytes())?;
+        let revoked = tx.execute("DELETE FROM auth_sessions", &[])?;
+        Ok(revoked)
+    })
+}
+
+pub fn clear_stored_password<M: Meta>(meta: &M) -> anyhow::Result<Option<usize>> {
+    meta.tx(|tx| {
+        let existed = get_blob_setting(tx, SETTING_PASSWORD_HASH)?.is_some();
+        if !existed {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            &[SqlVal::Text(SETTING_PASSWORD_HASH.to_owned())],
+        )?;
+        let revoked = tx.execute("DELETE FROM auth_sessions", &[])?;
+        Ok(Some(revoked))
+    })
+}
+
 fn decode_b64_any(s: &str) -> Option<Vec<u8>> {
     if let Some(v) = base64_decode(s) {
         return Some(v);
@@ -385,19 +452,35 @@ pub fn is_same_origin(
     host_hdr: Option<&str>,
     is_https: bool,
 ) -> Result<(), AuthError> {
-    let Some(expected) = expected_authority(host_hdr, is_https) else {
+    is_same_origin_or_public(origin_hdr, referer_hdr, host_hdr, is_https, None)
+}
+
+pub fn is_same_origin_or_public(
+    origin_hdr: Option<&str>,
+    referer_hdr: Option<&str>,
+    host_hdr: Option<&str>,
+    is_https: bool,
+    public_origin: Option<&str>,
+) -> Result<(), AuthError> {
+    let public_auth = public_origin.and_then(origin_authority);
+    let expected = expected_authority(host_hdr, is_https);
+    let matches_any = |actual: &(String, String)| -> bool {
+        expected.as_ref().is_some_and(|e| e == actual)
+            || public_auth.as_ref().is_some_and(|p| p == actual)
+    };
+    if expected.is_none() && public_auth.is_none() {
         if let Some(orig) = origin_hdr
             && orig.eq_ignore_ascii_case("null")
         {
             return Err(AuthError::new(403, "forbidden_origin"));
         }
         return Ok(());
-    };
+    }
     if let Some(orig) = origin_hdr {
         let Some(actual) = origin_authority(orig) else {
             return Err(AuthError::new(403, "forbidden_origin"));
         };
-        if actual != expected {
+        if !matches_any(&actual) {
             return Err(AuthError::new(403, "forbidden_origin"));
         }
         return Ok(());
@@ -406,7 +489,7 @@ pub fn is_same_origin(
         let Some(actual) = origin_authority(referer) else {
             return Err(AuthError::new(403, "forbidden_origin"));
         };
-        if actual != expected {
+        if !matches_any(&actual) {
             return Err(AuthError::new(403, "forbidden_origin"));
         }
         return Ok(());
@@ -704,9 +787,15 @@ pub fn handle_login<M: Meta>(
     if cfg.auth_mode != AuthMode::Password {
         return Ok(None);
     }
-    let Some(stored_hash) = cfg.password_hash.as_deref() else {
-        return Err(AuthError::new(503, "password_not_configured"));
+    let stored_hash = match cfg.password_hash.as_deref() {
+        Some(h) => h.to_owned(),
+        None => match stored_password_hash(meta) {
+            Ok(Some(h)) => h,
+            Ok(None) => return Err(AuthError::new(503, "password_not_configured")),
+            Err(_) => return Err(AuthError::new(500, "internal_error")),
+        },
     };
+    let stored_hash = stored_hash.as_str();
     let now = clock.now_ms();
     let ip_key = if client_ip.is_empty() {
         "unknown"
@@ -1617,9 +1706,9 @@ pub fn pair_bind<M: Meta>(
     let code_norm = code.trim().to_ascii_uppercase();
     let mut tok_bytes = [0u8; 32];
     random_bytes(id_gen, &mut tok_bytes);
-    let raw_token = format!("pk_{}", base64url_encode(&tok_bytes));
+    let raw_token = format!("pika_{}", hex::encode(tok_bytes));
     let tok_hash = sha256_hex(raw_token.as_bytes());
-    let new_device_id = id_gen.next_ulid(now);
+    let new_device_id = uuid_v4(id_gen);
     let override_clean = label_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1815,10 +1904,10 @@ pub fn create_device<M: Meta>(
     };
     let mut tok_bytes = [0u8; 32];
     random_bytes(id_gen, &mut tok_bytes);
-    let raw_token = format!("pk_{}", base64url_encode(&tok_bytes));
+    let raw_token = format!("pika_{}", hex::encode(tok_bytes));
     let tok_hash = sha256_hex(raw_token.as_bytes());
     let now = clock.now_ms();
-    let id = id_gen.next_ulid(now);
+    let id = uuid_v4(id_gen);
     let id_c = id.clone();
     let label_c = final_label.clone();
 

@@ -1,10 +1,7 @@
 [workspace]
-members = ["crates/pika-core", "crates/pika-app", "crates/pika-server"]
+members = ["crates/pika-core", "crates/pika-backend", "crates/pika-server"]
 resolver = "3"
 
-# Password hashing is far too slow unoptimized; tests log in many times.
-[profile.dev.package.argon2]
-opt-level = 3
-
-[profile.dev.package.blake2]
+# Password hashing (PBKDF2-HMAC-SHA256) is much faster in debug/test runs when sha2 is optimized.
+[profile.dev.package.sha2]
 opt-level = 3

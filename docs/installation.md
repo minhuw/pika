@@ -1,6 +1,6 @@
 # Installation
 
-Pika ships as a standalone workspace containing the Rust server (`crates/pika-server`), shared core and application crates (`crates/pika-core`, `crates/pika-app`), Cloudflare Worker (`workers/pika-edge`), wire protocol (`packages/protocol`), local daemon (`packages/pika-node`), headless agent modules (`packages/agent-modules`), web UI (`apps/web`), and desktop app (`apps/desktop`). You need Node.js **22.19.0 or newer**, **pnpm 10 or newer**, and stable Rust **1.89 or newer**. [Herder](../packages/agent-modules/herder/README.md) additionally needs Git **2.38 or newer** and a repository with at least one commit.
+Pika ships as a standalone workspace containing the shared core and backend crates (`crates/pika-core`, `crates/pika-backend`), Cloudflare Worker (`workers/pika-edge`), thin native standalone server (`crates/pika-server`), wire protocol (`packages/protocol`), local daemon (`packages/pika-node`), headless agent modules (`packages/agent-modules`), web UI (`apps/web`), and desktop app (`apps/desktop`). You need Node.js **22.19.0 or newer**, **pnpm 10 or newer**, and stable Rust **1.89 or newer**. [Herder](../packages/agent-modules/herder/README.md) additionally needs Git **2.38 or newer** and a repository with at least one commit.
 
 ## Clone and install dependencies
 

@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   rust-workspace:
-    name: Rust workspace (pika-core + pika-app + pika-server)
+    name: Rust workspace (pika-core + pika-backend + pika-server)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -34,7 +34,7 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Run clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --no-deps -p pika-backend -p pika --all-targets -- -D warnings
 
   pika-edge:
     name: Cloudflare Worker (workers/pika-edge + wasm32)

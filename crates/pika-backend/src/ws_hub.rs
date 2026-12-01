@@ -202,11 +202,18 @@ pub const NODE_MAX_FRAME_BYTES: usize = 2_097_152;
 pub const NODE_MAX_CHANNELS: usize = 16;
 pub const LAST_SEEN_REFRESH_MS: i64 = 10_000;
 
-fn build_nodes_list_json<M: Meta>(meta: &M, transport: &dyn WsTransport) -> anyhow::Result<Value> {
+fn build_nodes_list_json<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    exclude_conn: Option<&str>,
+) -> anyhow::Result<Value> {
     let conns = transport.list_conns();
     let mut online_by_node: std::collections::BTreeMap<String, i64> =
         std::collections::BTreeMap::new();
-    for (_, a) in conns {
+    for (cid, a) in conns {
+        if exclude_conn.is_some_and(|ex| ex == cid) {
+            continue;
+        }
         if a.kind == WsKind::NodeAgent
             && a.hello_done
             && let Some(nid) = a.node_id
@@ -270,18 +277,29 @@ pub fn build_node_browser_initial_frames<M: Meta>(
         }
     })
     .to_string();
-    let nodes = build_nodes_list_json(meta, transport)
+    let nodes = build_nodes_list_json(meta, transport, None)
         .unwrap_or_else(|_| json!({ "type": "nodes", "items": [] }))
         .to_string();
     vec![welcome, nodes]
 }
 
 pub fn broadcast_nodes_to_browsers<M: Meta>(meta: &M, transport: &dyn WsTransport) {
-    let Ok(nodes_val) = build_nodes_list_json(meta, transport) else {
+    broadcast_nodes_to_browsers_excluding(meta, transport, None);
+}
+
+fn broadcast_nodes_to_browsers_excluding<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    exclude_conn: Option<&str>,
+) {
+    let Ok(nodes_val) = build_nodes_list_json(meta, transport, exclude_conn) else {
         return;
     };
     let frame = nodes_val.to_string();
     for (cid, att) in transport.list_conns() {
+        if exclude_conn.is_some_and(|ex| ex == cid) {
+            continue;
+        }
         if att.kind == WsKind::NodeBrowser {
             transport.send_text(&cid, &frame);
         }
@@ -388,7 +406,7 @@ pub fn on_ws_close<M: Meta>(
         transport.send_text(&peer_cid, &msg);
     }
     if was_node_agent {
-        broadcast_nodes_to_browsers(meta, transport);
+        broadcast_nodes_to_browsers_excluding(meta, transport, Some(conn_id));
     }
     Ok(())
 }
@@ -1774,6 +1792,18 @@ pub fn on_alarm_ws<M: Meta>(
     transport: &dyn WsTransport,
     now_ms: i64,
 ) -> anyhow::Result<Option<i64>> {
+    on_alarm_ws_with_intervals(meta, transport, now_ms, WS_HEARTBEAT_INTERVAL_MS, WS_DEAD_PEER_MS)
+}
+
+/// Like `on_alarm_ws`, with configurable heartbeat and dead-peer intervals and out-of-process
+/// credential revocation checks (closing sockets with `4401` when a CLI revoke removed their token/node).
+pub fn on_alarm_ws_with_intervals<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    now_ms: i64,
+    heartbeat_ms: i64,
+    dead_after_ms: i64,
+) -> anyhow::Result<Option<i64>> {
     let conns = transport.list_conns();
     if conns.is_empty() {
         return Ok(None);
@@ -1804,7 +1834,75 @@ pub fn on_alarm_ws<M: Meta>(
             }
             continue;
         }
-        if now_ms - att.last_seen_ms >= WS_DEAD_PEER_MS {
+
+        // Check out-of-process revocation (e.g. CLI `pika token revoke` / `pika node revoke`).
+        let revoked = match att.kind {
+            WsKind::NodeAgent => att.token_hash.as_deref().is_some_and(|h| {
+                let h = h.to_owned();
+                meta.read(|r| {
+                    Ok(r.query_opt(
+                        "SELECT 1 FROM nodes WHERE token_hash = ?1",
+                        &[SqlVal::Text(h)],
+                    )?
+                    .is_none())
+                })
+                .unwrap_or(false)
+            }),
+            WsKind::RelayDevice => att.token_hash.as_deref().is_some_and(|h| {
+                let h = h.to_owned();
+                meta.read(|r| {
+                    Ok(r.query_opt(
+                        "SELECT 1 FROM tokens WHERE hash = ?1",
+                        &[SqlVal::Text(h)],
+                    )?
+                    .is_none())
+                })
+                .unwrap_or(false)
+            }),
+            WsKind::NodeBrowser | WsKind::RelayBrowser => {
+                if let Some(h) = att.owner_token_hash.as_deref() {
+                    let h = h.to_owned();
+                    meta.read(|r| {
+                        Ok(r.query_opt(
+                            "SELECT 1 FROM owner_tokens WHERE token_hash = ?1",
+                            &[SqlVal::Text(h)],
+                        )?
+                        .is_none())
+                    })
+                    .unwrap_or(false)
+                } else if let Some(sh) = att.owner_session_hash.as_deref() {
+                    let sh = sh.to_owned();
+                    meta.read(|r| {
+                        Ok(r.query_opt(
+                            "SELECT 1 FROM auth_sessions WHERE id_hash = ?1 AND expires_at > ?2",
+                            &[SqlVal::Text(sh), SqlVal::Int(now_ms)],
+                        )?
+                        .is_none())
+                    })
+                    .unwrap_or(false)
+                } else {
+                    false
+                }
+            }
+        };
+        if revoked {
+            transport.close_conn(&cid, WS_CLOSE_UNAUTHORIZED, "revoked");
+            if att.kind == WsKind::NodeAgent {
+                node_agent_closed = true;
+            }
+            let cid_c = cid.clone();
+            let _ = meta.tx(|tx| {
+                tx.execute(
+                    "DELETE FROM relay_online WHERE conn_id = ?1",
+                    &[SqlVal::Text(cid_c.clone())],
+                )?;
+                delete_node_channels_for_conn(tx, &cid_c)?;
+                Ok(())
+            });
+            continue;
+        }
+
+        if now_ms - att.last_seen_ms >= dead_after_ms {
             transport.close_conn(&cid, WS_CLOSE_GOING_AWAY, "heartbeat_timeout");
             if att.kind == WsKind::NodeAgent {
                 node_agent_closed = true;
@@ -1821,7 +1919,7 @@ pub fn on_alarm_ws<M: Meta>(
             continue;
         }
         alive_count += 1;
-        if now_ms - att.last_seen_ms >= WS_HEARTBEAT_INTERVAL_MS {
+        if now_ms - att.last_seen_ms >= heartbeat_ms {
             let ping = json!({ "type": "ping", "at": now_ms, "ts": now_ms }).to_string();
             transport.send_text(&cid, &ping);
         }
@@ -1834,9 +1932,9 @@ pub fn on_alarm_ws<M: Meta>(
     if alive_count == 0 {
         Ok(None)
     } else if has_pending_hello {
-        Ok(Some(now_ms + WS_HELLO_TIMEOUT_MS))
+        Ok(Some(now_ms + WS_HELLO_TIMEOUT_MS.min(heartbeat_ms)))
     } else {
-        Ok(Some(now_ms + WS_HEARTBEAT_INTERVAL_MS))
+        Ok(Some(now_ms + heartbeat_ms))
     }
 }
 
@@ -4228,7 +4326,7 @@ pub fn http_nodes_list<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
 ) -> Result<Value, HubHttpError> {
-    let list = build_nodes_list_json(meta, transport).map_err(HubHttpError::from_err)?;
+    let list = build_nodes_list_json(meta, transport, None).map_err(HubHttpError::from_err)?;
     Ok(json!({ "items": list["items"] }))
 }
 
@@ -4245,7 +4343,7 @@ pub fn http_node_create<M: Meta>(
         .take(64)
         .collect();
     let now = clock.now_ms();
-    let id = id_gen.next_ulid(now);
+    let id = crate::auth::uuid_v4(id_gen);
     let mut tok_bytes = [0u8; 32];
     random_bytes(id_gen, &mut tok_bytes);
     let raw_token = format!("pkn_{}", base64url_encode(&tok_bytes));
@@ -4275,6 +4373,32 @@ pub fn http_node_create<M: Meta>(
         "token": raw_token,
         "createdAt": format_iso_ms(now),
     }))
+}
+
+pub fn http_node_rename<M: Meta>(
+    meta: &M,
+    node_id: &str,
+    name: &str,
+) -> Result<Option<String>, HubHttpError> {
+    let Some(valid) = crate::auth::device_name(name) else {
+        return Err(HubHttpError {
+            status: 400,
+            error: "invalid_name",
+        });
+    };
+    let clean = valid.to_owned();
+    let nid = node_id.to_owned();
+    let clean_c = clean.clone();
+    let updated = meta
+        .tx(|tx| {
+            let n = tx.execute(
+                "UPDATE nodes SET name = ?1 WHERE id = ?2",
+                &[SqlVal::Text(clean_c), SqlVal::Text(nid)],
+            )?;
+            Ok(n > 0)
+        })
+        .map_err(HubHttpError::from_err)?;
+    Ok(updated.then_some(clean))
 }
 
 pub fn http_node_delete<M: Meta>(

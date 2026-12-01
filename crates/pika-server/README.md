@@ -54,7 +54,7 @@ pika delete project <name> [--yes]
 | Command | What it does |
 | --- | --- |
 | `serve` | Serves ingest, pairing, the read API, and the web UI. Stops cleanly on Ctrl-C or SIGTERM. In `password` mode (the default) it exits with status 2 when no password is configured. |
-| `password set` | Stores a new UI password (at least 12 characters) as an argon2id hash and signs every browser out. Reads it twice without echo from the terminal, or once from stdin. |
+| `password set` | Stores a new UI password (at least 12 characters) as a salted PBKDF2-HMAC-SHA256 hash and signs every browser out. Reads it twice without echo from the terminal, or once from stdin. |
 | `password clear` | Removes the stored password and signs every browser out. |
 | `token create <name>` | Creates a new device named `<name>` and prints its token once on stdout; stderr says `created device <id> (<name>)`. pi agents on the device may read your trajectories (see [Agent read access](#agent-read-access)); `--no-read-access` creates it without that. Only the token's SHA-256 is stored. A name is any text of 1–64 characters without control characters (quote it in the shell); names need not be unique. The device gets a new random id. Pairing (see [First run](#first-run)) is the easier way to add a machine. |
 | `token list` | Lists devices with a token, tab-separated: id, name, creation time, how the token was made (`cli` or `pairing`), last upload (`never`), the host it came from (`-`), and `read` when the device has agent read access (`-`), sorted by name. |

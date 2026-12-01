@@ -29,14 +29,14 @@ pub struct DeleteOutcome {
 }
 
 #[derive(Debug, Default)]
-struct DeletePlan {
-    sessions: BTreeSet<String>,
-    herder_runs: BTreeSet<String>,
-    memory_scopes: Vec<String>,
+pub struct DeletePlan {
+    pub sessions: BTreeSet<String>,
+    pub herder_runs: BTreeSet<String>,
+    pub memory_scopes: Vec<String>,
 }
 
 impl DeletePlan {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.sessions.is_empty() && self.herder_runs.is_empty() && self.memory_scopes.is_empty()
     }
 }
@@ -206,7 +206,7 @@ fn with_descendants(
     Ok(found)
 }
 
-fn plan_session(r: &dyn MetaRead, id: &str) -> CoreResult<Option<DeletePlan>> {
+pub fn plan_session(r: &dyn MetaRead, id: &str) -> CoreResult<Option<DeletePlan>> {
     let recorded = r
         .query_opt(
             "SELECT sid FROM sessions WHERE id = ?1",
@@ -222,7 +222,7 @@ fn plan_session(r: &dyn MetaRead, id: &str) -> CoreResult<Option<DeletePlan>> {
     }))
 }
 
-fn plan_project(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
+pub fn plan_project(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
     let mut roots: Vec<String> = r
         .query(
             "SELECT id FROM sessions WHERE project = ?1",

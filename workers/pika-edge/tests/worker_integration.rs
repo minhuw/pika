@@ -245,6 +245,7 @@ impl WorkerHarness {
             body,
             url_scheme: "https".to_owned(),
             explicit_user_mount: resolved.explicit_user_mount,
+            peer_ip: None,
         };
         let (resp, mut effects): (HttpResponse, DispatchEffects) = handle_http_request(
             &self.worker_cfg,
@@ -5846,6 +5847,7 @@ async fn group14_tier5_iteration7_gaps_remediation() {
             body: Vec::new(),
             url_scheme: "https".to_owned(),
             explicit_user_mount: true,
+            peer_ip: None,
         };
         let (resp_root, _) = handle_http_request(
             &h.worker_cfg,
@@ -5885,6 +5887,7 @@ async fn group14_tier5_iteration7_gaps_remediation() {
             body: Vec::new(),
             url_scheme: "https".to_owned(),
             explicit_user_mount: false,
+            peer_ip: None,
         };
         let (resp_js, _) = handle_http_request(
             &h.worker_cfg,

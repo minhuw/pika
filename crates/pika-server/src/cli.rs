@@ -1,17 +1,31 @@
+//! CLI entrypoint delegating admin subcommands to `pika_backend` and `pika_core`.
+
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use pika_core::traits::Meta;
+use pika_backend::auth::{
+    self, MIN_PASSWORD_CHARS, clear_stored_password, create_device, delete_device, device_name,
+    list_devices, patch_device, set_stored_password,
+};
+use pika_backend::platform::EdgeSemaphores;
+use pika_backend::read::handle_session_export;
+use pika_backend::ws_hub::{http_node_create, http_node_delete, http_node_rename};
+use pika_core::catalog::get_published_projects;
+use pika_core::gc::{DeleteOutcome, delete_project_tx, delete_session_tx, plan_project, plan_session};
+use pika_core::read_pin::ReadScope;
+use pika_core::traits::{Clock, Meta};
+use pika_core::util::{base64_decode, format_iso_ms, sha256_hex, valid_project};
 use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
 
-use crate::auth::NoPassword;
+use crate::NoPassword;
 use crate::config::{self, AuthMode, CookieSecure, NodesConfig, RelayConfig, ServerConfig, VisitorAnalytics};
 use crate::meta::RusqliteMeta;
 use crate::objects::LocalObjects;
+use crate::runtime::{RealZstd, SystemClock, UlidIdGen};
 
 #[derive(Parser)]
 #[command(name = "pika", version = env!("PIKA_BUILD"), about = "Stores and serves pi trajectories")]
@@ -32,50 +46,34 @@ enum Command {
     Serve {
         #[arg(long, env = "PIKA_BIND", default_value = config::DEFAULT_BIND)]
         bind: String,
-        /// Path prefix for every route, such as /pika.
         #[arg(long, env = "PIKA_BASE_PATH", default_value = "/")]
         base_path: String,
-        /// Who authenticates viewers: pika's password login, the reverse proxy, or nobody.
         #[arg(long, env = "PIKA_AUTH", value_enum, default_value = "password")]
         auth: AuthMode,
-        /// Read the login password from this file (one trailing newline is removed); wins over --password.
         #[arg(long, env = "PIKA_PASSWORD_FILE")]
         password_file: Option<PathBuf>,
-        /// The login password; wins over the one stored by `pika password set`.
         #[arg(long, env = "PIKA_PASSWORD", hide_env_values = true)]
         password: Option<String>,
-        /// When the session cookie is Secure: auto (HTTPS reported by a trusted proxy), always, or never.
         #[arg(long, env = "PIKA_COOKIE_SECURE", value_enum, default_value = "auto")]
         cookie_secure: CookieSecure,
-        /// Trust X-Forwarded-For and X-Forwarded-Proto from the reverse proxy.
         #[arg(long, env = "PIKA_TRUST_PROXY", value_parser = parse_switch)]
         trust_proxy: bool,
-        /// Anonymous visitor analytics (on/auto detects direct and trusted proxy sources).
         #[arg(long, env = "PIKA_VISITOR_ANALYTICS", value_enum, default_value = "auto")]
         visitor_analytics: VisitorAnalytics,
-        /// Maximum request body size, such as 32MiB.
         #[arg(long, env = "PIKA_MAX_BODY", default_value = "32MiB")]
         max_body: String,
-        /// Relay messages between pi sessions: on or off.
         #[arg(long, env = "PIKA_RELAY", default_value = "on", value_parser = parse_switch_on)]
         relay: bool,
-        /// Route terminals and files between the web UI and pika-node daemons: on or off (see docs/NODE.md).
         #[arg(long, env = "PIKA_NODES", value_parser = parse_switch)]
         nodes: bool,
-        /// Allow the node browser socket with --auth none, where anyone who reaches pika can open it.
         #[arg(long, env = "PIKA_NODES_INSECURE", value_parser = parse_switch)]
         nodes_insecure: bool,
-        /// The URL browsers use to reach pika, such as https://pika.example.com/; the node browser socket accepts its
-        /// origin besides the request's own.
         #[arg(long, env = "PIKA_PUBLIC_URL")]
         public_url: Option<String>,
-        /// Prices for Magpie calls that recorded no cost: a models.dev-format catalog URL or file, or off.
         #[arg(long, env = "PIKA_PRICES", default_value = crate::pricing::DEFAULT_SOURCE)]
         prices: String,
-        /// For tests only: seconds an undelivered relay message is kept (default 300).
         #[arg(long, env = "PIKA_RELAY_TTL_SECS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         relay_ttl_secs: Option<u64>,
-        /// For tests only: seconds between relay heartbeats (default 20).
         #[arg(long, env = "PIKA_RELAY_HEARTBEAT_SECS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         relay_heartbeat_secs: Option<u64>,
     },
@@ -107,17 +105,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum DeleteAction {
-    /// Delete a session and every recorded descendant (subagents, Herder steps, tickets).
     Session {
         id: String,
-        /// Do not ask for confirmation.
         #[arg(long, short)]
         yes: bool,
     },
-    /// Delete every session of a project, their descendants, and the project's Herder runs, and unpublish it.
     Project {
         name: String,
-        /// Do not ask for confirmation.
         #[arg(long, short)]
         yes: bool,
     },
@@ -125,33 +119,22 @@ enum DeleteAction {
 
 #[derive(Subcommand)]
 enum TokenAction {
-    /// Create a new device named NAME (1-64 characters; quote it in the shell) and print its token once.
     Create {
         name: String,
-        /// Create the device without agents' read access (pi agents on a device may search and read every
-        /// trajectory, with credentials scrubbed, unless it is off).
         #[arg(long)]
         no_read_access: bool,
     },
-    /// List devices with tokens: id, name, creation time, origin, last upload, last host, and read access.
     List,
-    /// Revoke a device's token. DEVICE is a device id, or a name that only one device has.
     Revoke { device: String },
-    /// Rename a device. DEVICE is a device id, or a name that only one device has.
     Rename { device: String, name: String },
-    /// Grant or withdraw agents' read access on a device. DEVICE is a device id, or a name that only one device has.
     ReadAccess { device: String, access: Switch },
 }
 
 #[derive(Subcommand)]
 enum NodeAction {
-    /// Create a node named NAME (1-64 characters; quote it in the shell) and print its credential once.
     Create { name: String },
-    /// List nodes: id, name, creation time, last seen, last host, and key fingerprint.
     List,
-    /// Revoke a node's credential and forget the node. NODE is a node id, or a name that only one node has.
     Revoke { node: String },
-    /// Rename a node. NODE is a node id, or a name that only one node has.
     Rename { node: String, name: String },
 }
 
@@ -163,15 +146,10 @@ enum Switch {
 
 #[derive(Subcommand)]
 enum PasswordAction {
-    /// Store a new password (at least 12 characters) and sign every browser out. Reads it twice from the terminal
-    /// without echo, or once from stdin.
     Set,
-    /// Remove the stored password and sign every browser out.
     Clear,
 }
 
-/// A switch from the environment: `1`, `true`, `yes`, or `on`, or `0`, `false`, `no`, or `off`, in any case; empty
-/// means off. Anything else is an error, so a typo cannot turn a switch on.
 fn parse_switch(value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -180,7 +158,6 @@ fn parse_switch(value: &str) -> Result<bool, String> {
     }
 }
 
-/// Like `parse_switch`, for a switch that is on by default: empty means on.
 fn parse_switch_on(value: &str) -> Result<bool, String> {
     if value.trim().is_empty() { Ok(true) } else { parse_switch(value) }
 }
@@ -202,10 +179,99 @@ pub fn main() -> ExitCode {
 
 fn open_user_meta(data_dir: &Path, user: Option<&str>) -> Result<(String, RusqliteMeta)> {
     let uid = user.unwrap_or(DEFAULT_UID).to_owned();
-    validate_uid(&uid).map_err(|e| anyhow::anyhow!("invalid --user {uid:?}: {e}"))?;
+    validate_uid(&uid).map_err(|e| anyhow!("invalid --user {uid:?}: {e}"))?;
     let path = data_dir.join("users").join(format!("{uid}.sqlite"));
     let meta = RusqliteMeta::open(&path)?;
     Ok((uid, meta))
+}
+
+fn auth_err(e: auth::AuthError) -> anyhow::Error {
+    match e.message {
+        Some(m) => anyhow!("{}: {m}", e.error),
+        None => anyhow!("{}", e.error),
+    }
+}
+
+fn resolve_device_id(store: &RusqliteMeta, selector: &str, action: &str) -> Result<(String, String)> {
+    let devices = list_devices(store).map_err(auth_err)?;
+    if let Some(d) = devices.iter().find(|d| d.id == selector) {
+        return Ok((d.id.clone(), d.name.clone()));
+    }
+    let matches: Vec<_> = devices.iter().filter(|d| d.name == selector).collect();
+    match matches.as_slice() {
+        [only] => Ok((only.id.clone(), only.name.clone())),
+        [] => bail!("no device {selector:?}"),
+        many => {
+            let ids = many.iter().map(|d| d.id.as_str()).collect::<Vec<_>>().join(", ");
+            bail!("multiple devices named {selector:?}; pass an id to {action}: {ids}");
+        }
+    }
+}
+
+struct NodeRow {
+    id: String,
+    name: String,
+    created_at: i64,
+    last_seen_at: Option<i64>,
+    last_host: Option<String>,
+    public_key: Option<String>,
+}
+
+fn list_node_rows(store: &RusqliteMeta) -> Result<Vec<NodeRow>> {
+    let mut rows = store.read(|r| {
+        let raw = r.query(
+            "SELECT id, name, created_at, last_seen_at, last_host, public_key FROM nodes",
+            &[],
+        )?;
+        raw.into_iter()
+            .map(|row| {
+                Ok(NodeRow {
+                    id: row.get_str(0)?.to_owned(),
+                    name: row.get_str(1)?.to_owned(),
+                    created_at: row.get_i64(2)?,
+                    last_seen_at: row.get_opt_i64(3)?,
+                    last_host: row.get_opt_str(4)?.map(str::to_owned),
+                    public_key: row.get_opt_str(5)?.map(str::to_owned),
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    rows.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(rows)
+}
+
+fn resolve_node_id(store: &RusqliteMeta, selector: &str, action: &str) -> Result<String> {
+    let nodes = list_node_rows(store)?;
+    if let Some(n) = nodes.iter().find(|n| n.id == selector) {
+        return Ok(n.id.clone());
+    }
+    let matches: Vec<_> = nodes.iter().filter(|n| n.name == selector).collect();
+    match matches.as_slice() {
+        [only] => Ok(only.id.clone()),
+        [] => bail!("no node {selector:?}"),
+        many => {
+            let ids = many.iter().map(|n| n.id.as_str()).collect::<Vec<_>>().join(", ");
+            bail!("multiple nodes named {selector:?}; pass an id to {action}: {ids}");
+        }
+    }
+}
+
+fn display_node_fingerprint(public_key: &str) -> Option<String> {
+    let der = base64_decode(public_key)?;
+    let hex = sha256_hex(&der);
+    let head = &hex[..hex.len().min(32)];
+    Some(
+        head.as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -240,7 +306,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Some(url) => Some(config::origin_of(url).with_context(|| format!("invalid public URL {url:?}"))?),
                 None => None,
             };
-            let nodes = NodesConfig { enabled: nodes, insecure: nodes_insecure, public_origin, ..NodesConfig::default() };
+            let nodes_cfg = NodesConfig {
+                enabled: nodes,
+                insecure: nodes_insecure,
+                public_origin,
+                ..NodesConfig::default()
+            };
             let config = ServerConfig {
                 bind,
                 base_path: config::normalize_base_path(&base_path)?,
@@ -253,55 +324,61 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 visitor_analytics,
                 max_body: config::parse_size(&max_body)?,
                 relay: relay_config,
-                nodes,
+                nodes: nodes_cfg,
                 prices: config::price_source(&prices),
             };
-            let level = if std::env::var_os("PIKA_DEBUG").is_some() { tracing::Level::DEBUG } else { tracing::Level::INFO };
+            let level = if std::env::var_os("PIKA_DEBUG").is_some() {
+                tracing::Level::DEBUG
+            } else {
+                tracing::Level::INFO
+            };
             tracing_subscriber::fmt().with_max_level(level).with_target(false).init();
-            tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::http::serve(config))?;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(crate::http::serve(config))?;
         }
         Command::Token { action } => {
             let (_, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
             match action {
                 TokenAction::Create { name, no_read_access } => {
-                    let device = crate::auth::create_device(&store, &name, !no_read_access)?;
+                    let Some(valid_name) = device_name(&name) else {
+                        bail!("device names use 1-64 characters, without control characters");
+                    };
+                    let device = create_device(&store, &SystemClock, &UlidIdGen, valid_name, !no_read_access)
+                        .map_err(auth_err)?;
                     println!("{}", device.token);
-                    eprintln!("created device {} ({})", device.id, device.name);
+                    eprintln!("created device {} ({})", device.id, device.label);
                 }
                 TokenAction::List => {
-                    for d in crate::auth::list_devices(&store)? {
-                        let seen = d.last_seen_at.map_or_else(|| "never".into(), crate::util::format_iso_ms);
-                        let created = crate::util::format_iso_ms(d.created_at);
+                    for d in list_devices(&store).map_err(auth_err)? {
+                        let seen = d.last_seen_at.as_deref().unwrap_or("never");
                         let host = d.last_host.as_deref().unwrap_or("-");
                         let read = if d.read_access { "read" } else { "-" };
-                        println!("{}\t{}\t{created}\t{}\t{seen}\t{host}\t{read}", d.id, d.name, d.created_via);
+                        println!("{}\t{}\t{}\t{}\t{seen}\t{host}\t{read}", d.id, d.name, d.created_at, d.created_via);
                     }
                 }
                 TokenAction::Revoke { device } => {
-                    let id = crate::auth::resolve_device(&store, &device, "revoke")?;
-                    let name = store.with_reader(|conn| Ok(crate::auth::name_of(conn, &id)?))?.unwrap_or_else(|| id.clone());
-                    if !crate::auth::revoke_token(&store, &id)? {
+                    let (id, name) = resolve_device_id(&store, &device, "revoke")?;
+                    let revoked = delete_device(&store, &id).map_err(auth_err)?;
+                    if revoked.is_empty() {
                         bail!("no device {device:?}");
                     }
                     eprintln!("revoked {name} ({id})");
                 }
                 TokenAction::Rename { device, name } => {
-                    if crate::auth::device_name(&name).is_none() {
+                    if device_name(&name).is_none() {
                         bail!("device names use 1-64 characters, without control characters");
                     }
-                    let id = crate::auth::resolve_device(&store, &device, "rename")?;
-                    match crate::auth::rename_device(&store, &id, &name)? {
-                        Some(name) => eprintln!("renamed {id} to {name}"),
-                        None => bail!("no device {device:?}"),
-                    }
+                    let (id, _) = resolve_device_id(&store, &device, "rename")?;
+                    let (updated, _) = patch_device(&store, &id, Some(&name), None).map_err(auth_err)?;
+                    eprintln!("renamed {id} to {updated}");
                 }
                 TokenAction::ReadAccess { device, access } => {
-                    let id = crate::auth::resolve_device(&store, &device, "read-access")?;
+                    let (id, _) = resolve_device_id(&store, &device, "read-access")?;
                     let on = matches!(access, Switch::On);
-                    match crate::auth::update_device(&store, &id, None, Some(on))? {
-                        Some((name, _)) => eprintln!("read access {} for {name} ({id})", if on { "on" } else { "off" }),
-                        None => bail!("no device {device:?}"),
-                    }
+                    let (name, _) = patch_device(&store, &id, None, Some(on)).map_err(auth_err)?;
+                    eprintln!("read access {} for {name} ({id})", if on { "on" } else { "off" });
                 }
             }
         }
@@ -309,34 +386,44 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (_, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
             match action {
                 NodeAction::Create { name } => {
-                    let node = crate::nodes::create_node(&store, &name)?;
-                    println!("{}", node.credential);
-                    eprintln!("created node {} ({})", node.id, node.name);
+                    let Some(valid_name) = device_name(&name) else {
+                        bail!("node names use 1-64 characters, without control characters");
+                    };
+                    let val = http_node_create(&store, &SystemClock, &UlidIdGen, valid_name, None)
+                        .map_err(|e| anyhow!("{}", e.error))?;
+                    let id = val["id"].as_str().unwrap_or_default();
+                    let label = val["name"].as_str().unwrap_or(valid_name);
+                    let token = val["token"].as_str().unwrap_or_default();
+                    println!("{token}");
+                    eprintln!("created node {id} ({label})");
                 }
                 NodeAction::List => {
-                    for n in crate::nodes::list_nodes(&store)? {
-                        let seen = n.last_seen_at.map_or_else(|| "never".into(), crate::util::format_iso_ms);
-                        let created = crate::util::format_iso_ms(n.created_at);
+                    for n in list_node_rows(&store)? {
+                        let seen = n.last_seen_at.map_or_else(|| "never".into(), format_iso_ms);
+                        let created = format_iso_ms(n.created_at);
                         let host = n.last_host.as_deref().unwrap_or("-");
-                        let fingerprint = n.public_key.as_deref().and_then(crate::nodes::fingerprint);
-                        let fingerprint = fingerprint.map_or_else(|| "-".into(), |f| crate::nodes::display_fingerprint(&f));
-                        println!("{}\t{}\t{created}\t{seen}\t{host}\t{fingerprint}", n.id, n.name);
+                        let fp = n
+                            .public_key
+                            .as_deref()
+                            .and_then(display_node_fingerprint)
+                            .unwrap_or_else(|| "-".into());
+                        println!("{}\t{}\t{created}\t{seen}\t{host}\t{fp}", n.id, n.name);
                     }
                 }
                 NodeAction::Revoke { node } => {
-                    let id = crate::nodes::resolve_node(&store, &node, "revoke")?;
-                    if !crate::nodes::revoke_node(&store, &id)? {
+                    let id = resolve_node_id(&store, &node, "revoke")?;
+                    if http_node_delete(&store, &id).map_err(|e| anyhow!("{}", e.error))?.is_none() {
                         bail!("no node {node:?}");
                     }
                     eprintln!("revoked {id}");
                 }
                 NodeAction::Rename { node, name } => {
-                    if crate::nodes::node_name(&name).is_none() {
+                    if device_name(&name).is_none() {
                         bail!("node names use 1-64 characters, without control characters");
                     }
-                    let id = crate::nodes::resolve_node(&store, &node, "rename")?;
-                    match crate::nodes::rename_node(&store, &id, &name)? {
-                        Some(name) => eprintln!("renamed {id} to {name}"),
+                    let id = resolve_node_id(&store, &node, "rename")?;
+                    match http_node_rename(&store, &id, &name).map_err(|e| anyhow!("{}", e.error))? {
+                        Some(updated) => eprintln!("renamed {id} to {updated}"),
                         None => bail!("no node {node:?}"),
                     }
                 }
@@ -347,7 +434,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             match action {
                 PasswordAction::Set => {
                     let password = read_new_password()?;
-                    let revoked = crate::auth::set_password(&store, &password)?;
+                    let revoked = set_stored_password(&store, &UlidIdGen, &password)?;
                     eprintln!("password set; signed out {revoked} browser sessions");
                     for var in ["PIKA_PASSWORD_FILE", "PIKA_PASSWORD"] {
                         if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
@@ -355,17 +442,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         }
                     }
                 }
-                PasswordAction::Clear => match crate::auth::clear_password(&store)? {
-                    Some(revoked) => eprintln!("stored password removed; signed out {revoked} browser sessions"),
+                PasswordAction::Clear => match clear_stored_password(&store)? {
+                    Some(revoked) => {
+                        eprintln!("stored password removed; signed out {revoked} browser sessions")
+                    }
                     None => eprintln!("no stored password"),
                 },
             }
         }
         Command::Reindex => {
-            let prices_enabled = config::price_source(&std::env::var("PIKA_PRICES").unwrap_or_default()).is_some();
+            let prices_enabled =
+                config::price_source(&std::env::var("PIKA_PRICES").unwrap_or_default()).is_some();
             let uids = match cli_user {
                 Some(u) => {
-                    validate_uid(&u).map_err(|e| anyhow::anyhow!("invalid --user {u:?}: {e}"))?;
+                    validate_uid(&u).map_err(|e| anyhow!("invalid --user {u:?}: {e}"))?;
                     vec![u]
                 }
                 None => crate::discover_or_default_uids(&cli.data_dir)?,
@@ -387,64 +477,71 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (_, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
             let objects = LocalObjects::new(cli.data_dir.join("objects"))?;
             let cfg = EngineConfig::default();
-            let stream_key = format!("session:{session_id}");
+            let sems = EdgeSemaphores::default();
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            match rt.block_on(crate::read::entries::export_stream_bytes(&cfg, &store, &objects, &stream_key)) {
+            match rt.block_on(handle_session_export(
+                &cfg,
+                &store,
+                &objects,
+                &RealZstd,
+                &SystemClock,
+                &sems,
+                &session_id,
+                ReadScope::Owner,
+            )) {
                 Ok(bytes) => {
                     let stdout = std::io::stdout();
                     let mut out = std::io::BufWriter::new(stdout.lock());
                     out.write_all(&bytes)?;
                     out.flush()?;
                 }
-                Err(crate::read::ApiReadError::NotFound) => {
+                Err(e) if e.status == 404 => {
                     eprintln!("pika: no session {session_id:?}");
                     return Ok(ExitCode::FAILURE);
                 }
-                Err(e) => bail!("{e:?}"),
+                Err(e) => bail!("{}: {}", e.error, e.message.unwrap_or_default()),
             }
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// `pika delete`: says what will be deleted, asks unless `--yes`, deletes via `pika_core::gc`, and prints counts.
 fn delete_target(store: &RusqliteMeta, uid: &str, what: DeleteAction) -> Result<ExitCode> {
-    use crate::delete::{Deleted, plan_project, plan_session};
     let cfg = EngineConfig::default();
-    let now = crate::util::now_ms();
-    type Run<'a> = Box<dyn FnOnce() -> Result<Option<Deleted>> + 'a>;
+    let now = SystemClock.now_ms();
+    type Run<'a> = Box<dyn FnOnce() -> Result<Option<DeleteOutcome>> + 'a>;
     let (yes, description, run): (bool, String, Run) = match what {
         DeleteAction::Session { id, yes } => {
-            let Some(plan) = store.with_reader(|conn| Ok(plan_session(conn, &id)?))? else {
+            let Some(plan) = store.read(|r| Ok(plan_session(r, &id)?))? else {
                 eprintln!("pika: no session {id:?}");
                 return Ok(ExitCode::FAILURE);
             };
             let n = plan.sessions.len();
-            let what = if n == 1 { format!("session {id}") } else { format!("session {id} and its {} descendants", n - 1) };
+            let desc = if n == 1 {
+                format!("session {id}")
+            } else {
+                format!("session {id} and its {} descendants", n - 1)
+            };
             (
                 yes,
-                what,
-                Box::new(move || {
-                    store.tx(|tx| {
-                        Ok(pika_core::gc::delete_session_tx(tx, &cfg, uid, &id, now)?
-                            .map(|o| Deleted { deleted_sessions: o.deleted_sessions, deleted_herder_runs: o.deleted_herder_runs }))
-                    })
-                }),
+                desc,
+                Box::new(move || store.tx(|tx| Ok(delete_session_tx(tx, &cfg, uid, &id, now)?))),
             )
         }
         DeleteAction::Project { name, yes } => {
-            if !crate::util::valid_project(&name) {
+            if !valid_project(&name) {
                 bail!("{name:?} is not a project name");
             }
-            let (plan, selected) = store.with_reader(|conn| {
-                let plan = plan_project(conn, &name)?;
-                Ok((plan, crate::read::publishing::is_selected(conn, &name).map_err(|e| anyhow::anyhow!("{e}"))?))
+            let (plan, selected) = store.read(|r| {
+                let plan = plan_project(r, &name)?;
+                let selected = get_published_projects(r)?.contains(&name);
+                Ok((plan, selected))
             })?;
             if plan.is_empty() && !selected {
                 eprintln!("pika: no project {name:?}");
                 return Ok(ExitCode::FAILURE);
             }
-            let what = format!(
+            let desc = format!(
                 "project {name:?}: {}, {}{}{}",
                 plural(plan.sessions.len(), "session"),
                 plural(plan.herder_runs.len(), "Herder run"),
@@ -453,13 +550,8 @@ fn delete_target(store: &RusqliteMeta, uid: &str, what: DeleteAction) -> Result<
             );
             (
                 yes,
-                what,
-                Box::new(move || {
-                    store.tx(|tx| {
-                        Ok(pika_core::gc::delete_project_tx(tx, &cfg, uid, &name, now)?
-                            .map(|o| Deleted { deleted_sessions: o.deleted_sessions, deleted_herder_runs: o.deleted_herder_runs }))
-                    })
-                }),
+                desc,
+                Box::new(move || store.tx(|tx| Ok(delete_project_tx(tx, &cfg, uid, &name, now)?))),
             )
         }
     };
@@ -488,9 +580,12 @@ fn plural(n: usize, noun: &str) -> String {
     if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
 }
 
-/// Whether to go ahead with a deletion: at once with `--yes`; on a terminal when the answer is `y` or `yes`; never
-/// when stdin is not a terminal without `--yes`, so a script cannot delete by piping an answer in by mistake.
-fn confirmed(yes: bool, terminal: bool, input: &mut impl std::io::BufRead, out: &mut impl std::io::Write) -> Result<bool> {
+fn confirmed(
+    yes: bool,
+    terminal: bool,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> Result<bool> {
     if yes {
         return Ok(true);
     }
@@ -509,7 +604,6 @@ fn confirmed(yes: bool, terminal: bool, input: &mut impl std::io::BufRead, out: 
     Ok(go)
 }
 
-/// Reads a new password twice without echo from the terminal, or once from stdin with one trailing newline removed.
 fn read_new_password() -> Result<String> {
     if !std::io::stdin().is_terminal() {
         let mut text = String::new();
@@ -521,8 +615,8 @@ fn read_new_password() -> Result<String> {
         return Ok(password.to_owned());
     }
     let first = rpassword::prompt_password("New password: ").context("reading the password")?;
-    if first.chars().count() < crate::auth::MIN_PASSWORD_CHARS {
-        bail!("the password needs at least {} characters", crate::auth::MIN_PASSWORD_CHARS);
+    if first.chars().count() < MIN_PASSWORD_CHARS {
+        bail!("the password needs at least {MIN_PASSWORD_CHARS} characters");
     }
     let second = rpassword::prompt_password("Repeat it: ").context("reading the password")?;
     if first != second {
@@ -549,9 +643,12 @@ mod tests {
             assert_eq!(ask(false, true, answer), (true, "Delete? [y/N] ".into()), "{answer:?}");
         }
         for answer in ["\n", "n\n", "no\n", "yeah\n", ""] {
-            assert_eq!(ask(false, true, answer), (false, "Delete? [y/N] nothing deleted\n".into()), "{answer:?}");
+            assert_eq!(
+                ask(false, true, answer),
+                (false, "Delete? [y/N] nothing deleted\n".into()),
+                "{answer:?}"
+            );
         }
-        // A piped "y" does not count.
         let (go, out) = ask(false, false, "y\n");
         assert!(!go && out.contains("--yes"), "{out}");
     }
@@ -559,21 +656,32 @@ mod tests {
     #[test]
     fn delete_subcommands_parse() {
         let cli = Cli::try_parse_from(["pika", "delete", "session", "abc", "--yes"]).unwrap();
-        assert!(matches!(cli.command, Command::Delete { what: DeleteAction::Session { ref id, yes: true } } if id == "abc"));
+        assert!(matches!(
+            cli.command,
+            Command::Delete { what: DeleteAction::Session { ref id, yes: true } } if id == "abc"
+        ));
         let cli = Cli::try_parse_from(["pika", "delete", "project", "my widgets"]).unwrap();
-        assert!(matches!(cli.command, Command::Delete { what: DeleteAction::Project { ref name, yes: false } } if name == "my widgets"));
+        assert!(matches!(
+            cli.command,
+            Command::Delete { what: DeleteAction::Project { ref name, yes: false } } if name == "my widgets"
+        ));
     }
 
     #[test]
     fn nodes_are_off_by_default() {
         let nodes = |extra: &[&str]| match Cli::try_parse_from([&["pika", "serve"][..], extra].concat()) {
-            Ok(Cli { command: Command::Serve { nodes, nodes_insecure, .. }, .. }) => Some((nodes, nodes_insecure)),
+            Ok(Cli { command: Command::Serve { nodes, nodes_insecure, .. }, .. }) => {
+                Some((nodes, nodes_insecure))
+            }
             _ => None,
         };
         assert_eq!(nodes(&[]), Some((false, false)));
         assert_eq!(nodes(&["--nodes"]), Some((true, false)));
         let cli = Cli::try_parse_from(["pika", "node", "rename", "node01", "build box"]).unwrap();
-        assert!(matches!(cli.command, Command::Node { action: NodeAction::Rename { ref node, ref name } }
-            if node == "node01" && name == "build box"));
+        assert!(matches!(
+            cli.command,
+            Command::Node { action: NodeAction::Rename { ref node, ref name } }
+                if node == "node01" && name == "build box"
+        ));
     }
 }

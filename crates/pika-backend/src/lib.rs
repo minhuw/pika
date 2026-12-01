@@ -1,0 +1,15 @@
+//! Shared `wasm32`-clean Pika backend & domain layer above `pika-core`.
+//!
+//! Consumed by both Cloudflare `workers/pika-edge` (`EdgeWorker` + `PikaDO` + R2 + Queue)
+//! and the thin native `crates/pika-server` wrapper (Axum + rusqlite + LocalObjects).
+
+pub mod auth;
+pub mod handlers;
+pub mod jobs;
+pub mod maintenance;
+pub mod memory;
+pub mod platform;
+pub mod read;
+pub mod routing;
+pub mod ui;
+pub mod ws_hub;

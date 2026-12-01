@@ -16,7 +16,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/pika-core/**
-      - crates/pika-app/**
+      - crates/pika-backend/**
       - crates/pika-server/**
       - apps/web/**
       - packages/protocol/**
@@ -40,7 +40,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/pika-core/**
-      - crates/pika-app/**
+      - crates/pika-backend/**
       - crates/pika-server/**
       - apps/web/**
       - packages/protocol/**

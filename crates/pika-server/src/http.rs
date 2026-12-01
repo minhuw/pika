@@ -1,0 +1,298 @@
+//! Thin Axum HTTP & WebSocket adapter over `pika_backend::handlers::handle_http_request`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::Response;
+use axum::routing::any;
+use pika_backend::auth::{BackendConfig, stored_password_hash};
+use pika_backend::handlers::{HttpRequest, HttpResponse, handle_http_request};
+use pika_backend::routing::{RouteError, is_internal_route, resolve_worker_request};
+use pika_backend::ui::{UiAsset, UiAssetStore, content_type_for_path};
+use pika_backend::ws_hub::NODE_MAX_FRAME_BYTES;
+use pika_core::{DEFAULT_UID, EngineConfig};
+use rust_embed::RustEmbed;
+use tokio::net::TcpListener;
+
+use crate::config::{AuthMode, ServerConfig};
+use crate::jobs::JobScheduler;
+use crate::objects::LocalObjects;
+use crate::pricing::PriceState;
+use crate::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
+use crate::users::UserRegistry;
+use crate::{NoPassword, ServerRuntime};
+
+/// The web UI build embedded into release binaries (read from disk in debug builds).
+#[derive(RustEmbed)]
+#[folder = "../../apps/web/dist"]
+#[allow_missing = true]
+struct Assets;
+
+#[derive(Clone, Copy, Default)]
+pub struct EmbeddedUiAssets;
+
+impl UiAssetStore for EmbeddedUiAssets {
+    fn get_asset(&self, rel_path: &str) -> Option<UiAsset> {
+        let key = rel_path.trim_start_matches('/');
+        if key.is_empty() {
+            return None;
+        }
+        let file = Assets::get(key)?;
+        Some(UiAsset {
+            bytes: file.data.into_owned(),
+            content_type: content_type_for_path(key).to_owned(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<ServerConfig>,
+    pub backend_config: Arc<BackendConfig>,
+    pub engine_config: EngineConfig,
+    pub objects: LocalObjects,
+    pub core_pool: CorePool,
+    pub users: Arc<UserRegistry>,
+    pub jobs: JobScheduler,
+    pub prices: Arc<PriceState>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", any(dispatch))
+        .route("/{*path}", any(dispatch))
+        .with_state(state)
+}
+
+async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
+    let uri = req.uri().clone();
+    let path = uri.path().to_owned();
+    let query = uri.query().unwrap_or("").to_owned();
+    let resolved = match resolve_worker_request(
+        &path,
+        &query,
+        &state.backend_config.base_path,
+        &state.backend_config.single_user,
+    ) {
+        Ok(r) => r,
+        Err(RouteError::InvalidUid) => {
+            return into_axum_response(HttpResponse::err(400, "invalid_uid"), false);
+        }
+        Err(RouteError::NotFound) => {
+            return into_axum_response(HttpResponse::err(404, "not_found"), false);
+        }
+    };
+    if is_internal_route(&resolved.rel_path) {
+        return into_axum_response(HttpResponse::err(404, "not_found"), false);
+    }
+
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string());
+    let (mut parts, body) = req.into_parts();
+    let is_head = parts.method == Method::HEAD;
+    let method_str = parts.method.as_str().to_owned();
+    let url_scheme = parts.uri.scheme_str().unwrap_or("http").to_owned();
+    let headers = extract_headers(&parts.headers);
+    let ws_upgrade = if parts
+        .headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
+    {
+        WebSocketUpgrade::from_request_parts(&mut parts, &state)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    let body_bytes = if matches!(parts.method, Method::GET | Method::HEAD) || ws_upgrade.is_some() {
+        Vec::new()
+    } else {
+        match axum::body::to_bytes(body, state.config.max_body).await {
+            Ok(bytes) => bytes.to_vec(),
+            Err(_) => {
+                return into_axum_response(HttpResponse::err(413, "payload_too_large"), is_head);
+            }
+        }
+    };
+
+    let user = match state.users.get_or_open_async(&resolved.uid).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!("open user {:?} failed: {e:#}", resolved.uid);
+            return into_axum_response(HttpResponse::err(500, "internal_error"), is_head);
+        }
+    };
+
+    let backend_req = HttpRequest {
+        method: method_str,
+        rel_path: resolved.rel_path,
+        query,
+        headers,
+        body: body_bytes,
+        url_scheme,
+        explicit_user_mount: resolved.explicit_user_mount,
+        peer_ip,
+    };
+
+    let worker_cfg = Arc::clone(&state.backend_config);
+    let engine_cfg = state.engine_config.clone();
+    let objects = state.objects.clone();
+    let prices = state.prices.snapshot().table;
+    let user_c = Arc::clone(&user);
+    let uid_c = resolved.uid.clone();
+
+    let (mut resp, effects) = match state
+        .core_pool
+        .run(move || async move {
+            handle_http_request(
+                worker_cfg.as_ref(),
+                &engine_cfg,
+                user_c.meta.as_ref(),
+                &objects,
+                &RealZstd,
+                &SystemClock,
+                &UlidIdGen,
+                &user_c.sems,
+                prices.as_ref(),
+                user_c.ws.as_ref(),
+                Some(&EmbeddedUiAssets),
+                &uid_c,
+                &backend_req,
+            )
+            .await
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!("dispatch pool error: {e:#}");
+            return into_axum_response(HttpResponse::err(500, "internal_error"), is_head);
+        }
+    };
+
+    state.jobs.enqueue_effects(effects);
+
+    if let Some(plan) = resp.ws_accept.take() {
+        let Some(ws) = ws_upgrade else {
+            return into_axum_response(HttpResponse::err(426, "upgrade_required"), is_head);
+        };
+        let (conn_id, kind, rx) = user.ws.register(plan);
+        let max_bytes = NODE_MAX_FRAME_BYTES.saturating_add(64 * 1024);
+        return ws
+            .max_frame_size(max_bytes)
+            .max_message_size(max_bytes)
+            .on_upgrade(move |socket| crate::ws::drive_socket(socket, conn_id, kind, rx, user));
+    }
+
+    into_axum_response(resp, is_head)
+}
+
+fn extract_headers(map: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(map.len());
+    let mut cookies = Vec::new();
+    for (name, val) in map {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        if name.as_str().eq_ignore_ascii_case("cookie") {
+            cookies.push(s.to_owned());
+        } else {
+            out.push((name.as_str().to_owned(), s.to_owned()));
+        }
+    }
+    if !cookies.is_empty() {
+        out.push(("cookie".to_owned(), cookies.join("; ")));
+    }
+    out
+}
+
+fn into_axum_response(resp: HttpResponse, is_head: bool) -> Response {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut headers = HeaderMap::new();
+    for (name, value) in resp.headers {
+        if let (Ok(k), Ok(v)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            headers.append(k, v);
+        }
+    }
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(resp.body)
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+/// Starts the native standalone server, enforcing fail-closed password configuration and
+/// handling `Ctrl-C` / `SIGTERM` graceful shutdown.
+pub async fn serve(config: ServerConfig) -> Result<()> {
+    let configured_password = config.resolve_configured_password()?;
+    let runtime = ServerRuntime::open_with_password(config, configured_password.as_deref())?;
+
+    if runtime.config.auth == AuthMode::Password && configured_password.is_none() {
+        let default_user = runtime.users.get_or_open(DEFAULT_UID)?;
+        if stored_password_hash(default_user.meta.as_ref())?.is_none() {
+            return Err(NoPassword.into());
+        }
+    }
+
+    runtime.start_pricing_refresh();
+    let state = runtime.app_state();
+    let listener = TcpListener::bind(&runtime.config.bind)
+        .await
+        .with_context(|| format!("binding {}", runtime.config.bind))?;
+    let addr = listener.local_addr().context("reading listener address")?;
+
+    tracing::info!(
+        "pika {} listening on http://{}{} (data {}, auth {})",
+        env!("CARGO_PKG_VERSION"),
+        addr,
+        runtime.config.prefix(),
+        runtime.config.data_dir.display(),
+        runtime.config.auth.as_str(),
+    );
+
+    let app = router(state);
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("serving http")?;
+
+    runtime.shutdown().await;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

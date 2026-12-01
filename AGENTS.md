@@ -2,17 +2,17 @@
 
 ## What this repo is
 
-Standalone **Pika** monorepo (`pnpm` workspaces + Cargo workspace): the Rust server (`pika`), shared storage core (`pika-core`) and application layer (`pika-app`), Cloudflare Worker (`workers/pika-edge`), zero-dep node protocol (`packages/protocol`), local `pika-node` daemon (`packages/pika-node`), 27 headless Pi agent modules (`packages/agent-modules`), unified Dashboard + Workspace web app (`apps/web`), hardened Electron desktop shell (`apps/desktop`), and real-stack E2E/perf suites (`e2e/`, `scripts/`).
+Standalone **Pika** monorepo (`pnpm` workspaces + Cargo workspace): shared storage core (`pika-core`) and runtime-neutral backend (`pika-backend`), primary Cloudflare Worker (`workers/pika-edge`), thin standalone native adapter (`crates/pika-server`), zero-dep node protocol (`packages/protocol`), local `pika-node` daemon (`packages/pika-node`), 27 headless Pi agent modules (`packages/agent-modules`), unified Dashboard + Workspace web app (`apps/web`), hardened Electron desktop shell (`apps/desktop`), and real-stack E2E/perf suites (`e2e/`, `scripts/`).
 
 Read [README.md](README.md) and the target crate, package, or app README before modifying code.
 
 ## Layout
 
-- `Cargo.toml` — Native Rust workspace (`members = ["crates/pika-core", "crates/pika-app", "crates/pika-server"]`, `exclude = ["workers/pika-edge"]`, `resolver = "3"`).
+- `Cargo.toml` — Native Rust workspace (`members = ["crates/pika-core", "crates/pika-backend", "crates/pika-server"]`, `resolver = "3"`).
 - `crates/pika-core/` — Shared storage engine, zstd blob store, derived trajectory projections, redaction, and `ObjectSearchIndex` (embeds `docs/specs/project-names.json`).
-- `crates/pika-app/` — Shared runtime-neutral Rust application logic (`auth`, `handlers`, `jobs`, `maintenance`, `memory`, `platform`, `read`, `ui`, `ws_hub`) consumed by `crates/pika-server` and `workers/pika-edge`.
-- `crates/pika-server/` — Standalone Rust server (`pika` binary): HTTP/WS routes, RFC-002 owner auth (`pko_`), device pairing, relay, node routing, per-user SQLite metadata (`<dataDir>/users/<uid>.sqlite`), and embedded web UI from `apps/web/dist`.
-- `workers/pika-edge/` — Standalone Cargo crate for Cloudflare `EdgeWorker` + `PikaDO` Durable Object, sharing `crates/pika-core/` and `crates/pika-app/`, targeting `wasm32-unknown-unknown`.
+- `crates/pika-backend/` — Shared `wasm32`-clean Rust backend & domain layer (`auth`, `handlers`, `jobs`, `maintenance`, `memory`, `platform`, `read`, `routing`, `ui`, `ws_hub`) consumed by `workers/pika-edge` and `crates/pika-server`.
+- `crates/pika-server/` — Thin standalone native adapter (`pika` binary): Axum HTTP/WS transport, per-user `rusqlite` metadata (`<dataDir>/users/<uid>.sqlite`), local filesystem objects, background job loop, embedded web UI (`apps/web/dist`), and CLI over `pika-core` + `pika-backend`.
+- `workers/pika-edge/` — Standalone Cargo crate for Cloudflare `EdgeWorker` + `PikaDO` Durable Object, sharing `crates/pika-core/` and `crates/pika-backend/`, targeting `wasm32-unknown-unknown`.
 - `pnpm-workspace.yaml` & `pnpm-lock.yaml` — Single `pnpm` workspace + shared dependency `catalog:` covering `packages/*`, `apps/*`, and `e2e`. Root `package.json` is a thin task runner; `biome.json` configures repo-wide JS/TS/JSON/CSS linting and formatting.
 - `packages/protocol/` — Zero-dependency `@pika/protocol` package (`src/protocol.ts`, `src/crypto.ts`) implementing the `docs/specs/NODE.md` wire contract, imported by `apps/web`, `packages/pika-node`, and `e2e/node_owner.ts`.
 - `packages/pika-node/` — Per-node daemon (`@pika/node`; `node-pty`, `@xterm/headless`, tests in `packages/pika-node/tests/`): PTYs, headless snapshots, files, git checkouts, end-to-end encrypted channels, and managed `pi --mode rpc` agent lifecycle (`agent.*`). Never add its native dependencies to the root `package.json`.
@@ -39,8 +39,8 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 | `pnpm --filter @pika/agent-modules run test:<module>` | Single agent-module offline suite (e.g., `test:pika`, `test:relay`, `test:recall`, `test:herder`, `test:subagents`, `test:council`, `test:processes`, `test:fff`). |
 | `pnpm run build` | Production builds for `apps/web` (`build:web`) and `apps/desktop` (`build:desktop`). |
 | `pnpm run test:desktop:e2e` | Electron Playwright E2E suite (`apps/desktop/tests/e2e/`). |
-| `pnpm run rust:test` | Rust workspace (`pika-core` + `pika-app` + `pika-server`) unit and integration tests (`PIKA_PRICES=off`, no web dist needed). |
-| `pnpm run rust:clippy` | Zero-warning Rust workspace clippy check (`--all-targets -- -D warnings`). |
+| `pnpm run rust:test` | Rust workspace (`pika-core` + `pika-backend` + `pika-server`) unit and integration tests (`PIKA_PRICES=off`, no web dist needed). |
+| `pnpm run rust:clippy` | Zero-warning clippy check on `pika-backend` and `pika` (`--no-deps --all-targets -- -D warnings`). |
 | `pnpm run worker:test && pnpm run worker:check && pnpm run worker:clippy` | Cloudflare Worker (`workers/pika-edge`) host tests, `wasm32-unknown-unknown` check, and clippy check. |
 | `bash scripts/e2e.sh` / `PIKA_PERF_SCALE=0.02 bash scripts/perf.sh` | Full real-stack E2E suite (server + Pi + Chrome + `pika-node` + Electron desktop) / scaled HTTP latency benchmark. |
 
