@@ -570,7 +570,7 @@ export function createIpcFffBackend(transport: FffIpcTransport): FffBackend {
 			);
 		},
 		getScanProgress(root, signal) {
-			return transport.call<Result<ScanProgress>>("getScanProgress", { root }, signal);
+			return transport.call<Result<ScanProgress>>("scanProgress", { root }, signal);
 		},
 		grep(root, query, options, signal) {
 			return transport.call<Result<GrepResult>>("grep", { root, query, options }, signal);

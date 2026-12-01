@@ -930,6 +930,9 @@ describe("pi-fff extension integration", () => {
 				call: vi.fn(async (method: string, params: Record<string, unknown>) => {
 					calls.push({ method, params });
 					if (method === "ensure") return { root: repoDir, created: true };
+					if (method === "scanProgress") {
+						return { ok: true, value: { scannedFilesCount: 1, isScanning: false } };
+					}
 					if (method === "grep") {
 						return {
 							ok: true,
@@ -959,6 +962,13 @@ describe("pi-fff extension integration", () => {
 			try {
 				const shared = getSharedFffBackend();
 				expect(shared.getPid()).toBe(4242);
+
+				const scanProgress = await shared.getScanProgress(repoDir);
+				expect(scanProgress).toEqual({
+					ok: true,
+					value: { scannedFilesCount: 1, isScanning: false },
+				});
+				expect(calls.some((c) => c.method === "scanProgress")).toBe(true);
 
 				const session = createSessionHarness({
 					backend: shared,
