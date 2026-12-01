@@ -11,7 +11,7 @@ export const APP_ROOT = resolve(here, "../..");
 export const REPO_ROOT = resolve(here, "../../../..");
 export const MAIN_ENTRY = resolve(APP_ROOT, "out/main/index.js");
 export const PIKA_NODE_BIN = resolve(REPO_ROOT, "packages/pika-node/bin/pika-node");
-export const FAKE_PI_RPC = resolve(REPO_ROOT, "packages/pika-node/test/fixtures/fake-pi-rpc.mjs");
+export const FAKE_PI_RPC = resolve(REPO_ROOT, "packages/pika-node/tests/fixtures/fake-pi-rpc.mjs");
 
 export function resolvePikaBin(): string {
 	const fromEnv = process.env.PIKA_BIN ?? process.env.PIKA_E2E_BIN;

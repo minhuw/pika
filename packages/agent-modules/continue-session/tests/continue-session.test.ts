@@ -18,12 +18,12 @@ const { expandPromptTemplate } = await import(
 describe("continue-session prompt template", () => {
 	it("package loads the continuation command and expands the session ID and optional instructions", async () => {
 		const pkg: { scripts: Record<string, string> } = JSON.parse(
-			await readFile(path.join(root, "package.json"), "utf8"),
+			await readFile(path.join(modulesRoot, "package.json"), "utf8"),
 		);
 		expect(AGENT_PROMPTS.filter((item) => item === entry)).toHaveLength(1);
-		expect(pkg.scripts["test:continue-session"]).toBe("vitest run packages/agent-modules/continue-session");
+		expect(pkg.scripts["test:continue-session"]).toBe("vitest run continue-session");
 		const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
-		expect(vitestTargets).toContain("packages/agent-modules/continue-session");
+		expect(vitestTargets).toContain("continue-session");
 
 		const temporary = await mkdtemp(path.join(os.tmpdir(), "pi-continue-session-"));
 		try {

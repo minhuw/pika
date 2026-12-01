@@ -4,12 +4,12 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { exportIdentity, generateIdentity, importIdentity, type Identity, type StoredIdentity } from "./crypto.ts";
+import { exportIdentity, generateIdentity, importIdentity, type Identity, type StoredIdentity } from "@pika/protocol/crypto";
 import { writeAtomic, type Paths } from "./paths.ts";
 import {
     isAbsolutePath, isCheckoutId, isCheckoutName, isCheckoutSettings, LIMITS, matchFingerprint, timing,
     type CheckoutSettings, type ClientKey, type ClientsFile, type PendingClient,
-} from "./protocol.ts";
+} from "@pika/protocol/protocol";
 
 export interface ServerConfig { url: string; credential: string }
 export interface Config {

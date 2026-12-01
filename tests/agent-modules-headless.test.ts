@@ -175,14 +175,22 @@ function scanProductionSources() {
 }
 
 describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
-	it("hard-fails if root package.json has a pi block or pi-package keywords", () => {
-		const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as Record<string, unknown>;
-		expect(pkg.name).toBe("pika");
-		expect(pkg.private).toBe(true);
-		expect("pi" in pkg, 'Root package.json must not declare a "pi" block').toBe(false);
-		const keywords = Array.isArray(pkg.keywords) ? pkg.keywords : [];
-		expect(keywords).not.toContain("pi-package");
-		expect(keywords).not.toContain("pi-extension");
+	it("hard-fails if root or agent-modules package.json has a pi block or pi-package keywords", () => {
+		const rootPkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as Record<string, unknown>;
+		expect(rootPkg.name).toBe("pika");
+		expect(rootPkg.private).toBe(true);
+		const modulesPkg = JSON.parse(readFileSync(path.join(modulesRoot, "package.json"), "utf8")) as Record<string, unknown>;
+		expect(modulesPkg.name).toBe("@pika/agent-modules");
+		expect(modulesPkg.private).toBe(true);
+		for (const [label, pkg] of [
+			["Root package.json", rootPkg],
+			["packages/agent-modules/package.json", modulesPkg],
+		] as const) {
+			expect("pi" in pkg, `${label} must not declare a "pi" block`).toBe(false);
+			const keywords = Array.isArray(pkg.keywords) ? pkg.keywords : [];
+			expect(keywords).not.toContain("pi-package");
+			expect(keywords).not.toContain("pi-extension");
+		}
 	});
 
 	it("hard-fails if cut legacy extensions or plugins/pika-relay reappear", () => {

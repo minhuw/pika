@@ -18,7 +18,7 @@ import {
     CAPABILITIES, LIMITS, parseClientMessage, PROTOCOL_VERSION, SETUP_ENV, SETUP_ROLE, timing, utf8Length,
     type BridgeStatus, type Checkout, type NodeEvent, type NodeMessage, type Notice, type Request,
     type Requests, type Snapshot, type TerminalInfo, type Welcome, type Worktree,
-} from "./protocol.ts";
+} from "@pika/protocol/protocol";
 import { account, resolvePiPath, spawnCommand, spawnEnv, SpawnError, type Account } from "./spawn.ts";
 import { loadConfig, roots, saveConfig, type Config } from "./store.ts";
 import { processCwd, processCwds, Terminal } from "./terminal.ts";

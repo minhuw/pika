@@ -1,16 +1,10 @@
 {
+	"extends": "./tsconfig.base.json",
 	"compilerOptions": {
-		"strict": true,
-		"noEmit": true,
-		"skipLibCheck": true,
 		"module": "nodenext",
 		"moduleResolution": "nodenext",
-		"target": "es2023",
 		"allowImportingTsExtensions": true,
 		"types": ["node"]
 	},
-	"include": ["packages/agent-modules", "tests"],
-	"exclude": [
-		"packages/agent-modules/subagents"
-	]
+	"include": ["tests/**/*.ts"]
 }

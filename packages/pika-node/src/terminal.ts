@@ -12,7 +12,7 @@ import type { Terminal as HeadlessTerminal } from "@xterm/headless";
 import type { SerializeAddon as Serializer } from "@xterm/addon-serialize";
 import type { IPty } from "node-pty";
 import { LogFile } from "./logfile.ts";
-import { LIMITS, parseProgramStatus, type ProgramStatus, type Signal, type Snapshot } from "./protocol.ts";
+import { LIMITS, parseProgramStatus, type ProgramStatus, type Signal, type Snapshot } from "@pika/protocol/protocol";
 import { checkInternals, serializeScreen } from "./snapshot.ts";
 import { applyWidths } from "./widths.ts";
 

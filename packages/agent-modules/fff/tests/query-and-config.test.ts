@@ -424,7 +424,7 @@ describe("package.json manifest invariants", () => {
 			"../../../..",
 		);
 		const pkg = JSON.parse(
-			fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
+			fs.readFileSync(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
 		) as {
 			dependencies?: Record<string, string>;
 			scripts?: Record<string, string>;
@@ -446,7 +446,7 @@ describe("package.json manifest invariants", () => {
 				?.split(" && ")
 				.find((step) => step.startsWith("vitest run "))
 				?.split(/\s+/) ?? [];
-		expect(vitestTargets).toContain("packages/agent-modules/fff");
+		expect(vitestTargets).toContain("fff");
 	});
 });
 

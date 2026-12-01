@@ -857,8 +857,9 @@ describe("binding the device key", () => {
 		const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: workspace.agentDir, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PIKA_URL: ingest.url, PIKA_TOKEN: token };
 		delete env.PIKA_DISABLED;
 		const started = Date.now();
+		const piCli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
 		const child = spawn(process.execPath, [
-			join(repo, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js"),
+			piCli,
 			"--no-extensions", "-e", join(repo, "packages", "agent-modules", "pika", "index.ts"), "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
 			"-p", "/pika",
 		], { cwd: workspace.agentDir, env, stdio: "ignore" });

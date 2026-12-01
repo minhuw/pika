@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkoutId } from "../src/checkouts.ts";
-import type { Checkout, TerminalInfo, Worktree } from "../src/protocol.ts";
+import type { Checkout, TerminalInfo, Worktree } from "@pika/protocol/protocol";
 import { cli, git, settle, socketClient, tempHome } from "./support.ts";
 
 const home = tempHome();

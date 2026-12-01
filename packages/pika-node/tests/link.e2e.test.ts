@@ -9,11 +9,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
-import { finishClientHandshake, generateIdentity, startHandshake, type Identity, type Session } from "../src/crypto.ts";
+import { finishClientHandshake, generateIdentity, startHandshake, type Identity, type Session } from "@pika/protocol/crypto";
 import {
     fromBase64Url, parseNodeMessage, parseNodeToServer, timing, toBase64Url,
     type AgentInfo, type Body, type Hs2, type Rec, type Snapshot, type TerminalInfo,
-} from "../src/protocol.ts";
+} from "@pika/protocol/protocol";
 import { runDaemon, type Running } from "../src/run.ts";
 import { allowPending, loadIdentity, readPending, removeClient } from "../src/store.ts";
 import { Inbox, innerClient, outputAfter, ROOT, settle, tempHome, until, type InnerClient } from "./support.ts";
@@ -145,7 +145,7 @@ beforeAll(async () => {
         version: 1,
         server: { url: server.url, credential: CREDENTIAL },
         roots: [home.home],
-        piPath: join(ROOT, "test", "fixtures", "fake-pi-rpc.mjs"),
+        piPath: join(ROOT, "tests", "fixtures", "fake-pi-rpc.mjs"),
     }));
     running = (await runDaemon(home))!;
     await server.online();

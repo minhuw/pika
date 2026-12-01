@@ -1483,7 +1483,7 @@ describe("/council command and package contracts", () => {
 	it("registers council in manifest after subagents and before workspace/pika, wires test:council, and documents council", async () => {
 		const [{ AGENT_PROMPTS, AGENT_RUNTIME_MODULES }, pkgRaw, councilReadme, configMd, delegationMd] = await Promise.all([
 			import("../../manifest.ts"),
-			readFile(path.join(repoRoot, "package.json"), "utf8"),
+			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
 			readFile(path.join(repoRoot, "packages/agent-modules/council/README.md"), "utf8"),
 			readFile(path.join(repoRoot, "docs/configuration.md"), "utf8"),
 			readFile(path.join(repoRoot, "docs/guides/delegation.md"), "utf8"),
@@ -1493,17 +1493,17 @@ describe("/council command and package contracts", () => {
 			scripts: Record<string, string>;
 		};
 
-		expect(pkg.scripts["test:council"]).toBe("vitest run packages/agent-modules/council");
+		expect(pkg.scripts["test:council"]).toBe("vitest run council");
 		const testSteps = pkg.scripts.test.split(" && ");
-		expect(testSteps).toContain("npm run test:subagents");
+		expect(testSteps).toContain("pnpm run test:subagents");
 		const vitestTargets = testSteps.find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
 		expect(vitestTargets).toEqual(
 			expect.arrayContaining([
-				"packages/agent-modules/council",
-				"packages/agent-modules/molt",
-				"packages/agent-modules/language",
-				"packages/agent-modules/soul",
-				"packages/agent-modules/spokesman",
+				"council",
+				"molt",
+				"language",
+				"soul",
+				"spokesman",
 			]),
 		);
 

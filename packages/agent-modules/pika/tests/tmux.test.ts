@@ -78,8 +78,9 @@ it.skipIf(!hasTmux)("masks the token in a real terminal and shows the pairing co
 		// The pane stays after pi exits, so a crash shows on the captured screen.
 		await writeFile(config, "set -g remain-on-exit on\nset -g history-limit 10000\n");
 		const env = { PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
+		const piCli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
 		const pi = [
-			process.execPath, join(REPO, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js"),
+			process.execPath, piCli,
 			"--no-extensions", "-e", join(REPO, "packages", "agent-modules", "pika", "index.ts"), "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
 		];
 		const command = ["env", "-u", "PIKA_URL", "-u", "PIKA_TOKEN", "-u", "PIKA_DISABLED", ...Object.entries(env).map(([name, value]) => `${name}=${value}`), ...pi].map(quote).join(" ");

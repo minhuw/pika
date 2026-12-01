@@ -6,7 +6,7 @@ import { accessSync, chmodSync, constants, existsSync, statSync } from "node:fs"
 import { createRequire } from "node:module";
 import { userInfo } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { PANE_ENV, PROGRAM_STATUS_ENV, SOCKET_ENV } from "./protocol.ts";
+import { PANE_ENV, PROGRAM_STATUS_ENV, SOCKET_ENV } from "@pika/protocol/protocol";
 
 export class SpawnError extends Error {}
 

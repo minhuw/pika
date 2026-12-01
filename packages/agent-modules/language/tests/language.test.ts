@@ -1505,12 +1505,12 @@ describe("the footer status", () => {
 
 it("AC-16 is listed in the manifest with pika last and runs in npm test", async () => {
 	const { AGENT_RUNTIME_MODULES } = await import("../../manifest.ts");
-	const pkg = JSON.parse(await readFile(new URL("../../../../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
+	const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
 	expect(AGENT_RUNTIME_MODULES.indexOf("./language/index.ts")).toBe(AGENT_RUNTIME_MODULES.indexOf("./molt/index.ts") + 1);
 	expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
-	expect(pkg.scripts["test:language"]).toBe("vitest run packages/agent-modules/language");
+	expect(pkg.scripts["test:language"]).toBe("vitest run language");
 	const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
-	expect(vitestTargets).toEqual(expect.arrayContaining(["packages/agent-modules/molt", "packages/agent-modules/language"]));
+	expect(vitestTargets).toEqual(expect.arrayContaining(["molt", "language"]));
 });
 
 describe("contract edges", () => {

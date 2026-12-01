@@ -1030,7 +1030,7 @@ describe("AC-5 — Repository manifest and documentation contracts", () => {
 	it("registers agent-browser skill and extension in manifest before workspace, wires test:agent-browser, and documents it", async () => {
 		const [{ AGENT_RUNTIME_MODULES, AGENT_SKILLS }, pkgRaw, extReadme] = await Promise.all([
 			import("../../manifest.ts"),
-			readFile(path.join(repoRoot, "package.json"), "utf8"),
+			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
 			readFile(path.join(repoRoot, "packages/agent-modules/agent-browser/README.md"), "utf8"),
 		]);
 
@@ -1039,7 +1039,7 @@ describe("AC-5 — Repository manifest and documentation contracts", () => {
 			dependencies: Record<string, string>;
 		};
 
-		expect(pkg.scripts["test:agent-browser"]).toBe("vitest run packages/agent-modules/agent-browser");
+		expect(pkg.scripts["test:agent-browser"]).toBe("vitest run agent-browser");
 		expect(AGENT_SKILLS).toContain("./agent-browser/skills");
 
 		const agentBrowserIdx = AGENT_RUNTIME_MODULES.indexOf("./agent-browser/index.ts");

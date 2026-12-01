@@ -2,7 +2,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } fr
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../catalog-pricing.ts", async importOriginal => ({ ...await importOriginal<object>(), loadModelsDevPricing: async () => undefined }));
@@ -288,8 +288,10 @@ it("uses ordinary compaction for a non-eligible model and cancels on bad configu
 it("loads and registers compaction from the Magpie directory alone", () => {
 	const extensions = join(root, "extensions");
 	mkdirSync(extensions);
-	cpSync(resolve("packages/agent-modules/magpie-provider"), join(extensions, "magpie-provider"), { recursive: true });
-	symlinkSync(resolve("node_modules"), join(root, "node_modules"), "dir");
+	const magpieDir = fileURLToPath(new URL("..", import.meta.url));
+	const modulesNodeModules = fileURLToPath(new URL("../../node_modules", import.meta.url));
+	cpSync(magpieDir, join(extensions, "magpie-provider"), { recursive: true });
+	symlinkSync(modulesNodeModules, join(root, "node_modules"), "dir");
 	writeFileSync(join(root, "package.json"), '{"type":"module"}');
 	const entry = pathToFileURL(join(extensions, "magpie-provider/index.ts")).href;
 	const script = `

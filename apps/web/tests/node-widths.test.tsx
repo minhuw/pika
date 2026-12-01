@@ -51,11 +51,20 @@ describe("terminal widths", () => {
 	});
 
 	it("pin the daemon's addon and xterm versions", () => {
-		const web = JSON.parse(readFileSync("package.json", "utf8")).dependencies;
-		const node = JSON.parse(readFileSync("../../packages/pika-node/package.json", "utf8")).dependencies;
-		expect(web["@xterm/addon-unicode-graphemes"]).toBe(node["@xterm/addon-unicode-graphemes"]);
-		expect(web["@xterm/addon-unicode-graphemes"]).toMatch(/^\d+\.\d+\.\d+$/);
-		expect(web["@xterm/xterm"]).toBe(node["@xterm/headless"]);
+		const web = JSON.parse(readFileSync("package.json", "utf8")).dependencies as Record<string, string>;
+		const node = JSON.parse(readFileSync("../../packages/pika-node/package.json", "utf8")).dependencies as Record<string, string>;
+		const workspaceYaml = readFileSync("../../pnpm-workspace.yaml", "utf8");
+		const resolveVersion = (pkg: string, spec: string): string => {
+			if (spec !== "catalog:") return spec;
+			const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const match = workspaceYaml.match(new RegExp(`^\\s*["']?${escaped}["']?:\\s*["']?([^"'\\s]+)["']?`, "m"));
+			return match?.[1] ?? spec;
+		};
+		const webAddon = resolveVersion("@xterm/addon-unicode-graphemes", web["@xterm/addon-unicode-graphemes"]!);
+		const nodeAddon = resolveVersion("@xterm/addon-unicode-graphemes", node["@xterm/addon-unicode-graphemes"]!);
+		expect(webAddon).toBe(nodeAddon);
+		expect(webAddon).toMatch(/^\d+\.\d+\.\d+$/);
+		expect(resolveVersion("@xterm/xterm", web["@xterm/xterm"]!)).toBe(resolveVersion("@xterm/headless", node["@xterm/headless"]!));
 	});
 });
 

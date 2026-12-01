@@ -1,13 +1,11 @@
 {
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "ES2022",
-    "moduleResolution": "bundler",
-    "strict": true,
-    "esModuleInterop": true,
-    "skipLibCheck": true,
-    "noEmit": true,
-    "allowImportingTsExtensions": true
-  },
-  "include": ["src/**/*.ts", "test/**/*.ts", "tests/**/*.ts"]
+	"extends": "../../../tsconfig.base.json",
+	"compilerOptions": {
+		"module": "ES2022",
+		"moduleResolution": "bundler",
+		"esModuleInterop": true,
+		"allowImportingTsExtensions": true
+	},
+	"include": ["src/**/*.ts", "test/**/*.ts", "tests/**/*.ts"],
+	"exclude": ["test/perf/*.bench.ts"]
 }

@@ -2,11 +2,11 @@
 // its credentials on `globalThis` and each session logs in as a different device.
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, createWriteStream, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { check, sleep, waitFor } from "./util.ts";
 
-const REPO = join(import.meta.dirname, "..");
-const CLI = join(REPO, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+const CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
 
 export interface SessionEntry {
 	type: string;

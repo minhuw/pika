@@ -2,18 +2,18 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { finishClientHandshake, finishNodeHandshake, generateIdentity, startHandshake, answerHandshake } from "../src/crypto.ts";
+import { finishClientHandshake, finishNodeHandshake, generateIdentity, startHandshake, answerHandshake } from "@pika/protocol/crypto";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
 import {
     LIMITS, parseNodeMessage, timing, utf8Length,
     type AgentInfo, type NodeMessage,
-} from "../src/protocol.ts";
+} from "@pika/protocol/protocol";
 import { agentSpawnEnv, reservedEnv, resolvePiPath } from "../src/spawn.ts";
 import { loadConfig, saveConfig } from "../src/store.ts";
 import { Inbox, innerClient, ROOT, tempHome, until, type InnerClient } from "./support.ts";
 
-const FAKE_PI = join(ROOT, "test", "fixtures", "fake-pi-rpc.mjs");
+const FAKE_PI = join(ROOT, "tests", "fixtures", "fake-pi-rpc.mjs");
 
 class FakePeer implements Peer {
     readonly name: string;

@@ -9,7 +9,7 @@
  */
 import type { Terminal } from "@xterm/headless";
 import type { SerializeAddon } from "@xterm/addon-serialize";
-import { LIMITS, utf8Length } from "./protocol.ts";
+import { LIMITS, utf8Length } from "@pika/protocol/protocol";
 
 /** The private xterm state the serialize addon does not cover; pinned to @xterm/headless 6.0.0. */
 interface Core {

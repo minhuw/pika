@@ -10,7 +10,7 @@ import { watch as watchPath, type FSWatcher } from "node:fs";
 import { access, lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import { NodeError } from "./errors.ts";
-import { LIMITS, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "./protocol.ts";
+import { LIMITS, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "@pika/protocol/protocol";
 import { decideRepository, listRemotes, parseProjectConfig, PROJECT_CONFIG, projectFromCommonDir } from "./repository.ts";
 import { roots, type Config } from "./store.ts";
 

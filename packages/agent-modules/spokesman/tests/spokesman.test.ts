@@ -1228,7 +1228,7 @@ describe("spokesman extension in real Pi sessions", () => {
 	it("is registered in manifest after language and soul and before pika, wired into npm test, and documented", async () => {
 		const { AGENT_RUNTIME_MODULES } = await import("../../manifest.ts");
 		const pkg = JSON.parse(
-			await readFile(new URL("../../../../package.json", import.meta.url), "utf8"),
+			await readFile(new URL("../../package.json", import.meta.url), "utf8"),
 		) as { scripts: Record<string, string> };
 		const languageIndex = AGENT_RUNTIME_MODULES.indexOf("./language/index.ts");
 		expect(AGENT_RUNTIME_MODULES.slice(languageIndex, languageIndex + 3)).toEqual([
@@ -1237,12 +1237,12 @@ describe("spokesman extension in real Pi sessions", () => {
 			"./spokesman/index.ts",
 		]);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
-		expect(pkg.scripts["test:spokesman"]).toBe("vitest run packages/agent-modules/spokesman");
+		expect(pkg.scripts["test:spokesman"]).toBe("vitest run spokesman");
 		const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
 		expect(vitestTargets).toEqual(expect.arrayContaining([
-			"packages/agent-modules/language",
-			"packages/agent-modules/soul",
-			"packages/agent-modules/spokesman",
+			"language",
+			"soul",
+			"spokesman",
 		]));
 	});
 });

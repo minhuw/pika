@@ -816,12 +816,12 @@ describe("the session modes registry", () => {
 
 it("is listed in the manifest after Spokesman with pika last and runs in npm test", async () => {
 	const { AGENT_RUNTIME_MODULES } = await import("../../manifest.ts");
-	const pkg = JSON.parse(await readFile(new URL("../../../../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
+	const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
 	expect(AGENT_RUNTIME_MODULES.indexOf("./delegation/index.ts")).toBe(AGENT_RUNTIME_MODULES.indexOf("./spokesman/index.ts") + 1);
 	expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
-	expect(pkg.scripts["test:delegation"]).toBe("vitest run packages/agent-modules/delegation");
+	expect(pkg.scripts["test:delegation"]).toBe("vitest run delegation");
 	const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
-	expect(vitestTargets).toEqual(expect.arrayContaining(["packages/agent-modules/spokesman", "packages/agent-modules/delegation"]));
+	expect(vitestTargets).toEqual(expect.arrayContaining(["spokesman", "delegation"]));
 });
 
 describe("the footer status", () => {

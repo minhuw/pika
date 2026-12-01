@@ -6,7 +6,7 @@ import { existsSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { connect } from "node:net";
 import { fileURLToPath } from "node:url";
 import { ensureDirs, paths as defaultPaths, VERSION, type Paths } from "./paths.ts";
-import { displayFingerprint, encodeLine, PROTOCOL_VERSION } from "./protocol.ts";
+import { displayFingerprint, encodeLine, PROTOCOL_VERSION } from "@pika/protocol/protocol";
 import { runDaemon } from "./run.ts";
 import { alive } from "./socket.ts";
 import { allowPending, CREDENTIAL, loadConfig, loadIdentity, readClients, readPending, removeClient, saveConfig } from "./store.ts";

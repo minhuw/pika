@@ -1,0 +1,22 @@
+{
+	"name": "@pika/protocol",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Zero-dependency Pika node wire protocol and WebCrypto E2E channel layer (docs/specs/NODE.md).",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": "./src/index.ts",
+		"./protocol": "./src/protocol.ts",
+		"./crypto": "./src/crypto.ts"
+	},
+	"scripts": {
+		"test": "vitest run",
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"devDependencies": {
+		"@types/node": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	}
+}

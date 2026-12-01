@@ -1,17 +1,14 @@
 {
+	"extends": "../../tsconfig.base.json",
 	"compilerOptions": {
-		"strict": true,
-		"noEmit": true,
-		"skipLibCheck": true,
 		"module": "nodenext",
 		"moduleResolution": "nodenext",
-		"target": "es2023",
-		"lib": ["es2023", "dom"],
+		"lib": ["ES2023", "DOM"],
 		"types": ["node"],
 		"allowImportingTsExtensions": true,
 		"verbatimModuleSyntax": true,
 		"erasableSyntaxOnly": true,
 		"noUncheckedIndexedAccess": true
 	},
-	"include": ["src", "test", "scripts", "vitest.config.ts"]
+	"include": ["src", "tests", "scripts", "vitest.config.ts"]
 }

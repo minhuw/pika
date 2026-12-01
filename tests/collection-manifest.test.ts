@@ -33,13 +33,13 @@ interface WebDocCommand {
 	slug: string;
 }
 
-function readRootPackage(): RootPackage {
-	return JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as RootPackage;
+function readAgentModulesPackage(): RootPackage {
+	return JSON.parse(readFileSync(path.join(modulesRoot, "package.json"), "utf8")) as RootPackage;
 }
 
 function listModuleDirs(): string[] {
 	return readdirSync(modulesRoot, { withFileTypes: true })
-		.filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+		.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules")
 		.map((entry) => entry.name)
 		.sort();
 }
@@ -64,9 +64,9 @@ function collectTestedModules(
 		const step = rawStep.trim();
 		if (!step) continue;
 
-		const npmRunMatch = step.match(/^npm\s+run\s+([^\s]+)$/);
-		if (npmRunMatch) {
-			const scriptName = npmRunMatch[1]!;
+		const runMatch = step.match(/^(?:npm|pnpm)\s+run\s+([^\s]+)$/);
+		if (runMatch) {
+			const scriptName = runMatch[1]!;
 			const targetScript = scripts[scriptName];
 			if (!targetScript) {
 				missingScripts.push(scriptName);
@@ -82,9 +82,14 @@ function collectTestedModules(
 
 		for (const token of step.split(/\s+/)) {
 			const stripped = token.replace(/^['"]|['"]$/g, "");
-			const match = stripped.match(/(?:^|=)(?:\.\/)?packages\/agent-modules\/([^/\s]+)(?:\/|$)/);
-			if (match) {
-				covered.add(match[1]!);
+			const prefixed = stripped.match(/(?:^|=)(?:\.\/)?packages\/agent-modules\/([^/\s]+)(?:\/|$)/);
+			if (prefixed) {
+				covered.add(prefixed[1]!);
+				continue;
+			}
+			const local = stripped.match(/^(?:--config=)?(?:\.\/)?([a-z0-9-]+)(?:\/|$)/);
+			if (local && existsSync(path.join(modulesRoot, local[1]!, "README.md"))) {
+				covered.add(local[1]!);
 			}
 		}
 	}
@@ -506,8 +511,8 @@ describe("agent-modules manifest contracts", () => {
 		).toEqual([]);
 	});
 
-	it("covers every module directory under packages/agent-modules/ in package.json scripts.test", () => {
-		const pkg = readRootPackage();
+	it("covers every module directory under packages/agent-modules/ in packages/agent-modules/package.json scripts.test", () => {
+		const pkg = readAgentModulesPackage();
 		const moduleDirs = listModuleDirs();
 		expect(moduleDirs.length).toBeGreaterThan(0);
 
@@ -516,13 +521,13 @@ describe("agent-modules manifest contracts", () => {
 
 		expect(
 			missingScripts,
-			`package.json scripts.test references undefined npm scripts: ${missingScripts.join(", ")}`,
+			`packages/agent-modules/package.json scripts.test references undefined scripts: ${missingScripts.join(", ")}`,
 		).toEqual([]);
 
 		const uncovered = moduleDirs.filter((dir) => !covered.has(dir));
 		expect(
 			uncovered,
-			`Agent module directories missing from package.json scripts.test: ${uncovered.join(", ")}`,
+			`Agent module directories missing from packages/agent-modules/package.json scripts.test: ${uncovered.join(", ")}`,
 		).toEqual([]);
 	});
 

@@ -1326,19 +1326,19 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
 		const [{ AGENT_RUNTIME_MODULES }, pkgRaw, wsReadme] = await Promise.all([
 			import("../../manifest.ts"),
-			readFile(path.join(repoRoot, "package.json"), "utf8"),
+			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
 			readFile(path.join(repoRoot, "packages/agent-modules/workspace/README.md"), "utf8"),
 		]);
 
 		const pkg = JSON.parse(pkgRaw) as {
 			scripts: Record<string, string>;
 		};
-		expect(pkg.scripts["test:workspace"]).toBe("vitest run packages/agent-modules/workspace");
+		expect(pkg.scripts["test:workspace"]).toBe("vitest run workspace");
 		const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
 		expect(vitestTargets).toEqual(expect.arrayContaining([
-			"packages/agent-modules/molt",
-			"packages/agent-modules/language",
-			"packages/agent-modules/workspace",
+			"molt",
+			"language",
+			"workspace",
 		]));
 		expect(AGENT_RUNTIME_MODULES).toContain("./workspace/index.ts");
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");

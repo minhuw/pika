@@ -13,7 +13,7 @@ import {
     isAbsolutePath, LIMITS, LineDecoder, LineTooLong, parseJson, timing, utf8Length,
     type AgentCommand, type AgentCommandResponse, type AgentInfo, type AgentSignal, type AgentStatus,
     type AgentUIResponse, type Checkout, type NodeEvent, type PendingAgentUIRequest,
-} from "./protocol.ts";
+} from "@pika/protocol/protocol";
 import { agentSpawnEnv, type Account } from "./spawn.ts";
 
 const KiB = 1024;

@@ -1,10 +1,22 @@
 {
-	"name": "pika-e2e",
+	"name": "@pika/e2e",
 	"private": true,
 	"version": "0.1.0",
 	"type": "module",
-	"description": "pika's end-to-end check; run scripts/e2e.sh. Pi and its SDK come from the repository root's node_modules.",
+	"description": "Pika real-stack end-to-end and HTTP latency benchmark suite; run scripts/e2e.sh or scripts/perf.sh.",
+	"scripts": {
+		"typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p perf/tsconfig.json"
+	},
 	"devDependencies": {
-		"puppeteer-core": "^25.16.0"
+		"@earendil-works/pi-ai": "catalog:",
+		"@earendil-works/pi-coding-agent": "catalog:",
+		"@earendil-works/pi-tui": "catalog:",
+		"@pika/agent-modules": "workspace:*",
+		"@pika/protocol": "workspace:*",
+		"@types/node": "catalog:",
+		"@types/ws": "catalog:",
+		"puppeteer-core": "^25.16.0",
+		"typescript": "catalog:",
+		"ws": "catalog:"
 	}
 }

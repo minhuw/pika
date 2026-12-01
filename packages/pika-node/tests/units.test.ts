@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { Pane } from "../src/pane.ts";
 import { ensureDirs } from "../src/paths.ts";
-import { LIMITS, utf8Length, type NodeMessage, type Snapshot, type TerminalInfo } from "../src/protocol.ts";
+import { LIMITS, utf8Length, type NodeMessage, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
 import { restoreSuffix, serializeScreen } from "../src/snapshot.ts";
 import { spawnCommand, spawnEnv } from "../src/spawn.ts";
 import { addPending, allowPending, readClients, readPending, removeClient, saveConfig } from "../src/store.ts";

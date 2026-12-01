@@ -10,7 +10,7 @@ const repositoryRoot = fileURLToPath(new URL("../../../../", import.meta.url));
 const modulesRoot = path.join(repositoryRoot, "packages/agent-modules");
 const promptEntry = "./agents-md/prompts/agents-md.md";
 const pkg: { scripts: Record<string, string> } = JSON.parse(
-	await readFile(path.join(repositoryRoot, "package.json"), "utf8"),
+	await readFile(path.join(modulesRoot, "package.json"), "utf8"),
 );
 
 // Pi's native expansion helper is exported by this module, but not its package entry point.
@@ -38,7 +38,7 @@ async function loadPrompts(): Promise<PromptTemplate[]> {
 it("registers the extension, lists the prompt, and wires test:agents-md", () => {
 	expect(AGENT_RUNTIME_MODULES).toContain("./agents-md/index.ts");
 	expect(AGENT_PROMPTS.filter(entry => entry.includes("agents-md/"))).toEqual([promptEntry]);
-	expect(pkg.scripts["test:agents-md"]).toBe("vitest run packages/agent-modules/agents-md");
+	expect(pkg.scripts["test:agents-md"]).toBe("vitest run agents-md");
 });
 
 it("parses the /agents-md frontmatter and expands the focus", async () => {

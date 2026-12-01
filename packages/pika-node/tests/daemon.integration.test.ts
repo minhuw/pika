@@ -8,12 +8,12 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { encodeLine, LineDecoder, PROTOCOL_VERSION, type Checkout, type Snapshot, type TerminalInfo } from "../src/protocol.ts";
+import { encodeLine, LineDecoder, PROTOCOL_VERSION, type Checkout, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
 import { BIN, cli, Inbox, outputAfter, ROOT, Screen, settle, socketClient, tempHome, until } from "./support.ts";
 
 const home = tempHome();
 const project = join(home.home, "project");
-const fixture = (name: string) => join(ROOT, "test", "fixtures", name);
+const fixture = (name: string) => join(ROOT, "tests", "fixtures", name);
 const node = process.execPath;
 
 beforeAll(() => {

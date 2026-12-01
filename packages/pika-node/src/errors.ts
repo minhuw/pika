@@ -1,5 +1,5 @@
 /** Inner-protocol errors (NODE.md §7, "Inner error codes"). */
-import type { ReplyError } from "./protocol.ts";
+import type { ReplyError } from "@pika/protocol/protocol";
 
 export class NodeError extends Error {
     readonly code: string;

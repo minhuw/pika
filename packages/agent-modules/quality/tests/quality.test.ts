@@ -41,20 +41,20 @@ const { expandPromptTemplate } = await import(
 describe("quality prompt templates", () => {
 	it("package loads four native Quality prompts without runtime and expands arguments", async () => {
 		const pkg: { scripts: Record<string, string> } = JSON.parse(
-			await readFile(path.join(repositoryRoot, "package.json"), "utf8"),
+			await readFile(path.join(modulesRoot, "package.json"), "utf8"),
 		);
 		expect(AGENT_PROMPTS.filter((entry) => entry.includes("quality/"))).toEqual(
 			names.map((name) => `./quality/prompts/${name}.md`),
 		);
 		expect(AGENT_RUNTIME_MODULES.some((entry) => entry.includes("quality/"))).toBe(false);
 		expect(AGENT_PROMPTS.some((entry) => entry.includes("simplify/"))).toBe(false);
-		expect(pkg.scripts["test:quality"]).toBe("vitest run packages/agent-modules/quality");
-		expect(pkg.scripts["test:simplify"]).toBe("npm run test:quality");
+		expect(pkg.scripts["test:quality"]).toBe("vitest run quality");
+		expect(pkg.scripts["test:simplify"]).toBe("pnpm run test:quality");
 		const testSteps = pkg.scripts.test.split(" && ");
 		const vitestTargets = testSteps.find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
-		expect(vitestTargets).toContain("packages/agent-modules/quality");
-		expect(testSteps).not.toContain("npm run test:quality");
-		expect(testSteps).not.toContain("npm run test:simplify");
+		expect(vitestTargets).toContain("quality");
+		expect(testSteps).not.toContain("pnpm run test:quality");
+		expect(testSteps).not.toContain("pnpm run test:simplify");
 
 		const temporary = await mkdtemp(path.join(os.tmpdir(), "pi-quality-prompts-"));
 		try {

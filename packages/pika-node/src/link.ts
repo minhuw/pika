@@ -5,14 +5,14 @@
  */
 import { hostname } from "node:os";
 import WebSocket from "ws";
-import { answerHandshake, ChannelError, finishNodeHandshake, type Identity, type NodePending, type Session } from "./crypto.ts";
+import { answerHandshake, ChannelError, finishNodeHandshake, type Identity, type NodePending, type Session } from "@pika/protocol/crypto";
 import type { Daemon, Peer } from "./daemon.ts";
 import type { Paths } from "./paths.ts";
 import { VERSION } from "./paths.ts";
 import {
     LIMITS, parseChannelBody, parseJson, parseServerToNode, PROTOCOL_VERSIONS, timing, toBase64Url,
     type Body, type ChannelCloseCode, type NodeMessage, type NodeToServer, type NodeWelcome,
-} from "./protocol.ts";
+} from "@pika/protocol/protocol";
 import { addPending, Allowlist, loadConfig, type ServerConfig } from "./store.ts";
 
 const MAX_CHANNELS = 64;

@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSy
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkoutId, Checkouts, listOf, parseWorktrees, place, worktreeSlug, worktreeTarget, type CheckoutList } from "../src/checkouts.ts";
-import { isCheckout, LIMITS, type Checkout } from "../src/protocol.ts";
+import { isCheckout, LIMITS, type Checkout } from "@pika/protocol/protocol";
 import { loadConfig, saveConfig, type Config } from "../src/store.ts";
 import { errorCode, git, tempHome, until } from "./support.ts";
 

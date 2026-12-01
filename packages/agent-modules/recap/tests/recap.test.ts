@@ -18,13 +18,13 @@ const { expandPromptTemplate } = await import(
 describe("recap prompt template", () => {
 	it("package loads /recap and expands bare and optional focus or time-range arguments", async () => {
 		const pkg: { scripts: Record<string, string> } = JSON.parse(
-			await readFile(path.join(root, "package.json"), "utf8"),
+			await readFile(path.join(modulesRoot, "package.json"), "utf8"),
 		);
 		expect(AGENT_PROMPTS.filter((item) => item === entry)).toHaveLength(1);
 		expect(AGENT_RUNTIME_MODULES.some((item) => item.includes("recap/"))).toBe(false);
-		expect(pkg.scripts["test:recap"]).toBe("vitest run packages/agent-modules/recap");
+		expect(pkg.scripts["test:recap"]).toBe("vitest run recap");
 		const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
-		expect(vitestTargets).toContain("packages/agent-modules/recap");
+		expect(vitestTargets).toContain("recap");
 
 		const temporary = await mkdtemp(path.join(os.tmpdir(), "pi-recap-"));
 		try {

@@ -1571,7 +1571,7 @@ describe("5 — Package manifest and documentation contracts", () => {
 	it("registers agent-desktop skill and extension in manifest before workspace, wires test:agent-desktop, and documents it", async () => {
 		const [{ AGENT_RUNTIME_MODULES, AGENT_SKILLS }, pkgRaw, extReadme] = await Promise.all([
 			import("../../manifest.ts"),
-			readFile(path.join(repoRoot, "package.json"), "utf8"),
+			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
 			readFile(path.join(repoRoot, "packages/agent-modules/agent-desktop/README.md"), "utf8"),
 		]);
 
@@ -1581,7 +1581,7 @@ describe("5 — Package manifest and documentation contracts", () => {
 		};
 
 		expect(pkg.dependencies["agent-desktop"]).toBe("1.3.1");
-		expect(pkg.scripts["test:agent-desktop"]).toBe("vitest run packages/agent-modules/agent-desktop");
+		expect(pkg.scripts["test:agent-desktop"]).toBe("vitest run agent-desktop");
 		expect(AGENT_SKILLS).toContain("./agent-desktop/skills");
 
 		const agentDesktopIdx = AGENT_RUNTIME_MODULES.indexOf("./agent-desktop/index.ts");

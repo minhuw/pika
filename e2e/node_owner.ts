@@ -7,8 +7,17 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import WebSocket from "ws";
-import { finishClientHandshake, generateIdentity, startHandshake, type Identity, type Session } from "../packages/pika-node/src/crypto.ts";
-import type { AgentInfo, ChannelBody, NodeMessage, ServerToClient } from "../packages/pika-node/src/protocol.ts";
+import {
+	finishClientHandshake,
+	generateIdentity,
+	startHandshake,
+	type AgentInfo,
+	type ChannelBody,
+	type Identity,
+	type NodeMessage,
+	type ServerToClient,
+	type Session,
+} from "@pika/protocol";
 import { ReadApi } from "./api.ts";
 import { FAUX_PI_RPC_PATH } from "./support/faux-pi-rpc.ts";
 import { check, checkEqual, checkMatches, createTempDir, log, pkcePair, removeDir, waitFor } from "./util.ts";

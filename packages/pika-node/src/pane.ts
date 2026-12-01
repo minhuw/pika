@@ -2,7 +2,7 @@
  * One terminal's pane status (NODE.md, "Pane status"): the OSC 7501 program status and the bridge status,
  * merged into a `PaneView` with the daemon's unread flag.
  */
-import { becameDone, mergeState, type BridgeStatus, type PaneState, type PaneView, type ProgramStatus } from "./protocol.ts";
+import { becameDone, mergeState, type BridgeStatus, type PaneState, type PaneView, type ProgramStatus } from "@pika/protocol/protocol";
 
 export class Pane {
     program: ProgramStatus | undefined;

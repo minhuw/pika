@@ -12,7 +12,7 @@ import { asNodeError, NodeError } from "./errors.ts";
 import {
     fromBase64Url, LIMITS, timing, toBase64Url, utf8Length,
     type DirEntry, type Encoding, type Expected, type GitStatus, type GitStatusEntry, type Request, type Stat,
-} from "./protocol.ts";
+} from "@pika/protocol/protocol";
 
 interface Watch { id: string; peer: Peer; path: string; file: boolean; watcher: FSWatcher; timer: NodeJS.Timeout | undefined; kind: "change" | "rename" | undefined }
 interface Upload { id: string; peer: Peer; path: string; partial: string; size: number; received: number; hash: Hash; idle: NodeJS.Timeout }

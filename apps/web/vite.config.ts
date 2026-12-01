@@ -10,12 +10,12 @@ export default defineConfig(({ mode }) => ({
 	plugins: [docsContent(), devPreview(mode), react(), tailwindcss()],
 	server: {
 		// Herder worktrees live under `.git/`, which Vite's default deny list blocks for test modules.
-		// Tests also read the logo's source of truth, `../../assets/pika-icon.svg`. Both modes serve the pika-node
-		// contract (`../../packages/pika-node/src`), which Deck imports by relative path.
+		// Tests also read the logo's source of truth, `../../assets/pika-icon.svg`. Both modes serve `@pika/protocol`
+		// (`../../packages/protocol/src`).
 		fs:
 			mode === "test" || mode === "mock"
-				? { deny: [".env", ".env.*", "*.{crt,pem}"], allow: [".", "../../assets", "../../packages/pika-node/src"] }
-				: { allow: [".", "../../assets", "../../packages/pika-node/src"] },
+				? { deny: [".env", ".env.*", "*.{crt,pem}"], allow: [".", "../../assets", "../../packages/protocol/src"] }
+				: { allow: [".", "../../assets", "../../packages/protocol/src"] },
 		proxy:
 			mode === "mock"
 				? undefined

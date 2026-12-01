@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { asNodeError } from "../src/errors.ts";
 import { paths, type Paths } from "../src/paths.ts";
-import { encodeLine, LineDecoder, PROTOCOL_VERSION, sanitize, type NodeMessage, type Snapshot } from "../src/protocol.ts";
+import { encodeLine, LineDecoder, PROTOCOL_VERSION, sanitize, type NodeMessage, type Snapshot } from "@pika/protocol/protocol";
 import { applyWidths } from "../src/widths.ts";
 
 const require = createRequire(import.meta.url);

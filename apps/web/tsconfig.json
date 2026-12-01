@@ -1,19 +1,15 @@
 {
+	"extends": "../../tsconfig.base.json",
 	"compilerOptions": {
-		"target": "ES2022",
 		"lib": ["ES2023", "DOM", "DOM.Iterable"],
 		"module": "ESNext",
 		"moduleResolution": "bundler",
 		"jsx": "react-jsx",
-		"strict": true,
-		"noEmit": true,
-		"skipLibCheck": true,
 		"isolatedModules": true,
 		"noUnusedLocals": true,
 		"noUnusedParameters": true,
 		"noFallthroughCasesInSwitch": true,
 		"resolveJsonModule": true,
-		// The pika-node contract (`../../packages/pika-node/src/{protocol,crypto}.ts`) imports with `.ts` extensions.
 		"allowImportingTsExtensions": true,
 		"types": ["vite/client"]
 	},

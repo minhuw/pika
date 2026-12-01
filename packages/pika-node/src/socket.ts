@@ -12,7 +12,7 @@ import { VERSION } from "./paths.ts";
 import {
     encodeLine, LineDecoder, LineTooLong, parseBridgeMessage, parseJson, PROTOCOL_VERSION, timing,
     type BridgeMessage, type DaemonToBridge, type NodeMessage,
-} from "./protocol.ts";
+} from "@pika/protocol/protocol";
 
 class SocketPeer implements Peer {
     readonly name: string;

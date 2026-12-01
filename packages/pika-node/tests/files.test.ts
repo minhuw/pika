@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { Peer } from "../src/daemon.ts";
 import { Files, parseGitStatus } from "../src/files.ts";
-import { toBase64Url, type NodeMessage } from "../src/protocol.ts";
+import { toBase64Url, type NodeMessage } from "@pika/protocol/protocol";
 import { errorCode, git, tempHome, until } from "./support.ts";
 
 const home = tempHome();
