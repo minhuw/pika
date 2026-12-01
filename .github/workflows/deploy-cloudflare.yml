@@ -1,0 +1,304 @@
+name: Deploy Cloudflare Edge
+
+# Manages Cloudflare persistent infrastructure (R2 buckets, Queues, optional custom domain)
+# via Terraform in `deploy/terraform/` and deploys the Rust WASM Worker + `apps/web/dist`
+# via `scripts/deploy-edge.sh` (`wrangler deploy`).
+#
+# Pull requests touching Terraform or edge deploy files always run fork-safe formatting
+# and offline validation (`terraform fmt -check` + `init -backend=false` + `validate`),
+# followed by a guarded remote `terraform plan` only when Cloudflare + R2 credentials exist.
+#
+# Required GitHub Secrets (for PR remote plan and all `workflow_dispatch` actions):
+#   - CLOUDFLARE_API_TOKEN   Scoped Cloudflare API token (Workers Scripts, R2, Queues;
+#                            plus Zone/Workers Routes when enabling custom domains)
+#   - R2_ACCESS_KEY_ID       Cloudflare R2 S3 API token Access Key ID (mapped to AWS_ACCESS_KEY_ID)
+#   - R2_SECRET_ACCESS_KEY   Cloudflare R2 S3 API token Secret Access Key (mapped to AWS_SECRET_ACCESS_KEY)
+#
+# Required GitHub Secrets or Repository Variables:
+#   - CLOUDFLARE_ACCOUNT_ID  32-hex Cloudflare Account ID (Secret preferred; falls back to Variable)
+#   - TF_STATE_BUCKET        Existing Cloudflare R2 bucket name holding Terraform remote state
+#                            (Variable preferred; falls back to Secret)
+#
+# Optional Repository Variables:
+#   - TF_STATE_KEY               R2 object key for Terraform state (default: pika/edge/terraform.tfstate)
+#   - PIKA_CUSTOM_DOMAIN         Custom domain hostname (required when `enable_custom_domain` is true)
+#   - CLOUDFLARE_ZONE_ID         Cloudflare Zone ID for `PIKA_CUSTOM_DOMAIN` (Variable or Secret;
+#                                required when `enable_custom_domain` is true)
+#   - PIKA_ENABLE_CUSTOM_DOMAIN  Set to "true" if custom domain is already enabled in production so
+#                                PR `terraform plan` matches live state (default: false)
+#
+# Runtime Worker auth secrets (`PIKA_AUTH_PASSWORD_HASH` or `PIKA_AUTH_PASSWORD`) are NEVER
+# managed by Terraform or this workflow; set them once via `wrangler secret put` in `workers/pika-edge/`.
+
+on:
+  pull_request:
+    paths:
+      - deploy/terraform/**
+      - scripts/deploy-edge.sh
+      - workers/pika-edge/wrangler.toml.example
+      - .github/workflows/deploy-cloudflare.yml
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Action to run
+        type: choice
+        required: true
+        default: plan
+        options:
+          - plan
+          - apply
+          - deploy
+          - apply-and-deploy
+      enable_custom_domain:
+        description: Enable cloudflare_workers_custom_domain (requires PIKA_CUSTOM_DOMAIN + CLOUDFLARE_ZONE_ID and an existing Worker)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cloudflare-${{ github.event_name == 'pull_request' && github.ref || 'edge' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TERRAFORM_VERSION: "1.11.4"
+  TF_DIR: deploy/terraform
+  TF_IN_AUTOMATION: "1"
+  WORKER_BUILD_VERSION: "0.9.0"
+  WRANGLER_VERSION: "4"
+
+jobs:
+  pr-validate:
+    name: Validate Terraform & plan (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check deploy script syntax
+        run: bash -n scripts/deploy-edge.sh
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive "$TF_DIR"
+
+      - name: Validate Terraform configuration
+        run: |
+          terraform -chdir="$TF_DIR" init -backend=false -input=false
+          terraform -chdir="$TF_DIR" validate
+
+      - name: Check remote backend credentials
+        id: creds
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || secrets.TF_STATE_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" && -n "$TF_STATE_BUCKET" && -n "$AWS_ACCESS_KEY_ID" && -n "$AWS_SECRET_ACCESS_KEY" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Cloudflare/R2 remote backend credentials are unavailable (fork PR or unconfigured secrets); skipping terraform plan."
+          fi
+
+      - name: Terraform plan (remote R2 state)
+        if: steps.creds.outputs.available == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || secrets.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'pika/edge/terraform.tfstate' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_enable_custom_domain: ${{ vars.PIKA_ENABLE_CUSTOM_DOMAIN == 'true' }}
+          TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
+          TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
+        run: |
+          terraform -chdir="$TF_DIR" init -input=false -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="endpoints={s3=\"https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com\"}"
+          terraform -chdir="$TF_DIR" plan -input=false -lock=false
+
+  terraform:
+    name: Terraform (${{ inputs.action }})
+    if: github.event_name == 'workflow_dispatch' && inputs.action != 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate required credentials and inputs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || secrets.TF_STATE_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          ENABLE_CUSTOM_DOMAIN: ${{ inputs.enable_custom_domain }}
+          PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
+        run: |
+          missing=()
+          [[ -n "$CLOUDFLARE_API_TOKEN" ]] || missing+=(CLOUDFLARE_API_TOKEN)
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || missing+=(CLOUDFLARE_ACCOUNT_ID)
+          [[ -n "$TF_STATE_BUCKET" ]] || missing+=(TF_STATE_BUCKET)
+          [[ -n "$AWS_ACCESS_KEY_ID" ]] || missing+=(R2_ACCESS_KEY_ID)
+          [[ -n "$AWS_SECRET_ACCESS_KEY" ]] || missing+=(R2_SECRET_ACCESS_KEY)
+          if [[ "$ENABLE_CUSTOM_DOMAIN" == "true" ]]; then
+            [[ -n "$PIKA_CUSTOM_DOMAIN" ]] || missing+=(PIKA_CUSTOM_DOMAIN)
+            [[ -n "$CLOUDFLARE_ZONE_ID" ]] || missing+=(CLOUDFLARE_ZONE_ID)
+          fi
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required GitHub Secrets/Variables: ${missing[*]}"
+            exit 1
+          fi
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive "$TF_DIR"
+
+      - name: Terraform init and validate (R2 remote state)
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || secrets.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'pika/edge/terraform.tfstate' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          terraform -chdir="$TF_DIR" init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="endpoints={s3=\"https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com\"}"
+          terraform -chdir="$TF_DIR" validate
+
+      - name: Terraform plan
+        if: inputs.action == 'plan'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_enable_custom_domain: ${{ inputs.enable_custom_domain }}
+          TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
+          TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
+        run: terraform -chdir="$TF_DIR" plan -input=false
+
+      - name: Terraform plan and apply
+        if: inputs.action == 'apply' || inputs.action == 'apply-and-deploy'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_enable_custom_domain: ${{ inputs.enable_custom_domain }}
+          TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
+          TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
+        run: |
+          terraform -chdir="$TF_DIR" plan -input=false -out="$RUNNER_TEMP/edge.tfplan"
+          terraform -chdir="$TF_DIR" apply -input=false -auto-approve "$RUNNER_TEMP/edge.tfplan"
+
+      - name: Clean up temporary plan file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/edge.tfplan"
+
+  deploy:
+    name: Deploy Cloudflare Worker
+    needs: [terraform]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (inputs.action == 'deploy' || inputs.action == 'apply-and-deploy') && (needs.terraform.result == 'success' || needs.terraform.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate required credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || secrets.TF_STATE_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          missing=()
+          [[ -n "$CLOUDFLARE_API_TOKEN" ]] || missing+=(CLOUDFLARE_API_TOKEN)
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || missing+=(CLOUDFLARE_ACCOUNT_ID)
+          [[ -n "$TF_STATE_BUCKET" ]] || missing+=(TF_STATE_BUCKET)
+          [[ -n "$AWS_ACCESS_KEY_ID" ]] || missing+=(R2_ACCESS_KEY_ID)
+          [[ -n "$AWS_SECRET_ACCESS_KEY" ]] || missing+=(R2_SECRET_ACCESS_KEY)
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required GitHub Secrets/Variables: ${missing[*]}"
+            exit 1
+          fi
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      # Matches ci.yml (`stable` satisfies >= 1.92 MSRV in workers/pika-edge/Cargo.toml).
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workers/pika-edge
+
+      - name: Cache worker-build binary
+        id: cache-worker-build
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-${{ runner.os }}-${{ runner.arch }}-${{ env.WORKER_BUILD_VERSION }}
+
+      - name: Install worker-build
+        if: steps.cache-worker-build.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$WORKER_BUILD_VERSION" worker-build
+
+      - name: Install wrangler
+        run: npm install --global "wrangler@${WRANGLER_VERSION}"
+
+      - name: Install web dependencies
+        run: pnpm --filter @pika/web... install --frozen-lockfile
+
+      - name: Initialize Terraform remote R2 state
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || secrets.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'pika/edge/terraform.tfstate' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          terraform -chdir="$TF_DIR" init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="endpoints={s3=\"https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com\"}"
+
+      - name: Sync wrangler.toml, build web UI, and deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: ./scripts/deploy-edge.sh --tf-dir "$TF_DIR"

@@ -1,0 +1,265 @@
+name: Release Desktop (macOS)
+
+# Builds, signs (Apple Developer ID Application + Hardened Runtime), optionally notarizes
+# and staples (`notarytool`), verifies, checksums, and packages the macOS arm64 Electron
+# desktop app (`apps/desktop/`). Uploads `.dmg`, `.zip`, and `SHA256SUMS.txt` as workflow
+# artifacts, and publishes a GitHub Release on `desktop-v*` tag pushes.
+#
+# Required GitHub Secrets (always required):
+#   - MACOS_CERT_P12_BASE64  Base64-encoded `.p12` containing the Apple "Developer ID Application"
+#                            certificate and private key (`base64 -i cert.p12 | tr -d '\n'`)
+#   - MACOS_CERT_PASSWORD    Password protecting the `.p12` archive
+#
+# Required GitHub Secrets when notarizing (always on `desktop-v*` tags; default `true` on dispatch):
+#   - APPLE_API_KEY_BASE64   Base64-encoded App Store Connect API private key (`.p8`)
+#   - APPLE_API_KEY_ID       App Store Connect API Key ID (e.g. `ABC123DEF4`)
+#   - APPLE_API_ISSUER       App Store Connect API Issuer UUID
+
+on:
+  push:
+    tags:
+      - desktop-v*
+  workflow_dispatch:
+    inputs:
+      notarize:
+        description: Notarize and staple the signed macOS app with Apple notarytool
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-mac-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-mac:
+    name: Build, sign & package macOS (arm64)
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      KEYCHAIN_FILE: pika-signing.keychain-db
+      P12_FILE: pika-signing-cert.p12
+      P8_FILE: apple-notary-key.p8
+      SHOULD_NOTARIZE: ${{ github.event_name != 'workflow_dispatch' || inputs.notarize }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate required secrets
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=()
+          [[ -n "$MACOS_CERT_P12_BASE64" ]] || missing+=(MACOS_CERT_P12_BASE64)
+          [[ -n "$MACOS_CERT_PASSWORD" ]] || missing+=(MACOS_CERT_PASSWORD)
+          if [[ "$SHOULD_NOTARIZE" == "true" ]]; then
+            [[ -n "$APPLE_API_KEY_BASE64" ]] || missing+=(APPLE_API_KEY_BASE64)
+            [[ -n "$APPLE_API_KEY_ID" ]] || missing+=(APPLE_API_KEY_ID)
+            [[ -n "$APPLE_API_ISSUER" ]] || missing+=(APPLE_API_ISSUER)
+          fi
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required GitHub Secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Check tag matches apps/desktop/package.json
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        run: |
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("apps/desktop/package.json", "utf8")).version')
+          if [[ "${GITHUB_REF_NAME#desktop-v}" != "$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match apps/desktop/package.json version $version"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: pnpm --filter @pika/web... --filter @pika/desktop... install --frozen-lockfile
+
+      - name: Build web dist for desktop bundle
+        run: pnpm run build:web
+
+      - name: Import Developer ID certificate into temporary Keychain
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/$KEYCHAIN_FILE"
+          P12_PATH="$RUNNER_TEMP/$P12_FILE"
+
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
+          (umask 077 && printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH")
+          chmod 600 "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$P12_PATH" \
+            -P "$MACOS_CERT_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          # Remove the raw .p12 as soon as it is imported into the temporary Keychain.
+          rm -f "$P12_PATH"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            [[ -n "$kc" ]] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          IDENTITIES=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")
+          echo "$IDENTITIES"
+          if ! grep -q "Developer ID Application:" <<<"$IDENTITIES"; then
+            echo "::error::No valid 'Developer ID Application' signing identity found in imported .p12 certificate."
+            exit 1
+          fi
+
+      - name: Write temporary App Store Connect API key (.p8)
+        if: env.SHOULD_NOTARIZE == 'true'
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+        run: |
+          P8_PATH="$RUNNER_TEMP/$P8_FILE"
+          (umask 077 && printf '%s' "$APPLE_API_KEY_BASE64" | tr -d '[:space:]' | base64 --decode > "$P8_PATH")
+          chmod 600 "$P8_PATH"
+
+      - name: Build, sign, and notarize macOS distributables
+        if: env.SHOULD_NOTARIZE == 'true'
+        env:
+          CSC_KEYCHAIN: ${{ runner.temp }}/${{ env.KEYCHAIN_FILE }}
+          APPLE_API_KEY: ${{ runner.temp }}/${{ env.P8_FILE }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: pnpm --filter @pika/desktop run dist:mac -- --require-notarize
+
+      - name: Build and sign macOS distributables (without notarization)
+        if: env.SHOULD_NOTARIZE != 'true'
+        env:
+          CSC_KEYCHAIN: ${{ runner.temp }}/${{ env.KEYCHAIN_FILE }}
+        run: pnpm --filter @pika/desktop run dist:mac -- --no-notarize
+
+      - name: Verify code signature and notarization
+        run: |
+          shopt -s nullglob
+          apps=(apps/desktop/dist/mac*/pika.app)
+          if [[ "${#apps[@]}" -ne 1 ]]; then
+            echo "::error::Expected 1 built app matching apps/desktop/dist/mac*/pika.app, found ${#apps[@]}: ${apps[*]}"
+            exit 1
+          fi
+          APP_PATH="${apps[0]}"
+          echo "Verifying signed bundle: $APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign --display --verbose=2 "$APP_PATH"
+          if [[ "$SHOULD_NOTARIZE" == "true" ]]; then
+            spctl --assess --type execute --verbose "$APP_PATH"
+            xcrun stapler validate "$APP_PATH"
+          fi
+
+      - name: Stage distributables and generate SHA-256 checksums
+        run: |
+          STAGE_DIR="$RUNNER_TEMP/release-artifacts"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          shopt -s nullglob
+          dmgs=(apps/desktop/dist/*.dmg)
+          zips=(apps/desktop/dist/*.zip)
+          if [[ "${#dmgs[@]}" -eq 0 || "${#zips[@]}" -eq 0 ]]; then
+            echo "::error::Expected both .dmg and .zip distributables in apps/desktop/dist/ (found ${#dmgs[@]} .dmg, ${#zips[@]} .zip)"
+            exit 1
+          fi
+
+          cp "${dmgs[@]}" "${zips[@]}" "$STAGE_DIR/"
+          (
+            cd "$STAGE_DIR"
+            shasum -a 256 -- *.dmg *.zip > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pika-desktop-macos-arm64
+          path: |
+            ${{ runner.temp }}/release-artifacts/*.dmg
+            ${{ runner.temp }}/release-artifacts/*.zip
+            ${{ runner.temp }}/release-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up temporary Keychain and signing key files
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/$KEYCHAIN_FILE"
+          P12_PATH="$RUNNER_TEMP/$P12_FILE"
+          P8_PATH="$RUNNER_TEMP/$P8_FILE"
+          rm -f "$P12_PATH" "$P8_PATH"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+  release:
+    name: Publish GitHub Release
+    needs: build-mac
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: pika-desktop-macos-arm64
+          path: ${{ runner.temp }}/release-artifacts
+
+      - name: Verify SHA-256 checksums
+        working-directory: ${{ runner.temp }}/release-artifacts
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        working-directory: ${{ runner.temp }}/release-artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          assets=(*.dmg *.zip SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "${assets[@]}"
+          else
+            version="${TAG#desktop-v}"
+            extra_args=()
+            if [[ "$version" == *-* ]]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              --title "Pika Desktop ${version}" \
+              --generate-notes \
+              "${extra_args[@]}" \
+              "${assets[@]}"
+          fi
