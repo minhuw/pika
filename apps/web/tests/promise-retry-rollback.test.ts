@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DeckProjectRow } from "../src/lib/api";
-import { DeckProjects } from "../src/nodes/deck-projects";
+import type { WorkspaceProjectRow } from "../src/lib/api";
+import { WorkspaceProjects } from "../src/nodes/workspace-projects";
 import { IndexedDbKeyStore, type PinnedNode } from "../src/nodes/identity";
 
 function deferred<T>() {
@@ -244,16 +244,16 @@ describe("loadHighlighter retry cache", () => {
 	});
 });
 
-describe("DeckProjects.#change optimistic rollback race", () => {
+describe("WorkspaceProjects.#change optimistic rollback race", () => {
 	const key = "repo:https://example.invalid/org/app";
-	const initial: DeckProjectRow = { key, name: "Initial", collapsed: false, updatedAt: "2026-11-12T00:00:00Z" };
+	const initial: WorkspaceProjectRow = { key, name: "Initial", collapsed: false, updatedAt: "2026-11-12T00:00:00Z" };
 
 	it("does not roll back over a newer in-flight optimistic change when an earlier request fails", async () => {
-		const reqA = deferred<DeckProjectRow>();
-		const reqB = deferred<DeckProjectRow>();
+		const reqA = deferred<WorkspaceProjectRow>();
+		const reqB = deferred<WorkspaceProjectRow>();
 		let patchCount = 0;
 
-		const store = new DeckProjects({
+		const store = new WorkspaceProjects({
 			list: async () => ({ projects: [initial] }),
 			patch: () => (++patchCount === 1 ? reqA.promise : reqB.promise),
 			remove: async () => ({ deleted: true }),
@@ -278,18 +278,18 @@ describe("DeckProjects.#change optimistic rollback race", () => {
 		expect(listener).toHaveBeenCalledTimes(notificationsBeforeAFails);
 
 		// Request B then commits cleanly.
-		const committedB: DeckProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
+		const committedB: WorkspaceProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
 		reqB.resolve(committedB);
 		await callB;
 		expect(store.row(key)).toEqual(committedB);
 	});
 
 	it("does not roll back over a newer already-committed change when an earlier request fails", async () => {
-		const reqA = deferred<DeckProjectRow>();
-		const reqB = deferred<DeckProjectRow>();
+		const reqA = deferred<WorkspaceProjectRow>();
+		const reqB = deferred<WorkspaceProjectRow>();
 		let patchCount = 0;
 
-		const store = new DeckProjects({
+		const store = new WorkspaceProjects({
 			list: async () => ({ projects: [initial] }),
 			patch: () => (++patchCount === 1 ? reqA.promise : reqB.promise),
 			remove: async () => ({ deleted: true }),
@@ -299,7 +299,7 @@ describe("DeckProjects.#change optimistic rollback race", () => {
 		const callA = store.rename(key, "First");
 		const callB = store.rename(key, "Second");
 
-		const committedB: DeckProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
+		const committedB: WorkspaceProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
 		reqB.resolve(committedB);
 		await callB;
 		expect(store.row(key)).toEqual(committedB);
@@ -314,7 +314,7 @@ describe("DeckProjects.#change optimistic rollback race", () => {
 	});
 
 	it("rolls back a standalone failed patch to the previous row (or deletes if none existed) and notifies listeners", async () => {
-		const store = new DeckProjects({
+		const store = new WorkspaceProjects({
 			list: async () => ({ projects: [initial] }),
 			patch: async () => {
 				throw new Error("server rejected");
@@ -341,11 +341,11 @@ describe("DeckProjects.#change optimistic rollback race", () => {
 
 	it("rolls back a standalone failed remove, but does not overwrite a newer change or newer remove", async () => {
 		const remA = deferred<{ deleted: boolean }>();
-		const patchB = deferred<DeckProjectRow>();
+		const patchB = deferred<WorkspaceProjectRow>();
 		const remC = deferred<{ deleted: boolean }>();
 		let removes = 0;
 
-		const store = new DeckProjects({
+		const store = new WorkspaceProjects({
 			list: async () => ({ projects: [initial] }),
 			patch: () => patchB.promise,
 			remove: () => (++removes === 1 ? remA.promise : remC.promise),
@@ -353,7 +353,7 @@ describe("DeckProjects.#change optimistic rollback race", () => {
 		await store.load();
 
 		// Standalone failed remove rolls back to `initial`.
-		const failingOnly = new DeckProjects({
+		const failingOnly = new WorkspaceProjects({
 			list: async () => ({ projects: [initial] }),
 			patch: async () => initial,
 			remove: async () => {

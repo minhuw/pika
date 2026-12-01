@@ -1,5 +1,5 @@
 /**
- * Deck's shortcuts, all in one registry: what each action is, its default chords per platform, where it may
+ * Workspace's shortcuts, all in one registry: what each action is, its default chords per platform, where it may
  * fire, and the user's rebindings from `localStorage`.
  *
  * - **Platforms:** chords use Cmd on macOS; elsewhere Ctrl+Shift, as Ctrl-F, Ctrl-P, and most other Ctrl letters are
@@ -69,7 +69,7 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "rail.filter", label: "Filter the agent list", group: "Agents", mac: ["Cmd+Alt+F"], other: ["Ctrl+Shift+Alt+F"], terminal: true, text: true },
 	{ id: "rail.find", label: "Filter the agent list (in the list)", group: "Agents", mac: ["/"], other: ["/"], terminal: false, text: false, only: "rail" },
 	{ id: "rail.rename", label: "Rename the agent, project, or checkout", group: "Agents", mac: ["F2"], other: ["F2"], terminal: false, text: false, only: "rail" },
-	{ id: "rail.remove", label: "Remove the checkout from Deck, or the worktree", group: "Agents", mac: ["Delete", "Backspace"], other: ["Delete", "Backspace"], terminal: false, text: false, only: "rail" },
+	{ id: "rail.remove", label: "Remove the checkout from Workspace, or the worktree", group: "Agents", mac: ["Delete", "Backspace"], other: ["Delete", "Backspace"], terminal: false, text: false, only: "rail" },
 	{ id: "pane.next", label: "Next agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowDown"], other: ["Ctrl+Shift+ArrowDown"], terminal: true, text: true },
 	{ id: "pane.previous", label: "Previous agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowUp"], other: ["Ctrl+Shift+ArrowUp"], terminal: true, text: true },
 	{ id: "pane.waiting", label: "Next pane waiting for you", group: "Panes", mac: ["Cmd+Alt+Enter"], other: ["Ctrl+Shift+Enter"], terminal: true, text: true },

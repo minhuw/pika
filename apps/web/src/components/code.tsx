@@ -68,6 +68,7 @@ export function CodeBlock({
 				data-language={lang}
 			>
 				{highlighted !== null ? (
+					// biome-ignore lint/security/noDangerouslySetInnerHtml: highlight.js escapes raw code HTML before highlighting
 					<code className="hljs" dangerouslySetInnerHTML={{ __html: highlighted }} />
 				) : (
 					<code>{code}</code>

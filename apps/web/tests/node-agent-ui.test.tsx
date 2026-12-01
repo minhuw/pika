@@ -245,11 +245,11 @@ describe("NodesClient agent.* protocol & reconnect", () => {
 		});
 		await node.send({ type: "agent.event", agentId: "ag-1", seq: 2, event: { type: "extension_ui_request", ...req } });
 		await settle();
-		expect(client.getSnapshot().nodes[0]!.agents?.[0]!.pendingRequests.map((r) => r.id)).toEqual(["req-1"]);
+		expect(client.getSnapshot().nodes[0]!.agents?.[0]?.pendingRequests.map((r) => r.id)).toEqual(["req-1"]);
 
 		await node.send({ type: "agent.event", agentId: "ag-1", seq: 3, event: { type: "extension_ui_resolved", requestId: "req-1" } });
 		await settle();
-		expect(client.getSnapshot().nodes[0]!.agents?.[0]!.pendingRequests).toEqual([]);
+		expect(client.getSnapshot().nodes[0]!.agents?.[0]?.pendingRequests).toEqual([]);
 		expect(client.getSnapshot().nodes[0]!.agentThreads?.get("ag-1")?.latestSeq).toBe(3);
 
 		// Spawn, command, respond, stop.
@@ -855,7 +855,7 @@ describe("AgentThreadView streaming, composer, and blocking approvals", () => {
 	});
 });
 
-describe("DeckPage RPC spawn gating, dock badge count, and desktop notifications", () => {
+describe("WorkspacePage RPC spawn gating, dock badge count, and desktop notifications", () => {
 	it("gates New Agent (RPC) on 'agent' capability, opens spawn dialog, sets Electron dock badge, and fires/clears desktop notifications", async () => {
 		const rpc = makeFakeRpcNode([
 			makeAgent({ agentId: "ag-need", name: "Needs Approval", status: "running", pendingRequests: [] }),
@@ -909,7 +909,7 @@ describe("DeckPage RPC spawn gating, dock badge count, and desktop notifications
 			return (
 				<AppProviders api={api} queryClient={qc} desktop={desktop}>
 					<NodesClientFactory.Provider value={client}>
-						<MemoryRouter initialEntries={["/deck/node-1"]}>
+						<MemoryRouter initialEntries={["/workspace/node-1"]}>
 							<AppRoutes />
 						</MemoryRouter>
 					</NodesClientFactory.Provider>
@@ -949,7 +949,7 @@ describe("DeckPage RPC spawn gating, dock badge count, and desktop notifications
 			expect(notifySpy).toHaveBeenCalledWith(
 				expect.objectContaining({
 					id: "agent:node-1:ag-need",
-					route: "/deck/node-1/agent:ag-need",
+					route: "/workspace/node-1/agent:ag-need",
 				}),
 			),
 		);
@@ -985,7 +985,7 @@ describe("DeckPage RPC spawn gating, dock badge count, and desktop notifications
 			return (
 				<AppProviders api={api} queryClient={qc}>
 					<NodesClientFactory.Provider value={factory}>
-						<MemoryRouter initialEntries={["/deck/node-1/agent:ag-1"]}>
+						<MemoryRouter initialEntries={["/workspace/node-1/agent:ag-1"]}>
 							<AppRoutes />
 						</MemoryRouter>
 					</NodesClientFactory.Provider>

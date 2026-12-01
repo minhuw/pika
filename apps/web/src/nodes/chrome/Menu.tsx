@@ -1,9 +1,9 @@
 /**
- * Deck's menus, as data drawn by shadcn/ui's dropdown menu on Base UI (`components/ui-shadcn/dropdown-menu.tsx`):
+ * Workspace's menus, as data drawn by shadcn/ui's dropdown menu on Base UI (`components/ui-shadcn/dropdown-menu.tsx`):
  * context menus (tabs, agent rows, tree items) and menus that drop from a button (the app menu, the project switcher,
  * the rail's "+"). Base UI does the keyboard (arrows, Home/End, typeahead, Right into a submenu and Left out of it,
  * Escape), the pointer (hover highlights, resting on a submenu's item opens it, a press outside closes), placement
- * with collision flipping, and focus. This module keeps Deck's rules on top:
+ * with collision flipping, and focus. This module keeps Workspace's rules on top:
  *
  * - **Rows:** an icon column (an item's icon, or the check of a chosen one), the label, a muted hint (a path), the
  *   shortcut right-aligned, a chevron on an item that opens a submenu. Headers name a group; a note is one line of
@@ -96,12 +96,12 @@ export const menuBelow = (element: Element): { anchor: MenuAnchor } => ({ anchor
 /** Whether a key opens a focused element's context menu: the menu key, or Shift+F10. */
 export const isMenuKey = (event: { key: string; shiftKey: boolean }) => event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
 
-const OPENED = "pika-deck-menu";
+const OPENED = "pika-workspace-menu";
 
 /**
  * Whether the latest input was a key rather than a press, as for `:focus-visible`: a menu opened from the keyboard
  * starts on its first item (or its checked one), one opened by the pointer starts with nothing highlighted, as on the
- * desktop. Base UI does this for menus with a trigger; Deck's menus have none.
+ * desktop. Base UI does this for menus with a trigger; Workspace's menus have none.
  */
 let fromKeyboard = false;
 window.addEventListener("keydown", () => (fromKeyboard = true), true);
@@ -259,7 +259,7 @@ function Entries({ entries, reasonIds, onChoose }: { entries: readonly MenuEntry
 			group = { key: `group-${index}`, label: entry.label, children: [] };
 		} else if (!isMenuItem(entry)) {
 			(group?.children ?? rendered).push(
-				<div key={`note-${index}`} className="max-w-[300px] py-[5px] pr-2 pl-[30px] text-[12px] leading-4 whitespace-normal text-dk-ink-2" data-menu-note="">
+				<div key={`note-${index}`} className="max-w-[300px] py-[5px] pr-2 pl-[30px] text-[12px] leading-4 whitespace-normal text-muted" data-menu-note="">
 					{entry.text}
 				</div>,
 			);

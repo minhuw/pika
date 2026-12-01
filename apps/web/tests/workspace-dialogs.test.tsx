@@ -3,12 +3,12 @@ import { StrictMode, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { KeysHelp } from "../src/nodes/KeysHelp";
 import { NodeRequestError } from "../src/nodes/channel";
-import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, settingsFrom, UndoToast, type UndoNotice } from "../src/nodes/deck/RailDialogs";
+import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, settingsFrom, UndoToast, type UndoNotice } from "../src/nodes/chrome/RailDialogs";
 import { gitCheckout } from "./support/checkouts";
 
 const ATLAS = gitCheckout("a", "/home/me/code/atlas");
 
-describe("Deck's confirmations", () => {
+describe("Workspace's confirmations", () => {
 	it("are alert dialogs named by their title, with Cancel focused first; Escape cancels and a press beside does not", async () => {
 		const onCancel = vi.fn();
 		const onConfirm = vi.fn();
@@ -19,7 +19,7 @@ describe("Deck's confirmations", () => {
 		);
 		const dialog = screen.getByRole("alertdialog", { name: "Kill this terminal?" });
 		expect(dialog.getAttribute("data-dialog")).toBe("kill");
-		// Deck's shortcuts stand still while a modal is open (`useKeyDispatch` looks for aria-modal).
+		// Workspace's shortcuts stand still while a modal is open (`useKeyDispatch` looks for aria-modal).
 		expect(dialog.getAttribute("aria-modal")).toBe("true");
 		expect(document.getElementById(dialog.getAttribute("aria-describedby")!)?.textContent).toBe("Sends SIGTERM to pi.");
 		await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" })));
@@ -227,7 +227,7 @@ describe("Add Repository", () => {
 describe("the undo notice", () => {
 	it("says so in place when the undo fails, and offers no second Undo", async () => {
 		const done = vi.fn();
-		render(<UndoToast notice={{ id: 3, message: "Removed repo from Deck", undo: () => Promise.reject(new Error("node is offline")) }} onDone={done} />);
+		render(<UndoToast notice={{ id: 3, message: "Removed repo from Workspace", undo: () => Promise.reject(new Error("node is offline")) }} onDone={done} />);
 		const toast = document.querySelector<HTMLElement>("[data-undo-notice]")!;
 		fireEvent.click(document.querySelector<HTMLElement>("[data-undo]")!);
 		await waitFor(() => expect(document.querySelector("[data-undo-notice]")!.textContent).toBe("Undo failed: node is offline"));
@@ -240,7 +240,7 @@ describe("the undo notice", () => {
 		const done = vi.fn();
 		let show: (notice: UndoNotice) => void = () => {};
 		function Owner() {
-			const [notice, setNotice] = useState<UndoNotice | null>({ id: 1, message: "Removed alpha from Deck", undo: () => {} });
+			const [notice, setNotice] = useState<UndoNotice | null>({ id: 1, message: "Removed alpha from Workspace", undo: () => {} });
 			show = setNotice;
 			return notice && <UndoToast key={notice.id} notice={notice} onDone={() => (done(notice.id), setNotice(null))} />;
 		}
@@ -250,7 +250,7 @@ describe("the undo notice", () => {
 			</StrictMode>,
 		);
 		await waitFor(() => expect(document.querySelector("[data-undo-notice]")?.textContent).toContain("Removed alpha"));
-		act(() => show({ id: 2, message: "Removed beta from Deck", undo: () => {} }));
+		act(() => show({ id: 2, message: "Removed beta from Workspace", undo: () => {} }));
 		await waitFor(() => expect(document.querySelector("[data-undo-notice]")?.textContent).toContain("Removed beta"));
 		expect(done).not.toHaveBeenCalled();
 	});

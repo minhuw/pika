@@ -3,7 +3,7 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, us
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { AuthGate } from "./components/AuthGate";
 import { DesktopPairing } from "./components/DesktopPairing";
-import { DECK_ROOT } from "./nodes/deck/tokens";
+import { WORKSPACE_ROOT } from "./nodes/chrome/tokens";
 import { Layout } from "./components/Layout";
 import { PublicLayout } from "./components/PublicLayout";
 import { Skeleton, SkeletonLines } from "./components/ui";
@@ -11,7 +11,7 @@ import { PortalContainer } from "./components/ui-shadcn/portal";
 import { ApiContext, ApiError, PikaApi } from "./lib/api";
 import { DesktopContext, desktopConfigChanged, getDesktopBridge, parseApiBaseMeta, setApiBaseMeta, syncDesktopMeta, useDesktop as useDesktopState, type DesktopConfig, type DesktopState } from "./lib/desktop";
 import { useHealth } from "./lib/relay";
-import { isDashboardPath, isDeckPath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
+import { isDashboardPath, isWorkspacePath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
 import { ActiveSessionsPage } from "./pages/ActiveSessions";
 import { ChatroomsPage } from "./pages/Chatrooms";
 import { DevicesPage } from "./pages/Devices";
@@ -28,8 +28,8 @@ import { SettingsPage } from "./pages/Settings";
 const DocsPage = lazy(() => import("./pages/Docs").then((module) => ({ default: module.DocsPage })));
 const StatisticsPage = lazy(() => import("./pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
 const SessionViewPage = lazy(() => import("./pages/SessionView").then((module) => ({ default: module.SessionViewPage })));
-// Deck bundles xterm.js and its renderers; it loads on demand too.
-const DeckPage = lazy(() => import("./pages/Deck").then((module) => ({ default: module.DeckPage })));
+// Workspace bundles xterm.js and its renderers; it loads on demand too.
+const WorkspacePage = lazy(() => import("./pages/Workspace").then((module) => ({ default: module.WorkspacePage })));
 
 function SessionPageLoading() {
 	return (
@@ -45,13 +45,19 @@ function SessionPageLoading() {
 	);
 }
 
-/** Deck's frame while its chunk loads: the bar's height on the chrome, so nothing jumps when it arrives. */
-function DeckLoading() {
+/** Workspace's frame while its chunk loads: the bar's height on the chrome, so nothing jumps when it arrives. */
+function WorkspaceLoading() {
 	return (
-		<div className="flex h-full flex-col bg-dk-ground" aria-busy="true" aria-label="Loading Deck" {...DECK_ROOT}>
-			<div className="h-10 shrink-0 border-b border-dk-line bg-dk-chrome" />
+		<div className="flex h-full flex-col bg-page" aria-busy="true" aria-label="Loading Workspace" {...WORKSPACE_ROOT}>
+			<div className="h-10 shrink-0 border-b border-line bg-sidebar" />
 		</div>
 	);
+}
+
+function LegacyDeckRedirect() {
+	const location = useLocation();
+	const nextPath = location.pathname.replace(/^\/deck(?=\/|$)/, "/workspace");
+	return <Navigate to={`${nextPath}${location.search}${location.hash}`} replace />;
 }
 
 export function createQueryClient(): QueryClient {
@@ -94,22 +100,22 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 		location.pathname === "/public" ||
 		location.pathname.startsWith("/public/");
 	const isDesktop = Boolean(desktop.bridge);
-	const mode = isDeckPath(location.pathname) ? "deck" : "dashboard";
+	const mode = isWorkspacePath(location.pathname) ? "workspace" : "dashboard";
 	const defaultDashboard = isDesktop ? "/sessions" : "/";
 	const lastDashboardRef = useRef(defaultDashboard);
-	const lastDeckRef = useRef("/deck");
+	const lastWorkspaceRef = useRef("/workspace");
 
-	if (isDeckPath(location.pathname)) {
-		lastDeckRef.current = location.pathname + location.search;
+	if (isWorkspacePath(location.pathname)) {
+		lastWorkspaceRef.current = location.pathname + location.search;
 	} else if (isDashboardPath(location.pathname) && !(isDesktop && location.pathname === "/")) {
 		lastDashboardRef.current = location.pathname + location.search;
 	}
 
-	const canSwitch = !isPublicOrDocs && (isDesktop || mode === "deck" || nodesFeature);
+	const canSwitch = !isPublicOrDocs && (isDesktop || mode === "workspace" || nodesFeature);
 
-	const switchToDeck = useCallback(
+	const switchToWorkspace = useCallback(
 		(target?: string) => {
-			navigate(target ?? lastDeckRef.current ?? "/deck");
+			navigate(target ?? lastWorkspaceRef.current ?? "/workspace");
 		},
 		[navigate],
 	);
@@ -122,12 +128,12 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 	);
 
 	const toggleWorkspace = useCallback(() => {
-		if (isDeckPath(location.pathname)) {
+		if (isWorkspacePath(location.pathname)) {
 			switchToDashboard();
 		} else {
-			switchToDeck();
+			switchToWorkspace();
 		}
-	}, [location.pathname, switchToDashboard, switchToDeck]);
+	}, [location.pathname, switchToDashboard, switchToWorkspace]);
 
 	const toggleRef = useRef(toggleWorkspace);
 	toggleRef.current = toggleWorkspace;
@@ -170,12 +176,12 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 			mode,
 			canSwitch,
 			lastDashboardRoute: lastDashboardRef.current,
-			lastDeckRoute: lastDeckRef.current,
+			lastWorkspaceRoute: lastWorkspaceRef.current,
 			toggleWorkspace,
-			switchToDeck,
+			switchToWorkspace,
 			switchToDashboard,
 		}),
-		[canSwitch, mode, switchToDashboard, switchToDeck, toggleWorkspace],
+		[canSwitch, mode, switchToDashboard, switchToWorkspace, toggleWorkspace],
 	);
 
 	return (
@@ -203,7 +209,7 @@ export function AppRoutes() {
 		<WorkspaceModeBridge>
 			<Routes>
 				<Route path="docs/*" element={<Suspense fallback={<main className="p-8" role="status">Loading documentation…</main>}><DocsPage /></Suspense>} />
-				<Route path="login" element={isDesktop ? <Navigate to="/deck" replace /> : <LoginPage />} />
+				<Route path="login" element={isDesktop ? <Navigate to="/workspace" replace /> : <LoginPage />} />
 				<Route path="public" element={<PublicLayout />}>
 					<Route index element={<SessionListPage />} />
 					<Route path="s/:id" element={<Suspense fallback={<SessionPageLoading />}><SessionViewPage /></Suspense>} />
@@ -213,15 +219,17 @@ export function AppRoutes() {
 				</Route>
 				<Route element={<AuthGate />}>
 					{/*
-					 * Deck is an app of its own: it fills the window with its own bar instead of the band. One route, so picking a
-					 * node or terminal keeps the page, its socket, and its channels.
+					 * Workspace fills the window with its own app bar instead of the masthead band. One route tree keeps
+					 * the socket and channels alive across node and terminal switches.
 					 */}
-					<Route path="deck/active" element={<Suspense fallback={<DeckLoading />}><DeckPage /></Suspense>} />
-					<Route path="deck/chatrooms" element={<Suspense fallback={<DeckLoading />}><DeckPage /></Suspense>} />
-					<Route path="deck/chatrooms/:room" element={<Suspense fallback={<DeckLoading />}><DeckPage /></Suspense>} />
-					<Route path="deck/:node?/:terminal?" element={<Suspense fallback={<DeckLoading />}><DeckPage /></Suspense>} />
+					<Route path="workspace/active" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
+					<Route path="workspace/chatrooms" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
+					<Route path="workspace/chatrooms/:room" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
+					<Route path="workspace/:node?/:terminal?" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
+					<Route path="deck/*" element={<LegacyDeckRedirect />} />
+					<Route path="deck" element={<LegacyDeckRedirect />} />
 					<Route element={<Layout />}>
-						<Route index element={isDesktop ? <Navigate to="/deck" replace /> : <SessionListPage />} />
+						<Route index element={isDesktop ? <Navigate to="/workspace" replace /> : <SessionListPage />} />
 						<Route path="sessions" element={<SessionListPage />} />
 						<Route
 							path="s/:id"

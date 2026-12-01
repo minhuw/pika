@@ -1,0 +1,80 @@
+{
+	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
+	},
+	"files": {
+		"ignoreUnknown": true,
+		"includes": [
+			"**",
+			"!**/dist",
+			"!**/out",
+			"!**/target",
+			"!**/node_modules",
+			"!**/test-results",
+			"!**/pnpm-lock.yaml",
+			"!**/crates/pika-server/tests/fixtures",
+			"!**/apps/web/public",
+			"!**/packages/agent-modules/herder/templates",
+			"!**/packages/agent-modules/subagents/examples"
+		]
+	},
+	"formatter": {
+		"enabled": true,
+		"indentStyle": "tab",
+		"lineWidth": 140
+	},
+	"javascript": {
+		"formatter": {
+			"quoteStyle": "double"
+		}
+	},
+	"css": {
+		"parser": {
+			"tailwindDirectives": true
+		}
+	},
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "recommended",
+			"a11y": {
+				"noAriaHiddenOnFocusable": "warn",
+				"noAutofocus": "off",
+				"noLabelWithoutControl": "warn",
+				"noNoninteractiveElementToInteractiveRole": "warn",
+				"noNoninteractiveTabindex": "warn",
+				"noRedundantAlt": "warn",
+				"noStaticElementInteractions": "off",
+				"noSvgWithoutTitle": "off",
+				"useAriaPropsSupportedByRole": "warn",
+				"useFocusableInteractive": "warn",
+				"useKeyWithClickEvents": "off",
+				"useSemanticElements": "off"
+			},
+			"complexity": {
+				"noBannedTypes": "warn",
+				"noCommaOperator": "off"
+			},
+			"correctness": {
+				"noComponentHookFactories": "warn",
+				"noVoidTypeReturn": "off",
+				"useExhaustiveDependencies": "warn"
+			},
+			"style": {
+				"noDescendingSpecificity": "off",
+				"noNonNullAssertion": "off"
+			},
+			"suspicious": {
+				"noArrayIndexKey": "off",
+				"noAssignInExpressions": "off",
+				"noControlCharactersInRegex": "off",
+				"noExplicitAny": "off",
+				"noImplicitAnyLet": "off",
+				"useIterableCallbackReturn": "off"
+			}
+		}
+	}
+}

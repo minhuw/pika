@@ -186,7 +186,7 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 }
 
 /**
- * Deck's state outside React: the client key, pins, the browser socket, and one channel per pinned node.
+ * Workspace's state outside React: the client key, pins, the browser socket, and one channel per pinned node.
  * Channels open on their own only to pinned nodes; an unpinned node gets a channel only from `pair`.
  */
 export class NodesClient {
@@ -503,7 +503,7 @@ export class NodesClient {
 		return checkout;
 	}
 
-	/** `checkout.hide` ("Remove from Deck"); `unhideCheckout` undoes it. Nothing on disk changes. */
+	/** `checkout.hide` ("Remove from Workspace"); `unhideCheckout` undoes it. Nothing on disk changes. */
 	async hideCheckout(node: string, checkoutId: string): Promise<void> {
 		await this.#ask(node, "checkout.hide", { checkoutId });
 		const entry = this.#entry(node);

@@ -81,6 +81,7 @@ test("1. app://pika protocol, SPA fallback, strict CSP, and zero Node globals in
 		const evalBlocked = await new Promise<boolean>((resolve) => {
 			setTimeout(() => {
 				try {
+					// biome-ignore lint/security/noGlobalEval: intentionally verifies Electron CSP blocks eval()
 					(0, eval)("1 + 1");
 					resolve(false);
 				} catch {
@@ -189,7 +190,7 @@ test("2. External navigation lockdown (will-navigate, window.open, https-only op
 	expect(desktop.app.windows().length).toBe(1);
 });
 
-test("3. Dashboard <-> Deck workspace switching (<PikaLogo /> & Meta+Shift+D) and macOS 40px bar", async () => {
+test("3. Dashboard <-> Workspace switching (<PikaLogo /> & Meta+Shift+D) and macOS 40px bar", async () => {
 	const srv = await startPikaServer({ auth: "none", nodes: true });
 	cleanups.push(() => srv.cleanup());
 	const ud = makeTempDir("e2e-ud-ws-");
@@ -198,11 +199,11 @@ test("3. Dashboard <-> Deck workspace switching (<PikaLogo /> & Meta+Shift+D) an
 	const desktop = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
 	cleanups.push(() => desktop.close());
 
-	// Default initial route in Electron is /deck
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
-	expect(desktop.page.url()).toContain("/deck");
+	// Default initial route in Electron is /workspace
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
+	expect(desktop.page.url()).toContain("/workspace");
 
-	const barBox = await desktop.page.locator("[data-deck-bar]").first().boundingBox();
+	const barBox = await desktop.page.locator("[data-workspace-bar]").first().boundingBox();
 	expect(barBox).not.toBeNull();
 	expect(barBox!.height).toBeGreaterThanOrEqual(36);
 	expect(barBox!.height).toBeLessThanOrEqual(44);
@@ -210,23 +211,23 @@ test("3. Dashboard <-> Deck workspace switching (<PikaLogo /> & Meta+Shift+D) an
 	// Toggle Deck -> Dashboard via <PikaLogo /> ([data-workspace-toggle])
 	await desktop.page.click("[data-workspace-toggle]");
 	await desktop.page.waitForSelector("[data-sign-band]", { timeout: 10_000 });
-	expect(desktop.page.url()).not.toContain("/deck");
+	expect(desktop.page.url()).not.toContain("/workspace");
 
 	// Toggle Dashboard -> Deck via Meta+Shift+D (or Control+Shift+D on Linux/Win)
 	const toggleShortcut = process.platform === "darwin" ? "Meta+Shift+D" : "Control+Shift+D";
 	await desktop.page.keyboard.press(toggleShortcut);
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 10_000 });
-	expect(desktop.page.url()).toContain("/deck");
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 10_000 });
+	expect(desktop.page.url()).toContain("/workspace");
 
 	// Toggle back once cleanly via shortcut (verify it doesn't double-toggle)
 	await desktop.page.keyboard.press(toggleShortcut);
 	await desktop.page.waitForSelector("[data-sign-band]", { timeout: 10_000 });
-	expect(desktop.page.url()).not.toContain("/deck");
+	expect(desktop.page.url()).not.toContain("/workspace");
 
 	// Verify macOS menu item click handler, modal gating, Dock badge, and notification IPCs
 	const menuMeta = await desktop.app.evaluate(({ BrowserWindow, Menu }) => {
 		const viewMenu = Menu.getApplicationMenu()?.items.find((m) => m.label === "View");
-		const toggleItem = viewMenu?.submenu?.items.find((m) => m.label === "Toggle Dashboard / Deck");
+		const toggleItem = viewMenu?.submenu?.items.find((m) => m.label === "Toggle Dashboard / Workspace");
 		if (!toggleItem) return null;
 		const win = BrowserWindow.getAllWindows()[0];
 		toggleItem.click(toggleItem, win, {} as Electron.KeyboardEvent);
@@ -242,8 +243,8 @@ test("3. Dashboard <-> Deck workspace switching (<PikaLogo /> & Meta+Shift+D) an
 	if (process.platform !== "darwin") {
 		expect(menuMeta!.registerAccelerator).toBe(false);
 	}
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 10_000 });
-	expect(desktop.page.url()).toContain("/deck");
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 10_000 });
+	expect(desktop.page.url()).toContain("/workspace");
 
 	// [aria-modal='true'] must block both Meta+Shift+D and MenuItem.click
 	await desktop.page.evaluate(() => {
@@ -255,16 +256,16 @@ test("3. Dashboard <-> Deck workspace switching (<PikaLogo /> & Meta+Shift+D) an
 	});
 	await desktop.page.keyboard.press(toggleShortcut);
 	await sleep(150);
-	expect(desktop.page.url()).toContain("/deck");
+	expect(desktop.page.url()).toContain("/workspace");
 
 	await desktop.app.evaluate(({ BrowserWindow, Menu }) => {
 		const toggleItem = Menu.getApplicationMenu()
 			?.items.find((m) => m.label === "View")
-			?.submenu?.items.find((m) => m.label === "Toggle Dashboard / Deck");
+			?.submenu?.items.find((m) => m.label === "Toggle Dashboard / Workspace");
 		toggleItem?.click(toggleItem, BrowserWindow.getAllWindows()[0], {} as Electron.KeyboardEvent);
 	});
 	await sleep(150);
-	expect(desktop.page.url()).toContain("/deck");
+	expect(desktop.page.url()).toContain("/workspace");
 
 	await desktop.page.evaluate(() => {
 		document.getElementById("__test_aria_modal")?.remove();
@@ -279,7 +280,7 @@ test("3. Dashboard <-> Deck workspace switching (<PikaLogo /> & Meta+Shift+D) an
 			};
 		}).electronAPI;
 		api.setBadgeCount(2);
-		api.notify({ id: "e2e-notif", title: "Agent ready", body: "Done", route: "/deck" });
+		api.notify({ id: "e2e-notif", title: "Agent ready", body: "Done", route: "/workspace" });
 		api.closeNotification("e2e-notif");
 		api.setBadgeCount(0);
 	});
@@ -321,7 +322,7 @@ test("4. Main-process pko_ custody, fetch/WS injection, /u/alice/ prefix, sign-o
 
 	// Now pair properly via Loopback + PKCE (S256)
 	const { pkoId } = await pairDesktopWithServer(desktop, srv.url, srv.password);
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 
 	// Zero pko_ material anywhere on window.electronAPI / storage / DOM
 	const bridgeCheck = await desktop.page.evaluate(() => {
@@ -371,7 +372,7 @@ test("4. Main-process pko_ custody, fetch/WS injection, /u/alice/ prefix, sign-o
 
 	const desktop2 = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
 	cleanups.push(() => desktop2.close());
-	await desktop2.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop2.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 	const statusAfterRestart = await desktop2.page.evaluate(async (u) => {
 		const r = await fetch(`${u}/api/v1/sessions`);
 		return r.status;
@@ -390,7 +391,7 @@ test("4. Main-process pko_ custody, fetch/WS injection, /u/alice/ prefix, sign-o
 
 	// Re-pair and test sign-out (DELETE /api/v1/auth/clients/self)
 	await pairDesktopWithServer(desktop2, srv.url, srv.password);
-	await desktop2.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop2.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 	await desktop2.page.click("[data-sign-out]");
 	await desktop2.page.waitForSelector("[data-desktop-pairing]", { timeout: 10_000 });
 
@@ -417,7 +418,7 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 	cleanups.push(() => desktop.close());
 
 	await pairDesktopWithServer(desktop, srv.url, srv.password);
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 
 	// Select node -> Pair this browser -> enrol P-256 fingerprint on pika-node -> confirm pin
 	await desktop.page.waitForSelector("[data-node]", { timeout: 15_000 });
@@ -464,7 +465,7 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 
 	// Reload window to verify detach/reattach replay preserves thread history
 	await desktop.page.reload();
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 	expect(desktop.pageErrors).toEqual([]);
 });
 
@@ -488,7 +489,7 @@ test("6. Linux basic_text safeStorage refusal keeps pko_ in memory only and refu
 	expect(cfgBefore.persistenceRefused).toBe(true);
 
 	await pairDesktopWithServer(desktop, srv.url, srv.password);
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 
 	const persisted = await desktop.app.evaluate(() => {
 		const g = globalThis as Record<string, unknown>;
@@ -527,7 +528,7 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 	const desktop = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
 	cleanups.push(() => desktop.close());
 	await pairDesktopWithServer(desktop, srv.url, srv.password);
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 
 	// Preload global surface verification
 	const surface = await desktop.page.evaluate(() => {
@@ -755,7 +756,7 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 	const authRedirect = await fetch(mockAuthUrl, { redirect: "manual" });
 	const cbUrl = authRedirect.headers.get("location")!;
 	expect((await fetch(cbUrl)).status).toBe(200);
-	await desktop1.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop1.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 
 	recorded.length = 0;
 	await desktop1.page.evaluate(async (base) => {
@@ -804,8 +805,8 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 	await desktop2.page.waitForSelector("#pika-server-url", { timeout: 15_000 });
 	await desktop2.page.fill("#pika-server-url", srvNone.url);
 	await desktop2.page.click('button:has-text("Sign in with browser")');
-	await desktop2.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
-	expect(desktop2.page.url()).toContain("/deck");
+	await desktop2.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
+	expect(desktop2.page.url()).toContain("/workspace");
 
 	const loopbackPortAfterSubmit = await desktop2.app.evaluate(() => {
 		const g = globalThis as Record<string, unknown>;
@@ -858,7 +859,7 @@ test("10. WebSocketBridge client-initiated ws.close(1000) & addInitScript pre-po
 	const desktop = await launchDesktop({ serverUrl: baseUrl, userDataDir: ud });
 	cleanups.push(() => desktop.close());
 
-	await desktop.page.waitForSelector("[data-deck-bar]", { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 
 	// Part A: Client-initiated ws.close(1000, "bye") after open + message
 	const closeResult = await desktop.page.evaluate(async (url) => {

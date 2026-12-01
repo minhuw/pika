@@ -31,7 +31,7 @@ describe("shared Markdown heading anchors", () => {
 			{ id: "repeat-4", title: "Repeat", depth: 2 },
 		]);
 		expect(extractDocHeadings(parse(markdown))[0].id).toBe("repeat-1");
-		const html = renderToStaticMarkup(createElement(ReactMarkdown, { remarkPlugins: [remarkGfm, remarkDocHeadings], children: markdown }));
+		const html = renderToStaticMarkup(createElement(ReactMarkdown, { remarkPlugins: [remarkGfm, remarkDocHeadings] }, markdown));
 		expect(html).toContain('<h1 id="repeat">Repeat</h1>');
 		for (const heading of extractDocHeadings(parse(markdown))) expect(html).toContain(`id="${heading.id}"`);
 		expect(html).not.toContain('id="not-a-heading"');

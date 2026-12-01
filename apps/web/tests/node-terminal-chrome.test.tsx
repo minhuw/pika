@@ -5,7 +5,7 @@ import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
 import type { NodeEvent, TerminalInfo } from "../src/nodes/contract";
-import { menuItems, type MenuEntry } from "../src/nodes/deck/Menu";
+import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
 import { EditorStore } from "../src/nodes/editor";
 import type { TerminalCommand, TerminalHandle, TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { SIZE_HINT_MS, TerminalView } from "../src/nodes/TerminalView";

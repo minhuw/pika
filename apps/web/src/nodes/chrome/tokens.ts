@@ -1,19 +1,19 @@
 import type { Theme } from "../../lib/theme";
 
 /**
- * The Deck design system's name, in one place (`services/pika/DESIGN.deck.md`). Its CSS lives in
- * `deck.css` under `[data-deck]` with the `--dk-` prefix.
+ * Workspace display name (`docs/specs/DESIGN.workspace.md`). Its scoped chrome rules live in `workspace.css` under
+ * `[data-workspace]`, sharing the unified palette tokens in `styles.css`.
  */
-export const DECK = "Deck";
+export const WORKSPACE = "Workspace";
 
-/** The root element's attribute: everything inside it takes the Deck tokens. */
-export const DECK_ROOT = { "data-deck": "" } as const;
+/** The root element's attribute: everything inside it takes Workspace chrome overrides. */
+export const WORKSPACE_ROOT = { "data-workspace": "" } as const;
 
 /**
- * The tokens the terminal and Monaco take as literals, as `deck.css` sets them (a test compares the two). Only
- * what a canvas or a Monaco theme needs is here; the page reads the CSS.
+ * The tokens xterm.js and Monaco take as literals, mirrored from `styles.css` (a test compares the two). Only
+ * what a canvas or a Monaco theme needs is here; the page reads CSS variables.
  */
-export const DK_TOKENS = {
+export const WORKSPACE_TOKENS = {
 	light: { ground: "#fcfcfd", chrome: "#f1f3f5", line: "#dde1e6", ink: "#161a1f", ink2: "#4f5863", accent: "#5a46c8" },
 	dark: { ground: "#111417", chrome: "#171a1e", line: "#262b31", ink: "#e4e7eb", ink2: "#a6aeb8", accent: "#a596ff" },
 } as const satisfies Record<Theme, Record<string, string>>;

@@ -415,19 +415,19 @@ function ApprovalCard({
 
 	return (
 		<div
-			className="rounded-md border border-dk-needs/40 bg-dk-chrome p-3.5 shadow-sm"
+			className="rounded-md border border-yellow-glyph/40 bg-sidebar p-3.5 shadow-sm"
 			data-agent-approval={request.id}
 			data-agent-id={agentId}
 			data-approval-method={request.method}
 		>
 			<div className="flex items-start justify-between gap-2">
 				<div>
-					<div className="text-[11px] font-semibold uppercase tracking-wide text-dk-needs-ink">Approval required ({request.method})</div>
-					<h3 className="mt-0.5 text-[13.5px] font-semibold text-dk-ink">{request.title || "Agent request"}</h3>
+					<div className="text-[11px] font-semibold uppercase tracking-wide text-yellow">Approval required ({request.method})</div>
+					<h3 className="mt-0.5 text-[13.5px] font-semibold text-ink">{request.title || "Agent request"}</h3>
 				</div>
 			</div>
 			{request.method === "confirm" && request.message && (
-				<p className="mt-1.5 whitespace-pre-wrap text-[12.5px] text-dk-ink-2">{request.message}</p>
+				<p className="mt-1.5 whitespace-pre-wrap text-[12.5px] text-muted">{request.message}</p>
 			)}
 			{request.method === "select" && (
 				<div className="mt-2.5 flex flex-wrap gap-1.5">
@@ -502,7 +502,7 @@ function ApprovalCard({
 							dirtyRef.current = true;
 							setInputValue(event.target.value);
 						}}
-						className="h-8 min-w-0 flex-1 rounded-[4px] border border-dk-line-strong bg-dk-ground px-2.5 text-[13px] text-dk-ink outline-none focus:border-dk-accent"
+						className="h-8 min-w-0 flex-1 rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent"
 						data-approval-input=""
 					/>
 					<button type="submit" disabled={busy} className={cx(BUTTON.primary, "h-8 text-[12.5px]")} data-approval-submit="">
@@ -529,7 +529,7 @@ function ApprovalCard({
 							dirtyRef.current = true;
 							setInputValue(event.target.value);
 						}}
-						className="w-full rounded-[4px] border border-dk-line-strong bg-dk-ground p-2 font-mono text-[12.5px] text-dk-ink outline-none focus:border-dk-accent"
+						className="w-full rounded-[4px] border border-line-strong bg-page p-2 font-mono text-[12.5px] text-ink outline-none focus:border-accent"
 						data-approval-editor=""
 					/>
 					<div className="flex gap-2">
@@ -543,7 +543,7 @@ function ApprovalCard({
 				</form>
 			)}
 			{error && (
-				<p role="alert" className="mt-2 text-[12px] text-dk-failed-ink" data-approval-error="">
+				<p role="alert" className="mt-2 text-[12px] text-red" data-approval-error="">
 					{error}
 				</p>
 			)}
@@ -678,7 +678,7 @@ export function AgentThreadView({
 
 	if (!agent) {
 		return (
-			<div className="flex flex-1 items-center justify-center p-8 text-[13px] text-dk-ink-3" data-agent-missing="">
+			<div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">
 				Agent session is not available on {nodeName}.
 			</div>
 		);
@@ -763,24 +763,24 @@ export function AgentThreadView({
 					: "Ready";
 
 	return (
-		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-dk-ground text-dk-ink" data-agent-thread={agent.agentId}>
-			<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-dk-line bg-dk-chrome/60 px-4 py-2 text-[12.5px]">
+		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-agent-thread={agent.agentId}>
+			<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/60 px-4 py-2 text-[12.5px]">
 				<StatusGlyph mark={mark} size={12} />
-				<span className="font-semibold text-dk-ink" data-agent-title="">
+				<span className="font-semibold text-ink" data-agent-title="">
 					{agentLabel(agent)}
 				</span>
-				<span className="rounded-sm border border-dk-line bg-dk-ground px-1.5 py-0.5 text-[11px] font-medium text-dk-ink-2" data-agent-status={agent.status}>
+				<span className="rounded-sm border border-line bg-page px-1.5 py-0.5 text-[11px] font-medium text-muted" data-agent-status={agent.status}>
 					{statusLabel}
 				</span>
-				<span className="truncate font-mono text-[11.5px] text-dk-ink-3" title={agent.cwd}>
+				<span className="truncate font-mono text-[11.5px] text-subtle" title={agent.cwd}>
 					{homePath(agent.cwd, home)}
 				</span>
 				{agent.model && (
-					<span className="mono rounded-sm bg-dk-code px-1.5 py-0.5 text-[11px] text-dk-ink-2">
+					<span className="mono rounded-sm bg-code px-1.5 py-0.5 text-[11px] text-muted">
 						{agent.provider ? `${agent.provider}/${agent.model}` : agent.model}
 					</span>
 				)}
-				<span className="text-[11px] text-dk-ink-3 tabular-nums">pid {agent.pid}</span>
+				<span className="text-[11px] text-subtle tabular-nums">pid {agent.pid}</span>
 				<div className="ml-auto flex items-center gap-1.5">
 					{running && (
 						<button
@@ -798,7 +798,7 @@ export function AgentThreadView({
 							type="button"
 							disabled={!connected}
 							onClick={() => void onStop(agent.agentId, "SIGTERM").catch((err) => setCommandError(String(err)))}
-							className={cx(BUTTON.secondary, "h-7 px-2 text-[12px] text-dk-failed-ink")}
+							className={cx(BUTTON.secondary, "h-7 px-2 text-[12px] text-red")}
 							data-agent-stop=""
 						>
 							Stop
@@ -808,37 +808,37 @@ export function AgentThreadView({
 			</header>
 
 			{thread?.truncated && (
-				<div className="shrink-0 border-b border-dk-line bg-dk-chrome px-4 py-1.5 text-[12px] text-dk-ink-2" data-agent-truncated="">
+				<div className="shrink-0 border-b border-line bg-sidebar px-4 py-1.5 text-[12px] text-muted" data-agent-truncated="">
 					Earlier events were evicted from the node ring buffer.
 				</div>
 			)}
 
 			<div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 select-text" data-agent-stream="">
 				{parsed.items.length === 0 && visibleLocalPrompts.length === 0 && (
-					<p className="text-[13px] text-dk-ink-3" data-agent-empty="">
+					<p className="text-[13px] text-subtle" data-agent-empty="">
 						{exited ? "Agent exited without output." : "Send a prompt below to start working with this agent."}
 					</p>
 				)}
 				{parsed.items.map((item) => {
 					if (item.kind === "user") {
 						return (
-							<div key={item.id} className="ml-auto max-w-[85%] rounded-md border border-dk-line bg-dk-accent-soft px-3 py-2 text-[13px]" data-agent-user-prompt="">
+							<div key={item.id} className="ml-auto max-w-[85%] rounded-md border border-line bg-accent-soft px-3 py-2 text-[13px]" data-agent-user-prompt="">
 								<p className="whitespace-pre-wrap">{item.text}</p>
 							</div>
 						);
 					}
 					if (item.kind === "assistant") {
 						return (
-							<div key={item.id} className="space-y-2 rounded-md border border-dk-line bg-dk-raised px-3.5 py-2.5 text-[13.5px]" data-agent-assistant="">
+							<div key={item.id} className="space-y-2 rounded-md border border-line bg-raised px-3.5 py-2.5 text-[13.5px]" data-agent-assistant="">
 								{item.thinking && (
-									<details className="rounded-sm border border-dk-line bg-dk-chrome/60 px-2.5 py-1.5 text-[12px] text-dk-ink-2" data-thinking-block="">
+									<details className="rounded-sm border border-line bg-sidebar/60 px-2.5 py-1.5 text-[12px] text-muted" data-thinking-block="">
 										<summary className="cursor-pointer font-medium">Thinking</summary>
 										<pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]">{item.thinking}</pre>
 									</details>
 								)}
 								{item.text && <Markdown text={item.text} />}
-								{item.streaming && <span className="inline-block text-[11.5px] text-dk-ink-3">Streaming…</span>}
-								{item.truncated && <div className="text-[11px] text-dk-ink-3">[Message output truncated]</div>}
+								{item.streaming && <span className="inline-block text-[11.5px] text-subtle">Streaming…</span>}
+								{item.truncated && <div className="text-[11px] text-subtle">[Message output truncated]</div>}
 							</div>
 						);
 					}
@@ -846,20 +846,20 @@ export function AgentThreadView({
 						return (
 							<div
 								key={item.id}
-								className={cx("rounded-md border px-3 py-2 text-[12.5px]", item.isError ? "border-dk-failed/40 bg-red-soft/30" : "border-dk-line bg-dk-chrome/50")}
+								className={cx("rounded-md border px-3 py-2 text-[12.5px]", item.isError ? "border-red-glyph/40 bg-red-soft/30" : "border-line bg-sidebar/50")}
 								data-agent-tool={item.toolCallId}
 							>
 								<div className="flex items-center gap-2 font-mono text-[12px]">
-									<Icon name="tool" size={12} className="shrink-0 text-dk-ink-2" />
+									<Icon name="tool" size={12} className="shrink-0 text-muted" />
 									<span className="font-semibold">{item.toolName}</span>
-									<span className="ml-auto text-[11px] text-dk-ink-3">{item.done ? (item.isError ? "Error" : "Done") : "Running…"}</span>
+									<span className="ml-auto text-[11px] text-subtle">{item.done ? (item.isError ? "Error" : "Done") : "Running…"}</span>
 								</div>
 								{item.output && (
-									<pre className="mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap rounded-sm bg-dk-ground p-2 font-mono text-[11.5px] text-dk-ink-2">
+									<pre className="mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap rounded-sm bg-page p-2 font-mono text-[11.5px] text-muted">
 										{item.output}
 									</pre>
 								)}
-								{item.truncated && <div className="mt-1 text-[11px] text-dk-ink-3">[Tool output truncated]</div>}
+								{item.truncated && <div className="mt-1 text-[11px] text-subtle">[Tool output truncated]</div>}
 							</div>
 						);
 					}
@@ -869,35 +869,35 @@ export function AgentThreadView({
 								{item.message}
 							</Callout>
 						) : (
-							<div key={item.id} className="rounded-sm border border-dk-line bg-dk-chrome px-3 py-1.5 text-[12px] text-dk-ink-2">
+							<div key={item.id} className="rounded-sm border border-line bg-sidebar px-3 py-1.5 text-[12px] text-muted">
 								{item.message}
 							</div>
 						);
 					}
 					return (
-						<div key={item.id} className="rounded-sm border border-dk-line bg-dk-chrome px-3 py-1.5 text-[12px] text-dk-ink-2" data-agent-exit="">
+						<div key={item.id} className="rounded-sm border border-line bg-sidebar px-3 py-1.5 text-[12px] text-muted" data-agent-exit="">
 							Process exited{item.code !== null ? ` with code ${item.code}` : item.signal ? ` (${item.signal})` : ""}.
 						</div>
 					);
 				})}
 				{visibleLocalPrompts.map((prompt) => (
-					<div key={prompt.id} className="ml-auto max-w-[85%] rounded-md border border-dk-line bg-dk-accent-soft px-3 py-2 text-[13px]" data-agent-user-prompt="">
+					<div key={prompt.id} className="ml-auto max-w-[85%] rounded-md border border-line bg-accent-soft px-3 py-2 text-[13px]" data-agent-user-prompt="">
 						<p className="whitespace-pre-wrap">{prompt.text}</p>
 					</div>
 				))}
 			</div>
 
 			{pendingRequests.length > 0 && (
-				<div className="shrink-0 space-y-2 border-t border-dk-line bg-dk-chrome/40 px-4 py-3" data-agent-approvals="">
+				<div className="shrink-0 space-y-2 border-t border-line bg-sidebar/40 px-4 py-3" data-agent-approvals="">
 					{pendingRequests.map((req) => (
 						<ApprovalCard key={`${agent.agentId}:${req.id}`} agentId={agent.agentId} request={req} onRespond={(requestId, resp) => onRespond(agent.agentId, requestId, resp)} />
 					))}
 				</div>
 			)}
 
-			<div className="shrink-0 border-t border-dk-line bg-dk-chrome/60 px-4 py-2.5">
+			<div className="shrink-0 border-t border-line bg-sidebar/60 px-4 py-2.5">
 				{commandError && (
-					<p role="alert" className="mb-2 text-[12px] text-dk-failed-ink" data-agent-command-error="">
+					<p role="alert" className="mb-2 text-[12px] text-red" data-agent-command-error="">
 						{commandError}
 					</p>
 				)}
@@ -906,13 +906,13 @@ export function AgentThreadView({
 						{images.map((img, index) => {
 							const classified = classifyImageContent(img);
 							return (
-								<div key={index} className="relative flex items-center gap-1 rounded-sm border border-dk-line bg-dk-ground p-1">
+								<div key={index} className="relative flex items-center gap-1 rounded-sm border border-line bg-page p-1">
 									{classified.kind === "allowed" && <img src={classified.src} alt={`Attachment ${index + 1}`} className="h-10 w-10 rounded-xs object-cover" />}
 									<button
 										type="button"
 										aria-label={`Remove image ${index + 1}`}
 										onClick={() => setImages((prev) => prev.filter((_, i) => i !== index))}
-										className="flex size-5 items-center justify-center rounded-xs text-dk-ink-3 hover:bg-dk-hover hover:text-dk-ink"
+										className="flex size-5 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
 									>
 										<Icon name="close" size={11} />
 									</button>
@@ -947,7 +947,7 @@ export function AgentThreadView({
 						}}
 						onPaste={onPaste}
 						onKeyDown={onComposerKeyDown}
-						className="min-h-[38px] max-h-36 flex-1 resize-y rounded-[5px] border border-dk-line-strong bg-dk-ground px-3 py-2 text-[13px] text-dk-ink outline-none focus:border-dk-accent disabled:opacity-60"
+						className="min-h-[38px] max-h-36 flex-1 resize-y rounded-[5px] border border-line-strong bg-page px-3 py-2 text-[13px] text-ink outline-none focus:border-accent disabled:opacity-60"
 						data-agent-composer=""
 					/>
 					{running && (
@@ -955,7 +955,7 @@ export function AgentThreadView({
 							aria-label="Message delivery mode"
 							value={delivery}
 							onChange={(event) => setDelivery(event.target.value as "steer" | "follow_up")}
-							className="h-9 rounded-[4px] border border-dk-line-strong bg-dk-ground px-2 text-[12px] text-dk-ink outline-none"
+							className="h-9 rounded-[4px] border border-line-strong bg-page px-2 text-[12px] text-ink outline-none"
 							data-agent-delivery=""
 						>
 							<option value="steer">Steer</option>

@@ -200,7 +200,7 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 	const c1 = await mintLoopbackPkce(url, api.authCookie, "e2e-owner-1");
 	const bearer1 = ReadApi.withBearer(url, c1.token);
 	checkEqual((await bearer1.raw("sessions")).status, 200, "Bearer pko_ GET /api/v1/sessions");
-	checkEqual((await bearer1.raw("deck/projects")).status, 200, "Bearer pko_ GET /api/v1/deck/projects");
+	checkEqual((await bearer1.raw("workspace/projects")).status, 200, "Bearer pko_ GET /api/v1/workspace/projects");
 	const clientsList = await api.get<{ items: { id: string; name: string }[] }>("auth/clients");
 	check(clientsList?.items.some((c) => c.id === c1.id), "cookie GET /api/v1/auth/clients lists minted client");
 	check(!JSON.stringify(clientsList).includes(c1.token), "GET /api/v1/auth/clients never leaks raw pko_ token");

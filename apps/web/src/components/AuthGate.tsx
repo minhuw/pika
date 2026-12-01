@@ -5,7 +5,7 @@ import { authModeOf, useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { storageKey } from "../lib/storage";
 import type { Me } from "../lib/types";
-import { DeckRuntimeProvider } from "../nodes/runtime";
+import { WorkspaceRuntimeProvider } from "../nodes/runtime";
 
 export const ME_KEY = ["me"] as const;
 
@@ -136,8 +136,8 @@ export function AuthGate() {
 	if (!me.isFetched) return null;
 	if (needsLogin(me.data)) return isDesktop ? null : <GuestRedirect />;
 	return (
-		<DeckRuntimeProvider>
+		<WorkspaceRuntimeProvider>
 			<Outlet />
-		</DeckRuntimeProvider>
+		</WorkspaceRuntimeProvider>
 	);
 }

@@ -7,7 +7,7 @@ import { PikaApi } from "../../src/lib/api";
 import { SessionViewContext, type SessionViewContextValue } from "../../src/session/context";
 
 /**
- * The wait budget for a lazy page's first render: `renderApp` on `/s/…`, `/deck`, `/statistics`, or `/docs`, until the page
+ * The wait budget for a lazy page's first render: `renderApp` on `/s/…`, `/workspace`, `/statistics`, or `/docs`, until the page
  * shows its first content. The first render in each test file evaluates the page's chunk and the views it loads on
  * demand (Trajectory, Overview, AgentTree) in a fresh worker, then lays it out in jsdom. Run alone this took 0.4-0.8 s;
  * with the full suite running at load 76-117 on a 10-core Mac the slowest such waits took 1.0-1.8 s, past the default

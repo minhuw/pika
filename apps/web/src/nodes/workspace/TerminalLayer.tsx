@@ -9,7 +9,7 @@
  * (c) 2026 Lovecast Inc.; see ORCA-LICENSE); the code is pika's own, and places terminals with measured boxes rather
  * than CSS anchor positioning.
  *
- * `TerminalView` (xterm and its addons, most of Deck's code by size) is its own chunk: Deck's frame, rail and tabs
+ * `TerminalView` (xterm and its addons, most of Workspace's code by size) is its own chunk: Workspace's frame, rail and tabs
  * paint without it, and Deck starts loading it as it mounts (`preloadTerminalView`), while the node's channel opens.
  */
 

@@ -167,7 +167,7 @@ describe("after deleting a session", () => {
 		expect((within(dialog).getByRole("button", { name: "Delete 2 sessions" }) as HTMLButtonElement).disabled).toBe(true);
 		fireEvent.click(cancel);
 		fireEvent.keyDown(window, { key: "Escape" });
-		fireEvent.click(dialog.parentElement!);
+		fireEvent.click(document.querySelector('[data-slot="dialog-overlay"]')!);
 		expect(screen.getByRole("dialog")).toBe(dialog);
 		holding.release();
 		expect(await screen.findByRole("heading", { name: "Fix the flaky test", level: 1 })).toBeTruthy();
@@ -178,8 +178,8 @@ describe("after deleting a session", () => {
 		const server = createFakeServer({ sessions: family() });
 		renderApp("/s/c1", server.fetch);
 		await openDeleteSessionDialog();
-		const dialog = await screen.findByRole("dialog");
-		fireEvent.click(dialog.parentElement!);
+		await screen.findByRole("dialog");
+		fireEvent.click(document.querySelector('[data-slot="dialog-overlay"]')!);
 		expect(screen.queryByRole("dialog")).toBeNull();
 		expect(server.mutations).toEqual([]);
 	});

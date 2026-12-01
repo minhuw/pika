@@ -3,9 +3,9 @@ import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { copyText } from "../../lib/clipboard";
 import { storageKey } from "../../lib/storage";
-import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../deck/Menu";
-import { InlineRename } from "../deck/InlineRename";
-import { tip } from "../deck/Tooltips";
+import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
+import { InlineRename } from "../chrome/InlineRename";
+import { tip } from "../chrome/Tooltips";
 import { agentLabel, homePath, paneLabel, paneSession, type NodeView } from "../client";
 import { sanitize, type Activity, type AgentInfo, type Checkout, type TerminalInfo } from "../contract";
 import { actionShortcut, type PageCommands } from "../keys";
@@ -222,7 +222,7 @@ export interface RailOps {
 	checkoutSettings: (node: string, checkout: Checkout) => void;
 	/** Records a checkout found on its own (`checkout.add`), so it stays listed. */
 	keepCheckout: (node: string, checkout: Checkout) => void;
-	/** "Remove from Deck" (`checkout.hide`), with an undo. */
+	/** "Remove from Workspace" (`checkout.hide`), with an undo. */
 	hideCheckout: (node: string, checkout: Checkout) => void;
 	removeWorktree: (node: string, checkout: Checkout, worktree: RailWorktree) => void;
 	renameAgent: (key: string, label: string | null) => void;
@@ -599,13 +599,13 @@ export function AgentRail(props: AgentRailProps) {
 		<>
 			<div className="flex h-9 shrink-0 items-center gap-2 pr-2 pl-3">
 				{props.header}
-				<div className="ml-auto flex h-6 shrink-0 rounded-[3px] border border-dk-line p-px text-[12px]" role="group" aria-label="Group agents by">
+				<div className="ml-auto flex h-6 shrink-0 rounded-[3px] border border-line p-px text-[12px]" role="group" aria-label="Group agents by">
 					{(["status", "projects"] as const).map((view) => (
 						<button
 							key={view}
 							type="button"
 							aria-pressed={prefs.view === view}
-							className={cx("rounded-[2px] px-2", prefs.view === view ? "bg-dk-ground font-medium text-dk-ink shadow-[0_0_0_1px_var(--dk-line)]" : "text-dk-ink-2 hover:text-dk-ink")}
+							className={cx("rounded-[2px] px-2", prefs.view === view ? "bg-page font-medium text-ink shadow-[0_0_0_1px_var(--color-line)]" : "text-muted hover:text-ink")}
 							onClick={() => setPrefs({ view })}
 							data-rail-view={view}
 						>
@@ -616,7 +616,7 @@ export function AgentRail(props: AgentRailProps) {
 				{ops && (
 					<button
 						type="button"
-						className="flex size-6 shrink-0 items-center justify-center rounded-[3px] text-dk-ink-2 hover:bg-dk-hover hover:text-dk-ink"
+						className="flex size-6 shrink-0 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink"
 						aria-label="New terminal, agent, repository, or worktree"
 						aria-haspopup="menu"
 						aria-expanded={rowMenu.openFor === "New"}
@@ -634,7 +634,7 @@ export function AgentRail(props: AgentRailProps) {
 				<input
 					ref={filterField}
 					type="search"
-					className="h-6 w-full rounded-[3px] border border-dk-line bg-dk-ground px-2 text-[12.5px] text-dk-ink outline-none placeholder:text-dk-ink-3 focus:border-dk-accent"
+					className="h-6 w-full rounded-[3px] border border-line bg-page px-2 text-[12.5px] text-ink outline-none placeholder:text-subtle focus:border-accent"
 					placeholder={filterShortcut ? `Filter…  ${filterShortcut}` : "Filter…"}
 					aria-label="Filter agents"
 					value={filter}
@@ -691,7 +691,7 @@ type ViewProps = AgentRailProps & {
 
 function Chevron({ open }: { open: boolean }) {
 	return (
-		<svg width="10" height="10" viewBox="0 0 10 10" className={cx("shrink-0 text-dk-ink-3 transition-transform motion-reduce:transition-none", open && "rotate-90")} aria-hidden="true">
+		<svg width="10" height="10" viewBox="0 0 10 10" className={cx("shrink-0 text-subtle transition-transform motion-reduce:transition-none", open && "rotate-90")} aria-hidden="true">
 			<path d="M3.5 2 6.5 5l-3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 		</svg>
 	);
@@ -712,7 +712,7 @@ function StatusView(props: ViewProps) {
 		<>
 			<NodeStrip {...props} />
 			{filter && matching === 0 && (
-				<p className="px-3 py-2 text-[12px] text-dk-ink-3" role="status" data-no-matches="">
+				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No agents match “{filter}”
 				</p>
 			)}
@@ -725,19 +725,19 @@ function StatusView(props: ViewProps) {
 					<section key={section} aria-label={SECTION_LABELS[section]} data-rail-section={section}>
 						<button
 							type="button"
-							className="flex h-7 w-full items-center gap-1.5 pr-3 pl-2.5 text-left text-[12px] font-semibold text-dk-ink-2 hover:text-dk-ink"
+							className="flex h-7 w-full items-center gap-1.5 pr-3 pl-2.5 text-left text-[12px] font-semibold text-muted hover:text-ink"
 							aria-expanded={open}
 							onClick={() => setPrefs({ collapsed: toggled(prefs.collapsed, section) })}
 							data-sidebar-row={id}
 							data-section-toggle={section}
 						>
 							<Chevron open={open} />
-							<span className={cx(section === "needs" && keys.length > 0 && "text-dk-needs-ink")}>{SECTION_LABELS[section]}</span>
-							<span className="font-normal text-dk-ink-3 tabular-nums">{keys.length}</span>
+							<span className={cx(section === "needs" && keys.length > 0 && "text-yellow")}>{SECTION_LABELS[section]}</span>
+							<span className="font-normal text-subtle tabular-nums">{keys.length}</span>
 						</button>
 						{open &&
 							(keys.length === 0 ? (
-								<p className="pt-0.5 pr-3 pb-2 pl-7 text-[12px] text-dk-ink-3" data-nothing-needs-you="">
+								<p className="pt-0.5 pr-3 pb-2 pl-7 text-[12px] text-subtle" data-nothing-needs-you="">
 									Nothing needs you
 								</p>
 							) : (
@@ -771,7 +771,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 						aria-current={current ? "page" : undefined}
 						className={cx(
 							"flex h-6 max-w-full items-center gap-1.5 rounded-[3px] px-1.5 text-[12px]",
-							current ? "bg-dk-accent-soft text-dk-ink" : "text-dk-ink-2 hover:bg-dk-hover hover:text-dk-ink",
+							current ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
 						)}
 						{...tip(`${view.info.name}: ${NODE_STATE_LABELS[state]}${view.info.host ? ` (${view.info.host})` : ""}`)}
 						onClick={() => onNode(view.info.id)}
@@ -789,7 +789,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 					>
 						<NodeGlyph state={state} labelled={state !== "online" && state !== "offline"} />
 						<span className="truncate">{view.info.name}</span>
-						{state !== "online" && state !== "offline" && <span className="shrink-0 text-dk-ink-3">{NODE_STATE_LABELS[state]}</span>}
+						{state !== "online" && state !== "offline" && <span className="shrink-0 text-subtle">{NODE_STATE_LABELS[state]}</span>}
 					</button>
 				);
 			})}
@@ -805,22 +805,22 @@ export function NodeGlyph({ state, labelled = false }: { state: NodeLinkState; l
 	return (
 		<span className="inline-flex size-3 shrink-0 items-center justify-center" {...name} data-node-glyph={state}>
 			{state === "online" ? (
-				<span className="size-[7px] rounded-full bg-dk-ink-2" />
+				<span className="size-[7px] rounded-full bg-muted" />
 			) : state === "connecting" ? (
-				<span className="dk-working-ring block size-[9px] rounded-full border-[1.5px] border-dk-ink-3 border-t-transparent" />
+				<span className="ws-working-ring block size-[9px] rounded-full border-[1.5px] border-subtle border-t-transparent" />
 			) : state === "error" ? (
-				<svg width="12" height="12" viewBox="0 0 12 12" className="text-dk-failed" aria-hidden="true">
+				<svg width="12" height="12" viewBox="0 0 12 12" className="text-red-glyph" aria-hidden="true">
 					<path d="M6 1 11.2 10.4H.8z" fill="currentColor" strokeLinejoin="round" />
-					<path d="M6 4.6v2.6" stroke="var(--dk-ground)" strokeWidth="1.2" strokeLinecap="round" />
-					<circle cx="6" cy="8.75" r=".65" fill="var(--dk-ground)" />
+					<path d="M6 4.6v2.6" stroke="var(--color-page)" strokeWidth="1.2" strokeLinecap="round" />
+					<circle cx="6" cy="8.75" r=".65" fill="var(--color-page)" />
 				</svg>
 			) : state === "offline" ? (
-				<svg width="10" height="10" viewBox="0 0 10 10" className="text-dk-ink-3" aria-hidden="true">
+				<svg width="10" height="10" viewBox="0 0 10 10" className="text-subtle" aria-hidden="true">
 					<circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
 					<path d="M1.5 8.5 8.5 1.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
 				</svg>
 			) : (
-				<span className="size-[7px] rounded-full border-[1.5px] border-dashed border-dk-ink-3" />
+				<span className="size-[7px] rounded-full border-[1.5px] border-dashed border-subtle" />
 			)}
 		</span>
 	);
@@ -832,7 +832,7 @@ function MoreButton({ label, rowKey, onOpen }: { label: string; rowKey: string; 
 		<button
 			type="button"
 			tabIndex={-1}
-			className="invisible absolute top-[3px] right-2 flex size-[22px] items-center justify-center rounded-[3px] text-dk-ink-2 group-focus-within:visible group-hover:visible hover:bg-dk-hover hover:text-dk-ink"
+			className="invisible absolute top-[3px] right-2 flex size-[22px] items-center justify-center rounded-[3px] text-muted group-focus-within:visible group-hover:visible hover:bg-hover hover:text-ink"
 			aria-label={label}
 			aria-haspopup="menu"
 			{...tip(label)}
@@ -871,7 +871,7 @@ function WorktreeMarkers({ worktree }: { worktree: RailWorktree }) {
 	return (
 		<>
 			{marks.map((mark) => (
-				<span key={mark} className="ml-1.5 rounded-[2px] border border-dk-line px-1 text-[10.5px] text-dk-ink-3" {...tip(MARK_TIPS[mark])} data-worktree-mark={mark}>
+				<span key={mark} className="ml-1.5 rounded-[2px] border border-line px-1 text-[10.5px] text-subtle" {...tip(MARK_TIPS[mark])} data-worktree-mark={mark}>
 					{mark}
 				</span>
 			))}
@@ -927,7 +927,7 @@ function ProjectsView(props: ViewProps) {
 							type="button"
 							aria-current={node === currentNode ? "page" : undefined}
 							aria-expanded={ops ? !nodeFolded : undefined}
-							className={cx("flex h-8 w-full items-center gap-2 pr-3 pl-3 text-left hover:bg-dk-hover", state !== "online" && "text-dk-ink-2")}
+							className={cx("flex h-8 w-full items-center gap-2 pr-3 pl-3 text-left hover:bg-hover", state !== "online" && "text-muted")}
 							onClick={() => onNode(node)}
 							{...(ops ? menuEvents((at) => onNodeMenu(node, at, true)) : {})}
 							data-sidebar-row={nodeRow}
@@ -937,22 +937,22 @@ function ProjectsView(props: ViewProps) {
 							<NodeGlyph state={state} labelled={state !== "online"} />
 							<span className="min-w-0 flex-1 truncate">
 								<span className="text-[13px] font-semibold">{view.info.name}</span>
-								{view.info.host && <span className="ml-1.5 text-[11.5px] text-dk-ink-3">{view.info.host}</span>}
+								{view.info.host && <span className="ml-1.5 text-[11.5px] text-subtle">{view.info.host}</span>}
 							</span>
-							{nodeFolded && <span className="shrink-0 text-[11.5px] text-dk-ink-3">Collapsed</span>}
-							{state !== "online" && <span className="shrink-0 text-[11.5px] text-dk-ink-3">{NODE_STATE_LABELS[state]}</span>}
+							{nodeFolded && <span className="shrink-0 text-[11.5px] text-subtle">Collapsed</span>}
+							{state !== "online" && <span className="shrink-0 text-[11.5px] text-subtle">{NODE_STATE_LABELS[state]}</span>}
 						</button>
 						{!nodeFolded && ready && !rail && (
-							<p className="py-1 pr-3 pl-8 text-[12px] text-dk-ink-3" role="status">
+							<p className="py-1 pr-3 pl-8 text-[12px] text-subtle" role="status">
 								Listing repositories…
 							</p>
 						)}
 						{!nodeFolded && ready && rail && projects.length === 0 && !filter && ops && (
-							<div className="py-1 pr-3 pl-8 text-[12px] text-dk-ink-3" data-no-projects={node}>
+							<div className="py-1 pr-3 pl-8 text-[12px] text-subtle" data-no-projects={node}>
 								{ops.can(node, "checkouts") ? (
 									<>
 										No repositories yet.{" "}
-										<button type="button" className="font-medium text-dk-accent hover:underline" onClick={() => ops.addCheckout(node)} data-empty-add-checkout="">
+										<button type="button" className="font-medium text-accent hover:underline" onClick={() => ops.addCheckout(node)} data-empty-add-checkout="">
 											Add Repository…
 										</button>
 									</>
@@ -969,7 +969,7 @@ function ProjectsView(props: ViewProps) {
 							<>
 								<button
 									type="button"
-									className="flex h-6 w-full items-center gap-1.5 pr-3 pl-8 text-left text-[12px] text-dk-ink-3 hover:text-dk-ink"
+									className="flex h-6 w-full items-center gap-1.5 pr-3 pl-8 text-left text-[12px] text-subtle hover:text-ink"
 									aria-expanded={more === node}
 									onClick={() => setMore(more === node ? undefined : node)}
 									data-sidebar-row={`more:${node}`}
@@ -1004,7 +1004,7 @@ function FoldedSummary({ list, inbox, open }: { list: readonly RailAgent[]; inbo
 	return (
 		<>
 			{!open && strongest && <StatusGlyph mark={STRONGEST_MARK[strongest]} size={11} />}
-			{list.length > 0 && <span className="shrink-0 text-[11.5px] text-dk-ink-3 tabular-nums group-hover:invisible">{list.length}</span>}
+			{list.length > 0 && <span className="shrink-0 text-[11.5px] text-subtle tabular-nums group-hover:invisible">{list.length}</span>}
 		</>
 	);
 }
@@ -1034,7 +1034,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 					<button
 						type="button"
 						aria-expanded={open}
-						className={cx("flex h-7 w-full items-center gap-1.5 pr-3 pl-3 text-left text-[13px] hover:bg-dk-hover", ops && "group-hover:pr-9")}
+						className={cx("flex h-7 w-full items-center gap-1.5 pr-3 pl-3 text-left text-[13px] hover:bg-hover", ops && "group-hover:pr-9")}
 						{...tip(project.repository ? `${project.name} (${project.repository})` : hint)}
 						onClick={() => toggleProject(node, project)}
 						{...(ops ? menuEvents((at) => onProjectMenu(node, project, at)) : {})}
@@ -1047,7 +1047,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 							<span className="font-semibold" data-project-name="">
 								{project.name}
 							</span>
-							{!project.showPaths && hint && only && <span className="ml-1.5 text-[11.5px] text-dk-ink-3">{hint}</span>}
+							{!project.showPaths && hint && only && <span className="ml-1.5 text-[11.5px] text-subtle">{hint}</span>}
 						</span>
 						<FoldedSummary list={list} inbox={inbox} open={open} />
 					</button>
@@ -1079,7 +1079,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 					) : (
 						<button
 							type="button"
-							className={cx("flex h-6 w-full items-center gap-1.5 pr-3 pl-6 text-left text-[12px] text-dk-ink-2 hover:bg-dk-hover hover:text-dk-ink", ops && "group-hover:pr-9")}
+							className={cx("flex h-6 w-full items-center gap-1.5 pr-3 pl-6 text-left text-[12px] text-muted hover:bg-hover hover:text-ink", ops && "group-hover:pr-9")}
 							{...tip(checkout.path)}
 							onClick={() => main && onPlace(node, main.place)}
 							onDoubleClick={() => ops?.connected(node) && ops.can(node, "checkouts") && setRenaming(row)}
@@ -1088,7 +1088,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 							data-sidebar-parent={parent}
 							data-checkout-row=""
 						>
-							<Icon name="folder" size={12} className="shrink-0 text-dk-ink-3" />
+							<Icon name="folder" size={12} className="shrink-0 text-subtle" />
 							<span className="min-w-0 flex-1 truncate font-mono text-[11.5px]" data-checkout-path="">
 								{path}
 							</span>
@@ -1101,7 +1101,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 			{worktrees.map((worktree) => (
 				<WorktreeCard key={worktree.place} {...props} checkout={checkout} worktree={worktree} parent={showPath ? row : parent} />
 			))}
-			{checkout.truncated && <p className="py-0.5 pr-3 pl-8 text-[11.5px] text-dk-ink-3">More worktrees than the node lists</p>}
+			{checkout.truncated && <p className="py-0.5 pr-3 pl-8 text-[11.5px] text-subtle">More worktrees than the node lists</p>}
 		</div>
 	);
 }
@@ -1119,10 +1119,10 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 					type="button"
 					aria-current={current ? "true" : undefined}
 					className={cx(
-						"grid w-full grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 py-[3px] pr-3 pl-8 text-left text-[13px] hover:bg-dk-hover",
+						"grid w-full grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 py-[3px] pr-3 pl-8 text-left text-[13px] hover:bg-hover",
 						ops && "group-hover:pr-9",
-						current && "bg-dk-accent-soft",
-						worktree.prunable && "text-dk-ink-3",
+						current && "bg-accent-soft",
+						worktree.prunable && "text-subtle",
 					)}
 					{...tip(homePath(sanitize(worktree.path), home))}
 					onClick={() => onPlace(node, worktree.place)}
@@ -1142,7 +1142,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 						<FoldedSummary list={list} inbox={inbox} open />
 					</span>
 					{worktree.meta && (
-						<span className="col-span-2 flex min-w-0 items-center gap-1 text-[11.5px] text-dk-ink-3">
+						<span className="col-span-2 flex min-w-0 items-center gap-1 text-[11.5px] text-subtle">
 							<Icon name="branch" size={11} className="shrink-0" />
 							<span className="min-w-0 truncate font-mono" data-worktree-meta="">
 								{worktree.meta}
@@ -1176,7 +1176,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 				<button
 					type="button"
 					tabIndex={-1}
-					className="absolute left-3 flex size-4 items-center justify-center rounded-[2px] hover:bg-dk-hover"
+					className="absolute left-3 flex size-4 items-center justify-center rounded-[2px] hover:bg-hover"
 					aria-label={open ? "Fold Other" : "Unfold Other"}
 					onClick={() => fold(`${node}\n${OTHER}`)}
 					data-sidebar-action-for={row}
@@ -1188,7 +1188,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 					type="button"
 					aria-current={active ? "true" : undefined}
 					aria-expanded={list.length > 0 ? open : undefined}
-					className={cx("flex h-7 w-full items-center gap-2 pr-3 pl-8 text-left text-[13px] hover:bg-dk-hover", ops && "group-hover:pr-9", active && "bg-dk-accent-soft")}
+					className={cx("flex h-7 w-full items-center gap-2 pr-3 pl-8 text-left text-[13px] hover:bg-hover", ops && "group-hover:pr-9", active && "bg-accent-soft")}
 					{...tip("Terminals in no listed worktree")}
 					onClick={() => onPlace(node, OTHER)}
 					{...(ops ? menuEvents((at) => onOtherMenu(node, at)) : {})}
@@ -1226,25 +1226,25 @@ export function strongestSection(sections: readonly Section[]): Exclude<Section,
 function StatusSlot({ agent, placement, now }: { agent: RailAgent; placement: Placement; now: number }) {
 	const target = railItemTarget(agent);
 	const exited = railItemExited(agent);
-	const time = (text: string) => <span className="text-dk-ink-3 tabular-nums">{text}</span>;
+	const time = (text: string) => <span className="text-subtle tabular-nums">{text}</span>;
 	switch (placement.section) {
 		case "needs":
 			return (
 				<>
-					<span className="font-medium text-dk-needs-ink">{NEED_LABELS[needKind(target)]}</span>
+					<span className="font-medium text-yellow">{NEED_LABELS[needKind(target)]}</span>
 					{time(shortAgo(placement.since, now))}
 				</>
 			);
 		case "working":
 			return time(placement.stale ? shortAgo(placement.changedAt, now) : elapsed(placement.since, now));
 		case "quiet":
-			return exited ? <span className="text-dk-ink-3">Exited</span> : time(shortAgo(placement.changedAt, now));
+			return exited ? <span className="text-subtle">Exited</span> : time(shortAgo(placement.changedAt, now));
 		default:
 			return time(shortAgo(placement.since, now));
 	}
 }
 
-const ATTENTION_INK: Partial<Record<Section, string>> = { needs: "text-dk-needs-ink", failed: "text-dk-failed-ink" };
+const ATTENTION_INK: Partial<Record<Section, string>> = { needs: "text-yellow", failed: "text-red" };
 
 /** One agent: its glyph, name, where it runs, its status slot, the hover actions, and its background activities. */
 function AgentRow({
@@ -1283,14 +1283,14 @@ function AgentRow({
 	const closable = canClosePane(key);
 	const canRenameThis = !agent.agent && agent.terminal !== undefined;
 	return (
-		<li className="dk-row group relative" data-terminal={rowId} data-pane-state={mark} data-section={placement.section}>
+		<li className="ws-row group relative" data-terminal={rowId} data-pane-state={mark} data-section={placement.section}>
 			<button
 				type="button"
 				aria-current={current ? "true" : undefined}
 				className={cx(
 					"grid w-full grid-cols-[14px_minmax(0,1fr)_auto] items-baseline gap-x-2 py-[5px] pr-3 text-left",
 					variant === "status" ? "pl-3" : "pl-11",
-					current ? "bg-dk-accent-soft" : "hover:bg-dk-hover",
+					current ? "bg-accent-soft" : "hover:bg-hover",
 					state !== "online" && "opacity-60",
 				)}
 				{...tip(homePath(cwd, home))}
@@ -1309,18 +1309,18 @@ function AgentRow({
 				data-agent-row={rowId}
 			>
 				<StatusGlyph mark={mark} className="translate-y-[2px] self-start" />
-				<span className={cx("flex min-w-0 items-center gap-1.5 text-[13px]", unread || current ? "font-semibold" : quiet ? "text-dk-ink-3" : "font-medium")}>
+				<span className={cx("flex min-w-0 items-center gap-1.5 text-[13px]", unread || current ? "font-semibold" : quiet ? "text-subtle" : "font-medium")}>
 					<span className={cx("min-w-0 truncate", renaming === key && ops && "invisible")} data-agent-label="">
 						{label}
 					</span>
-					{agent.agent && <span className="shrink-0 rounded-[2px] border border-dk-line px-1 text-[10px] font-medium text-dk-ink-3">RPC</span>}
-					{unread && <span className="size-1.5 shrink-0 rounded-full bg-dk-done" role="img" aria-label="Unread" />}
+					{agent.agent && <span className="shrink-0 rounded-[2px] border border-line px-1 text-[10px] font-medium text-subtle">RPC</span>}
+					{unread && <span className="size-1.5 shrink-0 rounded-full bg-green-glyph" role="img" aria-label="Unread" />}
 				</span>
 				<span className="flex shrink-0 items-baseline gap-1.5 text-[11.5px] group-focus-within:invisible group-hover:invisible" data-status-slot="">
 					<StatusSlot agent={agent} placement={placement} now={inbox.now} />
 				</span>
 				{variant === "status" && (
-					<span className="col-start-2 col-end-4 flex min-w-0 items-center gap-1 text-[11.5px] text-dk-ink-3">
+					<span className="col-start-2 col-end-4 flex min-w-0 items-center gap-1 text-[11.5px] text-subtle">
 						<span className="min-w-0 truncate">
 							{where} · {node.info.name}
 						</span>
@@ -1333,7 +1333,7 @@ function AgentRow({
 					</span>
 				)}
 				{attention && (
-					<span className={cx("col-start-2 col-end-4 truncate text-[11.5px]", ATTENTION_INK[placement.section] ?? "text-dk-ink-3")} {...tip(attention)} data-attention="">
+					<span className={cx("col-start-2 col-end-4 truncate text-[11.5px]", ATTENTION_INK[placement.section] ?? "text-subtle")} {...tip(attention)} data-attention="">
 						{attention}
 					</span>
 				)}
@@ -1384,7 +1384,7 @@ function RowAction({ label, onClick, rowKey, action, children }: { label: string
 	return (
 		<button
 			type="button"
-			className="flex size-[22px] items-center justify-center rounded-[3px] bg-dk-chrome text-dk-ink-2 shadow-[0_0_0_1px_var(--dk-line)] hover:text-dk-ink"
+			className="flex size-[22px] items-center justify-center rounded-[3px] bg-sidebar text-muted shadow-[0_0_0_1px_var(--color-line)] hover:text-ink"
 			aria-label={label}
 			{...tip(label)}
 			onClick={onClick}
@@ -1414,7 +1414,7 @@ function ActivityRows({ activities, parentKey, parentLabel, now, indent, onOpen 
 					<li key={`${activity.source}\n${activity.id}`}>
 						<button
 							type="button"
-							className="flex h-6 w-full items-center gap-2 pr-3 text-left text-[12px] text-dk-ink-2 hover:bg-dk-hover hover:text-dk-ink"
+							className="flex h-6 w-full items-center gap-2 pr-3 text-left text-[12px] text-muted hover:bg-hover hover:text-ink"
 							style={{ paddingLeft: indent }}
 							{...tip(`${sanitize(activity.label)} (${markLabel(mark).toLowerCase()})`)}
 							onClick={onOpen}
@@ -1424,14 +1424,14 @@ function ActivityRows({ activities, parentKey, parentLabel, now, indent, onOpen 
 						>
 							<StatusGlyph mark={mark} size={11} />
 							<span className="min-w-0 flex-1 truncate">{sanitize(activity.label)}</span>
-							{progress && <span className="shrink-0 text-[11px] text-dk-ink-3 tabular-nums">{progress}</span>}
-							{activity.startedAt !== undefined && <span className="shrink-0 text-[11px] text-dk-ink-3 tabular-nums">{elapsed(activity.startedAt, now)}</span>}
+							{progress && <span className="shrink-0 text-[11px] text-subtle tabular-nums">{progress}</span>}
+							{activity.startedAt !== undefined && <span className="shrink-0 text-[11px] text-subtle tabular-nums">{elapsed(activity.startedAt, now)}</span>}
 						</button>
 					</li>
 				);
 			})}
 			{hidden > 0 && (
-				<li className="flex h-5 items-center text-[11.5px] text-dk-ink-3" style={{ paddingLeft: indent + 19 }}>
+				<li className="flex h-5 items-center text-[11.5px] text-subtle" style={{ paddingLeft: indent + 19 }}>
 					{hidden} more
 				</li>
 			)}
@@ -1469,7 +1469,7 @@ export function InboxBadge({ badge }: { badge: { kind: "attention" | "working"; 
 	return (
 		<span className="inline-flex items-center gap-1 text-[11.5px] tabular-nums" data-inbox-badge={badge.kind}>
 			<StatusGlyph mark={badge.kind === "attention" ? "waiting" : "working"} size={11} />
-			<span className={badge.kind === "attention" ? "font-medium text-dk-needs-ink" : "text-dk-ink-2"}>{badge.count}</span>
+			<span className={badge.kind === "attention" ? "font-medium text-yellow" : "text-muted"}>{badge.count}</span>
 		</span>
 	);
 }

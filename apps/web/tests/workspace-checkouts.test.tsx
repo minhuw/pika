@@ -1,5 +1,5 @@
 /**
- * Deck's page on the checkout contract, end to end in jsdom: a fake pika server (the browser socket, the health and
+ * Workspace's page on the checkout contract, end to end in jsdom: a fake pika server (the browser socket, the health and
  * Deck routes) and a fake node that speaks the real crypto and answers the checkout requests (NODE.md, "Checkouts").
  */
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -9,7 +9,7 @@ import { NodesClient } from "../src/nodes/client";
 import type { Body, Checkout, ClientMessage, TerminalInfo } from "../src/nodes/contract";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import type { WebSocketLike } from "../src/nodes/socket";
-import { DeckPage, NodesClientFactory } from "../src/pages/Deck";
+import { WorkspacePage, NodesClientFactory } from "../src/pages/Workspace";
 import { placeKey } from "../src/nodes/workspace/places";
 import { WORKSPACE_KEY_PREFIX } from "../src/nodes/workspace/store";
 import { fakeKey, gitCheckout, worktree } from "./support/checkouts";
@@ -79,9 +79,9 @@ function deckServer() {
 		const body = init?.body ? (JSON.parse(String(init.body)) as unknown) : undefined;
 		sent.push({ method, path: url.pathname, ...(body ? { body } : {}) });
 		if (url.pathname === "/api/health") return json({ ok: true, version: "0.9.0", basePath: "/", features: ["nodes"] });
-		if (url.pathname === "/api/v1/deck/project-keys") return json({ keys: (body as { items: Parameters<typeof fakeKey>[0][] }).items.map(fakeKey) });
-		if (url.pathname === "/api/v1/deck/projects") return json({ projects: [...rows.values()] });
-		const match = /^\/api\/v1\/deck\/projects\/(.+)$/.exec(url.pathname);
+		if (url.pathname === "/api/v1/workspace/project-keys") return json({ keys: (body as { items: Parameters<typeof fakeKey>[0][] }).items.map(fakeKey) });
+		if (url.pathname === "/api/v1/workspace/projects") return json({ projects: [...rows.values()] });
+		const match = /^\/api\/v1\/workspace\/projects\/(.+)$/.exec(url.pathname);
 		if (match) {
 			const key = decodeURIComponent(match[1]!);
 			if (method === "DELETE") return json({ deleted: rows.delete(key) });
@@ -144,11 +144,11 @@ describe("Deck on checkouts", () => {
 		renderWithApi(
 			<NodesClientFactory.Provider value={factory}>
 				<Routes>
-					<Route path="/deck/:node?/:terminal?" element={<DeckPage />} />
+					<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
 				</Routes>
 			</NodesClientFactory.Provider>,
 			server.fetchImpl,
-			"/deck/node-1",
+			"/workspace/node-1",
 		);
 		await waitFor(() => expect(document.querySelector("[data-agent-list]")).not.toBeNull());
 		await act(() => settle(40));
@@ -168,8 +168,8 @@ describe("Deck on checkouts", () => {
 	it("groups by the server's key, places terminals by checkoutId and worktreePath, and keeps a layout per worktree", async () => {
 		const server = await open();
 		// One batch of keys for the node's checkouts.
-		expect(server.sent.filter((item) => item.path === "/api/v1/deck/project-keys")).toEqual([
-			{ method: "POST", path: "/api/v1/deck/project-keys", body: { items: [{ repository: repo.repository, project: "repo", node: "node-1" }] } },
+		expect(server.sent.filter((item) => item.path === "/api/v1/workspace/project-keys")).toEqual([
+			{ method: "POST", path: "/api/v1/workspace/project-keys", body: { items: [{ repository: repo.repository, project: "repo", node: "node-1" }] } },
 		]);
 		expect(document.querySelector("[data-project-name]")!.textContent).toBe("repo");
 		expect(agentsUnder(`${HOME}/repo`)).toEqual(["t1"]);
@@ -190,7 +190,7 @@ describe("Deck on checkouts", () => {
 		// Folding the heading goes to the server, the key one path segment.
 		fireEvent.click(document.querySelector("[data-project-heading]")!);
 		await waitFor(() => expect(server.sent.some((item) => item.method === "PATCH")).toBe(true));
-		expect(server.sent.find((item) => item.method === "PATCH")).toEqual({ method: "PATCH", path: `/api/v1/deck/projects/${encodeURIComponent(`repo:${repo.repository}`)}`, body: { collapsed: true } });
+		expect(server.sent.find((item) => item.method === "PATCH")).toEqual({ method: "PATCH", path: `/api/v1/workspace/projects/${encodeURIComponent(`repo:${repo.repository}`)}`, body: { collapsed: true } });
 		expect(document.querySelector("[data-project-heading]")!.getAttribute("aria-expanded")).toBe("false");
 	});
 
@@ -373,7 +373,7 @@ describe("Deck on checkouts", () => {
 		expect(removals[2]).not.toHaveProperty("force");
 	});
 
-	it("removes a checkout from Deck with an undo that unhides it", async () => {
+	it("removes a checkout from Workspace with an undo that unhides it", async () => {
 		const hidden: string[] = [];
 		answer = ((base) => (message: ClientMessage) => {
 			if (message.type === "checkout.hide") {
@@ -388,7 +388,7 @@ describe("Deck on checkouts", () => {
 		fireEvent.click(menuItem("data-project-menu", "hide"));
 		await waitFor(() => expect(hidden).toEqual([repo.id]));
 		await waitFor(() => expect(document.querySelector("[data-project-heading]")).toBeNull());
-		expect(document.querySelector("[data-undo-notice]")!.textContent).toContain("Removed repo from Deck");
+		expect(document.querySelector("[data-undo-notice]")!.textContent).toContain("Removed repo from Workspace");
 		fireEvent.click(document.querySelector("[data-undo]")!);
 		await waitFor(() => expect(received("checkout.unhide")).toHaveLength(1));
 		await waitFor(() => expect(document.querySelector("[data-project-heading]")).not.toBeNull());

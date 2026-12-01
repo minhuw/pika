@@ -1,11 +1,11 @@
 import GithubSlugger from "github-slugger";
 import type { Heading, Root, RootContent } from "mdast";
-import { toString } from "mdast-util-to-string";
+import { toString as mdastToString } from "mdast-util-to-string";
 import type { DocHeading } from "./types";
 
 /** Visible inline text, including code and image alt text, without Markdown delimiters. */
 export function headingText(heading: Heading): string {
-	return toString(heading);
+	return mdastToString(heading);
 }
 
 function visitHeadings(node: Root | RootContent, visit: (heading: Heading) => void): void {

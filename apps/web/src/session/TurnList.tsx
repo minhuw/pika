@@ -207,6 +207,7 @@ export function TurnList({
 	focusSeq?: number;
 	onFocusHandled?: () => void;
 }) {
+	"use no memo";
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const turns = useInfiniteQuery({

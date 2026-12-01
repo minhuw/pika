@@ -347,7 +347,7 @@ describe("canonical compacted output", () => {
 		);
 		expect(replacement).toHaveLength(2);
 		expect(replacement[0]?.role).toBe("user");
-		expect(((replacement[0]?.content as Array<{ text: string }>)[0]?.text ?? "").length).toBe(256_000);
+		expect(((replacement[0]?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? "").length).toBe(256_000);
 		expect(replacement[1]).toEqual(output[0]);
 	});
 
@@ -362,7 +362,7 @@ describe("canonical compacted output", () => {
 			output,
 		);
 		expect(replacement).toHaveLength(2);
-		expect((replacement[0]?.content as unknown[]).length).toBe(62);
+		expect((replacement[0]?.content as unknown[] | undefined)?.length).toBe(62);
 		expect(replacement[1]).toEqual(output[0]);
 	});
 

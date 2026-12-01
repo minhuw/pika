@@ -13,7 +13,7 @@ import {
 	QuickOpen,
 	RemoveWorktreeDialog,
 	UndoToast,
-} from "../src/nodes/deck/OnDemand";
+} from "../src/nodes/chrome/OnDemand";
 import { gitCheckout } from "./support/checkouts";
 import { firstRender } from "./support/render";
 
@@ -57,12 +57,12 @@ const OVERLAYS: [string, () => ReactElement, () => HTMLElement | Promise<HTMLEle
 	["quick open", () => <QuickOpen files={files} home="/home/me" onPick={noop} onClose={noop} />, () => screen.findByRole("dialog", { name: "Open a file" }, firstRender)],
 	[
 		"undo notice",
-		() => <UndoToast notice={{ id: 1, message: "Removed repo from Deck", undo: noop }} onDone={noop} />,
-		() => screen.findByText("Removed repo from Deck", {}, firstRender),
+		() => <UndoToast notice={{ id: 1, message: "Removed repo from Workspace", undo: noop }} onDone={noop} />,
+		() => screen.findByText("Removed repo from Workspace", {}, firstRender),
 	],
 ];
 
-describe("Deck's overlays, loaded on demand", () => {
+describe("Workspace's overlays, loaded on demand", () => {
 	// Runs first in this file, so nothing has loaded the overlays' chunk yet: whichever opens first waits for it, within `firstRender`.
 	it.each(OVERLAYS)("open the %s before their chunk has loaded", async (_name, element, shown) => {
 		const { unmount } = render(element());

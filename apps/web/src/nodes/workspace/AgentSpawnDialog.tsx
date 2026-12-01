@@ -3,7 +3,7 @@ import { Button } from "../../components/ui-shadcn/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
 import { Input } from "../../components/ui-shadcn/input";
 import { LIMITS, type Requests } from "../contract";
-import { expandHome } from "../deck/RailDialogs";
+import { expandHome } from "../chrome/RailDialogs";
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
@@ -87,7 +87,7 @@ export function AgentSpawnDialog({
 				<DialogDescription>Start a managed pi RPC session on {nodeName}.</DialogDescription>
 				<form onSubmit={(event) => void submit(event)} className="mt-3 space-y-3">
 					<div>
-						<label htmlFor={cwdId} className="block text-[12.5px] font-medium text-dk-ink">
+						<label htmlFor={cwdId} className="block text-[12.5px] font-medium text-ink">
 							Working directory
 						</label>
 						<Input
@@ -102,8 +102,8 @@ export function AgentSpawnDialog({
 						/>
 					</div>
 					<div>
-						<label htmlFor={nameId} className="block text-[12.5px] font-medium text-dk-ink">
-							Name <span className="font-normal text-dk-ink-3">(optional)</span>
+						<label htmlFor={nameId} className="block text-[12.5px] font-medium text-ink">
+							Name <span className="font-normal text-subtle">(optional)</span>
 						</label>
 						<Input
 							id={nameId}
@@ -117,8 +117,8 @@ export function AgentSpawnDialog({
 					</div>
 					<div className="grid grid-cols-2 gap-2.5">
 						<div>
-							<label htmlFor={providerId} className="block text-[12.5px] font-medium text-dk-ink">
-								Provider <span className="font-normal text-dk-ink-3">(optional)</span>
+							<label htmlFor={providerId} className="block text-[12.5px] font-medium text-ink">
+								Provider <span className="font-normal text-subtle">(optional)</span>
 							</label>
 							<Input
 								id={providerId}
@@ -131,8 +131,8 @@ export function AgentSpawnDialog({
 							/>
 						</div>
 						<div>
-							<label htmlFor={modelId} className="block text-[12.5px] font-medium text-dk-ink">
-								Model <span className="font-normal text-dk-ink-3">(optional)</span>
+							<label htmlFor={modelId} className="block text-[12.5px] font-medium text-ink">
+								Model <span className="font-normal text-subtle">(optional)</span>
 							</label>
 							<Input
 								id={modelId}
@@ -146,15 +146,15 @@ export function AgentSpawnDialog({
 						</div>
 					</div>
 					<div>
-						<label htmlFor={thinkingId} className="block text-[12.5px] font-medium text-dk-ink">
-							Thinking <span className="font-normal text-dk-ink-3">(optional)</span>
+						<label htmlFor={thinkingId} className="block text-[12.5px] font-medium text-ink">
+							Thinking <span className="font-normal text-subtle">(optional)</span>
 						</label>
 						<select
 							id={thinkingId}
 							value={thinking}
 							onChange={(event) => setThinking(event.target.value)}
 							disabled={busy}
-							className="mt-1 h-8 w-full rounded-[4px] border border-dk-line-strong bg-dk-ground px-2 text-[13px] text-dk-ink outline-none focus:border-dk-accent"
+							className="mt-1 h-8 w-full rounded-[4px] border border-line-strong bg-page px-2 text-[13px] text-ink outline-none focus:border-accent"
 							data-spawn-thinking=""
 						>
 							<option value="">Default</option>
@@ -167,7 +167,7 @@ export function AgentSpawnDialog({
 						</select>
 					</div>
 					{error && (
-						<p role="alert" className="text-[12.5px] text-dk-failed-ink" data-spawn-error="">
+						<p role="alert" className="text-[12.5px] text-red" data-spawn-error="">
 							{error}
 						</p>
 					)}

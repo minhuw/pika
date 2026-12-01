@@ -21,7 +21,7 @@ function where(spec: ActionSpec, keymap: Keymap, chordIndex: number): string | u
 }
 
 /**
- * Every shortcut in Deck, from the registry, with what the user's settings changed or could not apply; the
+ * Every shortcut in Workspace, from the registry, with what the user's settings changed or could not apply; the
  * settings are plain JSON in `localStorage`, edited here in a text box.
  */
 export function KeysHelp({ onClose }: { onClose: () => void }) {
@@ -34,7 +34,7 @@ export function KeysHelp({ onClose }: { onClose: () => void }) {
 	return (
 		<Dialog open onOpenChange={(open) => !open && onClose()}>
 			<DialogContent initialFocus={closeRef} className="flex max-h-[min(720px,calc(100vh-48px))] max-w-[640px] flex-col p-0" data-keys-help="">
-				<div className="flex shrink-0 items-center gap-3 border-b border-dk-line px-5 py-3">
+				<div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-3">
 					<DialogTitle>Keyboard shortcuts</DialogTitle>
 					<DialogClose ref={closeRef} render={<Button variant="ghost" className="ml-auto" />}>
 						Close
@@ -56,7 +56,7 @@ export function KeysHelp({ onClose }: { onClose: () => void }) {
 						const specs = ACTIONS.filter((spec) => spec.group === group);
 						return (
 							<section key={group} className="mt-3">
-								<h3 className="text-[12px] font-semibold text-dk-ink-2">{group}</h3>
+								<h3 className="text-[12px] font-semibold text-muted">{group}</h3>
 								<table className="mt-1 w-full">
 									<tbody>
 										{specs.map((spec) => {
@@ -91,7 +91,7 @@ export function KeysHelp({ onClose }: { onClose: () => void }) {
 						);
 					})}
 					<section className="mt-3">
-						<h3 className="text-[12px] font-semibold text-dk-ink-2">Built in</h3>
+						<h3 className="text-[12px] font-semibold text-muted">Built in</h3>
 						<table className="mt-1 w-full">
 							<tbody>
 								{BUILT_IN.map((item) => (
@@ -110,7 +110,7 @@ export function KeysHelp({ onClose }: { onClose: () => void }) {
 						browser keeps its own keys, such as {keymap.mac ? "⌘W, ⌘T, ⌘N, and ⌘L" : "Ctrl+W, Ctrl+T, Ctrl+N, and Ctrl+L"}.
 					</p>
 					<section className="mt-4">
-						<h3 className="text-[12px] font-semibold text-dk-ink-2">Your bindings</h3>
+						<h3 className="text-[12px] font-semibold text-muted">Your bindings</h3>
 						<p className="mt-1 text-[12.5px] text-muted">
 							JSON kept in this browser (<code className="code-chip">localStorage["{storageKey(KEYS_KEY)}"]</code>): action names from{" "}
 							<code className="code-chip">{ACTIONS.map((spec) => spec.id).join(", ")}</code>, each a chord such as{" "}

@@ -23,7 +23,7 @@ import {
 	terminalTab,
 	type Workspace,
 } from "../src/nodes/workspace/model";
-import { menuItems } from "../src/nodes/deck/Menu";
+import { menuItems } from "../src/nodes/chrome/Menu";
 import { placeOpen } from "../src/nodes/workspace/placement";
 import { tabMenuItems, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
 import { placeKey } from "../src/nodes/workspace/places";

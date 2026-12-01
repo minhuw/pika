@@ -1,5 +1,5 @@
 /**
- * Deck's overlays (`overlays.ts`) as components that load their chunk the first time one opens. Deck preloads it once
+ * Workspace's overlays (`overlays.ts`) as components that load their chunk the first time one opens. Deck preloads it once
  * the browser is idle after the first paint (`preloadOverlays`), so a dialog opened later shows at once. Each is a
  * portal over the page, so nothing waits for space while it loads.
  */

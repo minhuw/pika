@@ -1,5 +1,5 @@
 /**
- * Deck's tooltips, in place of the browser's `title`: a control carries `data-tip` (and its shortcut in
+ * Workspace's tooltips, in place of the browser's `title`: a control carries `data-tip` (and its shortcut in
  * `data-tip-keys`, from `tip`), and one listener on the page shows it the way a desktop app does. The first after a
  * pause of 600 ms; moving to another control while one shows (or just after) shows the next at once; a press, a key,
  * a scroll, or leaving hides it. Touch never shows one. The tip repeats the control's name, which its `aria-label` or
@@ -31,7 +31,7 @@ interface Shown {
 	element: HTMLElement;
 }
 
-export function DeckTooltips({ root }: { root: HTMLElement | null }) {
+export function WorkspaceTooltips({ root }: { root: HTMLElement | null }) {
 	const [shown, setShown] = useState<Shown>();
 	useEffect(() => {
 		if (!root) return;

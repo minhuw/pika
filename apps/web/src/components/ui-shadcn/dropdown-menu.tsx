@@ -1,11 +1,11 @@
 /**
  * shadcn/ui's dropdown menu (Base UI flavour, `registry/bases/base/ui/dropdown-menu.tsx`; MIT, see SHADCN-LICENSE),
- * restyled to Deck (`services/pika/DESIGN.deck.md`, "Menus"): a raised sheet with a hairline and a soft shadow, 26 px
- * rows with a 16 px icon column, full-ink labels, muted right-aligned shortcuts, the accent tint on the highlighted
- * row, 40% ink for a disabled one, red for a destructive one. Only the parts Deck uses are kept.
+ * styled with Pika's unified tokens (`docs/specs/DESIGN.workspace.md`, "Menus"): a raised sheet with a hairline and
+ * soft shadow, 26 px rows with a 16 px icon column, full-ink labels, muted right-aligned shortcuts, the accent tint
+ * on the highlighted row, 40% ink for a disabled one, and red for a destructive one.
  *
- * `DropdownMenuContent` also takes Base UI's `anchor`: Deck opens its menus imperatively, at the pointer (a virtual
- * anchor) or under an element, with no `Trigger`.
+ * `DropdownMenuContent` also takes Base UI's `anchor`, so menus can open imperatively at the pointer (a virtual
+ * anchor) or under an element without a `Trigger`.
  */
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import type { ComponentProps } from "react";
@@ -17,7 +17,7 @@ function DropdownMenu(props: MenuPrimitive.Root.Props) {
 }
 
 const POPUP =
-	"z-50 max-h-(--available-height) min-w-[220px] max-w-[380px] overflow-x-hidden overflow-y-auto rounded-[6px] border border-dk-menu-line bg-dk-raised p-1 text-[13px] leading-4 text-dk-ink shadow-dk outline-none";
+	"z-50 max-h-(--available-height) min-w-[220px] max-w-[380px] overflow-x-hidden overflow-y-auto rounded-[6px] border border-menu-line bg-raised p-1 text-[13px] leading-4 text-ink shadow-float outline-none";
 
 function DropdownMenuContent({
 	anchor,
@@ -48,14 +48,14 @@ function DropdownMenuLabel({ className, ...props }: MenuPrimitive.GroupLabel.Pro
 	return (
 		<MenuPrimitive.GroupLabel
 			data-slot="dropdown-menu-label"
-			className={cn("truncate pt-1.5 pr-2 pb-[3px] pl-[30px] text-[11.5px] leading-[14px] font-semibold whitespace-nowrap text-dk-ink-3 first:pt-1", className)}
+			className={cn("truncate pt-1.5 pr-2 pb-[3px] pl-[30px] text-[11.5px] leading-[14px] font-semibold whitespace-nowrap text-subtle first:pt-1", className)}
 			{...props}
 		/>
 	);
 }
 
 const ITEM =
-	"group/menu-item flex h-[26px] w-full cursor-default items-center gap-2 rounded-[4px] pr-2 pl-1.5 text-left whitespace-nowrap text-dk-ink outline-none select-none data-highlighted:bg-dk-menu-hi data-disabled:text-dk-ink/40 data-disabled:data-highlighted:bg-dk-hover data-[variant=destructive]:text-dk-failed-ink";
+	"group/menu-item flex h-[26px] w-full cursor-default items-center gap-2 rounded-[4px] pr-2 pl-1.5 text-left whitespace-nowrap text-ink outline-none select-none data-highlighted:bg-menu-hi data-disabled:text-ink/40 data-disabled:data-highlighted:bg-hover data-[variant=destructive]:text-red";
 
 function DropdownMenuItem({ className, variant = "default", ...props }: MenuPrimitive.Item.Props & { variant?: "default" | "destructive" }) {
 	return <MenuPrimitive.Item data-slot="dropdown-menu-item" data-variant={variant} className={cn(ITEM, className)} {...props} />;
@@ -68,7 +68,7 @@ function DropdownMenuIcon({ className, ...props }: ComponentProps<"span">) {
 			data-slot="dropdown-menu-icon"
 			aria-hidden="true"
 			className={cn(
-				"flex w-4 shrink-0 justify-center text-dk-ink-2 group-data-highlighted/menu-item:text-dk-ink group-data-popup-open/menu-item:text-dk-ink group-data-disabled/menu-item:text-dk-ink/40 group-data-[variant=destructive]/menu-item:text-dk-failed-ink",
+				"flex w-4 shrink-0 justify-center text-muted group-data-highlighted/menu-item:text-ink group-data-popup-open/menu-item:text-ink group-data-disabled/menu-item:text-ink/40 group-data-[variant=destructive]/menu-item:text-red",
 				className,
 			)}
 			{...props}
@@ -81,7 +81,7 @@ function DropdownMenuHint({ className, ...props }: ComponentProps<"span">) {
 	return (
 		<span
 			data-slot="dropdown-menu-hint"
-			className={cn("min-w-0 shrink-[1000] truncate text-[12px] text-dk-ink-3 group-data-highlighted/menu-item:text-dk-ink-2", className)}
+			className={cn("min-w-0 shrink-[1000] truncate text-[12px] text-subtle group-data-highlighted/menu-item:text-muted", className)}
 			{...props}
 		/>
 	);
@@ -91,14 +91,14 @@ function DropdownMenuShortcut({ className, ...props }: ComponentProps<"kbd">) {
 	return (
 		<kbd
 			data-slot="dropdown-menu-shortcut"
-			className={cn("ml-auto shrink-0 pl-3 font-[inherit] text-[12px] tracking-[0.04em] text-dk-ink-3 tabular-nums group-data-highlighted/menu-item:text-dk-ink-2", className)}
+			className={cn("ml-auto shrink-0 pl-3 font-[inherit] text-[12px] tracking-[0.04em] text-subtle tabular-nums group-data-highlighted/menu-item:text-muted", className)}
 			{...props}
 		/>
 	);
 }
 
 function DropdownMenuSeparator({ className, ...props }: MenuPrimitive.Separator.Props) {
-	return <MenuPrimitive.Separator data-slot="dropdown-menu-separator" className={cn("mx-1.5 my-1 h-px bg-dk-line", className)} {...props} />;
+	return <MenuPrimitive.Separator data-slot="dropdown-menu-separator" className={cn("mx-1.5 my-1 h-px bg-line", className)} {...props} />;
 }
 
 function DropdownMenuSub(props: MenuPrimitive.SubmenuRoot.Props) {
@@ -107,13 +107,13 @@ function DropdownMenuSub(props: MenuPrimitive.SubmenuRoot.Props) {
 
 function DropdownMenuSubTrigger({ className, children, ...props }: MenuPrimitive.SubmenuTrigger.Props) {
 	return (
-		<MenuPrimitive.SubmenuTrigger data-slot="dropdown-menu-sub-trigger" className={cn(ITEM, "data-popup-open:bg-dk-menu-hi", className)} {...props}>
+		<MenuPrimitive.SubmenuTrigger data-slot="dropdown-menu-sub-trigger" className={cn(ITEM, "data-popup-open:bg-menu-hi", className)} {...props}>
 			{children}
 			<svg
 				width="10"
 				height="10"
 				viewBox="0 0 10 10"
-				className="ml-auto shrink-0 text-dk-ink-3 group-data-highlighted/menu-item:text-dk-ink-2 group-data-popup-open/menu-item:text-dk-ink-2"
+				className="ml-auto shrink-0 text-subtle group-data-highlighted/menu-item:text-muted group-data-popup-open/menu-item:text-muted"
 				aria-hidden="true"
 			>
 				<path d="M3.75 2.25 6.5 5 3.75 7.75" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />

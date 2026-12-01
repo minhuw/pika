@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { homePath, paneLabel, paneSession } from "../src/nodes/client";
 import type { BridgeStatus, PaneView, TerminalInfo } from "../src/nodes/contract";
-import { PaneHeading } from "../src/pages/Deck";
+import { PaneHeading } from "../src/pages/Workspace";
 
 const shell: TerminalInfo = { terminalId: "t1", title: "", cwd: "/home/me", cols: 80, rows: 24, pid: 7, createdAt: 1, argv: [] };
 

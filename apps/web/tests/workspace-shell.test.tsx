@@ -2,9 +2,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Dialog, DialogContent, DialogTitle } from "../src/components/ui-shadcn/dialog";
-import { menuBelow, useMenu, type MenuEntry } from "../src/nodes/deck/Menu";
-import { DeckTooltips, tip } from "../src/nodes/deck/Tooltips";
-import { DECK_ROOT } from "../src/nodes/deck/tokens";
+import { menuBelow, useMenu, type MenuEntry } from "../src/nodes/chrome/Menu";
+import { WorkspaceTooltips, tip } from "../src/nodes/chrome/Tooltips";
+import { WORKSPACE_ROOT } from "../src/nodes/chrome/tokens";
 import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
@@ -13,15 +13,15 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-describe("Deck's frame", () => {
+describe("Workspace's frame", () => {
 	it("fills the window with its own bar instead of the band, and reaches pika's sections from the app menu", async () => {
 		const server = createFakeServer({ features: [] });
-		renderApp("/deck", server.fetch);
+		renderApp("/workspace", server.fetch);
 		await screen.findByText("Nodes are off on this server", {}, firstRender);
-		expect(document.querySelector("[data-deck] [data-deck-bar]")).not.toBeNull();
+		expect(document.querySelector("[data-workspace] [data-workspace-bar]")).not.toBeNull();
 		expect(document.querySelector("[data-sign-band]")).toBeNull();
 
-		fireEvent.click(screen.getByRole("button", { name: /Deck/ }));
+		fireEvent.click(screen.getByRole("button", { name: /Workspace/ }));
 		const menu = screen.getByRole("menu", { name: "pika" });
 		const labels = [...menu.querySelectorAll("[role='menuitem']")].map((item) => item.textContent);
 		// Relay is off: its sections are not offered.
@@ -29,14 +29,20 @@ describe("Deck's frame", () => {
 		expect(labels).not.toContain("Chatrooms");
 		fireEvent.click(screen.getByRole("menuitem", { name: "Statistics" }));
 		await waitFor(() => expect(document.querySelector("[data-sign-band]")).not.toBeNull());
-		expect(document.querySelector("[data-deck-bar]")).toBeNull();
+		expect(document.querySelector("[data-workspace-bar]")).toBeNull();
 	});
 
-	it("is the band's Deck tab while nodes are on", async () => {
+	it("is the band's Workspace tab while nodes are on, and redirects legacy /deck routes", async () => {
 		const server = createFakeServer({ features: ["nodes"] });
 		renderApp("/devices", server.fetch);
-		const tab = await screen.findByRole("link", { name: "Deck" });
-		expect(tab.getAttribute("href")).toBe("/deck");
+		const tab = await screen.findByRole("link", { name: "Workspace" });
+		expect(tab.getAttribute("href")).toBe("/workspace");
+	});
+
+	it("redirects legacy /deck paths to /workspace", async () => {
+		const server = createFakeServer({ features: [] });
+		renderApp("/deck/active", server.fetch);
+		await waitFor(() => expect(document.querySelector("[data-workspace-subview='active']")).not.toBeNull(), firstRender);
 	});
 });
 
@@ -45,7 +51,7 @@ function MenuHost({ items }: { items?: (ran: (id: string) => void) => MenuEntry[
 	const [ran, setRan] = useState<string[]>([]);
 	const record = (id: string) => setRan((list) => [...list, id]);
 	return (
-		<div {...DECK_ROOT}>
+		<div {...WORKSPACE_ROOT}>
 			<button
 				type="button"
 				onClick={(event) =>
@@ -83,7 +89,7 @@ function openMenu(button: HTMLElement, by: "keyboard" | "pointer") {
 }
 const highlighted = () => document.querySelector("[data-highlighted]");
 
-describe("Deck's menu", () => {
+describe("Workspace's menu", () => {
 	it("starts on the first item from the keyboard, highlights a disabled one with its reason, jumps by letter, and gives focus back on Escape", async () => {
 		render(<MenuHost />);
 		const button = screen.getByRole("button", { name: "Open" });
@@ -245,17 +251,17 @@ describe("Deck's menu", () => {
 	});
 });
 
-describe("Deck's tooltips", () => {
+describe("Workspace's tooltips", () => {
 	it("show a control's name and shortcut after a pause, and hide on a press", () => {
 		vi.useFakeTimers();
 		function Host() {
 			const [root, setRoot] = useState<HTMLDivElement | null>(null);
 			return (
-				<div ref={setRoot} {...DECK_ROOT}>
+				<div ref={setRoot} {...WORKSPACE_ROOT}>
 					<button type="button" aria-label="Keyboard shortcuts" {...tip("Keyboard shortcuts", "help")}>
 						?
 					</button>
-					<DeckTooltips root={root} />
+					<WorkspaceTooltips root={root} />
 				</div>
 			);
 		}
@@ -282,7 +288,7 @@ describe("Deck's tooltips", () => {
 					<button type="button" {...tip("Kill")}>
 						x
 					</button>
-					<DeckTooltips root={root} />
+					<WorkspaceTooltips root={root} />
 				</div>
 			);
 		}

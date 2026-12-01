@@ -1,13 +1,13 @@
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { toString } from "mdast-util-to-string";
+import { toString as mdastToString } from "mdast-util-to-string";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import { extractDocHeadings, remarkDocHeadings } from "../src/docs/markdown";
-import type { DocsData } from "../src/docs/types";
-import { DOC_COMMANDS, DOC_SOURCES } from "./sources";
+import { extractDocHeadings, remarkDocHeadings } from "../src/docs/markdown.ts";
+import type { DocsData } from "../src/docs/types.ts";
+import { DOC_COMMANDS, DOC_SOURCES } from "./sources.ts";
 
 // Relative to this module, even when Vite is launched from another working directory.
 export const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -20,7 +20,7 @@ function extractSearchText(node: unknown): string {
 	if (Array.isArray(record.children) && ["root", "table", "tableRow", "list", "listItem", "blockquote"].includes(record.type ?? "")) {
 		return record.children.map(extractSearchText).filter(Boolean).join(" ");
 	}
-	return toString(node).replace(/\s+/g, " ").trim();
+	return mdastToString(node).replace(/\s+/g, " ").trim();
 }
 
 export async function loadDocsData(): Promise<DocsData> {

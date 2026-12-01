@@ -47,8 +47,12 @@ describe("replay rendering", () => {
 				await vi.advanceTimersByTimeAsync(650);
 			});
 			await waitFor(() => expect(current()?.dataset.kind).toBe("shell"));
-			expect([...new Set(rendered)].sort()).toEqual(["c_bash", "llm:2"]);
-			// The frame re-rendered each of those once or twice (state change, then scroll), never the other seven rows.
+			const touched = [...new Set(rendered)];
+			// React Compiler memoizes unchanged KindBadge subtrees, so `llm:2` may skip recomputing its badge while clearing its highlight.
+			expect(touched.every((key) => key === "c_bash" || key === "llm:2")).toBe(true);
+			expect(touched).toContain("c_bash");
+			expect(document.querySelectorAll("[data-replay-current]")).toHaveLength(1);
+			// The frame re-rendered at most those two rows once or twice (state change, then scroll), never the other seven rows.
 			expect(rendered.length).toBeLessThanOrEqual(4);
 
 			// Pausing re-renders nothing but what the selection changes.

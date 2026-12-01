@@ -19,16 +19,16 @@ import { swallowQueries } from "./queries";
 import { WebglRenderer, type Renderer } from "./renderer";
 import { onSettled, whenSettled } from "./resize-gate";
 import { SizeOwner } from "./size";
-import { blend, DK_TOKENS } from "./deck/tokens";
-import { tip } from "./deck/Tooltips";
+import { blend, WORKSPACE_TOKENS } from "./chrome/tokens";
+import { tip } from "./chrome/Tooltips";
 import type { TerminalHandle } from "./panes/slot-contract";
 import { UploadCancelled, uploadFiles, uploadName, type UploadItem, type UploadProgress } from "./upload";
 import { applyWidths } from "./widths";
 
-/** Deck's ground and ink (`deck/tokens.ts`), so the terminal reads as part of the page in either theme. */
+/** Workspace's ground and ink (`deck/tokens.ts`), so the terminal reads as part of the page in either theme. */
 const THEMES: Record<Theme, ITheme> = {
-	light: { background: DK_TOKENS.light.ground, foreground: DK_TOKENS.light.ink, cursor: DK_TOKENS.light.ink, cursorAccent: DK_TOKENS.light.ground, selectionBackground: blend(DK_TOKENS.light.accent, DK_TOKENS.light.ground, 0.2) },
-	dark: { background: DK_TOKENS.dark.ground, foreground: DK_TOKENS.dark.ink, cursor: DK_TOKENS.dark.ink, cursorAccent: DK_TOKENS.dark.ground, selectionBackground: blend(DK_TOKENS.dark.accent, DK_TOKENS.dark.ground, 0.3) },
+	light: { background: WORKSPACE_TOKENS.light.ground, foreground: WORKSPACE_TOKENS.light.ink, cursor: WORKSPACE_TOKENS.light.ink, cursorAccent: WORKSPACE_TOKENS.light.ground, selectionBackground: blend(WORKSPACE_TOKENS.light.accent, WORKSPACE_TOKENS.light.ground, 0.2) },
+	dark: { background: WORKSPACE_TOKENS.dark.ground, foreground: WORKSPACE_TOKENS.dark.ink, cursor: WORKSPACE_TOKENS.dark.ink, cursorAccent: WORKSPACE_TOKENS.dark.ground, selectionBackground: blend(WORKSPACE_TOKENS.dark.accent, WORKSPACE_TOKENS.dark.ground, 0.3) },
 };
 
 export const TERMINAL_OPTIONS = {
@@ -92,13 +92,13 @@ const MIN_FIT_PX = { width: 48, height: 32 };
  * Search highlights in the accent, which never means a status; the overview ruler colours are required by the addon
  * even without a ruler.
  */
-const searchDecorations = (tokens: (typeof DK_TOKENS)[Theme]): NonNullable<ISearchOptions["decorations"]> => ({
+const searchDecorations = (tokens: (typeof WORKSPACE_TOKENS)[Theme]): NonNullable<ISearchOptions["decorations"]> => ({
 	matchBackground: blend(tokens.accent, tokens.ground, 0.22),
 	matchOverviewRuler: tokens.accent,
 	activeMatchBackground: blend(tokens.accent, tokens.ground, 0.5),
 	activeMatchColorOverviewRuler: tokens.accent,
 });
-const SEARCH_DECORATIONS: Record<Theme, NonNullable<ISearchOptions["decorations"]>> = { light: searchDecorations(DK_TOKENS.light), dark: searchDecorations(DK_TOKENS.dark) };
+const SEARCH_DECORATIONS: Record<Theme, NonNullable<ISearchOptions["decorations"]>> = { light: searchDecorations(WORKSPACE_TOKENS.light), dark: searchDecorations(WORKSPACE_TOKENS.dark) };
 
 const messageOf = (error: unknown): string =>
 	error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
@@ -163,7 +163,7 @@ interface SizeView {
  * gives back its WebGL context and measures nothing; showing again takes a context and fits its box. A new fit goes
  * to the node only once no pointer is down (`resize-gate.ts`), so a divider drag sends one size, on release.
  *
- * It has no toolbar: the whole box is the terminal (DESIGN.deck.md, "Terminal chrome"). Its actions live in the tab
+ * It has no toolbar: the whole box is the terminal (DESIGN.workspace.md, "Terminal chrome"). Its actions live in the tab
  * strip and the tab's menu, which reach it through `ref` (`TerminalHandle`); what is only sometimes true floats over
  * the grid while it is: the find widget (top right), the grid's size for a moment after it changes, "Sized by another
  * window · Fit here" for a non-owner, an upload's progress or failure, the link under the pointer, and "Attaching…".
@@ -659,13 +659,13 @@ export function TerminalView({
 				{/* Everything below floats over the grid and takes no layout, so none of it changes the fit. */}
 				{search && (
 					<div
-						className="absolute top-2 right-4 z-10 flex h-8 max-w-[calc(100%-24px)] items-center gap-0.5 rounded-[6px] border border-dk-menu-line bg-dk-raised py-1 pr-1 pl-1 text-[12px] shadow-dk"
+						className="absolute top-2 right-4 z-10 flex h-8 max-w-[calc(100%-24px)] items-center gap-0.5 rounded-[6px] border border-menu-line bg-raised py-1 pr-1 pl-1 text-[12px] shadow-float"
 						role="search"
 						data-terminal-search=""
 					>
 						<input
 							ref={searchInput}
-							className="h-6 w-[200px] min-w-0 shrink rounded-[3px] border border-dk-line-strong bg-dk-ground px-1.5 text-[12.5px] outline-none focus:border-dk-accent"
+							className="h-6 w-[200px] min-w-0 shrink rounded-[3px] border border-line-strong bg-page px-1.5 text-[12.5px] outline-none focus:border-accent"
 							aria-label="Find in the terminal"
 							placeholder="Find"
 							value={search.query}
@@ -689,7 +689,7 @@ export function TerminalView({
 							}}
 							data-find-input=""
 						/>
-						<span className={cx("min-w-[64px] shrink-0 px-1.5 text-right tabular-nums", search.results?.resultCount === 0 ? "text-dk-ink" : "text-dk-ink-3")} role="status" data-find-results="">
+						<span className={cx("min-w-[64px] shrink-0 px-1.5 text-right tabular-nums", search.results?.resultCount === 0 ? "text-ink" : "text-subtle")} role="status" data-find-results="">
 							{results}
 						</span>
 						<FindButton label="Previous match" keys={IS_MAC ? "⇧↩" : "Shift+Enter"} onClick={() => find(search.query, true)} disabled={!search.query} data="data-find-previous">
@@ -728,7 +728,7 @@ export function TerminalView({
 					<span className="flex min-w-0 shrink-0 flex-col items-end gap-1.5">
 						{uploadError && (
 							<span className={cx(CHIP, "pointer-events-auto max-w-[420px] gap-2")} role="alert" data-upload-error="">
-								<span className="min-w-0 truncate text-dk-failed-ink" {...tip(uploadError)}>
+								<span className="min-w-0 truncate text-red" {...tip(uploadError)}>
 									Upload failed: {uploadError}
 								</span>
 								<button type="button" className={cx(BUTTON.quiet, "h-6 shrink-0 px-1.5")} onClick={() => setUploadError(null)}>
@@ -743,9 +743,9 @@ export function TerminalView({
 									{upload.progress.count > 1 ? ` (${upload.progress.index + 1} of ${upload.progress.count})` : ""}
 								</span>
 								<span className="h-1.5 w-[80px] shrink-0 overflow-hidden rounded-full bg-hover" aria-hidden="true">
-									<span className="block h-full bg-dk-accent" style={{ width: `${percent}%` }} />
+									<span className="block h-full bg-accent" style={{ width: `${percent}%` }} />
 								</span>
-								<span className="shrink-0 tabular-nums text-dk-ink-3">
+								<span className="shrink-0 tabular-nums text-subtle">
 									{bytes(upload.progress.sent)} of {bytes(upload.progress.total)}
 								</span>
 								<button type="button" className={cx(BUTTON.quiet, "h-6 shrink-0 px-1.5")} onClick={() => upload.abort.abort()} data-upload-cancel="">
@@ -767,7 +767,7 @@ export function TerminalView({
 				</div>
 				{dragging && (
 					<div
-						className="pointer-events-none absolute inset-2 flex items-center justify-center rounded-sm border-2 border-dashed border-dk-accent bg-page/85 text-[14px] font-medium"
+						className="pointer-events-none absolute inset-2 flex items-center justify-center rounded-sm border-2 border-dashed border-accent bg-page/85 text-[14px] font-medium"
 						data-drop-target=""
 					>
 						Drop to upload, then paste the paths here
@@ -779,13 +779,13 @@ export function TerminalView({
 }
 
 /** A floating note over the grid: a raised sheet like the menus, in meta type. */
-const CHIP = "flex h-8 items-center rounded-[6px] border border-dk-menu-line bg-dk-raised px-2.5 text-[12px] text-dk-ink shadow-dk";
+const CHIP = "flex h-8 items-center rounded-[6px] border border-menu-line bg-raised px-2.5 text-[12px] text-ink shadow-float";
 
 function FindButton({ label, keys, onClick, disabled, data, children }: { label: string; keys: string; onClick: () => void; disabled?: boolean; data: string; children: ReactNode }) {
 	return (
 		<button
 			type="button"
-			className="flex size-6 shrink-0 items-center justify-center rounded-[3px] text-dk-ink-2 hover:bg-dk-hover hover:text-dk-ink disabled:opacity-40 disabled:hover:bg-transparent"
+			className="flex size-6 shrink-0 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
 			onClick={onClick}
 			disabled={disabled}
 			aria-label={label}

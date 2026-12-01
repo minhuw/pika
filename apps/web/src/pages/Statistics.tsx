@@ -19,7 +19,7 @@ const exact = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 
 const percent = (share: number | undefined) => (share === undefined ? "—" : `${(share * 100).toFixed(1)}%`);
 const utcDay = (date: string) => new Date(`${date}T00:00:00Z`);
 const shortDate = (date: string) => utcDay(date).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-const valueOf = (day: UsageDay, metric: Metric) => (metric === "tokens" ? totalTokens(day.tokens) : day[metric]);
+const metricValue = (day: UsageDay, metric: Metric) => (metric === "tokens" ? totalTokens(day.tokens) : day[metric]);
 const metricText = (n: number, metric: Metric) =>
 	metric === "cost" ? formatCost(n) : `${formatCount(n)} ${metric === "tokens" ? "tokens" : n === 1 ? "request" : "requests"}`;
 const exactText = (n: number, metric: Metric) => (metric === "cost" ? formatCost(n) : `${exact(n)} ${metric}`);
@@ -40,7 +40,7 @@ export function usageBuckets(daily: UsageDay[], metric: Metric): { buckets: Buck
 	const buckets: Bucket[] = [];
 	for (let i = 0; i < daily.length; i += size) {
 		const days = daily.slice(i, i + size);
-		buckets.push({ from: days[0].date, to: days[days.length - 1].date, value: days.reduce((sum, day) => sum + valueOf(day, metric), 0) });
+		buckets.push({ from: days[0].date, to: days[days.length - 1].date, value: days.reduce((sum, day) => sum + metricValue(day, metric), 0) });
 	}
 	return { buckets, size };
 }

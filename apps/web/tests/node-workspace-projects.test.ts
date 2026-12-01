@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PikaApi, type DeckKeyItem, type DeckProjectRow } from "../src/lib/api";
-import { DeckProjects, KEYS_BATCH, KEYS_RETRY_MS, keyItemOf, ProjectKeys, validProjectName } from "../src/nodes/deck-projects";
+import { PikaApi, type WorkspaceKeyItem, type WorkspaceProjectRow } from "../src/lib/api";
+import { WorkspaceProjects, KEYS_BATCH, KEYS_RETRY_MS, keyItemOf, ProjectKeys, validProjectName } from "../src/nodes/workspace-projects";
 import { fakeKey, folderCheckout, gitCheckout } from "./support/checkouts";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -14,7 +14,7 @@ describe("project keys", () => {
 	});
 
 	it("are asked in one batch for every want before the next task, and kept", async () => {
-		const asked: DeckKeyItem[][] = [];
+		const asked: WorkspaceKeyItem[][] = [];
 		const keys = new ProjectKeys(async (items) => {
 			asked.push(items);
 			return items.map(fakeKey);
@@ -104,9 +104,9 @@ describe("project names", () => {
 	});
 });
 
-describe("Deck's project presentation", () => {
+describe("Workspace's project presentation", () => {
 	const at = "2026-11-12T00:00:00Z";
-	function fakeApi(rows: DeckProjectRow[] = []) {
+	function fakeApi(rows: WorkspaceProjectRow[] = []) {
 		const calls: string[] = [];
 		let refuse: Error | undefined;
 		return {
@@ -134,7 +134,7 @@ describe("Deck's project presentation", () => {
 
 	it("loads the rows, names and folds with PATCH, shows a change at once, and goes back when refused", async () => {
 		const fake = fakeApi([{ key: "repo:https://github.com/me/a", name: "Atlas", collapsed: false, updatedAt: at }]);
-		const store = new DeckProjects(fake.api);
+		const store = new WorkspaceProjects(fake.api);
 		expect(store.getSnapshot().loaded).toBe(false);
 		await store.load();
 		expect(store.getSnapshot()).toMatchObject({ loaded: true });
@@ -155,7 +155,7 @@ describe("Deck's project presentation", () => {
 
 	it("refuses a name that is no valid project name without asking, and deletes a row back at the defaults", async () => {
 		const fake = fakeApi([{ key: "local:b@node:mac", name: "Beta", collapsed: false, updatedAt: at }]);
-		const store = new DeckProjects(fake.api);
+		const store = new WorkspaceProjects(fake.api);
 		await store.load();
 		await expect(store.rename("local:b@node:mac", "a/b")).rejects.toThrow(/cannot name a project/);
 		await store.rename("local:b@node:mac", "  ");
@@ -167,28 +167,28 @@ describe("Deck's project presentation", () => {
 	});
 
 	it("keeps no rows from a server without the routes, and says why", async () => {
-		const store = new DeckProjects({ ...fakeApi().api, list: async () => Promise.reject(new Error("404 nodes_disabled")) });
+		const store = new WorkspaceProjects({ ...fakeApi().api, list: async () => Promise.reject(new Error("404 nodes_disabled")) });
 		await store.load();
 		expect(store.getSnapshot()).toMatchObject({ loaded: true, error: "404 nodes_disabled" });
 		expect(store.getSnapshot().rows.size).toBe(0);
 	});
 
-	it("goes to {base}/api/v1/deck/…, the key one percent-encoded path segment, writes as JSON", async () => {
+	it("goes to {base}/api/v1/workspace/…, the key one percent-encoded path segment, writes as JSON", async () => {
 		const requests: { url: string; method: string; body?: string }[] = [];
 		const api = new PikaApi("/pika", async (url, init) => {
 			requests.push({ url: String(url), method: init?.method ?? "GET", ...(init?.body ? { body: String(init.body) } : {}) });
-			const body = String(url).endsWith("project-keys") ? { keys: [null] } : String(url).endsWith("deck/projects") ? { projects: [] } : { key: "k", name: null, collapsed: true, updatedAt: at };
+			const body = String(url).endsWith("project-keys") ? { keys: [null] } : String(url).endsWith("workspace/projects") ? { projects: [] } : { key: "k", name: null, collapsed: true, updatedAt: at };
 			return new Response(JSON.stringify(body), { status: 200 });
 		});
-		expect(await api.deckProjectKeys([{ project: "a", node: "mac" }])).toEqual({ keys: [null] });
-		await api.deckProjects();
-		await api.patchDeckProject("repo:https://github.com/me/a", { collapsed: true });
-		await api.deleteDeckProject("local:a@node:mac");
+		expect(await api.workspaceProjectKeys([{ project: "a", node: "mac" }])).toEqual({ keys: [null] });
+		await api.workspaceProjects();
+		await api.patchWorkspaceProject("repo:https://github.com/me/a", { collapsed: true });
+		await api.deleteWorkspaceProject("local:a@node:mac");
 		expect(requests).toEqual([
-			{ url: "/pika/api/v1/deck/project-keys", method: "POST", body: '{"items":[{"project":"a","node":"mac"}]}' },
-			{ url: "/pika/api/v1/deck/projects", method: "GET" },
-			{ url: "/pika/api/v1/deck/projects/repo%3Ahttps%3A%2F%2Fgithub.com%2Fme%2Fa", method: "PATCH", body: '{"collapsed":true}' },
-			{ url: "/pika/api/v1/deck/projects/local%3Aa%40node%3Amac", method: "DELETE" },
+			{ url: "/pika/api/v1/workspace/project-keys", method: "POST", body: '{"items":[{"project":"a","node":"mac"}]}' },
+			{ url: "/pika/api/v1/workspace/projects", method: "GET" },
+			{ url: "/pika/api/v1/workspace/projects/repo%3Ahttps%3A%2F%2Fgithub.com%2Fme%2Fa", method: "PATCH", body: '{"collapsed":true}' },
+			{ url: "/pika/api/v1/workspace/projects/local%3Aa%40node%3Amac", method: "DELETE" },
 		]);
 	});
 });

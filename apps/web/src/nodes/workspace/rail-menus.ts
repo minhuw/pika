@@ -16,7 +16,7 @@
  * rather than from disk, and removing a worktree with git; T3's "Rename", "Mark unread", and "Copy path" / "Copy thread id". Destructive items are last and red.
  */
 import type { Checkout } from "../contract";
-import type { MenuEntry, MenuItem } from "../deck/Menu";
+import type { MenuEntry, MenuItem } from "../chrome/Menu";
 import { actionShortcut } from "../keys";
 import type { Section } from "./inbox";
 import { makesWorktrees } from "./places";
@@ -169,8 +169,8 @@ function checkoutParts(state: CheckoutMenuState, run: CheckoutMenuActions): [Par
 		],
 		[on && item("reveal", "Reveal in Explorer", run.reveal, { icon: "reveal" }), item("copy-path", "Copy Path", run.copyPath, { icon: "copy" })],
 		[
-			on && !state.configured && item("keep", "Keep in Deck", run.keep, { icon: "check", ...unless(edit) }),
-			on && item("hide", "Remove from Deck", run.hide, { danger: true, icon: "close", ...shortcut("rail.remove"), ...unless(edit) }),
+			on && !state.configured && item("keep", "Keep in Workspace", run.keep, { icon: "check", ...unless(edit) }),
+			on && item("hide", "Remove from Workspace", run.hide, { danger: true, icon: "close", ...shortcut("rail.remove"), ...unless(edit) }),
 		],
 	];
 }

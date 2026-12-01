@@ -15,21 +15,21 @@ import { countedTitle, paneCounts, PaneAlerts } from "../nodes/alerts";
 import { changeMode, ChangesStore, type Change } from "../nodes/changes";
 import { agentLabel, homePath, liveBridge, NodesClient, paneLabel, paneSession, type NodesSnapshot, type NodeView } from "../nodes/client";
 import { displayFingerprint, sanitize, type AgentInfo, type Checkout, type NodeEvent, type TerminalInfo } from "../nodes/contract";
-import { DeckProjects, keyItemOf, ProjectKeys, type DeckProjectsSnapshot } from "../nodes/deck-projects";
+import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
 import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChanges, usePageVisible } from "../nodes/FilePanel";
 import { currentKeymap, focusOf, resolveKey, type PageCommands } from "../nodes/keys";
 import { clampWidth, LAYOUT_BOUNDS, loadLayout, saveLayout, type NodesLayout } from "../nodes/layout";
 import { ClosedPanes, closePane, keepsPaneOnExit, paneEvent, replacePane, rerunPane, shellPane, splitPane, type PaneHost } from "../nodes/panes/actions";
 import { focusNext, focusPrevious } from "../nodes/panes/pane-tree";
-import { EnsureDeckRuntime, NodesClientFactory, useDeckRuntime } from "../nodes/runtime";
+import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from "../nodes/runtime";
 import { Splitter } from "../nodes/Splitter";
-import { BAR_BUTTON, DeckAppBar, DeckStatusBar, type DeckSubView } from "../nodes/deck/Chrome";
-import { menuBelow, useMenu, type MenuEntry } from "../nodes/deck/Menu";
-import { DECK_ROOT } from "../nodes/deck/tokens";
-import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, KeysHelp, NewWorktreeDialog, preloadOverlays, QuickOpen, RemoveWorktreeDialog, UndoToast } from "../nodes/deck/OnDemand";
-import type { UndoNotice } from "../nodes/deck/RailDialogs";
-import { DeckTooltips, tip } from "../nodes/deck/Tooltips";
+import { BAR_BUTTON, WorkspaceAppBar, WorkspaceStatusBar, type WorkspaceSubView } from "../nodes/chrome/Chrome";
+import { menuBelow, useMenu, type MenuEntry } from "../nodes/chrome/Menu";
+import { WORKSPACE_ROOT } from "../nodes/chrome/tokens";
+import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, KeysHelp, NewWorktreeDialog, preloadOverlays, QuickOpen, RemoveWorktreeDialog, UndoToast } from "../nodes/chrome/OnDemand";
+import type { UndoNotice } from "../nodes/chrome/RailDialogs";
+import { WorkspaceTooltips, tip } from "../nodes/chrome/Tooltips";
 import { AgentRail, InboxBadge, railAgents, useInbox, type RailOps } from "../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../nodes/workspace/AgentSpawnDialog";
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
@@ -98,23 +98,23 @@ function useSnapshot(client: NodesClient | null): NodesSnapshot {
 	return useSyncExternalStore(client?.subscribe ?? noop, client?.getSnapshot ?? (() => EMPTY));
 }
 
-export function DeckPage() {
+export function WorkspacePage() {
 	return (
-		<EnsureDeckRuntime>
-			<DeckPageInner />
-		</EnsureDeckRuntime>
+		<EnsureWorkspaceRuntime>
+			<WorkspacePageInner />
+		</EnsureWorkspaceRuntime>
 	);
 }
 
-function DeckPageInner() {
+function WorkspacePageInner() {
 	const health = useHealth();
 	const { theme, toggle } = useTheme();
 	const { pathname } = useLocation();
 	const [help, setHelp] = useState(false);
-	const subView: DeckSubView =
-		pathname === "/deck/active"
+	const subView: WorkspaceSubView =
+		pathname === "/workspace/active"
 			? "active"
-			: pathname === "/deck/chatrooms" || pathname.startsWith("/deck/chatrooms/")
+			: pathname === "/workspace/chatrooms" || pathname.startsWith("/workspace/chatrooms/")
 				? "chatrooms"
 				: "workspace";
 	if (subView === "active" || subView === "chatrooms") {
@@ -122,49 +122,49 @@ function DeckPageInner() {
 	}
 	if (health.isPending || !health.data?.features?.includes("nodes")) {
 		return (
-			<DeckFrame bar={<DeckAppBar theme={theme} onTheme={toggle} onHelp={() => setHelp(true)} view={subView} />}>
+			<WorkspaceFrame bar={<WorkspaceAppBar theme={theme} onTheme={toggle} onHelp={() => setHelp(true)} view={subView} />}>
 				{health.isPending ? (
-					<div className="p-8 text-dk-ink-2" role="status">
+					<div className="p-8 text-muted" role="status">
 						Loading…
 					</div>
 				) : (
-					<DeckEmpty title="Nodes are off on this server">
+					<WorkspaceEmpty title="Nodes are off on this server">
 						Start pika with <code className="code-chip">PIKA_NODES=on</code> to reach terminals on your machines.
-					</DeckEmpty>
+					</WorkspaceEmpty>
 				)}
 				{help && <KeysHelp onClose={() => setHelp(false)} />}
-			</DeckFrame>
+			</WorkspaceFrame>
 		);
 	}
 	return <NodesWorkspace onTheme={toggle} subView={subView} />;
 }
 
 /** An empty workspace: what is missing and what to do, centred in the space it leaves. */
-function DeckEmpty({ title, children }: { title: string; children?: ReactNode }) {
+function WorkspaceEmpty({ title, children }: { title: string; children?: ReactNode }) {
 	return (
 		<div className="flex min-h-0 flex-1 items-center justify-center p-8" data-empty-state="">
 			<div className="max-w-[420px] text-center">
-				<h2 className="text-[14px] font-semibold text-dk-ink">{title}</h2>
-				{children && <p className="mt-1.5 text-[13px] leading-[1.5] text-dk-ink-2">{children}</p>}
+				<h2 className="text-[14px] font-semibold text-ink">{title}</h2>
+				{children && <p className="mt-1.5 text-[13px] leading-[1.5] text-muted">{children}</p>}
 			</div>
 		</div>
 	);
 }
 
 /**
- * Deck's window: the app bar, the body, and the status bar, filling the viewport without a page scroll. The root
+ * Workspace's window: the app bar, the body, and the status bar, filling the viewport without a page scroll. The root
  * carries the Deck tokens, its tooltips listen on it, and the primitives' popups (menus, dialogs, toasts) portal into
  * it so they take the tokens too.
  */
-function DeckFrame({ bar, status, children }: { bar: ReactNode; status?: ReactNode; children: ReactNode }) {
+function WorkspaceFrame({ bar, status, children }: { bar: ReactNode; status?: ReactNode; children: ReactNode }) {
 	const [root, setRoot] = useState<HTMLDivElement | null>(null);
 	return (
-		<div ref={setRoot} className="flex h-full min-h-0 flex-col overflow-hidden" data-nodes-page="" {...DECK_ROOT}>
+		<div ref={setRoot} className="flex h-full min-h-0 flex-col overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
 			<PortalContainer.Provider value={root}>
 				{bar}
 				<div className="relative flex min-h-0 flex-1 flex-col">{children}</div>
 				{status}
-				<DeckTooltips root={root} />
+				<WorkspaceTooltips root={root} />
 			</PortalContainer.Provider>
 		</div>
 	);
@@ -234,14 +234,14 @@ function useEditors(client: NodesClient | null, snapshot: NodesSnapshot): { edit
 }
 
 /**
- * Deck's projects on the server (SPEC.md, "Deck"): each node's checkouts' project keys, asked for in batches as
+ * Workspace's projects on the server (SPEC.md, "Deck"): each node's checkouts' project keys, asked for in batches as
  * checkouts appear, and the owner's presentation of each project. A server without the routes (an older one) leaves
  * every checkout a project of its own, unfolded, under its own name.
  */
-function useDeckProjects(api: PikaApi, snapshot: NodesSnapshot): { keys: ProjectKeys; keysVersion: number; presentation: DeckProjects; projects: DeckProjectsSnapshot } {
-	const keys = useMemo(() => new ProjectKeys(async (items) => (await api.deckProjectKeys(items)).keys), [api]);
+function useWorkspaceProjects(api: PikaApi, snapshot: NodesSnapshot): { keys: ProjectKeys; keysVersion: number; presentation: WorkspaceProjects; projects: WorkspaceProjectsSnapshot } {
+	const keys = useMemo(() => new ProjectKeys(async (items) => (await api.workspaceProjectKeys(items)).keys), [api]);
 	const presentation = useMemo(
-		() => new DeckProjects({ list: () => api.deckProjects(), patch: (key, body) => api.patchDeckProject(key, body), remove: (key) => api.deleteDeckProject(key) }),
+		() => new WorkspaceProjects({ list: () => api.workspaceProjects(), patch: (key, body) => api.patchWorkspaceProject(key, body), remove: (key) => api.deleteWorkspaceProject(key) }),
 		[api],
 	);
 	useEffect(() => () => keys.dispose(), [keys]);
@@ -380,8 +380,8 @@ function usePaneAlerts(
 			for (const alert of fired) {
 				const id = alert.agentId ? `agent:${alert.node}:${alert.agentId}` : `term:${alert.node}:${alert.terminalId}`;
 				const route = alert.agentId
-					? `/deck/${encodeURIComponent(alert.node)}/agent:${encodeURIComponent(alert.agentId)}`
-					: `/deck/${encodeURIComponent(alert.node)}/${encodeURIComponent(alert.terminalId)}`;
+					? `/workspace/${encodeURIComponent(alert.node)}/agent:${encodeURIComponent(alert.agentId)}`
+					: `/workspace/${encodeURIComponent(alert.node)}/${encodeURIComponent(alert.terminalId)}`;
 				desktop.bridge.notify({ id, title: alert.title, body: alert.body, route });
 			}
 			return;
@@ -472,8 +472,8 @@ interface RemovingWorktree {
 	worktree: RailWorktree;
 }
 
-function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: DeckSubView }) {
-	const { client, ensureClient, hub, recentTerminals } = useDeckRuntime();
+function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: WorkspaceSubView }) {
+	const { client, ensureClient, hub, recentTerminals } = useWorkspaceRuntime();
 	useEffect(() => {
 		if (!client) ensureClient();
 	}, [client, ensureClient]);
@@ -493,16 +493,16 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 	const registry = useMemo(() => new SlotRegistry(), []);
 	const rendererFallback = useSyncExternalStore(registry.subscribeRenderers, registry.fallback);
 	const api = useApi();
-	const { keys, keysVersion, presentation, projects: deckProjects } = useDeckProjects(api, snapshot);
+	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
 	// Each node's checkouts as projects, worktrees, and places, once it has listed them.
 	const railNodes = useMemo(() => {
 		const out = new Map<string, RailNode>();
 		for (const view of snapshot.nodes) {
-			if (view.checkouts) out.set(view.info.id, railNode(view.info.id, view.checkouts, { keyOf: (item) => keys.keyOf(item), rows: deckProjects.rows }));
+			if (view.checkouts) out.set(view.info.id, railNode(view.info.id, view.checkouts, { keyOf: (item) => keys.keyOf(item), rows: workspaceProjects.rows }));
 		}
 		return out;
 		// keysVersion: a key learned regroups.
-	}, [snapshot, keys, keysVersion, deckProjects]);
+	}, [snapshot, keys, keysVersion, workspaceProjects]);
 	const [quickOpen, setQuickOpen] = useState(false);
 	const [help, setHelp] = useState(false);
 	const [killing, setKilling] = useState<Killing | null>(null);
@@ -567,7 +567,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 			if (!terminal) return;
 			hub.get(node).reveal(place ?? hub.get(node).placeOf(terminalId) ?? placeFor(node, terminal), terminalId);
 			revealed.current = `${node}\n${terminalId}`;
-			navigate(`/deck/${encodeURIComponent(node)}/${encodeURIComponent(terminalId)}`);
+			navigate(`/workspace/${encodeURIComponent(node)}/${encodeURIComponent(terminalId)}`);
 		},
 		[hub, navigate, placeFor, terminalOf],
 	);
@@ -581,7 +581,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 			ws.revealAgent(place ?? ws.placeOfAgent(agentId) ?? placeFor(node, agent), agentId);
 			clearAgentUnread(node, agentId);
 			revealed.current = `${node}\nagent:${agentId}`;
-			navigate(`/deck/${encodeURIComponent(node)}/agent:${encodeURIComponent(agentId)}`);
+			navigate(`/workspace/${encodeURIComponent(node)}/agent:${encodeURIComponent(agentId)}`);
 		},
 		[agentOf, clearAgentUnread, hub, navigate, placeFor],
 	);
@@ -762,7 +762,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 		const place = openEditor(node, tab, { source: event.terminalId, ...(at ? { at } : {}) });
 		const ws = hub.get(node);
 		if (ws.active !== place) ws.setActive(place);
-		if (latest.current.nodeId !== node) navigate(`/deck/${encodeURIComponent(node)}/${encodeURIComponent(event.terminalId)}`);
+		if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}/${encodeURIComponent(event.terminalId)}`);
 	};
 
 	/**
@@ -1184,7 +1184,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 	const openPlace = (node: string, next: string) => {
 		hub.get(node).setActive(next);
 		revealed.current = undefined;
-		if (latest.current.nodeId !== node) navigate(`/deck/${encodeURIComponent(node)}`);
+		if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
 	};
 	const nodeFiles = (node: string) => {
 		const files = client?.files(node);
@@ -1192,12 +1192,12 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 		return files;
 	};
 	const nodeClient = () => {
-		if (!client) throw new Error("Deck is not connected.");
+		if (!client) throw new Error("Workspace is not connected.");
 		return client;
 	};
 	/** A change that needs no busy state (folding), its failure shown. */
 	const report = (change: Promise<unknown>) => void change.catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error)));
-	/** "Remove from Deck": the checkout is hidden at once; Undo unhides it, for five seconds. */
+	/** "Remove from Workspace": the checkout is hidden at once; Undo unhides it, for five seconds. */
 	const hideCheckout = (node: string, checkout: Checkout) =>
 		void run(async () => {
 			await nodeClient().hideCheckout(node, checkout.id);
@@ -1206,7 +1206,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 			if (wasActive) ws.setActive(OTHER);
 			setNotice({
 				id: Date.now(),
-				message: `Removed ${sanitize(checkout.name)} from Deck`,
+				message: `Removed ${sanitize(checkout.name)} from Workspace`,
 				undo: async () => {
 					await nodeClient().unhideCheckout(node, checkout.id);
 					if (wasActive) hub.get(node).setActive(wasActive);
@@ -1220,7 +1220,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 		newTerminal: (node, where, agent) => {
 			const listed = where === OTHER || latest.current.railNodes.get(node)?.places.has(where);
 			newTerminal(node, listed ? where : OTHER, undefined, agent ? ["pi"] : undefined);
-			if (latest.current.nodeId !== node) navigate(`/deck/${encodeURIComponent(node)}`);
+			if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
 		},
 		newRpcAgent: (node, where) => {
 			const listed = where === OTHER || latest.current.railNodes.get(node)?.places.has(where);
@@ -1303,7 +1303,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 						if (old.label) await client.renameTerminal(node, created.terminalId, old.label).catch(() => {});
 						await client.killTerminal(node, terminalId);
 					}
-					navigate(`/deck/${encodeURIComponent(node)}/${encodeURIComponent(created.terminalId)}`);
+					navigate(`/workspace/${encodeURIComponent(node)}/${encodeURIComponent(created.terminalId)}`);
 				} finally {
 					release();
 				}
@@ -1339,23 +1339,23 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 				: undefined,
 		[client, readyNodeId],
 	);
-	const onDeckView = useCallback(
-		(next: DeckSubView) => {
-			if (next === "active") navigate("/deck/active");
-			else if (next === "chatrooms") navigate("/deck/chatrooms");
-			else navigate(nodeId ? `/deck/${encodeURIComponent(nodeId)}` : "/deck");
+	const onWorkspaceView = useCallback(
+		(next: WorkspaceSubView) => {
+			if (next === "active") navigate("/workspace/active");
+			else if (next === "chatrooms") navigate("/workspace/chatrooms");
+			else navigate(nodeId ? `/workspace/${encodeURIComponent(nodeId)}` : "/workspace");
 		},
 		[navigate, nodeId],
 	);
 
 	const filesShown = Boolean(subView === "workspace" && ready && layout.filesOpen);
 	const bar = (
-		<DeckAppBar
+		<WorkspaceAppBar
 			theme={theme}
 			onTheme={onTheme}
 			onHelp={() => setHelp(true)}
 			view={subView}
-			onView={onDeckView}
+			onView={onWorkspaceView}
 			onlineSessions={onlineSessions}
 			{...(subView === "workspace" && readyFiles ? { onQuickOpen: () => setQuickOpen(true) } : {})}
 			{...(subView === "workspace"
@@ -1367,7 +1367,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 		/>
 	);
 	const status = (
-		<DeckStatusBar
+		<WorkspaceStatusBar
 			socket={snapshot.status}
 			online={snapshot.nodes.filter((view) => view.info.online).length}
 			nodes={snapshot.nodes.length}
@@ -1381,7 +1381,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 
 	if (subView === "workspace" && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
-			<DeckFrame bar={<DeckAppBar theme={theme} onTheme={onTheme} onHelp={() => setHelp(true)} view={subView} onView={onDeckView} onlineSessions={onlineSessions} />}>
+			<WorkspaceFrame bar={<WorkspaceAppBar theme={theme} onTheme={onTheme} onHelp={() => setHelp(true)} view={subView} onView={onWorkspaceView} onlineSessions={onlineSessions} />}>
 				<div className="p-8">
 					{snapshot.status === "insecure" ? (
 						<Callout tone="red" title="Nodes need a secure context">
@@ -1395,19 +1395,19 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 					)}
 				</div>
 				{help && <KeysHelp onClose={() => setHelp(false)} />}
-			</DeckFrame>
+			</WorkspaceFrame>
 		);
 	}
 
 	return (
-		<DeckFrame bar={bar} status={status}>
+		<WorkspaceFrame bar={bar} status={status}>
 			{subView === "active" ? (
-				<div className="min-h-0 flex-1 overflow-y-auto bg-canvas text-ink" data-deck-subview="active">
-					<ActiveSessionsPage chatroomsPath="/deck/chatrooms" embedded />
+				<div className="min-h-0 flex-1 overflow-y-auto bg-canvas text-ink" data-workspace-subview="active">
+					<ActiveSessionsPage chatroomsPath="/workspace/chatrooms" embedded />
 				</div>
 			) : subView === "chatrooms" ? (
-				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas text-ink" data-deck-subview="chatrooms">
-					<ChatroomsPage baseRoute="/deck/chatrooms" />
+				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas text-ink" data-workspace-subview="chatrooms">
+					<ChatroomsPage baseRoute="/workspace/chatrooms" />
 				</div>
 			) : (
 			/* Narrow windows shrink the sidebars to their least widths first, then scroll. */
@@ -1431,11 +1431,11 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 								if (agentId !== undefined) showAgent(node, agentId, agentMap.get(key)?.place);
 								else showPane(node, terminalId, agentMap.get(key)?.place);
 							}}
-							onNode={(node) => navigate(`/deck/${encodeURIComponent(node)}`)}
+							onNode={(node) => navigate(`/workspace/${encodeURIComponent(node)}`)}
 							onPlace={(node, next) => {
 								hub.get(node).setActive(next);
 								revealed.current = undefined;
-								navigate(`/deck/${encodeURIComponent(node)}`);
+								navigate(`/workspace/${encodeURIComponent(node)}`);
 							}}
 							canClosePane={(key) => paneTabOf(key) !== undefined}
 							onClosePane={(key) => {
@@ -1456,7 +1456,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 								if (confirm) setKilling({ node: agent.node.info.id, terminal: agent.terminal });
 								else void run(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
 							}}
-							header={<h1 className="text-[12px] font-semibold text-dk-ink-2">Agents</h1>}
+							header={<h1 className="text-[12px] font-semibold text-muted">Agents</h1>}
 							ops={ops}
 							commands={commands}
 						/>
@@ -1530,14 +1530,14 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 						<NodeGate client={client} view={selected} fingerprint={snapshot.fingerprint} />
 					) : (
 						<div className="flex flex-1">
-							<DeckEmpty title={snapshot.nodes.length ? "Pick a node" : snapshot.status === "open" ? "No nodes yet" : "Connecting…"}>
+							<WorkspaceEmpty title={snapshot.nodes.length ? "Pick a node" : snapshot.status === "open" ? "No nodes yet" : "Connecting…"}>
 								{snapshot.nodes.length > 0 && <>Choose a node at the top of the agent list, or an agent under it, to open its workspace.</>}
 								{snapshot.nodes.length === 0 && snapshot.status === "open" && (
 									<>
 										Create a node credential with <code className="code-chip">pika node create &lt;name&gt;</code> and start pika-node with it.
 									</>
 								)}
-							</DeckEmpty>
+							</WorkspaceEmpty>
 						</div>
 					)}
 					<TerminalLayer
@@ -1661,7 +1661,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 						if (ws.active !== targetPlace) ws.setActive(targetPlace);
 						setSpawningAgent(null);
 						await client?.attachAgent(node, created.agentId).catch(() => {});
-						navigate(`/deck/${encodeURIComponent(node)}/agent:${encodeURIComponent(created.agentId)}`);
+						navigate(`/workspace/${encodeURIComponent(node)}/agent:${encodeURIComponent(created.agentId)}`);
 					}}
 					onCancel={() => setSpawningAgent(null)}
 				/>
@@ -1775,7 +1775,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 						void run(async () => {
 							await client?.forgetPin(node);
 							setRepairing(null);
-							navigate(`/deck/${encodeURIComponent(node)}`);
+							navigate(`/workspace/${encodeURIComponent(node)}`);
 						});
 					}}
 				>
@@ -1784,7 +1784,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: De
 				</ConfirmDialog>
 			)}
 			{notice && <UndoToast key={notice.id} notice={notice} onDone={() => setNotice(null)} />}
-		</DeckFrame>
+		</WorkspaceFrame>
 	);
 }
 
@@ -1793,7 +1793,7 @@ function ActivityButton({ active, onClick, id, children }: { active: boolean; on
 		<button
 			type="button"
 			aria-pressed={active}
-			className={cx("flex items-center gap-1.5 px-3 text-[12.5px]", active ? "font-medium text-ink shadow-[inset_0_-2px_0_var(--dk-accent)]" : "text-muted hover:text-ink")}
+			className={cx("flex items-center gap-1.5 px-3 text-[12.5px]", active ? "font-medium text-ink shadow-[inset_0_-2px_0_var(--color-accent)]" : "text-muted hover:text-ink")}
 			onClick={onClick}
 			data-activity={id}
 		>
@@ -1855,10 +1855,10 @@ function WorkspaceHeader({
 	};
 	const path = placePath(place);
 	return (
-		<header className="flex h-9 shrink-0 items-center gap-2 border-b border-dk-line px-2" data-workspace-header={place}>
+		<header className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2" data-workspace-header={place}>
 			<button
 				type="button"
-				className={cx(BAR_BUTTON, "px-2 text-[13px] font-medium text-dk-ink")}
+				className={cx(BAR_BUTTON, "px-2 text-[13px] font-medium text-ink")}
 				aria-haspopup="menu"
 				aria-expanded={openFor === "Worktrees"}
 				onClick={(event) => (openFor === "Worktrees" ? close() : choose(event.currentTarget))}
@@ -1866,11 +1866,11 @@ function WorkspaceHeader({
 				data-workspace-place={place}
 			>
 				{placeWords(info) ?? (place === OTHER ? "Other" : path ? sanitize(path.slice(path.lastIndexOf("/") + 1)) : "Other")}
-				<svg width="9" height="9" viewBox="0 0 10 10" className="text-dk-ink-3" aria-hidden="true">
+				<svg width="9" height="9" viewBox="0 0 10 10" className="text-subtle" aria-hidden="true">
 					<path d="M2.5 3.75 5 6.25l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 				</svg>
 			</button>
-			<svg width="8" height="8" viewBox="0 0 10 10" className="shrink-0 text-dk-ink-3" aria-hidden="true">
+			<svg width="8" height="8" viewBox="0 0 10 10" className="shrink-0 text-subtle" aria-hidden="true">
 				<path d="M3.5 2 6.5 5l-3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 			</svg>
 			<PaneHeading node={view.info.name} terminal={session} home={home} />
@@ -1905,9 +1905,9 @@ function PaneBadge({ terminal }: { terminal: TerminalInfo }) {
 	if (mark === "idle") return null;
 	const kind = terminal.status?.program?.kind;
 	const label = mark === "waiting" ? (kind === "permission" ? "Needs permission" : kind === "auth" ? "Needs login" : "Waiting") : markLabel(mark);
-	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-dk-needs-ink", error: "text-dk-failed-ink", done: "text-dk-done-ink", working: "text-dk-working-ink" };
+	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
 	return (
-		<span className={cx("inline-flex items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-dk-ink-2")} {...tip(terminal.status?.program?.message)} data-pane-badge={mark}>
+		<span className={cx("inline-flex items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")} {...tip(terminal.status?.program?.message)} data-pane-badge={mark}>
 			<StatusGlyph mark={mark} size={11} />
 			{label}
 		</span>

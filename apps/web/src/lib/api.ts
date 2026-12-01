@@ -100,15 +100,15 @@ export interface Deletion {
 	deletedHerderRuns: number;
 }
 
-/** What Deck asks a project key for: one checkout's repository and project name on a node (SPEC.md, "Deck"). */
-export interface DeckKeyItem {
+/** What Workspace asks a project key for: one checkout's repository and project name on a node. */
+export interface WorkspaceKeyItem {
 	repository?: string;
 	project?: string;
 	node: string;
 }
 
-/** How the owner presents one Deck project; keys without a row have `name: null`, `collapsed: false`. */
-export interface DeckProjectRow {
+/** How the owner presents one Workspace project; keys without a row have `name: null`, `collapsed: false`. */
+export interface WorkspaceProjectRow {
 	key: string;
 	name: string | null;
 	collapsed: boolean;
@@ -484,20 +484,20 @@ export class PikaApi {
 	}
 
 	/** One project key per item, in order (`null`: no key); 1–1,024 items. */
-	deckProjectKeys(items: readonly DeckKeyItem[]): Promise<{ keys: (string | null)[] }> {
-		return this.send("deck/project-keys", "POST", { items });
+	workspaceProjectKeys(items: readonly WorkspaceKeyItem[]): Promise<{ keys: (string | null)[] }> {
+		return this.send("workspace/project-keys", "POST", { items });
 	}
 
-	deckProjects(): Promise<{ projects: DeckProjectRow[] }> {
-		return this.request("deck/projects");
+	workspaceProjects(): Promise<{ projects: WorkspaceProjectRow[] }> {
+		return this.request("workspace/projects");
 	}
 
-	patchDeckProject(key: string, body: { name?: string | null; collapsed?: boolean }): Promise<DeckProjectRow> {
-		return this.send(`deck/projects/${encodeURIComponent(key)}`, "PATCH", body);
+	patchWorkspaceProject(key: string, body: { name?: string | null; collapsed?: boolean }): Promise<WorkspaceProjectRow> {
+		return this.send(`workspace/projects/${encodeURIComponent(key)}`, "PATCH", body);
 	}
 
-	deleteDeckProject(key: string): Promise<{ deleted: boolean }> {
-		return this.send(`deck/projects/${encodeURIComponent(key)}`, "DELETE");
+	deleteWorkspaceProject(key: string): Promise<{ deleted: boolean }> {
+		return this.send(`workspace/projects/${encodeURIComponent(key)}`, "DELETE");
 	}
 }
 

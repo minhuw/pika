@@ -1,5 +1,5 @@
 import { normalizePath, type Plugin } from "vite";
-import { loadDocsData, sourcePaths } from "./content";
+import { loadDocsData, sourcePaths } from "./content.ts";
 
 export const DOCS_MODULE_ID = "virtual:pi-docs";
 const resolvedId = `\0${DOCS_MODULE_ID}`;

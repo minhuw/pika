@@ -1,0 +1,104 @@
+/*
+ * Workspace chrome rules (`docs/specs/DESIGN.workspace.md`), scoped under `[data-workspace]`.
+ *
+ * Palette tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]`). This sheet adds only the
+ * desktop-chrome overrides Workspace needs: translucent hover ink, arrow cursor, non-selectable chrome,
+ * 28 px dialog/toolbar buttons, and the synchronized working ring.
+ */
+
+[data-workspace] {
+	--color-hover: rgb(22 26 31 / 0.055);
+	--color-soft: var(--color-sidebar);
+
+	font-family: var(--font-sans);
+	font-size: 13px;
+	line-height: 1.45;
+	background: var(--color-page);
+	color: var(--color-ink);
+	caret-color: var(--color-accent);
+	accent-color: var(--color-accent);
+	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
+	/* Desktop chrome: arrow cursor everywhere, nothing selects by accident. */
+	cursor: default;
+	-webkit-user-select: none;
+	user-select: none;
+	overscroll-behavior: none;
+}
+
+[data-theme="dark"] [data-workspace],
+[data-theme="dark"][data-workspace] {
+	--color-hover: rgb(228 231 235 / 0.06);
+	--color-red-soft: rgb(255 122 107 / 0.12);
+	--color-yellow-soft: rgb(242 163 58 / 0.12);
+	--color-green-soft: rgb(79 196 127 / 0.12);
+}
+
+@layer base {
+	[data-workspace] :focus-visible {
+		outline-color: var(--color-accent);
+	}
+
+	/* Rings for the keyboard only: a click never leaves one. */
+	[data-workspace] :focus:not(:focus-visible) {
+		outline: none;
+	}
+
+	/* Controls keep the arrow, as on the desktop; text fields take the I-beam. */
+	[data-workspace] :is(a, button, select, summary, label, [role="button"], [role="tab"], [role="treeitem"], [role="menuitem"]) {
+		cursor: default;
+	}
+
+	/* What the user reads to copy (commands, fingerprints, messages) and what they type into still select. */
+	[data-workspace] :is(input, textarea, [contenteditable="true"], code, pre, kbd, [data-selectable], [data-selectable] *) {
+		-webkit-user-select: text;
+		user-select: text;
+	}
+	[data-workspace] :is(input:not([type]), input[type="text"], input[type="search"], textarea, [data-selectable]) {
+		cursor: text;
+	}
+
+	[data-workspace] ::selection {
+		background: var(--color-accent-soft);
+		color: inherit;
+	}
+
+	[data-workspace] * {
+		scrollbar-color: color-mix(in srgb, var(--color-ink) 22%, transparent) transparent;
+		scrollbar-width: thin;
+	}
+}
+
+/*
+ * The working ring: twelve steps a second, all rings in phase, still under reduced motion. From Orca,
+ * `src/renderer/src/assets/main.css` (`.agent-working-spinner`, MIT © 2026 Lovecast Inc.): one day per iteration, so
+ * no animation event fires per turn; `status.tsx` anchors each ring's start at 0 so they turn together.
+ */
+@keyframes ws-working-turn {
+	to {
+		transform: rotate(86400turn);
+	}
+}
+
+.ws-working-ring {
+	animation: ws-working-turn 86400s steps(1036800, end) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ws-working-ring {
+		animation: none;
+	}
+}
+
+/* Compact 28 px buttons inside Workspace chrome. */
+[data-workspace] .ui-button {
+	height: 28px;
+	border-radius: 4px;
+	padding-inline: 10px;
+}
+
+/* A long rail draws only the rows on screen. */
+.ws-row {
+	content-visibility: auto;
+	contain-intrinsic-size: auto 40px;
+}

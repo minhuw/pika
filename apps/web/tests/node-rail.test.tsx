@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeView } from "../src/nodes/client";
 import type { PaneView, TerminalInfo } from "../src/nodes/contract";
-import { DK_TOKENS } from "../src/nodes/deck/tokens";
+import { WORKSPACE_TOKENS } from "../src/nodes/chrome/tokens";
 import { AgentRail, loadRailPrefs, RAIL_KEY, railAgents, useInbox } from "../src/nodes/workspace/AgentRail";
 import { placeOfTerminal, placeWords } from "../src/nodes/workspace/places";
 import { gitCheckout, rail } from "./support/checkouts";
@@ -49,7 +49,7 @@ function Harness({ nodes, calls, selected }: { nodes: NodeView[]; calls: Calls; 
 	const map = useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);
 	const inbox = useInbox(agents, selected, hovering);
 	return (
-		<div data-deck="">
+		<div data-workspace="">
 			<AgentRail
 				nodes={nodes}
 				agents={map}
@@ -234,16 +234,16 @@ describe("the agent rail", () => {
 	});
 });
 
-describe("the Deck tokens", () => {
-	it("gives the terminal and Monaco the values deck.css sets", () => {
-		const css = readFileSync("src/nodes/deck/deck.css", "utf8");
-		const light = css.slice(css.indexOf("[data-deck] {"), css.indexOf('[data-theme="dark"] [data-deck]'));
-		const dark = css.slice(css.indexOf('[data-theme="dark"] [data-deck]'), css.indexOf("@theme inline"));
-		const value = (block: string, name: string) => block.match(new RegExp(`--dk-${name}: (#[0-9a-f]{6});`))?.[1];
-		const names = { ground: "ground", chrome: "chrome", line: "line", ink: "ink", ink2: "ink-2", accent: "accent" } as const;
+describe("the Workspace tokens", () => {
+	it("gives the terminal and Monaco the values styles.css sets", () => {
+		const css = readFileSync("src/styles.css", "utf8");
+		const light = css.slice(css.indexOf("@theme {"), css.indexOf('[data-theme="dark"] {'));
+		const dark = css.slice(css.indexOf('[data-theme="dark"] {'), css.indexOf("@layer base"));
+		const value = (block: string, name: string) => block.match(new RegExp(`--color-${name}: (#[0-9a-f]{6});`))?.[1];
+		const names = { ground: "page", chrome: "sidebar", line: "line", ink: "ink", ink2: "muted", accent: "accent" } as const;
 		for (const [key, name] of Object.entries(names)) {
-			expect(value(light, name), name).toBe(DK_TOKENS.light[key as keyof typeof names]);
-			expect(value(dark, name), name).toBe(DK_TOKENS.dark[key as keyof typeof names]);
+			expect(value(light, name), name).toBe(WORKSPACE_TOKENS.light[key as keyof typeof names]);
+			expect(value(dark, name), name).toBe(WORKSPACE_TOKENS.dark[key as keyof typeof names]);
 		}
 	});
 });

@@ -20,6 +20,10 @@
 		"test:desktop": "pnpm --filter @pika/desktop test",
 		"test:desktop:e2e": "pnpm --filter @pika/desktop test:e2e",
 		"typecheck": "tsc -p tsconfig.json && pnpm -r --if-present typecheck",
+		"lint": "biome lint --diagnostic-level=error",
+		"lint:all": "biome lint",
+		"lint:fix": "biome lint --write",
+		"format:check": "biome format",
 		"build": "pnpm run build:web && pnpm run build:desktop",
 		"build:web": "pnpm --filter @pika/web build",
 		"build:desktop": "pnpm --filter @pika/desktop build",
@@ -30,9 +34,10 @@
 		"worker:test": "cargo test --locked --manifest-path workers/pika-edge/Cargo.toml",
 		"worker:check": "cargo check --locked --target wasm32-unknown-unknown --manifest-path workers/pika-edge/Cargo.toml",
 		"worker:clippy": "cargo clippy --locked --manifest-path workers/pika-edge/Cargo.toml --all-targets -- -D warnings",
-		"check": "pnpm run typecheck && pnpm run test && pnpm run rust:test && pnpm run rust:clippy && pnpm run worker:test && pnpm run worker:check"
+		"check": "pnpm run lint && pnpm run typecheck && pnpm run test && pnpm run rust:test && pnpm run rust:clippy && pnpm run worker:test && pnpm run worker:check"
 	},
 	"devDependencies": {
+		"@biomejs/biome": "^2.6.9",
 		"@types/node": "catalog:",
 		"typescript": "catalog:",
 		"vitest": "catalog:"

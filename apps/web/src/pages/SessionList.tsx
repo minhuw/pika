@@ -530,6 +530,7 @@ function Filters() {
 }
 
 export function SessionListPage() {
+	"use no memo";
 	const api = useApi();
 	const [params] = useSearchParams();
 	const filters = useMemo(() => filtersFromParams(params), [params]);

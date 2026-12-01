@@ -89,10 +89,10 @@ function context2d(canvas: HTMLCanvasElement | null): CanvasRenderingContext2D |
 
 /** Follows `<html data-theme>` / `<html class>` for palette caching and web font arrival for repaints. */
 function usePaintState(): { palette: Palette; fontVersion: number } {
-	const [themeVersion, setThemeVersion] = useState(0);
+	const [palette, setPalette] = useState<Palette>(() => readPalette());
 	const [fontVersion, setFontVersion] = useState(0);
 	useEffect(() => {
-		const observer = new MutationObserver(() => setThemeVersion((v) => v + 1));
+		const observer = new MutationObserver(() => setPalette(readPalette()));
 		observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class"] });
 		let alive = true;
 		document.fonts?.ready.then(() => alive && setFontVersion((v) => v + 1)).catch(() => {});
@@ -101,7 +101,6 @@ function usePaintState(): { palette: Palette; fontVersion: number } {
 			observer.disconnect();
 		};
 	}, []);
-	const palette = useMemo(() => readPalette(), [themeVersion]);
 	return { palette, fontVersion };
 }
 

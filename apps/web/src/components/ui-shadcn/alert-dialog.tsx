@@ -1,7 +1,7 @@
 /**
  * shadcn/ui's alert dialog (Base UI flavour, `registry/bases/base/ui/alert-dialog.tsx`; MIT, see SHADCN-LICENSE):
- * a confirmation (`role="alertdialog"`) on Deck's dialog sheet. Unlike a dialog, a press on the backdrop does not
- * dismiss it; Escape and Cancel do.
+ * a confirmation (`role="alertdialog"`) on Pika's raised dialog sheet. Unlike a dialog, a press on the backdrop does
+ * not dismiss it; Escape and Cancel do.
  */
 import { AlertDialog as AlertDialogPrimitive } from "@base-ui/react/alert-dialog";
 import type { ComponentProps } from "react";
@@ -34,7 +34,7 @@ function AlertDialogTitle({ className, ...props }: AlertDialogPrimitive.Title.Pr
 }
 
 function AlertDialogDescription({ className, ...props }: AlertDialogPrimitive.Description.Props) {
-	return <AlertDialogPrimitive.Description data-slot="alert-dialog-description" className={cn("mt-2 text-[13px] text-dk-ink-2", className)} {...props} />;
+	return <AlertDialogPrimitive.Description data-slot="alert-dialog-description" className={cn("mt-2 text-[13px] text-muted", className)} {...props} />;
 }
 
 function AlertDialogClose(props: AlertDialogPrimitive.Close.Props) {

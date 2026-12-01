@@ -814,6 +814,7 @@ function rowSize(row: LedgerRow | undefined): number {
 }
 
 export const Ledger = memo(forwardRef<LedgerHandle, LedgerProps>(function Ledger(props, ref) {
+	"use no memo";
 	const { rows, live, recordCount, freshKeys, startAtTail, selectedKey, highlightKey, replayKey, onSelect, onHover, onToggleTurn, onToggleExpand, onViewport } = props;
 	const [pane, setPane] = useState<HTMLDivElement | null>(null);
 	const [width, setWidth] = useState(900);

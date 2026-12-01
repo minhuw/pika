@@ -1,32 +1,32 @@
 /**
- * The pika server's side of Deck's projects (SPEC.md, "Deck"): the project key of each checkout, asked for in batches
+ * The pika server's side of Workspace's projects: the project key of each checkout, asked for in batches
  * and kept for the page, and how the owner presents each project (a name, folded or not), kept on the server.
  */
-import type { DeckKeyItem, DeckProjectRow } from "../lib/api";
+import type { WorkspaceKeyItem, WorkspaceProjectRow } from "../lib/api";
 import type { Checkout } from "./contract";
 
-/** The most items one `POST deck/project-keys` takes. */
+/** The most items one `POST workspace/project-keys` takes. */
 export const KEYS_BATCH = 1_024;
 /** How long a batch that failed waits before its items are asked again. */
 export const KEYS_RETRY_MS = 30_000;
 
 /** What a checkout's key is computed from. */
-export function keyItemOf(node: string, checkout: Pick<Checkout, "repository" | "project">): DeckKeyItem {
+export function keyItemOf(node: string, checkout: Pick<Checkout, "repository" | "project">): WorkspaceKeyItem {
 	return { ...(checkout.repository ? { repository: checkout.repository } : {}), project: checkout.project, node };
 }
 
-const itemId = (item: DeckKeyItem): string => JSON.stringify([item.repository ?? "", item.project ?? "", item.node]);
+const itemId = (item: WorkspaceKeyItem): string => JSON.stringify([item.repository ?? "", item.project ?? "", item.node]);
 
 /**
- * Project keys, one `POST deck/project-keys` per batch of new items: every `want` made before the next task joins one
+ * Project keys, one `POST workspace/project-keys` per batch of new items: every `want` made before the next task joins one
  * request (split at 1,024 items). An answered key never changes, so it is kept for the page. A failed batch is
  * reported in `error` and asked again by a `want` after `KEYS_RETRY_MS`.
  */
 export class ProjectKeys {
-	#fetch: (items: DeckKeyItem[]) => Promise<(string | null)[]>;
+	#fetch: (items: WorkspaceKeyItem[]) => Promise<(string | null)[]>;
 	#now: () => number;
 	#keys = new Map<string, string | null>();
-	#queued = new Map<string, DeckKeyItem>();
+	#queued = new Map<string, WorkspaceKeyItem>();
 	#inFlight = new Set<string>();
 	#failedAt = new Map<string, number>();
 	#timer: ReturnType<typeof setTimeout> | undefined;
@@ -34,13 +34,13 @@ export class ProjectKeys {
 	#error: string | undefined;
 	#listeners = new Set<() => void>();
 
-	constructor(fetchKeys: (items: DeckKeyItem[]) => Promise<(string | null)[]>, options: { now?: () => number } = {}) {
+	constructor(fetchKeys: (items: WorkspaceKeyItem[]) => Promise<(string | null)[]>, options: { now?: () => number } = {}) {
 		this.#fetch = fetchKeys;
 		this.#now = options.now ?? Date.now;
 	}
 
 	/** The key, `null` for none, or undefined while it is not known. */
-	keyOf(item: DeckKeyItem): string | null | undefined {
+	keyOf(item: WorkspaceKeyItem): string | null | undefined {
 		return this.#keys.get(itemId(item));
 	}
 
@@ -49,7 +49,7 @@ export class ProjectKeys {
 	}
 
 	/** Asks for the keys not known yet (and not asked for already), in the next batch. */
-	want(items: Iterable<DeckKeyItem>): void {
+	want(items: Iterable<WorkspaceKeyItem>): void {
 		const now = this.#now();
 		for (const item of items) {
 			const id = itemId(item);
@@ -82,11 +82,11 @@ export class ProjectKeys {
 		for (let start = 0; start < batch.length; start += KEYS_BATCH) void this.#ask(batch.slice(start, start + KEYS_BATCH));
 	}
 
-	async #ask(batch: [string, DeckKeyItem][]): Promise<void> {
+	async #ask(batch: [string, WorkspaceKeyItem][]): Promise<void> {
 		for (const [id] of batch) this.#inFlight.add(id);
 		try {
 			const keys = await this.#fetch(batch.map(([, item]) => item));
-			if (keys.length !== batch.length) throw new Error(`deck/project-keys answered ${keys.length} keys for ${batch.length} items`);
+			if (keys.length !== batch.length) throw new Error(`workspace/project-keys answered ${keys.length} keys for ${batch.length} items`);
 			batch.forEach(([id], index) => {
 				this.#keys.set(id, keys[index] ?? null);
 				this.#failedAt.delete(id);
@@ -110,7 +110,7 @@ export class ProjectKeys {
 
 /**
  * A valid project name (SPEC.md, "Project publishing"): nonempty, at most 1,024 bytes, no control characters or path
- * separators, and neither `.` nor `..`. A Deck project's display name must be one.
+ * separators, and neither `.` nor `..`. A Workspace project's display name must be one.
  */
 export function validProjectName(name: string): boolean {
 	return (
@@ -118,35 +118,35 @@ export function validProjectName(name: string): boolean {
 	);
 }
 
-export interface DeckProjectsApi {
-	list: () => Promise<{ projects: DeckProjectRow[] }>;
-	patch: (key: string, body: { name?: string | null; collapsed?: boolean }) => Promise<DeckProjectRow>;
+export interface WorkspaceProjectsApi {
+	list: () => Promise<{ projects: WorkspaceProjectRow[] }>;
+	patch: (key: string, body: { name?: string | null; collapsed?: boolean }) => Promise<WorkspaceProjectRow>;
 	remove: (key: string) => Promise<{ deleted: boolean }>;
 }
 
-export interface DeckProjectsSnapshot {
-	rows: ReadonlyMap<string, DeckProjectRow>;
-	/** `GET deck/projects` has answered (or failed): rows are what the server keeps. */
+export interface WorkspaceProjectsSnapshot {
+	rows: ReadonlyMap<string, WorkspaceProjectRow>;
+	/** `GET workspace/projects` has answered (or failed): rows are what the server keeps. */
 	loaded: boolean;
 	error?: string;
 }
 
 /**
- * How the owner presents each project, as the server keeps it (`GET/PATCH/DELETE deck/projects`). A change shows at
+ * How the owner presents each project, as the server keeps it (`GET/PATCH/DELETE workspace/projects`). A change shows at
  * once and goes back if the server refuses it; a row back at the defaults (no name, not folded) is deleted rather than
  * kept.
  */
-export class DeckProjects {
-	#api: DeckProjectsApi;
-	#rows = new Map<string, DeckProjectRow>();
+export class WorkspaceProjects {
+	#api: WorkspaceProjectsApi;
+	#rows = new Map<string, WorkspaceProjectRow>();
 	#revs = new Map<string, number>();
 	#rev = 0;
 	#loaded = false;
 	#error: string | undefined;
-	#snapshot: DeckProjectsSnapshot = { rows: new Map(), loaded: false };
+	#snapshot: WorkspaceProjectsSnapshot = { rows: new Map(), loaded: false };
 	#listeners = new Set<() => void>();
 
-	constructor(api: DeckProjectsApi) {
+	constructor(api: WorkspaceProjectsApi) {
 		this.#api = api;
 	}
 
@@ -168,9 +168,9 @@ export class DeckProjects {
 		return () => this.#listeners.delete(listener);
 	};
 
-	getSnapshot = (): DeckProjectsSnapshot => this.#snapshot;
+	getSnapshot = (): WorkspaceProjectsSnapshot => this.#snapshot;
 
-	row(key: string): DeckProjectRow | undefined {
+	row(key: string): WorkspaceProjectRow | undefined {
 		return this.#rows.get(key);
 	}
 
@@ -187,7 +187,7 @@ export class DeckProjects {
 
 	async #change(key: string, change: { name?: string | null; collapsed?: boolean }): Promise<void> {
 		const before = this.#rows.get(key);
-		const next: DeckProjectRow = { key, name: null, collapsed: false, updatedAt: new Date().toISOString(), ...before, ...change };
+		const next: WorkspaceProjectRow = { key, name: null, collapsed: false, updatedAt: new Date().toISOString(), ...before, ...change };
 		const atDefaults = next.name === null && !next.collapsed;
 		const optimistic = atDefaults ? undefined : next;
 		const rev = ++this.#rev;

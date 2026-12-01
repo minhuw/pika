@@ -9,12 +9,12 @@ import type { DiffControl } from "./CodeEditor";
 import { sanitize } from "./contract";
 import { type DiffTab, type EditorStore, type EditorTab, type FileTab } from "./editor";
 import { baseName, dirName, joinPath, READ_LIMIT_LABEL, type NodeFiles } from "./files";
-import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "./deck/Menu";
-import { tip } from "./deck/Tooltips";
+import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "./chrome/Menu";
+import { tip } from "./chrome/Tooltips";
 import { FileTree, visibleEntries, type TreeSnapshot } from "./tree";
 
 /**
- * Deck's file views (NODE.md §4 "Files"): the explorer's tree under a project, git's changes, and the body
+ * Workspace's file views (NODE.md §4 "Files"): the explorer's tree under a project, git's changes, and the body
  * of an editor tab (a file in Monaco, or a diff) as the workspace's tab groups show it.
  */
 
@@ -122,7 +122,7 @@ export function Explorer(props: ExplorerProps) {
 			<div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-line px-2">
 				<button
 					type="button"
-					className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[4px] px-1.5 text-left text-[12.5px] font-medium hover:bg-dk-hover"
+					className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[4px] px-1.5 text-left text-[12.5px] font-medium hover:bg-hover"
 					aria-haspopup="menu"
 					aria-expanded={rootMenu.openFor === "Folder"}
 					aria-label={`Folder: ${homePath(sanitize(root), props.home)}`}
@@ -144,9 +144,9 @@ export function Explorer(props: ExplorerProps) {
 					{...tip("Show another folder")}
 					data-file-root={root}
 				>
-					<Icon name="folder" size={13} className="shrink-0 text-dk-ink-2" />
+					<Icon name="folder" size={13} className="shrink-0 text-muted" />
 					<span className="min-w-0 flex-1 truncate">{homePath(sanitize(root), props.home)}</span>
-					<svg width="9" height="9" viewBox="0 0 10 10" className="shrink-0 text-dk-ink-3" aria-hidden="true">
+					<svg width="9" height="9" viewBox="0 0 10 10" className="shrink-0 text-subtle" aria-hidden="true">
 						<path d="M2.5 3.75 5 6.25l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 					</svg>
 				</button>
@@ -336,7 +336,7 @@ function TreeLevel({
 							aria-selected={path === activePath}
 							className={cx(
 								"flex h-[22px] w-full items-center gap-1.5 pr-2 text-left text-[12.5px]",
-								path === activePath ? "bg-dk-accent-soft font-medium" : "hover:bg-hover",
+								path === activePath ? "bg-accent-soft font-medium" : "hover:bg-hover",
 							)}
 							style={indent}
 							{...tip(sanitize(path))}
@@ -600,7 +600,7 @@ export function ChangesList({
 				if (items.length === 0) return null;
 				return (
 					<section key={group} aria-label={title} data-change-group={group}>
-						<h3 className="px-3 pt-2 pb-0.5 text-[12px] font-semibold text-dk-ink-2">
+						<h3 className="px-3 pt-2 pb-0.5 text-[12px] font-semibold text-muted">
 							{title} <span className="tabular-nums">{items.length.toLocaleString("en")}</span>
 						</h3>
 						<ul>

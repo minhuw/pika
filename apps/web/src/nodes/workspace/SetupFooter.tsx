@@ -1,6 +1,6 @@
 /**
  * The footer under an exited setup script's terminal (`role: "setup"`, NODE.md "Terminals"): its pane stays open with
- * the last screen, and this says how the script ended and offers what comes next (DESIGN.deck.md, "Setup terminals").
+ * the last screen, and this says how the script ended and offers what comes next (DESIGN.workspace.md, "Setup terminals").
  */
 import { useState } from "react";
 import { Button } from "../../components/ui-shadcn/button";
@@ -16,7 +16,7 @@ export function setupOutcome(exited: NonNullable<TerminalInfo["exited"]>): { mar
 	return { mark: "done", text: "Setup finished" };
 }
 
-const TONE: Partial<Record<PaneMark, string>> = { error: "text-dk-failed-ink", done: "text-dk-done-ink" };
+const TONE: Partial<Record<PaneMark, string>> = { error: "text-red", done: "text-green" };
 
 export function SetupFooter({ exited, onAction }: { exited: NonNullable<TerminalInfo["exited"]>; onAction: (action: SetupAction) => Promise<void> }) {
 	const [pending, setPending] = useState<SetupAction>();
@@ -27,9 +27,9 @@ export function SetupFooter({ exited, onAction }: { exited: NonNullable<Terminal
 		void onAction(action).finally(() => setPending(undefined));
 	};
 	return (
-		<div className="flex h-8 shrink-0 items-center gap-2 border-t border-dk-line bg-dk-chrome px-3 text-[12px]" data-setup-footer={mark}>
+		<div className="flex h-8 shrink-0 items-center gap-2 border-t border-line bg-sidebar px-3 text-[12px]" data-setup-footer={mark}>
 			<StatusGlyph mark={mark} />
-			<span className={TONE[mark] ?? "text-dk-ink-2"} role="status" data-setup-outcome="">
+			<span className={TONE[mark] ?? "text-muted"} role="status" data-setup-outcome="">
 				{text}
 			</span>
 			<span className="ml-auto flex shrink-0 items-center gap-1">

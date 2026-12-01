@@ -402,6 +402,7 @@ function MessageList({
 	newFrom: number | undefined;
 	scrollPane: HTMLElement | null;
 }) {
+	"use no memo";
 	const listRef = useRef<HTMLDivElement>(null);
 	const scrollMargin = useScrollMargin(listRef, scrollPane);
 	const virtualizer = useVirtualizer({

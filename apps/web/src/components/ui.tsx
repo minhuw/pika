@@ -1,41 +1,27 @@
-import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
+/**
+ * Minimal Pika-specific UI compositions built on top of `components/ui-shadcn/` (shadcn/ui Base UI flavour).
+ */
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Icon, type IconName } from "./icons";
-import { usePortalContainer } from "./ui-shadcn/portal";
+import { Badge } from "./ui-shadcn/badge";
+import { Button, buttonVariants } from "./ui-shadcn/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "./ui-shadcn/collapsible";
+import { Dialog as ShadcnDialog, DialogContent, DialogFooter, DialogTitle } from "./ui-shadcn/dialog";
+import { Skeleton } from "./ui-shadcn/skeleton";
 import { Switch } from "./ui-shadcn/switch";
+import { ToggleGroup, ToggleGroupItem } from "./ui-shadcn/toggle-group";
+import { cn } from "./ui-shadcn/utils";
 
-export { Switch };
-
-export function cx(...parts: (string | false | null | undefined)[]): string {
-	return parts.filter(Boolean).join(" ");
-}
+export { Skeleton, Switch };
+export { cn as cx } from "./ui-shadcn/utils";
 
 export type Tone = "neutral" | "accent" | "red" | "green" | "yellow" | "blue";
 
-/**
- * Semantic status & metadata pills: soft tinted grounds with high-contrast >=4.5:1 semantic ink.
- */
-const PILL_TONES: Record<Tone, string> = {
-	neutral: "bg-soft text-muted",
-	accent: "bg-accent-soft text-accent",
-	red: "bg-red-soft text-red",
-	green: "bg-green-soft text-green",
-	yellow: "bg-yellow-soft text-yellow",
-	blue: "bg-blue-soft text-blue",
-};
-
 export function Pill({ children, tone = "neutral", title, className }: { children: ReactNode; tone?: Tone; title?: string; className?: string }) {
 	return (
-		<span
-			title={title}
-			className={cx(
-				"inline-flex max-w-full items-center gap-1 truncate rounded-sm px-1.5 text-[11.5px] leading-[18px] font-medium whitespace-nowrap",
-				PILL_TONES[tone],
-				className,
-			)}
-		>
+		<Badge variant={tone} title={title} className={className}>
 			{children}
-		</span>
+		</Badge>
 	);
 }
 
@@ -63,19 +49,19 @@ export function Callout({
 	return (
 		<div
 			role={tone === "red" ? "alert" : "note"}
-			className={cx("flex gap-3 rounded-md px-4 py-3", style.box)}
+			className={cn("flex gap-3 rounded-md px-4 py-3", style.box)}
 			data-callout={tone}
 		>
-			<Icon name={icon ?? style.icon} className={cx("mt-0.5 shrink-0", style.iconTone)} />
+			<Icon name={icon ?? style.icon} className={cn("mt-0.5 shrink-0", style.iconTone)} />
 			<div className="min-w-0 flex-1">
-				{title && <div className={cx("font-medium", style.titleTone)}>{title}</div>}
-				{children && <div className={cx(title ? "mt-1" : undefined, "min-w-0")}>{children}</div>}
+				{title && <div className={cn("font-medium", style.titleTone)}>{title}</div>}
+				{children && <div className={cn(title ? "mt-1" : undefined, "min-w-0")}>{children}</div>}
 			</div>
 		</div>
 	);
 }
 
-/** Collapsible disclosure block with a crisp 1.4px-stroke rotating SVG chevron. */
+/** Collapsible disclosure block built on `ui-shadcn/collapsible` with a rotating chevron. */
 export function Toggle({
 	label,
 	children,
@@ -95,17 +81,14 @@ export function Toggle({
 }) {
 	const [localOpen, setLocalOpen] = useState(defaultOpen);
 	const open = controlledOpen ?? localOpen;
-	const setOpen = (value: boolean) => {
+	const handleOpenChange = (value: boolean) => {
 		if (controlledOpen === undefined) setLocalOpen(value);
 		onOpenChange?.(value);
 	};
 	return (
-		<div className={className}>
-			<button
-				type="button"
-				aria-expanded={open}
-				onClick={() => setOpen(!open)}
-				className={cx(
+		<Collapsible open={open} onOpenChange={handleOpenChange} className={className}>
+			<CollapsibleTrigger
+				className={cn(
 					"-mx-1 flex max-w-full items-center gap-1.5 rounded-sm px-1 text-left hover:bg-hover",
 					labelClassName,
 				)}
@@ -120,26 +103,22 @@ export function Toggle({
 					strokeLinecap="round"
 					strokeLinejoin="round"
 					aria-hidden="true"
-					className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
+					className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
 				>
 					<path d="M6 4.25 9.75 8 6 11.75" />
 				</svg>
 				<span className="min-w-0 truncate">{label}</span>
-			</button>
-			{open && <div className="mt-1 pl-[18px]">{children}</div>}
-		</div>
+			</CollapsibleTrigger>
+			<CollapsiblePanel className="mt-1 pl-[18px]">{children}</CollapsiblePanel>
+		</Collapsible>
 	);
-}
-
-export function Skeleton({ className }: { className?: string }) {
-	return <div className={cx("skeleton", className)} aria-hidden="true" />;
 }
 
 export function SkeletonLines({ lines = 3 }: { lines?: number }) {
 	return (
 		<div className="space-y-2.5" aria-busy="true" aria-label="Loading">
 			{Array.from({ length: lines }, (_, i) => (
-				<Skeleton key={i} className={cx("h-4", i === lines - 1 ? "w-2/3" : "w-full")} />
+				<Skeleton key={i} className={cn("h-4", i === lines - 1 ? "w-2/3" : "w-full")} />
 			))}
 		</div>
 	);
@@ -175,17 +154,17 @@ export const PAGE_COLUMN = "mx-auto w-full max-w-[1240px] px-8 max-sm:px-4";
 
 /** A top-level page: the shared column and top padding; `className` adds the bottom padding. */
 export function Page({ children, className }: { children: ReactNode; className?: string }) {
-	return <div className={cx(PAGE_COLUMN, "pt-8", className)}>{children}</div>;
+	return <div className={cn(PAGE_COLUMN, "pt-8", className)}>{children}</div>;
 }
 
 /** The page's title; `badges` (status pills) follow its last word inline, at the cap height. */
 export function PageTitle({ children, badges }: { children: ReactNode; badges?: ReactNode }) {
 	const title = "font-semibold tracking-[-0.02em]";
-	if (!badges) return <h1 className={cx("text-[24px] leading-[1.2] break-words text-balance", title)}>{children}</h1>;
+	if (!badges) return <h1 className={cn("text-[24px] leading-[1.2] break-words text-balance", title)}>{children}</h1>;
 	// No wrap between the title's last word and the badges, so they move to the next line together.
 	return (
 		<div className="text-[24px] leading-[1.2] break-words whitespace-nowrap">
-			<h1 className={cx("inline whitespace-normal", title)}>{children}</h1>
+			<h1 className={cn("inline whitespace-normal", title)}>{children}</h1>
 			<span className="ml-3 inline-flex gap-1.5 align-[4px] text-[12px] leading-5" data-title-badges="">
 				{badges}
 			</span>
@@ -210,13 +189,9 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
 			<Callout tone="red" title="Something went wrong">
 				<div className="text-[13.5px]">{message}</div>
 				{onRetry && (
-					<button
-						type="button"
-						onClick={onRetry}
-						className="mt-2 rounded-sm border border-line-strong bg-raised px-2.5 py-0.5 text-[12.5px] font-medium text-ink hover:bg-hover"
-					>
+					<Button type="button" variant="outline" size="sm" onClick={onRetry} className="mt-2 h-auto px-2.5 py-0.5 text-[12.5px]">
 						Try again
-					</button>
+					</Button>
 				)}
 			</Callout>
 		</div>
@@ -224,8 +199,7 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
 }
 
 /**
- * Recessed segmented switch (`bg-soft` track with an elevated `bg-raised` active segment). Each segment is a toggle
- * button with `aria-pressed`, inside a labelled group.
+ * Recessed segmented switch built on `ui-shadcn/toggle-group`.
  */
 export function Segmented<T extends string>({
 	label,
@@ -243,60 +217,43 @@ export function Segmented<T extends string>({
 	fullWidth?: boolean;
 }) {
 	return (
-		<div
-			role="group"
+		<ToggleGroup<T>
 			aria-label={label}
-			className={cx(
-				fullWidth ? "flex w-full" : "inline-flex",
-				"shrink-0 items-stretch gap-0.5 rounded-[5px] border border-line bg-soft p-0.5",
-				size === "sm" ? "h-7" : "h-8",
-			)}
+			value={[value]}
+			size={size}
+			fullWidth={fullWidth}
+			onValueChange={(next) => {
+				const chosen = next[0];
+				if (chosen !== undefined && chosen !== value) onChange(chosen);
+			}}
 		>
-			{options.map(([key, text]) => {
-				const active = value === key;
-				return (
-					<button
-						key={key}
-						type="button"
-						aria-pressed={active}
-						onClick={() => onChange(key)}
-						className={cx(
-							"inline-flex items-center justify-center rounded-[4px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
-							fullWidth && "min-w-0 flex-1",
-							size === "sm" ? "px-2.5 text-[12.5px]" : "px-3 text-[13px]",
-							active ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
-						)}
-					>
-						{text}
-					</button>
-				);
-			})}
-		</div>
+			{options.map(([key, text]) => (
+				<ToggleGroupItem key={key} value={key} size={size} fullWidth={fullWidth}>
+					{text}
+				</ToggleGroupItem>
+			))}
+		</ToggleGroup>
 	);
 }
 
-const BUTTON_BASE =
-	"inline-flex h-8 items-center gap-1.5 rounded-sm px-3 text-[13px] font-medium whitespace-nowrap transition-colors duration-150 disabled:cursor-default disabled:opacity-50";
-
 /**
- * Tactile desktop controls: accent for primary actions, raised strong-hairline for secondary actions, red-glyph for
- * destructive actions, and quiet hover-only controls. `ui-button*` hooks allow `[data-deck]` to tighten height to 28px.
+ * Button class map derived from `ui-shadcn/button` (`buttonVariants`), for anchors and compact form buttons.
+ * `ui-button` allows `[data-workspace]` to tighten height from 32px to 28px.
  */
 export const BUTTON = {
-	primary: `ui-button ui-button-primary ${BUTTON_BASE} bg-accent text-on-accent hover:bg-accent/90`,
-	secondary: `ui-button ui-button-secondary ${BUTTON_BASE} border border-line-strong bg-raised text-ink hover:bg-hover`,
-	danger: `ui-button ui-button-danger ${BUTTON_BASE} bg-red-glyph text-on-red hover:opacity-90`,
-	quiet: `ui-button ui-button-quiet ${BUTTON_BASE} text-muted hover:bg-hover hover:text-ink`,
+	primary: cn("ui-button", buttonVariants({ variant: "default", size: "md" })),
+	secondary: cn("ui-button", buttonVariants({ variant: "outline", size: "md" })),
+	danger: cn("ui-button", buttonVariants({ variant: "destructive", size: "md" })),
+	quiet: cn("ui-button", buttonVariants({ variant: "ghost", size: "md" })),
 };
 
-/**
- * Modal dialog built on Base UI Dialog (`@base-ui/react/dialog`): traps focus inside, portals into `PortalContainer`,
- * frames a raised 8px sheet in `border-line-strong` with `--shadow-float`, and cancels on Escape or backdrop press
- * unless `locked`.
- */
 const DIALOG_FOCUSABLE =
 	'button:not(:disabled), [href], input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
+/**
+ * Modal dialog built on `ui-shadcn/dialog`: traps focus inside, portals into `PortalContainer`, and cancels on Escape
+ * or backdrop press unless `locked`.
+ */
 export function Dialog({
 	title,
 	children,
@@ -316,7 +273,6 @@ export function Dialog({
 	initialFocus?: RefObject<HTMLElement | null>;
 }) {
 	const titleId = useId();
-	const container = usePortalContainer();
 	const popupRef = useRef<HTMLDivElement | null>(null);
 	const cancel = useRef(onCancel);
 	cancel.current = locked ? () => {} : onCancel;
@@ -351,7 +307,7 @@ export function Dialog({
 	}, []);
 
 	return (
-		<DialogPrimitive.Root
+		<ShadcnDialog
 			open
 			modal
 			disablePointerDismissal={locked}
@@ -359,39 +315,26 @@ export function Dialog({
 				if (!open && !locked) cancel.current();
 			}}
 		>
-			<DialogPrimitive.Portal container={container}>
-				<DialogPrimitive.Backdrop data-slot="dialog-overlay" className="fixed inset-0 isolate z-50 bg-black/30 dark:bg-black/50" />
-				<div
-					className="fixed inset-0 z-50 flex items-center justify-center px-6"
-					onClick={(event) => {
-						if (event.target === event.currentTarget && !locked) cancel.current();
-					}}
-				>
-					<DialogPrimitive.Popup
-						ref={setPopup}
-						data-slot="dialog-content"
-						role="dialog"
-						aria-modal="true"
-						aria-labelledby={titleId}
-						data-dialog={label}
-						initialFocus={() => resolveInitialFocus() ?? true}
-						onClick={(event) => event.stopPropagation()}
-						className="w-full max-w-[440px] rounded-lg border border-line-strong bg-raised px-5 py-4 text-ink shadow-float outline-none"
-					>
-						<DialogPrimitive.Title id={titleId} className="text-[15px] font-semibold break-words">
-							{title}
-						</DialogPrimitive.Title>
-						{children}
-					</DialogPrimitive.Popup>
-				</div>
-			</DialogPrimitive.Portal>
-		</DialogPrimitive.Root>
+			<DialogContent
+				ref={setPopup}
+				role="dialog"
+				aria-labelledby={titleId}
+				data-dialog={label}
+				initialFocus={() => resolveInitialFocus() ?? true}
+				onBackdropClick={() => {
+					if (!locked) cancel.current();
+				}}
+			>
+				<DialogTitle id={titleId}>{title}</DialogTitle>
+				{children}
+			</DialogContent>
+		</ShadcnDialog>
 	);
 }
 
 /**
- * Modal confirmation dialog: Cancel receives initial focus; `busy` disables confirmation; `locked` also disables
- * Cancel, Escape, and dismissal while the confirmed action runs.
+ * Modal confirmation dialog built on `Dialog` and `ui-shadcn/button`: Cancel receives initial focus; `busy` disables
+ * confirmation; `locked` also disables Cancel, Escape, and dismissal while the confirmed action runs.
  */
 export function ConfirmDialog({
 	title,
@@ -419,14 +362,14 @@ export function ConfirmDialog({
 	return (
 		<Dialog title={title} onCancel={onCancel} locked={locked} label={label} initialFocus={cancelRef}>
 			<div className="mt-2 text-[13.5px] text-muted">{children}</div>
-			<div className="mt-5 flex justify-end gap-2">
-				<button ref={cancelRef} type="button" onClick={onCancel} disabled={locked} className={BUTTON.secondary}>
+			<DialogFooter>
+				<Button ref={cancelRef} type="button" variant="outline" size="md" onClick={onCancel} disabled={locked} className="ui-button">
 					Cancel
-				</button>
-				<button type="button" onClick={onConfirm} disabled={busy || locked} className={BUTTON.danger}>
+				</Button>
+				<Button type="button" variant="destructive" size="md" onClick={onConfirm} disabled={busy || locked} className="ui-button">
 					{confirmLabel}
-				</button>
-			</div>
+				</Button>
+			</DialogFooter>
 		</Dialog>
 	);
 }

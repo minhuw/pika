@@ -23,8 +23,8 @@ import { BUTTON, cx } from "../../components/ui";
 import { copyText } from "../../lib/clipboard";
 import type { Theme } from "../../lib/theme";
 import { agentLabel, paneLabel, type AgentThreadState } from "../client";
-import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../deck/Menu";
-import { tip } from "../deck/Tooltips";
+import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
+import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
 import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentUIResponse, type TerminalInfo } from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
@@ -217,7 +217,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 					<SplitNode node={ws.root} path={[]} view={props} groupElements={groupElements} onMenu={openMenu} style={{ flex: "1 1 0%" }} />
 					{target && (
 						<div
-							className={cx("pointer-events-none absolute z-20", target.zone === "strip" ? "bg-dk-accent" : "border-2 border-dk-accent bg-dk-accent-soft")}
+							className={cx("pointer-events-none absolute z-20", target.zone === "strip" ? "bg-accent" : "border-2 border-accent bg-accent-soft")}
 							style={{ left: target.preview.left, top: target.preview.top, width: target.preview.width, height: target.preview.height }}
 							data-tab-drop={`${target.groupId}:${target.zone}`}
 						/>
@@ -343,7 +343,7 @@ function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: n
 			onDoubleClick={() => onCommit(0.5)}
 			onKeyDown={key}
 			className={cx(
-				"relative shrink-0 touch-none bg-line outline-none hover:bg-dk-line-strong focus-visible:bg-dk-accent",
+				"relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-accent",
 				row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize",
 			)}
 			data-group-divider=""
@@ -492,7 +492,7 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 	return (
 		<div
 			ref={strip}
-			className={cx("flex shrink-0 items-stretch border-b border-line bg-sidebar", focused && "shadow-[inset_0_2px_0_var(--dk-accent)]")}
+			className={cx("flex shrink-0 items-stretch border-b border-line bg-sidebar", focused && "shadow-[inset_0_2px_0_var(--color-accent)]")}
 			style={{ height: TAB_STRIP_HEIGHT }}
 			data-tab-strip={group.id}
 		>
@@ -585,7 +585,7 @@ function TabItem({
 			ref={setNodeRef}
 			className={cx(
 				"group relative flex max-w-[220px] shrink-0 items-center border-r border-line text-[12.5px]",
-				active ? "bg-page font-medium text-ink shadow-[inset_0_-2px_0_var(--dk-accent)]" : "text-muted hover:bg-hover",
+				active ? "bg-page font-medium text-ink shadow-[inset_0_-2px_0_var(--color-accent)]" : "text-muted hover:bg-hover",
 				isDragging && "opacity-40",
 			)}
 			onKeyDown={(event) => onKeyDown(event, tab.id)}
@@ -607,7 +607,7 @@ function TabItem({
 				role="tab"
 				aria-selected={active}
 				tabIndex={active ? 0 : -1}
-				className="flex h-full min-w-0 items-center gap-1.5 pr-1 pl-2.5 outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--dk-accent)]"
+				className="flex h-full min-w-0 items-center gap-1.5 pr-1 pl-2.5 outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)]"
 				{...tip(title)}
 				onClick={() => actions.activate(tab.id)}
 				onDoubleClick={() => preview && actions.promote(tab.id)}
@@ -678,7 +678,7 @@ const withShortcut = (action: ActionId): { shortcut?: string } => {
 };
 
 /**
- * A tab's context menu entries (Deck's shared menu): for a terminal tab first its terminal's actions (Find, Upload
+ * A tab's context menu entries (Workspace's shared menu): for a terminal tab first its terminal's actions (Find, Upload
  * Files, Fit Here while another window owns the size, Split Terminal Right and Down); then the splits, Pin, Copy Path for a file, Close, Close Others; last, for a
  * terminal, Kill Terminal (Remove Terminal once it exited). A group's only tab has no splits to move into, and a tab
  * with no unpinned neighbours no others to close: both are left out rather than shown disabled.

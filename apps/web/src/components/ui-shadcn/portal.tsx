@@ -1,8 +1,8 @@
 import { createContext, useContext } from "react";
 
 /**
- * Where the primitives' popups (menus, tooltips, dialogs, toasts) portal to. Deck sets its root element, so a popup
- * sits inside `[data-deck]` and takes Deck's tokens; without a provider they go to `<body>`, Base UI's default.
+ * Where the primitives' popups (menus, tooltips, dialogs, toasts) portal to. Workspace sets its root element, so a
+ * popup sits inside `[data-workspace]` and inherits its density overrides; without a provider they go to `<body>`.
  */
 export const PortalContainer = createContext<HTMLElement | null>(null);
 

@@ -228,7 +228,7 @@ vi.mock("../src/nodes/monaco/setup", () => ({
 
 import CodeEditor, { pruneModels } from "../src/nodes/CodeEditor";
 import { EditorTabBody, pruneCodeEditorModels } from "../src/nodes/FilePanel";
-import { DeckPage, hasDirtyEditorTab, NodesClientFactory } from "../src/pages/Deck";
+import { WorkspacePage, hasDirtyEditorTab, NodesClientFactory } from "../src/pages/Workspace";
 
 beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
@@ -524,8 +524,8 @@ function deckFetch(): typeof fetch {
 		const url = new URL(String(input), "http://pika.test");
 		const body = init?.body ? (JSON.parse(String(init.body)) as unknown) : undefined;
 		if (url.pathname === "/api/health") return json({ ok: true, version: "0.9.0", basePath: "/", features: ["nodes"] });
-		if (url.pathname === "/api/v1/deck/project-keys") return json({ keys: (body as { items: Parameters<typeof fakeKey>[0][] }).items.map(fakeKey) });
-		if (url.pathname === "/api/v1/deck/projects") return json({ projects: [] });
+		if (url.pathname === "/api/v1/workspace/project-keys") return json({ keys: (body as { items: Parameters<typeof fakeKey>[0][] }).items.map(fakeKey) });
+		if (url.pathname === "/api/v1/workspace/projects") return json({ projects: [] });
 		return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
 	}) as typeof fetch;
 }
@@ -661,11 +661,11 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		const view = renderWithApi(
 			<NodesClientFactory.Provider value={factory}>
 				<Routes>
-					<Route path="/deck/:node?/:terminal?" element={<DeckPage />} />
+					<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
 				</Routes>
 			</NodesClientFactory.Provider>,
 			deckFetch(),
-			"/deck/node-1",
+			"/workspace/node-1",
 		);
 
 		await waitFor(() => {

@@ -225,7 +225,7 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		fireEvent.change(screen.getByLabelText("Server URL"), { target: { value: "https://noauth.example.com" } });
 		fireEvent.click(screen.getByRole("button", { name: "Sign in with browser" }));
 
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/deck"), firstRender);
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace"), firstRender);
 		expect(noAuthSetUrl).toHaveBeenCalledWith("https://noauth.example.com");
 		expect(noAuth.startPairingSpy).not.toHaveBeenCalled();
 		view1.unmount();
@@ -245,11 +245,11 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		fireEvent.click(screen.getByRole("button", { name: "Sign in with browser" }));
 
 		await waitFor(() => expect(withAuth.startPairingSpy).toHaveBeenCalledWith("https://auth.example.com"));
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/deck"), firstRender);
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace"), firstRender);
 		expect(authSetUrl).toHaveBeenCalledWith("https://auth.example.com");
 	});
 
-	it("redirects / -> /deck in Electron, supports darwin hiddenInset drag bar, toggles Dashboard ⇄ Deck, and routes /deck/active & /deck/chatrooms", async () => {
+	it("redirects / -> /deck in Electron, supports darwin hiddenInset drag bar, toggles Dashboard ⇄ Deck, and routes /workspace/active & /workspace/chatrooms", async () => {
 		const initial: DesktopConfig = { origin: "https://pika.example.com", basePath: "/", paired: true };
 		const { bridge, signOutSpy } = makeBridge(initial);
 		window.electronAPI = bridge;
@@ -258,10 +258,10 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		server.state.authenticated = true;
 		render(<DesktopHarness initialPath="/" fetchImpl={server.fetch} bridge={bridge} initialConfig={initial} />);
 
-		// Default route `/` lands in Deck mode in Electron.
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/deck"), firstRender);
+		// Default route `/` lands in Workspace mode in Electron.
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace"), firstRender);
 		const deckBar = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-deck-bar]");
+			const el = document.querySelector<HTMLElement>("[data-workspace-bar]");
 			if (!el) throw new Error("no deck bar");
 			return el;
 		}, firstRender);
@@ -270,12 +270,12 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 
 		// Switch between Workspace, Active sessions, and Chatrooms inside Deck mode.
 		fireEvent.click(screen.getByRole("button", { name: /Active/ }));
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/deck/active"));
-		expect(document.querySelector("[data-deck-subview='active']")).not.toBeNull();
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/active"));
+		expect(document.querySelector("[data-workspace-subview='active']")).not.toBeNull();
 
 		fireEvent.click(screen.getByRole("button", { name: "Chatrooms" }));
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/deck/chatrooms"));
-		expect(document.querySelector("[data-deck-subview='chatrooms']")).not.toBeNull();
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/chatrooms"));
+		expect(document.querySelector("[data-workspace-subview='chatrooms']")).not.toBeNull();
 
 		// Toggle Deck -> Dashboard via PikaLogo button (`data-workspace-toggle`).
 		fireEvent.click(deckBar.querySelector("[data-workspace-toggle]")!);
@@ -284,9 +284,9 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		expect(signBand.className).toContain("pl-[76px]");
 		expect(signBand.hasAttribute("data-electron-drag")).toBe(true);
 
-		// Toggle Dashboard -> Deck via ⌘⇧D shortcut, returning to last visited Deck route (`/deck/chatrooms`).
+		// Toggle Dashboard -> Deck via ⌘⇧D shortcut, returning to last visited Deck route (`/workspace/chatrooms`).
 		fireEvent.keyDown(window, { key: "D", code: "KeyD", metaKey: true, shiftKey: true });
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/deck/chatrooms"));
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/chatrooms"));
 
 		// Sign out in Electron delegates to bridge.signOut().
 		fireEvent.click(document.querySelector("[data-sign-out]")!);
@@ -315,8 +315,8 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		window.electronAPI = bridge;
 		const server = createFakeServer({ features: ["nodes", "relay"] });
 
-		render(<DesktopHarness initialPath="/deck" fetchImpl={server.fetch} bridge={bridge} initialConfig={initial} />);
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/deck"));
+		render(<DesktopHarness initialPath="/workspace" fetchImpl={server.fetch} bridge={bridge} initialConfig={initial} />);
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace"));
 
 		act(() => emitToggle());
 		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/sessions"));
@@ -364,7 +364,7 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 				fireEvent.change(screen.getByLabelText("Server URL"), { target: { value: "https://hub.example.com/u/alice" } });
 				fireEvent.click(screen.getByRole("button", { name: "Sign in with browser" }));
 
-				await waitFor(() => expect(document.querySelector("[data-deck-bar]")).not.toBeNull(), firstRender);
+				await waitFor(() => expect(document.querySelector("[data-workspace-bar]")).not.toBeNull(), firstRender);
 				expect(document.querySelector('meta[name="pika-api-base"]')?.getAttribute("content")).toBe("https://hub.example.com/u/alice");
 				expect(classifyImageSrc("https://hub.example.com/u/alice/api/v1/img.png")).toEqual({
 					kind: "allowed",
@@ -389,7 +389,7 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		}
 	});
 
-	it("blocks ⌘⇧D behind [aria-modal='true'] and on /docs, disables canSwitch on /public, routes /deck/active rooms to /deck/chatrooms, and re-ensures NodesClient on configKey change", async () => {
+	it("blocks ⌘⇧D behind [aria-modal='true'] and on /docs, disables canSwitch on /public, routes /workspace/active rooms to /workspace/chatrooms, and re-ensures NodesClient on configKey change", async () => {
 		const initial: DesktopConfig = { origin: "https://pika.example.com", basePath: "/", paired: true };
 		const { bridge, emitConfig } = makeBridge(initial);
 		window.electronAPI = bridge;
@@ -443,22 +443,22 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		expect(screen.getByTestId("loc").textContent).toBe("/public");
 		pubView.unmount();
 
-		// 3. Inside /deck/active, EventItem room links point to /deck/chatrooms/general, and [aria-modal="true"] blocks ⌘⇧D.
+		// 3. Inside /workspace/active, EventItem room links point to /workspace/chatrooms/general, and [aria-modal="true"] blocks ⌘⇧D.
 		window.electronAPI = bridge;
-		const activeView = render(<DesktopHarness initialPath="/deck/active" fetchImpl={server.fetch} bridge={bridge} initialConfig={initial} />);
+		const activeView = render(<DesktopHarness initialPath="/workspace/active" fetchImpl={server.fetch} bridge={bridge} initialConfig={initial} />);
 		const roomLink = await waitFor(() => {
 			const el = document.querySelector<HTMLAnchorElement>("[data-relay-event='ev-room'] a[data-target]");
 			if (!el) throw new Error("room link not rendered yet");
 			return el;
 		}, firstRender);
-		expect(roomLink.getAttribute("href")).toBe("/deck/chatrooms/general");
+		expect(roomLink.getAttribute("href")).toBe("/workspace/chatrooms/general");
 
 		const modal = document.createElement("div");
 		modal.setAttribute("aria-modal", "true");
 		document.body.appendChild(modal);
 		try {
 			fireEvent.keyDown(window, { key: "D", code: "KeyD", metaKey: true, shiftKey: true });
-			expect(screen.getByTestId("loc").textContent).toBe("/deck/active");
+			expect(screen.getByTestId("loc").textContent).toBe("/workspace/active");
 		} finally {
 			modal.remove();
 		}
@@ -502,7 +502,7 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 						<button type="button" onClick={() => setCfg({ origin: "https://other.example.com", basePath: "/u/bob", paired: true })}>
 							Switch Origin
 						</button>
-						<MemoryRouter initialEntries={["/deck"]}>
+						<MemoryRouter initialEntries={["/workspace"]}>
 							<AppRoutes />
 						</MemoryRouter>
 					</NodesClientFactory.Provider>
@@ -547,7 +547,7 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 			fireEvent.change(screen.getByLabelText("Server URL"), { target: { value: "https://noauth-race.example.com" } });
 			fireEvent.click(screen.getByRole("button", { name: "Sign in with browser" }));
 
-			await waitFor(() => expect(document.querySelector("[data-deck-bar]")).not.toBeNull(), firstRender);
+			await waitFor(() => expect(document.querySelector("[data-workspace-bar]")).not.toBeNull(), firstRender);
 			expect(raceA.startPairingSpy).not.toHaveBeenCalled();
 			viewA.unmount();
 			window.history.replaceState(null, "", "/");
@@ -574,7 +574,7 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 			fireEvent.click(screen.getByRole("button", { name: "Sign in with browser" }));
 
 			await waitFor(() => expect(raceB.startPairingSpy).toHaveBeenCalledWith("https://auth-race.example.com"));
-			await waitFor(() => expect(document.querySelector("[data-deck-bar]")).not.toBeNull(), firstRender);
+			await waitFor(() => expect(document.querySelector("[data-workspace-bar]")).not.toBeNull(), firstRender);
 			viewB.unmount();
 		} finally {
 			vi.stubGlobal("fetch", origFetch);
@@ -641,14 +641,14 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 			act(() => {
 				emitConfig({ origin: "https://already-paired.example.com", basePath: "/", paired: true });
 			});
-			await waitFor(() => expect(document.querySelector("[data-deck-bar]")).not.toBeNull(), firstRender);
+			await waitFor(() => expect(document.querySelector("[data-workspace-bar]")).not.toBeNull(), firstRender);
 
 			await act(async () => {
 				resolveSetUrl({ ok: true, config: { origin: "https://slow-auth.example.com", basePath: "/", paired: false } });
 				await Promise.resolve();
 			});
 
-			expect(document.querySelector("[data-deck-bar]")).not.toBeNull();
+			expect(document.querySelector("[data-workspace-bar]")).not.toBeNull();
 			expect(startPairingSpy).not.toHaveBeenCalled();
 		} finally {
 			vi.stubGlobal("fetch", origFetch);

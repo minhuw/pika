@@ -1,7 +1,7 @@
 /**
- * Deck's frame, in place of the site's band: a 40 px app bar (the app menu with pika's other sections, quick open in
- * the middle, the layout toggles and the theme on the right) and a 24 px status bar (the socket, the nodes, what the
- * agents need, notifications, the server's build).
+ * Workspace's frame, in place of the site's masthead band: a 40 px app bar (the app menu with pika's other sections,
+ * quick open in the middle, the layout toggles and the theme on the right) and a 24 px status bar (the socket, the
+ * nodes, what the agents need, notifications, the server's build).
  */
 
 import type { ReactNode } from "react";
@@ -17,21 +17,21 @@ import { actionShortcut } from "../keys";
 import type { Renderer } from "../renderer";
 import { menuBelow, useMenu, type MenuEntry } from "./Menu";
 import { tip } from "./Tooltips";
-import { DECK } from "./tokens";
+import { WORKSPACE } from "./tokens";
 
 /** A 28 px icon button of the bars: the arrow cursor, a quiet hover, its name in a tooltip. */
 export const BAR_BUTTON =
-	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[4px] px-1.5 text-dk-ink-2 hover:bg-dk-hover hover:text-dk-ink disabled:opacity-45 disabled:hover:bg-transparent aria-pressed:text-dk-ink";
+	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[4px] px-1.5 text-muted hover:bg-hover hover:text-ink disabled:opacity-45 disabled:hover:bg-transparent aria-pressed:text-ink";
 
-export type DeckSubView = "workspace" | "active" | "chatrooms";
+export type WorkspaceSubView = "workspace" | "active" | "chatrooms";
 
 export interface AppBarProps {
 	theme: Theme;
 	onTheme: () => void;
 	onHelp: () => void;
-	/** Current Deck sub-view when switching between Workspace, Active sessions, and Chatrooms. */
-	view?: DeckSubView;
-	onView?: (view: DeckSubView) => void;
+	/** Current Workspace sub-view when switching between Workspace, Active sessions, and Chatrooms. */
+	view?: WorkspaceSubView;
+	onView?: (view: WorkspaceSubView) => void;
 	onlineSessions?: number;
 	/** Undefined until a node is ready: there is nothing to open yet. */
 	onQuickOpen?: () => void;
@@ -52,7 +52,7 @@ const SECTIONS: readonly { to: string; label: string; icon: IconName; relay?: bo
 	{ to: "/search", label: "Search", icon: "search" },
 ];
 
-export function DeckAppBar({ theme, onTheme, onHelp, view = "workspace", onView, onlineSessions = 0, onQuickOpen, rail, files }: AppBarProps) {
+export function WorkspaceAppBar({ theme, onTheme, onHelp, view = "workspace", onView, onlineSessions = 0, onQuickOpen, rail, files }: AppBarProps) {
 	const navigate = useNavigate();
 	const desktop = useDesktop();
 	const workspace = useWorkspaceMode();
@@ -80,23 +80,23 @@ export function DeckAppBar({ theme, onTheme, onHelp, view = "workspace", onView,
 		open({ ...menuBelow(button), items, label: "pika", attrs: { "data-app-menu": "" } });
 	};
 
-	const switchView = (next: DeckSubView) => {
+	const switchView = (next: WorkspaceSubView) => {
 		if (onView) onView(next);
-		else navigate(next === "workspace" ? "/deck" : next === "active" ? "/deck/active" : "/deck/chatrooms");
+		else navigate(next === "workspace" ? "/workspace" : next === "active" ? "/workspace/active" : "/workspace/chatrooms");
 	};
 
 	return (
 		<header
 			className={cx(
-				"flex h-10 shrink-0 items-center gap-1 border-b border-dk-line bg-dk-chrome pr-2",
+				"flex h-10 shrink-0 items-center gap-1 border-b border-line bg-sidebar pr-2",
 				darwinDesktop ? "pl-[76px]" : "pl-1.5",
 			)}
-			data-deck-bar=""
+			data-workspace-bar=""
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 		>
 			<button
 				type="button"
-				className={cx(BAR_BUTTON, "px-1.5 text-dk-ink")}
+				className={cx(BAR_BUTTON, "px-1.5 text-ink")}
 				onClick={workspace.toggleWorkspace}
 				aria-label="Switch to Dashboard"
 				{...tip("Switch to Dashboard (⌘⇧D)")}
@@ -106,26 +106,26 @@ export function DeckAppBar({ theme, onTheme, onHelp, view = "workspace", onView,
 			</button>
 			<button
 				type="button"
-				className={cx(BAR_BUTTON, "gap-1.5 px-2 text-dk-ink")}
+				className={cx(BAR_BUTTON, "gap-1.5 px-2 text-ink")}
 				aria-haspopup="menu"
 				aria-expanded={openFor === "pika"}
 				onClick={(event) => (openFor === "pika" ? close() : appMenu(event.currentTarget))}
 				{...tip("pika's other sections")}
 				data-app-menu-open=""
 			>
-				<span className="text-[13px] font-semibold">{DECK}</span>
-				<svg width="9" height="9" viewBox="0 0 10 10" className="text-dk-ink-3" aria-hidden="true">
+				<span className="text-[13px] font-semibold">{WORKSPACE}</span>
+				<svg width="9" height="9" viewBox="0 0 10 10" className="text-subtle" aria-hidden="true">
 					<path d="M2.5 3.75 5 6.25l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
 				</svg>
 			</button>
 			{(relay || view !== "workspace") && (
-				<nav className="ml-1 flex h-7 items-center gap-0.5 rounded-[4px] border border-dk-line bg-dk-ground p-0.5 text-[12px]" aria-label="Deck views" data-deck-views="">
+				<nav className="ml-1 flex h-7 items-center gap-0.5 rounded-[4px] border border-line bg-page p-0.5 text-[12px]" aria-label="Workspace views" data-workspace-views="">
 					<button
 						type="button"
 						aria-pressed={view === "workspace"}
 						onClick={() => switchView("workspace")}
-						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "workspace" ? "bg-dk-accent-soft font-medium text-dk-ink" : "text-dk-ink-2 hover:text-dk-ink")}
-						data-deck-view="workspace"
+						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "workspace" ? "bg-accent-soft font-medium text-ink" : "text-muted hover:text-ink")}
+						data-workspace-view="workspace"
 					>
 						<Icon name="terminal" size={12} />
 						<span className="max-lg:sr-only">Workspace</span>
@@ -134,19 +134,19 @@ export function DeckAppBar({ theme, onTheme, onHelp, view = "workspace", onView,
 						type="button"
 						aria-pressed={view === "active"}
 						onClick={() => switchView("active")}
-						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "active" ? "bg-dk-accent-soft font-medium text-dk-ink" : "text-dk-ink-2 hover:text-dk-ink")}
-						data-deck-view="active"
+						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "active" ? "bg-accent-soft font-medium text-ink" : "text-muted hover:text-ink")}
+						data-workspace-view="active"
 					>
 						<Icon name="pulse" size={12} />
 						<span className="max-lg:sr-only">Active</span>
-						{onlineSessions > 0 && <span className="rounded-full bg-dk-accent-soft px-1 text-[10.5px] font-semibold text-dk-accent tabular-nums">{onlineSessions}</span>}
+						{onlineSessions > 0 && <span className="rounded-full bg-accent-soft px-1 text-[10.5px] font-semibold text-accent tabular-nums">{onlineSessions}</span>}
 					</button>
 					<button
 						type="button"
 						aria-pressed={view === "chatrooms"}
 						onClick={() => switchView("chatrooms")}
-						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "chatrooms" ? "bg-dk-accent-soft font-medium text-dk-ink" : "text-dk-ink-2 hover:text-dk-ink")}
-						data-deck-view="chatrooms"
+						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "chatrooms" ? "bg-accent-soft font-medium text-ink" : "text-muted hover:text-ink")}
+						data-workspace-view="chatrooms"
 					>
 						<Icon name="message" size={12} />
 						<span className="max-lg:sr-only">Chatrooms</span>
@@ -157,7 +157,7 @@ export function DeckAppBar({ theme, onTheme, onHelp, view = "workspace", onView,
 				{view === "workspace" && (
 					<button
 						type="button"
-						className="flex h-7 w-full max-w-[440px] min-w-0 items-center gap-2 rounded-[5px] border border-dk-line bg-dk-ground px-2.5 text-[12.5px] text-dk-ink-3 hover:border-dk-line-strong hover:text-dk-ink-2 disabled:opacity-60 disabled:hover:border-dk-line"
+						className="flex h-7 w-full max-w-[440px] min-w-0 items-center gap-2 rounded-[5px] border border-line bg-page px-2.5 text-[12.5px] text-subtle hover:border-line-strong hover:text-muted disabled:opacity-60 disabled:hover:border-line"
 						disabled={!onQuickOpen}
 						onClick={onQuickOpen}
 						{...tip(onQuickOpen ? "Open a file by name" : "Open a file once a node is connected", "quickOpen")}
@@ -165,7 +165,7 @@ export function DeckAppBar({ theme, onTheme, onHelp, view = "workspace", onView,
 					>
 						<Icon name="search" size={13} className="shrink-0" />
 						<span className="min-w-0 flex-1 truncate text-left">Go to file…</span>
-						{quickKeys && <kbd className="shrink-0 font-sans text-[11.5px] tracking-[0.04em] text-dk-ink-3">{quickKeys}</kbd>}
+						{quickKeys && <kbd className="shrink-0 font-sans text-[11.5px] tracking-[0.04em] text-subtle">{quickKeys}</kbd>}
 					</button>
 				)}
 			</div>
@@ -180,7 +180,7 @@ export function DeckAppBar({ theme, onTheme, onHelp, view = "workspace", onView,
 					<PanelGlyph side="right" filled={files.open} />
 				</button>
 			)}
-			<span className="mx-1 h-4 w-px shrink-0 bg-dk-line" aria-hidden="true" />
+			<span className="mx-1 h-4 w-px shrink-0 bg-line" aria-hidden="true" />
 			<button type="button" className={cx(BAR_BUTTON, "text-[13px] font-medium")} aria-label="Keyboard shortcuts" onClick={onHelp} {...tip("Keyboard shortcuts", "help")} data-keys-open="">
 				?
 			</button>
@@ -244,19 +244,19 @@ const DOM_RENDERER: Partial<Record<Renderer, string>> = {
 };
 
 /** The status bar: the socket and nodes on the left, what the agents need, then notifications, the renderer and the build. */
-export function DeckStatusBar({ socket, online, nodes, needs, failed = 0, working, onNotify, renderer }: StatusBarProps) {
+export function WorkspaceStatusBar({ socket, online, nodes, needs, failed = 0, working, onNotify, renderer }: StatusBarProps) {
 	const health = useHealth();
 	const version = health.data?.version;
 	const connected = socket === "open";
 	return (
-		<footer className="flex h-6 shrink-0 items-center gap-4 border-t border-dk-line bg-dk-chrome px-3 text-[11.5px] text-dk-ink-2 tabular-nums" data-deck-status="">
+		<footer className="flex h-6 shrink-0 items-center gap-4 border-t border-line bg-sidebar px-3 text-[11.5px] text-muted tabular-nums" data-workspace-status="">
 			<span className="flex items-center gap-1.5" role="status" data-socket-status={socket}>
-				<span className={cx("size-[7px] rounded-full", connected ? "bg-dk-ink-2" : "border-[1.5px] border-dashed border-dk-ink-3")} aria-hidden="true" />
+				<span className={cx("size-[7px] rounded-full", connected ? "bg-muted" : "border-[1.5px] border-dashed border-subtle")} aria-hidden="true" />
 				{connected ? "Connected" : socket === "closed" ? "Reconnecting…" : "Connecting…"}
 			</span>
 			{connected && nodes > 0 && <span data-status-nodes="">{online === nodes ? `${nodes} ${nodes === 1 ? "node" : "nodes"} online` : `${online} of ${nodes} nodes online`}</span>}
-			{needs > 0 && <span className="font-medium text-dk-needs-ink" data-status-needs="">{needs === 1 ? "1 needs you" : `${needs} need you`}</span>}
-			{failed > 0 && <span className="font-medium text-dk-failed-ink" data-status-failed="">{failed} failed</span>}
+			{needs > 0 && <span className="font-medium text-yellow" data-status-needs="">{needs === 1 ? "1 needs you" : `${needs} need you`}</span>}
+			{failed > 0 && <span className="font-medium text-red" data-status-failed="">{failed} failed</span>}
 			{working > 0 && <span data-status-working="">{working} working</span>}
 			<span className="ml-auto flex items-center gap-4">
 				{renderer && DOM_RENDERER[renderer] && (
@@ -266,12 +266,12 @@ export function DeckStatusBar({ socket, online, nodes, needs, failed = 0, workin
 					</span>
 				)}
 				{onNotify && (
-					<button type="button" className="h-5 rounded-[3px] px-1 hover:bg-dk-hover hover:text-dk-ink" onClick={onNotify} {...tip("Notify me when an agent waits or finishes")} data-notify-enable="">
+					<button type="button" className="h-5 rounded-[3px] px-1 hover:bg-hover hover:text-ink" onClick={onNotify} {...tip("Notify me when an agent waits or finishes")} data-notify-enable="">
 						Turn on notifications
 					</button>
 				)}
 				{version && (
-					<span className="text-dk-ink-3" data-selectable="" {...tip(health.data?.revision ? `Built from commit ${health.data.revision}` : `pika ${version}`)} data-server-version="">
+					<span className="text-subtle" data-selectable="" {...tip(health.data?.revision ? `Built from commit ${health.data.revision}` : `pika ${version}`)} data-server-version="">
 						pika {version}
 					</span>
 				)}

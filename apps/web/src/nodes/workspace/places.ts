@@ -3,9 +3,9 @@
  * the server's project key, each checkout's worktrees, and the *place* of each terminal and workspace, which is one
  * worktree of one checkout (`placeKey`) or the node's "Other".
  */
-import type { DeckKeyItem, DeckProjectRow } from "../../lib/api";
+import type { WorkspaceKeyItem, WorkspaceProjectRow } from "../../lib/api";
 import { sanitize, type Checkout, type TerminalInfo, type Worktree } from "../contract";
-import { keyItemOf } from "../deck-projects";
+import { keyItemOf } from "../workspace-projects";
 import { baseName } from "../files";
 import { OTHER } from "./store";
 
@@ -124,8 +124,8 @@ export function worktreeCards(checkout: Checkout): RailWorktree[] {
 
 export interface GroupOptions {
 	/** The server's key for an item: a key, null for none, undefined while it is not known. */
-	keyOf: (item: DeckKeyItem) => string | null | undefined;
-	rows: ReadonlyMap<string, DeckProjectRow>;
+	keyOf: (item: WorkspaceKeyItem) => string | null | undefined;
+	rows: ReadonlyMap<string, WorkspaceProjectRow>;
 }
 
 /**

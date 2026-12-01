@@ -24,7 +24,7 @@ export function InlineRename({ initial, label, onCommit, onCancel, className }: 
 	return (
 		<input
 			ref={field}
-			className={cn("h-6 min-w-0 flex-1 rounded-[2px] border border-dk-accent bg-dk-ground px-1 text-[13px] text-dk-ink outline-none", className)}
+			className={cn("h-6 min-w-0 flex-1 rounded-[2px] border border-accent bg-page px-1 text-[13px] text-ink outline-none", className)}
 			value={value}
 			aria-label={label}
 			maxLength={120}

@@ -1,9 +1,9 @@
 /**
- * Deck's dialogs and small surfaces, on shadcn/ui's primitives (`components/ui-shadcn`): Add Repository (a path on the
+ * Workspace's dialogs and small surfaces, on shadcn/ui's primitives (`components/ui-shadcn`): Add Repository (a path on the
  * node, completed from its folders), New Worktree (Orca's flow: a branch, a base, the folder it lands in, and pi
  * started in it), Remove Worktree (git's refusals shown in place), a checkout's worktree settings, the confirmations
  * (kill, close unsaved, forget a key), and the undo notice that follows a removal (T3 Code's: the change is made at
- * once, and Undo puts it back for five seconds). None is open on Deck's first paint, so Deck loads them on demand
+ * once, and Undo puts it back for five seconds). None is open on Workspace's first paint, so Deck loads them on demand
  * (`OnDemand.tsx`); the inline rename field the rail draws is `InlineRename.tsx`.
  */
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -131,7 +131,7 @@ export function AddCheckoutDialog({
 			<DialogContent data-dialog="add-checkout">
 				<DialogTitle>Add a repository on {nodeName}</DialogTitle>
 				<DialogDescription>A repository (or any folder) on the node, shown to every browser. Nothing on disk changes.</DialogDescription>
-				<label className="mt-3 block text-[12px] font-medium text-dk-ink-2" htmlFor={`${id}-path`}>
+				<label className="mt-3 block text-[12px] font-medium text-muted" htmlFor={`${id}-path`}>
 					Folder
 				</label>
 				<Autocomplete
@@ -167,7 +167,7 @@ export function AddCheckoutDialog({
 					</AutocompleteList>
 				</Autocomplete>
 				{error && (
-					<p className="mt-2 text-[13px] text-dk-failed-ink" role="alert" data-dialog-error="">
+					<p className="mt-2 text-[13px] text-red" role="alert" data-dialog-error="">
 						{error}
 					</p>
 				)}
@@ -191,7 +191,7 @@ export interface WorktreeRequest {
 	startAgent: boolean;
 }
 
-const LABEL = "mt-3 block text-[12px] font-medium text-dk-ink-2";
+const LABEL = "mt-3 block text-[12px] font-medium text-muted";
 
 /**
  * New Worktree, as Orca makes one: a new branch named as typed, from a base (the checkout's setting, else `HEAD`),
@@ -271,17 +271,17 @@ export function NewWorktreeDialog({
 				</label>
 				<Input id={`${id}-base`} className="mt-1" value={base} placeholder="HEAD" spellCheck={false} autoComplete="off" onValueChange={setBase} onKeyDown={enter} data-worktree-base="" />
 				<dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12.5px]" data-worktree-preview="">
-					<dt className="text-dk-ink-3">Branch</dt>
-					<dd className="truncate font-mono text-dk-ink" data-worktree-branch-preview="">
+					<dt className="text-subtle">Branch</dt>
+					<dd className="truncate font-mono text-ink" data-worktree-branch-preview="">
 						{typed || "—"}
 					</dd>
-					<dt className="text-dk-ink-3">Folder</dt>
-					<dd className="truncate font-mono text-dk-ink" title={path} data-worktree-path-preview="">
+					<dt className="text-subtle">Folder</dt>
+					<dd className="truncate font-mono text-ink" title={path} data-worktree-path-preview="">
 						{path ? homePath(path, home) : "—"}
 					</dd>
 				</dl>
 				{checkout.settings.setupScript && (
-					<p className="mt-2 text-[12.5px] text-dk-ink-2" data-worktree-setup="">
+					<p className="mt-2 text-[12.5px] text-muted" data-worktree-setup="">
 						Then its setup script runs there, in a terminal you can watch.
 					</p>
 				)}
@@ -290,7 +290,7 @@ export function NewWorktreeDialog({
 					Start pi in it
 				</label>
 				{error && (
-					<p className="mt-2 text-[13px] text-dk-failed-ink" role="alert" data-dialog-error="">
+					<p className="mt-2 text-[13px] text-red" role="alert" data-dialog-error="">
 						{error}
 					</p>
 				)}
@@ -381,13 +381,13 @@ export function RemoveWorktreeDialog({
 						</span>
 					)}
 					{branch && (
-						<label className="mt-3 flex w-fit items-center gap-2 text-[13px] text-dk-ink">
+						<label className="mt-3 flex w-fit items-center gap-2 text-[13px] text-ink">
 							<Checkbox checked={deleteBranch} onCheckedChange={setDeleteBranch} disabled={working} data-remove-delete-branch="" />
 							Also delete branch <span className="font-mono">{branch}</span>
 						</label>
 					)}
 					{error && (
-						<span className="mt-2 block text-[13px] whitespace-pre-wrap text-dk-failed-ink" role="alert" data-dialog-error="">
+						<span className="mt-2 block text-[13px] whitespace-pre-wrap text-red" role="alert" data-dialog-error="">
 							{error}
 						</span>
 					)}
@@ -519,11 +519,11 @@ export function CheckoutSettingsDialog({
 					}}
 					data-settings-script=""
 				/>
-				<p className="mt-1 text-[12px] text-dk-ink-3">
+				<p className="mt-1 text-[12px] text-subtle">
 					Runs with <code className="code-chip">sh -c</code> in each new worktree, in a terminal you can watch.
 				</p>
 				{error && (
-					<p className="mt-2 text-[13px] text-dk-failed-ink" role="alert" data-dialog-error="">
+					<p className="mt-2 text-[13px] text-red" role="alert" data-dialog-error="">
 						{error}
 					</p>
 				)}
@@ -541,7 +541,7 @@ export function CheckoutSettingsDialog({
 }
 
 const INPUT_AREA =
-	"w-full min-w-0 resize-y rounded-[4px] border border-dk-line-strong bg-dk-raised px-2 py-1.5 font-mono text-[12.5px] text-dk-ink outline-none placeholder:text-dk-ink-3 focus:border-dk-accent focus:shadow-[0_0_0_2px_var(--dk-accent-soft)]";
+	"w-full min-w-0 resize-y rounded-[4px] border border-line-strong bg-raised px-2 py-1.5 font-mono text-[12.5px] text-ink outline-none placeholder:text-subtle focus:border-accent focus:shadow-[0_0_0_2px_var(--color-accent-soft)]";
 
 /**
  * A confirmation of something that ends or destroys (Kill, Close without saving, Remove Worktree, Forget the Key):

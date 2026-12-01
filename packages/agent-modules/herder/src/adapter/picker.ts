@@ -197,7 +197,7 @@ export function parseChecklist(text: string, findings: readonly Finding[]): { se
 	for (const line of text.split(/\r?\n/)) {
 		const row = /^\s*\[([ xX])\]\s*(\S+)/.exec(line);
 		if (row && row[1] !== " " && known.has(row[2]!)) for (const id of closure(findings, row[2]!, "needs")) selected.add(id);
-		const note = /^\s*note:(.*)$/i.exec(line)?.[1]!.trim();
+		const note = /^\s*note:(.*)$/i.exec(line)?.[1]?.trim();
 		if (note) notes.push(note);
 	}
 	return { selected: ordered(findings, selected), ...(notes.length ? { note: notes.join(" ") } : {}) };

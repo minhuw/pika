@@ -128,7 +128,7 @@ describe("safe-image helpers", () => {
 		const originalLocation = window.location;
 		Object.defineProperty(window, "location", {
 			configurable: true,
-			value: { ...originalLocation, protocol: "app:", origin: "app://pika", href: "app://pika/deck" },
+			value: { ...originalLocation, protocol: "app:", origin: "app://pika", href: "app://pika/workspace" },
 		});
 		try {
 			// Before pairing (no pika-api-base), remote server URL is external.

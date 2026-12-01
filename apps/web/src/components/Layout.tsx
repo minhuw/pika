@@ -73,12 +73,12 @@ export function SignBand({ home, children, controls }: { home: string; children?
 					type="button"
 					onClick={workspace.toggleWorkspace}
 					className={cx(BAND_CONTROL, "border border-line-strong/60 bg-raised/60 px-2 text-band-ink")}
-					title="Switch to Deck (⌘⇧D)"
-					aria-label="Switch to Deck"
+					title="Switch to Workspace (⌘⇧D)"
+					aria-label="Switch to Workspace"
 					data-workspace-toggle=""
 				>
 					<Icon name="terminal" size={13} />
-					<span className="max-md:sr-only">Deck</span>
+					<span className="max-md:sr-only">Workspace</span>
 				</button>
 			)}
 			{children}
@@ -263,13 +263,13 @@ function ActiveSessionsItem() {
 	);
 }
 
-/** Deck in the band; hidden unless the server has nodes on. */
-function DeckItem() {
+/** Workspace in the band; hidden unless the server has nodes on. */
+function WorkspaceItem() {
 	const { data } = useHealth();
 	if (!data?.features?.includes("nodes")) return null;
 	return (
-		<NavItem to="/deck" icon="terminal">
-			Deck
+		<NavItem to="/workspace" icon="terminal">
+			Workspace
 		</NavItem>
 	);
 }
@@ -581,7 +581,7 @@ export function Layout({ children }: { children?: ReactNode }) {
 							Herder runs
 						</NavItem>
 						<ActiveSessionsItem />
-						<DeckItem />
+						<WorkspaceItem />
 						<NavItem to="/statistics" icon="statistics">
 							Statistics
 						</NavItem>

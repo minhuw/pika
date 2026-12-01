@@ -4,10 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeView } from "../src/nodes/client";
 import { cleanTerminal, paneLabel } from "../src/nodes/client";
 import type { PaneView, TerminalInfo } from "../src/nodes/contract";
-import { AddCheckoutDialog, completionParts, expandHome, matchFolders, UNDO_MS, UndoToast } from "../src/nodes/deck/RailDialogs";
+import { AddCheckoutDialog, completionParts, expandHome, matchFolders, UNDO_MS, UndoToast } from "../src/nodes/chrome/RailDialogs";
 import { buildKeymap, focusOf, resolveKey, type PageCommands } from "../src/nodes/keys";
 import { AgentRail, agentMatches, railAgents, useInbox, type RailOps } from "../src/nodes/workspace/AgentRail";
-import { menuItems, type MenuEntry } from "../src/nodes/deck/Menu";
+import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
 import { placeKey, placeOfTerminal, placeWords, type RailNode } from "../src/nodes/workspace/places";
 import { addMenu, agentMenu, checkoutMenu, nodeMenu, otherMenu, projectMenu, worktreeMenu, type AddMenuState } from "../src/nodes/workspace/rail-menus";
 import { OTHER } from "../src/nodes/workspace/store";
@@ -175,7 +175,7 @@ describe("the rail's menus as data", () => {
 		const single = projectMenu({ ...projectState, checkout: checkoutState }, { ...projectRun, checkout: checkoutRun });
 		expect(ids(single)).toEqual(["new-worktree", "|", "rename", "rename-checkout", "settings", "fold", "|", "reveal", "copy-path", "copy-repository", "|", "keep", "hide"]);
 		expect(find(single, "rename-checkout")).toMatchObject({ label: "Rename on mac…" });
-		expect(find(single, "hide")).toMatchObject({ label: "Remove from Deck", danger: true });
+		expect(find(single, "hide")).toMatchObject({ label: "Remove from Workspace", danger: true });
 		// Two checkouts that make worktrees: New Worktree asks which.
 		const made: string[] = [];
 		const two = projectMenu({ ...projectState, worktreeFrom: [{ checkout: repo, label: "~/repo" }, { checkout: clone, label: "~/src/repo" }] }, { ...projectRun, newWorktree: (id) => made.push(id) });
@@ -208,7 +208,7 @@ describe("the rail's menus as data", () => {
 		}
 	});
 
-	it("gives a checkout its names, settings, place, and Keep or Remove from Deck; a folder has no settings", () => {
+	it("gives a checkout its names, settings, place, and Keep or Remove from Workspace; a folder has no settings", () => {
 		expect(ids(checkoutMenu(checkoutState, checkoutRun))).toEqual(["rename-checkout", "settings", "|", "reveal", "copy-path", "|", "keep", "hide"]);
 		// One added by hand is kept already.
 		expect(ids(checkoutMenu({ ...checkoutState, checkout: notes, configured: true }, checkoutRun))).toEqual(["rename-checkout", "|", "reveal", "copy-path", "|", "hide"]);
@@ -511,7 +511,7 @@ describe("the rail's operations", () => {
 		const menu = menuFor("data-checkout-menu", `checkout:mac\n${clone.id}`)!;
 		// Added by hand: nothing to keep.
 		expect(items(menu)).toEqual(["rename-checkout", "settings", "reveal", "copy-path", "hide"]);
-		fireEvent.click(within(menu as HTMLElement).getByRole("menuitem", { name: /Remove from Deck/ }));
+		fireEvent.click(within(menu as HTMLElement).getByRole("menuitem", { name: /Remove from Workspace/ }));
 		expect(calls.hideCheckout).toEqual([["mac", clone]]);
 		// With two checkouts the heading's New Worktree asks which.
 		openMenu(container.querySelector("[data-project-heading]")!);
@@ -600,7 +600,7 @@ describe("the rail's operations", () => {
 		expect(document.activeElement?.getAttribute("data-menu-item")).toBe("split-right");
 		await waitFor(() => expect(document.querySelector("[data-menu-reason]")).toBeNull());
 
-		// A disabled destructive item (Remove from Deck) is drawn disabled, not red; an enabled one stays red.
+		// A disabled destructive item (Remove from Workspace) is drawn disabled, not red; an enabled one stays red.
 		fireEvent.keyDown(menu, { key: "Escape" });
 		projectsView();
 		openMenu(container.querySelector("[data-project-heading]")!);
@@ -669,9 +669,9 @@ describe("the undo notice", () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
 		const done = vi.fn();
 		const undo = vi.fn();
-		render(<UndoToast notice={{ id: 1, message: "Removed repo from Deck", undo }} onDone={done} />);
+		render(<UndoToast notice={{ id: 1, message: "Removed repo from Workspace", undo }} onDone={done} />);
 		const toast = document.querySelector<HTMLElement>("[data-undo-notice]")!;
-		expect(toast.textContent).toContain("Removed repo from Deck");
+		expect(toast.textContent).toContain("Removed repo from Workspace");
 		act(() => vi.advanceTimersByTime(UNDO_MS - 1_000));
 		// Base UI holds every toast's timer while the pointer is on their viewport.
 		const viewport = toast.closest<HTMLElement>("[data-slot='toast-viewport']")!;

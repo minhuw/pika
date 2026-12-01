@@ -10,19 +10,19 @@ import { nodeSocketUrl } from "./socket";
 import { RecentTerminals } from "./workspace/recent";
 import { WorkspaceHub } from "./workspace/store";
 
-/** Makes Deck's client; tests give one with an in-memory socket and key store. */
+/** Makes Workspace's client; tests give one with an in-memory socket and key store. */
 export const NodesClientFactory = createContext<((options: NodesClientOptions) => NodesClient) | null>(null);
 
-export interface DeckRuntime {
+export interface WorkspaceRuntime {
 	client: NodesClient | null;
 	ensureClient: () => void;
 	hub: WorkspaceHub;
 	recentTerminals: RecentTerminals;
 }
 
-const DeckRuntimeContext = createContext<DeckRuntime | null>(null);
+const WorkspaceRuntimeContext = createContext<WorkspaceRuntime | null>(null);
 
-export function DeckRuntimeProvider({ children }: { children: ReactNode }) {
+export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) {
 	const api = useApi();
 	const desktop = useDesktop();
 	const factory = useContext(NodesClientFactory);
@@ -65,18 +65,18 @@ export function DeckRuntimeProvider({ children }: { children: ReactNode }) {
 		void next.start();
 	}, [api.base, api.origin, desktop.bridge, desktop.config?.basePath, factory]);
 
-	const value = useMemo<DeckRuntime>(() => ({ client, ensureClient, hub, recentTerminals }), [client, ensureClient, hub, recentTerminals]);
-	return <DeckRuntimeContext.Provider value={value}>{children}</DeckRuntimeContext.Provider>;
+	const value = useMemo<WorkspaceRuntime>(() => ({ client, ensureClient, hub, recentTerminals }), [client, ensureClient, hub, recentTerminals]);
+	return <WorkspaceRuntimeContext.Provider value={value}>{children}</WorkspaceRuntimeContext.Provider>;
 }
 
-export function EnsureDeckRuntime({ children }: { children: ReactNode }) {
-	const existing = useContext(DeckRuntimeContext);
+export function EnsureWorkspaceRuntime({ children }: { children: ReactNode }) {
+	const existing = useContext(WorkspaceRuntimeContext);
 	if (existing) return <>{children}</>;
-	return <DeckRuntimeProvider>{children}</DeckRuntimeProvider>;
+	return <WorkspaceRuntimeProvider>{children}</WorkspaceRuntimeProvider>;
 }
 
-export function useDeckRuntime(): DeckRuntime {
-	const runtime = useContext(DeckRuntimeContext);
-	if (!runtime) throw new Error("useDeckRuntime needs a DeckRuntimeProvider");
+export function useWorkspaceRuntime(): WorkspaceRuntime {
+	const runtime = useContext(WorkspaceRuntimeContext);
+	if (!runtime) throw new Error("useWorkspaceRuntime needs a WorkspaceRuntimeProvider");
 	return runtime;
 }

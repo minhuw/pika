@@ -263,10 +263,10 @@ describe("Update origin guard & URL/navigation security filters", () => {
 		expect(isAllowedExternalUrl("javascript:alert(1)")).toBe(false);
 		expect(isAllowedExternalUrl("data:text/html,hi")).toBe(false);
 
-		expect(isWithinAppOrigin("app://pika/deck")).toBe(true);
-		expect(isWithinAppOrigin("app://pika:8080/deck")).toBe(false);
-		expect(isWithinAppOrigin("app://user:pass@pika/deck")).toBe(false);
-		expect(isWithinAppOrigin("app://other/deck")).toBe(false);
+		expect(isWithinAppOrigin("app://pika/workspace")).toBe(true);
+		expect(isWithinAppOrigin("app://pika:8080/workspace")).toBe(false);
+		expect(isWithinAppOrigin("app://user:pass@pika/workspace")).toBe(false);
+		expect(isWithinAppOrigin("app://other/workspace")).toBe(false);
 		expect(isWithinAppOrigin("https://example.com")).toBe(false);
 		expect(isWithinAppOrigin("file:///etc/passwd")).toBe(false);
 
@@ -323,7 +323,7 @@ describe("app://pika protocol & SPA fallback", () => {
 		const badHost = handleAppProtocolRequest(new Request("app://other/"), dist, cfg);
 		expect(badHost.status).toBe(404);
 
-		const badPort = handleAppProtocolRequest(new Request("app://pika:8080/deck"), dist, cfg);
+		const badPort = handleAppProtocolRequest(new Request("app://pika:8080/workspace"), dist, cfg);
 		expect(badPort.status).toBe(404);
 
 		const injected = injectDesktopMeta(

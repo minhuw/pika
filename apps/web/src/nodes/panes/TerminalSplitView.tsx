@@ -15,7 +15,7 @@
  * `pane-drag-pointer.ts` (the drag threshold and the nearest-edge drop zone).
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { tip } from "../deck/Tooltips";
+import { tip } from "../chrome/Tooltips";
 import { cx } from "../../components/ui";
 import { hasLeaf, leaves, MIN_PANE_PX, moveLeaf, sameTree, setRatio, type PaneDirection, type PaneEdge, type PanePath, type PaneTree } from "./pane-tree";
 import { useTerminalSlots, type TerminalSlots } from "./slot-contract";
@@ -125,7 +125,7 @@ export function TerminalSplitView(props: TerminalSplitViewProps) {
                 window.removeEventListener("pointermove", move, true);
                 window.removeEventListener("pointerup", up, true);
                 window.removeEventListener("pointercancel", cancel, true);
-                window.removeEventListener("keydown", escape, true);
+                window.removeEventListener("keydown", onEscape, true);
                 window.removeEventListener("blur", blur);
                 handle.removeEventListener("lostpointercapture", lost);
                 try {
@@ -151,7 +151,7 @@ export function TerminalSplitView(props: TerminalSplitViewProps) {
             const lost = (e: PointerEvent) => {
                 if (e.pointerId === pointerId) finish(false);
             };
-            const escape = (e: globalThis.KeyboardEvent) => {
+            const onEscape = (e: globalThis.KeyboardEvent) => {
                 if (e.key !== "Escape") return;
                 e.preventDefault();
                 e.stopPropagation();
@@ -161,7 +161,7 @@ export function TerminalSplitView(props: TerminalSplitViewProps) {
             window.addEventListener("pointermove", move, true);
             window.addEventListener("pointerup", up, true);
             window.addEventListener("pointercancel", cancel, true);
-            window.addEventListener("keydown", escape, true);
+            window.addEventListener("keydown", onEscape, true);
             // Not capture: a capturing window listener also hears blurs of elements inside the page.
             window.addEventListener("blur", blur);
             handle.addEventListener("lostpointercapture", lost);
@@ -187,7 +187,7 @@ export function TerminalSplitView(props: TerminalSplitViewProps) {
             <Node node={props.tree} path={[]} context={context} style={{ flex: "1 1 0%" }} />
             {drop && (
                 <div
-                    className="pointer-events-none absolute z-50 border-2 border-dk-accent bg-dk-accent-soft"
+                    className="pointer-events-none absolute z-50 border-2 border-accent bg-accent-soft"
                     style={{ left: drop.box.left, top: drop.box.top, width: drop.box.width, height: drop.box.height }}
                     data-pane-drop={`${drop.target}:${drop.edge}`}
                 />
@@ -258,7 +258,7 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
             className={cx(
                 "relative flex min-h-0 min-w-0 flex-col overflow-hidden",
                 multi && "border",
-                multi && (focused ? "border-dk-accent" : "border-line"),
+                multi && (focused ? "border-accent" : "border-line"),
                 context.moving === terminalId && "opacity-50",
             )}
             style={style}
@@ -423,7 +423,7 @@ function Divider({ direction, ratio, path, context }: { direction: PaneDirection
         const cancel = (e: PointerEvent) => {
             if (active(e)) finishRef.current(false);
         };
-        const escape = (e: globalThis.KeyboardEvent) => {
+        const onEscape = (e: globalThis.KeyboardEvent) => {
             if (e.key !== "Escape") return;
             e.preventDefault();
             e.stopPropagation();
@@ -434,7 +434,7 @@ function Divider({ direction, ratio, path, context }: { direction: PaneDirection
         window.addEventListener("pointermove", move, true);
         window.addEventListener("pointerup", up, true);
         window.addEventListener("pointercancel", cancel, true);
-        window.addEventListener("keydown", escape, true);
+        window.addEventListener("keydown", onEscape, true);
         window.addEventListener("blur", blur);
         drag.current = {
             pointerId,
@@ -453,7 +453,7 @@ function Divider({ direction, ratio, path, context }: { direction: PaneDirection
                 window.removeEventListener("pointermove", move, true);
                 window.removeEventListener("pointerup", up, true);
                 window.removeEventListener("pointercancel", cancel, true);
-                window.removeEventListener("keydown", escape, true);
+                window.removeEventListener("keydown", onEscape, true);
                 window.removeEventListener("blur", blur);
                 try {
                     if (element.hasPointerCapture?.(pointerId)) element.releasePointerCapture(pointerId);
@@ -493,7 +493,7 @@ function Divider({ direction, ratio, path, context }: { direction: PaneDirection
             onDoubleClick={() => commitRatio(0.5)}
             className={cx(
                 // A real gap, so the terminal layer drawn over the slots never covers the hit area; a 1px rule in it.
-                "relative shrink-0 touch-none outline-none before:absolute before:bg-line hover:before:bg-dk-line-strong focus-visible:before:bg-dk-accent",
+                "relative shrink-0 touch-none outline-none before:absolute before:bg-line hover:before:bg-line-strong focus-visible:before:bg-accent",
                 row ? "w-[5px] cursor-col-resize before:inset-y-0 before:left-[2px] before:w-px" : "h-[5px] cursor-row-resize before:inset-x-0 before:top-[2px] before:h-px",
             )}
             data-pane-divider={path.join("/")}

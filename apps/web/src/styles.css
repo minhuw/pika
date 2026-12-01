@@ -1,6 +1,6 @@
 @import "tailwindcss" source(none);
-/* Deck's own design system, scoped under [data-deck]. */
-@import "./nodes/deck/deck.css";
+/* Workspace chrome overrides, scoped under [data-workspace]. */
+@import "./nodes/chrome/workspace.css";
 @source "./";
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
@@ -77,7 +77,7 @@
 	--color-chip: #161a1f;
 	--color-skeleton: #dde1e6;
 
-	/* The app masthead band: cool-slate chrome aligned with sidebars and Deck's app bar. */
+	/* The app masthead band: cool-slate chrome aligned with sidebars and Workspace's app bar. */
 	--color-band: #f1f3f5;
 	--color-band-ink: #161a1f;
 	--color-band-muted: #4f5863;

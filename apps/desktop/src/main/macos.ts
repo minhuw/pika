@@ -9,7 +9,7 @@ export class MacOsIntegration {
 
 	installMenu(): void {
 		const toggleItem: Electron.MenuItemConstructorOptions = {
-			label: "Toggle Dashboard / Deck",
+			label: "Toggle Dashboard / Workspace",
 			accelerator: "CmdOrCtrl+Shift+D",
 			registerAccelerator: false,
 			click: () => {
