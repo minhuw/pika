@@ -617,6 +617,28 @@ mod tests {
         {
             self.inner.put_multipart(key, parts).await
         }
+        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+            self.inner.create_multipart(key).await
+        }
+        async fn upload_multipart_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u16,
+            data: &[u8],
+        ) -> ObjResult<crate::traits::MultipartUploadedPart> {
+            self.inner
+                .upload_multipart_part(key, upload_id, part_number, data)
+                .await
+        }
+        async fn complete_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[crate::traits::MultipartUploadedPart],
+        ) -> ObjResult<()> {
+            self.inner.complete_multipart(key, upload_id, parts).await
+        }
         async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
             self.inner.abort_multipart(key, upload_id).await
         }

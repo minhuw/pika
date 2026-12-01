@@ -13,6 +13,7 @@ use tantivy_common::{HasLen, OwnedBytes};
 use tantivy_sstable::value::{ValueReader, ValueWriter};
 use tantivy_sstable::{Dictionary, Reader, SSTable};
 
+use crate::object_writer::BufferedObjectWriter;
 use crate::search_seam::{DocKey, SearchKind};
 use crate::traits::{Objects, ZstdCodec};
 use crate::{CoreError, CoreResult};
@@ -394,6 +395,278 @@ impl<'a> TermPostingWriter<'a> {
         }
         let post_end = u64::try_from(self.pix.len())?;
         let ppos_end = u64::try_from(self.ppos.len())?;
+        Ok(TermMeta {
+            df: self.df,
+            total_tf: self.total_tf,
+            post_range: self.pix_term_start..post_end,
+            ppos_range: self.ppos_term_start..ppos_end,
+        })
+    }
+}
+
+/// Streaming single-term posting + position writer targeting [`BufferedObjectWriter`] sinks
+/// (`RFC-007` §3.2.1). Flushes `.ppos` blocks immediately every 128 docs and reuses one scratch
+/// buffer for the current term's `.pix` bytes (`O(df)` for a single term, `O(1)` across terms).
+pub struct StreamingTermPostingWriter<'a> {
+    pix_buf: &'a mut Vec<u8>,
+    ppos_blk_buf: &'a mut Vec<u8>,
+    pix_term_start: u64,
+    ppos_term_start: u64,
+    skip_count: u32,
+    skips_written: u32,
+    blocks_base_local: usize,
+    prev_last_ord: Option<u32>,
+    df: u32,
+    total_tf: u64,
+    buf_ords: Vec<u32>,
+    buf_tfs: Vec<u32>,
+    buf_positions: Vec<u32>,
+    buf_pos_lens: Vec<usize>,
+}
+
+impl<'a> StreamingTermPostingWriter<'a> {
+    pub fn begin(
+        pix_buf: &'a mut Vec<u8>,
+        ppos_blk_buf: &'a mut Vec<u8>,
+        pix_term_start: u64,
+        ppos_term_start: u64,
+        df: u32,
+    ) -> CoreResult<Self> {
+        if df == 0 {
+            return Err(CoreError::BadRequest(
+                "cannot write empty term postings".into(),
+            ));
+        }
+        pix_buf.clear();
+        ppos_blk_buf.clear();
+        let skip_count = df.div_ceil(POSTINGS_BLOCK_DOCS as u32);
+        pix_buf.extend_from_slice(&skip_count.to_le_bytes());
+        let skip_bytes = (skip_count as usize)
+            .checked_mul(SKIP_ENTRY_BYTES)
+            .ok_or_else(|| CoreError::BadRequest("skip table size overflow".into()))?;
+        pix_buf.resize(4 + skip_bytes, 0);
+        let blocks_base_local = pix_buf.len();
+        Ok(Self {
+            pix_buf,
+            ppos_blk_buf,
+            pix_term_start,
+            ppos_term_start,
+            skip_count,
+            skips_written: 0,
+            blocks_base_local,
+            prev_last_ord: None,
+            df,
+            total_tf: 0,
+            buf_ords: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
+            buf_tfs: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
+            buf_positions: Vec::new(),
+            buf_pos_lens: Vec::with_capacity(POSTINGS_BLOCK_DOCS),
+        })
+    }
+
+    pub async fn push_doc<O, F>(
+        &mut self,
+        objs: &O,
+        ppos_writer: &mut BufferedObjectWriter,
+        on_ppos_upload_id: &mut F,
+        local_ord: u32,
+        positions: &[u32],
+    ) -> CoreResult<()>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        if positions.is_empty() {
+            return Err(CoreError::BadRequest(
+                "posting doc must have >= 1 position".into(),
+            ));
+        }
+        if let Some(prev) = self.buf_ords.last().copied().or(self.prev_last_ord)
+            && local_ord <= prev
+        {
+            return Err(CoreError::BadRequest(format!(
+                "non-increasing local_ord {local_ord} after {prev}"
+            )));
+        }
+        let tf = u32::try_from(positions.len())?;
+        self.total_tf = self.total_tf.saturating_add(u64::from(tf));
+        self.buf_ords.push(local_ord);
+        self.buf_tfs.push(tf);
+        self.buf_positions.extend_from_slice(positions);
+        self.buf_pos_lens.push(positions.len());
+        if self.buf_ords.len() == POSTINGS_BLOCK_DOCS {
+            self.flush_block(objs, ppos_writer, on_ppos_upload_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_block<O, F>(
+        &mut self,
+        objs: &O,
+        ppos_writer: &mut BufferedObjectWriter,
+        on_ppos_upload_id: &mut F,
+    ) -> CoreResult<()>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        if self.buf_ords.is_empty() {
+            return Ok(());
+        }
+        let skip_idx = self.skips_written as usize;
+        if skip_idx >= self.skip_count as usize {
+            return Err(CoreError::BadRequest(
+                "term posting df exceeded declared skip_count".into(),
+            ));
+        }
+        let post_block_rel_off = u32::try_from(self.pix_buf.len() - self.blocks_base_local)?;
+        let ppos_block_rel_off = ppos_writer.bytes_written() - self.ppos_term_start;
+        let last_ord = *self.buf_ords.last().unwrap();
+
+        let slot_off = 4 + skip_idx * SKIP_ENTRY_BYTES;
+        self.pix_buf[slot_off..slot_off + 4].copy_from_slice(&last_ord.to_le_bytes());
+        self.pix_buf[slot_off + 4..slot_off + 8].copy_from_slice(&post_block_rel_off.to_le_bytes());
+        self.pix_buf[slot_off + 8..slot_off + 16]
+            .copy_from_slice(&ppos_block_rel_off.to_le_bytes());
+
+        let count = self.buf_ords.len();
+        let expected_min = self.prev_last_ord.map_or(0, |p| p + 1);
+        let mut ord_deltas = Vec::with_capacity(count);
+        let mut max_ord_delta = 0u64;
+        let mut prev_expected = expected_min;
+        for &ord in &self.buf_ords {
+            let delta = u64::from(ord - prev_expected);
+            max_ord_delta = max_ord_delta.max(delta);
+            ord_deltas.push(delta);
+            prev_expected = ord + 1;
+        }
+
+        let mut tf_deltas = Vec::with_capacity(count);
+        let mut max_tf_delta = 0u64;
+        for &tf in &self.buf_tfs {
+            let d = u64::from(tf - 1);
+            max_tf_delta = max_tf_delta.max(d);
+            tf_deltas.push(d);
+        }
+
+        let ord_bits = compute_num_bits(max_ord_delta);
+        let tf_bits = compute_num_bits(max_tf_delta);
+        self.pix_buf.push((count - 1) as u8);
+        self.pix_buf.push(ord_bits);
+        self.pix_buf.push(tf_bits);
+
+        let mut packer = BitPacker::new();
+        for d in ord_deltas {
+            packer
+                .write(d, ord_bits, self.pix_buf)
+                .map_err(|e| CoreError::Internal(e.into()))?;
+        }
+        packer
+            .close(self.pix_buf)
+            .map_err(|e| CoreError::Internal(e.into()))?;
+
+        let mut tf_packer = BitPacker::new();
+        for d in tf_deltas {
+            tf_packer
+                .write(d, tf_bits, self.pix_buf)
+                .map_err(|e| CoreError::Internal(e.into()))?;
+        }
+        tf_packer
+            .close(self.pix_buf)
+            .map_err(|e| CoreError::Internal(e.into()))?;
+
+        // Encode .ppos block into scratch buffer and stream straight into ppos_writer.
+        let mut max_pos_val = 0u64;
+        let mut off = 0usize;
+        for &plen in &self.buf_pos_lens {
+            let positions = &self.buf_positions[off..off + plen];
+            off += plen;
+            let mut prev = None::<u32>;
+            for &pos in positions {
+                let val = match prev {
+                    None => u64::from(pos),
+                    Some(p) => {
+                        if pos <= p {
+                            return Err(CoreError::BadRequest(format!(
+                                "non-increasing token_pos {pos} after {p}"
+                            )));
+                        }
+                        u64::from(pos - p - 1)
+                    }
+                };
+                max_pos_val = max_pos_val.max(val);
+                prev = Some(pos);
+            }
+        }
+        let max_tf_in_block = self.buf_tfs.iter().copied().max().unwrap_or(0);
+        let mut pos_bits = compute_num_bits(max_pos_val);
+        if pos_bits == 0 && max_tf_in_block > 1 {
+            pos_bits = 1;
+        }
+        self.ppos_blk_buf.clear();
+        self.ppos_blk_buf.push(pos_bits);
+        let mut pos_packer = BitPacker::new();
+        let mut off = 0usize;
+        for &plen in &self.buf_pos_lens {
+            let positions = &self.buf_positions[off..off + plen];
+            off += plen;
+            let mut prev = None::<u32>;
+            for &pos in positions {
+                let val = match prev {
+                    None => u64::from(pos),
+                    Some(p) => u64::from(pos - p - 1),
+                };
+                pos_packer
+                    .write(val, pos_bits, self.ppos_blk_buf)
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                prev = Some(pos);
+            }
+        }
+        pos_packer
+            .close(self.ppos_blk_buf)
+            .map_err(|e| CoreError::Internal(e.into()))?;
+        ppos_writer
+            .write(objs, self.ppos_blk_buf, on_ppos_upload_id)
+            .await?;
+        self.ppos_blk_buf.clear();
+
+        self.prev_last_ord = Some(last_ord);
+        self.skips_written += 1;
+        self.buf_ords.clear();
+        self.buf_tfs.clear();
+        self.buf_positions.clear();
+        self.buf_pos_lens.clear();
+        Ok(())
+    }
+
+    pub async fn finish<O, F1, F2>(
+        mut self,
+        objs: &O,
+        pix_writer: &mut BufferedObjectWriter,
+        ppos_writer: &mut BufferedObjectWriter,
+        on_pix_upload_id: &mut F1,
+        on_ppos_upload_id: &mut F2,
+    ) -> CoreResult<TermMeta>
+    where
+        O: Objects,
+        F1: FnMut(&str) -> CoreResult<()>,
+        F2: FnMut(&str) -> CoreResult<()>,
+    {
+        self.flush_block(objs, ppos_writer, on_ppos_upload_id)
+            .await?;
+        if self.skips_written != self.skip_count {
+            return Err(CoreError::BadRequest(format!(
+                "term postings wrote {} blocks != declared skip_count {}",
+                self.skips_written, self.skip_count
+            )));
+        }
+        pix_writer
+            .write(objs, self.pix_buf, on_pix_upload_id)
+            .await?;
+        self.pix_buf.clear();
+        let post_end = pix_writer.bytes_written();
+        let ppos_end = ppos_writer.bytes_written();
         Ok(TermMeta {
             df: self.df,
             total_tf: self.total_tf,
@@ -1340,6 +1613,106 @@ impl<'a> PdcWriter<'a> {
     }
 }
 
+/// Streaming `.pdc` document store writer backed by one `5 MiB` [`BufferedObjectWriter`]
+/// (`RFC-007` §3.2.1 Phase A). Streams each `16 KiB` zstd frame directly into the slab writer
+/// and releases its slab on `finish`.
+pub struct StreamingPdcWriter<'a> {
+    codec: &'a dyn ZstdCodec,
+    writer: BufferedObjectWriter,
+    frame_offsets: Vec<u64>,
+    cur_raw: Vec<u8>,
+    cur_count: u16,
+}
+
+impl<'a> StreamingPdcWriter<'a> {
+    pub fn new(codec: &'a dyn ZstdCodec, writer: BufferedObjectWriter) -> Self {
+        Self {
+            codec,
+            writer,
+            frame_offsets: vec![0],
+            cur_raw: vec![0, 0],
+            cur_count: 0,
+        }
+    }
+
+    pub async fn push<O, F>(
+        &mut self,
+        objs: &O,
+        doc: &PdcDoc,
+        on_upload_id: &mut F,
+    ) -> CoreResult<(u32, u16)>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        let doc_len = doc.encoded_len();
+        if self.cur_count > 0
+            && (self.cur_raw.len() + doc_len > PDC_TARGET_FRAME_BYTES
+                || self.cur_count == u16::MAX)
+        {
+            self.flush_frame(objs, on_upload_id).await?;
+        }
+        let block = u32::try_from(self.frame_offsets.len() - 1)?;
+        let slot = self.cur_count;
+        doc.encode_into(&mut self.cur_raw)?;
+        self.cur_count += 1;
+        if self.cur_raw.len() >= PDC_TARGET_FRAME_BYTES {
+            self.flush_frame(objs, on_upload_id).await?;
+        }
+        Ok((block, slot))
+    }
+
+    async fn flush_frame<O, F>(&mut self, objs: &O, on_upload_id: &mut F) -> CoreResult<()>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        if self.cur_count == 0 {
+            return Ok(());
+        }
+        self.cur_raw[0..2].copy_from_slice(&self.cur_count.to_le_bytes());
+        let compressed = self
+            .codec
+            .compress(&self.cur_raw, PDC_ZSTD_LEVEL)
+            .map_err(CoreError::Internal)?;
+        self.writer.write(objs, &compressed, on_upload_id).await?;
+        drop(compressed);
+        self.frame_offsets.push(self.writer.bytes_written());
+        if self.cur_raw.capacity() > PDC_TARGET_FRAME_BYTES * 8 {
+            self.cur_raw = vec![0, 0];
+        } else {
+            self.cur_raw.clear();
+            self.cur_raw.extend_from_slice(&[0, 0]);
+        }
+        self.cur_count = 0;
+        Ok(())
+    }
+
+    pub async fn finish<O, F>(mut self, objs: &O, on_upload_id: &mut F) -> CoreResult<u64>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        self.flush_frame(objs, on_upload_id).await?;
+        let footer_start = self.writer.bytes_written();
+        let frame_count = u32::try_from(self.frame_offsets.len().saturating_sub(1))?;
+        let mut trailer = Vec::with_capacity(self.frame_offsets.len() * 8 + PDC_TRAILER_LEN);
+        for off in &self.frame_offsets {
+            trailer.extend_from_slice(&off.to_le_bytes());
+        }
+        trailer.extend_from_slice(&footer_start.to_le_bytes());
+        trailer.extend_from_slice(&frame_count.to_le_bytes());
+        trailer.extend_from_slice(&PDC_MAGIC);
+        self.writer.write(objs, &trailer, on_upload_id).await?;
+        drop(trailer);
+        self.writer.finish(objs).await
+    }
+
+    pub async fn abort<O: Objects>(self, objs: &O) -> CoreResult<()> {
+        self.writer.abort(objs).await
+    }
+}
+
 pub fn decode_pdc_frame(codec: &dyn ZstdCodec, frame_bytes: &[u8]) -> CoreResult<Vec<PdcDoc>> {
     let raw = codec
         .decompress(frame_bytes)
@@ -1679,12 +2052,88 @@ pub fn finalize_pix_after_postings(
     Ok(())
 }
 
-/// Streaming SSTable dictionary reader across an in-memory or ranged block buffer.
-/// Used by `merge_index_segments` to k-way merge dictionaries in `O(1)` per-term RAM.
+/// Streaming equivalent of [`finalize_pix_after_postings`]: writes `DocMeta` pages, the already-built
+/// SSTable dictionary buffer, and `.pix` footer + trailer directly into `pix_writer`
+/// (`BufferedObjectWriter`), returning exact total `.pix` compressed bytes.
+#[allow(clippy::too_many_arguments)]
+pub async fn finalize_pix_streaming<O, F>(
+    objs: &O,
+    mut pix_writer: BufferedObjectWriter,
+    on_pix_upload_id: &mut F,
+    metas: &[DocMeta],
+    dict_buf: Vec<u8>,
+    doc_count: u32,
+    total_tokens: u64,
+    min_key: [u8; 18],
+    max_key: [u8; 18],
+) -> CoreResult<u64>
+where
+    O: Objects,
+    F: FnMut(&str) -> CoreResult<()>,
+{
+    let post_end = pix_writer.bytes_written();
+    let meta_start = post_end;
+
+    let mut meta_page_offsets = Vec::with_capacity(metas.len().div_ceil(META_PAGE_DOCS) + 1);
+    for chunk in metas.chunks(META_PAGE_DOCS) {
+        meta_page_offsets.push(pix_writer.bytes_written());
+        let page = encode_meta_page(chunk)?;
+        pix_writer.write(objs, &page, on_pix_upload_id).await?;
+    }
+    meta_page_offsets.push(pix_writer.bytes_written());
+
+    let dict_start = pix_writer.bytes_written();
+    let dict_len = u64::try_from(dict_buf.len())?;
+    if dict_buf.len() < 20 {
+        return Err(CoreError::Internal(anyhow::anyhow!(
+            "sstable output shorter than 20-byte trailer"
+        )));
+    }
+    let dict_index_rel_off =
+        u64::from_le_bytes(dict_buf[dict_buf.len() - 20..dict_buf.len() - 12].try_into().unwrap());
+    pix_writer.write(objs, &dict_buf, on_pix_upload_id).await?;
+    drop(dict_buf);
+
+    let footer_start = pix_writer.bytes_written();
+    let footer = PixFooter {
+        doc_count,
+        total_tokens,
+        min_key,
+        max_key,
+        post_end,
+        meta_start,
+        dict_start,
+        dict_len,
+        dict_index_rel_off,
+        meta_page_offsets,
+    };
+    let mut footer_tail = footer.encode_with_trailer()?;
+    footer_tail.extend_from_slice(&footer_start.to_le_bytes());
+    footer_tail.extend_from_slice(&PIX_VERSION.to_le_bytes());
+    footer_tail.extend_from_slice(&PIX_TRAILER_MAGIC);
+    pix_writer
+        .write(objs, &footer_tail, on_pix_upload_id)
+        .await?;
+    drop(footer_tail);
+
+    pix_writer.finish(objs).await
+}
+
+const DICT_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Streaming SSTable dictionary reader across block-aligned ranged chunks (`<= 256 KiB` when
+/// opened via [`DictStreamCursor::from_pix_reader`]).
+/// Used by `merge_index_segments` to k-way merge dictionaries in bounded RAM.
 pub struct DictStreamCursor {
     pix_key: String,
+    dict: Option<Dictionary<TermMetaSSTable>>,
+    dict_start: u64,
     dict_end: u64,
-    next_abs_off: u64,
+    buf_start: u64,
+    buf: Vec<u8>,
+    next_probe_key: Vec<u8>,
+    last_block_end: usize,
+    eof: bool,
     reader: Option<Reader<TermMetaValueReader>>,
     current: Option<(Vec<u8>, TermMeta)>,
 }
@@ -1696,8 +2145,37 @@ impl DictStreamCursor {
             .ok_or_else(|| CoreError::BadRequest("pix dict_end overflow".into()))?;
         Ok(Self {
             pix_key,
+            dict: None,
+            dict_start,
             dict_end,
-            next_abs_off: dict_start,
+            buf_start: 0,
+            buf: Vec::new(),
+            next_probe_key: Vec::new(),
+            last_block_end: 0,
+            eof: dict_end <= dict_start,
+            reader: None,
+            current: None,
+        })
+    }
+
+    /// Creates a block-aligned streaming cursor using `pix.dict.sstable_index` to walk SSTable
+    /// blocks sequentially while coalescing reads into `<= 256 KiB` Range GETs.
+    pub fn from_pix_reader(pix: &PixReader) -> CoreResult<Self> {
+        let dict_start = pix.footer.dict_start;
+        let dict_end = dict_start
+            .checked_add(pix.footer.dict_index_rel_off)
+            .ok_or_else(|| CoreError::BadRequest("pix dict_end overflow".into()))?;
+        let eof = pix.dict.num_terms() == 0 || dict_end <= dict_start;
+        Ok(Self {
+            pix_key: pix.pix_key.clone(),
+            dict: Some(pix.dict.clone()),
+            dict_start,
+            dict_end,
+            buf_start: 0,
+            buf: Vec::new(),
+            next_probe_key: Vec::new(),
+            last_block_end: 0,
+            eof,
             reader: None,
             current: None,
         })
@@ -1710,25 +2188,82 @@ impl DictStreamCursor {
                     .advance()
                     .map_err(|e| CoreError::BadRequest(format!("sstable stream advance: {e}")))?
                 {
-                    let item = (reader.key().to_vec(), reader.value().clone());
+                    let key = reader.key().to_vec();
+                    let val = reader.value().clone();
+                    self.next_probe_key.clear();
+                    self.next_probe_key.extend_from_slice(&key);
+                    self.next_probe_key.push(0);
+                    let item = (key, val);
                     self.current = Some(item.clone());
                     return Ok(Some(item));
                 }
                 self.reader = None;
             }
-            if self.next_abs_off >= self.dict_end {
+            if self.eof {
                 self.current = None;
                 return Ok(None);
             }
-            // Read at least 1 MiB chunk aligned? Note TermMetaSSTable blocks start at block_len u32!
-            // To avoid splitting mid-block without knowing block boundaries, read from SSTableIndex
-            // or read the whole [dict_start..dict_end) if <= 4 MiB, or walk SSTableIndex blocks.
-            let chunk_end = self.dict_end;
-            let bytes = objs
-                .get_range(&self.pix_key, self.next_abs_off, chunk_end)
-                .await?;
-            self.next_abs_off = chunk_end;
-            self.reader = Some(TermMetaSSTable::reader(OwnedBytes::new(bytes)));
+            if let Some(dict) = self.dict.as_ref() {
+                let Some(block_addr) = dict.sstable_index.get_block_with_key(&self.next_probe_key)
+                else {
+                    self.eof = true;
+                    self.buf.clear();
+                    self.buf.shrink_to_fit();
+                    self.current = None;
+                    return Ok(None);
+                };
+                if block_addr.byte_range.start < self.last_block_end
+                    || block_addr.byte_range.end <= block_addr.byte_range.start
+                {
+                    return Err(CoreError::BadRequest(
+                        "corrupt .pix sstable block progression".into(),
+                    ));
+                }
+                let abs_start = self
+                    .dict_start
+                    .checked_add(block_addr.byte_range.start as u64)
+                    .ok_or_else(|| CoreError::BadRequest("pix dict block start overflow".into()))?;
+                let abs_end = self
+                    .dict_start
+                    .checked_add(block_addr.byte_range.end as u64)
+                    .ok_or_else(|| CoreError::BadRequest("pix dict block end overflow".into()))?;
+                if abs_end > self.dict_end {
+                    return Err(CoreError::BadRequest(
+                        "corrupt .pix sstable block range".into(),
+                    ));
+                }
+                self.last_block_end = block_addr.byte_range.end;
+
+                let buf_end = self.buf_start.saturating_add(self.buf.len() as u64);
+                if abs_start < self.buf_start || abs_end > buf_end {
+                    let fetch_end = abs_start
+                        .saturating_add(DICT_STREAM_CHUNK_BYTES as u64)
+                        .max(abs_end)
+                        .min(self.dict_end);
+                    self.buf = objs.get_range(&self.pix_key, abs_start, fetch_end).await?;
+                    self.buf_start = abs_start;
+                }
+                let rel_s = usize::try_from(abs_start - self.buf_start)?;
+                let rel_e = usize::try_from(abs_end - self.buf_start)?;
+                if rel_e > self.buf.len() {
+                    return Err(CoreError::BadRequest(
+                        "truncated .pix sstable block range".into(),
+                    ));
+                }
+                let block_bytes = self.buf[rel_s..rel_e].to_vec();
+                self.reader = Some(TermMetaSSTable::reader(OwnedBytes::new(block_bytes)));
+                if abs_end >= self.dict_end {
+                    self.eof = true;
+                    self.buf.clear();
+                    self.buf.shrink_to_fit();
+                }
+            } else {
+                let bytes = objs
+                    .get_range(&self.pix_key, self.dict_start, self.dict_end)
+                    .await?;
+                self.eof = true;
+                self.reader = Some(TermMetaSSTable::reader(OwnedBytes::new(bytes)));
+            }
         }
     }
 

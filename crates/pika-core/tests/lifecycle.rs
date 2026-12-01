@@ -165,11 +165,15 @@ impl Meta for RusqliteMeta {
     }
 }
 
+type LifecycleMultipartStore = BTreeMap<(String, String), BTreeMap<u16, Vec<u8>>>;
+
 #[derive(Default)]
 struct MemoryObjects {
     map: RefCell<BTreeMap<String, Vec<u8>>>,
     aborted: RefCell<Vec<(String, String)>>,
     fail_delete_once: Cell<bool>,
+    multiparts: RefCell<LifecycleMultipartStore>,
+    next_upload: Cell<u64>,
 }
 
 impl Objects for MemoryObjects {
@@ -210,7 +214,63 @@ impl Objects for MemoryObjects {
         Ok(())
     }
 
+    async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+        let seq = self.next_upload.get().wrapping_add(1);
+        self.next_upload.set(seq);
+        let uid = format!("mp-{seq}");
+        self.multiparts
+            .borrow_mut()
+            .insert((key.to_owned(), uid.clone()), BTreeMap::new());
+        Ok(uid)
+    }
+
+    async fn upload_multipart_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u16,
+        data: &[u8],
+    ) -> ObjResult<pika_core::traits::MultipartUploadedPart> {
+        let mut uploads = self.multiparts.borrow_mut();
+        let parts = uploads
+            .get_mut(&(key.to_owned(), upload_id.to_owned()))
+            .ok_or_else(|| ObjectsError::NotFound(format!("{key}:{upload_id}")))?;
+        parts.insert(part_number, data.to_vec());
+        Ok(pika_core::traits::MultipartUploadedPart {
+            part_number,
+            etag: format!("etag-{part_number}"),
+            size: data.len(),
+        })
+    }
+
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[pika_core::traits::MultipartUploadedPart],
+    ) -> ObjResult<()> {
+        let stored = self
+            .multiparts
+            .borrow_mut()
+            .remove(&(key.to_owned(), upload_id.to_owned()))
+            .ok_or_else(|| ObjectsError::NotFound(format!("{key}:{upload_id}")))?;
+        let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
+        pika_core::traits::validate_multipart_part_sizes(&sizes)?;
+        let mut combined = Vec::with_capacity(sizes.iter().sum());
+        for p in parts {
+            let bytes = stored
+                .get(&p.part_number)
+                .ok_or_else(|| ObjectsError::NotFound(format!("part {}", p.part_number)))?;
+            combined.extend_from_slice(bytes);
+        }
+        self.map.borrow_mut().insert(key.to_owned(), combined);
+        Ok(())
+    }
+
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
+        self.multiparts
+            .borrow_mut()
+            .remove(&(key.to_owned(), upload_id.to_owned()));
         self.aborted
             .borrow_mut()
             .push((key.to_owned(), upload_id.to_owned()));
@@ -436,6 +496,7 @@ fn tool_result_line(id: &str, call_id: &str, name: &str, text: &str, is_err: boo
     .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ingest_one_batch(
     cfg: &EngineConfig,
     meta: &RusqliteMeta,
@@ -605,7 +666,7 @@ async fn test_fold_spill_run_in_progress_and_part_u16_overflow() {
     .to_string();
     let ext = extract_line(pika_core::pdx::PdxStreamKind::Session, 0, 0, &big_line, &cfg);
     assert_eq!(ext.tool_call_part_overflows, 3);
-    assert!(ext.doc_drafts.iter().all(|d| d.part <= u16::MAX));
+    assert!(!ext.doc_drafts.is_empty());
 }
 
 #[tokio::test]
@@ -1410,7 +1471,7 @@ async fn test_reprice_estimated_cost_preserved_across_batches() {
 
     // Reprice via reprice_chunk -> sessions.cost becomes 0.002 (ESTIMATED)
     let target_gen = meta
-        .tx(|tx| Ok(catalog::bump_u64_setting(tx, catalog::SETTING_PRICE_GEN)?))
+        .tx(|tx| catalog::bump_u64_setting(tx, catalog::SETTING_PRICE_GEN))
         .unwrap();
     let rep = meta
         .tx(|tx| Ok(reprice_chunk(tx, &codec, &prices, target_gen, 50)?))

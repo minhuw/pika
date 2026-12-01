@@ -41,15 +41,30 @@
 //! SOFTWARE.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::util::{parse_json_lenient, xxh3_64};
+use crate::{CoreError, CoreResult};
+
 /// Bumped whenever the rules change what they find, so text scrubbed and stored under older rules (the search
 /// index) is known to need scrubbing again.
-pub const RULES_VERSION: u32 = 15;
+pub const RULES_VERSION: u32 = 16;
+
+/// Fail-closed cap on learned secret-set bytes inside [`Scope::discover`] (`RFC-007` §3.2.1).
+pub const MAX_SCOPE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum JSON line byte length eligible for DOM (`serde_json::Value`) parsing (`RFC-007` §3.2.2).
+/// Lines larger than this use non-DOM streaming token scanning in `<= 4 MiB` flat RAM.
+pub const MAX_DOM_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+const STREAM_STRING_WINDOW_BYTES: usize = 64 * 1024;
+const STREAM_STRING_OVERLAP_BYTES: usize = 1024;
+const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
 
 /// What the whole string value of a field named for a secret becomes.
 pub const REDACTED: &str = "[REDACTED]";
@@ -209,6 +224,140 @@ impl<'a> Scope<'a> {
                 }),
             }
         }
+    }
+
+    /// Tracked byte size of the learned cross-session secret set.
+    #[inline]
+    pub fn known_bytes(&self) -> usize {
+        self.known.total_bytes
+    }
+
+    /// Streaming Pass-1 discovery over plain text with fail-closed [`MAX_SCOPE_BYTES`] enforcement.
+    /// Processes strings `> 256 KiB` in `64 KiB` overlapping windows so peak scanner RAM stays flat.
+    pub fn discover_text(&mut self, s: &str) -> CoreResult<()> {
+        discover_text_windowed(s, &mut self.known)?;
+        self.known.check_limit()
+    }
+
+    /// Streaming Pass-1 discovery over one raw JSONL line (`RFC-007` §3.2.1–3.2.2).
+    ///
+    /// Parses `serde_json::Value` ONLY when `line.len() <= MAX_DOM_JSON_BYTES` (`2 MiB`); lines
+    /// `> 2 MiB` use a zero-DOM streaming JSON scanner in `<= 4 MiB` flat RAM. Fails closed with
+    /// [`CoreError::ScopeLimitExceeded`] (`503`) if learned secret bytes exceed [`MAX_SCOPE_BYTES`].
+    pub fn discover(&mut self, line: &str) -> CoreResult<()> {
+        if line.len() <= MAX_DOM_JSON_BYTES {
+            if let Ok(mut val) = parse_json_lenient(line) {
+                visit(&mut val, true, false, &mut |key, s, treat| match treat {
+                    Treat::Text => {
+                        let _ = find(s, &mut self.known);
+                    }
+                    Treat::Secret => {
+                        let found = find(s, &mut self.known);
+                        if field_reference(s) && !found.redacts() {
+                            return;
+                        }
+                        self.known.learn_field(key, s);
+                    }
+                    Treat::Keep => {}
+                });
+                return self.known.check_limit();
+            }
+            return self.discover_text(line);
+        }
+        stream_discover_json_line(line, &mut self.known)?;
+        self.known.check_limit()
+    }
+
+    /// Pass-2 application of rules + learned secrets to a single plain text string.
+    pub fn apply_text<'b>(&self, s: &'b str) -> Cow<'b, str> {
+        if s.len() <= STREAM_SMALL_STRING_BYTES {
+            let mut scratch = Known::default();
+            let found = find(s, &mut scratch);
+            match apply(s, &found, &self.known) {
+                Some(out) => Cow::Owned(out),
+                None => Cow::Borrowed(s),
+            }
+        } else {
+            let mut out = Vec::new();
+            let _ = scrub_large_plain_text_into(s, &self.known, &mut out);
+            match String::from_utf8(out) {
+                Ok(res) if res == s => Cow::Borrowed(s),
+                Ok(res) => Cow::Owned(res),
+                Err(_) => Cow::Borrowed(s),
+            }
+        }
+    }
+
+    /// Pass-2 application of rules + learned secrets to a parsed JSON value (`<= 2 MiB`).
+    pub fn apply_value(&self, value: &mut Value) {
+        let mut scratch = Known::default();
+        let mut per_str = Vec::new();
+        visit(value, true, false, &mut |key, s, treat| match treat {
+            Treat::Text => {
+                per_str.push(find(s, &mut scratch));
+            }
+            Treat::Secret => {
+                let found = find(s, &mut scratch);
+                if field_reference(s) && !found.redacts() {
+                    return;
+                }
+                let _ = key;
+                if s != REDACTED {
+                    *s = REDACTED.to_owned();
+                }
+            }
+            Treat::Keep => {}
+        });
+        let mut iter = per_str.into_iter();
+        visit(value, true, true, &mut |_, s, treat| {
+            if treat == Treat::Text {
+                let found = iter.next().unwrap_or_default();
+                if let Some(out) = apply(s, &found, &self.known) {
+                    *s = out;
+                }
+            }
+        });
+    }
+
+    /// Pass-2 streaming redaction of one raw JSONL line into `out` (`RFC-007` §3.2.1–3.2.2).
+    /// Uses DOM ONLY when `line.len() <= MAX_DOM_JSON_BYTES`; larger lines stream token-by-token
+    /// directly into `out` in `<= 4 MiB` flat RAM without ever materializing a `Value` tree or
+    /// full `32 MiB` output `String`.
+    pub fn scrub_line_streaming<W: Write>(
+        &self,
+        line: &str,
+        memory_calls: &BTreeSet<String>,
+        out: &mut W,
+    ) -> CoreResult<()> {
+        if line.len() <= MAX_DOM_JSON_BYTES {
+            let strict = serde_json::from_str::<Value>(line);
+            let unchanged_bytes = strict.is_ok() && !line.contains(['\n', '\r']);
+            let Ok(parsed) = strict.or_else(|_| parse_json_lenient(line)) else {
+                let scrubbed = self.apply_text(line);
+                serde_json::to_writer(&mut *out, scrubbed.as_ref())
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                return Ok(());
+            };
+            let mut value = parsed.clone();
+            crate::read_pin::omit_memory(&mut value, memory_calls);
+            self.apply_value(&mut value);
+            if unchanged_bytes && value == parsed {
+                out.write_all(line.as_bytes())
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+            } else {
+                serde_json::to_writer(&mut *out, &value)
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+            }
+            return Ok(());
+        }
+        stream_scrub_json_line_into(line, &self.known, out)
+    }
+
+    /// Pass-2 convenience redaction returning an owned `String` (suitable for normal-sized lines).
+    pub fn scrub_line(&self, line: &str, memory_calls: &BTreeSet<String>) -> CoreResult<String> {
+        let mut buf = Vec::with_capacity(line.len().min(STREAM_SMALL_STRING_BYTES));
+        self.scrub_line_streaming(line, memory_calls, &mut buf)?;
+        String::from_utf8(buf).map_err(|e| CoreError::Internal(e.into()))
     }
 }
 
@@ -522,6 +671,8 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         Rule { markers: strings(&["pkn_"]), bound: TOKEN_CH, ..rule("API_KEY", re(r"pkn_[A-Za-z0-9_-]{43}")) },
         // pika's own owner tokens (`owner_tokens`): pko_ and 32 random bytes in unpadded base64url
         Rule { markers: strings(&["pko_"]), bound: TOKEN_CH, ..rule("API_KEY", re(r"pko_[A-Za-z0-9_-]{43}")) },
+        // pika's own join tickets (`join_tickets`): pkt_<secret> with optional .<sha256_hex(adminSpki)>
+        Rule { markers: strings(&["pkt_"]), bound: TOKEN_CH, ..rule("API_KEY", re(r"pkt_[A-Za-z0-9_-]+(?:\.[0-9a-f]{64})?")) },
         Rule {
             markers: strings(&["eyJ"]),
             bound: TOKEN_CH,
@@ -1131,7 +1282,7 @@ const CUT_CONTEXT: usize = 64;
 
 /// A token's marker, as the rules have them, and its first characters through the text's end.
 static CUT_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:sk-|[a-z]{2,4}_sk_|gh[pousr]_|github_pat_|glpat-|AIza|xox[abposr]-|[sr]k_live_|AKIA|ASIA|hf_|gsk_|xai-|npm_|pypi-|dop_v1_|SG\.|pika_|pkn_|pko_|eyJ)([A-Za-z0-9_.\-]+)$").unwrap()
+    Regex::new(r"(?:sk-|[a-z]{2,4}_sk_|gh[pousr]_|github_pat_|glpat-|AIza|xox[abposr]-|[sr]k_live_|AKIA|ASIA|hf_|gsk_|xai-|npm_|pypi-|dop_v1_|SG\.|pika_|pkn_|pko_|pkt_|eyJ)([A-Za-z0-9_.\-]+)$").unwrap()
 });
 
 /// An Authorization header's scheme and the start of its credential.
@@ -1255,13 +1406,40 @@ fn first_and_longest(mut found: Vec<Span>) -> Vec<Span> {
 
 /// The values of [`MIN_KNOWN`] characters or more found in a scope, each with the kind it was first found as.
 #[derive(Default)]
-struct Known(Vec<(String, &'static str)>);
+struct Known {
+    entries: Vec<(String, &'static str)>,
+    hashes: HashSet<u64>,
+    total_bytes: usize,
+    limit_exceeded: bool,
+}
 
 impl Known {
     fn learn(&mut self, v: &str, kind: &'static str) {
-        if v.chars().count() >= MIN_KNOWN && !v.contains("[REDACTED") && !self.0.iter().any(|(k, _)| k == v) {
-            self.0.push((v.to_owned(), kind));
+        if v.chars().count() < MIN_KNOWN || v.contains("[REDACTED") {
+            return;
         }
+        let h = xxh3_64(v.as_bytes());
+        if self.hashes.contains(&h) && self.entries.iter().any(|(k, _)| k == v) {
+            return;
+        }
+        let entry_bytes = v.len().saturating_add(32);
+        let projected = self.total_bytes.saturating_add(entry_bytes);
+        if projected > MAX_SCOPE_BYTES {
+            self.limit_exceeded = true;
+            return;
+        }
+        self.total_bytes = projected;
+        self.hashes.insert(h);
+        self.entries.push((v.to_owned(), kind));
+    }
+
+    fn check_limit(&self) -> CoreResult<()> {
+        if self.limit_exceeded || self.total_bytes > MAX_SCOPE_BYTES {
+            return Err(CoreError::ScopeLimitExceeded(format!(
+                "redaction scope secret set exceeded MAX_SCOPE_BYTES ({MAX_SCOPE_BYTES} B)"
+            )));
+        }
+        Ok(())
     }
 
     /// A real field value supplies secrecy, including phrases and eight-digit tokens. Schemes name how a
@@ -1283,7 +1461,7 @@ fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String> {
         rules.spans[at..].iter().take_while(|f| f.start < b).any(|f| f.kind == KEEP_SPAN)
     };
     let mut echoes = |text: &str, offsets: Option<&[usize]>| {
-        for (v, kind) in &known.0 {
+        for (v, kind) in &known.entries {
             for (i, _) in text.match_indices(v.as_str()) {
                 let end = i + v.len();
                 let (a, b) = offsets.map_or((i, end), |map| (map[i], map[end]));
@@ -1874,6 +2052,796 @@ fn name_words(name: &[u8]) -> Vec<String> {
     out
 }
 
+// ---- Non-DOM streaming JSON scanner & windowed redactor (> 2 MiB lines, RFC-007 §3.2.2) ----------------------
+
+/// Decodes JSON string escapes from `raw_inner[*pos..]` (the bytes inside `"..."`) into `out`
+/// until `out.len() >= target_len` or `*pos == raw_inner.len()`, stopping on a clean escape /
+/// UTF-8 scalar boundary with zero extra heap allocation.
+pub(crate) fn decode_json_string_chunk(
+    raw_inner: &[u8],
+    pos: &mut usize,
+    out: &mut String,
+    target_len: usize,
+) {
+    let len = raw_inner.len();
+    while *pos < len && out.len() < target_len {
+        let start = *pos;
+        // Fast scan for next backslash.
+        let mut scan = start;
+        let max_plain = target_len.saturating_sub(out.len());
+        let scan_limit = len.min(start.saturating_add(max_plain));
+        while scan < scan_limit && raw_inner[scan] != b'\\' {
+            scan += 1;
+        }
+        if scan > start {
+            // Back up to UTF-8 char boundary if we hit `scan_limit` mid-codepoint.
+            let mut end = scan;
+            while end > start && (raw_inner[end - 1] & 0xC0) == 0x80 && end < len {
+                end -= 1;
+            }
+            if end > start && end < len && (raw_inner[end] & 0xC0) == 0x80 {
+                // `end - 1` is the leading byte of a multi-byte char crossing `scan_limit`.
+                end -= 1;
+            }
+            if end > start {
+                if let Ok(s) = std::str::from_utf8(&raw_inner[start..end]) {
+                    out.push_str(s);
+                } else {
+                    out.push_str(&String::from_utf8_lossy(&raw_inner[start..end]));
+                }
+                *pos = end;
+                continue;
+            }
+            // If a single multi-byte char didn't fit in `max_plain`, decode one char anyway so we make progress.
+            if let Ok(rest) = std::str::from_utf8(&raw_inner[start..len.min(start + 4)])
+                && let Some(ch) = rest.chars().next()
+            {
+                out.push(ch);
+                *pos = start + ch.len_utf8();
+                continue;
+            }
+            out.push('\u{FFFD}');
+            *pos += 1;
+            continue;
+        }
+
+        // Handle escape starting at `*pos` (`raw_inner[*pos] == b'\\'`).
+        if *pos + 1 >= len {
+            *pos = len;
+            break;
+        }
+        let esc = raw_inner[*pos + 1];
+        match esc {
+            b'"' => {
+                out.push('"');
+                *pos += 2;
+            }
+            b'\\' => {
+                out.push('\\');
+                *pos += 2;
+            }
+            b'/' => {
+                out.push('/');
+                *pos += 2;
+            }
+            b'b' => {
+                out.push('\u{0008}');
+                *pos += 2;
+            }
+            b'f' => {
+                out.push('\u{000C}');
+                *pos += 2;
+            }
+            b'n' => {
+                out.push('\n');
+                *pos += 2;
+            }
+            b'r' => {
+                out.push('\r');
+                *pos += 2;
+            }
+            b't' => {
+                out.push('\t');
+                *pos += 2;
+            }
+            b'u' if *pos + 6 <= len => {
+                let hex = std::str::from_utf8(&raw_inner[*pos + 2..*pos + 6]).ok();
+                if let Some(code) = hex.and_then(|h| u16::from_str_radix(h, 16).ok()) {
+                    *pos += 6;
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && *pos + 6 <= len
+                        && raw_inner[*pos] == b'\\'
+                        && raw_inner[*pos + 1] == b'u'
+                        && let Some(low) = std::str::from_utf8(&raw_inner[*pos + 2..*pos + 6])
+                            .ok()
+                            .and_then(|h| u16::from_str_radix(h, 16).ok())
+                        && (0xDC00..=0xDFFF).contains(&low)
+                    {
+                        *pos += 6;
+                        let combined = 0x10000
+                            + ((u32::from(code) - 0xD800) << 10)
+                            + (u32::from(low) - 0xDC00);
+                        out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                    } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                        out.push(ch);
+                    } else {
+                        out.push('\u{FFFD}');
+                    }
+                } else {
+                    out.push('\u{FFFD}');
+                    *pos += 2;
+                }
+            }
+            _ => {
+                out.push(esc as char);
+                *pos += 2;
+            }
+        }
+    }
+}
+
+/// Counts the exact decoded UTF-8 byte length of a JSON string (inside quotes) in `O(1)` RAM.
+pub(crate) fn json_string_decoded_len(raw_inner: &[u8]) -> usize {
+    let mut pos = 0usize;
+    let len = raw_inner.len();
+    let mut total = 0usize;
+    while pos < len {
+        let start = pos;
+        while pos < len && raw_inner[pos] != b'\\' {
+            pos += 1;
+        }
+        total += pos - start;
+        if pos >= len {
+            break;
+        }
+        if pos + 1 >= len {
+            break;
+        }
+        match raw_inner[pos + 1] {
+            b'u' if pos + 6 <= len => {
+                let code = std::str::from_utf8(&raw_inner[pos + 2..pos + 6])
+                    .ok()
+                    .and_then(|h| u16::from_str_radix(h, 16).ok());
+                pos += 6;
+                match code {
+                    Some(hi)
+                        if (0xD800..=0xDBFF).contains(&hi)
+                            && pos + 6 <= len
+                            && raw_inner[pos] == b'\\'
+                            && raw_inner[pos + 1] == b'u'
+                            && std::str::from_utf8(&raw_inner[pos + 2..pos + 6])
+                                .ok()
+                                .and_then(|h| u16::from_str_radix(h, 16).ok())
+                                .is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo)) =>
+                    {
+                        pos += 6;
+                        total += 4;
+                    }
+                    Some(c) => {
+                        total += char::from_u32(u32::from(c))
+                            .unwrap_or('\u{FFFD}')
+                            .len_utf8();
+                    }
+                    None => total += 3,
+                }
+            }
+            _ => {
+                total += 1;
+                pos += 2;
+            }
+        }
+    }
+    total
+}
+
+fn write_json_escaped(s: &str, out: &mut impl Write) -> CoreResult<()> {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            0x08 => Some(b"\\b"),
+            0x0C => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if i > last {
+            out.write_all(&bytes[last..i])
+                .map_err(|e| CoreError::Internal(e.into()))?;
+        }
+        if let Some(e) = esc {
+            out.write_all(e).map_err(|e| CoreError::Internal(e.into()))?;
+        } else {
+            let hex = format!("\\u{:04x}", b);
+            out.write_all(hex.as_bytes())
+                .map_err(|e| CoreError::Internal(e.into()))?;
+        }
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.write_all(&bytes[last..])
+            .map_err(|e| CoreError::Internal(e.into()))?;
+    }
+    Ok(())
+}
+
+fn discover_text_windowed(s: &str, known: &mut Known) -> CoreResult<()> {
+    if s.len() <= STREAM_SMALL_STRING_BYTES {
+        let _ = find(s, known);
+        return known.check_limit();
+    }
+    let mut start = 0usize;
+    while start < s.len() {
+        let mut end = (start + STREAM_STRING_WINDOW_BYTES).min(s.len());
+        while end < s.len() && !s.is_char_boundary(end) {
+            end += 1;
+        }
+        let window = &s[start..end];
+        let mut out = Discovery::default();
+        discover_plain(window, 0, window.len(), known, &mut out, false);
+        known.check_limit()?;
+        if end >= s.len() {
+            break;
+        }
+        let mut next = end.saturating_sub(STREAM_STRING_OVERLAP_BYTES);
+        while next > start && !s.is_char_boundary(next) {
+            next -= 1;
+        }
+        start = next.max(start + 1);
+    }
+    Ok(())
+}
+
+/// Applies rules + learned `known` values to `buf[..commit_limit]` and returns `(emitted_end, redacted_prefix)`.
+/// Extends `commit_limit` past any redaction span straddling it so credentials are never split.
+fn redact_window_prefix(buf: &str, target_commit: usize, known: &Known) -> (usize, String) {
+    let mut scratch = Known::default();
+    let mut rules = Discovery::default();
+    discover_plain(buf, 0, buf.len(), &mut scratch, &mut rules, false);
+
+    let mut found = rules.spans.clone();
+    let protected = |a, b| {
+        let at = rules.spans.partition_point(|f| f.end <= a);
+        rules.spans[at..]
+            .iter()
+            .take_while(|f| f.start < b)
+            .any(|f| f.kind == KEEP_SPAN)
+    };
+    for (v, kind) in &known.entries {
+        for (i, _) in buf.match_indices(v.as_str()) {
+            let end = i + v.len();
+            if stands_alone(buf.as_bytes(), i, end) && !protected(i, end) {
+                found.push(Span { start: i, end, kind });
+            }
+        }
+    }
+    let merged = first_and_longest(found);
+
+    let mut commit_end = target_commit.min(buf.len());
+    while commit_end > 0 && !buf.is_char_boundary(commit_end) {
+        commit_end -= 1;
+    }
+    for f in &merged {
+        if f.start < commit_end && f.end > commit_end {
+            commit_end = f.end;
+        }
+    }
+
+    let mut out = String::with_capacity(commit_end);
+    let mut last = 0usize;
+    for f in merged {
+        if f.start >= commit_end {
+            break;
+        }
+        out.push_str(&buf[last..f.start]);
+        if f.kind == KEEP_SPAN {
+            out.push_str(&buf[f.start..f.end]);
+        } else if f.kind.is_empty() {
+            out.push_str(REDACTED);
+        } else {
+            out.push_str("[REDACTED:");
+            out.push_str(f.kind);
+            out.push(']');
+        }
+        last = f.end;
+    }
+    out.push_str(&buf[last..commit_end]);
+    (commit_end, out)
+}
+
+fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> CoreResult<()> {
+    let mut pos = 0usize;
+    let mut buf = String::with_capacity(STREAM_STRING_WINDOW_BYTES + STREAM_STRING_OVERLAP_BYTES);
+    while pos < s.len() || !buf.is_empty() {
+        if pos < s.len() && buf.len() < STREAM_STRING_WINDOW_BYTES {
+            let need = STREAM_STRING_WINDOW_BYTES - buf.len();
+            let mut take_end = (pos + need).min(s.len());
+            while take_end < s.len() && !s.is_char_boundary(take_end) {
+                take_end += 1;
+            }
+            buf.push_str(&s[pos..take_end]);
+            pos = take_end;
+        }
+        if pos >= s.len() {
+            let (_, redacted) = redact_window_prefix(&buf, buf.len(), known);
+            out.write_all(redacted.as_bytes())
+                .map_err(|e| CoreError::Internal(e.into()))?;
+            buf.clear();
+            break;
+        }
+        let target = buf.len().saturating_sub(STREAM_STRING_OVERLAP_BYTES);
+        let (committed, redacted) = redact_window_prefix(&buf, target, known);
+        out.write_all(redacted.as_bytes())
+            .map_err(|e| CoreError::Internal(e.into()))?;
+        buf.drain(..committed);
+    }
+    Ok(())
+}
+
+/// Zero-allocation lookahead checking whether the JSON object starting at `obj_start` (`'{'`) is
+/// an image block (`"type": "image"` or `"mimeType"|"mime_type"|"media_type": "image/..."`).
+fn is_image_object_slice(s: &str, obj_start: usize) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.get(obj_start) != Some(&b'{') {
+        return false;
+    }
+    let mut i = obj_start + 1;
+    loop {
+        json_blanks(s, &mut i);
+        match bytes.get(i) {
+            Some(&b'}') | None => return false,
+            Some(&b'"') => {
+                let k_end = json_end(s, i);
+                let key_raw = &s[i + 1..k_end.saturating_sub(1)];
+                i = k_end;
+                json_blanks(s, &mut i);
+                if bytes.get(i) != Some(&b':') {
+                    return false;
+                }
+                i += 1;
+                json_blanks(s, &mut i);
+                let Some(&vb) = bytes.get(i) else { return false };
+                let v_end = if matches!(vb, b'"' | b'{' | b'[') {
+                    json_end(s, i)
+                } else {
+                    let mut j = i;
+                    while bytes.get(j).is_some_and(|c| !b",]} \t\r\n".contains(c)) {
+                        j += 1;
+                    }
+                    j
+                };
+                if vb == b'"' && v_end > i + 1 {
+                    let val_raw = &s[i + 1..v_end - 1];
+                    if key_raw == "type" && val_raw == "image" {
+                        return true;
+                    }
+                    if matches!(key_raw, "mimeType" | "mime_type" | "media_type")
+                        && val_raw.starts_with("image/")
+                    {
+                        return true;
+                    }
+                }
+                i = v_end;
+                json_blanks(s, &mut i);
+                if bytes.get(i) == Some(&b',') {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn stream_discover_json_value(
+    s: &str,
+    pos: &mut usize,
+    key: &str,
+    image: bool,
+    depth: usize,
+    known: &mut Known,
+    scratch: &mut String,
+) -> CoreResult<()> {
+    json_blanks(s, pos);
+    let Some(&first) = s.as_bytes().get(*pos) else {
+        return Ok(());
+    };
+    match first {
+        b'"' => {
+            let start = *pos;
+            let end = json_end(s, start);
+            *pos = end;
+            if image && key == "data" {
+                return Ok(());
+            }
+            let raw_inner = &s.as_bytes()[start + 1..end.saturating_sub(1)];
+            if raw_inner.starts_with(b"data:image/") && data_url(&s[start + 1..end.saturating_sub(1)]) {
+                return Ok(());
+            }
+            if raw_inner.len() <= STREAM_SMALL_STRING_BYTES {
+                scratch.clear();
+                let mut p = 0usize;
+                decode_json_string_chunk(raw_inner, &mut p, scratch, usize::MAX);
+                if is_marker(scratch) || contextual_identifier(key, scratch) {
+                    return Ok(());
+                }
+                if secret_field(key, scratch) {
+                    let found = find(scratch, known);
+                    if !(field_reference(scratch) && !found.redacts()) {
+                        known.learn_field(key, scratch);
+                    }
+                } else {
+                    let _ = find(scratch, known);
+                }
+                known.check_limit()
+            } else {
+                // Huge string (> 256 KiB, up to 32 MiB): stream-unescape in 64 KiB overlapping windows.
+                let mut p = 0usize;
+                scratch.clear();
+                while p < raw_inner.len() {
+                    decode_json_string_chunk(raw_inner, &mut p, scratch, STREAM_STRING_WINDOW_BYTES);
+                    let mut out = Discovery::default();
+                    discover_plain(scratch, 0, scratch.len(), known, &mut out, false);
+                    known.check_limit()?;
+                    if p >= raw_inner.len() {
+                        break;
+                    }
+                    let keep_from = scratch.len().saturating_sub(STREAM_STRING_OVERLAP_BYTES);
+                    let mut boundary = keep_from;
+                    while boundary < scratch.len() && !scratch.is_char_boundary(boundary) {
+                        boundary += 1;
+                    }
+                    scratch.drain(..boundary);
+                }
+                scratch.clear();
+                Ok(())
+            }
+        }
+        b'{' => {
+            if depth >= 32 {
+                *pos = json_end(s, *pos);
+                return Ok(());
+            }
+            let is_img = is_image_object_slice(s, *pos);
+            *pos += 1;
+            let mut key_buf = String::new();
+            loop {
+                json_blanks(s, pos);
+                match s.as_bytes().get(*pos) {
+                    Some(&b'}') => {
+                        *pos += 1;
+                        return Ok(());
+                    }
+                    Some(&b'"') => {
+                        let k_start = *pos;
+                        let k_end = json_end(s, k_start);
+                        *pos = k_end;
+                        key_buf.clear();
+                        let mut kp = 0usize;
+                        let k_raw = &s.as_bytes()[k_start + 1..k_end.saturating_sub(1)];
+                        decode_json_string_chunk(k_raw, &mut kp, &mut key_buf, 4096);
+                        let _ = find(&key_buf, known);
+                        known.check_limit()?;
+                        json_blanks(s, pos);
+                        if s.as_bytes().get(*pos) == Some(&b':') {
+                            *pos += 1;
+                        } else {
+                            return Ok(());
+                        }
+                        stream_discover_json_value(s, pos, &key_buf, is_img, depth + 1, known, scratch)?;
+                        json_blanks(s, pos);
+                        if s.as_bytes().get(*pos) == Some(&b',') {
+                            *pos += 1;
+                        }
+                    }
+                    _ => return Ok(()),
+                }
+            }
+        }
+        b'[' => {
+            if depth >= 32 {
+                *pos = json_end(s, *pos);
+                return Ok(());
+            }
+            *pos += 1;
+            loop {
+                json_blanks(s, pos);
+                match s.as_bytes().get(*pos) {
+                    Some(&b']') => {
+                        *pos += 1;
+                        return Ok(());
+                    }
+                    None => return Ok(()),
+                    _ => {
+                        stream_discover_json_value(s, pos, key, image, depth + 1, known, scratch)?;
+                        json_blanks(s, pos);
+                        if s.as_bytes().get(*pos) == Some(&b',') {
+                            *pos += 1;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            while s.as_bytes().get(*pos).is_some_and(|c| !b",]} \t\r\n".contains(c)) {
+                *pos += 1;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn stream_discover_json_line(line: &str, known: &mut Known) -> CoreResult<()> {
+    let mut pos = 0usize;
+    json_blanks(line, &mut pos);
+    if matches!(line.as_bytes().get(pos), Some(b'{' | b'[')) {
+        let mut scratch = String::with_capacity(STREAM_STRING_WINDOW_BYTES + 256);
+        stream_discover_json_value(line, &mut pos, "", false, 0, known, &mut scratch)
+    } else {
+        discover_text_windowed(line, known)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_scrub_json_value(
+    s: &str,
+    pos: &mut usize,
+    key: &str,
+    image: bool,
+    depth: usize,
+    known: &Known,
+    scratch: &mut String,
+    out: &mut impl Write,
+) -> CoreResult<()> {
+    json_blanks(s, pos);
+    let Some(&first) = s.as_bytes().get(*pos) else {
+        return Ok(());
+    };
+    match first {
+        b'"' => {
+            let start = *pos;
+            let end = json_end(s, start);
+            *pos = end;
+            if image && key == "data" {
+                out.write_all(&s.as_bytes()[start..end])
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                return Ok(());
+            }
+            let raw_inner = &s.as_bytes()[start + 1..end.saturating_sub(1)];
+            if raw_inner.starts_with(b"data:image/") && data_url(&s[start + 1..end.saturating_sub(1)]) {
+                out.write_all(&s.as_bytes()[start..end])
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                return Ok(());
+            }
+            if raw_inner.len() <= STREAM_SMALL_STRING_BYTES {
+                scratch.clear();
+                let mut p = 0usize;
+                decode_json_string_chunk(raw_inner, &mut p, scratch, usize::MAX);
+                if is_marker(scratch) || contextual_identifier(key, scratch) {
+                    out.write_all(&s.as_bytes()[start..end])
+                        .map_err(|e| CoreError::Internal(e.into()))?;
+                    return Ok(());
+                }
+                let mut dummy = Known::default();
+                if secret_field(key, scratch) {
+                    let found = find(scratch, &mut dummy);
+                    if field_reference(scratch) && !found.redacts() {
+                        out.write_all(&s.as_bytes()[start..end])
+                            .map_err(|e| CoreError::Internal(e.into()))?;
+                    } else {
+                        out.write_all(b"\"[REDACTED]\"")
+                            .map_err(|e| CoreError::Internal(e.into()))?;
+                    }
+                    return Ok(());
+                }
+                let found = find(scratch, &mut dummy);
+                if let Some(replaced) = apply(scratch, &found, known) {
+                    out.write_all(b"\"")
+                        .map_err(|e| CoreError::Internal(e.into()))?;
+                    write_json_escaped(&replaced, out)?;
+                    out.write_all(b"\"")
+                        .map_err(|e| CoreError::Internal(e.into()))?;
+                } else {
+                    out.write_all(&s.as_bytes()[start..end])
+                        .map_err(|e| CoreError::Internal(e.into()))?;
+                }
+                Ok(())
+            } else {
+                // Huge string (> 256 KiB): stream 64 KiB overlapping windows directly into `out`.
+                out.write_all(b"\"")
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                let mut p = 0usize;
+                scratch.clear();
+                while p < raw_inner.len() || !scratch.is_empty() {
+                    if p < raw_inner.len() && scratch.len() < STREAM_STRING_WINDOW_BYTES {
+                        decode_json_string_chunk(
+                            raw_inner,
+                            &mut p,
+                            scratch,
+                            STREAM_STRING_WINDOW_BYTES,
+                        );
+                    }
+                    if p >= raw_inner.len() {
+                        let (_, redacted) = redact_window_prefix(scratch, scratch.len(), known);
+                        write_json_escaped(&redacted, out)?;
+                        scratch.clear();
+                        break;
+                    }
+                    let target = scratch.len().saturating_sub(STREAM_STRING_OVERLAP_BYTES);
+                    let (committed, redacted) = redact_window_prefix(scratch, target, known);
+                    write_json_escaped(&redacted, out)?;
+                    scratch.drain(..committed);
+                }
+                out.write_all(b"\"")
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                Ok(())
+            }
+        }
+        b'{' => {
+            if depth >= 32 {
+                let end = json_end(s, *pos);
+                out.write_all(&s.as_bytes()[*pos..end])
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                *pos = end;
+                return Ok(());
+            }
+            let is_img = is_image_object_slice(s, *pos);
+            *pos += 1;
+            out.write_all(b"{")
+                .map_err(|e| CoreError::Internal(e.into()))?;
+            let mut key_buf = String::new();
+            let mut first_field = true;
+            loop {
+                json_blanks(s, pos);
+                match s.as_bytes().get(*pos) {
+                    Some(&b'}') => {
+                        *pos += 1;
+                        out.write_all(b"}")
+                            .map_err(|e| CoreError::Internal(e.into()))?;
+                        return Ok(());
+                    }
+                    Some(&b'"') => {
+                        if !first_field {
+                            out.write_all(b",")
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                        }
+                        first_field = false;
+                        let k_start = *pos;
+                        let k_end = json_end(s, k_start);
+                        *pos = k_end;
+                        key_buf.clear();
+                        let mut kp = 0usize;
+                        let k_raw = &s.as_bytes()[k_start + 1..k_end.saturating_sub(1)];
+                        decode_json_string_chunk(k_raw, &mut kp, &mut key_buf, 4096);
+                        let mut dummy = Known::default();
+                        let k_found = find(&key_buf, &mut dummy);
+                        if let Some(k_redacted) = apply(&key_buf, &k_found, known) {
+                            out.write_all(b"\"")
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            write_json_escaped(&k_redacted, out)?;
+                            out.write_all(b"\"")
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                        } else {
+                            out.write_all(&s.as_bytes()[k_start..k_end])
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                        }
+                        json_blanks(s, pos);
+                        if s.as_bytes().get(*pos) == Some(&b':') {
+                            *pos += 1;
+                            out.write_all(b":")
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                        } else {
+                            out.write_all(b"}")
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            return Ok(());
+                        }
+                        stream_scrub_json_value(
+                            s,
+                            pos,
+                            &key_buf,
+                            is_img,
+                            depth + 1,
+                            known,
+                            scratch,
+                            out,
+                        )?;
+                        json_blanks(s, pos);
+                        if s.as_bytes().get(*pos) == Some(&b',') {
+                            *pos += 1;
+                        }
+                    }
+                    _ => {
+                        out.write_all(b"}")
+                            .map_err(|e| CoreError::Internal(e.into()))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        b'[' => {
+            if depth >= 32 {
+                let end = json_end(s, *pos);
+                out.write_all(&s.as_bytes()[*pos..end])
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                *pos = end;
+                return Ok(());
+            }
+            *pos += 1;
+            out.write_all(b"[")
+                .map_err(|e| CoreError::Internal(e.into()))?;
+            let mut first_elem = true;
+            loop {
+                json_blanks(s, pos);
+                match s.as_bytes().get(*pos) {
+                    Some(&b']') => {
+                        *pos += 1;
+                        out.write_all(b"]")
+                            .map_err(|e| CoreError::Internal(e.into()))?;
+                        return Ok(());
+                    }
+                    None => {
+                        out.write_all(b"]")
+                            .map_err(|e| CoreError::Internal(e.into()))?;
+                        return Ok(());
+                    }
+                    _ => {
+                        if !first_elem {
+                            out.write_all(b",")
+                                .map_err(|e| CoreError::Internal(e.into()))?;
+                        }
+                        first_elem = false;
+                        stream_scrub_json_value(
+                            s,
+                            pos,
+                            key,
+                            image,
+                            depth + 1,
+                            known,
+                            scratch,
+                            out,
+                        )?;
+                        json_blanks(s, pos);
+                        if s.as_bytes().get(*pos) == Some(&b',') {
+                            *pos += 1;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let start = *pos;
+            while s.as_bytes().get(*pos).is_some_and(|c| !b",]} \t\r\n".contains(c)) {
+                *pos += 1;
+            }
+            out.write_all(&s.as_bytes()[start..*pos])
+                .map_err(|e| CoreError::Internal(e.into()))?;
+            Ok(())
+        }
+    }
+}
+
+fn stream_scrub_json_line_into(line: &str, known: &Known, out: &mut impl Write) -> CoreResult<()> {
+    let mut pos = 0usize;
+    json_blanks(line, &mut pos);
+    if matches!(line.as_bytes().get(pos), Some(b'{' | b'[')) {
+        let mut scratch = String::with_capacity(STREAM_STRING_WINDOW_BYTES + 256);
+        stream_scrub_json_value(line, &mut pos, "", false, 0, known, &mut scratch, out)
+    } else {
+        out.write_all(b"\"")
+            .map_err(|e| CoreError::Internal(e.into()))?;
+        let mut buf = Vec::new();
+        scrub_large_plain_text_into(line, known, &mut buf)?;
+        let text = String::from_utf8(buf).map_err(|e| CoreError::Internal(e.into()))?;
+        write_json_escaped(&text, out)?;
+        out.write_all(b"\"")
+            .map_err(|e| CoreError::Internal(e.into()))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1894,7 +2862,7 @@ mod tests {
 
     #[test]
     fn pko_owner_tokens_full_cut_echo_and_negatives() {
-        const { assert!(RULES_VERSION == 15) };
+        const { assert!(RULES_VERSION == 16) };
 
         let token = format!("pko_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
         assert_eq!(token.len(), 47);
@@ -1953,5 +2921,45 @@ mod tests {
         s_cut.maybe_cut_text(&mut is_cut, true);
         s_cut.finish();
         assert_eq!(is_cut, "prefix [REDACTED:API_KEY]");
+    }
+
+    #[test]
+    fn pkt_join_tickets_full_pinned_cut_and_scope_limit() {
+        let secret = format!("pkt_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
+        let pin_hash = "0123456789abcdef".repeat(4);
+        let pinned = format!("{secret}.{pin_hash}");
+
+        // Plain secret ticket
+        let msg1 = format!("join with {secret} now");
+        let s1 = scrub_text(&msg1);
+        assert_eq!(s1, "join with [REDACTED:API_KEY] now");
+
+        // Pinned ticket with .<64-hex>
+        let msg2 = format!("pika-node join {pinned} done");
+        let s2 = scrub_text(&msg2);
+        assert_eq!(s2, "pika-node join [REDACTED:API_KEY] done");
+
+        // Cut-boundary pkt_
+        assert_eq!(scrub_cut_text("ticket pkt_AbCd0123"), "ticket [REDACTED:API_KEY]");
+
+        // Negative: prefixed identifier should not match
+        let prefixed = format!("my_{secret}");
+        assert_eq!(scrub_text(&prefixed), prefixed);
+
+        // Fail-closed MAX_SCOPE_BYTES cap in Scope::discover
+        let mut scope = Scope::new();
+        let mut hit_limit = false;
+        for i in 0..35_000u32 {
+            let line = format!(r#"{{"text":"token sk-proj-{i:08}ABCDEFGHIJKLMNOPQRSTUV"}}"#);
+            match scope.discover(&line) {
+                Ok(()) => {}
+                Err(CoreError::ScopeLimitExceeded(_)) => {
+                    hit_limit = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(hit_limit, "expected Scope::discover to fail closed at MAX_SCOPE_BYTES");
     }
 }

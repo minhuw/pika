@@ -68,6 +68,33 @@ mod tests {
                 .push((key.to_owned(), sizes));
             self.inner.put_multipart(key, collected).await
         }
+        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+            self.inner.create_multipart(key).await
+        }
+        async fn upload_multipart_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u16,
+            data: &[u8],
+        ) -> ObjResult<crate::traits::MultipartUploadedPart> {
+            self.inner
+                .upload_multipart_part(key, upload_id, part_number, data)
+                .await
+        }
+        async fn complete_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[crate::traits::MultipartUploadedPart],
+        ) -> ObjResult<()> {
+            let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
+            validate_multipart_part_sizes(&sizes)?;
+            self.multipart_calls
+                .borrow_mut()
+                .push((key.to_owned(), sizes));
+            self.inner.complete_multipart(key, upload_id, parts).await
+        }
         async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
             self.inner.abort_multipart(key, upload_id).await
         }
@@ -459,6 +486,28 @@ mod tests {
                 I: IntoIterator<Item = Vec<u8>>,
             {
                 self.inner.put_multipart(key, parts).await
+            }
+            async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+                self.inner.create_multipart(key).await
+            }
+            async fn upload_multipart_part(
+                &self,
+                key: &str,
+                upload_id: &str,
+                part_number: u16,
+                data: &[u8],
+            ) -> ObjResult<crate::traits::MultipartUploadedPart> {
+                self.inner
+                    .upload_multipart_part(key, upload_id, part_number, data)
+                    .await
+            }
+            async fn complete_multipart(
+                &self,
+                key: &str,
+                upload_id: &str,
+                parts: &[crate::traits::MultipartUploadedPart],
+            ) -> ObjResult<()> {
+                self.inner.complete_multipart(key, upload_id, parts).await
             }
             async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
                 self.inner.abort_multipart(key, upload_id).await

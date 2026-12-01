@@ -6,19 +6,21 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use tantivy_sstable::Dictionary;
 
 use crate::catalog::{
     self, IndexSegmentRow, ObjectIntentRow, SETTING_FLUSHED_HOT_SEQ, SETTING_TOMBSTONE_GEN,
     SearchHotRow,
 };
+use crate::object_writer::{BufferedObjectWriter, SlabPool};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::traits::{Clock, IdGen, Meta, MetaRead, MetaTx, Objects, ZstdCodec, put_object_bytes};
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys};
 
 use super::codec::{
-    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PdcReader, PdcWriter, PixReader,
-    SplitInputDoc, TermMeta, TermPostingWriter, decode_ppos_block,
-    decode_posting_block, decode_skip_table, finalize_pix_after_postings, is_doc_dead,
+    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PdcReader, PixReader, SplitInputDoc,
+    StreamingPdcWriter, StreamingTermPostingWriter, TermMeta, TermMetaSSTable, decode_ppos_block,
+    decode_posting_block, decode_skip_table, finalize_pix_streaming, is_doc_dead,
     write_split_triplet,
 };
 
@@ -30,6 +32,9 @@ fn downcast_core_err(err: anyhow::Error) -> CoreError {
 pub struct IndexSegmentInfo {
     pub id: String,
     pub byte_size: u64,
+    pub pix_bytes: u64,
+    pub ppos_bytes: u64,
+    pub pdc_bytes: u64,
     pub min_key: DocKey,
     pub max_key: DocKey,
     pub docs: u32,
@@ -46,6 +51,9 @@ impl IndexSegmentInfo {
         Ok(Self {
             id: row.id.clone(),
             byte_size: row.byte_size,
+            pix_bytes: row.pix_bytes,
+            ppos_bytes: row.ppos_bytes,
+            pdc_bytes: row.pdc_bytes,
             min_key: DocKey::from_be_bytes(&row.min_key),
             max_key: DocKey::from_be_bytes(&row.max_key),
             docs: row.docs,
@@ -481,8 +489,10 @@ pub async fn flush_search_hot(
             )
         })?;
 
-        let total_bytes =
-            u64::try_from(built.pix_bytes.len() + built.ppos_bytes.len() + built.pdc_bytes.len())?;
+        let pix_bytes = u64::try_from(built.pix_bytes.len())?;
+        let ppos_bytes = u64::try_from(built.ppos_bytes.len())?;
+        let pdc_bytes = u64::try_from(built.pdc_bytes.len())?;
+        let total_bytes = pix_bytes + ppos_bytes + pdc_bytes;
         put_object_bytes(objs, &pix_key, built.pix_bytes).await?;
         put_object_bytes(objs, &ppos_key, built.ppos_bytes).await?;
         put_object_bytes(objs, &pdc_key, built.pdc_bytes).await?;
@@ -491,6 +501,9 @@ pub async fn flush_search_hot(
         let seg_row = IndexSegmentRow {
             id: split_ulid.clone(),
             byte_size: total_bytes,
+            pix_bytes,
+            ppos_bytes,
+            pdc_bytes,
             min_key: built.min_key,
             max_key: built.max_key,
             docs: built.doc_count,
@@ -545,8 +558,8 @@ pub async fn flush_search_hot(
     result
 }
 
-const MERGE_READ_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-const MERGE_PDC_BATCH_FRAMES: u32 = 32;
+const MERGE_READ_CHUNK_BYTES: usize = 1024 * 1024;
+const MERGE_PDC_BATCH_FRAMES: u32 = 8;
 
 /// Sequential read-ahead buffer for monotonic ascending `get_range` scans (`.pix` postings & `.ppos`).
 struct SequentialRangeReader {
@@ -818,7 +831,50 @@ async fn merge_index_segments_inner(
             }
         }
 
-        let mut pdc_writer = PdcWriter::new(codec);
+        let (out_pix, out_ppos, out_pdc) = index_triplet_keys(uid, &out_ulid);
+        let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
+        meta.tx(|tx| {
+            catalog::insert_object_intents(
+                tx,
+                &[
+                    ObjectIntentRow {
+                        key: out_pix.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                    ObjectIntentRow {
+                        key: out_ppos.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                    ObjectIntentRow {
+                        key: out_pdc.clone(),
+                        upload_id: None,
+                        expires_at: intent_exp,
+                    },
+                ],
+            )
+        })?;
+
+        let pool = SlabPool::global();
+        let mut pdc_writer = StreamingPdcWriter::new(
+            codec,
+            BufferedObjectWriter::new(out_pdc.clone(), pool),
+        );
+        let mut on_pdc_upload_id = |upload_id: &str| -> CoreResult<()> {
+            meta.tx(|tx| {
+                catalog::insert_object_intents(
+                    tx,
+                    &[ObjectIntentRow {
+                        key: out_pdc.clone(),
+                        upload_id: Some(upload_id.to_owned()),
+                        expires_at: intent_exp,
+                    }],
+                )
+            })?;
+            Ok(())
+        };
+
         let mut new_metas: Vec<DocMeta> = Vec::new();
         let mut new_bitmap = RoaringBitmap::new();
         let mut new_total_tokens = 0u64;
@@ -854,7 +910,7 @@ async fn merge_index_segments_inner(
             }
             prev_live_key = Some(top.key_be);
 
-            // Read source PdcDoc using batched read-ahead frame cache on input `idx`.
+            // Read source PdcDoc using bounded read-ahead frame cache on input `idx`.
             let cur = &mut cursors[idx];
             if !cur
                 .cached_pdc_frames
@@ -889,7 +945,9 @@ async fn merge_index_segments_inner(
                 .get_mut(top.old_ord as usize)
                 .ok_or_else(|| CoreError::BadRequest("merge old_ord out of bounds".into()))?;
             *slot = new_ord;
-            let (new_pdc_block, new_pdc_slot) = pdc_writer.push(src_doc)?;
+            let (new_pdc_block, new_pdc_slot) = pdc_writer
+                .push(objs, src_doc, &mut on_pdc_upload_id)
+                .await?;
             new_metas.push(DocMeta {
                 sid: top.meta.sid,
                 at_ms: top.meta.at_ms,
@@ -907,8 +965,14 @@ async fn merge_index_segments_inner(
             min_key = Some(top.key_be);
         }
 
+        // Drop Phase A readers & frame caches before finishing .pdc and entering Phase B.
+        drop(heap);
+        drop(cursors);
+        drop(pdc_readers);
+
         // If every doc in the merged splits was dead, swap old splits out with 0 replacement splits.
         if new_metas.is_empty() {
+            let _ = pdc_writer.abort(objs).await;
             let commit_now = clock.now_ms();
             let delete_after = commit_now + cfg.grace_delete_ms;
             let purged = meta
@@ -921,6 +985,11 @@ async fn merge_index_segments_inner(
                         let _ = catalog::delete_flush_lease(tx, &lease_id);
                         return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
                     }
+                    let _ = catalog::consume_unexpired_intents(
+                        tx,
+                        &[out_pix.clone(), out_ppos.clone(), out_pdc.clone()],
+                        commit_now,
+                    );
                     catalog::delete_index_segments(tx, &unique_ids)?;
                     for old_id in &unique_ids {
                         let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
@@ -936,18 +1005,14 @@ async fn merge_index_segments_inner(
             return Ok((None, purged));
         }
 
-        let new_pdc_bytes = pdc_writer.finish()?;
+        // Finish Phase A: flushes .pdc and returns its 5 MiB slab to SlabPool BEFORE Phase B!
+        let pdc_bytes = pdc_writer.finish(objs, &mut on_pdc_upload_id).await?;
 
-        // Phase B: Streaming k-way dictionary + postings + positions merge (`O(1)` per-term RAM).
+        // Phase B: Streaming k-way dictionary + postings + positions merge (`O(1)` per-term RAM)
+        // using two 5 MiB BufferedObjectWriters (reusing Phase A's slab) + 1 MiB SequentialRangeReaders.
         let mut dict_cursors: Vec<DictStreamCursor> = pix_readers
             .iter()
-            .map(|r| {
-                DictStreamCursor::new(
-                    r.pix_key.clone(),
-                    r.footer.dict_start,
-                    r.footer.dict_index_rel_off,
-                )
-            })
+            .map(DictStreamCursor::from_pix_reader)
             .collect::<CoreResult<Vec<_>>>()?;
 
         #[derive(Clone, Eq, PartialEq)]
@@ -992,10 +1057,46 @@ async fn merge_index_segments_inner(
             let ppos_size = objs.head_size(&ppos_key).await?;
             ppos_seq_readers.push(SequentialRangeReader::new(ppos_key, ppos_size));
         }
+        // Release PixReaders (including their cached DocMeta pages and SSTable indexes) now that
+        // DictStreamCursors and SequentialRangeReaders have all offsets they need.
+        drop(pix_readers);
 
-        let mut new_pix_bytes = Vec::new();
-        let mut new_ppos_bytes = Vec::new();
-        let mut new_dict_entries: Vec<(Vec<u8>, TermMeta)> = Vec::new();
+        let mut pix_writer = BufferedObjectWriter::new(out_pix.clone(), pool);
+        let mut ppos_writer = BufferedObjectWriter::new(out_ppos.clone(), pool);
+        let mut on_pix_upload_id = |upload_id: &str| -> CoreResult<()> {
+            meta.tx(|tx| {
+                catalog::insert_object_intents(
+                    tx,
+                    &[ObjectIntentRow {
+                        key: out_pix.clone(),
+                        upload_id: Some(upload_id.to_owned()),
+                        expires_at: intent_exp,
+                    }],
+                )
+            })?;
+            Ok(())
+        };
+        let mut on_ppos_upload_id = |upload_id: &str| -> CoreResult<()> {
+            meta.tx(|tx| {
+                catalog::insert_object_intents(
+                    tx,
+                    &[ObjectIntentRow {
+                        key: out_ppos.clone(),
+                        upload_id: Some(upload_id.to_owned()),
+                        expires_at: intent_exp,
+                    }],
+                )
+            })?;
+            Ok(())
+        };
+
+        let mut dict_builder = Dictionary::<TermMetaSSTable>::builder(Vec::new())
+            .map_err(|e| CoreError::Internal(e.into()))?;
+        let mut term_pix_scratch: Vec<u8> = Vec::new();
+        let mut term_ppos_blk_scratch: Vec<u8> = Vec::new();
+        // Flat reusable per-term posting buffers (0 per-doc Vec allocations).
+        let mut merged_entries: Vec<(u32, u32, u32)> = Vec::new(); // (new_ord, pos_off, pos_len)
+        let mut merged_positions: Vec<u32> = Vec::new();
 
         while let Some(first) = term_heap.pop() {
             let cur_term = first.term.clone();
@@ -1021,8 +1122,9 @@ async fn merge_index_segments_inner(
                 }
             }
 
-            // Stream surviving postings + positions for `cur_term` across `term_sources`.
-            let mut merged_postings: Vec<(u32, Vec<u32>)> = Vec::new();
+            merged_entries.clear();
+            merged_positions.clear();
+
             for (idx, tmeta) in term_sources {
                 if tmeta.ppos_range.start > tmeta.ppos_range.end
                     || tmeta.ppos_range.end > ppos_seq_readers[idx].total_end
@@ -1071,7 +1173,6 @@ async fn merge_index_segments_inner(
                     let blk = decode_posting_block(&post_bytes[b_start..b_end], expected_min)?;
                     prev_last_ord = Some(skip.last_ord);
 
-                    // Validate all `old_ord` values and skip decoding `.ppos` if all docs are dead.
                     let mut any_live = false;
                     for &old_ord in &blk.ords {
                         let mapped = ord_maps[idx]
@@ -1117,81 +1218,103 @@ async fn merge_index_segments_inner(
                                 CoreError::BadRequest("merge posting old_ord out of bounds".into())
                             })?;
                         if new_ord != u32::MAX {
-                            merged_postings.push((new_ord, positions));
+                            let pos_off = u32::try_from(merged_positions.len())?;
+                            let pos_len = u32::try_from(positions.len())?;
+                            merged_positions.extend_from_slice(&positions);
+                            merged_entries.push((new_ord, pos_off, pos_len));
                         }
                     }
                 }
             }
 
-            if merged_postings.is_empty() {
+            if merged_entries.is_empty() {
                 continue;
             }
-            merged_postings.sort_by_key(|(ord, _)| *ord);
-            merged_postings.dedup_by_key(|(ord, _)| *ord);
+            merged_entries.sort_by_key(|(ord, _, _)| *ord);
+            merged_entries.dedup_by_key(|(ord, _, _)| *ord);
 
-            let df = u32::try_from(merged_postings.len())?;
-            let mut pw = TermPostingWriter::begin(&mut new_pix_bytes, &mut new_ppos_bytes, df)?;
-            for (ord, positions) in merged_postings {
-                pw.push_doc(ord, &positions)?;
+            let df = u32::try_from(merged_entries.len())?;
+            let mut pw = StreamingTermPostingWriter::begin(
+                &mut term_pix_scratch,
+                &mut term_ppos_blk_scratch,
+                pix_writer.bytes_written(),
+                ppos_writer.bytes_written(),
+                df,
+            )?;
+            for &(ord, pos_off, pos_len) in &merged_entries {
+                let s = pos_off as usize;
+                let e = s + pos_len as usize;
+                pw.push_doc(
+                    objs,
+                    &mut ppos_writer,
+                    &mut on_ppos_upload_id,
+                    ord,
+                    &merged_positions[s..e],
+                )
+                .await?;
             }
-            let out_tm = pw.finish()?;
-            new_dict_entries.push((cur_term, out_tm));
+            let out_tm = pw
+                .finish(
+                    objs,
+                    &mut pix_writer,
+                    &mut ppos_writer,
+                    &mut on_pix_upload_id,
+                    &mut on_ppos_upload_id,
+                )
+                .await?;
+            dict_builder
+                .insert(&cur_term, &out_tm)
+                .map_err(|e| CoreError::Internal(e.into()))?;
         }
+
+        // Release all Phase B read buffers & scratch allocations before finishing uploads.
+        drop(term_heap);
+        drop(dict_cursors);
+        drop(pix_seq_readers);
+        drop(ppos_seq_readers);
+        drop(ord_maps);
+        drop(term_pix_scratch);
+        drop(term_ppos_blk_scratch);
+        drop(merged_entries);
+        drop(merged_positions);
+
+        let ppos_bytes = ppos_writer.finish(objs).await?;
+        let dict_buf = dict_builder
+            .finish()
+            .map_err(|e| CoreError::Internal(e.into()))?;
 
         let doc_count = u32::try_from(new_metas.len())?;
         let min_key = min_key.unwrap();
         let max_key = max_key.unwrap();
-        finalize_pix_after_postings(
-            &mut new_pix_bytes,
+        let pix_bytes = finalize_pix_streaming(
+            objs,
+            pix_writer,
+            &mut on_pix_upload_id,
             &new_metas,
-            &new_dict_entries,
+            dict_buf,
             doc_count,
             new_total_tokens,
             min_key,
             max_key,
-        )?;
+        )
+        .await?;
+        drop(new_metas);
 
         let mut sid_bitmap_bytes = Vec::with_capacity(new_bitmap.serialized_size());
         new_bitmap
             .serialize_into(&mut sid_bitmap_bytes)
             .map_err(|e| CoreError::Internal(e.into()))?;
 
-        let (out_pix, out_ppos, out_pdc) = index_triplet_keys(uid, &out_ulid);
-        let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
-        meta.tx(|tx| {
-            catalog::insert_object_intents(
-                tx,
-                &[
-                    ObjectIntentRow {
-                        key: out_pix.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                    ObjectIntentRow {
-                        key: out_ppos.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                    ObjectIntentRow {
-                        key: out_pdc.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                ],
-            )
-        })?;
-
-        let total_bytes =
-            u64::try_from(new_pix_bytes.len() + new_ppos_bytes.len() + new_pdc_bytes.len())?;
-        put_object_bytes(objs, &out_pix, new_pix_bytes).await?;
-        put_object_bytes(objs, &out_ppos, new_ppos_bytes).await?;
-        put_object_bytes(objs, &out_pdc, new_pdc_bytes).await?;
+        let total_bytes = pix_bytes + ppos_bytes + pdc_bytes;
 
         let commit_now = clock.now_ms();
         let delete_after = commit_now + cfg.grace_delete_ms;
         let out_row = IndexSegmentRow {
             id: out_ulid.clone(),
             byte_size: total_bytes,
+            pix_bytes,
+            ppos_bytes,
+            pdc_bytes,
             min_key,
             max_key,
             docs: doc_count,

@@ -646,6 +646,8 @@ impl Default for FaultProfile {
 
 struct SimObjectsInner {
     map: BTreeMap<String, Vec<u8>>,
+    multiparts: BTreeMap<String, (String, BTreeMap<u16, Vec<u8>>)>,
+    next_multipart_id: u64,
     aborted: Vec<(String, String)>,
     delayed_puts: Vec<DelayedPut>,
     known_late_put_orphans: BTreeSet<String>,
@@ -673,6 +675,8 @@ impl SimObjects {
             meta,
             inner: RefCell::new(SimObjectsInner {
                 map: BTreeMap::new(),
+                multiparts: BTreeMap::new(),
+                next_multipart_id: 0,
                 aborted: Vec::new(),
                 delayed_puts: Vec::new(),
                 known_late_put_orphans: BTreeSet::new(),
@@ -1070,12 +1074,127 @@ impl Objects for SimObjects {
         Ok(())
     }
 
+    async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+        self.maybe_yield().await;
+        self.maybe_transient("create_multipart")?;
+        let mut inner = self.inner.borrow_mut();
+        inner.next_multipart_id += 1;
+        let upload_id = format!("sim-mp-{}-{}", inner.next_multipart_id, key);
+        inner
+            .multiparts
+            .insert(upload_id.clone(), (key.to_owned(), BTreeMap::new()));
+        Ok(upload_id)
+    }
+
+    async fn upload_multipart_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u16,
+        data: &[u8],
+    ) -> ObjResult<pika_core::traits::MultipartUploadedPart> {
+        self.maybe_yield().await;
+        self.maybe_transient("upload_multipart_part")?;
+        let mut inner = self.inner.borrow_mut();
+        let (stored_key, parts) = inner
+            .multiparts
+            .get_mut(upload_id)
+            .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+        if stored_key != key {
+            return Err(ObjectsError::InvalidInput(format!(
+                "multipart upload_id {upload_id} belongs to {stored_key}, not {key}"
+            )));
+        }
+        parts.insert(part_number, data.to_vec());
+        Ok(pika_core::traits::MultipartUploadedPart {
+            part_number,
+            etag: format!("sim-etag-{part_number}"),
+            size: data.len(),
+        })
+    }
+
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[pika_core::traits::MultipartUploadedPart],
+    ) -> ObjResult<()> {
+        let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
+        validate_multipart_part_sizes(&sizes)?;
+        let combined = {
+            let mut inner = self.inner.borrow_mut();
+            let (stored_key, uploaded) = inner
+                .multiparts
+                .remove(upload_id)
+                .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+            if stored_key != key {
+                return Err(ObjectsError::InvalidInput(format!(
+                    "multipart upload_id {upload_id} belongs to {stored_key}, not {key}"
+                )));
+            }
+            let mut combined = Vec::with_capacity(sizes.iter().sum());
+            for p in parts {
+                let bytes = uploaded
+                    .get(&p.part_number)
+                    .ok_or_else(|| ObjectsError::NotFound(format!("part {}", p.part_number)))?;
+                combined.extend_from_slice(bytes);
+            }
+            combined
+        };
+        let mut guard = PutCancelGuard {
+            objs: self,
+            key: key.to_owned(),
+            data: Some(combined),
+        };
+        self.maybe_yield().await;
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.stats.put_multiparts += 1;
+            if inner.faults_enabled {
+                let delay_pct = inner.profile.delayed_put_pct;
+                let trans_pct = inner.profile.transient_pct;
+                if delay_pct > 0 && inner.rng.chance(delay_pct, 100) {
+                    let payload = guard.data.take().unwrap();
+                    inner.fault_counter += 1;
+                    inner.stats.stashed_delayed_puts += 1;
+                    inner.delayed_puts.push(DelayedPut {
+                        key: key.to_owned(),
+                        data: payload,
+                        origin: "timeout-multipart",
+                    });
+                    return Err(ObjectsError::Transient(anyhow!(
+                        "injected timed-out complete_multipart on {key}"
+                    )));
+                }
+                if trans_pct > 0 && inner.rng.chance(trans_pct, 100) {
+                    let _ = guard.data.take();
+                    inner.fault_counter += 1;
+                    inner.stats.injected_transients += 1;
+                    return Err(ObjectsError::Transient(anyhow!(
+                        "injected clean transient complete_multipart failure on {key}"
+                    )));
+                }
+            }
+            let payload = guard.data.take().unwrap();
+            inner.map.insert(key.to_owned(), payload);
+        }
+        let already_missed = self.inner.borrow().gc_deleted_while_absent.contains(key);
+        if !self.check_put_intent_coverage(key) || already_missed {
+            let mut inner = self.inner.borrow_mut();
+            inner.known_late_put_orphans.insert(key.to_owned());
+            inner.stats.late_put_orphans_created += 1;
+        }
+        self.maybe_yield().await;
+        Ok(())
+    }
+
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
         self.maybe_yield().await;
         self.maybe_transient("abort_multipart")?;
         {
             let mut inner = self.inner.borrow_mut();
             inner.stats.aborts += 1;
+            inner.multiparts.remove(upload_id);
             inner.aborted.push((key.to_owned(), upload_id.to_owned()));
         }
         self.maybe_yield().await;

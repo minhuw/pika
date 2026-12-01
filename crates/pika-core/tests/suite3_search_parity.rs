@@ -191,6 +191,8 @@ impl Meta for RusqliteMeta {
 #[derive(Default)]
 struct SpyObjects {
     map: RefCell<BTreeMap<String, Vec<u8>>>,
+    multiparts: RefCell<BTreeMap<String, BTreeMap<u16, Vec<u8>>>>,
+    next_multipart_id: Cell<u64>,
     range_gets: RefCell<Vec<(String, u64, u64)>>,
     head_calls: RefCell<Vec<String>>,
     stream_calls: RefCell<Vec<String>>,
@@ -248,7 +250,61 @@ impl Objects for SpyObjects {
         Ok(())
     }
 
-    async fn abort_multipart(&self, _key: &str, _upload_id: &str) -> ObjResult<()> {
+    async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+        let seq = self.next_multipart_id.get() + 1;
+        self.next_multipart_id.set(seq);
+        let uid = format!("spy-mp-{seq}-{key}");
+        self.multiparts
+            .borrow_mut()
+            .insert(uid.clone(), BTreeMap::new());
+        Ok(uid)
+    }
+
+    async fn upload_multipart_part(
+        &self,
+        _key: &str,
+        upload_id: &str,
+        part_number: u16,
+        data: &[u8],
+    ) -> ObjResult<pika_core::traits::MultipartUploadedPart> {
+        let mut mp = self.multiparts.borrow_mut();
+        let parts = mp
+            .get_mut(upload_id)
+            .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+        parts.insert(part_number, data.to_vec());
+        Ok(pika_core::traits::MultipartUploadedPart {
+            part_number,
+            etag: format!("etag-{part_number}"),
+            size: data.len(),
+        })
+    }
+
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[pika_core::traits::MultipartUploadedPart],
+    ) -> ObjResult<()> {
+        let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
+        validate_multipart_part_sizes(&sizes)?;
+        let uploaded = self
+            .multiparts
+            .borrow_mut()
+            .remove(upload_id)
+            .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+        let mut combined = Vec::with_capacity(sizes.iter().sum());
+        for p in parts {
+            let bytes = uploaded
+                .get(&p.part_number)
+                .ok_or_else(|| ObjectsError::NotFound(format!("part {}", p.part_number)))?;
+            combined.extend_from_slice(bytes);
+        }
+        self.map.borrow_mut().insert(key.to_owned(), combined);
+        Ok(())
+    }
+
+    async fn abort_multipart(&self, _key: &str, upload_id: &str) -> ObjResult<()> {
+        self.multiparts.borrow_mut().remove(upload_id);
         Ok(())
     }
 
@@ -637,6 +693,7 @@ impl SqliteTokenizerHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seed_session(
     tx: &mut dyn pika_core::traits::MetaTx,
     sid: u32,
@@ -872,6 +929,7 @@ async fn suite3_unlimited_match_set_parity_vs_sqlite_fts5_oracle() {
     .unwrap();
 
     let mut docs = Vec::new();
+    #[allow(clippy::type_complexity)]
     let mut all_oracle_docs: Vec<(u32, u32, u16, i64, &'static str, bool, bool, String)> = Vec::new();
     let texts = [
         "database migration alpha test_widget 中文a",
@@ -1195,8 +1253,10 @@ async fn suite3_layout_invariance_ppos_zero_reads_early_stop_and_relevance_windo
     let codec = RealZstd;
     let clock = MutableClock(Cell::new(1_000_000));
     let id_gen = SeqIdGen::new();
-    let mut cfg = EngineConfig::default();
-    cfg.hot_scan_budget_bytes = 4 * 1024 * 1024;
+    let cfg = EngineConfig {
+        hot_scan_budget_bytes: 4 * 1024 * 1024,
+        ..EngineConfig::default()
+    };
 
     meta.tx(|tx| {
         for sid in 1..=4u32 {
@@ -1403,8 +1463,10 @@ async fn suite3_layout_invariance_ppos_zero_reads_early_stop_and_relevance_windo
             Ok(())
         })
         .unwrap();
-    let mut cfg2 = EngineConfig::default();
-    cfg2.max_split_docs = 30_000;
+    let cfg2 = EngineConfig {
+        max_split_docs: 30_000,
+        ..EngineConfig::default()
+    };
     flush_search_hot(&cfg2, &meta2, &objs2, &codec, &clock2, &id_gen, "default", true)
         .await
         .unwrap();

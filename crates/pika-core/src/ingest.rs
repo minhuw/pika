@@ -86,6 +86,7 @@ pub struct PreparedChunk {
     pub end_off: u64,
     pub inline_bytes: Option<Vec<u8>>,
     pub staged_object: Option<String>,
+    pub staged_bytes: u64,
     pub line_entries: Vec<LineIndexEntry>,
     pub line_facts: Vec<TailLineFacts>,
 }
@@ -111,6 +112,7 @@ pub struct PreparedDocument {
     pub run_id: Option<String>,
     pub inline_content: Option<String>,
     pub object_key: Option<String>,
+    pub object_bytes: u64,
     pub sha256: String,
 }
 
@@ -526,6 +528,7 @@ pub async fn prepare_batch(
                         base_seq.saturating_add(u32::try_from(line_cursor).unwrap_or(0)),
                         &raw_slices,
                     )?;
+                    let staged_bytes = u64::try_from(pjl_bytes.len())?;
                     pending_intents.push(ObjectIntentRow {
                         key: stg_key.clone(),
                         upload_id: None,
@@ -538,6 +541,7 @@ pub async fn prepare_batch(
                         end_off: pc.end_off,
                         inline_bytes: None,
                         staged_object: Some(stg_key),
+                        staged_bytes,
                         line_entries: chunk_entries,
                         line_facts: chunk_facts,
                     });
@@ -547,6 +551,7 @@ pub async fn prepare_batch(
                         end_off: pc.end_off,
                         inline_bytes: pc.inline_bytes,
                         staged_object: None,
+                        staged_bytes: 0,
                         line_entries: chunk_entries,
                         line_facts: chunk_facts,
                     });
@@ -582,6 +587,7 @@ pub async fn prepare_batch(
         if !dead && d.content.len() > cfg.max_document_inline_bytes {
             let ulid = id_gen.next_ulid(now_ms);
             let ovf_key = overflow_key(uid, &ulid);
+            let object_bytes = u64::try_from(d.content.len())?;
             pending_intents.push(ObjectIntentRow {
                 key: ovf_key.clone(),
                 upload_id: None,
@@ -595,6 +601,7 @@ pub async fn prepare_batch(
                 run_id,
                 inline_content: None,
                 object_key: Some(ovf_key),
+                object_bytes,
                 sha256: sha,
             });
         } else {
@@ -604,6 +611,7 @@ pub async fn prepare_batch(
                 run_id,
                 inline_content: Some(d.content.clone()),
                 object_key: None,
+                object_bytes: 0,
                 sha256: sha,
             });
         }
@@ -1025,6 +1033,7 @@ pub fn commit_batch(
                         end_off: i64::try_from(chunk.end_off)?,
                         inline_bytes: inline_sliced,
                         staged_object: chunk.staged_object.clone(),
+                        staged_bytes: chunk.staged_bytes,
                         line_index: line_index_bytes,
                         facts: facts_bytes,
                     },
@@ -1114,6 +1123,7 @@ pub fn commit_batch(
                 device: device.to_owned(),
                 inline_content: d.inline_content.clone(),
                 object_key: d.object_key.clone(),
+                object_bytes: d.object_bytes,
                 sha256: d.sha256.clone(),
                 updated_at: now_ms,
             },

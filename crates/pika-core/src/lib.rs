@@ -2,9 +2,12 @@ pub mod catalog;
 pub mod fold;
 pub mod gc;
 pub mod ingest;
+pub mod mem_cap;
 pub mod memory_search;
+pub mod object_writer;
 pub mod pdx;
 pub mod pjl;
+pub mod pjl_cursor;
 pub mod pricing;
 pub mod read_pin;
 pub mod redact;
@@ -13,6 +16,7 @@ pub mod requests;
 pub mod seal;
 pub mod search_index;
 pub mod search_seam;
+pub mod telemetry;
 pub mod tokenizer;
 pub mod traits;
 pub mod util;
@@ -30,7 +34,7 @@ pub const DEFAULT_CLIENT_MAX_BATCH_BYTES: usize = 8 << 20;
 pub const DEFAULT_RPC_MAX_BATCH_BYTES: usize = 32 << 20;
 pub const DEFAULT_FLUSH_HOT_BYTES: usize = 4 << 20;
 pub const DEFAULT_FAN_IN: usize = 4;
-pub const DEFAULT_MAX_SPLIT_DOCS: usize = 250_000;
+pub const DEFAULT_MAX_SPLIT_DOCS: usize = 100_000;
 pub const DEFAULT_MAX_PDC_FETCHES: usize = 64;
 pub const DEFAULT_HOT_SCAN_BUDGET_BYTES: usize = 16 << 20;
 pub const DEFAULT_HOT_SCAN_BUDGET_MS: u64 = 200;
@@ -121,6 +125,8 @@ pub enum CoreError {
     Conflict(String),
     NotFound(String),
     ServiceUnavailable(String),
+    MemPoolBusy(String),
+    ScopeLimitExceeded(String),
     BadRequest(String),
     Internal(anyhow::Error),
 }
@@ -133,7 +139,7 @@ impl CoreError {
             Self::PayloadTooLarge(_) => 413,
             Self::Conflict(_) => 409,
             Self::NotFound(_) => 404,
-            Self::ServiceUnavailable(_) => 503,
+            Self::ServiceUnavailable(_) | Self::MemPoolBusy(_) | Self::ScopeLimitExceeded(_) => 503,
             Self::BadRequest(_) => 400,
             Self::Internal(_) => 500,
         }
@@ -147,6 +153,8 @@ impl fmt::Display for CoreError {
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::ServiceUnavailable(msg) => write!(f, "service unavailable: {msg}"),
+            Self::MemPoolBusy(msg) => write!(f, "memory pool busy: {msg}"),
+            Self::ScopeLimitExceeded(msg) => write!(f, "redaction scope limit exceeded: {msg}"),
             Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
             Self::Internal(err) => write!(f, "{err:#}"),
         }

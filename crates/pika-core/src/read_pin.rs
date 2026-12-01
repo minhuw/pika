@@ -884,8 +884,16 @@ pub fn redact_entries_batch(
     Ok(items)
 }
 
-/// Exact parity with `services/pika/src/read/redaction.rs:274-284`.
+/// Exact parity with `services/pika/src/read/redaction.rs:274-284`, using non-DOM streaming
+/// scanning when `line.len() > redact::MAX_DOM_JSON_BYTES` (`2 MiB`, `RFC-007` §3.2.2).
 pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> String {
+    if line.len() > crate::redact::MAX_DOM_JSON_BYTES {
+        let mut scope = Scope::new();
+        let _ = scope.discover(line);
+        return scope
+            .scrub_line(line, memory_calls)
+            .unwrap_or_else(|_| String::new());
+    }
     let strict = serde_json::from_str::<Value>(line);
     let unchanged_bytes = strict.is_ok() && !line.contains(['\n', '\r']);
     let Ok(parsed) = strict.or_else(|_| parse_json_lenient(line)) else {
@@ -900,6 +908,81 @@ pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> String {
     } else {
         serde_json::to_string(&value).expect("a JSON value serializes")
     }
+}
+
+/// Streaming single-line redaction writing directly into `out` (`<= 4 MiB` flat RAM even on
+/// `32 MiB` JSONL lines, `RFC-007` §3.2.2).
+pub fn redact_raw_line_streaming<W: std::io::Write>(
+    line: &str,
+    memory_calls: &BTreeSet<String>,
+    out: &mut W,
+) -> CoreResult<()> {
+    let mut scope = Scope::new();
+    scope.discover(line)?;
+    scope.scrub_line_streaming(line, memory_calls, out)
+}
+
+/// Two-pass streaming redaction over an entire [`ReadPin`] (`RFC-007` §3.2.1):
+/// - Pass 1 streams single `.pjl` frames through [`Scope::discover`] (failing closed with
+///   [`CoreError::ScopeLimitExceeded`] if learned secrets exceed `2 MiB`).
+/// - Pass 2 streams single `.pjl` frames through [`Scope::scrub_line_streaming`] into `on_line_out`.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_two_pass_redacted_session<W, F>(
+    pin: &ReadPin,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    seq_bounds: Option<(u32, u32)>,
+    footers: Option<&HashMap<String, PjlFooter>>,
+    out: &mut W,
+    mut on_line_done: F,
+) -> CoreResult<usize>
+where
+    W: std::io::Write,
+    F: FnMut(u32, &mut W) -> CoreResult<()>,
+{
+    let mut scope = Scope::new();
+    // Pass 1: discover cross-session credentials frame-by-frame.
+    crate::pjl_cursor::stream_pinned_lines(
+        pin,
+        meta,
+        objs,
+        codec,
+        clock,
+        seq_bounds,
+        None,
+        footers,
+        |_seq, _off, bytes| {
+            let line = std::str::from_utf8(bytes)
+                .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
+            scope.discover(line)
+        },
+    )
+    .await?;
+
+    // Pass 2: stream-redact each line frame-by-frame using the learned scope.
+    let mut emitted = 0usize;
+    crate::pjl_cursor::stream_pinned_lines(
+        pin,
+        meta,
+        objs,
+        codec,
+        clock,
+        seq_bounds,
+        None,
+        footers,
+        |seq, _off, bytes| {
+            let line = std::str::from_utf8(bytes)
+                .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
+            scope.scrub_line_streaming(line, &pin.memory_calls, out)?;
+            on_line_done(seq, out)?;
+            emitted += 1;
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(emitted)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1149,6 +1232,7 @@ mod tests {
                         end_off: total as i64,
                         inline_bytes: None,
                         staged_object: Some(stg_key.into()),
+                        staged_bytes: 0,
                         line_index: line_idx,
                         facts: Vec::new(),
                     },
@@ -1174,6 +1258,8 @@ mod tests {
                     end_seq: 1,
                     object: partial_seg_key.into(),
                     sidecar: "u/default/s/00000001/d/0000000000000000-01PART.pdx".into(),
+                    pjl_bytes: 0,
+                    pdx_bytes: 0,
                 },
             )
         })
@@ -1223,6 +1309,7 @@ mod tests {
                     end_off: len0 as i64,
                     inline_bytes: None,
                     staged_object: Some("u/default/staging/c0".into()),
+                    staged_bytes: 0,
                     line_index: encode_line_index(&[LineIndexEntry::from_line(l0).unwrap()])?,
                     facts: Vec::new(),
                 },
@@ -1236,6 +1323,7 @@ mod tests {
                     end_off: total as i64,
                     inline_bytes: None,
                     staged_object: Some("u/default/staging/c1".into()),
+                    staged_bytes: 0,
                     line_index: encode_line_index(&[LineIndexEntry::from_line(l1).unwrap()])?,
                     facts: Vec::new(),
                 },

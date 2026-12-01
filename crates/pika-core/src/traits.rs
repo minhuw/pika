@@ -1,6 +1,10 @@
+use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_BIND_PARAMS: usize = 90;
 pub const MIN_MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
@@ -191,6 +195,250 @@ pub fn assert_bind_limit(params: &[SqlVal]) -> Result<()> {
     Ok(())
 }
 
+/// Scoped SQLite query attribution tags (`RFC-006` §3.2.A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryTag {
+    IngestCommit,
+    SearchBegin,
+    SearchHotScan,
+    SearchFlush,
+    TraceMeta,
+    StatsRollup,
+    MemoryRw,
+    RelayState,
+    GcSweep,
+    TelemetryFlush,
+}
+
+impl QueryTag {
+    pub const COUNT: usize = 10;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::IngestCommit,
+        Self::SearchBegin,
+        Self::SearchHotScan,
+        Self::SearchFlush,
+        Self::TraceMeta,
+        Self::StatsRollup,
+        Self::MemoryRw,
+        Self::RelayState,
+        Self::GcSweep,
+        Self::TelemetryFlush,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::IngestCommit => 0,
+            Self::SearchBegin => 1,
+            Self::SearchHotScan => 2,
+            Self::SearchFlush => 3,
+            Self::TraceMeta => 4,
+            Self::StatsRollup => 5,
+            Self::MemoryRw => 6,
+            Self::RelayState => 7,
+            Self::GcSweep => 8,
+            Self::TelemetryFlush => 9,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IngestCommit => "ingest_commit",
+            Self::SearchBegin => "search_begin",
+            Self::SearchHotScan => "search_hot_scan",
+            Self::SearchFlush => "search_flush",
+            Self::TraceMeta => "trace_meta",
+            Self::StatsRollup => "stats_rollup",
+            Self::MemoryRw => "memory_rw",
+            Self::RelayState => "relay_state",
+            Self::GcSweep => "gc_sweep",
+            Self::TelemetryFlush => "telemetry_flush",
+        }
+    }
+
+    pub fn from_tag_str(s: &str) -> Option<Self> {
+        match s {
+            "ingest_commit" => Some(Self::IngestCommit),
+            "search_begin" => Some(Self::SearchBegin),
+            "search_hot_scan" => Some(Self::SearchHotScan),
+            "search_flush" => Some(Self::SearchFlush),
+            "trace_meta" => Some(Self::TraceMeta),
+            "stats_rollup" => Some(Self::StatsRollup),
+            "memory_rw" => Some(Self::MemoryRw),
+            "relay_state" => Some(Self::RelayState),
+            "gc_sweep" => Some(Self::GcSweep),
+            "telemetry_flush" => Some(Self::TelemetryFlush),
+            _ => None,
+        }
+    }
+}
+
+/// Per-query SQLite row/step counts reported to the active [`QueryTag`] collector.
+/// On `wasm32` Cloudflare DO SQLite, `rows_read` / `rows_written` come directly from
+/// `SqlStorageCursor::rows_read()` / `rows_written()` (`quality: "exact"`).
+/// On native `rusqlite`, `vm_steps` / `fullscan_steps` capture `sqlite3_stmt_status`
+/// for offline scan-regression gates (never conflated with Cloudflare billed rows).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlRowCounts {
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub vm_steps: u64,
+    pub fullscan_steps: u64,
+}
+
+impl SqlRowCounts {
+    #[inline]
+    pub fn add_assign(&mut self, other: Self) {
+        self.rows_read = self.rows_read.saturating_add(other.rows_read);
+        self.rows_written = self.rows_written.saturating_add(other.rows_written);
+        self.vm_steps = self.vm_steps.saturating_add(other.vm_steps);
+        self.fullscan_steps = self.fullscan_steps.saturating_add(other.fullscan_steps);
+    }
+}
+
+/// Thread-safe accumulator of [`SqlRowCounts`] keyed by [`QueryTag`].
+#[derive(Debug, Default)]
+pub struct QueryTagCounters {
+    rows_read: [AtomicU64; QueryTag::COUNT],
+    rows_written: [AtomicU64; QueryTag::COUNT],
+    vm_steps: [AtomicU64; QueryTag::COUNT],
+    fullscan_steps: [AtomicU64; QueryTag::COUNT],
+    untagged_read: AtomicU64,
+    untagged_written: AtomicU64,
+    untagged_vm_steps: AtomicU64,
+    untagged_fullscan_steps: AtomicU64,
+}
+
+impl QueryTagCounters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, tag: Option<QueryTag>, counts: SqlRowCounts) {
+        match tag {
+            Some(t) => {
+                let idx = t.index();
+                self.rows_read[idx].fetch_add(counts.rows_read, Ordering::Relaxed);
+                self.rows_written[idx].fetch_add(counts.rows_written, Ordering::Relaxed);
+                self.vm_steps[idx].fetch_add(counts.vm_steps, Ordering::Relaxed);
+                self.fullscan_steps[idx].fetch_add(counts.fullscan_steps, Ordering::Relaxed);
+            }
+            None => {
+                self.untagged_read
+                    .fetch_add(counts.rows_read, Ordering::Relaxed);
+                self.untagged_written
+                    .fetch_add(counts.rows_written, Ordering::Relaxed);
+                self.untagged_vm_steps
+                    .fetch_add(counts.vm_steps, Ordering::Relaxed);
+                self.untagged_fullscan_steps
+                    .fetch_add(counts.fullscan_steps, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn get(&self, tag: QueryTag) -> SqlRowCounts {
+        let idx = tag.index();
+        SqlRowCounts {
+            rows_read: self.rows_read[idx].load(Ordering::Relaxed),
+            rows_written: self.rows_written[idx].load(Ordering::Relaxed),
+            vm_steps: self.vm_steps[idx].load(Ordering::Relaxed),
+            fullscan_steps: self.fullscan_steps[idx].load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn untagged(&self) -> SqlRowCounts {
+        SqlRowCounts {
+            rows_read: self.untagged_read.load(Ordering::Relaxed),
+            rows_written: self.untagged_written.load(Ordering::Relaxed),
+            vm_steps: self.untagged_vm_steps.load(Ordering::Relaxed),
+            fullscan_steps: self.untagged_fullscan_steps.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn totals(&self) -> SqlRowCounts {
+        let mut total = self.untagged();
+        for tag in QueryTag::ALL {
+            total.add_assign(self.get(tag));
+        }
+        total
+    }
+
+    pub fn snapshot(&self) -> [SqlRowCounts; QueryTag::COUNT] {
+        let mut out = [SqlRowCounts::default(); QueryTag::COUNT];
+        for tag in QueryTag::ALL {
+            out[tag.index()] = self.get(tag);
+        }
+        out
+    }
+}
+
+thread_local! {
+    static ACTIVE_QUERY_TAG: Cell<Option<QueryTag>> = const { Cell::new(None) };
+    static ACTIVE_QUERY_COUNTERS: RefCell<Option<Arc<QueryTagCounters>>> = const { RefCell::new(None) };
+}
+
+/// RAII scope guard that activates a [`QueryTag`] on the current thread/isolate and restores
+/// the previous tag on drop.
+pub struct QueryTagGuard {
+    prev: Option<QueryTag>,
+    tag: QueryTag,
+}
+
+impl QueryTagGuard {
+    pub fn enter(tag: QueryTag) -> Self {
+        let prev = ACTIVE_QUERY_TAG.with(|cell| cell.replace(Some(tag)));
+        Self { prev, tag }
+    }
+
+    #[inline]
+    pub const fn tag(&self) -> QueryTag {
+        self.tag
+    }
+}
+
+impl Drop for QueryTagGuard {
+    fn drop(&mut self) {
+        ACTIVE_QUERY_TAG.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Returns the active [`QueryTag`] for the current thread/isolate, if any.
+#[inline]
+pub fn current_query_tag() -> Option<QueryTag> {
+    ACTIVE_QUERY_TAG.with(Cell::get)
+}
+
+/// Records SQLite row/step counts against the active [`QueryTag`] and scoped [`QueryTagCounters`]
+/// collector (if one is installed via [`with_query_tag_counters`]).
+#[inline]
+pub fn record_query_row_counts(counts: SqlRowCounts) {
+    let tag = current_query_tag();
+    ACTIVE_QUERY_COUNTERS.with(|slot| {
+        if let Some(counters) = slot.borrow().as_ref() {
+            counters.record(tag, counts);
+        }
+    });
+}
+
+/// Runs `f` with `counters` installed as the active thread-local [`QueryTagCounters`] sink,
+/// restoring any outer sink on exit (including panics).
+pub fn with_query_tag_counters<R>(counters: Arc<QueryTagCounters>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Arc<QueryTagCounters>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_QUERY_COUNTERS.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = ACTIVE_QUERY_COUNTERS.with(|slot| slot.borrow_mut().replace(counters));
+    let _reset = Reset(prev);
+    f()
+}
+
 pub trait MetaRead {
     fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>>;
     fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>>;
@@ -200,6 +448,93 @@ pub trait MetaTx: MetaRead {
     fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize>;
     fn execute_batch(&mut self, sql: &str) -> Result<()>;
 }
+
+/// RFC-006 alias for [`MetaRead`].
+pub use self::MetaRead as SqlRead;
+/// RFC-006 alias for [`MetaTx`].
+pub use self::MetaTx as SqlTx;
+
+/// Scoped wrapper returned by `sql.tagged(QueryTag::*)` that preserves [`MetaRead`] ergonomics
+/// while attributing every executed query to `tag`.
+pub struct TaggedRead<'a, R: MetaRead + ?Sized> {
+    inner: &'a R,
+    _guard: QueryTagGuard,
+}
+
+impl<R: MetaRead + ?Sized> TaggedRead<'_, R> {
+    #[inline]
+    pub fn tag(&self) -> QueryTag {
+        self._guard.tag()
+    }
+}
+
+impl<R: MetaRead + ?Sized> MetaRead for TaggedRead<'_, R> {
+    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
+        self.inner.query(sql, params)
+    }
+
+    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
+        self.inner.query_opt(sql, params)
+    }
+}
+
+/// Scoped wrapper returned by `tx.tagged_tx(QueryTag::*)` that preserves [`MetaRead`] and
+/// [`MetaTx`] ergonomics while attributing every executed query/statement to `tag`.
+pub struct TaggedTx<'a, T: MetaTx + ?Sized> {
+    inner: &'a mut T,
+    _guard: QueryTagGuard,
+}
+
+impl<T: MetaTx + ?Sized> TaggedTx<'_, T> {
+    #[inline]
+    pub fn tag(&self) -> QueryTag {
+        self._guard.tag()
+    }
+}
+
+impl<T: MetaTx + ?Sized> MetaRead for TaggedTx<'_, T> {
+    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
+        self.inner.query(sql, params)
+    }
+
+    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
+        self.inner.query_opt(sql, params)
+    }
+}
+
+impl<T: MetaTx + ?Sized> MetaTx for TaggedTx<'_, T> {
+    fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
+        self.inner.execute(sql, params)
+    }
+
+    fn execute_batch(&mut self, sql: &str) -> Result<()> {
+        self.inner.execute_batch(sql)
+    }
+}
+
+/// Extension trait adding ergonomic `sql.tagged(QueryTag::*)` on any [`MetaRead`] / `dyn MetaRead`.
+pub trait SqlReadTagExt: MetaRead {
+    fn tagged(&self, tag: QueryTag) -> TaggedRead<'_, Self> {
+        TaggedRead {
+            inner: self,
+            _guard: QueryTagGuard::enter(tag),
+        }
+    }
+}
+
+impl<R: MetaRead + ?Sized> SqlReadTagExt for R {}
+
+/// Extension trait adding ergonomic `tx.tagged_tx(QueryTag::*)` on any [`MetaTx`] / `dyn MetaTx`.
+pub trait SqlTxTagExt: MetaTx {
+    fn tagged_tx(&mut self, tag: QueryTag) -> TaggedTx<'_, Self> {
+        TaggedTx {
+            inner: self,
+            _guard: QueryTagGuard::enter(tag),
+        }
+    }
+}
+
+impl<T: MetaTx + ?Sized> SqlTxTagExt for T {}
 
 pub trait Meta {
     fn read<F, R>(&self, f: F) -> Result<R>
@@ -253,6 +588,14 @@ pub struct ObjectListPage {
     pub next_cursor: Option<String>,
 }
 
+/// Receipt for a single uploaded multipart part (`RFC-007` §3.2.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartUploadedPart {
+    pub part_number: u16,
+    pub etag: String,
+    pub size: usize,
+}
+
 /// Validates Cloudflare R2 multipart upload invariant: non-empty parts, and all non-trailing parts have
 /// identical byte size `>= MIN_MULTIPART_PART_BYTES` (5 MiB).
 pub fn validate_multipart_part_sizes(sizes: &[usize]) -> ObjResult<()> {
@@ -293,6 +636,27 @@ pub trait Objects {
     async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
     where
         I: IntoIterator<Item = Vec<u8>>;
+
+    /// Initiates a streaming multipart upload (`RFC-007` §3.2.1) and returns its `upload_id`.
+    async fn create_multipart(&self, key: &str) -> ObjResult<String>;
+
+    /// Uploads a single sequential part (`part_number` is 1-based; non-trailing parts must be
+    /// uniform `>= MIN_MULTIPART_PART_BYTES`) from a borrowed slab slice without extra copies.
+    async fn upload_multipart_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u16,
+        data: &[u8],
+    ) -> ObjResult<MultipartUploadedPart>;
+
+    /// Completes a streaming multipart upload from the ordered uploaded part receipts.
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[MultipartUploadedPart],
+    ) -> ObjResult<()>;
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()>;
 
@@ -467,6 +831,20 @@ pub(crate) mod test_support {
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let vm_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::VmStep),
+            )
+            .unwrap_or(0);
+            let fullscan_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+            )
+            .unwrap_or(0);
+            record_query_row_counts(SqlRowCounts {
+                rows_read: rows.len() as u64,
+                rows_written: 0,
+                vm_steps,
+                fullscan_steps,
+            });
             Ok(rows)
         }
 
@@ -474,11 +852,29 @@ pub(crate) mod test_support {
             assert_bind_limit(params)?;
             let mut stmt = self.0.prepare(sql)?;
             let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-            match rows.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
+            let row = {
+                let mut rows =
+                    stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
+                match rows.next() {
+                    Some(row) => Some(row?),
+                    None => None,
+                }
+            };
+            let vm_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::VmStep),
+            )
+            .unwrap_or(0);
+            let fullscan_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+            )
+            .unwrap_or(0);
+            record_query_row_counts(SqlRowCounts {
+                rows_read: u64::from(row.is_some()),
+                rows_written: 0,
+                vm_steps,
+                fullscan_steps,
+            });
+            Ok(row)
         }
     }
 
@@ -492,6 +888,20 @@ pub(crate) mod test_support {
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let vm_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::VmStep),
+            )
+            .unwrap_or(0);
+            let fullscan_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+            )
+            .unwrap_or(0);
+            record_query_row_counts(SqlRowCounts {
+                rows_read: rows.len() as u64,
+                rows_written: 0,
+                vm_steps,
+                fullscan_steps,
+            });
             Ok(rows)
         }
 
@@ -499,19 +909,53 @@ pub(crate) mod test_support {
             assert_bind_limit(params)?;
             let mut stmt = self.0.prepare(sql)?;
             let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-            match rows.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
+            let row = {
+                let mut rows =
+                    stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
+                match rows.next() {
+                    Some(row) => Some(row?),
+                    None => None,
+                }
+            };
+            let vm_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::VmStep),
+            )
+            .unwrap_or(0);
+            let fullscan_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+            )
+            .unwrap_or(0);
+            record_query_row_counts(SqlRowCounts {
+                rows_read: u64::from(row.is_some()),
+                rows_written: 0,
+                vm_steps,
+                fullscan_steps,
+            });
+            Ok(row)
         }
     }
 
     impl MetaTx for RusqliteTx<'_> {
         fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
             assert_bind_limit(params)?;
+            let mut stmt = self.0.prepare(sql)?;
             let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            Ok(self.0.execute(sql, rusqlite::params_from_iter(bound.iter()))?)
+            let written = stmt.execute(rusqlite::params_from_iter(bound.iter()))?;
+            let vm_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::VmStep),
+            )
+            .unwrap_or(0);
+            let fullscan_steps = u64::try_from(
+                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+            )
+            .unwrap_or(0);
+            record_query_row_counts(SqlRowCounts {
+                rows_read: 0,
+                rows_written: written as u64,
+                vm_steps,
+                fullscan_steps,
+            });
+            Ok(written)
         }
 
         fn execute_batch(&mut self, sql: &str) -> Result<()> {
@@ -540,11 +984,15 @@ pub(crate) mod test_support {
         }
     }
 
+    pub type MultipartStore = BTreeMap<(String, String), BTreeMap<u16, Vec<u8>>>;
+
     #[derive(Default)]
     pub struct MemoryObjects {
         pub map: RefCell<BTreeMap<String, Vec<u8>>>,
         pub aborted: RefCell<Vec<(String, String)>>,
         pub delete_batch_calls: RefCell<Vec<usize>>,
+        pub multiparts: RefCell<MultipartStore>,
+        pub next_upload_seq: Cell<u64>,
     }
 
     impl Objects for MemoryObjects {
@@ -577,7 +1025,94 @@ pub(crate) mod test_support {
             Ok(())
         }
 
+        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+            let seq = self.next_upload_seq.get().wrapping_add(1);
+            self.next_upload_seq.set(seq);
+            let upload_id = format!("mp-{seq}");
+            self.multiparts
+                .borrow_mut()
+                .insert((key.to_owned(), upload_id.clone()), BTreeMap::new());
+            Ok(upload_id)
+        }
+
+        async fn upload_multipart_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u16,
+            data: &[u8],
+        ) -> ObjResult<MultipartUploadedPart> {
+            if part_number == 0 {
+                return Err(ObjectsError::InvalidInput(
+                    "multipart part_number must be >= 1".to_owned(),
+                ));
+            }
+            if data.is_empty() {
+                return Err(ObjectsError::InvalidInput(
+                    "multipart part cannot be empty".to_owned(),
+                ));
+            }
+            let mut uploads = self.multiparts.borrow_mut();
+            let parts = uploads
+                .get_mut(&(key.to_owned(), upload_id.to_owned()))
+                .ok_or_else(|| {
+                    ObjectsError::NotFound(format!("multipart upload {key}:{upload_id}"))
+                })?;
+            parts.insert(part_number, data.to_vec());
+            Ok(MultipartUploadedPart {
+                part_number,
+                etag: format!("etag-{part_number}-{}", data.len()),
+                size: data.len(),
+            })
+        }
+
+        async fn complete_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[MultipartUploadedPart],
+        ) -> ObjResult<()> {
+            let stored = self
+                .multiparts
+                .borrow_mut()
+                .remove(&(key.to_owned(), upload_id.to_owned()))
+                .ok_or_else(|| {
+                    ObjectsError::NotFound(format!("multipart upload {key}:{upload_id}"))
+                })?;
+            let mut sizes = Vec::with_capacity(parts.len());
+            let mut ordered: Vec<&[u8]> = Vec::with_capacity(parts.len());
+            for (idx, p) in parts.iter().enumerate() {
+                let expected_num = u16::try_from(idx + 1).map_err(|_| {
+                    ObjectsError::InvalidInput("multipart part count exceeds u16".to_owned())
+                })?;
+                if p.part_number != expected_num {
+                    return Err(ObjectsError::InvalidInput(format!(
+                        "multipart parts must be sequential: got {} expected {}",
+                        p.part_number, expected_num
+                    )));
+                }
+                let bytes = stored.get(&p.part_number).ok_or_else(|| {
+                    ObjectsError::NotFound(format!(
+                        "missing multipart part {} for {key}:{upload_id}",
+                        p.part_number
+                    ))
+                })?;
+                sizes.push(bytes.len());
+                ordered.push(bytes.as_slice());
+            }
+            validate_multipart_part_sizes(&sizes)?;
+            let mut combined = Vec::with_capacity(sizes.iter().sum());
+            for slice in ordered {
+                combined.extend_from_slice(slice);
+            }
+            self.map.borrow_mut().insert(key.to_owned(), combined);
+            Ok(())
+        }
+
         async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
+            self.multiparts
+                .borrow_mut()
+                .remove(&(key.to_owned(), upload_id.to_owned()));
             self.aborted.borrow_mut().push((key.to_owned(), upload_id.to_owned()));
             Ok(())
         }
@@ -741,5 +1276,57 @@ mod tests {
         );
         assert_eq!(objs.get_all("u/default/big").await.unwrap(), big);
         assert!(objs.head_size("u/default/missing").await.is_err());
+    }
+
+    #[test]
+    fn query_tag_guards_and_counters_track_rows_and_restore_nested_tags() {
+        let meta = RusqliteMeta::in_memory().unwrap();
+        let counters = Arc::new(QueryTagCounters::default());
+        with_query_tag_counters(Arc::clone(&counters), || {
+            assert_eq!(current_query_tag(), None);
+            meta.tx(|tx| {
+                let mut tagged = tx.tagged_tx(QueryTag::IngestCommit);
+                assert_eq!(current_query_tag(), Some(QueryTag::IngestCommit));
+                tagged.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")?;
+                tagged.execute(
+                    "INSERT INTO t (id, v) VALUES (?1, ?2)",
+                    &[SqlVal::Int(1), SqlVal::Text("a".into())],
+                )?;
+                tagged.execute(
+                    "INSERT INTO t (id, v) VALUES (?1, ?2)",
+                    &[SqlVal::Int(2), SqlVal::Text("b".into())],
+                )?;
+                {
+                    let inner = tagged.tagged(QueryTag::SearchHotScan);
+                    assert_eq!(current_query_tag(), Some(QueryTag::SearchHotScan));
+                    let rows = inner.query("SELECT id, v FROM t ORDER BY id", &[])?;
+                    assert_eq!(rows.len(), 2);
+                }
+                assert_eq!(current_query_tag(), Some(QueryTag::IngestCommit));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(current_query_tag(), None);
+
+            meta.read(|r| {
+                let tagged = r.tagged(QueryTag::TraceMeta);
+                let row = tagged.query_opt("SELECT v FROM t WHERE id = ?1", &[SqlVal::Int(1)])?;
+                assert!(row.is_some());
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        let ingest = counters.get(QueryTag::IngestCommit);
+        assert_eq!(ingest.rows_written, 2);
+        assert!(ingest.vm_steps > 0);
+
+        let scan = counters.get(QueryTag::SearchHotScan);
+        assert_eq!(scan.rows_read, 2);
+        assert!(scan.vm_steps > 0);
+
+        let trace = counters.get(QueryTag::TraceMeta);
+        assert_eq!(trace.rows_read, 1);
+        assert_eq!(counters.get(QueryTag::GcSweep).rows_read, 0);
     }
 }
