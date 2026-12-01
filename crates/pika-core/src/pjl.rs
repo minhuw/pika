@@ -85,9 +85,8 @@ pub fn decode_line_index(bytes: &[u8]) -> CoreResult<Vec<LineIndexEntry>> {
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / PJL_LINE_INDEX_ENTRY_LEN);
-    for chunk in bytes.chunks_exact(PJL_LINE_INDEX_ENTRY_LEN) {
-        let arr: &[u8; PJL_LINE_INDEX_ENTRY_LEN] = chunk.try_into().unwrap();
-        out.push(LineIndexEntry::from_le_bytes(arr));
+    for chunk in bytes.as_chunks::<PJL_LINE_INDEX_ENTRY_LEN>().0 {
+        out.push(LineIndexEntry::from_le_bytes(chunk));
     }
     Ok(out)
 }
@@ -737,9 +736,8 @@ pub fn verify_pjl_overlap(
 
     let overlap_count = (footer.lines.len() - start_idx).min(incoming_lines.len());
     let mut next_off = batch_start_off;
-    for i in 0..overlap_count {
+    for (i, incoming) in incoming_lines.iter().enumerate().take(overlap_count) {
         let entry = footer.lines[start_idx + i];
-        let incoming = incoming_lines[i];
         let seq = footer
             .start_seq
             .saturating_add(u32::try_from(start_idx + i).unwrap_or(u32::MAX));
@@ -831,7 +829,14 @@ pub async fn verify_segments_overlap(
             }
             other => CoreError::from(other),
         })?;
-        let footer = fetch_pjl_footer(objs, &seg.object, size).await?;
+        let footer = fetch_pjl_footer(objs, &seg.object, size)
+            .await
+            .map_err(|e| match e {
+                CoreError::NotFound(m) => {
+                    CoreError::ServiceUnavailable(format!("sealed segment object missing: {m}"))
+                }
+                other => other,
+            })?;
         if footer.start_off != seg_start || footer.end_off != seg_end {
             return Err(CoreError::Conflict(format!(
                 "sealed segment {} footer range [{}, {}) != catalog [{}, {})",

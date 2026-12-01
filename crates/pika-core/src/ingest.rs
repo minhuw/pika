@@ -160,6 +160,7 @@ pub fn document_run(d: &DocumentBatch) -> Option<String> {
 /// Phase 1 (`prepare_batch`): validates limits/syntax, runs CPU-only `extract_line`, checks
 /// `deleted_streams`, verifies sealed overlaps via `.pjl` Range reads, registers `object_intents`,
 /// and uploads oversized staging/overflow objects outside `Meta::tx`.
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_batch(
     cfg: &EngineConfig,
     uid: &str,
@@ -207,7 +208,14 @@ pub async fn prepare_batch(
     }
 
     let mut parsed_kinds = Vec::with_capacity(batch.streams.len());
+    let mut seen_stream_keys: BTreeSet<&str> = BTreeSet::new();
     for s in &batch.streams {
+        if !seen_stream_keys.insert(s.key.as_str()) {
+            return Err(CoreError::BadRequest(format!(
+                "duplicate stream key {:?} in batch",
+                s.key
+            )));
+        }
         let (kind, prefix) = parse_stream_kind(&s.kind)?;
         let Some(name) = s.key.strip_prefix(prefix).filter(|n| !n.is_empty()) else {
             return Err(CoreError::BadRequest(format!(
@@ -225,11 +233,18 @@ pub async fn prepare_batch(
         }
         parsed_kinds.push((kind, name.to_owned()));
     }
+    let mut seen_doc_keys: BTreeSet<&str> = BTreeSet::new();
     for d in &batch.documents {
         if d.key.is_empty() || d.kind.is_empty() {
             return Err(CoreError::BadRequest(
                 "document without key or kind".to_owned(),
             ));
+        }
+        if !seen_doc_keys.insert(d.key.as_str()) {
+            return Err(CoreError::BadRequest(format!(
+                "duplicate document key {:?} in batch",
+                d.key
+            )));
         }
     }
 
@@ -424,9 +439,9 @@ pub async fn prepare_batch(
     for (((s, (stream_kind, name)), _snap), base_seq) in batch
         .streams
         .iter()
-        .zip(parsed_kinds.into_iter())
+        .zip(parsed_kinds)
         .zip(head_snaps.iter())
-        .zip(stream_start_seqs.into_iter())
+        .zip(stream_start_seqs)
     {
         if dead_keys.contains(&s.key) {
             let wire_total: u64 = s.lines.iter().map(|l| l.len() as u64 + 1).sum();
@@ -634,7 +649,9 @@ fn verify_tail_overlap(
         .zip(stream.lines.iter())
         .enumerate()
     {
-        let line_end = cur_off + wire_len;
+        let line_end = cur_off
+            .checked_add(wire_len)
+            .ok_or_else(|| CoreError::PayloadTooLarge("stream offset overflow".to_owned()))?;
         if line_end <= sealed_len {
             // Already verified via VerifiedSealedOverlap.
             new_start_idx = idx + 1;
@@ -701,6 +718,7 @@ fn verify_tail_overlap(
 /// `Ok(CommitOutcome::Gap { .. })`, the caller MUST roll back the `Meta::tx` (see
 /// [`commit_batch_tx`]) so zero partial writes from earlier streams/documents persist!
 /// On `Ok(CommitOutcome::Reprepare)`, zero mutations have been performed.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_batch(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -782,12 +800,13 @@ pub fn commit_batch(
                     retired_unused.push(k.clone());
                 }
             }
-            response.streams.insert(
-                stream.key.clone(),
-                StreamLength {
+            response
+                .streams
+                .entry(stream.key.clone())
+                .and_modify(|sl| sl.length = sl.length.max(stream.end_off))
+                .or_insert(StreamLength {
                     length: stream.end_off,
-                },
-            );
+                });
             continue;
         }
 
@@ -939,16 +958,35 @@ pub fn commit_batch(
                     }
                     continue;
                 }
-                // Find slice of lines within this chunk with offset >= cur_len
-                let mut slice_start = 0usize;
+                // Find slice of lines within this chunk with offset >= cur_len.
+                let chunk_start_off = chunk.start_off.max(cur_len);
+                let mut slice_start: Option<usize> = None;
                 let mut cur_line_off = chunk.start_off;
                 for (li, entry) in chunk.line_entries.iter().enumerate() {
-                    if cur_line_off >= cur_len {
-                        slice_start = li;
+                    if cur_line_off == chunk_start_off {
+                        slice_start = Some(li);
                         break;
                     }
-                    cur_line_off += u64::from(entry.line_len) + 1;
+                    if cur_line_off > chunk_start_off {
+                        return Err(CoreError::Internal(anyhow!(
+                            "chunk slice boundary {chunk_start_off} lands mid-line in {}",
+                            stream.key
+                        )));
+                    }
+                    cur_line_off = cur_line_off
+                        .checked_add(u64::from(entry.line_len) + 1)
+                        .ok_or_else(|| {
+                            CoreError::PayloadTooLarge("chunk offset overflow".to_owned())
+                        })?;
                 }
+                let Some(slice_start) = slice_start else {
+                    return Err(CoreError::Internal(anyhow!(
+                        "chunk [{}, {}) missing line at slice boundary {chunk_start_off} in {}",
+                        chunk.start_off,
+                        chunk.end_off,
+                        stream.key
+                    )));
+                };
                 let sliced_entries = &chunk.line_entries[slice_start..];
                 let sliced_facts: Vec<TailLineFacts> = chunk.line_facts[slice_start..]
                     .iter()
@@ -959,11 +997,22 @@ pub fn commit_batch(
                             .unwrap_or_else(|| f.clone())
                     })
                     .collect();
-                let chunk_start_off = chunk.start_off.max(cur_len);
-                let inline_sliced = chunk.inline_bytes.as_ref().map(|bytes| {
-                    let skip = usize::try_from(chunk_start_off - chunk.start_off).unwrap_or(0);
-                    bytes[skip..].to_vec()
-                });
+                let inline_sliced = match &chunk.inline_bytes {
+                    Some(bytes) => {
+                        let skip = usize::try_from(chunk_start_off - chunk.start_off)
+                            .map_err(|_| {
+                                CoreError::PayloadTooLarge("inline slice skip overflow".to_owned())
+                            })?;
+                        if skip > bytes.len() {
+                            return Err(CoreError::Internal(anyhow!(
+                                "inline chunk skip {skip} exceeds bytes len {}",
+                                bytes.len()
+                            )));
+                        }
+                        Some(bytes[skip..].to_vec())
+                    }
+                    None => None,
+                };
                 let line_index_bytes = encode_line_index(sliced_entries)?;
                 let facts_bytes = encode_tail_facts(&sliced_facts)?;
 
@@ -1103,6 +1152,7 @@ enum RollbackOutcome {
     Conflict { key: String, length: u64 },
     Gap { key: String, length: u64 },
     Reprepare,
+    Error(CoreError),
 }
 
 impl std::fmt::Display for RollbackOutcome {
@@ -1111,6 +1161,7 @@ impl std::fmt::Display for RollbackOutcome {
             Self::Conflict { key, length } => write!(f, "conflict in {key} at {length}"),
             Self::Gap { key, length } => write!(f, "gap in {key} at {length}"),
             Self::Reprepare => write!(f, "reprepare required"),
+            Self::Error(err) => write!(f, "{err}"),
         }
     }
 }
@@ -1118,8 +1169,9 @@ impl std::fmt::Display for RollbackOutcome {
 impl std::error::Error for RollbackOutcome {}
 
 /// Executes [`commit_batch`] inside `meta.tx`, guaranteeing full transaction rollback whenever
-/// `Conflict`, `Gap`, or `Reprepare` occurs so zero partial rows persist across streams, `documents`,
-/// `search_hot`, or `object_intents`.
+/// `Conflict`, `Gap`, `Reprepare`, or any `CoreError` occurs so zero partial rows persist across
+/// streams, `documents`, `search_hot`, or `object_intents`.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_batch_tx(
     meta: &impl Meta,
     cfg: &EngineConfig,
@@ -1139,19 +1191,381 @@ pub fn commit_batch_tx(
                 Err(anyhow::Error::new(RollbackOutcome::Gap { key, length }))
             }
             Ok(CommitOutcome::Reprepare) => Err(anyhow::Error::new(RollbackOutcome::Reprepare)),
-            Ok(other) => Ok(Ok(other)),
-            Err(e) => Ok(Err(e)),
+            Ok(other) => Ok(other),
+            Err(e) => Err(anyhow::Error::new(RollbackOutcome::Error(e))),
         }
     });
     match res {
-        Ok(inner) => inner,
+        Ok(outcome) => Ok(outcome),
         Err(err) => match err.downcast::<RollbackOutcome>() {
             Ok(RollbackOutcome::Conflict { key, length }) => {
                 Ok(CommitOutcome::Conflict { key, length })
             }
             Ok(RollbackOutcome::Gap { key, length }) => Ok(CommitOutcome::Gap { key, length }),
             Ok(RollbackOutcome::Reprepare) => Ok(CommitOutcome::Reprepare),
+            Ok(RollbackOutcome::Error(e)) => Err(e),
             Err(other) => Err(CoreError::Internal(other)),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::catalog::init_schema;
+    use crate::pricing::PriceTable;
+    use crate::read_pin::{ReadScope, acquire_read_pin, read_pinned_lines};
+    use crate::seal::{SealOutcome, seal_stream};
+    use crate::traits::SqlVal;
+    use crate::traits::test_support::{FixedClock, MemoryObjects, RealZstd, RusqliteMeta, SeqIdGen};
+
+    fn hdr(id: &str) -> String {
+        json!({"type": "session", "id": id, "cwd": "/tmp/proj", "version": 3}).to_string()
+    }
+
+    fn user_msg(id: &str, text: &str, ts: &str) -> String {
+        json!({
+            "type": "message",
+            "id": id,
+            "timestamp": ts,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]}
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn commit_batch_tx_rolls_back_all_writes_and_preserves_intents_on_core_error() {
+        let cfg = EngineConfig {
+            max_stream_inline_bytes: 64,
+            max_document_inline_bytes: 16,
+            ..Default::default()
+        };
+
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+        let clock = FixedClock(10_000);
+        let id_gen = SeqIdGen::new();
+        let prices = PriceTable::default();
+
+        // Prepare a valid 2-stream + 1-overflow-doc batch where stream 1 stages objects and
+        // writes searchable rows, and stream 2 will trigger a CoreError::BadRequest mid-commit.
+        let batch = Batch {
+            client: None,
+            streams: vec![
+                StreamBatch {
+                    key: "session:s-ok".into(),
+                    kind: "session".into(),
+                    offset: 0,
+                    lines: vec![
+                        hdr("s-ok"),
+                        user_msg("u1", &"staged-payload-".repeat(8), "2025-01-01T00:00:01Z"),
+                    ],
+                    path: None,
+                    meta: Some(json!({"project": "proj"})),
+                },
+                StreamBatch {
+                    key: "session:s-bad".into(),
+                    kind: "session".into(),
+                    offset: 0,
+                    lines: vec![hdr("s-bad")],
+                    path: None,
+                    meta: None,
+                },
+            ],
+            documents: vec![DocumentBatch {
+                key: "doc:overflow".into(),
+                kind: "note".into(),
+                run_id: None,
+                content: "overflow document payload exceeding 16 bytes".into(),
+                sha256: None,
+            }],
+        };
+
+        let PrepareOutcome::Prepared(prepared) =
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &batch)
+                .await
+                .unwrap()
+        else {
+            panic!("expected PrepareOutcome::Prepared");
+        };
+        assert!(
+            prepared.staged_intent_keys.len() >= 2,
+            "expected staged chunk + overflow doc intents"
+        );
+
+        // Concurrently insert `session:s-bad` with a mismatched `kind` so stream 2 returns
+        // `Err(CoreError::BadRequest)` inside `commit_batch` AFTER stream 1 has mutated tables
+        // and consumed `object_intents`.
+        meta.tx(|tx| {
+            tx.execute(
+                "INSERT INTO streams (key, kind, device) VALUES (?1, 'herder-journal', 'mac')",
+                &[SqlVal::Text("session:s-bad".into())],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let rev_before = meta
+            .read(|r| catalog::get_u64_setting(r, catalog::SETTING_CATALOG_REV))
+            .unwrap();
+
+        let err = commit_batch_tx(
+            &meta,
+            &cfg,
+            "default",
+            "mac",
+            clock.now_ms(),
+            &prices,
+            &codec,
+            &prepared,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::BadRequest(ref m) if m.contains("herder-journal")),
+            "expected preserved BadRequest, got {err:?}"
+        );
+
+        // Verify FULL transaction rollback: zero partial rows for s-ok/documents/search_hot,
+        // unchanged catalog_rev, and ALL object_intents remain intact!
+        meta.read(|r| {
+            assert!(
+                catalog::get_stream_by_key(r, "session:s-ok")?.is_none(),
+                "stream 1 must be rolled back"
+            );
+            assert_eq!(r.query("SELECT * FROM sessions", &[])?.len(), 0);
+            assert_eq!(r.query("SELECT * FROM tail_chunks", &[])?.len(), 0);
+            assert_eq!(r.query("SELECT * FROM search_hot", &[])?.len(), 0);
+            assert_eq!(r.query("SELECT * FROM documents", &[])?.len(), 0);
+            assert_eq!(r.query("SELECT * FROM retired_objects", &[])?.len(), 0);
+            assert_eq!(
+                catalog::get_u64_setting(r, catalog::SETTING_CATALOG_REV)?,
+                rev_before
+            );
+            let intents: BTreeSet<String> = r
+                .query("SELECT key FROM object_intents", &[])?
+                .into_iter()
+                .map(|row| Ok(row.get_str(0)?.to_owned()))
+                .collect::<anyhow::Result<_>>()?;
+            let expected: BTreeSet<String> = prepared.staged_intent_keys.iter().cloned().collect();
+            assert_eq!(intents, expected, "all object_intents must stay intact on rollback");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_batch_rejects_duplicate_stream_and_document_keys() {
+        let cfg = EngineConfig {
+            max_stream_inline_bytes: 32,
+            max_document_inline_bytes: 8,
+            ..Default::default()
+        };
+
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+        let clock = FixedClock(10_000);
+        let id_gen = SeqIdGen::new();
+
+        let dup_streams = Batch {
+            client: None,
+            streams: vec![
+                StreamBatch {
+                    key: "session:s-dup".into(),
+                    kind: "session".into(),
+                    offset: 0,
+                    lines: vec![hdr("s-dup")],
+                    path: None,
+                    meta: None,
+                },
+                StreamBatch {
+                    key: "session:s-dup".into(),
+                    kind: "session".into(),
+                    offset: 0,
+                    lines: vec![hdr("s-dup")],
+                    path: None,
+                    meta: None,
+                },
+            ],
+            documents: vec![],
+        };
+        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &dup_streams)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("duplicate stream key")));
+        assert!(objs.map.borrow().is_empty());
+
+        let dup_docs = Batch {
+            client: None,
+            streams: vec![],
+            documents: vec![
+                DocumentBatch {
+                    key: "herder:r1:goal.md".into(),
+                    kind: "herder-goal".into(),
+                    run_id: Some("r1".into()),
+                    content: "first big content".into(),
+                    sha256: None,
+                },
+                DocumentBatch {
+                    key: "herder:r1:goal.md".into(),
+                    kind: "herder-goal".into(),
+                    run_id: Some("r1".into()),
+                    content: "second big content".into(),
+                    sha256: None,
+                },
+            ],
+        };
+        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &dup_docs)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("duplicate document key")));
+        assert!(objs.map.borrow().is_empty());
+        meta.read(|r| {
+            assert_eq!(r.query("SELECT key FROM object_intents", &[])?.len(), 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_overlap_tail_slicing_works_for_inline_and_staged_chunks() {
+        let mut cfg = EngineConfig {
+            max_stream_inline_bytes: 120, // small enough to force staging on 2 lines
+            ..Default::default()
+        };
+
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+        let clock = FixedClock(20_000);
+        let id_gen = SeqIdGen::new();
+        let prices = PriceTable::default();
+
+        let l0 = hdr("s-ov");
+        let l1 = user_msg("u1", &"A".repeat(80), "2025-01-01T00:00:01Z");
+        let l2 = user_msg("u2", &"B".repeat(20), "2025-01-01T00:00:02Z");
+
+        // Commit l0 inline first.
+        let b0 = Batch {
+            client: None,
+            streams: vec![StreamBatch {
+                key: "session:s-ov".into(),
+                kind: "session".into(),
+                offset: 0,
+                lines: vec![l0.clone()],
+                path: None,
+                meta: None,
+            }],
+            documents: vec![],
+        };
+        let PrepareOutcome::Prepared(p0) =
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b0)
+                .await
+                .unwrap()
+        else {
+            panic!();
+        };
+        assert!(matches!(
+            commit_batch_tx(&meta, &cfg, "default", "mac", clock.now_ms(), &prices, &codec, &p0)
+                .unwrap(),
+            CommitOutcome::Committed(_)
+        ));
+
+        // Partial overlap [l0, l1] forced to stage (1 chunk [0, len(l0)+len(l1)) sliced at len(l0)).
+        let b1 = Batch {
+            client: None,
+            streams: vec![StreamBatch {
+                key: "session:s-ov".into(),
+                kind: "session".into(),
+                offset: 0,
+                lines: vec![l0.clone(), l1.clone()],
+                path: None,
+                meta: None,
+            }],
+            documents: vec![],
+        };
+        let PrepareOutcome::Prepared(p1) =
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b1)
+                .await
+                .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(p1.staged_intent_keys.len(), 1);
+        assert!(matches!(
+            commit_batch_tx(&meta, &cfg, "default", "mac", clock.now_ms(), &prices, &codec, &p1)
+                .unwrap(),
+            CommitOutcome::Committed(_)
+        ));
+
+        // Partial overlap [l1, l2] inline (bump inline threshold temporarily).
+        cfg.max_stream_inline_bytes = 64 * 1024;
+        let l0_len = (l0.len() + 1) as u64;
+        let b2 = Batch {
+            client: None,
+            streams: vec![StreamBatch {
+                key: "session:s-ov".into(),
+                kind: "session".into(),
+                offset: l0_len,
+                lines: vec![l1.clone(), l2.clone()],
+                path: None,
+                meta: None,
+            }],
+            documents: vec![],
+        };
+        let PrepareOutcome::Prepared(p2) =
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b2)
+                .await
+                .unwrap()
+        else {
+            panic!();
+        };
+        assert!(p2.staged_intent_keys.is_empty());
+        assert!(matches!(
+            commit_batch_tx(&meta, &cfg, "default", "mac", clock.now_ms(), &prices, &codec, &p2)
+                .unwrap(),
+            CommitOutcome::Committed(_)
+        ));
+
+        // ReadPin before seal reconstructs exact [l0, l1, l2] with seq 0, 1, 2.
+        let pin = meta
+            .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s-ov", ReadScope::Owner, clock.now_ms())?))
+            .unwrap();
+        let read_lines = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, pin.snapshot_end_off)
+            .await
+            .unwrap();
+        assert_eq!(read_lines.len(), 3);
+        assert_eq!(read_lines[0].seq, 0);
+        assert_eq!(read_lines[0].bytes, l0.as_bytes());
+        assert_eq!(read_lines[1].seq, 1);
+        assert_eq!(read_lines[1].bytes, l1.as_bytes());
+        assert_eq!(read_lines[2].seq, 2);
+        assert_eq!(read_lines[2].bytes, l2.as_bytes());
+
+        // Seal succeeds and sealed ReadPin matches byte-for-byte.
+        let sr = meta
+            .read(|r| catalog::get_stream_by_key(r, "session:s-ov"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            seal_stream(&cfg, "default", sr.id, &meta, &objs, &codec, &clock, &id_gen)
+                .await
+                .unwrap(),
+            SealOutcome::Sealed { end_seq: 3, .. }
+        ));
+        let pin2 = meta
+            .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s-ov", ReadScope::Owner, clock.now_ms())?))
+            .unwrap();
+        let sealed_lines =
+            read_pinned_lines(&pin2, &meta, &objs, &codec, &clock, 0, pin2.snapshot_end_off)
+                .await
+                .unwrap();
+        assert_eq!(sealed_lines, read_lines);
     }
 }

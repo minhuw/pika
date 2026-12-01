@@ -220,15 +220,16 @@ pub fn parse_search_query(q: &str, prefix: bool) -> Option<ParsedQuery> {
                 is_prefix: false,
             })
             .collect();
-        if prefix && idx == last_idx && is_typing {
-            if let (Some(last_raw), Some(last_qt)) = (toks.last(), qtokens.last_mut()) {
-                if last_raw.byte_range.end as usize == phrase.len() {
-                    let s = std::str::from_utf8(&last_raw.term).unwrap_or("");
-                    let chars = s.chars().count();
-                    if chars >= 3 || is_cjk_bigram(&last_raw.term) {
-                        last_qt.is_prefix = true;
-                    }
-                }
+        if prefix
+            && idx == last_idx
+            && is_typing
+            && let (Some(last_raw), Some(last_qt)) = (toks.last(), qtokens.last_mut())
+            && last_raw.byte_range.end as usize == phrase.len()
+        {
+            let s = std::str::from_utf8(&last_raw.term).unwrap_or("");
+            let chars = s.chars().count();
+            if chars >= 3 || is_cjk_bigram(&last_raw.term) {
+                last_qt.is_prefix = true;
             }
         }
         clauses.push(QueryClause {
@@ -510,10 +511,10 @@ fn unicode61_tokenize_with_buf(
         match start_kind {
             StartKind::NonAscii(first_code) => {
                 let folded = fts5_unicode_fold(first_code);
-                if folded != 0 {
-                    if let Some(ch) = char::from_u32(folded) {
-                        fold_buf.push(ch);
-                    }
+                if folded != 0
+                    && let Some(ch) = char::from_u32(folded)
+                {
+                    fold_buf.push(ch);
                 }
                 ie = csr;
             }
@@ -537,10 +538,10 @@ fn unicode61_tokenize_with_buf(
                 if unicode61_is_alnum(code) || fts5_unicode_is_diacritic(code) {
                     csr += ch.len_utf8();
                     let folded = fts5_unicode_fold(code);
-                    if folded != 0 {
-                        if let Some(ch) = char::from_u32(folded) {
-                            fold_buf.push(ch);
-                        }
+                    if folded != 0
+                        && let Some(ch) = char::from_u32(folded)
+                    {
+                        fold_buf.push(ch);
                     }
                 } else {
                     break;

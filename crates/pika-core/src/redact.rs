@@ -954,8 +954,10 @@ fn json_string_prefix(raw: &str) -> Result<String, ()> {
         let mut width = 2;
         if raw.as_bytes().get(at + 1) == Some(&b'u') {
             width = 6;
-            if let Some(hex) = raw.get(at + 2..at + 6) {
-                if u16::from_str_radix(hex, 16).is_ok_and(|n| (0xD800..=0xDBFF).contains(&n)) { width = 12; }
+            if let Some(hex) = raw.get(at + 2..at + 6)
+                && u16::from_str_radix(hex, 16).is_ok_and(|n| (0xD800..=0xDBFF).contains(&n))
+            {
+                width = 12;
             }
         }
         if at + width > raw.len() { break; }
@@ -1114,11 +1116,11 @@ fn line_break(s: &[u8], i: usize) -> Option<usize> {
 
 /// `spans`, what the rules found in `s`, with the start of a credential that a cut at `s`'s end may have left.
 fn with_cut_tail(s: &str, mut found: Discovery) -> Discovery {
-    if let Some(tail) = cut_tail(s) {
-        if !found.spans.iter().any(|f| f.kind == KEEP_SPAN && f.start < tail.end && tail.start < f.end) {
-            found.spans.push(tail);
-            found.spans = first_and_longest(found.spans);
-        }
+    if let Some(tail) = cut_tail(s)
+        && !found.spans.iter().any(|f| f.kind == KEEP_SPAN && f.start < tail.end && tail.start < f.end)
+    {
+        found.spans.push(tail);
+        found.spans = first_and_longest(found.spans);
     }
     found
 }

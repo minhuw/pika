@@ -154,7 +154,7 @@ pub fn retract_search(tx: &mut dyn MetaTx, r: Retraction, now_ms: i64) -> Result
                  ON CONFLICT(sid) DO UPDATE SET
                      upto_seq = MAX(index_dead_upto.upto_seq, excluded.upto_seq),
                      gen = excluded.gen,
-                     at = excluded.at",
+                     at = MIN(index_dead_upto.at, excluded.at)",
                 &[
                     SqlVal::Int(i64::from(sid)),
                     SqlVal::Int(i64::from(seq)),
@@ -173,7 +173,7 @@ pub fn retract_search(tx: &mut dyn MetaTx, r: Retraction, now_ms: i64) -> Result
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(sid, seq, part) DO UPDATE SET
                      gen = excluded.gen,
-                     at = excluded.at",
+                     at = MIN(index_dead_doc.at, excluded.at)",
                 &[
                     SqlVal::Int(i64::from(sid)),
                     SqlVal::Int(i64::from(seq)),
@@ -295,14 +295,18 @@ mod tests {
                 .get_i64(0)?;
             assert_eq!(count, 15);
 
-            // Smaller upto_seq keeps MAX(10, 5) == 10 while bumping tombstone_gen
+            // Smaller upto_seq keeps MAX(10, 5) == 10 while bumping tombstone_gen and preserving earliest `at`
             let g2 = retract_dream_upto(tx, 7, 5, 2_100)?;
             assert_eq!(g2, 2);
             let row = tx
-                .query_opt("SELECT upto_seq, gen FROM index_dead_upto WHERE sid = 7", &[])?
+                .query_opt(
+                    "SELECT upto_seq, gen, at FROM index_dead_upto WHERE sid = 7",
+                    &[],
+                )?
                 .unwrap();
             assert_eq!(row.get_i64(0)?, 10);
             assert_eq!(row.get_i64(1)?, 2);
+            assert_eq!(row.get_i64(2)?, 2_000);
 
             // Fine-grained Doc retraction deletes (7, 15, 1) without deleting (7, 15, 0)
             let g3 = retract_search(tx, Retraction::Doc { sid: 7, seq: 15, part: 1 }, 2_200)?;

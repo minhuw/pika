@@ -234,11 +234,12 @@ fn active_merge_input_ids(r: &dyn MetaRead, now_ms: i64) -> CoreResult<BTreeSet<
     let leases = catalog::list_flush_leases(r)?;
     let mut busy = BTreeSet::new();
     for lease in leases {
-        if lease.kind == "merge" && lease.expires_at > now_ms {
-            if let Some(raw) = lease.input_ids {
-                let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-                busy.extend(ids);
-            }
+        if lease.kind == "merge"
+            && lease.expires_at > now_ms
+            && let Some(raw) = lease.input_ids
+        {
+            let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            busy.extend(ids);
         }
     }
     Ok(busy)
@@ -395,6 +396,7 @@ fn search_hot_to_input_doc(row: SearchHotRow) -> CoreResult<SplitInputDoc> {
 
 /// Flushes `search_hot` rows `(flushed_hot_seq, max_hot_seq]` under a single-writer `'flush'`
 /// lease CAS-fenced on `settings.flushed_hot_seq`.
+#[allow(clippy::too_many_arguments)]
 pub async fn flush_search_hot(
     cfg: &EngineConfig,
     meta: &impl Meta,
@@ -409,6 +411,7 @@ pub async fn flush_search_hot(
     let lease_id = id_gen.next_ulid(now_ms);
     let split_ulid = id_gen.next_ulid(now_ms);
 
+    #[allow(clippy::type_complexity)]
     let acquired = meta.tx(|tx| -> anyhow::Result<Option<(i64, i64, u64, Vec<SearchHotRow>)>> {
         let start_hot_seq = i64::try_from(
             catalog::get_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ)?.unwrap_or(0),
@@ -615,6 +618,7 @@ impl SequentialRangeReader {
 /// Streams a k-way merge of `input_ids` splits under a `'merge'` lease, physically dropping any
 /// documents covered by `index_dead_upto` / `index_dead_doc` at `lease_gen`, rewriting `.pdc`
 /// `1:1` in `local_ord` order, and retiring old objects (`+grace_delete_ms`).
+#[allow(clippy::too_many_arguments)]
 pub async fn merge_index_segments(
     cfg: &EngineConfig,
     meta: &impl Meta,
@@ -625,8 +629,24 @@ pub async fn merge_index_segments(
     uid: &str,
     input_ids: &[String],
 ) -> CoreResult<Option<IndexSegmentInfo>> {
+    merge_index_segments_inner(cfg, meta, objs, codec, clock, id_gen, uid, input_ids)
+        .await
+        .map(|(seg, _)| seg)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_index_segments_inner(
+    cfg: &EngineConfig,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    uid: &str,
+    input_ids: &[String],
+) -> CoreResult<(Option<IndexSegmentInfo>, usize)> {
     if input_ids.is_empty() {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let unique_ids: Vec<String> = input_ids
         .iter()
@@ -659,10 +679,12 @@ pub async fn merge_index_segments(
             }
             let all_segs = catalog::list_index_segments(tx)?;
             let wanted: BTreeSet<&str> = unique_ids.iter().map(String::as_str).collect();
-            let inputs: Vec<IndexSegmentRow> = all_segs
+            let mut inputs: Vec<IndexSegmentRow> = all_segs
                 .into_iter()
                 .filter(|s| wanted.contains(s.id.as_str()))
                 .collect();
+            // Order newest ULID first so duplicate DocKey dedup always keeps the newest segment.
+            inputs.sort_by(|a, b| b.id.cmp(&a.id));
             let dead_upto: HashMap<u32, u32> = catalog::list_dead_upto(tx)?
                 .into_iter()
                 .map(|d| (d.sid, d.upto_seq))
@@ -676,7 +698,7 @@ pub async fn merge_index_segments(
         .map_err(downcast_core_err)?;
 
     let Some((lease_gen, input_segs, dead_upto, dead_docs)) = setup else {
-        return Ok(None);
+        return Ok((None, 0));
     };
 
     let result = async {
@@ -889,29 +911,29 @@ pub async fn merge_index_segments(
         if new_metas.is_empty() {
             let commit_now = clock.now_ms();
             let delete_after = commit_now + cfg.grace_delete_ms;
-            meta.tx(|tx| -> anyhow::Result<()> {
-                let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
-                    .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
-                if !lease_ok
-                    || catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len()
-                {
-                    let _ = catalog::delete_flush_lease(tx, &lease_id);
-                    return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
-                }
-                catalog::delete_index_segments(tx, &unique_ids)?;
-                for old_id in &unique_ids {
-                    let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
-                    for k in [pix_k, ppos_k, pdc_k] {
-                        catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
+            let purged = meta
+                .tx(|tx| -> anyhow::Result<usize> {
+                    let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
+                        .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
+                    if !lease_ok
+                        || catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len()
+                    {
+                        let _ = catalog::delete_flush_lease(tx, &lease_id);
+                        return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
                     }
-                }
-                catalog::delete_flush_lease(tx, &lease_id)?;
-                catalog::bump_catalog_rev(tx)?;
-                purge_eligible_tombstones(tx, commit_now)?;
-                Ok(())
-            })
-            .map_err(downcast_core_err)?;
-            return Ok(None);
+                    catalog::delete_index_segments(tx, &unique_ids)?;
+                    for old_id in &unique_ids {
+                        let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
+                        for k in [pix_k, ppos_k, pdc_k] {
+                            catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
+                        }
+                    }
+                    catalog::delete_flush_lease(tx, &lease_id)?;
+                    catalog::bump_catalog_rev(tx)?;
+                    Ok(purge_eligible_tombstones(tx, commit_now)?)
+                })
+                .map_err(downcast_core_err)?;
+            return Ok((None, purged));
         }
 
         let new_pdc_bytes = pdc_writer.finish()?;
@@ -1179,8 +1201,8 @@ pub async fn merge_index_segments(
             built_gen: lease_gen,
         };
 
-        let info = meta
-            .tx(|tx| -> anyhow::Result<IndexSegmentInfo> {
+        let (info, purged) = meta
+            .tx(|tx| -> anyhow::Result<(IndexSegmentInfo, usize)> {
                 let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
                     .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
                 if !lease_ok
@@ -1208,11 +1230,11 @@ pub async fn merge_index_segments(
                 }
                 catalog::delete_flush_lease(tx, &lease_id)?;
                 catalog::bump_catalog_rev(tx)?;
-                purge_eligible_tombstones(tx, commit_now)?;
-                Ok(IndexSegmentInfo::from_row(&out_row)?)
+                let purged = purge_eligible_tombstones(tx, commit_now)?;
+                Ok((IndexSegmentInfo::from_row(&out_row)?, purged))
             })
             .map_err(downcast_core_err)?;
-        Ok(Some(info))
+        Ok((Some(info), purged))
     }
     .await;
 
@@ -1235,19 +1257,29 @@ pub async fn sweep_search_tombstones(
     id_gen: &dyn IdGen,
     uid: &str,
 ) -> CoreResult<usize> {
+    let mut total_purged = 0usize;
     let now_ms = clock.now_ms();
     let rewrite_ids = plan_tombstone_rewrites(cfg, meta, objs, uid, now_ms).await?;
     for id in rewrite_ids {
-        let _ = merge_index_segments(cfg, meta, objs, codec, clock, id_gen, uid, &[id]).await?;
+        match merge_index_segments_inner(cfg, meta, objs, codec, clock, id_gen, uid, &[id]).await {
+            Ok((_, purged)) => total_purged += purged,
+            Err(CoreError::Conflict(_) | CoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
+    let tier_now = clock.now_ms();
     let tier_groups: Vec<Vec<String>> = meta
-        .read(|r| Ok(plan_size_tiered_merges(cfg, r, now_ms)?))
+        .read(|r| Ok(plan_size_tiered_merges(cfg, r, tier_now)?))
         .map_err(downcast_core_err)?;
     for group in tier_groups {
-        let _ = merge_index_segments(cfg, meta, objs, codec, clock, id_gen, uid, &group).await?;
+        match merge_index_segments_inner(cfg, meta, objs, codec, clock, id_gen, uid, &group).await {
+            Ok((_, purged)) => total_purged += purged,
+            Err(CoreError::Conflict(_) | CoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
     let purged = meta
         .tx(|tx| Ok(purge_eligible_tombstones(tx, clock.now_ms())?))
         .map_err(downcast_core_err)?;
-    Ok(purged)
+    Ok(total_purged + purged)
 }

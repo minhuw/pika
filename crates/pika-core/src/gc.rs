@@ -543,6 +543,9 @@ pub fn delete_project_tx(
         catalog::set_published_projects(tx, &published)?;
     }
     if plan.is_empty() {
+        if was_published {
+            catalog::bump_catalog_rev(tx)?;
+        }
         return Ok(was_published.then(|| DeleteOutcome {
             deleted_sessions: 0,
             deleted_herder_runs: 0,
@@ -585,4 +588,162 @@ pub fn delete_orphans_tx(
         ..DeletePlan::default()
     };
     Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::catalog::init_schema;
+    use crate::traits::test_support::{FixedClock, MemoryObjects, RusqliteMeta};
+    use crate::traits::{ObjResult, ObjectListPage};
+
+    struct PartialFailDeleteObjects {
+        inner: MemoryObjects,
+        fail_next_delete: Cell<bool>,
+    }
+
+    impl Objects for PartialFailDeleteObjects {
+        async fn head_size(&self, key: &str) -> ObjResult<u64> {
+            self.inner.head_size(key).await
+        }
+        async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
+            self.inner.put(key, data).await
+        }
+        async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
+        where
+            I: IntoIterator<Item = Vec<u8>>,
+        {
+            self.inner.put_multipart(key, parts).await
+        }
+        async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
+            self.inner.abort_multipart(key, upload_id).await
+        }
+        async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
+            self.inner.get_range(key, start, end_exclusive).await
+        }
+        async fn get_stream(
+            &self,
+            key: &str,
+            on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> ObjResult<()> {
+            self.inner.get_stream(key, on_chunk).await
+        }
+        async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
+            if self.fail_next_delete.replace(false) {
+                // Partially delete only the first key, then fail transiently.
+                if let Some(first) = keys.first() {
+                    self.inner.map.borrow_mut().remove(first);
+                }
+                return Err(ObjectsError::Transient(anyhow!("injected partial delete_batch")));
+            }
+            self.inner.delete_batch(keys).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> ObjResult<ObjectListPage> {
+            self.inner.list_page(prefix, cursor, limit).await
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_gc_partial_delete_failure_retains_failed_rows_and_retries_cleanly() {
+        let cfg = EngineConfig::default();
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = PartialFailDeleteObjects {
+            inner: MemoryObjects::default(),
+            fail_next_delete: Cell::new(true),
+        };
+        let clock = FixedClock(100_000);
+
+        // Put two prefix objects and two single objects.
+        objs.put("u/default/s/00000001/j/a.pjl", b"a".to_vec())
+            .await
+            .unwrap();
+        objs.put("u/default/s/00000001/j/b.pjl", b"b".to_vec())
+            .await
+            .unwrap();
+        objs.put("u/default/staging/s1", b"s1".to_vec())
+            .await
+            .unwrap();
+        objs.put("u/default/staging/s2", b"s2".to_vec())
+            .await
+            .unwrap();
+
+        meta.tx(|tx| {
+            catalog::insert_retired_object(tx, "u/default/s/00000001/", None, true, 50_000)?;
+            catalog::insert_retired_object(tx, "u/default/staging/s1", Some("up1"), false, 50_000)?;
+            catalog::insert_retired_object(tx, "u/default/staging/s2", None, false, 50_000)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // First sweep: prefix delete partially fails after deleting `a.pjl`, while single
+        // `delete_batch` for `[s1, s2]` succeeds (and multipart `up1` is aborted).
+        let err = sweep_gc(&cfg, &meta, &objs, &clock, 50).await.unwrap_err();
+        assert_eq!(err.http_status(), 503);
+        assert_eq!(objs.inner.aborted.borrow().len(), 1);
+
+        // Single rows succeeded -> removed from retired_objects; failed prefix row retained!
+        let remaining = meta
+            .read(|r| catalog::list_due_retired(r, clock.now_ms(), 50))
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].is_prefix);
+        assert!(objs.inner.map.borrow().contains_key("u/default/s/00000001/j/b.pjl"));
+        assert!(!objs.inner.map.borrow().contains_key("u/default/staging/s1"));
+        assert!(!objs.inner.map.borrow().contains_key("u/default/staging/s2"));
+
+        // Second sweep drains the remaining prefix object and clears retired_objects to 0.
+        let stats = sweep_gc(&cfg, &meta, &objs, &clock, 50).await.unwrap();
+        assert_eq!(stats.retired_deleted, 1);
+        assert_eq!(stats.objects_deleted, 1);
+        assert!(objs.inner.map.borrow().is_empty());
+        assert!(
+            meta.read(|r| catalog::list_due_retired(r, clock.now_ms(), 50))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn delete_project_tx_empty_published_project_bumps_catalog_rev() {
+        let cfg = EngineConfig::default();
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+
+        meta.tx(|tx| {
+            let mut published = BTreeSet::new();
+            published.insert("empty-proj".to_owned());
+            catalog::set_published_projects(tx, &published)
+        })
+        .unwrap();
+
+        let rev_before = meta
+            .read(|r| catalog::get_u64_setting(r, catalog::SETTING_CATALOG_REV))
+            .unwrap()
+            .unwrap_or(0);
+
+        let outcome = meta
+            .tx(|tx| Ok(delete_project_tx(tx, &cfg, "default", "empty-proj", 10_000)?))
+            .unwrap();
+        assert!(outcome.is_some());
+
+        let rev_after = meta
+            .read(|r| catalog::get_u64_setting(r, catalog::SETTING_CATALOG_REV))
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(rev_after, rev_before + 1);
+        assert!(
+            !meta
+                .read(catalog::get_published_projects)
+                .unwrap()
+                .contains("empty-proj")
+        );
+    }
 }

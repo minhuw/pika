@@ -1317,7 +1317,7 @@ impl<'a> PdcWriter<'a> {
         let compressed = self
             .codec
             .compress(&self.cur_raw, PDC_ZSTD_LEVEL)
-            .map_err(|e| CoreError::Internal(e))?;
+            .map_err(CoreError::Internal)?;
         self.out.extend_from_slice(&compressed);
         self.frame_offsets.push(u64::try_from(self.out.len())?);
         self.cur_raw.clear();
@@ -1515,7 +1515,7 @@ pub fn write_split_triplet(
         return Err(CoreError::BadRequest("cannot build empty split triplet".into()));
     }
     // Sort strictly descending by 18-byte BE DocKey.
-    docs.sort_by(|a, b| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()));
+    docs.sort_by_key(|a| std::cmp::Reverse(a.key.to_be_bytes()));
     docs.dedup_by(|a, b| a.key == b.key);
 
     let doc_count = u32::try_from(docs.len())?;

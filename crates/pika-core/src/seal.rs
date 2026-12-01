@@ -40,13 +40,7 @@ pub enum SealOutcome {
     RetryConcurrent,
 }
 
-fn one_line(s: &str) -> String {
-    let blank = |c: char| c.is_whitespace() || c.is_control();
-    s.trim_matches(blank)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
+use crate::util::one_line;
 
 fn cut_to_chars(mut s: String, max: usize) -> String {
     let len = cut_chars(&s, max).len();
@@ -166,6 +160,7 @@ fn split_inline_lines<'a>(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pdx_from_facts(
     stream_kind: PdxStreamKind,
     start_off: u64,
@@ -490,12 +485,10 @@ fn build_pdx_from_facts(
                     | SessionLineFact::BranchSummary {
                         usage: Some((requests, tokens, recorded_cost, pricing_state)),
                     } => {
-                        let at = f.ts.or_else(|| {
-                            if last_at != 0 {
-                                Some(last_at)
-                            } else {
-                                started_at
-                            }
+                        let at = f.ts.or(if last_at != 0 {
+                            Some(last_at)
+                        } else {
+                            started_at
                         });
                         usage_events.push(PdxUsageEvent {
                             seq: f.seq,
@@ -517,12 +510,10 @@ fn build_pdx_from_facts(
                         tokens_before,
                     } => {
                         if let Some((requests, tokens, recorded_cost, pricing_state)) = usage {
-                            let at = f.ts.or_else(|| {
-                                if last_at != 0 {
-                                    Some(last_at)
-                                } else {
-                                    started_at
-                                }
+                            let at = f.ts.or(if last_at != 0 {
+                                Some(last_at)
+                            } else {
+                                started_at
                             });
                             usage_events.push(PdxUsageEvent {
                                 seq: f.seq,
@@ -643,6 +634,7 @@ fn build_pdx_from_facts(
 }
 
 /// Seals all committed `tail_chunks` of `stream_id` into an immutable `.pjl` + `.pdx` segment pair.
+#[allow(clippy::too_many_arguments)]
 pub async fn seal_stream(
     cfg: &EngineConfig,
     uid: &str,
@@ -736,9 +728,9 @@ pub async fn seal_stream(
     for tc in &chunks {
         let tc_start = u64::try_from(tc.start_off)?;
         let tc_end = u64::try_from(tc.end_off)?;
-        if tc_start != cur_off {
+        if tc_start != cur_off || tc_end < tc_start {
             return Err(CoreError::Conflict(format!(
-                "tail_chunk seq {} start_off {tc_start} != expected {cur_off}",
+                "tail_chunk seq {} bounds {tc_start}..{tc_end} invalid for expected {cur_off}",
                 tc.chunk_seq
             )));
         }
@@ -746,6 +738,14 @@ pub async fn seal_stream(
         let mut tc_facts = decode_tail_facts(&tc.facts)?;
 
         let chunk_lines: Vec<Vec<u8>> = if let Some(inline) = &tc.inline_bytes {
+            if u64::try_from(inline.len())? != tc_end - tc_start {
+                return Err(CoreError::Conflict(format!(
+                    "tail_chunk seq {} inline length {} != {}",
+                    tc.chunk_seq,
+                    inline.len(),
+                    tc_end - tc_start
+                )));
+            }
             split_inline_lines(inline, &expected_idx)?
                 .into_iter()
                 .map(|s| s.to_vec())
@@ -871,11 +871,17 @@ pub async fn seal_stream(
 
     // 5. Commit segment atomically in Meta::tx.
     let commit_now = clock.now_ms();
+    let end_off_i64 = i64::try_from(end_off_u64)?;
+    let end_seq_i64 = i64::from(end_seq_u32);
     let outcome = meta.tx(|tx| {
         let Some(cur_sr) = catalog::get_stream_by_id(tx, stream_id)? else {
             return Ok(SealOutcome::RetryConcurrent);
         };
-        if cur_sr.sealed_len != expected_sealed_len {
+        if cur_sr.sealed_len != expected_sealed_len
+            || cur_sr.sealed_seq != expected_sealed_seq
+            || cur_sr.length != end_off_i64
+            || cur_sr.line_count != end_seq_i64
+        {
             return Ok(SealOutcome::RetryConcurrent);
         }
         if catalog::max_tail_chunk_seq(tx, stream_id)? != Some(max_chunk_seq) {
@@ -886,8 +892,6 @@ pub async fn seal_stream(
             return Ok(SealOutcome::RetryConcurrent);
         }
 
-        let end_off_i64 = i64::try_from(end_off_u64)?;
-        let end_seq_i64 = i64::from(end_seq_u32);
         catalog::insert_segment(
             tx,
             &SegmentRow {
@@ -921,4 +925,163 @@ pub async fn seal_stream(
     })?;
 
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::catalog::init_schema;
+    use crate::ingest::{Batch, PrepareOutcome, StreamBatch, commit_batch_tx, prepare_batch};
+    use crate::pricing::PriceTable;
+    use crate::traits::test_support::{
+        FixedClock, MemoryObjects, RealZstd, RusqliteMeta, SeqIdGen,
+    };
+    use crate::traits::{ObjResult, ObjectListPage};
+
+    struct RacingSealObjects<'a> {
+        inner: &'a MemoryObjects,
+        meta: &'a RusqliteMeta,
+        stream_id: i64,
+        raced: Cell<bool>,
+    }
+
+    impl Objects for RacingSealObjects<'_> {
+        async fn head_size(&self, key: &str) -> ObjResult<u64> {
+            self.inner.head_size(key).await
+        }
+        async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
+            self.inner.put(key, data).await?;
+            if !self.raced.get() && key.ends_with(".pdx") {
+                self.raced.set(true);
+                // Simulate a concurrent sealer winning right before our commit tx runs.
+                let _ = self.meta.tx(|tx| {
+                    let sr = catalog::get_stream_by_id(tx, self.stream_id)?.unwrap();
+                    catalog::update_stream_seal(
+                        tx,
+                        self.stream_id,
+                        sr.length,
+                        sr.line_count,
+                        None,
+                        sr.length,
+                    )?;
+                    catalog::delete_tail_chunks_upto(tx, self.stream_id, i64::MAX)?;
+                    Ok(())
+                });
+            }
+            Ok(())
+        }
+        async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
+        where
+            I: IntoIterator<Item = Vec<u8>>,
+        {
+            self.inner.put_multipart(key, parts).await
+        }
+        async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
+            self.inner.abort_multipart(key, upload_id).await
+        }
+        async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
+            self.inner.get_range(key, start, end_exclusive).await
+        }
+        async fn get_stream(
+            &self,
+            key: &str,
+            on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> ObjResult<()> {
+            self.inner.get_stream(key, on_chunk).await
+        }
+        async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
+            self.inner.delete_batch(keys).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> ObjResult<ObjectListPage> {
+            self.inner.list_page(prefix, cursor, limit).await
+        }
+    }
+
+    #[tokio::test]
+    async fn seal_stream_returns_retry_concurrent_and_leaves_unconsumed_intents_on_race() {
+        let cfg = EngineConfig::default();
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+        let clock = FixedClock(10_000);
+        let id_gen = SeqIdGen::new();
+        let prices = PriceTable::default();
+
+        let batch = Batch {
+            client: None,
+            streams: vec![StreamBatch {
+                key: "session:mac:s-race".into(),
+                kind: "session".into(),
+                offset: 0,
+                lines: vec![
+                    r#"{"type":"session","id":"s-race","version":3,"timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/r"}"#.into(),
+                ],
+                path: None,
+                meta: None,
+            }],
+            documents: vec![],
+        };
+        let PrepareOutcome::Prepared(prepared) =
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &batch)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Prepared");
+        };
+        commit_batch_tx(
+            &meta,
+            &cfg,
+            "default",
+            "mac",
+            clock.now_ms(),
+            &prices,
+            &codec,
+            &prepared,
+        )
+        .unwrap();
+        let stream_id = meta
+            .read(|r| Ok(catalog::get_stream_by_key(r, "session:mac:s-race")?.unwrap().id))
+            .unwrap();
+
+        let racing_objs = RacingSealObjects {
+            inner: &objs,
+            meta: &meta,
+            stream_id,
+            raced: Cell::new(false),
+        };
+        let outcome = seal_stream(
+            &cfg,
+            "default",
+            stream_id,
+            &meta,
+            &racing_objs,
+            &codec,
+            &clock,
+            &id_gen,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, SealOutcome::RetryConcurrent);
+        assert!(racing_objs.raced.get());
+
+        // Losing sealer must insert zero segments and keep its 2 object_intents for GC expiry.
+        meta.read(|r| {
+            assert!(catalog::list_segments(r, stream_id)?.is_empty());
+            let intent_count = r
+                .query_opt("SELECT COUNT(*) FROM object_intents", &[])?
+                .unwrap()
+                .get_i64(0)?;
+            assert_eq!(intent_count, 2);
+            Ok(())
+        })
+        .unwrap();
+    }
 }

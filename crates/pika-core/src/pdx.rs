@@ -344,6 +344,7 @@ pub struct HerderFoldCheckpoint {
     pub open_steps: Vec<HerderStepCheckpoint>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PdxFoldCheckpoint {
     Session(SessionFoldCheckpoint),
@@ -369,6 +370,7 @@ pub struct PdxFile {
     pub fold_checkpoint: PdxFoldCheckpoint,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PdxSection {
     Entries(Vec<PdxEntryMeta>),

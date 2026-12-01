@@ -778,13 +778,7 @@ fn strip_marker(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-fn one_line(s: &str) -> String {
-    let blank = |c: char| c.is_whitespace() || c.is_control();
-    s.trim_matches(blank)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
+use crate::util::one_line;
 
 fn cut_to(s: &mut String, max: usize) {
     let len = cut_chars(s, max).len();
@@ -806,10 +800,10 @@ fn prepass_strip_images_in_content(content: &mut Value) {
             || ["mimeType", "mime_type", "media_type"]
                 .iter()
                 .any(|k| obj.get(*k).and_then(Value::as_str).is_some_and(|t| t.starts_with("image/")));
-        if is_image {
-            if let Some(data) = obj.get_mut("data") {
-                *data = Value::String(String::new());
-            }
+        if is_image
+            && let Some(data) = obj.get_mut("data")
+        {
+            *data = Value::String(String::new());
         }
     }
 }
@@ -1004,10 +998,8 @@ pub fn extract_line(
     }
 
     let mut v_mut = parsed;
-    let ty = if v_mut.is_some() {
-        str_field(v_mut.as_ref().unwrap(), "type")
-            .unwrap_or("")
-            .to_owned()
+    let ty = if let Some(v) = v_mut.as_ref() {
+        str_field(v, "type").unwrap_or("").to_owned()
     } else {
         "invalid".to_owned()
     };
@@ -1670,6 +1662,7 @@ pub fn rehydrate_line_facts_for_pdx(
 // FoldState (< 16 KiB invariant) & Synchronous Folding inside Meta::tx
 // ============================================================================
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum FoldState {
     Session(SessionFoldCheckpoint),
@@ -2018,7 +2011,10 @@ pub fn refresh_hidden_and_dream(
             )?;
             let line_count = tx
                 .query_opt(
-                    "SELECT line_count FROM streams WHERE id = ?1",
+                    "SELECT MAX(
+                        COALESCE((SELECT line_count FROM streams WHERE id = ?1), 0),
+                        COALESCE((SELECT entry_count FROM sessions WHERE sid = ?1), 0)
+                     )",
                     &[crate::traits::SqlVal::Int(sid)],
                 )?
                 .map(|r| r.get_i64(0))
@@ -2172,10 +2168,20 @@ pub fn fold_session_lines(
                     }
                 }
                 fold_set_parent(tx, fold)?;
-                if is_dream_or_dream_ancestor(tx, fold)? {
+                let now_in_dream = is_dream_or_dream_ancestor(tx, fold)?;
+                if now_in_dream {
                     search_docs.retain(|d| d.key.seq > seq);
-                    retractions.push(Retraction::UpTo { sid: sid_u32, seq });
+                    retractions.push(Retraction::UpTo {
+                        sid: sid_u32,
+                        seq: seq.min(u32::MAX - 1),
+                    });
                     in_dream = true;
+                } else if in_dream {
+                    retractions.push(Retraction::UpTo {
+                        sid: sid_u32,
+                        seq: seq.min(u32::MAX - 1),
+                    });
+                    in_dream = false;
                 }
             }
             SessionLineFact::User {
@@ -2530,10 +2536,16 @@ pub fn fold_session_lines(
                 let now_in_dream = is_dream_or_dream_ancestor(tx, fold)?;
                 if now_in_dream {
                     search_docs.retain(|d| d.key.seq > seq);
-                    retractions.push(Retraction::UpTo { sid: sid_u32, seq });
+                    retractions.push(Retraction::UpTo {
+                        sid: sid_u32,
+                        seq: seq.min(u32::MAX - 1),
+                    });
                     in_dream = true;
                 } else if in_dream {
-                    retractions.push(Retraction::UpTo { sid: sid_u32, seq });
+                    retractions.push(Retraction::UpTo {
+                        sid: sid_u32,
+                        seq: seq.min(u32::MAX - 1),
+                    });
                     in_dream = false;
                 }
             }
@@ -2859,12 +2871,10 @@ fn fold_add_summary_usage(
     pricing_state: u8,
     activity_days: &mut BTreeSet<i64>,
 ) -> CoreResult<()> {
-    let at = ts.or_else(|| {
-        if fold.last_at != 0 {
-            Some(fold.last_at)
-        } else {
-            fold.started_at
-        }
+    let at = ts.or(if fold.last_at != 0 {
+        Some(fold.last_at)
+    } else {
+        fold.started_at
     });
     for (slot, val) in fold.tokens.iter_mut().zip(tokens) {
         *slot += val;
@@ -3106,4 +3116,119 @@ pub fn refresh_stream_meta(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{SessionCatalogRow, init_schema};
+    use crate::redact::RULES_VERSION;
+    use crate::search_seam::{DocKey, SearchDoc, SearchKind, add_search_docs};
+    use crate::traits::Meta;
+    use crate::traits::test_support::RusqliteMeta;
+
+    #[test]
+    fn refresh_hidden_and_dream_retracts_using_entry_count_before_stream_line_count_updated() {
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+
+        meta.tx(|tx| {
+            // Simulate mid-ingest state: stream row still has line_count = 0 while `sessions`
+            // already recorded entry_count = 3 and search_hot holds seq 0..=2.
+            let sr = catalog::insert_stream(tx, "session:s-dream", "session", "mac", None)?;
+            catalog::upsert_session(
+                tx,
+                &SessionCatalogRow {
+                    sid: sr.id,
+                    id: "s-dream".into(),
+                    device: "mac".into(),
+                    project: Some("proj".into()),
+                    cwd: None,
+                    name: None,
+                    title: None,
+                    first_prompt: None,
+                    version: Some(3),
+                    header_parent: None,
+                    started_at: Some(1_000),
+                    last_at: 3_000,
+                    entry_count: 3,
+                    turn_count: 1,
+                    models_json: "[]".into(),
+                    input: 0,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost: 0.0,
+                    parent_session_id: None,
+                    link: Some(r#"{"agentType":"memory-dream"}"#.into()),
+                    child_count: 0,
+                    herder_run_id: None,
+                    repository: None,
+                    price_gen: 0,
+                },
+            )?;
+            catalog::upsert_session_link(
+                tx,
+                &SessionLinkRow {
+                    sid: sr.id,
+                    source: "entry".into(),
+                    seq: Some(2),
+                    kind: Some("subagent".into()),
+                    parent_session_id: None,
+                    parent_session_file: None,
+                    parent_tool_call_id: None,
+                    agent_id: None,
+                    parent_agent_id: None,
+                    workflow_id: None,
+                    agent_type: Some(MEMORY_DREAM_AGENT_TYPE.into()),
+                    description: None,
+                    herder_run_id: None,
+                    herder_step_key: None,
+                    herder_step_id: None,
+                    herder_role: None,
+                    herder_attempt: None,
+                    herder_launch: None,
+                    data: Some(r#"{"agentType":"memory-dream"}"#.into()),
+                },
+            )?;
+            let docs: Vec<SearchDoc> = (0..3u32)
+                .map(|seq| SearchDoc {
+                    key: DocKey {
+                        at_ms: 1_000 + i64::from(seq),
+                        sid: u32::try_from(sr.id).unwrap(),
+                        seq,
+                        part: 0,
+                    },
+                    rules_ver: RULES_VERSION,
+                    kind: SearchKind::User,
+                    entry_id: None,
+                    text_xxh3: u64::from(seq) + 1,
+                    scrubbed_text: format!("secret dream line {seq}"),
+                })
+                .collect();
+            add_search_docs(tx, &docs)?;
+
+            refresh_hidden_and_dream(tx, "s-dream", 5_000)?;
+
+            assert!(
+                tx.query_opt(
+                    "SELECT 1 FROM session_dream WHERE sid = ?1",
+                    &[crate::traits::SqlVal::Int(sr.id)]
+                )?
+                .is_some()
+            );
+            let hot_left = tx
+                .query_opt("SELECT COUNT(*) FROM search_hot", &[])?
+                .unwrap()
+                .get_i64(0)?;
+            assert_eq!(hot_left, 0, "all search_hot docs must be retracted");
+            let dead = catalog::list_dead_upto(tx)?;
+            assert_eq!(dead.len(), 1);
+            assert_eq!(dead[0].sid, u32::try_from(sr.id).unwrap());
+            assert_eq!(dead[0].upto_seq, 2);
+            assert_ne!(dead[0].upto_seq, u32::MAX);
+            Ok(())
+        })
+        .unwrap();
+    }
 }

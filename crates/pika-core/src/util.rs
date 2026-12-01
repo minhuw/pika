@@ -51,6 +51,15 @@ pub fn cut_chars(s: &str, max: usize) -> &str {
     }
 }
 
+/// Collapses leading/trailing whitespace & control chars and replaces inner control chars with spaces.
+pub fn one_line(s: &str) -> String {
+    let blank = |c: char| c.is_whitespace() || c.is_control();
+    s.trim_matches(blank)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Cuts `s` to at most `max` bytes at a character boundary.
 pub fn cut_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max {

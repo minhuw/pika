@@ -90,6 +90,7 @@ pub struct SearchRequestParams<'a> {
     pub limit: Option<i64>,
     pub cursor: Option<&'a str>,
     pub scope: ReadScope,
+    pub exclude_hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +105,7 @@ pub struct SearchRequest {
     pub limit: usize,
     pub cursor: Option<DocKey>,
     pub scope: ReadScope,
+    pub exclude_hidden: bool,
 }
 
 pub fn encode_cursor(key: DocKey) -> String {
@@ -179,6 +181,7 @@ pub fn parse_search_request(params: &SearchRequestParams<'_>) -> CoreResult<Sear
         limit,
         cursor,
         scope: params.scope,
+        exclude_hidden: params.exclude_hidden,
     })
 }
 
@@ -265,6 +268,18 @@ pub enum CandidateSource {
         pdc_block: u32,
         pdc_slot: u16,
     },
+}
+
+fn source_recency_cmp(a: &CandidateSource, b: &CandidateSource) -> std::cmp::Ordering {
+    match (a, b) {
+        (CandidateSource::Hot, CandidateSource::Hot) => std::cmp::Ordering::Equal,
+        (CandidateSource::Hot, CandidateSource::Split { .. }) => std::cmp::Ordering::Less,
+        (CandidateSource::Split { .. }, CandidateSource::Hot) => std::cmp::Ordering::Greater,
+        (
+            CandidateSource::Split { seg_id: a_id, .. },
+            CandidateSource::Split { seg_id: b_id, .. },
+        ) => b_id.cmp(a_id),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -406,9 +421,10 @@ pub fn begin_search(
             sql.push_str(&format!(" AND s.project = ?{idx}"));
             params.push(SqlVal::Text(proj.clone()));
         }
-        if req.scope == ReadScope::Public {
+        if req.exclude_hidden || req.scope == ReadScope::Public {
             sql.push_str(
-                " AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)",
+                " AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid) \
+                  AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)",
             );
         }
         assert_bind_limit(&params)?;
@@ -485,6 +501,7 @@ pub fn begin_search(
         req.sort == SortOrder::Relevance || req.group == GroupMode::Session;
     let mut hot_docs = Vec::new();
     let mut skipped_for_cursor: Vec<HotDocEntry> = Vec::new();
+    let mut seen_hot_keys: BTreeSet<[u8; 18]> = BTreeSet::new();
     let mut hot_corpus_docs = 0u64;
     let mut hot_corpus_tokens = 0u64;
     let mut scanned_bytes = 0usize;
@@ -510,6 +527,16 @@ pub fn begin_search(
             if is_doc_dead(row.sid, row.seq, row.part, &dead_upto, &dead_docs) {
                 continue;
             }
+            let key = DocKey {
+                at_ms: row.at_ms,
+                sid: row.sid,
+                seq: row.seq,
+                part: row.part,
+            };
+            // Keep latest `hot_seq` for any duplicate `DocKey` (matching `flush_search_hot`).
+            if !seen_hot_keys.insert(key.to_be_bytes()) {
+                continue;
+            }
             hot_corpus_docs = hot_corpus_docs.saturating_add(1);
             if need_ranking_stats {
                 let mut dl = 0u64;
@@ -522,12 +549,6 @@ pub fn begin_search(
             if !allowed_sids.contains(row.sid) {
                 continue;
             }
-            let key = DocKey {
-                at_ms: row.at_ms,
-                sid: row.sid,
-                seq: row.seq,
-                part: row.part,
-            };
             let kind = SearchKind::from_u8(row.kind)
                 .map_err(|e| CoreError::BadRequest(format!("invalid search_hot kind: {e}")))?;
             let entry = HotDocEntry {
@@ -577,7 +598,7 @@ pub fn begin_search(
     }
 
     // Sort hot_docs strictly descending by DocKey (hot_seq reflects ingest order, not DocKey).
-    hot_docs.sort_by(|a, b| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()));
+    hot_docs.sort_by_key(|a| std::cmp::Reverse(a.key.to_be_bytes()));
 
     let (total_corpus_docs, total_corpus_tokens) = if need_ranking_stats {
         (
@@ -1413,10 +1434,10 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                 None
             };
 
-            collected.sort_by(|a, b| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()));
+            collected.sort_by_key(|a| std::cmp::Reverse(a.key.to_be_bytes()));
 
             let mut segs_sorted = plan.active_segments.clone();
-            segs_sorted.sort_by(|a, b| b.max_key.to_be_bytes().cmp(&a.max_key.to_be_bytes()));
+            segs_sorted.sort_by_key(|a| std::cmp::Reverse(a.max_key.to_be_bytes()));
 
             let mut exhausted_early = false;
             for seg in &segs_sorted {
@@ -1466,7 +1487,13 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
                         inline_text: None,
                     });
                 }
-                collected.sort_by(|a, b| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()));
+                collected.sort_by(|a, b| {
+                    b.key
+                        .to_be_bytes()
+                        .cmp(&a.key.to_be_bytes())
+                        .then_with(|| source_recency_cmp(&a.source, &b.source))
+                });
+                collected.dedup_by(|a, b| a.key == b.key);
             }
 
             let last_checked_key = collected.get(collect_target.saturating_sub(1)).map(|c| c.key);
@@ -1525,7 +1552,7 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
         }
 
         let mut segs_sorted = plan.active_segments.clone();
-        segs_sorted.sort_by(|a, b| b.max_key.to_be_bytes().cmp(&a.max_key.to_be_bytes()));
+        segs_sorted.sort_by_key(|a| std::cmp::Reverse(a.max_key.to_be_bytes()));
 
         let trim_to_window = |matches: &mut Vec<RawMatch>| -> Option<DocKey> {
             if matches.len() > RELEVANCE_WINDOW {
@@ -1591,7 +1618,13 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
         }
 
         // Keep the newest RELEVANCE_WINDOW = 20_000 filtered live matches.
-        all_matches.sort_by(|a, b| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()));
+        all_matches.sort_by(|a, b| {
+            b.key
+                .to_be_bytes()
+                .cmp(&a.key.to_be_bytes())
+                .then_with(|| source_recency_cmp(&a.source, &b.source))
+        });
+        all_matches.dedup_by(|a, b| a.key == b.key);
         all_matches.truncate(RELEVANCE_WINDOW);
 
         if !need_idf {
@@ -1846,14 +1879,14 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
                     .iter()
                     .map(|h| (h.key.part, h.kind, h.text.clone()))
                     .collect();
-                if parts.is_empty() {
-                    if let Some(txt) = &cand.inline_text {
-                        parts.push((
-                            cand.key.part,
-                            cand.kind.unwrap_or(SearchKind::Assistant),
-                            txt.clone(),
-                        ));
-                    }
+                if parts.is_empty()
+                    && let Some(txt) = &cand.inline_text
+                {
+                    parts.push((
+                        cand.key.part,
+                        cand.kind.unwrap_or(SearchKind::Assistant),
+                        txt.clone(),
+                    ));
                 }
                 (
                     parts,
@@ -2014,6 +2047,7 @@ fn preload_parents(
     r: &dyn MetaRead,
     initial_sids: &BTreeSet<u32>,
     published: Option<&BTreeSet<String>>,
+    filter_hidden: bool,
 ) -> CoreResult<HashMap<u32, Option<u32>>> {
     let mut parent_map: HashMap<u32, Option<u32>> = HashMap::with_capacity(initial_sids.len());
     let mut frontier: Vec<u32> = initial_sids.iter().copied().collect();
@@ -2026,11 +2060,13 @@ fn preload_parents(
             for &sid in chunk {
                 parent_map.entry(sid).or_insert(None);
             }
-            let sql = if published.is_some() {
+            let sql = if filter_hidden {
                 format!(
                     "SELECT c.sid, s.sid, s.project FROM sessions c
                      JOIN sessions s ON s.id = c.parent_session_id
-                     WHERE c.sid IN ({}) AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)",
+                     WHERE c.sid IN ({})
+                       AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
+                       AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)",
                     placeholders(1, chunk.len())
                 )
             } else {
@@ -2099,6 +2135,7 @@ fn root_of(
     r: &dyn MetaRead,
     sid: u32,
     published: Option<&BTreeSet<String>>,
+    filter_hidden: bool,
     roots: &mut HashMap<u32, u32>,
 ) -> CoreResult<u32> {
     if let Some(&root) = roots.get(&sid) {
@@ -2110,10 +2147,12 @@ fn root_of(
         if path.len() > MAX_TREE_DEPTH {
             break current;
         }
-        let sql = if published.is_some() {
+        let sql = if filter_hidden {
             "SELECT s.sid, s.project FROM sessions c
              JOIN sessions s ON s.id = c.parent_session_id
-             WHERE c.sid = ?1 AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)"
+             WHERE c.sid = ?1
+               AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
+               AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)"
         } else {
             "SELECT s.sid, s.project FROM sessions c
              JOIN sessions s ON s.id = c.parent_session_id
@@ -2195,7 +2234,7 @@ pub fn resolve_groups(
                     .then_with(|| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()))
             });
         } else {
-            sorted.sort_by(|a, b| b.key.to_be_bytes().cmp(&a.key.to_be_bytes()));
+            sorted.sort_by_key(|a| std::cmp::Reverse(a.key.to_be_bytes()));
         }
         if !plan.has_stale_rules_ver {
             let keep_n = if plan.req.sort == SortOrder::Relevance {
@@ -2225,8 +2264,9 @@ pub fn resolve_groups(
     } else {
         None
     };
+    let filter_hidden = plan.req.exclude_hidden || published.is_some();
     let unique_sids: BTreeSet<u32> = window.candidates.iter().map(|c| c.key.sid).collect();
-    let parent_map = preload_parents(r, &unique_sids, published.as_ref())?;
+    let parent_map = preload_parents(r, &unique_sids, published.as_ref(), filter_hidden)?;
     let mut roots: HashMap<u32, u32> = HashMap::with_capacity(unique_sids.len());
     let mut group_idx: HashMap<u32, usize> = HashMap::new();
     let mut groups: Vec<ResolvedGroup> = Vec::new();
@@ -2252,10 +2292,12 @@ pub fn resolve_groups(
     }
 
     if let Some(exclude_id) = &plan.req.exclude {
-        let row = if published.is_some() {
+        let row = if filter_hidden {
             r.query_opt(
                 "SELECT s.sid, s.project FROM sessions s
-                 WHERE s.id = ?1 AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)",
+                 WHERE s.id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
+                   AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)",
                 &[SqlVal::Text(exclude_id.clone())],
             )?
         } else {
@@ -2273,7 +2315,8 @@ pub fn resolve_groups(
                 None => true,
             };
             if allowed_ex {
-                let excluded_root = root_of(r, ex_sid, published.as_ref(), &mut roots)?;
+                let excluded_root =
+                    root_of(r, ex_sid, published.as_ref(), filter_hidden, &mut roots)?;
                 groups.retain(|g| g.root_sid != excluded_root);
             }
         }
@@ -2299,7 +2342,7 @@ pub fn resolve_groups(
             });
         }
     } else {
-        groups.sort_by(|a, b| b.newest.to_be_bytes().cmp(&a.newest.to_be_bytes()));
+        groups.sort_by_key(|a| std::cmp::Reverse(a.newest.to_be_bytes()));
     }
 
     if !plan.has_stale_rules_ver {
@@ -2382,7 +2425,7 @@ pub fn build_snippet(
     }
 
     let n_doc = tokens.len();
-    let n_tok = max_tokens.min(64).max(1);
+    let n_tok = max_tokens.clamp(1, 64);
 
     // Sentence starts (matching fts5SentenceFinderCb).
     let bytes = text.as_bytes();
@@ -2684,7 +2727,23 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
                 .read(|r| Ok(begin_search(r, cfg, clock, uid, &req, Some(&q))?))
                 .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
             plan.max_pdc_fetches = cfg.max_pdc_fetches.saturating_sub(total_pdc_fetches);
-            let window = idx.collect(&plan, &q).await?;
+            let window = match idx.collect(&plan, &q).await {
+                Ok(w) => w,
+                Err(CoreError::ServiceUnavailable(ref msg))
+                    if attempts < 4 && msg.starts_with("search index object missing:") =>
+                {
+                    let rev_changed = meta
+                        .read(|r| catalog::get_u64_setting(r, SETTING_CATALOG_REV))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cur| cur != plan.catalog_rev);
+                    if rev_changed {
+                        continue 'retry;
+                    }
+                    return Err(CoreError::ServiceUnavailable(msg.clone()));
+                }
+                Err(e) => return Err(e),
+            };
             let (groups, mut picks) = match meta
                 .read(|r| Ok(resolve_groups(r, &plan, &window)?))
                 .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))
@@ -2699,7 +2758,24 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
                 let remaining = base_req.limit.saturating_sub(acc_entries.len());
                 *limit = remaining;
             }
-            let (projected, round_fetches) = idx.project_with_fetches(&plan, &q, &picks).await?;
+            let (projected, round_fetches) = match idx.project_with_fetches(&plan, &q, &picks).await
+            {
+                Ok(v) => v,
+                Err(CoreError::ServiceUnavailable(ref msg))
+                    if attempts < 4 && msg.starts_with("search index object missing:") =>
+                {
+                    let rev_changed = meta
+                        .read(|r| catalog::get_u64_setting(r, SETTING_CATALOG_REV))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cur| cur != plan.catalog_rev);
+                    if rev_changed {
+                        continue 'retry;
+                    }
+                    return Err(CoreError::ServiceUnavailable(msg.clone()));
+                }
+                Err(e) => return Err(e),
+            };
             total_pdc_fetches = total_pdc_fetches.saturating_add(round_fetches);
             match projected {
                 ProjectedHits::Entries {

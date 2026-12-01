@@ -33,10 +33,6 @@ impl LocalObjects {
         Ok(Self { root })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     fn resolve_key(&self, key: &str) -> ObjResult<PathBuf> {
         let rel = validate_object_key(key)?;
         let mut path = self.root.clone();
@@ -110,6 +106,43 @@ fn io_err(ctx: &str, err: std::io::Error) -> ObjectsError {
     ObjectsError::Transient(anyhow::Error::new(err).context(ctx.to_owned()))
 }
 
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let f = std::fs::File::open(dir)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Ensures `parent` exists under `root`, and fsyncs every directory that received a newly created
+/// subdirectory entry so crash recovery never loses the directory chain.
+fn ensure_parent_dir(root: &Path, parent: &Path) -> std::io::Result<()> {
+    if parent.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir == root || dir.exists() || !dir.starts_with(root) {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+    std::fs::create_dir_all(parent)?;
+    for dir in missing.iter().rev() {
+        if let Some(p) = dir.parent() {
+            sync_dir(p)?;
+        }
+    }
+    Ok(())
+}
+
 fn prune_empty_parents(root: &Path, path: &Path) {
     let mut cur = path.parent();
     while let Some(dir) = cur {
@@ -142,6 +175,7 @@ impl Objects for LocalObjects {
 
     async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
         let dest = self.resolve_key(key)?;
+        let root = self.root.clone();
         let tmp_dir = self.root.join(TMP_DIR);
         let tmp_path = tmp_dir.join(Self::next_ulid());
         tokio::task::spawn_blocking(move || -> ObjResult<()> {
@@ -153,12 +187,16 @@ impl Objects for LocalObjects {
                     .map_err(|e| io_err("write tmp object", e))?;
                 file.sync_all()
                     .map_err(|e| io_err("sync tmp object", e))?;
+                drop(file);
                 if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
+                    ensure_parent_dir(&root, parent)
                         .map_err(|e| io_err("create object parent dir", e))?;
                 }
                 std::fs::rename(&tmp_path, &dest)
                     .map_err(|e| io_err("rename tmp object", e))?;
+                if let Some(parent) = dest.parent() {
+                    sync_dir(parent).map_err(|e| io_err("sync object parent dir", e))?;
+                }
                 Ok(())
             })();
             if write_res.is_err() {
@@ -179,6 +217,7 @@ impl Objects for LocalObjects {
         let sizes: Vec<usize> = parts_vec.iter().map(Vec::len).collect();
         validate_multipart_part_sizes(&sizes)?;
 
+        let root = self.root.clone();
         let stage_dir = self.root.join(MULTIPART_DIR).join(Self::next_ulid());
         tokio::task::spawn_blocking(move || -> ObjResult<()> {
             std::fs::create_dir_all(&stage_dir)
@@ -193,12 +232,16 @@ impl Objects for LocalObjects {
                 }
                 file.sync_all()
                     .map_err(|e| io_err("sync multipart assembled file", e))?;
+                drop(file);
                 if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
+                    ensure_parent_dir(&root, parent)
                         .map_err(|e| io_err("create multipart dest dir", e))?;
                 }
                 std::fs::rename(&assembled, &dest)
                     .map_err(|e| io_err("rename multipart object", e))?;
+                if let Some(parent) = dest.parent() {
+                    sync_dir(parent).map_err(|e| io_err("sync multipart dest dir", e))?;
+                }
                 Ok(())
             })();
             let _ = std::fs::remove_dir_all(&stage_dir);
@@ -382,4 +425,73 @@ fn collect_keys(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<String>) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pika_core::traits::{MIN_MULTIPART_PART_BYTES, Objects};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn put_and_put_multipart_sync_parent_dirs_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let objs = LocalObjects::new(dir.path()).unwrap();
+
+        // Nested key exercises ensure_parent_dir + rename + parent dir fsync.
+        let k1 = "u/default/s/00000001/j/0000000000000000-01TEST.pjl";
+        objs.put(k1, b"hello durable world".to_vec()).await.unwrap();
+        assert_eq!(objs.head_size(k1).await.unwrap(), 19);
+        assert_eq!(objs.get_all(k1).await.unwrap(), b"hello durable world");
+
+        // Overwrite existing key in already-existing parent directory.
+        objs.put(k1, b"updated bytes".to_vec()).await.unwrap();
+        assert_eq!(objs.get_all(k1).await.unwrap(), b"updated bytes");
+
+        // Single-part and multi-part (>= 5 MiB) put_multipart.
+        let k2 = "u/default/idx/01SPLIT.pix";
+        objs.put_multipart(k2, vec![b"single-part-data".to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(objs.get_all(k2).await.unwrap(), b"single-part-data");
+
+        let k3 = "u/default/s/00000002/j/big.pjl";
+        let part1 = vec![b'A'; MIN_MULTIPART_PART_BYTES];
+        let part2 = b"tail-bytes".to_vec();
+        objs.put_multipart(k3, vec![part1.clone(), part2.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            objs.head_size(k3).await.unwrap(),
+            (MIN_MULTIPART_PART_BYTES + part2.len()) as u64
+        );
+        let tail = objs
+            .get_range(
+                k3,
+                MIN_MULTIPART_PART_BYTES as u64,
+                (MIN_MULTIPART_PART_BYTES + part2.len()) as u64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail, part2);
+
+        // No leftover files in .tmp or .multipart.
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(TMP_DIR)).unwrap().count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(MULTIPART_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+
+        // Delete & prune empty parents cleanly.
+        objs.delete_batch(&[k1.to_owned(), k2.to_owned(), k3.to_owned()])
+            .await
+            .unwrap();
+        let page = objs.list_page("u/", None, 100).await.unwrap();
+        assert!(page.keys.is_empty());
+    }
 }

@@ -55,6 +55,58 @@ pub struct ReadPin {
     pub memory_calls: BTreeSet<String>,
 }
 
+fn segments_cover_range(segs: &[SegmentRow], start: u64, end: u64) -> bool {
+    if end <= start {
+        return true;
+    }
+    let mut covered = start;
+    for seg in segs {
+        let Ok(s) = u64::try_from(seg.start_off) else {
+            return false;
+        };
+        let Ok(e) = u64::try_from(seg.end_off) else {
+            return false;
+        };
+        if e <= covered {
+            continue;
+        }
+        if s > covered {
+            return false;
+        }
+        covered = covered.max(e);
+        if covered >= end {
+            return true;
+        }
+    }
+    covered >= end
+}
+
+fn tail_chunks_cover_range(rows: &[catalog::TailChunkRow], start: u64, end: u64) -> bool {
+    if end <= start {
+        return true;
+    }
+    let mut covered = start;
+    for tc in rows {
+        let Ok(s) = u64::try_from(tc.start_off) else {
+            return false;
+        };
+        let Ok(e) = u64::try_from(tc.end_off) else {
+            return false;
+        };
+        if e <= covered {
+            continue;
+        }
+        if s > covered {
+            return false;
+        }
+        covered = covered.max(e);
+        if covered >= end {
+            return true;
+        }
+    }
+    covered >= end
+}
+
 /// Pass 1 (`MetaRead` snapshot): checks tombstones & public visibility, acquires `ReadPin`
 /// (`pin_deadline_ms = now_ms + cfg.pin_ttl_ms`), captures segments + `< 512 KiB` inline tail
 /// or staged chunk keys + `memory_calls`.
@@ -111,18 +163,32 @@ pub fn acquire_read_pin(
     };
 
     let tail_rows = if snapshot_end_off > sealed_len {
-        catalog::list_tail_chunks_range(r, sr.id, sr.sealed_len, sr.length)?
+        let rows = catalog::list_tail_chunks_range(r, sr.id, sr.sealed_len, sr.length)?;
+        if !tail_chunks_cover_range(&rows, sealed_len, snapshot_end_off) {
+            return Err(CoreError::ServiceUnavailable(format!(
+                "stream {stream_key} tail_chunks do not cover [{sealed_len}, {snapshot_end_off})"
+            )));
+        }
+        rows
     } else {
         Vec::new()
     };
 
-    let all_inline = tail_rows.iter().all(|tc| tc.staged_object.is_none());
+    let all_inline = !tail_rows.is_empty()
+        && tail_rows
+            .iter()
+            .all(|tc| tc.staged_object.is_none() && tc.inline_bytes.is_some());
     let total_inline_bytes: usize = tail_rows
         .iter()
         .filter_map(|tc| tc.inline_bytes.as_ref().map(Vec::len))
         .sum();
 
-    let inline_tail = if all_inline && total_inline_bytes < cfg.max_inline_tail_bytes {
+    let expected_tail_len = snapshot_end_off.saturating_sub(sealed_len);
+    let inline_tail = if snapshot_end_off > sealed_len
+        && all_inline
+        && total_inline_bytes < cfg.max_inline_tail_bytes
+        && u64::try_from(total_inline_bytes).ok() == Some(expected_tail_len)
+    {
         let mut buf = Vec::with_capacity(total_inline_bytes);
         for tc in &tail_rows {
             if let Some(bytes) = &tc.inline_bytes {
@@ -209,22 +275,38 @@ async fn map_object_miss(meta: &impl Meta, stream_key: &str, msg: String) -> Cor
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_from_segments(
     meta: &impl Meta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    pin_deadline_ms: i64,
     stream_key: &str,
     segments: &[SegmentRow],
     req_start: u64,
     req_end: u64,
     footers: Option<&HashMap<String, PjlFooter>>,
 ) -> CoreResult<Vec<PjlLine>> {
+    if !segments_cover_range(segments, req_start, req_end) {
+        return Err(map_object_miss(
+            meta,
+            stream_key,
+            format!("sealed segments do not cover [{req_start}, {req_end})"),
+        )
+        .await);
+    }
     let mut out = Vec::new();
     for seg in segments {
         let seg_start = u64::try_from(seg.start_off)?;
         let seg_end = u64::try_from(seg.end_off)?;
         if seg_end <= req_start || seg_start >= req_end {
             continue;
+        }
+        if clock.now_ms() > pin_deadline_ms {
+            return Err(CoreError::ServiceUnavailable(
+                "read pin expired past deadline".to_owned(),
+            ));
         }
         let owned_footer;
         let footer = if let Some(cached) = footers.and_then(|f| f.get(&seg.object)) {
@@ -317,6 +399,8 @@ pub async fn read_pinned_lines_with_footers(
             meta,
             objs,
             codec,
+            clock,
+            pin.pin_deadline_ms,
             &pin.stream_key,
             &pin.segments,
             req_start_off,
@@ -348,6 +432,11 @@ pub async fn read_pinned_lines_with_footers(
     for chunk in &pin.tail_chunks {
         if chunk.end_off <= tail_req_start || chunk.start_off >= req_end {
             continue;
+        }
+        if clock.now_ms() > pin.pin_deadline_ms {
+            return Err(CoreError::ServiceUnavailable(
+                "read pin expired past deadline".to_owned(),
+            ));
         }
         let c_start = tail_req_start.max(chunk.start_off);
         let c_end = req_end.min(chunk.end_off);
@@ -385,15 +474,17 @@ pub async fn read_pinned_lines_with_footers(
                         Ok(s) => s,
                         Err(not_found) => return Err(not_found),
                     };
-                    if segs.is_empty() {
+                    if !segments_cover_range(&segs, c_start, c_end) {
                         return Err(CoreError::ServiceUnavailable(format!(
-                            "staged object {stg_key} missing and no sealed segment covers [{c_start}, {c_end})"
+                            "staged object {stg_key} missing and sealed segments do not cover [{c_start}, {c_end})"
                         )));
                     }
                     let lines = read_from_segments(
                         meta,
                         objs,
                         codec,
+                        clock,
+                        pin.pin_deadline_ms,
                         &pin.stream_key,
                         &segs,
                         c_start,
@@ -415,6 +506,7 @@ pub async fn read_pinned_lines_with_footers(
                     prior_lines: u32,
                 },
                 Deleted,
+                MissingStream,
                 Sealed(Vec<SegmentRow>),
             }
 
@@ -430,13 +522,14 @@ pub async fn read_pinned_lines_with_footers(
                 )?;
                 let tc_opt = rows.into_iter().find(|tc| {
                     u64::try_from(tc.start_off).ok() == Some(chunk.start_off)
+                        && u64::try_from(tc.end_off).ok() == Some(chunk.end_off)
                         && tc.inline_bytes.is_some()
                 });
                 if let Some(tc) = tc_opt {
-                    let sr = catalog::get_stream_by_id(r, pin.stream_id)?;
-                    let (cur_sealed_len, cur_sealed_seq) = sr
-                        .map(|s| (s.sealed_len, s.sealed_seq))
-                        .unwrap_or((0, 0));
+                    let Some(sr) = catalog::get_stream_by_id(r, pin.stream_id)? else {
+                        return Ok(InlineChunkSnap::MissingStream);
+                    };
+                    let (cur_sealed_len, cur_sealed_seq) = (sr.sealed_len, sr.sealed_seq);
                     let earlier = catalog::list_tail_chunks_range(
                         r,
                         pin.stream_id,
@@ -479,10 +572,16 @@ pub async fn read_pinned_lines_with_footers(
                         pin.stream_key
                     )));
                 }
+                InlineChunkSnap::MissingStream => {
+                    return Err(CoreError::ServiceUnavailable(format!(
+                        "stream {} missing while reading inline tail chunk",
+                        pin.stream_key
+                    )));
+                }
                 InlineChunkSnap::Sealed(segs) => {
-                    if segs.is_empty() {
+                    if !segments_cover_range(&segs, c_start, c_end) {
                         return Err(CoreError::ServiceUnavailable(format!(
-                            "inline tail chunk [{}, {}) missing and not yet sealed",
+                            "inline tail chunk [{}, {}) missing and sealed segments do not cover [{c_start}, {c_end})",
                             chunk.start_off, chunk.end_off
                         )));
                     }
@@ -490,6 +589,8 @@ pub async fn read_pinned_lines_with_footers(
                         meta,
                         objs,
                         codec,
+                        clock,
+                        pin.pin_deadline_ms,
                         &pin.stream_key,
                         &segs,
                         c_start,
@@ -844,13 +945,7 @@ pub struct PublicTrace {
     pub children: Vec<PublicTraceChild>,
 }
 
-fn one_line_trace(s: &str) -> String {
-    let blank = |c: char| c.is_whitespace() || c.is_control();
-    s.trim_matches(blank)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
+use crate::util::one_line as one_line_trace;
 
 fn cut_to_trace(s: &mut String, max: usize) {
     let len = cut_chars(s, max).len();
@@ -983,5 +1078,204 @@ pub fn redact_and_finish_public_trace(
             t.reports = Some(reports_of(&t.user_text));
         }
         cut_to_trace(&mut t.user_text, PUBLIC_USER_TEXT_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::catalog::{TailChunkRow, init_schema};
+    use crate::pjl::{LineIndexEntry, encode_line_index, encode_pjl};
+    use crate::traits::test_support::{FixedClock, MemoryObjects, RealZstd, RusqliteMeta};
+
+    struct SteppingClock {
+        now: Cell<i64>,
+        step_after_first_call: i64,
+        calls: Cell<usize>,
+    }
+
+    impl Clock for SteppingClock {
+        fn now_ms(&self) -> i64 {
+            let c = self.calls.get();
+            self.calls.set(c + 1);
+            if c >= 2 {
+                self.now.get() + self.step_after_first_call
+            } else {
+                self.now.get()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_pinned_lines_rejects_partial_sealed_fallback_instead_of_truncating() {
+        let cfg = EngineConfig::default();
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+        let clock = FixedClock(10_000);
+
+        let l0 = br#"{"type":"session","id":"s1"}"#;
+        let l1 = br#"{"type":"message","id":"m1"}"#;
+        let len0 = (l0.len() + 1) as u64;
+        let total = len0 + (l1.len() + 1) as u64;
+
+        let stg_key = "u/default/staging/01STG";
+        let stg_bytes = encode_pjl(&codec, 0, 0, &[l0.as_slice(), l1.as_slice()]).unwrap();
+        objs.put(stg_key, stg_bytes).await.unwrap();
+
+        let partial_seg_key = "u/default/s/00000001/j/0000000000000000-01PART.pjl";
+        let partial_seg_bytes = encode_pjl(&codec, 0, 0, &[l0.as_slice()]).unwrap();
+        objs.put(partial_seg_key, partial_seg_bytes).await.unwrap();
+
+        let line_idx = encode_line_index(&[
+            LineIndexEntry::from_line(l0).unwrap(),
+            LineIndexEntry::from_line(l1).unwrap(),
+        ])
+        .unwrap();
+
+        let sid = meta
+            .tx(|tx| {
+                let sr = catalog::insert_stream(tx, "session:s1", "session", "mac", None)?;
+                catalog::update_stream_head(tx, sr.id, total as i64, 2, None, total as i64)?;
+                catalog::insert_tail_chunk(
+                    tx,
+                    &TailChunkRow {
+                        stream_id: sr.id,
+                        chunk_seq: 0,
+                        start_off: 0,
+                        end_off: total as i64,
+                        inline_bytes: None,
+                        staged_object: Some(stg_key.into()),
+                        line_index: line_idx,
+                        facts: Vec::new(),
+                    },
+                )?;
+                Ok(sr.id)
+            })
+            .unwrap();
+
+        let pin = meta
+            .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s1", ReadScope::Owner, clock.now_ms())?))
+            .unwrap();
+
+        // Remove staged object and insert a segment covering ONLY [0, len0) (not [len0, total)).
+        objs.delete_batch(&[stg_key.to_owned()]).await.unwrap();
+        meta.tx(|tx| {
+            catalog::insert_segment(
+                tx,
+                &SegmentRow {
+                    stream_id: sid,
+                    start_off: 0,
+                    end_off: len0 as i64,
+                    start_seq: 0,
+                    end_seq: 1,
+                    object: partial_seg_key.into(),
+                    sidecar: "u/default/s/00000001/d/0000000000000000-01PART.pdx".into(),
+                },
+            )
+        })
+        .unwrap();
+
+        let err = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, total)
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status(), 503, "partial fallback must return 503, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn read_pinned_lines_enforces_deadline_mid_read_across_chunks() {
+        let cfg = EngineConfig::default();
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+
+        let l0 = br#"{"type":"session","id":"s2"}"#;
+        let l1 = br#"{"type":"message","id":"m2"}"#;
+        let len0 = (l0.len() + 1) as u64;
+        let total = len0 + (l1.len() + 1) as u64;
+
+        objs.put(
+            "u/default/staging/c0",
+            encode_pjl(&codec, 0, 0, &[l0.as_slice()]).unwrap(),
+        )
+        .await
+        .unwrap();
+        objs.put(
+            "u/default/staging/c1",
+            encode_pjl(&codec, len0, 1, &[l1.as_slice()]).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        meta.tx(|tx| {
+            let sr = catalog::insert_stream(tx, "session:s2", "session", "mac", None)?;
+            catalog::update_stream_head(tx, sr.id, total as i64, 2, None, total as i64)?;
+            catalog::insert_tail_chunk(
+                tx,
+                &TailChunkRow {
+                    stream_id: sr.id,
+                    chunk_seq: 0,
+                    start_off: 0,
+                    end_off: len0 as i64,
+                    inline_bytes: None,
+                    staged_object: Some("u/default/staging/c0".into()),
+                    line_index: encode_line_index(&[LineIndexEntry::from_line(l0).unwrap()])?,
+                    facts: Vec::new(),
+                },
+            )?;
+            catalog::insert_tail_chunk(
+                tx,
+                &TailChunkRow {
+                    stream_id: sr.id,
+                    chunk_seq: 1,
+                    start_off: len0 as i64,
+                    end_off: total as i64,
+                    inline_bytes: None,
+                    staged_object: Some("u/default/staging/c1".into()),
+                    line_index: encode_line_index(&[LineIndexEntry::from_line(l1).unwrap()])?,
+                    facts: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let pin = meta
+            .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s2", ReadScope::Owner, 1_000)?))
+            .unwrap();
+
+        // Clock is within deadline at entry & chunk 0, then jumps past pin_deadline_ms before chunk 1.
+        let clock = SteppingClock {
+            now: Cell::new(1_000),
+            step_after_first_call: cfg.pin_ttl_ms + 1,
+            calls: Cell::new(0),
+        };
+        let err = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, total)
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status(), 503);
+    }
+
+    #[test]
+    fn acquire_read_pin_rejects_missing_tail_chunks_instead_of_empty_inline() {
+        let cfg = EngineConfig::default();
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        meta.tx(|tx| {
+            let sr = catalog::insert_stream(tx, "session:s-gap", "session", "mac", None)?;
+            catalog::update_stream_head(tx, sr.id, 100, 1, None, 100)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let err = meta
+            .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s-gap", ReadScope::Owner, 1_000)))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.http_status(), 503);
     }
 }
