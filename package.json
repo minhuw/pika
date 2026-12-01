@@ -27,9 +27,9 @@
 		"dev:desktop": "pnpm --filter @pika/desktop dev",
 		"rust:test": "PIKA_PRICES=off CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$HOME/.cache/pika-target}\" cargo test --locked --workspace",
 		"rust:clippy": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$HOME/.cache/pika-target}\" cargo clippy --locked --workspace --all-targets -- -D warnings",
-		"worker:test": "cargo test --locked --manifest-path crates/pika-worker/Cargo.toml",
-		"worker:check": "cargo check --locked --target wasm32-unknown-unknown --manifest-path crates/pika-worker/Cargo.toml",
-		"worker:clippy": "cargo clippy --locked --manifest-path crates/pika-worker/Cargo.toml --all-targets -- -D warnings",
+		"worker:test": "cargo test --locked --manifest-path workers/pika-edge/Cargo.toml",
+		"worker:check": "cargo check --locked --target wasm32-unknown-unknown --manifest-path workers/pika-edge/Cargo.toml",
+		"worker:clippy": "cargo clippy --locked --manifest-path workers/pika-edge/Cargo.toml --all-targets -- -D warnings",
 		"check": "pnpm run typecheck && pnpm run test && pnpm run rust:test && pnpm run rust:clippy && pnpm run worker:test && pnpm run worker:check"
 	},
 	"devDependencies": {

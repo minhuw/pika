@@ -1,6 +1,5 @@
 [workspace]
 members = ["crates/pika-core", "crates/pika-server"]
-exclude = ["crates/pika-worker"]
 resolver = "3"
 
 # Password hashing is far too slow unoptimized; tests log in many times.

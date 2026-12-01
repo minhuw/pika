@@ -36,17 +36,17 @@ use pika_core::search_index::ops::TombstoneGcStatus;
 use pika_core::{
     CoreError, DEFAULT_UID, EngineConfig, ObjectsError, StreamBucket, segment_pjl_key, staging_key,
 };
-use pika_worker::durable_object::{
+use pika_edge::durable_object::{
     DAILY_RECONCILE_MS, IDLE_FLUSH_HOT_MS, MAX_JS_DATE_MS, SETTING_LAST_RECONCILE_MS,
     extract_key_ulid_ms, job_outcome_needs_followup_alarm, record_search_hot_activity,
     request_search_busy_flush, run_alarm_tick, validate_js_date_ms,
 };
-use pika_worker::jobs::{CompactOutcome, JobMessage, JobRunOutcome, run_job};
-use pika_worker::platform::{
+use pika_edge::jobs::{CompactOutcome, JobMessage, JobRunOutcome, run_job};
+use pika_edge::platform::{
     BodyDecodeError, EdgeSemaphores, HostIdGen, Semaphore, SystemClock, decode_gzip_body,
 };
-use pika_worker::zstd_codec::StructuredZstdCodec;
-use pika_worker::{is_internal_route, parse_worker_route};
+use pika_edge::zstd_codec::StructuredZstdCodec;
+use pika_edge::{is_internal_route, parse_worker_route};
 
 fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());

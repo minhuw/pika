@@ -12,7 +12,7 @@ use pika_core::pricing::ESTIMATED;
 use pika_core::search_index::codec::{PdcReader, SplitInputDoc, write_split_triplet};
 use pika_core::search_seam::{DocKey, SearchKind};
 use pika_core::traits::{Objects, ZstdCodec};
-use pika_worker::zstd_codec::StructuredZstdCodec;
+use pika_edge::zstd_codec::StructuredZstdCodec;
 
 fn pseudo_random_bytes(len: usize, mut seed: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);

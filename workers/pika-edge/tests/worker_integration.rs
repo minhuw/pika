@@ -11,17 +11,17 @@ use pika_core::pricing::PriceTable;
 use pika_core::traits::{Clock, Meta, Objects, SqlVal};
 use pika_core::util::base64url_encode;
 use pika_core::EngineConfig;
-use pika_worker::auth::{hash_password_pbkdf2, AuthMode, CookieSecure, WorkerConfig};
-use pika_worker::durable_object::{run_alarm_tick, SETTING_SEARCH_BUSY_FLUSH};
-use pika_worker::handlers::{handle_http_request, DispatchEffects, HttpRequest, HttpResponse};
-use pika_worker::jobs::{run_job, JobMessage};
-use pika_worker::platform::EdgeSemaphores;
-use pika_worker::ui::MapUiAssets;
-use pika_worker::ws_hub::{
+use pika_edge::auth::{hash_password_pbkdf2, AuthMode, CookieSecure, WorkerConfig};
+use pika_edge::durable_object::{run_alarm_tick, SETTING_SEARCH_BUSY_FLUSH};
+use pika_edge::handlers::{handle_http_request, DispatchEffects, HttpRequest, HttpResponse};
+use pika_edge::jobs::{run_job, JobMessage};
+use pika_edge::platform::EdgeSemaphores;
+use pika_edge::ui::MapUiAssets;
+use pika_edge::ws_hub::{
     on_alarm_ws, on_ws_close, on_ws_message, WsAttachment, WsTransport, WS_CLOSE_GOING_AWAY,
     WS_CLOSE_HELLO_TIMEOUT, WS_CLOSE_RATE_LIMITED, WS_CLOSE_UNAUTHORIZED,
 };
-use pika_worker::{resolve_worker_request, RouteError};
+use pika_edge::{resolve_worker_request, RouteError};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -2021,7 +2021,7 @@ async fn group6_deletion_closes_relay_ws_and_gc_sweeps_objects() {
 #[tokio::test]
 async fn group7_remediation_item_coverage() {
     use pika_core::fold::SessionDayAgg;
-    use pika_worker::{parse_worker_route, resolve_worker_request, RouteError};
+    use pika_edge::{parse_worker_route, resolve_worker_request, RouteError};
 
     // 1. Percent-encoded <uid> rejection across parse_worker_route & resolve_worker_request
     assert!(parse_worker_route("/u/alice%2fbob/api/health").is_err());
@@ -2955,7 +2955,7 @@ async fn group9_search_stale_rules_ver_max_pdc_fetches_returns_503() {
 async fn group10_g2_g3_worker_parity_and_adversarial_regressions() {
     use pika_core::traits::MetaRead;
     use pika_core::CoreError;
-    use pika_worker::read::{handle_search, SearchQuery};
+    use pika_edge::read::{handle_search, SearchQuery};
 
     let mut h = WorkerHarness::new(WorkerConfig {
         auth_mode: AuthMode::None,
@@ -3338,7 +3338,7 @@ async fn group10_g2_g3_worker_parity_and_adversarial_regressions() {
 #[tokio::test]
 async fn group11_tier5_worker_adversarial_regressions() {
     use pika_core::traits::SqlVal;
-    use pika_worker::auth::hash_password_pbkdf2;
+    use pika_edge::auth::hash_password_pbkdf2;
 
     let id_gen = SeqIdGen::new();
     let hash = hash_password_pbkdf2("hunter2-tier5", &id_gen, 100);
@@ -5670,8 +5670,8 @@ async fn group13_tier5_iteration6_gaps_remediation() {
 
 #[tokio::test]
 async fn group14_tier5_iteration7_gaps_remediation() {
-    use pika_worker::auth::mint_owner_token;
-    use pika_worker::ui::{prefetch_ui_assets, CONTENT_SECURITY_POLICY, PLACEHOLDER_HTML};
+    use pika_edge::auth::mint_owner_token;
+    use pika_edge::ui::{prefetch_ui_assets, CONTENT_SECURITY_POLICY, PLACEHOLDER_HTML};
 
     // -------------------------------------------------------------------------
     // Gap 3: Owner handle_session_export preserves exact .pjl bytes & SHA-256
