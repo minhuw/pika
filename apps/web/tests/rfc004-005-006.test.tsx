@@ -3,6 +3,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PIKA_REQ_ID_RE, PikaApi } from "../src/lib/api";
 import type { TelemetryReport } from "../src/lib/types";
 import { NodeDiagnosticsModal } from "../src/nodes/NodeDiagnosticsModal";
+import { NodesPage } from "../src/pages/Devices";
 import { NodesClient } from "../src/nodes/client";
 import type { ClientMessage, NodeMessage } from "../src/nodes/contract";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
@@ -11,7 +12,7 @@ import { DesktopTab, RtcTransportBadge } from "../src/nodes/panes/DesktopTab";
 import { classifyCandidateType, extractSdpDtlsSha256, RtcSession, TermInputWriter } from "../src/nodes/rtc";
 import { NodeSocket, type WebSocketLike } from "../src/nodes/socket";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
-import { renderApp } from "./support/render";
+import { renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 beforeAll(() => {
@@ -463,5 +464,21 @@ describe("RFC-006 Statistics System & Cost view and NodeDiagnosticsModal", () =>
 		await waitFor(() => expect(document.querySelector("[data-diagnostics-logs]")!.textContent).toContain("[REDACTED]"));
 
 		client.dispose();
+	});
+
+	it("renders Linux loginctl enable-linger banner when lingerStatus is 'disabled' or 'no' or 'Linger=no'", () => {
+		const server = createFakeServer({});
+		const first = renderWithApi(<NodesPage lingerStatus="disabled" />, server.fetch, "/devices");
+		expect(document.querySelector("[data-linger-banner]")).not.toBeNull();
+		expect(document.querySelector("[data-linger-banner]")!.textContent).toContain("loginctl enable-linger");
+		first.unmount();
+
+		const second = renderWithApi(<NodesPage lingerStatus="Linger=no" />, server.fetch, "/devices");
+		expect(document.querySelector("[data-linger-banner]")).not.toBeNull();
+		second.unmount();
+
+		const third = renderWithApi(<NodesPage lingerStatus="enabled" />, server.fetch, "/devices");
+		expect(document.querySelector("[data-linger-banner]")).toBeNull();
+		third.unmount();
 	});
 });

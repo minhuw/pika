@@ -682,7 +682,7 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 	}, [addNodeOpen, identityProp, client, desktop.config?.basePath]);
 
 	const effectiveLinger = (lingerProp ?? detectedLinger ?? "").toLowerCase();
-	const showLingerBanner = effectiveLinger === "no" || effectiveLinger.includes("linger=no");
+	const showLingerBanner = effectiveLinger === "no" || effectiveLinger === "disabled" || effectiveLinger.includes("linger=no");
 
 	const canManageNode = (nodeId: string) => Boolean(client?.channel(nodeId));
 	const managedNode = (nodes.data?.items ?? []).find((item) => item.id === selectedNodeId && canManageNode(item.id));
