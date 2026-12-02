@@ -22,11 +22,12 @@ homelab.example {
 		}
 
 		# Optional: authenticate in the proxy instead of a pika password, and run pika
-		# with PIKA_AUTH=proxy. Devices use bearer tokens for ingest, relay, and the agent
-		# read API, node daemons use bearer credentials for /pika/api/node/*, pairing
-		# devices have no login yet, and health checks are anonymous, so leave those out.
+		# with PIKA_AUTH=proxy. Nodes use bearer pkn_ credentials for ingest, relay v2,
+		# /pika/api/node/*, and the agent read API; joining nodes redeem pkt_ tickets at
+		# /pika/api/v1/nodes/join without a login cookie; and health checks are anonymous,
+		# so leave those out.
 		# Hash with `caddy hash-password`. (Caddy < 2.8 calls the directive basicauth.)
-		# @browser not path /pika/api/ingest/* /pika/api/pair/* /pika/api/relay/* /pika/api/node/* /pika/api/agent/* /pika/api/health /pika/api/public/* /pika/public /pika/public/* /pika/docs /pika/docs/* /pika/assets/*
+		# @browser not path /pika/api/ingest/* /pika/api/v1/nodes/join /pika/api/relay/v2/* /pika/api/node/* /pika/api/agent/* /pika/api/health /pika/api/public/* /pika/public /pika/public/* /pika/docs /pika/docs/* /pika/assets/*
 		# basic_auth @browser {
 		# 	me $2a$14$replace-with-the-hash
 		# }

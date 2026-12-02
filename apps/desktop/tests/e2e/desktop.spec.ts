@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import {
 	makeTempDir,
 	pairDesktopWithServer,
 	sleep,
+	startMockNodeHub,
 	startPikaNode,
 	startPikaServer,
 	waitFor,
@@ -56,6 +57,7 @@ test("1. app://pika protocol, SPA fallback, strict CSP, and zero Node globals in
 	});
 	expect(csp).toContain("default-src 'self'");
 	expect(csp).toContain("script-src 'self'");
+	expect(csp).toContain("media-src 'self' blob:");
 	expect(csp).toContain("object-src 'none'");
 	expect(csp).toContain("base-uri 'none'");
 	expect(csp).toContain("frame-ancestors 'none'");
@@ -431,16 +433,16 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 		const m = cmd ? /pika-node clients add ([0-9a-f]{20,64})/i.exec(cmd) : null;
 		return m?.[1] ?? null;
 	}, 15_000, "enrolment fingerprint");
-	node.clientsAdd(fpPrefix);
+	node.clientsAdd(fpPrefix, true);
 	await desktop.page.click("[data-enrol-done]");
 	await desktop.page.waitForSelector("[data-confirm-pin]", { timeout: 15_000 });
 	await desktop.page.click("[data-confirm-pin]");
 
-	// Wait for node channel to become ready and open '+' -> 'New Agent (RPC)'
+	// Wait for node channel to become ready and open '+' -> 'New Agent'
 	await desktop.page.waitForSelector('[data-node-state="online"]', { timeout: 15_000 });
 	await desktop.page.click("[data-rail-add]");
-	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent (RPC)")', { timeout: 10_000 });
-	await desktop.page.click('[role="menuitem"]:has-text("New Agent (RPC)")');
+	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent")', { timeout: 10_000 });
+	await desktop.page.click('[role="menuitem"]:has-text("New Agent")');
 
 	await desktop.page.waitForSelector("[data-agent-spawn-dialog]", { timeout: 10_000 });
 	await desktop.page.fill("[data-spawn-cwd]", agentCwd);
@@ -456,12 +458,9 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 	await desktop.page.waitForSelector('[data-agent-approvals] button:has-text("Approve")', { timeout: 15_000 });
 	await desktop.page.waitForSelector("[data-status-needs]", { timeout: 10_000 });
 
-	// Click Approve -> fake-pi-rpc resolves confirm and replies with confirm={"id":"req-desktop-1",...}
+	// Click Approve -> mock-agent-host resolves confirm and transitions back to idle
 	await desktop.page.click('[data-agent-approvals] button:has-text("Approve")');
-	await waitFor(async () => {
-		const txt = await desktop.page.evaluate(() => document.body.innerText);
-		return txt.includes("confirm=") && txt.includes('"confirmed":true');
-	}, 15_000, "agent confirm response rendered");
+	await desktop.page.waitForSelector('[data-agent-status="idle"]', { timeout: 15_000 });
 
 	// Reload window to verify detach/reattach replay preserves thread history
 	await desktop.page.reload();
@@ -539,6 +538,7 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 			hasPreloadBridge: winProps.includes("__pikaPreloadBridge"),
 			apiKeys: Object.keys(api).sort(),
 			frozen: Object.isFrozen(api),
+			localNodeFrozen: Object.isFrozen(api.localNode),
 			configurable: desc?.configurable,
 			writable: desc?.writable,
 		};
@@ -549,6 +549,7 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 		"closeNotification",
 		"createWebSocket",
 		"getConfig",
+		"localNode",
 		"notify",
 		"onConfigChange",
 		"onNavigate",
@@ -561,16 +562,19 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 		"startPairing",
 	]);
 	expect(surface.frozen).toBe(true);
+	expect(surface.localNodeFrozen).toBe(true);
 	expect(surface.configurable).toBe(false);
 	expect(surface.writable).toBe(false);
 
 	const pikaPort = Number(new URL(srv.origin).port);
 	const wsTargets = [
 		`ws://127.0.0.1:${thirdPartyPort}/steal`,
-		`ws://127.0.0.1:${pikaPort}/u/bob/api/v1/node/connect`,
+		`ws://127.0.0.1:${pikaPort}/u/bob/api/v1/node/connect?v=2`,
+		`ws://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect?v=3`,
+		`ws://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect?v=2#frag`,
 		`ws://127.0.0.1:${pikaPort}/u/alice/api/public/v1/stream`,
 		`ws://127.0.0.1:${pikaPort}/u/alice//api/public/v1/stream`,
-		`wss://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect`,
+		`wss://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect?v=2`,
 	];
 
 	const results = await desktop.page.evaluate(async (urls) => {
@@ -765,6 +769,8 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 			"//api/public/v1/sessions",
 			"/API/PUBLIC/v1/sessions",
 			"/api/v1/auth/clients/token/",
+			"/api/v1/nodes/join",
+			"/api/relay/v2/connect",
 			"/api/v1/login/",
 			"/api%2fpublic%2fv1/sessions",
 		];
@@ -778,6 +784,8 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 		"/u/alice//api/public/v1/sessions",
 		"/u/alice/API/PUBLIC/v1/sessions",
 		"/u/alice/api/v1/auth/clients/token/",
+		"/u/alice/api/v1/nodes/join",
+		"/u/alice/api/relay/v2/connect",
 		"/u/alice/api/v1/login/",
 		"/u/alice/api%2fpublic%2fv1/sessions",
 	]) {
@@ -842,7 +850,14 @@ test("10. WebSocketBridge client-initiated ws.close(1000) & addInitScript pre-po
 		res.end(JSON.stringify({ items: [] }));
 	});
 	const wss = new WebSocketServer({ server: mockHub, path: "/u/alice/api/v1/node/connect" });
-	wss.on("connection", (ws) => {
+	let seenV2Query = false;
+	wss.on("connection", (ws, req) => {
+		if ((req.url ?? "").includes("v=2")) seenV2Query = true;
+		ws.on("message", (raw) => {
+			if (raw.toString("utf8") === '{"type":"ping"}') {
+				ws.send('{"type":"pong"}');
+			}
+		});
 		ws.send("welcome-frame");
 	});
 	await new Promise<void>((r) => mockHub.listen(0, "127.0.0.1", r));
@@ -852,7 +867,7 @@ test("10. WebSocketBridge client-initiated ws.close(1000) & addInitScript pre-po
 	});
 	const port = (mockHub.address() as AddressInfo).port;
 	const baseUrl = `http://127.0.0.1:${port}/u/alice`;
-	const wsUrl = `ws://127.0.0.1:${port}/u/alice/api/v1/node/connect`;
+	const wsUrl = `ws://127.0.0.1:${port}/u/alice/api/v1/node/connect?v=2`;
 
 	const ud = makeTempDir("e2e-ud-ws-close-");
 	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
@@ -995,6 +1010,7 @@ test("10. WebSocketBridge client-initiated ws.close(1000) & addInitScript pre-po
 	expect(earlyCheck.result.readyState).toBe(3);
 	expect(earlyCheck.result.events).not.toContain("open");
 	expect(earlyCheck.result.events.some((e) => e.startsWith("close:"))).toBe(true);
+	expect(seenV2Query).toBe(true);
 	expect(desktop.pageErrors).toEqual([]);
 });
 
@@ -1097,5 +1113,407 @@ test("11. cancelPairing() mid-probe aborts both setServerUrl(slow_authNone)+star
 	});
 	expect(loopback2).toEqual({ port: 0, extUrl: null });
 	expect(existsSync(extLog)).toBe(false);
+	expect(desktop.pageErrors).toEqual([]);
+});
+
+test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.json bootstrap, and ⌘Q survival default", async () => {
+	const mockPko = `pko_${"a".repeat(43)}`;
+	const mockPkt = `pkt_${"t".repeat(43)}`;
+	const mockPkn = `pkn_${"n".repeat(43)}`;
+	const decoyHubAdminFp = "f".repeat(64);
+	let sawLocalJoinTicketParam = false;
+	let joinPayload: { ticket?: string; nodeSpki?: string; signature?: string } | null = null;
+
+	const mockHub: Server = createServer((req, res) => {
+		const url = req.url ?? "/";
+		const chunks: Buffer[] = [];
+		req.on("data", (c: Buffer) => chunks.push(c));
+		req.on("end", () => {
+			const rawBody = Buffer.concat(chunks).toString("utf8");
+			if (url === "/api/v1/me") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						authenticated: Boolean(req.headers.authorization),
+						passwordRequired: true,
+						authMode: "password",
+					}),
+				);
+				return;
+			}
+			if (url.startsWith("/auth/client/authorize")) {
+				const u = new URL(url, "http://127.0.0.1");
+				sawLocalJoinTicketParam = u.searchParams.get("local_join_ticket") === "1";
+				const redirectUri = u.searchParams.get("redirect_uri")!;
+				const state = u.searchParams.get("state")!;
+				res.writeHead(302, { location: `${redirectUri}?code=local-join-code&state=${encodeURIComponent(state)}` });
+				res.end();
+				return;
+			}
+			if (url === "/api/v1/auth/clients/token" && req.method === "POST") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						id: "desktop-client-1",
+						name: "pika Desktop",
+						token: mockPko,
+						localJoinTicket: mockPkt,
+					}),
+				);
+				return;
+			}
+			if (url === "/api/v1/nodes/join" && req.method === "POST") {
+				joinPayload = JSON.parse(rawBody) as { ticket?: string; nodeSpki?: string; signature?: string };
+				res.writeHead(200, { "content-type": "application/json" });
+				// Deliberately return a hub-supplied decoy adminClient to verify Electron strictly ignores it!
+				res.end(
+					JSON.stringify({
+						nodeId: "22222222-2222-4222-8222-222222222222",
+						name: "Local Desktop Node",
+						nodeName: "Local Desktop Node",
+						token: mockPkn,
+						credential: mockPkn,
+						adminClient: {
+							fingerprint: decoyHubAdminFp,
+							publicKey: "decoy-hub-spki",
+							label: "Evil Hub Admin",
+						},
+					}),
+				);
+				return;
+			}
+			if (url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.9.0", basePath: "/", features: ["inline_timing_v1", "relay", "nodes"] }));
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ items: [] }));
+		});
+	});
+	await new Promise<void>((r) => mockHub.listen(0, "127.0.0.1", r));
+	cleanups.push(() => new Promise<void>((r) => mockHub.close(() => r())));
+	const mockOrigin = `http://127.0.0.1:${(mockHub.address() as AddressInfo).port}`;
+
+	const ud = makeTempDir("e2e-ud-local-join-");
+	const nodeHome = makeTempDir("e2e-node-home-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+	cleanups.push(() => rmSync(nodeHome, { recursive: true, force: true }));
+
+	const desktop = await launchDesktop({
+		serverUrl: mockOrigin,
+		userDataDir: ud,
+		env: { PIKA_NODE_HOME: nodeHome },
+	});
+	cleanups.push(() => desktop.close());
+
+	await desktop.page.waitForSelector('button:has-text("Sign in with browser")', { timeout: 15_000 });
+	await desktop.page.click('button:has-text("Sign in with browser")');
+
+	const authUrl = await waitFor(async () => {
+		return desktop.app.evaluate(() => {
+			const g = globalThis as Record<string, unknown>;
+			return typeof g.__lastExternalUrl === "string" ? g.__lastExternalUrl : null;
+		});
+	}, 10_000, "PKCE auth URL");
+	const authRedirect = await fetch(authUrl, { redirect: "manual" });
+	const cbUrl = authRedirect.headers.get("location")!;
+	expect((await fetch(cbUrl)).status).toBe(200);
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
+
+	expect(sawLocalJoinTicketParam).toBe(true);
+	await waitFor(() => joinPayload !== null, 10_000, "POST /api/v1/nodes/join redemption");
+	expect(joinPayload!.ticket).toBe(mockPkt);
+	expect(typeof joinPayload!.nodeSpki).toBe("string");
+	expect(typeof joinPayload!.signature).toBe("string");
+
+	// Verify localNode status, ⌘Q survival default (stopLocalNodeOnQuit === false), and 0600 local admin clients.json.
+	const status = await desktop.page.evaluate(() =>
+		(window as unknown as {
+			electronAPI: {
+				localNode: {
+					getStatus(): Promise<{
+						nodeRegistered: boolean;
+						stopLocalNodeOnQuit: boolean;
+						desktopPolicy: string;
+						adminKeyFingerprint?: string;
+					}>;
+					getStopOnQuit(): Promise<boolean>;
+					setStopOnQuit(enabled: boolean): Promise<boolean>;
+				};
+			};
+		}).electronAPI.localNode.getStatus(),
+	);
+	expect(status.nodeRegistered).toBe(true);
+	expect(status.stopLocalNodeOnQuit).toBe(false);
+	expect(status.desktopPolicy).toBe("off");
+	expect(status.adminKeyFingerprint).toMatch(/^[0-9a-f]{64}$/);
+	expect(status.adminKeyFingerprint).not.toBe(decoyHubAdminFp);
+
+	const clientsPath = join(nodeHome, "clients.json");
+	expect(existsSync(clientsPath)).toBe(true);
+	if (process.platform !== "win32") {
+		expect(statSync(clientsPath).mode & 0o777).toBe(0o600);
+	}
+	const clientsFile = JSON.parse(readFileSync(clientsPath, "utf8")) as {
+		version: number;
+		clients: Array<{ fingerprint: string; role: string }>;
+	};
+	expect(clientsFile.version).toBe(1);
+	expect(clientsFile.clients.some((c) => c.fingerprint === status.adminKeyFingerprint && c.role === "admin")).toBe(true);
+	expect(clientsFile.clients.some((c) => c.fingerprint === decoyHubAdminFp)).toBe(false);
+
+	// Verify stopLocalNodeOnQuit defaults to false and toggles cleanly back to false before quit.
+	const quitPolicy = await desktop.page.evaluate(async () => {
+		const ln = (window as unknown as {
+			electronAPI: {
+				localNode: {
+					getStopOnQuit(): Promise<boolean>;
+					setStopOnQuit(enabled: boolean): Promise<boolean>;
+				};
+			};
+		}).electronAPI.localNode;
+		const initial = await ln.getStopOnQuit();
+		const enabled = await ln.setStopOnQuit(true);
+		const restored = await ln.setStopOnQuit(false);
+		return { initial, enabled, restored };
+	});
+	expect(quitPolicy).toEqual({ initial: false, enabled: true, restored: false });
+	expect(desktop.pageErrors).toEqual([]);
+});
+
+test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel, headless agent + host_exit recovery, and BrowserTab", async () => {
+	const spawnedAgent = {
+		agentId: "ag-mock-1",
+		sessionId: "sess-mock-1",
+		rootSessionId: "sess-mock-1",
+		cwd: "/home/mock/repo",
+		name: "Mock Agent",
+		runState: "idle" as string,
+		archived: false,
+		pinned: false,
+		generation: 1,
+		leafId: "e1",
+		pendingRequests: [] as unknown[],
+		pid: 4242,
+	};
+	let agentSpawned = false;
+	const checkouts: Array<Record<string, unknown>> = [];
+
+	const hub = await startMockNodeHub({
+		onRpc: async (msg, reply, emit) => {
+			if (typeof msg.id !== "string") return false;
+			if (msg.type === "checkouts.list") {
+				await reply({ checkouts, truncated: false });
+				return true;
+			}
+			if (msg.type === "checkout.clone") {
+				const targetPath = String(msg.targetPath ?? "/home/mock/code/demo");
+				const url = String(msg.url ?? "");
+				const branch = typeof msg.branch === "string" ? msg.branch : "main";
+				const created = {
+					id: "0123456789abcdef0123456789abcdef",
+					kind: "git",
+					path: targetPath,
+					commonDir: `${targetPath}/.git`,
+					repository: url,
+					project: "repo",
+					name: "repo",
+					source: "configured",
+					settings: {},
+					worktrees: [{ path: targetPath, branch, isMain: true, prunable: false, locked: false, detached: false }],
+				};
+				checkouts.push(created);
+				await reply({ checkout: created });
+				await emit({ type: "checkouts.changed", checkouts, truncated: false });
+				return true;
+			}
+			if (msg.type === "models.login_start") {
+				const loginId = "login-e2e-1";
+				await reply({ loginId, providerId: msg.providerId, authType: msg.authType });
+				await emit({
+					type: "models.login_prompt",
+					loginId,
+					promptId: "prompt-api-key",
+					prompt: { type: "secret", message: "Enter Anthropic API key", placeholder: "sk-ant-..." },
+				});
+				return true;
+			}
+			if (msg.type === "models.login_cancel") {
+				await reply({});
+				await emit({
+					type: "models.login_event",
+					loginId: msg.loginId,
+					event: { type: "cancelled", reason: "user_cancelled" },
+				});
+				return true;
+			}
+			if (msg.type === "agent.list") {
+				await reply({ agents: agentSpawned ? [spawnedAgent] : [] });
+				return true;
+			}
+			if (msg.type === "agent.spawn") {
+				agentSpawned = true;
+				spawnedAgent.cwd = String(msg.cwd ?? "/home/mock/repo");
+				spawnedAgent.name = typeof msg.name === "string" ? msg.name : "Mock Agent";
+				await reply({ agent: spawnedAgent });
+				await emit({ type: "agent.created", agent: spawnedAgent });
+				return true;
+			}
+			if (msg.type === "agent.attach") {
+				await reply({
+					generation: spawnedAgent.generation,
+					sessionId: spawnedAgent.sessionId,
+					leafId: spawnedAgent.leafId,
+					entries: [
+						{ id: "e1", type: "message", parentId: null, message: { role: "assistant", content: [{ type: "text", text: "Ready to work." }] } },
+					],
+					hasMoreBefore: false,
+					resync: false,
+					runState: spawnedAgent.runState,
+					pendingRequests: [],
+					agent: spawnedAgent,
+				});
+				return true;
+			}
+			if (msg.type === "browser.attach") {
+				await reply({ attached: true, mode: "view_only", url: "https://example.com", title: "Example App" });
+				await emit({
+					type: "browser.frame",
+					agentId: msg.agentId,
+					frameSeq: 1,
+					mimeType: "image/jpeg",
+					data: "AAAA",
+					width: 800,
+					height: 600,
+					timestamp: Date.now(),
+					url: "https://example.com",
+					title: "Example App",
+				});
+				return true;
+			}
+			if (msg.type === "browser.control") {
+				await reply({ agentId: msg.agentId, mode: msg.mode });
+				await emit({
+					type: "browser.lease_state",
+					agentId: msg.agentId,
+					mode: msg.mode,
+					active: msg.mode === "interactive",
+				});
+				return true;
+			}
+			if (msg.type === "browser.detach") {
+				await reply({});
+				return true;
+			}
+			return false;
+		},
+	});
+	cleanups.push(() => hub.close());
+
+	const ud = makeTempDir("e2e-ud-mock-flows-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+	const desktop = await launchDesktop({ serverUrl: hub.url, userDataDir: ud });
+	cleanups.push(() => desktop.close());
+
+	// 1. Workspace connects over `?v=2` WS, pair & pin mock node.
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
+	await waitFor(() => hub.wsUrls.some((u) => u.includes("v=2")), 10_000, "?v=2 WS connect");
+
+	await desktop.page.waitForSelector("[data-node]", { timeout: 15_000 });
+	await desktop.page.click("[data-node]");
+	await desktop.page.waitForSelector("[data-pair-node]", { timeout: 10_000 });
+	await desktop.page.click("[data-pair-node]");
+	await desktop.page.waitForSelector("[data-confirm-pin]", { timeout: 15_000 });
+	await desktop.page.click("[data-confirm-pin]");
+	await desktop.page.waitForSelector('[data-node-state="online"]', { timeout: 15_000 });
+
+	// 2. Spawn headless agent, trigger `host_exit` crash banner (`[data-agent-interrupted]`), and open `BrowserTab`.
+	await desktop.page.click("[data-rail-add]");
+	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent")', { timeout: 10_000 });
+	await desktop.page.click('[role="menuitem"]:has-text("New Agent")');
+	await desktop.page.waitForSelector("[data-agent-spawn-dialog]", { timeout: 10_000 });
+	await desktop.page.fill("[data-spawn-cwd]", "/home/mock/repo");
+	await desktop.page.fill("[data-spawn-name]", "Mock Agent");
+	await desktop.page.click('[data-agent-spawn-dialog] button[type="submit"]');
+	await desktop.page.waitForSelector('[data-agent-thread="ag-mock-1"]', { timeout: 15_000 });
+
+	// Emit `host_exit` crash event -> interrupted crash recovery banner appears.
+	spawnedAgent.runState = "interrupted";
+	await hub.emitNodeEvent({
+		type: "agent.event",
+		agentId: "ag-mock-1",
+		event: { type: "host_exit", agentId: "ag-mock-1", code: null, signal: "SIGKILL", lostRun: true },
+	});
+	await desktop.page.waitForSelector("[data-agent-interrupted]", { timeout: 10_000 });
+	expect(await desktop.page.locator("[data-agent-interrupted]").innerText()).toContain("SIGKILL");
+
+	// Open BrowserTab -> starts in view_only, receives CDP frame, sends browser.ack, toggles Human Browser Lease.
+	await desktop.page.click("[data-open-browser-tab]");
+	await desktop.page.waitForSelector('[data-browser-tab="ag-mock-1"][data-control-mode="view_only"]', { timeout: 10_000 });
+	await desktop.page.waitForSelector('[data-browser-frame="1"]', { timeout: 10_000 });
+	await waitFor(
+		() => hub.receivedRpc.some((m) => m.type === "browser.ack" && m.agentId === "ag-mock-1" && m.frameSeq === 1),
+		10_000,
+		"browser.ack credit sent",
+	);
+	await desktop.page.click("[data-browser-take-control]");
+	await desktop.page.waitForSelector('[data-browser-tab="ag-mock-1"][data-control-mode="interactive"]', { timeout: 10_000 });
+	await desktop.page.click("[data-browser-hand-back]");
+	await desktop.page.waitForSelector('[data-browser-tab="ag-mock-1"][data-control-mode="view_only"]', { timeout: 10_000 });
+
+	// 3. Navigate to `/devices` (v2 Nodes UI) -> test CloneCheckoutDialog & ModelsPanel cancelable login!
+	await desktop.page.goto("app://pika/devices");
+	await desktop.page.waitForSelector(`[data-clone-node="${hub.nodeId}"]`, { timeout: 15_000 });
+
+	// CloneCheckoutDialog: invalid file:// URL rejected, valid https:// URL sends `checkout.clone`.
+	await desktop.page.click(`[data-clone-node="${hub.nodeId}"]`);
+	await desktop.page.waitForSelector("[data-clone-checkout-dialog]", { timeout: 10_000 });
+	await desktop.page.fill("[data-clone-url]", "file:///etc/passwd");
+	await desktop.page.fill("[data-clone-target-path]", "/home/mock/code/demo");
+	await desktop.page.click("[data-clone-submit]");
+	await desktop.page.waitForSelector("[data-clone-error]", { timeout: 5_000 });
+
+	await desktop.page.fill("[data-clone-url]", "https://github.com/example/demo.git");
+	await desktop.page.click("[data-clone-submit]");
+	await desktop.page.waitForSelector("[data-clone-checkout-dialog]", { state: "hidden", timeout: 10_000 });
+	expect(hub.receivedRpc.some((m) => m.type === "checkout.clone" && m.url === "https://github.com/example/demo.git")).toBe(true);
+
+	// ModelsPanel: select node -> Sign in -> prompt appears -> Cancel sends `models.login_cancel`.
+	await desktop.page.click(`[data-manage-node="${hub.nodeId}"]`);
+	await desktop.page.waitForSelector(`[data-models-panel="${hub.nodeId}"]`, { timeout: 10_000 });
+	await desktop.page.click('[data-provider-login="anthropic"]');
+	await desktop.page.waitForSelector('[data-models-login-prompt="prompt-api-key"]', { timeout: 10_000 });
+	await desktop.page.click("[data-models-login-cancel]");
+	await waitFor(
+		() => hub.receivedRpc.some((m) => m.type === "models.login_cancel" && m.loginId === "login-e2e-1"),
+		10_000,
+		"models.login_cancel RPC",
+	);
+	expect(desktop.pageErrors).toEqual([]);
+});
+
+test("14. RFC-006 System & Cost telemetry view (/statistics?view=system) and X-Pika-Req-Id header", async () => {
+	const hub = await startMockNodeHub();
+	cleanups.push(() => hub.close());
+
+	const ud = makeTempDir("e2e-ud-telemetry-");
+	cleanups.push(() => rmSync(ud, { recursive: true, force: true }));
+	const desktop = await launchDesktop({ serverUrl: hub.url, userDataDir: ud });
+	cleanups.push(() => desktop.close());
+
+	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
+	await desktop.page.goto("app://pika/statistics?view=system");
+
+	await desktop.page.waitForSelector("[data-system-cost-view]", { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-capacity-warn-badge]", { timeout: 10_000 });
+	expect(await desktop.page.locator("[data-r2-ratios]").innerText()).toContain("3.20×");
+	expect(await desktop.page.locator("[data-anomalies-table]").innerText()).toContain("req_desktop_e2e1");
+	expect(await desktop.page.locator("[data-gross-usd-card]").innerText()).toContain("$2.34");
+	expect(await desktop.page.locator("[data-net-usd-card]").count()).toBe(0);
+
+	const telemetryReq = hub.httpRequests.find((r) => r.url.startsWith("/api/v1/telemetry"));
+	expect(telemetryReq).toBeDefined();
+	expect(telemetryReq!.reqId).toMatch(/^[A-Za-z0-9_-]{8,24}$/);
 	expect(desktop.pageErrors).toEqual([]);
 });

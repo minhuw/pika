@@ -122,7 +122,7 @@ jobs:
       - name: Smoke test
         run: |
           password="smoke-$(openssl rand -hex 12)"
-          docker run -d --name pika-root -p 127.0.0.1:7171:7171 -e PIKA_PASSWORD="$password" pika:smoke
+          docker run -d --name pika-root -p 127.0.0.1:7171:7171 -e PIKA_PASSWORD="$password" -e PIKA_NODES=on pika:smoke
           # A base path without slashes exercises the HEALTHCHECK's normalization.
           docker run -d --name pika-path -e PIKA_BASE_PATH=pika -e PIKA_AUTH=none pika:smoke
           cleanup() {
@@ -144,8 +144,8 @@ jobs:
           for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:7171/api/health >/dev/null 2>&1 && break; sleep 1; done
           health=$(curl -fsS http://127.0.0.1:7171/api/health)
           echo "$health"
-          if ! jq -e '.features | index("relay")' <<<"$health" >/dev/null; then
-            echo "::error::the health answer's features do not list relay"
+          if ! jq -e '(.features | index("relay")) and (.features | index("nodes"))' <<<"$health" >/dev/null; then
+            echo "::error::the health answer's features do not list relay and nodes"
             exit 1
           fi
           if [[ "$(jq -r .revision <<<"$health")" != "${GITHUB_SHA::7}" ]]; then
@@ -167,18 +167,40 @@ jobs:
             echo "::error::GET /api/v1/facets without a cookie answered $code instead of 401"
             exit 1
           fi
-          token=$(docker exec pika-root pika token create smoke)
-          grep -q '^pika_' <<<"$token"
-          devices=$(docker exec pika-root pika token list)
-          grep -qE $'^[0-9a-f-]{36}\tsmoke\t' <<<"$devices"
-          code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:7171/api/relay/v1/sessions)
+          node_token=$(docker exec pika-root pika node create smoke)
+          grep -qE '^pkn_[A-Za-z0-9_-]{43}$' <<<"$node_token"
+          nodes=$(docker exec pika-root pika node list)
+          grep -qE $'^[0-9a-f-]{36}\tsmoke\t' <<<"$nodes"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:7171/api/v1/nodes)
           if [[ "$code" != 401 ]]; then
-            echo "::error::GET /api/relay/v1/sessions without a token answered $code instead of 401"
+            echo "::error::GET /api/v1/nodes without auth answered $code instead of 401"
             exit 1
           fi
-          code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:7171/api/relay/v1/sessions)
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $node_token" http://127.0.0.1:7171/api/v1/nodes)
+          if [[ "$code" != 403 ]]; then
+            echo "::error::GET /api/v1/nodes with a node pkn_ token answered $code instead of 403"
+            exit 1
+          fi
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $node_token" http://127.0.0.1:7171/api/v1/telemetry)
+          if [[ "$code" != 403 ]]; then
+            echo "::error::GET /api/v1/telemetry with a node pkn_ token answered $code instead of 403"
+            exit 1
+          fi
+          cookie_jar=$(mktemp)
+          trap 'rm -f "$cookie_jar"; cleanup' EXIT
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -c "$cookie_jar" -H 'Content-Type: application/json' -d "{\"password\":\"$password\"}" http://127.0.0.1:7171/api/v1/login)
           if [[ "$code" != 200 ]]; then
-            echo "::error::GET /api/relay/v1/sessions with a device token answered $code instead of 200"
+            echo "::error::POST /api/v1/login answered $code instead of 200"
+            exit 1
+          fi
+          nodes_json=$(curl -fsS -b "$cookie_jar" http://127.0.0.1:7171/api/v1/nodes)
+          if ! jq -e '.items | any(.name == "smoke")' <<<"$nodes_json" >/dev/null; then
+            echo "::error::GET /api/v1/nodes did not list smoke node: $nodes_json"
+            exit 1
+          fi
+          telemetry_json=$(curl -fsS -b "$cookie_jar" http://127.0.0.1:7171/api/v1/telemetry)
+          if ! jq -e '.storage.doSqlite and .costEstimate' <<<"$telemetry_json" >/dev/null; then
+            echo "::error::GET /api/v1/telemetry returned unexpected payload: $telemetry_json"
             exit 1
           fi
 

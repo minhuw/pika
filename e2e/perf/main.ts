@@ -960,7 +960,7 @@ async function runSelfCheck(asJson: boolean): Promise<boolean> {
 	const tokens: Record<string, string> = {};
 	const tokRng = new Rng(0x1234_5678n);
 	for (const dev of DEVICES) {
-		tokens[dev] = `pika_${tokRng.hex(64)}`;
+		tokens[dev] = makePkoToken(tokRng).replace(/^pko_/, "pkn_");
 	}
 	const srv = await startSelfCheckServer(tokens);
 	const baseTmp = process.env.PIKA_PERF_TMP || tmpdir();

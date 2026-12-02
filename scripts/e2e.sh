@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # pika's real-stack end-to-end check: builds apps/web, crates/pika-server (bin `pika`),
 # packages/pika-node, and apps/desktop; checks fail-closed startup without a password;
-# serves the embedded UI under /pika; creates device and node credentials; runs e2e/driver.ts
-# (real Pi + Subagents + Herder + inline_timing_v1 + Chrome viewer + 2-device Relay + RFC-002
-# owner auth + encrypted pika-node agent.* RPC + pairing/auth); and runs apps/desktop Playwright
-# E2E tests. Screenshots go to a temporary artifacts directory printed at the end.
+# serves the embedded UI under /pika; creates unified v2 node credentials (`pkn_`); runs e2e/driver.ts
+# (real Pi + Subagents + Herder + inline_timing_v1 + Chrome viewer + 2-node Relay v2 + RFC-002/004
+# owner auth + encrypted pika-node agent.* RPC + join-ticket/nodes/sessions/rate-limit); and runs
+# apps/desktop Playwright E2E tests. Screenshots go to a temporary artifacts directory printed at the end.
 #
 # PIKA_CHROME selects the Chrome or Chromium binary; no browser is ever downloaded.
 # PIKA_E2E_SKIP_BUILD=1 reuses installed dependencies and earlier builds.
@@ -209,40 +209,28 @@ token_laptop="" token_desktop="" token_workstation="" token_notebook=""
 id_laptop="" id_desktop="" id_workstation="" id_notebook=""
 node_id="" node_cred=""
 
-create_device() {
-  local token said id
-  token="$(PIKA_DATA_DIR="$data" "$pika" token create "$2" 2>"$work/token-create.err")"
-  said="$(cat "$work/token-create.err")"
-  id="$(sed -n 's/^created device \([0-9a-f-]\{36\}\) (\(.*\))$/\1/p' <<<"$said")"
-  if [[ -z "$id" || "$said" != "created device $id ($2)" ]]; then
-    echo "e2e: token create $2 said \"$said\" instead of 'created device <uuid> ($2)'" >&2
-    exit 1
-  fi
-  [[ "$token" =~ ^pika_[0-9a-f]{64}$ ]] || { echo "e2e: token create $2 printed no token" >&2; exit 1; }
-  printf -v "token_$1" '%s' "$token"
-  printf -v "id_$1" '%s' "$id"
-}
-create_device laptop laptop
-create_device desktop desktop
-create_device workstation workstation
-create_device notebook "Bo's notebook"
-PIKA_DATA_DIR="$data" "$pika" token list | awk -F'\t' -v id="$id_notebook" '$1 == id && $2 == "Bo'\''s notebook" && $4 == "cli" { found = 1 } END { exit !found }' \
-  || { echo "e2e: token list does not show Bo's notebook by its id" >&2; PIKA_DATA_DIR="$data" "$pika" token list >&2; exit 1; }
-
 create_node() {
   local cred said id
-  cred="$(PIKA_DATA_DIR="$data" "$pika" node create "$1" 2>"$work/node-create.err")"
+  cred="$(PIKA_DATA_DIR="$data" "$pika" node create "$2" 2>"$work/node-create.err")"
   said="$(cat "$work/node-create.err")"
   id="$(sed -n 's/^created node \([0-9a-f-]\{36\}\) (\(.*\))$/\1/p' <<<"$said")"
-  if [[ -z "$id" || "$said" != "created node $id ($1)" ]]; then
-    echo "e2e: node create $1 said \"$said\" instead of 'created node <uuid> ($1)'" >&2
+  if [[ -z "$id" || "$said" != "created node $id ($2)" ]]; then
+    echo "e2e: node create $2 said \"$said\" instead of 'created node <uuid> ($2)'" >&2
     exit 1
   fi
-  [[ "$cred" =~ ^pkn_[A-Za-z0-9_-]{43}$ ]] || { echo "e2e: node create $1 printed no credential" >&2; exit 1; }
-  node_id="$id"
-  node_cred="$cred"
+  [[ "$cred" =~ ^pkn_[A-Za-z0-9_-]{43}$ ]] || { echo "e2e: node create $2 printed no pkn_ credential" >&2; exit 1; }
+  printf -v "token_$1" '%s' "$cred"
+  printf -v "id_$1" '%s' "$id"
 }
-create_node "e2e-node"
+create_node laptop laptop
+create_node desktop desktop
+create_node workstation workstation
+create_node notebook "Bo's notebook"
+create_node e2enode "e2e-node"
+node_id="$id_e2enode"
+node_cred="$token_e2enode"
+PIKA_DATA_DIR="$data" "$pika" node list | awk -F'\t' -v id="$id_notebook" '$1 == id && $2 == "Bo'\''s notebook" { found = 1 } END { exit !found }' \
+  || { echo "e2e: node list does not show Bo's notebook by its id" >&2; PIKA_DATA_DIR="$data" "$pika" node list >&2; exit 1; }
 PIKA_DATA_DIR="$data" "$pika" node list | awk -F'\t' -v id="$node_id" '$1 == id && $2 == "e2e-node" { found = 1 } END { exit !found }' \
   || { echo "e2e: node list does not show e2e-node by its id" >&2; PIKA_DATA_DIR="$data" "$pika" node list >&2; exit 1; }
 

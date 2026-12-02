@@ -1,11 +1,11 @@
 // pika end to end: real Pi runtime (Subagents, Herder, pika) uploading to the real pika binary across an outage
 // and restart, Step 0a inline_timing_v1 + deduplicated context snapshots, Chrome viewer + trajectory + ContextDrawer,
-// two-device relay, RFC-002 owner auth + encrypted pika-node agent.* RPC, and pairing/devices/sessions/rate-limit.
+// two-node Relay v2, RFC-002/004/006 owner auth + encrypted pika-node agent.* RPC, and join-tickets/nodes/sessions/rate-limit.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { allEntries, ReadApi, type Entry, type RunDetail, type SessionDetail, type Turn } from "./api.ts";
-import { checkApprovedPairing, checkBrowserSessions, checkDeniedPairing, checkDevices, checkLoginRateLimit, checkRename, checkRepairing, type NewMachine } from "./auth.ts";
+import { checkBrowserSessions, checkLoginRateLimit, checkNodeJoinFlow, checkNodes, checkRename, type NewMachine } from "./auth.ts";
 import { checkViewer, openBrowser, type Ui } from "./browser.ts";
 import { edgeSessions, ingestSession, largeSession } from "./large.ts";
 import { checkNodeAndOwnerAuth } from "./node_owner.ts";
@@ -248,9 +248,9 @@ async function main(): Promise<void> {
 }
 
 /**
- * A second machine, with its own agent dir and no `pika.json`, pairs while the browser denies and then approves it;
- * after `/pika logout` it pairs again and continues its device; the browser renames it, revokes it, and signs out; the
- * login rate limit comes last, since every client here is 127.0.0.1.
+ * A second machine, with its own agent dir and no `pika.json`, joins via a cookie-minted `pkt_` ticket
+ * from the Nodes page's Add Node modal; the browser renames it, toggles read access, revokes it, and signs out;
+ * the login rate limit comes last, since every client here is 127.0.0.1.
  */
 async function checkAuth(
 	browser: Ui,
@@ -280,12 +280,10 @@ async function checkAuth(
 	const t = { url: options.serverUrl, password: options.password, api: options.api, device: PAIRED_DEVICE, renamed: RENAMED_DEVICE };
 	try {
 		await browser.setTheme("light");
-		await checkDeniedPairing(browser, machine, t);
-		const paired = await checkApprovedPairing(browser, machine, t);
-		const continued = await checkRepairing(browser, machine, t, paired);
-		await checkRename(browser, t, continued);
-		await checkDevices(browser, machine, t, continued);
-		checkEqual(machine.pi.errors, [], "extension errors on the paired machine");
+		const joined = await checkNodeJoinFlow(browser, machine, t);
+		await checkRename(browser, t, joined);
+		await checkNodes(browser, machine, t, joined);
+		checkEqual(machine.pi.errors, [], "extension errors on the joined machine");
 	} finally {
 		await machine.pi.shutdown();
 		process.env.PI_CODING_AGENT_DIR = options.agentDir;

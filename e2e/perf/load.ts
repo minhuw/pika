@@ -109,11 +109,11 @@ export function resolveDeviceTokens(opts: {
 	} else if (opts.bin && opts.dataDir) {
 		const out: Record<string, string> = {};
 		for (const dev of DEVICES) {
-			const token = execFileSync(opts.bin, ["--data-dir", opts.dataDir, "token", "create", dev], {
+			const token = execFileSync(opts.bin, ["--data-dir", opts.dataDir, "node", "create", dev], {
 				encoding: "utf8",
 			}).trim();
-			if (!/^pika_[0-9a-f]{64}$/.test(token)) {
-				throw new Error(`unexpected token for ${dev}: ${token}`);
+			if (!/^pkn_[A-Za-z0-9_-]{43}$/.test(token)) {
+				throw new Error(`unexpected node credential for ${dev}: ${token}`);
 			}
 			out[dev] = token;
 		}

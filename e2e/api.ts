@@ -84,6 +84,18 @@ export class ReadApi {
 		return { status: response.status, body: parsed };
 	}
 
+	/** PATCHes a JSON body; returns the status and the parsed JSON answer. */
+	async patch<T>(path: string, body: unknown): Promise<{ status: number; body: T }> {
+		const response = await fetch(`${this.base}/api/v1/${path}`, {
+			method: "PATCH",
+			headers: this.authHeaders({ "content-type": "application/json" }),
+			body: JSON.stringify(body),
+		});
+		const text = await response.text();
+		const parsed = text ? (JSON.parse(text) as T) : (undefined as T);
+		return { status: response.status, body: parsed };
+	}
+
 	async del<T>(path: string, body?: unknown): Promise<{ status: number; body: T | undefined }> {
 		const headers = body !== undefined ? this.authHeaders({ "content-type": "application/json" }) : this.authHeaders();
 		const response = await fetch(`${this.base}/api/v1/${path}`, {
@@ -169,19 +181,21 @@ export interface RunDetail {
 	steps: { key: string; id: string; role: string; status: string; sessionId?: string }[];
 }
 
-/** A device with a token, as `GET devices` lists it. */
-export interface Device {
+/** A unified v2 node, as `GET /api/v1/nodes` lists it. */
+export interface NodeSummary {
 	id: string;
 	name: string;
+	readAccess: boolean;
+	online?: boolean;
+	host?: string;
+	publicKey?: string;
+	legacyDeviceIds: string[];
 	createdAt: string;
-	createdVia: string;
-	lastSeenAt?: string;
+	lastSeenAt?: string | number;
 	lastHost?: string;
-	hasKey: boolean;
-	readAccess?: boolean;
 }
 
-export const devices = async (api: ReadApi): Promise<Device[]> => (await api.get<{ items: Device[] }>("devices"))?.items ?? [];
+export const nodes = async (api: ReadApi): Promise<NodeSummary[]> => (await api.get<{ items: NodeSummary[] }>("nodes"))?.items ?? [];
 
 /** Every entry of a session, paged by seq. */
 export async function allEntries(api: ReadApi, sessionId: string): Promise<Entry[] | undefined> {
