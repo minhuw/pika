@@ -275,4 +275,145 @@ describe("pika-term/1 <-> Plane 1 input deduplication (RFC-005 §3.5.2) & FffHos
 		expect(FFF_ALLOWED_METHODS.has("ensure")).toBe(true);
 		expect(FFF_ALLOWED_METHODS.has("grep")).toBe(true);
 	});
+
+	it("tracks live peer.closed on #asRtcPeer and detaches #rtcTermPeers from PTYs on removePeer and rtc.close", async () => {
+		const home = tempHome();
+		const workspace = tempWorkspace();
+		ensureDirs(home);
+		saveConfig(home, { version: 1, roots: [workspace.dir], desktop: "off" });
+
+		const helperSent: Record<string, unknown>[] = [];
+		const msgListeners = new Set<(msg: Record<string, unknown>) => void>();
+		const exitListeners = new Set<(code: number | null, signal: string | null) => void>();
+		const daemon = new Daemon({
+			paths: home,
+			account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
+			agentOptions: { workerPath: MOCK_WORKER },
+			rtcOptions: {
+				spawnHelper: () => ({
+					pid: 7777,
+					send(msg) {
+						helperSent.push(msg);
+					},
+					onMessage(fn) {
+						msgListeners.add(fn);
+						return () => msgListeners.delete(fn);
+					},
+					onExit(fn) {
+						exitListeners.add(fn);
+						return () => exitListeners.delete(fn);
+					},
+					kill() {},
+				}),
+			},
+		});
+		cleanups.push(async () => {
+			await daemon.shutdown();
+			home.cleanup();
+			workspace.cleanup();
+		});
+
+		const inbox = new Inbox();
+		let closed = false;
+		let sentAfterClose = 0;
+		const peer: Peer = {
+			name: "rtc-peer",
+			channelId: "ch-rtc-term-1",
+			clientFingerprint: "d".repeat(64),
+			role: "admin",
+			get closed() {
+				return closed;
+			},
+			send(msg: NodeMessage) {
+				if (closed) {
+					sentAfterClose++;
+					return;
+				}
+				inbox.push(msg as NodeMessage & Record<string, unknown>);
+			},
+			buffered: () => 0,
+		};
+		daemon.addPeer(peer);
+		const client = innerClient(
+			inbox,
+			(msg) => daemon.handle(peer, msg),
+			() => {
+				closed = true;
+				daemon.removePeer(peer);
+			},
+		);
+
+		const { terminal } = await client.request<{ terminal: { terminalId: string } }>("term.create", {
+			cols: 80,
+			rows: 24,
+			cwd: workspace.dir,
+			argv: ["cat"],
+		});
+		const tid = terminal.terminalId;
+
+		const opened = await client.request<{ rtcId: string }>("rtc.open", {
+			targets: [{ kind: "terminal", id: tid }],
+		});
+
+		// Attach PTY over pika-term/1 DataChannel
+		const attachFrame = JSON.stringify({ type: "term.attach", id: "rt1", terminalId: tid });
+		for (const fn of [...msgListeners]) {
+			fn({
+				type: "channel.open",
+				rtcId: opened.rtcId,
+				channel: "pika-term/1",
+			});
+			fn({
+				type: "channel.data",
+				rtcId: opened.rtcId,
+				channel: "pika-term/1",
+				dataBase64: Buffer.from(attachFrame, "utf8").toString("base64"),
+				binary: false,
+			});
+		}
+
+		// Wait until reply for rt1 goes out on pika-term/1
+		const waitReply = async () => {
+			for (let i = 0; i < 40; i++) {
+				if (helperSent.some((m) => m.type === "channel.send" && m.channel === "pika-term/1")) return;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+		};
+		await waitReply();
+		expect(helperSent.some((m) => m.type === "channel.send" && m.channel === "pika-term/1")).toBe(true);
+
+		// Close parent Plane 1 peer -> live `closed` getter prevents rtc.state send to closed peer AND detaches #rtcTermPeers
+		client.close();
+		expect(sentAfterClose).toBe(0);
+
+		const sentCountAfterClose = helperSent.filter((m) => m.type === "channel.send" && m.channel === "pika-term/1").length;
+		// Write to PTY from another peer -> detached rtcTermPeer must NOT receive any more term.output frames
+		const peer2Inbox = new Inbox();
+		const peer2: Peer = {
+			name: "observer",
+			channelId: "ch-obs",
+			clientFingerprint: "e".repeat(64),
+			role: "admin",
+			closed: false,
+			send(msg: NodeMessage) {
+				peer2Inbox.push(msg as NodeMessage & Record<string, unknown>);
+			},
+			buffered: () => 0,
+		};
+		daemon.addPeer(peer2);
+		const obs = innerClient(
+			peer2Inbox,
+			(m) => daemon.handle(peer2, m),
+			() => daemon.removePeer(peer2),
+		);
+		await obs.request("term.attach", { terminalId: tid });
+		obs.send({ type: "term.input", terminalId: tid, data: "after-disconnect\n" });
+		await peer2Inbox.waitFor((m) => m.type === "term.output" && m.terminalId === tid && String(m.data).includes("after-disconnect"), 5_000);
+		await new Promise((r) => setTimeout(r, 50));
+
+		const sentCountLater = helperSent.filter((m) => m.type === "channel.send" && m.channel === "pika-term/1").length;
+		expect(sentCountLater).toBe(sentCountAfterClose);
+
+		await obs.request("term.kill", { terminalId: tid, signal: "SIGKILL" });
+	});
 });

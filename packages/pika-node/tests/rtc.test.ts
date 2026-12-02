@@ -580,4 +580,65 @@ describe("RtcManager", () => {
 
 		manager.dispose();
 	});
+
+	it("receives async desktop.keys_released during helper teardown until helper exits", async () => {
+		// Async helper that emits desktop.keys_released on a subsequent tick after shutdown (like real stdio)
+		const sent: Record<string, unknown>[] = [];
+		const msgListeners = new Set<(msg: Record<string, unknown>) => void>();
+		const exitListeners = new Set<(code: number | null, signal: string | null) => void>();
+		const asyncHelper: RtcHelperTransport = {
+			pid: 5151,
+			send(msg) {
+				sent.push(msg);
+			},
+			onMessage(listener) {
+				msgListeners.add(listener);
+				return () => msgListeners.delete(listener);
+			},
+			onExit(listener) {
+				exitListeners.add(listener);
+				return () => exitListeners.delete(listener);
+			},
+			kill() {},
+		};
+
+		const keysReleased: Array<{ rtcId: string; reason: string; keys: string[]; buttons: string[] }> = [];
+		const manager = new RtcManager({
+			paths: nodePaths,
+			config: () => ({ version: 1, desktop: "control" }),
+			lastHubPongAt: () => Date.now(),
+			spawnHelper: () => asyncHelper,
+			onKeysReleased: (ev) => keysReleased.push(ev),
+		});
+
+		const admin = makePeer({ name: "admin-1", channelId: "ch-async-1", clientFingerprint: "f".repeat(64), role: "admin" });
+		const opened = await manager.open(admin, { targets: [{ kind: "desktop" }] });
+		await manager.control(admin, { rtcId: opened.rtcId, mode: "interactive" });
+
+		// Revoke fingerprint -> hits 0 active sessions and sends shutdown to helper
+		manager.onClientRemoved(admin.clientFingerprint);
+		expect(sent.some((m) => m.type === "shutdown")).toBe(true);
+		expect(keysReleased).toHaveLength(0);
+
+		// Helper asynchronously flushes desktop.keys_released over stdout BEFORE exiting
+		for (const listener of [...msgListeners]) {
+			listener({
+				type: "desktop.keys_released",
+				rtcId: opened.rtcId,
+				reason: "revoked",
+				keys: ["Shift"],
+				buttons: ["left"],
+			});
+		}
+		expect(keysReleased).toEqual([{ rtcId: opened.rtcId, reason: "revoked", keys: ["Shift"], buttons: ["left"] }]);
+
+		// Once helper exits, teardown listener is unsubscribed cleanly
+		for (const listener of [...exitListeners]) {
+			listener(0, null);
+		}
+		expect(msgListeners.size).toBe(0);
+		expect(exitListeners.size).toBe(0);
+
+		manager.dispose();
+	});
 });

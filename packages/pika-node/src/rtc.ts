@@ -712,6 +712,9 @@ export class RtcManager {
 		}
 		this.#sessions.clear();
 		this.#teardownHelper();
+		for (const cleanup of [...this.#teardownCleanups]) {
+			cleanup();
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -1005,17 +1008,33 @@ export class RtcManager {
 		}
 	}
 
+	#teardownCleanups = new Set<() => void>();
+
 	#teardownHelper(): void {
 		const binding = this.#helper;
 		if (!binding) return;
 		this.#helper = undefined;
-		binding.transport.send({ type: "shutdown" });
-		binding.unsubMessage();
 		binding.unsubExit();
+		let cleaned = false;
+		let unsubTeardownExit: (() => void) | undefined;
+		const cleanup = () => {
+			if (cleaned) return;
+			cleaned = true;
+			clearTimeout(killTimer);
+			this.#teardownCleanups.delete(cleanup);
+			unsubTeardownExit?.();
+			binding.unsubMessage();
+		};
 		const killTimer = setTimeout(() => {
 			binding.transport.kill("SIGTERM");
+			cleanup();
 		}, HELPER_SHUTDOWN_KILL_GRACE_MS);
 		killTimer.unref?.();
+		this.#teardownCleanups.add(cleanup);
+		unsubTeardownExit = binding.transport.onExit(() => {
+			cleanup();
+		});
+		binding.transport.send({ type: "shutdown" });
 	}
 
 	#onHelperExit(transport: RtcHelperTransport, code: number | null, signal: string | null): void {

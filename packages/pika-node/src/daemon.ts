@@ -306,6 +306,7 @@ export class Daemon {
 		if (peer.channelId) {
 			this.rtc.onPlane1Disconnect(peer.channelId);
 			this.browser.suspendChannel(peer.channelId, "plane1_disconnect");
+			this.#detachRtcTermPeersForChannel(peer.channelId);
 		}
 		for (const pty of this.#terminals.values()) {
 			pty.attachments.delete(peer);
@@ -321,14 +322,40 @@ export class Daemon {
 	onClientRevoked(fingerprint: string, reason = "client_removed"): void {
 		this.rtc.onClientRemoved(fingerprint);
 		this.browser.revokeFingerprint(fingerprint, reason);
+		for (const [rtcId, termPeer] of [...this.#rtcTermPeers.entries()]) {
+			if (termPeer.clientFingerprint === fingerprint) {
+				this.#detachRtcTermPeer(rtcId);
+			}
+		}
 	}
 
 	/** 0 s revocation fence on hub `4401` revocation (RFC-005 §3.1.1). */
 	onHubRevoked(): void {
 		this.rtc.onHubRevoked();
+		for (const rtcId of [...this.#rtcTermPeers.keys()]) {
+			this.#detachRtcTermPeer(rtcId);
+		}
 		for (const [, lease] of this.browser.getAllActiveLeases()) {
 			if (lease.holderFingerprint) {
 				this.browser.revokeFingerprint(lease.holderFingerprint, "revoked");
+			}
+		}
+	}
+
+	#detachRtcTermPeer(rtcId: string): void {
+		const termPeer = this.#rtcTermPeers.get(rtcId);
+		if (!termPeer) return;
+		this.#rtcTermPeers.delete(rtcId);
+		for (const pty of this.#terminals.values()) {
+			pty.attachments.delete(termPeer);
+			if (pty.owner === termPeer) pty.owner = undefined;
+		}
+	}
+
+	#detachRtcTermPeersForChannel(channelId: string): void {
+		for (const [rtcId, termPeer] of [...this.#rtcTermPeers.entries()]) {
+			if (termPeer.channelId === channelId) {
+				this.#detachRtcTermPeer(rtcId);
 			}
 		}
 	}
@@ -343,7 +370,9 @@ export class Daemon {
 		if (!peer.channelId || !peer.clientFingerprint) return undefined;
 		return {
 			name: peer.name,
-			closed: peer.closed,
+			get closed() {
+				return peer.closed;
+			},
 			channelId: peer.channelId,
 			clientFingerprint: peer.clientFingerprint,
 			...(peer.clientLabel ? { clientLabel: peer.clientLabel } : {}),
@@ -641,6 +670,7 @@ export class Daemon {
 			case "rtc.close": {
 				const rtcPeer = this.#asRtcPeer(peer);
 				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
+				this.#detachRtcTermPeer(request.rtcId);
 				await this.rtc.close(rtcPeer, request.rtcId, request.reason);
 				return {};
 			}
