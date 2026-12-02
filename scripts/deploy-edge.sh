@@ -9,6 +9,8 @@ repo_root="$(cd "$script_dir/.." && pwd)"
 tf_dir="$repo_root/deploy/terraform"
 worker_dir="$repo_root/workers/pika-edge"
 wrangler_toml="$worker_dir/wrangler.toml"
+tail_worker_dir="$repo_root/workers/pika-tail"
+tail_wrangler_toml="$tail_worker_dir/wrangler.toml"
 web_dist_dir="$repo_root/apps/web/dist"
 with_secrets_bin="$script_dir/with-secrets.sh"
 
@@ -18,6 +20,8 @@ sync_only=0
 skip_web_build=0
 dry_run=0
 sync_auth_secret=0
+sync_turn_secret=0
+sync_tail_secret=0
 no_op=0
 wrangler_args=()
 
@@ -40,9 +44,11 @@ Cloudflare/R2 credentials from 1Password.
 Options:
   --tf-bin <bin>      Terraform/OpenTofu binary (default: $TF_BIN, else auto-detect terraform, then tofu)
   --tf-dir <dir>      Terraform configuration directory (default: deploy/terraform)
-  --sync-only         Only write workers/pika-edge/wrangler.toml; skip web build and wrangler deploy
+  --sync-only         Only write wrangler.toml file(s); skip web build and wrangler deploy
   --skip-web-build    Skip `pnpm run build:web` (expects apps/web/dist to already exist)
   --sync-auth-secret  Push PIKA_AUTH_PASSWORD_HASH (preferred) or PIKA_AUTH_PASSWORD via `wrangler secret put`
+  --sync-turn-secret  Push PIKA_TURN_API_TOKEN to workers/pika-edge via `wrangler secret put`
+  --sync-tail-secret  Push PIKA_TAIL_INGEST_SECRET to workers/pika-edge (and workers/pika-tail when enabled)
   --no-op             Bypass local 1Password secret loading even if `.env.op` exists
   --dry-run           Validate Terraform output and print planned actions without writing files or deploying
   -h, --help          Show this help text
@@ -56,6 +62,8 @@ Environment:
   R2_SECRET_ACCESS_KEY     R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset)
   PIKA_AUTH_PASSWORD_HASH  Optional PBKDF2/SHA-256 auth hash pushed by --sync-auth-secret
   PIKA_AUTH_PASSWORD       Optional fallback plaintext password pushed by --sync-auth-secret
+  PIKA_TURN_API_TOKEN      Optional Cloudflare Realtime TURN API token pushed by --sync-turn-secret
+  PIKA_TAIL_INGEST_SECRET  Optional pika-tail shared ingest secret pushed by --sync-tail-secret
   PIKA_NO_OP, CI           Bypass 1Password when set to 1/true
   PIKA_OP_ENV_FILE         Override default `.env.op` path
 EOF
@@ -131,6 +139,14 @@ while (( $# > 0 )); do
       sync_auth_secret=1
       shift
       ;;
+    --sync-turn-secret)
+      sync_turn_secret=1
+      shift
+      ;;
+    --sync-tail-secret)
+      sync_tail_secret=1
+      shift
+      ;;
     --no-op)
       no_op=1
       shift
@@ -178,7 +194,7 @@ if [[ -z "${AWS_SECRET_ACCESS_KEY:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" ]]; then
   export AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
 fi
 
-# Validate --sync-auth-secret credentials up front (fail fast before building/deploying).
+# Validate requested secret sync credentials up front (fail fast before building/deploying).
 auth_secret_name=""
 if (( sync_auth_secret == 1 )); then
   if [[ -n "${PIKA_AUTH_PASSWORD_HASH:-}" ]]; then
@@ -188,6 +204,14 @@ if (( sync_auth_secret == 1 )); then
   else
     die "--sync-auth-secret requires PIKA_AUTH_PASSWORD_HASH (recommended) or PIKA_AUTH_PASSWORD to be set in the environment or .env.op"
   fi
+fi
+
+if (( sync_turn_secret == 1 )) && [[ -z "${PIKA_TURN_API_TOKEN:-}" ]]; then
+  die "--sync-turn-secret requires PIKA_TURN_API_TOKEN to be set in the environment or .env.op"
+fi
+
+if (( sync_tail_secret == 1 )) && [[ -z "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
+  die "--sync-tail-secret requires PIKA_TAIL_INGEST_SECRET to be set in the environment or .env.op"
 fi
 
 # Auto-detect terraform or tofu unless explicitly specified.
@@ -213,15 +237,19 @@ if (( dry_run == 0 )); then
     fi
     command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
     command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
-  elif (( sync_auth_secret == 1 )); then
+  elif (( sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 )); then
     command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
   fi
 fi
 
 tmp_file=""
+tail_tmp_file=""
 cleanup() {
   if [[ -n "$tmp_file" && -f "$tmp_file" ]]; then
     rm -f "$tmp_file"
+  fi
+  if [[ -n "$tail_tmp_file" && -f "$tail_tmp_file" ]]; then
+    rm -f "$tail_tmp_file"
   fi
 }
 trap cleanup EXIT
@@ -231,12 +259,14 @@ trap 'exit 143' TERM
 print_auth_reminder() {
   cat <<'EOF'
 
-deploy-edge: reminder — configure built-in password auth via Wrangler secrets
-(never store passwords or hashes in Terraform state or commit them to git):
+deploy-edge: reminder — configure runtime Worker secrets via Wrangler
+(never store secrets in Terraform state or commit them to git):
   cd workers/pika-edge && wrangler secret put PIKA_AUTH_PASSWORD_HASH
-  # or pass --sync-auth-secret when PIKA_AUTH_PASSWORD_HASH / PIKA_AUTH_PASSWORD is set in env or .env.op
-  # or fallback plaintext password:
-  cd workers/pika-edge && wrangler secret put PIKA_AUTH_PASSWORD
+  # or pass --sync-auth-secret / --sync-turn-secret / --sync-tail-secret
+  # Optional TURN / Tail secrets:
+  #   cd workers/pika-edge && wrangler secret put PIKA_TURN_API_TOKEN
+  #   cd workers/pika-edge && wrangler secret put PIKA_TAIL_INGEST_SECRET
+  #   cd workers/pika-tail && wrangler secret put PIKA_TAIL_INGEST_SECRET
 EOF
 }
 
@@ -251,6 +281,46 @@ sync_worker_auth_secret() {
     fi
   )
   echo "deploy-edge: synced Worker auth secret $auth_secret_name"
+}
+
+sync_worker_turn_secret() {
+  echo "deploy-edge: syncing PIKA_TURN_API_TOKEN to workers/pika-edge via $wrangler_bin"
+  (
+    cd "$worker_dir"
+    printf '%s' "$PIKA_TURN_API_TOKEN" | "$wrangler_bin" secret put PIKA_TURN_API_TOKEN
+  )
+  echo "deploy-edge: synced PIKA_TURN_API_TOKEN"
+}
+
+sync_worker_tail_secret() {
+  echo "deploy-edge: syncing PIKA_TAIL_INGEST_SECRET to workers/pika-edge via $wrangler_bin"
+  (
+    cd "$worker_dir"
+    printf '%s' "$PIKA_TAIL_INGEST_SECRET" | "$wrangler_bin" secret put PIKA_TAIL_INGEST_SECRET
+  )
+  if (( tail_enabled == 1 )); then
+    echo "deploy-edge: syncing PIKA_TAIL_INGEST_SECRET to workers/pika-tail via $wrangler_bin"
+    (
+      cd "$tail_worker_dir"
+      printf '%s' "$PIKA_TAIL_INGEST_SECRET" | "$wrangler_bin" secret put PIKA_TAIL_INGEST_SECRET
+    )
+  fi
+  echo "deploy-edge: synced PIKA_TAIL_INGEST_SECRET"
+}
+
+sync_requested_secrets() {
+  if (( sync_auth_secret == 1 )); then
+    sync_worker_auth_secret
+  fi
+  if (( sync_turn_secret == 1 )); then
+    sync_worker_turn_secret
+  fi
+  if (( sync_tail_secret == 1 )); then
+    sync_worker_tail_secret
+  fi
+  if (( sync_auth_secret == 0 )); then
+    print_auth_reminder
+  fi
 }
 
 if (( dry_run == 1 )); then
@@ -275,14 +345,45 @@ if [[ -n "$(tail -c 1 "$tmp_file")" ]]; then
   printf '\n' >> "$tmp_file"
 fi
 
+# Check whether the optional pika-tail consumer Worker is enabled in Terraform state.
+tail_enabled=0
+tf_tail_enabled="$("$tf_bin" -chdir="$tf_dir" output -raw enable_tail_worker 2>/dev/null || echo "false")"
+if is_truthy "$tf_tail_enabled"; then
+  tail_enabled=1
+  [[ -d "$tail_worker_dir" ]] || die "Tail worker directory not found: $tail_worker_dir"
+  if (( dry_run == 1 )); then
+    tail_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-tail-wrangler-toml.XXXXXX")"
+  else
+    tail_tmp_file="$(mktemp "$tail_worker_dir/.wrangler.toml.tmp.XXXXXX")"
+    chmod 644 "$tail_tmp_file"
+  fi
+  echo "deploy-edge: reading tail_wrangler_toml output via $tf_bin ($tf_dir)"
+  if ! "$tf_bin" -chdir="$tf_dir" output -raw tail_wrangler_toml > "$tail_tmp_file"; then
+    die "failed to read Terraform output 'tail_wrangler_toml' from $tf_dir"
+  fi
+  if [[ ! -s "$tail_tmp_file" ]] || ! grep -q '^name = ' "$tail_tmp_file"; then
+    die "Terraform output 'tail_wrangler_toml' was empty or did not look like a valid wrangler.toml"
+  fi
+  if [[ -n "$(tail -c 1 "$tail_tmp_file")" ]]; then
+    printf '\n' >> "$tail_tmp_file"
+  fi
+fi
+
 if (( dry_run == 1 )); then
   byte_count="$(wc -c < "$tmp_file" | tr -d '[:space:]')"
   echo "deploy-edge: [dry-run] verified wrangler_toml output ($byte_count bytes); would atomically write $wrangler_toml"
+  if (( tail_enabled == 1 )); then
+    tail_byte_count="$(wc -c < "$tail_tmp_file" | tr -d '[:space:]')"
+    echo "deploy-edge: [dry-run] verified tail_wrangler_toml output ($tail_byte_count bytes); would atomically write $tail_wrangler_toml"
+  fi
   if (( sync_only == 0 )); then
     if (( skip_web_build == 0 )); then
       echo "deploy-edge: [dry-run] would run: pnpm --dir \"$repo_root\" run build:web"
     else
       echo "deploy-edge: [dry-run] skipping web UI build (--skip-web-build)"
+    fi
+    if (( tail_enabled == 1 )); then
+      echo "deploy-edge: [dry-run] would run in $tail_worker_dir: $wrangler_bin deploy"
     fi
     if (( ${#wrangler_args[@]} > 0 )); then
       echo "deploy-edge: [dry-run] would run in $worker_dir: $wrangler_bin deploy ${wrangler_args[*]}"
@@ -294,7 +395,18 @@ if (( dry_run == 1 )); then
   fi
   if (( sync_auth_secret == 1 )); then
     echo "deploy-edge: [dry-run] would sync auth secret $auth_secret_name via $wrangler_bin secret put $auth_secret_name (from stdin)"
-  else
+  fi
+  if (( sync_turn_secret == 1 )); then
+    echo "deploy-edge: [dry-run] would sync PIKA_TURN_API_TOKEN to workers/pika-edge via $wrangler_bin secret put (from stdin)"
+  fi
+  if (( sync_tail_secret == 1 )); then
+    if (( tail_enabled == 1 )); then
+      echo "deploy-edge: [dry-run] would sync PIKA_TAIL_INGEST_SECRET to workers/pika-edge and workers/pika-tail via $wrangler_bin secret put (from stdin)"
+    else
+      echo "deploy-edge: [dry-run] would sync PIKA_TAIL_INGEST_SECRET to workers/pika-edge via $wrangler_bin secret put (from stdin)"
+    fi
+  fi
+  if (( sync_auth_secret == 0 )); then
     print_auth_reminder
   fi
   exit 0
@@ -304,12 +416,14 @@ mv -f "$tmp_file" "$wrangler_toml"
 tmp_file=""
 echo "deploy-edge: synced $wrangler_toml"
 
+if (( tail_enabled == 1 )); then
+  mv -f "$tail_tmp_file" "$tail_wrangler_toml"
+  tail_tmp_file=""
+  echo "deploy-edge: synced $tail_wrangler_toml"
+fi
+
 if (( sync_only == 1 )); then
-  if (( sync_auth_secret == 1 )); then
-    sync_worker_auth_secret
-  else
-    print_auth_reminder
-  fi
+  sync_requested_secrets
   exit 0
 fi
 
@@ -324,14 +438,18 @@ if [[ ! -d "$web_dist_dir" || ! -f "$web_dist_dir/index.html" ]]; then
   die "missing built web assets in $web_dist_dir (run 'pnpm run build:web' or omit --skip-web-build)"
 fi
 
+if (( tail_enabled == 1 )); then
+  echo "deploy-edge: deploying workers/pika-tail via $wrangler_bin"
+  (
+    cd "$tail_worker_dir"
+    "$wrangler_bin" deploy
+  )
+fi
+
 echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
 (
   cd "$worker_dir"
   "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
 )
 
-if (( sync_auth_secret == 1 )); then
-  sync_worker_auth_secret
-else
-  print_auth_reminder
-fi
+sync_requested_secrets

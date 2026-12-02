@@ -38,7 +38,9 @@ max_retries = ${queue_max_retries}
 dead_letter_queue = ${jsonencode(dlq_name)}
 
 [limits]
-cpu_ms = ${worker_cpu_ms}
+cpu_ms = ${worker_cpu_ms}%{ if enable_tail_worker }
+
+tail_consumers = [{ service = ${jsonencode(tail_worker_name)} }]%{ endif }
 
 [vars]
 PIKA_BASE_PATH = ${jsonencode(pika_base_path)}
@@ -49,7 +51,10 @@ PIKA_NODES_ENABLED = ${jsonencode(pika_nodes_enabled ? "true" : "false")}
 PIKA_NODES_INSECURE = ${jsonencode(pika_nodes_insecure ? "true" : "false")}
 PIKA_RELAY_ENABLED = ${jsonencode(pika_relay_enabled ? "true" : "false")}
 PIKA_AGENT_ENABLED = ${jsonencode(pika_agent_enabled ? "true" : "false")}
-PIKA_PUBLIC_ENABLED = ${jsonencode(pika_public_enabled ? "true" : "false")}
-# Set built-in password auth secret via `wrangler secret put` (never in Terraform state or git):
+PIKA_PUBLIC_ENABLED = ${jsonencode(pika_public_enabled ? "true" : "false")}%{ if cloudflare_turn_key_id != "" }
+PIKA_TURN_KEY_ID = ${jsonencode(cloudflare_turn_key_id)}%{ endif }
+# Set runtime secrets via `wrangler secret put` (never in Terraform state or git):
 # - PIKA_AUTH_PASSWORD_HASH (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
 # - PIKA_AUTH_PASSWORD      (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
+# - PIKA_TURN_API_TOKEN     (Cloudflare Realtime TURN API token for POST /api/v1/rtc/ice-servers, RFC-005 §3.2)
+# - PIKA_TAIL_INGEST_SECRET (shared secret authenticating workers/pika-tail -> /__internal/tail-ingest, RFC-006 §3.1.3)

@@ -1,0 +1,25 @@
+[package]
+name = "pika-rtc-helper"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone pure-Rust str0m WebRTC media and DataChannel sidecar for pika-node (RFC-005)."
+license = "MIT"
+publish = false
+
+# Standalone crate — intentionally excluded from the root Cargo workspace.
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

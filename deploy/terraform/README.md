@@ -3,11 +3,12 @@
 This directory provisions Pika's persistent Cloudflare infrastructure using an **Option A** split:
 
 - **Terraform** (`deploy/terraform/`, Terraform `>= 1.10`, `cloudflare/cloudflare` `~> 5.0`) manages persistent resources:
-  - R2 object bucket (`pika-objects`) and optional preview bucket (`pika-objects-preview`)
+  - R2 object bucket (`pika-objects`) and optional preview bucket (`pika-objects-preview`), each with a 24h incomplete-multipart lifecycle rule (`cloudflare_r2_bucket_lifecycle`, RFC-001 §5.4)
   - Cloudflare Queues (`pika-jobs` and dead-letter queue `pika-jobs-dlq`)
   - Optional Workers Custom Domain (`cloudflare_workers_custom_domain`, disabled by default until after the first deploy)
-  - Single-source-of-truth `wrangler_toml` output rendered from `templates/wrangler.toml.tftpl` (no `local_file` resource)
-- **Wrangler** (`scripts/deploy-edge.sh`) syncs `workers/pika-edge/wrangler.toml` from Terraform remote state, builds `apps/web/dist`, and deploys the Rust WASM Worker, static assets (`ASSETS`), and SQLite Durable Object (`PikaDO`) migration.
+  - Optional Cloudflare Realtime TURN Key ID (`cloudflare_turn_key_id` → `PIKA_TURN_KEY_ID`, RFC-005 §3.2) and optional `pika-tail` consumer (`enable_tail_worker` → `tail_consumers` + `tail_wrangler_toml`, RFC-006 §3.1.3)
+  - Single-source-of-truth `wrangler_toml` (and `tail_wrangler_toml`) outputs rendered from `templates/` (no `local_file` resource)
+- **Wrangler** (`scripts/deploy-edge.sh`) syncs `workers/pika-edge/wrangler.toml` (and `workers/pika-tail/wrangler.toml` when enabled) from Terraform remote state, builds `apps/web/dist`, and deploys `workers/pika-tail` (when enabled) and `workers/pika-edge` (`ASSETS` + SQLite `PikaDO`).
 - **Credential layer** (`scripts/with-secrets.sh`, `scripts/tf-edge.sh`, `scripts/deploy-edge.sh`) resolves scoped 1Password `op://...` references from a gitignored repo-root `.env.op` locally while strictly bypassing 1Password in CI.
 
 ## Prerequisites

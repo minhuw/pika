@@ -33,3 +33,10 @@ enable_custom_domain = false
 # pika_relay_enabled  = true
 # pika_agent_enabled  = true
 # pika_public_enabled = true
+
+# Optional Cloudflare Realtime TURN (RFC-005 §3.2; set PIKA_TURN_API_TOKEN via wrangler secret put)
+# cloudflare_turn_key_id = "<cloudflare-realtime-turn-key-id>"
+
+# Optional non-recursive pika-tail telemetry consumer (RFC-006 §3.1.3; set PIKA_TAIL_INGEST_SECRET via wrangler secret put)
+# enable_tail_worker = false
+# tail_worker_name   = "pika-tail"

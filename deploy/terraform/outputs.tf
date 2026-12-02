@@ -21,7 +21,31 @@ output "wrangler_toml" {
     pika_relay_enabled     = var.pika_relay_enabled
     pika_agent_enabled     = var.pika_agent_enabled
     pika_public_enabled    = var.pika_public_enabled
+    cloudflare_turn_key_id = local.cloudflare_turn_key_id
+    enable_tail_worker     = var.enable_tail_worker
+    tail_worker_name       = var.tail_worker_name
   })
+}
+
+output "tail_wrangler_toml" {
+  description = "Rendered workers/pika-tail/wrangler.toml content synced by scripts/deploy-edge.sh when enable_tail_worker is true."
+
+  value = var.enable_tail_worker ? templatefile("${path.module}/templates/tail-wrangler.toml.tftpl", {
+    tail_worker_name   = var.tail_worker_name
+    worker_name        = var.worker_name
+    compatibility_date = var.compatibility_date
+    pika_single_user   = var.pika_single_user
+  }) : ""
+}
+
+output "enable_tail_worker" {
+  description = "Whether the pika-tail consumer Worker is enabled."
+  value       = var.enable_tail_worker
+}
+
+output "tail_worker_name" {
+  description = "Cloudflare Tail Worker script name."
+  value       = var.tail_worker_name
 }
 
 output "worker_name" {

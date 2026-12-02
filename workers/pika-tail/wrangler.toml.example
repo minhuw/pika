@@ -1,0 +1,22 @@
+# Example Wrangler configuration for `workers/pika-tail` (RFC-006 §3.1.3).
+# For Terraform-managed deployments (`deploy/terraform`), `wrangler.toml` is
+# generated automatically by `scripts/deploy-edge.sh` when `enable_tail_worker = true`.
+# For manual deployments, copy this file to `wrangler.toml` and adjust values.
+
+name = "pika-tail"
+main = "src/index.ts"
+compatibility_date = "2025-09-06"
+workers_dev = false
+
+# Service binding to the primary Pika Edge Worker (`workers/pika-edge`).
+[[services]]
+binding = "PIKA_EDGE"
+service = "pika"
+
+[vars]
+PIKA_SINGLE_USER = "default"
+
+# Set the shared ingest secret on BOTH `pika-edge` and `pika-tail` via `wrangler secret put`
+# (never commit secrets to git or Terraform state):
+#   cd workers/pika-tail && wrangler secret put PIKA_TAIL_INGEST_SECRET
+#   cd workers/pika-edge && wrangler secret put PIKA_TAIL_INGEST_SECRET

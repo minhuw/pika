@@ -1,0 +1,215 @@
+name: Release pika-node
+
+# Builds platform release tarballs for `pika-node` (including `pika-rtc-helper` and
+# `PikaRtcHelper.app` on macOS), generates a monotonic `manifest.json` targeting
+# GitHub Releases as the independent release origin (RFC-004 §3.1.3), signs
+# `manifest.json` with Ed25519 (`PIKA_NODE_SIGNING_KEY_PEM`), and publishes the
+# GitHub Release on `node-v*` tag pushes.
+#
+# Required GitHub Secrets (for signed releases):
+#   - PIKA_NODE_SIGNING_KEY_PEM  Ed25519 PKCS#8 PEM private key matching the embedded
+#                                publisher public key in `pika-node`
+#
+# Optional GitHub Secrets (macOS codesigning for `PikaRtcHelper.app`):
+#   - MACOS_CERT_P12_BASE64      Base64-encoded Apple Developer ID Application `.p12`
+#   - MACOS_CERT_PASSWORD        Password protecting the `.p12` archive
+
+on:
+  push:
+    tags:
+      - node-v*
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: Optional monotonic buildNumber override (defaults to github.run_number)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-node-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build pika-node (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-15
+            build_rtc_helper: true
+          - platform: linux-x64
+            os: ubuntu-24.04
+            build_rtc_helper: false
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            build_rtc_helper: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Check tag matches packages/pika-node/package.json
+        if: startsWith(github.ref, 'refs/tags/node-v')
+        run: |
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/pika-node/package.json", "utf8")).version')
+          if [[ "${GITHUB_REF_NAME#node-v}" != "$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match packages/pika-node/package.json version $version"
+            exit 1
+          fi
+
+      - name: Install workspace dependencies
+        run: pnpm --filter @pika/protocol... --filter @pika/node... install --frozen-lockfile
+
+      - name: Run protocol and pika-node tests
+        run: |
+          pnpm --filter @pika/protocol test
+          pnpm --filter @pika/node test
+
+      - name: Setup Rust toolchain (macOS pika-rtc-helper)
+        if: matrix.build_rtc_helper
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies (pika-rtc-helper)
+        if: matrix.build_rtc_helper
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/pika-rtc-helper
+
+      - name: Build and test pika-rtc-helper (macOS)
+        if: matrix.build_rtc_helper
+        run: |
+          cargo test --manifest-path crates/pika-rtc-helper/Cargo.toml
+          cargo build --release --manifest-path crates/pika-rtc-helper/Cargo.toml
+
+      - name: Package PikaRtcHelper.app (macOS)
+        if: matrix.build_rtc_helper
+        run: |
+          bash crates/pika-rtc-helper/scripts/package-macos-app.sh \
+            --binary crates/pika-rtc-helper/target/release/pika-rtc-helper \
+            --out-dir crates/pika-rtc-helper/dist \
+            --no-install
+
+      - name: Build platform tarball and unsigned manifest
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_NUMBER: ${{ inputs.build_number || github.run_number }}
+        run: |
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/pika-node/package.json", "utf8")).version')
+          tag="${GITHUB_REF_NAME}"
+          if [[ "$tag" != node-v* ]]; then
+            tag="node-v${version}"
+          fi
+          extra_args=(--allow-unsigned)
+          if [[ "${{ matrix.build_rtc_helper }}" == "true" ]]; then
+            extra_args+=(
+              --rtc-helper-bin crates/pika-rtc-helper/target/release/pika-rtc-helper
+              --rtc-helper-app crates/pika-rtc-helper/dist/PikaRtcHelper.app
+              --require-rtc-helper
+            )
+          fi
+          node scripts/release-node.mjs \
+            --version "$version" \
+            --build-number "$GITHUB_RUN_NUMBER" \
+            --platform "${{ matrix.platform }}" \
+            --tag "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out-dir "$RUNNER_TEMP/node-release" \
+            "${extra_args[@]}"
+
+      - name: Upload platform release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pika-node-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/node-release/pika-node-*.tar.gz
+            ${{ runner.temp }}/node-release/manifest-${{ matrix.platform }}.json
+            ${{ runner.temp }}/node-release/SHA256SUMS-${{ matrix.platform }}.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Sign manifest & publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pika-node-*
+          path: ${{ runner.temp }}/node-release
+          merge-multiple: true
+
+      - name: Merge and Ed25519-sign release manifest
+        env:
+          PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
+        run: |
+          if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
+            if [[ "${GITHUB_REF}" == refs/tags/node-v* ]]; then
+              echo "::error::Missing required GitHub Secret: PIKA_NODE_SIGNING_KEY_PEM"
+              exit 1
+            fi
+            echo "::notice::PIKA_NODE_SIGNING_KEY_PEM not set on manual dispatch; generating unsigned merged manifest."
+            node scripts/release-node.mjs --merge-manifests "$RUNNER_TEMP/node-release" --allow-unsigned
+          else
+            node scripts/release-node.mjs --merge-manifests "$RUNNER_TEMP/node-release"
+            node scripts/release-node.mjs --verify "$RUNNER_TEMP/node-release"
+          fi
+
+      - name: Verify SHA-256 checksums
+        working-directory: ${{ runner.temp }}/node-release
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Upload signed release bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pika-node-release-bundle
+          path: ${{ runner.temp }}/node-release
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/node-v')
+        working-directory: ${{ runner.temp }}/node-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          assets=(pika-node-*.tar.gz manifest.json manifest.json.sig manifest-*.json manifest-*.json.sig manifest.pub.pem SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "${assets[@]}"
+          else
+            version="${TAG#node-v}"
+            extra_args=()
+            if [[ "$version" == *-* ]]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              --title "Pika Node ${version}" \
+              --generate-notes \
+              "${extra_args[@]}" \
+              "${assets[@]}"
+          fi

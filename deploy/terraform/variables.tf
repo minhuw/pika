@@ -256,3 +256,34 @@ variable "pika_public_enabled" {
   default     = true
   nullable    = false
 }
+
+variable "cloudflare_turn_key_id" {
+  description = "Optional Cloudflare Realtime TURN Key ID rendered into PIKA_TURN_KEY_ID in wrangler.toml (RFC-005 §3.2). Provide PIKA_TURN_API_TOKEN via Wrangler secret."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.cloudflare_turn_key_id == null ? true : (trimspace(var.cloudflare_turn_key_id) == "" ? true : can(regex("^[A-Za-z0-9_-]{8,128}$", trimspace(var.cloudflare_turn_key_id))))
+    error_message = "cloudflare_turn_key_id must be null, empty, or an 8-128 character alphanumeric/hyphen/underscore TURN Key ID."
+  }
+}
+
+variable "enable_tail_worker" {
+  description = "Attach the non-recursive pika-tail Worker consumer (tail_consumers) to pika-edge and render workers/pika-tail/wrangler.toml (RFC-006 §3.1.3). Set PIKA_TAIL_INGEST_SECRET on both workers via Wrangler secret."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "tail_worker_name" {
+  description = "Cloudflare Tail Worker script name referenced in tail_consumers when enable_tail_worker is true."
+  type        = string
+  default     = "pika-tail"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.tail_worker_name))
+    error_message = "tail_worker_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
