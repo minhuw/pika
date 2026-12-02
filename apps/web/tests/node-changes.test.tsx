@@ -270,6 +270,22 @@ describe("the changes store", () => {
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		expect(statusRequests()).toBe(asked);
 	});
+
+	it("handles malformed git.status responses cleanly without throwing unhandled rejections", async () => {
+		const malformedFiles = {
+			request: async () => ({ top: "/repo", branch: "main", changes: [], truncated: false }),
+		} as unknown as NodeFiles;
+		expect(groupChanges({ top: "/repo", entries: undefined as unknown as [] })).toEqual({
+			conflicts: [],
+			staged: [],
+			unstaged: [],
+			untracked: [],
+		});
+		const changes = new ChangesStore(malformedFiles, "/repo", { pollMs: 100 });
+		disposers.push(() => changes.dispose());
+		await changes.refresh();
+		expect(changes.getSnapshot()).toEqual({ status: "failed", error: "Malformed git.status response" });
+	});
 });
 
 /** The Changes panel and the tab it opens, wired as Deck wires them (its sidebar and a tab group's body). */

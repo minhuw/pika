@@ -38,6 +38,7 @@ export interface Change {
  */
 export function groupChanges(status: Pick<GitStatus, "top" | "entries">): Record<ChangeGroup, Change[]> {
 	const groups: Record<ChangeGroup, Change[]> = { conflicts: [], staged: [], unstaged: [], untracked: [] };
+	if (!status || typeof status.top !== "string" || !Array.isArray(status.entries)) return groups;
 	for (const entry of status.entries) {
 		const base = { path: joinPath(status.top, entry.path), relative: entry.path, submodule: entry.submodule === true };
 		if (entry.conflict) groups.conflicts.push({ ...base, group: "conflicts", code: "U" });
@@ -184,6 +185,11 @@ export class ChangesStore {
 			return;
 		}
 		if (this.#disposed) return;
+		if (!status || typeof status.top !== "string" || !Array.isArray(status.entries)) {
+			this.#signatures = undefined;
+			this.#set({ status: "failed", error: "Malformed git.status response" });
+			return;
+		}
 		const signatures = new Map(status.entries.map((entry) => [joinPath(status.top, entry.path), signature(entry)]));
 		const previous = this.#signatures;
 		this.#signatures = signatures;

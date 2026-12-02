@@ -861,6 +861,9 @@ export async function startMockNodeHub(opts: {
 							case "agent.list":
 								await reply({ agents: [] });
 								break;
+							case "agent.models":
+								await reply({ providers: [] });
+								break;
 							case "clients.list":
 								await reply({ clients: [], pending: [] });
 								break;
@@ -874,10 +877,10 @@ export async function startMockNodeHub(opts: {
 								await reply({});
 								break;
 							case "fs.list":
-								await reply({ files: [], truncated: false });
+								await reply({ paths: [], truncated: false, source: "walk" });
 								break;
 							case "git.status":
-								await reply({ top: "/home/mock", branch: "main", changes: [], truncated: false });
+								await reply({ top: "/home/mock", branch: "main", entries: [], truncated: false });
 								break;
 							case "models.status":
 								await reply({

@@ -532,7 +532,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 					return void node.send({ type: "reply", id: message.id, result: { paths: ["src/index.ts"], truncated: false, source: "git" } } as NodeMessage);
 				}
 				if (message.type === "git.status") {
-					return void node.send({ type: "reply", id: message.id, result: { root: `${HOME}/repo`, entries: [], truncated: false } } as NodeMessage);
+					return void node.send({ type: "reply", id: message.id, result: { top: `${HOME}/repo`, entries: [], truncated: false } } as NodeMessage);
 				}
 				if (message.type === "worktree.create") {
 					const updatedCheckout = {
