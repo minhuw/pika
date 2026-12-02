@@ -41,14 +41,17 @@ import {
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { AGENT_PROMPTS, AGENT_RUNTIME_MODULES, AGENT_SKILLS } from "@pika/agent-modules/manifest";
-import type {
-	AgentCommand,
-	AgentEventPayload,
-	AgentUIResponse,
-	DiffReviewPayload,
-	FindingsPickerPayload,
-	HerderReviewPayload,
-	PendingAgentUIRequest,
+import {
+	LIMITS,
+	type AgentCommand,
+	type AgentContextUsage,
+	type AgentEventPayload,
+	type AgentSlashCommand,
+	type AgentUIResponse,
+	type DiffReviewPayload,
+	type FindingsPickerPayload,
+	type HerderReviewPayload,
+	type PendingAgentUIRequest,
 } from "@pika/protocol/protocol";
 
 export const IDLE_HIBERNATE_MS = 15 * 60_000;
@@ -119,12 +122,27 @@ export type WorkerToParentMessage =
 			provider?: string;
 			model?: string;
 			thinking?: string;
+			contextUsage?: AgentContextUsage | null;
+			sessionModes?: string[];
+			availableCommands?: AgentSlashCommand[];
 			tools: string[];
 			chdirDisabled: boolean;
 	  }
 	| { type: "init_error"; message: string }
 	| { type: "event"; event: AgentEventPayload; leafId?: string | null; rawSdkDeltas?: number; coalescedWsFrames?: number }
-	| { type: "status"; runState: string; leafId: string | null; provider?: string; model?: string; thinking?: string }
+	| {
+			type: "status";
+			runState: string;
+			leafId: string | null;
+			sessionId?: string;
+			sessionFile?: string;
+			provider?: string;
+			model?: string;
+			thinking?: string;
+			contextUsage?: AgentContextUsage | null;
+			sessionModes?: string[];
+			availableCommands?: AgentSlashCommand[];
+	  }
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
@@ -420,6 +438,177 @@ export function projectSessionEvent(agentId: string, event: AgentSessionEvent): 
 	};
 }
 
+const SLASH_COMMAND_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const MAX_COMMAND_DESCRIPTION_CHARS = 256;
+
+const CORE_BUILTIN_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
+	{ name: "compact", description: "Manually compact the session context", source: "builtin" },
+	{ name: "new", description: "Start a new session", source: "builtin" },
+];
+
+export interface SessionModesRegistryLike {
+	modes: Map<string, Set<string> | string[]>;
+	listeners: Set<(sessionId: string) => void>;
+}
+
+/**
+ * Returns the process-wide `Symbol.for("pi-extensions.session-modes")` registry shared with
+ * `selfdrive`, `delegation` (`swarm`), `goal`, and `pika/relay`, creating it if absent.
+ */
+export function getOrCreateSessionModesRegistry(
+	shared: Record<PropertyKey, unknown> = globalThis as Record<PropertyKey, unknown>,
+): SessionModesRegistryLike {
+	const existing = shared[SESSION_MODES_KEY];
+	if (
+		existing &&
+		typeof existing === "object" &&
+		(existing as { modes?: unknown }).modes instanceof Map &&
+		(existing as { listeners?: unknown }).listeners instanceof Set
+	) {
+		return existing as SessionModesRegistryLike;
+	}
+	const created: SessionModesRegistryLike = { modes: new Map(), listeners: new Set() };
+	shared[SESSION_MODES_KEY] = created;
+	return created;
+}
+
+/** Reads deduplicated, sorted live session modes for `sessionId` from `Symbol.for("pi-extensions.session-modes")`. */
+export function readSessionModes(
+	sessionId: string | undefined,
+	shared: Record<PropertyKey, unknown> = globalThis as Record<PropertyKey, unknown>,
+): string[] {
+	if (!sessionId) return [];
+	const reg = shared[SESSION_MODES_KEY] as { modes?: unknown; get?: (id: string) => unknown } | undefined;
+	if (!reg || typeof reg !== "object") return [];
+	const raw = reg.modes instanceof Map ? reg.modes.get(sessionId) : typeof reg.get === "function" ? reg.get(sessionId) : undefined;
+	if (!raw) return [];
+	const items = raw instanceof Set ? [...raw] : Array.isArray(raw) ? raw : [];
+	const unique = new Set<string>();
+	for (const item of items) {
+		if (typeof item !== "string") continue;
+		const trimmed = item.trim();
+		if (trimmed.length > 0 && trimmed.length <= 64 && !/[\x00-\x1f\x7f-\x9f]/.test(trimmed)) {
+			unique.add(trimmed);
+		}
+	}
+	return [...unique].sort((a, b) => a.localeCompare(b));
+}
+
+/** Reads live context usage from `session.getContextUsage?.()`, clamping `percent` to `[0, 100]`. */
+export function extractContextUsage(
+	session:
+		| {
+				getContextUsage?: () => { tokens: number | null; contextWindow: number; percent: number | null } | undefined;
+		  }
+		| undefined,
+): AgentContextUsage | undefined {
+	if (!session || typeof session.getContextUsage !== "function") return undefined;
+	try {
+		const raw = session.getContextUsage();
+		if (!raw || raw.tokens == null || !Number.isFinite(raw.tokens) || !Number.isFinite(raw.contextWindow) || raw.contextWindow <= 0) {
+			return undefined;
+		}
+		const tokens = Math.max(0, Math.round(raw.tokens));
+		const contextWindow = Math.round(raw.contextWindow);
+		if (contextWindow <= 0) return undefined;
+		const percent = Math.min(100, Math.max(0, Math.round((tokens / contextWindow) * 100)));
+		return { tokens, contextWindow, percent };
+	} catch {
+		return undefined;
+	}
+}
+
+export interface CommandCollectionSessionLike {
+	extensionRunner?: {
+		getRegisteredCommands?: () => readonly { invocationName?: string; name?: string; description?: string }[];
+	};
+	promptTemplates?: readonly { name: string; description?: string }[];
+	resourceLoader?: {
+		getPrompts?: () => { prompts: readonly { name: string; description?: string }[] };
+		getSkills?: () => { skills: readonly { name: string; description?: string }[] };
+	};
+}
+
+function normalizeSlashCommand(
+	rawName: unknown,
+	rawDescription: unknown,
+	source: AgentSlashCommand["source"],
+): AgentSlashCommand | undefined {
+	if (typeof rawName !== "string") return undefined;
+	const name = rawName.trim().replace(/^\/+/, "");
+	if (!SLASH_COMMAND_NAME_RE.test(name)) return undefined;
+	let description: string | undefined;
+	if (typeof rawDescription === "string") {
+		const clean = rawDescription.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim();
+		if (clean.length > 0) {
+			description = clean.length > MAX_COMMAND_DESCRIPTION_CHARS ? `${clean.slice(0, MAX_COMMAND_DESCRIPTION_CHARS - 1)}…` : clean;
+		}
+	}
+	return {
+		name,
+		...(description ? { description } : {}),
+		...(source ? { source } : {}),
+	};
+}
+
+/**
+ * Collects registered extension commands, prompt templates, skills, and core headless built-ins
+ * (`compact`, `new`) into a normalized, deduplicated, sensibly bounded, sorted `AgentSlashCommand[]`.
+ */
+export function collectAvailableCommands(
+	session: CommandCollectionSessionLike | undefined,
+	limit: number = LIMITS.maxAvailableCommands,
+): AgentSlashCommand[] {
+	const seen = new Set<string>();
+	const extensions: AgentSlashCommand[] = [];
+	const builtins: AgentSlashCommand[] = [];
+	const prompts: AgentSlashCommand[] = [];
+	const skills: AgentSlashCommand[] = [];
+
+	const add = (target: AgentSlashCommand[], cmd: AgentSlashCommand | undefined) => {
+		if (!cmd || seen.has(cmd.name)) return;
+		seen.add(cmd.name);
+		target.push(cmd);
+	};
+
+	try {
+		for (const cmd of session?.extensionRunner?.getRegisteredCommands?.() ?? []) {
+			add(extensions, normalizeSlashCommand(cmd.invocationName ?? cmd.name, cmd.description, "extension"));
+		}
+	} catch {
+		// Best effort.
+	}
+
+	for (const builtin of CORE_BUILTIN_SLASH_COMMANDS) {
+		add(builtins, builtin);
+	}
+
+	try {
+		const templates = session?.promptTemplates ?? session?.resourceLoader?.getPrompts?.().prompts ?? [];
+		for (const tpl of templates) {
+			add(prompts, normalizeSlashCommand(tpl.name, tpl.description, "prompt"));
+		}
+	} catch {
+		// Best effort.
+	}
+
+	try {
+		for (const skill of session?.resourceLoader?.getSkills?.().skills ?? []) {
+			const raw = typeof skill.name === "string" ? skill.name.trim().replace(/^\/+/, "") : "";
+			if (!raw) continue;
+			const fullName = raw.startsWith("skill:") ? raw : `skill:${raw}`;
+			add(skills, normalizeSlashCommand(fullName, skill.description, "skill"));
+		}
+	} catch {
+		// Best effort.
+	}
+
+	// Prioritize built-ins and extension commands before prompts/skills when bounding the list.
+	const maxItems = Math.max(0, Math.min(limit, LIMITS.maxAvailableCommands));
+	return [...builtins, ...extensions, ...prompts, ...skills].slice(0, maxItems).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Worker main runtime (executed when spawned as child process)
 
@@ -471,11 +660,14 @@ async function runWorkerMain(): Promise<void> {
 	let activeOneShotProcesses = 0;
 	let activeServiceProcesses = 0;
 	let isBusy = false;
+	let isReady = false;
 	let hibernating = false;
 	let lastRunState = "idle";
 
 	const browserLeases = new Map<string, unknown>();
+	const promptUiListeners = new Set<() => void>();
 	const g = globalThis as Record<PropertyKey, unknown>;
+	const modesRegistry = getOrCreateSessionModesRegistry(g);
 
 	const emitEvent = (event: AgentEventPayload, leafId?: string | null) => {
 		sendToParent({
@@ -486,31 +678,35 @@ async function runWorkerMain(): Promise<void> {
 		});
 	};
 
-	const emitStatus = (runState: string, session?: AgentSession) => {
+	const emitStatus = (runState: string, session?: AgentSession, extra?: { availableCommands?: AgentSlashCommand[] }) => {
 		lastRunState = runState;
+		const contextUsage = extractContextUsage(session);
+		const sessionModes = readSessionModes(session?.sessionId, g);
 		sendToParent({
 			type: "status",
 			runState,
 			leafId: session?.sessionManager.getLeafId() ?? null,
+			...(session?.sessionId ? { sessionId: session.sessionId } : {}),
+			...(session?.sessionFile ? { sessionFile: session.sessionFile } : {}),
 			...(session?.model?.provider ? { provider: session.model.provider } : {}),
 			...(session?.model?.id ? { model: session.model.id } : {}),
 			...(session?.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
+			contextUsage: contextUsage ?? null,
+			sessionModes,
+			...(extra?.availableCommands ? { availableCommands: extra.availableCommands } : {}),
 		});
 	};
 
 	const hasBlockingSessionMode = (): boolean => {
-		const modesReg = g[SESSION_MODES_KEY] as
-			| { get?: (id: string) => Set<string> | string[] | undefined }
-			| Map<string, unknown>
-			| undefined;
-		if (!modesReg) return false;
-		const sessionId = runtime?.session.sessionId;
-		if (!sessionId) return false;
-		const active =
-			typeof (modesReg as { get?: unknown }).get === "function" ? (modesReg as Map<string, unknown>).get(sessionId) : undefined;
-		if (!active) return false;
-		const list = active instanceof Set ? [...active] : Array.isArray(active) ? active : [];
-		return list.some((m) => m === "selfdrive" || m === "goal");
+		const modes = readSessionModes(runtime?.session.sessionId, g);
+		return modes.some((m) => m === "selfdrive" || m === "goal");
+	};
+
+	const onSessionModesChanged = (changedSessionId: string) => {
+		if (!isReady || !runtime || changedSessionId !== runtime.session.sessionId) return;
+		const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
+		emitStatus(effectiveState, runtime.session);
+		resetIdleTimer();
 	};
 
 	const canHibernateNow = (): boolean => {
@@ -525,6 +721,7 @@ async function runWorkerMain(): Promise<void> {
 	const performHibernate = async (): Promise<void> => {
 		if (hibernating) return;
 		hibernating = true;
+		modesRegistry.listeners.delete(onSessionModesChanged);
 		if (idleTimer) clearTimeout(idleTimer);
 		coalescer?.flush();
 		sendToParent({ type: "hibernating" });
@@ -581,6 +778,13 @@ async function runWorkerMain(): Promise<void> {
 					req.method === "confirm" || req.method === "diff_review" || req.method === "herder_review" ? "waiting_approval" : "waiting_input",
 					runtime.session,
 				);
+			}
+			for (const listener of [...promptUiListeners]) {
+				try {
+					listener();
+				} catch {
+					// Ignore listener errors.
+				}
 			}
 		});
 	};
@@ -829,8 +1033,21 @@ async function runWorkerMain(): Promise<void> {
 
 		const extraFactories: ExtensionFactory[] = [];
 		if (init.injectFauxProvider) {
-			const { fauxProvider } = await import("@earendil-works/pi-ai/providers/faux");
-			const faux = fauxProvider({ api: "pika-host-faux-api", provider: "pika-host-faux", models: [{ id: "test" }] });
+			const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai/providers/faux");
+			const faux = fauxProvider({
+				api: "pika-host-faux-api",
+				provider: "pika-host-faux",
+				models: [
+					{ id: "test", name: "Faux Test", reasoning: true, contextWindow: 128_000 },
+					{ id: "test-small", name: "Faux Small", reasoning: false, contextWindow: 32_000 },
+				],
+			});
+			const respond = () => {
+				faux.appendResponses([respond]);
+				return fauxAssistantMessage("faux reply");
+			};
+			faux.setResponses([respond]);
+			modelRuntime.registerNativeProvider(faux.provider);
 			extraFactories.push((pi) => {
 				pi.registerProvider(faux.provider);
 			});
@@ -941,7 +1158,15 @@ async function runWorkerMain(): Promise<void> {
 						idleTimer = undefined;
 					}
 					emitStatus("running", session);
-				} else if (event.type === "agent_end" || event.type === "agent_settled") {
+				} else if (event.type === "turn_end" || event.type === "compaction_end" || event.type === "thinking_level_changed") {
+					emitStatus(pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle", session);
+				} else if (event.type === "agent_end") {
+					// Emit live metadata on agent_end without claiming idle while post-run settlement is still active.
+					const settled = !session.isStreaming;
+					if (settled) isBusy = false;
+					emitStatus(pendingUi.size > 0 ? lastRunState : settled ? "idle" : "running", session);
+					if (settled) resetIdleTimer();
+				} else if (event.type === "agent_settled") {
 					isBusy = false;
 					emitStatus(pendingUi.size > 0 ? lastRunState : "idle", session);
 					resetIdleTimer();
@@ -953,6 +1178,7 @@ async function runWorkerMain(): Promise<void> {
 			});
 		};
 
+		modesRegistry.listeners.add(onSessionModesChanged);
 		runtime.setRebindSession(bindSession);
 		await bindSession(runtime.session);
 
@@ -961,6 +1187,10 @@ async function runWorkerMain(): Promise<void> {
 		}
 
 		const activeTools = runtime.session.getAllTools().map((t) => t.name);
+		const availableCommands = collectAvailableCommands(runtime.session);
+		const contextUsage = extractContextUsage(runtime.session);
+		const sessionModes = readSessionModes(runtime.session.sessionId, g);
+		isReady = true;
 		sendToParent({
 			type: "ready",
 			sessionId: runtime.session.sessionId,
@@ -969,6 +1199,9 @@ async function runWorkerMain(): Promise<void> {
 			...(runtime.session.model?.provider ? { provider: runtime.session.model.provider } : {}),
 			...(runtime.session.model?.id ? { model: runtime.session.model.id } : {}),
 			...(runtime.session.thinkingLevel ? { thinking: runtime.session.thinkingLevel } : {}),
+			contextUsage: contextUsage ?? null,
+			sessionModes,
+			availableCommands,
 			tools: activeTools,
 			chdirDisabled: Boolean((process.chdir as unknown as { disabled?: boolean }).disabled),
 		});
@@ -986,13 +1219,132 @@ async function runWorkerMain(): Promise<void> {
 				case "prompt": {
 					// Ensure any unmatched trailing toolCall from a prior crash is closed with a synthetic interrupted result
 					repairUnmatchedTrailingToolCalls(session.sessionManager);
-					isBusy = true;
-					emitStatus("running", session);
-					await session.prompt(command.message, {
-						...(command.images ? { images: command.images } : {}),
-						...(command.streamingBehavior ? { streamingBehavior: command.streamingBehavior } : {}),
-					});
-					sendToParent({ type: "command_reply", reqId, ok: true, data: { leafId: session.sessionManager.getLeafId() } });
+
+					// Support core headless built-in slash commands (`/compact [instructions]`, `/new`) when not overridden by an extension command.
+					const trimmed = command.message.trim();
+					if (trimmed.startsWith("/")) {
+						const spaceIdx = trimmed.indexOf(" ");
+						const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
+						const cmdArgs = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+						const hasExtCmd = Boolean(session.extensionRunner?.getCommand?.(cmdName));
+						if (!hasExtCmd && cmdName === "compact") {
+							const result = await session.compact(cmdArgs || undefined);
+							emitStatus(lastRunState, session);
+							sendToParent({
+								type: "command_reply",
+								reqId,
+								ok: true,
+								data: {
+									handledCommand: "compact",
+									summary: result.summary,
+									firstKeptEntryId: result.firstKeptEntryId,
+									leafId: session.sessionManager.getLeafId(),
+								},
+							});
+							return;
+						}
+						if (!hasExtCmd && cmdName === "new") {
+							const res = await runtime.newSession();
+							if (!res.cancelled) isBusy = false;
+							emitStatus(isBusy ? lastRunState : "idle", runtime.session, {
+								availableCommands: collectAvailableCommands(runtime.session),
+							});
+							resetIdleTimer();
+							sendToParent({
+								type: "command_reply",
+								reqId,
+								ok: true,
+								data: {
+									handledCommand: "new",
+									cancelled: res.cancelled,
+									sessionId: runtime.session.sessionId,
+									...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
+									leafId: runtime.session.sessionManager.getLeafId(),
+								},
+							});
+							return;
+						}
+					}
+
+					const promptText = trimmed.startsWith("/") ? trimmed : command.message;
+					let replied = false;
+					const replyOk = (extra: Record<string, unknown> = {}) => {
+						if (replied) return;
+						replied = true;
+						sendToParent({
+							type: "command_reply",
+							reqId,
+							ok: true,
+							data: { leafId: session.sessionManager.getLeafId(), ...extra },
+						});
+					};
+					const replyErr = (error: unknown) => {
+						if (replied) return;
+						replied = true;
+						sendToParent({
+							type: "command_reply",
+							reqId,
+							ok: false,
+							code: "io",
+							message: error instanceof Error ? error.message : String(error),
+						});
+					};
+
+					// If an extension slash command (e.g. `/selfdrive`) awaits a UI dialog before returning,
+					// acknowledge the prompt RPC immediately so the caller never times out while the user decides.
+					const onUi = () => replyOk({ disposition: "waiting_ui" });
+					promptUiListeners.add(onUi);
+
+					void session
+						.prompt(promptText, {
+							...(command.images ? { images: command.images } : {}),
+							...(command.streamingBehavior ? { streamingBehavior: command.streamingBehavior } : {}),
+							source: "rpc",
+							preflightResult: (disposition) => {
+								if (disposition === "started") {
+									isBusy = true;
+									if (idleTimer) {
+										clearTimeout(idleTimer);
+										idleTimer = undefined;
+									}
+									emitStatus("running", session);
+								} else if (disposition === "handled" && !session.isStreaming && pendingUi.size === 0) {
+									isBusy = false;
+									emitStatus("idle", session);
+									resetIdleTimer();
+								}
+								replyOk({ disposition });
+							},
+						})
+						.then(() => {
+							if (!replied) {
+								if (!session.isStreaming && pendingUi.size === 0) {
+									isBusy = false;
+									emitStatus("idle", session);
+									resetIdleTimer();
+								}
+								replyOk();
+							} else if (!session.isStreaming && pendingUi.size === 0 && (isBusy || lastRunState !== "idle")) {
+								isBusy = false;
+								emitStatus("idle", session);
+								resetIdleTimer();
+							}
+						})
+						.catch((error) => {
+							if (!replied) {
+								replyErr(error);
+							} else {
+								process.stderr.write(`agent-host prompt error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+							}
+							if (!session.isStreaming && pendingUi.size === 0) {
+								isBusy = false;
+								emitStatus("idle", session);
+								resetIdleTimer();
+							}
+						})
+						.finally(() => {
+							promptUiListeners.delete(onUi);
+						});
 					return;
 				}
 				case "steer": {
@@ -1038,16 +1390,22 @@ async function runWorkerMain(): Promise<void> {
 				}
 				case "compact": {
 					const result = await session.compact(command.customInstructions);
+					emitStatus(lastRunState, session);
 					sendToParent({
 						type: "command_reply",
 						reqId,
 						ok: true,
-						data: { summary: result.summary, firstKeptEntryId: result.firstKeptEntryId },
+						data: { summary: result.summary, firstKeptEntryId: result.firstKeptEntryId, leafId: session.sessionManager.getLeafId() },
 					});
 					return;
 				}
 				case "new_session": {
 					const res = await runtime.newSession(command.parentSession ? { parentSession: command.parentSession } : undefined);
+					if (!res.cancelled) isBusy = false;
+					emitStatus(isBusy ? lastRunState : "idle", runtime.session, {
+						availableCommands: collectAvailableCommands(runtime.session),
+					});
+					resetIdleTimer();
 					sendToParent({
 						type: "command_reply",
 						reqId,
@@ -1063,6 +1421,9 @@ async function runWorkerMain(): Promise<void> {
 				}
 				case "fork": {
 					const res = await runtime.fork(command.entryId);
+					emitStatus(lastRunState, runtime.session, {
+						availableCommands: collectAvailableCommands(runtime.session),
+					});
 					sendToParent({
 						type: "command_reply",
 						reqId,
@@ -1084,6 +1445,7 @@ async function runWorkerMain(): Promise<void> {
 						...(command.replaceInstructions !== undefined ? { replaceInstructions: command.replaceInstructions } : {}),
 						...(command.label !== undefined ? { label: command.label } : {}),
 					});
+					emitStatus(lastRunState, session);
 					sendToParent({
 						type: "command_reply",
 						reqId,

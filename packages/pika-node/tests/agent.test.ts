@@ -15,14 +15,25 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	isAgentAttachResult,
+	isAgentSlashCommand,
 	LIMITS,
 	parseNodeMessage,
 	type AgentAttachEntry,
 	type AgentInfo,
+	type AgentSlashCommand,
 	type NodeMessage,
 	type OversizedSessionEntryStub,
 } from "@pika/protocol/protocol";
-import { DeltaCoalescer, probeHeadlessBuiltins, resolveAgentModulePaths } from "../src/agent-host.ts";
+import {
+	collectAvailableCommands,
+	DeltaCoalescer,
+	extractContextUsage,
+	getOrCreateSessionModesRegistry,
+	probeHeadlessBuiltins,
+	readSessionModes,
+	resolveAgentModulePaths,
+} from "../src/agent-host.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
 import { saveConfig } from "../src/store.ts";
@@ -52,6 +63,9 @@ function createEnv(
 		idleHibernateMs?: number;
 		memoryProvider?: () => { free: number; total: number };
 		hostWorkerMaxOldSpaceMb?: number;
+		workerPath?: string;
+		injectFauxProvider?: boolean;
+		skipAgentModules?: boolean;
 	} = {},
 ): TestEnv {
 	const home = tempHome();
@@ -68,10 +82,12 @@ function createEnv(
 		paths: home,
 		account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
 		agentOptions: {
-			workerPath: MOCK_WORKER,
+			workerPath: options.workerPath ?? MOCK_WORKER,
 			...(options.maxHostWorkers !== undefined ? { maxHostWorkers: options.maxHostWorkers } : {}),
 			...(options.idleHibernateMs !== undefined ? { idleHibernateMs: options.idleHibernateMs } : {}),
 			...(options.memoryProvider ? { memoryProvider: options.memoryProvider } : {}),
+			...(options.injectFauxProvider !== undefined ? { injectFauxProvider: options.injectFauxProvider } : {}),
+			...(options.skipAgentModules !== undefined ? { skipAgentModules: options.skipAgentModules } : {}),
 		},
 	});
 
@@ -444,4 +460,330 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(saved.version).toBe(1);
 		expect(saved.agents.some((a) => a.agentId === agent.agentId)).toBe(true);
 	});
+
+	it("extracts contextUsage, reads Symbol.for('pi-extensions.session-modes'), and collects normalized availableCommands", () => {
+		// 1. extractContextUsage
+		expect(extractContextUsage(undefined)).toBeUndefined();
+		expect(extractContextUsage({ getContextUsage: () => undefined })).toBeUndefined();
+		expect(extractContextUsage({ getContextUsage: () => ({ tokens: null, contextWindow: 200_000, percent: null }) })).toBeUndefined();
+		expect(extractContextUsage({ getContextUsage: () => ({ tokens: 100, contextWindow: 0, percent: null }) })).toBeUndefined();
+		expect(extractContextUsage({ getContextUsage: () => ({ tokens: 42_120, contextWindow: 200_000, percent: 21.06 }) })).toEqual({
+			tokens: 42_120,
+			contextWindow: 200_000,
+			percent: 21,
+		});
+		// Overflow percent clamps to 100
+		expect(extractContextUsage({ getContextUsage: () => ({ tokens: 250_000, contextWindow: 200_000, percent: 125 }) })).toEqual({
+			tokens: 250_000,
+			contextWindow: 200_000,
+			percent: 100,
+		});
+
+		// 2. readSessionModes (registry shape { modes: Map<string, Set<string>>, listeners })
+		const shared: Record<PropertyKey, unknown> = {};
+		const reg = getOrCreateSessionModesRegistry(shared);
+		reg.modes.set("sess-1", new Set(["swarm", "selfdrive", "swarm", "  ", "bad\nmode"]));
+		reg.modes.set("sess-2", new Set(["goal"]));
+		expect(readSessionModes("sess-1", shared)).toEqual(["selfdrive", "swarm"]);
+		expect(readSessionModes("sess-2", shared)).toEqual(["goal"]);
+		expect(readSessionModes("sess-missing", shared)).toEqual([]);
+
+		// 3. collectAvailableCommands (strips leading '/', deduplicates, includes builtins, bounds sensibly)
+		const cmds = collectAvailableCommands(
+			{
+				extensionRunner: {
+					getRegisteredCommands: () => [
+						{ invocationName: "/selfdrive", description: "Self-driving\nmode" },
+						{ invocationName: "goal", description: "Track a goal" },
+						{ invocationName: "selfdrive", description: "Duplicate ignored" },
+						{ invocationName: "bad name with spaces", description: "Skipped" },
+					],
+				},
+				promptTemplates: [
+					{ name: "/review", description: "Code review template" },
+					{ name: "goal", description: "Collides with extension" },
+				],
+				resourceLoader: {
+					getSkills: () => ({
+						skills: [
+							{ name: "find-skills", description: "Find skills" },
+							{ name: "skill:already-prefixed", description: "Already prefixed" },
+						],
+					}),
+				},
+			},
+			64,
+		);
+		expect(cmds.every((c) => isAgentSlashCommand(c))).toBe(true);
+		expect(cmds.map((c) => [c.name, c.source])).toEqual([
+			["compact", "builtin"],
+			["goal", "extension"],
+			["new", "builtin"],
+			["review", "prompt"],
+			["selfdrive", "extension"],
+			["skill:already-prefixed", "skill"],
+			["skill:find-skills", "skill"],
+		]);
+		expect(cmds.find((c) => c.name === "selfdrive")?.description).toBe("Self-driving mode");
+
+		// Bounded limit prioritizes builtins & extension commands over large skill lists
+		const bounded = collectAvailableCommands(
+			{
+				extensionRunner: { getRegisteredCommands: () => [{ invocationName: "selfdrive" }] },
+				resourceLoader: {
+					getSkills: () => ({ skills: Array.from({ length: 20 }, (_, i) => ({ name: `aaa-${i}` })) }),
+				},
+			},
+			4,
+		);
+		expect(bounded.length).toBe(4);
+		expect(bounded.map((c) => c.name)).toContain("compact");
+		expect(bounded.map((c) => c.name)).toContain("new");
+		expect(bounded.map((c) => c.name)).toContain("selfdrive");
+	});
+
+	it("runs real headless agent-host with availableCommands, live contextUsage, live sessionModes, and extension slash commands", async () => {
+		const realWorker = join(ROOT, "src", "agent-host.ts");
+		const env = createEnv({
+			workerPath: realWorker,
+			injectFauxProvider: true,
+			skipAgentModules: false,
+		});
+		const c = env.connect("admin");
+
+		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			cwd: env.workspace.dir,
+			name: "Real Headless Harness",
+		});
+		expect(agent.provider).toBe("pika-host-faux");
+		expect(agent.model).toBe("test");
+		expect(agent.contextUsage).toBeDefined();
+		expect(agent.contextUsage?.contextWindow).toBe(128_000);
+		expect(Array.isArray(agent.sessionModes)).toBe(true);
+
+		// 1. agent.attach exposes normalized registered extension commands + core built-ins
+		const attached = await c.request<{
+			availableCommands?: AgentSlashCommand[];
+			agent: AgentInfo;
+		}>("agent.attach", { agentId: agent.agentId });
+		expect(isAgentAttachResult(attached)).toBe(true);
+		const commandNames = new Set((attached.availableCommands ?? []).map((cmd) => cmd.name));
+		expect(commandNames.has("compact")).toBe(true);
+		expect(commandNames.has("new")).toBe(true);
+		expect(commandNames.has("selfdrive")).toBe(true);
+		expect(commandNames.has("goal")).toBe(true);
+		expect(commandNames.has("swarm")).toBe(true);
+		expect(commandNames.has("workspace")).toBe(true);
+		expect((attached.availableCommands ?? []).every((cmd) => !cmd.name.startsWith("/"))).toBe(true);
+
+		// 2. Non-turn extension slash commands (`/goal status`, `/workspace`) execute cleanly without getting stuck running
+		const goalReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "/goal status" },
+		});
+		expect(goalReply.response.data?.disposition).toBe("handled");
+		await c.inbox.waitFor(
+			(m) =>
+				m.type === "agent.event" &&
+				m.agentId === agent.agentId &&
+				(m.event as Record<string, unknown>).type === "notify" &&
+				String((m.event as Record<string, unknown>).message).toLowerCase().includes("goal"),
+			5_000,
+			"/goal status notify",
+		);
+
+		const wsReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "/workspace" },
+		});
+		expect(wsReply.response.data?.disposition).toBe("handled");
+		await c.inbox.waitFor(
+			(m) =>
+				m.type === "agent.event" &&
+				m.agentId === agent.agentId &&
+				(m.event as Record<string, unknown>).type === "notify" &&
+				String((m.event as Record<string, unknown>).message).toLowerCase().includes("workspace"),
+			5_000,
+			"/workspace notify",
+		);
+
+		// 3. Live sessionModes updates via /swarm off -> /swarm on
+		const swarmOffWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				!((m.agent as AgentInfo).sessionModes ?? []).includes("swarm") &&
+				(m.agent as AgentInfo).runState === "idle",
+			5_000,
+			"swarm mode off status",
+		);
+		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "/swarm off" } });
+		const afterSwarmOff = await swarmOffWait;
+		expect((afterSwarmOff.agent as AgentInfo).sessionModes ?? []).not.toContain("swarm");
+
+		const swarmOnWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				((m.agent as AgentInfo).sessionModes ?? []).includes("swarm") &&
+				(m.agent as AgentInfo).runState === "idle",
+			5_000,
+			"swarm mode on status",
+		);
+		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "/swarm on" } });
+		const afterSwarmOn = await swarmOnWait;
+		expect((afterSwarmOn.agent as AgentInfo).sessionModes).toContain("swarm");
+
+		// 4. Headless `/selfdrive` command opens confirm UI without RPC timeout, publishes `selfdrive` mode on confirm, and clears on `/selfdrive off`
+		const confirmWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).pendingRequests.some((r) => r.method === "confirm"),
+			5_000,
+			"selfdrive confirm request",
+		);
+		const sdReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "/selfdrive" },
+		});
+		expect(sdReply.response.data?.disposition).toBe("waiting_ui");
+		const confirmStatus = await confirmWait;
+		const confirmReq = (confirmStatus.agent as AgentInfo).pendingRequests.find((r) => r.method === "confirm")!;
+		const sdOnWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				((m.agent as AgentInfo).sessionModes ?? []).includes("selfdrive"),
+			5_000,
+			"selfdrive mode active",
+		);
+		await c.request("agent.respond", {
+			agentId: agent.agentId,
+			requestId: confirmReq.id,
+			response: { confirmed: true },
+		});
+		const afterSelfdriveOn = await sdOnWait;
+		expect((afterSelfdriveOn.agent as AgentInfo).sessionModes).toContain("selfdrive");
+
+		const sdOffWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				!((m.agent as AgentInfo).sessionModes ?? []).includes("selfdrive") &&
+				(m.agent as AgentInfo).runState === "idle",
+			5_000,
+			"selfdrive mode off",
+		);
+		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "/selfdrive off" } });
+		const afterSelfdriveOff = await sdOffWait;
+		expect((afterSelfdriveOff.agent as AgentInfo).sessionModes ?? []).not.toContain("selfdrive");
+
+		// 5. Normal turns update live contextUsage, then set_thinking_level + set_model + compact + new_session + /new emit live status updates
+		const turn1Wait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "idle" &&
+				((m.agent as AgentInfo).contextUsage?.tokens ?? 0) > 0,
+			10_000,
+			"contextUsage populated after turn 1",
+		);
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: `turn one context ${"alpha beta gamma delta ".repeat(5_000)}` },
+		});
+		await turn1Wait;
+
+		const turn2Wait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "idle",
+			10_000,
+			"turn 2 idle",
+		);
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: `turn two context ${"epsilon zeta eta theta ".repeat(4_000)}` },
+		});
+		await turn2Wait;
+
+		const thinkingWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).thinking === "high",
+			5_000,
+			"thinking level updated after set_thinking_level",
+		);
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "set_thinking_level", level: "high" },
+		});
+		const afterThinking = await thinkingWait;
+		expect((afterThinking.agent as AgentInfo).thinking).toBe("high");
+
+		const modelWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).model === "test-small" &&
+				(m.agent as AgentInfo).contextUsage?.contextWindow === 32_000,
+			5_000,
+			"contextWindow updated after set_model",
+		);
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "set_model", provider: "pika-host-faux", modelId: "test-small" },
+		});
+		const afterModel = await modelWait;
+		expect((afterModel.agent as AgentInfo).contextUsage?.contextWindow).toBe(32_000);
+
+		const compactStatusWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).contextUsage === undefined,
+			10_000,
+			"status emitted after compact (post-compaction contextUsage cleared)",
+		);
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "compact", customInstructions: "keep key facts" },
+		});
+		const afterCompact = await compactStatusWait;
+		expect((afterCompact.agent as AgentInfo).contextUsage).toBeUndefined();
+
+		const prevSessionId = (afterCompact.agent as AgentInfo).sessionId;
+		const newSessionWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).sessionId !== prevSessionId,
+			5_000,
+			"status emitted after new_session",
+		);
+		await c.request("agent.command", { agentId: agent.agentId, command: { type: "new_session" } });
+		const afterNew = await newSessionWait;
+		const sessionIdAfterNewCmd = (afterNew.agent as AgentInfo).sessionId;
+		expect(sessionIdAfterNewCmd).not.toBe(prevSessionId);
+
+		// Built-in `/new` slash command via prompt also creates a fresh session and emits status
+		const slashNewWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).sessionId !== sessionIdAfterNewCmd,
+			5_000,
+			"status emitted after /new slash command",
+		);
+		const slashNewReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "/new" },
+		});
+		expect(slashNewReply.response.data?.handledCommand).toBe("new");
+		const afterSlashNew = await slashNewWait;
+		expect((afterSlashNew.agent as AgentInfo).sessionId).not.toBe(sessionIdAfterNewCmd);
+	}, 30_000);
 });

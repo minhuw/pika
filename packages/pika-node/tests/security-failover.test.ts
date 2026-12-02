@@ -12,7 +12,7 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseNodeMessage, type NodeMessage } from "@pika/protocol/protocol";
+import { isAgentModelProviderCatalog, isAgentModelsResult, parseNodeMessage, type AgentModelProviderCatalog, type NodeMessage } from "@pika/protocol/protocol";
 import { Checkouts, cloneGitEnv } from "../src/checkouts.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { FFF_ALLOWED_METHODS } from "../src/fff-host.ts";
@@ -98,6 +98,8 @@ describe("admin privilege boundary & path deny policy (RFC-004 §3.1.4 & §3.2.1
 		expect((await member.requestError("clients.remove", { fingerprint: fp })).code).toBe("forbidden");
 		expect((await member.requestError("models.status")).code).toBe("forbidden");
 		expect((await member.requestError("models.login_start", { providerId: "anthropic", authType: "api_key" })).code).toBe("forbidden");
+		expect((await member.requestError("models.login_respond", { loginId: "l1", promptId: "p1", cancelled: true })).code).toBe("forbidden");
+		expect((await member.requestError("models.login_cancel", { loginId: "l1" })).code).toBe("forbidden");
 		expect((await member.requestError("models.logout", { providerId: "anthropic" })).code).toBe("forbidden");
 		expect((await member.requestError("models.sync_magpie", { apiKey: "secret-key" })).code).toBe("forbidden");
 		expect(
@@ -108,6 +110,21 @@ describe("admin privilege boundary & path deny policy (RFC-004 §3.1.4 & §3.2.1
 		expect((await member.requestError("agent.delete", { sessionId: "sess-1" })).code).toBe("forbidden");
 		expect((await member.requestError("node.upgrade", {})).code).toBe("forbidden");
 		expect((await member.requestError("node.diagnostics", { includeLogs: true })).code).toBe("forbidden");
+
+		// Member CAN call read-only `agent.models` (no credentials, tokens, or authTypes exposed) while `models.status` stays admin-only
+		const admin = connect("admin");
+		await admin.request("models.sync_magpie", { apiKey: "super-secret-magpie-key" });
+		const memberModels = await member.request<{ providers: AgentModelProviderCatalog[] }>("agent.models");
+		expect(isAgentModelsResult(memberModels)).toBe(true);
+		expect(Array.isArray(memberModels.providers)).toBe(true);
+		expect(memberModels.providers.length).toBeGreaterThan(0);
+		for (const p of memberModels.providers) {
+			expect(isAgentModelProviderCatalog(p)).toBe(true);
+			expect(Object.keys(p).sort()).toEqual(["configured", "models", "name", "providerId"]);
+		}
+		expect(JSON.stringify(memberModels)).not.toContain("super-secret-magpie-key");
+		expect(JSON.stringify(memberModels)).not.toContain("authTypes");
+		expect((await member.requestError("models.status")).code).toBe("forbidden");
 
 		// Member CAN call non-log diagnostics
 		const diag = await member.request<{ os: string; logs?: unknown }>("node.diagnostics", { includeLogs: false });

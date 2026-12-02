@@ -62,6 +62,7 @@ export const LIMITS = {
     maxAgentName: 120,
     maxAgentPendingRequests: 32,
     maxAgentInfoBytes: 32 * KiB,
+    maxAvailableCommands: 256,
     /** Shortest client fingerprint prefix `pika-node clients add` accepts, in hex characters. */
     minFingerprintPrefix: 20,
 } as const;
@@ -352,6 +353,29 @@ export type PendingAgentUIRequest =
     | { id: string; method: "findings_picker"; title: string; payload: FindingsPickerPayload; timeout?: number; createdAt: number }
     | { id: string; method: "herder_review"; title: string; payload: HerderReviewPayload; timeout?: number; createdAt: number };
 
+export interface AgentContextUsage {
+    tokens: number;
+    contextWindow: number;
+    percent: number;
+}
+export interface AgentSlashCommand {
+    name: string;
+    description?: string;
+    source?: "builtin" | "extension" | "prompt" | "skill";
+}
+export interface AgentModelOption {
+    id: string;
+    name?: string;
+    reasoning?: boolean;
+    contextWindow?: number;
+}
+export interface AgentModelProviderCatalog {
+    providerId: string;
+    name: string;
+    configured: boolean;
+    models: AgentModelOption[];
+}
+
 export interface AgentInfo {
     agentId: string;
     sessionId: string;
@@ -374,6 +398,8 @@ export interface AgentInfo {
     exited?: { code: number | null; signal: string | null };
     checkoutId?: string;
     worktreePath?: string;
+    contextUsage?: AgentContextUsage;
+    sessionModes?: string[];
 }
 export interface OversizedSessionEntryStub {
     id: string;
@@ -473,7 +499,7 @@ export interface ModelProviderStatus {
     activeType?: ModelAuthType;
     source?: string;
     expiresAt?: number;
-    models?: Array<{ id: string; name?: string; reasoning?: boolean }>;
+    models?: AgentModelOption[];
 }
 export interface ModelAuthInfoLink { url: string; label?: string }
 export type ModelLoginEventPayload =
@@ -589,6 +615,7 @@ export interface Requests {
     "agent.resume": { sessionId: string };
     "agent.delete": { sessionId: string };
     "agent.stop": { agentId: string; signal?: AgentSignal };
+    "agent.models": Record<never, never>;
     "models.status": Record<never, never>;
     "models.login_start": { providerId: string; authType: ModelAuthType };
     "models.login_respond": { loginId: string; promptId: string; value?: string; cancelled?: true };
@@ -653,6 +680,7 @@ export interface Results {
         runState: AgentRunState;
         pendingRequests: PendingAgentUIRequest[];
         agent?: AgentInfo;
+        availableCommands?: AgentSlashCommand[];
     };
     "agent.entries": { generation: number; sessionId: string; entries: AgentAttachEntry[]; hasMoreBefore: boolean };
     "agent.entry_read": { entryId: string; offset: number; byteLength: number; data: string; encoding?: Encoding; eof: boolean };
@@ -663,6 +691,7 @@ export interface Results {
     "agent.resume": { agent: AgentInfo };
     "agent.delete": { sessionId: string; deleted: boolean; deletedFiles?: number };
     "agent.stop": Record<never, never>;
+    "agent.models": { providers: AgentModelProviderCatalog[] };
     "models.status": { providers: ModelProviderStatus[] };
     "models.login_start": { loginId: string; providerId: string; authType: ModelAuthType };
     "models.login_respond": Record<never, never>;
@@ -1303,6 +1332,7 @@ export const parseClientMessage = parser<ClientMessage>({
     "agent.resume": { id: requestId, sessionId: safeId },
     "agent.delete": { id: requestId, sessionId: safeId },
     "agent.stop": { id: requestId, agentId: id, "?signal": literal("SIGTERM", "SIGKILL") },
+    "agent.models": { id: requestId },
     "models.status": { id: requestId },
     "models.login_start": { id: requestId, providerId: agentIdent, authType: modelAuthType },
     "models.login_respond": { id: requestId, loginId: id, promptId: requestId, "?value": str(16 * KiB), "?cancelled": literal(true) },
@@ -1407,6 +1437,50 @@ const pendingAgentUIRequest: Check = value => {
     if (method === "herder_review") return object({ id: requestId, method: literal("herder_review"), title: str(16 * KiB), payload: herderReviewPayload, "?timeout": int(0), createdAt: time })(value);
     return false;
 };
+const SLASH_COMMAND_NAME = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/;
+const slashCommandName: Check = value => typeof value === "string" && SLASH_COMMAND_NAME.test(value);
+const agentContextUsage = object({
+    tokens: int(0),
+    contextWindow: int(1),
+    percent: int(0, 100),
+});
+export const isAgentContextUsage: Check = agentContextUsage;
+
+const agentSlashCommand = object({
+    name: slashCommandName,
+    "?description": str(1_024),
+    "?source": literal("builtin", "extension", "prompt", "skill"),
+});
+export const isAgentSlashCommand: Check = agentSlashCommand;
+
+const agentModelOption = object({
+    id: label(256),
+    "?name": label(256),
+    "?reasoning": bool,
+    "?contextWindow": int(1),
+});
+export const isAgentModelOption: Check = agentModelOption;
+
+const FORBIDDEN_MODEL_CATALOG_KEYS = [
+    "authTypes", "activeType", "source", "expiresAt", "apiKey", "token", "key", "secret", "credentials", "credential", "env",
+] as const;
+const agentModelProviderCatalog: Check = value => {
+    if (!isRecord(value)) return false;
+    for (const forbidden of FORBIDDEN_MODEL_CATALOG_KEYS) {
+        if (data(value, forbidden) !== undefined) return false;
+    }
+    return object({
+        providerId: label(256),
+        name: label(256),
+        configured: bool,
+        models: arrayOf(agentModelOption, 4_096),
+    })(value);
+};
+export const isAgentModelProviderCatalog: Check = agentModelProviderCatalog;
+export const isAgentModelsResult: Check = object({
+    providers: arrayOf(agentModelProviderCatalog, 512),
+});
+
 const agentInfo = object({
     agentId: id,
     sessionId: safeId,
@@ -1429,8 +1503,26 @@ const agentInfo = object({
     "?exited": object({ code: nullable(int(-(2 ** 31), 2 ** 31)), signal: nullable(label(32)) }),
     "?checkoutId": isCheckoutId,
     "?worktreePath": isAbsolutePath,
+    "?contextUsage": agentContextUsage,
+    "?sessionModes": arrayOf(label(64), 64),
 }, info => utf8Length(JSON.stringify(info)) <= LIMITS.maxAgentEventBytes);
 export const isAgentInfo: Check = agentInfo;
+
+const agentAttachEntry: Check = value => isOversizedSessionEntryStub(value)
+    || object({ id: safeId, type: label(64), "?parentId": nullable(safeId) })(value);
+export const isAgentAttachResult: Check = object({
+    generation: int(0),
+    sessionId: safeId,
+    leafId: nullable(safeId),
+    entries: arrayOf(agentAttachEntry, 100_000),
+    hasMoreBefore: bool,
+    resync: bool,
+    "?inflight": anyObject,
+    runState: agentRunState,
+    pendingRequests: arrayOf(pendingAgentUIRequest, 128),
+    "?agent": agentInfo,
+    "?availableCommands": arrayOf(agentSlashCommand, LIMITS.maxAvailableCommands),
+});
 
 const agentEventPayload: Check = value => {
     const type = data(value, "type");

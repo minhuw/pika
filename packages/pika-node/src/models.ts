@@ -10,7 +10,15 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync } from "node:fs";
 import type { AuthEvent, AuthInteraction, AuthPrompt, AuthType, Credential } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { ModelAuthType, ModelLoginEventPayload, ModelLoginPromptSpec, ModelProviderStatus, NodeEvent } from "@pika/protocol/protocol";
+import type {
+	AgentModelOption,
+	AgentModelProviderCatalog,
+	ModelAuthType,
+	ModelLoginEventPayload,
+	ModelLoginPromptSpec,
+	ModelProviderStatus,
+	NodeEvent,
+} from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 
@@ -27,9 +35,10 @@ export interface ModelsRuntimeLike {
 		id: string;
 		name: string;
 		auth?: { apiKey?: unknown; oauth?: unknown };
-		getModels?: () => readonly { id: string; name?: string; reasoning?: boolean }[];
+		getModels?: () => readonly { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[];
 	}[];
-	getModels?(providerId?: string): readonly { id: string; name?: string; reasoning?: boolean }[];
+	getModels?(providerId?: string): readonly { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[];
+	hasConfiguredAuth?(providerId: string): boolean;
 	listCredentials(): Promise<readonly { providerId: string; type: AuthType }[]>;
 	login(providerId: string, type: AuthType, interaction: AuthInteraction): Promise<Credential>;
 	logout(providerId: string): Promise<void>;
@@ -110,6 +119,22 @@ function mapAuthPrompt(prompt: AuthPrompt): ModelLoginPromptSpec {
 	};
 }
 
+function mapModelOptions(
+	rawModels: readonly { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[],
+): AgentModelOption[] {
+	return rawModels.map((m) => {
+		const name = typeof m.name === "string" ? m.name.trim() : "";
+		return {
+			id: m.id,
+			...(name ? { name } : {}),
+			...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+			...(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
+				? { contextWindow: Math.round(m.contextWindow) }
+				: {}),
+		};
+	});
+}
+
 export class ModelsManager {
 	#options: ModelsManagerOptions;
 	#promptTimeoutMs: number;
@@ -161,21 +186,46 @@ export class ModelsManager {
 			if (authTypes.length === 0) authTypes.push("api_key");
 
 			const storedType = credMap.get(p.id);
-			const models = (runtime.getModels ? runtime.getModels(p.id) : (p.getModels?.() ?? [])).map((m) => ({
-				id: m.id,
-				...(m.name ? { name: m.name } : {}),
-				...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
-			}));
+			const models = mapModelOptions(runtime.getModels ? runtime.getModels(p.id) : (p.getModels?.() ?? []));
 
 			providers.push({
 				providerId: p.id,
-				name: p.name || p.id,
+				name: p.name?.trim() || p.id,
 				authTypes,
 				configured: storedType !== undefined,
 				...(storedType ? { activeType: storedType } : {}),
 				...(models.length > 0 ? { models } : {}),
 			});
 		}
+		return { providers };
+	}
+
+	/**
+	 * Read-only model catalog (`agent.models`), callable by both `admin` and `member`:
+	 * exposes ONLY `{ providerId, name, configured, models }` — never credentials, tokens, or authTypes.
+	 * Configured providers sort first, alphabetical within each group.
+	 */
+	async catalog(): Promise<{ providers: AgentModelProviderCatalog[] }> {
+		const runtime = await this.#runtime();
+		const creds = await runtime.listCredentials();
+		const configuredIds = new Set(creds.map((c) => c.providerId));
+		const providers: AgentModelProviderCatalog[] = [];
+
+		for (const p of runtime.getProviders()) {
+			const models = mapModelOptions(runtime.getModels ? runtime.getModels(p.id) : (p.getModels?.() ?? []));
+			providers.push({
+				providerId: p.id,
+				name: p.name?.trim() || p.id,
+				configured: configuredIds.has(p.id) || runtime.hasConfiguredAuth?.(p.id) === true,
+				models,
+			});
+		}
+
+		providers.sort((a, b) => {
+			if (a.configured !== b.configured) return a.configured ? -1 : 1;
+			return a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.providerId.localeCompare(b.providerId);
+		});
+
 		return { providers };
 	}
 

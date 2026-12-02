@@ -581,6 +581,8 @@ export class Daemon {
 			case "agent.stop":
 				this.agents.stop(request.agentId, request.signal);
 				return {};
+			case "agent.models":
+				return await this.models.catalog();
 
 			// Models & provider auth (RFC-004 §3.3.3, admin-only)
 			case "models.status": {

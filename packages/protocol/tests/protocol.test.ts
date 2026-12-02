@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-    becameDone, CAPABILITIES, displayFingerprint, ERROR_CODES, isAgentInfo, isCheckout, isCloneUrl, isOversizedSessionEntryStub, isWorktree,
+    becameDone, CAPABILITIES, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentContextUsage, isAgentInfo, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isCheckout, isCloneUrl, isOversizedSessionEntryStub, isWorktree,
     encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SETUP_ROLE,
     parseBridgeMessage, parseChannelBody, parseClientMessage, parseClientToServer, parseDaemonToBridge, parseNodeMessage,
     parseNodeToServer, parseProgramStatus, parseServerToClient, parseServerToNode, toBase64Url, utf8Length, verifySdpSingleFingerprint,
@@ -758,5 +758,102 @@ describe("checkouts", () => {
         expect(parseNodeMessage({ type: "term.removed", terminalId: "t1", replacedBy: "t2" })).toEqual({ ok: true, message: { type: "term.removed", terminalId: "t1", replacedBy: "t2" } });
         expect(parseNodeMessage({ type: "term.removed", terminalId: "t1" }).ok).toBe(true);
         expect(parseNodeMessage({ type: "term.removed", terminalId: "t1", replacedBy: "a b" }).ok).toBe(false);
+    });
+
+    it("validates agent.models, AgentInfo contextUsage/sessionModes, and agent.attach availableCommands", () => {
+        // agent.models request
+        expect(parseClientMessage({ type: "agent.models", id: "am1" })).toEqual({ ok: true, message: { type: "agent.models", id: "am1" } });
+        expect(parseClientMessage({ type: "agent.models" }).ok).toBe(false);
+
+        // AgentModelOption & AgentModelProviderCatalog (must reject credentials/tokens/authTypes)
+        expect(isAgentModelOption({ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 })).toBe(true);
+        expect(isAgentModelOption({ id: "gpt-4o" })).toBe(true);
+        expect(isAgentModelOption({ id: "", contextWindow: 1000 })).toBe(false);
+        expect(isAgentModelOption({ id: "bad-window", contextWindow: 0 })).toBe(false);
+        expect(isAgentModelOption({ id: "bad-float", contextWindow: 100.5 })).toBe(false);
+
+        const validCatalog = {
+            providerId: "anthropic",
+            name: "Anthropic",
+            configured: true,
+            models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 }],
+        };
+        expect(isAgentModelProviderCatalog(validCatalog)).toBe(true);
+        expect(isAgentModelsResult({ providers: [validCatalog] })).toBe(true);
+        for (const forbidden of [
+            { authTypes: ["api_key"] },
+            { activeType: "api_key" },
+            { source: "stored" },
+            { expiresAt: 12345 },
+            { apiKey: "sk-secret" },
+            { token: "tok-secret" },
+            { key: "k-secret" },
+            { secret: "s" },
+            { credentials: {} },
+            { env: { KEY: "v" } },
+        ]) {
+            expect(isAgentModelProviderCatalog({ ...validCatalog, ...forbidden }), JSON.stringify(forbidden)).toBe(false);
+        }
+
+        // AgentContextUsage & AgentInfo live metadata
+        expect(isAgentContextUsage({ tokens: 0, contextWindow: 200_000, percent: 0 })).toBe(true);
+        expect(isAgentContextUsage({ tokens: 84_000, contextWindow: 200_000, percent: 42 })).toBe(true);
+        expect(isAgentContextUsage({ tokens: -1, contextWindow: 200_000, percent: 0 })).toBe(false);
+        expect(isAgentContextUsage({ tokens: 10, contextWindow: 0, percent: 0 })).toBe(false);
+        expect(isAgentContextUsage({ tokens: 10, contextWindow: 100, percent: 101 })).toBe(false);
+
+        const baseAgent = {
+            agentId: "a1",
+            sessionId: "sess-1",
+            rootSessionId: "sess-1",
+            cwd: "/work/repo",
+            runState: "idle",
+            archived: false,
+            pinned: false,
+            generation: 1,
+            leafId: "e1",
+            pendingRequests: [],
+        };
+        expect(isAgentInfo(baseAgent)).toBe(true);
+        expect(isAgentInfo({ ...baseAgent, contextUsage: { tokens: 12_000, contextWindow: 200_000, percent: 6 }, sessionModes: ["selfdrive", "swarm"] })).toBe(true);
+        expect(isAgentInfo({ ...baseAgent, sessionModes: [] })).toBe(true);
+        expect(isAgentInfo({ ...baseAgent, contextUsage: { tokens: 12_000, contextWindow: 200_000, percent: 105 } })).toBe(false);
+        expect(isAgentInfo({ ...baseAgent, sessionModes: [""] })).toBe(false);
+        expect(isAgentInfo({ ...baseAgent, sessionModes: ["bad\nmode"] })).toBe(false);
+        expect(parseNodeMessage({
+            type: "agent.status",
+            agent: { ...baseAgent, contextUsage: { tokens: 50_000, contextWindow: 200_000, percent: 25 }, sessionModes: ["swarm"] },
+        }).ok).toBe(true);
+
+        // AgentSlashCommand & agent.attach availableCommands
+        expect(isAgentSlashCommand({ name: "compact", description: "Compact context", source: "builtin" })).toBe(true);
+        expect(isAgentSlashCommand({ name: "selfdrive", source: "extension" })).toBe(true);
+        expect(isAgentSlashCommand({ name: "skill:find-skills", description: "Discover skills", source: "skill" })).toBe(true);
+        expect(isAgentSlashCommand({ name: "review", source: "prompt" })).toBe(true);
+        expect(isAgentSlashCommand({ name: "/compact", source: "builtin" })).toBe(false);
+        expect(isAgentSlashCommand({ name: "bad name", source: "extension" })).toBe(false);
+        expect(isAgentSlashCommand({ name: "compact", source: "unknown" })).toBe(false);
+
+        const attachResult = {
+            generation: 1,
+            sessionId: "sess-1",
+            leafId: "e1",
+            entries: [{ id: "e1", type: "message", parentId: null }],
+            hasMoreBefore: false,
+            resync: false,
+            runState: "idle",
+            pendingRequests: [],
+            agent: baseAgent,
+            availableCommands: [
+                { name: "compact", description: "Manually compact the session context", source: "builtin" },
+                { name: "selfdrive", description: "Self-driving mode", source: "extension" },
+            ],
+        };
+        expect(isAgentAttachResult(attachResult)).toBe(true);
+        expect(isAgentAttachResult({ ...attachResult, availableCommands: [{ name: "/leading-slash" }] })).toBe(false);
+        expect(isAgentAttachResult({
+            ...attachResult,
+            availableCommands: Array.from({ length: LIMITS.maxAvailableCommands + 1 }, (_, i) => ({ name: `cmd-${i}` })),
+        })).toBe(false);
     });
 });

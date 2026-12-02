@@ -9,7 +9,7 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { utf8Length, type NodeEvent } from "@pika/protocol/protocol";
+import { isAgentModelProviderCatalog, isAgentModelsResult, utf8Length, type NodeEvent } from "@pika/protocol/protocol";
 import type { CatalogAgentRecord } from "../src/agent.ts";
 import { DreamScheduler } from "../src/dream.ts";
 import { ModelsManager, type ModelsPeer, type ModelsRuntimeLike } from "../src/models.ts";
@@ -278,6 +278,83 @@ describe("ModelsManager", () => {
 		// `models.status` never reads or leaks secrets back out
 		const status = await models.status();
 		expect(JSON.stringify(status)).not.toContain("magpie-secret-fresh");
+		await models.dispose();
+	});
+
+	it("returns contextWindow in status() and a sorted, credential-free read-only catalog() for agent.models", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		const fakeRuntime: ModelsRuntimeLike = {
+			getProviders: () => [
+				{
+					id: "xai",
+					name: "xAI",
+					auth: { apiKey: {} },
+					getModels: () => [{ id: "grok-3", name: "Grok 3", reasoning: true, contextWindow: 131_072 }],
+				},
+				{
+					id: "openai",
+					name: "OpenAI",
+					auth: { apiKey: {}, oauth: {} },
+					getModels: () => [
+						{ id: "gpt-4.1", name: "GPT-4.1", reasoning: false, contextWindow: 1_047_576 },
+						{ id: "bad-zero-ctx", name: "Zero Ctx", contextWindow: 0 },
+					],
+				},
+				{
+					id: "anthropic",
+					name: "Anthropic",
+					auth: { apiKey: {}, oauth: {} },
+					getModels: () => [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 }],
+				},
+				{
+					id: "google",
+					name: "Google",
+					auth: { apiKey: {} },
+					getModels: () => [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", reasoning: true, contextWindow: 1_000_000 }],
+				},
+			],
+			listCredentials: async () => [
+				{ providerId: "openai", type: "oauth" },
+				{ providerId: "anthropic", type: "api_key" },
+			],
+			login: async () => ({ type: "api_key", key: "unused" }),
+			logout: vi.fn(async () => {}),
+		};
+
+		const models = new ModelsManager({ paths: home, runtimeFactory: async () => fakeRuntime });
+		models.syncMagpie({ apiKey: "secret-should-never-appear-in-catalog" });
+
+		// status() includes contextWindow when > 0 and omits <= 0
+		const status = await models.status();
+		const openaiStatus = status.providers.find((p) => p.providerId === "openai");
+		expect(openaiStatus?.models).toEqual([
+			{ id: "gpt-4.1", name: "GPT-4.1", reasoning: false, contextWindow: 1_047_576 },
+			{ id: "bad-zero-ctx", name: "Zero Ctx" },
+		]);
+
+		// catalog() sorts configured providers first (alphabetical within each group) and exposes NO auth metadata or secrets
+		const catalog = await models.catalog();
+		expect(isAgentModelsResult(catalog)).toBe(true);
+		expect(catalog.providers.map((p) => [p.providerId, p.configured])).toEqual([
+			["anthropic", true],
+			["openai", true],
+			["google", false],
+			["xai", false],
+		]);
+		for (const provider of catalog.providers) {
+			expect(isAgentModelProviderCatalog(provider)).toBe(true);
+			expect(Object.keys(provider).sort()).toEqual(["configured", "models", "name", "providerId"]);
+		}
+		expect(catalog.providers[0]?.models).toEqual([
+			{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 },
+		]);
+		expect(JSON.stringify(catalog)).not.toContain("secret-should-never-appear-in-catalog");
+		expect(JSON.stringify(catalog)).not.toContain("authTypes");
+		expect(JSON.stringify(catalog)).not.toContain("activeType");
+
 		await models.dispose();
 	});
 });

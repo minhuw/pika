@@ -25,10 +25,12 @@ import {
 	type AgentAttachEntry,
 	type AgentCommand,
 	type AgentCommandResponse,
+	type AgentContextUsage,
 	type AgentEventPayload,
 	type AgentInfo,
 	type AgentRunState,
 	type AgentSignal,
+	type AgentSlashCommand,
 	type AgentUIResponse,
 	type Checkout,
 	type NodeEvent,
@@ -168,6 +170,9 @@ interface ManagedSession {
 	attachments: Set<AgentPeer>;
 	eventSeq: number;
 	exited?: { code: number | null; signal: string | null };
+	contextUsage?: AgentContextUsage;
+	sessionModes?: string[];
+	availableCommands?: AgentSlashCommand[];
 	worker?: LiveWorker;
 	hydrating?: Promise<void>;
 	servicePids: Set<number>;
@@ -512,6 +517,8 @@ export class AgentManager {
 			...(r.sessionFile ? { sessionFile: r.sessionFile } : {}),
 			...(session.exited ? { exited: session.exited } : {}),
 			...(session.placed ? { checkoutId: session.placed.checkoutId, worktreePath: session.placed.worktreePath } : {}),
+			...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
+			...(session.sessionModes !== undefined ? { sessionModes: session.sessionModes } : {}),
 		};
 	}
 
@@ -794,6 +801,9 @@ export class AgentManager {
 				if (msg.provider) session.record.provider = msg.provider;
 				if (msg.model) session.record.model = msg.model;
 				if (msg.thinking) session.record.thinking = msg.thinking;
+				if (msg.contextUsage !== undefined) session.contextUsage = msg.contextUsage ?? undefined;
+				if (msg.sessionModes !== undefined) session.sessionModes = msg.sessionModes;
+				if (msg.availableCommands !== undefined) session.availableCommands = msg.availableCommands;
 				session.record.runState = "idle";
 				session.record.updatedAt = Date.now();
 				this.#bySessionId.set(session.record.sessionId, session);
@@ -835,9 +845,17 @@ export class AgentManager {
 				const next = msg.runState as AgentRunState;
 				session.record.runState = next;
 				session.record.leafId = msg.leafId;
+				if (msg.sessionId) {
+					session.record.sessionId = msg.sessionId;
+					this.#bySessionId.set(msg.sessionId, session);
+				}
+				if (msg.sessionFile) session.record.sessionFile = msg.sessionFile;
 				if (msg.provider) session.record.provider = msg.provider;
 				if (msg.model) session.record.model = msg.model;
 				if (msg.thinking) session.record.thinking = msg.thinking;
+				if (msg.contextUsage !== undefined) session.contextUsage = msg.contextUsage ?? undefined;
+				if (msg.sessionModes !== undefined) session.sessionModes = msg.sessionModes;
+				if (msg.availableCommands !== undefined) session.availableCommands = msg.availableCommands;
 				session.record.updatedAt = Date.now();
 				if (next === "idle") {
 					worker.lastIdleAt = Date.now();
@@ -976,6 +994,7 @@ export class AgentManager {
 			session.record.runState = "hibernated";
 			session.record.updatedAt = Date.now();
 			session.pendingRequests.clear();
+			if (session.sessionModes && session.sessionModes.length > 0) session.sessionModes = [];
 			this.#saveCatalog();
 			this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
 			this.#options.onChanged?.();
@@ -989,6 +1008,7 @@ export class AgentManager {
 			session.record.runState === "waiting_input" ||
 			session.record.runState === "waiting_approval";
 		session.pendingRequests.clear();
+		if (session.sessionModes && session.sessionModes.length > 0) session.sessionModes = [];
 		session.exited = { code, signal: signal ?? null };
 		session.record.runState = "interrupted";
 		session.record.generation += 1;
@@ -1124,6 +1144,7 @@ export class AgentManager {
 		runState: AgentRunState;
 		pendingRequests: PendingAgentUIRequest[];
 		agent: AgentInfo;
+		availableCommands?: AgentSlashCommand[];
 	} {
 		const session = this.#requireAgent(params.agentId);
 		const limit = Math.min(Math.max(1, params.limit ?? 200), LIMITS.maxAgentPageLimit);
@@ -1165,6 +1186,7 @@ export class AgentManager {
 			runState: session.record.runState,
 			pendingRequests: [...session.pendingRequests.values()],
 			agent: this.#info(session),
+			...(session.availableCommands ? { availableCommands: session.availableCommands } : {}),
 		};
 	}
 
