@@ -4,7 +4,8 @@
 name = ${jsonencode(worker_name)}
 main = "build/worker/shim.mjs"
 compatibility_date = ${jsonencode(compatibility_date)}
-workers_dev = ${workers_dev}
+workers_dev = ${workers_dev}%{ if enable_tail_worker }
+tail_consumers = [{ service = ${jsonencode(tail_worker_name)} }]%{ endif }
 
 [build]
 command = "worker-build --release"
@@ -38,9 +39,7 @@ max_retries = ${queue_max_retries}
 dead_letter_queue = ${jsonencode(dlq_name)}
 
 [limits]
-cpu_ms = ${worker_cpu_ms}%{ if enable_tail_worker }
-
-tail_consumers = [{ service = ${jsonencode(tail_worker_name)} }]%{ endif }
+cpu_ms = ${worker_cpu_ms}
 
 [vars]
 PIKA_BASE_PATH = ${jsonencode(pika_base_path)}

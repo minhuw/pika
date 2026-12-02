@@ -98,6 +98,7 @@ pub enum SessionTransport {
 	Udp(UdpSocket),
 	InMemory {
 		local_addr: SocketAddr,
+		peer_addr: SocketAddr,
 		tx: mpsc::UnboundedSender<(SocketAddr, SocketAddr, Vec<u8>)>,
 		rx: mpsc::UnboundedReceiver<(SocketAddr, SocketAddr, Vec<u8>)>,
 	},
@@ -116,10 +117,22 @@ impl SessionTransport {
 	pub async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> std::io::Result<usize> {
 		match self {
 			Self::Udp(sock) => sock.send_to(buf, dst).await,
-			Self::InMemory { local_addr, tx, .. } => tx
-				.send((*local_addr, dst, buf.to_vec()))
-				.map(|()| buf.len())
-				.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "in-memory peer closed")),
+			Self::InMemory {
+				local_addr,
+				peer_addr,
+				tx,
+				..
+			} => {
+				if dst != *peer_addr {
+					return Err(std::io::Error::new(
+						std::io::ErrorKind::AddrNotAvailable,
+						"unreachable candidate address in in-memory transport",
+					));
+				}
+				tx.send((*local_addr, dst, buf.to_vec()))
+					.map(|()| buf.len())
+					.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "in-memory peer closed"))
+			}
 		}
 	}
 
@@ -148,11 +161,13 @@ pub fn in_memory_transport_pair(addr_a: SocketAddr, addr_b: SocketAddr) -> (Sess
 	(
 		SessionTransport::InMemory {
 			local_addr: addr_a,
+			peer_addr: addr_b,
 			tx: a_to_b_tx,
 			rx: b_to_a_rx,
 		},
 		SessionTransport::InMemory {
 			local_addr: addr_b,
+			peer_addr: addr_a,
 			tx: b_to_a_tx,
 			rx: a_to_b_rx,
 		},
@@ -273,6 +288,7 @@ pub async fn spawn_session_with_transport(
 			pending_offer,
 			channel_by_label,
 			label_by_channel,
+			remote_candidates: HashMap::new(),
 			stuck_keys: StuckKeyTracker::new(cfg.input_stall_timeout),
 			accounting,
 			desktop_policy: cfg.desktop,
@@ -321,6 +337,7 @@ pub async fn spawn_session_with_transport(
 					match recv {
 						Ok((n, source)) => {
 							let rx_now = Instant::now();
+							state.update_active_candidate_for_peer(source);
 							state.accounting.record_bytes(n as u64, rx_now);
 							if let Ok(contents) = (&recv_buf[..n]).try_into() {
 								let input = Input::Receive(
@@ -390,6 +407,7 @@ struct SessionTaskState {
 	pending_offer: Option<SdpPendingOffer>,
 	channel_by_label: HashMap<String, ChannelId>,
 	label_by_channel: HashMap<ChannelId, String>,
+	remote_candidates: HashMap<SocketAddr, CandidateKind>,
 	stuck_keys: StuckKeyTracker,
 	accounting: SessionAccounting,
 	desktop_policy: DesktopPolicy,
@@ -440,6 +458,34 @@ impl SessionTaskState {
 			&& self.lease_active
 	}
 
+	fn record_remote_candidates_from_sdp(&mut self, sdp: &str) {
+		for raw_line in sdp.split(['\r', '\n']) {
+			let line = raw_line.trim();
+			let Some(cand_str) = line.strip_prefix("a=") else {
+				continue;
+			};
+			if !cand_str.starts_with("candidate:") {
+				continue;
+			}
+			if let Ok(cand) = Candidate::from_sdp_string(cand_str) {
+				let kind = classify_candidate(cand.addr().ip(), &cand.kind().to_string());
+				self.remote_candidates.insert(cand.addr(), kind);
+			}
+		}
+	}
+
+	fn candidate_kind_for_peer(&self, peer: SocketAddr) -> CandidateKind {
+		self.remote_candidates
+			.get(&peer)
+			.copied()
+			.unwrap_or_else(|| classify_candidate(peer.ip(), "host"))
+	}
+
+	fn update_active_candidate_for_peer(&mut self, peer: SocketAddr) {
+		let kind = self.candidate_kind_for_peer(peer);
+		self.accounting.active_candidate = Some(kind);
+	}
+
 	async fn handle_command(&mut self, cmd: SessionInput, now: Instant) -> Option<String> {
 		self.accounting.touch(now);
 		match cmd {
@@ -448,6 +494,7 @@ impl SessionTaskState {
 					self.emit_pin_error(err);
 					return None;
 				}
+				self.record_remote_candidates_from_sdp(&sdp);
 				let offer = match SdpOffer::from_sdp_string(&sdp) {
 					Ok(o) => o,
 					Err(e) => {
@@ -478,6 +525,7 @@ impl SessionTaskState {
 					self.emit_pin_error(err);
 					return None;
 				}
+				self.record_remote_candidates_from_sdp(&sdp);
 				let Some(pending) = self.pending_offer.take() else {
 					self.emit_error("unexpected_answer", "received rtc.answer with no pending local offer");
 					return None;
@@ -504,9 +552,7 @@ impl SessionTaskState {
 				match Candidate::from_sdp_string(&candidate) {
 					Ok(cand) => {
 						let kind = classify_candidate(cand.addr().ip(), &cand.kind().to_string());
-						if kind == CandidateKind::Relay {
-							self.accounting.active_candidate = Some(CandidateKind::Relay);
-						}
+						self.remote_candidates.insert(cand.addr(), kind);
 						self.rtc.add_remote_candidate(cand);
 					}
 					Err(e) => {
@@ -600,10 +646,11 @@ impl SessionTaskState {
 				Ok(Output::Timeout(next)) => return next,
 				Ok(Output::Transmit(tx)) => {
 					let len = tx.contents.len();
-					if self.accounting.allow_outbound(len, now)
+					let kind = self.candidate_kind_for_peer(tx.destination);
+					if self.accounting.allow_outbound_for_kind(kind, len, now)
 						&& self.socket.send_to(&tx.contents, tx.destination).await.is_ok()
 					{
-						self.accounting.record_bytes(len as u64, now);
+						self.accounting.record_bytes_for_kind(kind, len as u64, now);
 					}
 				}
 				Ok(Output::Event(ev)) => self.handle_rtc_event(ev, now),

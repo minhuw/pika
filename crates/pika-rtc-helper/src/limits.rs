@@ -229,7 +229,12 @@ impl SessionAccounting {
 	}
 
 	pub fn allow_outbound(&mut self, bytes: usize, now: Instant) -> bool {
-		if self.is_relayed() {
+		let kind = self.active_candidate.unwrap_or(CandidateKind::Host);
+		self.allow_outbound_for_kind(kind, bytes, now)
+	}
+
+	pub fn allow_outbound_for_kind(&mut self, kind: CandidateKind, bytes: usize, now: Instant) -> bool {
+		if kind == CandidateKind::Relay {
 			self.relay_limiter.try_consume(bytes, now)
 		} else {
 			true
@@ -237,8 +242,13 @@ impl SessionAccounting {
 	}
 
 	pub fn record_bytes(&mut self, bytes: u64, now: Instant) {
+		let kind = self.active_candidate.unwrap_or(CandidateKind::Host);
+		self.record_bytes_for_kind(kind, bytes, now);
+	}
+
+	pub fn record_bytes_for_kind(&mut self, kind: CandidateKind, bytes: u64, now: Instant) {
 		self.last_activity = now;
-		if self.is_relayed() {
+		if kind == CandidateKind::Relay {
 			self.rtc_turn_bytes = self.rtc_turn_bytes.saturating_add(bytes);
 		} else {
 			self.rtc_p2p_bytes = self.rtc_p2p_bytes.saturating_add(bytes);

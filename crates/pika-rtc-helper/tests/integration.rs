@@ -114,9 +114,19 @@ fn dtls_single_fingerprint_pinning_rejects_missing_mixed_and_mismatched() {
 		})
 	);
 
-	// Malformed expected fingerprint rejected.
+	// Bare 64-hex dtlsSha256 (matching packages/protocol interop) normalizes to colon-separated uppercase.
+	let bare_fp_a = FP_A.replace(':', "").to_lowercase();
+	assert_eq!(bare_fp_a.len(), 64);
+	assert_eq!(normalize_sha256_fingerprint(&bare_fp_a).unwrap(), FP_A);
+	assert_eq!(verify_sdp_single_fingerprint(&valid_sdp, &bare_fp_a).unwrap(), FP_A);
+
+	// Malformed expected fingerprint rejected (too short / wrong hex length).
 	assert!(matches!(
 		normalize_sha256_fingerprint("AA:BB:CC"),
+		Err(DtlsPinError::MalformedFingerprint(_))
+	));
+	assert!(matches!(
+		normalize_sha256_fingerprint(&bare_fp_a[..63]),
 		Err(DtlsPinError::MalformedFingerprint(_))
 	));
 }
@@ -646,13 +656,24 @@ async fn live_session_rejects_bad_dtls_pin_and_enforces_stuck_key_release_and_me
 	}
 	assert!(saw_pin_error);
 
-	// 2. Send genuine offer -> exchange answer -> verify pika-term/1 & desktop-input/1 + stuck-key release on stall AND revoke.
+	// 2. Send genuine offer (using bare 64-hex dtlsSha256 interop form) AND trickle a remote TURN relay
+	//    candidate alongside the direct host pair -> verify direct P2P packets stay in rtc_p2p_bytes
+	//    with rtc_turn_bytes == 0, while pika-term/1 & desktop-input/1 + stuck-key release work.
+	let bare_offer_fp = offer_fp.replace(':', "").to_lowercase();
 	answerer
 		.handle
 		.tx
 		.send(SessionInput::Offer {
 			sdp: offer_sdp,
-			dtls_sha256: offer_fp,
+			dtls_sha256: bare_offer_fp,
+		})
+		.unwrap();
+	// Trickle an unreachable remote TURN relay candidate; must NOT misclassify direct P2P traffic as TURN.
+	answerer
+		.handle
+		.tx
+		.send(SessionInput::Ice {
+			candidate: "candidate:99 1 udp 16777215 203.0.113.99 5349 typ relay raddr 127.0.0.1 rport 51001".to_string(),
 		})
 		.unwrap();
 
@@ -803,6 +824,32 @@ async fn live_session_rejects_bad_dtls_pin_and_enforces_stuck_key_release_and_me
 	assert!(saw_term_data);
 	assert!(saw_stall_release);
 	assert!(saw_revoke_release);
+
+	// Verify mixed host + relay trickle kept direct traffic classified as Host (P2P), with 0 TURN bytes.
+	answerer.handle.tx.send(SessionInput::StatsQuery).unwrap();
+	let mut verified_p2p_stats = false;
+	let stats_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+	while !verified_p2p_stats {
+		let ev = tokio::time::timeout_at(stats_deadline, ev_rx.recv())
+			.await
+			.expect("stats query timeout")
+			.unwrap();
+		if let HelperEvent::RtcState {
+			rtc_id,
+			candidate_type,
+			rtc_p2p_bytes,
+			rtc_turn_bytes,
+			..
+		} = ev
+			&& rtc_id == "rtc-answerer"
+		{
+			assert_eq!(candidate_type, Some(CandidateKind::Host));
+			assert!(rtc_p2p_bytes > 0, "expected direct P2P bytes > 0");
+			assert_eq!(rtc_turn_bytes, 0, "trickled relay candidate must not count direct P2P traffic as TURN");
+			verified_p2p_stats = true;
+		}
+	}
+	assert!(verified_p2p_stats);
 
 	let events = injected.lock().unwrap().clone();
 	assert!(

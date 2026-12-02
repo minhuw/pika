@@ -16,14 +16,26 @@ pub enum DtlsPinError {
 	CertGeneration(String),
 }
 
-/// Normalize and validate a colon-separated 32-byte SHA-256 DTLS fingerprint
-/// (uppercase `AA:BB:...:FF`).
+/// Normalize and validate a 32-byte SHA-256 DTLS fingerprint in either
+/// colon-separated format (`AA:BB:...:FF`) or bare 64-hex format (`aabb...ff`),
+/// returning canonical uppercase colon-separated `AA:BB:...:FF`.
 pub fn normalize_sha256_fingerprint(raw: &str) -> Result<String, DtlsPinError> {
 	let trimmed = raw.trim();
+	if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+		let mut out = String::with_capacity(95);
+		for i in 0..32 {
+			if i > 0 {
+				out.push(':');
+			}
+			let start = i * 2;
+			out.push_str(&trimmed[start..start + 2].to_ascii_uppercase());
+		}
+		return Ok(out);
+	}
 	let parts: Vec<&str> = trimmed.split(':').collect();
 	if parts.len() != 32 {
 		return Err(DtlsPinError::MalformedFingerprint(format!(
-			"expected 32 colon-separated octets, found {}",
+			"expected 32 colon-separated octets or 64 hex chars, found {} part(s)",
 			parts.len()
 		)));
 	}
