@@ -224,3 +224,51 @@ export class Terminal {
         this.#log.remove();
     }
 }
+
+/**
+ * Single-writer `(writerEpoch, inSeq)` at-most-once input deduplicator across `pika-term/1` <-> Plane 1 failover
+ * (RFC-005 §3.5.2). Assigns a monotonic `writerEpoch` per `(clientKey, terminalId)` transport attach and tracks
+ * the highest applied `inSeq` per epoch so unacknowledged keystrokes replayed across transport switchover are
+ * written to the PTY at most once while every duplicate still receives `term.input_ack`.
+ */
+export class TerminalInputDeduper {
+    #nextEpoch = new Map<string, number>();
+    #appliedByEpoch = new Map<string, Map<number, number>>();
+
+    /** Issues the next monotonic `writerEpoch` for a `(clientKey, terminalId)` attachment. */
+    assignEpoch(clientKey: string): number {
+        const epoch = (this.#nextEpoch.get(clientKey) ?? 0) + 1;
+        this.#nextEpoch.set(clientKey, epoch);
+        let epochs = this.#appliedByEpoch.get(clientKey);
+        if (!epochs) {
+            epochs = new Map();
+            this.#appliedByEpoch.set(clientKey, epochs);
+        }
+        // Keep the latest 4 epochs so in-flight replays from an immediately prior transport still deduplicate cleanly.
+        while (epochs.size >= 4) {
+            const oldest = epochs.keys().next().value;
+            if (oldest === undefined) break;
+            epochs.delete(oldest);
+        }
+        epochs.set(epoch, 0);
+        return epoch;
+    }
+
+    /**
+     * Checks whether `(writerEpoch, inSeq)` should be applied to the PTY.
+     * Returns `{ apply: true, upToInSeq }` on first delivery, or `{ apply: false, upToInSeq }` for a duplicate.
+     */
+    accept(clientKey: string, writerEpoch: number, inSeq: number): { apply: boolean; upToInSeq: number } {
+        let epochs = this.#appliedByEpoch.get(clientKey);
+        if (!epochs) {
+            epochs = new Map();
+            this.#appliedByEpoch.set(clientKey, epochs);
+        }
+        const prev = epochs.get(writerEpoch) ?? 0;
+        if (inSeq <= prev) {
+            return { apply: false, upToInSeq: prev };
+        }
+        epochs.set(writerEpoch, inSeq);
+        return { apply: true, upToInSeq: inSeq };
+    }
+}

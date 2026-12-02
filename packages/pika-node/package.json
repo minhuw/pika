@@ -13,6 +13,9 @@
 		"typecheck": "tsc -p tsconfig.json"
 	},
 	"dependencies": {
+		"@earendil-works/pi-ai": "catalog:",
+		"@earendil-works/pi-coding-agent": "catalog:",
+		"@pika/agent-modules": "workspace:*",
 		"@pika/protocol": "workspace:*",
 		"@xterm/addon-serialize": "0.14.0",
 		"@xterm/addon-unicode-graphemes": "catalog:",

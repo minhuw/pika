@@ -296,9 +296,6 @@ importers:
       '@earendil-works/pi-coding-agent':
         specifier: 'catalog:'
         version: 1.7.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)
-      '@earendil-works/pi-tui':
-        specifier: 'catalog:'
-        version: 1.7.0
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.4
@@ -320,6 +317,15 @@ importers:
 
   packages/pika-node:
     dependencies:
+      '@earendil-works/pi-ai':
+        specifier: 'catalog:'
+        version: 1.7.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.7)
+      '@earendil-works/pi-coding-agent':
+        specifier: 'catalog:'
+        version: 1.7.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)
+      '@pika/agent-modules':
+        specifier: workspace:*
+        version: link:../agent-modules
       '@pika/protocol':
         specifier: workspace:*
         version: link:../protocol

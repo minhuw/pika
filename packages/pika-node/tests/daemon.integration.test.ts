@@ -9,10 +9,11 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { encodeLine, LineDecoder, PROTOCOL_VERSION, type Checkout, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
-import { BIN, cli, Inbox, outputAfter, ROOT, Screen, settle, socketClient, tempHome, until } from "./support.ts";
+import { BIN, cli, Inbox, outputAfter, ROOT, Screen, settle, socketClient, tempHome, tempWorkspace, until } from "./support.ts";
 
 const home = tempHome();
-const project = join(home.home, "project");
+const workspace = tempWorkspace();
+const project = join(workspace.dir, "project");
 const fixture = (name: string) => join(ROOT, "tests", "fixtures", name);
 const node = process.execPath;
 
@@ -25,7 +26,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-    try { cli(home, ["stop"]); } finally { home.cleanup(); }
+    try { cli(home, ["stop"]); } finally { home.cleanup(); workspace.cleanup(); }
 });
 
 type Created = { terminal: TerminalInfo };
@@ -312,7 +313,7 @@ describe("pika-node daemon over the unix socket", () => {
         await b.inbox.waitFor(m => m.type === "pane.status" && m.terminalId === id && m.status === null);
 
         // Checkout edits persist in config.json, and every client gets the new list (NODE.md "Checkouts").
-        const extra = join(home.home, "extra");
+        const extra = join(workspace.dir, "extra");
         mkdirSync(extra, { recursive: true });
         const added = (await a.request<{ checkout: Checkout }>("checkout.add", { path: extra })).checkout;
         expect(added).toMatchObject({ kind: "folder", path: realpathSync(extra), project: "extra", name: "extra", source: "configured", settings: {}, worktrees: [] });
@@ -325,7 +326,7 @@ describe("pika-node daemon over the unix socket", () => {
         await a.request("checkout.hide", { checkoutId: added.id });
         expect((await listed()).some(c => c.id === added.id)).toBe(false);
         expect((await a.request<{ checkout: Checkout }>("checkout.unhide", { checkoutId: added.id })).checkout.id).toBe(added.id);
-        expect(await a.requestError("checkout.add", { path: join(home.home, "missing") })).toMatchObject({ code: "not_found" });
+        expect(await a.requestError("checkout.add", { path: join(workspace.dir, "missing") })).toMatchObject({ code: "not_found" });
         expect(await a.requestError("worktree.remove", { checkoutId: added.id, path: extra })).toMatchObject({ code: "not_found" });
 
         await a.request("term.kill", { terminalId: id, signal: "SIGKILL" });

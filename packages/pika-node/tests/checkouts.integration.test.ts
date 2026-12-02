@@ -7,10 +7,11 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkoutId } from "../src/checkouts.ts";
 import type { Checkout, TerminalInfo, Worktree } from "@pika/protocol/protocol";
-import { cli, git, settle, socketClient, tempHome } from "./support.ts";
+import { cli, git, settle, socketClient, tempHome, tempWorkspace } from "./support.ts";
 
 const home = tempHome();
-const base = home.home;
+const workspace = tempWorkspace();
+const base = workspace.dir;
 const root = join(base, "root");
 let repo: string;
 let id: string;
@@ -29,7 +30,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-    try { cli(home, ["stop"]); } finally { home.cleanup(); }
+    try { cli(home, ["stop"]); } finally { home.cleanup(); workspace.cleanup(); }
 });
 
 type Listed = { checkouts: Checkout[]; truncated: boolean };

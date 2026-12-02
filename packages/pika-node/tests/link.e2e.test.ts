@@ -16,7 +16,7 @@ import {
 } from "@pika/protocol/protocol";
 import { runDaemon, type Running } from "../src/run.ts";
 import { allowPending, loadIdentity, readPending, removeClient } from "../src/store.ts";
-import { Inbox, innerClient, outputAfter, ROOT, settle, tempHome, until, type InnerClient } from "./support.ts";
+import { Inbox, innerClient, outputAfter, ROOT, settle, tempHome, tempWorkspace, until, type InnerClient } from "./support.ts";
 
 const CREDENTIAL = `pkn_${randomBytes(32).toString("base64url")}`;
 const NODE_ID = "11111111-2222-3333-4444-555555555555";
@@ -25,7 +25,9 @@ const NODE_ID = "11111111-2222-3333-4444-555555555555";
 class FakeServer {
     wss: WebSocketServer;
     node: WebSocket | undefined;
+    connectUrl: string | undefined;
     hello: Record<string, unknown> | undefined;
+    clientPings = 0;
     rejected = 0;
     #channels = new Map<string, (frame: Record<string, unknown>) => void>();
     #helloWaiters: (() => void)[] = [];
@@ -40,15 +42,22 @@ class FakeServer {
                 done(false, 401, "unauthorized");
             },
         });
-        this.wss.on("connection", ws => {
+        this.wss.on("connection", (ws, req) => {
             this.node = ws;
+            this.connectUrl = req.url;
             ws.on("message", data => {
-                const parsed = parseNodeToServer(JSON.parse(data.toString()));
+                const rawText = data.toString();
+                if (rawText === '{"type":"ping"}') {
+                    this.clientPings++;
+                    ws.send('{"type":"pong"}');
+                    return;
+                }
+                const parsed = parseNodeToServer(JSON.parse(rawText));
                 if (!parsed.ok) throw new Error(`node sent a bad frame: ${data}`);
                 const frame = parsed.message;
                 if (frame.type === "hello") {
                     this.hello = frame as unknown as Record<string, unknown>;
-                    ws.send(JSON.stringify({ type: "welcome", node: NODE_ID, nodeName: "test-node", serverVersion: "test", limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 64 } }));
+                    ws.send(JSON.stringify({ type: "welcome", node: NODE_ID, nodeName: "test-node", serverVersion: "test", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 64 } }));
                     for (const waiter of this.#helloWaiters.splice(0)) waiter();
                 } else if (frame.type === "frame" || frame.type === "close") {
                     this.#channels.get(frame.channel)?.(frame as unknown as Record<string, unknown>);
@@ -137,6 +146,7 @@ function browserChannel(server: FakeServer, identity: Identity, pinned?: string)
 }
 
 const home = tempHome();
+const workspace = tempWorkspace();
 const server = new FakeServer();
 let running: Running;
 
@@ -144,10 +154,15 @@ beforeAll(async () => {
     writeFileSync(home.config, JSON.stringify({
         version: 1,
         server: { url: server.url, credential: CREDENTIAL },
-        roots: [home.home],
-        piPath: join(ROOT, "tests", "fixtures", "fake-pi-rpc.mjs"),
+        roots: [workspace.dir],
     }));
-    running = (await runDaemon(home))!;
+    running = (await runDaemon(home, {
+        daemonOptions: {
+            agentOptions: {
+                workerPath: join(ROOT, "tests", "fixtures", "mock-agent-host.mjs"),
+            },
+        },
+    }))!;
     await server.online();
 });
 
@@ -155,10 +170,12 @@ afterAll(async () => {
     await running?.stop("test done");
     await server.close();
     home.cleanup();
+    workspace.cleanup();
 });
 
 describe("node link through a forwarding server", () => {
-    it("says hello with its key and answers pings", async () => {
+    it("connects with ?v=2, says hello with its key, and answers pings", async () => {
+        expect(server.connectUrl).toBe("/api/node/v1/connect?v=2");
         expect(server.hello).toMatchObject({ type: "hello", version: "0.1.0", protocolVersions: [1] });
         const identity = await loadIdentity(home, false);
         expect(server.hello!.publicKey).toBe(toBase64Url(identity.spki));
@@ -246,23 +263,24 @@ describe("node link through a forwarding server", () => {
         const probe = browserChannel(server, browser);
         const nodeFingerprint = await probe.nodeFingerprint;
         await probe.closed;
-        allowPending(home, browser.fingerprint);
+        allowPending(home, browser.fingerprint, Date.now(), { role: "admin" });
 
         const ch = browserChannel(server, browser, nodeFingerprint);
         const welcome = await ch.client.inbox.waitFor(m => m.type === "welcome");
         expect(welcome.capabilities).toContain("agent");
+        expect(welcome.role).toBe("admin");
 
-        const { agent } = await ch.client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: home.home, name: "E2E Agent" });
+        const { agent } = await ch.client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: workspace.dir, name: "E2E Agent" });
         await ch.client.request("agent.attach", { agentId: agent.agentId });
         await ch.client.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "TRIGGER_CONFIRM e2e-req" } });
         await ch.client.inbox.waitFor(
-            m => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agent.agentId && (m.agent as AgentInfo).status === "waiting_approval",
+            m => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agent.agentId && (m.agent as AgentInfo).runState === "waiting_approval",
         );
         await ch.client.request("agent.respond", { agentId: agent.agentId, requestId: "e2e-req", response: { confirmed: true } });
         await ch.client.inbox.waitFor(
-            m => m.type === "agent.event" && m.agentId === agent.agentId && (m.event as Record<string, unknown>).type === "agent_settled",
+            m => m.type === "agent.event" && m.agentId === agent.agentId && (m.event as Record<string, unknown>).type === "turn_end",
         );
-        await ch.client.request("agent.stop", { agentId: agent.agentId });
+        await ch.client.request("agent.delete", { sessionId: agent.sessionId });
         await ch.client.inbox.waitFor(m => m.type === "agent.removed" && m.agentId === agent.agentId);
         removeClient(home, browser.fingerprint);
     }, 30_000);

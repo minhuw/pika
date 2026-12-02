@@ -9,6 +9,7 @@ import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { execGit } from "./checkouts.ts";
 import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
+import { assertAllowedNodePath, type PathPolicyOptions } from "./store.ts";
 import {
     fromBase64Url, LIMITS, timing, toBase64Url, utf8Length,
     type DirEntry, type Encoding, type Expected, type GitStatus, type GitStatusEntry, type Request, type Stat,
@@ -20,6 +21,10 @@ interface Upload { id: string; peer: Peer; path: string; partial: string; size: 
 export interface FilesOptions {
     /** Default upload directory parent (`~/.pika-node/uploads`). */
     uploads: string;
+    /** Node home directory protected by RFC-004 §3.2 path deny policy (except `uploads`). */
+    nodeHome?: string;
+    /** User home directory whose `.pi/agent` is protected by RFC-004 §3.2 path deny policy. */
+    userHome?: string;
     log: (line: string) => void;
 }
 
@@ -148,6 +153,16 @@ export class Files {
 
     constructor(options: FilesOptions) { this.#options = options; }
 
+    #assertAllowed(path: string): void {
+        if (!this.#options.nodeHome) return;
+        const policy: PathPolicyOptions = {
+            nodeHome: this.#options.nodeHome,
+            uploadsDir: this.#options.uploads,
+            ...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
+        };
+        assertAllowedNodePath(path, policy);
+    }
+
     async request(peer: Peer, request: Request): Promise<object> {
         switch (request.type) {
             case "fs.readDir": return this.readDir(request.path);
@@ -178,6 +193,7 @@ export class Files {
     // Reads and writes
 
     async readDir(path: string): Promise<{ entries: DirEntry[]; truncated: boolean }> {
+        this.#assertAllowed(path);
         const info = await stat(path);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${path} is not a directory`);
         const names = (await readdir(path)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
@@ -194,6 +210,7 @@ export class Files {
     }
 
     async read(path: string): Promise<{ encoding: Encoding; data: string; stat: Stat }> {
+        this.#assertAllowed(path);
         const info = await stat(path);
         if (info.isDirectory()) throw new NodeError("is_a_directory", `${path} is a directory`);
         if (info.size > LIMITS.maxReadBytes) throw new NodeError("too_large", `${path} is over ${LIMITS.maxReadBytes} bytes`);
@@ -203,6 +220,7 @@ export class Files {
     }
 
     async write(path: string, content: Buffer, expected: Expected, mode?: number): Promise<Stat> {
+        this.#assertAllowed(path);
         const current = await statOf(path, "hash" in expected);
         const matches = "absent" in expected ? current === undefined
             : current !== undefined && ("hash" in expected ? current.hash === expected.hash : current.mtimeMs === expected.mtimeMs && current.size === expected.size);
@@ -228,6 +246,7 @@ export class Files {
     // Watches
 
     async watch(peer: Peer, path: string): Promise<string> {
+        this.#assertAllowed(path);
         if ([...this.#watches.values()].filter(watch => watch.peer === peer).length >= LIMITS.maxWatchesPerChannel) {
             throw new NodeError("limit", `at most ${LIMITS.maxWatchesPerChannel} watches per channel`);
         }
@@ -286,6 +305,7 @@ export class Files {
      * top level, so a symlink cannot name another repository's file; a deleted file resolves through its parent.
      */
     async gitShow(path: string, ref: "HEAD" | "index"): Promise<{ encoding: Encoding; data: string }> {
+        this.#assertAllowed(path);
         let real: string;
         try { real = await realpath(path); }
         catch (error) {
@@ -307,6 +327,7 @@ export class Files {
      * without optional locks so polling it never holds `index.lock` against the user's own git, and capped.
      */
     async gitStatus(root: string): Promise<GitStatus> {
+        this.#assertAllowed(root);
         const info = await stat(root);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${root} is not a directory`);
         const top = await gitTopLevel(root);
@@ -329,6 +350,7 @@ export class Files {
      * Cut at `limit` paths or `maxListBytes` of them, whichever comes first, so the reply fits one record.
      */
     async list(root: string, limit: number): Promise<{ paths: string[]; truncated: boolean; source: "git" | "walk" }> {
+        this.#assertAllowed(root);
         const info = await stat(root);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${root} is not a directory`);
         const cap = Math.min(limit, LIMITS.maxListEntries);
@@ -389,6 +411,7 @@ export class Files {
     async uploadStart(peer: Peer, name: string, size: number, dir?: string): Promise<{ upload: string; path: string }> {
         if (this.#uploads.size >= 64) throw new NodeError("limit", "too many uploads in progress");
         const target = dir ?? join(this.#options.uploads, day(new Date()));
+        this.#assertAllowed(target);
         await mkdir(target, { recursive: true, mode: 0o700 });
         const extension = extname(name);
         const stem = extension ? name.slice(0, -extension.length) : name;

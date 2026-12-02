@@ -24,6 +24,13 @@ export function tempHome(): Paths & { cleanup: () => void } {
     return { ...paths(home), cleanup: () => rmSync(home, { recursive: true, force: true }) };
 }
 
+/** A temporary workspace directory outside `$PIKA_NODE_HOME` (respecting RFC-004 §3.2 path deny policy). */
+export function tempWorkspace(): { dir: string; cleanup: () => void } {
+    const base = realpathSync(process.platform === "darwin" ? "/tmp" : tmpdir());
+    const dir = mkdtempSync(join(base, "pw-"));
+    return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
 export function cli(p: Paths, args: string[], options: { input?: string; env?: Record<string, string> } = {}): string {
     return execFileSync(BIN, args, { env: { ...process.env, PIKA_NODE_HOME: p.home, ...options.env }, input: options.input, encoding: "utf8", timeout: 30_000 });
 }

@@ -7,12 +7,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { watch as watchPath, type FSWatcher } from "node:fs";
-import { access, lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import { NodeError } from "./errors.ts";
-import { LIMITS, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "@pika/protocol/protocol";
+import { isCloneUrl, LIMITS, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "@pika/protocol/protocol";
 import { decideRepository, listRemotes, parseProjectConfig, PROJECT_CONFIG, projectFromCommonDir } from "./repository.ts";
-import { roots, type Config } from "./store.ts";
+import { assertAllowedNodePath, resolveRealPathForPolicy, roots, type Config, type PathPolicyOptions } from "./store.ts";
 
 export interface CheckoutList { checkouts: Checkout[]; truncated: boolean }
 
@@ -39,10 +39,20 @@ export function gitEnv(): NodeJS.ProcessEnv {
     return env;
 }
 
+/** Hardened environment for `checkout.clone` (RFC-004 §3.3.3): allow only https/ssh, disable interactive prompts and ssh batch prompts. */
+export function cloneGitEnv(): NodeJS.ProcessEnv {
+    return {
+        ...gitEnv(),
+        GIT_ALLOW_PROTOCOL: "https:ssh",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
+    };
+}
+
 /** Runs git with `gitEnv()`, returning raw stdout/stderr without rejecting. `code` is null when git could not run, timed out, or exceeded `maxBuffer`. */
-export function execGit(args: string[], options: { timeout?: number; maxBuffer?: number } = {}): Promise<GitBytesResult> {
+export function execGit(args: string[], options: { timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}): Promise<GitBytesResult> {
     return new Promise(resolvePromise => {
-        execFile("git", args, { env: gitEnv(), timeout: options.timeout ?? 10_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
+        execFile("git", args, { env: options.env ?? gitEnv(), timeout: options.timeout ?? 10_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
             const code = error ? typeof error.code === "number" ? error.code : null : 0;
             const errorCode = error && typeof error.code === "string" ? error.code : undefined;
             resolvePromise({ code, ...(errorCode ? { errorCode } : {}), ...(error ? { message: error.message } : {}), stdout, stderr });
@@ -295,6 +305,12 @@ export interface CheckoutsOptions {
     log: (line: string) => void;
     debounceMs?: number;
     rescanMs?: number;
+    /** Protected node home for RFC-004 §3.2 path deny policy. */
+    nodeHome?: string;
+    uploadsDir?: string;
+    userHome?: string;
+    /** Optional test hook overriding `git clone` execution. */
+    execClone?: (args: string[], env: NodeJS.ProcessEnv) => Promise<GitBytesResult>;
 }
 
 export interface WorktreeCreated { checkout: Checkout; worktree: Worktree; main: string }
@@ -465,10 +481,33 @@ export class Checkouts {
         return checkout;
     }
 
+    #assertAllowed(path: string): void {
+        if (!this.#options.nodeHome) return;
+        const policy: PathPolicyOptions = {
+            nodeHome: this.#options.nodeHome,
+            ...(this.#options.uploadsDir ? { uploadsDir: this.#options.uploadsDir } : {}),
+            ...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
+        };
+        assertAllowedNodePath(path, policy);
+    }
+
+    #assertWithinRoots(targetPath: string): string {
+        this.#assertAllowed(targetPath);
+        const resolvedTarget = resolveRealPathForPolicy(targetPath);
+        const allowedRoots = roots(this.#options.config());
+        const contained = allowedRoots.some(root => inside(resolvedTarget, resolveRealPathForPolicy(root)));
+        if (!contained) {
+            throw new NodeError("outside_roots", `${targetPath} is outside the configured roots`);
+        }
+        return resolvedTarget;
+    }
+
     /** `checkout.add`: records the main worktree (a bare repository's directory) or the folder; it leaves `hiddenCheckouts`. */
     add(path: string): Promise<Checkout> {
         return this.#edit(async () => {
+            this.#assertAllowed(path);
             const real = await realDirectory(path);
+            this.#assertAllowed(real);
             const located = await locate(real);
             if (!located) throw new NodeError("io", `git did not answer for ${real}`);
             let record: string;
@@ -486,6 +525,76 @@ export class Checkouts {
             this.#change(config => {
                 if (!(config.checkouts ?? []).includes(record)) config.checkouts = [...(config.checkouts ?? []), record];
                 config.hiddenCheckouts = config.hiddenCheckouts?.filter(item => item !== id);
+            });
+            await this.scan();
+            return this.#listedNow(id);
+        });
+    }
+
+    /** `checkout.clone` (RFC-004 §3.3.3): validates URL strictly and runs `git clone` with hardened env. */
+    clone(params: { url: string; targetPath: string; branch?: string }): Promise<Checkout> {
+        return this.#edit(async () => {
+            if (!isCloneUrl(params.url)) {
+                throw new NodeError("invalid", `rejected clone URL: ${params.url}`);
+            }
+            if (params.branch !== undefined && (params.branch.startsWith("-") || !params.branch.trim())) {
+                throw new NodeError("invalid", `invalid branch name: ${params.branch}`);
+            }
+            const resolvedTarget = this.#assertWithinRoots(params.targetPath);
+            if (await lstat(resolvedTarget).then(() => true, () => false)) {
+                throw new NodeError("exists", `${params.targetPath} already exists`);
+            }
+            await mkdir(dirname(resolvedTarget), { recursive: true });
+            const args = ["clone", ...(params.branch ? ["--branch", params.branch] : []), "--", params.url, resolvedTarget];
+            const env = cloneGitEnv();
+            const result = this.#options.execClone
+                ? await this.#options.execClone(args, env)
+                : await execGit(args, { env, timeout: 180_000 });
+            if (result.code !== 0) {
+                const stderr = result.stderr.toString("utf8").trim();
+                throw new NodeError("io", `git clone failed: ${stderr || result.message || `git exited with ${result.code}`}`);
+            }
+            const real = await realDirectory(resolvedTarget);
+            this.#assertAllowed(real);
+            const located = await locate(real);
+            if (!located) throw new NodeError("io", `git did not answer for cloned checkout ${real}`);
+            const id = located.kind === "git" ? checkoutId(located.commonDir) : checkoutId(located.path);
+            const record = located.kind === "git" ? real : located.path;
+            this.#change(config => {
+                if (!(config.checkouts ?? []).includes(record)) config.checkouts = [...(config.checkouts ?? []), record];
+                config.hiddenCheckouts = config.hiddenCheckouts?.filter(item => item !== id);
+            });
+            await this.scan();
+            return this.#listedNow(id);
+        });
+    }
+
+    /** `checkout.create` (RFC-004 §3.3.3): creates a new project folder under allowed roots, optionally running `git init`. */
+    create(params: { targetPath: string; name?: string; initGit?: boolean }): Promise<Checkout> {
+        return this.#edit(async () => {
+            const resolvedTarget = this.#assertWithinRoots(params.targetPath);
+            if (await lstat(resolvedTarget).then(() => true, () => false)) {
+                throw new NodeError("exists", `${params.targetPath} already exists`);
+            }
+            await mkdir(resolvedTarget, { recursive: true });
+            if (params.initGit === true) {
+                const initResult = await execGit(["init", resolvedTarget], { timeout: 15_000 });
+                if (initResult.code !== 0) {
+                    throw new NodeError("io", `git init failed: ${initResult.stderr.toString("utf8").trim() || initResult.message || `git exited with ${initResult.code}`}`);
+                }
+            }
+            const real = await realDirectory(resolvedTarget);
+            this.#assertAllowed(real);
+            const located = await locate(real);
+            if (!located) throw new NodeError("io", `failed to inspect created checkout ${real}`);
+            const id = located.kind === "git" ? checkoutId(located.commonDir) : checkoutId(located.path);
+            const record = located.kind === "git" ? real : located.path;
+            this.#change(config => {
+                if (!(config.checkouts ?? []).includes(record)) config.checkouts = [...(config.checkouts ?? []), record];
+                config.hiddenCheckouts = config.hiddenCheckouts?.filter(item => item !== id);
+                if (params.name?.trim()) {
+                    config.checkoutNames = { ...(config.checkoutNames ?? {}), [id]: params.name.trim() };
+                }
             });
             await this.scan();
             return this.#listedNow(id);
@@ -522,7 +631,11 @@ export class Checkouts {
             if (change.settings !== undefined) {
                 if (checkout.kind === "folder") throw new NodeError("invalid", "a folder checkout takes no settings");
                 settings = { ...change.settings };
-                if (settings.worktreeLocation !== undefined) settings.worktreeLocation = await realDirectory(settings.worktreeLocation);
+                if (settings.worktreeLocation !== undefined) {
+                    this.#assertAllowed(settings.worktreeLocation);
+                    settings.worktreeLocation = await realDirectory(settings.worktreeLocation);
+                    this.#assertAllowed(settings.worktreeLocation);
+                }
             }
             this.#change(config => {
                 if (change.name !== undefined) {
@@ -560,6 +673,7 @@ export class Checkouts {
             const branch = await git(main.path, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`]);
             if (branch.code === 0) throw new NodeError("exists", `a branch named ${name} already exists`);
             const target = worktreeTarget(main.path, name, checkout.settings.worktreeLocation);
+            this.#assertAllowed(target);
             if (await lstat(target).then(() => true, () => false)) throw new NodeError("exists", `${target} already exists`);
             const from = base ?? checkout.settings.worktreeBase ?? "HEAD";
             if (from.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(from)} is not a commit`);

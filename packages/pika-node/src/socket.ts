@@ -16,10 +16,15 @@ import {
 
 class SocketPeer implements Peer {
     readonly name: string;
+    readonly channelId: string;
+    readonly clientFingerprint = "local-socket-admin";
+    readonly clientLabel = "local attach";
+    readonly role = "admin" as const;
     #socket: Socket;
     constructor(socket: Socket, name: string) {
         this.#socket = socket;
         this.name = name;
+        this.channelId = `local-${name}`;
     }
     get closed(): boolean { return this.#socket.destroyed || !this.#socket.writable; }
     send(message: NodeMessage): void {

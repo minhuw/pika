@@ -1,0 +1,833 @@
+/**
+ * Unit and integration tests for RFC-004/006 operational modules:
+ * `join`, `service`, `upgrade`, and `diagnostics`.
+ */
+import { createHash, createPublicKey, sign as ed25519Sign, generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { generateIdentity } from "@pika/protocol/crypto";
+import { fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+	collectDiagnostics,
+	MAX_DIAGNOSTICS_LOG_BYTES,
+	MAX_DIAGNOSTICS_LOG_LINES,
+	redactSecrets,
+	tailAndCapLog,
+} from "../src/diagnostics.ts";
+import { NodeError } from "../src/errors.ts";
+import { buildJoinSigningPayload, joinNode, parseJoinTicket } from "../src/join.ts";
+import {
+	buildServiceSpec,
+	checkLinuxLinger,
+	detectServicePlatform,
+	installService,
+	renderLaunchdPlist,
+	renderSystemdUnit,
+	renderWindowsSchtasksArgs,
+} from "../src/service.ts";
+import { type Config, loadConfig, readClients, saveConfig, upsertClient } from "../src/store.ts";
+import {
+	assertIndependentReleaseOrigin,
+	EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM,
+	performUpgrade,
+	type ReleaseManifest,
+	verifyManifestSignature,
+} from "../src/upgrade.ts";
+import { tempHome } from "./support.ts";
+
+const VALID_CREDENTIAL = `pkn_${"A".repeat(43)}`;
+const VALID_SECRET = `pkt_${"B".repeat(43)}`;
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+	while (cleanups.length > 0) {
+		cleanups.pop()?.();
+	}
+});
+
+function makeTempHome() {
+	const home = tempHome();
+	cleanups.push(home.cleanup);
+	return home;
+}
+
+describe("join (RFC-004 §3.1.2)", () => {
+	it("parses valid join tickets and normalizes hex pin to lowercase", () => {
+		const upperHash = "ABCDEF0123456789".repeat(4);
+		const parsed = parseJoinTicket(`  ${VALID_SECRET}.${upperHash}\n`);
+		expect(parsed).toEqual({
+			secret: VALID_SECRET,
+			expectedAdminHash: upperHash.toLowerCase(),
+		});
+	});
+
+	it("rejects malformed join tickets", () => {
+		for (const bad of [
+			"",
+			VALID_SECRET,
+			`pkn_${"A".repeat(43)}.${"a".repeat(64)}`,
+			`pkt_short.${"a".repeat(64)}`,
+			`${VALID_SECRET}.${"g".repeat(64)}`,
+			`${VALID_SECRET}.${"a".repeat(63)}`,
+		]) {
+			expect(() => parseJoinTicket(bad)).toThrow(NodeError);
+		}
+	});
+
+	it("computes SHA-256('pika-node/1 join' || pktSecret || nodeSpkiBytes)", () => {
+		const spki = new Uint8Array([1, 2, 3, 4, 5, 6]);
+		const actual = buildJoinSigningPayload(VALID_SECRET, spki);
+		const expected = createHash("sha256").update("pika-node/1 join", "utf8").update(VALID_SECRET, "utf8").update(spki).digest();
+		expect(Buffer.from(actual).equals(expected)).toBe(true);
+	});
+
+	it("enrolls node and writes admin client + server config after verifying adminSpki hash", async () => {
+		const home = makeTempHome();
+		const adminIdentity = await generateIdentity();
+		const adminPublicKeyB64 = toBase64Url(adminIdentity.spki);
+		const adminHash = createHash("sha256").update(adminIdentity.spki).digest("hex");
+		const ticket = `${VALID_SECRET}.${adminHash}`;
+
+		let capturedRequest: Record<string, unknown> | undefined;
+		const fetchFn: typeof fetch = async (input, init) => {
+			expect(String(input)).toBe("https://pika.example.com/api/v1/nodes/join");
+			expect(init?.method).toBe("POST");
+			capturedRequest = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return new Response(
+				JSON.stringify({
+					nodeId: "node-123",
+					nodeName: "workstation",
+					credential: VALID_CREDENTIAL,
+					adminClient: {
+						publicKey: adminPublicKeyB64,
+						label: "Desktop Admin",
+						fingerprint: adminHash,
+					},
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		};
+
+		const result = await joinNode({
+			paths: home,
+			serverUrl: "https://pika.example.com/",
+			ticket,
+			nodeName: "workstation",
+			fetchFn,
+		});
+
+		expect(result.nodeId).toBe("node-123");
+		expect(result.nodeName).toBe("workstation");
+		expect(result.credential).toBe(VALID_CREDENTIAL);
+		expect(result.adminClient?.role).toBe("admin");
+		expect(result.adminClient?.fingerprint).toBe(adminHash);
+
+		// Verify the ECDSA P-256 signature sent by joinNode.
+		expect(capturedRequest?.ticket).toBe(VALID_SECRET);
+		const nodeSpki = fromBase64Url(String(capturedRequest?.nodePublicKey));
+		const sigBytes = fromBase64Url(String(capturedRequest?.signature));
+		expect(nodeSpki).toBeDefined();
+		expect(sigBytes).toBeDefined();
+		const pubKey = await globalThis.crypto.subtle.importKey("spki", nodeSpki!, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
+		const payload = buildJoinSigningPayload(VALID_SECRET, nodeSpki!);
+		const validSig = await globalThis.crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pubKey, sigBytes!, new Uint8Array(payload));
+		expect(validSig).toBe(true);
+
+		// Verify persisted config.json and clients.json.
+		const savedConfig = loadConfig(home);
+		expect(savedConfig.server).toEqual({
+			url: "https://pika.example.com",
+			credential: VALID_CREDENTIAL,
+		});
+		const savedClients = readClients(home);
+		expect(savedClients.clients).toHaveLength(1);
+		expect(savedClients.clients[0]?.fingerprint).toBe(adminHash);
+		expect(savedClients.clients[0]?.role).toBe("admin");
+		expect(savedClients.clients[0]?.label).toBe("Desktop Admin");
+	});
+
+	it("aborts when tampered adminClient.publicKey mismatches expectedAdminHash, leaving clients.json and config.json untouched", async () => {
+		const home = makeTempHome();
+		const expectedAdmin = await generateIdentity();
+		const attackerAdmin = await generateIdentity();
+		const expectedHash = createHash("sha256").update(expectedAdmin.spki).digest("hex");
+		const ticket = `${VALID_SECRET}.${expectedHash}`;
+
+		// Pre-populate clients.json and config.json to prove they remain completely untouched.
+		const existingClient = {
+			fingerprint: "0".repeat(64),
+			publicKey: toBase64Url(expectedAdmin.spki),
+			label: "PreExisting",
+			addedAt: 1_000,
+			role: "member" as const,
+		};
+		upsertClient(home, existingClient);
+		const existingConfig: Config = { version: 1, roots: ["/tmp"] };
+		saveConfig(home, existingConfig);
+		const clientsBefore = readFileSync(home.clients, "utf8");
+		const configBefore = readFileSync(home.config, "utf8");
+
+		const fetchFn: typeof fetch = async () =>
+			new Response(
+				JSON.stringify({
+					nodeId: "node-tampered",
+					nodeName: "tampered",
+					credential: VALID_CREDENTIAL,
+					adminClient: {
+						publicKey: toBase64Url(attackerAdmin.spki),
+						label: "Attacker",
+					},
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+
+		await expect(
+			joinNode({
+				paths: home,
+				serverUrl: "https://pika.example.com",
+				ticket,
+				fetchFn,
+			}),
+		).rejects.toMatchObject({ code: "permission_denied" });
+
+		expect(readFileSync(home.clients, "utf8")).toBe(clientsBefore);
+		expect(readFileSync(home.config, "utf8")).toBe(configBefore);
+	});
+
+	it("aborts when adminClient is missing from response without creating clients.json or config.json", async () => {
+		const home = makeTempHome();
+		const expectedAdmin = await generateIdentity();
+		const expectedHash = createHash("sha256").update(expectedAdmin.spki).digest("hex");
+		const ticket = `${VALID_SECRET}.${expectedHash}`;
+
+		const fetchFn: typeof fetch = async () =>
+			new Response(
+				JSON.stringify({
+					nodeId: "node-missing-admin",
+					nodeName: "no-admin",
+					credential: VALID_CREDENTIAL,
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+
+		await expect(
+			joinNode({
+				paths: home,
+				serverUrl: "https://pika.example.com",
+				ticket,
+				fetchFn,
+			}),
+		).rejects.toMatchObject({ code: "permission_denied" });
+
+		expect(existsSync(home.clients)).toBe(false);
+		expect(existsSync(home.config)).toBe(false);
+	});
+
+	it("retries idempotently on transient network drops and 503 responses", async () => {
+		const home = makeTempHome();
+		const adminIdentity = await generateIdentity();
+		const adminHash = createHash("sha256").update(adminIdentity.spki).digest("hex");
+		const ticket = `${VALID_SECRET}.${adminHash}`;
+
+		const seenBodies: string[] = [];
+		let attempts = 0;
+		const fetchFn: typeof fetch = async (_input, init) => {
+			attempts++;
+			seenBodies.push(String(init?.body));
+			if (attempts === 1) {
+				throw new TypeError("network socket hang up");
+			}
+			if (attempts === 2) {
+				return new Response(JSON.stringify({ error: "temporarily unavailable" }), { status: 503 });
+			}
+			return new Response(
+				JSON.stringify({
+					nodeId: "node-retried",
+					nodeName: "retry-host",
+					credential: VALID_CREDENTIAL,
+					adminClient: {
+						publicKey: toBase64Url(adminIdentity.spki),
+						label: "Admin",
+					},
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		};
+
+		const result = await joinNode({
+			paths: home,
+			serverUrl: "https://pika.example.com",
+			ticket,
+			fetchFn,
+			retryDelayMs: 5,
+			maxRetries: 3,
+		});
+
+		expect(attempts).toBe(3);
+		expect(seenBodies[0]).toBe(seenBodies[1]);
+		expect(seenBodies[1]).toBe(seenBodies[2]);
+		expect(result.nodeId).toBe("node-retried");
+		expect(loadConfig(home).server?.credential).toBe(VALID_CREDENTIAL);
+	});
+});
+
+describe("service (RFC-004 §3.1.3)", () => {
+	it("renders macOS launchd plist with RunAtLoad, KeepAlive, daemon.log, and PIKA_NODE_HOME", () => {
+		const home = makeTempHome();
+		const plist = renderLaunchdPlist({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+			nodePath: "/usr/local/bin/node",
+		});
+
+		expect(plist).toContain("<string>com.pika.node</string>");
+		expect(plist).toContain("<key>RunAtLoad</key>");
+		expect(plist).toContain("<key>KeepAlive</key>");
+		expect(plist).toContain(`<string>${home.daemonLog}</string>`);
+		expect(plist).toContain("<key>PIKA_NODE_HOME</key>");
+		expect(plist).toContain(`<string>${home.home}</string>`);
+		expect(plist).toContain("<string>/usr/local/bin/node</string>");
+		expect(plist).toContain("<string>/usr/local/bin/pika-node</string>");
+		expect(plist).toContain("<string>run</string>");
+
+		const spec = buildServiceSpec({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+			platform: "darwin",
+			env: {},
+		});
+		expect(spec.platform).toBe("darwin");
+		expect(spec.targetPath).toContain("com.pika.node.plist");
+		expect(spec.lingerStatus).toBe("not_applicable");
+	});
+
+	it("renders Linux systemd user unit and checks loginctl linger status", () => {
+		const home = makeTempHome();
+		const unit = renderSystemdUnit({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+		});
+
+		expect(unit).toContain("Restart=always");
+		expect(unit).toContain("RestartSec=2");
+		expect(unit).toContain(`Environment=PIKA_NODE_HOME=${home.home}`);
+		expect(unit).toContain("ExecStart=/usr/local/bin/pika-node run");
+
+		expect(checkLinuxLinger("alice", () => "Linger=yes\n")).toEqual({ status: "enabled" });
+		expect(checkLinuxLinger("alice", () => "Linger=no\n")).toEqual({
+			status: "disabled",
+			guidance: "Run: loginctl enable-linger alice",
+		});
+		expect(checkLinuxLinger("alice", () => undefined)).toEqual({ status: "unknown" });
+
+		const specDisabled = buildServiceSpec({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+			platform: "linux",
+			env: {},
+			user: "alice",
+			execFn: () => "Linger=no\n",
+		});
+		expect(specDisabled.platform).toBe("linux");
+		expect(specDisabled.lingerStatus).toBe("disabled");
+		expect(specDisabled.lingerGuidance).toBe("Run: loginctl enable-linger alice");
+
+		const specEnabled = buildServiceSpec({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+			platform: "linux",
+			env: {},
+			user: "alice",
+			execFn: () => "Linger=yes\n",
+		});
+		expect(specEnabled.lingerStatus).toBe("enabled");
+		expect(specEnabled.lingerGuidance).toBeUndefined();
+	});
+
+	it("renders Windows schtasks arguments", () => {
+		const home = makeTempHome();
+		const args = renderWindowsSchtasksArgs({
+			paths: home,
+			binPath: "C:\\pika\\pika-node.cmd",
+		});
+		expect(args).toEqual(["/CREATE", "/F", "/SC", "ONLOGON", "/TN", "PikaNode", "/TR", '"C:\\pika\\pika-node.cmd" run']);
+
+		const spec = buildServiceSpec({
+			paths: home,
+			binPath: "C:\\pika\\pika-node.cmd",
+			platform: "win32",
+			env: {},
+		});
+		expect(spec.platform).toBe("win32");
+		expect(spec.targetPath).toBeUndefined();
+		expect(spec.commands[0]).toContain("schtasks /CREATE /F /SC ONLOGON /TN PikaNode /TR");
+	});
+
+	it("falls back to container mode when container environment is detected", async () => {
+		const home = makeTempHome();
+		expect(detectServicePlatform("linux", { container: "docker" })).toBe("container");
+
+		const executed: string[] = [];
+		const spec = await installService({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+			platform: "linux",
+			env: { container: "docker" },
+			dryRun: true,
+			execFn: (cmd) => {
+				executed.push(cmd);
+				return "";
+			},
+		});
+		expect(spec.platform).toBe("container");
+		expect(spec.targetPath).toBeUndefined();
+		expect(spec.lingerStatus).toBe("not_applicable");
+		expect(spec.commands[0]).toContain("pika-node run");
+		expect(executed).toHaveLength(0);
+	});
+});
+
+describe("upgrade (RFC-004 §3.1.3)", () => {
+	function makeTestReleaseFixture(
+		options: {
+			version?: string;
+			buildNumber?: number;
+			artifactUrl?: string;
+			artifactContent?: string;
+			tamperSha?: boolean;
+			envelopeStyle?: "manifest" | "manifestJson";
+		} = {},
+	) {
+		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+		const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+		const publicKeyDer = publicKey.export({ type: "spki", format: "der" });
+		const artifactBytes = Buffer.from(options.artifactContent ?? "pika-node-release-binary-v2", "utf8");
+		const sha256 = options.tamperSha ? "0".repeat(64) : createHash("sha256").update(artifactBytes).digest("hex");
+		const platformKey = `${process.platform}-${process.arch}`;
+		const artifactUrl = options.artifactUrl ?? "https://releases.example.com/artifacts/pika-node.bin";
+		const manifest: ReleaseManifest = {
+			version: options.version ?? "0.2.0",
+			buildNumber: options.buildNumber ?? 5,
+			publishedAt: "2026-12-02T00:00:00Z",
+			artifacts: {
+				[platformKey]: {
+					url: artifactUrl,
+					sha256,
+					size: artifactBytes.length,
+				},
+			},
+		};
+		const manifestJson = JSON.stringify(manifest);
+		const sigBytes = ed25519Sign(null, Buffer.from(manifestJson, "utf8"), privateKey);
+		const signature = toBase64Url(new Uint8Array(sigBytes));
+		const envelope = options.envelopeStyle === "manifestJson" ? { manifestJson, signature } : { manifest, signature };
+
+		return {
+			publicKeyPem,
+			publicKeyB64Url: toBase64Url(new Uint8Array(publicKeyDer)),
+			manifest,
+			manifestJson,
+			signature,
+			envelope,
+			artifactBytes,
+			artifactUrl,
+			platformKey,
+		};
+	}
+
+	it("ships a valid Ed25519 embedded publisher public key PEM", () => {
+		const keyObj = createPublicKey(EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM);
+		expect(keyObj.asymmetricKeyType).toBe("ed25519");
+	});
+
+	it("rejects releaseUrl sharing origin with PIKA_URL and non-loopback http URLs", () => {
+		expect(() => assertIndependentReleaseOrigin("https://pika.example.com/releases/manifest.json", "https://pika.example.com")).toThrow(
+			expect.objectContaining({ code: "forbidden" }),
+		);
+		expect(() => assertIndependentReleaseOrigin("http://releases.example.com/manifest.json")).toThrow(
+			expect.objectContaining({ code: "invalid" }),
+		);
+		expect(assertIndependentReleaseOrigin("http://127.0.0.1:9999/manifest.json", "https://pika.example.com").origin).toBe(
+			"http://127.0.0.1:9999",
+		);
+		expect(assertIndependentReleaseOrigin("https://releases.example.com/manifest.json", "https://pika.example.com").origin).toBe(
+			"https://releases.example.com",
+		);
+	});
+
+	it("verifies valid Ed25519 signatures (PEM and base64url SPKI) and rejects tampered payloads", () => {
+		const fx = makeTestReleaseFixture();
+		expect(verifyManifestSignature(fx.manifestJson, fx.signature, fx.publicKeyPem)).toBe(true);
+		expect(verifyManifestSignature(fx.manifestJson, fx.signature, fx.publicKeyB64Url)).toBe(true);
+		expect(verifyManifestSignature(`${fx.manifestJson} `, fx.signature, fx.publicKeyPem)).toBe(false);
+		expect(verifyManifestSignature(fx.manifestJson, fx.signature, EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM)).toBe(false);
+	});
+
+	it("rejects upgrade when releaseUrl or artifact URL shares origin with config.server.url", async () => {
+		const home = makeTempHome();
+		const fx = makeTestReleaseFixture({
+			artifactUrl: "https://pika.example.com/download/bin",
+		});
+		const config: Config = {
+			version: 1,
+			server: { url: "https://pika.example.com", credential: VALID_CREDENTIAL },
+			buildNumber: 1,
+		};
+
+		// Same-origin manifest URL rejected before fetch.
+		await expect(
+			performUpgrade({
+				paths: home,
+				config,
+				releaseUrl: "https://pika.example.com/manifest.json",
+				publisherPublicKey: fx.publicKeyPem,
+				fetchFn: async () => {
+					throw new Error("should not fetch same-origin release");
+				},
+			}),
+		).rejects.toMatchObject({ code: "forbidden" });
+
+		// Independent manifest URL pointing to a same-origin artifact URL is also rejected.
+		await expect(
+			performUpgrade({
+				paths: home,
+				config,
+				releaseUrl: "https://releases.example.com/manifest.json",
+				publisherPublicKey: fx.publicKeyPem,
+				fetchFn: async (url) => {
+					if (String(url) === "https://releases.example.com/manifest.json") {
+						return new Response(JSON.stringify(fx.envelope), { status: 200 });
+					}
+					throw new Error("should not download artifact from PIKA_URL origin");
+				},
+			}),
+		).rejects.toMatchObject({ code: "forbidden" });
+	});
+
+	it("rejects invalid Ed25519 signature, downgrade, and SHA-256 mismatch", async () => {
+		const home = makeTempHome();
+		const config: Config = {
+			version: 1,
+			server: { url: "https://pika.example.com", credential: VALID_CREDENTIAL },
+			buildNumber: 10,
+		};
+
+		// 1. Invalid Ed25519 signature.
+		const badSigFx = makeTestReleaseFixture({ buildNumber: 11 });
+		await expect(
+			performUpgrade({
+				paths: home,
+				config,
+				currentBuildNumber: 10,
+				releaseUrl: "https://releases.example.com/manifest.json",
+				publisherPublicKey: EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM,
+				fetchFn: async () => new Response(JSON.stringify(badSigFx.envelope), { status: 200 }),
+			}),
+		).rejects.toMatchObject({ code: "permission_denied" });
+
+		// 2. Downgrade (buildNumber < current).
+		const downgradeFx = makeTestReleaseFixture({ buildNumber: 9, version: "0.0.9" });
+		await expect(
+			performUpgrade({
+				paths: home,
+				config,
+				currentBuildNumber: 10,
+				releaseUrl: "https://releases.example.com/manifest.json",
+				publisherPublicKey: downgradeFx.publicKeyPem,
+				fetchFn: async () => new Response(JSON.stringify(downgradeFx.envelope), { status: 200 }),
+			}),
+		).rejects.toMatchObject({ code: "conflict" });
+
+		// 3. Same buildNumber -> up_to_date without touching symlink.
+		const sameFx = makeTestReleaseFixture({ buildNumber: 10, version: "0.1.0" });
+		const sameResult = await performUpgrade({
+			paths: home,
+			config,
+			currentBuildNumber: 10,
+			releaseUrl: "https://releases.example.com/manifest.json",
+			publisherPublicKey: sameFx.publicKeyPem,
+			fetchFn: async () => new Response(JSON.stringify(sameFx.envelope), { status: 200 }),
+		});
+		expect(sameResult.status).toBe("up_to_date");
+		expect(existsSync(home.runtimeLink)).toBe(false);
+
+		// 4. SHA-256 mismatch.
+		const badShaFx = makeTestReleaseFixture({ buildNumber: 11, tamperSha: true });
+		await expect(
+			performUpgrade({
+				paths: home,
+				config,
+				currentBuildNumber: 10,
+				releaseUrl: "https://releases.example.com/manifest.json",
+				publisherPublicKey: badShaFx.publicKeyPem,
+				fetchFn: async (url) => {
+					if (String(url).endsWith("manifest.json")) {
+						return new Response(JSON.stringify(badShaFx.envelope), { status: 200 });
+					}
+					return new Response(badShaFx.artifactBytes, { status: 200 });
+				},
+			}),
+		).rejects.toMatchObject({ code: "conflict" });
+		expect(existsSync(home.runtimeLink)).toBe(false);
+	});
+
+	it("aborts without flipping symlink when active runs exceed drainTimeoutSec unless force: true", async () => {
+		const home = makeTempHome();
+		const oldTarget = join(home.home, "runtime", "releases", "b1-0.1.0");
+		mkdirSync(oldTarget, { recursive: true });
+		symlinkSync(oldTarget, home.runtimeLink);
+
+		const fx = makeTestReleaseFixture({ buildNumber: 2, version: "0.2.0" });
+		const config: Config = {
+			version: 1,
+			server: { url: "https://pika.example.com", credential: VALID_CREDENTIAL },
+			buildNumber: 1,
+		};
+
+		const fetchFn: typeof fetch = async (url) => {
+			if (String(url).endsWith("manifest.json")) {
+				return new Response(JSON.stringify(fx.envelope), { status: 200 });
+			}
+			return new Response(fx.artifactBytes, { status: 200 });
+		};
+
+		const aborted = await performUpgrade({
+			paths: home,
+			config,
+			currentBuildNumber: 1,
+			releaseUrl: "https://releases.example.com/manifest.json",
+			publisherPublicKey: fx.publicKeyPem,
+			drainTimeoutSec: 0.01,
+			activeRunsCount: () => 2,
+			fetchFn,
+		});
+
+		expect(aborted.status).toBe("aborted");
+		expect(aborted.activeRuns).toBe(2);
+		expect(readlinkSync(home.runtimeLink)).toBe(oldTarget);
+
+		// With force: true, proceeds and atomically flips symlink.
+		const forced = await performUpgrade({
+			paths: home,
+			config,
+			currentBuildNumber: 1,
+			releaseUrl: "https://releases.example.com/manifest.json",
+			publisherPublicKey: fx.publicKeyPem,
+			drainTimeoutSec: 0,
+			force: true,
+			activeRunsCount: () => 2,
+			waitForDrain: async () => false,
+			fetchFn,
+		});
+		expect(forced.status).toBe("upgrading");
+		expect(readlinkSync(home.runtimeLink)).toContain("b2-0.2.0");
+	});
+
+	it("performs atomic symlink flip and updates config.buildNumber on verified upgrade", async () => {
+		const home = makeTempHome();
+		const fx = makeTestReleaseFixture({
+			buildNumber: 7,
+			version: "0.7.0",
+			envelopeStyle: "manifestJson",
+			artifactContent: "verified-release-v0.7.0",
+		});
+		const config: Config = {
+			version: 1,
+			server: { url: "https://pika.example.com", credential: VALID_CREDENTIAL },
+			buildNumber: 2,
+		};
+		saveConfig(home, config);
+
+		const result = await performUpgrade({
+			paths: home,
+			config,
+			saveConfig: (updated) => saveConfig(home, updated),
+			currentVersion: "0.2.0",
+			currentBuildNumber: 2,
+			releaseUrl: "https://releases.example.com/manifest.json",
+			publisherPublicKey: fx.publicKeyB64Url,
+			fetchFn: async (url) => {
+				if (String(url).endsWith("manifest.json")) {
+					return new Response(JSON.stringify(fx.envelope), { status: 200 });
+				}
+				return new Response(fx.artifactBytes, { status: 200 });
+			},
+		});
+
+		expect(result).toEqual({
+			status: "upgrading",
+			currentVersion: "0.2.0",
+			targetVersion: "0.7.0",
+			buildNumber: 7,
+		});
+
+		const linkTarget = readlinkSync(home.runtimeLink);
+		expect(linkTarget).toBe(join(home.home, "runtime", "releases", "b7-0.7.0"));
+		expect(readFileSync(join(linkTarget, "artifact.bin"), "utf8")).toBe("verified-release-v0.7.0");
+		expect(loadConfig(home).buildNumber).toBe(7);
+	});
+});
+
+describe("diagnostics (RFC-006 §3.3)", () => {
+	it("reports statfs disk usage and runtime telemetry for member without logs", async () => {
+		const home = makeTempHome();
+		const checkoutDir = join(home.home, "repo");
+		mkdirSync(checkoutDir, { recursive: true });
+
+		const result = await collectDiagnostics(
+			{
+				paths: home,
+				startedAt: Date.now() - 5_000,
+				checkoutPaths: () => [checkoutDir, checkoutDir],
+				workers: () => [
+					{
+						agentId: "a1",
+						rootSessionId: "s1",
+						pid: 4242,
+						rssBytes: 64 * 1024 * 1024,
+						heapUsedBytes: 24 * 1024 * 1024,
+						runState: "idle",
+						uptimeMs: 4_000,
+					},
+				],
+				activeProcessesCount: () => 1,
+				rttMs: () => 14,
+				rtcStats: () => ({ candidateType: "host", p2pBytes: 1024, turnBytes: 0 }),
+				coalescingStats: () => ({ rawSdkDeltas: 120, coalescedWsFrames: 18 }),
+				lingerStatus: () => "enabled",
+			},
+			{ role: "member", includeLogs: false },
+		);
+
+		expect(result.os).toBe(process.platform);
+		expect(result.arch).toBe(process.arch);
+		expect(result.nodeVersion).toBe(process.version);
+		expect(result.uptimeMs).toBeGreaterThanOrEqual(4_000);
+		expect(result.daemonRssBytes).toBeGreaterThan(0);
+		expect(result.disks).toHaveLength(2);
+		for (const disk of result.disks) {
+			expect(disk.totalBytes).toBeGreaterThan(0);
+			expect(disk.freeBytes).toBeGreaterThanOrEqual(0);
+			expect(disk.freePercent).toBeGreaterThanOrEqual(0);
+			expect(disk.freePercent).toBeLessThanOrEqual(100);
+			expect(disk.lowSpace).toBe(disk.freePercent < 10);
+		}
+		expect(result.workers).toHaveLength(1);
+		expect(result.activeProcessesCount).toBe(1);
+		expect(result.rttMs).toBe(14);
+		expect(result.iceCandidateType).toBe("host");
+		expect(result.rtcP2pBytes).toBe(1024);
+		expect(result.rtcTurnBytes).toBe(0);
+		expect(result.rawSdkDeltas).toBe(120);
+		expect(result.coalescedWsFrames).toBe(18);
+		expect(result.lingerStatus).toBe("enabled");
+		expect(result.logs).toBeUndefined();
+	});
+
+	it("rejects member clients requesting includeLogs: true with forbidden", async () => {
+		const home = makeTempHome();
+		await expect(
+			collectDiagnostics(
+				{
+					paths: home,
+					startedAt: Date.now(),
+					checkoutPaths: () => [],
+					workers: () => [],
+					activeProcessesCount: () => 0,
+				},
+				{ role: "member", includeLogs: true },
+			),
+		).rejects.toMatchObject({ code: "forbidden" });
+	});
+
+	it("scrubs secrets and strictly caps admin logs at <= 64 KiB and <= 100 lines", async () => {
+		const home = makeTempHome();
+		const sampleSecrets = [
+			`node token ${VALID_CREDENTIAL}`,
+			`owner token pko_${"C".repeat(43)}`,
+			`join ticket ${VALID_SECRET}.${"a".repeat(64)}`,
+			"Authorization: Bearer superSecretJwt.Token_Value-123",
+			"openai sk-proj1234567890abcdef",
+			"anthropic sk-ant-api03-1234567890abcdef",
+			"google AIzaSyDummyKey1234567890abcd",
+			`github ghp_${"z".repeat(28)}`,
+			"slack xoxb-1234567890-abcdef",
+			'{"api_key": "mySuperSecretKey999", "password": "topSecretPassword1"}',
+		];
+
+		const scrubbed = redactSecrets(sampleSecrets.join("\n"));
+		expect(scrubbed).not.toContain(VALID_CREDENTIAL);
+		expect(scrubbed).not.toContain("pko_");
+		expect(scrubbed).not.toContain("pkt_");
+		expect(scrubbed).not.toContain("superSecretJwt");
+		expect(scrubbed).not.toContain("sk-proj1234567890abcdef");
+		expect(scrubbed).not.toContain("sk-ant-api03-1234567890abcdef");
+		expect(scrubbed).not.toContain("AIzaSyDummyKey1234567890abcd");
+		expect(scrubbed).not.toContain("ghp_");
+		expect(scrubbed).not.toContain("xoxb-");
+		expect(scrubbed).not.toContain("mySuperSecretKey999");
+		expect(scrubbed).not.toContain("topSecretPassword1");
+		expect(scrubbed).toContain("[REDACTED]");
+
+		// Write an oversized daemon.log (> 150 lines and > 80 KiB) containing secrets in the tail.
+		const daemonLines: string[] = [];
+		for (let i = 0; i < 150; i++) {
+			daemonLines.push(`line-${i} ${"x".repeat(700)} token=${VALID_CREDENTIAL} bearer=Bearer secretTok${i} sk-secretkey1234567890`);
+		}
+		writeFileSync(home.daemonLog, `${daemonLines.join("\n")}\n`, "utf8");
+
+		const workerLines: string[] = [];
+		for (let i = 0; i < 130; i++) {
+			workerLines.push(`worker-${i} ${"y".repeat(600)} pko_${"D".repeat(43)} ${VALID_SECRET}.${"f".repeat(64)}`);
+		}
+
+		const result = await collectDiagnostics(
+			{
+				paths: home,
+				startedAt: Date.now() - 1_000,
+				checkoutPaths: () => [],
+				workers: () => [],
+				activeProcessesCount: () => 0,
+				workerStderrTails: () => ({
+					"session-1": `${workerLines.join("\n")}\n`,
+				}),
+			},
+			{ role: "admin", includeLogs: true },
+		);
+
+		expect(result.logs).toBeDefined();
+		const logs = result.logs!;
+		expect(logs.truncated).toBe(true);
+		expect(logs.byteLength).toBeLessThanOrEqual(MAX_DIAGNOSTICS_LOG_BYTES);
+
+		const daemonText = logs.daemonLog ?? "";
+		const workerText = logs.workerStderr?.["session-1"] ?? "";
+		const actualCombinedBytes = Buffer.byteLength(daemonText, "utf8") + Buffer.byteLength(workerText, "utf8");
+		expect(logs.byteLength).toBe(actualCombinedBytes);
+		expect(actualCombinedBytes).toBeLessThanOrEqual(MAX_DIAGNOSTICS_LOG_BYTES);
+
+		const daemonLineCount = daemonText.trimEnd().split("\n").length;
+		const workerLineCount = workerText.trimEnd().split("\n").length;
+		expect(daemonLineCount).toBeLessThanOrEqual(MAX_DIAGNOSTICS_LOG_LINES);
+		expect(workerLineCount).toBeLessThanOrEqual(MAX_DIAGNOSTICS_LOG_LINES);
+
+		for (const combined of [daemonText, workerText]) {
+			expect(combined).toContain("[REDACTED]");
+			expect(combined).not.toContain("pkn_");
+			expect(combined).not.toContain("pko_");
+			expect(combined).not.toContain("pkt_");
+			expect(combined).not.toContain("sk-secretkey");
+			expect(combined).not.toContain("secretTok");
+		}
+	});
+
+	it("preserves valid UTF-8 boundaries when tailAndCapLog truncates multi-byte text", () => {
+		const multiByte = "🚀".repeat(200); // 800 bytes (4 bytes each)
+		const capped = tailAndCapLog(multiByte, 100, 10);
+		expect(capped.truncated).toBe(true);
+		expect(capped.byteLength).toBeLessThanOrEqual(10);
+		expect(capped.text).toBe("🚀🚀");
+		expect(capped.byteLength).toBe(8);
+	});
+});

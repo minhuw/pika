@@ -1,0 +1,251 @@
+/**
+ * `node.diagnostics` (RFC-006 §3.3):
+ * Reports host/daemon/worker health and `statfs` disk usage, with `admin`-only,
+ * secret-redacted, `<= 64 KiB` (`<= 100` lines) log tails strictly over E2E `NodeSocket`.
+ */
+import { readFile, statfs } from "node:fs/promises";
+import { resolve } from "node:path";
+import {
+	type ClientRole,
+	LIMITS,
+	type NodeDiagnosticsResult,
+	type NodeDiskUsage,
+	type NodeWorkerDiagnostic,
+} from "@pika/protocol/protocol";
+import { NodeError } from "./errors.ts";
+import { type Paths, VERSION } from "./paths.ts";
+import type { LingerStatus } from "./service.ts";
+
+export const MAX_DIAGNOSTICS_LOG_BYTES = LIMITS.maxDiagnosticsLogBytes;
+export const MAX_DIAGNOSTICS_LOG_LINES = 100;
+
+const REDACT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+	[/\bpkt_[A-Za-z0-9_-]+(?:\.[0-9a-fA-F]{64})?/g, "[REDACTED]"],
+	[/\bpkn_[A-Za-z0-9_-]+/g, "[REDACTED]"],
+	[/\bpko_[A-Za-z0-9_-]+/g, "[REDACTED]"],
+	[/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"],
+	[/\bsk-ant-[A-Za-z0-9_-]{12,}/g, "[REDACTED]"],
+	[/\bsk-[A-Za-z0-9_-]{12,}/g, "[REDACTED]"],
+	[/\bAIza[A-Za-z0-9_-]{20,}/g, "[REDACTED]"],
+	[/\bghp_[A-Za-z0-9]{20,}/g, "[REDACTED]"],
+	[/\bxox[baprs]-[A-Za-z0-9-]+/g, "[REDACTED]"],
+	[/(\b(?:api[_-]?key|token|secret|password)["']?\s*[:=]\s*["']?)[^\s"',}]{8,}/gi, "$1[REDACTED]"],
+];
+
+/**
+ * Scrubs node/owner/join credentials, Bearer tokens, and common API keys/secrets with `[REDACTED]`.
+ */
+export function redactSecrets(text: string): string {
+	let out = text;
+	for (const [pattern, replacement] of REDACT_RULES) {
+		out = out.replace(pattern, replacement);
+	}
+	return out;
+}
+
+/**
+ * Keeps at most the last `maxLines` lines and caps the UTF-8 byte length to `<= maxBytes`
+ * without splitting multi-byte UTF-8 sequences.
+ */
+export function tailAndCapLog(
+	text: string,
+	maxLines = MAX_DIAGNOSTICS_LOG_LINES,
+	maxBytes = MAX_DIAGNOSTICS_LOG_BYTES,
+): { text: string; truncated: boolean; byteLength: number } {
+	if (text.length === 0) {
+		return { text: "", truncated: false, byteLength: 0 };
+	}
+	if (maxLines <= 0 || maxBytes <= 0) {
+		return { text: "", truncated: true, byteLength: 0 };
+	}
+
+	const hadTrailingNewline = text.endsWith("\n");
+	const body = hadTrailingNewline ? text.slice(0, -1) : text;
+	const allLines = body.length === 0 ? [] : body.split("\n");
+
+	let truncated = false;
+	let selectedLines = allLines;
+	if (allLines.length > maxLines) {
+		selectedLines = allLines.slice(-maxLines);
+		truncated = true;
+	}
+
+	let out = selectedLines.join("\n");
+	if (hadTrailingNewline && out.length > 0) {
+		out += "\n";
+	}
+
+	let buf = Buffer.from(out, "utf8");
+	if (buf.length > maxBytes) {
+		truncated = true;
+		let start = buf.length - maxBytes;
+		while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+			start++;
+		}
+		buf = buf.subarray(start);
+		out = buf.toString("utf8");
+	}
+
+	return {
+		text: out,
+		truncated,
+		byteLength: Buffer.byteLength(out, "utf8"),
+	};
+}
+
+export interface DiagnosticsContext {
+	paths: Paths;
+	startedAt: number;
+	checkoutPaths: () => string[];
+	workers: () => NodeWorkerDiagnostic[];
+	activeProcessesCount: () => number;
+	rttMs?: () => number | undefined;
+	rtcStats?: () => { candidateType?: string; p2pBytes: number; turnBytes: number };
+	coalescingStats?: () => { rawSdkDeltas: number; coalescedWsFrames: number };
+	workerStderrTails?: () => Record<string, string>;
+	lingerStatus?: () => LingerStatus;
+}
+
+async function readDiskUsage(pathsToInspect: string[]): Promise<NodeDiskUsage[]> {
+	const seen = new Set<string>();
+	const disks: NodeDiskUsage[] = [];
+
+	for (const rawPath of pathsToInspect) {
+		if (!rawPath) continue;
+		const normalized = resolve(rawPath);
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+
+		try {
+			const stats = await statfs(normalized);
+			const blockSize = Number(stats.bsize);
+			const totalBytes = Number(stats.blocks) * blockSize;
+			const freeBytes = Number(stats.bavail) * blockSize;
+			const freePercent = totalBytes > 0 ? Math.round((freeBytes / totalBytes) * 10_000) / 100 : 0;
+			disks.push({
+				path: rawPath,
+				freeBytes,
+				totalBytes,
+				freePercent,
+				lowSpace: freePercent < 10,
+			});
+		} catch {
+			// Skip missing or inaccessible paths so healthy diagnostics still succeed.
+		}
+	}
+
+	return disks;
+}
+
+async function collectRedactedLogs(ctx: DiagnosticsContext): Promise<NonNullable<NodeDiagnosticsResult["logs"]>> {
+	let rawDaemonLog = "";
+	try {
+		rawDaemonLog = await readFile(ctx.paths.daemonLog, "utf8");
+	} catch {
+		rawDaemonLog = "";
+	}
+
+	const redactedDaemon = redactSecrets(rawDaemonLog);
+	const rawWorkers = ctx.workerStderrTails?.() ?? {};
+	const workerEntries: Array<[string, string]> = Object.entries(rawWorkers).map(([id, text]) => [id, redactSecrets(text)]);
+
+	// First apply the per-stream 100-line cap and full 64 KiB cap individually.
+	const initialDaemon = tailAndCapLog(redactedDaemon, MAX_DIAGNOSTICS_LOG_LINES, MAX_DIAGNOSTICS_LOG_BYTES);
+	const initialWorkers = workerEntries.map(([id, text]) => ({
+		id,
+		result: tailAndCapLog(text, MAX_DIAGNOSTICS_LOG_LINES, MAX_DIAGNOSTICS_LOG_BYTES),
+	}));
+
+	let totalBytes = initialDaemon.byteLength + initialWorkers.reduce((sum, entry) => sum + entry.result.byteLength, 0);
+	let truncated = initialDaemon.truncated || initialWorkers.some((entry) => entry.result.truncated);
+
+	let daemonText = initialDaemon.text;
+	const workerStderr: Record<string, string> = {};
+
+	if (totalBytes <= MAX_DIAGNOSTICS_LOG_BYTES) {
+		for (const entry of initialWorkers) {
+			workerStderr[entry.id] = entry.result.text;
+		}
+		return {
+			daemonLog: daemonText,
+			...(initialWorkers.length > 0 ? { workerStderr } : {}),
+			truncated,
+			byteLength: totalBytes,
+		};
+	}
+
+	// Combined logs exceed 64 KiB: allocate fair byte budgets across daemonLog + worker stderr tails.
+	truncated = true;
+	const streamCount = 1 + initialWorkers.length;
+	const baseShare = Math.floor(MAX_DIAGNOSTICS_LOG_BYTES / streamCount);
+
+	// Give daemonLog up to half of the budget (or its actual size if smaller), freeing surplus for workers.
+	const daemonTarget =
+		initialWorkers.length === 0
+			? MAX_DIAGNOSTICS_LOG_BYTES
+			: Math.min(initialDaemon.byteLength, Math.max(baseShare, Math.floor(MAX_DIAGNOSTICS_LOG_BYTES / 2)));
+	const cappedDaemon = tailAndCapLog(initialDaemon.text, MAX_DIAGNOSTICS_LOG_LINES, daemonTarget);
+	daemonText = cappedDaemon.text;
+
+	let remainingBudget = Math.max(0, MAX_DIAGNOSTICS_LOG_BYTES - cappedDaemon.byteLength);
+	let remainingWorkers = initialWorkers.length;
+
+	for (const entry of initialWorkers) {
+		const share = remainingWorkers > 0 ? Math.floor(remainingBudget / remainingWorkers) : 0;
+		const capped = tailAndCapLog(entry.result.text, MAX_DIAGNOSTICS_LOG_LINES, share);
+		workerStderr[entry.id] = capped.text;
+		remainingBudget = Math.max(0, remainingBudget - capped.byteLength);
+		remainingWorkers--;
+	}
+
+	totalBytes =
+		Buffer.byteLength(daemonText, "utf8") + Object.values(workerStderr).reduce((sum, text) => sum + Buffer.byteLength(text, "utf8"), 0);
+
+	return {
+		daemonLog: daemonText,
+		...(initialWorkers.length > 0 ? { workerStderr } : {}),
+		truncated,
+		byteLength: totalBytes,
+	};
+}
+
+/**
+ * Collects node diagnostics (`statfs` disk usage, runtime stats, workers, optional `admin`-only redacted logs).
+ */
+export async function collectDiagnostics(
+	ctx: DiagnosticsContext,
+	options: { includeLogs?: boolean; role: ClientRole },
+): Promise<NodeDiagnosticsResult & { lingerStatus?: LingerStatus }> {
+	if (options.includeLogs && options.role !== "admin") {
+		throw new NodeError("forbidden", "diagnostics logs require admin role");
+	}
+
+	const disks = await readDiskUsage([ctx.paths.home, ...ctx.checkoutPaths()]);
+	const rttMs = ctx.rttMs?.();
+	const rtc = ctx.rtcStats?.();
+	const coalescing = ctx.coalescingStats?.();
+	const lingerStatus = ctx.lingerStatus?.();
+
+	const result: NodeDiagnosticsResult & { lingerStatus?: LingerStatus } = {
+		os: process.platform,
+		arch: process.arch,
+		nodeVersion: process.version,
+		daemonVersion: VERSION,
+		uptimeMs: Math.max(0, Date.now() - ctx.startedAt),
+		daemonRssBytes: process.memoryUsage().rss,
+		disks,
+		workers: ctx.workers(),
+		activeProcessesCount: ctx.activeProcessesCount(),
+		...(rttMs !== undefined ? { rttMs } : {}),
+		...(rtc?.candidateType !== undefined ? { iceCandidateType: rtc.candidateType } : {}),
+		...(rtc !== undefined ? { rtcP2pBytes: rtc.p2pBytes, rtcTurnBytes: rtc.turnBytes } : {}),
+		...(coalescing !== undefined ? { rawSdkDeltas: coalescing.rawSdkDeltas, coalescedWsFrames: coalescing.coalescedWsFrames } : {}),
+		...(lingerStatus !== undefined ? { lingerStatus } : {}),
+	};
+
+	if (options.includeLogs) {
+		result.logs = await collectRedactedLogs(ctx);
+	}
+
+	return result;
+}
