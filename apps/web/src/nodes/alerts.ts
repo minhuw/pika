@@ -20,7 +20,7 @@ export interface PaneFocus {
 
 const waiting = (terminal: TerminalInfo): boolean => !terminal.exited && terminal.status?.state === "waiting";
 const done = (terminal: TerminalInfo): boolean => !terminal.exited && terminal.status?.state === "idle" && terminal.status.unread;
-const agentWaiting = (agent: AgentInfo): boolean => agent.status === "waiting_approval";
+const agentWaiting = (agent: AgentInfo): boolean => agent.runState === "waiting_approval" || agent.pendingRequests.length > 0;
 
 function waitingBody(terminal: TerminalInfo): string {
 	const program = terminal.status?.program;
@@ -62,8 +62,9 @@ export class PaneAlerts {
 				else if (now.done && !before.done) alerts.push({ ...base, kind: "done", body: `Finished on ${view.info.name}` });
 			}
 			for (const agent of view.agents ?? []) {
+				if (agent.archived) continue;
 				const key = `${view.info.id}\nagent:${agent.agentId}`;
-				const now = { waiting: agentWaiting(agent), running: agent.status === "running" };
+				const now = { waiting: agentWaiting(agent), running: agent.runState === "running" };
 				const before = this.#seenAgents.get(key);
 				this.#seenAgents.set(key, now);
 				if (!before) continue;
@@ -72,7 +73,7 @@ export class PaneAlerts {
 				const base = { node: view.info.id, terminalId: `agent:${agent.agentId}`, agentId: agent.agentId, title: agentLabel(agent) };
 				if (now.waiting && !before.waiting) {
 					alerts.push({ ...base, kind: "waiting", body: agentWaitingBody(agent) });
-				} else if (before.running && agent.status === "waiting_input") {
+				} else if (before.running && (agent.runState === "waiting_input" || agent.runState === "idle")) {
 					alerts.push({ ...base, kind: "done", body: `Finished on ${view.info.name}` });
 				}
 			}

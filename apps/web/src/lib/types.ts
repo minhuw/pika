@@ -869,3 +869,263 @@ export interface RawEntry {
 	timestamp?: string;
 	[key: string]: unknown;
 }
+
+// =========================================================================
+// RFC-004 v2 Nodes, Join Tickets, & Legacy Device Adoption
+// =========================================================================
+
+export interface NodeSummary {
+	id: string;
+	name: string;
+	online?: boolean;
+	readAccess: boolean;
+	publicKey?: string | null;
+	legacyDeviceIds: string[];
+	createdAt?: string;
+	lastSeenAt?: string | number | null;
+	lastHost?: string | null;
+	host?: string | null;
+	connectedAt?: number | null;
+}
+
+export interface NodePatchResult {
+	id: string;
+	name: string;
+	readAccess: boolean;
+}
+
+export interface JoinTicketAdminClient {
+	spki: string;
+	publicKey?: string;
+	fingerprint?: string;
+	label: string;
+}
+
+export interface CreateJoinTicketRequest {
+	name?: string;
+	adminClient?: JoinTicketAdminClient;
+}
+
+export interface JoinTicketIssued {
+	ticket: string;
+	expiresAt: string;
+	expiresAtMs: number;
+}
+
+export interface AdoptDeviceResult {
+	nodeId: string;
+	legacyDeviceId: string;
+	legacyDeviceIds: string[];
+	reboundSessions: number;
+	reboundScopes: number;
+}
+
+// =========================================================================
+// RFC-005 Owner-only ICE / TURN Credentials
+// =========================================================================
+
+export interface IceServerEntry {
+	urls: string[];
+	username?: string;
+	credential?: string;
+}
+
+export interface IceServersResponse {
+	iceServers: IceServerEntry[];
+	ttl: number;
+	provider: string;
+}
+
+// =========================================================================
+// RFC-006 Owner-only System & Cost Telemetry (`GET /api/v1/telemetry`)
+// =========================================================================
+
+export type TelemetryQuality = "exact" | "best_effort" | "estimated";
+
+export interface TelemetryProvenance {
+	unit: string;
+	observer: string;
+	quality: TelemetryQuality;
+}
+
+export interface TelemetryLatencySummary {
+	count: number;
+	p50Ms: number;
+	p95Ms: number;
+	p99Ms: number;
+}
+
+export interface TelemetryQueryTagRow {
+	rowsRead: number;
+	rowsWritten: number;
+	vmSteps: number;
+	provenance: TelemetryProvenance;
+}
+
+export interface TelemetryAnomalyRow {
+	seq: number;
+	atMs: number;
+	kind: string;
+	entry: string;
+	detail: {
+		req_id?: string;
+		cf_ray?: string;
+		status?: number;
+		wall_ms?: number;
+		cpu_ms?: number;
+		rows_read?: number;
+		rows_written?: number;
+		r2_gets?: number;
+		splits?: number;
+		code?: string;
+		suppressed_count?: number;
+		[key: string]: unknown;
+	};
+}
+
+export interface TelemetrySeriesPoint {
+	hourUtc: number;
+	atMs: number;
+	doActiveWallMs: number;
+	doActiveGbS: number;
+	workerCpuMs: number;
+	queueCpuMs: number;
+	memPoolShed503Total: number;
+	heapPeakKb: number;
+	wasmMb: number;
+	dbSizeBytes: number;
+	r2ClassAOps: number;
+	r2ClassBOps: number;
+	rtcP2pBytes: number;
+	rtcTurnBytes: number;
+}
+
+export interface TelemetryReport {
+	days: 7 | 30 | 90;
+	generatedAtMs: number;
+	storage: {
+		doSqlite: {
+			dbSizeBytes: number;
+			capBytes: number;
+			pctOf10Gb: number;
+			slopeBytesPerDay7d: number;
+			projectedDaysTo10Gb: number | null;
+			warn: boolean;
+			tableRows: Record<string, number>;
+			provenance: TelemetryProvenance;
+		};
+		committedR2: {
+			pjlBytes: number;
+			pdxBytes: number;
+			pixBytes: number;
+			pposBytes: number;
+			pdcBytes: number;
+			stagedBytes: number;
+			documentBytes: number;
+			totalBytes: number;
+			rawJsonlBytes: number;
+			bytesUnmeasuredCount: number;
+			provenance: TelemetryProvenance;
+		};
+		reconciledR2: {
+			physicalR2Bytes: number;
+			stagingBytes: number;
+			retiredBytes: number;
+			reconciledAtMs: number | null;
+			provenance: TelemetryProvenance;
+		};
+		ratios: {
+			transcriptCompression: number;
+			searchIndexMultiplier: number;
+			compactionWriteAmplification: number;
+			stagingRetiredShare: number;
+		};
+	};
+	compute: {
+		queryTags: Record<string, TelemetryQueryTagRow>;
+		doWakesTotal: {
+			wsClient: number;
+			wsNode: number;
+			wsRelay: number;
+			httpIngest: number;
+			httpQuery: number;
+			alarmGc: number;
+			alarmWs: number;
+			provenance: TelemetryProvenance;
+		};
+		doActiveWallMs: number;
+		doActiveGbS: number;
+		workerCpuMs: { value: number; provenance: TelemetryProvenance };
+		queueCpuMs: { value: number; provenance: TelemetryProvenance };
+		queueBatchesOk: number;
+		queueRetries: number;
+		memPoolShed503Total: number;
+		heapPeakKb: { value: number; provenance: TelemetryProvenance };
+		wasmMb: { value: number; provenance: TelemetryProvenance };
+	};
+	network: {
+		wsFramesIn: {
+			node: number;
+			client: number;
+			relay: number;
+			billedDoRequests20To1: number;
+		};
+		wsFramesOut: {
+			node: number;
+			client: number;
+			relay: number;
+		};
+		wsBytesIn: {
+			node: number;
+			client: number;
+			relay: number;
+		};
+		wsBytesOut: {
+			node: number;
+			client: number;
+			relay: number;
+		};
+		wsDrops: {
+			code1008: number;
+			code4429: number;
+		};
+		r2ClassAOps: number;
+		r2ClassBOps: number;
+		isolateFooterCacheHitRatio: number;
+		rtcP2pBytes: number;
+		rtcTurnBytes: number;
+	};
+	latency: {
+		traceOwnerMs: TelemetryLatencySummary;
+		tracePublicMs: TelemetryLatencySummary;
+		searchTotalMs: TelemetryLatencySummary;
+		searchCollectMs: TelemetryLatencySummary;
+		searchProjectMs: TelemetryLatencySummary;
+		ingestStageR2Ms: TelemetryLatencySummary;
+		nodeSessionRehydrateMs: TelemetryLatencySummary;
+	};
+	topProjects: Array<{
+		project: string;
+		sessions: number;
+		cost: number;
+		entries: number;
+	}>;
+	anomalies: TelemetryAnomalyRow[];
+	costEstimate: {
+		ratesEffectiveDate: string;
+		netUsdEnabled: boolean;
+		grossUsd: number;
+		netUsd: number | null;
+		breakdownGrossUsd: {
+			doDuration: number;
+			doSqlRead: number;
+			doSqlWrite: number;
+			r2Storage: number;
+			r2Ops: number;
+			workerQueueCpu: number;
+			rtcTurn: number;
+		};
+		provenance: TelemetryProvenance;
+	};
+	series: TelemetrySeriesPoint[];
+}

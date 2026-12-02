@@ -19,18 +19,18 @@ export function paneMark(terminal: TerminalInfo | undefined): PaneMark {
 	return SECTION_MARKS[section];
 }
 
-/** A managed RPC agent's mark. */
+/** A managed `AgentSession`'s mark. */
 export function agentMark(agent: AgentInfo | undefined, unread = false): PaneMark {
 	if (!agent) return "idle";
 	const section = agentRawSection(agent, unread);
-	if (section === "quiet" && agent.status === "exited") return "exited";
+	if (section === "quiet" && agent.runState === "hibernated") return "exited";
 	return SECTION_MARKS[section];
 }
 
 /** The mark of a row in `section`, which the exit grace or a hold may have kept from its own status. */
 export function sectionMark(section: Section, target: TerminalInfo | AgentInfo, stale: boolean): PaneMark {
 	if (section === "working") return stale ? "stale" : "working";
-	const exited = "agentId" in target ? target.status === "exited" : Boolean(target.exited);
+	const exited = "agentId" in target ? target.runState === "hibernated" || Boolean(target.exited) : Boolean(target.exited);
 	if (section === "quiet" && exited) return "exited";
 	return SECTION_MARKS[section];
 }

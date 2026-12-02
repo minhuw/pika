@@ -14,6 +14,7 @@ import {
 import { useApi } from "../lib/api";
 import { formatCount, plural } from "../lib/format";
 import type { SessionSummary } from "../lib/types";
+import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
 
 /** Whether the session is hidden through a recorded ancestor rather than by its own flag. */
 function hiddenByAncestor(session: SessionSummary): boolean {
@@ -38,6 +39,7 @@ export function HiddenBadge({ session }: { session: SessionSummary }) {
 export function SessionManageActions({ session, exportUrl }: { session: SessionSummary; exportUrl?: string }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const navigate = useNavigate();
 	const [menuOpen, setMenuOpen] = useState(false);
 	const [deleting, setDeleting] = useState(false);
 	const [busy, setBusy] = useState(false);
@@ -109,6 +111,21 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 							data-filter-menu=""
 							className="min-w-[200px]"
 						>
+							{session.device && (
+								<DropdownMenuItem
+									onClick={() => {
+										setMenuOpen(false);
+										navigate(`/workspace/${encodeURIComponent(session.device)}?resume=${encodeURIComponent(session.id)}`);
+									}}
+									data-action="resume-in-workspace"
+									title={`Resume this session on ${session.device} in Workspace`}
+								>
+									<DropdownMenuIcon>
+										<Icon name="sparkle" size={13} />
+									</DropdownMenuIcon>
+									Resume in Workspace
+								</DropdownMenuItem>
+							)}
 							{exportUrl && (
 								<DropdownMenuItem
 									render={
@@ -177,6 +194,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 
 function DeleteSessionDialog({ session, onCancel }: { session: SessionSummary; onCancel: () => void }) {
 	const api = useApi();
+	const runtime = useOptionalWorkspaceRuntime();
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
 	const count = useQuery({ queryKey: ["deletion", "session", session.id], queryFn: () => api.sessionDeletion(session.id), gcTime: 0 });
@@ -193,6 +211,10 @@ function DeleteSessionDialog({ session, onCancel }: { session: SessionSummary; o
 			setError(cause instanceof Error ? cause.message : String(cause));
 			setBusy(false);
 			return;
+		}
+		// Owner-first recursive delete succeeded; best-effort clean up the live agent on the origin node if connected.
+		if (runtime?.client && session.device && runtime.client.channel(session.device)) {
+			await runtime.client.deleteAgent(session.device, session.id).catch(() => {});
 		}
 		// Every page refetches when it next shows; nothing refetches now, so the deleted session is not fetched again.
 		void queryClient.invalidateQueries({ refetchType: "none" });

@@ -18,7 +18,6 @@ import {
 	emptyLayout,
 	flatLayout,
 	holdLayout,
-	inboxKey,
 	InboxTracker,
 	layoutInbox,
 	NEED_LABELS,
@@ -61,7 +60,7 @@ function railItemCwd(item: RailAgent): string {
 }
 
 function railItemExited(item: RailAgent): boolean {
-	return item.agent ? item.agent.status === "exited" : Boolean(item.terminal!.exited);
+	return item.agent ? item.agent.runState === "hibernated" || Boolean(item.agent.exited) : Boolean(item.terminal?.exited);
 }
 
 function railItemId(item: RailAgent): string {
@@ -207,9 +206,14 @@ export interface RailOps {
 	fingerprint: (node: string) => string | undefined;
 	/** A terminal in `place`'s worktree (the home directory for "Other"), running pi when `agent`. */
 	newTerminal: (node: string, place: string, agent: boolean) => void;
-	/** Starts a managed `pi --mode rpc` agent in `place`'s worktree (or home for "Other"). */
+	/** Starts a managed `AgentSession` in `place`'s worktree (or home for "Other"). */
 	newRpcAgent?: (node: string, place: string) => void;
 	addCheckout: (node: string) => void;
+	cloneCheckout?: (node: string) => void;
+	openDesktop?: (node: string) => void;
+	openBrowser?: (node: string, agentId: string) => void;
+	archiveAgent?: (node: string, agentId: string, archived: boolean) => void;
+	deleteAgent?: (node: string, agent: AgentInfo) => void;
 	newWorktree: (node: string, checkoutId: string) => void;
 	/** Shows a place with its folder in the explorer. */
 	revealPlace: (node: string, place: string) => void;
@@ -307,6 +311,7 @@ export function AgentRail(props: AgentRailProps) {
 						unread: Boolean(item.agent ? item.unread : item.terminal?.status?.unread),
 						section,
 						...(sessionId ? { sessionId: sanitize(sessionId) } : {}),
+						...(item.agent ? { archived: item.agent.archived } : {}),
 						connected: connected(node),
 						canRename: !item.agent && can(node, "term.rename"),
 						canUnread: !item.agent && can(node, "pane.unread"),
@@ -324,6 +329,11 @@ export function AgentRail(props: AgentRailProps) {
 						closePane: () => props.onClosePane(key),
 						kill,
 						remove: () => props.onKill(key, false),
+						...(item.agent && ops.archiveAgent
+							? { archive: () => ops.archiveAgent!(node, item.agent!.agentId, !item.agent!.archived) }
+							: {}),
+						...(item.agent && ops.deleteAgent ? { deleteAgent: () => ops.deleteAgent!(node, item.agent!) } : {}),
+						...(item.agent && ops.openBrowser ? { openBrowser: () => ops.openBrowser!(node, item.agent!.agentId) } : {}),
 					},
 				)
 			: [
@@ -450,6 +460,7 @@ export function AgentRail(props: AgentRailProps) {
 				nodeName: nodeName(node),
 				connected: connected(node),
 				canCheckouts: canCheckouts(node),
+				canRtc: can(node, "rtc"),
 				...(fingerprint ? { fingerprint } : {}),
 				pinned: Boolean(view?.pin),
 				foldable,
@@ -458,6 +469,8 @@ export function AgentRail(props: AgentRailProps) {
 			{
 				newTerminal: () => ops.newTerminal(node, OTHER, false),
 				addCheckout: () => ops.addCheckout(node),
+				...(ops.cloneCheckout ? { cloneCheckout: () => ops.cloneCheckout!(node) } : {}),
+				...(ops.openDesktop ? { openDesktop: () => ops.openDesktop!(node) } : {}),
 				copyFingerprint: () => void copyText(fingerprint ?? ""),
 				repair: () => ops.repair(node),
 				fold: () => fold(node),
@@ -1427,27 +1440,23 @@ function ActivityRows({ activities, parentKey, parentLabel, now, indent, onOpen 
 }
 
 /**
- * Every agent the rail lists: each node's terminals and managed RPC agents, each in
- * its place (`placeOf`), with that place in words (`whereOf`, nothing for "Other").
+ * RFC-004 agent-first rail: tracks managed `AgentSession` threads exclusively (excluding archived threads);
+ * auxiliary `term.*` shells open in `ShellTab` without polluting `AgentRail` or `Inbox`.
  */
 export function railAgents(
 	nodes: readonly NodeView[],
 	placeOf: (node: string, item: Pick<TerminalInfo, "checkoutId" | "worktreePath">) => string,
 	whereOf: (node: string, place: string) => string | undefined = () => undefined,
 ): RailAgent[] {
-	return nodes.flatMap((view) => {
-		const termItems: RailAgent[] = view.terminals.map((terminal) => {
-			const place = placeOf(view.info.id, terminal);
-			const where = place === OTHER ? undefined : whereOf(view.info.id, place);
-			return { key: inboxKey(view.info.id, terminal.terminalId), node: view, terminal, place, ...(where ? { where } : {}) };
-		});
-		const rpcItems: RailAgent[] = (view.agents ?? []).map((agent) => {
-			const place = placeOf(view.info.id, agent);
-			const where = place === OTHER ? undefined : whereOf(view.info.id, place);
-			return { key: agentInboxKey(view.info.id, agent.agentId), node: view, agent, place, ...(where ? { where } : {}) };
-		});
-		return [...rpcItems, ...termItems];
-	});
+	return nodes.flatMap((view) =>
+		(view.agents ?? [])
+			.filter((agent) => !agent.archived)
+			.map((agent) => {
+				const place = placeOf(view.info.id, agent);
+				const where = place === OTHER ? undefined : whereOf(view.info.id, place);
+				return { key: agentInboxKey(view.info.id, agent.agentId), node: view, agent, place, ...(where ? { where } : {}) };
+			}),
+	);
 }
 
 /** The rail's badge, beside the button that shows it while it is hidden. */

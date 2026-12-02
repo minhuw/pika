@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { NodeView } from "../src/nodes/client";
 import { flatLayout, InboxTracker, layoutInbox, nextNeeding, stepKey } from "../src/nodes/workspace/inbox";
 import { railAgents } from "../src/nodes/workspace/AgentRail";
-import type { TerminalInfo } from "../src/nodes/contract";
+import type { AgentInfo, TerminalInfo } from "../src/nodes/contract";
 import {
 	ACTIONS,
 	buildKeymap,
@@ -198,20 +198,26 @@ describe("where focus is", () => {
 });
 
 describe("moving between panes", () => {
-	const term = (terminalId: string, state?: "waiting" | "busy"): TerminalInfo => ({
-		terminalId,
-		title: terminalId,
+	const agent = (agentId: string, runState: AgentInfo["runState"] = "idle"): AgentInfo => ({
+		agentId,
+		sessionId: `sess-${agentId}`,
+		rootSessionId: `sess-${agentId}`,
+		name: agentId,
 		cwd: "/",
-		cols: 80,
-		rows: 24,
-		pid: 1,
-		createdAt: 1,
-		argv: ["sh"],
-		...(state ? { status: { state, bridgeConnected: false, unread: false } } : {}),
+		runState,
+		archived: false,
+		pinned: false,
+		generation: 1,
+		leafId: null,
+		pendingRequests: [],
 	});
-	const view = (id: string, ready: boolean, terminals: TerminalInfo[]) =>
-		({ info: { id, name: id, online: true }, link: ready ? { kind: "ready" } : { kind: "idle" }, terminals, epoch: 1 }) as unknown as NodeView;
-	const nodes = [view("a", true, [term("a1"), term("a2", "waiting")]), view("off", false, [term("x")]), view("b", true, [term("b1", "busy"), term("b2", "waiting")])];
+	const view = (id: string, ready: boolean, agents: AgentInfo[]) =>
+		({ info: { id, name: id, online: true }, link: ready ? { kind: "ready" } : { kind: "idle" }, terminals: [] as TerminalInfo[], agents, epoch: 1 }) as unknown as NodeView;
+	const nodes = [
+		view("a", true, [agent("a1"), agent("a2", "waiting_approval")]),
+		view("off", false, [agent("x")]),
+		view("b", true, [agent("b1", "running"), agent("b2", "waiting_approval")]),
+	];
 
 	/** The rail's order for `nodes`, as the page's shortcuts walk it. */
 	const layoutOf = (list: NodeView[]) => {
@@ -221,25 +227,25 @@ describe("moving between panes", () => {
 	};
 
 	it("follows the rail: agents needing the user first across nodes, then the rest, offline nodes' last known agents too", () => {
-		expect(flatLayout(layoutOf(nodes))).toEqual(["a\na2", "b\nb2", "b\nb1", "a\na1", "off\nx"]);
+		expect(flatLayout(layoutOf(nodes))).toEqual(["a\nagent:a2", "b\nagent:b2", "b\nagent:b1", "a\nagent:a1", "off\nagent:x"]);
 	});
 
 	it("steps forward and back with wrapping, and from nothing to the ends", () => {
 		const order = flatLayout(layoutOf(nodes));
-		expect(stepKey(order, "a\na1", 1)).toBe("off\nx");
-		expect(stepKey(order, "off\nx", 1)).toBe("a\na2");
-		expect(stepKey(order, "a\na2", -1)).toBe("off\nx");
-		expect(stepKey(order, undefined, 1)).toBe("a\na2");
-		expect(stepKey(order, undefined, -1)).toBe("off\nx");
-		expect(stepKey([], "a\na1", 1)).toBeUndefined();
+		expect(stepKey(order, "a\nagent:a1", 1)).toBe("off\nagent:x");
+		expect(stepKey(order, "off\nagent:x", 1)).toBe("a\nagent:a2");
+		expect(stepKey(order, "a\nagent:a2", -1)).toBe("off\nagent:x");
+		expect(stepKey(order, undefined, 1)).toBe("a\nagent:a2");
+		expect(stepKey(order, undefined, -1)).toBe("off\nagent:x");
+		expect(stepKey([], "a\nagent:a1", 1)).toBeUndefined();
 	});
 
 	it("jumps to the next agent needing the user after the one on screen, never to itself", () => {
 		const layout = layoutOf(nodes);
-		expect(nextNeeding(layout, "a\na2")).toBe("b\nb2");
-		expect(nextNeeding(layout, "b\nb2")).toBe("a\na2");
-		expect(nextNeeding(layout, undefined)).toBe("a\na2");
-		expect(nextNeeding(layoutOf([view("a", true, [term("a1"), term("a2", "waiting")])]), "a\na2")).toBeUndefined();
+		expect(nextNeeding(layout, "a\nagent:a2")).toBe("b\nagent:b2");
+		expect(nextNeeding(layout, "b\nagent:b2")).toBe("a\nagent:a2");
+		expect(nextNeeding(layout, undefined)).toBe("a\nagent:a2");
+		expect(nextNeeding(layoutOf([view("a", true, [agent("a1"), agent("a2", "waiting_approval")])]), "a\nagent:a2")).toBeUndefined();
 	});
 });
 

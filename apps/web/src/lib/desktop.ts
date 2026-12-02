@@ -33,6 +33,9 @@ export interface PikaDesktopBridge {
 	openExternal(url: string): Promise<void>;
 	onNavigate(listener: (route: string) => void): () => void;
 	onToggleWorkspace(listener: () => void): () => void;
+	localNode?: {
+		getStatus(): Promise<{ running?: boolean; nodeId?: string; lingerStatus?: string }>;
+	};
 }
 
 declare global {

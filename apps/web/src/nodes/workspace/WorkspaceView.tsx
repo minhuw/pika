@@ -17,19 +17,23 @@
  */
 
 import { DndContext, DragOverlay, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core";
-import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "../../components/icons";
 import { BUTTON, cx } from "../../components/ui";
+import { ApiContext } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
 import type { Theme } from "../../lib/theme";
+import type { NodeChannel } from "../channel";
 import { agentLabel, paneLabel, type AgentThreadState } from "../client";
 import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
-import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentUIResponse, type TerminalInfo } from "../contract";
+import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentUIResponse, type ClientRole, type TerminalInfo } from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
 import { EditorTabBody, diffKind } from "../FilePanel";
 import { baseName } from "../files";
+import { BrowserTab } from "../panes/BrowserTab";
+import { DesktopTab } from "../panes/DesktopTab";
 import { TerminalSplitView } from "../panes/TerminalSplitView";
 import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "../panes/slot-contract";
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
@@ -66,9 +70,15 @@ export interface WorkspaceActions {
 export interface AgentThreadActions {
 	attach(agentId: string): void;
 	detach(agentId: string): void;
+	loadMore?(agentId: string, beforeEntryId: string): Promise<void>;
+	readEntry?(agentId: string, entryId: string): Promise<string>;
 	command(agentId: string, command: AgentCommand): Promise<void>;
 	respond(agentId: string, requestId: string, response: AgentUIResponse): Promise<void>;
 	stop(agentId: string, signal?: AgentSignal): Promise<void>;
+	archive?(agentId: string, archived: boolean): Promise<void>;
+	deleteSession?(agent: AgentInfo): void;
+	openBrowser?(agentId: string): void;
+	openShell?(): void;
 }
 
 export interface WorkspaceViewProps {
@@ -76,6 +86,8 @@ export interface WorkspaceViewProps {
 	nodeName: string;
 	home: string;
 	ws: Workspace;
+	channel?: NodeChannel;
+	clientRole?: ClientRole;
 	terminals: ReadonlyMap<string, TerminalInfo>;
 	agents?: ReadonlyMap<string, AgentInfo>;
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
@@ -103,13 +115,21 @@ function tabTitle(
 	if (tab.kind === "terminal") {
 		const ids = tabTerminals(tab);
 		const focused = terminals.get(tab.focused);
-		const name = focused ? paneLabel(focused) : "Terminal";
-		return { name, ...(ids.length > 1 ? { detail: `+${ids.length - 1}` } : {}), title: focused?.cwd ?? name };
+		const name = focused ? paneLabel(focused) : "Shell";
+		return { name, detail: ids.length > 1 ? `Shell +${ids.length - 1}` : "Shell", title: focused?.cwd ?? name };
 	}
 	if (tab.kind === "agent") {
 		const agent = agents?.get(tab.agentId);
 		const name = agent ? agentLabel(agent) : "Agent";
-		return { name, detail: "RPC", title: agent?.cwd ?? name };
+		return { name, title: agent?.cwd ?? name };
+	}
+	if (tab.kind === "browser") {
+		const agent = agents?.get(tab.agentId);
+		const name = agent ? `${agentLabel(agent)} Browser` : "Browser";
+		return { name, detail: "CDP", title: name };
+	}
+	if (tab.kind === "desktop") {
+		return { name: "Desktop", detail: "RTC", title: `Remote Desktop (${tab.nodeId})` };
 	}
 	const name = sanitize(baseName(tab.path));
 	return tab.kind === "diff" ? { name, detail: diffKind(tab), title: sanitize(tab.path) } : { name, title: sanitize(tab.path) };
@@ -402,6 +422,7 @@ function EmptyGroup({ onNew }: { onNew: () => void }) {
 }
 
 function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps }) {
+	const api = useContext(ApiContext);
 	const { actions, terminals } = view;
 	if (tab.kind === "terminal") {
 		return (
@@ -415,7 +436,7 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					onClose={(terminalId) => actions.closePane(tab.id, terminalId)}
 					label={(terminalId) => {
 						const terminal = terminals.get(terminalId);
-						return terminal ? paneLabel(terminal) : "Terminal";
+						return terminal ? paneLabel(terminal) : "Shell";
 					}}
 				/>
 			</div>
@@ -436,9 +457,45 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					connected={Boolean(view.agentConnected)}
 					onAttach={(id) => view.agentActions?.attach(id)}
 					onDetach={(id) => view.agentActions?.detach(id)}
+					{...(view.agentActions?.loadMore ? { onLoadMore: view.agentActions.loadMore } : {})}
+					{...(view.agentActions?.readEntry ? { onReadEntry: view.agentActions.readEntry } : {})}
 					onCommand={(id, cmd) => view.agentActions?.command(id, cmd) ?? Promise.resolve()}
 					onRespond={(id, reqId, resp) => view.agentActions?.respond(id, reqId, resp) ?? Promise.resolve()}
 					onStop={(id, signal) => view.agentActions?.stop(id, signal) ?? Promise.resolve()}
+					{...(view.agentActions?.archive ? { onArchive: view.agentActions.archive } : {})}
+					{...(view.agentActions?.deleteSession ? { onDelete: view.agentActions.deleteSession } : {})}
+					{...(view.agentActions?.openBrowser ? { onOpenBrowser: view.agentActions.openBrowser } : {})}
+					{...(view.agentActions?.openShell ? { onOpenShell: view.agentActions.openShell } : {})}
+				/>
+			</div>
+		);
+	}
+	if (tab.kind === "browser") {
+		const agent = view.agents?.get(tab.agentId);
+		return (
+			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
+				<BrowserTab
+					key={tab.id}
+					node={view.node}
+					nodeName={view.nodeName}
+					agentId={tab.agentId}
+					channel={view.channel}
+					agentRunning={agent?.runState === "running"}
+				/>
+			</div>
+		);
+	}
+	if (tab.kind === "desktop") {
+		return (
+			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
+				<DesktopTab
+					key={tab.id}
+					node={tab.nodeId}
+					nodeName={view.nodeName}
+					channel={view.channel}
+					clientRole={view.clientRole}
+					displayId={tab.displayId}
+					mintIceServers={() => (api ? api.mintIceServers() : Promise.resolve({ iceServers: [], ttl: 0, provider: "none" }))}
 				/>
 			</div>
 		);
@@ -615,7 +672,17 @@ function TabItem({
 				{...listeners}
 			>
 				{tab.pinned && <PinGlyph />}
-				{mark ? <StatusGlyph mark={mark} /> : tab.kind === "diff" ? <Icon name="branch" size={12} className="shrink-0" /> : <Icon name="file" size={12} className="shrink-0" />}
+				{mark ? (
+					<StatusGlyph mark={mark} />
+				) : tab.kind === "diff" ? (
+					<Icon name="branch" size={12} className="shrink-0" />
+				) : tab.kind === "browser" ? (
+					<Icon name="globe" size={12} className="shrink-0" />
+				) : tab.kind === "desktop" ? (
+					<Icon name="device" size={12} className="shrink-0" />
+				) : (
+					<Icon name="file" size={12} className="shrink-0" />
+				)}
 				<span className={cx("min-w-0 truncate", preview && "italic")}>{name}</span>
 				{detail && <span className="shrink-0 text-[11px] text-muted">{detail}</span>}
 			</button>

@@ -692,17 +692,17 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		});
 		await waitFor(() => expect(fireBeforeUnload()).toBe(true));
 
-		// Switch Deck to node-2 (which has no dirty tabs) by clicking node-2's agent row in Projects view.
+		// Switch Deck to node-2 (which has no dirty tabs) by clicking node-2 in Projects view.
 		fireEvent.click(screen.getByRole("button", { name: "Projects" }));
-		await waitFor(() => expect(document.querySelector("[data-agent-row='t2']")).not.toBeNull());
-		fireEvent.click(document.querySelector("[data-agent-row='t2']")!);
+		await waitFor(() => expect(document.querySelector("[data-node='node-2']")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-node='node-2']")!);
 		await waitFor(() => expect(document.querySelector("[data-code-editor]")).toBeNull());
 
 		// Node-1 is now in the background, yet its unsaved tab MUST still trigger beforeunload!
 		expect(fireBeforeUnload()).toBe(true);
 
 		// Switch back to node-1 and revert the edit so all nodes are clean again.
-		fireEvent.click(document.querySelector("[data-agent-row='t1']")!);
+		fireEvent.click(document.querySelector("[data-node='node-1']")!);
 		await waitFor(() => expect(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.md']")).not.toBeNull());
 		fireEvent.click(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.md'] [role='tab']")!);
 		await waitFor(() => expect(document.querySelector("[data-code-editor]")).not.toBeNull());

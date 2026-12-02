@@ -113,7 +113,8 @@ describe("page width", () => {
 		["/runs", "Herder runs"],
 		["/runs/r-1", "Add pika search"],
 		["/search", "Search"],
-		["/devices", "Devices"],
+		["/nodes", "Nodes"],
+		["/devices", "Nodes"],
 		["/active", "Active sessions"],
 		["/nowhere", "This page doesn’t exist"],
 	];

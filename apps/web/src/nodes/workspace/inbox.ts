@@ -39,15 +39,16 @@ export function rawSection(terminal: TerminalInfo): Section {
 	return "quiet";
 }
 
-/** The section a managed RPC agent's own status puts it in, before the grace and the holds. */
+/** The section a managed `AgentSession`'s own `runState` puts it in, before the grace and the holds. */
 export function agentRawSection(agent: AgentInfo, unread = false): Section {
-	if (agent.status === "waiting_approval") return "needs";
-	if (agent.status === "exited") {
-		const codeFailed = agent.exited?.code !== null && agent.exited?.code !== undefined && agent.exited.code !== 0;
-		const signalFailed = Boolean(agent.exited?.signal);
-		return codeFailed || signalFailed ? "failed" : "quiet";
+	if (agent.runState === "waiting_approval" || agent.pendingRequests.length > 0) return "needs";
+	if (agent.runState === "interrupted") return "failed";
+	if (agent.exited) {
+		const codeFailed = agent.exited.code !== null && agent.exited.code !== undefined && agent.exited.code !== 0;
+		const signalFailed = Boolean(agent.exited.signal);
+		if (codeFailed || signalFailed) return "failed";
 	}
-	if (agent.status === "running") return "working";
+	if (agent.runState === "running" || agent.runState === "queued") return "working";
 	return unread ? "done" : "quiet";
 }
 
@@ -60,11 +61,11 @@ function entryRawSection(entry: InboxEntry): Section {
 }
 
 function entryExited(entry: InboxEntry): boolean {
-	return isAgentEntry(entry) ? entry.agent.status === "exited" : Boolean(entry.terminal?.exited);
+	return isAgentEntry(entry) ? entry.agent.runState === "interrupted" || Boolean(entry.agent.exited) : Boolean(entry.terminal?.exited);
 }
 
 function entryCreatedAt(entry: InboxEntry): number {
-	return isAgentEntry(entry) ? entry.agent.createdAt : (entry.terminal?.createdAt ?? 0);
+	return isAgentEntry(entry) ? (entry.agent.createdAt ?? entry.agent.updatedAt ?? 0) : (entry.terminal?.createdAt ?? 0);
 }
 
 /** When the node last reported a change of this terminal's status, as far as the status says (node clock). */
@@ -76,7 +77,7 @@ function reportedAt(terminal: TerminalInfo): number | undefined {
 function entryReportedAt(entry: InboxEntry): number | undefined {
 	if (isAgentEntry(entry)) {
 		const times = entry.agent.pendingRequests.map((req) => req.createdAt).filter((value) => Number.isFinite(value));
-		return times.length ? Math.max(...times) : entry.agent.createdAt;
+		return times.length ? Math.max(...times) : (entry.agent.updatedAt ?? entry.agent.createdAt);
 	}
 	return entry.terminal ? reportedAt(entry.terminal) : undefined;
 }
@@ -103,9 +104,10 @@ function entrySignature(entry: InboxEntry): string {
 	if (isAgentEntry(entry)) {
 		const { agent } = entry;
 		return JSON.stringify([
-			agent.status,
+			agent.runState,
 			agent.exited ?? null,
-			agent.latestSeq,
+			agent.leafId ?? null,
+			agent.generation,
 			agent.pendingRequests.map((req) => req.id),
 			Boolean(entry.unread),
 		]);
@@ -313,7 +315,7 @@ export function clockInterval(layout: InboxLayout): number {
 export function needKind(target: TerminalInfo | AgentInfo): "permission" | "question" | "auth" {
 	if ("agentId" in target) {
 		const method = target.pendingRequests[0]?.method;
-		return method === "confirm" ? "permission" : "question";
+		return method === "confirm" || method === "diff_review" || method === "herder_review" ? "permission" : "question";
 	}
 	return target.status?.program?.kind ?? "question";
 }
@@ -332,9 +334,10 @@ export function attentionText(target: TerminalInfo | AgentInfo, placement: Place
 			return sanitize(req?.title) || "Waiting for approval";
 		}
 		if (placement.section === "failed") {
+			if (target.runState === "interrupted") return "Worker exited · click Continue";
 			if (target.exited?.code !== null && target.exited?.code !== undefined) return `Exited with code ${target.exited.code}`;
 			if (target.exited?.signal) return `Exited with ${sanitize(target.exited.signal)}`;
-			return "Agent failed";
+			return "Agent interrupted";
 		}
 		if (placement.stale) return `No update in ${shortAgo(placement.changedAt, now)}`;
 		return undefined;

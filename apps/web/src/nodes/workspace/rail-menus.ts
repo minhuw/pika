@@ -62,11 +62,12 @@ export interface AgentMenuState {
 	unread: boolean;
 	section: Section;
 	sessionId?: string;
+	archived?: boolean;
 	/** The node is connected (requests can go). */
 	connected: boolean;
 	canRename: boolean;
 	canUnread: boolean;
-	/** Managed `pi --mode rpc` agent (terminal-specific rename/split/restart omitted). */
+	/** Managed headless `AgentSession` thread. */
 	isRpc?: boolean;
 }
 
@@ -82,6 +83,9 @@ export interface AgentMenuActions {
 	closePane: () => void;
 	kill: () => void;
 	remove: () => void;
+	archive?: () => void;
+	deleteAgent?: () => void;
+	openBrowser?: () => void;
 }
 
 /** Kill asks first only while the agent is working or waiting for the user: then something would be lost. */
@@ -93,14 +97,19 @@ export function agentMenu(state: AgentMenuState, run: AgentMenuActions): MenuEnt
 	const update = updateNode(state.nodeName);
 	if (state.isRpc) {
 		return groups(
-			[item("focus", "Focus", run.focus, { icon: "sparkle" })],
+			[
+				item("focus", "Focus", run.focus, { icon: "sparkle" }),
+				on && run.openBrowser && item("open-browser", "Open BrowserTab", run.openBrowser, { icon: "folder" }),
+			],
 			[
 				item("copy-cwd", "Copy Working Directory", run.copyCwd, { icon: "copy" }),
 				state.sessionId !== undefined && item("copy-session", "Copy Session ID", run.copySessionId, { icon: "copy" }),
 			],
 			[
 				on && state.hasPane && item("close-pane", "Close Tab", run.closePane, { icon: "close" }),
+				on && run.archive && item("archive", state.archived ? "Unarchive" : "Archive", run.archive, { icon: "fold" }),
 				on && live && item("kill", killNeedsConfirm(state.section) ? "Stop…" : "Stop", run.kill, { danger: true, icon: "kill" }),
+				run.deleteAgent && item("delete", "Delete Session…", run.deleteAgent, { danger: true, icon: "trash" }),
 			],
 			[!on && note(notConnected(state.nodeName))],
 		);
@@ -254,9 +263,8 @@ export function worktreeMenu(state: WorktreeMenuState, run: WorktreeMenuActions)
 	const there = on && !state.prunable;
 	return groups(
 		[
-			there && item("new-terminal", "New Terminal", run.newTerminal, { icon: "terminal", ...shortcut("terminal.new") }),
-			there && item("new-agent", "New pi Agent", run.newAgent, { icon: "agent" }),
-			there && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent (RPC)", run.newRpcAgent, { icon: "sparkle" }),
+			there && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent", run.newRpcAgent, { icon: "sparkle" }),
+			there && item("new-terminal", "Open Shell", run.newTerminal, { icon: "terminal", ...shortcut("terminal.new") }),
 		],
 		[
 			there && item("reveal", "Reveal in Explorer", run.reveal, { icon: "reveal" }),
@@ -279,14 +287,13 @@ export interface OtherMenuActions {
 	fold: () => void;
 }
 
-/** The node's "Other" card: terminals in no listed worktree, new ones started in the home directory. */
+/** The node's "Other" card: threads in no listed worktree, new ones started in the home directory. */
 export function otherMenu(state: { nodeName: string; connected: boolean; folded: boolean; canAgent?: boolean }, run: OtherMenuActions): MenuEntry[] {
 	const on = state.connected;
 	return groups(
 		[
-			on && item("new-terminal", "New Terminal in Home", run.newTerminal, { icon: "terminal" }),
-			on && item("new-agent", "New pi Agent", run.newAgent, { icon: "agent" }),
-			on && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent (RPC)", run.newRpcAgent, { icon: "sparkle" }),
+			on && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent", run.newRpcAgent, { icon: "sparkle" }),
+			on && item("new-terminal", "Open Shell in Home", run.newTerminal, { icon: "terminal" }),
 		],
 		[item("fold", state.folded ? "Expand" : "Collapse", run.fold, { icon: "fold" })],
 		[!on && note(notConnected(state.nodeName))],
@@ -299,6 +306,7 @@ export interface NodeMenuState {
 	nodeName: string;
 	connected: boolean;
 	canCheckouts: boolean;
+	canRtc?: boolean;
 	/** The pinned key's fingerprint, when this browser pinned one. */
 	fingerprint?: string;
 	pinned: boolean;
@@ -310,6 +318,8 @@ export interface NodeMenuState {
 export interface NodeMenuActions {
 	newTerminal: () => void;
 	addCheckout: () => void;
+	cloneCheckout?: () => void;
+	openDesktop?: () => void;
 	copyFingerprint: () => void;
 	repair: () => void;
 	fold: () => void;
@@ -319,8 +329,10 @@ export function nodeMenu(state: NodeMenuState, run: NodeMenuActions): MenuEntry[
 	const on = state.connected;
 	return groups(
 		[
-			on && item("new-terminal", "New Terminal in Home", run.newTerminal, { icon: "terminal" }),
+			on && item("new-terminal", "Open Shell in Home", run.newTerminal, { icon: "terminal" }),
 			on && item("add-checkout", "Add Repository…", run.addCheckout, { icon: "folder", ...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)) }),
+			on && run.cloneCheckout && item("clone-checkout", "Clone / Create Repo…", run.cloneCheckout, { icon: "branch", ...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)) }),
+			on && state.canRtc && run.openDesktop && item("open-desktop", "Open DesktopTab", run.openDesktop, { icon: "node" }),
 		],
 		[
 			state.fingerprint !== undefined && item("copy-fingerprint", "Copy Node Fingerprint", run.copyFingerprint, { icon: "key" }),
@@ -396,11 +408,10 @@ export function addMenu(state: AddMenuState, run: AddMenuActions): MenuEntry[] {
 	const place = isCurrent ? state.current?.place : undefined;
 	const id = (node: AddMenuNode, name: string, prefix: boolean) => (prefix ? `${node.id}:${name}` : name);
 	const create = (node: AddMenuNode, prefix: boolean, here?: AddMenuPlace): Part[] => [
-		item(id(node, "new-terminal", prefix), "New Terminal", () => run.newTerminal(node.id, here?.place, false), { icon: "terminal", ...(here && isCurrent ? shortcut("terminal.new") : {}) }),
-		item(id(node, "new-agent", prefix), "New pi Agent", () => run.newTerminal(node.id, here?.place, true), { icon: "agent" }),
 		node.canAgent &&
 			run.newRpcAgent &&
-			item(id(node, "new-rpc-agent", prefix), "New Agent (RPC)", () => run.newRpcAgent!(node.id, here?.place), { icon: "sparkle" }),
+			item(id(node, "new-rpc-agent", prefix), "New Agent", () => run.newRpcAgent!(node.id, here?.place), { icon: "sparkle" }),
+		item(id(node, "new-terminal", prefix), "Open Shell", () => run.newTerminal(node.id, here?.place, false), { icon: "terminal", ...(here && isCurrent ? shortcut("terminal.new") : {}) }),
 		here !== undefined &&
 			makesWorktrees(here.checkout) &&
 			item(id(node, "new-worktree", prefix), "New Worktree…", () => run.newWorktree(node.id, here.checkout.id), { icon: "branch", ...unless(node.canCheckouts ? undefined : updateNode(node.name)) }),

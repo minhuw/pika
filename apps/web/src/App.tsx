@@ -248,6 +248,7 @@ export function AppRoutes() {
 						<Route path="active" element={<ActiveSessionsPage />} />
 						<Route path="chatrooms" element={<ChatroomsPage />} />
 						<Route path="chatrooms/:room" element={<ChatroomsPage />} />
+						<Route path="nodes" element={<DevicesPage />} />
 						<Route path="devices" element={<DevicesPage />} />
 						<Route path="memory" element={<MemoryPage />} />
 						<Route path="settings" element={<SettingsPage />} />

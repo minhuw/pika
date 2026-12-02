@@ -638,7 +638,7 @@ describe("active sessions in the band", () => {
 		expect(within(await nav()).queryByRole("link", { name: /Active sessions/ })).toBeNull();
 		const items = await moreItems(await nav());
 		expect(items).not.toContain("Chatrooms");
-		expect(items).toContain("Devices");
+		expect(items).toContain("Nodes");
 		expect(relayCalls(server)).toEqual([]);
 	});
 

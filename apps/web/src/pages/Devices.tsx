@@ -1,39 +1,32 @@
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useNavigate, useSearchParams } from "react-router";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useNavigate } from "react-router";
 import { ME_KEY, SIGNED_OUT, useMe } from "../components/AuthGate";
 import { Icon } from "../components/icons";
 import { useSigningOut } from "../components/Layout";
 import { BUTTON, Callout, ConfirmDialog, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines, Switch } from "../components/ui";
 import { ApiError, apiErrorCode, authModeOf, useApi } from "../lib/api";
-import {
-	DEVICE_NAME_RULE,
-	deviceOptions,
-	formatCountdown,
-	isValidDeviceName,
-	normalizePairingCode,
-	orderPairings,
-	shortUserAgent,
-} from "../lib/devices";
-import { formatDateTime, formatRelative } from "../lib/format";
 import { useCopyFeedback } from "../lib/clipboard";
-import { LAYOUT_GUARD_MS, useNow, useSettling } from "../lib/hooks";
-import type { BrowserSession, Device, Pairing } from "../lib/types";
+import { useDesktop } from "../lib/desktop";
+import { DEVICE_NAME_RULE, isValidDeviceName, shortUserAgent } from "../lib/devices";
+import { formatDateTime, formatRelative } from "../lib/format";
+import { indexedDbName, readStorageBase } from "../lib/storage";
+import type { BrowserSession, NodeSummary } from "../lib/types";
+import { toBase64Url } from "@pika/protocol";
+import { AddNodeModal } from "../nodes/AddNodeModal";
+import { CloneCheckoutDialog } from "../nodes/CloneCheckoutDialog";
+import { clientIdentity, IndexedDbKeyStore } from "../nodes/identity";
+import { ModelsPanel } from "../nodes/ModelsPanel";
+import { NodeClientsPanel } from "../nodes/NodeClientsPanel";
+import { NodeDiagnosticsModal } from "../nodes/NodeDiagnosticsModal";
+import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
 
-export const PAIRINGS_POLL_MS = 2_000;
-/** After an approval, the devices list refetches this long at most, until the approved machine has polled for its token. */
-export const APPROVED_WATCH_MS = 60_000;
-// Approve stays disabled this long after requests come or go.
-export { LAYOUT_GUARD_MS };
-
-const PAIRINGS_KEY = ["pairings"] as const;
-const DEVICES_KEY = ["devices"] as const;
+const NODES_KEY = ["nodes"] as const;
 const BROWSER_SESSIONS_KEY = ["browser-sessions"] as const;
-const NO_DEVICES: readonly Device[] = [];
+const EMPTY_SNAP = { status: "loading" as const, nodes: [] };
+const noop = () => () => {};
 
 type Notice = { tone: "green" | "red"; text: string };
-/** The device an approval made or continued, which exists (or gets its new token) only once its machine polls. */
-type Approved = { id?: string; until: number };
 
 function messageOf(cause: unknown): string {
 	return cause instanceof Error ? cause.message : String(cause);
@@ -41,7 +34,7 @@ function messageOf(cause: unknown): string {
 
 function H2({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
 	return (
-		<div className="mt-9 mb-2 flex items-center gap-2">
+		<div className="mt-9 mb-2 flex flex-wrap items-center gap-2">
 			<h2 className="text-[16px] font-semibold">{children}</h2>
 			{aside}
 		</div>
@@ -54,377 +47,92 @@ function Code({ children }: { children: ReactNode }) {
 
 const TH = "h-7 px-2 pb-1.5 text-left align-bottom text-[12px] font-medium whitespace-nowrap text-subtle";
 const TD = "px-2 py-2 align-middle";
-
 const INPUT = "mt-1 h-8 w-full max-w-[320px] rounded-[5px] border border-line-strong bg-page px-2.5 text-[13.5px] outline-none focus:border-accent";
-const SELECT = "mt-1 h-8 w-full max-w-[320px] rounded-[5px] border border-line-strong bg-page px-2 text-[13.5px] outline-none focus:border-accent";
 
-function PairingCard({
-	pairing,
-	now,
-	highlighted,
-	settling,
-	devices,
-	onHandled,
-	onRefresh,
-}: {
-	pairing: Pairing;
-	now: number;
-	highlighted: boolean;
-	/** The list just changed; Approve waits until it settles. */
-	settling: boolean;
-	/** Devices the request could continue instead, when the server did not recognize it. */
-	devices: readonly Device[];
-	onHandled: (code: string, notice: Notice, approved?: string) => void;
-	onRefresh: () => void;
-}) {
-	const api = useApi();
-	const match = pairing.match;
-	// The id of the device this machine continues, or null for a new device.
-	const [continues, setContinues] = useState<string | null>(match?.id ?? null);
-	const nameFor = (id: string | null): string => {
-		if (id === null) return pairing.name;
-		if (id === match?.id) return match.name;
-		return devices.find((item) => item.id === id)?.name ?? id;
-	};
-	const [name, setName] = useState(() => nameFor(continues));
-	const [error, setError] = useState<string | null>(null);
-	const [busy, setBusy] = useState(false);
-	const ref = useRef<HTMLElement>(null);
+export const NODE_ID_SHOWN = 8;
 
-	useEffect(() => {
-		if (highlighted) ref.current?.scrollIntoView?.({ block: "center" });
-	}, [highlighted]);
-
-	// A name the user has not changed follows the choice.
-	const choose = (id: string | null) => {
-		if (name === nameFor(continues)) setName(nameFor(id));
-		setContinues(id);
-		setError(null);
-	};
-
-	const valid = isValidDeviceName(name);
-	const remaining = Date.parse(pairing.expiresAt) - now;
-	const expired = !(remaining > 0);
-	const canApprove = valid && !expired && !busy && !settling;
-	const options = useMemo(() => deviceOptions(devices), [devices]);
-
-	const approve = async () => {
-		setBusy(true);
-		setError(null);
-		const sent = name.trim();
-		try {
-			const result = await api.approvePairing(pairing.code, { name: sent, continues });
-			const approved = result?.name ?? sent;
-			const continued = result?.continued ?? continues !== null;
-			onHandled(
-				pairing.code,
-				{ tone: "green", text: continued ? `Approved ${approved}; it continues the existing device.` : `Approved ${approved}.` },
-				typeof result?.device === "string" ? result.device : undefined,
-			);
-		} catch (cause) {
-			const code = apiErrorCode(cause);
-			if (code === "unknown_device") {
-				setError("That device no longer exists. Choose another, or add a new device.");
-				onRefresh();
-			} else if (code === "invalid_name") {
-				setError(`The server refused this name. ${DEVICE_NAME_RULE}`);
-			} else if (cause instanceof ApiError && cause.status === 404) {
-				setError("This request expired or was already handled.");
-				onRefresh();
-			} else {
-				setError(messageOf(cause));
-			}
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	const deny = async () => {
-		setBusy(true);
-		setError(null);
-		try {
-			await api.denyPairing(pairing.code);
-			onHandled(pairing.code, { tone: "green", text: `Denied the request from ${pairing.name}.` });
-		} catch (cause) {
-			setError(cause instanceof ApiError && cause.status === 404 ? "This request expired or was already handled." : messageOf(cause));
-			onRefresh();
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	const inputId = `pairing-name-${pairing.code}`;
-	const selectId = `pairing-continues-${pairing.code}`;
-	const choiceName = `pairing-choice-${pairing.code}`;
+function NodeId({ id, name }: { id: string; name: string }) {
+	const { copied, copy } = useCopyFeedback();
+	const short = [...id].length > NODE_ID_SHOWN ? `${[...id].slice(0, NODE_ID_SHOWN).join("")}…` : id;
 	return (
-		<section
-			ref={ref}
-			aria-label={`Pairing request ${pairing.code}`}
-			data-pairing={pairing.code}
-			data-pairing-match={match?.id}
-			data-highlighted={highlighted ? "" : undefined}
-			className={cx(
-				"rounded-md border bg-raised px-4 py-3.5",
-				highlighted ? "border-accent bg-accent-soft/40 ring-1 ring-inset ring-accent/35" : "border-line",
-			)}
-		>
-			<div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-				<span className="font-mono text-[28px] leading-tight font-semibold tracking-[0.08em]" data-pairing-code="">
-					{pairing.code}
-				</span>
-				<span className={cx("ml-auto text-[13px] tabular-nums", expired ? "text-red" : "text-muted")} data-expires="">
-					{expired ? "Expired" : `Expires in ${formatCountdown(remaining)}`}
-				</span>
-			</div>
-			<div className="mt-1 text-[14px] break-words" data-pairing-name="">
-				<span className="text-muted">Requested name</span> <span className="font-medium">{pairing.name}</span>
-			</div>
-			<div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] text-muted">
-				{pairing.host && (
-					<span className="flex min-w-0 items-center gap-1 break-all" data-pairing-host="">
-						<Icon name="device" size={13} className="shrink-0" />
-						{pairing.host}
-					</span>
-				)}
-				{pairing.ip && (
-					<span className="flex items-center gap-1">
-						<Icon name="globe" size={13} />
-						{pairing.ip}
-					</span>
-				)}
-				{pairing.pikaVersion && <span className="min-w-0 break-all">pika {pairing.pikaVersion}</span>}
-				<span title={formatDateTime(pairing.requestedAt)}>Requested {formatRelative(pairing.requestedAt, now)}</span>
-			</div>
-			{match ? (
-				<>
-					<div className="mt-3 rounded-sm bg-soft px-3 py-2 text-[14px] break-words" data-pairing-recognized={match.by}>
-						Recognized as <span className="font-medium">{match.name}</span> {match.by === "key" ? "by its device key" : "by its current token"}
-					</div>
-					<fieldset className="mt-3">
-						<legend className="text-[13px] text-muted">Approve as</legend>
-						<label className="mt-1 flex items-start gap-2 text-[14px]">
-							<input
-								type="radio"
-								name={choiceName}
-								checked={continues === match.id}
-								onChange={() => choose(match.id)}
-								className="mt-1 accent-accent"
-							/>
-							<span className="min-w-0 break-words">
-								Continue {match.name}
-								<span className="block text-[13px] text-muted">
-									{match.active ? "Same history; its current token stops working." : "Same history."}
-								</span>
-							</span>
-						</label>
-						<label className="mt-1 flex items-start gap-2 text-[14px]">
-							<input type="radio" name={choiceName} checked={continues === null} onChange={() => choose(null)} className="mt-1 accent-accent" />
-							<span>Add as a new device</span>
-						</label>
-					</fieldset>
-				</>
-			) : (
-				<>
-					<div className="mt-3 text-[14px]" data-pairing-new={continues === null ? "" : undefined}>
-						{continues === null ? "Approves a new device." : `Continues ${nameFor(continues)}; its current token stops working.`}
-					</div>
-					{options.length > 0 && (
-						<>
-							<label htmlFor={selectId} className="mt-2 block text-[13px] text-muted">
-								Continue an existing device instead
-							</label>
-							<select id={selectId} value={continues ?? ""} onChange={(event) => choose(event.target.value || null)} className={SELECT}>
-								<option value="">New device</option>
-								{options.map((option) => (
-									<option key={option.value} value={option.value}>
-										{option.label}
-									</option>
-								))}
-							</select>
-						</>
-					)}
-				</>
-			)}
-			<label htmlFor={inputId} className="mt-3 block text-[13px] text-muted">
-				Device name
-			</label>
-			<input
-				id={inputId}
-				value={name}
-				onChange={(event) => setName(event.target.value)}
-				spellCheck={false}
-				autoComplete="off"
-				aria-invalid={!valid}
-				className={INPUT}
+		<span className="flex items-center gap-1 text-[11.5px] text-muted">
+			<span className="font-mono text-muted" title={id} data-node-id={id}>
+				{short}
+			</span>
+			<button
+				type="button"
+				onClick={() => void copy(id)}
+				title={copied ? "Copied" : "Copy id"}
+				aria-label={copied ? `Copied the id of ${name}` : `Copy the id of ${name}`}
+				className="rounded-sm p-0.5 text-muted opacity-60 hover:bg-hover hover:opacity-100 focus-visible:opacity-100"
+				data-copy-node-id=""
+			>
+				<Icon name={copied ? "check" : "copy"} size={12} />
+			</button>
+		</span>
+	);
+}
+
+const READ_ACCESS_DESCRIPTION_ID = "node-read-access-description";
+
+/** The "Agents can read" switch: OFF by default in RFC-004 v2. */
+function ReadAccessSwitch({ node, saving, onChange }: { node: NodeSummary; saving: boolean | undefined; onChange: (readAccess: boolean) => void }) {
+	const checked = saving ?? node.readAccess === true;
+	return (
+		<label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap select-none" data-read-access={checked ? "on" : "off"}>
+			<Switch
+				checked={checked}
+				disabled={saving !== undefined}
+				aria-label={`Agents can read on ${node.name}`}
+				aria-busy={saving !== undefined}
+				aria-describedby={READ_ACCESS_DESCRIPTION_ID}
+				onCheckedChange={(next) => onChange(next)}
 			/>
-			{!valid && <div className="mt-1 text-[13px] text-red">{DEVICE_NAME_RULE}</div>}
-			{error && (
-				<div role="alert" className="mt-2 text-[13px] text-red">
-					{error}
-				</div>
-			)}
-			<div className="mt-3 flex gap-2">
-				<button
-					type="button"
-					onClick={() => void approve()}
-					disabled={!canApprove}
-					className={BUTTON.primary}
-					aria-label={`Approve ${pairing.code}`}
-				>
-					Approve {pairing.code}
-				</button>
-				<button type="button" onClick={() => void deny()} disabled={busy} className={BUTTON.secondary}>
-					Deny
-				</button>
-			</div>
-		</section>
+			<span className={checked ? "text-ink" : "text-muted"}>Agents can read</span>
+		</label>
 	);
 }
 
-function PairingSection({
-	pairCode,
-	handled,
-	devices,
-	onHandled,
-}: {
-	pairCode: string | null;
-	handled: ReadonlySet<string>;
-	devices: readonly Device[];
-	onHandled: (code: string, notice: Notice, approved?: string) => void;
-}) {
-	const api = useApi();
-	const queryClient = useQueryClient();
-	const { signingOut } = useSigningOut();
-	// Polling stops while the tab is hidden (TanStack's refetchIntervalInBackground is off), and once signing out
-	// starts: a poll the server answers after the session ends would get a 401.
-	const pairings = useQuery({
-		queryKey: PAIRINGS_KEY,
-		queryFn: () => api.pairings(),
-		refetchInterval: signingOut ? false : PAIRINGS_POLL_MS,
-		staleTime: 0,
-	});
-	useEffect(() => {
-		if (signingOut) void queryClient.cancelQueries({ queryKey: PAIRINGS_KEY });
-	}, [signingOut, queryClient]);
-	const items = pairings.data?.items ?? [];
-	const now = useNow(items.length > 0);
-	const wanted = pairCode ? normalizePairingCode(pairCode) : null;
-	const { pinned, others } = orderPairings(items, wanted);
-	const matched = pinned !== undefined;
-	const settling = useSettling(
-		pairings.data ? items.map((pairing) => pairing.code).sort().join(" ") : undefined,
-		LAYOUT_GUARD_MS,
-	);
-	const refresh = () => {
-		void queryClient.invalidateQueries({ queryKey: PAIRINGS_KEY });
-		void queryClient.invalidateQueries({ queryKey: DEVICES_KEY });
-	};
-	const card = (pairing: Pairing) => (
-		<PairingCard
-			key={pairing.code}
-			pairing={pairing}
-			now={now}
-			highlighted={pairing === pinned}
-			settling={settling}
-			devices={devices}
-			onHandled={onHandled}
-			onRefresh={refresh}
-		/>
-	);
-
-	return (
-		<>
-			{wanted !== null && pairings.isSuccess && !matched && !handled.has(wanted) && (
-				<div className="mt-6" data-pairing-missing="">
-					<Callout tone="yellow" icon="alert" title={`No pending request with code ${pairCode}`}>
-						<div className="text-[14px]">
-							It may have expired or already been handled. Run <Code>/pika login</Code> in pi again for a new code.
-						</div>
-					</Callout>
-				</div>
-			)}
-			<H2 aside={items.length > 0 && <Pill tone="accent">{items.length}</Pill>}>Pairing requests</H2>
-			{pairings.isPending ? (
-				<SkeletonLines lines={2} />
-			) : pairings.isError && !pairings.data ? (
-				<ErrorState error={pairings.error} onRetry={() => void pairings.refetch()} />
-			) : items.length === 0 ? (
-				<p className="text-[14px] text-muted">
-					No pending requests. Run <Code>/pika login</Code> in pi on the machine you want to add.
-				</p>
-			) : (
-				<>
-					<p className="mb-3 text-[14px] text-muted">Before you approve, check that the code matches the one pi shows on that machine.</p>
-					<div className="space-y-3" data-pairing-list="">
-						{pinned && card(pinned)}
-						{pinned && others.length > 0 && (
-							<h3 className="pt-4 text-[14px] font-semibold" data-other-requests="">
-								Other requests
-							</h3>
-						)}
-						{others.map(card)}
-					</div>
-				</>
-			)}
-		</>
-	);
-}
-
-function RenameDialog({
-	device,
+function RenameNodeDialog({
+	node,
 	onDone,
 	onCancel,
-	onClosedError,
 }: {
-	device: Device;
+	node: NodeSummary;
 	onDone: (renamed: { id: string; name: string }) => void;
 	onCancel: () => void;
-	/** A rename the dialog was closed during (Esc, Cancel) failed: the page says so, since the dialog cannot. */
-	onClosedError: (text: string) => void;
 }) {
 	const api = useApi();
-	const queryClient = useQueryClient();
-	const [name, setName] = useState(device.name);
+	const [name, setName] = useState(node.name);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const inputRef = useRef<HTMLInputElement>(null);
-	const open = useRef(true);
+
 	useEffect(() => {
 		inputRef.current?.select();
-		open.current = true;
-		return () => {
-			open.current = false;
-		};
 	}, []);
+
 	const valid = isValidDeviceName(name);
-	const inputId = `rename-${device.id}`;
+	const inputId = `rename-node-${node.id}`;
 
 	const save = async () => {
 		if (!valid || busy) return;
 		setBusy(true);
 		setError(null);
 		try {
-			const result = await api.renameDevice(device.id, name.trim());
-			onDone(result ?? { id: device.id, name: name.trim() });
+			const result = await api.patchNode(node.id, { name: name.trim() });
+			onDone({ id: result.id, name: result.name });
 		} catch (cause) {
 			const code = apiErrorCode(cause);
-			const gone = cause instanceof ApiError && cause.status === 404;
-			if (gone) void queryClient.invalidateQueries({ queryKey: DEVICES_KEY });
-			if (!open.current) {
-				onClosedError(
-					gone ? `Could not rename ${device.name}: it no longer exists.` : `Could not rename ${device.name}: ${code === "invalid_name" ? "the server refused the name." : messageOf(cause)}`,
-				);
-				return;
-			}
 			if (code === "invalid_name") setError(`The server refused this name. ${DEVICE_NAME_RULE}`);
-			else if (gone) setError("This device no longer exists.");
+			else if (cause instanceof ApiError && cause.status === 404) setError("This node no longer exists.");
 			else setError(messageOf(cause));
 			setBusy(false);
 		}
 	};
 
 	return (
-		<Dialog title={`Rename ${device.name}`} onCancel={onCancel} label="rename">
+		<Dialog title={`Rename ${node.name}`} onCancel={onCancel} label="rename-node">
 			<form
 				onSubmit={(event) => {
 					event.preventDefault();
@@ -432,7 +140,7 @@ function RenameDialog({
 				}}
 			>
 				<label htmlFor={inputId} className="mt-3 block text-[13px] text-muted">
-					Device name
+					Node name
 				</label>
 				<input
 					ref={inputRef}
@@ -454,7 +162,7 @@ function RenameDialog({
 					</div>
 				)}
 				<div className="mt-2 text-[13px] text-muted">
-					Its id stays <code className="font-mono">{device.id}</code>, so its sessions and token are unchanged.
+					Its id stays <code className="font-mono">{node.id}</code>, so its sessions and <Code>pkn_</Code> credential are unchanged.
 				</div>
 				<div className="mt-5 flex justify-end gap-2">
 					<button type="button" onClick={onCancel} className={BUTTON.secondary}>
@@ -469,137 +177,177 @@ function RenameDialog({
 	);
 }
 
+function AdoptDeviceDialog({
+	node,
+	onDone,
+	onCancel,
+}: {
+	node: NodeSummary;
+	onDone: (summary: { legacyDeviceId: string; reboundSessions: number; reboundScopes: number }) => void;
+	onCancel: () => void;
+}) {
+	const api = useApi();
+	const [legacyDeviceId, setLegacyDeviceId] = useState("");
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
 
-const READ_ACCESS_DESCRIPTION_ID = "device-read-access-description";
+	const submit = async () => {
+		const trimmed = legacyDeviceId.trim();
+		if (!trimmed || busy) return;
+		setBusy(true);
+		setError(null);
+		try {
+			const res = await api.adoptDevice(node.id, trimmed);
+			onDone({
+				legacyDeviceId: res.legacyDeviceId,
+				reboundSessions: res.reboundSessions,
+				reboundScopes: res.reboundScopes,
+			});
+		} catch (cause) {
+			setError(messageOf(cause));
+			setBusy(false);
+		}
+	};
 
-/** The "Agents can read" switch: checked while the device's agents may search and read every trajectory. */
-function ReadAccessSwitch({ device, saving, onChange }: { device: Device; saving: boolean | undefined; onChange: (readAccess: boolean) => void }) {
-	// While a change is saving, the switch shows the value asked for.
-	const checked = saving ?? device.readAccess === true;
 	return (
-		<label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap select-none" data-read-access={checked ? "on" : "off"}>
-			<Switch
-				checked={checked}
-				disabled={saving !== undefined}
-				aria-label={`Agents can read on ${device.name}`}
-				aria-busy={saving !== undefined}
-				aria-describedby={READ_ACCESS_DESCRIPTION_ID}
-				onCheckedChange={(next) => onChange(next)}
-			/>
-			<span className={checked ? "text-ink" : "text-muted"}>Agents can read</span>
-		</label>
-	);
-}
-
-export const DEVICE_ID_SHOWN = 8;
-
-/** A device's id, shortened to its first characters, with the whole id in its title and a button that copies it. */
-function DeviceId({ id, name }: { id: string; name: string }) {
-	const { copied, copy } = useCopyFeedback();
-	const short = [...id].length > DEVICE_ID_SHOWN ? `${[...id].slice(0, DEVICE_ID_SHOWN).join("")}…` : id;
-	return (
-		<span className="flex items-center gap-1 text-[11.5px] text-muted">
-			<span className="font-mono text-muted" title={id} data-device-id={id}>
-				{short}
-			</span>
-			<button
-				type="button"
-				onClick={() => void copy(id)}
-				title={copied ? "Copied" : "Copy id"}
-				aria-label={copied ? `Copied the id of ${name}` : `Copy the id of ${name}`}
-				className="rounded-sm p-0.5 text-muted opacity-60 hover:bg-hover hover:opacity-100 focus-visible:opacity-100"
-				data-copy-device-id=""
+		<Dialog title={`Adopt Legacy Device · ${node.name}`} onCancel={onCancel} label="adopt-device">
+			<form
+				className="mt-3 space-y-3 text-[13px]"
+				onSubmit={(event) => {
+					event.preventDefault();
+					void submit();
+				}}
+				data-adopt-device-dialog={node.id}
 			>
-				<Icon name={copied ? "check" : "copy"} size={12} />
-			</button>
-		</span>
+				<p className="text-muted">
+					Bind a migrated v26 <Code>device_id</Code> to this node so its historical sessions and <Code>local:*@device</Code> memories follow{" "}
+					<strong className="text-ink">{node.name}</strong>.
+				</p>
+				<div>
+					<label htmlFor="legacy-device-id" className="block text-[12px] text-muted">
+						Legacy device ID
+					</label>
+					<input
+						id="legacy-device-id"
+						value={legacyDeviceId}
+						onChange={(event) => setLegacyDeviceId(event.target.value)}
+						placeholder="e.g. dev-old-laptop"
+						spellCheck={false}
+						className={cx(INPUT, "max-w-none")}
+						data-adopt-device-input=""
+					/>
+				</div>
+				{error && <Callout tone="red">{error}</Callout>}
+				<div className="flex justify-end gap-2 pt-2">
+					<button type="button" className={BUTTON.secondary} onClick={onCancel}>
+						Cancel
+					</button>
+					<button type="submit" className={BUTTON.primary} disabled={busy || !legacyDeviceId.trim()} data-adopt-device-submit="">
+						{busy ? "Adopting…" : "Adopt Device"}
+					</button>
+				</div>
+			</form>
+		</Dialog>
 	);
 }
 
-function DeviceSection({ devices, onNotice }: { devices: UseQueryResult<{ items: Device[] }>; onNotice: (notice: Notice) => void }) {
+function NodesSection({
+	nodes,
+	selectedNodeId,
+	onSelectNode,
+	onOpenAddNode,
+	onOpenDiagnostics,
+	onOpenClone,
+	onNotice,
+	canManageNode,
+}: {
+	nodes: UseQueryResult<{ items: NodeSummary[] }>;
+	selectedNodeId: string | null;
+	onSelectNode: (nodeId: string) => void;
+	onOpenAddNode: () => void;
+	onOpenDiagnostics: (node: NodeSummary) => void;
+	onOpenClone: (node: NodeSummary) => void;
+	onNotice: (notice: Notice) => void;
+	canManageNode: (nodeId: string) => boolean;
+}) {
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const [revoking, setRevoking] = useState<Device | null>(null);
-	const [renaming, setRenaming] = useState<Device | null>(null);
+	const [revoking, setRevoking] = useState<NodeSummary | null>(null);
+	const [renaming, setRenaming] = useState<NodeSummary | null>(null);
+	const [adopting, setAdopting] = useState<NodeSummary | null>(null);
 	const [busy, setBusy] = useState(false);
-	// Read-access changes in flight, by device id, with the value asked for.
 	const [savingAccess, setSavingAccess] = useState<Readonly<Record<string, boolean>>>({});
-	const items = devices.data?.items ?? [];
+	const items = nodes.data?.items ?? [];
 
-	const setReadAccess = async (device: Device, readAccess: boolean) => {
-		setSavingAccess((saving) => ({ ...saving, [device.id]: readAccess }));
+	const setReadAccess = async (node: NodeSummary, readAccess: boolean) => {
+		setSavingAccess((saving) => ({ ...saving, [node.id]: readAccess }));
 		try {
-			const result = await api.setDeviceReadAccess(device.id, readAccess);
-			const granted = typeof result?.readAccess === "boolean" ? result.readAccess : readAccess;
-			queryClient.setQueryData<{ items: Device[] }>(DEVICES_KEY, (data) =>
-				data && { ...data, items: data.items.map((item) => (item.id === device.id ? { ...item, readAccess: granted } : item)) },
+			const result = await api.patchNode(node.id, { readAccess });
+			queryClient.setQueryData<{ items: NodeSummary[] }>(NODES_KEY, (data) =>
+				data ? { ...data, items: data.items.map((item) => (item.id === node.id ? { ...item, readAccess: result.readAccess } : item)) } : data,
 			);
 			onNotice({
 				tone: "green",
-				text: granted ? `Agents on ${device.name} can now read trajectories.` : `Agents on ${device.name} can no longer read trajectories.`,
+				text: result.readAccess ? `Agents on ${node.name} can now read trajectories.` : `Agents on ${node.name} can no longer read trajectories.`,
 			});
 		} catch (cause) {
-			const gone = cause instanceof ApiError && cause.status === 404;
-			const code = apiErrorCode(cause);
-			const reason = gone
-				? "it no longer exists."
-				: code === "invalid_name" || code === "invalid_body"
-					? "the server refused the change. It may need a newer pika."
-					: messageOf(cause);
-			onNotice({ tone: "red", text: `Could not change read access for ${device.name}: ${reason}` });
-			if (gone) void queryClient.invalidateQueries({ queryKey: DEVICES_KEY });
+			onNotice({ tone: "red", text: `Could not change read access for ${node.name}: ${messageOf(cause)}` });
+			if (cause instanceof ApiError && cause.status === 404) {
+				void queryClient.invalidateQueries({ queryKey: NODES_KEY });
+			}
 		} finally {
-			setSavingAccess(({ [device.id]: _done, ...rest }) => rest);
+			setSavingAccess(({ [node.id]: _done, ...rest }) => rest);
 		}
 	};
 
-	const revoke = async (device: Device) => {
+	const revoke = async (node: NodeSummary) => {
 		setBusy(true);
 		try {
-			await api.revokeDevice(device.id);
-			onNotice({ tone: "green", text: `Revoked ${device.name}.` });
+			await api.deleteNode(node.id);
+			onNotice({ tone: "green", text: `Revoked ${node.name}.` });
 		} catch (cause) {
-			onNotice({ tone: "red", text: `Could not revoke ${device.name}: ${messageOf(cause)}` });
+			onNotice({ tone: "red", text: `Could not revoke ${node.name}: ${messageOf(cause)}` });
 		} finally {
 			setBusy(false);
 			setRevoking(null);
-			void queryClient.invalidateQueries({ queryKey: DEVICES_KEY });
+			void queryClient.invalidateQueries({ queryKey: NODES_KEY });
 		}
-	};
-
-	const renamed = (device: Device, result: { id: string; name: string }) => {
-		setRenaming(null);
-		onNotice({ tone: "green", text: `Renamed ${device.name} to ${result.name}.` });
-		// Names show in the filters, sessions, runs, and relay lists too.
-		void queryClient.invalidateQueries();
 	};
 
 	return (
 		<>
-			<H2>Devices</H2>
-			{devices.isPending ? (
+			<H2
+				aside={
+					<button type="button" onClick={onOpenAddNode} className={cx(BUTTON.primary, "ml-auto h-7 px-3 text-[12.5px]")} data-add-node-btn="">
+						<Icon name="plus" size={13} />
+						Add Node
+					</button>
+				}
+			>
+				Nodes
+			</H2>
+			{nodes.isPending ? (
 				<SkeletonLines lines={3} />
-			) : devices.isError && !devices.data ? (
-				<ErrorState error={devices.error} onRetry={() => void devices.refetch()} />
+			) : nodes.isError && !nodes.data ? (
+				<ErrorState error={nodes.error} onRetry={() => void nodes.refetch()} />
 			) : items.length === 0 ? (
-				<EmptyState title="No devices yet">
-					In pi on the machine you want to add, run <Code>/pika login</Code> and approve its request here. Or create a token
-					on the server with <Code>pika token create &lt;name&gt;</Code> and paste it into <Code>/pika login</Code>.
+				<EmptyState title="No nodes yet">
+					Click <strong className="text-ink">Add Node</strong> to mint a <Code>pkt_</Code> join ticket and enroll a machine with{" "}
+					<Code>pika-node join</Code>.
 				</EmptyState>
 			) : (
 				<>
 					<p id={READ_ACCESS_DESCRIPTION_ID} className="mb-2 text-[13px] text-muted">
-						<span className="font-medium text-ink">Agents can read:</span> Lets pi agents on this device search and read every
-						trajectory, with credentials scrubbed. On by default; turn it off for a device to stop its agents.
+						<span className="font-medium text-ink">Agents can read:</span> Off by default. Enable to let agents on a node search and read trajectories (credentials scrubbed).
 					</p>
 					<div className="overflow-x-auto">
-						<table className="w-full border-collapse text-[13px]" data-device-list="">
+						<table className="w-full border-collapse text-[13px]" data-node-list="">
 							<thead>
 								<tr className="border-b border-line-strong">
-									<th className={TH}>Name</th>
-									<th className={TH}>Added</th>
+									<th className={TH}>Node</th>
+									<th className={TH}>Status</th>
+									<th className={TH}>Host</th>
 									<th className={TH}>Last seen</th>
-									<th className={TH}>Last host</th>
 									<th className={TH}>Agents</th>
 									<th className={TH}>
 										<span className="sr-only">Actions</span>
@@ -607,60 +355,133 @@ function DeviceSection({ devices, onNotice }: { devices: UseQueryResult<{ items:
 								</tr>
 							</thead>
 							<tbody>
-								{items.map((device) => (
-									<tr
-										key={device.id}
-										className="border-b border-line hover:bg-hover"
-										data-device={device.id}
-										data-device-name={device.name}
-									>
-										<td className={TD}>
-											<span className="flex min-w-0 items-start gap-2">
-												<span className="min-w-0">
-													<span className="block font-medium break-words" data-device-label="">
-														{device.name}
-													</span>
-													<DeviceId id={device.id} name={device.name} />
-												</span>
-											</span>
-										</td>
-										<td className={cx(TD, "whitespace-nowrap text-muted")}>
-											{formatDateTime(device.createdAt)}{" "}
-											<Pill>
-												{device.createdVia === "pairing" ? "paired" : "CLI"}
-											</Pill>
-										</td>
-										<td className={cx(TD, "tnum whitespace-nowrap text-muted")} title={device.lastSeenAt ? formatDateTime(device.lastSeenAt) : undefined}>
-											{device.lastSeenAt ? formatRelative(device.lastSeenAt) : "never"}
-										</td>
-										{/* Wraps at hyphens and dots first; only a host that does not fit at all breaks inside a word. */}
-										<td className={cx(TD, "min-w-[9rem] text-muted [overflow-wrap:anywhere]")} data-last-host="">
-											{device.lastHost || "—"}
-										</td>
-										<td className={TD}>
-											<ReadAccessSwitch device={device} saving={savingAccess[device.id]} onChange={(next) => void setReadAccess(device, next)} />
-										</td>
-										<td className={cx(TD, "text-right whitespace-nowrap")}>
-											<button type="button" onClick={() => setRenaming(device)} className={cx(BUTTON.quiet, "!px-2")} aria-label={`Rename ${device.name}`}>
-												Rename
-											</button>
-											<button type="button" onClick={() => setRevoking(device)} className={cx(BUTTON.quiet, "!px-2")} aria-label={`Revoke ${device.name}`}>
-												Revoke
-											</button>
-										</td>
-									</tr>
-								))}
+								{items.map((node) => {
+									const connected = canManageNode(node.id);
+									const selected = selectedNodeId === node.id;
+									return (
+										<tr
+											key={node.id}
+											className={cx("border-b border-line hover:bg-hover", selected && "bg-accent-soft/20")}
+											data-node={node.id}
+											data-node-name={node.name}
+										>
+											<td className={TD}>
+												<div className="min-w-0">
+													<button
+														type="button"
+														onClick={() => onSelectNode(node.id)}
+														className="block text-left font-medium break-words hover:text-accent"
+														data-node-label=""
+													>
+														{node.name}
+													</button>
+													<NodeId id={node.id} name={node.name} />
+													{node.legacyDeviceIds.length > 0 && (
+														<div className="mt-0.5 text-[11px] text-muted" data-adopted-devices={node.legacyDeviceIds.join(",")}>
+															Adopted: {node.legacyDeviceIds.join(", ")}
+														</div>
+													)}
+												</div>
+											</td>
+											<td className={cx(TD, "whitespace-nowrap")}>
+												<Pill tone={node.online ? "green" : "neutral"}>{node.online ? "Online" : "Offline"}</Pill>
+											</td>
+											<td className={cx(TD, "min-w-[8rem] text-muted [overflow-wrap:anywhere]")}>{node.host || "—"}</td>
+											<td
+												className={cx(TD, "tnum whitespace-nowrap text-muted")}
+												title={node.lastSeenAt ? formatDateTime(typeof node.lastSeenAt === "number" ? new Date(node.lastSeenAt).toISOString() : node.lastSeenAt) : undefined}
+											>
+												{node.lastSeenAt ? formatRelative(typeof node.lastSeenAt === "number" ? new Date(node.lastSeenAt).toISOString() : node.lastSeenAt) : "never"}
+											</td>
+											<td className={TD}>
+												<ReadAccessSwitch node={node} saving={savingAccess[node.id]} onChange={(next) => void setReadAccess(node, next)} />
+											</td>
+											<td className={cx(TD, "text-right whitespace-nowrap")}>
+												{connected && (
+													<>
+														<button
+															type="button"
+															onClick={() => onSelectNode(node.id)}
+															className={cx(BUTTON.quiet, "!px-2")}
+															data-manage-node={node.id}
+														>
+															{selected ? "Managing" : "Manage"}
+														</button>
+														<button
+															type="button"
+															onClick={() => onOpenClone(node)}
+															className={cx(BUTTON.quiet, "!px-2")}
+															data-clone-node={node.id}
+														>
+															Clone
+														</button>
+														<button
+															type="button"
+															onClick={() => onOpenDiagnostics(node)}
+															className={cx(BUTTON.quiet, "!px-2")}
+															data-diagnostics-node={node.id}
+														>
+															Diagnostics
+														</button>
+													</>
+												)}
+												<button
+													type="button"
+													onClick={() => setAdopting(node)}
+													className={cx(BUTTON.quiet, "!px-2")}
+													aria-label={`Adopt device on ${node.name}`}
+													data-adopt-device-btn={node.id}
+												>
+													Adopt device
+												</button>
+												<button
+													type="button"
+													onClick={() => setRenaming(node)}
+													className={cx(BUTTON.quiet, "!px-2")}
+													aria-label={`Rename ${node.name}`}
+												>
+													Rename
+												</button>
+												<button
+													type="button"
+													onClick={() => setRevoking(node)}
+													className={cx(BUTTON.quiet, "!px-2 text-red")}
+													aria-label={`Revoke ${node.name}`}
+												>
+													Revoke
+												</button>
+											</td>
+										</tr>
+									);
+								})}
 							</tbody>
 						</table>
 					</div>
 				</>
 			)}
 			{renaming && (
-				<RenameDialog
-					device={renaming}
-					onDone={(result) => renamed(renaming, result)}
+				<RenameNodeDialog
+					node={renaming}
+					onDone={(result) => {
+						setRenaming(null);
+						onNotice({ tone: "green", text: `Renamed ${renaming.name} to ${result.name}.` });
+						void queryClient.invalidateQueries();
+					}}
 					onCancel={() => setRenaming(null)}
-					onClosedError={(text) => onNotice({ tone: "red", text })}
+				/>
+			)}
+			{adopting && (
+				<AdoptDeviceDialog
+					node={adopting}
+					onDone={(result) => {
+						setAdopting(null);
+						onNotice({
+							tone: "green",
+							text: `Adopted legacy device ${result.legacyDeviceId} on ${adopting.name} (${result.reboundSessions} sessions, ${result.reboundScopes} memory scopes rebound).`,
+						});
+						void queryClient.invalidateQueries({ queryKey: NODES_KEY });
+					}}
+					onCancel={() => setAdopting(null)}
 				/>
 			)}
 			{revoking && (
@@ -671,8 +492,7 @@ function DeviceSection({ devices, onNotice }: { devices: UseQueryResult<{ items:
 					onConfirm={() => void revoke(revoking)}
 					onCancel={() => setRevoking(null)}
 				>
-					Its token stops working at once, so the machine stops uploading until it logs in again with{" "}
-					<Code>/pika login</Code>. Sessions it already uploaded stay. Device id <Code>{revoking.id}</Code>.
+					Its <Code>pkn_</Code> credential stops working at once, and any live NodeSocket or Relay v2 connection closes within 2 seconds. Sessions already uploaded stay. Node id <Code>{revoking.id}</Code>.
 				</ConfirmDialog>
 			)}
 		</>
@@ -703,7 +523,6 @@ function BrowserSessionSection({ onNotice }: { onNotice: (notice: Notice) => voi
 		} catch (cause) {
 			setBusy(false);
 			setSigningOut(false);
-			// A 401 already sent this browser to the login page.
 			if (!(cause instanceof ApiError && cause.status === 401)) onNotice({ tone: "red", text: `Could not sign out that browser: ${messageOf(cause)}` });
 			return;
 		}
@@ -797,89 +616,184 @@ function BrowserSessionSection({ onNotice }: { onNotice: (notice: Notice) => voi
 					onConfirm={() => void signOutEverywhere()}
 					onCancel={() => setConfirmAll(false)}
 				>
-					Every browser signed in to pika, this one included, has to sign in again. Devices keep uploading.
+					Every browser signed in to pika, this one included, has to sign in again. Nodes keep running.
 				</ConfirmDialog>
 			)}
 		</>
 	);
 }
 
-export function DevicesPage() {
+export interface NodesPageProps {
+	/** Optional override for Linux systemd user linger status (e.g. "Linger=no"). */
+	lingerStatus?: string;
+	/** Optional admin SPKI identity override (useful for tests without IndexedDB/WebCrypto). */
+	adminIdentity?: { spki: string; spkiBytes: Uint8Array; fingerprint: string };
+}
+
+export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityProp }: NodesPageProps = {}) {
 	const api = useApi();
 	const me = useMe();
-	const mode = authModeOf(me.data);
-	const queryClient = useQueryClient();
-	const [params] = useSearchParams();
-	const pairCode = params.get("pair");
-	const { signingOut } = useSigningOut();
-	// The server creates an approved device, or gives a continued one its new token, when its machine next polls, so
-	// the list refetches until that shows, or for APPROVED_WATCH_MS at most.
-	const [approved, setApproved] = useState<Approved | null>(null);
-	const devices = useQuery({
-		queryKey: DEVICES_KEY,
-		queryFn: () => api.devices(),
-		refetchInterval: approved && !signingOut ? PAIRINGS_POLL_MS : false,
-	});
+	const desktop = useDesktop();
+	const runtime = useOptionalWorkspaceRuntime();
+	const client = runtime?.client ?? null;
+	const snapshot = useSyncExternalStore(client?.subscribe ?? noop, client?.getSnapshot ?? (() => EMPTY_SNAP));
+
 	const [notice, setNotice] = useState<Notice | null>(null);
-	// Codes approved or denied on this page, so the deep link doesn't then report them missing.
-	const [handled, setHandled] = useState<ReadonlySet<string>>(() => new Set());
-	// The approved device's row as it was listed at approval: it is done once the row shows with a new token.
-	const before = useRef<Device | undefined>(undefined);
+	const [addNodeOpen, setAddNodeOpen] = useState(false);
+	const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+	const [diagnosticsNode, setDiagnosticsNode] = useState<NodeSummary | null>(null);
+	const [cloneNode, setCloneNode] = useState<NodeSummary | null>(null);
+	const [detectedLinger, setDetectedLinger] = useState<string | undefined>(undefined);
+	const [localIdentity, setLocalIdentity] = useState<{ spki: string; spkiBytes: Uint8Array; fingerprint: string } | undefined>(undefined);
 
-	useEffect(() => {
-		if (!approved) return;
-		const timer = setTimeout(() => setApproved(null), Math.max(0, approved.until - Date.now()));
-		return () => clearTimeout(timer);
-	}, [approved]);
-	useEffect(() => {
-		if (!approved?.id || !devices.data) return;
-		const row = devices.data.items.find((item) => item.id === approved.id);
-		if (row && row.createdAt !== before.current?.createdAt) setApproved(null);
-	}, [approved, devices.data]);
+	const nodes = useQuery({ queryKey: NODES_KEY, queryFn: () => api.listNodes() });
 
-	const onHandled = (code: string, next: Notice, device?: string) => {
-		setHandled((codes) => new Set(codes).add(normalizePairingCode(code)));
-		setNotice(next);
-		if (next.tone === "green" && device !== undefined) {
-			before.current = devices.data?.items.find((item) => item.id === device);
-			setApproved({ id: device, until: Date.now() + APPROVED_WATCH_MS });
-		}
-		void queryClient.invalidateQueries({ queryKey: PAIRINGS_KEY });
-		void queryClient.invalidateQueries({ queryKey: DEVICES_KEY });
-	};
+	// Detect Linux loginctl linger status when running in Electron desktop.
+	useEffect(() => {
+		const localNode = desktop.bridge?.localNode;
+		if (!localNode) return;
+		let cancelled = false;
+		void localNode
+			.getStatus()
+			.then((status) => {
+				if (!cancelled) setDetectedLinger(status.lingerStatus);
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [desktop.bridge]);
+
+	// Load browser SPKI identity locally when opening Add Node if NodesClient has not already started.
+	useEffect(() => {
+		if (!addNodeOpen || identityProp || client?.identitySpkiBytes()) return;
+		let cancelled = false;
+		const storageScope = desktop.config?.basePath ?? readStorageBase();
+		void clientIdentity(new IndexedDbKeyStore(indexedDbName(storageScope)))
+			.then((id) => {
+				if (!cancelled) {
+					setLocalIdentity({ spki: toBase64Url(id.spki), spkiBytes: id.spki, fingerprint: id.fingerprint });
+				}
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [addNodeOpen, identityProp, client, desktop.config?.basePath]);
+
+	const effectiveLinger = (lingerProp ?? detectedLinger ?? "").toLowerCase();
+	const showLingerBanner = effectiveLinger === "no" || effectiveLinger.includes("linger=no");
+
+	const canManageNode = (nodeId: string) => Boolean(client?.channel(nodeId));
+	const managedNode = (nodes.data?.items ?? []).find((item) => item.id === selectedNodeId && canManageNode(item.id));
+	const managedNodeHome = (() => {
+		if (!managedNode) return "/";
+		const view = snapshot.nodes.find((v) => v.info.id === managedNode.id);
+		return view?.link.kind === "ready" ? view.link.welcome.home : "/";
+	})();
+
+	const resolvedAdminSpki = identityProp?.spki ?? client?.identitySpki() ?? localIdentity?.spki;
+	const resolvedAdminSpkiBytes = identityProp?.spkiBytes ?? client?.identitySpkiBytes() ?? localIdentity?.spkiBytes;
+	const resolvedAdminFingerprint = identityProp?.fingerprint ?? client?.identityFingerprint() ?? localIdentity?.fingerprint;
+	const serverUrl = api.origin || (typeof window !== "undefined" ? window.location.origin : "https://pika.local");
+	const passwordAuth = authModeOf(me.data) === "password";
 
 	return (
-		<Page className="pb-24">
-			<PageTitle>Devices</PageTitle>
-			<p className="mt-2 text-[14px] text-muted">Machines that upload to pika, and requests from new ones to join.</p>
-			{mode === "none" && (
-				<div className="mt-6">
-					<Callout tone="yellow" icon="alert" title="pika has no authentication">
-						<div className="text-[14px]">
-							Anyone who can reach this server can read every session and approve devices. Set a password with{" "}
-							<Code>pika password set</Code>, or run behind a reverse proxy that signs you in with <Code>PIKA_AUTH=proxy</Code>.
-						</div>
+		<Page>
+			<PageTitle>Nodes</PageTitle>
+			<p className="mt-1 text-[13.5px] text-muted">
+				Manage enrolled pika-node machines, client access, model providers, and browser sessions.
+			</p>
+
+			{showLingerBanner && (
+				<div className="mt-4" data-linger-banner="">
+					<Callout tone="yellow" title="Linux user linger is disabled (Linger=no)">
+						Systemd user services stop when you log out unless linger is enabled. Run{" "}
+						<Code>loginctl enable-linger $USER</Code> so <Code>pika-node</Code> stays online in the background.
 					</Callout>
 				</div>
 			)}
+
 			{notice && (
-				<div className="mt-6" role="status" data-notice={notice.tone}>
-					<Callout tone={notice.tone} icon={notice.tone === "red" ? "alert" : "info"}>
-						<div className="text-[14px]">{notice.text}</div>
+				<div className="mt-4">
+					<Callout tone={notice.tone}>
+						<span>{notice.text}</span>
+						<button type="button" onClick={() => setNotice(null)} className={cx(BUTTON.quiet, "ml-2 h-6 px-1.5")}>
+							Dismiss
+						</button>
 					</Callout>
 				</div>
 			)}
-			<PairingSection pairCode={pairCode} handled={handled} devices={devices.data?.items ?? NO_DEVICES} onHandled={onHandled} />
-			<DeviceSection devices={devices} onNotice={setNotice} />
-			{mode === "password" && <BrowserSessionSection onNotice={setNotice} />}
-			{mode === "proxy" && (
-				<>
-					<H2>Browser sessions</H2>
-					<Callout title="Your reverse proxy handles sign-in">
-						<div className="text-[14px]">pika keeps no browser sessions in proxy mode. Sign out through your proxy.</div>
-					</Callout>
-				</>
+
+			<NodesSection
+				nodes={nodes}
+				selectedNodeId={selectedNodeId}
+				onSelectNode={(id) => setSelectedNodeId((current) => (current === id ? null : id))}
+				onOpenAddNode={() => setAddNodeOpen(true)}
+				onOpenDiagnostics={(node) => setDiagnosticsNode(node)}
+				onOpenClone={(node) => setCloneNode(node)}
+				onNotice={setNotice}
+				canManageNode={canManageNode}
+			/>
+
+			{managedNode && client && (
+				<div className="mt-8 space-y-6" data-node-admin-panels={managedNode.id}>
+					<NodeClientsPanel
+						nodeId={managedNode.id}
+						nodeName={managedNode.name}
+						client={client}
+						clientRole={client.clientRole(managedNode.id)}
+					/>
+					<ModelsPanel
+						nodeId={managedNode.id}
+						nodeName={managedNode.name}
+						client={client}
+					/>
+				</div>
+			)}
+
+			{passwordAuth && <BrowserSessionSection onNotice={setNotice} />}
+
+			{addNodeOpen && (
+				<AddNodeModal
+					{...(resolvedAdminSpki ? { adminSpki: resolvedAdminSpki } : {})}
+					{...(resolvedAdminSpkiBytes ? { adminSpkiBytes: resolvedAdminSpkiBytes } : {})}
+					{...(resolvedAdminFingerprint ? { adminFingerprint: resolvedAdminFingerprint } : {})}
+					serverUrl={serverUrl}
+					onClose={() => setAddNodeOpen(false)}
+				/>
+			)}
+
+			{diagnosticsNode && client && (
+				<NodeDiagnosticsModal
+					nodeId={diagnosticsNode.id}
+					nodeName={diagnosticsNode.name}
+					client={client}
+					clientRole={client.clientRole(diagnosticsNode.id)}
+					onClose={() => setDiagnosticsNode(null)}
+				/>
+			)}
+
+			{cloneNode && client && (
+				<CloneCheckoutDialog
+					nodeName={cloneNode.name}
+					home={managedNodeHome}
+					onClone={async (params) => {
+						await client.cloneCheckout(cloneNode.id, params);
+						setCloneNode(null);
+						setNotice({ tone: "green", text: `Cloned repository onto ${cloneNode.name}.` });
+					}}
+					onCreate={async (params) => {
+						await client.createCheckout(cloneNode.id, params);
+						setCloneNode(null);
+						setNotice({ tone: "green", text: `Created checkout on ${cloneNode.name}.` });
+					}}
+					onCancel={() => setCloneNode(null)}
+				/>
 			)}
 		</Page>
 	);
 }
+
+/** Alias kept for route & import compatibility with `/devices`. */
+export const DevicesPage = NodesPage;

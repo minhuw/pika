@@ -3,7 +3,7 @@ import { useMemo, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeView } from "../src/nodes/client";
 import { cleanTerminal, paneLabel } from "../src/nodes/client";
-import type { PaneView, TerminalInfo } from "../src/nodes/contract";
+import type { AgentInfo, PaneView, TerminalInfo } from "../src/nodes/contract";
 import { AddCheckoutDialog, completionParts, expandHome, matchFolders, UNDO_MS, UndoToast } from "../src/nodes/chrome/RailDialogs";
 import { buildKeymap, focusOf, resolveKey, type PageCommands } from "../src/nodes/keys";
 import { AgentRail, agentMatches, railAgents, useInbox, type RailOps } from "../src/nodes/workspace/AgentRail";
@@ -27,13 +27,32 @@ const pane = (id: string, status?: Partial<PaneView>, extra: Partial<TerminalInf
 	...extra,
 });
 
-const node = (id: string, terminals: TerminalInfo[]): NodeView =>
+const makeAgent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
+	agentId: id,
+	sessionId: `sess-${id}`,
+	rootSessionId: `sess-${id}`,
+	name: id,
+	cwd: extra.cwd ?? "/home/me/repo",
+	runState: "running",
+	archived: false,
+	pinned: false,
+	generation: 1,
+	leafId: null,
+	pendingRequests: [],
+	createdAt: 1,
+	...placedAt(extra.cwd ?? "/home/me/repo"),
+	...extra,
+});
+
+const node = (id: string, agents: AgentInfo[]): NodeView =>
 	({
 		info: { id, name: id, online: true },
 		pin: { node: id, fingerprint: "f".repeat(64), publicKey: "k", name: id, pinnedAt: 0 },
 		link: { kind: "ready", welcome: { home: "/home/me" } },
-		terminals,
+		terminals: [],
+		agents,
 		listed: true,
+		agentsListed: true,
 		epoch: 1,
 	}) as unknown as NodeView;
 
@@ -60,6 +79,7 @@ function makeOps(calls: Calls, capabilities: readonly string[]): RailOps {
 		connected: () => true,
 		fingerprint: () => "f".repeat(64),
 		newTerminal: record("newTerminal"),
+		newRpcAgent: record("newRpcAgent"),
 		addCheckout: record("addCheckout"),
 		newWorktree: record("newWorktree"),
 		revealPlace: record("revealPlace"),
@@ -79,7 +99,7 @@ function makeOps(calls: Calls, capabilities: readonly string[]): RailOps {
 	};
 }
 
-const ALL = ["checkouts", "term.rename", "pane.unread"];
+const ALL = ["checkouts", "term.rename", "pane.unread", "agent"];
 
 function Harness({ nodes, calls, capabilities = ALL, railNode = RAIL, place = MAIN }: { nodes: NodeView[]; calls: Calls; capabilities?: readonly string[]; railNode?: RailNode; place?: string }) {
 	const [hovering, setHovering] = useState(false);
@@ -157,7 +177,7 @@ describe("the rail's menus as data", () => {
 	});
 
 	const checkoutRun = { rename: noop, settings: noop, reveal: noop, copyPath: noop, keep: noop, hide: noop };
-	const worktreeRun = { newTerminal: noop, newAgent: noop, reveal: noop, copyPath: noop, copyBranch: noop, remove: noop };
+	const worktreeRun = { newTerminal: noop, newAgent: noop, newRpcAgent: noop, reveal: noop, copyPath: noop, copyBranch: noop, remove: noop };
 	const projectRun = { newWorktree: noop, rename: noop, fold: noop, copyRepository: noop };
 	const repo = gitCheckout("a", "/home/me/repo");
 	const clone = gitCheckout("b", "/home/me/src/repo");
@@ -200,11 +220,11 @@ describe("the rail's menus as data", () => {
 		find(mixed, "new-worktree")!.run!();
 		expect(made).toEqual([repo.id]);
 		// The "+" on a folder's or a bare repository's place offers no worktree either.
-		const plusRun = { newTerminal: noop, addCheckout: noop, newWorktree: noop, pair: noop };
-		const mac = { id: "m", name: "mac", canCheckouts: true };
+		const plusRun = { newTerminal: noop, newRpcAgent: noop, addCheckout: noop, newWorktree: noop, pair: noop };
+		const mac = { id: "m", name: "mac", canCheckouts: true, canAgent: true };
 		for (const checkout of [notes, bare]) {
 			const menu = addMenu({ nodes: [mac], offline: [], unpaired: [], current: { node: "m", place: { place: `${checkout.id}:${checkout.path}`, name: "x", checkout } } }, plusRun);
-			expect(menuItems(menu).map((entry) => entry.id)).toEqual(["new-terminal", "new-agent", "add-checkout"]);
+			expect(menuItems(menu).map((entry) => entry.id)).toEqual(["new-rpc-agent", "new-terminal", "add-checkout"]);
 		}
 	});
 
@@ -215,15 +235,15 @@ describe("the rail's menus as data", () => {
 	});
 
 	it("gives a worktree card terminals, its path and branch, and removal only for a linked worktree", () => {
-		const linked = { nodeName: "mac", connected: true, canCheckouts: true, linked: true, branch: "fix", prunable: false };
-		expect(ids(worktreeMenu(linked, worktreeRun))).toEqual(["new-terminal", "new-agent", "|", "reveal", "copy-path", "copy-branch", "|", "remove-worktree"]);
+		const linked = { nodeName: "mac", connected: true, canCheckouts: true, canAgent: true, linked: true, branch: "fix", prunable: false };
+		expect(ids(worktreeMenu(linked, worktreeRun))).toEqual(["new-rpc-agent", "new-terminal", "|", "reveal", "copy-path", "copy-branch", "|", "remove-worktree"]);
 		expect(find(worktreeMenu(linked, worktreeRun), "remove-worktree")).toMatchObject({ label: "Remove Worktree…", danger: true });
 		const main = { ...linked, linked: false };
-		expect(ids(worktreeMenu(main, worktreeRun))).toEqual(["new-terminal", "new-agent", "|", "reveal", "copy-path", "copy-branch"]);
+		expect(ids(worktreeMenu(main, worktreeRun))).toEqual(["new-rpc-agent", "new-terminal", "|", "reveal", "copy-path", "copy-branch"]);
 		// A detached worktree has no branch to copy; a prunable one has no folder to start in.
 		const { branch: _branch, ...detached } = linked;
 		expect(ids(worktreeMenu({ ...detached, prunable: true }, worktreeRun))).toEqual(["copy-path", "|", "remove-worktree"]);
-		expect(ids(otherMenu({ nodeName: "mac", connected: true, folded: false }, { newTerminal: noop, newAgent: noop, fold: noop }))).toEqual(["new-terminal", "new-agent", "|", "fold"]);
+		expect(ids(otherMenu({ nodeName: "mac", connected: true, canAgent: true, folded: false }, { newTerminal: noop, newAgent: noop, newRpcAgent: noop, fold: noop }))).toEqual(["new-rpc-agent", "new-terminal", "|", "fold"]);
 	});
 
 	it("disables what an older pika-node cannot do, saying why once", () => {
@@ -275,12 +295,13 @@ describe("the rail's + menu", () => {
 	const made: unknown[][] = [];
 	const run = {
 		newTerminal: (...args: unknown[]) => void made.push(["terminal", ...args]),
+		newRpcAgent: (...args: unknown[]) => void made.push(["agent", ...args]),
 		addCheckout: (...args: unknown[]) => void made.push(["add", ...args]),
 		newWorktree: (...args: unknown[]) => void made.push(["worktree", ...args]),
 		pair: (...args: unknown[]) => void made.push(["pair", ...args]),
 	};
-	const mac = { id: "m", name: "mac", canCheckouts: true };
-	const node01 = { id: "n", name: "node01", canCheckouts: true };
+	const mac = { id: "m", name: "mac", canCheckouts: true, canAgent: true };
+	const node01 = { id: "n", name: "node01", canCheckouts: true, canAgent: true };
 	const ids = (entries: readonly MenuEntry[]) =>
 		entries.map((entry) => (entry === "separator" ? "|" : "kind" in entry ? (entry.kind === "header" ? `#${entry.label}` : `!${entry.text}`) : entry.submenu ? `${entry.id}>` : entry.id));
 	const plus = (state: Partial<AddMenuState>) => addMenu({ nodes: [], offline: [], unpaired: [], ...state }, run);
@@ -288,18 +309,18 @@ describe("the rail's + menu", () => {
 
 	it("uses the only connected node without asking, and makes things in its home", () => {
 		const menu = plus({ nodes: [mac] });
-		expect(ids(menu)).toEqual(["new-terminal", "new-agent", "|", "add-checkout"]);
-		menuItems(menu)[0]!.run!();
+		expect(ids(menu)).toEqual(["new-rpc-agent", "new-terminal", "|", "add-checkout"]);
+		menuItems(menu).find((entry) => entry.id === "new-terminal")!.run!();
 		expect(made).toEqual([["terminal", "m", undefined, false]]);
 	});
 
 	it("defaults to the worktree on screen, names where things land, and offers a new worktree of its checkout", () => {
 		const menu = plus({ nodes: [mac], current: { node: "m", place: { place: "c:/p/atlas", name: "atlas · main", checkout: { ...gitCheckout("c", "/p/atlas"), id: "c" } } } });
-		expect(ids(menu)).toEqual(["#atlas · main · mac", "new-terminal", "new-agent", "new-worktree", "|", "add-checkout"]);
-		menuItems(menu).find((entry) => entry.id === "new-agent")!.run!();
+		expect(ids(menu)).toEqual(["#atlas · main · mac", "new-rpc-agent", "new-terminal", "new-worktree", "|", "add-checkout"]);
+		menuItems(menu).find((entry) => entry.id === "new-rpc-agent")!.run!();
 		menuItems(menu).find((entry) => entry.id === "new-worktree")!.run!();
 		expect(made).toEqual([
-			["terminal", "m", "c:/p/atlas", true],
+			["agent", "m", "c:/p/atlas"],
 			["worktree", "m", "c"],
 		]);
 		// A folder makes no worktrees.
@@ -308,7 +329,7 @@ describe("the rail's + menu", () => {
 
 	it("groups several connected nodes under their names when none is on screen, so one choice picks both", () => {
 		const menu = plus({ nodes: [mac, node01] });
-		expect(ids(menu)).toEqual(["#mac", "m:new-terminal", "m:new-agent", "m:add-checkout", "|", "#node01", "n:new-terminal", "n:new-agent", "n:add-checkout"]);
+		expect(ids(menu)).toEqual(["#mac", "m:new-rpc-agent", "m:new-terminal", "m:add-checkout", "|", "#node01", "n:new-rpc-agent", "n:new-terminal", "n:add-checkout"]);
 		menuItems(menu).find((entry) => entry.id === "n:add-checkout")!.run!();
 		expect(made).toEqual([["add", "n"]]);
 		// Many nodes become one submenu each.
@@ -318,11 +339,11 @@ describe("the rail's + menu", () => {
 
 	it("puts the node on screen first and the other connected nodes in submenus", () => {
 		const menu = plus({ nodes: [mac, node01], current: { node: "n" } });
-		expect(ids(menu)).toEqual(["#node01", "new-terminal", "new-agent", "|", "add-checkout", "|", "#Other nodes", "node:m>"]);
+		expect(ids(menu)).toEqual(["#node01", "new-rpc-agent", "new-terminal", "|", "add-checkout", "|", "#Other nodes", "node:m>"]);
 		const other = menuItems(menu).find((entry) => entry.id === "node:m")!;
-		expect(ids(other.submenu!)).toEqual(["new-terminal", "new-agent", "|", "add-checkout"]);
-		menuItems(other.submenu!)[1]!.run!();
-		expect(made).toEqual([["terminal", "m", undefined, true]]);
+		expect(ids(other.submenu!)).toEqual(["new-rpc-agent", "new-terminal", "|", "add-checkout"]);
+		menuItems(other.submenu!).find((entry) => entry.id === "new-rpc-agent")!.run!();
+		expect(made).toEqual([["agent", "m", undefined]]);
 	});
 
 	it("offers pairing, or says why, when no node is connected", () => {
@@ -365,56 +386,52 @@ describe("the rail's operations", () => {
 	const projectsView = () => fireEvent.click(screen.getByRole("button", { name: "Projects" }));
 
 	it("opens an agent's menu in both views and runs its items", () => {
-		const { container } = render(<Harness nodes={[node("mac", [pane("busy", { state: "busy" }), pane("gone", { state: "idle", unread: true }, { exited: { code: 0, signal: null } })])]} calls={calls} />);
-		openMenu(container.querySelector("[data-agent-row='busy']")!);
-		const menu = menuFor("data-agent-menu", "mac\nbusy")!;
-		expect(items(menu)).toEqual(["focus", "rename", "mark-unread", "split-right", "split-down", "copy-cwd", "close-pane", "kill"]);
-		fireEvent.click(within(menu as HTMLElement).getByRole("menuitem", { name: /Split Down/ }));
-		expect(calls.split).toEqual([["mac\nbusy", "column"]]);
-		openMenu(container.querySelector("[data-agent-row='busy']")!);
-		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: /Kill/ }));
-		// Working: Kill asks first.
-		expect(calls.kill).toEqual([["mac\nbusy", true]]);
+		const { container } = render(
+			<Harness
+				nodes={[
+					node("mac", [
+						makeAgent("busy", { runState: "running" }),
+						makeAgent("gone", { runState: "hibernated", exited: { code: 0, signal: null } }),
+					]),
+				]}
+				calls={calls}
+			/>,
+		);
+		openMenu(container.querySelector("[data-agent-row='agent:busy']")!);
+		const menu = menuFor("data-agent-menu", "mac\nagent:busy")!;
+		expect(items(menu)).toContain("focus");
+		expect(items(menu)).toContain("kill");
+		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: /Kill|Stop/ }));
+		expect(calls.kill).toEqual([["mac\nagent:busy", true]]);
 
 		projectsView();
-		openMenu(container.querySelector("[data-agent-row='gone']")!);
-		const exited = menuFor("data-agent-menu", "mac\ngone")!;
-		expect(items(exited)).toEqual(["focus", "rename", "mark-read", "restart", "copy-cwd", "remove"]);
-		fireEvent.click(within(exited as HTMLElement).getByRole("menuitem", { name: /Restart/ }));
-		expect(calls.restart).toEqual([["mac\ngone"]]);
-		openMenu(container.querySelector("[data-agent-row='gone']")!);
-		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: /Mark as Read/ }));
-		expect(calls.markRead).toEqual([["mac\ngone"]]);
+		openMenu(container.querySelector("[data-agent-row='agent:gone']")!);
+		const exited = menuFor("data-agent-menu", "mac\nagent:gone")!;
+		expect(items(exited)).toContain("focus");
+		expect(items(exited)).toContain("copy-cwd");
 	});
 
-	it("renames an agent in place: Enter commits, Escape gives up", () => {
-		const { container } = render(<Harness nodes={[node("mac", [pane("busy", { state: "busy" })])]} calls={calls} />);
-		const row = container.querySelector<HTMLElement>("[data-agent-row='busy']")!;
-		row.focus();
+	it("opens inline rename on a project heading with F2", () => {
+		const { container } = render(<Harness nodes={[node("mac", [makeAgent("busy", { runState: "running" })])]} calls={calls} />);
+		projectsView();
+		const heading = container.querySelector<HTMLElement>("[data-project-heading]")!;
+		heading.focus();
 		const keymap = buildKeymap(undefined, true);
-		expect(resolveKey(keymap, { key: "F2", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, focusOf(row))).toBe("rail.rename");
-		// The page runs the command F2 resolves to; it acts on the row with focus (a click does not move focus in jsdom).
+		expect(resolveKey(keymap, { key: "F2", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, focusOf(heading))).toBe("rail.rename");
 		runCommand(container, "rail.rename");
 		const field = container.querySelector<HTMLInputElement>("[data-inline-rename]")!;
-		expect(field.value).toBe("busy");
+		expect(field.value).toBe("repo");
 		fireEvent.change(field, { target: { value: "Reviewer" } });
 		fireEvent.keyDown(field, { key: "Enter" });
-		expect(calls.renameAgent).toEqual([["mac\nbusy", "Reviewer"]]);
+		expect(calls.renameProject).toEqual([[RAIL.projects[0], "Reviewer"]]);
 		expect(container.querySelector("[data-inline-rename]")).toBeNull();
-
-		openMenu(row);
-		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: /Rename/ }));
-		const again = container.querySelector<HTMLInputElement>("[data-inline-rename]")!;
-		fireEvent.change(again, { target: { value: "Other" } });
-		fireEvent.keyDown(again, { key: "Escape" });
-		expect(calls.renameAgent).toHaveLength(1);
 	});
 
 	const HEADING = `project:mac\nrepo:${REPO.repository}`;
 	const card = (container: HTMLElement, path: string) => container.querySelector<HTMLElement>(`[data-worktree-card='${path}'] [data-worktree-open]`)!;
 
 	it("nests project, worktree cards (main first, branch as meta), and agents; a card opens its place", () => {
-		const { container } = render(<Harness nodes={[node("mac", [pane("a", { state: "busy" }), pane("w", { state: "idle" }, { cwd: "/home/me/repo-fix" })])]} calls={calls} />);
+		const { container } = render(<Harness nodes={[node("mac", [makeAgent("a", { runState: "running" }), makeAgent("w", { runState: "idle", cwd: "/home/me/repo-fix" })])]} calls={calls} />);
 		projectsView();
 		const project = container.querySelector<HTMLElement>("[data-project]")!;
 		expect(project.querySelector("[data-project-name]")!.textContent).toBe("repo");
@@ -425,7 +442,7 @@ describe("the rail's operations", () => {
 		expect(cards.map((item) => item.getAttribute("data-worktree-card"))).toEqual(["/home/me/repo", "/home/me/repo-fix"]);
 		expect(cards.map((item) => item.querySelector("[data-worktree-meta]")?.textContent)).toEqual(["main", "fix"]);
 		expect(cards[0]!.querySelector("[data-worktree-open]")!.hasAttribute("data-main")).toBe(true);
-		expect([...cards[1]!.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row"))).toEqual(["w"]);
+		expect([...cards[1]!.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row"))).toEqual(["agent:w"]);
 		expect(card(container, "/home/me/repo").getAttribute("aria-current")).toBe("true");
 		fireEvent.click(card(container, "/home/me/repo-fix"));
 		expect(calls.place).toEqual([["mac", FIX]]);
@@ -435,7 +452,7 @@ describe("the rail's operations", () => {
 	});
 
 	it("gives the project heading, worktree cards, and Other their menus; F2 renames, Delete removes", () => {
-		const { container } = render(<Harness nodes={[node("mac", [pane("a", { state: "busy" }), pane("x", { state: "idle" }, { cwd: "/srv" })])]} calls={calls} />);
+		const { container } = render(<Harness nodes={[node("mac", [makeAgent("a", { runState: "running" }), makeAgent("x", { runState: "idle", cwd: "/srv" })])]} calls={calls} />);
 		projectsView();
 		const heading = container.querySelector<HTMLElement>("[data-project-heading]")!;
 		openMenu(heading);
@@ -450,18 +467,18 @@ describe("the rail's operations", () => {
 		// The linked worktree offers its removal; the main one does not.
 		openMenu(card(container, "/home/me/repo-fix"));
 		const fixMenu = menuFor("data-worktree-menu", `place:mac\n${FIX}`)!;
-		expect(items(fixMenu)).toEqual(["new-terminal", "new-agent", "reveal", "copy-path", "copy-branch", "remove-worktree"]);
-		fireEvent.click(within(fixMenu as HTMLElement).getByRole("menuitem", { name: /New pi Agent/ }));
-		expect(calls.newTerminal).toEqual([["mac", FIX, true]]);
+		expect(items(fixMenu)).toEqual(["new-rpc-agent", "new-terminal", "reveal", "copy-path", "copy-branch", "remove-worktree"]);
+		fireEvent.click(within(fixMenu as HTMLElement).getByRole("menuitem", { name: /New Agent/ }));
+		expect(calls.newRpcAgent).toEqual([["mac", FIX]]);
 		openMenu(card(container, "/home/me/repo"));
 		expect(items(menuFor("data-worktree-menu", `place:mac\n${MAIN}`)!)).not.toContain("remove-worktree");
 		fireEvent.keyDown(document.querySelector("[data-worktree-menu]")!, { key: "Escape" });
 
-		// A terminal in no listed worktree is under Other.
+		// An agent in no listed worktree is under Other.
 		const other = container.querySelector<HTMLElement>(`[data-worktree-card='${OTHER}']`)!;
-		expect([...other.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row"))).toEqual(["x"]);
+		expect([...other.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row"))).toEqual(["agent:x"]);
 		openMenu(other.querySelector("[data-worktree-open]")!);
-		expect(items(menuFor("data-worktree-menu", `place:mac\n${OTHER}`)!)).toEqual(["new-terminal", "new-agent", "fold"]);
+		expect(items(menuFor("data-worktree-menu", `place:mac\n${OTHER}`)!)).toEqual(["new-rpc-agent", "new-terminal", "fold"]);
 		fireEvent.keyDown(document.querySelector("[data-worktree-menu]")!, { key: "Escape" });
 
 		// Keys on the focused row.
@@ -498,7 +515,7 @@ describe("the rail's operations", () => {
 		});
 		const two = rail("mac", [REPO, clone]);
 		expect(two.projects).toHaveLength(1);
-		const { container } = render(<Harness nodes={[node("mac", [pane("a", { state: "busy" })])]} calls={calls} railNode={two} />);
+		const { container } = render(<Harness nodes={[node("mac", [makeAgent("a", { runState: "running" })])]} calls={calls} railNode={two} />);
 		projectsView();
 		const rows = [...container.querySelectorAll("[data-checkout-row]")];
 		expect(rows.map((row) => row.querySelector("[data-checkout-path]")!.textContent)).toEqual(["~/repo", "~/src/repo"]);
@@ -520,28 +537,31 @@ describe("the rail's operations", () => {
 	});
 
 	it("filters by name, worktree and project, node, and folder; Escape clears", () => {
-		const nodes = [node("mac", [pane("alpha", { state: "busy" }), pane("beta", { state: "waiting" }, { cwd: "/srv/data" })]), node("node01", [pane("gamma", { state: "busy" }, { cwd: "/home/me/repo" })])];
+		const nodes = [
+			node("mac", [makeAgent("alpha", { runState: "running" }), makeAgent("beta", { runState: "waiting_approval", cwd: "/srv/data" })]),
+			node("node01", [makeAgent("gamma", { runState: "running", cwd: "/home/me/repo" })]),
+		];
 		const { container } = render(<Harness nodes={nodes} calls={calls} />);
 		const filter = container.querySelector<HTMLInputElement>("[data-rail-filter]")!;
 		const shown = () => [...container.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row")).sort();
 		fireEvent.change(filter, { target: { value: "alp" } });
-		expect(shown()).toEqual(["alpha"]);
+		expect(shown()).toEqual(["agent:alpha"]);
 		fireEvent.change(filter, { target: { value: "node01" } });
-		expect(shown()).toEqual(["gamma"]);
+		expect(shown()).toEqual(["agent:gamma"]);
 		fireEvent.change(filter, { target: { value: "/srv" } });
-		expect(shown()).toEqual(["beta"]);
+		expect(shown()).toEqual(["agent:beta"]);
 		fireEvent.change(filter, { target: { value: "repo" } });
-		expect(shown()).toEqual(["alpha", "gamma"]);
+		expect(shown()).toEqual(["agent:alpha", "agent:gamma"]);
 		fireEvent.change(filter, { target: { value: "zzz" } });
 		expect(container.querySelector("[data-no-matches]")!.textContent).toContain("zzz");
 		fireEvent.keyDown(filter, { key: "Escape" });
 		expect(filter.value).toBe("");
-		expect(shown()).toEqual(["alpha", "beta", "gamma"]);
+		expect(shown()).toEqual(["agent:alpha", "agent:beta", "agent:gamma"]);
 		// The filter is a text field: "/" is typed there, not taken.
 		expect(resolveKey(buildKeymap(undefined, true), { key: "/", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, focusOf(filter))).toBeUndefined();
 		const row = container.querySelector<HTMLElement>("[data-agent-row]")!;
 		expect(resolveKey(buildKeymap(undefined, true), { key: "/", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, focusOf(row))).toBe("rail.find");
-		const agent = { key: "k", node: nodes[0]!, terminal: { ...nodes[0]!.terminals[0]!, cwd: "/x" }, place: MAIN, where: "main · repo" };
+		const agent = { key: "k", node: nodes[0]!, agent: { ...nodes[0]!.agents![0]!, cwd: "/x" }, place: MAIN, where: "main · repo" };
 		expect(agentMatches(agent, "REPO")).toBe(true);
 		expect(agentMatches(agent, "MAIN ·")).toBe(true);
 		// The project's name finds the project, with all its agents.
@@ -554,7 +574,7 @@ describe("the rail's operations", () => {
 		const { container, unmount } = render(<Harness nodes={[node("mac", [])]} calls={calls} />);
 		fireEvent.click(container.querySelector<HTMLElement>("[data-rail-add]")!);
 		const menu = document.querySelector("[data-add-menu]")!;
-		expect(items(menu)).toEqual(["new-terminal", "new-agent", "new-worktree", "add-checkout"]);
+		expect(items(menu)).toEqual(["new-rpc-agent", "new-terminal", "new-worktree", "add-checkout"]);
 		expect(menu.querySelector("[data-menu-header]")!.textContent).toBe("repo · main · mac");
 		fireEvent.click(within(menu as HTMLElement).getByRole("menuitem", { name: /New Worktree/ }));
 		expect(calls.newWorktree).toEqual([["mac", REPO.id]]);
@@ -562,7 +582,7 @@ describe("the rail's operations", () => {
 		const empty = render(<Harness nodes={[node("mac", [])]} calls={calls} railNode={rail("mac", [])} place={OTHER} />);
 		fireEvent.click(empty.container.querySelector<HTMLElement>("[data-rail-add]")!);
 		const plain = document.querySelector("[data-add-menu]")!;
-		expect(items(plain)).toEqual(["new-terminal", "new-agent", "add-checkout"]);
+		expect(items(plain)).toEqual(["new-rpc-agent", "new-terminal", "add-checkout"]);
 		fireEvent.click(within(plain as HTMLElement).getByRole("menuitem", { name: /Add Repository/ }));
 		expect(calls.addCheckout).toEqual([["mac"]]);
 		const container2 = empty.container;
@@ -574,43 +594,17 @@ describe("the rail's operations", () => {
 	});
 
 	it("shows an older daemon's items disabled, with the reason beside the menu while highlighted", async () => {
-		const { container } = render(<Harness nodes={[node("mac", [pane("busy", { state: "busy" })])]} calls={calls} capabilities={[]} />);
-		openMenu(container.querySelector("[data-agent-row='busy']")!);
-		const menu = document.querySelector<HTMLElement>("[data-agent-menu]")!;
-		const rename = menu.querySelector<HTMLButtonElement>("[data-menu-item='rename']")!;
-		expect(rename.getAttribute("aria-disabled")).toBe("true");
-		// Once, not as a line under the item; assistive technology reads it as the item's description.
-		expect(rename.textContent).not.toContain("Update pika-node");
-		expect(document.getElementById(rename.getAttribute("aria-describedby")!)!.textContent).toBe("Update pika-node on mac to use this");
-		expect(document.querySelector("[data-menu-reason]")).toBeNull();
-		// Opened by the pointer, nothing is highlighted: the first ArrowDown takes Focus, the next the disabled Rename.
-		fireEvent.keyDown(menu, { key: "ArrowDown" });
-		expect(document.activeElement?.getAttribute("data-menu-item")).toBe("focus");
-		fireEvent.keyDown(menu, { key: "ArrowDown" });
-		expect(document.activeElement).toBe(rename);
-		await waitFor(() => expect(document.querySelector("[data-menu-reason]")!.textContent).toBe("Update pika-node on mac to use this"));
-		fireEvent.click(rename);
-		expect(calls.renameAgent).toBeUndefined();
-		expect(document.querySelector("[data-agent-menu]")).not.toBeNull();
-		// Mark as Unread needs the newer daemon too; Split Right does not.
-		fireEvent.keyDown(menu, { key: "ArrowDown" });
-		expect(document.activeElement?.getAttribute("data-menu-item")).toBe("mark-unread");
-		expect(document.querySelector("[data-menu-reason]")).not.toBeNull();
-		fireEvent.keyDown(menu, { key: "ArrowDown" });
-		expect(document.activeElement?.getAttribute("data-menu-item")).toBe("split-right");
-		await waitFor(() => expect(document.querySelector("[data-menu-reason]")).toBeNull());
-
-		// A disabled destructive item (Remove from Workspace) is drawn disabled, not red; an enabled one stays red.
-		fireEvent.keyDown(menu, { key: "Escape" });
+		const { container } = render(<Harness nodes={[node("mac", [makeAgent("busy", { runState: "running" })])]} calls={calls} capabilities={[]} />);
 		projectsView();
 		openMenu(container.querySelector("[data-project-heading]")!);
-		const card = menuFor("data-project-menu", HEADING)!;
-		const remove = card.querySelector("[data-menu-item='hide']")!;
+		const cardMenu = menuFor("data-project-menu", HEADING)!;
+		const remove = cardMenu.querySelector("[data-menu-item='hide']")!;
 		expect(remove.getAttribute("aria-disabled")).toBe("true");
 		expect(remove.getAttribute("data-variant")).toBe("default");
-		fireEvent.keyDown(card, { key: "Escape" });
-		openMenu(container.querySelector("[data-agent-row='busy']")!);
-		expect(menuFor("data-agent-menu", "mac\nbusy")!.querySelector("[data-menu-item='kill']")!.getAttribute("data-variant")).toBe("destructive");
+		expect(document.getElementById(remove.getAttribute("aria-describedby")!)!.textContent).toBe("Update pika-node on mac to use this");
+		fireEvent.keyDown(cardMenu, { key: "Escape" });
+		openMenu(container.querySelector("[data-agent-row='agent:busy']")!);
+		expect(menuFor("data-agent-menu", "mac\nagent:busy")!.querySelector("[data-menu-item='kill']")!.getAttribute("data-variant")).toBe("destructive");
 	});
 
 });

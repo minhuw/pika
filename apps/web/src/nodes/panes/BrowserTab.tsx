@@ -1,0 +1,399 @@
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type WheelEvent } from "react";
+import { Icon } from "../../components/icons";
+import { BUTTON, Callout, cx, Pill } from "../../components/ui";
+import type { NodeChannel } from "../channel";
+import { sanitize, type BrowserInputEvent, type ControlMode } from "../contract";
+
+export interface BrowserTabProps {
+	node: string;
+	nodeName: string;
+	agentId: string;
+	channel?: NodeChannel;
+	/** Optional opportunistic `pika-browser/1` DataChannel when Plane 2 is already open. */
+	dataChannel?: RTCDataChannel;
+	/** Whether an agent turn is currently running (shows Pause Run & Take Control). */
+	agentRunning?: boolean;
+}
+
+interface FrameState {
+	seq: number;
+	mimeType: "image/jpeg" | "image/png" | "image/webp";
+	data: string;
+	width: number;
+	height: number;
+	timestamp: number;
+}
+
+function eventModifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
+	return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+}
+
+/**
+ * RFC-005 Phase 1: Zero-display CDP `BrowserTab` over Plane 1 `NodeSocket` (`<= 12 fps`)
+ * with opportunistic `pika-browser/1` DataChannel upgrade and `Human Browser Lease` takeover.
+ * Always opens in `view_only` mode (`0` pointer/keyboard forwarding until explicit Take Control).
+ */
+export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunning = false }: BrowserTabProps) {
+	const [mode, setMode] = useState<ControlMode>("view_only");
+	const [attached, setAttached] = useState(false);
+	const [url, setUrl] = useState("");
+	const [urlDraft, setUrlDraft] = useState("");
+	const [title, setTitle] = useState("");
+	const [frame, setFrame] = useState<FrameState | null>(null);
+	const [leaseActive, setLeaseActive] = useState(false);
+	const [leaseHolder, setLeaseHolder] = useState<string | undefined>();
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const imgRef = useRef<HTMLImageElement>(null);
+	const modeRef = useRef<ControlMode>(mode);
+	modeRef.current = mode;
+
+	const sendAck = useCallback(
+		(frameSeq: number) => {
+			if (dataChannel && dataChannel.readyState === "open") {
+				try {
+					dataChannel.send(JSON.stringify({ type: "browser.ack", agentId, frameSeq }));
+					return;
+				} catch {
+					// Fall back to Plane 1 ack.
+				}
+			}
+			void channel?.notify({ type: "browser.ack", agentId, frameSeq }).catch(() => {});
+		},
+		[agentId, channel, dataChannel],
+	);
+
+	const sendInput = useCallback(
+		(event: BrowserInputEvent) => {
+			if (modeRef.current !== "interactive" || !channel) return;
+			if (dataChannel && dataChannel.readyState === "open") {
+				try {
+					dataChannel.send(JSON.stringify({ type: "browser.input", agentId, event }));
+					return;
+				} catch {
+					// Fall back to Plane 1 input.
+				}
+			}
+			void channel.notify({ type: "browser.input", agentId, event }).catch(() => {});
+		},
+		[agentId, channel, dataChannel],
+	);
+
+	// Attach on mount, detach on unmount. Always starts in view_only.
+	useEffect(() => {
+		if (!channel) return;
+		let cancelled = false;
+		setError(null);
+		setMode("view_only");
+		channel
+			.request("browser.attach", { agentId, maxWidth: 1280, maxHeight: 800, quality: 75 })
+			.then((res) => {
+				if (cancelled) return;
+				setAttached(res.attached);
+				setMode(res.mode ?? "view_only");
+				setLeaseActive(Boolean(res.leaseActive));
+				if (res.url) {
+					setUrl(sanitize(res.url));
+					setUrlDraft(sanitize(res.url));
+				}
+				if (res.title) setTitle(sanitize(res.title));
+			})
+			.catch((cause: unknown) => {
+				if (cancelled) return;
+				setError(cause instanceof Error ? cause.message : String(cause));
+			});
+
+		const offEvents = channel.onEvent((event) => {
+			if (event.type === "browser.frame" && event.agentId === agentId) {
+				setFrame({
+					seq: event.frameSeq,
+					mimeType: event.mimeType,
+					data: event.data,
+					width: event.width,
+					height: event.height,
+					timestamp: event.timestamp,
+				});
+				if (event.url) {
+					const cleanUrl = sanitize(event.url);
+					setUrl(cleanUrl);
+					setUrlDraft((prev) => (prev === "" ? cleanUrl : prev));
+				}
+				if (event.title) setTitle(sanitize(event.title));
+				sendAck(event.frameSeq);
+			} else if (event.type === "browser.lease_state" && event.agentId === agentId) {
+				setMode(event.mode);
+				setLeaseActive(event.active);
+				setLeaseHolder(event.holderLabel ? sanitize(event.holderLabel) : undefined);
+			}
+		});
+
+		return () => {
+			cancelled = true;
+			offEvents();
+			void channel.request("browser.detach", { agentId }).catch(() => {});
+		};
+	}, [agentId, channel, sendAck]);
+
+	// Opportunistic `pika-browser/1` DataChannel frame receiver.
+	useEffect(() => {
+		if (!dataChannel) return;
+		const onMessage = (msg: MessageEvent) => {
+			if (typeof msg.data !== "string") return;
+			try {
+				const parsed = JSON.parse(msg.data) as Record<string, unknown>;
+				if (
+					parsed.type === "browser.frame" &&
+					parsed.agentId === agentId &&
+					typeof parsed.frameSeq === "number" &&
+					typeof parsed.data === "string" &&
+					typeof parsed.width === "number" &&
+					typeof parsed.height === "number"
+				) {
+					setFrame({
+						seq: parsed.frameSeq,
+						mimeType: (parsed.mimeType as FrameState["mimeType"]) ?? "image/jpeg",
+						data: parsed.data,
+						width: parsed.width,
+						height: parsed.height,
+						timestamp: typeof parsed.timestamp === "number" ? parsed.timestamp : Date.now(),
+					});
+					sendAck(parsed.frameSeq);
+				}
+			} catch {
+				// Ignore malformed DataChannel frame.
+			}
+		};
+		dataChannel.addEventListener("message", onMessage);
+		return () => dataChannel.removeEventListener("message", onMessage);
+	}, [agentId, dataChannel, sendAck]);
+
+	const setControl = async (nextMode: ControlMode, pauseRun = false) => {
+		if (!channel || busy) return;
+		setBusy(true);
+		setError(null);
+		try {
+			const res = await channel.request("browser.control", {
+				agentId,
+				mode: nextMode,
+				...(pauseRun ? { pauseRun: true } : {}),
+			});
+			setMode(res.mode);
+			setLeaseActive(res.mode === "interactive");
+			setLeaseHolder(res.leaseHolder);
+		} catch (cause) {
+			setError(cause instanceof Error ? cause.message : String(cause));
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const toRemoteCoords = (event: MouseEvent<HTMLDivElement>): { x: number; y: number } | undefined => {
+		const img = imgRef.current;
+		if (!img || !frame) return undefined;
+		const rect = img.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return undefined;
+		const x = Math.max(0, Math.min(frame.width, Math.round(((event.clientX - rect.left) / rect.width) * frame.width)));
+		const y = Math.max(0, Math.min(frame.height, Math.round(((event.clientY - rect.top) / rect.height) * frame.height)));
+		return { x, y };
+	};
+
+	const mouseButton = (button: number): "left" | "middle" | "right" => (button === 1 ? "middle" : button === 2 ? "right" : "left");
+
+	const handlePointer = (action: "move" | "down" | "up" | "click", event: MouseEvent<HTMLDivElement>) => {
+		if (mode !== "interactive") return;
+		const coords = toRemoteCoords(event);
+		if (!coords) return;
+		sendInput({
+			kind: "mouse",
+			action,
+			x: coords.x,
+			y: coords.y,
+			button: mouseButton(event.button),
+			clickCount: event.detail || 1,
+			modifiers: eventModifiers(event),
+		});
+	};
+
+	const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+		if (mode !== "interactive") return;
+		const coords = toRemoteCoords(event);
+		if (!coords) return;
+		sendInput({
+			kind: "wheel",
+			x: coords.x,
+			y: coords.y,
+			deltaX: event.deltaX,
+			deltaY: event.deltaY,
+			modifiers: eventModifiers(event),
+		});
+	};
+
+	const handleKey = (action: "down" | "up", event: KeyboardEvent<HTMLDivElement>) => {
+		if (mode !== "interactive") return;
+		event.preventDefault();
+		sendInput({
+			kind: "key",
+			action,
+			key: event.key,
+			code: event.code,
+			...(action === "down" && event.key.length === 1 ? { text: event.key } : {}),
+			modifiers: eventModifiers(event),
+		});
+	};
+
+	const navigateUrl = (action: "goto" | "back" | "forward" | "reload", nextUrl?: string) => {
+		if (mode !== "interactive") return;
+		sendInput({ kind: "navigate", action, ...(nextUrl ? { url: nextUrl } : {}) });
+	};
+
+	const interactive = mode === "interactive";
+
+	return (
+		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-browser-tab={agentId} data-control-mode={mode}>
+			<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-[12px]">
+				<Icon name="globe" size={14} className="shrink-0 text-muted" />
+				<span className="max-w-[180px] truncate font-medium" title={title || url || "Browser"}>
+					{title || "Agent Browser"}
+				</span>
+				<Pill tone={interactive ? "yellow" : "neutral"} data-browser-mode-badge="">
+					{interactive ? "Interactive Lease" : "View Only"}
+				</Pill>
+				{dataChannel?.readyState === "open" && <Pill tone="green">pika-browser/1</Pill>}
+				<form
+					className="flex min-w-[160px] flex-1 items-center gap-1"
+					onSubmit={(event) => {
+						event.preventDefault();
+						if (interactive && urlDraft.trim()) navigateUrl("goto", urlDraft.trim());
+					}}
+				>
+					<button
+						type="button"
+						disabled={!interactive}
+						onClick={() => navigateUrl("back")}
+						className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+						aria-label="Back"
+					>
+						←
+					</button>
+					<button
+						type="button"
+						disabled={!interactive}
+						onClick={() => navigateUrl("forward")}
+						className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+						aria-label="Forward"
+					>
+						→
+					</button>
+					<button
+						type="button"
+						disabled={!interactive}
+						onClick={() => navigateUrl("reload")}
+						className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+						aria-label="Reload"
+					>
+						↻
+					</button>
+					<input
+						type="url"
+						value={urlDraft || url}
+						readOnly={!interactive}
+						onChange={(event) => setUrlDraft(event.target.value)}
+						placeholder="about:blank"
+						aria-label="Browser URL"
+						className="h-6 min-w-0 flex-1 rounded-[3px] border border-line bg-page px-2 font-mono text-[11.5px] text-ink outline-none focus:border-accent"
+						data-browser-url=""
+					/>
+				</form>
+				<div className="flex shrink-0 items-center gap-1.5">
+					{!interactive ? (
+						<>
+							<button
+								type="button"
+								disabled={!channel || busy}
+								onClick={() => void setControl("interactive", false)}
+								className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
+								data-browser-take-control=""
+							>
+								Take Control
+							</button>
+							<button
+								type="button"
+								disabled={!channel || busy}
+								onClick={() => void setControl("interactive", true)}
+								className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+								title={agentRunning ? "Pause active agent turn and acquire Human Browser Lease" : "Pause run and take control"}
+								data-browser-pause-take-control=""
+							>
+								Pause Run &amp; Take Control
+							</button>
+						</>
+					) : (
+						<button
+							type="button"
+							disabled={!channel || busy}
+							onClick={() => void setControl("view_only", false)}
+							className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+							data-browser-hand-back=""
+						>
+							Hand Back to Agent
+						</button>
+					)}
+				</div>
+			</header>
+
+			{interactive && (
+				<div className="shrink-0 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1 text-[11.5px] text-ink" data-browser-lease-banner="">
+					Human Browser Lease active: all agent_browser observation and mutations are paused so credentials and 2FA codes stay out of transcripts.
+				</div>
+			)}
+
+			{!interactive && leaseActive && leaseHolder && (
+				<div className="shrink-0 border-b border-line bg-soft px-3 py-1 text-[11.5px] text-muted">
+					Interactive lease currently held by {leaseHolder}.
+				</div>
+			)}
+
+			{error && (
+				<div className="shrink-0 p-3">
+					<Callout tone="red" title="Browser stream error">
+						{error}
+					</Callout>
+				</div>
+			)}
+
+			<div
+				tabIndex={interactive ? 0 : -1}
+				className={cx(
+					"relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-soft/60 p-3 outline-none",
+					interactive && "ring-1 ring-inset ring-yellow-glyph/40",
+				)}
+				onMouseDown={(e) => handlePointer("down", e)}
+				onMouseUp={(e) => handlePointer("up", e)}
+				onClick={(e) => handlePointer("click", e)}
+				onWheel={handleWheel}
+				onKeyDown={(e) => handleKey("down", e)}
+				onKeyUp={(e) => handleKey("up", e)}
+				data-browser-viewport=""
+			>
+				{frame ? (
+					<img
+						ref={imgRef}
+						src={`data:${frame.mimeType};base64,${frame.data}`}
+						alt={title ? `Browser view: ${title}` : "Agent browser screencast"}
+						className="max-h-full max-w-full rounded-[4px] border border-line bg-page shadow-sm select-none"
+						draggable={false}
+						data-browser-frame={frame.seq}
+					/>
+				) : (
+					<div className="text-center text-[13px] text-muted" data-browser-waiting="">
+						{!channel
+							? `Connect to ${nodeName} to view the agent browser.`
+							: attached
+								? "Waiting for screencast frames from agent-browser…"
+								: "Attaching to agent-browser CDP session…"}
+					</div>
+				)}
+			</div>
+		</div>
+	);
+}

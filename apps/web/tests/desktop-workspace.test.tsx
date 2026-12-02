@@ -510,12 +510,12 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 			);
 		}
 		render(<ConfigKeyDeckHarness />);
-		await waitFor(() => expect(createdUrls).toEqual(["wss://pika.example.com/api/v1/node/connect"]));
+		await waitFor(() => expect(createdUrls).toEqual(["wss://pika.example.com/api/v1/node/connect?v=2"]));
 		fireEvent.click(screen.getByRole("button", { name: "Switch Origin" }));
 		await waitFor(() =>
 			expect(createdUrls).toEqual([
-				"wss://pika.example.com/api/v1/node/connect",
-				"wss://other.example.com/u/bob/api/v1/node/connect",
+				"wss://pika.example.com/api/v1/node/connect?v=2",
+				"wss://other.example.com/u/bob/api/v1/node/connect?v=2",
 			]),
 		);
 		void emitConfig;

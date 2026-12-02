@@ -54,7 +54,7 @@ export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) 
 		const bridge = desktop.bridge;
 		const storageScope = desktop.config?.basePath ?? readStorageBase();
 		const options: NodesClientOptions = {
-			socketUrl: nodeSocketUrl(withBase(api.base, "api/v1/node/connect"), api.origin ? { href: api.origin } : window.location),
+			socketUrl: nodeSocketUrl(withBase(api.base, "api/v1/node/connect?v=2"), api.origin ? { href: api.origin } : window.location),
 			store: new IndexedDbKeyStore(indexedDbName(storageScope)),
 			label: shortUserAgent(navigator.userAgent).slice(0, 64),
 			...(bridge ? { socket: { create: (url) => bridge.createWebSocket(url) } } : {}),
@@ -79,4 +79,8 @@ export function useWorkspaceRuntime(): WorkspaceRuntime {
 	const runtime = useContext(WorkspaceRuntimeContext);
 	if (!runtime) throw new Error("useWorkspaceRuntime needs a WorkspaceRuntimeProvider");
 	return runtime;
+}
+
+export function useOptionalWorkspaceRuntime(): WorkspaceRuntime | null {
+	return useContext(WorkspaceRuntimeContext);
 }

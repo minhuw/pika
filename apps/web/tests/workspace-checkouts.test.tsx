@@ -172,20 +172,21 @@ describe("Deck on checkouts", () => {
 			{ method: "POST", path: "/api/v1/workspace/project-keys", body: { items: [{ repository: repo.repository, project: "repo", node: "node-1" }] } },
 		]);
 		expect(document.querySelector("[data-project-name]")!.textContent).toBe("repo");
-		expect(agentsUnder(`${HOME}/repo`)).toEqual(["t1"]);
-		expect(agentsUnder("other:")).toEqual(["t2"]);
+		// RFC-004: AgentRail tracks AgentSession threads exclusively; auxiliary shells do not pollute the rail.
+		expect(agentsUnder(`${HOME}/repo`)).toEqual([]);
+		expect(agentsUnder("other:")).toEqual([]);
 		// The worktree on screen is the newest terminal's; its layout is stored under its place, version 2.
 		await waitFor(() => expect(document.querySelector("[data-workspace-place]")!.textContent).toBe("main · repo"));
 		const stored = JSON.parse(localStorage.getItem(`${WORKSPACE_KEY_PREFIX}node-1`)!) as { version: number; layouts: Record<string, unknown> };
 		expect(stored.version).toBe(2);
 		expect(Object.keys(stored.layouts).sort()).toEqual([placeKey(repo.id, `${HOME}/repo`), "other:"].sort());
 
-		// The terminal moves: term.placed puts it under Other, and the inbox row's second line follows.
+		// The terminal moves via term.placed without polluting AgentRail.
 		await act(async () => {
 			await node.send({ type: "term.placed", terminalId: "t1", checkoutId: null, worktreePath: null });
 			await settle();
 		});
-		expect(agentsUnder("other:").sort()).toEqual(["t1", "t2"]);
+		expect(agentsUnder("other:")).toEqual([]);
 
 		// Folding the heading goes to the server, the key one path segment.
 		fireEvent.click(document.querySelector("[data-project-heading]")!);
@@ -218,7 +219,9 @@ describe("Deck on checkouts", () => {
 		await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 		await act(() => settle());
 		expect(document.querySelector("[data-workspace-place]")!.textContent).toBe("fix · repo");
-		expect(agentsUnder(fix.path)).toEqual(["t9"]);
+		// Setup terminal renders as an auxiliary ShellTab without polluting AgentRail.
+		expect(document.querySelector("[data-layer-terminal='node-1\\a t9']")).not.toBeNull();
+		expect(agentsUnder(fix.path)).toEqual([]);
 		// No pi was asked for.
 		expect(received("term.create")).toHaveLength(0);
 	});
@@ -258,8 +261,8 @@ describe("Deck on checkouts", () => {
 		expect(footer("s2")!.querySelector("[data-setup-outcome]")!.textContent).toBe("Setup finished");
 		// (The layer hides the box: jsdom measures no slot.)
 		expect([...footer("s1")!.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["Rerun", "Open shell here", "Close"]);
-		// The rail keeps the row, failed.
-		expect(agentsUnder(fix.path)).toContain("s1");
+		// Auxiliary setup terminal does not pollute AgentRail.
+		expect(agentsUnder(fix.path)).toEqual([]);
 
 		// Rerun: term.restart, and the new terminal takes the pane once the node replaces the old one.
 		fireEvent.click(footer("s1")!.querySelector("[data-setup-action='rerun']")!);
@@ -282,10 +285,9 @@ describe("Deck on checkouts", () => {
 		await send({ type: "term.removed", terminalId: "s9" });
 		await waitFor(() => expect(drawn()).toEqual(["s2", "t11"]));
 
-		// The rail's Restart has the node start it again (its env stays on the node), with nothing copied here.
+		// Rerun on s2 via its setup footer has the node start it again (its env stays on the node), with nothing copied here.
 		await send({ type: "term.exit", terminalId: "t11", code: 2, signal: null });
-		openMenu(document.querySelector(`[data-worktree-card='${fix.path}'] [data-agent-row='s2']`)!);
-		fireEvent.click(menuItem("data-agent-menu", "restart"));
+		fireEvent.click(footer("s2")!.querySelector("[data-setup-action='rerun']")!);
 		await waitFor(() => expect(received("term.restart")).toHaveLength(2));
 		expect(received("term.restart")[1]).toMatchObject({ terminalId: "s2" });
 		expect(received("term.create")).toHaveLength(1);

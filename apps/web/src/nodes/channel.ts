@@ -43,11 +43,14 @@ export type ChannelState =
 /** A `reply` with an `error`. */
 export class NodeRequestError extends Error {
 	readonly code: string;
+	/** Inner E2E `Request.id` (sealed inside `crypto.ts`, never exposed to `PikaDO`) for node-plane diagnostics. */
+	readonly requestId?: string;
 	/** `fs.write`'s `conflict`: the file as it is now (absent when it is gone). */
 	readonly current?: Stat;
-	constructor(error: ReplyError) {
+	constructor(error: ReplyError, requestId?: string) {
 		super(error.message || error.code);
 		this.code = error.code;
+		if (requestId) this.requestId = requestId;
 		if (error.current) this.current = error.current;
 	}
 }
@@ -134,9 +137,17 @@ export class NodeChannel {
 
 	/** One request and its reply's `result`; rejects with `NodeRequestError` or `ChannelClosed`. */
 	request<K extends RequestType>(type: K, params: Requests[K]): Promise<Results[K]> {
+		return this.requestWithId(type, params).then((res) => res.result);
+	}
+
+	/** One request returning both its `result` and its sealed E2E `requestId` for diagnostics correlation. */
+	requestWithId<K extends RequestType>(type: K, params: Requests[K]): Promise<{ result: Results[K]; requestId: string }> {
 		const id = `r${++requestIds}`;
-		return new Promise<Results[K]>((resolve, reject) => {
-			this.#requests.set(id, { resolve: resolve as (result: unknown) => void, reject });
+		return new Promise<{ result: Results[K]; requestId: string }>((resolve, reject) => {
+			this.#requests.set(id, {
+				resolve: (result) => resolve({ result: result as Results[K], requestId: id }),
+				reject,
+			});
 			this.#seal({ type, id, ...params }).catch((error: unknown) => {
 				this.#requests.delete(id);
 				reject(error instanceof Error ? error : new Error(String(error)));
@@ -247,7 +258,7 @@ export class NodeChannel {
 			const pending = this.#requests.get(message.id);
 			if (!pending) return;
 			this.#requests.delete(message.id);
-			if (message.error) pending.reject(new NodeRequestError(message.error));
+			if (message.error) pending.reject(new NodeRequestError(message.error, message.id));
 			else pending.resolve(message.result);
 			return;
 		}

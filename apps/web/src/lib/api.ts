@@ -1,19 +1,25 @@
 import { createContext, useContext } from "react";
 import { withBase } from "./base";
 import type {
+	AdoptDeviceResult,
 	AuthMode,
 	BrowserSession,
+	CreateJoinTicketRequest,
 	Device,
 	Entry,
 	ExtensionUsage,
 	Facets,
 	Health,
+	IceServersResponse,
+	JoinTicketIssued,
 	Me,
 	MemoryBatch,
 	MemoryNote,
 	MemoryRevision,
 	MemoryScopeSummary,
 	ModelRequest,
+	NodePatchResult,
+	NodeSummary,
 	Page,
 	OnlineSession,
 	Pairing,
@@ -32,10 +38,27 @@ import type {
 	SessionTrace,
 	SessionTree,
 	SessionUpdates,
+	TelemetryReport,
 	Turn,
 	UsageReport,
 	UsageStatistics,
 } from "./types";
+
+const REQ_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+export const PIKA_REQ_ID_RE = /^[A-Za-z0-9_-]{8,24}$/;
+
+/** Generates a RFC-006 §3.3.2 validated `X-Pika-Req-Id` (`[A-Za-z0-9_-]{8,24}`). */
+export function generatePikaReqId(): string {
+	const bytes = new Uint8Array(16);
+	if (typeof globalThis.crypto?.getRandomValues === "function") {
+		globalThis.crypto.getRandomValues(bytes);
+	} else {
+		for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+	}
+	let out = "";
+	for (let i = 0; i < bytes.length; i++) out += REQ_ID_ALPHABET[bytes[i]! & 63]!;
+	return out;
+}
 
 export class ApiError extends Error {
 	constructor(
@@ -44,6 +67,8 @@ export class ApiError extends Error {
 		readonly body?: unknown,
 		/** Seconds to wait, from a 429's `retryAfter` or its `Retry-After` header. */
 		readonly retryAfter?: number,
+		/** The `X-Pika-Req-Id` sent on owner API calls for Cloud trace correlation. */
+		readonly reqId?: string,
 	) {
 		super(message);
 		this.name = "ApiError";
@@ -176,11 +201,27 @@ export class PikaApi {
 
 	private async fetchJson<T>(url: string, path: string, init?: RequestInit): Promise<T> {
 		const desktop = this.desktopMode || (typeof window !== "undefined" && Boolean(window.electronAPI));
+		const reqId = !this.publicView && path !== "health" ? generatePikaReqId() : undefined;
+		const headers: Record<string, string> = {
+			Accept: "application/json",
+			...(reqId ? { "X-Pika-Req-Id": reqId } : {}),
+		};
+		if (init?.headers) {
+			if (init.headers instanceof Headers) {
+				init.headers.forEach((value, key) => {
+					headers[key] = value;
+				});
+			} else if (Array.isArray(init.headers)) {
+				for (const [key, value] of init.headers) headers[key] = value;
+			} else {
+				Object.assign(headers, init.headers);
+			}
+		}
 		const response = await this.fetchImpl(url, {
 			credentials: this.publicView || desktop ? "omit" : "same-origin",
 			...(this.publicView ? { cache: "no-store" as const } : {}),
 			...init,
-			headers: { Accept: "application/json", ...(init?.headers ?? {}) },
+			headers,
 		});
 		if (!response.ok) {
 			let body: unknown;
@@ -193,7 +234,7 @@ export class PikaApi {
 				body && typeof body === "object" && "error" in body ? String((body as { error: unknown }).error) : response.statusText;
 			if (response.status === 401 && path !== "login") for (const listener of this.unauthorizedListeners) listener();
 			const retryAfter = response.status === 429 ? retryAfterOf(body, response.headers.get("Retry-After")) : undefined;
-			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter);
+			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter, reqId);
 		}
 		const text = await response.text();
 		return (text ? JSON.parse(text) : undefined) as T;
@@ -236,6 +277,41 @@ export class PikaApi {
 	/** Owner only: there is no public variant. */
 	extensionUsage(days = 90): Promise<ExtensionUsage> {
 		return this.request("extension-usage", { days });
+	}
+
+	/** RFC-006 owner-only infrastructure telemetry (`GET /api/v1/telemetry?days=7|30|90`). */
+	telemetry(days: 7 | 30 | 90 = 7): Promise<TelemetryReport> {
+		return this.request("telemetry", { days });
+	}
+
+	/** RFC-004 unified v2 nodes list (`GET /api/v1/nodes`). */
+	listNodes(): Promise<{ items: NodeSummary[] }> {
+		return this.request("nodes");
+	}
+
+	/** RFC-004 update a node's display name and/or `readAccess` (`PATCH /api/v1/nodes/:id`). */
+	patchNode(id: string, body: { name?: string; readAccess?: boolean }): Promise<NodePatchResult> {
+		return this.send(`nodes/${encodeURIComponent(id)}`, "PATCH", body);
+	}
+
+	/** RFC-004 revoke and delete a node (`DELETE /api/v1/nodes/:id`). */
+	deleteNode(id: string): Promise<void> {
+		return this.send(`nodes/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** RFC-004 mint a cookie-authenticated single-use `pkt_` join ticket (`POST /api/v1/nodes/join-tickets`). */
+	createJoinTicket(body: CreateJoinTicketRequest = {}): Promise<JoinTicketIssued> {
+		return this.send("nodes/join-tickets", "POST", body);
+	}
+
+	/** RFC-004 adopt a migrated `v26` legacy device ID onto a `v2` node (`POST /api/v1/nodes/:id/adopt-device`). */
+	adoptDevice(nodeId: string, legacyDeviceId: string): Promise<AdoptDeviceResult> {
+		return this.send(`nodes/${encodeURIComponent(nodeId)}/adopt-device`, "POST", { legacyDeviceId });
+	}
+
+	/** RFC-005 owner-only ephemeral ICE/TURN credentials (`POST /api/v1/rtc/ice-servers`). */
+	mintIceServers(): Promise<IceServersResponse> {
+		return this.send("rtc/ice-servers", "POST", {});
 	}
 
 	visitorOrigins(): Promise<VisitorOrigins> {

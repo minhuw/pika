@@ -2,6 +2,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
 import { ModelName, modelMaker, type ModelMaker } from "../components/ModelName";
+import { SystemCostView } from "../components/SystemCostView";
 import { BUTTON, cx, EmptyState, ErrorState, Page, PageTitle, Segmented, Skeleton } from "../components/ui";
 import { cacheReadShare, completionShare, UsageBreakdowns } from "../components/UsageBreakdowns";
 import { useApi } from "../lib/api";
@@ -10,7 +11,10 @@ import { formatCost, formatCount, plural, totalTokens } from "../lib/format";
 import type { Tokens, UsageDay, UsageGroup, UsagePeriod, UsageReport, UsageRequestMetrics, UsageStatistics } from "../lib/types";
 
 const RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["all", "All time"]] as const;
+const TELEMETRY_RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"]] as const;
+const VIEWS = [["usage", "Model Usage"], ["system", "System & Cost"]] as const;
 type Range = (typeof RANGES)[number][0];
+type StatsView = (typeof VIEWS)[number][0];
 
 type Metric = "tokens" | "requests" | "cost";
 const METRICS = [["tokens", "Tokens"], ["requests", "Requests"], ["cost", "Cost"]] as const;
@@ -575,14 +579,18 @@ function LoadingFigures() {
 export function StatisticsPage() {
 	const api = useApi();
 	const [params, setParams] = useSearchParams();
+	const rawView = params.get("view");
+	const view: StatsView = !api.publicView && rawView === "system" ? "system" : "usage";
 	const rawDays = params.get("days") ?? "30";
 	const days: Range = RANGES.find(([value]) => value === rawDays)?.[0] ?? "30";
+	const telemetryDays: 7 | 30 | 90 = days === "7" ? 7 : days === "90" ? 90 : 30;
 	const exclude = params.get("excludeUnpublished") === "true";
 	const rawSplit = params.get("by");
 	const split: Split = rawSplit === "model" || rawSplit === "project" ? rawSplit : "total";
 	const statistics = useQuery({
 		queryKey: ["statistics", api.publicView, days, exclude],
 		queryFn: () => api.statistics(days === "all" ? "all" : Number(days), exclude),
+		enabled: view === "usage",
 		refetchInterval: 60_000,
 		// A new range or scope keeps the current numbers, dimmed, until its own arrive, so the controls never vanish.
 		placeholderData: keepPreviousData,
@@ -591,7 +599,7 @@ export function StatisticsPage() {
 	const usage = useQuery({
 		queryKey: ["usage", api.publicView, days, exclude, split],
 		queryFn: () => api.usage({ days: days === "all" ? "all" : Number(days), by: split === "total" ? undefined : split, excludeUnpublished: exclude }),
-		enabled: split !== "total",
+		enabled: view === "usage" && split !== "total",
 		refetchInterval: 60_000,
 	});
 	// Every model in first-use order, so each keeps its colour in every range and scope (`modelOrder`). Only a new model
@@ -600,7 +608,7 @@ export function StatisticsPage() {
 		queryKey: ["model-order", api.publicView],
 		queryFn: () => api.usage({ days: "all", by: "model", interval: "month", excludeUnpublished: false }),
 		select: modelOrder,
-		enabled: split === "model",
+		enabled: view === "usage" && split === "model",
 		staleTime: 10 * 60_000,
 	});
 	const change = (key: string, value: string | undefined) =>
@@ -617,18 +625,45 @@ export function StatisticsPage() {
 				<div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
 					<div className="min-w-0">
 						<PageTitle>Statistics</PageTitle>
-						<p className="tnum mt-1.5 text-[13px] text-muted" data-usage-range="">
-							{data ? `${formatDateRange(data.from, data.to)} · ${plural(data.daily.length, "UTC day")}` : "Dates are UTC days"}
-						</p>
+						{view === "usage" ? (
+							<p className="tnum mt-1.5 text-[13px] text-muted" data-usage-range="">
+								{data ? `${formatDateRange(data.from, data.to)} · ${plural(data.daily.length, "UTC day")}` : "Dates are UTC days"}
+							</p>
+						) : (
+							<p className="mt-1.5 text-[13px] text-muted">
+								Owner-only DO SQLite runway, R2 efficiency, QueryTag hot paths, WebSocket &amp; WebRTC accounting, and gross USD estimates.
+							</p>
+						)}
 					</div>
-					<div className="flex items-center gap-2">
-						<button type="button" disabled={statistics.isFetching} onClick={() => void statistics.refetch()} className={BUTTON.quiet} title="Statistics also refresh every minute">
-							{statistics.isFetching && !statistics.isPending ? "Refreshing…" : "Refresh"}
-						</button>
-						<Segmented label="Usage period" value={days} options={RANGES} onChange={(value) => change("days", value)} />
+					<div className="flex flex-wrap items-center gap-2">
+						{!api.publicView && (
+							<Segmented
+								label="Statistics view"
+								value={view}
+								options={VIEWS}
+								onChange={(value) => change("view", value === "usage" ? undefined : value)}
+							/>
+						)}
+						{view === "usage" ? (
+							<>
+								<button type="button" disabled={statistics.isFetching} onClick={() => void statistics.refetch()} className={BUTTON.quiet} title="Statistics also refresh every minute">
+									{statistics.isFetching && !statistics.isPending ? "Refreshing…" : "Refresh"}
+								</button>
+								<Segmented label="Usage period" value={days} options={RANGES} onChange={(value) => change("days", value)} />
+							</>
+						) : (
+							<Segmented
+								label="Telemetry period"
+								value={String(telemetryDays) as "7" | "30" | "90"}
+								options={TELEMETRY_RANGES}
+								onChange={(value) => change("days", value)}
+							/>
+						)}
 					</div>
 				</div>
-				{statistics.isPending ? (
+				{!api.publicView && view === "system" ? (
+					<SystemCostView days={telemetryDays} />
+				) : statistics.isPending ? (
 					<LoadingFigures />
 				) : statistics.isError ? (
 					<div className="mt-6">

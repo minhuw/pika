@@ -1,4 +1,4 @@
-import { parseJson, parseServerToClient, timing, type Body, type ClientToServer, type NodeInfo } from "./contract";
+import { parseJson, parseServerToClient, timing, type Body, type ClientToServer, type NodeInfo, type TransportVersion } from "./contract";
 
 /** The part of a browser `WebSocket` the node socket uses; tests pass an in-memory one. */
 export interface WebSocketLike {
@@ -70,7 +70,9 @@ export class NodeSocket {
 	#refs = 0;
 	#attempt = 0;
 	#deadTimer: ReturnType<typeof setTimeout> | undefined;
+	#pingTimer: ReturnType<typeof setInterval> | undefined;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
+	#transportVersion: TransportVersion = 1;
 	#disposed = false;
 	#fatalClose: SocketCloseInfo | undefined;
 	/** Why the last socket closed, for display. */
@@ -85,6 +87,10 @@ export class NodeSocket {
 
 	get status(): SocketStatus {
 		return this.#status;
+	}
+
+	get transportVersion(): TransportVersion {
+		return this.#transportVersion;
 	}
 
 	get fatalClose(): SocketCloseInfo | undefined {
@@ -179,9 +185,26 @@ export class NodeSocket {
 		}, timing.deadAfterMs);
 	}
 
+	#stopPing(): void {
+		clearInterval(this.#pingTimer);
+		this.#pingTimer = undefined;
+	}
+
+	#startV2Ping(heartbeatSeconds: number): void {
+		this.#stopPing();
+		const intervalMs = Math.max(1_000, Math.min(timing.heartbeatMs, heartbeatSeconds * 1_000));
+		this.#pingTimer = setInterval(() => {
+			if (this.#ws && this.#ws.readyState === OPEN && this.#status === "open") {
+				// RFC-006 §3.2: literal `{"type":"ping"}` matched by DO `setWebSocketAutoResponse` with 0 idle DO wakes.
+				this.#ws.send('{"type":"ping"}');
+			}
+		}, intervalMs);
+	}
+
 	#fatal(closeInfo: SocketCloseInfo): void {
 		clearTimeout(this.#deadTimer);
 		this.#deadTimer = undefined;
+		this.#stopPing();
 		clearTimeout(this.#retryTimer);
 		this.#retryTimer = undefined;
 		this.#ws = undefined;
@@ -195,6 +218,7 @@ export class NodeSocket {
 	#lost(): void {
 		clearTimeout(this.#deadTimer);
 		this.#deadTimer = undefined;
+		this.#stopPing();
 		this.#ws = undefined;
 		this.#teardown("disconnected");
 		this.#setStatus("closed");
@@ -206,6 +230,7 @@ export class NodeSocket {
 	#teardown(code: string, reason?: string): void {
 		clearTimeout(this.#deadTimer);
 		this.#deadTimer = undefined;
+		this.#stopPing();
 		const opening = [...this.#opening.values()];
 		this.#opening.clear();
 		for (const pending of opening) pending.reject(new OpenRefused(code));
@@ -225,7 +250,10 @@ export class NodeSocket {
 		switch (frame.type) {
 			case "welcome":
 				this.#attempt = 0;
+				this.#transportVersion = frame.transportVersion ?? 1;
 				this.#setStatus("open");
+				if (this.#transportVersion === 2) this.#startV2Ping(frame.limits.heartbeatSeconds);
+				else this.#stopPing();
 				return;
 			case "nodes":
 				this.#nodes = frame.items;
@@ -233,6 +261,8 @@ export class NodeSocket {
 				return;
 			case "ping":
 				this.#send({ type: "pong" });
+				return;
+			case "pong":
 				return;
 			case "opened": {
 				const pending = this.#opening.get(frame.ref);

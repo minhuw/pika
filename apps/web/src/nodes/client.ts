@@ -1,22 +1,37 @@
 import { ChannelClosed, NodeChannel, NodeRequestError, type ChannelState } from "./channel";
 import {
+	LIMITS,
 	sanitize,
+	toBase64Url,
+	type AgentAttachEntry,
 	type AgentCommand,
 	type AgentCommandResponse,
+	type AgentEventPayload,
 	type AgentInfo,
+	type AgentRunState,
 	type AgentSignal,
 	type AgentUIResponse,
 	type BridgeStatus,
+	type BrowserInputEvent,
 	type Checkout,
 	type CheckoutSettings,
+	type ClientRole,
+	type DiffReviewPayload,
+	type FindingsPickerItem,
+	type FindingsPickerPayload,
+	type HerderReviewPayload,
 	type Identity,
+	type ModelAuthType,
+	type NodeDiagnosticsResult,
 	type NodeEvent,
 	type NodeInfo,
+	type NodeUpgradeResult,
 	type PaneView,
 	type PendingAgentUIRequest,
 	type RequestType,
 	type Requests,
 	type Results,
+	type SessionEntryRecord,
 	type TerminalInfo,
 } from "./contract";
 import { NodeFiles } from "./files";
@@ -44,32 +59,69 @@ export type NodeLink =
 	| { kind: "refused"; code: string }
 	| ChannelState;
 
-export interface AgentEventRecord {
-	seq: number;
-	event: Record<string, unknown>;
+export interface StreamingMessageState {
+	messageId: string;
+	contentIndex: number;
+	kind: string;
+	text: string;
+	thinking: string;
+}
+
+export interface StreamingBashState {
+	id: string;
+	toolCallId?: string;
+	command?: string;
+	stdout: string;
+	stderr: string;
+}
+
+export interface AgentNoticeItem {
+	id: string;
+	tone: "info" | "error";
+	title?: string;
+	message: string;
+}
+
+export interface AgentHostExitState {
+	code: number | null;
+	signal: string | null;
+	lostRun: boolean;
 }
 
 export interface AgentThreadState {
 	agentId: string;
 	attached: boolean;
-	latestSeq: number;
-	truncated: boolean;
-	events: AgentEventRecord[];
+	generation: number;
+	sessionId: string;
+	leafId: string | null;
+	entries: AgentAttachEntry[];
+	hasMoreBefore: boolean;
+	resync: boolean;
+	runState: AgentRunState;
+	inflight?: Record<string, unknown>;
+	streamingMessages: StreamingMessageState[];
+	bashExecutions: StreamingBashState[];
+	hostExit?: AgentHostExitState;
+	subagentsTelemetry?: Record<string, unknown>;
+	herderRuns: Record<string, Record<string, unknown>>;
+	processes: Record<string, unknown>[];
+	loadedEntries: Record<string, string>;
+	notices: AgentNoticeItem[];
 }
 
 export interface NodeView {
 	info: NodeInfo;
 	pin?: PinnedNode;
 	link: NodeLink;
-	/** Newest first, as `term.list` orders them; kept current by `term.created` and `term.removed`. */
+	/** Auxiliary terminals on this node, newest first (`ShellTab`). */
 	terminals: TerminalInfo[];
-	/** The current channel's `term.list` has answered: `terminals` is the node's whole list, not a partial one. */
+	/** The current channel's `term.list` has answered. */
 	listed: boolean;
-	/** Managed `pi --mode rpc` agents on this node, newest first. */
+	/** Managed headless `AgentSession` threads on this node, newest first. */
 	agents?: AgentInfo[];
 	/** The current channel's `agent.list` has answered. */
 	agentsListed?: boolean;
-	/** Attached/replayed RPC event streams keyed by `agentId`. */
+	/** Paged/ranged DAG threads keyed by `agentId`. */
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
 	/**
 	 * The node's checkouts (NODE.md, "Checkouts"), kept current by `checkouts.changed`; the last known ones while it is
@@ -80,6 +132,8 @@ export interface NodeView {
 	checkoutsTruncated?: boolean;
 	/** The last `error` event or failed request, for display. */
 	error?: string;
+	/** Sealed E2E `Request.id` of the last failed node request (never exposed to `PikaDO`). */
+	errorRequestId?: string;
 	/** The current channel's number, which changes with every new channel: terminal views attach again. */
 	epoch: number;
 }
@@ -90,6 +144,8 @@ export interface NodesSnapshot {
 	failure?: string;
 	fatalClose?: SocketCloseInfo;
 	fingerprint?: string;
+	/** Base64url SPKI of this client's P-256 identity key. */
+	spki?: string;
 	nodes: NodeView[];
 }
 
@@ -118,12 +174,69 @@ interface NodeEntry {
 	checkouts?: Checkout[];
 	checkoutsTruncated?: boolean;
 	error?: string;
+	errorRequestId?: string;
 	epoch: number;
 }
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const VALID_RUN_STATES: ReadonlySet<string> = new Set([
+	"idle",
+	"running",
+	"waiting_input",
+	"waiting_approval",
+	"interrupted",
+	"hibernated",
+	"queued",
+]);
 
-const MAX_CLIENT_AGENT_EVENTS = 2_000;
+function normalizeRunState(value: unknown): AgentRunState {
+	return typeof value === "string" && VALID_RUN_STATES.has(value) ? (value as AgentRunState) : "idle";
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function emptyThread(agentId: string, attached: boolean, agent?: AgentInfo): AgentThreadState {
+	return {
+		agentId,
+		attached,
+		generation: agent?.generation ?? 0,
+		sessionId: agent?.sessionId ?? "",
+		leafId: agent?.leafId ?? null,
+		entries: [],
+		hasMoreBefore: false,
+		resync: false,
+		runState: agent?.runState ?? "idle",
+		streamingMessages: [],
+		bashExecutions: [],
+		herderRuns: {},
+		processes: [],
+		loadedEntries: {},
+		notices: [],
+	};
+}
+
+function mergeEntriesById(existing: readonly AgentAttachEntry[], incoming: readonly AgentAttachEntry[], prepend = false): AgentAttachEntry[] {
+	const seen = new Set<string>();
+	const out: AgentAttachEntry[] = [];
+	const order = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
+	for (const item of order) {
+		if (!item || typeof item.id !== "string" || seen.has(item.id)) continue;
+		seen.add(item.id);
+		out.push(item);
+	}
+	return out;
+}
+
+function decodeBase64Bytes(data: string): Uint8Array {
+	const normalized = data.replace(/-/g, "+").replace(/_/g, "/");
+	const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+	const binary = atob(padded);
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+	return out;
+}
 
 /** Untrusted text from a node, cleaned for display (NODE.md, "Untrusted text"). */
 export function cleanTerminal(info: TerminalInfo): TerminalInfo {
@@ -132,9 +245,64 @@ export function cleanTerminal(info: TerminalInfo): TerminalInfo {
 	return { ...rest, title: sanitize(info.title), cwd: sanitize(info.cwd), ...(label ? { label } : {}) };
 }
 
+function parseDiffReviewPayload(raw: unknown): DiffReviewPayload | undefined {
+	const obj = asRecord(raw);
+	if (!obj || typeof obj.path !== "string" || typeof obj.before !== "string" || typeof obj.after !== "string") return undefined;
+	return {
+		path: sanitize(obj.path),
+		before: obj.before,
+		after: obj.after,
+		...(obj.tool === "edit" || obj.tool === "write" ? { tool: obj.tool } : {}),
+		...(typeof obj.existed === "boolean" ? { existed: obj.existed } : {}),
+		...(typeof obj.diff === "string" ? { diff: obj.diff } : {}),
+		...(Array.isArray(obj.findings) ? { findings: obj.findings.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined) } : {}),
+		...(typeof obj.lintError === "string" ? { lintError: sanitize(obj.lintError) } : {}),
+	};
+}
+
+function parseFindingsPickerPayload(raw: unknown): FindingsPickerPayload | undefined {
+	const obj = asRecord(raw);
+	if (!obj || !Array.isArray(obj.findings)) return undefined;
+	const findings: FindingsPickerItem[] = [];
+	for (const item of obj.findings) {
+		const rec = asRecord(item);
+		if (!rec || typeof rec.id !== "string" || typeof rec.title !== "string" || typeof rec.summary !== "string") continue;
+		findings.push({
+			id: sanitize(rec.id),
+			title: sanitize(rec.title),
+			summary: sanitize(rec.summary),
+			...(typeof rec.kind === "string" ? { kind: sanitize(rec.kind) } : {}),
+			...(typeof rec.effort === "string" ? { effort: sanitize(rec.effort) } : {}),
+			...(typeof rec.risk === "string" ? { risk: sanitize(rec.risk) } : {}),
+			...(typeof rec.confidence === "string" ? { confidence: sanitize(rec.confidence) } : {}),
+			...(typeof rec.evidence === "string" ? { evidence: sanitize(rec.evidence) } : {}),
+			...(typeof rec.recommended === "boolean" ? { recommended: rec.recommended } : {}),
+			...(Array.isArray(rec.dependsOn) ? { dependsOn: rec.dependsOn.filter((d): d is string => typeof d === "string").map(sanitize) } : {}),
+		});
+	}
+	if (findings.length === 0) return undefined;
+	return {
+		...(typeof obj.title === "string" ? { title: sanitize(obj.title) } : {}),
+		findings,
+	};
+}
+
+function parseHerderReviewPayload(raw: unknown): HerderReviewPayload | undefined {
+	const obj = asRecord(raw);
+	if (!obj) return undefined;
+	return {
+		...(obj.kind === "goal" || obj.kind === "delivery" || obj.kind === "confirm" ? { kind: obj.kind } : {}),
+		...(typeof obj.markdown === "string" ? { markdown: obj.markdown } : {}),
+		...(typeof obj.body === "string" ? { body: obj.body } : {}),
+		...(typeof obj.summary === "string" ? { summary: obj.summary } : {}),
+		...(typeof obj.footerNote === "string" ? { footerNote: sanitize(obj.footerNote) } : {}),
+		...(typeof obj.allowNote === "boolean" ? { allowNote: obj.allowNote } : {}),
+	};
+}
+
 export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0): PendingAgentUIRequest | undefined {
-	if (!raw || typeof raw !== "object") return undefined;
-	const req = raw as Record<string, unknown>;
+	const req = asRecord(raw);
+	if (!req) return undefined;
 	const id = typeof req.id === "string" ? req.id : "";
 	const method = req.method;
 	if (!id || typeof method !== "string") return undefined;
@@ -160,26 +328,49 @@ export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0):
 			const prefill = typeof req.prefill === "string" ? sanitize(req.prefill) : undefined;
 			return { id, method: "editor", title, ...(prefill !== undefined ? { prefill } : {}), createdAt };
 		}
+		case "diff_review": {
+			const payload = parseDiffReviewPayload(req.payload);
+			if (!payload) return undefined;
+			return { id, method: "diff_review", title, payload, ...(timeout !== undefined ? { timeout } : {}), createdAt };
+		}
+		case "findings_picker": {
+			const payload = parseFindingsPickerPayload(req.payload);
+			if (!payload) return undefined;
+			return { id, method: "findings_picker", title, payload, ...(timeout !== undefined ? { timeout } : {}), createdAt };
+		}
+		case "herder_review": {
+			const payload = parseHerderReviewPayload(req.payload);
+			if (!payload) return undefined;
+			return { id, method: "herder_review", title, payload, ...(timeout !== undefined ? { timeout } : {}), createdAt };
+		}
 		default:
 			return undefined;
 	}
 }
 
-/** Untrusted metadata from a managed `pi --mode rpc` agent, cleaned for display. */
+/** Untrusted metadata from a managed `AgentSession`, cleaned for display. */
 export function cleanAgent(info: AgentInfo): AgentInfo {
 	const name = typeof info.name === "string" ? sanitize(info.name).trim() : "";
-	const { name: _rawName, provider, model, thinking, sessionId, sessionFile, worktreePath, ...rest } = info;
+	const { name: _rawName, provider, model, thinking, sessionId, rootSessionId, sessionFile, worktreePath, ...rest } = info;
 	const pendingRequests = Array.isArray(info.pendingRequests)
 		? info.pendingRequests.map((req) => parsePendingAgentUIRequest(req)).filter((req): req is PendingAgentUIRequest => req !== undefined)
 		: [];
+	const cleanSessionId = typeof sessionId === "string" ? sanitize(sessionId) : "";
+	const cleanRootSessionId = typeof rootSessionId === "string" ? sanitize(rootSessionId) : cleanSessionId;
 	return {
 		...rest,
+		sessionId: cleanSessionId,
+		rootSessionId: cleanRootSessionId,
+		runState: normalizeRunState(info.runState),
+		archived: Boolean(info.archived),
+		pinned: Boolean(info.pinned),
+		generation: typeof info.generation === "number" ? info.generation : 0,
+		leafId: typeof info.leafId === "string" ? sanitize(info.leafId) : null,
 		cwd: typeof info.cwd === "string" ? sanitize(info.cwd) : "",
 		...(name ? { name } : {}),
 		...(typeof provider === "string" ? { provider: sanitize(provider) } : {}),
 		...(typeof model === "string" ? { model: sanitize(model) } : {}),
 		...(typeof thinking === "string" ? { thinking: sanitize(thinking) } : {}),
-		...(typeof sessionId === "string" ? { sessionId: sanitize(sessionId) } : {}),
 		...(typeof sessionFile === "string" ? { sessionFile: sanitize(sessionFile) } : {}),
 		...(typeof worktreePath === "string" ? { worktreePath: sanitize(worktreePath) } : {}),
 		pendingRequests,
@@ -241,7 +432,28 @@ export class NodesClient {
 
 	getSnapshot = (): NodesSnapshot => this.#snapshot;
 
-	/** The ready channel to `node`, for terminal views. */
+	/** The client's P-256 identity SPKI (base64url) once loaded. */
+	identitySpki(): string | undefined {
+		return this.#identity ? toBase64Url(this.#identity.spki) : undefined;
+	}
+
+	/** The client's P-256 identity SPKI bytes once loaded. */
+	identitySpkiBytes(): Uint8Array | undefined {
+		return this.#identity?.spki;
+	}
+
+	/** The client's P-256 identity SHA-256 fingerprint once loaded. */
+	identityFingerprint(): string | undefined {
+		return this.#identity?.fingerprint;
+	}
+
+	/** The negotiated role (`admin` | `member`) on `node`, when connected. */
+	clientRole(node: string): ClientRole | undefined {
+		const link = this.#entries.get(node)?.link;
+		return link?.kind === "ready" ? (link.welcome.role ?? "member") : undefined;
+	}
+
+	/** The ready channel to `node`, for terminal/browser/rtc views. */
 	channel(node: string): NodeChannel | undefined {
 		const entry = this.#entries.get(node);
 		return entry?.link.kind === "ready" ? entry.channel : undefined;
@@ -259,7 +471,7 @@ export class NodesClient {
 		return entry.files;
 	}
 
-	/** Every node event after the client has applied it, for views that act on them (`pane.open`, `pane.diff`). */
+	/** Every node event after the client has applied it, for views that act on them (`pane.open`, `browser.frame`, `rtc.*`, `models.*`). */
 	onEvent(listener: (node: string, event: NodeEvent) => void): () => void {
 		this.#eventListeners.add(listener);
 		return () => this.#eventListeners.delete(listener);
@@ -312,11 +524,12 @@ export class NodesClient {
 	}
 
 	/**
-	 * A new terminal on `node`, its login shell started in `cwd` when given (the node's home otherwise), running `argv`
-	 * through it when given.
+	 * A new auxiliary shell terminal on `node` (`ShellTab`), its login shell started in `cwd` when given.
 	 */
 	async createTerminal(node: string, size: { cols: number; rows: number }, cwd?: string, argv?: string[]): Promise<TerminalInfo> {
-		const { terminal } = await this.#request(node, (channel) => channel.request("term.create", { ...size, ...(cwd ? { cwd } : {}), ...(argv ? { argv } : {}) }));
+		const { terminal } = await this.#request(node, (channel) =>
+			channel.request("term.create", { ...size, ...(cwd ? { cwd } : {}), ...(argv ? { argv } : {}) }),
+		);
 		this.#added(node, terminal);
 		return terminal;
 	}
@@ -330,6 +543,18 @@ export class NodesClient {
 
 	async killTerminal(node: string, terminalId: string): Promise<void> {
 		await this.#request(node, (channel) => channel.request("term.kill", { terminalId }));
+	}
+
+	/** `term.input` with optional RFC-005 single-writer deduplication `(writerEpoch, inSeq)`. */
+	sendTermInput(node: string, terminalId: string, data: string, writerEpoch?: number, inSeq?: number): Promise<void> {
+		const channel = this.channel(node);
+		if (!channel) return Promise.reject(new ChannelClosed("not_ready"));
+		return channel.notify({
+			type: "term.input",
+			terminalId,
+			data,
+			...(writerEpoch !== undefined && inSeq !== undefined ? { writerEpoch, inSeq } : {}),
+		});
 	}
 
 	/** `pane.seen`: clears the terminal's unread flag on the node, for every client. */
@@ -366,8 +591,10 @@ export class NodesClient {
 		this.#emit();
 	}
 
+	// --- RFC-004 Headless `AgentSession` RPCs ----------------------------------------------------------------
+
 	/** `agent.list`, once per channel to a daemon with `"agent"` capability; `agent.*` events keep it current. */
-	async refreshAgents(node: string): Promise<void> {
+	async refreshAgents(node: string, includeArchived = false): Promise<void> {
 		const entry = this.#entry(node);
 		const channel = this.channel(node);
 		if (!this.capabilities(node).has("agent")) {
@@ -376,13 +603,15 @@ export class NodesClient {
 			this.#emit();
 			return;
 		}
-		const { agents } = await this.#request(node, (current) => current.request("agent.list", {}));
+		const { agents } = await this.#request(node, (current) =>
+			current.request("agent.list", includeArchived ? { includeArchived: true } : {}),
+		);
 		entry.agents = agents.map(cleanAgent);
 		if (channel && entry.channel === channel) entry.agentsListedBy = channel;
 		this.#emit();
 	}
 
-	/** `agent.spawn`: starts a managed `pi --mode rpc` session on `node`. */
+	/** `agent.spawn`: starts a managed headless `AgentSession` on `node`. */
 	async spawnAgent(node: string, params: Requests["agent.spawn"]): Promise<AgentInfo> {
 		const { agent } = await this.#ask(node, "agent.spawn", params);
 		const cleaned = cleanAgent(agent);
@@ -390,8 +619,15 @@ export class NodesClient {
 		return cleaned;
 	}
 
-	/** `agent.attach`: attaches to an agent's stream and remembers it for automatic reconnect re-attach. */
-	async attachAgent(node: string, agentId: string, afterSeq?: number): Promise<Results["agent.attach"]> {
+	/**
+	 * `agent.attach({ agentId, afterEntryId?, limit })`: attaches to an agent's paged/ranged DAG stream and
+	 * remembers it for automatic reconnect re-attach.
+	 */
+	async attachAgent(
+		node: string,
+		agentId: string,
+		options: { afterEntryId?: string; limit?: number } = {},
+	): Promise<Results["agent.attach"]> {
 		const entry = this.#entry(node);
 		const channel = this.channel(node);
 		entry.activeAgentAttachments.add(agentId);
@@ -401,39 +637,82 @@ export class NodesClient {
 			if (inFlight && inFlight.channel === channel) {
 				return inFlight.promise;
 			}
-			if (existing?.attached && (afterSeq === undefined || afterSeq === existing.latestSeq)) {
+			if (existing?.attached && options.afterEntryId === undefined && options.limit === undefined) {
 				const existingAgent = entry.agents.find((a) => a.agentId === agentId);
-				if (existingAgent) {
-					return { agent: existingAgent, latestSeq: existing.latestSeq, truncated: existing.truncated };
-				}
+				return {
+					generation: existing.generation,
+					sessionId: existing.sessionId,
+					leafId: existing.leafId,
+					entries: existing.entries,
+					hasMoreBefore: existing.hasMoreBefore,
+					resync: false,
+					...(existing.inflight ? { inflight: existing.inflight } : {}),
+					runState: existing.runState,
+					pendingRequests: existingAgent?.pendingRequests ?? [],
+					...(existingAgent ? { agent: existingAgent } : {}),
+				};
 			}
 		}
-		const since = afterSeq ?? (existing && existing.latestSeq > 0 ? existing.latestSeq : undefined);
+		const afterEntryId = options.afterEntryId ?? (existing?.leafId ?? undefined);
+		const limit = options.limit ?? 200;
 		const promise = (async () => {
-			const result = await this.#ask(node, "agent.attach", { agentId, ...(since !== undefined ? { afterSeq: since } : {}) });
-			const cleaned = cleanAgent(result.agent);
-			this.#upsertAgent(node, cleaned);
-			const current = entry.agentThreads.get(agentId) ?? {
+			const result = await this.#ask(node, "agent.attach", {
 				agentId,
-				attached: false,
-				latestSeq: 0,
-				truncated: false,
-				events: [],
-			};
+				...(afterEntryId ? { afterEntryId } : {}),
+				limit,
+			});
+			const cleanedPending = Array.isArray(result.pendingRequests)
+				? result.pendingRequests
+						.map((req) => parsePendingAgentUIRequest(req))
+						.filter((req): req is PendingAgentUIRequest => req !== undefined)
+				: [];
+			const runState = normalizeRunState(result.runState);
+			if (result.agent) {
+				this.#upsertAgent(node, cleanAgent({ ...result.agent, runState, pendingRequests: cleanedPending }));
+			} else {
+				const idx = entry.agents.findIndex((a) => a.agentId === agentId);
+				if (idx >= 0) {
+					const existingAgent = entry.agents[idx]!;
+					entry.agents = entry.agents.map((item, i) =>
+						i === idx
+							? {
+									...existingAgent,
+									generation: result.generation,
+									sessionId: result.sessionId,
+									leafId: result.leafId,
+									runState,
+									pendingRequests: cleanedPending,
+								}
+							: item,
+					);
+				}
+			}
+			const current = entry.agentThreads.get(agentId) ?? emptyThread(agentId, false, result.agent);
 			const stillAttached = entry.activeAgentAttachments.has(agentId) && (!channel || entry.channel === channel);
-			// Only advance latestSeq from actually delivered agent.event frames (never prematurely from reply.latestSeq)
-			// so a mid-replay channel drop re-attaches from the last received seq without losing events.
+			const nextEntries =
+				result.resync || !afterEntryId
+					? [...result.entries]
+					: mergeEntriesById(current.entries, result.entries, false);
 			const nextThread: AgentThreadState = {
 				...current,
 				attached: stillAttached,
-				latestSeq: current.latestSeq,
-				truncated: current.truncated || result.truncated,
+				generation: result.generation,
+				sessionId: result.sessionId,
+				leafId: result.leafId,
+				entries: nextEntries,
+				hasMoreBefore: result.resync || !afterEntryId ? result.hasMoreBefore : current.hasMoreBefore,
+				resync: result.resync,
+				runState,
+				...(result.inflight ? { inflight: result.inflight } : { inflight: undefined }),
+				streamingMessages: result.resync ? [] : current.streamingMessages,
+				bashExecutions: result.resync ? [] : current.bashExecutions,
+				...(runState !== "interrupted" ? { hostExit: undefined } : {}),
 			};
 			const nextMap = new Map(entry.agentThreads);
 			nextMap.set(agentId, nextThread);
 			entry.agentThreads = nextMap;
 			this.#emit();
-			return { ...result, agent: cleaned };
+			return { ...result, pendingRequests: cleanedPending, ...(result.agent ? { agent: cleanAgent(result.agent) } : {}) };
 		})();
 		if (channel) {
 			entry.attachingAgents.set(agentId, { channel, promise });
@@ -447,7 +726,75 @@ export class NodesClient {
 		}
 	}
 
-	/** `agent.detach`: detaches from an agent's stream without stopping the child process. */
+	/** `agent.entries`: upward pagination of earlier `SessionEntry` items before `beforeEntryId`. */
+	async loadAgentEntries(node: string, agentId: string, beforeEntryId: string, limit = 200): Promise<Results["agent.entries"]> {
+		const result = await this.#ask(node, "agent.entries", { agentId, beforeEntryId, limit });
+		const entry = this.#entry(node);
+		const current = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId));
+		const nextEntries = mergeEntriesById(current.entries, result.entries, true);
+		const nextMap = new Map(entry.agentThreads);
+		nextMap.set(agentId, {
+			...current,
+			generation: result.generation,
+			sessionId: result.sessionId,
+			entries: nextEntries,
+			hasMoreBefore: result.hasMoreBefore,
+		});
+		entry.agentThreads = nextMap;
+		this.#emit();
+		return result;
+	}
+
+	/**
+	 * `agent.entry_read`: streams an oversized (`> 256 KiB`) entry in `<= 512 KiB` chunks until `eof` and
+	 * caches the reassembled text in `AgentThreadState.loadedEntries`.
+	 */
+	async readAgentEntry(node: string, agentId: string, entryId: string, chunkSize: number = LIMITS.maxEntryReadBytes): Promise<string> {
+		const step = Math.max(1, Math.min(LIMITS.maxEntryReadBytes, chunkSize));
+		let offset = 0;
+		const textParts: string[] = [];
+		const binaryParts: Uint8Array[] = [];
+		let isBinary = false;
+		const maxChunks = Math.ceil((32 * 1024 * 1024) / step) + 4;
+		for (let i = 0; i < maxChunks; i++) {
+			const res = await this.#ask(node, "agent.entry_read", { agentId, entryId, offset, length: step });
+			if (res.encoding === "base64") {
+				isBinary = true;
+				const decoded = decodeBase64Bytes(res.data);
+				binaryParts.push(decoded);
+				offset += res.byteLength > 0 ? res.byteLength : decoded.byteLength;
+			} else {
+				textParts.push(res.data);
+				offset += res.byteLength > 0 ? res.byteLength : res.data.length;
+			}
+			if (res.eof || res.byteLength === 0) break;
+		}
+		let fullText: string;
+		if (isBinary) {
+			const total = binaryParts.reduce((sum, part) => sum + part.byteLength, 0);
+			const merged = new Uint8Array(total);
+			let pos = 0;
+			for (const part of binaryParts) {
+				merged.set(part, pos);
+				pos += part.byteLength;
+			}
+			fullText = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+		} else {
+			fullText = textParts.join("");
+		}
+		const entry = this.#entry(node);
+		const current = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId));
+		const nextMap = new Map(entry.agentThreads);
+		nextMap.set(agentId, {
+			...current,
+			loadedEntries: { ...current.loadedEntries, [entryId]: fullText },
+		});
+		entry.agentThreads = nextMap;
+		this.#emit();
+		return fullText;
+	}
+
+	/** `agent.detach`: detaches from an agent's stream without stopping the worker. */
 	async detachAgent(node: string, agentId: string): Promise<void> {
 		const entry = this.#entry(node);
 		entry.activeAgentAttachments.delete(agentId);
@@ -465,9 +812,19 @@ export class NodesClient {
 		}
 	}
 
-	/** `agent.command`: sends `prompt`, `steer`, `follow_up`, or `abort` to a running/idle agent. */
+	/** `agent.command`: sends any of the 10 RFC-004 agent commands. */
 	async commandAgent(node: string, agentId: string, command: AgentCommand): Promise<AgentCommandResponse> {
 		const { response } = await this.#ask(node, "agent.command", { agentId, command });
+		if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
+			const entry = this.#entry(node);
+			const thread = entry.agentThreads.get(agentId);
+			if (thread?.hostExit) {
+				const nextMap = new Map(entry.agentThreads);
+				nextMap.set(agentId, { ...thread, hostExit: undefined });
+				entry.agentThreads = nextMap;
+				this.#emit();
+			}
+		}
 		return response;
 	}
 
@@ -479,10 +836,169 @@ export class NodesClient {
 		return cleaned;
 	}
 
-	/** `agent.stop`: stops a running agent (`SIGTERM` -> `SIGKILL` escalation on daemon). */
+	/** `agent.archive`: toggles Workspace visibility and unloads the worker while keeping `.jsonl` intact. */
+	async archiveAgent(node: string, agentId: string, archived: boolean, pinned?: boolean): Promise<AgentInfo> {
+		const { agent } = await this.#ask(node, "agent.archive", {
+			agentId,
+			archived,
+			...(pinned !== undefined ? { pinned } : {}),
+		});
+		const cleaned = cleanAgent(agent);
+		this.#upsertAgent(node, cleaned);
+		return cleaned;
+	}
+
+	/** `agent.resume`: header-verified resume of a historical session on its origin node (`origin_unavailable` if missing). */
+	async resumeAgent(node: string, sessionId: string): Promise<AgentInfo> {
+		const { agent } = await this.#ask(node, "agent.resume", { sessionId });
+		const cleaned = cleanAgent(agent);
+		this.#upsertAgent(node, cleaned);
+		return cleaned;
+	}
+
+	/** `agent.delete`: admin-only deletion of local `.jsonl` lineage after owner-first `DELETE /api/v1/sessions/:id`. */
+	async deleteAgent(node: string, sessionId: string): Promise<Results["agent.delete"]> {
+		const res = await this.#ask(node, "agent.delete", { sessionId });
+		const entry = this.#entry(node);
+		const removedIds = new Set(
+			entry.agents.filter((a) => a.sessionId === sessionId || a.rootSessionId === sessionId).map((a) => a.agentId),
+		);
+		if (removedIds.size > 0) {
+			entry.agents = entry.agents.filter((a) => !removedIds.has(a.agentId));
+			const nextMap = new Map(entry.agentThreads);
+			for (const id of removedIds) {
+				entry.activeAgentAttachments.delete(id);
+				entry.attachingAgents.delete(id);
+				nextMap.delete(id);
+			}
+			entry.agentThreads = nextMap;
+			this.#emit();
+		}
+		return res;
+	}
+
+	/** `agent.stop`: stops a running agent worker (`SIGTERM` -> `SIGKILL` escalation on daemon). */
 	async stopAgent(node: string, agentId: string, signal?: AgentSignal): Promise<void> {
 		await this.#ask(node, "agent.stop", { agentId, ...(signal ? { signal } : {}) });
 	}
+
+	// --- RFC-004 Clients, Models, Checkouts, Upgrade, Diagnostics --------------------------------------------
+
+	async listClients(node: string): Promise<Results["clients.list"]> {
+		return this.#ask(node, "clients.list", {});
+	}
+
+	async allowClient(node: string, params: Requests["clients.allow"]): Promise<Results["clients.allow"]> {
+		return this.#ask(node, "clients.allow", params);
+	}
+
+	async removeClient(node: string, fingerprint: string): Promise<Results["clients.remove"]> {
+		return this.#ask(node, "clients.remove", { fingerprint });
+	}
+
+	async modelsStatus(node: string): Promise<Results["models.status"]> {
+		return this.#ask(node, "models.status", {});
+	}
+
+	async modelsLoginStart(node: string, providerId: string, authType: ModelAuthType): Promise<Results["models.login_start"]> {
+		return this.#ask(node, "models.login_start", { providerId, authType });
+	}
+
+	async modelsLoginRespond(node: string, params: Requests["models.login_respond"]): Promise<void> {
+		await this.#ask(node, "models.login_respond", params);
+	}
+
+	async modelsLoginCancel(node: string, loginId: string): Promise<void> {
+		await this.#ask(node, "models.login_cancel", { loginId });
+	}
+
+	async modelsLogout(node: string, providerId: string): Promise<void> {
+		await this.#ask(node, "models.logout", { providerId });
+	}
+
+	async modelsSyncMagpie(node: string, params: Requests["models.sync_magpie"]): Promise<Results["models.sync_magpie"]> {
+		return this.#ask(node, "models.sync_magpie", params);
+	}
+
+	async upgradeNode(node: string, params: Requests["node.upgrade"] = {}): Promise<NodeUpgradeResult> {
+		return this.#ask(node, "node.upgrade", params);
+	}
+
+	/** `node.diagnostics` returning both payload and sealed E2E `Request.id` (RFC-006 §3.3.3). */
+	async nodeDiagnostics(node: string, includeLogs = false): Promise<{ diagnostics: NodeDiagnosticsResult; requestId: string }> {
+		const channel = this.channel(node);
+		if (!channel) throw new Error("The node is not connected.");
+		const { result, requestId } = await channel.requestWithId("node.diagnostics", includeLogs ? { includeLogs: true } : {});
+		return { diagnostics: result, requestId };
+	}
+
+	// --- RFC-005 Browser & WebRTC Plane 1 Signaling ----------------------------------------------------------
+
+	async browserAttach(node: string, params: Requests["browser.attach"]): Promise<Results["browser.attach"]> {
+		return this.#ask(node, "browser.attach", params);
+	}
+
+	async browserDetach(node: string, agentId: string): Promise<void> {
+		await this.#ask(node, "browser.detach", { agentId });
+	}
+
+	async browserControl(node: string, params: Requests["browser.control"]): Promise<Results["browser.control"]> {
+		return this.#ask(node, "browser.control", params);
+	}
+
+	browserAck(node: string, agentId: string, frameSeq: number): Promise<void> {
+		const channel = this.channel(node);
+		if (!channel) return Promise.resolve();
+		return channel.notify({ type: "browser.ack", agentId, frameSeq });
+	}
+
+	browserInput(node: string, agentId: string, event: BrowserInputEvent): Promise<void> {
+		const channel = this.channel(node);
+		if (!channel) return Promise.reject(new ChannelClosed("not_ready"));
+		return channel.notify({ type: "browser.input", agentId, event });
+	}
+
+	async rtcOpen(node: string, params: Requests["rtc.open"]): Promise<Results["rtc.open"]> {
+		return this.#ask(node, "rtc.open", params);
+	}
+
+	async rtcClose(node: string, rtcId: string, reason?: string): Promise<void> {
+		await this.#ask(node, "rtc.close", { rtcId, ...(reason ? { reason } : {}) });
+	}
+
+	async rtcControl(node: string, params: Requests["rtc.control"]): Promise<Results["rtc.control"]> {
+		return this.#ask(node, "rtc.control", params);
+	}
+
+	async rtcClipboard(node: string, rtcId: string, text: string): Promise<void> {
+		await this.#ask(node, "rtc.clipboard", { rtcId, text });
+	}
+
+	rtcOffer(node: string, rtcId: string, sdp: string, dtlsSha256: string): Promise<void> {
+		const channel = this.channel(node);
+		if (!channel) return Promise.reject(new ChannelClosed("not_ready"));
+		return channel.notify({ type: "rtc.offer", rtcId, sdp, dtlsSha256 });
+	}
+
+	rtcAnswer(node: string, rtcId: string, sdp: string, dtlsSha256: string): Promise<void> {
+		const channel = this.channel(node);
+		if (!channel) return Promise.reject(new ChannelClosed("not_ready"));
+		return channel.notify({ type: "rtc.answer", rtcId, sdp, dtlsSha256 });
+	}
+
+	rtcIce(node: string, rtcId: string, candidate: string, sdpMid?: string | null, sdpMLineIndex?: number | null): Promise<void> {
+		const channel = this.channel(node);
+		if (!channel) return Promise.reject(new ChannelClosed("not_ready"));
+		return channel.notify({
+			type: "rtc.ice",
+			rtcId,
+			candidate,
+			...(sdpMid !== undefined ? { sdpMid } : {}),
+			...(sdpMLineIndex !== undefined ? { sdpMLineIndex } : {}),
+		});
+	}
+
+	// --- Checkouts & Worktrees -------------------------------------------------------------------------------
 
 	/** `checkouts.list`, once per channel to a daemon with `checkouts`; `checkouts.changed` keeps the list after it. */
 	async refreshCheckouts(node: string): Promise<void> {
@@ -500,6 +1016,20 @@ export class NodesClient {
 	/** `checkout.add`: a directory's checkout (its repository's, in a git work tree), kept in the node's list. */
 	async addCheckout(node: string, path: string): Promise<Checkout> {
 		const { checkout } = await this.#ask(node, "checkout.add", { path });
+		this.#upsertCheckout(node, checkout);
+		return checkout;
+	}
+
+	/** `checkout.clone`: hardened admin-only git clone under allowed roots. */
+	async cloneCheckout(node: string, params: Requests["checkout.clone"]): Promise<Checkout> {
+		const { checkout } = await this.#ask(node, "checkout.clone", params);
+		this.#upsertCheckout(node, checkout);
+		return checkout;
+	}
+
+	/** `checkout.create`: admin-only new project directory / optional git init under allowed roots. */
+	async createCheckout(node: string, params: Requests["checkout.create"]): Promise<Checkout> {
+		const { checkout } = await this.#ask(node, "checkout.create", params);
 		this.#upsertCheckout(node, checkout);
 		return checkout;
 	}
@@ -575,7 +1105,14 @@ export class NodesClient {
 
 	#fail(node: string, error: unknown): void {
 		if (error instanceof ChannelClosed) return;
-		this.#entry(node).error = error instanceof NodeRequestError ? `${error.code}: ${error.message}` : messageOf(error);
+		const entry = this.#entry(node);
+		if (error instanceof NodeRequestError) {
+			entry.error = `${error.code}: ${error.message}`;
+			entry.errorRequestId = error.requestId;
+		} else {
+			entry.error = messageOf(error);
+			entry.errorRequestId = undefined;
+		}
 		this.#emit();
 	}
 
@@ -641,6 +1178,7 @@ export class NodesClient {
 		this.#drop(entry, "closed");
 		entry.link = { kind: "opening" };
 		entry.error = undefined;
+		entry.errorRequestId = undefined;
 		const epoch = ++entry.epoch;
 		this.#emit();
 		socket.open(node).then(
@@ -690,9 +1228,8 @@ export class NodesClient {
 			if (this.capabilities(node).has("agent")) {
 				void this.refreshAgents(node).catch(() => {});
 				for (const agentId of entry.activeAgentAttachments) {
-					const seq = entry.agentThreads.get(agentId)?.latestSeq;
-					const afterSeq = seq && seq > 0 ? seq : undefined;
-					void this.attachAgent(node, agentId, afterSeq).catch(() => {});
+					const afterEntryId = entry.agentThreads.get(agentId)?.leafId ?? undefined;
+					void this.attachAgent(node, agentId, { ...(afterEntryId ? { afterEntryId } : {}) }).catch(() => {});
 				}
 			}
 		}
@@ -713,7 +1250,6 @@ export class NodesClient {
 		const entry = this.#entry(node);
 		const update = (terminalId: string, change: (info: TerminalInfo) => TerminalInfo): void => {
 			const index = entry.terminals.findIndex((item) => item.terminalId === terminalId);
-			// Unknown before the channel's `term.list` answers, which then includes it.
 			if (index < 0) return;
 			entry.terminals = entry.terminals.map((item, i) => (i === index ? change(item) : item));
 			this.#emit();
@@ -777,10 +1313,11 @@ export class NodesClient {
 				return;
 			}
 			case "agent.event":
-				this.#appendAgentEvent(node, event.agentId, event.seq, event.event);
+				this.#applyAgentEvent(node, event.agentId, event.event);
 				return;
 			case "error":
 				entry.error = `${event.code}: ${sanitize(event.message)}`;
+				entry.errorRequestId = undefined;
 				this.#emit();
 				return;
 			default:
@@ -801,40 +1338,234 @@ export class NodesClient {
 		const entry = this.#entry(node);
 		const index = entry.agents.findIndex((item) => item.agentId === agent.agentId);
 		entry.agents = index < 0 ? [agent, ...entry.agents] : entry.agents.map((item, i) => (i === index ? agent : item));
-		this.#emit();
-	}
-
-	#appendAgentEvent(node: string, agentId: string, seq: number, event: Record<string, unknown>): void {
-		const entry = this.#entry(node);
-		const existing = entry.agentThreads.get(agentId) ?? {
-			agentId,
-			attached: entry.activeAgentAttachments.has(agentId),
-			latestSeq: 0,
-			truncated: false,
-			events: [],
-		};
-		if (!existing.events.some((item) => item.seq === seq)) {
-			const merged = [...existing.events, { seq, event }];
-			merged.sort((a, b) => a.seq - b.seq);
-			const events = merged.length > MAX_CLIENT_AGENT_EVENTS ? merged.slice(merged.length - MAX_CLIENT_AGENT_EVENTS) : merged;
+		const existingThread = entry.agentThreads.get(agent.agentId);
+		if (existingThread) {
 			const nextMap = new Map(entry.agentThreads);
-			nextMap.set(agentId, {
-				...existing,
-				latestSeq: Math.max(existing.latestSeq, seq),
-				events,
+			nextMap.set(agent.agentId, {
+				...existingThread,
+				generation: agent.generation,
+				sessionId: agent.sessionId || existingThread.sessionId,
+				leafId: agent.leafId ?? existingThread.leafId,
+				runState: agent.runState,
+				...(agent.runState !== "interrupted" ? { hostExit: undefined } : {}),
 			});
 			entry.agentThreads = nextMap;
 		}
-		if (event.type === "extension_ui_resolved") {
-			const reqId = typeof event.requestId === "string" ? event.requestId : typeof event.id === "string" ? event.id : undefined;
-			if (reqId) {
+		this.#emit();
+	}
+
+	#applyAgentEvent(node: string, agentId: string, event: AgentEventPayload): void {
+		const entry = this.#entry(node);
+		const agent = entry.agents.find((a) => a.agentId === agentId);
+		const existing = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId), agent);
+		let nextThread: AgentThreadState = existing;
+
+		switch (event.type) {
+			case "message_update": {
+				const messageId = typeof event.messageId === "string" ? event.messageId : "streaming";
+				const contentIndex = typeof event.contentIndex === "number" ? event.contentIndex : 0;
+				const kind = typeof event.kind === "string" ? event.kind : "text_delta";
+				const delta = typeof event.delta === "string" ? event.delta : "";
+				const isThinking = kind === "thinking" || kind === "thinking_delta";
+				const idx = existing.streamingMessages.findIndex((m) => m.messageId === messageId);
+				let streamingMessages: StreamingMessageState[];
+				if (idx >= 0) {
+					const cur = existing.streamingMessages[idx]!;
+					streamingMessages = existing.streamingMessages.map((item, i) =>
+						i === idx
+							? {
+									...cur,
+									contentIndex,
+									kind,
+									text: isThinking ? cur.text : cur.text + delta,
+									thinking: isThinking ? cur.thinking + delta : cur.thinking,
+								}
+							: item,
+					);
+				} else {
+					streamingMessages = [
+						...existing.streamingMessages,
+						{
+							messageId,
+							contentIndex,
+							kind,
+							text: isThinking ? "" : delta,
+							thinking: isThinking ? delta : "",
+						},
+					];
+				}
+				nextThread = { ...existing, streamingMessages };
+				break;
+			}
+			case "bash_execution_update": {
+				const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+				const command = typeof event.command === "string" ? sanitize(event.command) : undefined;
+				const delta = typeof event.delta === "string" ? event.delta : "";
+				const stream = event.stream === "stderr" ? "stderr" : "stdout";
+				const key = toolCallId ?? command ?? "bash";
+				const idx = existing.bashExecutions.findIndex((b) => b.id === key);
+				let bashExecutions: StreamingBashState[];
+				if (idx >= 0) {
+					const cur = existing.bashExecutions[idx]!;
+					bashExecutions = existing.bashExecutions.map((item, i) =>
+						i === idx
+							? {
+									...cur,
+									...(command ? { command } : {}),
+									stdout: stream === "stdout" ? cur.stdout + delta : cur.stdout,
+									stderr: stream === "stderr" ? cur.stderr + delta : cur.stderr,
+								}
+							: item,
+					);
+				} else {
+					bashExecutions = [
+						...existing.bashExecutions,
+						{
+							id: key,
+							...(toolCallId ? { toolCallId } : {}),
+							...(command ? { command } : {}),
+							stdout: stream === "stdout" ? delta : "",
+							stderr: stream === "stderr" ? delta : "",
+						},
+					];
+				}
+				nextThread = { ...existing, bashExecutions };
+				break;
+			}
+			case "entry_appended": {
+				const rawEntry = asRecord(event.entry);
+				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					const record = rawEntry as SessionEntryRecord;
+					const entries = mergeEntriesById(existing.entries, [record], false);
+					nextThread = {
+						...existing,
+						entries,
+						leafId: record.id,
+						streamingMessages: [],
+						bashExecutions: [],
+					};
+					entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+				}
+				break;
+			}
+			case "message_end":
+			case "turn_end":
+			case "agent_end":
+			case "agent_settled": {
+				const rawEntry = asRecord(event.entry);
+				let entries = existing.entries;
+				let leafId = existing.leafId;
+				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					entries = mergeEntriesById(entries, [rawEntry as SessionEntryRecord], false);
+					leafId = rawEntry.id;
+				}
+				const notices =
+					event.aborted === true
+						? [...existing.notices, { id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info" as const, message: "Turn aborted" }]
+						: existing.notices;
+				nextThread = {
+					...existing,
+					entries,
+					leafId,
+					streamingMessages: [],
+					bashExecutions: [],
+					notices,
+				};
+				break;
+			}
+			case "host_exit": {
+				// RFC-004 §3.3: worker exited unexpectedly -> mark interrupted, invalidate all pendingRequests, never auto-replay.
+				const code = typeof event.code === "number" ? event.code : null;
+				const signal = typeof event.signal === "string" ? sanitize(event.signal) : null;
+				const lostRun = event.lostRun === true;
+				nextThread = {
+					...existing,
+					runState: "interrupted",
+					streamingMessages: [],
+					bashExecutions: [],
+					hostExit: { code, signal, lostRun },
+				};
 				entry.agents = entry.agents.map((item) =>
-					item.agentId === agentId && item.pendingRequests.some((req) => req.id === reqId)
-						? { ...item, pendingRequests: item.pendingRequests.filter((req) => req.id !== reqId) }
+					item.agentId === agentId
+						? {
+								...item,
+								runState: "interrupted",
+								pendingRequests: [],
+								exited: { code, signal },
+							}
 						: item,
 				);
+				break;
 			}
+			case "subagents_telemetry": {
+				const payload = asRecord(event.payload);
+				if (payload) nextThread = { ...existing, subagentsTelemetry: payload };
+				break;
+			}
+			case "herder_run": {
+				const runId = typeof event.runId === "string" ? sanitize(event.runId) : "";
+				const payload = asRecord(event.payload);
+				if (runId && payload) {
+					nextThread = {
+						...existing,
+						herderRuns: { ...existing.herderRuns, [runId]: payload },
+					};
+				}
+				break;
+			}
+			case "processes_state": {
+				if (Array.isArray(event.processes)) {
+					nextThread = {
+						...existing,
+						processes: event.processes.filter((p): p is Record<string, unknown> => asRecord(p) !== undefined),
+					};
+				}
+				break;
+			}
+			case "extension_ui_request": {
+				const parsed = parsePendingAgentUIRequest(event.request ?? event);
+				if (parsed) {
+					entry.agents = entry.agents.map((item) => {
+						if (item.agentId !== agentId) return item;
+						const rest = item.pendingRequests.filter((req) => req.id !== parsed.id);
+						return { ...item, runState: "waiting_approval", pendingRequests: [...rest, parsed] };
+					});
+					nextThread = { ...existing, runState: "waiting_approval" };
+				}
+				break;
+			}
+			case "extension_ui_resolved": {
+				const reqId = typeof event.requestId === "string" ? event.requestId : typeof event.id === "string" ? event.id : undefined;
+				if (reqId) {
+					entry.agents = entry.agents.map((item) =>
+						item.agentId === agentId && item.pendingRequests.some((req) => req.id === reqId)
+							? { ...item, pendingRequests: item.pendingRequests.filter((req) => req.id !== reqId) }
+							: item,
+					);
+				}
+				break;
+			}
+			case "extension_error":
+			case "error": {
+				const message = sanitize(
+					typeof event.error === "string" ? event.error : typeof event.message === "string" ? event.message : "Agent error",
+				);
+				nextThread = {
+					...existing,
+					notices: [
+						...existing.notices,
+						{ id: `err-${Date.now()}-${existing.notices.length}`, tone: "error", title: "Agent error", message },
+					],
+				};
+				break;
+			}
+			default:
+				break;
 		}
+
+		const nextMap = new Map(entry.agentThreads);
+		nextMap.set(agentId, nextThread);
+		entry.agentThreads = nextMap;
 		this.#emit();
 	}
 
@@ -848,7 +1579,7 @@ export class NodesClient {
 			status: this.#status,
 			...(this.#failure ? { failure: this.#failure } : {}),
 			...(this.#fatalClose ? { fatalClose: this.#fatalClose } : {}),
-			...(this.#identity ? { fingerprint: this.#identity.fingerprint } : {}),
+			...(this.#identity ? { fingerprint: this.#identity.fingerprint, spki: toBase64Url(this.#identity.spki) } : {}),
 			nodes: [...online.values()].map((info) => {
 				const entry = this.#entry(info.id);
 				return {
@@ -862,6 +1593,7 @@ export class NodesClient {
 					agentThreads: entry.agentThreads,
 					...(entry.checkouts ? { checkouts: entry.checkouts, checkoutsTruncated: Boolean(entry.checkoutsTruncated) } : {}),
 					...(entry.error ? { error: entry.error } : {}),
+					...(entry.errorRequestId ? { errorRequestId: entry.errorRequestId } : {}),
 					epoch: entry.epoch,
 				};
 			}),
@@ -889,7 +1621,7 @@ export function paneLabel(terminal: TerminalInfo): string {
 	return terminal.label || sanitize(terminal.status?.bridge?.session?.name) || terminal.title || terminal.argv[0] || "Shell";
 }
 
-/** A managed RPC agent's display label. */
+/** A managed `AgentSession`'s display label. */
 export function agentLabel(agent: AgentInfo): string {
 	const name = sanitize(agent.name).trim();
 	if (name) return name;

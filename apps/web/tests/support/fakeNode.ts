@@ -14,7 +14,7 @@ import {
 	type Session,
 	type Welcome,
 } from "../../src/nodes/contract";
-import type { ChannelRoute } from "../../src/nodes/socket";
+import type { ChannelRoute, WebSocketLike } from "../../src/nodes/socket";
 
 /** Everything that crossed the server, in order: the bodies the client sent, and closes from either side. */
 export type Wire = { from: "client"; body: Body } | { from: "client" | "node"; close: string };
@@ -178,4 +178,46 @@ export async function settle(rounds = 20): Promise<void> {
 		if (cryptoInFlight === 0) quiet++;
 		else await new Promise<void>((resolve) => cryptoWaiters.push(resolve));
 	}
+}
+
+/** In-memory browser socket connecting to a single `FakeNode` with v2 welcome + presence. */
+export function socketTo(node: FakeNode, name = "mac"): () => WebSocketLike {
+	return () => {
+		const routes = new Map<string, ReturnType<FakeNode["route"]>>();
+		let channels = 0;
+		const socket: WebSocketLike = {
+			readyState: 0,
+			onopen: null,
+			onmessage: null,
+			onclose: null,
+			onerror: null,
+			send(text: string) {
+				const frame = JSON.parse(text) as { type: string; ref?: string; channel?: string; body?: Body; code?: string };
+				if (frame.type === "open") {
+					const channel = `ch${++channels}`;
+					const route = node.route(channel);
+					route.onFrame = (body) => emit({ type: "frame", channel, body });
+					route.onClose = (code) => emit({ type: "close", channel, code });
+					routes.set(channel, route);
+					emit({ type: "opened", ref: frame.ref, channel, node: node.id });
+				} else if (frame.type === "frame") routes.get(frame.channel!)?.send(frame.body!);
+				else if (frame.type === "close") routes.get(frame.channel!)?.close(frame.code!);
+				else if (frame.type === "ping") emit({ type: "pong" });
+			},
+			close() {
+				(socket as { readyState: number }).readyState = 3;
+			},
+		} as WebSocketLike;
+		const emit = (frame: object) => {
+			const data = JSON.stringify(frame);
+			queueMicrotask(() => socket.onmessage?.(new MessageEvent("message", { data })));
+		};
+		queueMicrotask(() => {
+			(socket as { readyState: number }).readyState = 1;
+			socket.onopen?.(new Event("open"));
+			emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+			emit({ type: "nodes", items: [{ id: node.id, name, online: true }] });
+		});
+		return socket;
+	};
 }

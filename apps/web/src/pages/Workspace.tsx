@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
-import { useLocation, useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { Icon } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
 import { BUTTON, Callout, cx } from "../components/ui";
@@ -13,7 +13,9 @@ import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay"
 import { useAppliedTheme, useTheme } from "../lib/theme";
 import { countedTitle, paneCounts, PaneAlerts } from "../nodes/alerts";
 import { changeMode, ChangesStore, type Change } from "../nodes/changes";
+import { NodeRequestError } from "../nodes/channel";
 import { agentLabel, homePath, liveBridge, NodesClient, paneLabel, paneSession, type NodesSnapshot, type NodeView } from "../nodes/client";
+import { CloneCheckoutDialog } from "../nodes/CloneCheckoutDialog";
 import { displayFingerprint, sanitize, type AgentInfo, type Checkout, type NodeEvent, type TerminalInfo } from "../nodes/contract";
 import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
@@ -39,8 +41,10 @@ import {
 	activeTab,
 	addTab,
 	agentTab,
+	browserTab,
 	closeOthers,
 	closeTab,
+	desktopTab,
 	diffTab,
 	fileTab,
 	focusGroup,
@@ -486,6 +490,8 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const navigate = useNavigate();
 	const theme = useAppliedTheme();
 	const { node: nodeId, terminal: routeTerminal } = useParams();
+	const [searchParams, setSearchParams] = useSearchParams();
+	const resumeSessionId = searchParams.get("resume");
 	const selected = snapshot.nodes.find((item) => item.info.id === nodeId);
 	const [layout, setLayout] = useLayout();
 	const { editorFor, hasDirty } = useEditors(client, snapshot);
@@ -508,15 +514,19 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const [killing, setKilling] = useState<Killing | null>(null);
 	const [closing, setClosing] = useState<Closing | null>(null);
 	const [addingCheckout, setAddingCheckout] = useState<string | null>(null);
+	const [cloningCheckout, setCloningCheckout] = useState<string | null>(null);
 	const [creatingWorktree, setCreatingWorktree] = useState<{ node: string; checkoutId: string } | null>(null);
 	const [removingWorktree, setRemovingWorktree] = useState<RemovingWorktree | null>(null);
 	const [editingSettings, setEditingSettings] = useState<{ node: string; checkoutId: string } | null>(null);
 	const [spawningAgent, setSpawningAgent] = useState<{ node: string; place: string } | null>(null);
+	const [deletingAgent, setDeletingAgent] = useState<{ node: string; agent: AgentInfo } | null>(null);
 	const [unreadAgents, setUnreadAgents] = useState<ReadonlySet<string>>(() => new Set());
 	const [repairing, setRepairing] = useState<string | null>(null);
 	const [notice, setNotice] = useState<UndoNotice | null>(null);
 	const [busy, setBusy] = useState(false);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const [actionErrorRequestId, setActionErrorRequestId] = useState<string | null>(null);
+	const [lingerWarning, setLingerWarning] = useState(false);
 	const [permission, requestPermission] = useNotificationPermission();
 	const commands = useRef<PageCommands>({});
 	useKeyDispatch(commands);
@@ -626,11 +636,13 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 				view.listed,
 			);
 			ws.reconcileAgents(
-				(view.agents ?? []).map((agent) => ({
-					agentId: agent.agentId,
-					place: ws.placeOfAgent(agent.agentId) ?? placeOfTerminal(rail.places, agent),
-					exited: agent.status === "exited",
-				})),
+				(view.agents ?? [])
+					.filter((agent) => !agent.archived)
+					.map((agent) => ({
+						agentId: agent.agentId,
+						place: ws.placeOfAgent(agent.agentId) ?? placeOfTerminal(rail.places, agent),
+						exited: agent.runState === "hibernated" || Boolean(agent.exited),
+					})),
 				Boolean(view.agentsListed),
 			);
 		}
@@ -733,17 +745,26 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 		[client, closedPanes, hub],
 	);
 
-	const run = useCallback(async (action: () => Promise<unknown>) => {
-		setBusy(true);
-		setActionError(null);
-		try {
-			await action();
-		} catch (error) {
-			setActionError(error instanceof Error ? error.message : String(error));
-		} finally {
-			setBusy(false);
-		}
+	const reportActionError = useCallback((error: unknown) => {
+		setActionError(error instanceof Error ? error.message : String(error));
+		setActionErrorRequestId(error instanceof NodeRequestError && error.requestId ? error.requestId : null);
 	}, []);
+
+	const run = useCallback(
+		async (action: () => Promise<unknown>) => {
+			setBusy(true);
+			setActionError(null);
+			setActionErrorRequestId(null);
+			try {
+				await action();
+			} catch (error) {
+				reportActionError(error);
+			} finally {
+				setBusy(false);
+			}
+		},
+		[reportActionError],
+	);
 
 	onNodeEvent.current = (node, event) => {
 		if (event.type === "term.exit" || event.type === "term.removed") {
@@ -857,22 +878,22 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const editorSnapshot = useSyncExternalStore(editors?.subscribe ?? noop, editors?.getSnapshot ?? (() => EMPTY_EDITORS));
 	const readyFiles = ready && client?.files(ready.info.id);
 
-	// Track RPC agents that transitioned from running -> waiting_input while not actively focused.
-	const prevAgentStatuses = useRef(new Map<string, AgentInfo["status"]>());
+	// Track RFC-004 agents that transitioned from running -> waiting_approval / idle while not actively focused.
+	const prevAgentStatuses = useRef(new Map<string, AgentInfo["runState"]>());
 	useEffect(() => {
 		const prev = prevAgentStatuses.current;
-		const nextPrev = new Map<string, AgentInfo["status"]>();
+		const nextPrev = new Map<string, AgentInfo["runState"]>();
 		const toAdd: string[] = [];
 		const toRemove: string[] = [];
 		for (const view of snapshot.nodes) {
 			for (const agent of view.agents ?? []) {
 				const key = agentInboxKey(view.info.id, agent.agentId);
-				nextPrev.set(key, agent.status);
+				nextPrev.set(key, agent.runState);
 				const was = prev.get(key);
 				const isFocused = ready?.info.id === view.info.id && activeAgent === agent.agentId && document.visibilityState === "visible";
-				if (was === "running" && agent.status === "waiting_input" && !isFocused) {
+				if (was === "running" && (agent.runState === "waiting_approval" || agent.runState === "idle") && !isFocused) {
 					toAdd.push(key);
-				} else if (isFocused || agent.status === "running") {
+				} else if (isFocused || agent.runState === "running") {
 					toRemove.push(key);
 				}
 			}
@@ -895,6 +916,68 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 			});
 		}
 	}, [snapshot, ready?.info.id, activeAgent]);
+
+	// Check Linux systemd user linger status when running inside Electron desktop.
+	useEffect(() => {
+		const localNode = desktop.bridge?.localNode;
+		if (!localNode) return;
+		let cancelled = false;
+		void localNode
+			.getStatus()
+			.then((status) => {
+				if (cancelled) return;
+				const raw = status.lingerStatus?.toLowerCase() ?? "";
+				setLingerWarning(raw === "no" || raw.includes("linger=no"));
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [desktop.bridge]);
+
+	// Handle ?resume=<sessionId> deep link from Dashboard or SessionView.
+	const resumedRef = useRef<string | null>(null);
+	useEffect(() => {
+		if (!resumeSessionId || !ready || !client) return;
+		const key = `${ready.info.id}\n${resumeSessionId}`;
+		if (resumedRef.current === key) return;
+		resumedRef.current = key;
+		void (async () => {
+			try {
+				const resumed = await client.resumeAgent(ready.info.id, resumeSessionId);
+				const targetWs = hub.get(ready.info.id);
+				const targetPlace = placeFor(ready.info.id, resumed);
+				targetWs.knowAgent(resumed.agentId);
+				targetWs.revealAgent(targetPlace, resumed.agentId);
+				setSearchParams(
+					(prev) => {
+						const next = new URLSearchParams(prev);
+						next.delete("resume");
+						return next;
+					},
+					{ replace: true },
+				);
+				navigate(`/workspace/${encodeURIComponent(ready.info.id)}/agent:${encodeURIComponent(resumed.agentId)}`, { replace: true });
+			} catch (error) {
+				if (error instanceof NodeRequestError && error.code === "origin_unavailable") {
+					setActionError(
+						`Origin unavailable: the original session JSONL for ${resumeSessionId} is no longer on ${ready.info.name}. Open its transcript in Dashboard instead.`,
+					);
+					setActionErrorRequestId(error.requestId ?? null);
+				} else {
+					reportActionError(error);
+				}
+				setSearchParams(
+					(prev) => {
+						const next = new URLSearchParams(prev);
+						next.delete("resume");
+						return next;
+					},
+					{ replace: true },
+				);
+			}
+		})();
+	}, [resumeSessionId, ready, client, hub, placeFor, navigate, setSearchParams, reportActionError]);
 
 	// The rail's inbox: every agent on every node, by what the user has to do; held still while the pointer is on it.
 	const [hovering, setHovering] = useState(false);
@@ -1080,11 +1163,13 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	page["tab.reopen"] = () => {
 		if (!ws || !place || !ready) return false;
 		const live = new Set(ready.terminals.filter((item) => !item.exited).map((item) => item.terminalId));
-		const liveAgents = new Set((ready.agents ?? []).filter((item) => item.status !== "exited").map((item) => item.agentId));
+		const liveAgents = new Set((ready.agents ?? []).filter((item) => item.runState !== "hibernated" && !item.archived && !item.exited).map((item) => item.agentId));
 		const usable = (tab: WorkspaceTab) =>
 			tab.kind === "agent"
 				? liveAgents.has(tab.agentId) && !ws.placeOfAgent(tab.agentId)
-				: tabTerminals(tab).every((id) => live.has(id) && !ws.placeOf(id));
+				: tab.kind === "browser" || tab.kind === "desktop"
+					? true
+					: tabTerminals(tab).every((id) => live.has(id) && !ws.placeOf(id));
 		ws.update(place, (current) => reopenClosed(current, usable));
 		const reopened = activeTab(ws.layout(place));
 		if (reopened) ws.requestFocus(place, reopened.id, reopened.kind === "terminal" ? reopened.focused : undefined);
@@ -1213,6 +1298,44 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 				},
 			});
 		});
+	const openBrowserTab = useCallback(
+		(node: string, agentId: string) => {
+			const targetWs = hub.get(node);
+			const targetPlace = targetWs.placeOfAgent(agentId) ?? placeShown(node);
+			const tab = browserTab(agentId);
+			targetWs.update(targetPlace, (current) => addTab(current, tab), { tabId: tab.id });
+			if (targetWs.active !== targetPlace) targetWs.setActive(targetPlace);
+			if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
+		},
+		[hub, navigate, placeShown],
+	);
+
+	const openDesktopTab = useCallback(
+		(node: string) => {
+			const targetWs = hub.get(node);
+			const targetPlace = placeShown(node);
+			const tab = desktopTab(node);
+			targetWs.update(targetPlace, (current) => addTab(current, tab), { tabId: tab.id });
+			if (targetWs.active !== targetPlace) targetWs.setActive(targetPlace);
+			if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
+		},
+		[hub, navigate, placeShown],
+	);
+
+	const archiveAgent = useCallback(
+		async (node: string, agentId: string, archived: boolean) => {
+			if (!client) return;
+			await client.archiveAgent(node, agentId, archived);
+			if (archived) {
+				const targetWs = hub.get(node);
+				const owner = targetWs.placeOfAgent(agentId);
+				const tab = owner ? tabOfAgent(targetWs.layout(owner), agentId) : undefined;
+				if (owner && tab) targetWs.update(owner, (current) => closeTab(current, tab.id, { forget: true }));
+			}
+		},
+		[client, hub],
+	);
+
 	const ops: RailOps = {
 		can: (node, capability) => client?.capabilities(node).has(capability) ?? false,
 		connected: (node) => Boolean(client?.channel(node)),
@@ -1227,6 +1350,11 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 			setSpawningAgent({ node, place: listed ? where : OTHER });
 		},
 		addCheckout: (node) => setAddingCheckout(node),
+		cloneCheckout: (node) => setCloningCheckout(node),
+		openDesktop: (node) => openDesktopTab(node),
+		openBrowser: (node, agentId) => openBrowserTab(node, agentId),
+		archiveAgent: (node, agentId, archived) => void run(() => archiveAgent(node, agentId, archived)),
+		deleteAgent: (node, agent) => setDeletingAgent({ node, agent }),
 		newWorktree: (node, checkoutId) => setCreatingWorktree({ node, checkoutId }),
 		revealPlace: (node, where) => {
 			openPlace(node, where);
@@ -1321,11 +1449,16 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 		() =>
 			readyNodeId && client
 				? {
-						attach: (agentId) =>
-							void client
-								.attachAgent(readyNodeId, agentId, readyRef.current?.agentThreads?.get(agentId)?.latestSeq || undefined)
-								.catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error))),
+						attach: (agentId) => {
+							const thread = readyRef.current?.agentThreads?.get(agentId);
+							const afterEntryId = thread?.entries.at(-1)?.id;
+							void client.attachAgent(readyNodeId, agentId, { ...(afterEntryId ? { afterEntryId } : {}) }).catch(reportActionError);
+						},
 						detach: (agentId) => void client.detachAgent(readyNodeId, agentId).catch(() => {}),
+						loadMore: async (agentId, beforeEntryId) => {
+							await client.loadAgentEntries(readyNodeId, agentId, beforeEntryId, 100);
+						},
+						readEntry: async (agentId, entryId) => client.readAgentEntry(readyNodeId, agentId, entryId),
 						command: async (agentId, command) => {
 							await client.commandAgent(readyNodeId, agentId, command);
 						},
@@ -1335,9 +1468,21 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 						stop: async (agentId, signal) => {
 							await client.stopAgent(readyNodeId, agentId, signal);
 						},
+						archive: async (agentId, archived) => {
+							await archiveAgent(readyNodeId, agentId, archived);
+						},
+						deleteSession: (agent) => {
+							setDeletingAgent({ node: readyNodeId, agent });
+						},
+						openBrowser: (agentId) => {
+							openBrowserTab(readyNodeId, agentId);
+						},
+						openShell: () => {
+							if (place) newTerminal(readyNodeId, place);
+						},
 					}
 				: undefined,
-		[client, readyNodeId],
+		[client, readyNodeId, reportActionError, archiveAgent, openBrowserTab, newTerminal, place],
 	);
 	const onWorkspaceView = useCallback(
 		(next: WorkspaceSubView) => {
@@ -1485,18 +1630,39 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 						busy={busy}
 						onNew={() => newTerminal(ready.info.id, place)}
 						{...(client?.capabilities(ready.info.id).has("agent") ? { onNewRpcAgent: () => setSpawningAgent({ node: ready.info.id, place }) } : {})}
+						{...(client?.capabilities(ready.info.id).has("rtc") ? { onOpenDesktop: () => openDesktopTab(ready.info.id) } : {})}
 						onPlace={(next) => {
 							hub.get(ready.info.id).setActive(next);
 							revealed.current = undefined;
 						}}
 					/>
 				)}
+				{lingerWarning && (
+					<div className="shrink-0 px-3 pt-2" data-linger-banner="">
+						<Callout tone="yellow" title="Linux user linger is disabled">
+							Background agents stop when your desktop session logs out unless linger is enabled. Run{" "}
+							<code className="code-chip">loginctl enable-linger $USER</code> to keep <code className="code-chip">pika-node</code> alive.
+						</Callout>
+					</div>
+				)}
 				{(actionError || ready?.error) && (
 					<div className="shrink-0 px-3 pt-2">
 						<Callout tone="red">
-							{actionError ?? ready?.error}
+							<span>{actionError ?? ready?.error}</span>
+							{(actionErrorRequestId ?? ready?.errorRequestId) && (
+								<span className="ml-2 font-mono text-[11px] opacity-80" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
+									Request ID: {actionErrorRequestId ?? ready?.errorRequestId}
+								</span>
+							)}
 							{actionError && (
-								<button type="button" className={cx(BUTTON.quiet, "ml-2 h-6 px-1.5")} onClick={() => setActionError(null)}>
+								<button
+									type="button"
+									className={cx(BUTTON.quiet, "ml-2 h-6 px-1.5")}
+									onClick={() => {
+										setActionError(null);
+										setActionErrorRequestId(null);
+									}}
+								>
 									Dismiss
 								</button>
 							)}
@@ -1511,6 +1677,8 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 							nodeName={ready.info.name}
 							home={home}
 							ws={workspace}
+							{...(client?.channel(ready.info.id) ? { channel: client.channel(ready.info.id) } : {})}
+							{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
 							terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
 							agents={agentsMap}
 							agentThreads={ready.agentThreads}
@@ -1679,6 +1847,55 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 					Its edits are not saved on {viewOf(closing.node)?.info.name ?? "the node"}.
 				</ConfirmDialog>
 			)}
+			{deletingAgent && (
+				<ConfirmDialog
+					title={`Delete ${agentLabel(deletingAgent.agent)}?`}
+					confirmLabel="Delete session"
+					busy={busy}
+					onCancel={() => setDeletingAgent(null)}
+					onConfirm={() =>
+						void run(async () => {
+							const { node, agent } = deletingAgent;
+							// Owner-first recursive delete on server, then delete local agent + JSONL on origin node.
+							if (agent.sessionId) {
+								await api.deleteSession(agent.sessionId);
+								await client?.deleteAgent(node, agent.sessionId);
+							} else {
+								await client?.stopAgent(node, agent.agentId);
+							}
+							const targetWs = hub.get(node);
+							const owner = targetWs.placeOfAgent(agent.agentId);
+							const tab = owner ? tabOfAgent(targetWs.layout(owner), agent.agentId) : undefined;
+							if (owner && tab) targetWs.update(owner, (current) => closeTab(current, tab.id, { forget: true }));
+							setDeletingAgent(null);
+						})
+					}
+				>
+					This recursively deletes the session and its descendants from Pika first, then removes the local agent and session file on{" "}
+					{viewOf(deletingAgent.node)?.info.name ?? "the node"}. <strong className="font-medium text-ink">It cannot be undone.</strong>
+				</ConfirmDialog>
+			)}
+			{cloningCheckout && (
+				<CloneCheckoutDialog
+					nodeName={viewOf(cloningCheckout)?.info.name ?? cloningCheckout}
+					home={homeOf(cloningCheckout)}
+					onClone={async (params) => {
+						const node = cloningCheckout;
+						const added = await nodeClient().cloneCheckout(node, params);
+						setCloningCheckout(null);
+						const first = worktreeCards(added)[0];
+						if (first) openPlace(node, first.place);
+					}}
+					onCreate={async (params) => {
+						const node = cloningCheckout;
+						const added = await nodeClient().createCheckout(node, params);
+						setCloningCheckout(null);
+						const first = worktreeCards(added)[0];
+						if (first) openPlace(node, first.place);
+					}}
+					onCancel={() => setCloningCheckout(null)}
+				/>
+			)}
 			{addingCheckout && (
 				<AddCheckoutDialog
 					nodeName={viewOf(addingCheckout)?.info.name ?? addingCheckout}
@@ -1816,6 +2033,7 @@ function WorkspaceHeader({
 	busy,
 	onNew,
 	onNewRpcAgent,
+	onOpenDesktop,
 	onPlace,
 }: {
 	view: NodeView;
@@ -1829,6 +2047,7 @@ function WorkspaceHeader({
 	busy: boolean;
 	onNew: () => void;
 	onNewRpcAgent?: () => void;
+	onOpenDesktop?: () => void;
 	onPlace: (place: string) => void;
 }) {
 	const { menu, open, close, openFor } = useMenu();
@@ -1883,15 +2102,30 @@ function WorkspaceHeader({
 						disabled={busy}
 						onClick={onNewRpcAgent}
 						aria-label="New Agent (RPC)"
-						{...tip("New Agent (RPC)")}
+						{...tip("New Agent")}
 						data-new-rpc-agent=""
 					>
 						<Icon name="sparkle" size={13} />
 						<span className="hidden sm:inline">Agent</span>
 					</button>
 				)}
-				<button type="button" className={BAR_BUTTON} disabled={busy} onClick={onNew} aria-label="New terminal" {...tip("New terminal", "terminal.new")} data-new-terminal="">
+				{onOpenDesktop && (
+					<button
+						type="button"
+						className={cx(BAR_BUTTON, "px-2 text-[12px]")}
+						disabled={busy}
+						onClick={onOpenDesktop}
+						aria-label="Open Desktop"
+						{...tip("Open Desktop (WebRTC)")}
+						data-open-desktop=""
+					>
+						<Icon name="device" size={13} />
+						<span className="hidden md:inline">Desktop</span>
+					</button>
+				)}
+				<button type="button" className={cx(BAR_BUTTON, "px-2 text-[12px]")} disabled={busy} onClick={onNew} aria-label="New terminal" {...tip("Open auxiliary shell", "terminal.new")} data-new-terminal="">
 					<Icon name="plus" size={14} />
+					<span className="hidden sm:inline">Shell</span>
 				</button>
 			</div>
 			{menu}

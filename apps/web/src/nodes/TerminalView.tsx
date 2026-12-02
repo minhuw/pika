@@ -21,7 +21,9 @@ import { onSettled, whenSettled } from "./resize-gate";
 import { SizeOwner } from "./size";
 import { blend, WORKSPACE_TOKENS } from "./chrome/tokens";
 import { tip } from "./chrome/Tooltips";
+import { RtcTransportBadge } from "./panes/DesktopTab";
 import type { TerminalHandle } from "./panes/slot-contract";
+import { TermInputWriter, type RtcTransportKind } from "./rtc";
 import { UploadCancelled, uploadFiles, uploadName, type UploadItem, type UploadProgress } from "./upload";
 import { applyWidths } from "./widths";
 
@@ -179,6 +181,8 @@ export function TerminalView({
 	visible = true,
 	onFocus,
 	onRenderer,
+	rtcChannel,
+	rtcTransport,
 	ref,
 }: {
 	channel: NodeChannel;
@@ -195,6 +199,10 @@ export function TerminalView({
 	onFocus?: () => void;
 	/** What draws the terminal now (the status bar says when it is the DOM renderer). */
 	onRenderer?: (renderer: Renderer) => void;
+	/** Optional RFC-005 Plane 2 `pika-term/1` DataChannel for low-RTT ShellTab transport with Plane 1 failover. */
+	rtcChannel?: RTCDataChannel;
+	/** Live WebRTC candidate transport type (`p2p` | `relay` | `unknown`). */
+	rtcTransport?: RtcTransportKind;
 	/** The commands the tab strip and the tab menu run. */
 	ref?: Ref<TerminalHandle>;
 }) {
@@ -318,6 +326,8 @@ export function TerminalView({
 		let disposed = false;
 		let attachToken = 0;
 		const stream = new AttachStream();
+		const inputWriter = new TermInputWriter(1);
+		let plane2Active = false;
 		const owner = new SizeOwner(initialSize.current, (notice) => {
 			channel.notify({ type: "term.resize", terminalId, ...notice }).catch(() => {});
 		});
@@ -343,6 +353,35 @@ export function TerminalView({
 			}
 		};
 
+		const writeEnvelope = (chunk: { writerEpoch: number; inSeq: number; data: string }) => {
+			if (plane2Active && rtcChannel && rtcChannel.readyState === "open") {
+				try {
+					rtcChannel.send(
+						JSON.stringify({
+							type: "term.input",
+							terminalId,
+							data: chunk.data,
+							writerEpoch: chunk.writerEpoch,
+							inSeq: chunk.inSeq,
+						}),
+					);
+					return;
+				} catch {
+					plane2Active = false;
+					attach();
+				}
+			}
+			channel
+				.notify({
+					type: "term.input",
+					terminalId,
+					data: chunk.data,
+					writerEpoch: chunk.writerEpoch,
+					inSeq: chunk.inSeq,
+				})
+				.catch(() => {});
+		};
+
 		const attach = () => {
 			const token = ++attachToken;
 			stream.begin();
@@ -353,6 +392,10 @@ export function TerminalView({
 					owner.attached(result.terminal);
 					told = false;
 					apply(stream.snapshot(result.snapshot));
+					if (typeof result.writerEpoch === "number") {
+						const replay = inputWriter.switchEpoch(result.writerEpoch);
+						for (const item of replay) writeEnvelope(item);
+					}
 					setPhase({ kind: "live" });
 					measure();
 					publish();
@@ -364,11 +407,68 @@ export function TerminalView({
 			);
 		};
 
+		// Opportunistic Plane 2 `pika-term/1` attachment + clean Plane 1 failover.
+		const attachPlane2 = () => {
+			if (!rtcChannel || rtcChannel.readyState !== "open" || disposed) return;
+			plane2Active = true;
+			stream.begin();
+			try {
+				rtcChannel.send(JSON.stringify({ type: "term.attach", terminalId }));
+			} catch {
+				plane2Active = false;
+				attach();
+			}
+		};
+		const onRtcOpen = () => attachPlane2();
+		const onRtcMessage = (msg: MessageEvent) => {
+			if (disposed || typeof msg.data !== "string") return;
+			try {
+				const parsed = JSON.parse(msg.data) as Record<string, unknown>;
+				if (parsed.terminalId !== terminalId) return;
+				if (parsed.type === "term.snapshot" && parsed.snapshot && typeof parsed.snapshot === "object") {
+					apply(stream.snapshot(parsed.snapshot as Parameters<AttachStream["snapshot"]>[0]));
+					if (typeof parsed.writerEpoch === "number") {
+						const replay = inputWriter.switchEpoch(parsed.writerEpoch);
+						for (const item of replay) writeEnvelope(item);
+					}
+					setPhase({ kind: "live" });
+					measure();
+					publish();
+				} else if (parsed.type === "term.output" && typeof parsed.seq === "number" && typeof parsed.data === "string") {
+					apply(stream.output(parsed.seq, parsed.data));
+				} else if (
+					parsed.type === "term.input_ack" &&
+					typeof parsed.writerEpoch === "number" &&
+					typeof parsed.upToInSeq === "number"
+				) {
+					inputWriter.ack(parsed.writerEpoch, parsed.upToInSeq);
+				}
+			} catch {
+				// Ignore malformed DataChannel frame.
+			}
+		};
+		const onRtcDrop = () => {
+			if (!plane2Active || disposed) return;
+			plane2Active = false;
+			// Clean Plane 1 failover: bounded term.attach resync + unacked input replay.
+			attach();
+		};
+		if (rtcChannel) {
+			rtcChannel.addEventListener("open", onRtcOpen);
+			rtcChannel.addEventListener("message", onRtcMessage);
+			rtcChannel.addEventListener("close", onRtcDrop);
+			rtcChannel.addEventListener("error", onRtcDrop);
+		}
+
 		const offEvents = channel.onEvent((event) => {
 			if (!("terminalId" in event) || event.terminalId !== terminalId) return;
-			if (event.type === "term.output") apply(stream.output(event.seq, event.data));
-			else if (event.type === "term.snapshot") apply(stream.snapshot(event.snapshot));
-			else if (event.type === "term.resized") {
+			if (event.type === "term.output") {
+				if (!plane2Active) apply(stream.output(event.seq, event.data));
+			} else if (event.type === "term.snapshot") {
+				if (!plane2Active) apply(stream.snapshot(event.snapshot));
+			} else if (event.type === "term.input_ack") {
+				inputWriter.ack(event.writerEpoch, event.upToInSeq);
+			} else if (event.type === "term.resized") {
 				owner.resized(event);
 				told = true;
 				term.resize(event.cols, event.rows);
@@ -378,7 +478,10 @@ export function TerminalView({
 
 		const send = (data: string) => {
 			if (claimsSize(data)) owner.input();
-			for (const chunk of splitInput(data)) channel.notify({ type: "term.input", terminalId, data: chunk }).catch(() => {});
+			for (const chunk of splitInput(data)) {
+				const envelope = inputWriter.enqueue(chunk);
+				writeEnvelope(envelope);
+			}
 			publish();
 		};
 		sendInput.current = send;
@@ -416,10 +519,17 @@ export function TerminalView({
 		const offSettled = onSettled(measure);
 
 		// Subscribed first, so output from the attach on is buffered.
-		attach();
+		if (rtcChannel && rtcChannel.readyState === "open") attachPlane2();
+		else attach();
 
 		return () => {
 			disposed = true;
+			if (rtcChannel) {
+				rtcChannel.removeEventListener("open", onRtcOpen);
+				rtcChannel.removeEventListener("message", onRtcMessage);
+				rtcChannel.removeEventListener("close", onRtcDrop);
+				rtcChannel.removeEventListener("error", onRtcDrop);
+			}
 			stopFonts();
 			dropOpenMeasure();
 			clearTimeout(measureTimer);
@@ -445,7 +555,7 @@ export function TerminalView({
 			ownerRef.current = null;
 			searchRef.current = null;
 		};
-	}, [channel, terminalId]);
+	}, [channel, rtcChannel, terminalId]);
 
 	useEffect(() => {
 		const term = termRef.current;
@@ -718,7 +828,12 @@ export function TerminalView({
 					</div>
 				)}
 				<div className="pointer-events-none absolute inset-x-3 bottom-2 flex items-end justify-between gap-2">
-					<span className="min-w-0">
+					<span className="flex min-w-0 items-center gap-1.5">
+						{rtcTransport && rtcTransport !== "unknown" && (
+							<span className="pointer-events-auto" data-shell-rtc-badge="">
+								<RtcTransportBadge transport={rtcTransport} />
+							</span>
+						)}
 						{hoverLink && (
 							<span className={cx(CHIP, "block truncate")} data-link-hint="">
 								{LINK_MODIFIER}-click opens {hoverLink}

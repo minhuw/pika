@@ -49,7 +49,24 @@ export interface AgentTab {
 	pinned: boolean;
 }
 
-export type WorkspaceTab = TerminalTab | FileTab | DiffTab | AgentTab;
+export interface BrowserTabSpec {
+	kind: "browser";
+	/** `browser:<agentId>` */
+	id: string;
+	agentId: string;
+	pinned: boolean;
+}
+
+export interface DesktopTabSpec {
+	kind: "desktop";
+	/** `desktop:<nodeId>` */
+	id: string;
+	nodeId: string;
+	displayId?: string;
+	pinned: boolean;
+}
+
+export type WorkspaceTab = TerminalTab | FileTab | DiffTab | AgentTab | BrowserTabSpec | DesktopTabSpec;
 
 export interface Group {
 	id: string;
@@ -84,6 +101,8 @@ export const newId = (prefix: string): string => `${prefix}${Date.now().toString
 export const fileTabId = (path: string): string => `file:${path}`;
 export const diffTabId = (path: string, mode: DiffMode): string => `diff:${mode}:${path}`;
 export const agentTabId = (agentId: string): string => `agent:${agentId}`;
+export const browserTabId = (agentId: string): string => `browser:${agentId}`;
+export const desktopTabId = (nodeId: string, displayId?: string): string => (displayId ? `desktop:${nodeId}:${displayId}` : `desktop:${nodeId}`);
 
 export function createWorkspace(groupId = newId("g")): Workspace {
 	return { root: leaf(groupId), groups: { [groupId]: { id: groupId, tabOrder: [], mru: [] } }, tabs: {}, activeGroupId: groupId, closed: [] };
@@ -93,6 +112,14 @@ export const terminalTab = (terminalId: string, id = newId("term:")): TerminalTa
 export const fileTab = (path: string, preview = false): FileTab => ({ kind: "file", id: fileTabId(path), path, preview, pinned: false });
 export const diffTab = (path: string, mode: DiffMode, from?: string): DiffTab => ({ kind: "diff", id: diffTabId(path, mode), path, mode, ...(from ? { from } : {}), pinned: false });
 export const agentTab = (agentId: string): AgentTab => ({ kind: "agent", id: agentTabId(agentId), agentId, pinned: false });
+export const browserTab = (agentId: string): BrowserTabSpec => ({ kind: "browser", id: browserTabId(agentId), agentId, pinned: false });
+export const desktopTab = (nodeId: string, displayId?: string): DesktopTabSpec => ({
+	kind: "desktop",
+	id: desktopTabId(nodeId, displayId),
+	nodeId,
+	...(displayId ? { displayId } : {}),
+	pinned: false,
+});
 
 /** The terminals a tab shows. */
 export const tabTerminals = (tab: WorkspaceTab): string[] => (tab.kind === "terminal" ? paneLeaves(tab.panes) : []);
@@ -352,13 +379,23 @@ export function pruneTerminals(ws: Workspace, exists: (terminalId: string) => bo
 	return closed.length === next.closed.length ? next : { ...next, closed };
 }
 
-/** Drops managed agents `exists` denies, from tabs and from the closed list. */
+/** Drops managed agents `exists` denies, from tabs (including their browser tabs) and from the closed list. */
 export function pruneAgents(ws: Workspace, exists: (agentId: string) => boolean): Workspace {
 	let next = ws;
 	for (const id of allAgents(ws)) {
-		if (!exists(id)) next = closeTab(next, agentTabId(id), { forget: true });
+		if (!exists(id)) {
+			next = closeTab(next, agentTabId(id), { forget: true });
+			next = closeTab(next, browserTabId(id), { forget: true });
+		}
 	}
-	const closed = next.closed.filter((entry) => entry.tab.kind !== "agent" || exists(entry.tab.agentId));
+	for (const tab of Object.values(next.tabs)) {
+		if (tab.kind === "browser" && !exists(tab.agentId)) {
+			next = closeTab(next, tab.id, { forget: true });
+		}
+	}
+	const closed = next.closed.filter(
+		(entry) => (entry.tab.kind !== "agent" && entry.tab.kind !== "browser") || exists(entry.tab.agentId),
+	);
 	return closed.length === next.closed.length ? next : { ...next, closed };
 }
 
@@ -381,7 +418,7 @@ export interface StoredWorkspace {
 
 /** What is kept: the layout and its tabs, diffs dropped (they are transient), the closed list not kept at all. */
 export function storeWorkspace(ws: Workspace): StoredWorkspace {
-	const kept = dropTabs(ws, (tab) => tab.kind === "diff");
+	const kept = dropTabs(ws, (tab) => tab.kind === "diff" || tab.kind === "desktop");
 	return { root: kept.root, groups: groupOrder(kept), tabs: Object.values(kept.tabs), activeGroupId: kept.activeGroupId };
 }
 
@@ -397,6 +434,10 @@ function parseTab(value: unknown): WorkspaceTab | undefined {
 	}
 	if (tab.kind === "file" && typeof tab.path === "string" && tab.path.startsWith("/")) return { ...fileTab(tab.path, tab.preview === true), pinned };
 	if (tab.kind === "agent" && typeof tab.agentId === "string" && tab.agentId.length > 0) return { ...agentTab(tab.agentId), pinned };
+	if (tab.kind === "browser" && typeof tab.agentId === "string" && tab.agentId.length > 0) return { ...browserTab(tab.agentId), pinned };
+	if (tab.kind === "desktop" && typeof tab.nodeId === "string" && tab.nodeId.length > 0) {
+		return { ...desktopTab(tab.nodeId, typeof tab.displayId === "string" ? tab.displayId : undefined), pinned };
+	}
 	return undefined;
 }
 

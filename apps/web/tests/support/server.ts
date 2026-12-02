@@ -10,11 +10,13 @@ import type {
 	DeviceRef,
 	Entry,
 	Facets,
+	IceServersResponse,
 	MemoryBatch,
 	MemoryNote,
 	MemoryRevision,
 	MemoryScopeSummary,
 	ModelRequest,
+	NodeSummary,
 	OnlineSession,
 	Pairing,
 	RelayEvent,
@@ -29,6 +31,7 @@ import type {
 	ChildSession,
 	SessionTrace,
 	SessionTree,
+	TelemetryReport,
 	TraceRecord,
 	TreeNode,
 	Turn,
@@ -361,6 +364,10 @@ export function createFakeServer({
 	authMode,
 	authenticated = false,
 	devices = [],
+	nodes = [],
+	telemetry,
+	iceServers,
+	joinTicketForbidden = false,
 	retiredDevices = [],
 	pairings = [],
 	browserSessions = [],
@@ -396,6 +403,14 @@ export function createFakeServer({
 	authenticated?: boolean;
 	/** Devices with a token, as `GET devices` lists them. */
 	devices?: Device[];
+	/** RFC-004 v2 nodes, as `GET /api/v1/nodes` lists them. */
+	nodes?: NodeSummary[];
+	/** RFC-006 telemetry report served by `GET /api/v1/telemetry`. */
+	telemetry?: TelemetryReport;
+	/** RFC-005 ICE servers served by `POST /api/v1/rtc/ice-servers`. */
+	iceServers?: IceServersResponse;
+	/** Simulate Bearer pko_ 403 rejection on `POST /api/v1/nodes/join-tickets`. */
+	joinTicketForbidden?: boolean;
 	/** Devices without a token (revoked): pairing can continue them and they can be renamed, but they are not listed. */
 	retiredDevices?: DeviceRef[];
 	pairings?: FakePairing[];
@@ -438,6 +453,10 @@ export function createFakeServer({
 		authenticated,
 		failedLogins: 0,
 		devices: [...devices],
+		nodes: nodes.map((item) => ({ ...item, legacyDeviceIds: [...item.legacyDeviceIds] })),
+		telemetry,
+		iceServers: iceServers ?? { iceServers: [{ urls: ["stun:stun.example.com:3478"] }], ttl: 3600, provider: "stun_only" },
+		joinTicketForbidden,
 		// A revoked device keeps its read access, which a continued pairing restores.
 		retiredDevices: [...retiredDevices] as (DeviceRef & { readAccess?: boolean })[],
 		pairings: [...pairings],
@@ -608,6 +627,64 @@ export function createFakeServer({
 				return noContent();
 			}
 			return json(405, { error: "method not allowed" });
+		}
+		if (parts[0] === "nodes") {
+			if (parts.length === 1 && method === "GET") {
+				return json(200, { items: byName(state.nodes, (n) => n.name, (n) => n.id) });
+			}
+			if (parts[1] === "join-tickets" && parts.length === 2 && method === "POST") {
+				if (state.joinTicketForbidden) return json(403, { error: "cookie_auth_required" });
+				const expiresAtMs = Date.now() + 10 * 60_000;
+				return json(201, {
+					ticket: "pkt_FakeSecretTokenValueForTesting1234567890abc",
+					expiresAt: new Date(expiresAtMs).toISOString(),
+					expiresAtMs,
+				});
+			}
+			if (parts.length === 3 && parts[2] === "adopt-device" && method === "POST") {
+				const node = state.nodes.find((item) => item.id === parts[1]);
+				if (!node) return json(404, { error: "not_found" });
+				const legacyDeviceId = String((body as { legacyDeviceId?: string })?.legacyDeviceId ?? "").trim();
+				if (!legacyDeviceId) return json(400, { error: "invalid_device_id" });
+				if (!node.legacyDeviceIds.includes(legacyDeviceId)) node.legacyDeviceIds.push(legacyDeviceId);
+				return json(200, {
+					nodeId: node.id,
+					legacyDeviceId,
+					legacyDeviceIds: [...node.legacyDeviceIds],
+					reboundSessions: 4,
+					reboundScopes: 2,
+				});
+			}
+			if (parts.length === 2 && method === "PATCH") {
+				const node = state.nodes.find((item) => item.id === parts[1]);
+				if (!node) return json(404, { error: "not_found" });
+				const request = (body ?? {}) as { name?: unknown; readAccess?: unknown };
+				if ("name" in request) {
+					if (typeof request.name !== "string" || !validName(request.name)) return json(400, { error: "invalid_name" });
+					node.name = request.name.trim();
+				}
+				if ("readAccess" in request) {
+					if (typeof request.readAccess !== "boolean") return json(400, { error: "invalid_body" });
+					node.readAccess = request.readAccess;
+				}
+				return json(200, { id: node.id, name: node.name, readAccess: node.readAccess });
+			}
+			if (parts.length === 2 && method === "DELETE") {
+				const idx = state.nodes.findIndex((item) => item.id === parts[1]);
+				if (idx < 0) return json(404, { error: "not_found" });
+				state.nodes.splice(idx, 1);
+				return noContent();
+			}
+			return json(405, { error: "method not allowed" });
+		}
+		if (parts[0] === "rtc" && parts[1] === "ice-servers" && method === "POST") {
+			return json(200, state.iceServers);
+		}
+		if (parts[0] === "telemetry" && method === "GET") {
+			if (!state.telemetry) return json(404, { error: "not_found" });
+			const reqDays = Number(params.get("days") ?? 30);
+			const days: 7 | 30 | 90 = reqDays === 7 ? 7 : reqDays === 90 ? 90 : 30;
+			return json(200, { ...state.telemetry, days });
 		}
 		if (parts[0] === "devices") {
 			if (parts.length === 1 && method === "GET") return json(200, { items: byName(state.devices, (d) => d.name, (d) => d.id) });
