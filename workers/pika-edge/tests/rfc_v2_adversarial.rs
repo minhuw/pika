@@ -14,12 +14,17 @@ use pika_backend::handlers::{
 use pika_backend::jobs::{begin_job_attempt, JobAttemptDecision, JobMessage};
 use pika_backend::nodes_v2::NoopTurnHttpClient;
 use pika_backend::platform::{ChunkedGzipDecoder, IsolateCaps, MAX_BATCH_RAW_BYTES};
+use pika_backend::read::{
+    EntriesQuery, handle_session_entries_with_pin, handle_session_trace_with_plan,
+};
 use pika_backend::split_rpc::{
-    do_acquire_read_pin, do_commit_batch, do_ingest_heads, do_job_begin, do_job_commit,
-    do_search_plan, worker_execute_compact_search, worker_execute_sweep_gc,
-    worker_stream_session_ndjson, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsMeta,
-    IngestHeadsReq, JobBeginRpcResp, JobCommitRpcReq, NoObjects, ReadPinRpcReq, SearchPlanRpcReq,
-    TailChunkCacheMeta,
+    AuthOwnerReq, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsMeta, IngestHeadsReq,
+    JobBeginRpcResp, JobCommitRpcReq, NoObjects, ReadPinRpcReq, RegisterIntentsReq,
+    SearchPlanRpcReq, SessionReadPlanReq, TailChunkCacheMeta, do_acquire_read_pin, do_auth_owner,
+    do_commit_batch, do_ingest_heads, do_job_begin, do_job_commit, do_read_tail_chunk,
+    do_register_intents, do_search_plan, do_session_read_plan, worker_execute_compact_search,
+    worker_execute_flush_hot, worker_execute_seal, worker_execute_sweep_gc,
+    worker_stream_session_ndjson,
 };
 use pika_backend::telemetry_api::{resolve_req_id, TelemetryState};
 use pika_backend::ws_hub::{
@@ -1562,4 +1567,416 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         .keys
         .is_empty());
     let _ = Sha256::digest(b"ok");
+}
+
+// =========================================================================
+// 12. Interop Regression: `packages/pika-node/src/join.ts` & `workers/pika-tail` Wire Formats
+// =========================================================================
+
+#[tokio::test]
+async fn adversarial_pika_node_join_and_pika_tail_batch_interop() {
+    let id_gen = SeqIdGen::new();
+    let hash = hash_password_pbkdf2("interop-pw", &id_gen, 100);
+    let mut h = AdvHarness::new(WorkerConfig {
+        auth_mode: AuthMode::Password,
+        password_hash: Some(hash),
+        tail_ingest_secret: Some("tail-interop-secret".to_owned()),
+        ..Default::default()
+    });
+
+    let login = h
+        .call(
+            "/api/v1/login",
+            "POST",
+            vec![("content-type", "application/json")],
+            br#"{"password":"interop-pw"}"#.to_vec(),
+        )
+        .await;
+    assert_eq!(login.status, 200);
+    let cookie = extract_cookie_pair(&login);
+
+    // 1. Mint join ticket with `adminClient: { publicKey, label }` (as desktop/browser sends)
+    let (admin_spki, _) = test_p256_keypair_and_sign(&[21u8; 32], &[22u8; 32], b"admin");
+    let admin_spki_b64 = base64url_encode(&admin_spki);
+    let jt = h
+        .call(
+            "/api/v1/nodes/join-tickets",
+            "POST",
+            vec![
+                ("cookie", &cookie),
+                ("host", "pika.example"),
+                ("origin", "https://pika.example"),
+                ("content-type", "application/json"),
+            ],
+            json!({
+                "name": "Interop Mac",
+                "adminClient": {
+                    "publicKey": admin_spki_b64,
+                    "label": "Desktop Shell"
+                }
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+    assert_eq!(jt.status, 201);
+    let ticket = json_body(&jt)["ticket"].as_str().unwrap().to_owned();
+
+    // 2. Redeem using exact `packages/pika-node/src/join.ts` payload (`nodePublicKey`)
+    let (node_spki, _) = test_p256_keypair_and_sign(&[23u8; 32], &[24u8; 32], b"init");
+    let node_spki_b64 = base64url_encode(&node_spki);
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"pika-node/1 join");
+    msg.extend_from_slice(ticket.as_bytes());
+    msg.extend_from_slice(node_spki_b64.as_bytes());
+    let (_, sig) = test_p256_keypair_and_sign(&[23u8; 32], &[24u8; 32], &msg);
+
+    let join_resp = h
+        .call(
+            "/api/v1/nodes/join",
+            "POST",
+            vec![("content-type", "application/json")],
+            json!({
+                "ticket": ticket,
+                "nodePublicKey": node_spki_b64,
+                "signature": base64url_encode(&sig),
+                "host": "interop.local",
+                "name": "Interop Mac"
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+    assert_eq!(join_resp.status, 200);
+    let jj = json_body(&join_resp);
+    assert_eq!(jj["credential"], jj["token"]);
+    assert!(jj["credential"].as_str().unwrap().starts_with("pkn_"));
+    assert_eq!(jj["nodeName"], "Interop Mac");
+    assert_eq!(jj["name"], "Interop Mac");
+    assert_eq!(jj["adminClient"]["publicKey"], admin_spki_b64);
+    assert_eq!(jj["adminClient"]["spki"], admin_spki_b64);
+    assert_eq!(jj["adminClient"]["fingerprint"].as_str().unwrap().len(), 64);
+
+    // 3. POST exact `workers/pika-tail/src/index.ts` `TailIngestBatch` JSON shape
+    let now_ms = h.clock.now_ms();
+    let tail_batch = json!({
+        "version": 1,
+        "at_ms": now_ms,
+        "tail_invocations": 1,
+        "events_processed": 6,
+        "entrypoints": [
+            {
+                "entry": "pika-edge",
+                "invocations": 4,
+                "cpu_time_ms": 19.4,
+                "wall_time_ms": 82.0
+            },
+            {
+                "entry": "pika-jobs-queue",
+                "invocations": 2,
+                "cpu_time_ms": 31.2,
+                "wall_time_ms": 140.0
+            }
+        ],
+        "anomalies": [
+            {
+                "at_ms": now_ms,
+                "kind": "oom_128mb",
+                "entry": "pika-edge",
+                "uid": "default",
+                "req_id": "req_tail_batch1",
+                "cf_ray": "ray-tail-1",
+                "outcome": "exceededMemory",
+                "cpu_ms": 50.0,
+                "wall_ms": 210.0
+            },
+            {
+                "at_ms": now_ms,
+                "kind": "cpu_exceeded",
+                "entry": "pika-jobs-queue",
+                "uid": "default",
+                "req_id": "req_tail_cpu2",
+                "cf_ray": "ray-tail-2",
+                "outcome": "exceededCpu",
+                "cpu_ms": 30000.0,
+                "wall_ms": 31000.0
+            }
+        ],
+        "by_uid": { "default": 6 }
+    });
+
+    let tail_resp = h
+        .call(
+            "/__internal/tail-ingest",
+            "POST",
+            vec![
+                ("content-type", "application/json"),
+                ("x-pika-tail-secret", "tail-interop-secret"),
+            ],
+            tail_batch.to_string().into_bytes(),
+        )
+        .await;
+    assert_eq!(tail_resp.status, 200);
+    let tj = json_body(&tail_resp);
+    assert_eq!(tj["anomaliesRecorded"], 2);
+
+    // Verify both anomalies landed in `telemetry_anomalies` AND worker/queue CPU recorded!
+    let tel = json_body(
+        &h.call(
+            "/api/v1/telemetry?days=7",
+            "GET",
+            vec![("cookie", &cookie)],
+            vec![],
+        )
+        .await,
+    );
+    assert!(
+        tel["compute"]["workerCpuMs"]["value"].as_u64().unwrap() >= 19,
+        "worker_cpu_ms dropped: {tel}"
+    );
+    assert!(
+        tel["compute"]["queueCpuMs"]["value"].as_u64().unwrap() >= 31,
+        "queue_cpu_ms dropped: {tel}"
+    );
+    let anoms = tel["anomalies"].as_array().unwrap();
+    assert!(anoms.iter().any(|a| a["kind"] == "oom_128mb"));
+    assert!(anoms.iter().any(|a| a["kind"] == "cpu_exceeded"));
+}
+
+// =========================================================================
+// 13. RFC-007: Real R2-to-R2 QueueWorker Seal + FlushHot & Owner Bulk R2 Reads
+// =========================================================================
+
+#[tokio::test]
+async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
+    let mut h = AdvHarness::new(WorkerConfig {
+        auth_mode: AuthMode::None,
+        ..Default::default()
+    });
+    let uid = "default";
+    let (_nid, pkn) = h.create_node("edge-read-node", true, None).await;
+    let auth = format!("Bearer {pkn}");
+
+    // 1. Ingest a session
+    let l0 = json!({"type":"session","id":"sess-edge-r2","timestamp":"2026-06-01T00:00:00Z","cwd":"/work/r2proj"}).to_string();
+    let l1 = json!({"type":"message","id":"m1","timestamp":"2026-06-01T00:00:01Z","message":{"role":"user","content":"edge_r2_sealed_token"}}).to_string();
+    let l2 = json!({"type":"message","id":"m2","timestamp":"2026-06-01T00:00:02Z","message":{"role":"assistant","model":"claude-sonnet-4","content":"reply from sealed r2"}}).to_string();
+    assert_eq!(
+        h.call(
+            "/api/ingest/v1/batch",
+            "POST",
+            vec![("authorization", &auth), ("content-type", "application/json")],
+            json!({"streams":[{"key":"session:sess-edge-r2","kind":"session","offset":0,"lines":[l0,l1,l2]}]})
+                .to_string()
+                .into_bytes(),
+        )
+        .await
+        .status,
+        200
+    );
+
+    let stream_id: i64 = h
+        .meta
+        .read(|r| {
+            r.query_opt("SELECT id FROM streams WHERE key = 'session:sess-edge-r2'", &[])?
+                .unwrap()
+                .get_i64(0)
+        })
+        .unwrap();
+
+    // 2. Run QueueWorker split-RPC Seal (DO job-begin -> QueueWorker R2 seal -> DO job-commit)
+    let seal_job = JobMessage::Seal {
+        uid: uid.to_owned(),
+        stream_id,
+        req_id: Some("req_qseal_01".to_owned()),
+    };
+    let begin_seal =
+        do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.prices, &seal_job).unwrap();
+    match begin_seal {
+        JobBeginRpcResp::Seal {
+            halved,
+            stream: Some(sr),
+            tail_chunks,
+            prev_seg,
+            ..
+        } => {
+            let mut tc_pairs = Vec::new();
+            for tc in tail_chunks {
+                let inline = if tc.inline_present && tc.staged_object.is_none() {
+                    do_read_tail_chunk(
+                        &h.meta,
+                        &pika_backend::split_rpc::ReadTailChunkReq {
+                            stream_id: tc.stream_id,
+                            start_off: tc.start_off as u64,
+                        },
+                    )
+                    .unwrap()
+                    .and_then(|r| r.inline_bytes_b64)
+                    .and_then(|b| pika_core::util::base64_decode(&b))
+                } else {
+                    None
+                };
+                tc_pairs.push((tc, inline));
+            }
+            let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
+            let (intents, commit_opt) = worker_execute_seal(
+                &h.engine_cfg,
+                uid,
+                sr,
+                tc_pairs,
+                prev_seg,
+                &h.objs,
+                &h.codec,
+                &h.clock,
+                &h.id_gen,
+                &qcaps,
+                halved,
+            )
+            .await
+            .unwrap();
+            assert!(!intents.is_empty(), "Seal must emit object_intents for .pjl/.pdx");
+            do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
+            let commit_req = commit_opt.expect("Seal must produce commit request");
+            let committed = do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit_req).unwrap();
+            assert!(committed.committed);
+        }
+        other => panic!("expected Seal plan, got {other:?}"),
+    }
+
+    // Verify sealed .pjl/.pdx materialized in R2 & tail_chunks drained!
+    let r2_seg_keys = h.objs.list_page("u/default/s/", None, 100).await.unwrap().keys;
+    assert!(r2_seg_keys.len() >= 2, "expected sealed .pjl and .pdx in R2: {r2_seg_keys:?}");
+
+    // 3. Run QueueWorker split-RPC FlushHot (DO job-begin -> QueueWorker R2 .pix/.ppos/.pdc -> DO job-commit)
+    let flush_job = JobMessage::FlushHot {
+        uid: uid.to_owned(),
+        force_all: true,
+        req_id: Some("req_qflush_01".to_owned()),
+    };
+    let begin_flush =
+        do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.prices, &flush_job).unwrap();
+    match begin_flush {
+        JobBeginRpcResp::FlushHot {
+            start_hot_seq,
+            lease_gen,
+            max_docs,
+            rows,
+            has_more,
+            ..
+        } => {
+            assert!(!rows.is_empty());
+            let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
+            let (intents, commit_opt) = worker_execute_flush_hot(
+                &h.engine_cfg,
+                uid,
+                start_hot_seq,
+                lease_gen,
+                max_docs,
+                rows,
+                has_more,
+                &h.objs,
+                &h.codec,
+                &h.clock,
+                &h.id_gen,
+                &qcaps,
+            )
+            .await
+            .unwrap();
+            assert_eq!(intents.len(), 3, "FlushHot must emit 3 object_intents (.pix/.ppos/.pdc)");
+            do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
+            let commit_req = commit_opt.expect("FlushHot commit");
+            let committed = do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit_req).unwrap();
+            assert!(committed.committed);
+        }
+        other => panic!("expected FlushHot plan, got {other:?}"),
+    }
+    let idx_seg_count: i64 = h
+        .meta
+        .read(|r| {
+            r.query_opt("SELECT COUNT(*) FROM index_segments", &[])?
+                .unwrap()
+                .get_i64(0)
+        })
+        .unwrap();
+    assert_eq!(idx_seg_count, 1, "expected 1 flushed search index segment in PikaDO");
+
+    // 4. Verify Owner auth split RPC (`pkn_` -> 403) + EdgeWorker Owner `entries` & `trace` reading from SEALED R2!
+    assert_eq!(
+        do_auth_owner(
+            &h.meta,
+            &h.worker_cfg,
+            &h.clock,
+            &AuthOwnerReq {
+                authorization: Some(auth.clone()),
+                cookie: None,
+            },
+        )
+        .unwrap_err()
+        .status,
+        403
+    );
+    assert!(
+        do_auth_owner(
+            &h.meta,
+            &h.worker_cfg,
+            &h.clock,
+            &AuthOwnerReq {
+                authorization: None,
+                cookie: None,
+            },
+        )
+        .unwrap()
+        .ok
+    );
+
+    let plan_resp = do_session_read_plan(
+        &h.engine_cfg,
+        &h.meta,
+        &h.clock,
+        &SessionReadPlanReq {
+            session_id: "sess-edge-r2".to_owned(),
+            scope: ReadScope::Owner,
+            include_updates_summary: false,
+        },
+    )
+    .unwrap();
+    assert!(!plan_resp.pin.segments.is_empty(), "ReadPin must point to sealed R2 segment");
+    let trace_plan = plan_resp.into_trace_plan().unwrap();
+    let empty_tail_cache = TailChunkCacheMeta {
+        chunks: std::collections::HashMap::new(),
+    };
+
+    let entries = handle_session_entries_with_pin(
+        &h.engine_cfg,
+        &trace_plan.pin,
+        &empty_tail_cache,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.caps,
+        ReadScope::Owner,
+        EntriesQuery::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(entries["items"].as_array().unwrap().len(), 3);
+
+    let tr = handle_session_trace_with_plan(
+        &h.engine_cfg,
+        trace_plan,
+        &empty_tail_cache,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.caps,
+        "sess-edge-r2",
+        ReadScope::Owner,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tr.status, 200);
+    assert!(String::from_utf8(tr.body).unwrap().contains("edge_r2_sealed_token"));
 }

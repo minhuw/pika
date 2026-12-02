@@ -2778,6 +2778,43 @@ pub async fn handle_session_entries<M: Meta, O: Objects>(
     if to < 0 || from > to {
         return Ok(json!({ "items": [] }));
     }
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
+    handle_session_entries_with_pin(
+        cfg,
+        &pin,
+        meta,
+        objs,
+        codec,
+        clock,
+        caps,
+        scope,
+        query,
+        image_url_prefix,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_session_entries_with_pin<M: Meta, O: Objects>(
+    cfg: &EngineConfig,
+    pin: &ReadPin,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    caps: &IsolateCaps,
+    scope: ReadScope,
+    query: EntriesQuery,
+    image_url_prefix: Option<&str>,
+) -> Result<Value, ReadError> {
+    let from = query
+        .from
+        .or_else(|| query.after.map(|a| a as i64))
+        .unwrap_or(0);
+    let to = query.to.unwrap_or(i64::MAX);
+    if to < 0 || from > to {
+        return Ok(json!({ "items": [] }));
+    }
     let from_u32 = u32::try_from(from.max(0)).unwrap_or(u32::MAX);
     let limit = if query.limit == 0 {
         200
@@ -2788,7 +2825,6 @@ pub async fn handle_session_entries<M: Meta, O: Objects>(
         .unwrap_or(u32::MAX)
         .min(from_u32.saturating_add(u32::try_from(limit).unwrap_or(1000).saturating_sub(1)));
 
-    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
     let _permit = acquire_read_permit(
         caps,
         if scope == ReadScope::Owner {
@@ -2800,7 +2836,7 @@ pub async fn handle_session_entries<M: Meta, O: Objects>(
 
     let mut filtered: Vec<pika_core::pjl::PjlLine> = Vec::with_capacity(limit.min(256));
     stream_pinned_lines(
-        &pin,
+        pin,
         meta,
         objs,
         codec,
@@ -2928,10 +2964,26 @@ pub async fn handle_session_raw<M: Meta, O: Objects>(
     seq: i64,
     omit_memory_flag: bool,
 ) -> Result<String, ReadError> {
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
+    handle_session_raw_with_pin(&pin, meta, objs, codec, clock, caps, scope, seq, omit_memory_flag)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_session_raw_with_pin<M: Meta, O: Objects>(
+    pin: &ReadPin,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    caps: &IsolateCaps,
+    scope: ReadScope,
+    seq: i64,
+    omit_memory_flag: bool,
+) -> Result<String, ReadError> {
     let Ok(seq_u32) = u32::try_from(seq) else {
         return Err(ReadError::not_found());
     };
-    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
     let _permit = acquire_read_permit(
         caps,
         if scope == ReadScope::Owner {
@@ -2942,7 +2994,7 @@ pub async fn handle_session_raw<M: Meta, O: Objects>(
     )?;
     let mut found: Option<Vec<u8>> = None;
     stream_pinned_lines(
-        &pin,
+        pin,
         meta,
         objs,
         codec,
@@ -2994,7 +3046,7 @@ pub struct TurnsQuery {
     pub cursor: Option<String>,
 }
 
-fn load_session_summary_for_updates<M: Meta>(
+pub fn load_session_summary_for_updates<M: Meta>(
     meta: &M,
     session_id: &str,
     scope: ReadScope,
@@ -3125,6 +3177,111 @@ pub async fn handle_session_turns<M: Meta, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn handle_session_updates_with_pin<M: Meta, O: Objects>(
+    cfg: &EngineConfig,
+    pin: ReadPin,
+    priced_chunks: &[(i64, Vec<u8>)],
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    caps: &IsolateCaps,
+    scope: ReadScope,
+    since_seq: i64,
+    last_seq: i64,
+    last_at: Option<String>,
+    summary: Value,
+) -> Result<Value, ReadError> {
+    if last_seq <= since_seq {
+        return Ok(json!({
+            "lastSeq": last_seq,
+            "lastAt": last_at,
+        }));
+    }
+    let asm = assemble_session_data_from_pin(
+        cfg,
+        meta,
+        objs,
+        codec,
+        clock,
+        caps,
+        pin,
+        priced_chunks,
+        false,
+    )
+    .await?;
+    let mut turns = build_turns_from_assembly(&asm, cfg, scope);
+    turns.retain(|t| {
+        t.end_seq > since_seq
+            || t.spokesman
+                .as_ref()
+                .is_some_and(|sp| sp.seq > since_seq)
+    });
+    let truncated = if turns.len() > UPDATES_TURN_CAP {
+        let drop_n = turns.len() - UPDATES_TURN_CAP;
+        turns.drain(..drop_n);
+        Some(true)
+    } else {
+        None
+    };
+
+    let mut out = json!({
+        "lastSeq": last_seq,
+        "lastAt": last_at,
+        "session": summary,
+        "turns": turns,
+    });
+    if let Some(tr) = truncated {
+        out["truncated"] = json!(tr);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_session_turns_with_pin<M: Meta, O: Objects>(
+    cfg: &EngineConfig,
+    pin: ReadPin,
+    priced_chunks: &[(i64, Vec<u8>)],
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    caps: &IsolateCaps,
+    scope: ReadScope,
+    query: TurnsQuery,
+) -> Result<Page<Turn>, ReadError> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_TURNS_LIMIT)
+        .clamp(1, MAX_TURNS_LIMIT);
+    let after_idx = if let Some(cur) = query.cursor.as_deref().filter(|s| !s.is_empty()) {
+        let vals = decode_cursor(cur)?;
+        Some(cursor_int(&vals, 0)?)
+    } else {
+        None
+    };
+    let asm = assemble_session_data_from_pin(
+        cfg,
+        meta,
+        objs,
+        codec,
+        clock,
+        caps,
+        pin,
+        priced_chunks,
+        false,
+    )
+    .await?;
+    let turns = build_turns_from_assembly(&asm, cfg, scope);
+    let filtered: Vec<Turn> = turns
+        .into_iter()
+        .filter(|t| after_idx.is_none_or(|a| t.index > a))
+        .take(usize::try_from(limit).unwrap_or(usize::MAX).saturating_add(1))
+        .collect();
+    Ok(build_page(filtered, limit, |t| vec![json!(t.index)]))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_session_image<M: Meta, O: Objects>(
     cfg: &EngineConfig,
     meta: &M,
@@ -3133,6 +3290,23 @@ pub async fn handle_session_image<M: Meta, O: Objects>(
     clock: &dyn Clock,
     caps: &IsolateCaps,
     session_id: &str,
+    scope: ReadScope,
+    seq_target: Option<i64>,
+    block_index: usize,
+) -> Result<(String, Vec<u8>), ReadError> {
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
+    handle_session_image_with_pin(&pin, meta, objs, codec, clock, caps, scope, seq_target, block_index)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_session_image_with_pin<M: Meta, O: Objects>(
+    pin: &ReadPin,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    caps: &IsolateCaps,
     scope: ReadScope,
     seq_target: Option<i64>,
     block_index: usize,
@@ -3147,12 +3321,11 @@ pub async fn handle_session_image<M: Meta, O: Objects>(
         }
         None => None,
     };
-    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
     let _permit = acquire_read_permit(caps, MemOpClass::EdgePagedRead)?;
     let mut found_idx = 0usize;
     let mut result: Option<(String, Vec<u8>)> = None;
     stream_pinned_lines(
-        &pin,
+        pin,
         meta,
         objs,
         codec,
@@ -4236,6 +4409,137 @@ async fn assemble_session_data<M: Meta, O: Objects>(
     .await
 }
 
+/// Serializable child session summary tuple used by `TracePlanSnapshot` for `EdgeWorker` split-RPC trace reads.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceChildSnapshot {
+    pub id: String,
+    pub parent_tool_call_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
+    pub kind: String,
+    pub started_at: Option<i64>,
+    pub last_at: Option<i64>,
+    pub entry_count: i64,
+    pub tokens: [i64; 4],
+    pub cost: f64,
+    pub title: String,
+    pub data: Option<Value>,
+}
+
+/// Compact `< 128 KiB` SQLite metadata snapshot collected inside `PikaDO` so `EdgeWorker`
+/// can execute `handle_session_trace_with_plan` directly against R2 (`ZERO` R2 calls in `PikaDO`).
+#[derive(Clone, Debug)]
+pub struct TracePlanSnapshot {
+    pub pin: ReadPin,
+    pub priced_chunks: Vec<(i64, Vec<u8>)>,
+    pub started_at: Option<i64>,
+    pub last_at: Option<i64>,
+    pub entry_count: i64,
+    pub last_at_raw: i64,
+    pub children: Vec<TraceChildSnapshot>,
+    pub catalog_rev: u64,
+    pub derived_gen_hex: String,
+}
+
+pub fn collect_trace_plan_snapshot<M: Meta>(
+    cfg: &EngineConfig,
+    meta: &M,
+    clock: &dyn Clock,
+    session_id: &str,
+    scope: ReadScope,
+) -> Result<TracePlanSnapshot, ReadError> {
+    let now_ms = clock.now_ms();
+    meta.read(|tx| {
+        let (_, ext_id, _) = match verify_session_visible_tx(tx, session_id, scope) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let stream_key = session_stream_key(&ext_id);
+        let pin = match acquire_read_pin(tx, cfg, &stream_key, scope, now_ms) {
+            Ok(pin) => pin,
+            Err(CoreError::NotFound(_)) => return Ok(Err(ReadError::not_found())),
+            Err(e) => {
+                return Ok(Err(ReadError {
+                    status: 503,
+                    error: "read_unavailable",
+                    message: Some(e.to_string()),
+                    retry_after_secs: None,
+                    busy_search: false,
+                }));
+            }
+        };
+        let chunks = list_session_priced_calls(tx, pin.stream_id)?;
+        let srow = tx.query_opt(
+            "SELECT started_at, last_at, entry_count FROM sessions WHERE id = ?1",
+            &[SqlVal::Text(session_id.to_owned())],
+        )?;
+        let (started_at_raw, last_at_raw, entry_count) = match srow {
+            Some(r) => (r.get_opt_i64(0)?, r.get_i64(1)?, r.get_i64(2)?),
+            None => (None, 0, 0),
+        };
+        let has_time = entry_count > 0 && last_at_raw != 0;
+        let started_at = if has_time { started_at_raw } else { None };
+        let last_at = has_time.then_some(last_at_raw);
+
+        let published = load_published_projects_tx(tx)?;
+        let child_rows = tx.query(
+            "SELECT s.sid, s.id, s.project, sl.parent_tool_call_id, sl.agent_type, sl.description, \
+             sl.kind, s.started_at, s.last_at, s.entry_count, s.input, s.output, \
+             s.cache_read, s.cache_write, s.cost, s.title, sl.data \
+             FROM session_links sl JOIN sessions s ON s.sid = sl.sid \
+             WHERE sl.parent_session_id = ?1 \
+             ORDER BY s.started_at IS NULL, s.started_at, s.id \
+             LIMIT 500",
+            &[SqlVal::Text(session_id.to_owned())],
+        )?;
+        let mut children = Vec::new();
+        for r in child_rows {
+            let c_sid = r.get_i64(0)?;
+            let c_id = r.get_str(1)?.to_owned();
+            let c_proj = r.get_opt_str(2)?;
+            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_proj, scope)? {
+                continue;
+            }
+            let c_ec = r.get_i64(9)?;
+            let c_last = r.get_i64(8)?;
+            let c_has_time = c_ec > 0 && c_last != 0;
+            children.push(TraceChildSnapshot {
+                id: c_id,
+                parent_tool_call_id: r.get_opt_str(3)?.map(str::to_owned),
+                agent_type: r.get_opt_str(4)?.map(str::to_owned),
+                description: r.get_opt_str(5)?.map(str::to_owned),
+                kind: r.get_opt_str(6)?.unwrap_or("subagent").to_owned(),
+                started_at: if c_has_time { r.get_opt_i64(7)? } else { None },
+                last_at: c_has_time.then_some(c_last),
+                entry_count: c_ec,
+                tokens: [r.get_i64(10)?, r.get_i64(11)?, r.get_i64(12)?, r.get_i64(13)?],
+                cost: r.get_f64(14)?,
+                title: r.get_opt_str(15)?.unwrap_or("").to_owned(),
+                data: r
+                    .get_opt_str(16)?
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+            });
+        }
+        let rev = get_u64_setting(tx, SETTING_CATALOG_REV)?.unwrap_or(0);
+        let derived_gen_hex = get_blob_setting(tx, "derived_generation")?
+            .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .unwrap_or_default();
+        Ok(Ok(TracePlanSnapshot {
+            pin,
+            priced_chunks: chunks,
+            started_at,
+            last_at,
+            entry_count,
+            last_at_raw,
+            children,
+            catalog_rev: rev,
+            derived_gen_hex,
+        }))
+    })
+    .map_err(ReadError::from_err)?
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_session_trace<M: Meta, O: Objects>(
     cfg: &EngineConfig,
@@ -4249,98 +4553,69 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
     if_none_match: Option<&str>,
     accept_encoding: Option<&str>,
 ) -> Result<TraceResponse, ReadError> {
+    let plan = collect_trace_plan_snapshot(cfg, meta, clock, session_id, scope)?;
+    handle_session_trace_with_plan(
+        cfg,
+        plan,
+        meta,
+        objs,
+        codec,
+        clock,
+        caps,
+        session_id,
+        scope,
+        if_none_match,
+        accept_encoding,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_session_trace_with_plan<M: Meta, O: Objects>(
+    cfg: &EngineConfig,
+    plan: TracePlanSnapshot,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    caps: &IsolateCaps,
+    session_id: &str,
+    scope: ReadScope,
+    if_none_match: Option<&str>,
+    accept_encoding: Option<&str>,
+) -> Result<TraceResponse, ReadError> {
     let redact = scope != ReadScope::Owner;
-    let now_ms = clock.now_ms();
-
-    let (pin, priced_chunks, sess_meta, children_raw, rev, derived_gen_hex) = meta
-        .read(|tx| {
-            let (_, ext_id, _) = match verify_session_visible_tx(tx, session_id, scope) {
-                Ok(v) => v,
-                Err(e) => return Ok(Err(e)),
-            };
-            let stream_key = session_stream_key(&ext_id);
-            let pin = match acquire_read_pin(tx, cfg, &stream_key, scope, now_ms) {
-                Ok(pin) => pin,
-                Err(CoreError::NotFound(_)) => return Ok(Err(ReadError::not_found())),
-                Err(e) => {
-                    return Ok(Err(ReadError {
-                        status: 503,
-                        error: "read_unavailable",
-                        message: Some(e.to_string()),
-                        retry_after_secs: None,
-                        busy_search: false,
-                    }));
-                }
-            };
-            let chunks = list_session_priced_calls(tx, pin.stream_id)?;
-            let srow = tx.query_opt(
-                "SELECT started_at, last_at, entry_count FROM sessions WHERE id = ?1",
-                &[SqlVal::Text(session_id.to_owned())],
-            )?;
-            let (started_at_raw, last_at_raw, entry_count) = match srow {
-                Some(r) => (r.get_opt_i64(0)?, r.get_i64(1)?, r.get_i64(2)?),
-                None => (None, 0, 0),
-            };
-            let has_time = entry_count > 0 && last_at_raw != 0;
-            let started_at = if has_time { started_at_raw } else { None };
-            let last_at = has_time.then_some(last_at_raw);
-
-            let published = load_published_projects_tx(tx)?;
-            let child_rows = tx.query(
-                "SELECT s.sid, s.id, s.project, sl.parent_tool_call_id, sl.agent_type, sl.description, \
-                 sl.kind, s.started_at, s.last_at, s.entry_count, s.input, s.output, \
-                 s.cache_read, s.cache_write, s.cost, s.title, sl.data \
-                 FROM session_links sl JOIN sessions s ON s.sid = sl.sid \
-                 WHERE sl.parent_session_id = ?1 \
-                 ORDER BY s.started_at IS NULL, s.started_at, s.id",
-                &[SqlVal::Text(session_id.to_owned())],
-            )?;
-            let mut children = Vec::new();
-            for r in child_rows {
-                let c_sid = r.get_i64(0)?;
-                let c_id = r.get_str(1)?.to_owned();
-                let c_proj = r.get_opt_str(2)?;
-                if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_proj, scope)? {
-                    continue;
-                }
-                let c_ec = r.get_i64(9)?;
-                let c_last = r.get_i64(8)?;
-                let c_has_time = c_ec > 0 && c_last != 0;
-                children.push((
-                    c_id,
-                    r.get_opt_str(3)?.map(str::to_owned),
-                    r.get_opt_str(4)?.map(str::to_owned),
-                    r.get_opt_str(5)?.map(str::to_owned),
-                    r.get_opt_str(6)?.unwrap_or("subagent").to_owned(),
-                    if c_has_time { r.get_opt_i64(7)? } else { None },
-                    c_has_time.then_some(c_last),
-                    c_ec,
-                    [r.get_i64(10)?, r.get_i64(11)?, r.get_i64(12)?, r.get_i64(13)?],
-                    r.get_f64(14)?,
-                    r.get_opt_str(15)?.unwrap_or("").to_owned(),
-                    r.get_opt_str(16)?
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok()),
-                ));
-            }
-            let rev = get_u64_setting(tx, SETTING_CATALOG_REV)?.unwrap_or(0);
-            let derived_gen_hex = get_blob_setting(tx, "derived_generation")?
-                .map(|bytes| {
-                    bytes
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
-            Ok(Ok((
-                pin,
-                chunks,
-                (started_at, last_at, entry_count, last_at_raw),
-                children,
-                rev,
-                derived_gen_hex,
-            )))
+    let TracePlanSnapshot {
+        pin,
+        priced_chunks,
+        started_at,
+        last_at,
+        entry_count,
+        last_at_raw,
+        children,
+        catalog_rev: rev,
+        derived_gen_hex,
+    } = plan;
+    let children_raw: Vec<_> = children
+        .into_iter()
+        .map(|c| {
+            (
+                c.id,
+                c.parent_tool_call_id,
+                c.agent_type,
+                c.description,
+                c.kind,
+                c.started_at,
+                c.last_at,
+                c.entry_count,
+                c.tokens,
+                c.cost,
+                c.title,
+                c.data,
+            )
         })
-        .map_err(ReadError::from_err)??;
+        .collect();
+    let sess_meta = (started_at, last_at, entry_count, last_at_raw);
 
     let (started_at, last_at, entry_count, last_at_raw) = sess_meta;
     let wants_gzip = scope == ReadScope::Owner && accepts_gzip(accept_encoding);

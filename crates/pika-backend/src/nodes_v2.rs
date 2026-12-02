@@ -378,8 +378,12 @@ pub fn adopt_device<M: Meta>(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinTicketAdminClient {
-    #[serde(alias = "publicKey")]
+    #[serde(default)]
     pub spki: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
     #[serde(default)]
     pub label: String,
 }
@@ -431,12 +435,23 @@ pub fn create_join_ticket<M: Meta>(
         _ => None,
     };
     let clean_admin = if let Some(mut ac) = req.admin_client {
-        let spki_bytes = base64_decode(ac.spki.trim())
+        let raw_spki = if !ac.spki.trim().is_empty() {
+            ac.spki.trim().to_owned()
+        } else if let Some(pk) = ac.public_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            pk.trim().to_owned()
+        } else {
+            return Err(AuthError::new(400, "invalid_admin_client"));
+        };
+        let spki_bytes = base64_decode(&raw_spki)
             .ok_or_else(|| AuthError::new(400, "invalid_admin_client"))?;
         if spki_bytes.len() != 91 && spki_bytes.len() != 65 {
             return Err(AuthError::new(400, "invalid_admin_client"));
         }
         ac.spki = base64url_encode(&spki_bytes);
+        ac.public_key = Some(ac.spki.clone());
+        if ac.fingerprint.as_deref().is_none_or(|f| f.trim().is_empty()) {
+            ac.fingerprint = Some(sha256_hex(&spki_bytes));
+        }
         ac.label = ac.label.trim().chars().take(64).collect();
         if ac.label.is_empty() {
             ac.label = "Admin Client".to_owned();
@@ -513,7 +528,7 @@ pub fn create_join_ticket<M: Meta>(
 pub struct JoinNodeRequest {
     #[serde(alias = "pktSecret")]
     pub ticket: String,
-    #[serde(alias = "publicKey")]
+    #[serde(alias = "nodePublicKey", alias = "publicKey")]
     pub node_spki: String,
     #[serde(alias = "sig")]
     pub signature: String,
@@ -528,7 +543,11 @@ pub struct JoinNodeRequest {
 pub struct JoinNodeResponse {
     pub node_id: String,
     pub name: String,
+    #[serde(default)]
+    pub node_name: String,
     pub token: String,
+    #[serde(default)]
+    pub credential: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_client: Option<JoinTicketAdminClient>,
 }
@@ -645,7 +664,17 @@ pub fn redeem_join_ticket<M: Meta>(
                 .or_else(|| stored_meta.as_ref().and_then(|m| m.name.clone()))
                 .or_else(|| req_host.clone())
                 .unwrap_or_else(|| "Node".to_owned());
-            let admin_client = stored_meta.and_then(|m| m.admin_client);
+            let admin_client = stored_meta.and_then(|m| m.admin_client).map(|mut ac| {
+                if ac.public_key.is_none() {
+                    ac.public_key = Some(ac.spki.clone());
+                }
+                if ac.fingerprint.is_none()
+                    && let Some(raw) = base64_decode(ac.spki.trim())
+                {
+                    ac.fingerprint = Some(sha256_hex(&raw));
+                }
+                ac
+            });
 
             insert_node(
                 tx,
@@ -664,8 +693,10 @@ pub fn redeem_join_ticket<M: Meta>(
 
             let resp = JoinNodeResponse {
                 node_id: new_node_id.clone(),
-                name: final_name,
+                name: final_name.clone(),
+                node_name: final_name,
                 token: new_pkn.clone(),
+                credential: new_pkn,
                 admin_client,
             };
             let resp_json = serde_json::to_string(&resp)?;

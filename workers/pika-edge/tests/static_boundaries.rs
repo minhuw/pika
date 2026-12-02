@@ -100,4 +100,12 @@ fn worker_wires_cap_alloc_and_ws_auto_response() {
         do_src.contains("set_websocket_auto_response"),
         "workers/pika-edge/src/durable_object.rs must configure set_websocket_auto_response for ?v=2 zero-wake pings"
     );
+
+    // Ensure EdgeWorker & QueueWorker reuse shared thread-local IsolateMemoryPool reservoirs
+    // rather than allocating fresh per-request pools.
+    let for_role_count = lib_src.matches("IsolateCaps::for_role").count();
+    assert_eq!(
+        for_role_count, 2,
+        "workers/pika-edge/src/lib.rs must construct IsolateCaps::for_role ONLY in thread_local! EDGE_CAPS & QUEUE_CAPS (found {for_role_count})"
+    );
 }

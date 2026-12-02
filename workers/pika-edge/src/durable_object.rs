@@ -15,10 +15,11 @@ mod wasm_do {
         DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES, IsolateCaps,
     };
     use pika_backend::split_rpc::{
-        AuthNodeReq, IngestHeadsReq, JobCommitRpcReq, NoObjects, ReadPinRpcReq, ReadTailChunkReq,
-        RegisterIntentsReq, SearchPlanRpcReq, do_acquire_read_pin, do_auth_node, do_commit_batch,
-        do_ingest_heads, do_job_begin, do_job_commit, do_read_tail_chunk, do_register_intents,
-        do_search_plan,
+        AuthNodeReq, AuthOwnerReq, IngestHeadsReq, JobCommitRpcReq, NoObjects, ReadPinRpcReq,
+        ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcReq, SessionReadPlanReq,
+        do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch, do_ingest_heads,
+        do_job_begin, do_job_commit, do_read_tail_chunk, do_register_intents, do_search_plan,
+        do_session_read_plan,
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
@@ -291,6 +292,31 @@ mod wasm_do {
                         }
                     };
                     match do_auth_node(meta, &parsed) {
+                        Ok(resp) => json_response(200, &resp),
+                        Err(e) => json_response(e.status, &serde_json::json!({ "error": e.error })),
+                    }
+                }
+                "/__internal/auth-owner" => {
+                    let parsed: AuthOwnerReq = match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
+                        }
+                    };
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    match do_auth_owner(meta, &worker_cfg, &clock, &parsed) {
+                        Ok(resp) => json_response(200, &resp),
+                        Err(e) => json_response(e.status, &serde_json::json!({ "error": e.error })),
+                    }
+                }
+                "/__internal/session-read-plan" => {
+                    let parsed: SessionReadPlanReq = match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
+                        }
+                    };
+                    match do_session_read_plan(&engine_cfg, meta, &clock, &parsed) {
                         Ok(resp) => json_response(200, &resp),
                         Err(e) => json_response(e.status, &serde_json::json!({ "error": e.error })),
                     }

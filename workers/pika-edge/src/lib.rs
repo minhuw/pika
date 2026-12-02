@@ -201,14 +201,21 @@ mod entrypoints {
         BodyDecodeError, ChunkedGzipDecoder, DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES,
         IsolateCaps, MAX_BATCH_RAW_BYTES, MAX_STAGE_LINE_RAW_BYTES,
     };
+    use pika_backend::read::{
+        EntriesQuery, ReadError, TurnsQuery, handle_session_entries_with_pin,
+        handle_session_image_with_pin, handle_session_raw_with_pin, handle_session_trace_with_plan,
+        handle_session_turns_with_pin, handle_session_updates_with_pin,
+    };
     use pika_backend::serde::Serialize;
     use pika_backend::serde::de::DeserializeOwned;
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthNodeResp, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsMeta,
-        IngestHeadsReq, IngestHeadsResp, JobBeginRpcResp, JobCommitRpcReq, ObjectIntentDto,
-        ReadPinRpcReq, ReadPinRpcResp, ReadTailChunkReq, ReadTailChunkResp, RegisterIntentsReq,
-        SearchPlanCompactDto, SearchPlanRpcReq, StreamingSha256, TailChunkCacheMeta,
+        AuthNodeReq, AuthNodeResp, AuthOwnerReq, AuthOwnerResp, CommitBatchRpc,
+        CommitBatchRpcResp, IngestHeadsMeta, IngestHeadsReq, IngestHeadsResp, JobBeginRpcResp,
+        JobCommitRpcReq, ObjectIntentDto, ReadPinRpcReq, ReadPinRpcResp, ReadTailChunkReq,
+        ReadTailChunkResp, RegisterIntentsReq, SearchPlanCompactDto, SearchPlanRpcReq,
+        SessionReadPlanReq, SessionReadPlanResp, StreamingSha256, TailChunkCacheMeta,
         WireIngestBatch, parse_query_map, session_stream_key, worker_execute_compact_search,
+        worker_execute_compact_splits, worker_execute_flush_hot, worker_execute_seal,
         worker_execute_sweep_gc, worker_stream_session_ndjson,
     };
     use pika_backend::telemetry_api::{ServerTimingMetrics, resolve_req_id};
@@ -977,7 +984,7 @@ mod entrypoints {
 
         let t0 = clock.now_ms();
         let mut out_buf = Vec::new();
-        let caps = IsolateCaps::for_role(IsolateRole::EdgeWorker);
+        let caps = EDGE_CAPS.with(Clone::clone);
         if let Err(e) = worker_stream_session_ndjson(
             &pin,
             &tail_cache,
@@ -1076,7 +1083,7 @@ mod entrypoints {
         let objs = R2Objects::new(bucket, r2_sem);
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
-        let caps = IsolateCaps::for_role(IsolateRole::EdgeWorker);
+        let caps = EDGE_CAPS.with(Clone::clone);
 
         match worker_execute_compact_search(&plan, &objs, &codec, &clock, &caps).await {
             Ok((val, r2_collect_ms, r2_project_ms)) => {
@@ -1101,6 +1108,555 @@ mod entrypoints {
                 &json!({ "error": e.to_string() }),
             ),
         }
+    }
+
+    fn map_edge_read_err(e: ReadError, req_id: &str) -> Result<Response> {
+        if e.error == "mem_pool_busy" {
+            return mem_pool_busy_stream_response(req_id);
+        }
+        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
+        if let Some(ra) = e.retry_after_secs {
+            hdrs.push(("retry-after".to_owned(), ra.to_string()));
+        }
+        let mut body = json!({ "error": e.error });
+        if let Some(msg) = e.message {
+            body["message"] = json!(msg);
+        }
+        json_stream_response(e.status, hdrs, &body)
+    }
+
+    async fn fetch_tail_chunks_for_pin(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        pin: &pika_core::read_pin::ReadPin,
+    ) -> TailChunkCacheMeta {
+        let mut chunks: HashMap<(i64, i64), Vec<u8>> = HashMap::new();
+        if pin.inline_tail.is_none() {
+            for tc in &pin.tail_chunks {
+                if tc.staged_object.is_none()
+                    && let Ok(resp) = call_do_rpc::<_, ReadTailChunkResp>(
+                        stub,
+                        uid,
+                        req_id,
+                        "/__internal/read-tail-chunk",
+                        &ReadTailChunkReq {
+                            stream_id: pin.stream_id,
+                            start_off: tc.start_off,
+                        },
+                        512 * 1024,
+                    )
+                    .await
+                    && let Some(b64) = resp.inline_bytes_b64
+                    && let Some(bytes) = base64_decode(&b64)
+                {
+                    chunks.insert((pin.stream_id, tc.start_off as i64), bytes);
+                }
+            }
+        }
+        TailChunkCacheMeta { chunks }
+    }
+
+    fn pct_decode_segment(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(v) = u8::from_str_radix(s, 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_handle_edge_bulk_read(
+        req: &Request,
+        env: &Env,
+        stub: &Stub,
+        cfg: &pika_backend::auth::WorkerConfig,
+        uid: &str,
+        explicit_user_mount: bool,
+        rel_path: &str,
+        query: &str,
+        req_id: &str,
+    ) -> Result<Option<Response>> {
+        let (scope, sub) = if let Some(s) = rel_path.strip_prefix("/api/v1") {
+            (ReadScope::Owner, s)
+        } else if let Some(s) = rel_path.strip_prefix("/api/public/v1") {
+            (ReadScope::Public, s)
+        } else if let Some(s) = rel_path.strip_prefix("/api/agent/v1") {
+            (ReadScope::Agent, s)
+        } else {
+            return Ok(None);
+        };
+
+        enum BulkRoute<'a> {
+            Search,
+            Export(&'a str),
+            Entries(&'a str),
+            EntryRaw(&'a str, i64),
+            EntryImage(&'a str, i64, usize),
+            Updates(&'a str),
+            Turns(&'a str),
+            Trace(&'a str),
+        }
+
+        let matched = if sub == "/search" {
+            Some(BulkRoute::Search)
+        } else if let Some(rest) = sub.strip_prefix("/sessions/") {
+            let mut segs = rest.splitn(2, '/');
+            let sid_raw = segs.next().unwrap_or("");
+            let tail = segs.next();
+            if sid_raw.is_empty() {
+                None
+            } else {
+                match tail {
+                    Some("export") => Some(BulkRoute::Export(sid_raw)),
+                    Some("entries") => Some(BulkRoute::Entries(sid_raw)),
+                    Some("updates") if scope != ReadScope::Agent => Some(BulkRoute::Updates(sid_raw)),
+                    Some("turns") if scope != ReadScope::Agent => Some(BulkRoute::Turns(sid_raw)),
+                    Some("trace") if scope != ReadScope::Agent => Some(BulkRoute::Trace(sid_raw)),
+                    Some(entry_sub)
+                        if entry_sub.starts_with("entries/") && scope != ReadScope::Agent =>
+                    {
+                        let parts: Vec<&str> = entry_sub
+                            .strip_prefix("entries/")
+                            .unwrap_or("")
+                            .split('/')
+                            .collect();
+                        if parts.len() == 2 && parts[1] == "raw" {
+                            if let Ok(seq) = parts[0].parse::<i64>() {
+                                Some(BulkRoute::EntryRaw(sid_raw, seq))
+                            } else {
+                                return Ok(Some(json_stream_response(
+                                    400,
+                                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                                    &json!({ "error": "bad_request" }),
+                                )?));
+                            }
+                        } else if parts.len() == 3 && parts[1] == "image" {
+                            if let (Ok(seq), Ok(idx)) =
+                                (parts[0].parse::<i64>(), parts[2].parse::<usize>())
+                            {
+                                Some(BulkRoute::EntryImage(sid_raw, seq, idx))
+                            } else {
+                                return Ok(Some(json_stream_response(
+                                    400,
+                                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                                    &json!({ "error": "bad_request" }),
+                                )?));
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some(route) = matched else {
+            return Ok(None);
+        };
+
+        // Scope enablement + authentication check via compact DO control RPC (<= 16 KiB).
+        match scope {
+            ReadScope::Public => {
+                if !cfg.public_enabled {
+                    return Ok(Some(json_stream_response(
+                        404,
+                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                        &json!({ "error": "not_found" }),
+                    )?));
+                }
+            }
+            ReadScope::Agent => {
+                if !cfg.agent_enabled {
+                    return Ok(Some(json_stream_response(
+                        404,
+                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                        &json!({ "error": "not_found" }),
+                    )?));
+                }
+                let auth_hdr = req.headers().get("authorization")?;
+                if let Err((status, msg)) = call_do_rpc::<_, AuthNodeResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/auth-node",
+                    &AuthNodeReq {
+                        authorization: auth_hdr,
+                        require_read_access: true,
+                    },
+                    16 * 1024,
+                )
+                .await
+                {
+                    return Ok(Some(json_stream_response(
+                        status,
+                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                        &json!({ "error": msg }),
+                    )?));
+                }
+            }
+            ReadScope::Owner => {
+                let auth_hdr = req.headers().get("authorization")?;
+                let cookie_hdr = req.headers().get("cookie")?;
+                if let Err((status, msg)) = call_do_rpc::<_, AuthOwnerResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/auth-owner",
+                    &AuthOwnerReq {
+                        authorization: auth_hdr,
+                        cookie: cookie_hdr,
+                    },
+                    16 * 1024,
+                )
+                .await
+                {
+                    return Ok(Some(json_stream_response(
+                        status,
+                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                        &json!({ "error": msg }),
+                    )?));
+                }
+            }
+        }
+
+        if matches!(route, BulkRoute::Search) {
+            return Ok(Some(
+                handle_edge_search(req, env, stub, uid, req_id, scope, query).await?,
+            ));
+        }
+
+        let sid_raw = match route {
+            BulkRoute::Export(s)
+            | BulkRoute::Entries(s)
+            | BulkRoute::EntryRaw(s, _)
+            | BulkRoute::EntryImage(s, _, _)
+            | BulkRoute::Updates(s)
+            | BulkRoute::Turns(s)
+            | BulkRoute::Trace(s) => s,
+            BulkRoute::Search => unreachable!(),
+        };
+        let sid = pct_decode_segment(sid_raw);
+
+        if matches!(route, BulkRoute::Export(_)) {
+            return Ok(Some(
+                handle_edge_session_export(req, env, stub, uid, req_id, scope, &sid).await?,
+            ));
+        }
+
+        // Acquire compact < 128 KiB session read plan from PikaDO (zero R2 access in DO).
+        let plan_resp: SessionReadPlanResp = match call_do_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/session-read-plan",
+            &SessionReadPlanReq {
+                session_id: sid.clone(),
+                scope,
+                include_updates_summary: matches!(route, BulkRoute::Updates(_)),
+            },
+            256 * 1024,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err((status, msg)) => {
+                return Ok(Some(json_stream_response(
+                    status,
+                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                    &json!({ "error": msg }),
+                )?));
+            }
+        };
+
+        let updates_summary = plan_resp.updates_summary.clone();
+        let trace_plan = match plan_resp.into_trace_plan() {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(Some(json_stream_response(
+                    e.http_status(),
+                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                    &json!({ "error": e.to_string() }),
+                )?));
+            }
+        };
+
+        let tail_cache = fetch_tail_chunks_for_pin(stub, uid, req_id, &trace_plan.pin).await;
+        let caps = EDGE_CAPS.with(Clone::clone);
+        let bucket = env.bucket("PIKA_OBJECTS")?;
+        let objs = R2Objects::new(bucket, caps.r2_fetch.clone());
+        let engine_cfg = EngineConfig::default();
+        let clock = WasmClock;
+        let codec = StructuredZstdCodec;
+        let qp = parse_query_map(query);
+        let t0 = clock.now_ms();
+
+        let owner_timing_hdr = |r2_ms: f64| -> Option<(String, String)> {
+            (scope == ReadScope::Owner).then(|| {
+                let st = ServerTimingMetrics {
+                    peak_kb: (current_heap_bytes() / 1024) as u64,
+                    wasm_mb: wasm_memory_mb(),
+                    r2_collect_ms: Some(r2_ms),
+                    ..ServerTimingMetrics::default()
+                };
+                ("server-timing".to_owned(), st.format_header(true))
+            })
+        };
+
+        let resp = match route {
+            BulkRoute::Entries(_) => {
+                let omit_memory = scope != ReadScope::Owner
+                    || qp
+                        .get("omit_memory")
+                        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+                let q = EntriesQuery {
+                    from: qp.get("from").and_then(|s| s.parse().ok()),
+                    after: qp.get("after").and_then(|s| s.parse().ok()),
+                    to: qp.get("to").and_then(|s| s.parse().ok()),
+                    limit: qp.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200),
+                    omit_memory,
+                };
+                let mount_base =
+                    crate::ui::user_mount_base(&cfg.base_path, uid, explicit_user_mount);
+                let img_prefix = match scope {
+                    ReadScope::Owner => Some(format!("{mount_base}/api/v1/sessions/{sid_raw}/entries")),
+                    ReadScope::Public => {
+                        Some(format!("{mount_base}/api/public/v1/sessions/{sid_raw}/entries"))
+                    }
+                    ReadScope::Agent => None,
+                };
+                match handle_session_entries_with_pin(
+                    &engine_cfg,
+                    &trace_plan.pin,
+                    &tail_cache,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    q,
+                    img_prefix.as_deref(),
+                )
+                .await
+                {
+                    Ok(val) => {
+                        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
+                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
+                        {
+                            hdrs.push(st);
+                        }
+                        json_stream_response(200, hdrs, &val)?
+                    }
+                    Err(e) => map_edge_read_err(e, req_id)?,
+                }
+            }
+            BulkRoute::EntryRaw(_, seq) => {
+                let omit_memory = scope != ReadScope::Owner
+                    || qp
+                        .get("omit_memory")
+                        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+                match handle_session_raw_with_pin(
+                    &trace_plan.pin,
+                    &tail_cache,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    seq,
+                    omit_memory,
+                )
+                .await
+                {
+                    Ok(line) => {
+                        let mut hdrs = vec![
+                            (
+                                "content-type".to_owned(),
+                                "application/json; charset=utf-8".to_owned(),
+                            ),
+                            ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+                            (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
+                        ];
+                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
+                        {
+                            hdrs.push(st);
+                        }
+                        streamed_response(200, hdrs, line.into_bytes())?
+                    }
+                    Err(e) => map_edge_read_err(e, req_id)?,
+                }
+            }
+            BulkRoute::EntryImage(_, seq, idx) => {
+                let cache_ctl = if scope == ReadScope::Owner {
+                    "private, max-age=86400"
+                } else {
+                    "public, max-age=86400"
+                };
+                match handle_session_image_with_pin(
+                    &trace_plan.pin,
+                    &tail_cache,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    Some(seq),
+                    idx,
+                )
+                .await
+                {
+                    Ok((mime, bytes)) => streamed_response(
+                        200,
+                        vec![
+                            ("content-type".to_owned(), mime),
+                            ("cache-control".to_owned(), cache_ctl.to_owned()),
+                            ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+                            (
+                                "content-security-policy".to_owned(),
+                                "default-src 'none'; sandbox".to_owned(),
+                            ),
+                            (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
+                        ],
+                        bytes,
+                    )?,
+                    Err(e) => map_edge_read_err(e, req_id)?,
+                }
+            }
+            BulkRoute::Updates(_) => {
+                let since_seq = qp
+                    .get("since")
+                    .or_else(|| qp.get("since_seq"))
+                    .or_else(|| qp.get("after"))
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(-1);
+                let Some(us) = updates_summary else {
+                    return Ok(Some(json_stream_response(
+                        404,
+                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
+                        &json!({ "error": "not_found" }),
+                    )?));
+                };
+                match handle_session_updates_with_pin(
+                    &engine_cfg,
+                    trace_plan.pin,
+                    &trace_plan.priced_chunks,
+                    &tail_cache,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    since_seq,
+                    us.last_seq,
+                    us.last_at,
+                    us.summary,
+                )
+                .await
+                {
+                    Ok(val) => {
+                        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
+                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
+                        {
+                            hdrs.push(st);
+                        }
+                        json_stream_response(200, hdrs, &val)?
+                    }
+                    Err(e) => map_edge_read_err(e, req_id)?,
+                }
+            }
+            BulkRoute::Turns(_) => {
+                let q = TurnsQuery {
+                    limit: qp.get("limit").and_then(|s| s.parse().ok()),
+                    cursor: qp.get("cursor").cloned(),
+                };
+                match handle_session_turns_with_pin(
+                    &engine_cfg,
+                    trace_plan.pin,
+                    &trace_plan.priced_chunks,
+                    &tail_cache,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    q,
+                )
+                .await
+                {
+                    Ok(page) => {
+                        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
+                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
+                        {
+                            hdrs.push(st);
+                        }
+                        json_stream_response(200, hdrs, &page)?
+                    }
+                    Err(e) => map_edge_read_err(e, req_id)?,
+                }
+            }
+            BulkRoute::Trace(_) => {
+                let inm = req.headers().get("if-none-match")?;
+                let ae = req.headers().get("accept-encoding")?;
+                match handle_session_trace_with_plan(
+                    &engine_cfg,
+                    trace_plan,
+                    &tail_cache,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    &sid,
+                    scope,
+                    inm.as_deref(),
+                    ae.as_deref(),
+                )
+                .await
+                {
+                    Ok(tr) => {
+                        let mut hdrs = vec![
+                            ("content-type".to_owned(), "application/json".to_owned()),
+                            (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
+                        ];
+                        if let Some(et) = tr.etag {
+                            hdrs.push(("etag".to_owned(), et));
+                        }
+                        if let Some(cc) = tr.cache_control {
+                            hdrs.push(("cache-control".to_owned(), cc.to_owned()));
+                        }
+                        if tr.vary_accept_encoding {
+                            hdrs.push(("vary".to_owned(), "Accept-Encoding".to_owned()));
+                        }
+                        if tr.gzip_encoded {
+                            hdrs.push(("content-encoding".to_owned(), "gzip".to_owned()));
+                        }
+                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
+                        {
+                            hdrs.push(st);
+                        }
+                        streamed_response(tr.status, hdrs, tr.body)?
+                    }
+                    Err(e) => map_edge_read_err(e, req_id)?,
+                }
+            }
+            BulkRoute::Search | BulkRoute::Export(_) => unreachable!(),
+        };
+
+        Ok(Some(resp))
     }
 
     #[event(fetch)]
@@ -1171,69 +1727,23 @@ mod entrypoints {
             return handle_edge_ingest_batch(req, &env, &stub, &resolved.uid, &req_id).await;
         }
 
-        // RFC-007 Phase 2: Public streaming export & public search run directly in EdgeWorker
-        // against R2 after acquiring < 128 KiB ReadPin/SearchPlan from PikaDO!
-        if req.method() == Method::Get {
-            if let Some(rest) = resolved.rel_path.strip_prefix("/api/public/v1/sessions/")
-                && let Some(sid_raw) = rest.strip_suffix("/export")
-                && !sid_raw.is_empty()
-                && !sid_raw.contains('/')
-            {
-                return handle_edge_session_export(
-                    &req,
-                    &env,
-                    &stub,
-                    &resolved.uid,
-                    &req_id,
-                    ReadScope::Public,
-                    sid_raw,
-                )
-                .await;
-            }
-            if resolved.rel_path == "/api/public/v1/search" {
-                return handle_edge_search(
-                    &req,
-                    &env,
-                    &stub,
-                    &resolved.uid,
-                    &req_id,
-                    ReadScope::Public,
-                    &query,
-                )
-                .await;
-            }
-            if resolved.rel_path == "/api/agent/v1/search" {
-                let auth_hdr = req.headers().get("authorization")?;
-                if let Err((status, _)) = call_do_rpc::<_, AuthNodeResp>(
-                    &stub,
-                    &resolved.uid,
-                    &req_id,
-                    "/__internal/auth-node",
-                    &AuthNodeReq {
-                        authorization: auth_hdr,
-                        require_read_access: true,
-                    },
-                    16 * 1024,
-                )
-                .await
-                {
-                    return json_stream_response(
-                        status,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id)],
-                        &json!({ "error": "forbidden" }),
-                    );
-                }
-                return handle_edge_search(
-                    &req,
-                    &env,
-                    &stub,
-                    &resolved.uid,
-                    &req_id,
-                    ReadScope::Agent,
-                    &query,
-                )
-                .await;
-            }
+        // RFC-007 Phase 2: ALL Owner, Public, and Agent bulk R2 reads run directly in EdgeWorker
+        // against R2 after auth + compact < 128 KiB ReadPin/SearchPlan RPC to PikaDO!
+        if req.method() == Method::Get
+            && let Some(resp) = try_handle_edge_bulk_read(
+                &req,
+                &env,
+                &stub,
+                &cfg,
+                &resolved.uid,
+                resolved.explicit_user_mount,
+                &resolved.rel_path,
+                &query,
+                &req_id,
+            )
+            .await?
+        {
+            return Ok(resp);
         }
 
         // WebSocket upgrades forward directly to PikaDO (zero body buffering, zero clone_mut).
@@ -1295,8 +1805,11 @@ mod entrypoints {
     pub async fn queue(batch: MessageBatch<JobMessage>, env: Env, _ctx: Context) -> Result<()> {
         let namespace = env.durable_object("PIKA_DO")?;
         let bucket = env.bucket("PIKA_OBJECTS")?;
-        let r2_sem = QUEUE_CAPS.with(|c| c.r2_fetch.clone());
-        let objs = R2Objects::new(bucket, r2_sem);
+        let caps = QUEUE_CAPS.with(Clone::clone);
+        let objs = R2Objects::new(bucket, caps.r2_fetch.clone());
+        let engine_cfg = EngineConfig::default();
+        let clock = WasmClock;
+        let codec = StructuredZstdCodec;
         let id_gen = WasmIdGen::default();
 
         for msg in batch.messages()? {
@@ -1319,7 +1832,7 @@ mod entrypoints {
                 &req_id,
                 "/__internal/job-begin",
                 job,
-                256 * 1024,
+                1024 * 1024,
             )
             .await
             {
@@ -1330,57 +1843,201 @@ mod entrypoints {
                 }
             };
 
-            match begin {
+            let commit_req_opt: Option<JobCommitRpcReq> = match begin {
                 JobBeginRpcResp::Quarantined { .. } | JobBeginRpcResp::CompletedInDo { .. } => {
                     msg.ack();
+                    continue;
                 }
                 JobBeginRpcResp::SweepGc {
                     expired_intents,
                     due,
                     ..
+                } => match worker_execute_sweep_gc(&objs, &caps, expired_intents, due).await {
+                    Ok((_stats, succeeded_retired_ids)) => Some(JobCommitRpcReq::SweepGc {
+                        uid: uid.clone(),
+                        succeeded_retired_ids,
+                    }),
+                    Err(_) => {
+                        msg.retry();
+                        continue;
+                    }
+                },
+                JobBeginRpcResp::Seal {
+                    halved,
+                    stream,
+                    tail_chunks,
+                    prev_seg,
+                    ..
                 } => {
-                    let caps = IsolateCaps::for_role(IsolateRole::QueueWorker);
-                    match worker_execute_sweep_gc(&objs, &caps, expired_intents, due).await {
-                        Ok((_stats, succeeded_retired_ids)) => {
-                            let commit = call_do_rpc::<_, serde_json::Value>(
+                    if let Some(sr) = stream {
+                        let mut tc_pairs = Vec::with_capacity(tail_chunks.len());
+                        for tc in tail_chunks {
+                            let inline = if tc.inline_present && tc.staged_object.is_none() {
+                                if let Ok(r) = call_do_rpc::<_, ReadTailChunkResp>(
+                                    &stub,
+                                    &uid,
+                                    &req_id,
+                                    "/__internal/read-tail-chunk",
+                                    &ReadTailChunkReq {
+                                        stream_id: tc.stream_id,
+                                        start_off: tc.start_off as u64,
+                                    },
+                                    512 * 1024,
+                                )
+                                .await
+                                {
+                                    r.inline_bytes_b64.as_deref().and_then(base64_decode)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            tc_pairs.push((tc, inline));
+                        }
+                        match worker_execute_seal(
+                            &engine_cfg,
+                            &uid,
+                            sr,
+                            tc_pairs,
+                            prev_seg,
+                            &objs,
+                            &codec,
+                            &clock,
+                            &id_gen,
+                            &caps,
+                            halved,
+                        )
+                        .await
+                        {
+                            Ok((intents, commit_opt)) => {
+                                if !intents.is_empty() {
+                                    let _ = call_do_rpc::<_, serde_json::Value>(
+                                        &stub,
+                                        &uid,
+                                        &req_id,
+                                        "/__internal/register-intents",
+                                        &RegisterIntentsReq { intents },
+                                        64 * 1024,
+                                    )
+                                    .await;
+                                }
+                                commit_opt
+                            }
+                            Err(_) => {
+                                msg.retry();
+                                continue;
+                            }
+                        }
+                    } else {
+                        Some(JobCommitRpcReq::CompleteOnly { job: job.clone() })
+                    }
+                }
+                JobBeginRpcResp::FlushHot {
+                    start_hot_seq,
+                    lease_gen,
+                    max_docs,
+                    rows,
+                    has_more,
+                    ..
+                } => match worker_execute_flush_hot(
+                    &engine_cfg,
+                    &uid,
+                    start_hot_seq,
+                    lease_gen,
+                    max_docs,
+                    rows,
+                    has_more,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &id_gen,
+                    &caps,
+                )
+                .await
+                {
+                    Ok((intents, commit_opt)) => {
+                        if !intents.is_empty() {
+                            let _ = call_do_rpc::<_, serde_json::Value>(
                                 &stub,
                                 &uid,
                                 &req_id,
-                                "/__internal/job-commit",
-                                &JobCommitRpcReq::SweepGc {
-                                    uid: uid.clone(),
-                                    succeeded_retired_ids,
-                                },
+                                "/__internal/register-intents",
+                                &RegisterIntentsReq { intents },
                                 64 * 1024,
                             )
                             .await;
-                            if commit.is_ok() {
-                                msg.ack();
-                            } else {
-                                msg.retry();
-                            }
                         }
-                        Err(_) => msg.retry(),
+                        commit_opt
                     }
-                }
-                JobBeginRpcResp::Seal { .. }
-                | JobBeginRpcResp::FlushHot { .. }
-                | JobBeginRpcResp::CompactSplits { .. } => {
-                    let commit = call_do_rpc::<_, serde_json::Value>(
-                        &stub,
-                        &uid,
-                        &req_id,
-                        "/__internal/job-commit",
-                        &JobCommitRpcReq::CompleteOnly { job: job.clone() },
-                        64 * 1024,
-                    )
-                    .await;
-                    if commit.is_ok() {
-                        msg.ack();
-                    } else {
+                    Err(_) => {
                         msg.retry();
+                        continue;
                     }
-                }
+                },
+                JobBeginRpcResp::CompactSplits {
+                    lease_gen,
+                    merge_input_ids,
+                    segments,
+                    dead_upto,
+                    dead_doc,
+                    has_more_groups,
+                    ..
+                } => match worker_execute_compact_splits(
+                    &engine_cfg,
+                    &uid,
+                    lease_gen,
+                    merge_input_ids,
+                    segments,
+                    dead_upto,
+                    dead_doc,
+                    has_more_groups,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &id_gen,
+                    &caps,
+                )
+                .await
+                {
+                    Ok((intents, commit_opt)) => {
+                        if !intents.is_empty() {
+                            let _ = call_do_rpc::<_, serde_json::Value>(
+                                &stub,
+                                &uid,
+                                &req_id,
+                                "/__internal/register-intents",
+                                &RegisterIntentsReq { intents },
+                                64 * 1024,
+                            )
+                            .await;
+                        }
+                        commit_opt
+                    }
+                    Err(_) => {
+                        msg.retry();
+                        continue;
+                    }
+                },
+            };
+
+            let Some(commit_req) = commit_req_opt else {
+                msg.retry();
+                continue;
+            };
+            let commit = call_do_rpc::<_, serde_json::Value>(
+                &stub,
+                &uid,
+                &req_id,
+                "/__internal/job-commit",
+                &commit_req,
+                64 * 1024,
+            )
+            .await;
+            if commit.is_ok() {
+                msg.ack();
+            } else {
+                msg.retry();
             }
         }
         Ok(())
