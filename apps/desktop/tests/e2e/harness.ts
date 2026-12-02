@@ -332,6 +332,7 @@ export async function launchDesktop(opts: {
 		env,
 	});
 	const page = await app.firstWindow();
+	await page.waitForLoadState("domcontentloaded");
 	const consoleErrors: string[] = [];
 	const pageErrors: string[] = [];
 	page.on("console", (msg) => {
@@ -456,6 +457,7 @@ const protoHex = (buf: ArrayBuffer): string =>
 interface MockNodeSession {
 	seal(plaintext: string): Promise<{ t: "rec"; n: number; ct: string }>;
 	open(rec: { t: "rec"; n: number; ct: string }): Promise<string>;
+	sendQueue: Promise<void>;
 }
 
 function createMockNodeSession(channel: string, sendKey: CryptoKey, recvKey: CryptoKey): MockNodeSession {
@@ -467,6 +469,7 @@ function createMockNodeSession(channel: string, sendKey: CryptoKey, recvKey: Cry
 		return out;
 	};
 	return {
+		sendQueue: Promise.resolve(),
 		async seal(plaintext: string) {
 			const n = sent++;
 			const ct = await protoSubtle().encrypt({ name: "AES-GCM", iv: iv(n), additionalData: aad }, sendKey, protoUtf8(plaintext));
@@ -507,11 +510,16 @@ export async function startMockNodeHub(opts: {
 
 	const activeChannels = new Map<string, { ws: WebSocket; session: MockNodeSession }>();
 
-	const sendInner = async (ws: WebSocket, channel: string, session: MockNodeSession, msg: Record<string, unknown>): Promise<void> => {
-		const body = await session.seal(JSON.stringify(msg));
-		if (ws.readyState === ws.OPEN) {
-			ws.send(JSON.stringify({ type: "frame", channel, body }));
-		}
+	const sendInner = (ws: WebSocket, channel: string, session: MockNodeSession, msg: Record<string, unknown>): Promise<void> => {
+		const next = session.sendQueue.then(async () => {
+			if (ws.readyState !== ws.OPEN) return;
+			const body = await session.seal(JSON.stringify(msg));
+			if (ws.readyState === ws.OPEN) {
+				ws.send(JSON.stringify({ type: "frame", channel, body }));
+			}
+		});
+		session.sendQueue = next.catch(() => {});
+		return next;
 	};
 
 	const emitNodeEvent = async (event: MockNodeEvent): Promise<void> => {
