@@ -99,6 +99,7 @@ export interface TailIngestBatch {
 }
 
 export const TAIL_INGEST_URL = "http://internal/__internal/tail-ingest";
+export const TAIL_INGEST_PATH = "/__internal/tail-ingest";
 export const TAIL_SECRET_HEADER = "X-Pika-Tail-Secret";
 export const TAIL_SELF_ENTRYPOINT = "pika-tail";
 
@@ -270,10 +271,45 @@ function getOrCreateEntrySummary(map: Map<string, EntrypointSummary>, entry: str
 }
 
 /**
+ * Detect TraceItems produced by `pika-tail` itself posting to `pika-edge`'s
+ * `/__internal/tail-ingest` endpoint. Filtering these prevents an infinite
+ * `pika-edge -> pika-tail -> POST /__internal/tail-ingest -> pika-tail` storm.
+ */
+export function isRecursiveTailEvent(item: TraceItem): boolean {
+	if (item.scriptName === TAIL_SELF_ENTRYPOINT) {
+		return true;
+	}
+	const req = item.event?.request;
+	if (req) {
+		if (getHeaderCaseInsensitive(req.headers, TAIL_SECRET_HEADER) !== undefined) {
+			return true;
+		}
+		if (typeof req.url === "string" && req.url.length > 0) {
+			try {
+				const pathname = new URL(req.url).pathname.replace(/\/+$/, "");
+				if (pathname === TAIL_INGEST_PATH || pathname.endsWith(TAIL_INGEST_PATH)) {
+					return true;
+				}
+			} catch {
+				if (req.url.includes(TAIL_INGEST_PATH)) {
+					return true;
+				}
+			}
+		}
+	}
+	const envelope = extractLogEnvelope(item);
+	if (envelope.entry === TAIL_SELF_ENTRYPOINT || envelope.entry === "tail_ingest") {
+		return true;
+	}
+	return false;
+}
+
+/**
  * Aggregate Cloudflare `TraceItem` events into a compact batched summary,
  * including `pika-tail`'s own invocation count.
  */
 export function aggregateTraceEvents(events: readonly TraceItem[], defaultUid = "default", nowMs = Date.now()): TailIngestBatch {
+	const filteredEvents = events.filter((item) => !isRecursiveTailEvent(item));
 	const safeDefaultUid = sanitizeUid(defaultUid, "default");
 	const globalEntries = new Map<string, EntrypointSummary>();
 	const perUidEntries = new Map<string, Map<string, EntrypointSummary>>();
@@ -304,7 +340,7 @@ export function aggregateTraceEvents(events: readonly TraceItem[], defaultUid = 
 	selfUid.invocations = 1;
 	selfUid.ok_count = 1;
 
-	for (const item of events) {
+	for (const item of filteredEvents) {
 		const envelope = extractLogEnvelope(item);
 		const uid = sanitizeUid(envelope.uid, safeDefaultUid);
 		const entry = resolveEntrypoint(item, envelope);
@@ -376,7 +412,7 @@ export function aggregateTraceEvents(events: readonly TraceItem[], defaultUid = 
 		version: 1,
 		at_ms: nowMs,
 		tail_invocations: 1,
-		events_processed: events.length,
+		events_processed: filteredEvents.length,
 		entrypoints: Array.from(globalEntries.values()),
 		anomalies: globalAnomalies,
 		by_uid: byUid,
@@ -386,10 +422,15 @@ export function aggregateTraceEvents(events: readonly TraceItem[], defaultUid = 
 /**
  * Cloudflare Workers `tail(events, env)` entrypoint.
  *
- * Strictly zero logging to prevent recursive tail invocations.
+ * Strictly zero logging and filters out `/__internal/tail-ingest` self-events
+ * to prevent recursive tail invocations.
  */
 export async function tail(events: TraceItem[], env: TailEnv): Promise<void> {
 	if (!Array.isArray(events) || events.length === 0) {
+		return;
+	}
+	const nonRecursive = events.filter((item) => !isRecursiveTailEvent(item));
+	if (nonRecursive.length === 0) {
 		return;
 	}
 	if (!env?.PIKA_EDGE || typeof env.PIKA_EDGE.fetch !== "function") {
@@ -400,7 +441,7 @@ export async function tail(events: TraceItem[], env: TailEnv): Promise<void> {
 		return;
 	}
 
-	const batch = aggregateTraceEvents(events, env.PIKA_SINGLE_USER ?? "default");
+	const batch = aggregateTraceEvents(nonRecursive, env.PIKA_SINGLE_USER ?? "default");
 	try {
 		await env.PIKA_EDGE.fetch(TAIL_INGEST_URL, {
 			method: "POST",

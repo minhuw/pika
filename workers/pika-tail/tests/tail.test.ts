@@ -6,6 +6,7 @@ import worker, {
 	aggregateTraceEvents,
 	classifyOutcome,
 	extractLogEnvelope,
+	isRecursiveTailEvent,
 	TAIL_INGEST_URL,
 	TAIL_SECRET_HEADER,
 	TAIL_SELF_ENTRYPOINT,
@@ -248,5 +249,77 @@ describe("workers/pika-tail", () => {
 			infoSpy.mockRestore();
 			debugSpy.mockRestore();
 		}
+	});
+
+	it("filters out recursive /__internal/tail-ingest self-events and skips posting when no real events remain", async () => {
+		const recursiveEvents: TraceItem[] = [
+			{
+				scriptName: "pika",
+				outcome: "ok",
+				cpuTime: 1.2,
+				wallTime: 5.0,
+				event: {
+					request: {
+						url: TAIL_INGEST_URL,
+						method: "POST",
+						headers: { [TAIL_SECRET_HEADER]: "super-secret-tail-token" },
+					},
+				},
+			},
+			{
+				scriptName: "pika",
+				outcome: "ok",
+				cpuTime: 0.8,
+				wallTime: 3.0,
+				event: {
+					request: {
+						url: "https://pika.example.com/u/default/__internal/tail-ingest",
+						method: "POST",
+					},
+				},
+			},
+			{
+				scriptName: TAIL_SELF_ENTRYPOINT,
+				outcome: "ok",
+				cpuTime: 0.5,
+				wallTime: 2.0,
+			},
+			{
+				scriptName: "pika",
+				outcome: "ok",
+				logs: [{ timestamp: 1, level: "log", message: [JSON.stringify({ uid: "default", entry: "tail_ingest" })] }],
+			},
+		];
+
+		for (const item of recursiveEvents) {
+			expect(isRecursiveTailEvent(item)).toBe(true);
+		}
+
+		const fetchMock = vi.fn(async (_url: string | Request, _init?: RequestInit) => new Response(null, { status: 204 }));
+		const env: TailEnv = {
+			PIKA_EDGE: { fetch: fetchMock },
+			PIKA_TAIL_INGEST_SECRET: "super-secret-tail-token",
+			PIKA_SINGLE_USER: "default",
+		};
+
+		await worker.tail(recursiveEvents, env);
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		// Mixed batch drops recursive items and forwards only real user traffic.
+		const realEvent: TraceItem = {
+			scriptName: "pika",
+			outcome: "ok",
+			cpuTime: 3.5,
+			wallTime: 12.0,
+			event: { request: { url: "https://pika.example.com/api/health", method: "GET" } },
+			logs: [{ timestamp: 2, level: "log", message: [JSON.stringify({ uid: "default", entry: "http_health" })] }],
+		};
+		expect(isRecursiveTailEvent(realEvent)).toBe(false);
+
+		await worker.tail([...recursiveEvents, realEvent], env);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const payload = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as TailIngestBatch;
+		expect(payload.events_processed).toBe(1);
+		expect(payload.entrypoints.map((e) => e.entry).sort()).toEqual(["http_health", TAIL_SELF_ENTRYPOINT]);
 	});
 });
