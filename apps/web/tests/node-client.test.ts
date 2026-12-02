@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { compareCheckouts, liveBridge, NodesClient } from "../src/nodes/client";
-import type { Body, Checkout, TerminalInfo } from "../src/nodes/contract";
+import { toBase64Url, type Body, type Checkout, type TerminalInfo } from "../src/nodes/contract";
 import { gitCheckout, worktree } from "./support/checkouts";
 import { MemoryKeyStore } from "../src/nodes/identity";
 import type { WebSocketLike } from "../src/nodes/socket";
@@ -366,6 +366,47 @@ describe("Deck client", () => {
 		const opens = server.toServer.filter((frame) => frame.type === "open").length;
 		await settle();
 		expect(server.toServer.filter((frame) => frame.type === "open").length).toBe(opens);
+	});
+
+	it("auto-pins and connects to the local desktop node via localTrust without manual pairing", async () => {
+		const server = new FakeServer();
+		const node = await FakeNode.create("local-node-1");
+		const nodePublicKey = toBase64Url(node.identity.spki);
+		server.nodes.set(node.id, node);
+		server.nodeList = () => [{ id: node.id, name: "wangminhus-Mini", online: server.online, publicKey: nodePublicKey }];
+
+		const store = new MemoryKeyStore();
+		const trustedKeys: string[] = [];
+		client = new NodesClient({
+			socketUrl: "wss://pika.example/api/v1/node/connect?v=2",
+			store,
+			label: "pika Desktop",
+			socket: { create: server.create },
+			localTrust: {
+				serverUrl: "https://pika.example",
+				trustClientKey: async (publicKey) => {
+					trustedKeys.push(publicKey);
+					const id = await store.loadIdentity();
+					if (id) node.allowed.add(id.fingerprint);
+					return {
+						ok: true,
+						serverUrl: "https://pika.example",
+						nodePublicKey,
+						nodeFingerprint: node.identity.fingerprint,
+					};
+				},
+			},
+		});
+
+		await client.start();
+		await settle();
+
+		expect(trustedKeys).toHaveLength(1);
+		expect(client.getSnapshot().nodes.find((n) => n.info.id === "local-node-1")?.link).toMatchObject({
+			kind: "ready",
+			nodeFingerprint: node.identity.fingerprint,
+		});
+		expect(store.pinned.get("local-node-1")?.fingerprint).toBe(node.identity.fingerprint);
 	});
 });
 

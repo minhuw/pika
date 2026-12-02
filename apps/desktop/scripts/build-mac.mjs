@@ -1,5 +1,17 @@
-import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import {
+	chmodSync,
+	copyFileSync,
+	cpSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +21,7 @@ export const RTC_HELPER_BUNDLE_NAME = "PikaRtcHelper.app";
 export const RTC_HELPER_BUNDLE_ID = "dev.pika.rtc-helper";
 export const RTC_HELPER_EXECUTABLE_NAME = "pika-rtc-helper";
 export const RTC_HELPER_STAGE_REL_DIR = join("build", "rtc-helper");
+export const PIKA_NODE_STAGE_REL_DIR = join("build", "pika-node");
 
 export const API_KEY_SOURCE_ENV_VARS = Object.freeze(["APPLE_API_KEY", "APPLE_API_KEY_CONTENT", "APPLE_API_KEY_BASE64"]);
 export const API_KEY_METADATA_ENV_VARS = Object.freeze(["APPLE_API_KEY_ID", "APPLE_API_ISSUER"]);
@@ -734,6 +747,264 @@ export function stageRtcHelperApp({ appRoot = DEFAULT_APP_ROOT, repoRoot = DEFAU
 	};
 }
 
+const PIKA_NODE_PRUNE_DIR_NAMES = new Set(["tests", "test", "__tests__", ".vitest", "coverage", ".vite", ".vite-temp"]);
+
+function removeMatchingEntries(dirPath, predicate) {
+	if (!existsSync(dirPath)) return;
+	for (const entry of readdirSync(dirPath)) {
+		const full = join(dirPath, entry);
+		let st;
+		try {
+			st = lstatSync(full);
+		} catch {
+			continue;
+		}
+		if (predicate(entry, full, st)) {
+			rmSync(full, { recursive: true, force: true });
+			continue;
+		}
+		if (st.isDirectory() && !st.isSymbolicLink()) {
+			removeMatchingEntries(full, predicate);
+		}
+	}
+}
+
+/**
+ * Prunes non-target-arch native binaries, test directories, source maps, and broken/unneeded symlinks
+ * from a staged `pika-node` runtime so Apple Developer ID signing and notarization only encounter
+ * valid macOS Mach-O binaries for the target architecture.
+ */
+export function pruneStagedPikaNode(stageDir, arch = process.arch) {
+	const allowedDarwinArches =
+		arch === "universal" ? new Set(["darwin-arm64", "darwin-x64"]) : new Set([`darwin-${arch || process.arch}`]);
+
+	const nodeModulesDir = join(stageDir, "node_modules");
+
+	// Drop `.bin` symlink shims (unused by `pika-node` at runtime and noisy for app-bundle signing).
+	rmSync(join(nodeModulesDir, ".bin"), { recursive: true, force: true });
+
+	// Prune non-target `node-pty` prebuilds, Windows ConPTY binaries, and ensure `spawn-helper` is `0755` before signing.
+	rmSync(join(nodeModulesDir, "node-pty", "third_party", "conpty"), { recursive: true, force: true });
+	rmSync(join(nodeModulesDir, "@earendil-works", "pi-coding-agent", "examples"), { recursive: true, force: true });
+	const ptyPrebuildsDir = join(nodeModulesDir, "node-pty", "prebuilds");
+	if (existsSync(ptyPrebuildsDir)) {
+		for (const entry of readdirSync(ptyPrebuildsDir)) {
+			const entryPath = join(ptyPrebuildsDir, entry);
+			if (!allowedDarwinArches.has(entry)) {
+				rmSync(entryPath, { recursive: true, force: true });
+				continue;
+			}
+			const helperPath = join(entryPath, "spawn-helper");
+			if (existsSync(helperPath)) {
+				chmodSync(helperPath, 0o755);
+			}
+		}
+	}
+
+	// Prune non-target `@earendil-works/pi-tui` native prebuilds.
+	const piTuiNativeDir = join(nodeModulesDir, "@earendil-works", "pi-tui", "native");
+	if (existsSync(piTuiNativeDir)) {
+		for (const osEntry of readdirSync(piTuiNativeDir)) {
+			if (osEntry !== "darwin") {
+				rmSync(join(piTuiNativeDir, osEntry), { recursive: true, force: true });
+			}
+		}
+		const darwinPrebuilds = join(piTuiNativeDir, "darwin", "prebuilds");
+		if (existsSync(darwinPrebuilds)) {
+			for (const entry of readdirSync(darwinPrebuilds)) {
+				if (!allowedDarwinArches.has(entry)) {
+					rmSync(join(darwinPrebuilds, entry), { recursive: true, force: true });
+				}
+			}
+		}
+	}
+
+	// Prune non-target `agent-desktop` binaries (Linux ELF, Windows PE, non-target Darwin arch).
+	const agentDesktopBinDir = join(nodeModulesDir, "agent-desktop", "bin");
+	if (existsSync(agentDesktopBinDir)) {
+		for (const entry of readdirSync(agentDesktopBinDir)) {
+			if (
+				entry.includes("-linux-") ||
+				entry.includes("-win32-") ||
+				entry.endsWith(".exe") ||
+				entry.endsWith(".exe.sha256")
+			) {
+				rmSync(join(agentDesktopBinDir, entry), { recursive: true, force: true });
+				continue;
+			}
+			const darwinMatch = /-(darwin-(?:arm64|x64))(?:\.sha256)?$/.exec(entry);
+			if (darwinMatch?.[1] && !allowedDarwinArches.has(darwinMatch[1])) {
+				rmSync(join(agentDesktopBinDir, entry), { recursive: true, force: true });
+			}
+		}
+	}
+
+	// Remove test trees, maps, and stray metadata from staged packages and node_modules.
+	removeMatchingEntries(stageDir, (entry, _full, st) => {
+		if (entry === ".DS_Store" || entry === ".node-path" || entry === ".node-path.tmp") return true;
+		if (st.isDirectory() && PIKA_NODE_PRUNE_DIR_NAMES.has(entry)) return true;
+		if (st.isFile() && (entry.endsWith(".map") || entry.endsWith(".test.ts") || entry.endsWith(".test.mjs"))) return true;
+		return false;
+	});
+
+	// Eliminate any leftover symlinks inside `node_modules` so extraResources copy & codesign stay 100% file-clean.
+	removeMatchingEntries(nodeModulesDir, (_entry, _full, st) => st.isSymbolicLink());
+}
+
+/**
+ * Stages a self-contained, symlink-free `pika-node` runtime under `apps/desktop/build/pika-node/`
+ * for `electron-builder.mac.yml` `extraResources` (`Contents/Resources/pika-node`).
+ *
+ * Workspace packages (`@pika/protocol`, `@pika/agent-modules`, `@pika/node`) are placed under
+ * `packages/` (outside `node_modules/`) and re-exported through thin `.mjs` shims in
+ * `node_modules/@pika/*` so Node 22.19+ native TypeScript stripping works without symlinks.
+ */
+export function stagePikaNodeRuntime({
+	appRoot = DEFAULT_APP_ROOT,
+	repoRoot = DEFAULT_REPO_ROOT,
+	arch = process.arch,
+	env = process.env,
+} = {}) {
+	const stageDir = resolve(appRoot, PIKA_NODE_STAGE_REL_DIR);
+	const sourceNodePkg = resolve(repoRoot, "packages", "pika-node", "package.json");
+	if (isTruthyFlag(env.PIKA_SKIP_STAGE_PIKA_NODE) || !existsSync(sourceNodePkg)) {
+		return {
+			staged: false,
+			stageDir,
+			cliPath: join(stageDir, "packages", "pika-node", "src", "cli.ts"),
+			cleanup: () => {},
+		};
+	}
+
+	rmSync(stageDir, { recursive: true, force: true });
+	mkdirSync(stageDir, { recursive: true });
+
+	const cleanup = () => {
+		try {
+			rmSync(stageDir, { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup of staged pika-node runtime.
+		}
+	};
+
+	const deployTmp = mkdtempSync(join(tmpdir(), "pika-node-stage-"));
+	try {
+		const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+		execFileSync(
+			pnpmBin,
+			["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", "--offline", deployTmp],
+			{
+				cwd: repoRoot,
+				env,
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+
+		const packagesDir = join(stageDir, "packages");
+		const stagedNodePkgDir = join(packagesDir, "pika-node");
+		const stagedProtocolDir = join(packagesDir, "protocol");
+		const stagedAgentModulesDir = join(packagesDir, "agent-modules");
+		mkdirSync(stagedNodePkgDir, { recursive: true });
+
+		// Copy hoisted production dependencies into `build/pika-node/node_modules`.
+		const deployNodeModules = join(deployTmp, "node_modules");
+		const targetNodeModules = join(stageDir, "node_modules");
+		cpSync(deployNodeModules, targetNodeModules, { recursive: true });
+
+		// Move `@pika/protocol` and `@pika/agent-modules` outside `node_modules/` so Node's built-in
+		// TypeScript type-stripping accepts their `.ts` sources, and replace them with `.mjs` shims.
+		const deployedProtocol = join(targetNodeModules, "@pika", "protocol");
+		const deployedAgentModules = join(targetNodeModules, "@pika", "agent-modules");
+		if (existsSync(deployedProtocol)) {
+			renameSync(deployedProtocol, stagedProtocolDir);
+		} else {
+			cpSync(resolve(repoRoot, "packages", "protocol"), stagedProtocolDir, { recursive: true });
+		}
+		if (existsSync(deployedAgentModules)) {
+			renameSync(deployedAgentModules, stagedAgentModulesDir);
+		} else {
+			cpSync(resolve(repoRoot, "packages", "agent-modules"), stagedAgentModulesDir, { recursive: true });
+		}
+
+		// Copy `@pika/node` package files into `build/pika-node/packages/pika-node/`.
+		for (const item of ["package.json", "bin", "src", "scripts"]) {
+			const srcItem = join(deployTmp, item);
+			if (existsSync(srcItem)) {
+				cpSync(srcItem, join(stagedNodePkgDir, item), { recursive: true });
+			}
+		}
+		const launcherBin = join(stagedNodePkgDir, "bin", "pika-node");
+		if (existsSync(launcherBin)) {
+			chmodSync(launcherBin, 0o755);
+		}
+
+		// Write thin `.mjs` re-export shims under `node_modules/@pika/*` (zero symlinks!).
+		const protocolShimDir = join(targetNodeModules, "@pika", "protocol");
+		mkdirSync(protocolShimDir, { recursive: true });
+		writeFileSync(
+			join(protocolShimDir, "package.json"),
+			`${JSON.stringify(
+				{
+					name: "@pika/protocol",
+					version: "0.1.0",
+					private: true,
+					type: "module",
+					exports: {
+						".": "./index.mjs",
+						"./protocol": "./protocol.mjs",
+						"./crypto": "./crypto.mjs",
+					},
+				},
+				null,
+				2,
+			)}\n`,
+			"utf8",
+		);
+		writeFileSync(join(protocolShimDir, "index.mjs"), 'export * from "../../../packages/protocol/src/index.ts";\n', "utf8");
+		writeFileSync(join(protocolShimDir, "protocol.mjs"), 'export * from "../../../packages/protocol/src/protocol.ts";\n', "utf8");
+		writeFileSync(join(protocolShimDir, "crypto.mjs"), 'export * from "../../../packages/protocol/src/crypto.ts";\n', "utf8");
+
+		const agentModulesShimDir = join(targetNodeModules, "@pika", "agent-modules");
+		mkdirSync(agentModulesShimDir, { recursive: true });
+		writeFileSync(
+			join(agentModulesShimDir, "package.json"),
+			`${JSON.stringify(
+				{
+					name: "@pika/agent-modules",
+					version: "0.1.0",
+					private: true,
+					type: "module",
+					exports: {
+						"./manifest": "./manifest.mjs",
+					},
+				},
+				null,
+				2,
+			)}\n`,
+			"utf8",
+		);
+		writeFileSync(
+			join(agentModulesShimDir, "manifest.mjs"),
+			'export * from "../../../packages/agent-modules/manifest.ts";\n',
+			"utf8",
+		);
+
+		pruneStagedPikaNode(stageDir, arch);
+
+		return {
+			staged: true,
+			stageDir,
+			cliPath: join(stagedNodePkgDir, "src", "cli.ts"),
+			cleanup,
+		};
+	} catch (error) {
+		cleanup();
+		throw error;
+	} finally {
+		rmSync(deployTmp, { recursive: true, force: true });
+	}
+}
+
 function resolveElectronBuilderBin(appRoot) {
 	const localBin = resolve(appRoot, "node_modules", ".bin", "electron-builder");
 	return existsSync(localBin) ? localBin : "electron-builder";
@@ -793,6 +1064,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 		console.log(`[build-mac] staged ${RTC_HELPER_BUNDLE_NAME} (${RTC_HELPER_BUNDLE_ID}) from ${stagedRtcHelper.source.path}`);
 	}
 
+	const stagedPikaNode = stagePikaNodeRuntime({ appRoot, repoRoot, arch: plan.arch ?? process.arch, env });
+	if (stagedPikaNode.staged) {
+		console.log(`[build-mac] staged bundled pika-node runtime at ${stagedPikaNode.stageDir}`);
+	}
+
 	const builderBin = options.builderBin ?? resolveElectronBuilderBin(appRoot);
 	try {
 		return await withPreparedBuildEnv(
@@ -806,12 +1082,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 					onCleanup: () => {
 						cleanup?.();
 						stagedRtcHelper.cleanup();
+						stagedPikaNode.cleanup();
 					},
 				}),
 			{ tempBaseDir: options.tempBaseDir },
 		);
 	} finally {
 		stagedRtcHelper.cleanup();
+		stagedPikaNode.cleanup();
 	}
 }
 

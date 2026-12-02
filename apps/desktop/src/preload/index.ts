@@ -62,6 +62,12 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 				IPC_CHANNELS.localNodeBootstrapAdminKey,
 				typeof label === "string" ? sanitizeClientLabel(label) : undefined,
 			),
+		"localNode.trustClientKey": (publicKey: unknown, label?: unknown) =>
+			ipcRenderer.invoke(
+				IPC_CHANNELS.localNodeTrustClientKey,
+				typeof publicKey === "string" ? publicKey : "",
+				typeof label === "string" ? sanitizeClientLabel(label) : undefined,
+			),
 		"localNode.getRtcHelperStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetRtcHelperStatus),
 		"localNode.installRtcHelper": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeInstallRtcHelper),
 	};
@@ -390,6 +396,8 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
         options && typeof options === "object" ? { confirmed: options.confirmed === true } : { confirmed: false }
       ),
     bootstrapAdminKey: (label) => invoke("localNode.bootstrapAdminKey", typeof label === "string" ? label : undefined),
+    trustClientKey: (publicKey, label) =>
+      invoke("localNode.trustClientKey", typeof publicKey === "string" ? publicKey : "", typeof label === "string" ? label : undefined),
     getRtcHelperStatus: () => invoke("localNode.getRtcHelperStatus"),
     installRtcHelper: () => invoke("localNode.installRtcHelper")
   });

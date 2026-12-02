@@ -21,10 +21,14 @@ import {
 	buildLocalJoinSigningPayload,
 	buildLocalServiceSpec,
 	checkLinuxLinger,
+	isSupportedNodeVersion,
 	LAUNCHD_LABEL,
 	LocalNodeController,
+	parseLaunchctlServicePid,
 	readLocalClientsFile,
 	resolveLocalNodePaths,
+	resolveLocalNodeRuntime,
+	resolveNodeExecutable,
 	SYSTEMD_UNIT_NAME,
 	type StoredP256Identity,
 	WINDOWS_TASK_NAME,
@@ -709,8 +713,219 @@ describe("RFC-005 Phase 3 — Local desktop policy confirmation & macOS PikaRtcH
 		};
 		expect(bootstrap.ok).toBe(true);
 		expect(bootstrap.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+		expect(handlers.has(IPC_CHANNELS.localNodeTrustClientKey)).toBe(true);
 
 		pairing.cancel();
 		wsBridge.closeAll(1000, "cleanup");
+	});
+});
+
+describe("Automatic local pika-node runtime resolution, launchd supervision, and renderer trust IPC", () => {
+	it("parses launchctl list PID accurately (crashed service without PID is not running) and checks Node >= 22.19", () => {
+		expect(isSupportedNodeVersion("v22.18.9")).toBe(false);
+		expect(isSupportedNodeVersion("v22.19.0")).toBe(true);
+		expect(isSupportedNodeVersion("v26.13.1\n")).toBe(true);
+		expect(isSupportedNodeVersion("not-a-version")).toBe(false);
+
+		expect(
+			parseLaunchctlServicePid(`{
+	"Label" = "com.pika.node";
+	"LastExitStatus" = 32512;
+};`),
+		).toBeUndefined();
+		expect(
+			parseLaunchctlServicePid(`{
+	"Label" = "com.pika.node";
+	"PID" = 42424;
+};`),
+		).toBe(42424);
+	});
+
+	it("resolves bundled Contents/Resources/pika-node + Node >= 22.19, skips Electron binary & old Node, and includes PATH/HOME in LaunchAgent plist", () => {
+		const fakeHome = makeTempDir("pika-resolve-home-");
+		const resourcesDir = makeTempDir("pika-resolve-res-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		const bundledCli = join(resourcesDir, "pika-node", "packages", "pika-node", "src", "cli.ts");
+		mkdirSync(join(resourcesDir, "pika-node", "packages", "pika-node", "src"), { recursive: true });
+		writeFileSync(bundledCli, "// cli\n");
+
+		const nodeResolved = resolveNodeExecutable({
+			env: { PATH: "/Applications/pika.app/Contents/MacOS:/usr/local/bin:/opt/homebrew/bin" },
+			homeDir: fakeHome,
+			platform: "darwin",
+			isExecutable: (p) =>
+				p === "/Applications/pika.app/Contents/MacOS/node" || p === "/usr/local/bin/node" || p === "/opt/homebrew/bin/node",
+			execFn: (cmd, args) => {
+				if (cmd === "/usr/local/bin/node" && args[0] === "-v") return "v20.11.0\n";
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v22.19.0\n";
+				return undefined;
+			},
+		});
+		expect(nodeResolved).toEqual({ nodePath: "/opt/homebrew/bin/node" });
+
+		const runtime = resolveLocalNodeRuntime({
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: { PATH: "/usr/bin:/bin" },
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			execFn: (cmd, args) => (cmd === "/opt/homebrew/bin/node" && args[0] === "-v" ? "v26.13.1\n" : undefined),
+		});
+		expect(runtime).toEqual({
+			binPath: bundledCli,
+			nodePath: "/opt/homebrew/bin/node",
+			runnable: true,
+			source: "bundled",
+		});
+
+		const spec = buildLocalServiceSpec({
+			paths: resolveLocalNodePaths(nodeHome),
+			binPath: runtime.binPath,
+			nodePath: runtime.nodePath,
+			homeDir: fakeHome,
+			platform: "darwin",
+			env: {},
+		});
+		expect(spec.content).toContain("<string>/opt/homebrew/bin/node</string>");
+		expect(spec.content).toContain(`<string>${bundledCli}</string>`);
+		expect(spec.content).toContain("<key>HOME</key>");
+		expect(spec.content).toContain(`<string>${fakeHome}</string>`);
+		expect(spec.content).toContain("<key>PATH</key>");
+		expect(spec.content).toContain("/opt/homebrew/bin");
+	});
+
+	it("auto-starts local pika-node after join and on app startup when registered, reloads stale plists, and skips restarting a healthy daemon", async () => {
+		const fakeHome = makeTempDir("pika-autostart-home-");
+		const userDataDir = makeTempDir("pika-autostart-ud-");
+		const resourcesDir = makeTempDir("pika-autostart-res-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		const bundledCli = join(resourcesDir, "pika-node", "packages", "pika-node", "src", "cli.ts");
+		mkdirSync(join(resourcesDir, "pika-node", "packages", "pika-node", "src"), { recursive: true });
+		writeFileSync(bundledCli, "// cli\n");
+
+		let runningPid: number | undefined;
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+
+		const localNode = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: {},
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			isPidAlive: (pid) => pid === runningPid,
+			execFn: (cmd, args) => {
+				calls.push({ cmd, args });
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v26.13.1\n";
+				if (cmd === "launchctl" && args[0] === "list") {
+					return runningPid ? `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = ${runningPid};\n};\n` : `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"LastExitStatus" = 32512;\n};\n`;
+				}
+				if (cmd === "launchctl" && args[0] === "load") {
+					runningPid = 55123;
+					return "";
+				}
+				return "";
+			},
+		});
+
+		// Seed registered config.json + stale plist pointing to old bare "pika-node"
+		mkdirSync(nodeHome, { recursive: true, mode: 0o700 });
+		writeFileSync(
+			join(nodeHome, "config.json"),
+			`${JSON.stringify({ version: 1, server: { url: "https://pika.example", credential: `pkn_${"a".repeat(43)}` } }, null, 2)}\n`,
+			{ mode: 0o600 },
+		);
+		const plistPath = join(fakeHome, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+		mkdirSync(join(fakeHome, "Library", "LaunchAgents"), { recursive: true });
+		writeFileSync(plistPath, "<plist>stale-bare-pika-node</plist>\n", { mode: 0o644 });
+
+		// Crashed service (LastExitStatus without PID) MUST report running: false
+		expect(localNode.getStatus().running).toBe(false);
+
+		// ensureRunning rewrites stale plist and loads/starts LaunchAgent
+		const first = await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(first.ok).toBe(true);
+		expect(first.status.running).toBe(true);
+		expect(first.status.pid).toBe(55123);
+		expect(readFileSync(plistPath, "utf8")).toContain(bundledCli);
+		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "load")).toBe(true);
+
+		// Calling ensureRunning again while healthy with matching plist MUST NOT reload/restart
+		calls.length = 0;
+		const second = await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(second.ok).toBe(true);
+		expect(calls.some((c) => c.cmd === "launchctl" && (c.args[0] === "unload" || c.args[0] === "load"))).toBe(false);
+	});
+
+	it("authorizes renderer's WebCrypto P-256 public key as local admin and returns local disk node identity without hub trust", async () => {
+		const fakeHome = makeTempDir("pika-trust-home-");
+		const userDataDir = makeTempDir("pika-trust-ud-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		const paths = resolveLocalNodePaths(nodeHome);
+
+		const localNode = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			platform: "darwin",
+			env: {},
+			execFn: () => "",
+		});
+
+		// Create local node identity + registered config on disk
+		mkdirSync(nodeHome, { recursive: true, mode: 0o700 });
+		const nodePair = await globalThis.crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+			"sign",
+			"verify",
+		]);
+		const nodeSpki = new Uint8Array(await globalThis.crypto.subtle.exportKey("spki", nodePair.publicKey));
+		const nodePublicKey = Buffer.from(nodeSpki).toString("base64url");
+		const nodeFingerprint = createHash("sha256").update(nodeSpki).digest("hex");
+		writeFileSync(
+			paths.identity,
+			`${JSON.stringify({ version: 1, publicKey: nodePublicKey, privateKey: await globalThis.crypto.subtle.exportKey("jwk", nodePair.privateKey) })}\n`,
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			paths.config,
+			`${JSON.stringify({ version: 1, server: { url: "https://pika.example", credential: `pkn_${"k".repeat(43)}` } })}\n`,
+			{ mode: 0o600 },
+		);
+
+		// Reject malformed SPKI
+		const bad = await localNode.trustLocalClientKey("not-a-valid-spki");
+		expect(bad.ok).toBe(false);
+
+		// Authorize renderer WebCrypto public key
+		const rendererPair = await globalThis.crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+			"sign",
+			"verify",
+		]);
+		const rendererSpki = new Uint8Array(await globalThis.crypto.subtle.exportKey("spki", rendererPair.publicKey));
+		const rendererPubB64 = Buffer.from(rendererSpki).toString("base64url");
+		const expectedClientFp = createHash("sha256").update(rendererSpki).digest("hex");
+
+		const trust = await localNode.trustLocalClientKey(rendererPubB64, "pika Desktop");
+		expect(trust).toMatchObject({
+			ok: true,
+			serverUrl: "https://pika.example",
+			nodePublicKey,
+			nodeFingerprint,
+			clientFingerprint: expectedClientFp,
+			role: "admin",
+		});
+
+		const clients = readLocalClientsFile(paths.clients);
+		expect(clients.clients).toContainEqual(
+			expect.objectContaining({
+				fingerprint: expectedClientFp,
+				publicKey: rendererPubB64,
+				role: "admin",
+			}),
+		);
 	});
 });

@@ -5,9 +5,20 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+	accessSync,
+	chmodSync,
+	constants as fsConstants,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	type DesktopPolicy,
 	type DesktopPolicyResult,
@@ -16,6 +27,7 @@ import {
 	isValidDesktopPolicy,
 	type LocalNodeActionResult,
 	type LocalNodeAdminBootstrapResult,
+	type LocalNodeClientTrustResult,
 	type LocalNodeLingerInfo,
 	type LocalNodeServicePlatform,
 	type LocalNodeServiceSpec,
@@ -123,16 +135,389 @@ export interface LocalNodeControllerOptions {
 	homeDir?: string;
 	binPath?: string;
 	nodePath?: string;
+	resourcesPath?: string;
+	isPackaged?: boolean;
+	devRepoRoot?: string;
 	platform?: NodeJS.Platform;
 	env?: NodeJS.ProcessEnv;
 	user?: string;
 	execFn?: ServiceExecFn;
 	fetchFn?: typeof fetch;
 	isPidAlive?: (pid: number) => boolean;
+	pathExists?: (filePath: string) => boolean;
+	isExecutable?: (filePath: string) => boolean;
 	rtcHelperInstallDir?: string;
 	rtcHelperResourcesPath?: string;
 	rtcHelperSourceAppPath?: string;
 	rtcHelperSourceBinaryPath?: string;
+}
+
+export interface ResolvedLocalNodeRuntime {
+	binPath: string;
+	nodePath?: string;
+	runnable: boolean;
+	source: "explicit" | "env" | "runtime-link" | "bundled" | "workspace" | "path" | "fallback";
+	error?: string;
+}
+
+const MIN_NODE_MAJOR = 22;
+const MIN_NODE_MINOR = 19;
+const POSIX_STANDARD_BINS = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+export function parseNodeSemver(raw: string): [number, number, number] | null {
+	const match = /v?(\d+)\.(\d+)\.(\d+)/.exec(raw.trim());
+	if (!match) return null;
+	return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function isSupportedNodeVersion(raw: string): boolean {
+	const parsed = parseNodeSemver(raw);
+	if (!parsed) return false;
+	const [major, minor] = parsed;
+	return major > MIN_NODE_MAJOR || (major === MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR);
+}
+
+function isElectronBinaryPath(candidate: string): boolean {
+	const normalized = candidate.replace(/\\/g, "/");
+	if (normalized.includes(".app/Contents/MacOS/")) return true;
+	const base = basename(normalized).toLowerCase();
+	return base === "electron" || base === "electron.exe" || base === "pika" || base === "pika.exe";
+}
+
+function defaultIsExecutable(filePath: string): boolean {
+	try {
+		if (!statSync(filePath).isFile()) return false;
+		if (process.platform !== "win32") {
+			accessSync(filePath, fsConstants.X_OK);
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function compareSemverDesc(a: [number, number, number], b: [number, number, number]): number {
+	return b[0] - a[0] || b[1] - a[1] || b[2] - a[2];
+}
+
+export function buildServicePathEnv(options: {
+	homeDir: string;
+	nodePath?: string;
+	envPath?: string;
+	platform?: NodeJS.Platform;
+}): string {
+	const platform = options.platform ?? process.platform;
+	const sep = platform === "win32" ? ";" : ":";
+	const parts: string[] = [];
+	if (options.nodePath) {
+		parts.push(dirname(options.nodePath));
+	}
+	if (platform !== "win32") {
+		parts.push(join(options.homeDir, ".local", "bin"));
+		parts.push(...POSIX_STANDARD_BINS);
+	}
+	if (options.envPath) {
+		parts.push(...options.envPath.split(sep).filter(Boolean));
+	}
+	const deduped: string[] = [];
+	const seen = new Set<string>();
+	for (const part of parts) {
+		const trimmed = part.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		deduped.push(trimmed);
+	}
+	return deduped.join(sep);
+}
+
+/**
+ * Discovers a real Node.js (`>= 22.19.0`) binary suitable for `launchd`/`systemd` supervision.
+ * Never returns an Electron binary because `FuseV1Options.RunAsNode` is disabled.
+ */
+export function resolveNodeExecutable(options: {
+	explicitNodePath?: string;
+	env?: NodeJS.ProcessEnv;
+	homeDir?: string;
+	pikaNodeRootDir?: string;
+	platform?: NodeJS.Platform;
+	execFn?: ServiceExecFn;
+	pathExists?: (filePath: string) => boolean;
+	isExecutable?: (filePath: string) => boolean;
+}): { nodePath?: string; error?: string } {
+	if (options.explicitNodePath?.trim()) {
+		return { nodePath: options.explicitNodePath.trim() };
+	}
+
+	const env = options.env ?? process.env;
+	const homeDir = options.homeDir ?? homedir();
+	const platform = options.platform ?? process.platform;
+	const execFn = options.execFn ?? defaultExec;
+	const fileExists = options.pathExists ?? existsSync;
+	const canExec = options.isExecutable ?? defaultIsExecutable;
+	const exeName = platform === "win32" ? "node.exe" : "node";
+
+	const candidates: string[] = [];
+	const seen = new Set<string>();
+	const pushCandidate = (candidate: string | undefined) => {
+		const trimmed = candidate?.trim();
+		if (!trimmed || seen.has(trimmed)) return;
+		if (isElectronBinaryPath(trimmed)) return;
+		seen.add(trimmed);
+		candidates.push(trimmed);
+	};
+
+	pushCandidate(env.PIKA_NODE_NODE);
+
+	if (options.pikaNodeRootDir) {
+		const dotNodePath = join(options.pikaNodeRootDir, ".node-path");
+		if (fileExists(dotNodePath)) {
+			try {
+				pushCandidate(readFileSync(dotNodePath, "utf8").trim());
+			} catch {
+				// Ignore unreadable .node-path.
+			}
+		}
+	}
+
+	if (env.PATH) {
+		for (const dir of env.PATH.split(platform === "win32" ? ";" : delimiter)) {
+			if (dir.trim()) pushCandidate(join(dir.trim(), exeName));
+		}
+	}
+
+	if (platform !== "win32") {
+		for (const dir of POSIX_STANDARD_BINS) {
+			pushCandidate(join(dir, exeName));
+		}
+		pushCandidate(join(homeDir, ".volta", "bin", exeName));
+		pushCandidate(join(homeDir, ".fnm", "current", "bin", exeName));
+		pushCandidate(join(homeDir, ".local", "share", "mise", "shims", exeName));
+		pushCandidate(join(homeDir, ".asdf", "shims", exeName));
+
+		const nvmDir = join(homeDir, ".nvm", "versions", "node");
+		if (fileExists(nvmDir)) {
+			try {
+				const versions = readdirSync(nvmDir)
+					.map((entry) => ({ entry, semver: parseNodeSemver(entry) }))
+					.filter((item): item is { entry: string; semver: [number, number, number] } => item.semver !== null)
+					.sort((a, b) => compareSemverDesc(a.semver, b.semver));
+				for (const item of versions) {
+					pushCandidate(join(nvmDir, item.entry, "bin", exeName));
+				}
+			} catch {
+				// Ignore unreadable nvm directory.
+			}
+		}
+	}
+
+	let foundTooOld: { path: string; version: string } | undefined;
+
+	const checkCandidate = (candidate: string): string | undefined => {
+		if (!canExec(candidate)) return undefined;
+		const versionOut = execFn(candidate, ["-v"]);
+		if (!versionOut) return undefined;
+		if (isSupportedNodeVersion(versionOut)) return candidate;
+		if (!foundTooOld) {
+			foundTooOld = { path: candidate, version: versionOut.trim() };
+		}
+		return undefined;
+	};
+
+	for (const candidate of candidates) {
+		const ok = checkCandidate(candidate);
+		if (ok) return { nodePath: ok };
+	}
+
+	// Final fallback on POSIX: ask the user's login shell where `node` lives (handles custom PATH setups).
+	if (platform !== "win32") {
+		const shellPath = env.SHELL?.trim() || (platform === "darwin" ? "/bin/zsh" : "/bin/sh");
+		const loginNode = execFn(shellPath, ["-lc", "command -v node"])?.trim().split(/\r?\n/).at(-1)?.trim();
+		if (loginNode && isAbsolute(loginNode) && !seen.has(loginNode) && !isElectronBinaryPath(loginNode)) {
+			const ok = checkCandidate(loginNode);
+			if (ok) return { nodePath: ok };
+		}
+	}
+
+	if (foundTooOld) {
+		return {
+			error: `Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} is required to run local pika-node (found ${foundTooOld.version} at ${foundTooOld.path}).`,
+		};
+	}
+	return {
+		error: `Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} was not found on this machine. Install Node.js (for example via Homebrew: brew install node) so local pika-node can start.`,
+	};
+}
+
+function resolvePikaNodeEntryFromDir(rootDir: string, fileExists: (p: string) => boolean): { entry: string; packageDir: string; needsNode: boolean } | null {
+	const nestedCli = join(rootDir, "packages", "pika-node", "src", "cli.ts");
+	if (fileExists(nestedCli)) {
+		return { entry: nestedCli, packageDir: join(rootDir, "packages", "pika-node"), needsNode: true };
+	}
+	const flatCli = join(rootDir, "src", "cli.ts");
+	if (fileExists(flatCli)) {
+		return { entry: flatCli, packageDir: rootDir, needsNode: true };
+	}
+	const nestedBin = join(rootDir, "packages", "pika-node", "bin", "pika-node");
+	if (fileExists(nestedBin)) {
+		return { entry: nestedBin, packageDir: join(rootDir, "packages", "pika-node"), needsNode: false };
+	}
+	const flatBin = join(rootDir, "bin", "pika-node");
+	if (fileExists(flatBin)) {
+		return { entry: flatBin, packageDir: rootDir, needsNode: false };
+	}
+	return null;
+}
+
+export function resolveLocalNodeRuntime(options: {
+	explicitBinPath?: string;
+	explicitNodePath?: string;
+	nodeHome: string;
+	homeDir: string;
+	resourcesPath?: string;
+	isPackaged?: boolean;
+	devRepoRoot?: string;
+	env?: NodeJS.ProcessEnv;
+	platform?: NodeJS.Platform;
+	execFn?: ServiceExecFn;
+	pathExists?: (filePath: string) => boolean;
+	isExecutable?: (filePath: string) => boolean;
+}): ResolvedLocalNodeRuntime {
+	if (options.explicitBinPath?.trim()) {
+		return {
+			binPath: options.explicitBinPath.trim(),
+			...(options.explicitNodePath?.trim() ? { nodePath: options.explicitNodePath.trim() } : {}),
+			runnable: true,
+			source: "explicit",
+		};
+	}
+
+	const env = options.env ?? process.env;
+	const platform = options.platform ?? process.platform;
+	const fileExists = options.pathExists ?? existsSync;
+	const canExec = options.isExecutable ?? defaultIsExecutable;
+	const execFn = options.execFn ?? defaultExec;
+
+	const finalizeEntry = (
+		entry: string,
+		packageDir: string | undefined,
+		needsNode: boolean,
+		source: ResolvedLocalNodeRuntime["source"],
+	): ResolvedLocalNodeRuntime => {
+		// If a launcher script `.../bin/pika-node` has a sibling `../src/cli.ts`, prefer invoking Node + `src/cli.ts`
+		// directly so `launchd` does not rely on `/bin/sh` or `PATH` to locate `node`.
+		let targetEntry = entry;
+		let targetNeedsNode = needsNode;
+		let targetPackageDir = packageDir;
+		if (!needsNode && basename(entry) === "pika-node") {
+			const siblingCli = resolve(dirname(entry), "..", "src", "cli.ts");
+			if (fileExists(siblingCli)) {
+				targetEntry = siblingCli;
+				targetNeedsNode = true;
+				targetPackageDir = resolve(dirname(entry), "..");
+			}
+		}
+
+		if (targetNeedsNode) {
+			const resolvedNode = resolveNodeExecutable({
+				explicitNodePath: options.explicitNodePath,
+				env,
+				homeDir: options.homeDir,
+				pikaNodeRootDir: targetPackageDir,
+				platform,
+				execFn,
+				pathExists: fileExists,
+				isExecutable: canExec,
+			});
+			if (!resolvedNode.nodePath) {
+				return {
+					binPath: targetEntry,
+					runnable: false,
+					source,
+					error: resolvedNode.error ?? "Node.js >= 22.19 is required to run local pika-node.",
+				};
+			}
+			return {
+				binPath: targetEntry,
+				nodePath: resolvedNode.nodePath,
+				runnable: true,
+				source,
+			};
+		}
+
+		return {
+			binPath: targetEntry,
+			...(options.explicitNodePath?.trim() ? { nodePath: options.explicitNodePath.trim() } : {}),
+			runnable: true,
+			source,
+		};
+	};
+
+	// 1. Explicit env override (`PIKA_NODE_BIN`).
+	const envBin = env.PIKA_NODE_BIN?.trim();
+	if (envBin && fileExists(envBin)) {
+		const isScript = /\.(ts|mjs|cjs|js)$/i.test(envBin);
+		return finalizeEntry(envBin, isScript ? resolve(dirname(envBin), "..") : undefined, isScript, "env");
+	}
+
+	// 2. Upgraded runtime symlink (`$PIKA_NODE_HOME/runtime/current`).
+	const runtimeLink = join(options.nodeHome, "runtime", "current");
+	const fromRuntimeLink = resolvePikaNodeEntryFromDir(runtimeLink, fileExists);
+	if (fromRuntimeLink) {
+		return finalizeEntry(fromRuntimeLink.entry, fromRuntimeLink.packageDir, fromRuntimeLink.needsNode, "runtime-link");
+	}
+
+	// 3. Bundled runtime inside packaged Electron app (`Contents/Resources/pika-node`).
+	if (options.resourcesPath) {
+		const bundledDir = join(options.resourcesPath, "pika-node");
+		const fromBundled = resolvePikaNodeEntryFromDir(bundledDir, fileExists);
+		if (fromBundled) {
+			return finalizeEntry(fromBundled.entry, fromBundled.packageDir, fromBundled.needsNode, "bundled");
+		}
+	}
+
+	// 4. Monorepo dev fallback when unpackaged.
+	if (!options.isPackaged && options.devRepoRoot) {
+		const workspaceDir = join(options.devRepoRoot, "packages", "pika-node");
+		const fromWorkspace = resolvePikaNodeEntryFromDir(workspaceDir, fileExists);
+		if (fromWorkspace) {
+			return finalizeEntry(fromWorkspace.entry, fromWorkspace.packageDir, fromWorkspace.needsNode, "workspace");
+		}
+	}
+
+	// 5. Installed `pika-node` on PATH or standard user/Homebrew bin directories.
+	const exeName = platform === "win32" ? "pika-node.exe" : "pika-node";
+	const searchDirs = [
+		...(env.PATH ? env.PATH.split(platform === "win32" ? ";" : delimiter).filter(Boolean) : []),
+		...(platform !== "win32" ? [join(options.homeDir, ".local", "bin"), ...POSIX_STANDARD_BINS] : []),
+	];
+	const seenDirs = new Set<string>();
+	for (const dir of searchDirs) {
+		const trimmed = dir.trim();
+		if (!trimmed || seenDirs.has(trimmed)) continue;
+		seenDirs.add(trimmed);
+		const candidate = join(trimmed, exeName);
+		if (canExec(candidate)) {
+			return finalizeEntry(candidate, undefined, false, "path");
+		}
+	}
+
+	return {
+		binPath: "pika-node",
+		...(options.explicitNodePath?.trim() ? { nodePath: options.explicitNodePath.trim() } : {}),
+		runnable: false,
+		source: "fallback",
+		error: "Local pika-node runtime was not found. Reinstall pika.app or install pika-node in PATH.",
+	};
+}
+
+export function parseLaunchctlServicePid(output: string | undefined): number | undefined {
+	if (typeof output !== "string" || output.trim().length === 0) return undefined;
+	const dictMatch = /"PID"\s*=\s*([1-9]\d*)\s*;/.exec(output);
+	if (dictMatch?.[1]) {
+		const pid = Number.parseInt(dictMatch[1], 10);
+		return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+	}
+	return undefined;
 }
 
 const defaultExec: ServiceExecFn = (cmd, args) => {
@@ -285,9 +670,32 @@ export function checkLinuxLinger(user?: string, execFn?: ServiceExecFn): LocalNo
 /**
  * Renders the macOS LaunchAgent plist (`com.pika.node`) aligned with `packages/pika-node/src/service.ts`.
  */
-export function renderLaunchdPlist(options: { paths: LocalNodePaths; binPath: string; nodePath?: string }): string {
+export function renderLaunchdPlist(options: {
+	paths: LocalNodePaths;
+	binPath: string;
+	nodePath?: string;
+	homeDir?: string;
+	pathEnv?: string;
+}): string {
 	const args = options.nodePath ? [options.nodePath, options.binPath, "run"] : [options.binPath, "run"];
 	const argLines = args.map((arg) => `\t\t<string>${escapeXml(arg)}</string>`).join("\n");
+	const envEntries: Array<[string, string]> = [["PIKA_NODE_HOME", options.paths.home]];
+	if (options.homeDir) {
+		envEntries.push(["HOME", options.homeDir]);
+	}
+	const resolvedPath =
+		options.pathEnv ??
+		buildServicePathEnv({
+			homeDir: options.homeDir ?? homedir(),
+			nodePath: options.nodePath,
+			platform: "darwin",
+		});
+	if (resolvedPath) {
+		envEntries.push(["PATH", resolvedPath]);
+	}
+	const envLines = envEntries
+		.map(([key, value]) => `\t\t<key>${escapeXml(key)}</key>\n\t\t<string>${escapeXml(value)}</string>`)
+		.join("\n");
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -300,8 +708,7 @@ ${argLines}
 \t</array>
 \t<key>EnvironmentVariables</key>
 \t<dict>
-\t\t<key>PIKA_NODE_HOME</key>
-\t\t<string>${escapeXml(options.paths.home)}</string>
+${envLines}
 \t</dict>
 \t<key>RunAtLoad</key>
 \t<true/>
@@ -368,7 +775,18 @@ export function buildLocalServiceSpec(options: {
 		return {
 			platform: "darwin",
 			targetPath,
-			content: renderLaunchdPlist(options),
+			content: renderLaunchdPlist({
+				paths: options.paths,
+				binPath: options.binPath,
+				nodePath: options.nodePath,
+				homeDir: resolvedHome,
+				pathEnv: buildServicePathEnv({
+					homeDir: resolvedHome,
+					nodePath: options.nodePath,
+					envPath: options.env?.PATH,
+					platform: "darwin",
+				}),
+			}),
 			commands: [`launchctl unload ${targetPath}`, `launchctl load -w ${targetPath}`],
 			lingerStatus: "not_applicable",
 		};
@@ -557,18 +975,25 @@ export class LocalNodeController {
 	private readonly userDataDir: string;
 	private readonly paths: LocalNodePaths;
 	private readonly homeDir: string;
-	private readonly binPath: string;
-	private readonly nodePath?: string;
+	private readonly explicitBinPath?: string;
+	private readonly explicitNodePath?: string;
+	private readonly resourcesPath?: string;
+	private readonly isPackaged: boolean;
+	private readonly devRepoRoot?: string;
 	private readonly platform: NodeJS.Platform;
 	private readonly env: NodeJS.ProcessEnv;
 	private readonly user?: string;
 	private readonly execFn: ServiceExecFn;
 	private readonly fetchFn: typeof fetch;
 	private readonly isPidAlive: (pid: number) => boolean;
+	private readonly pathExists: (filePath: string) => boolean;
+	private readonly isExecutable: (filePath: string) => boolean;
 	private readonly rtcHelperInstallDir?: string;
 	private readonly rtcHelperResourcesPath?: string;
 	private readonly rtcHelperSourceAppPath?: string;
 	private readonly rtcHelperSourceBinaryPath?: string;
+	private cachedRuntime?: ResolvedLocalNodeRuntime;
+	private lastStartError?: string;
 
 	constructor(options: LocalNodeControllerOptions) {
 		this.userDataDir = options.userDataDir;
@@ -577,15 +1002,44 @@ export class LocalNodeController {
 		this.platform = options.platform ?? process.platform;
 		this.user = options.user;
 		this.paths = resolveLocalNodePaths(options.nodeHome ?? (this.env.PIKA_NODE_HOME?.trim() || join(this.homeDir, ".pika-node")));
-		this.binPath = options.binPath ?? "pika-node";
-		this.nodePath = options.nodePath;
+		this.explicitBinPath = options.binPath;
+		this.explicitNodePath = options.nodePath;
+		this.resourcesPath = options.resourcesPath ?? options.rtcHelperResourcesPath;
+		this.isPackaged = options.isPackaged ?? false;
+		this.devRepoRoot = options.devRepoRoot;
 		this.execFn = options.execFn ?? defaultExec;
 		this.fetchFn = options.fetchFn ?? globalThis.fetch;
 		this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+		this.pathExists = options.pathExists ?? existsSync;
+		this.isExecutable = options.isExecutable ?? defaultIsExecutable;
 		this.rtcHelperInstallDir = options.rtcHelperInstallDir;
-		this.rtcHelperResourcesPath = options.rtcHelperResourcesPath;
+		this.rtcHelperResourcesPath = options.rtcHelperResourcesPath ?? options.resourcesPath;
 		this.rtcHelperSourceAppPath = options.rtcHelperSourceAppPath;
 		this.rtcHelperSourceBinaryPath = options.rtcHelperSourceBinaryPath;
+	}
+
+	resolveRuntime(forceRefresh = false): ResolvedLocalNodeRuntime {
+		if (!forceRefresh && this.cachedRuntime?.runnable) {
+			if (this.cachedRuntime.source === "explicit" || this.pathExists(this.cachedRuntime.binPath)) {
+				return this.cachedRuntime;
+			}
+		}
+		const resolved = resolveLocalNodeRuntime({
+			explicitBinPath: this.explicitBinPath,
+			explicitNodePath: this.explicitNodePath,
+			nodeHome: this.paths.home,
+			homeDir: this.homeDir,
+			resourcesPath: this.resourcesPath,
+			isPackaged: this.isPackaged,
+			devRepoRoot: this.devRepoRoot,
+			env: this.env,
+			platform: this.platform,
+			execFn: this.execFn,
+			pathExists: this.pathExists,
+			isExecutable: this.isExecutable,
+		});
+		this.cachedRuntime = resolved;
+		return resolved;
 	}
 
 	getNodeHome(): string {
@@ -622,11 +1076,11 @@ export class LocalNodeController {
 		return value;
 	}
 
-	getServiceSpec(): LocalNodeServiceSpec {
+	getServiceSpec(runtime: ResolvedLocalNodeRuntime = this.resolveRuntime()): LocalNodeServiceSpec {
 		return buildLocalServiceSpec({
 			paths: this.paths,
-			binPath: this.binPath,
-			nodePath: this.nodePath,
+			binPath: runtime.binPath,
+			nodePath: runtime.nodePath,
 			homeDir: this.homeDir,
 			platform: this.platform,
 			env: this.env,
@@ -685,13 +1139,20 @@ export class LocalNodeController {
 		return false;
 	}
 
-	private isServiceRunning(spec: LocalNodeServiceSpec, pid: number | undefined): boolean {
-		if (pid !== undefined && this.isPidAlive(pid)) {
-			return true;
+	private detectRunningPid(spec: LocalNodeServiceSpec, daemonPid: number | undefined): number | undefined {
+		if (daemonPid !== undefined && this.isPidAlive(daemonPid)) {
+			return daemonPid;
 		}
 		if (spec.platform === "darwin") {
 			const out = this.execFn("launchctl", ["list", LAUNCHD_LABEL]);
-			return typeof out === "string" && out.trim().length > 0;
+			return parseLaunchctlServicePid(out);
+		}
+		return undefined;
+	}
+
+	private isServiceRunning(spec: LocalNodeServiceSpec, pid: number | undefined): boolean {
+		if (this.detectRunningPid(spec, pid) !== undefined) {
+			return true;
 		}
 		if (spec.platform === "linux") {
 			const out = this.execFn("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME]);
@@ -712,6 +1173,51 @@ export class LocalNodeController {
 		} catch {
 			return undefined;
 		}
+	}
+
+	private readLocalNodeIdentitySummary(): { publicKey: string; fingerprint: string } | undefined {
+		if (!existsSync(this.paths.identity)) return undefined;
+		try {
+			const stored = JSON.parse(readFileSync(this.paths.identity, "utf8")) as Partial<StoredP256Identity>;
+			if (stored.version !== 1 || typeof stored.publicKey !== "string") return undefined;
+			const spki = fromBase64Url(stored.publicKey);
+			if (!spki || spki.length === 0) return undefined;
+			return {
+				publicKey: stored.publicKey,
+				fingerprint: sha256Hex(spki),
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	private readRegisteredServerUrl(): string | undefined {
+		if (!existsSync(this.paths.config)) return undefined;
+		try {
+			const raw = readNodeConfigRaw(this.paths.config);
+			const srv = raw.server as { url?: unknown; credential?: unknown } | undefined;
+			if (typeof srv?.url === "string" && typeof srv?.credential === "string" && NODE_CREDENTIAL_RE.test(srv.credential)) {
+				return srv.url.replace(/\/+$/, "");
+			}
+		} catch {
+			// Ignore unreadable config.
+		}
+		return undefined;
+	}
+
+	private reloadLaunchdService(targetPath: string): void {
+		this.execFn("launchctl", ["unload", targetPath]);
+		const loaded = this.execFn("launchctl", ["load", "-w", targetPath]);
+		if (loaded === undefined) {
+			const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+			if (uid !== undefined) {
+				this.execFn("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+				this.execFn("launchctl", ["bootstrap", `gui/${uid}`, targetPath]);
+				this.execFn("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
+				return;
+			}
+		}
+		this.execFn("launchctl", ["start", LAUNCHD_LABEL]);
 	}
 
 	getDesktopPolicy(): DesktopPolicyState {
@@ -785,33 +1291,24 @@ export class LocalNodeController {
 	}
 
 	getStatus(): LocalNodeStatus {
-		const spec = this.getServiceSpec();
-		const pid = this.readDaemonPid();
+		const runtime = this.resolveRuntime();
+		const spec = this.getServiceSpec(runtime);
+		const daemonPid = this.readDaemonPid();
 		const installed = this.isServiceInstalled(spec);
-		const running = this.isServiceRunning(spec, pid);
+		const detectedPid = this.detectRunningPid(spec, daemonPid);
+		const running = detectedPid !== undefined || this.isServiceRunning(spec, daemonPid);
 		const desktop = this.getDesktopPolicy();
 
-		let serverUrl: string | undefined;
-		let nodeRegistered = false;
-		if (existsSync(this.paths.config)) {
-			try {
-				const raw = readNodeConfigRaw(this.paths.config);
-				const srv = raw.server as { url?: unknown; credential?: unknown } | undefined;
-				if (typeof srv?.url === "string" && typeof srv?.credential === "string" && NODE_CREDENTIAL_RE.test(srv.credential)) {
-					serverUrl = srv.url;
-					nodeRegistered = true;
-				}
-			} catch {
-				// Ignore unreadable config for status summary.
-			}
-		}
-
+		const serverUrl = this.readRegisteredServerUrl();
+		const nodeRegistered = serverUrl !== undefined;
+		const nodeIdentity = this.readLocalNodeIdentitySummary();
 		const adminKeyFingerprint = this.readConfiguredAdminFingerprint();
+		const effectiveStartError = this.lastStartError ?? (!runtime.runnable ? runtime.error : undefined);
 
 		return {
 			installed,
 			running,
-			...(pid !== undefined && running ? { pid } : {}),
+			...(detectedPid !== undefined && running ? { pid: detectedPid } : {}),
 			nodeHome: this.paths.home,
 			platform: spec.platform,
 			...(spec.targetPath ? { servicePath: spec.targetPath } : {}),
@@ -821,15 +1318,25 @@ export class LocalNodeController {
 			desktopPolicy: desktop.policy,
 			...(serverUrl ? { serverUrl } : {}),
 			nodeRegistered,
+			...(nodeIdentity ? { nodePublicKey: nodeIdentity.publicKey, nodeFingerprint: nodeIdentity.fingerprint } : {}),
 			...(adminKeyFingerprint ? { adminKeyFingerprint } : {}),
+			...(runtime.runnable ? { binPath: runtime.binPath } : {}),
+			...(runtime.nodePath ? { nodePath: runtime.nodePath } : {}),
+			...(effectiveStartError && !running ? { startError: effectiveStartError } : {}),
 			rtcHelper: desktop.rtcHelper,
 		};
 	}
 
 	async installService(options: { dryRun?: boolean } = {}): Promise<LocalNodeActionResult> {
-		const spec = this.getServiceSpec();
+		const runtime = this.resolveRuntime(true);
+		const spec = this.getServiceSpec(runtime);
 		if (options.dryRun) {
 			return { ok: true, status: this.getStatus(), spec };
+		}
+		if (!runtime.runnable) {
+			const error = runtime.error ?? "Local pika-node runtime was not found.";
+			this.lastStartError = error;
+			return { ok: false, error, status: this.getStatus(), spec };
 		}
 
 		try {
@@ -837,21 +1344,26 @@ export class LocalNodeController {
 			if (spec.platform === "darwin" && spec.targetPath) {
 				mkdirSync(dirname(spec.targetPath), { recursive: true });
 				writeFileSync(spec.targetPath, spec.content, { encoding: "utf8", mode: 0o644 });
-				this.execFn("launchctl", ["unload", spec.targetPath]);
-				this.execFn("launchctl", ["load", "-w", spec.targetPath]);
+				this.reloadLaunchdService(spec.targetPath);
 			} else if (spec.platform === "linux" && spec.targetPath) {
 				mkdirSync(dirname(spec.targetPath), { recursive: true });
 				writeFileSync(spec.targetPath, spec.content, { encoding: "utf8", mode: 0o644 });
 				this.execFn("systemctl", ["--user", "daemon-reload"]);
 				this.execFn("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT_NAME]);
 			} else if (spec.platform === "win32") {
-				this.execFn("schtasks", renderWindowsSchtasksArgs({ paths: this.paths, binPath: this.binPath, nodePath: this.nodePath }));
+				this.execFn(
+					"schtasks",
+					renderWindowsSchtasksArgs({ paths: this.paths, binPath: runtime.binPath, nodePath: runtime.nodePath }),
+				);
 			}
+			this.lastStartError = undefined;
 			return { ok: true, status: this.getStatus(), spec };
 		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			this.lastStartError = error;
 			return {
 				ok: false,
-				error: err instanceof Error ? err.message : String(err),
+				error,
 				status: this.getStatus(),
 				spec,
 			};
@@ -859,18 +1371,51 @@ export class LocalNodeController {
 	}
 
 	async start(): Promise<LocalNodeActionResult> {
-		const spec = this.getServiceSpec();
+		const runtime = this.resolveRuntime(true);
+		const spec = this.getServiceSpec(runtime);
+		if (!runtime.runnable) {
+			const error = runtime.error ?? "Local pika-node runtime was not found.";
+			this.lastStartError = error;
+			return { ok: false, error, status: this.getStatus(), spec };
+		}
+
 		try {
 			ensureLocalNodeDirs(this.paths);
 			if (spec.platform === "darwin" && spec.targetPath) {
-				if (!existsSync(spec.targetPath)) {
+				let needsRewrite = !existsSync(spec.targetPath);
+				if (!needsRewrite) {
+					try {
+						needsRewrite = readFileSync(spec.targetPath, "utf8") !== spec.content;
+					} catch {
+						needsRewrite = true;
+					}
+				}
+				if (needsRewrite) {
 					mkdirSync(dirname(spec.targetPath), { recursive: true });
 					writeFileSync(spec.targetPath, spec.content, { encoding: "utf8", mode: 0o644 });
+					this.reloadLaunchdService(spec.targetPath);
+				} else {
+					const loaded = this.execFn("launchctl", ["load", "-w", spec.targetPath]);
+					if (loaded === undefined) {
+						const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+						if (uid !== undefined) {
+							this.execFn("launchctl", ["bootstrap", `gui/${uid}`, spec.targetPath]);
+							this.execFn("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
+						}
+					} else {
+						this.execFn("launchctl", ["start", LAUNCHD_LABEL]);
+					}
 				}
-				this.execFn("launchctl", ["load", "-w", spec.targetPath]);
-				this.execFn("launchctl", ["start", LAUNCHD_LABEL]);
 			} else if (spec.platform === "linux" && spec.targetPath) {
-				if (!existsSync(spec.targetPath)) {
+				let needsRewrite = !existsSync(spec.targetPath);
+				if (!needsRewrite) {
+					try {
+						needsRewrite = readFileSync(spec.targetPath, "utf8") !== spec.content;
+					} catch {
+						needsRewrite = true;
+					}
+				}
+				if (needsRewrite) {
 					mkdirSync(dirname(spec.targetPath), { recursive: true });
 					writeFileSync(spec.targetPath, spec.content, { encoding: "utf8", mode: 0o644 });
 					this.execFn("systemctl", ["--user", "daemon-reload"]);
@@ -879,15 +1424,75 @@ export class LocalNodeController {
 			} else if (spec.platform === "win32") {
 				this.execFn("schtasks", ["/RUN", "/TN", WINDOWS_TASK_NAME]);
 			}
+			this.lastStartError = undefined;
 			return { ok: true, status: this.getStatus(), spec };
 		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			this.lastStartError = error;
 			return {
 				ok: false,
-				error: err instanceof Error ? err.message : String(err),
+				error,
 				status: this.getStatus(),
 				spec,
 			};
 		}
+	}
+
+	/**
+	 * Ensures the local `pika-node` OS service is installed with up-to-date paths and running.
+	 * Leaves an already-running, up-to-date daemon untouched so active sessions are never interrupted.
+	 */
+	async ensureRunning(options: { requireRegistered?: boolean; expectedServerUrl?: string } = {}): Promise<LocalNodeActionResult> {
+		const requireRegistered = options.requireRegistered ?? true;
+		const registeredUrl = this.readRegisteredServerUrl();
+		if (requireRegistered && !registeredUrl) {
+			return {
+				ok: false,
+				error: "Local pika-node is not registered with a server yet.",
+				status: this.getStatus(),
+			};
+		}
+		if (options.expectedServerUrl && registeredUrl) {
+			const expected = options.expectedServerUrl.trim().replace(/\/+$/, "");
+			if (expected && registeredUrl !== expected) {
+				return {
+					ok: false,
+					error: `Local pika-node is registered to ${registeredUrl}, not ${expected}.`,
+					status: this.getStatus(),
+				};
+			}
+		}
+
+		const runtime = this.resolveRuntime(true);
+		const spec = this.getServiceSpec(runtime);
+		if (spec.platform === "container") {
+			return { ok: false, error: "OS service supervision is unavailable in a container environment.", status: this.getStatus(), spec };
+		}
+		if (!runtime.runnable) {
+			const error = runtime.error ?? "Local pika-node runtime was not found.";
+			this.lastStartError = error;
+			return { ok: false, error, status: this.getStatus(), spec };
+		}
+
+		const pid = this.readDaemonPid();
+		const running = this.isServiceRunning(spec, pid);
+		let configMatches = true;
+		if (spec.targetPath) {
+			if (!existsSync(spec.targetPath)) {
+				configMatches = false;
+			} else {
+				try {
+					configMatches = readFileSync(spec.targetPath, "utf8") === spec.content;
+				} catch {
+					configMatches = false;
+				}
+			}
+		}
+		if (running && configMatches) {
+			this.lastStartError = undefined;
+			return { ok: true, status: this.getStatus(), spec };
+		}
+		return this.installService();
 	}
 
 	stopSync(): LocalNodeActionResult {
@@ -895,6 +1500,10 @@ export class LocalNodeController {
 		try {
 			if (spec.platform === "darwin" && spec.targetPath) {
 				this.execFn("launchctl", ["unload", spec.targetPath]);
+				const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+				if (uid !== undefined && this.isServiceRunning(spec, this.readDaemonPid())) {
+					this.execFn("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+				}
 			} else if (spec.platform === "linux") {
 				this.execFn("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME]);
 			} else if (spec.platform === "win32") {
@@ -954,6 +1563,71 @@ export class LocalNodeController {
 				fingerprint: entry.fingerprint,
 				publicKey: entry.publicKey,
 				label: entry.label,
+				clientsPath: this.paths.clients,
+			};
+		} catch (err) {
+			return {
+				ok: false,
+				clientsPath: this.paths.clients,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+	}
+
+	/**
+	 * Authorizes the Electron renderer's own non-extractable WebCrypto P-256 SPKI directly in
+	 * local `$PIKA_NODE_HOME/clients.json` (`0600`, `role: "admin"`) and returns the authentic
+	 * local node identity read directly from `$PIKA_NODE_HOME/identity.json` (zero hub trust).
+	 */
+	async trustLocalClientKey(publicKeyBase64Url: string, label?: string): Promise<LocalNodeClientTrustResult> {
+		const trimmedKey = typeof publicKeyBase64Url === "string" ? publicKeyBase64Url.trim() : "";
+		const spki = fromBase64Url(trimmedKey);
+		if (!spki || spki.length === 0) {
+			return {
+				ok: false,
+				clientsPath: this.paths.clients,
+				error: "Invalid client P-256 public key format.",
+			};
+		}
+
+		try {
+			await globalThis.crypto.subtle.importKey("spki", new Uint8Array(spki), ECDSA_P256, true, ["verify"]);
+		} catch {
+			return {
+				ok: false,
+				clientsPath: this.paths.clients,
+				error: "Client public key is not a valid ECDSA P-256 SPKI key.",
+			};
+		}
+
+		const serverUrl = this.readRegisteredServerUrl();
+		const nodeIdentity = this.readLocalNodeIdentitySummary();
+		if (!serverUrl || !nodeIdentity) {
+			return {
+				ok: false,
+				clientsPath: this.paths.clients,
+				error: "Local pika-node is not registered yet.",
+			};
+		}
+
+		try {
+			ensureLocalNodeDirs(this.paths);
+			const clientFingerprint = sha256Hex(spki);
+			const cleanLabel = sanitizeClientLabel(label, "pika Desktop");
+			upsertLocalClient(this.paths.clients, {
+				fingerprint: clientFingerprint,
+				publicKey: trimmedKey,
+				label: cleanLabel,
+				addedAt: Date.now(),
+				role: "admin",
+			});
+			return {
+				ok: true,
+				serverUrl,
+				nodePublicKey: nodeIdentity.publicKey,
+				nodeFingerprint: nodeIdentity.fingerprint,
+				clientFingerprint,
+				role: "admin",
 				clientsPath: this.paths.clients,
 			};
 		} catch (err) {

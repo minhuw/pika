@@ -99,6 +99,7 @@ interface BuildMacModule {
 		source: { kind: "app" | "binary"; path: string } | null;
 		cleanup: () => void;
 	};
+	pruneStagedPikaNode: (stageDir: string, arch?: string) => void;
 	main: (
 		argv?: string[],
 		env?: Record<string, string | undefined>,
@@ -1138,6 +1139,66 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 				staged.cleanup();
 			}
 			expect(existsSync(staged.appPath)).toBe(false);
+		});
+	});
+
+	it("copies bundled pika-node in after-pack.mjs, configures signIgnore in electron-builder.mac.yml, and prunes non-target-arch native binaries", () => {
+		const rawMacYml = readFileSync(resolve(desktopRoot, "electron-builder.mac.yml"), "utf8");
+		const rawAfterPack = readFileSync(resolve(desktopRoot, "scripts", "after-pack.mjs"), "utf8");
+		expect(rawAfterPack).toContain("pika-node");
+		expect(rawMacYml).toContain("signIgnore:");
+		expect(rawMacYml).toContain("quickjs-wasi/extensions");
+
+		withTempDir("pika-mac-prune-node-", (dir) => {
+			const nm = join(dir, "node_modules");
+			mkdirSync(join(nm, ".bin"), { recursive: true });
+			writeFileSync(join(nm, ".bin", "dummy"), "x");
+			mkdirSync(join(nm, "node-pty", "third_party", "conpty", "win10-arm64"), { recursive: true });
+			writeFileSync(join(nm, "node-pty", "third_party", "conpty", "win10-arm64", "OpenConsole.exe"), "pe");
+			mkdirSync(join(nm, "node-pty", "prebuilds", "darwin-arm64"), { recursive: true });
+			mkdirSync(join(nm, "node-pty", "prebuilds", "darwin-x64"), { recursive: true });
+			mkdirSync(join(nm, "node-pty", "prebuilds", "win32-arm64"), { recursive: true });
+			writeFileSync(join(nm, "node-pty", "prebuilds", "darwin-arm64", "pty.node"), "arm64");
+			writeFileSync(join(nm, "node-pty", "prebuilds", "darwin-arm64", "spawn-helper"), "helper", { mode: 0o644 });
+			writeFileSync(join(nm, "node-pty", "prebuilds", "darwin-x64", "pty.node"), "x64");
+			writeFileSync(join(nm, "node-pty", "prebuilds", "win32-arm64", "pty.node"), "win");
+
+			mkdirSync(join(nm, "agent-desktop", "bin"), { recursive: true });
+			writeFileSync(join(nm, "agent-desktop", "bin", "agent-desktop-darwin-arm64"), "arm64");
+			writeFileSync(join(nm, "agent-desktop", "bin", "agent-desktop-darwin-x64"), "x64");
+			writeFileSync(join(nm, "agent-desktop", "bin", "agent-desktop-linux-arm64"), "linux");
+			writeFileSync(join(nm, "agent-desktop", "bin", "agent-desktop-win32-x64.exe"), "win");
+
+			mkdirSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64"), { recursive: true });
+			mkdirSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-x64"), { recursive: true });
+			mkdirSync(join(nm, "@earendil-works", "pi-tui", "native", "linux", "prebuilds", "linux-x64"), { recursive: true });
+			writeFileSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64", "darwin-platform.node"), "arm64");
+			writeFileSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-x64", "darwin-platform.node"), "x64");
+			writeFileSync(join(nm, "@earendil-works", "pi-tui", "native", "linux", "prebuilds", "linux-x64", "linux-platform-x11.node"), "linux");
+
+			mkdirSync(join(dir, "packages", "pika-node", "tests"), { recursive: true });
+			writeFileSync(join(dir, "packages", "pika-node", "tests", "foo.test.ts"), "test");
+			writeFileSync(join(nm, "foo.js.map"), "map");
+
+			buildMac.pruneStagedPikaNode(dir, "arm64");
+
+			expect(existsSync(join(nm, ".bin"))).toBe(false);
+			expect(existsSync(join(nm, "node-pty", "third_party", "conpty"))).toBe(false);
+			expect(existsSync(join(nm, "node-pty", "prebuilds", "darwin-arm64", "pty.node"))).toBe(true);
+			expect(existsSync(join(nm, "node-pty", "prebuilds", "darwin-x64"))).toBe(false);
+			expect(existsSync(join(nm, "node-pty", "prebuilds", "win32-arm64"))).toBe(false);
+			if (process.platform !== "win32") {
+				expect(statSync(join(nm, "node-pty", "prebuilds", "darwin-arm64", "spawn-helper")).mode & 0o111).toBe(0o111);
+			}
+			expect(existsSync(join(nm, "agent-desktop", "bin", "agent-desktop-darwin-arm64"))).toBe(true);
+			expect(existsSync(join(nm, "agent-desktop", "bin", "agent-desktop-darwin-x64"))).toBe(false);
+			expect(existsSync(join(nm, "agent-desktop", "bin", "agent-desktop-linux-arm64"))).toBe(false);
+			expect(existsSync(join(nm, "agent-desktop", "bin", "agent-desktop-win32-x64.exe"))).toBe(false);
+			expect(existsSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64", "darwin-platform.node"))).toBe(true);
+			expect(existsSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-x64"))).toBe(false);
+			expect(existsSync(join(nm, "@earendil-works", "pi-tui", "native", "linux"))).toBe(false);
+			expect(existsSync(join(dir, "packages", "pika-node", "tests"))).toBe(false);
+			expect(existsSync(join(nm, "foo.js.map"))).toBe(false);
 		});
 	});
 });

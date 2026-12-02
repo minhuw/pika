@@ -2325,9 +2325,103 @@ function PaneDetail({ terminal }: { terminal: TerminalInfo }) {
 }
 
 function NodeLinkState({ view, client }: { view: NodeView; client: NodesClient }) {
+	const desktop = useDesktop();
+	const [localStatus, setLocalStatus] = useState<{
+		matchesLocal: boolean;
+		running: boolean;
+		error?: string;
+	} | null>(null);
+	const [startingLocal, setStartingLocal] = useState(false);
+
+	useEffect(() => {
+		const localNode = desktop.bridge?.localNode;
+		if (view.info.online || !localNode) {
+			setLocalStatus(null);
+			return;
+		}
+		let cancelled = false;
+		const refresh = () => {
+			void localNode
+				.getStatus()
+				.then((status) => {
+					if (cancelled) return;
+					const matchesLocal = Boolean(
+						status.nodeRegistered &&
+							(!status.nodePublicKey || !view.info.publicKey || status.nodePublicKey === view.info.publicKey),
+					);
+					setLocalStatus({
+						matchesLocal,
+						running: Boolean(status.running),
+						...(status.startError ? { error: status.startError } : {}),
+					});
+				})
+				.catch(() => {});
+		};
+		refresh();
+		const timer = setInterval(refresh, 3_000);
+		return () => {
+			cancelled = true;
+			clearInterval(timer);
+		};
+	}, [desktop.bridge, view.info.online, view.info.publicKey]);
+
+	const handleStartLocalNode = async () => {
+		const startFn = desktop.bridge?.localNode?.start;
+		if (!startFn || startingLocal) return;
+		setStartingLocal(true);
+		try {
+			const res = await startFn();
+			setLocalStatus((prev) => ({
+				matchesLocal: prev?.matchesLocal ?? true,
+				running: Boolean(res.status?.running ?? res.ok),
+				...(res.error ? { error: res.error } : res.status?.startError ? { error: res.status.startError } : {}),
+			}));
+		} catch (error) {
+			setLocalStatus((prev) => ({
+				matchesLocal: prev?.matchesLocal ?? true,
+				running: false,
+				error: error instanceof Error ? error.message : String(error),
+			}));
+		} finally {
+			setStartingLocal(false);
+		}
+	};
+
 	const link = view.link;
 	const id = view.info.id;
-	if (!view.info.online) return <p className="mt-2 text-muted">This node is offline. It connects again when pika-node reaches the server.</p>;
+	if (!view.info.online) {
+		const showLocalControls = Boolean(localStatus?.matchesLocal && desktop.bridge?.localNode?.start);
+		return (
+			<>
+				<p className="mt-2 text-muted">This node is offline. It connects again when pika-node reaches the server.</p>
+				{showLocalControls && localStatus?.error && (
+					<div className="mt-3">
+						<Callout tone="yellow" title="Local pika-node did not start">
+							{localStatus.error}
+						</Callout>
+					</div>
+				)}
+				{showLocalControls && (
+					<div className="mt-4 flex items-center gap-3">
+						<button
+							type="button"
+							className={BUTTON.primary}
+							disabled={startingLocal}
+							onClick={() => void handleStartLocalNode()}
+							data-start-local-node=""
+						>
+							{startingLocal ? "Starting local node…" : localStatus?.running ? "Restart local node" : "Start local node"}
+						</button>
+						{localStatus?.running && !startingLocal && (
+							<span className="text-[12.5px] text-muted" role="status">
+								Local daemon running; waiting for server connection…
+							</span>
+						)}
+					</div>
+				)}
+			</>
+		);
+	}
 	if (link.kind === "opening" || link.kind === "handshaking") return <p className="mt-2 text-muted" role="status">Connecting…</p>;
 	if (!view.pin && (link.kind === "idle" || link.kind === "closed")) {
 		return (

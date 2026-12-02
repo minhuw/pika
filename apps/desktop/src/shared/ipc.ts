@@ -30,6 +30,8 @@ export interface LocalNodeBootstrapSummary {
 	nodeId?: string;
 	nodeName?: string;
 	adminKeyFingerprint?: string;
+	serviceStarted?: boolean;
+	serviceError?: string;
 	error?: string;
 }
 
@@ -94,7 +96,12 @@ export interface LocalNodeStatus {
 	desktopPolicy: DesktopPolicy;
 	serverUrl?: string;
 	nodeRegistered: boolean;
+	nodePublicKey?: string;
+	nodeFingerprint?: string;
 	adminKeyFingerprint?: string;
+	binPath?: string;
+	nodePath?: string;
+	startError?: string;
 	rtcHelper: RtcHelperStatus;
 }
 
@@ -127,6 +134,17 @@ export interface LocalNodeAdminBootstrapResult {
 	fingerprint?: string;
 	publicKey?: string;
 	label?: string;
+	clientsPath: string;
+	error?: string;
+}
+
+export interface LocalNodeClientTrustResult {
+	ok: boolean;
+	serverUrl?: string;
+	nodePublicKey?: string;
+	nodeFingerprint?: string;
+	clientFingerprint?: string;
+	role?: "admin" | "member";
 	clientsPath: string;
 	error?: string;
 }
@@ -164,6 +182,7 @@ export const IPC_CHANNELS = {
 	localNodeGetDesktopPolicy: "pika:desktop:local-node:get-desktop-policy",
 	localNodeSetDesktopPolicy: "pika:desktop:local-node:set-desktop-policy",
 	localNodeBootstrapAdminKey: "pika:desktop:local-node:bootstrap-admin-key",
+	localNodeTrustClientKey: "pika:desktop:local-node:trust-client-key",
 	localNodeGetRtcHelperStatus: "pika:desktop:local-node:get-rtc-helper-status",
 	localNodeInstallRtcHelper: "pika:desktop:local-node:install-rtc-helper",
 } as const;

@@ -53,17 +53,28 @@ export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) 
 		if (clientRef.current) return;
 		const bridge = desktop.bridge;
 		const storageScope = desktop.config?.basePath ?? readStorageBase();
+		const serverOrigin = api.origin || window.location.origin;
+		const serverUrl = `${serverOrigin}${api.base === "/" ? "" : api.base}`.replace(/\/+$/, "");
+		const trustClientKey = bridge?.localNode?.trustClientKey;
 		const options: NodesClientOptions = {
 			socketUrl: nodeSocketUrl(withBase(api.base, "api/v1/node/connect?v=2"), api.origin ? { href: api.origin } : window.location),
 			store: new IndexedDbKeyStore(indexedDbName(storageScope)),
-			label: shortUserAgent(navigator.userAgent).slice(0, 64),
+			label: (desktop.config?.clientName || shortUserAgent(navigator.userAgent)).slice(0, 64),
 			...(bridge ? { socket: { create: (url) => bridge.createWebSocket(url) } } : {}),
+			...(trustClientKey
+				? {
+						localTrust: {
+							serverUrl,
+							trustClientKey: (publicKey, label) => trustClientKey(publicKey, label),
+						},
+					}
+				: {}),
 		};
 		const next = factory ? factory(options) : new NodesClient(options);
 		clientRef.current = next;
 		setClient(next);
 		void next.start();
-	}, [api.base, api.origin, desktop.bridge, desktop.config?.basePath, factory]);
+	}, [api.base, api.origin, desktop.bridge, desktop.config?.basePath, desktop.config?.clientName, factory]);
 
 	const value = useMemo<WorkspaceRuntime>(() => ({ client, ensureClient, hub, recentTerminals }), [client, ensureClient, hub, recentTerminals]);
 	return <WorkspaceRuntimeContext.Provider value={value}>{children}</WorkspaceRuntimeContext.Provider>;

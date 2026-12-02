@@ -149,11 +149,25 @@ export interface NodesSnapshot {
 	nodes: NodeView[];
 }
 
+export interface LocalNodeTrustProvider {
+	serverUrl: string;
+	trustClientKey(
+		publicKey: string,
+		label?: string,
+	): Promise<{
+		ok: boolean;
+		serverUrl?: string;
+		nodePublicKey?: string;
+		nodeFingerprint?: string;
+	}>;
+}
+
 export interface NodesClientOptions {
 	socketUrl: string;
 	store: KeyStore;
 	label: string;
 	socket?: NodeSocketOptions;
+	localTrust?: LocalNodeTrustProvider;
 }
 
 interface NodeEntry {
@@ -384,6 +398,7 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 export class NodesClient {
 	#options: NodesClientOptions;
 	#identity: Identity | undefined;
+	#localTrust: { nodePublicKey: string; nodeFingerprint: string } | undefined;
 	#socket: NodeSocket | undefined;
 	#entries = new Map<string, NodeEntry>();
 	#listeners = new Set<() => void>();
@@ -412,6 +427,22 @@ export class NodesClient {
 			this.#failure = messageOf(error);
 			this.#emit();
 			return;
+		}
+		if (this.#disposed) return;
+		if (this.#options.localTrust) {
+			try {
+				const trust = await this.#options.localTrust.trustClientKey(toBase64Url(this.#identity.spki), this.#options.label);
+				const expected = this.#options.localTrust.serverUrl.trim().replace(/\/+$/, "");
+				const actual = trust.serverUrl?.trim().replace(/\/+$/, "");
+				if (trust.ok && trust.nodePublicKey && trust.nodeFingerprint && (!expected || !actual || actual === expected)) {
+					this.#localTrust = {
+						nodePublicKey: trust.nodePublicKey,
+						nodeFingerprint: trust.nodeFingerprint,
+					};
+				}
+			} catch {
+				// Best-effort local desktop trust bootstrap; remote nodes remain unaffected.
+			}
 		}
 		if (this.#disposed) return;
 		this.#socket = new NodeSocket(this.#options.socketUrl, this.#options.socket);
@@ -1160,6 +1191,17 @@ export class NodesClient {
 		} else if (socket.status === "open") {
 			for (const info of socket.nodes) {
 				const entry = this.#entry(info.id);
+				if (!entry.pin && this.#localTrust && info.publicKey && info.publicKey === this.#localTrust.nodePublicKey) {
+					const pin: PinnedNode = {
+						node: info.id,
+						fingerprint: this.#localTrust.nodeFingerprint,
+						publicKey: this.#localTrust.nodePublicKey,
+						name: info.name,
+						pinnedAt: Date.now(),
+					};
+					entry.pin = pin;
+					void this.#options.store.pin(pin).catch(() => {});
+				}
 				if (!entry.pin || !info.online) continue;
 				const link = entry.link;
 				if (link.kind === "idle" || (link.kind === "refused" && TRANSIENT.has(link.code)) || (link.kind === "closed" && TRANSIENT.has(link.code))) {

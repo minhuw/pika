@@ -358,11 +358,17 @@ export function resolveAgentModulePaths(): {
 	skillPaths: string[];
 	promptPaths: string[];
 } {
-	let modulesDir: string;
+	let modulesDir: string | undefined;
 	try {
 		const req = createRequire(import.meta.url);
-		modulesDir = dirname(req.resolve("@pika/agent-modules/manifest"));
+		const candidate = dirname(req.resolve("@pika/agent-modules/manifest"));
+		if (existsSync(resolve(candidate, "pika", "index.ts"))) {
+			modulesDir = candidate;
+		}
 	} catch {
+		// Fall back to relative monorepo / packaged sibling layout.
+	}
+	if (!modulesDir) {
 		const here = dirname(fileURLToPath(import.meta.url));
 		modulesDir = resolve(here, "..", "..", "agent-modules");
 	}

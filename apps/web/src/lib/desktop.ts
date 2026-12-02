@@ -18,6 +18,35 @@ export interface DesktopNotificationPayload {
 	route: string;
 }
 
+export interface DesktopLocalNodeStatus {
+	installed?: boolean;
+	running?: boolean;
+	pid?: number;
+	nodeId?: string;
+	nodeRegistered?: boolean;
+	nodePublicKey?: string;
+	nodeFingerprint?: string;
+	serverUrl?: string;
+	lingerStatus?: string;
+	startError?: string;
+}
+
+export interface DesktopLocalNodeActionResult {
+	ok: boolean;
+	error?: string;
+	status?: DesktopLocalNodeStatus;
+}
+
+export interface DesktopLocalNodeTrustResult {
+	ok: boolean;
+	serverUrl?: string;
+	nodePublicKey?: string;
+	nodeFingerprint?: string;
+	clientFingerprint?: string;
+	role?: "admin" | "member";
+	error?: string;
+}
+
 export interface PikaDesktopBridge {
 	readonly platform: "darwin" | "linux" | "win32";
 	getConfig(): Promise<DesktopConfig>;
@@ -34,7 +63,10 @@ export interface PikaDesktopBridge {
 	onNavigate(listener: (route: string) => void): () => void;
 	onToggleWorkspace(listener: () => void): () => void;
 	localNode?: {
-		getStatus(): Promise<{ running?: boolean; nodeId?: string; lingerStatus?: string }>;
+		getStatus(): Promise<DesktopLocalNodeStatus>;
+		start?(): Promise<DesktopLocalNodeActionResult>;
+		installService?(options?: { dryRun?: boolean }): Promise<DesktopLocalNodeActionResult>;
+		trustClientKey?(publicKey: string, label?: string): Promise<DesktopLocalNodeTrustResult>;
 	};
 }
 

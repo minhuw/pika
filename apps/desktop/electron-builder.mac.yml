@@ -16,6 +16,9 @@ forceCodeSigning: true
 extraResources:
   # Bundles PikaRtcHelper.app (CFBundleIdentifier=dev.pika.rtc-helper) when staged by scripts/build-mac.mjs
   # so Electron can install it to ~/Library/Application Support/Pika/PikaRtcHelper.app (RFC-005 §3.3).
+  # Note: bundled `build/pika-node` (with its hoisted `node_modules`) is copied into
+  # `Contents/Resources/pika-node` by `scripts/after-pack.mjs` before signing & notarization so
+  # electron-builder's default `!**/node_modules/**` extraResources filter never strips dependencies.
   - from: build/rtc-helper
     to: .
     filter:
@@ -27,6 +30,9 @@ mac:
   hardenedRuntime: true
   gatekeeperAssess: false
   strictVerify: true
+  signIgnore:
+    - "Contents/Resources/pika-node/.*\\.(wasm|png|jpe?g|gif|ico|svg|ttf|otf|woff2?|pdf|zip|gz|tar|bin|dat)$"
+    - "Contents/Resources/pika-node/node_modules/quickjs-wasi/extensions/.*\\.so$"
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   # Disabled by default in YAML; scripts/build-mac.mjs explicitly sets

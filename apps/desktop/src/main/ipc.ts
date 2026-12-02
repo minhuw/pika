@@ -11,6 +11,7 @@ import {
 	type LocalNodeActionResult,
 	type LocalNodeAdminBootstrapResult,
 	type LocalNodeBootstrapSummary,
+	type LocalNodeClientTrustResult,
 	type LocalNodeLingerInfo,
 	type LocalNodeStatus,
 	type RtcHelperInstallResult,
@@ -27,6 +28,10 @@ export interface StartPairingOptions {
 	requestLocalJoinTicket?: boolean;
 }
 
+export interface DesktopStateControllerOptions {
+	autoStartLocalNode?: boolean;
+}
+
 export class DesktopStateController {
 	private authModeNone = false;
 	private configGeneration = 0;
@@ -34,6 +39,7 @@ export class DesktopStateController {
 	private cancelGeneration = 0;
 	private startPairingSeq = 0;
 	private pendingProbe: { gen: number; promise: Promise<void> } | null = null;
+	private readonly autoStartLocalNode: boolean;
 
 	constructor(
 		private readonly tokenStore: TokenStore,
@@ -42,7 +48,10 @@ export class DesktopStateController {
 		private readonly macos: MacOsIntegration,
 		private readonly getMainWindow: () => BrowserWindow | null,
 		private readonly localNode?: LocalNodeController,
-	) {}
+		options?: DesktopStateControllerOptions,
+	) {
+		this.autoStartLocalNode = options?.autoStartLocalNode === true;
+	}
 
 	private async probeAuthMode(origin: string, basePath: string, gen: number): Promise<boolean> {
 		let stale = false;
@@ -77,6 +86,22 @@ export class DesktopStateController {
 		} else {
 			this.pendingProbe = null;
 			this.authModeNone = false;
+		}
+		if (this.autoStartLocalNode && this.localNode && (this.tokenStore.hasToken() || this.authModeNone)) {
+			const expectedServerUrl = this.tokenStore.getServerUrl();
+			void this.localNode
+				.ensureRunning({
+					requireRegistered: true,
+					...(expectedServerUrl ? { expectedServerUrl } : {}),
+				})
+				.then((result) => {
+					if (!result.ok && result.error) {
+						console.warn("[pika-desktop] local pika-node auto-start skipped/failed:", result.error);
+					}
+				})
+				.catch((error) => {
+					console.warn("[pika-desktop] local pika-node auto-start error:", error);
+				});
 		}
 	}
 
@@ -262,11 +287,26 @@ export class DesktopStateController {
 				localJoinTicket: outcome.localJoinTicket,
 				clientLabel: effectiveClientName,
 			});
+			let serviceStarted: boolean | undefined;
+			let serviceError: string | undefined;
+			if (joined.ok && this.autoStartLocalNode) {
+				const started = await this.localNode.ensureRunning({
+					requireRegistered: true,
+					expectedServerUrl: targetServerUrl,
+				});
+				serviceStarted = started.ok;
+				if (!started.ok && started.error) {
+					serviceError = started.error;
+					console.warn("[pika-desktop] local pika-node start after join failed:", started.error);
+				}
+			}
 			localNodeBootstrap = {
 				ok: joined.ok,
 				...(joined.nodeId ? { nodeId: joined.nodeId } : {}),
 				...(joined.nodeName ? { nodeName: joined.nodeName } : {}),
 				...(joined.adminClient?.fingerprint ? { adminKeyFingerprint: joined.adminClient.fingerprint } : {}),
+				...(serviceStarted !== undefined ? { serviceStarted } : {}),
+				...(serviceError ? { serviceError } : {}),
 				...(joined.error ? { error: joined.error } : {}),
 			};
 		}
@@ -355,6 +395,11 @@ export class DesktopStateController {
 		return this.requireLocalNode().bootstrapLocalAdminKey(effectiveLabel);
 	}
 
+	trustLocalClientKey(publicKey: string, label?: string): Promise<LocalNodeClientTrustResult> {
+		const effectiveLabel = sanitizeClientLabel(label ?? this.tokenStore.getServerConfig().clientName, "pika Desktop");
+		return this.requireLocalNode().trustLocalClientKey(publicKey, effectiveLabel);
+	}
+
 	getRtcHelperStatus(): RtcHelperStatus {
 		return this.requireLocalNode().getRtcHelperStatus();
 	}
@@ -396,6 +441,9 @@ export class DesktopStateController {
 		);
 		ipcMain.handle(IPC_CHANNELS.localNodeBootstrapAdminKey, (_event, label?: string) =>
 			this.bootstrapLocalAdminKey(typeof label === "string" ? label : undefined),
+		);
+		ipcMain.handle(IPC_CHANNELS.localNodeTrustClientKey, (_event, publicKey: string, label?: string) =>
+			this.trustLocalClientKey(typeof publicKey === "string" ? publicKey : "", typeof label === "string" ? label : undefined),
 		);
 		ipcMain.handle(IPC_CHANNELS.localNodeGetRtcHelperStatus, () => this.getRtcHelperStatus());
 		ipcMain.handle(IPC_CHANNELS.localNodeInstallRtcHelper, () => this.installRtcHelper());

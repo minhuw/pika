@@ -143,6 +143,9 @@ void app.whenReady().then(async () => {
 	localNodeController = new LocalNodeController({
 		userDataDir,
 		nodeHome: resolveDesktopNodeHome(customUserDataDir),
+		resourcesPath: process.resourcesPath,
+		isPackaged: app.isPackaged,
+		devRepoRoot: resolve(here, "../../../.."),
 		rtcHelperResourcesPath: process.resourcesPath,
 	});
 
@@ -151,6 +154,9 @@ void app.whenReady().then(async () => {
 		stateController.handleAuthRevoked();
 	});
 
+	const autoStartLocalNode =
+		process.env.PIKA_DESKTOP_HEADLESS !== "1" && process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART !== "1";
+
 	stateController = new DesktopStateController(
 		tokenStore,
 		pairingController,
@@ -158,6 +164,7 @@ void app.whenReady().then(async () => {
 		macosIntegration,
 		() => mainWindow,
 		localNodeController,
+		{ autoStartLocalNode },
 	);
 
 	await stateController.initializeAuthState();
