@@ -1,6 +1,8 @@
 import { ipcRenderer, webFrame } from "electron";
 import {
 	IPC_CHANNELS,
+	isValidDesktopPolicy,
+	sanitizeClientLabel,
 	type DesktopNotificationPayload,
 	type DesktopPlatform,
 	type WsBridgeEvent,
@@ -17,15 +19,51 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 	const invokeHandlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {
 		getConfig: () => ipcRenderer.invoke(IPC_CHANNELS.getConfig),
 		setServerUrl: (url: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setServerUrl, String(url ?? "")),
-		startPairing: (serverUrl?: unknown, clientName?: unknown) =>
-			ipcRenderer.invoke(
+		startPairing: (serverUrl?: unknown, clientName?: unknown, options?: unknown) => {
+			const rawOpts = options && typeof options === "object" ? (options as { requestLocalJoinTicket?: unknown }) : null;
+			const cleanOpts =
+				rawOpts && typeof rawOpts.requestLocalJoinTicket === "boolean"
+					? { requestLocalJoinTicket: rawOpts.requestLocalJoinTicket }
+					: undefined;
+			return ipcRenderer.invoke(
 				IPC_CHANNELS.startPairing,
 				typeof serverUrl === "string" ? serverUrl : undefined,
 				typeof clientName === "string" ? clientName : undefined,
-			),
+				cleanOpts,
+			);
+		},
 		cancelPairing: () => ipcRenderer.invoke(IPC_CHANNELS.cancelPairing),
 		signOut: () => ipcRenderer.invoke(IPC_CHANNELS.signOut),
 		openExternal: (url: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openExternal, String(url ?? "")),
+		"localNode.getStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetStatus),
+		"localNode.installService": (options?: unknown) => {
+			const rawOpts = options && typeof options === "object" ? (options as { dryRun?: unknown }) : null;
+			return ipcRenderer.invoke(IPC_CHANNELS.localNodeInstallService, {
+				dryRun: Boolean(rawOpts?.dryRun),
+			});
+		},
+		"localNode.start": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeStart),
+		"localNode.stop": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeStop),
+		"localNode.getStopOnQuit": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetStopOnQuit),
+		"localNode.setStopOnQuit": (enabled: unknown) =>
+			ipcRenderer.invoke(IPC_CHANNELS.localNodeSetStopOnQuit, Boolean(enabled)),
+		"localNode.getLingerStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetLingerStatus),
+		"localNode.getDesktopPolicy": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetDesktopPolicy),
+		"localNode.setDesktopPolicy": (policy: unknown, options?: unknown) => {
+			if (!isValidDesktopPolicy(policy)) {
+				return Promise.reject(new Error('Invalid desktop policy. Expected "off", "view", or "control".'));
+			}
+			const confirmed =
+				Boolean(options && typeof options === "object" && (options as { confirmed?: unknown }).confirmed === true);
+			return ipcRenderer.invoke(IPC_CHANNELS.localNodeSetDesktopPolicy, policy, { confirmed });
+		},
+		"localNode.bootstrapAdminKey": (label?: unknown) =>
+			ipcRenderer.invoke(
+				IPC_CHANNELS.localNodeBootstrapAdminKey,
+				typeof label === "string" ? sanitizeClientLabel(label) : undefined,
+			),
+		"localNode.getRtcHelperStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetRtcHelperStatus),
+		"localNode.installRtcHelper": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeInstallRtcHelper),
 	};
 
 	const onWsEvent = (_event: Electron.IpcRendererEvent, payload: WsBridgeEvent) => {
@@ -335,12 +373,41 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
     return ws;
   }
 
+  const localNode = Object.freeze({
+    getStatus: () => invoke("localNode.getStatus"),
+    installService: (options) =>
+      invoke("localNode.installService", options && typeof options === "object" ? { dryRun: Boolean(options.dryRun) } : undefined),
+    start: () => invoke("localNode.start"),
+    stop: () => invoke("localNode.stop"),
+    getStopOnQuit: () => invoke("localNode.getStopOnQuit"),
+    setStopOnQuit: (enabled) => invoke("localNode.setStopOnQuit", Boolean(enabled)),
+    getLingerStatus: () => invoke("localNode.getLingerStatus"),
+    getDesktopPolicy: () => invoke("localNode.getDesktopPolicy"),
+    setDesktopPolicy: (policy, options) =>
+      invoke(
+        "localNode.setDesktopPolicy",
+        policy,
+        options && typeof options === "object" ? { confirmed: options.confirmed === true } : { confirmed: false }
+      ),
+    bootstrapAdminKey: (label) => invoke("localNode.bootstrapAdminKey", typeof label === "string" ? label : undefined),
+    getRtcHelperStatus: () => invoke("localNode.getRtcHelperStatus"),
+    installRtcHelper: () => invoke("localNode.installRtcHelper")
+  });
+
   const electronAPI = Object.freeze({
     platform: PLATFORM,
     getConfig: () => invoke("getConfig"),
     onConfigChange: (listener) => subscribe(eventListeners.configChanged, listener),
     setServerUrl: (url) => invoke("setServerUrl", String(url)),
-    startPairing: (serverUrl, clientName) => invoke("startPairing", serverUrl, clientName),
+    startPairing: (serverUrl, clientName, options) =>
+      invoke(
+        "startPairing",
+        serverUrl,
+        clientName,
+        options && typeof options === "object" && typeof options.requestLocalJoinTicket === "boolean"
+          ? { requestLocalJoinTicket: options.requestLocalJoinTicket }
+          : undefined
+      ),
     cancelPairing: () => invoke("cancelPairing"),
     signOut: () => invoke("signOut"),
     createWebSocket,
@@ -359,7 +426,8 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
     closeNotification: (id) => sendOrQueue({ type: "send", method: "closeNotification", args: [String(id ?? "")] }),
     openExternal: (url) => invoke("openExternal", String(url)),
     onNavigate: (listener) => subscribe(eventListeners.navigate, listener),
-    onToggleWorkspace: (listener) => subscribe(eventListeners.toggleWorkspace, listener)
+    onToggleWorkspace: (listener) => subscribe(eventListeners.toggleWorkspace, listener),
+    localNode
   });
 
   Object.defineProperty(window, "electronAPI", {

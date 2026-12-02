@@ -58,7 +58,7 @@ export function setupNetworkAuth(session: Session, tokenStore: TokenStore): void
 			responseHeaders["Access-Control-Allow-Methods"] = ["GET, POST, PUT, PATCH, DELETE, OPTIONS"];
 		}
 		if (!hasHeader(responseHeaders, "access-control-allow-headers")) {
-			responseHeaders["Access-Control-Allow-Headers"] = ["Authorization, Content-Type, Accept"];
+			responseHeaders["Access-Control-Allow-Headers"] = ["Authorization, Content-Type, Accept, X-Pika-Req-Id"];
 		}
 		if (!hasHeader(responseHeaders, "vary")) {
 			responseHeaders.Vary = ["Origin"];

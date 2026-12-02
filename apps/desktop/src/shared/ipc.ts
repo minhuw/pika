@@ -1,5 +1,21 @@
 export type DesktopPlatform = "darwin" | "linux" | "win32";
 
+export type LocalNodeServicePlatform = "darwin" | "linux" | "win32" | "container";
+
+export type LingerStatus = "enabled" | "disabled" | "unknown" | "not_applicable";
+
+export type DesktopPolicy = "off" | "view" | "control";
+
+export function isValidDesktopPolicy(value: unknown): value is DesktopPolicy {
+	return value === "off" || value === "view" || value === "control";
+}
+
+export function sanitizeClientLabel(value: unknown, fallback = "pika Desktop"): string {
+	if (typeof value !== "string") return fallback;
+	const trimmed = value.trim().slice(0, 64);
+	return trimmed.length > 0 ? trimmed : fallback;
+}
+
 export interface DesktopConfig {
 	origin: string;
 	basePath: string;
@@ -9,10 +25,19 @@ export interface DesktopConfig {
 	storageWarning?: string;
 }
 
+export interface LocalNodeBootstrapSummary {
+	ok: boolean;
+	nodeId?: string;
+	nodeName?: string;
+	adminKeyFingerprint?: string;
+	error?: string;
+}
+
 export interface DesktopConfigResult {
 	ok: boolean;
 	error?: string;
 	config?: DesktopConfig;
+	localNodeBootstrap?: LocalNodeBootstrapSummary;
 }
 
 export interface DesktopNotificationPayload {
@@ -20,6 +45,90 @@ export interface DesktopNotificationPayload {
 	title: string;
 	body: string;
 	route: string;
+}
+
+export interface LocalNodeLingerInfo {
+	status: LingerStatus;
+	guidance?: string;
+}
+
+export interface LocalNodeServiceSpec {
+	platform: LocalNodeServicePlatform;
+	targetPath?: string;
+	content: string;
+	commands: string[];
+	lingerStatus: LingerStatus;
+	lingerGuidance?: string;
+}
+
+export interface RtcHelperStatus {
+	platform: NodeJS.Platform;
+	supported: boolean;
+	bundleId: string;
+	bundleName: string;
+	appPath: string;
+	binaryPath: string;
+	installed: boolean;
+	plistValid: boolean;
+}
+
+export interface RtcHelperInstallResult {
+	ok: boolean;
+	installed: boolean;
+	bundleId: string;
+	appPath: string;
+	binaryPath: string;
+	error?: string;
+}
+
+export interface LocalNodeStatus {
+	installed: boolean;
+	running: boolean;
+	pid?: number;
+	nodeHome: string;
+	platform: LocalNodeServicePlatform;
+	servicePath?: string;
+	lingerStatus: LingerStatus;
+	lingerGuidance?: string;
+	stopLocalNodeOnQuit: boolean;
+	desktopPolicy: DesktopPolicy;
+	serverUrl?: string;
+	nodeRegistered: boolean;
+	adminKeyFingerprint?: string;
+	rtcHelper: RtcHelperStatus;
+}
+
+export interface LocalNodeActionResult {
+	ok: boolean;
+	error?: string;
+	status: LocalNodeStatus;
+	spec?: LocalNodeServiceSpec;
+}
+
+export interface DesktopPolicyState {
+	policy: DesktopPolicy;
+	configPath: string;
+	rtcHelper: RtcHelperStatus;
+}
+
+export interface DesktopPolicySetOptions {
+	confirmed: boolean;
+}
+
+export interface DesktopPolicyResult {
+	ok: boolean;
+	policy: DesktopPolicy;
+	error?: string;
+	rtcHelper: RtcHelperStatus;
+}
+
+export interface LocalNodeAdminBootstrapResult {
+	ok: boolean;
+	fingerprint?: string;
+	publicKey?: string;
+	label?: string;
+	clientsPath: string;
+	error?: string;
 }
 
 export type WsBridgeEvent =
@@ -45,4 +154,16 @@ export const IPC_CHANNELS = {
 	wsSend: "pika:desktop:ws-send",
 	wsClose: "pika:desktop:ws-close",
 	wsEvent: "pika:desktop:ws-event",
+	localNodeGetStatus: "pika:desktop:local-node:get-status",
+	localNodeInstallService: "pika:desktop:local-node:install-service",
+	localNodeStart: "pika:desktop:local-node:start",
+	localNodeStop: "pika:desktop:local-node:stop",
+	localNodeGetStopOnQuit: "pika:desktop:local-node:get-stop-on-quit",
+	localNodeSetStopOnQuit: "pika:desktop:local-node:set-stop-on-quit",
+	localNodeGetLingerStatus: "pika:desktop:local-node:get-linger-status",
+	localNodeGetDesktopPolicy: "pika:desktop:local-node:get-desktop-policy",
+	localNodeSetDesktopPolicy: "pika:desktop:local-node:set-desktop-policy",
+	localNodeBootstrapAdminKey: "pika:desktop:local-node:bootstrap-admin-key",
+	localNodeGetRtcHelperStatus: "pika:desktop:local-node:get-rtc-helper-status",
+	localNodeInstallRtcHelper: "pika:desktop:local-node:install-rtc-helper",
 } as const;

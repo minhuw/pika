@@ -85,6 +85,20 @@ interface BuildMacModule {
 		options?: { tempBaseDir?: string },
 	) => Promise<T>;
 	formatUsage: () => string;
+	RTC_HELPER_BUNDLE_NAME: string;
+	RTC_HELPER_BUNDLE_ID: string;
+	stageRtcHelperApp: (options?: {
+		appRoot?: string;
+		repoRoot?: string;
+		env?: Record<string, string | undefined>;
+		version?: string;
+	}) => {
+		staged: boolean;
+		appPath: string;
+		bundleId: string;
+		source: { kind: "app" | "binary"; path: string } | null;
+		cleanup: () => void;
+	};
 	main: (
 		argv?: string[],
 		env?: Record<string, string | undefined>,
@@ -1086,5 +1100,35 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 		expect(pkg.scripts["pack:local"]).toBe("pnpm run build && electron-builder --dir -c electron-builder.yml");
 		expect(pkg.scripts["pack:mac:signed"]).toBe("pnpm run build && node scripts/build-mac.mjs --mode dir");
 		expect(pkg.scripts["dist:mac"]).toBe("pnpm run build && node scripts/build-mac.mjs --mode dist");
+	});
+
+	it("stages PikaRtcHelper.app (dev.pika.rtc-helper) in build-mac.mjs and declares extraResources in electron-builder.mac.yml", () => {
+		const rawMacYml = readFileSync(resolve(desktopRoot, "electron-builder.mac.yml"), "utf8");
+		expect(rawMacYml).toContain("extraResources:");
+		expect(rawMacYml).toContain("PikaRtcHelper.app/**/*");
+
+		withTempDir("pika-mac-stage-rtc-", (dir) => {
+			const fakeAppRoot = join(dir, "apps", "desktop");
+			const fakeBin = join(dir, "pika-rtc-helper");
+			mkdirSync(fakeAppRoot, { recursive: true });
+			writeFileSync(fakeBin, "#!/bin/sh\necho helper\n", { mode: 0o755 });
+			chmodSync(fakeBin, 0o755);
+
+			const staged = buildMac.stageRtcHelperApp({
+				appRoot: fakeAppRoot,
+				repoRoot: dir,
+				env: { PIKA_RTC_HELPER_BIN: fakeBin },
+			});
+			try {
+				expect(staged.staged).toBe(true);
+				expect(staged.bundleId).toBe("dev.pika.rtc-helper");
+				expect(existsSync(join(staged.appPath, "Contents", "MacOS", "pika-rtc-helper"))).toBe(true);
+				const plist = readFileSync(join(staged.appPath, "Contents", "Info.plist"), "utf8");
+				expect(plist).toContain("<string>dev.pika.rtc-helper</string>");
+			} finally {
+				staged.cleanup();
+			}
+			expect(existsSync(staged.appPath)).toBe(false);
+		});
 	});
 });

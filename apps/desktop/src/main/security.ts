@@ -6,14 +6,18 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const EXCLUDED_REL_PREFIXES = [
 	"/auth/client/authorize",
 	"/api/v1/auth/clients/token",
+	"/api/v1/nodes/join",
 	"/api/v1/login",
 	"/api/ingest",
 	"/api/agent",
 	"/api/relay/v1",
+	"/api/relay/v2",
 	"/api/node/v1",
 	"/api/pair/v1",
 	"/api/admin",
 ] as const;
+
+const NODE_CONNECT_REL_PATH = "/api/v1/node/connect";
 
 export interface PikaTarget {
 	origin: string;
@@ -194,6 +198,19 @@ export function isAuthorizedPikaUrl(
 	if (isExcludedRelPath(relRaw, allowPublicApi) || isExcludedRelPath(relDecoded, allowPublicApi)) {
 		return false;
 	}
+
+	const normRelRaw = relRaw.replace(/\/+$/, "").toLowerCase() || "/";
+	const normRelDecoded = relDecoded.replace(/\/+$/, "").toLowerCase() || "/";
+	if (normRelRaw === NODE_CONNECT_REL_PATH || normRelDecoded === NODE_CONNECT_REL_PATH) {
+		if (reqUrl.hash) return false;
+		if (reqUrl.search) {
+			const entries = [...reqUrl.searchParams.entries()];
+			if (entries.length !== 1 || entries[0]?.[0] !== "v" || entries[0]?.[1] !== "2") {
+				return false;
+			}
+		}
+	}
+
 	return true;
 }
 
@@ -208,6 +225,7 @@ export function buildCspHeader(pikaOrigin?: string | null): string {
 		"script-src 'self'",
 		"style-src 'self' 'unsafe-inline'",
 		`img-src ${imgSrc}`,
+		"media-src 'self' blob:",
 		"font-src 'self' data:",
 		`connect-src ${connectSrc}`,
 		"worker-src 'self' blob:",

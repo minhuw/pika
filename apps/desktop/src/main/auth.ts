@@ -56,6 +56,43 @@ export function joinServerPath(origin: string, basePath: string, relPath: string
 	return `${origin.replace(/\/+$/, "")}${joined}`;
 }
 
+const LOCAL_JOIN_TICKET_RE = /^pkt_[A-Za-z0-9_-]{16,128}$/;
+
+export function parseTokenExchangeResponse(
+	status: number,
+	ok: boolean,
+	body:
+		| {
+				id?: unknown;
+				name?: unknown;
+				token?: unknown;
+				localJoinTicket?: unknown;
+				local_join_ticket?: unknown;
+				error?: unknown;
+		  }
+		| undefined,
+	fallbackClientName: string,
+): PairingOutcome {
+	if (!ok || typeof body?.token !== "string" || !body.token.startsWith("pko_")) {
+		const errMsg = typeof body?.error === "string" ? body.error : `Token exchange failed (${status})`;
+		return { ok: false, error: errMsg };
+	}
+	const rawLocalTicket =
+		typeof body.localJoinTicket === "string"
+			? body.localJoinTicket.trim()
+			: typeof body.local_join_ticket === "string"
+				? body.local_join_ticket.trim()
+				: "";
+	const localJoinTicket = LOCAL_JOIN_TICKET_RE.test(rawLocalTicket) ? rawLocalTicket : undefined;
+	return {
+		ok: true,
+		id: typeof body.id === "string" ? body.id : "",
+		name: typeof body.name === "string" ? body.name : fallbackClientName,
+		token: body.token,
+		...(localJoinTicket ? { localJoinTicket } : {}),
+	};
+}
+
 export function buildAuthorizeUrl(params: {
 	origin: string;
 	basePath: string;
@@ -63,6 +100,7 @@ export function buildAuthorizeUrl(params: {
 	redirectUri: string;
 	state: string;
 	clientName: string;
+	localJoinTicket?: boolean;
 }): string {
 	const url = new URL(joinServerPath(params.origin, params.basePath, "auth/client/authorize"));
 	url.searchParams.set("response_type", "code");
@@ -71,11 +109,14 @@ export function buildAuthorizeUrl(params: {
 	url.searchParams.set("redirect_uri", params.redirectUri);
 	url.searchParams.set("state", params.state);
 	url.searchParams.set("client_name", params.clientName);
+	if (params.localJoinTicket) {
+		url.searchParams.set("local_join_ticket", "1");
+	}
 	return url.toString();
 }
 
 export type PairingOutcome =
-	| { ok: true; id: string; name: string; token: string }
+	| { ok: true; id: string; name: string; token: string; localJoinTicket?: string }
 	| { ok: false; error: string };
 
 interface ActivePairing {
@@ -98,6 +139,7 @@ export class PkcePairingController {
 		clientName: string;
 		openExternal: (url: string) => Promise<void> | void;
 		timeoutMs?: number;
+		requestLocalJoinTicket?: boolean;
 	}): Promise<PairingOutcome> {
 		this.cancel();
 		(globalThis as Record<string, unknown>).__lastExternalUrl = null;
@@ -180,7 +222,14 @@ export class PkcePairingController {
 					});
 					responseArrived = true;
 					const body = (await tokenResp.json().catch(() => undefined)) as
-						| { id?: unknown; name?: unknown; token?: unknown; error?: unknown }
+						| {
+								id?: unknown;
+								name?: unknown;
+								token?: unknown;
+								localJoinTicket?: unknown;
+								local_join_ticket?: unknown;
+								error?: unknown;
+						  }
 						| undefined;
 
 					if (settled || cancelled) {
@@ -191,10 +240,10 @@ export class PkcePairingController {
 						return;
 					}
 
-					if (!tokenResp.ok || typeof body?.token !== "string" || !body.token.startsWith("pko_")) {
-						const errMsg = typeof body?.error === "string" ? body.error : `Token exchange failed (${tokenResp.status})`;
+					const outcome = parseTokenExchangeResponse(tokenResp.status, tokenResp.ok, body, params.clientName);
+					if (!outcome.ok) {
 						sendLoopbackResponse(res, 400, "Pairing failed. You may close this tab.");
-						finish({ ok: false, error: errMsg });
+						finish(outcome);
 						return;
 					}
 
@@ -204,12 +253,7 @@ export class PkcePairingController {
 						"<!doctype html><html><body style='font-family:system-ui,sans-serif;padding:2rem'><h1>Paired</h1><p>Paired — you may close this tab.</p></body></html>",
 						"text/html; charset=utf-8",
 					);
-					finish({
-						ok: true,
-						id: typeof body.id === "string" ? body.id : "",
-						name: typeof body.name === "string" ? body.name : params.clientName,
-						token: body.token,
-					});
+					finish(outcome);
 				} catch (err) {
 					if (settled || cancelled) {
 						sendLoopbackResponse(res, 409, CANCELLED_HTML, "text/html; charset=utf-8");
@@ -271,6 +315,7 @@ export class PkcePairingController {
 							redirectUri,
 							state,
 							clientName: params.clientName,
+							...(params.requestLocalJoinTicket ? { localJoinTicket: true } : {}),
 						});
 						(globalThis as Record<string, unknown>).__lastExternalUrl = authUrl;
 

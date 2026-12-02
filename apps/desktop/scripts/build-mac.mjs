@@ -1,10 +1,14 @@
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const MAC_CONFIG_FILE = "electron-builder.mac.yml";
+export const RTC_HELPER_BUNDLE_NAME = "PikaRtcHelper.app";
+export const RTC_HELPER_BUNDLE_ID = "dev.pika.rtc-helper";
+export const RTC_HELPER_EXECUTABLE_NAME = "pika-rtc-helper";
+export const RTC_HELPER_STAGE_REL_DIR = join("build", "rtc-helper");
 
 export const API_KEY_SOURCE_ENV_VARS = Object.freeze(["APPLE_API_KEY", "APPLE_API_KEY_CONTENT", "APPLE_API_KEY_BASE64"]);
 export const API_KEY_METADATA_ENV_VARS = Object.freeze(["APPLE_API_KEY_ID", "APPLE_API_ISSUER"]);
@@ -589,6 +593,132 @@ export function formatUsage() {
 	].join("\n");
 }
 
+function renderRtcHelperPlist(version = "0.1.0") {
+	const cleanVersion = String(version).replace(/[&<>"']/g, "");
+	return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>CFBundleDevelopmentRegion</key>
+\t<string>en</string>
+\t<key>CFBundleExecutable</key>
+\t<string>${RTC_HELPER_EXECUTABLE_NAME}</string>
+\t<key>CFBundleIdentifier</key>
+\t<string>${RTC_HELPER_BUNDLE_ID}</string>
+\t<key>CFBundleInfoDictionaryVersion</key>
+\t<string>6.0</string>
+\t<key>CFBundleName</key>
+\t<string>PikaRtcHelper</string>
+\t<key>CFBundlePackageType</key>
+\t<string>APPL</string>
+\t<key>CFBundleShortVersionString</key>
+\t<string>${cleanVersion || "0.1.0"}</string>
+\t<key>CFBundleVersion</key>
+\t<string>${cleanVersion || "0.1.0"}</string>
+\t<key>LSBackgroundOnly</key>
+\t<true/>
+\t<key>LSUIElement</key>
+\t<true/>
+\t<key>NSHighResolutionCapable</key>
+\t<true/>
+\t<key>NSScreenCaptureUsageDescription</key>
+\t<string>Pika RTC Helper captures desktop frames only when you explicitly enable remote desktop viewing or control.</string>
+</dict>
+</plist>
+`;
+}
+
+/**
+ * Resolves a prebuilt `PikaRtcHelper.app` bundle or raw `pika-rtc-helper` binary to bundle inside
+ * macOS `Contents/Resources/PikaRtcHelper.app` (RFC-005 §3.3).
+ */
+export function resolveRtcHelperSource(env = process.env, paths = {}) {
+	const repoRoot = paths.repoRoot ?? DEFAULT_REPO_ROOT;
+	const fileExists = paths.exists ?? existsSync;
+
+	if (hasEnv(env, "PIKA_RTC_HELPER_APP")) {
+		const candidate = resolve(env.PIKA_RTC_HELPER_APP.trim());
+		if (fileExists(join(candidate, "Contents", "MacOS", RTC_HELPER_EXECUTABLE_NAME))) {
+			return { kind: "app", path: candidate };
+		}
+	}
+	if (hasEnv(env, "PIKA_RTC_HELPER_BIN")) {
+		const candidate = resolve(env.PIKA_RTC_HELPER_BIN.trim());
+		if (fileExists(candidate)) {
+			return { kind: "binary", path: candidate };
+		}
+	}
+
+	const distApp = resolve(repoRoot, "crates", "pika-rtc-helper", "dist", RTC_HELPER_BUNDLE_NAME);
+	if (fileExists(join(distApp, "Contents", "MacOS", RTC_HELPER_EXECUTABLE_NAME))) {
+		return { kind: "app", path: distApp };
+	}
+	const releaseBin = resolve(repoRoot, "crates", "pika-rtc-helper", "target", "release", RTC_HELPER_EXECUTABLE_NAME);
+	if (fileExists(releaseBin)) {
+		return { kind: "binary", path: releaseBin };
+	}
+	return null;
+}
+
+/**
+ * Stages `PikaRtcHelper.app` (`CFBundleIdentifier = dev.pika.rtc-helper`) under
+ * `apps/desktop/build/rtc-helper/PikaRtcHelper.app` for `electron-builder.mac.yml` `extraResources`.
+ * Returns `{ staged, appPath, bundleId, source, cleanup }`.
+ */
+export function stageRtcHelperApp({ appRoot = DEFAULT_APP_ROOT, repoRoot = DEFAULT_REPO_ROOT, env = process.env, version = "0.1.0" } = {}) {
+	const stageDir = resolve(appRoot, RTC_HELPER_STAGE_REL_DIR);
+	const stagedAppPath = join(stageDir, RTC_HELPER_BUNDLE_NAME);
+	const source = resolveRtcHelperSource(env, { repoRoot });
+
+	if (!source) {
+		return {
+			staged: false,
+			appPath: stagedAppPath,
+			bundleId: RTC_HELPER_BUNDLE_ID,
+			source: null,
+			cleanup: () => {},
+		};
+	}
+
+	mkdirSync(stageDir, { recursive: true });
+	rmSync(stagedAppPath, { recursive: true, force: true });
+
+	if (source.kind === "app") {
+		cpSync(source.path, stagedAppPath, { recursive: true, preserveTimestamps: true });
+	} else {
+		const macOsDir = join(stagedAppPath, "Contents", "MacOS");
+		const resourcesDir = join(stagedAppPath, "Contents", "Resources");
+		mkdirSync(macOsDir, { recursive: true });
+		mkdirSync(resourcesDir, { recursive: true });
+		const binTarget = join(macOsDir, RTC_HELPER_EXECUTABLE_NAME);
+		copyFileSync(source.path, binTarget);
+		chmodSync(binTarget, 0o755);
+		writeFileSync(join(stagedAppPath, "Contents", "Info.plist"), renderRtcHelperPlist(version), {
+			encoding: "utf8",
+			mode: 0o644,
+		});
+	}
+
+	let cleaned = false;
+	const cleanup = () => {
+		if (cleaned) return;
+		cleaned = true;
+		try {
+			rmSync(stagedAppPath, { recursive: true, force: true });
+		} catch {
+			// Best-effort cleanup of staged bundle.
+		}
+	};
+
+	return {
+		staged: true,
+		appPath: stagedAppPath,
+		bundleId: RTC_HELPER_BUNDLE_ID,
+		source,
+		cleanup,
+	};
+}
+
 function resolveElectronBuilderBin(appRoot) {
 	const localBin = resolve(appRoot, "node_modules", ".bin", "electron-builder");
 	return existsSync(localBin) ? localBin : "electron-builder";
@@ -643,19 +773,31 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 		throw new Error(`Missing built desktop bundle in ${resolve(appRoot, "out")}. Run 'pnpm --filter @pika/desktop run build' first.`);
 	}
 
+	const stagedRtcHelper = stageRtcHelperApp({ appRoot, repoRoot, env });
+	if (stagedRtcHelper.staged) {
+		console.log(`[build-mac] staged ${RTC_HELPER_BUNDLE_NAME} (${RTC_HELPER_BUNDLE_ID}) from ${stagedRtcHelper.source.path}`);
+	}
+
 	const builderBin = options.builderBin ?? resolveElectronBuilderBin(appRoot);
-	return await withPreparedBuildEnv(
-		plan,
-		env,
-		(childEnv, cleanup) =>
-			runChildProcess(builderBin, plan.args, {
-				cwd: appRoot,
-				env: childEnv,
-				label: "electron-builder",
-				onCleanup: cleanup,
-			}),
-		{ tempBaseDir: options.tempBaseDir },
-	);
+	try {
+		return await withPreparedBuildEnv(
+			plan,
+			env,
+			(childEnv, cleanup) =>
+				runChildProcess(builderBin, plan.args, {
+					cwd: appRoot,
+					env: childEnv,
+					label: "electron-builder",
+					onCleanup: () => {
+						cleanup?.();
+						stagedRtcHelper.cleanup();
+					},
+				}),
+			{ tempBaseDir: options.tempBaseDir },
+		);
+	} finally {
+		stagedRtcHelper.cleanup();
+	}
 }
 
 const isDirectExecution = process.argv[1] !== undefined && resolve(process.argv[1]) === DEFAULT_SCRIPT_PATH;

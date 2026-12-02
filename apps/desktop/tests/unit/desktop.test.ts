@@ -87,11 +87,12 @@ describe("PKCE S256 & state verification", () => {
 });
 
 describe("CSP builder", () => {
-	it("restricts connect-src to 'self' when PIKA_URL is unset", () => {
+	it("restricts connect-src to 'self' when PIKA_URL is unset and includes media-src 'self' blob: with zero unsafe-eval", () => {
 		const csp = buildCspHeader(undefined);
 		expect(csp).toContain("default-src 'self'");
 		expect(csp).toContain("script-src 'self'");
 		expect(csp).toContain("img-src 'self' data: blob:;");
+		expect(csp).toContain("media-src 'self' blob:;");
 		expect(csp).toContain("connect-src 'self';");
 		expect(csp).toContain("object-src 'none'");
 		expect(csp).toContain("base-uri 'none'");
@@ -99,13 +100,16 @@ describe("CSP builder", () => {
 		expect(csp).not.toContain("unsafe-eval");
 	});
 
-	it("includes configured PIKA_ORIGIN and its WebSocket origin in connect-src and img-src", () => {
+	it("includes configured PIKA_ORIGIN and its WebSocket origin in connect-src and img-src while preserving media-src 'self' blob:", () => {
 		const csp = buildCspHeader("https://pika.example.com:8443/u/alice");
 		expect(csp).toContain("img-src 'self' data: blob: https://pika.example.com:8443;");
+		expect(csp).toContain("media-src 'self' blob:;");
 		expect(csp).toContain("connect-src 'self' https://pika.example.com:8443 wss://pika.example.com:8443;");
+		expect(csp).toContain("script-src 'self'");
 		expect(csp).toContain("object-src 'none'");
 		expect(csp).toContain("base-uri 'none'");
 		expect(csp).toContain("frame-ancestors 'none'");
+		expect(csp).not.toContain("unsafe-eval");
 	});
 });
 
@@ -173,6 +177,32 @@ describe("Strict origin + basePath authorization scope", () => {
 				basePath: "/u/alice",
 			}),
 		).toBe(false);
+	});
+
+	it("allows ?v=2 query on /api/v1/node/connect while rejecting unexpected query params, fragments, and excluded v2/join routes", () => {
+		const target = { origin: "https://pika.example.com", basePath: "/u/alice" };
+		const rootTarget = { origin: "http://127.0.0.1:4123", basePath: "/" };
+
+		// Allowed: /api/v1/node/connect with no query or strictly ?v=2
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect", target)).toBe(true);
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect?v=2", target)).toBe(true);
+		expect(isAuthorizedPikaUrl("ws://127.0.0.1:4123/api/v1/node/connect?v=2", rootTarget)).toBe(true);
+
+		// Rejected: unexpected query params, unsupported versions, duplicate params, fragments, wrong host/basePath
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect?v=1", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect?v=3", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect?v=2&extra=1", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect?v=2&v=2", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect?token=evil", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/v1/node/connect?v=2#frag", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("wss://evil.example/u/alice/api/v1/node/connect?v=2", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/bob/api/v1/node/connect?v=2", target)).toBe(false);
+
+		// Node-only v2 relay & unauthenticated node join remain excluded, while normal API queries stay allowed
+		expect(isAuthorizedPikaUrl("wss://pika.example.com/u/alice/api/relay/v2/connect", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("https://pika.example.com/u/alice/api/v1/nodes/join", target)).toBe(false);
+		expect(isAuthorizedPikaUrl("https://pika.example.com/u/alice/api/v1/sessions?limit=50", target)).toBe(true);
+		expect(isAuthorizedPikaUrl("https://pika.example.com/u/alice/api/v1/telemetry?days=30", target)).toBe(true);
 	});
 });
 

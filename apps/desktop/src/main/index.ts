@@ -1,9 +1,11 @@
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, protocol, safeStorage, session, shell } from "electron";
 import { PkcePairingController } from "./auth";
 import { DesktopStateController } from "./ipc";
+import { LocalNodeController } from "./localNode";
 import { MacOsIntegration } from "./macos";
 import { setupNetworkAuth, WebSocketBridge } from "./network";
 import { handleAppProtocolRequest } from "./protocol";
@@ -117,9 +119,17 @@ const initialUrlRaw = process.env.PIKA_URL?.trim();
 const initialParsed = initialUrlRaw ? parseServerUrl(initialUrlRaw) : null;
 updateGlobalUpdateOrigin(initialParsed?.ok ? initialParsed.origin : null);
 
+function resolveDesktopNodeHome(customUserDataDirPath: string | undefined): string {
+	const explicit = process.env.PIKA_NODE_HOME?.trim();
+	if (explicit) return explicit;
+	if (customUserDataDirPath) return join(customUserDataDirPath, "pika-node");
+	return join(homedir(), ".pika-node");
+}
+
 let pairingController: PkcePairingController | null = null;
 let wsBridge: WebSocketBridge | null = null;
 let macosIntegration: MacOsIntegration | null = null;
+let localNodeController: LocalNodeController | null = null;
 
 void app.whenReady().then(async () => {
 	const userDataDir = app.getPath("userData");
@@ -130,6 +140,11 @@ void app.whenReady().then(async () => {
 
 	pairingController = new PkcePairingController();
 	macosIntegration = new MacOsIntegration(() => mainWindow);
+	localNodeController = new LocalNodeController({
+		userDataDir,
+		nodeHome: resolveDesktopNodeHome(customUserDataDir),
+		rtcHelperResourcesPath: process.resourcesPath,
+	});
 
 	let stateController: DesktopStateController;
 	wsBridge = new WebSocketBridge(tokenStore, () => {
@@ -142,6 +157,7 @@ void app.whenReady().then(async () => {
 		wsBridge,
 		macosIntegration,
 		() => mainWindow,
+		localNodeController,
 	);
 
 	await stateController.initializeAuthState();
@@ -194,6 +210,9 @@ app.on("will-quit", () => {
 	macosIntegration?.unregisterShortcuts();
 	pairingController?.cancel();
 	wsBridge?.closeAll(1000, "app quitting");
+	// RFC-004 Phase 3: Leave local pika-node OS service running across ⌘Q unless the user
+	// explicitly enabled "Stop local node when quitting app" (stopLocalNodeOnQuit === true).
+	localNodeController?.handleAppQuit();
 });
 
 app.on("window-all-closed", () => {

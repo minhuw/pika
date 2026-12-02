@@ -1,15 +1,31 @@
 import { ipcMain, shell, type BrowserWindow } from "electron";
 import {
 	IPC_CHANNELS,
+	sanitizeClientLabel,
 	type DesktopConfig,
 	type DesktopConfigResult,
 	type DesktopNotificationPayload,
+	type DesktopPolicyResult,
+	type DesktopPolicySetOptions,
+	type DesktopPolicyState,
+	type LocalNodeActionResult,
+	type LocalNodeAdminBootstrapResult,
+	type LocalNodeBootstrapSummary,
+	type LocalNodeLingerInfo,
+	type LocalNodeStatus,
+	type RtcHelperInstallResult,
+	type RtcHelperStatus,
 } from "../shared/ipc";
 import { PkcePairingController, probeServerAuthMode, revokeSelfToken } from "./auth";
+import type { LocalNodeController } from "./localNode";
 import type { MacOsIntegration } from "./macos";
 import type { WebSocketBridge } from "./network";
 import { formatServerUrl, openExternalWithEnv, parseServerUrl, resolveSafeUpdateOrigin } from "./security";
 import type { TokenStore } from "./tokenStore";
+
+export interface StartPairingOptions {
+	requestLocalJoinTicket?: boolean;
+}
 
 export class DesktopStateController {
 	private authModeNone = false;
@@ -25,6 +41,7 @@ export class DesktopStateController {
 		private readonly wsBridge: WebSocketBridge,
 		private readonly macos: MacOsIntegration,
 		private readonly getMainWindow: () => BrowserWindow | null,
+		private readonly localNode?: LocalNodeController,
 	) {}
 
 	private async probeAuthMode(origin: string, basePath: string, gen: number): Promise<boolean> {
@@ -134,7 +151,11 @@ export class DesktopStateController {
 		return { ok: true, config };
 	}
 
-	async startPairing(serverUrl?: string, clientName?: string): Promise<DesktopConfigResult> {
+	async startPairing(
+		serverUrl?: string,
+		clientName?: string,
+		options?: StartPairingOptions,
+	): Promise<DesktopConfigResult> {
 		const parsedArg = serverUrl ? parseServerUrl(serverUrl) : null;
 		if (parsedArg && !parsedArg.ok) {
 			return { ok: false, error: parsedArg.error, config: this.getConfig() };
@@ -203,11 +224,13 @@ export class DesktopStateController {
 		const targetBasePath = server.basePath;
 		const targetServerUrl = formatServerUrl(targetOrigin, targetBasePath);
 
+		const requestLocalJoinTicket = options?.requestLocalJoinTicket ?? Boolean(this.localNode);
 		const outcome = await this.pairing.startPairing({
 			origin: targetOrigin,
 			basePath: targetBasePath,
 			clientName: effectiveClientName,
 			openExternal: (url) => shell.openExternal(url),
+			requestLocalJoinTicket,
 		});
 		if (!outcome.ok) {
 			return { ok: false, error: outcome.error, config: this.getConfig() };
@@ -230,9 +253,31 @@ export class DesktopStateController {
 
 		this.authModeNone = false;
 		this.tokenStore.setToken(outcome.token, targetServerUrl);
+
+		let localNodeBootstrap: LocalNodeBootstrapSummary | undefined;
+		if (outcome.localJoinTicket && this.localNode) {
+			const joined = await this.localNode.redeemLocalJoinTicket({
+				origin: targetOrigin,
+				basePath: targetBasePath,
+				localJoinTicket: outcome.localJoinTicket,
+				clientLabel: effectiveClientName,
+			});
+			localNodeBootstrap = {
+				ok: joined.ok,
+				...(joined.nodeId ? { nodeId: joined.nodeId } : {}),
+				...(joined.nodeName ? { nodeName: joined.nodeName } : {}),
+				...(joined.adminClient?.fingerprint ? { adminKeyFingerprint: joined.adminClient.fingerprint } : {}),
+				...(joined.error ? { error: joined.error } : {}),
+			};
+		}
+
 		const config = this.getConfig();
 		this.emitConfigChanged();
-		return { ok: true, config };
+		return {
+			ok: true,
+			config,
+			...(localNodeBootstrap ? { localNodeBootstrap } : {}),
+		};
 	}
 
 	cancelPairing(): void {
@@ -260,11 +305,71 @@ export class DesktopStateController {
 		return config;
 	}
 
+	private requireLocalNode(): LocalNodeController {
+		if (!this.localNode) {
+			throw new Error("Local node controller is not configured.");
+		}
+		return this.localNode;
+	}
+
+	getLocalNodeStatus(): LocalNodeStatus {
+		return this.requireLocalNode().getStatus();
+	}
+
+	installLocalNodeService(options?: { dryRun?: boolean }): Promise<LocalNodeActionResult> {
+		return this.requireLocalNode().installService({ dryRun: Boolean(options?.dryRun) });
+	}
+
+	startLocalNode(): Promise<LocalNodeActionResult> {
+		return this.requireLocalNode().start();
+	}
+
+	stopLocalNode(): Promise<LocalNodeActionResult> {
+		return this.requireLocalNode().stop();
+	}
+
+	getStopLocalNodeOnQuit(): boolean {
+		return this.requireLocalNode().getStopLocalNodeOnQuit();
+	}
+
+	setStopLocalNodeOnQuit(enabled: boolean): boolean {
+		return this.requireLocalNode().setStopLocalNodeOnQuit(Boolean(enabled));
+	}
+
+	getLocalNodeLingerStatus(): LocalNodeLingerInfo {
+		return this.requireLocalNode().getLingerStatus();
+	}
+
+	getDesktopPolicy(): DesktopPolicyState {
+		return this.requireLocalNode().getDesktopPolicy();
+	}
+
+	setDesktopPolicy(policy: unknown, options?: DesktopPolicySetOptions): DesktopPolicyResult {
+		return this.requireLocalNode().setDesktopPolicy(policy, {
+			confirmed: options?.confirmed === true,
+		});
+	}
+
+	bootstrapLocalAdminKey(label?: string): Promise<LocalNodeAdminBootstrapResult> {
+		const effectiveLabel = sanitizeClientLabel(label ?? this.tokenStore.getServerConfig().clientName, "pika Desktop");
+		return this.requireLocalNode().bootstrapLocalAdminKey(effectiveLabel);
+	}
+
+	getRtcHelperStatus(): RtcHelperStatus {
+		return this.requireLocalNode().getRtcHelperStatus();
+	}
+
+	installRtcHelper(): RtcHelperInstallResult {
+		return this.requireLocalNode().installRtcHelper();
+	}
+
 	registerIpcHandlers(): void {
 		ipcMain.handle(IPC_CHANNELS.getConfig, () => this.getConfig());
 		ipcMain.handle(IPC_CHANNELS.setServerUrl, (_event, url: string) => this.setServerUrl(url));
-		ipcMain.handle(IPC_CHANNELS.startPairing, (_event, serverUrl?: string, clientName?: string) =>
-			this.startPairing(serverUrl, clientName),
+		ipcMain.handle(
+			IPC_CHANNELS.startPairing,
+			(_event, serverUrl?: string, clientName?: string, options?: StartPairingOptions) =>
+				this.startPairing(serverUrl, clientName, options),
 		);
 		ipcMain.handle(IPC_CHANNELS.cancelPairing, () => {
 			this.cancelPairing();
@@ -273,6 +378,27 @@ export class DesktopStateController {
 		ipcMain.handle(IPC_CHANNELS.openExternal, async (_event, url: string) => {
 			await openExternalWithEnv(url, (target) => shell.openExternal(target));
 		});
+
+		ipcMain.handle(IPC_CHANNELS.localNodeGetStatus, () => this.getLocalNodeStatus());
+		ipcMain.handle(IPC_CHANNELS.localNodeInstallService, (_event, options?: { dryRun?: boolean }) =>
+			this.installLocalNodeService(options),
+		);
+		ipcMain.handle(IPC_CHANNELS.localNodeStart, () => this.startLocalNode());
+		ipcMain.handle(IPC_CHANNELS.localNodeStop, () => this.stopLocalNode());
+		ipcMain.handle(IPC_CHANNELS.localNodeGetStopOnQuit, () => this.getStopLocalNodeOnQuit());
+		ipcMain.handle(IPC_CHANNELS.localNodeSetStopOnQuit, (_event, enabled: boolean) =>
+			this.setStopLocalNodeOnQuit(Boolean(enabled)),
+		);
+		ipcMain.handle(IPC_CHANNELS.localNodeGetLingerStatus, () => this.getLocalNodeLingerStatus());
+		ipcMain.handle(IPC_CHANNELS.localNodeGetDesktopPolicy, () => this.getDesktopPolicy());
+		ipcMain.handle(IPC_CHANNELS.localNodeSetDesktopPolicy, (_event, policy: unknown, options?: DesktopPolicySetOptions) =>
+			this.setDesktopPolicy(policy, options),
+		);
+		ipcMain.handle(IPC_CHANNELS.localNodeBootstrapAdminKey, (_event, label?: string) =>
+			this.bootstrapLocalAdminKey(typeof label === "string" ? label : undefined),
+		);
+		ipcMain.handle(IPC_CHANNELS.localNodeGetRtcHelperStatus, () => this.getRtcHelperStatus());
+		ipcMain.handle(IPC_CHANNELS.localNodeInstallRtcHelper, () => this.installRtcHelper());
 
 		ipcMain.on(IPC_CHANNELS.setBadgeCount, (_event, count: number) => {
 			this.macos.setBadgeCount(count);

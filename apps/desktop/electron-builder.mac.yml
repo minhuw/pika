@@ -13,6 +13,13 @@ files:
 asar: true
 afterPack: scripts/after-pack.mjs
 forceCodeSigning: true
+extraResources:
+  # Bundles PikaRtcHelper.app (CFBundleIdentifier=dev.pika.rtc-helper) when staged by scripts/build-mac.mjs
+  # so Electron can install it to ~/Library/Application Support/Pika/PikaRtcHelper.app (RFC-005 §3.3).
+  - from: build/rtc-helper
+    to: .
+    filter:
+      - PikaRtcHelper.app/**/*
 mac:
   category: public.app-category.developer-tools
   # identity is intentionally omitted so electron-builder auto-discovers a valid
