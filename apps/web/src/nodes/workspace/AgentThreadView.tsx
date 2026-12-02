@@ -1,11 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "../../components/ui-shadcn/dropdown-menu";
+import { useCopyFeedback } from "../../lib/clipboard";
 import { classifyImageContent } from "../../lib/safe-image";
 import { agentLabel, homePath, type AgentThreadState } from "../client";
 import {
-	LIMITS,
 	sanitize,
 	type AgentAttachEntry,
 	type AgentCommand,
@@ -14,12 +21,17 @@ import {
 	type AgentSignal,
 	type AgentThinkingLevel,
 	type AgentUIResponse,
+	type ClientRole,
 	type OversizedSessionEntryStub,
 	type PendingAgentUIRequest,
 	type SessionEntryRecord,
 } from "../contract";
+import type { NodeFiles } from "../files";
 import { AgentLivePanels } from "./AgentLivePanels";
+import { ComposerDock, type ComposerSubmitPayload, type HarnessChangedFileSummary } from "./ComposerDock";
+import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { agentMark, StatusGlyph } from "./status";
+import { groupTranscriptEntries, WorklogGroupView, type AssistantProseItem } from "./WorklogGroup";
 
 export interface AgentThreadViewProps {
 	node: string;
@@ -28,6 +40,13 @@ export interface AgentThreadViewProps {
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
 	connected: boolean;
+	clientRole?: ClientRole;
+	providers?: readonly HarnessModelProvider[];
+	filePaths?: readonly string[];
+	files?: NodeFiles;
+	changedFiles?: HarnessChangedFileSummary;
+	onReviewChanges?: () => void;
+	onConnectProvider?: (providerId?: string) => void;
 	onAttach: (agentId: string) => void;
 	onDetach: (agentId: string) => void;
 	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
@@ -41,7 +60,24 @@ export interface AgentThreadViewProps {
 	onOpenShell?: () => void;
 }
 
-const THINKING_LEVELS: readonly AgentThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const fileListCache = new WeakMap<NodeFiles, Map<string, Promise<string[]>>>();
+
+export function loadFilePathsCached(files: NodeFiles, root: string): Promise<string[]> {
+	let byRoot = fileListCache.get(files);
+	if (!byRoot) {
+		byRoot = new Map();
+		fileListCache.set(files, byRoot);
+	}
+	let pending = byRoot.get(root);
+	if (!pending) {
+		pending = files
+			.request("fs.list", { root })
+			.then((res) => (Array.isArray(res.paths) ? res.paths : []))
+			.catch(() => []);
+		byRoot.set(root, pending);
+	}
+	return pending;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -59,50 +95,21 @@ function formatBytes(size: number): string {
 
 function extractTextFromContent(content: unknown): {
 	text: string;
-	thinking: string;
 	images: AgentImage[];
-	toolCalls: Array<{ id: string; name: string; args?: unknown }>;
 } {
-	if (typeof content === "string") return { text: content, thinking: "", images: [], toolCalls: [] };
-	if (!Array.isArray(content)) return { text: "", thinking: "", images: [], toolCalls: [] };
+	if (typeof content === "string") return { text: content, images: [] };
+	if (!Array.isArray(content)) return { text: "", images: [] };
 	const textParts: string[] = [];
-	const thinkingParts: string[] = [];
 	const images: AgentImage[] = [];
-	const toolCalls: Array<{ id: string; name: string; args?: unknown }> = [];
 	for (const block of content) {
 		const item = asRecord(block);
 		if (!item) continue;
 		if (item.type === "text" && typeof item.text === "string") textParts.push(item.text);
-		else if (item.type === "thinking" && typeof item.thinking === "string") thinkingParts.push(item.thinking);
 		else if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
 			images.push({ type: "image", data: item.data, mimeType: item.mimeType });
-		} else if (item.type === "toolCall" && typeof item.name === "string") {
-			toolCalls.push({
-				id: typeof item.id === "string" ? item.id : `tc-${toolCalls.length}`,
-				name: sanitize(item.name),
-				args: item.arguments ?? item.args,
-			});
 		}
 	}
-	return { text: textParts.join(""), thinking: thinkingParts.join("\n"), images, toolCalls };
-}
-
-function readFileAsAgentImage(file: File): Promise<AgentImage> {
-	return new Promise((resolve, reject) => {
-		const reader = new FileReader();
-		reader.onload = () => {
-			const result = typeof reader.result === "string" ? reader.result : "";
-			const comma = result.indexOf(",");
-			if (comma < 0) return reject(new Error("Invalid image data"));
-			resolve({
-				type: "image",
-				data: result.slice(comma + 1),
-				mimeType: file.type || "image/png",
-			});
-		};
-		reader.onerror = () => reject(reader.error ?? new Error("Failed to read image"));
-		reader.readAsDataURL(file);
-	});
+	return { text: textParts.join(""), images };
 }
 
 // =========================================================================
@@ -520,6 +527,95 @@ export function ApprovalCard({
 // DAG Session Entry Renderer
 // =========================================================================
 
+function EntryActionBar({
+	entryId,
+	copyTextValue,
+	connected,
+	onFork,
+	onNavigateTree,
+}: {
+	entryId: string;
+	copyTextValue?: string;
+	connected: boolean;
+	onFork: (entryId: string) => void;
+	onNavigateTree: (targetId: string) => void;
+}) {
+	const { copied, copy } = useCopyFeedback();
+	return (
+		<div className="mt-1.5 flex items-center gap-3 opacity-0 transition-opacity group-hover/entry:opacity-100 focus-within:opacity-100">
+			{copyTextValue && (
+				<button
+					type="button"
+					onClick={() => void copy(copyTextValue)}
+					className="text-[11px] text-subtle hover:text-ink"
+					data-entry-copy={entryId}
+				>
+					{copied ? "Copied" : "Copy"}
+				</button>
+			)}
+			<button
+				type="button"
+				disabled={!connected}
+				onClick={() => onFork(entryId)}
+				className="text-[11px] text-subtle hover:text-ink disabled:opacity-40"
+				data-entry-fork={entryId}
+			>
+				Fork here
+			</button>
+			<button
+				type="button"
+				disabled={!connected}
+				onClick={() => onNavigateTree(entryId)}
+				className="text-[11px] text-subtle hover:text-ink disabled:opacity-40"
+				data-entry-navigate={entryId}
+			>
+				Navigate branch
+			</button>
+		</div>
+	);
+}
+
+function AssistantProseView({
+	item,
+	connected,
+	onFork,
+	onNavigateTree,
+}: {
+	item: AssistantProseItem;
+	connected: boolean;
+	onFork: (entryId: string) => void;
+	onNavigateTree: (targetId: string) => void;
+}) {
+	return (
+		<div className="group/entry space-y-2 py-1 text-[13.5px] leading-[1.55] text-ink" data-agent-assistant="" data-entry-id={item.id}>
+			{item.text && <Markdown text={item.text} />}
+			{item.images.length > 0 && (
+				<div className="flex flex-wrap gap-2">
+					{item.images.map((img, index) => {
+						const check = classifyImageContent(img);
+						if (check.kind !== "allowed") return null;
+						return (
+							<img
+								key={`${item.id}-img-${index}`}
+								src={check.src}
+								alt=""
+								className="max-h-72 rounded-[6px] border border-line object-contain"
+							/>
+						);
+					})}
+				</div>
+			)}
+			<EntryActionBar
+				entryId={item.id}
+				copyTextValue={item.text || undefined}
+				connected={connected}
+				onFork={onFork}
+				onNavigateTree={onNavigateTree}
+			/>
+		</div>
+	);
+}
+
 function SessionEntryView({
 	entry,
 	loadedContent,
@@ -539,9 +635,9 @@ function SessionEntryView({
 }) {
 	if (isOversizedStub(entry)) {
 		return (
-			<div className="rounded-md border border-line bg-sidebar/70 p-3 text-[12.5px]" data-oversized-entry={entry.id}>
+			<div className="rounded-[6px] border border-line bg-sidebar/60 p-3 text-[12.5px]" data-oversized-entry={entry.id}>
 				<div className="flex flex-wrap items-center gap-2">
-					<Pill tone="yellow">Oversized entry</Pill>
+					<span className="font-medium text-ink">Oversized entry</span>
 					<span className="font-mono text-[11px] text-subtle">{entry.type}</span>
 					<span className="tnum text-[11.5px] text-muted">{formatBytes(entry.byteLength)}</span>
 					{!loadedContent && onReadEntry && (
@@ -557,7 +653,10 @@ function SessionEntryView({
 					)}
 				</div>
 				{loadedContent ? (
-					<pre className="mt-2 max-h-96 overflow-auto rounded-sm border border-line bg-page p-2 font-mono text-[11.5px] whitespace-pre-wrap" data-oversized-loaded={entry.id}>
+					<pre
+						className="mt-2 max-h-96 overflow-auto rounded-[4px] border border-line bg-page p-2 font-mono text-[11.5px] whitespace-pre-wrap"
+						data-oversized-loaded={entry.id}
+					>
 						{loadedContent}
 					</pre>
 				) : (
@@ -573,89 +672,48 @@ function SessionEntryView({
 	const msg = asRecord(rec.message);
 	const role = typeof msg?.role === "string" ? msg.role : rec.type;
 
-	const treeActions = (
-		<div className="mt-1.5 flex items-center gap-2 opacity-0 transition-opacity group-hover/entry:opacity-100 focus-within:opacity-100">
-			<button
-				type="button"
-				disabled={!connected}
-				onClick={() => onFork(rec.id)}
-				className="text-[11px] text-subtle hover:text-ink"
-				data-entry-fork={rec.id}
-			>
-				Fork here
-			</button>
-			<button
-				type="button"
-				disabled={!connected}
-				onClick={() => onNavigateTree(rec.id)}
-				className="text-[11px] text-subtle hover:text-ink"
-				data-entry-navigate={rec.id}
-			>
-				Navigate branch
-			</button>
-		</div>
-	);
-
 	if (role === "user") {
 		const { text, images } = extractTextFromContent(msg?.content);
 		return (
-			<div className="group/entry ml-auto max-w-[85%] rounded-md border border-line bg-accent-soft px-3 py-2 text-[13px]" data-agent-user-prompt="" data-entry-id={rec.id}>
+			<div
+				className="group/entry ml-auto max-w-[85%] rounded-[6px] border border-line bg-accent-soft px-3.5 py-2 text-[13px] leading-[1.5] text-ink"
+				data-agent-user-prompt=""
+				data-entry-id={rec.id}
+			>
 				{text && <p className="whitespace-pre-wrap">{text}</p>}
 				{images.length > 0 && <p className="mt-1 text-[11.5px] text-muted">{images.length} attached image(s)</p>}
-				{treeActions}
+				<EntryActionBar
+					entryId={rec.id}
+					copyTextValue={text || undefined}
+					connected={connected}
+					onFork={onFork}
+					onNavigateTree={onNavigateTree}
+				/>
 			</div>
-		);
-	}
-
-	if (role === "assistant") {
-		const { text, thinking, toolCalls } = extractTextFromContent(msg?.content);
-		return (
-			<div className="group/entry space-y-2 rounded-md border border-line bg-raised px-3.5 py-2.5 text-[13.5px]" data-agent-assistant="" data-entry-id={rec.id}>
-				{thinking && (
-					<details className="rounded-sm border border-line bg-sidebar/60 px-2.5 py-1.5 text-[12px] text-muted" data-thinking-block="">
-						<summary className="cursor-pointer font-medium">Thinking</summary>
-						<pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]">{thinking}</pre>
-					</details>
-				)}
-				{text && <Markdown text={text} />}
-				{toolCalls.length > 0 && (
-					<div className="space-y-1">
-						{toolCalls.map((tc) => (
-							<div key={tc.id} className="rounded-sm border border-line bg-sidebar/50 px-2.5 py-1 text-[12px]">
-								<span className="font-mono font-medium text-ink">{tc.name}</span>
-							</div>
-						))}
-					</div>
-				)}
-				{treeActions}
-			</div>
-		);
-	}
-
-	if (role === "toolResult") {
-		const toolName = sanitize(typeof msg?.toolName === "string" ? msg.toolName : "tool");
-		const isError = msg?.isError === true;
-		const { text } = extractTextFromContent(msg?.content);
-		return (
-			<details className="rounded-md border border-line bg-sidebar/50 px-3 py-2 text-[12px]" data-agent-tool-result={rec.id}>
-				<summary className="flex cursor-pointer items-center gap-2">
-					<span className="font-mono font-medium text-ink">{toolName}</span>
-					<Pill tone={isError ? "red" : "green"}>{isError ? "error" : "ok"}</Pill>
-				</summary>
-				{text && <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-muted">{text}</pre>}
-			</details>
 		);
 	}
 
 	if (rec.type === "compaction") {
 		return (
-			<div className="rounded-sm border border-line bg-soft px-3 py-1.5 text-[12px] text-muted" data-entry-compaction={rec.id}>
-				Context compacted
+			<div className="flex items-center gap-3 py-1 text-[11.5px] text-subtle" data-entry-compaction={rec.id}>
+				<span className="h-px flex-1 bg-line" aria-hidden="true" />
+				<span>Context compacted</span>
+				<span className="h-px flex-1 bg-line" aria-hidden="true" />
 			</div>
 		);
 	}
 
 	return null;
+}
+
+function MoreDotsGlyph() {
+	return (
+		<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+			<circle cx="3.5" cy="8" r="1.25" />
+			<circle cx="8" cy="8" r="1.25" />
+			<circle cx="12.5" cy="8" r="1.25" />
+		</svg>
+	);
 }
 
 // =========================================================================
@@ -669,6 +727,13 @@ export function AgentThreadView({
 	agent,
 	thread,
 	connected,
+	clientRole,
+	providers = [],
+	filePaths,
+	files,
+	changedFiles,
+	onReviewChanges,
+	onConnectProvider,
 	onAttach,
 	onDetach,
 	onLoadMore,
@@ -682,6 +747,7 @@ export function AgentThreadView({
 	onOpenShell,
 }: AgentThreadViewProps) {
 	const agentId = agent?.agentId;
+	const agentCwd = agent?.cwd;
 	const onAttachRef = useRef(onAttach);
 	onAttachRef.current = onAttach;
 	const onDetachRef = useRef(onDetach);
@@ -692,45 +758,47 @@ export function AgentThreadView({
 		return () => onDetachRef.current(agentId);
 	}, [agentId, connected, node]);
 
-	const [draft, setDraft] = useState("");
-	const [images, setImages] = useState<AgentImage[]>([]);
-	const [delivery, setDelivery] = useState<"steer" | "follow_up">("steer");
 	const [sending, setSending] = useState(false);
 	const [loadingMore, setLoadingMore] = useState(false);
 	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
 	const [commandError, setCommandError] = useState<string>();
-	const [showModelPicker, setShowModelPicker] = useState(false);
-	const [providerInput, setProviderInput] = useState(agent?.provider ?? "");
-	const [modelInput, setModelInput] = useState(agent?.model ?? "");
-	const composingRef = useRef(false);
-	const fileInputRef = useRef<HTMLInputElement>(null);
+	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
+	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: string[] } | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
 
 	useEffect(() => {
 		if (prevAgentIdRef.current !== agentId) {
 			prevAgentIdRef.current = agentId;
-			setDraft("");
-			setImages([]);
-			setDelivery("steer");
 			setSending(false);
 			setCommandError(undefined);
-			setShowModelPicker(false);
-			setProviderInput(agent?.provider ?? "");
-			setModelInput(agent?.model ?? "");
+			setModelPrefs(loadModelPreferences());
 		}
-	}, [agent?.model, agent?.provider, agentId]);
+	}, [agentId]);
+
+	// Lazily load file paths for `@file` mention autocomplete via `fs.list(agent.cwd)` when not explicitly provided.
+	useEffect(() => {
+		if (filePaths !== undefined || !connected || !files || !agentCwd) return;
+		let cancelled = false;
+		void loadFilePathsCached(files, agentCwd).then((paths) => {
+			if (!cancelled) setLoadedFiles({ cwd: agentCwd, paths });
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [agentCwd, connected, filePaths, files]);
 
 	const entries = thread?.entries ?? [];
 	const streamingMessages = thread?.streamingMessages ?? [];
 	const bashExecutions = thread?.bashExecutions ?? [];
 	const notices = thread?.notices ?? [];
 	const pendingRequests = useMemo(() => agent?.pendingRequests ?? [], [agent?.pendingRequests]);
+	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 
 	useEffect(() => {
 		const el = scrollRef.current;
 		if (el) el.scrollTop = el.scrollHeight;
-	}, [entries.length, streamingMessages.length, bashExecutions.length, pendingRequests.length]);
+	}, [grouped.length, streamingMessages.length, bashExecutions.length, pendingRequests.length]);
 
 	if (!agent) {
 		return (
@@ -743,7 +811,8 @@ export function AgentThreadView({
 	const runState = thread?.runState ?? agent.runState;
 	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
 	const interrupted = runState === "interrupted" || Boolean(thread?.hostExit);
-	const canSend = connected && !sending && (draft.trim().length > 0 || images.length > 0);
+	const activeThinking = isThinkingLevel(agent.thinking) ? agent.thinking : undefined;
+	const resolvedFilePaths = filePaths ?? (loadedFiles?.cwd === agent.cwd ? loadedFiles.paths : []);
 
 	const runCmd = async (command: AgentCommand) => {
 		setCommandError(undefined);
@@ -754,59 +823,34 @@ export function AgentThreadView({
 		}
 	};
 
-	const appendFiles = async (files: FileList | File[]) => {
-		const next: AgentImage[] = [];
-		for (const file of Array.from(files)) {
-			if (!file.type.startsWith("image/")) continue;
-			if (images.length + next.length >= LIMITS.maxAgentImages) break;
-			try {
-				next.push(await readFileAsAgentImage(file));
-			} catch {
-				// Ignore unreadable file.
-			}
-		}
-		if (next.length) setImages((current) => [...current, ...next].slice(0, LIMITS.maxAgentImages));
+	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
+		setModelPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
+		void runCmd({ type: "set_model", provider: nextProvider, modelId: nextModelId });
 	};
 
-	const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-		if (event.target.files) void appendFiles(event.target.files);
-		event.target.value = "";
+	const handleSelectThinking = (level: AgentThinkingLevel) => {
+		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
+		void runCmd({ type: "set_thinking_level", level });
 	};
 
-	const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-		const pastedFiles = [...event.clipboardData.files].filter((f) => f.type.startsWith("image/"));
-		if (pastedFiles.length > 0) void appendFiles(pastedFiles);
+	const handleToggleSelfdrive = () => {
+		void runCmd({ type: "prompt", message: "/selfdrive" });
 	};
 
-	const sendCommand = async () => {
-		if (!canSend) return;
-		const rawDraft = draft;
-		const prevImages = [...images];
-		const message = draft.trim() || "(image)";
-		const attachedImages = images.length > 0 ? [...images] : undefined;
+	const handleComposerSubmit = async (payload: ComposerSubmitPayload) => {
+		const attachedImages = payload.images.length > 0 ? payload.images : undefined;
 		const command: AgentCommand = running
-			? { type: delivery, message, ...(attachedImages ? { images: attachedImages } : {}) }
-			: { type: "prompt", message, ...(attachedImages ? { images: attachedImages } : {}) };
+			? { type: payload.delivery, message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) }
+			: { type: "prompt", message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) };
 		setSending(true);
 		setCommandError(undefined);
-		setDraft("");
-		setImages([]);
 		try {
 			await onCommand(agent.agentId, command);
 		} catch (failure) {
-			setDraft((current) => (current === "" ? rawDraft : current));
-			if (prevImages.length > 0) setImages((current) => (current.length === 0 ? prevImages : current));
 			setCommandError(failure instanceof Error ? failure.message : String(failure));
+			throw failure;
 		} finally {
 			setSending(false);
-		}
-	};
-
-	const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-		if (event.key === "Enter" && !event.shiftKey) {
-			if (composingRef.current || event.nativeEvent.isComposing) return;
-			event.preventDefault();
-			void sendCommand();
 		}
 	};
 
@@ -849,57 +893,40 @@ export function AgentThreadView({
 		hibernated: "Hibernated",
 		queued: "Queued",
 	};
+	const statusInk: Record<typeof runState, string> = {
+		idle: "text-subtle",
+		running: "text-blue",
+		waiting_input: "text-subtle",
+		waiting_approval: "text-yellow",
+		interrupted: "text-red",
+		hibernated: "text-subtle",
+		queued: "text-blue",
+	};
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-agent-thread={agent.agentId}>
-			<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/60 px-4 py-2 text-[12.5px]">
-				<StatusGlyph mark={mark} size={12} />
-				<span className="font-semibold text-ink" data-agent-title="">
-					{agentLabel(agent)}
-				</span>
-				<span className="rounded-sm border border-line bg-page px-1.5 py-0.5 text-[11px] font-medium text-muted" data-agent-status={runState}>
-					{statusLabel[runState]}
-				</span>
-				<span className="truncate font-mono text-[11.5px] text-subtle" title={agent.cwd}>
-					{homePath(agent.cwd, home)}
-				</span>
-				<button
-					type="button"
-					disabled={!connected}
-					onClick={() => {
-						setProviderInput(agent.provider ?? "");
-						setModelInput(agent.model ?? "");
-						setShowModelPicker((v) => !v);
-					}}
-					className="mono rounded-sm border border-line bg-code px-1.5 py-0.5 text-[11px] text-muted hover:text-ink"
-					title="Switch model (set_model)"
-					data-agent-model-btn=""
-				>
-					{agent.model ? (agent.provider ? `${agent.provider}/${agent.model}` : agent.model) : "Set model"}
-				</button>
-				<select
-					aria-label="Thinking level"
-					value={(agent.thinking as AgentThinkingLevel) || "medium"}
-					disabled={!connected}
-					onChange={(e) => void runCmd({ type: "set_thinking_level", level: e.target.value as AgentThinkingLevel })}
-					className="h-6 rounded-sm border border-line bg-page px-1.5 text-[11px] text-muted outline-none focus:border-accent"
-					data-agent-thinking-select=""
-				>
-					{THINKING_LEVELS.map((lvl) => (
-						<option key={lvl} value={lvl}>
-							thinking: {lvl}
-						</option>
-					))}
-				</select>
-				{agent.pid !== undefined && <span className="text-[11px] text-subtle tabular-nums">pid {agent.pid}</span>}
-				<div className="ml-auto flex flex-wrap items-center gap-1.5">
+			<header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-sidebar/60 px-4 text-[12.5px]">
+				<div className="flex min-w-0 flex-1 items-center gap-2">
+					<StatusGlyph mark={mark} size={12} />
+					<span className="truncate font-semibold text-ink" data-agent-title="">
+						{agentLabel(agent)}
+					</span>
+					<span className={cx("shrink-0 text-[11.5px] font-medium", statusInk[runState])} data-agent-status={runState}>
+						{statusLabel[runState]}
+					</span>
+					<span className="min-w-0 truncate font-mono text-[11.5px] text-subtle" data-tip={agent.cwd}>
+						{homePath(agent.cwd, home)}
+					</span>
+				</div>
+
+				<div className="ml-auto flex shrink-0 items-center gap-1">
 					{onOpenBrowser && (
 						<button
 							type="button"
 							disabled={!connected}
 							onClick={() => onOpenBrowser(agent.agentId)}
 							className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-							title="Open BrowserTab for this agent"
+							data-tip="Open BrowserTab for this agent"
 							data-open-browser-tab=""
 						>
 							<Icon name="globe" size={13} />
@@ -912,215 +939,222 @@ export function AgentThreadView({
 							disabled={!connected}
 							onClick={onOpenShell}
 							className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-							title="Open auxiliary ShellTab"
+							data-tip="Open auxiliary ShellTab"
 							data-open-shell-tab=""
 						>
 							<Icon name="terminal" size={13} />
 							Shell
 						</button>
 					)}
-					<button
-						type="button"
-						disabled={!connected}
-						onClick={() => void runCmd({ type: "compact" })}
-						className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-						data-agent-compact=""
-					>
-						Compact
-					</button>
-					<button
-						type="button"
-						disabled={!connected}
-						onClick={() => void runCmd({ type: "new_session", parentSession: agent.sessionId })}
-						className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-						data-agent-new-session=""
-					>
-						New Session
-					</button>
-					{onArchive && (
-						<button
+					<DropdownMenu modal={false}>
+						<DropdownMenuTrigger
 							type="button"
-							disabled={!connected}
-							onClick={() => void onArchive(agent.agentId, !agent.archived).catch((err) => setCommandError(String(err)))}
-							className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-							data-agent-archive=""
+							aria-label="Thread actions"
+							data-tip="Thread actions"
+							data-agent-overflow-menu=""
+							className="inline-flex size-7 items-center justify-center rounded-[4px] text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
 						>
-							{agent.archived ? "Unarchive" : "Archive"}
-						</button>
-					)}
-					{onDelete && (
-						<button
-							type="button"
-							onClick={() => onDelete(agent)}
-							className={cx(BUTTON.quiet, "h-7 px-2 text-[12px] text-red")}
-							data-agent-delete=""
-						>
-							Delete
-						</button>
-					)}
-					{running && (
-						<button
-							type="button"
-							disabled={!connected}
-							onClick={() => void runCmd({ type: "abort" })}
-							className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
-							data-agent-abort=""
-						>
-							Abort
-						</button>
-					)}
-					{running && (
-						<button
-							type="button"
-							disabled={!connected}
-							onClick={() => void onStop(agent.agentId, "SIGTERM").catch((err) => setCommandError(String(err)))}
-							className={cx(BUTTON.secondary, "h-7 px-2 text-[12px] text-red")}
-							data-agent-stop=""
-						>
-							Stop
-						</button>
-					)}
+							<MoreDotsGlyph />
+						</DropdownMenuTrigger>
+						<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[190px]" data-agent-overflow-content="">
+							<DropdownMenuItem
+								disabled={!connected}
+								onClick={() => void runCmd({ type: "compact" })}
+								data-agent-compact=""
+							>
+								Compact
+							</DropdownMenuItem>
+							<DropdownMenuItem
+								disabled={!connected}
+								onClick={() => void runCmd({ type: "new_session", parentSession: agent.sessionId })}
+								data-agent-new-session=""
+							>
+								New Session
+							</DropdownMenuItem>
+							{onArchive && (
+								<DropdownMenuItem
+									disabled={!connected}
+									onClick={() =>
+										void onArchive(agent.agentId, !agent.archived).catch((err) => setCommandError(String(err)))
+									}
+									data-agent-archive=""
+								>
+									{agent.archived ? "Unarchive" : "Archive"}
+								</DropdownMenuItem>
+							)}
+							{(running || onDelete) && <DropdownMenuSeparator />}
+							{running && (
+								<DropdownMenuItem
+									variant="destructive"
+									disabled={!connected}
+									onClick={() =>
+										void onStop(agent.agentId, "SIGTERM").catch((err) => setCommandError(String(err)))
+									}
+									data-agent-stop=""
+								>
+									Stop process
+								</DropdownMenuItem>
+							)}
+							{onDelete && (
+								<DropdownMenuItem
+									variant="destructive"
+									onClick={() => onDelete(agent)}
+									data-agent-delete=""
+								>
+									Delete
+								</DropdownMenuItem>
+							)}
+							{agent.pid !== undefined && (
+								<>
+									<DropdownMenuSeparator />
+									<div
+										className="px-2 py-1 font-mono text-[11px] text-subtle tabular-nums select-text"
+										data-agent-pid={agent.pid}
+									>
+										pid {agent.pid}
+									</div>
+								</>
+							)}
+						</DropdownMenuContent>
+					</DropdownMenu>
 				</div>
 			</header>
 
-			{showModelPicker && (
-				<form
-					className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-soft px-4 py-2 text-[12px]"
-					onSubmit={(e) => {
-						e.preventDefault();
-						if (!providerInput.trim() || !modelInput.trim()) return;
-						void runCmd({ type: "set_model", provider: providerInput.trim(), modelId: modelInput.trim() }).then(() =>
-							setShowModelPicker(false),
-						);
-					}}
-					data-agent-model-form=""
-				>
-					<input
-						type="text"
-						value={providerInput}
-						onChange={(e) => setProviderInput(e.target.value)}
-						placeholder="provider (e.g. anthropic)"
-						aria-label="Model provider"
-						className="h-7 rounded-[4px] border border-line-strong bg-page px-2 text-[12px]"
-						data-model-provider-input=""
-					/>
-					<input
-						type="text"
-						value={modelInput}
-						onChange={(e) => setModelInput(e.target.value)}
-						placeholder="model id (e.g. claude-sonnet-4)"
-						aria-label="Model ID"
-						className="h-7 rounded-[4px] border border-line-strong bg-page px-2 text-[12px]"
-						data-model-id-input=""
-					/>
-					<button type="submit" className={cx(BUTTON.primary, "h-7 px-2.5 text-[12px]")} data-model-apply="">
-						Apply Model
-					</button>
-					<button type="button" onClick={() => setShowModelPicker(false)} className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}>
-						Cancel
-					</button>
-				</form>
-			)}
-
 			{interrupted && (
 				<div className="shrink-0 border-b border-line bg-red/5 px-4 py-2.5" data-agent-interrupted="">
-					<Callout tone="red" title="Agent worker exited unexpectedly (interrupted)">
-						<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
-							<span>
-								{thread?.hostExit
-									? `Worker exited${thread.hostExit.code !== null ? ` with code ${thread.hostExit.code}` : ""}${thread.hostExit.signal ? ` (${thread.hostExit.signal})` : ""}. `
-									: ""}
-								Pending tool calls were not auto-replayed to protect against duplicate side effects.
-							</span>
-							<button
-								type="button"
-								disabled={!connected || sending}
-								onClick={() => void runCmd({ type: "prompt", message: "Continue" })}
-								className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}
-								data-agent-continue=""
-							>
-								Continue
-							</button>
-						</div>
-					</Callout>
+					<div className="mx-auto w-full max-w-[780px]">
+						<Callout tone="red" title="Agent worker exited unexpectedly (interrupted)">
+							<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+								<span>
+									{thread?.hostExit
+										? `Worker exited${thread.hostExit.code !== null ? ` with code ${thread.hostExit.code}` : ""}${thread.hostExit.signal ? ` (${thread.hostExit.signal})` : ""}. `
+										: ""}
+									Pending tool calls were not auto-replayed to protect against duplicate side effects.
+								</span>
+								<button
+									type="button"
+									disabled={!connected || sending}
+									onClick={() => void runCmd({ type: "prompt", message: "Continue" })}
+									className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}
+									data-agent-continue=""
+								>
+									Continue
+								</button>
+							</div>
+						</Callout>
+					</div>
 				</div>
 			)}
 
-			<div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 select-text" data-agent-stream="">
-				{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
-					<div className="flex justify-center">
-						<button
-							type="button"
-							disabled={!connected || loadingMore}
-							onClick={() => void handleLoadMore()}
-							className={cx(BUTTON.secondary, "h-7 px-3 text-[12px]")}
-							data-agent-load-more=""
-						>
-							{loadingMore ? "Loading earlier entries…" : "Load earlier entries"}
-						</button>
-					</div>
-				)}
+			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 select-text" data-agent-stream="">
+				<div className="mx-auto flex w-full max-w-[780px] flex-col gap-3">
+					{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
+						<div className="flex justify-center">
+							<button
+								type="button"
+								disabled={!connected || loadingMore}
+								onClick={() => void handleLoadMore()}
+								className={cx(BUTTON.secondary, "h-7 px-3 text-[12px]")}
+								data-agent-load-more=""
+							>
+								{loadingMore ? "Loading earlier entries…" : "Load earlier entries"}
+							</button>
+						</div>
+					)}
 
-				{entries.length === 0 && streamingMessages.length === 0 && bashExecutions.length === 0 && (
-					<p className="text-[13px] text-subtle" data-agent-empty="">
-						{runState === "hibernated"
-							? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
-							: "Send a prompt below to start working with this agent."}
-					</p>
-				)}
+					{entries.length === 0 && streamingMessages.length === 0 && bashExecutions.length === 0 && (
+						<p className="py-6 text-center text-[13px] text-subtle" data-agent-empty="">
+							{runState === "hibernated"
+								? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
+								: "Send a prompt below to start working with this agent."}
+						</p>
+					)}
 
-				{entries.map((entry) => (
-					<SessionEntryView
-						key={entry.id}
-						entry={entry}
-						loadedContent={thread?.loadedEntries[entry.id]}
-						loadingEntry={loadingEntries.has(entry.id)}
-						connected={connected}
-						{...(onReadEntry ? { onReadEntry: (id) => void handleReadEntry(id) } : {})}
-						onFork={(entryId) => void runCmd({ type: "fork", entryId })}
-						onNavigateTree={(targetId) => void runCmd({ type: "navigate_tree", targetId })}
-					/>
-				))}
-
-				{streamingMessages.map((msg) => (
-					<div key={msg.messageId} className="space-y-2 rounded-md border border-line bg-raised px-3.5 py-2.5 text-[13.5px]" data-agent-streaming={msg.messageId}>
-						{msg.thinking && (
-							<details open className="rounded-sm border border-line bg-sidebar/60 px-2.5 py-1.5 text-[12px] text-muted" data-thinking-block="">
-								<summary className="cursor-pointer font-medium">Thinking…</summary>
-								<pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]">{msg.thinking}</pre>
-							</details>
-						)}
-						{msg.text && <Markdown text={msg.text} />}
-						<span className="inline-block text-[11.5px] text-subtle">Streaming…</span>
-					</div>
-				))}
-
-				{bashExecutions.map((bash) => (
-					<div key={bash.id} className="rounded-md border border-line bg-sidebar/60 p-3 text-[12px]" data-bash-stream={bash.id}>
-						<div className="font-mono font-medium text-ink">$ {bash.command ?? "bash"}</div>
-						{bash.stdout && <pre className="mt-1.5 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-ink">{bash.stdout}</pre>}
-						{bash.stderr && <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-red">{bash.stderr}</pre>}
-					</div>
-				))}
-
-				{notices.map((n) => (
-					<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
-						{n.message}
-					</Callout>
-				))}
-
-				{pendingRequests.length > 0 && (
-					<div className="space-y-2" data-agent-approvals="">
-						{pendingRequests.map((request) => (
-							<ApprovalCard
-								key={`${agent.agentId}:${request.id}`}
-								agentId={agent.agentId}
-								request={request}
-								onRespond={(requestId, response) => onRespond(agent.agentId, requestId, response)}
+					{grouped.map((item, index) => {
+						const isLastGroup = index === grouped.length - 1;
+						if (item.kind === "worklog") {
+							return (
+								<WorklogGroupView
+									key={item.id}
+									block={item}
+									isLive={running && isLastGroup}
+									{...(connected
+										? {
+												onFork: (entryId) => void runCmd({ type: "fork", entryId }),
+												onNavigateTree: (targetId) => void runCmd({ type: "navigate_tree", targetId }),
+											}
+										: {})}
+								/>
+							);
+						}
+						if (item.kind === "assistant") {
+							return (
+								<AssistantProseView
+									key={item.id}
+									item={item}
+									connected={connected}
+									onFork={(entryId) => void runCmd({ type: "fork", entryId })}
+									onNavigateTree={(targetId) => void runCmd({ type: "navigate_tree", targetId })}
+								/>
+							);
+						}
+						return (
+							<SessionEntryView
+								key={item.entry.id}
+								entry={item.entry}
+								loadedContent={thread?.loadedEntries[item.entry.id]}
+								loadingEntry={loadingEntries.has(item.entry.id)}
+								connected={connected}
+								{...(onReadEntry ? { onReadEntry: (id) => void handleReadEntry(id) } : {})}
+								onFork={(entryId) => void runCmd({ type: "fork", entryId })}
+								onNavigateTree={(targetId) => void runCmd({ type: "navigate_tree", targetId })}
 							/>
-						))}
-					</div>
-				)}
+						);
+					})}
+
+					{streamingMessages.map((msg) => (
+						<div key={msg.messageId} className="space-y-2 py-1 text-[13.5px] leading-[1.55] text-ink" data-agent-streaming={msg.messageId}>
+							{msg.thinking && (
+								<details open className="rounded-[6px] border border-line bg-sidebar/50 px-2.5 py-1.5 text-[12px] text-muted" data-thinking-block="">
+									<summary className="cursor-pointer font-medium">Thinking…</summary>
+									<pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]">{msg.thinking}</pre>
+								</details>
+							)}
+							{msg.text && <Markdown text={msg.text} />}
+							<span className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
+								<StatusGlyph mark="working" size={11} />
+								Streaming…
+							</span>
+						</div>
+					))}
+
+					{bashExecutions.map((bash) => (
+						<div key={bash.id} className="rounded-[6px] border border-line bg-sidebar/60 p-3 text-[12px]" data-bash-stream={bash.id}>
+							<div className="font-mono font-medium text-ink">$ {bash.command ?? "bash"}</div>
+							{bash.stdout && <pre className="mt-1.5 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-ink">{bash.stdout}</pre>}
+							{bash.stderr && <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-red">{bash.stderr}</pre>}
+						</div>
+					))}
+
+					{notices.map((n) => (
+						<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
+							{n.message}
+						</Callout>
+					))}
+
+					{pendingRequests.length > 0 && (
+						<div className="space-y-2" data-agent-approvals="">
+							{pendingRequests.map((request) => (
+								<ApprovalCard
+									key={`${agent.agentId}:${request.id}`}
+									agentId={agent.agentId}
+									request={request}
+									onRespond={(requestId, response) => onRespond(agent.agentId, requestId, response)}
+								/>
+							))}
+						</div>
+					)}
+				</div>
 			</div>
 
 			<AgentLivePanels
@@ -1129,85 +1163,40 @@ export function AgentThreadView({
 				processes={thread?.processes}
 			/>
 
-			<div className="shrink-0 border-t border-line bg-sidebar/40 px-4 py-3">
+			<div className="shrink-0 bg-page px-4 pt-2 pb-3">
 				{commandError && (
-					<p role="alert" className="mb-2 text-[12px] text-red" data-agent-command-error="">
-						{commandError}
-					</p>
-				)}
-				{images.length > 0 && (
-					<div className="mb-2 flex flex-wrap gap-2" data-agent-image-previews="">
-						{images.map((img, index) => {
-							const check = classifyImageContent(img);
-							const safeUrl = check.kind === "allowed" ? check.src : undefined;
-							return (
-								<div key={`${img.mimeType}-${index}`} className="relative flex items-center gap-1.5 rounded-sm border border-line bg-page p-1 text-[11.5px]">
-									{safeUrl && <img src={safeUrl} alt="" className="size-8 rounded-xs object-cover" />}
-									<button
-										type="button"
-										onClick={() => setImages((current) => current.filter((_, i) => i !== index))}
-										className="text-muted hover:text-ink"
-										aria-label="Remove attached image"
-									>
-										×
-									</button>
-								</div>
-							);
-						})}
+					<div className="mx-auto mb-1.5 w-full max-w-[780px] px-1">
+						<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
+							{commandError}
+						</p>
 					</div>
 				)}
-				<div className="flex items-end gap-2">
-					<input ref={fileInputRef} type="file" accept="image/*" multiple hidden onChange={onFileChange} data-agent-image-input="" />
-					<button
-						type="button"
-						disabled={!connected}
-						onClick={() => fileInputRef.current?.click()}
-						className={cx(BUTTON.quiet, "h-9 px-2 text-[12px]")}
-						aria-label="Attach image"
-						title="Attach image"
-					>
-						<Icon name="upload" size={14} />
-					</button>
-					<textarea
-						value={draft}
-						onChange={(e) => setDraft(e.target.value)}
-						onKeyDown={onComposerKeyDown}
-						onPaste={onPaste}
-						onCompositionStart={() => {
-							composingRef.current = true;
-						}}
-						onCompositionEnd={() => {
-							composingRef.current = false;
-						}}
-						rows={2}
-						disabled={!connected}
-						placeholder={running ? `Send ${delivery === "steer" ? "steer" : "follow-up"} message…` : "Send a prompt…"}
-						aria-label="Agent prompt"
-						className="min-h-[38px] max-h-40 min-w-0 flex-1 resize-y rounded-[5px] border border-line-strong bg-page px-2.5 py-2 text-[13px] text-ink outline-none focus:border-accent"
-						data-agent-composer=""
-					/>
-					{running && (
-						<select
-							aria-label="Delivery mode"
-							value={delivery}
-							onChange={(e) => setDelivery(e.target.value as "steer" | "follow_up")}
-							className="h-9 rounded-[5px] border border-line-strong bg-page px-2 text-[12px] text-ink outline-none focus:border-accent"
-							data-agent-delivery=""
-						>
-							<option value="steer">Steer</option>
-							<option value="follow_up">Follow up</option>
-						</select>
-					)}
-					<button
-						type="button"
-						disabled={!canSend}
-						onClick={() => void sendCommand()}
-						className={cx(BUTTON.primary, "h-9 px-3.5 text-[12.5px]")}
-						data-agent-send=""
-					>
-						{sending ? "Sending…" : running ? (delivery === "steer" ? "Steer" : "Queue") : "Send"}
-					</button>
-				</div>
+				<ComposerDock
+					key={agent.agentId}
+					providers={providers}
+					provider={agent.provider}
+					modelId={agent.model}
+					onSelectModel={handleSelectModel}
+					canManageProviders={clientRole === "admin"}
+					onConnectProvider={onConnectProvider}
+					thinking={activeThinking}
+					onThinkingChange={handleSelectThinking}
+					sessionModes={agent.sessionModes}
+					onToggleSelfdrive={handleToggleSelfdrive}
+					contextUsage={agent.contextUsage}
+					onCompact={() => void runCmd({ type: "compact" })}
+					changedFiles={changedFiles}
+					onReviewChanges={onReviewChanges}
+					filePaths={resolvedFilePaths}
+					availableCommands={thread?.availableCommands}
+					running={running}
+					sending={sending}
+					disabled={!connected}
+					onSubmit={handleComposerSubmit}
+					onAbort={() => void runCmd({ type: "abort" })}
+					modelPreferences={modelPrefs}
+					onModelPreferencesChange={setModelPrefs}
+				/>
 			</div>
 		</div>
 	);

@@ -345,9 +345,29 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		fireEvent.click(document.querySelector("[data-agent-send]")!);
 		await waitFor(() => expect(commands).toContainEqual({ type: "prompt", message: "Hello agent" }));
 
-		fireEvent.click(document.querySelector("[data-agent-compact]")!);
-		fireEvent.click(document.querySelector("[data-agent-new-session]")!);
-		fireEvent.change(document.querySelector("[data-agent-thinking-select]")!, { target: { value: "high" } });
+		// Compact & New Session live inside the single header overflow menu (`⋯`).
+		fireEvent.click(document.querySelector("[data-agent-overflow-menu]")!);
+		fireEvent.click(await waitFor(() => {
+			const item = document.querySelector("[data-agent-compact]");
+			if (!item) throw new Error("compact menu item not open");
+			return item;
+		}));
+
+		fireEvent.click(document.querySelector("[data-agent-overflow-menu]")!);
+		fireEvent.click(await waitFor(() => {
+			const item = document.querySelector("[data-agent-new-session]");
+			if (!item) throw new Error("new session menu item not open");
+			return item;
+		}));
+
+		// Thinking effort lives in ComposerDock's ThinkingEffortPicker.
+		fireEvent.click(document.querySelector("[data-thinking-picker]")!);
+		fireEvent.click(await waitFor(() => {
+			const item = document.querySelector("[data-thinking-option='high']");
+			if (!item) throw new Error("thinking menu item not open");
+			return item;
+		}));
+
 		await waitFor(() => {
 			expect(commands).toContainEqual({ type: "compact" });
 			expect(commands).toContainEqual({ type: "new_session", parentSession: "sess-1" });
@@ -471,9 +491,15 @@ describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first
 			"/workspace/n1/agent:ag-del",
 		);
 
-		const delBtn = await waitFor(() => {
-			const btn = document.querySelector<HTMLButtonElement>("[data-agent-delete]");
+		const overflowBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-agent-overflow-menu]");
 			if (!btn) throw new Error("not ready");
+			return btn;
+		});
+		fireEvent.click(overflowBtn);
+		const delBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLElement>("[data-agent-delete]");
+			if (!btn) throw new Error("delete item not open");
 			return btn;
 		});
 		fireEvent.click(delBtn);

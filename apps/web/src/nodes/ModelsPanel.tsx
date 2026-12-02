@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BUTTON, Callout, cx, Pill } from "../components/ui";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
@@ -8,6 +8,10 @@ export interface ModelsPanelProps {
 	nodeId: string;
 	nodeName: string;
 	client: NodesClient;
+	/** Invoked whenever provider credentials change (login completes, logout, or Magpie sync). */
+	onChanged?: () => void;
+	/** When true, omits the outer card frame/title (e.g. when embedded inside a Dialog). */
+	embedded?: boolean;
 }
 
 interface LoginProgressState {
@@ -22,7 +26,9 @@ interface LoginProgressState {
  * RFC-004 Phase 3 cancelable Models & Providers panel (`models.*`) plus
  * "Sync Magpie to Nodes" (pushing freshly entered credentials only).
  */
-export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
+export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = false }: ModelsPanelProps) {
+	const onChangedRef = useRef(onChanged);
+	onChangedRef.current = onChanged;
 	const [providers, setProviders] = useState<ModelProviderStatus[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
@@ -87,6 +93,7 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 				});
 				if (payload.type === "complete") {
 					void loadStatus();
+					onChangedRef.current?.();
 				}
 			} else if (event.type === "models.login_prompt") {
 				setLogin((prev) => {
@@ -165,6 +172,7 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 		try {
 			await client.modelsLogout(nodeId, providerId);
 			await loadStatus();
+			onChanged?.();
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
@@ -190,6 +198,7 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 					: "Credential was not synced.",
 			);
 			await loadStatus();
+			if (res.synced) onChanged?.();
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
@@ -198,12 +207,16 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 	};
 
 	return (
-		<section className="rounded-md border border-line bg-raised p-4" data-models-panel={nodeId}>
+		<section className={cx(embedded ? "space-y-3" : "rounded-md border border-line bg-raised p-4")} data-models-panel={nodeId}>
 			<div className="flex flex-wrap items-center justify-between gap-2">
-				<div>
-					<h3 className="text-[14px] font-semibold">Models &amp; Providers · {nodeName}</h3>
-					<p className="text-[12px] text-muted">Configure provider credentials directly on this node over E2E encrypted RPC.</p>
-				</div>
+				{!embedded ? (
+					<div>
+						<h3 className="text-[14px] font-semibold">Models &amp; Providers · {nodeName}</h3>
+						<p className="text-[12px] text-muted">Configure provider credentials directly on this node over E2E encrypted RPC.</p>
+					</div>
+				) : (
+					<div className="text-[12px] text-muted">Configure provider credentials on {nodeName} over E2E encrypted RPC.</div>
+				)}
 				<div className="flex items-center gap-2">
 					<button
 						type="button"

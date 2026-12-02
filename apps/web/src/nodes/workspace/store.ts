@@ -1,6 +1,7 @@
 import { storageKey } from "../../lib/storage";
 import {
 	activate,
+	activeTab,
 	addTab,
 	agentTab,
 	agentTabId,
@@ -8,10 +9,12 @@ import {
 	allTerminals,
 	closeTab,
 	createWorkspace,
+	draftTab,
 	focusPane,
 	pruneAgents,
 	pruneTerminals,
 	removeTerminal,
+	replaceTab,
 	restoreWorkspace,
 	splitTab,
 	storeWorkspace,
@@ -19,6 +22,7 @@ import {
 	tabOfTerminal,
 	terminalTab,
 	type DiffTab,
+	type DraftTab,
 	type FileTab,
 	type Workspace,
 } from "./model";
@@ -255,6 +259,46 @@ export class NodeWorkspaces {
 		});
 		this.#active = place;
 		if (focus) this.#focus = { serial: ++this.#serial, place, tabId };
+		this.#commit();
+	}
+
+	/** Opens a transient Draft Thread tab in `place` (reusing the active draft tab if already open for the same path). */
+	openDraft(place: string, initialCwd?: string): DraftTab {
+		const current = this.layout(place);
+		const active = activeTab(current);
+		if (active?.kind === "draft" && active.initialCwd === initialCwd) {
+			this.#active = place;
+			this.#focus = { serial: ++this.#serial, place, tabId: active.id };
+			this.#commit();
+			return active;
+		}
+		const tab = draftTab(initialCwd);
+		this.#layouts.set(place, addTab(current, tab));
+		this.#active = place;
+		this.#focus = { serial: ++this.#serial, place, tabId: tab.id };
+		this.#commit();
+		return tab;
+	}
+
+	/** Replaces a submitted Draft Thread tab with the newly spawned `agentId`, moving across places if a new worktree was selected. */
+	replaceDraftWithAgent(draftPlace: string, draftTabId: string, targetPlace: string, agentId: string): void {
+		this.#knownAgents.add(agentId);
+		const tabId = agentTabId(agentId);
+		const elsewhere = this.placeOfAgent(agentId);
+		if (elsewhere && elsewhere !== targetPlace) {
+			this.#layouts.set(elsewhere, closeTab(this.#layouts.get(elsewhere)!, tabId, { forget: true }));
+		}
+		if (draftPlace === targetPlace) {
+			this.#layouts.set(targetPlace, replaceTab(this.layout(targetPlace), draftTabId, agentTab(agentId)));
+		} else {
+			if (this.#layouts.get(draftPlace)?.tabs[draftTabId]) {
+				this.#layouts.set(draftPlace, closeTab(this.#layouts.get(draftPlace)!, draftTabId, { forget: true }));
+			}
+			const existing = tabOfAgent(this.layout(targetPlace), agentId);
+			this.#layouts.set(targetPlace, existing ? activate(this.layout(targetPlace), existing.id) : addTab(this.layout(targetPlace), agentTab(agentId)));
+		}
+		this.#active = targetPlace;
+		this.#focus = { serial: ++this.#serial, place: targetPlace, tabId };
 		this.#commit();
 	}
 

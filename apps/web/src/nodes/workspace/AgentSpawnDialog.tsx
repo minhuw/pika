@@ -1,9 +1,12 @@
-import { useId, useState, type FormEvent } from "react";
+import { useId, useMemo, useState, type FormEvent } from "react";
 import { Button } from "../../components/ui-shadcn/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
 import { Input } from "../../components/ui-shadcn/input";
-import { LIMITS, type Requests } from "../contract";
+import { LIMITS, type AgentThinkingLevel, type Requests } from "../contract";
 import { expandHome } from "../files";
+import { ModelPickerPopover } from "./ModelPickerPopover";
+import { findModelMetadata, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
+import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
@@ -11,27 +14,44 @@ export function AgentSpawnDialog({
 	nodeName,
 	defaultCwd,
 	home,
+	providers = [],
+	canManageProviders = false,
+	onConnectProvider,
 	onSpawn,
 	onCancel,
 }: {
 	nodeName: string;
 	defaultCwd: string;
 	home: string;
+	providers?: readonly HarnessModelProvider[];
+	canManageProviders?: boolean;
+	onConnectProvider?: (providerId?: string) => void;
 	onSpawn: (params: Requests["agent.spawn"]) => Promise<void>;
 	onCancel: () => void;
 }) {
 	const [cwd, setCwd] = useState(defaultCwd || home || "/");
 	const [name, setName] = useState("");
-	const [provider, setProvider] = useState("");
-	const [model, setModel] = useState("");
-	const [thinking, setThinking] = useState("");
+	const [prefs, setPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
+	const [provider, setProvider] = useState<string | undefined>(() => prefs.lastModel?.provider);
+	const [model, setModel] = useState<string | undefined>(() => prefs.lastModel?.modelId);
+	const [thinking, setThinking] = useState<AgentThinkingLevel | undefined>(() => prefs.lastThinking);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string>();
 	const cwdId = useId();
 	const nameId = useId();
-	const providerId = useId();
-	const modelId = useId();
-	const thinkingId = useId();
+
+	const activeModelMeta = useMemo(() => findModelMetadata(providers, provider, model), [model, provider, providers]);
+
+	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
+		setProvider(nextProvider);
+		setModel(nextModelId);
+		setPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
+	};
+
+	const handleSelectThinking = (nextThinking: AgentThinkingLevel) => {
+		setThinking(nextThinking);
+		setPrefs((current) => saveLastSelection({ thinking: nextThinking }, current));
+	};
 
 	const submit = async (event: FormEvent) => {
 		event.preventDefault();
@@ -45,9 +65,9 @@ export function AgentSpawnDialog({
 			setError(`Name must be at most ${LIMITS.maxAgentName} characters.`);
 			return;
 		}
-		const trimmedProvider = provider.trim();
-		const trimmedModel = model.trim();
-		const trimmedThinking = thinking.trim();
+		const trimmedProvider = (provider ?? "").trim();
+		const trimmedModel = (model ?? "").trim();
+		const trimmedThinking = activeModelMeta?.reasoning === false ? "" : (thinking ?? "").trim();
 		if (trimmedProvider && !trimmedModel) {
 			setError("Provider requires a model.");
 			return;
@@ -83,8 +103,8 @@ export function AgentSpawnDialog({
 	return (
 		<Dialog open onOpenChange={(open) => !open && !busy && onCancel()}>
 			<DialogContent className="max-w-[460px]" data-agent-spawn-dialog="">
-				<DialogTitle>New Agent (RPC) on {nodeName}</DialogTitle>
-				<DialogDescription>Start a managed pi RPC session on {nodeName}.</DialogDescription>
+				<DialogTitle>New Agent on {nodeName}</DialogTitle>
+				<DialogDescription>Start a managed pi session on {nodeName} with a custom directory or name.</DialogDescription>
 				<form onSubmit={(event) => void submit(event)} className="mt-3 space-y-3">
 					<div>
 						<label htmlFor={cwdId} className="block text-[12.5px] font-medium text-ink">
@@ -115,56 +135,48 @@ export function AgentSpawnDialog({
 							data-spawn-name=""
 						/>
 					</div>
-					<div className="grid grid-cols-2 gap-2.5">
-						<div>
-							<label htmlFor={providerId} className="block text-[12.5px] font-medium text-ink">
-								Provider <span className="font-normal text-subtle">(optional)</span>
-							</label>
-							<Input
-								id={providerId}
-								value={provider}
-								onChange={(event) => setProvider(event.target.value)}
-								placeholder="anthropic"
-								disabled={busy}
-								className="mt-1"
-								data-spawn-provider=""
-							/>
+					<div className="space-y-1.5">
+						<div className="text-[12.5px] font-medium text-ink">
+							Model &amp; thinking <span className="font-normal text-subtle">(optional)</span>
 						</div>
-						<div>
-							<label htmlFor={modelId} className="block text-[12.5px] font-medium text-ink">
-								Model <span className="font-normal text-subtle">(optional)</span>
-							</label>
-							<Input
-								id={modelId}
-								value={model}
-								onChange={(event) => setModel(event.target.value)}
-								placeholder="claude-sonnet-4"
+						<div className="flex flex-wrap items-center gap-1.5 rounded-[6px] border border-line bg-sidebar/50 px-2 py-1.5">
+							<ModelPickerPopover
+								providers={providers}
+								provider={provider}
+								modelId={model}
 								disabled={busy}
-								className="mt-1"
-								data-spawn-model=""
+								onSelect={handleSelectModel}
+								canManageProviders={canManageProviders}
+								onConnectProvider={onConnectProvider}
+								preferences={prefs}
+								onPreferencesChange={setPrefs}
+								side="bottom"
+								align="start"
 							/>
+							<ThinkingEffortPicker
+								value={thinking}
+								onChange={handleSelectThinking}
+								reasoningSupported={activeModelMeta?.reasoning}
+								disabled={busy}
+								side="bottom"
+								align="start"
+							/>
+							{(provider || model || thinking) && (
+								<button
+									type="button"
+									disabled={busy}
+									onClick={() => {
+										setProvider(undefined);
+										setModel(undefined);
+										setThinking(undefined);
+									}}
+									className="ml-auto text-[11.5px] text-subtle hover:text-ink"
+									data-spawn-reset-model=""
+								>
+									Use default
+								</button>
+							)}
 						</div>
-					</div>
-					<div>
-						<label htmlFor={thinkingId} className="block text-[12.5px] font-medium text-ink">
-							Thinking <span className="font-normal text-subtle">(optional)</span>
-						</label>
-						<select
-							id={thinkingId}
-							value={thinking}
-							onChange={(event) => setThinking(event.target.value)}
-							disabled={busy}
-							className="mt-1 h-8 w-full rounded-[4px] border border-line-strong bg-page px-2 text-[13px] text-ink outline-none focus:border-accent"
-							data-spawn-thinking=""
-						>
-							<option value="">Default</option>
-							<option value="off">off</option>
-							<option value="minimal">minimal</option>
-							<option value="low">low</option>
-							<option value="medium">medium</option>
-							<option value="high">high</option>
-							<option value="xhigh">xhigh</option>
-						</select>
 					</div>
 					{error && (
 						<p role="alert" className="text-[12.5px] text-red" data-spawn-error="">

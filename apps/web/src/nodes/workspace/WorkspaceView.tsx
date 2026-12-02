@@ -28,16 +28,19 @@ import { agentLabel, paneLabel, type AgentThreadState } from "../client";
 import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
-import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentUIResponse, type ClientRole, type TerminalInfo } from "../contract";
+import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentUIResponse, type Checkout, type ClientRole, type TerminalInfo } from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
 import { EditorTabBody, diffKind } from "../FilePanel";
-import { baseName } from "../files";
+import { baseName, type NodeFiles } from "../files";
 import { BrowserTab } from "../panes/BrowserTab";
 import { DesktopTab } from "../panes/DesktopTab";
 import { TerminalSplitView } from "../panes/TerminalSplitView";
 import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "../panes/slot-contract";
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { AgentThreadView } from "./AgentThreadView";
+import type { HarnessChangedFileSummary } from "./ComposerDock";
+import { DraftThreadView, type DraftThreadSubmitParams } from "./DraftThreadView";
+import type { HarnessModelProvider } from "./modelPreferences";
 import { dropZone, TAB_STRIP_HEIGHT, zonePreview, type Box, type DropZone } from "./drop-zone";
 import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
 import { activeTab, groupOf, tabTerminals, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
@@ -88,6 +91,15 @@ export interface WorkspaceViewProps {
 	ws: Workspace;
 	channel?: NodeChannel;
 	clientRole?: ClientRole;
+	checkouts?: readonly Checkout[];
+	activeWorktreePath?: string;
+	files?: NodeFiles;
+	modelProviders?: readonly HarnessModelProvider[];
+	changedFiles?: HarnessChangedFileSummary;
+	onReviewChanges?: () => void;
+	onConnectProvider?: (providerId?: string) => void;
+	onSubmitDraft?: (tabId: string, params: DraftThreadSubmitParams) => Promise<void>;
+	onOpenSpawnDialog?: () => void;
 	terminals: ReadonlyMap<string, TerminalInfo>;
 	agents?: ReadonlyMap<string, AgentInfo>;
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
@@ -122,6 +134,9 @@ function tabTitle(
 		const agent = agents?.get(tab.agentId);
 		const name = agent ? agentLabel(agent) : "Agent";
 		return { name, title: agent?.cwd ?? name };
+	}
+	if (tab.kind === "draft") {
+		return { name: "New thread", title: tab.initialCwd ? `New thread (${sanitize(tab.initialCwd)})` : "New thread" };
 	}
 	if (tab.kind === "browser") {
 		const agent = agents?.get(tab.agentId);
@@ -455,6 +470,12 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					agent={agent}
 					thread={thread}
 					connected={Boolean(view.agentConnected)}
+					clientRole={view.clientRole}
+					providers={view.modelProviders}
+					files={view.files}
+					changedFiles={view.changedFiles}
+					onReviewChanges={view.onReviewChanges}
+					onConnectProvider={view.onConnectProvider}
 					onAttach={(id) => view.agentActions?.attach(id)}
 					onDetach={(id) => view.agentActions?.detach(id)}
 					{...(view.agentActions?.loadMore ? { onLoadMore: view.agentActions.loadMore } : {})}
@@ -466,6 +487,26 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					{...(view.agentActions?.deleteSession ? { onDelete: view.agentActions.deleteSession } : {})}
 					{...(view.agentActions?.openBrowser ? { onOpenBrowser: view.agentActions.openBrowser } : {})}
 					{...(view.agentActions?.openShell ? { onOpenShell: view.agentActions.openShell } : {})}
+				/>
+			</div>
+		);
+	}
+	if (tab.kind === "draft") {
+		return (
+			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
+				<DraftThreadView
+					key={tab.id}
+					nodeName={view.nodeName}
+					home={view.home}
+					checkouts={view.checkouts ?? []}
+					activeWorktreePath={tab.initialCwd ?? view.activeWorktreePath}
+					providers={view.modelProviders}
+					files={view.files}
+					canManageProviders={view.clientRole === "admin"}
+					onConnectProvider={view.onConnectProvider}
+					onOpenSpawnDialog={view.onOpenSpawnDialog}
+					connected={Boolean(view.agentConnected)}
+					onSubmitDraft={(params) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve())}
 				/>
 			</div>
 		);
@@ -674,6 +715,8 @@ function TabItem({
 				{tab.pinned && <PinGlyph />}
 				{mark ? (
 					<StatusGlyph mark={mark} />
+				) : tab.kind === "draft" ? (
+					<Icon name="sparkle" size={12} className="shrink-0" />
 				) : tab.kind === "diff" ? (
 					<Icon name="branch" size={12} className="shrink-0" />
 				) : tab.kind === "browser" ? (

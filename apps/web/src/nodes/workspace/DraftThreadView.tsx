@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
@@ -16,7 +16,8 @@ import { Input } from "../../components/ui-shadcn/input";
 import { Switch } from "../../components/ui-shadcn/switch";
 import { homePath } from "../client";
 import { sanitize, type AgentImage, type AgentThinkingLevel, type Checkout } from "../contract";
-import { baseName, expandHome } from "../files";
+import { baseName, expandHome, type NodeFiles } from "../files";
+import { loadFilePathsCached } from "./AgentThreadView";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, worktreePathFor, worktreeSlug } from "./places";
@@ -40,10 +41,15 @@ export interface DraftThreadViewProps {
 	/** Active worktree or directory path to pre-select by default. */
 	activeWorktreePath?: string;
 	providers?: readonly HarnessModelProvider[];
+	/** Optional preloaded file paths for `@file` autocomplete (overrides lazy `files` fetch). */
 	filePaths?: readonly string[];
+	/** Optional node filesystem client used to lazily load `@file` candidates for the chosen target directory. */
+	files?: NodeFiles;
 	availableCommands?: readonly HarnessSlashCommand[];
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
+	/** Optional escape hatch to open the custom spawn dialog (e.g. for custom session naming). */
+	onOpenSpawnDialog?: () => void;
 	connected?: boolean;
 	onSubmitDraft: (params: DraftThreadSubmitParams) => Promise<void>;
 	className?: string;
@@ -140,10 +146,12 @@ export function DraftThreadView({
 	checkouts,
 	activeWorktreePath,
 	providers = [],
-	filePaths = [],
+	filePaths,
+	files,
 	availableCommands = [],
 	canManageProviders = false,
 	onConnectProvider,
+	onOpenSpawnDialog,
 	connected = true,
 	onSubmitDraft,
 	className,
@@ -188,6 +196,20 @@ export function DraftThreadView({
 	const isCustomMode = useCustomPath || !selectedTarget;
 	const canIsolateWorktree = !isCustomMode && Boolean(selectedTarget?.canCreateWorktree);
 	const isolateActive = canIsolateWorktree && createWorktree;
+
+	const [loadedFilePaths, setLoadedFilePaths] = useState<string[]>([]);
+	const activeDirectory = isCustomMode ? expandHome(customPath.trim(), home) : selectedTarget.path;
+	useEffect(() => {
+		if (filePaths !== undefined || !files || !connected || !activeDirectory) return;
+		let cancelled = false;
+		void loadFilePathsCached(files, activeDirectory).then((paths) => {
+			if (!cancelled) setLoadedFilePaths(paths);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [activeDirectory, connected, filePaths, files]);
+	const resolvedFilePaths = filePaths ?? loadedFilePaths;
 
 	const previewWorktreePath = useMemo(() => {
 		if (!isolateActive || !selectedTarget) return undefined;
@@ -435,6 +457,17 @@ export function DraftThreadView({
 								className="h-[26px] flex-1"
 								data-draft-custom-path-input=""
 							/>
+							{onOpenSpawnDialog && (
+								<button
+									type="button"
+									disabled={!connected || submitting}
+									onClick={onOpenSpawnDialog}
+									className="shrink-0 rounded-[4px] px-1.5 py-0.5 text-[11.5px] text-muted hover:bg-hover hover:text-ink disabled:opacity-45"
+									data-draft-open-spawn-dialog=""
+								>
+									More options…
+								</button>
+							)}
 						</div>
 					)}
 				</div>
@@ -450,7 +483,7 @@ export function DraftThreadView({
 					onThinkingChange={handleThinkingChange}
 					selfdrive={selfdrive}
 					onToggleSelfdrive={setSelfdrive}
-					filePaths={filePaths}
+					filePaths={resolvedFilePaths}
 					availableCommands={availableCommands}
 					sending={submitting}
 					disabled={!connected}

@@ -31,6 +31,7 @@ export type ActionId =
 	| "pane.next"
 	| "pane.previous"
 	| "pane.waiting"
+	| "agent.new"
 	| "terminal.new"
 	| "focus.terminal"
 	| "focus.files"
@@ -73,6 +74,7 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "pane.next", label: "Next agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowDown"], other: ["Ctrl+Shift+ArrowDown"], terminal: true, text: true },
 	{ id: "pane.previous", label: "Previous agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowUp"], other: ["Ctrl+Shift+ArrowUp"], terminal: true, text: true },
 	{ id: "pane.waiting", label: "Next pane waiting for you", group: "Panes", mac: ["Cmd+Alt+Enter"], other: ["Ctrl+Shift+Enter"], terminal: true, text: true },
+	{ id: "agent.new", label: "New agent thread", group: "Agents", mac: ["Cmd+Ctrl+N"], other: ["Ctrl+Shift+O"], terminal: true, text: true },
 	{ id: "terminal.new", label: "New terminal in this worktree", group: "Panes", mac: ["Cmd+Alt+T"], other: ["Ctrl+Shift+`"], terminal: true, text: true },
 	{ id: "focus.terminal", label: "Focus the terminal", group: "Panes", mac: ["Cmd+Alt+1"], other: ["Ctrl+Shift+1"], terminal: true, text: true },
 	{ id: "focus.files", label: "Focus the file tree or changes", group: "Panes", mac: ["Cmd+Alt+2"], other: ["Ctrl+Shift+2"], terminal: true, text: true },

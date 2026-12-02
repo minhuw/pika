@@ -819,6 +819,7 @@ export function ComposerDock({
 						composingRef.current = false;
 					}}
 					data-composer-textarea=""
+					data-agent-composer=""
 					className="block max-h-48 min-h-[42px] w-full resize-none border-0 bg-transparent px-3 pt-2.5 pb-1 text-[13.5px] leading-[1.45] text-ink outline-none placeholder:text-subtle"
 				/>
 
@@ -832,6 +833,7 @@ export function ComposerDock({
 							hidden
 							onChange={handleFileInputChange}
 							data-composer-file-input=""
+							data-agent-image-input=""
 						/>
 						<button
 							type="button"
@@ -933,6 +935,7 @@ export function ComposerDock({
 								data-tip={running ? (delivery === "steer" ? "Steer" : "Queue follow-up") : "Send"}
 								data-tip-keys="Enter"
 								data-composer-send=""
+								data-agent-send=""
 								className={cx(
 									"inline-flex h-7 items-center justify-center gap-1 rounded-[5px] bg-accent text-on-accent transition-colors duration-100 outline-none not-disabled:hover:bg-[color-mix(in_srgb,var(--color-accent)_88%,var(--color-ink))] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-40",
 									running && hasDraft ? "px-2 text-[12px] font-medium" : "w-7",

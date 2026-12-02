@@ -66,7 +66,16 @@ export interface DesktopTabSpec {
 	pinned: boolean;
 }
 
-export type WorkspaceTab = TerminalTab | FileTab | DiffTab | AgentTab | BrowserTabSpec | DesktopTabSpec;
+export interface DraftTab {
+	kind: "draft";
+	/** `draft:<unique>` */
+	id: string;
+	/** Optional initial directory path (e.g. the place from which New Agent was triggered). */
+	initialCwd?: string;
+	pinned: boolean;
+}
+
+export type WorkspaceTab = TerminalTab | FileTab | DiffTab | AgentTab | BrowserTabSpec | DesktopTabSpec | DraftTab;
 
 export interface Group {
 	id: string;
@@ -118,6 +127,12 @@ export const desktopTab = (nodeId: string, displayId?: string): DesktopTabSpec =
 	id: desktopTabId(nodeId, displayId),
 	nodeId,
 	...(displayId ? { displayId } : {}),
+	pinned: false,
+});
+export const draftTab = (initialCwd?: string, id = newId("draft:")): DraftTab => ({
+	kind: "draft",
+	id,
+	...(initialCwd ? { initialCwd } : {}),
 	pinned: false,
 });
 
@@ -406,6 +421,20 @@ export function dropTabs(ws: Workspace, drop: (tab: WorkspaceTab) => boolean): W
 	return next;
 }
 
+/**
+ * Replaces `tabId` in place with `replacement` (without collapsing its group or remembering the replaced tab).
+ * Falls back to adding `replacement` in the active group when `tabId` is no longer present.
+ */
+export function replaceTab(ws: Workspace, tabId: string, replacement: WorkspaceTab): Workspace {
+	const group = groupOf(ws, tabId);
+	if (!group) return addTab(ws, replacement);
+	if (tabId === replacement.id) return activate(ws, replacement.id);
+	const index = group.tabOrder.indexOf(tabId);
+	const withReplacement = addTab(ws, replacement, { groupId: group.id, index, activate: true });
+	const withoutOld = closeTab(withReplacement, tabId, { forget: true });
+	return activate(withoutOld, replacement.id);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Storage
 
@@ -416,9 +445,9 @@ export interface StoredWorkspace {
 	activeGroupId: string;
 }
 
-/** What is kept: the layout and its tabs, diffs dropped (they are transient), the closed list not kept at all. */
+/** What is kept: the layout and its tabs, transient tabs (diffs, desktop, drafts) dropped, the closed list not kept at all. */
 export function storeWorkspace(ws: Workspace): StoredWorkspace {
-	const kept = dropTabs(ws, (tab) => tab.kind === "diff" || tab.kind === "desktop");
+	const kept = dropTabs(ws, (tab) => tab.kind === "diff" || tab.kind === "desktop" || tab.kind === "draft");
 	return { root: kept.root, groups: groupOrder(kept), tabs: Object.values(kept.tabs), activeGroupId: kept.activeGroupId };
 }
 

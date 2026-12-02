@@ -438,18 +438,20 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 	await desktop.page.waitForSelector("[data-confirm-pin]", { timeout: 15_000 });
 	await desktop.page.click("[data-confirm-pin]");
 
-	// Wait for node channel to become ready and open '+' -> 'New Agent'
+	// Wait for node channel to become ready and open '+' -> 'New Agent' (zero-modal Draft Thread)
 	await desktop.page.waitForSelector('[data-node-state="online"]', { timeout: 15_000 });
 	await desktop.page.click("[data-rail-add]");
 	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent")', { timeout: 10_000 });
 	await desktop.page.click('[role="menuitem"]:has-text("New Agent")');
 
-	await desktop.page.waitForSelector("[data-agent-spawn-dialog]", { timeout: 10_000 });
-	await desktop.page.fill("[data-spawn-cwd]", agentCwd);
-	await desktop.page.fill("[data-spawn-name]", "E2E RPC Agent");
-	await desktop.page.click('[data-agent-spawn-dialog] button[type="submit"]');
+	await desktop.page.waitForSelector("[data-draft-thread]", { timeout: 10_000 });
+	if (!(await desktop.page.locator("[data-draft-custom-path-input]").isVisible())) {
+		await desktop.page.click("[data-draft-worktree-picker]");
+		await desktop.page.click("[data-draft-custom-path-option]");
+	}
+	await desktop.page.fill("[data-draft-custom-path-input]", agentCwd);
 
-	// Wait for composer and send TRIGGER_CONFIRM
+	// Send TRIGGER_CONFIRM directly from the Draft Thread composer (spawns agent + dispatches prompt)
 	await desktop.page.waitForSelector("[data-agent-composer]", { timeout: 15_000 });
 	await desktop.page.fill("[data-agent-composer]", "TRIGGER_CONFIRM req-desktop-1");
 	await desktop.page.click("[data-agent-send]");
@@ -1352,12 +1354,21 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 				await reply({ agents: agentSpawned ? [spawnedAgent] : [] });
 				return true;
 			}
+			if (msg.type === "agent.models") {
+				await reply({ providers: [] });
+				return true;
+			}
 			if (msg.type === "agent.spawn") {
 				agentSpawned = true;
 				spawnedAgent.cwd = String(msg.cwd ?? "/home/mock/repo");
 				spawnedAgent.name = typeof msg.name === "string" ? msg.name : "Mock Agent";
 				await reply({ agent: spawnedAgent });
 				await emit({ type: "agent.created", agent: spawnedAgent });
+				return true;
+			}
+			if (msg.type === "agent.command") {
+				const cmd = (msg.command as { type?: string } | undefined)?.type ?? "prompt";
+				await reply({ response: { command: cmd } });
 				return true;
 			}
 			if (msg.type === "agent.attach") {
@@ -1428,14 +1439,14 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 	await desktop.page.click("[data-confirm-pin]");
 	await desktop.page.waitForSelector('[data-node-state="online"]', { timeout: 15_000 });
 
-	// 2. Spawn headless agent, trigger `host_exit` crash banner (`[data-agent-interrupted]`), and open `BrowserTab`.
+	// 2. Spawn headless agent via zero-modal Draft Thread, trigger `host_exit` crash banner (`[data-agent-interrupted]`), and open `BrowserTab`.
 	await desktop.page.click("[data-rail-add]");
 	await desktop.page.waitForSelector('[role="menuitem"]:has-text("New Agent")', { timeout: 10_000 });
 	await desktop.page.click('[role="menuitem"]:has-text("New Agent")');
-	await desktop.page.waitForSelector("[data-agent-spawn-dialog]", { timeout: 10_000 });
-	await desktop.page.fill("[data-spawn-cwd]", "/home/mock/repo");
-	await desktop.page.fill("[data-spawn-name]", "Mock Agent");
-	await desktop.page.click('[data-agent-spawn-dialog] button[type="submit"]');
+	await desktop.page.waitForSelector("[data-draft-thread]", { timeout: 10_000 });
+	await desktop.page.fill("[data-draft-custom-path-input]", "/home/mock/repo");
+	await desktop.page.fill("[data-agent-composer]", "Hello mock agent");
+	await desktop.page.click("[data-agent-send]");
 	await desktop.page.waitForSelector('[data-agent-thread="ag-mock-1"]', { timeout: 15_000 });
 
 	// Emit `host_exit` crash event -> interrupted crash recovery banner appears.

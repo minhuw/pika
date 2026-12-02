@@ -3,6 +3,7 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 import { Icon } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
 import { BUTTON, Callout, cx } from "../components/ui";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../components/ui-shadcn/dialog";
 import { PortalContainer } from "../components/ui-shadcn/portal";
 import { useApi, type PikaApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
@@ -16,7 +17,8 @@ import { changeMode, ChangesStore, type Change } from "../nodes/changes";
 import { NodeRequestError } from "../nodes/channel";
 import { agentLabel, homePath, liveBridge, NodesClient, paneLabel, paneSession, type NodesSnapshot, type NodeView } from "../nodes/client";
 import { CloneCheckoutDialog } from "../nodes/CloneCheckoutDialog";
-import { displayFingerprint, sanitize, type AgentInfo, type Checkout, type NodeEvent, type TerminalInfo } from "../nodes/contract";
+import { displayFingerprint, sanitize, type AgentInfo, type AgentModelProviderCatalog, type Checkout, type NodeEvent, type TerminalInfo } from "../nodes/contract";
+import { ModelsPanel } from "../nodes/ModelsPanel";
 import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
 import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChanges, usePageVisible } from "../nodes/FilePanel";
@@ -34,6 +36,7 @@ import type { UndoNotice } from "../nodes/chrome/RailDialogs";
 import { WorkspaceTooltips, tip } from "../nodes/chrome/Tooltips";
 import { AgentRail, InboxBadge, railAgents, useInbox, type RailOps } from "../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../nodes/workspace/AgentSpawnDialog";
+import type { DraftThreadSubmitParams } from "../nodes/workspace/DraftThreadView";
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
 import { markLabel, paneMark, StatusGlyph, type PaneMark } from "../nodes/workspace/status";
 import {
@@ -196,6 +199,51 @@ export function hasDirtyEditorTab(stores: Iterable<EditorStore>): boolean {
 }
 
 const EMPTY_EDITOR_KEYS: ReadonlySet<string> = new Set();
+const EMPTY_MODEL_PROVIDERS: readonly AgentModelProviderCatalog[] = [];
+
+/** Per-node `agent.models` catalog cache, loaded on node readiness and refreshed after provider login/logout. */
+function useNodeModelCatalog(client: NodesClient | null, snapshot: NodesSnapshot) {
+	const [catalogs, setCatalogs] = useState<ReadonlyMap<string, readonly AgentModelProviderCatalog[]>>(() => new Map());
+	const loadedEpoch = useRef(new Map<string, number>());
+	const prevClient = useRef<NodesClient | null>(null);
+	const latestClient = useRef(client);
+	latestClient.current = client;
+
+	const refreshModels = useCallback(async (nodeId: string) => {
+		const activeClient = latestClient.current;
+		if (!activeClient || !activeClient.capabilities(nodeId).has("agent")) return;
+		try {
+			const res = await activeClient.agentModels(nodeId);
+			setCatalogs((current) => {
+				const next = new Map(current);
+				next.set(nodeId, res.providers);
+				return next;
+			});
+		} catch {
+			// Older daemon without `agent.models` or transient disconnect: keep existing/empty catalog quietly.
+		}
+	}, []);
+
+	useEffect(() => {
+		if (prevClient.current !== client) {
+			prevClient.current = client;
+			loadedEpoch.current.clear();
+		}
+		if (!client) return;
+		for (const view of snapshot.nodes) {
+			const nodeId = view.info.id;
+			if (view.link.kind !== "ready" || !client.capabilities(nodeId).has("agent")) {
+				if (view.link.kind !== "ready") loadedEpoch.current.delete(nodeId);
+				continue;
+			}
+			if (loadedEpoch.current.get(nodeId) === view.epoch) continue;
+			loadedEpoch.current.set(nodeId, view.epoch);
+			void refreshModels(nodeId);
+		}
+	}, [client, snapshot, refreshModels]);
+
+	return { catalogs, refreshModels };
+}
 
 /** One editor store per node, kept while the page is open: the content of every file and diff tab on that node. */
 function useEditors(client: NodesClient | null, snapshot: NodesSnapshot): { editorFor: (node: string) => EditorStore; hasDirty: boolean } {
@@ -519,6 +567,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const [removingWorktree, setRemovingWorktree] = useState<RemovingWorktree | null>(null);
 	const [editingSettings, setEditingSettings] = useState<{ node: string; checkoutId: string } | null>(null);
 	const [spawningAgent, setSpawningAgent] = useState<{ node: string; place: string } | null>(null);
+	const [managingModels, setManagingModels] = useState<{ node: string; providerId?: string } | null>(null);
 	const [deletingAgent, setDeletingAgent] = useState<{ node: string; agent: AgentInfo } | null>(null);
 	const [unreadAgents, setUnreadAgents] = useState<ReadonlySet<string>>(() => new Set());
 	const [repairing, setRepairing] = useState<string | null>(null);
@@ -528,11 +577,12 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const [actionErrorRequestId, setActionErrorRequestId] = useState<string | null>(null);
 	const [lingerWarning, setLingerWarning] = useState(false);
 	const [permission, requestPermission] = useNotificationPermission();
+	const { catalogs: modelCatalogs, refreshModels } = useNodeModelCatalog(client, snapshot);
 	const commands = useRef<PageCommands>({});
 	useKeyDispatch(commands);
 	usePreloads();
-	const latest = useRef({ snapshot, railNodes, nodeId });
-	latest.current = { snapshot, railNodes, nodeId };
+	const latest = useRef({ snapshot, railNodes, nodeId, routeTerminal });
+	latest.current = { snapshot, railNodes, nodeId, routeTerminal };
 
 	const viewOf = useCallback((node: string) => latest.current.snapshot.nodes.find((item) => item.info.id === node), []);
 	const terminalOf = useCallback((node: string, terminalId: string) => viewOf(node)?.terminals.find((item) => item.terminalId === terminalId), [viewOf]);
@@ -857,7 +907,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 			setClosing({ node, place, tabId, name: editor.name });
 			return;
 		}
-		ws.update(place, (current) => closeTab(current, tabId));
+		ws.update(place, (current) => closeTab(current, tabId, { forget: tab.kind === "draft" }));
 	};
 
 	// --- What is on screen -----------------------------------------------------------------------------------
@@ -1022,7 +1072,11 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const changesView = useChanges(changes);
 	const visible = usePageVisible();
 	const diffOpen = editorSnapshot.tabs.some((tab) => tab.kind === "diff");
-	useEffect(() => changes?.setActive(visible && ((layout.filesOpen && layout.sidebar === "changes") || diffOpen)), [changes, visible, layout.filesOpen, layout.sidebar, diffOpen]);
+	useEffect(
+		() => changes?.setActive(visible && ((layout.filesOpen && layout.sidebar === "changes") || diffOpen || Boolean(activeAgent))),
+		[changes, visible, layout.filesOpen, layout.sidebar, diffOpen, activeAgent],
+	);
+	const changedFiles = changesView.status === "ready" && changesView.count > 0 ? { count: changesView.count } : undefined;
 
 	// Unsaved edits on any open node ask before the page goes.
 	useEffect(() => {
@@ -1032,7 +1086,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 		return () => window.removeEventListener("beforeunload", warn);
 	}, [hasDirty]);
 
-	// Focus asked for by the workspace (a revealed pane, a new terminal, a file opened from the explorer).
+	// Focus asked for by the workspace (a revealed pane, a new terminal, a draft thread, a file opened from the explorer).
 	const focus = ws?.getSnapshot().focus;
 	useEffect(() => {
 		if (!focus || !ready || focus.place !== place) return;
@@ -1041,9 +1095,11 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 			const id = focus.terminalId;
 			return focusWhenShown(() => byData("data-layer-terminal", layerKey(node, id))?.querySelector(".xterm-helper-textarea"));
 		}
-		// The editor once Monaco has drawn it (in a diff, the modified side); its tab when there is none (a binary file).
+		// Composer textarea (for draft/agent tabs), or Monaco editor (in a diff, the modified side), else the tab button.
 		return focusWhenShown(
-			() => [...(byData("data-tab-body", focus.tabId)?.querySelectorAll(".monaco-editor textarea") ?? [])].filter(shown).at(-1),
+			() =>
+				byData("data-tab-body", focus.tabId)?.querySelector("[data-composer-textarea]") ??
+				[...(byData("data-tab-body", focus.tabId)?.querySelectorAll(".monaco-editor textarea") ?? [])].filter(shown).at(-1),
 			() => byData("data-tab-id", focus.tabId)?.querySelector("[role='tab']"),
 		);
 		// Each request once, by its serial.
@@ -1082,6 +1138,88 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const onSeen = useCallback((node: string, terminalId: string) => client?.seen(node, terminalId), [client]);
 	const slots = useMemo(() => (ready ? registry.forNode(ready.info.id) : undefined), [registry, ready]);
 	const onLayout = useCallback(() => registry.layoutChanged(), [registry]);
+
+	/** Opens a zero-modal Draft Thread tab immediately in the active workspace pane. */
+	const openDraftThread = useCallback(
+		(node: string, where?: string) => {
+			const listed = where !== undefined && (where === OTHER || latest.current.railNodes.get(node)?.places.has(where));
+			const targetPlace = listed ? where : placeShown(node);
+			const initialCwd = placePath(targetPlace);
+			hub.get(node).openDraft(targetPlace, initialCwd);
+			if (latest.current.nodeId !== node || latest.current.routeTerminal) {
+				revealed.current = undefined;
+				navigate(`/workspace/${encodeURIComponent(node)}`);
+			}
+		},
+		[hub, navigate, placeShown],
+	);
+
+	/**
+	 * Submits a Draft Thread: optionally creates an isolated worktree first, spawns the managed RPC agent,
+	 * replaces the draft tab with the new live Agent tab, enables `/selfdrive` first if toggled, and sends the initial prompt.
+	 */
+	const submitDraftThread = useCallback(
+		async (node: string, draftPlace: string, draftTabId: string, params: DraftThreadSubmitParams) => {
+			if (!client) throw new Error("Workspace is not connected.");
+			const targetWs = hub.get(node);
+			let cwd = params.cwd;
+			let targetPlace = draftPlace;
+
+			if (params.createWorktreeBranch && params.checkoutId) {
+				const release = targetWs.holdNewTerminals();
+				try {
+					const result = await client.createWorktree(node, {
+						checkoutId: params.checkoutId,
+						name: params.createWorktreeBranch,
+						cols: 80,
+						rows: 24,
+					});
+					cwd = result.worktree.path;
+					targetPlace = placeKey(result.checkout.id, result.worktree.path);
+					if (result.setupTerminal) {
+						targetWs.know(result.setupTerminal.terminalId);
+						targetWs.update(targetPlace, (current) => addTab(current, terminalTab(result.setupTerminal!.terminalId), { activate: false }));
+					}
+				} finally {
+					release();
+				}
+			} else if (params.checkoutId) {
+				const candidatePlace = placeKey(params.checkoutId, params.cwd);
+				if (latest.current.railNodes.get(node)?.places.has(candidatePlace)) {
+					targetPlace = candidatePlace;
+				}
+			}
+
+			const created = await client.spawnAgent(node, {
+				cwd,
+				...(params.provider ? { provider: params.provider } : {}),
+				...(params.model ? { model: params.model } : {}),
+				...(params.thinking ? { thinking: params.thinking } : {}),
+			});
+
+			const daemonPlace = placeFor(node, created);
+			const resolvedPlace = params.createWorktreeBranch ? targetPlace : daemonPlace !== OTHER ? daemonPlace : targetPlace;
+
+			targetWs.replaceDraftWithAgent(draftPlace, draftTabId, resolvedPlace, created.agentId);
+			revealed.current = `${node}\nagent:${created.agentId}`;
+			navigate(`/workspace/${encodeURIComponent(node)}/agent:${encodeURIComponent(created.agentId)}`);
+
+			try {
+				await client.attachAgent(node, created.agentId).catch(() => {});
+				if (params.selfdrive) {
+					await client.commandAgent(node, created.agentId, { type: "prompt", message: "/selfdrive" });
+				}
+				await client.commandAgent(node, created.agentId, {
+					type: "prompt",
+					message: params.message,
+					...(params.images.length > 0 ? { images: params.images } : {}),
+				});
+			} catch (error) {
+				reportActionError(error);
+			}
+		},
+		[client, hub, navigate, placeFor, reportActionError],
+	);
 
 	// --- Commands --------------------------------------------------------------------------------------------
 
@@ -1146,6 +1284,10 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	page["pane.next"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, 1));
 	page["pane.previous"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, -1));
 	page["pane.waiting"] = () => goKey(nextNeeding(inbox.layout, selectedKey));
+	page["agent.new"] = () => {
+		if (!ready || !client?.capabilities(ready.info.id).has("agent") || !place || busy) return false;
+		openDraftThread(ready.info.id, place);
+	};
 	page["terminal.new"] = () => (ready && place && !busy ? newTerminal(ready.info.id, place) : false);
 	page["tab.next"] = () => stepTab(1);
 	page["tab.previous"] = () => stepTab(-1);
@@ -1165,11 +1307,13 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 		const live = new Set(ready.terminals.filter((item) => !item.exited).map((item) => item.terminalId));
 		const liveAgents = new Set((ready.agents ?? []).filter((item) => item.runState !== "hibernated" && !item.archived && !item.exited).map((item) => item.agentId));
 		const usable = (tab: WorkspaceTab) =>
-			tab.kind === "agent"
-				? liveAgents.has(tab.agentId) && !ws.placeOfAgent(tab.agentId)
-				: tab.kind === "browser" || tab.kind === "desktop"
-					? true
-					: tabTerminals(tab).every((id) => live.has(id) && !ws.placeOf(id));
+			tab.kind === "draft"
+				? false
+				: tab.kind === "agent"
+					? liveAgents.has(tab.agentId) && !ws.placeOfAgent(tab.agentId)
+					: tab.kind === "browser" || tab.kind === "desktop"
+						? true
+						: tabTerminals(tab).every((id) => live.has(id) && !ws.placeOf(id));
 		ws.update(place, (current) => reopenClosed(current, usable));
 		const reopened = activeTab(ws.layout(place));
 		if (reopened) ws.requestFocus(place, reopened.id, reopened.kind === "terminal" ? reopened.focused : undefined);
@@ -1346,8 +1490,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 			if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
 		},
 		newRpcAgent: (node, where) => {
-			const listed = where === OTHER || latest.current.railNodes.get(node)?.places.has(where);
-			setSpawningAgent({ node, place: listed ? where : OTHER });
+			openDraftThread(node, where);
 		},
 		addCheckout: (node) => setAddingCheckout(node),
 		cloneCheckout: (node) => setCloningCheckout(node),
@@ -1629,7 +1772,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 						session={headerInfo}
 						busy={busy}
 						onNew={() => newTerminal(ready.info.id, place)}
-						{...(client?.capabilities(ready.info.id).has("agent") ? { onNewRpcAgent: () => setSpawningAgent({ node: ready.info.id, place }) } : {})}
+						{...(client?.capabilities(ready.info.id).has("agent") ? { onNewRpcAgent: () => openDraftThread(ready.info.id, place) } : {})}
 						{...(client?.capabilities(ready.info.id).has("rtc") ? { onOpenDesktop: () => openDesktopTab(ready.info.id) } : {})}
 						onPlace={(next) => {
 							hub.get(ready.info.id).setActive(next);
@@ -1679,6 +1822,15 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 							ws={workspace}
 							{...(client?.channel(ready.info.id) ? { channel: client.channel(ready.info.id) } : {})}
 							{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
+							checkouts={ready.checkouts ?? []}
+							activeWorktreePath={placeRoot}
+							{...(readyFiles ? { files: readyFiles } : {})}
+							modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
+							{...(changedFiles ? { changedFiles } : {})}
+							onReviewChanges={() => setLayout({ filesOpen: true, sidebar: "changes" })}
+							onConnectProvider={(providerId) => setManagingModels({ node: ready.info.id, ...(providerId ? { providerId } : {}) })}
+							onSubmitDraft={(tabId, params) => submitDraftThread(ready.info.id, place!, tabId, params)}
+							onOpenSpawnDialog={() => setSpawningAgent({ node: ready.info.id, place: place! })}
 							terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
 							agents={agentsMap}
 							agentThreads={ready.agentThreads}
@@ -1819,6 +1971,9 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 					nodeName={viewOf(spawningAgent.node)?.info.name ?? spawningAgent.node}
 					defaultCwd={placePath(spawningAgent.place) ?? homeOf(spawningAgent.node)}
 					home={homeOf(spawningAgent.node)}
+					providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}
+					canManageProviders={client?.clientRole(spawningAgent.node) === "admin"}
+					onConnectProvider={(providerId) => setManagingModels({ node: spawningAgent.node, ...(providerId ? { providerId } : {}) })}
 					onSpawn={async (params) => {
 						const { node, place: targetPlace } = spawningAgent;
 						const ws = hub.get(node);
@@ -1833,6 +1988,34 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 					}}
 					onCancel={() => setSpawningAgent(null)}
 				/>
+			)}
+			{managingModels && client && (
+				<Dialog
+					open
+					onOpenChange={(open) => {
+						if (!open) {
+							const targetNode = managingModels.node;
+							setManagingModels(null);
+							void refreshModels(targetNode);
+						}
+					}}
+				>
+					<DialogContent className="max-w-[680px]" data-workspace-models-dialog="">
+						<DialogTitle>Providers &amp; Models · {viewOf(managingModels.node)?.info.name ?? managingModels.node}</DialogTitle>
+						<DialogDescription>
+							Connect or manage model providers on {viewOf(managingModels.node)?.info.name ?? managingModels.node}. Newly authenticated providers appear at the top of the model picker.
+						</DialogDescription>
+						<div className="mt-3 max-h-[65vh] overflow-y-auto pr-0.5">
+							<ModelsPanel
+								nodeId={managingModels.node}
+								nodeName={viewOf(managingModels.node)?.info.name ?? managingModels.node}
+								client={client}
+								embedded
+								onChanged={() => void refreshModels(managingModels.node)}
+							/>
+						</div>
+					</DialogContent>
+				</Dialog>
 			)}
 			{closing && (
 				<ConfirmDialog
@@ -2102,7 +2285,7 @@ function WorkspaceHeader({
 						disabled={busy}
 						onClick={onNewRpcAgent}
 						aria-label="New Agent (RPC)"
-						{...tip("New Agent")}
+						{...tip("New Agent", "agent.new")}
 						data-new-rpc-agent=""
 					>
 						<Icon name="sparkle" size={13} />

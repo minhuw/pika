@@ -6,10 +6,13 @@ import {
 	type AgentAttachEntry,
 	type AgentCommand,
 	type AgentCommandResponse,
+	type AgentContextUsage,
 	type AgentEventPayload,
 	type AgentInfo,
+	type AgentModelProviderCatalog,
 	type AgentRunState,
 	type AgentSignal,
+	type AgentSlashCommand,
 	type AgentUIResponse,
 	type BridgeStatus,
 	type BrowserInputEvent,
@@ -107,6 +110,7 @@ export interface AgentThreadState {
 	processes: Record<string, unknown>[];
 	loadedEntries: Record<string, string>;
 	notices: AgentNoticeItem[];
+	availableCommands?: AgentSlashCommand[];
 }
 
 export interface NodeView {
@@ -362,15 +366,99 @@ export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0):
 	}
 }
 
+const VALID_SLASH_SOURCES: ReadonlySet<NonNullable<AgentSlashCommand["source"]>> = new Set([
+	"builtin",
+	"extension",
+	"prompt",
+	"skill",
+]);
+
+function parseAgentContextUsage(raw: unknown): AgentContextUsage | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const { tokens, contextWindow, percent } = rec;
+	if (
+		typeof tokens !== "number" ||
+		!Number.isFinite(tokens) ||
+		tokens < 0 ||
+		typeof contextWindow !== "number" ||
+		!Number.isFinite(contextWindow) ||
+		contextWindow < 1 ||
+		typeof percent !== "number" ||
+		!Number.isFinite(percent)
+	) {
+		return undefined;
+	}
+	return {
+		tokens: Math.round(tokens),
+		contextWindow: Math.round(contextWindow),
+		percent: Math.max(0, Math.min(100, Math.round(percent))),
+	};
+}
+
+function parseSessionModes(raw: unknown): string[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const clean = sanitize(item).trim();
+		if (!clean || seen.has(clean)) continue;
+		seen.add(clean);
+		out.push(clean);
+		if (out.length >= 64) break;
+	}
+	return out;
+}
+
+function parseSlashCommands(raw: unknown): AgentSlashCommand[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const seen = new Set<string>();
+	const out: AgentSlashCommand[] = [];
+	for (const item of raw) {
+		const rec = asRecord(item);
+		if (!rec || typeof rec.name !== "string") continue;
+		const name = sanitize(rec.name).replace(/^\/+/, "").trim();
+		if (!name || seen.has(name)) continue;
+		seen.add(name);
+		const description = typeof rec.description === "string" ? sanitize(rec.description).trim() : "";
+		const source =
+			typeof rec.source === "string" && VALID_SLASH_SOURCES.has(rec.source as NonNullable<AgentSlashCommand["source"]>)
+				? (rec.source as NonNullable<AgentSlashCommand["source"]>)
+				: undefined;
+		out.push({
+			name,
+			...(description ? { description } : {}),
+			...(source ? { source } : {}),
+		});
+		if (out.length >= LIMITS.maxAvailableCommands) break;
+	}
+	return out;
+}
+
 /** Untrusted metadata from a managed `AgentSession`, cleaned for display. */
 export function cleanAgent(info: AgentInfo): AgentInfo {
 	const name = typeof info.name === "string" ? sanitize(info.name).trim() : "";
-	const { name: _rawName, provider, model, thinking, sessionId, rootSessionId, sessionFile, worktreePath, ...rest } = info;
+	const {
+		name: _rawName,
+		provider,
+		model,
+		thinking,
+		sessionId,
+		rootSessionId,
+		sessionFile,
+		worktreePath,
+		contextUsage,
+		sessionModes,
+		...rest
+	} = info;
 	const pendingRequests = Array.isArray(info.pendingRequests)
 		? info.pendingRequests.map((req) => parsePendingAgentUIRequest(req)).filter((req): req is PendingAgentUIRequest => req !== undefined)
 		: [];
 	const cleanSessionId = typeof sessionId === "string" ? sanitize(sessionId) : "";
 	const cleanRootSessionId = typeof rootSessionId === "string" ? sanitize(rootSessionId) : cleanSessionId;
+	const cleanContextUsage = parseAgentContextUsage(contextUsage);
+	const cleanSessionModes = parseSessionModes(sessionModes);
 	return {
 		...rest,
 		sessionId: cleanSessionId,
@@ -387,6 +475,8 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		...(typeof thinking === "string" ? { thinking: sanitize(thinking) } : {}),
 		...(typeof sessionFile === "string" ? { sessionFile: sanitize(sessionFile) } : {}),
 		...(typeof worktreePath === "string" ? { worktreePath: sanitize(worktreePath) } : {}),
+		...(cleanContextUsage ? { contextUsage: cleanContextUsage } : {}),
+		...(cleanSessionModes !== undefined ? { sessionModes: cleanSessionModes } : {}),
 		pendingRequests,
 	};
 }
@@ -681,6 +771,7 @@ export class NodesClient {
 					runState: existing.runState,
 					pendingRequests: existingAgent?.pendingRequests ?? [],
 					...(existingAgent ? { agent: existingAgent } : {}),
+					...(existing.availableCommands !== undefined ? { availableCommands: existing.availableCommands } : {}),
 				};
 			}
 		}
@@ -697,6 +788,7 @@ export class NodesClient {
 						.map((req) => parsePendingAgentUIRequest(req))
 						.filter((req): req is PendingAgentUIRequest => req !== undefined)
 				: [];
+			const cleanedCommands = parseSlashCommands(result.availableCommands);
 			const runState = normalizeRunState(result.runState);
 			if (result.agent) {
 				this.#upsertAgent(node, cleanAgent({ ...result.agent, runState, pendingRequests: cleanedPending }));
@@ -709,8 +801,8 @@ export class NodesClient {
 							? {
 									...existingAgent,
 									generation: result.generation,
-									sessionId: result.sessionId,
-									leafId: result.leafId,
+									sessionId: typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : existingAgent.sessionId,
+									leafId: result.leafId !== undefined ? result.leafId : existingAgent.leafId,
 									runState,
 									pendingRequests: cleanedPending,
 								}
@@ -724,12 +816,13 @@ export class NodesClient {
 				result.resync || !afterEntryId
 					? [...result.entries]
 					: mergeEntriesById(current.entries, result.entries, false);
+			const nextCommands = cleanedCommands !== undefined ? cleanedCommands : current.availableCommands;
 			const nextThread: AgentThreadState = {
 				...current,
 				attached: stillAttached,
 				generation: result.generation,
-				sessionId: result.sessionId,
-				leafId: result.leafId,
+				sessionId: typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : current.sessionId,
+				leafId: result.leafId !== undefined ? result.leafId : current.leafId,
 				entries: nextEntries,
 				hasMoreBefore: result.resync || !afterEntryId ? result.hasMoreBefore : current.hasMoreBefore,
 				resync: result.resync,
@@ -738,12 +831,18 @@ export class NodesClient {
 				streamingMessages: result.resync ? [] : current.streamingMessages,
 				bashExecutions: result.resync ? [] : current.bashExecutions,
 				...(runState !== "interrupted" ? { hostExit: undefined } : {}),
+				...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
 			};
 			const nextMap = new Map(entry.agentThreads);
 			nextMap.set(agentId, nextThread);
 			entry.agentThreads = nextMap;
 			this.#emit();
-			return { ...result, pendingRequests: cleanedPending, ...(result.agent ? { agent: cleanAgent(result.agent) } : {}) };
+			return {
+				...result,
+				pendingRequests: cleanedPending,
+				...(result.agent ? { agent: cleanAgent(result.agent) } : {}),
+				...(cleanedCommands !== undefined ? { availableCommands: cleanedCommands } : {}),
+			};
 		})();
 		if (channel) {
 			entry.attachingAgents.set(agentId, { channel, promise });
@@ -911,6 +1010,29 @@ export class NodesClient {
 	/** `agent.stop`: stops a running agent worker (`SIGTERM` -> `SIGKILL` escalation on daemon). */
 	async stopAgent(node: string, agentId: string, signal?: AgentSignal): Promise<void> {
 		await this.#ask(node, "agent.stop", { agentId, ...(signal ? { signal } : {}) });
+	}
+
+	/** `agent.models`: read-only catalog of model providers and options (safe for member and admin roles). */
+	async agentModels(node: string): Promise<Results["agent.models"]> {
+		const result = await this.#ask(node, "agent.models", {});
+		const providers: AgentModelProviderCatalog[] = Array.isArray(result.providers)
+			? result.providers.map((entry) => ({
+					providerId: sanitize(entry.providerId),
+					name: sanitize(entry.name),
+					configured: Boolean(entry.configured),
+					models: Array.isArray(entry.models)
+						? entry.models.map((m) => ({
+								id: sanitize(m.id),
+								...(typeof m.name === "string" ? { name: sanitize(m.name) } : {}),
+								...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+								...(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
+									? { contextWindow: Math.round(m.contextWindow) }
+									: {}),
+							}))
+						: [],
+				}))
+			: [];
+		return { providers };
 	}
 
 	// --- RFC-004 Clients, Models, Checkouts, Upgrade, Diagnostics --------------------------------------------
