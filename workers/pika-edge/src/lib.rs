@@ -1773,7 +1773,9 @@ mod entrypoints {
         }
 
         let mut init = RequestInit::new();
-        init.with_method(req.method()).with_headers(forward_headers);
+        init.with_method(req.method())
+            .with_headers(forward_headers)
+            .with_redirect(worker::RequestRedirect::Manual);
         if !matches!(req.method(), Method::Get | Method::Head) {
             let body = match read_req_stream_capped(&mut req, DO_MAX_CONTROL_RPC_BYTES).await {
                 Ok(b) => b,
