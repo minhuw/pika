@@ -963,18 +963,19 @@ export class Uploader {
 				}
 				if (measured.lineBytes > stageThreshold) {
 					const stagedOverhead = overhead + 256;
-					if (!room(stagedOverhead)) continue;
-					batch.streams.push({
-						key: state.key,
-						kind: state.kind,
-						offset: state.length,
-						lines: [],
-						pendingStage: { path: state.path, offset: state.length, rawBytes: measured.lineBytes },
-						path: state.path,
-						...(state.meta ? { meta: state.meta } : {}),
-					});
-					batch.ends.set(state.key, state.length + measured.totalBytes);
-					add(stagedOverhead, { kind: "line", key: state.key, offset: state.length }, 1);
+					solo ??= async () => {
+						batch.streams.push({
+							key: state.key,
+							kind: state.kind,
+							offset: state.length,
+							lines: [],
+							pendingStage: { path: state.path, offset: state.length, rawBytes: measured.lineBytes },
+							path: state.path,
+							...(state.meta ? { meta: state.meta } : {}),
+						});
+						batch.ends.set(state.key, state.length + measured.totalBytes);
+						add(stagedOverhead, { kind: "line", key: state.key, offset: state.length }, 1);
+					};
 					continue;
 				}
 			}
@@ -1095,6 +1096,8 @@ export class Uploader {
 		return new Promise((resolve, reject) => {
 			const url = new URL(`${req.url.replace(/\/+$/, "")}/api/ingest/v1/stage-line`);
 			const hash = createHash("sha256");
+			let digested = false;
+			let source: ReturnType<typeof createReadStream> | undefined;
 			const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
 				method: "PUT",
 				timeout: REQUEST_TIMEOUT_MS,
@@ -1108,30 +1111,41 @@ export class Uploader {
 			}, (response) => {
 				const chunks: Buffer[] = [];
 				response.on("data", (chunk: Buffer) => chunks.push(chunk));
-				response.on("end", () => resolve({
-					status: response.statusCode ?? 0,
-					text: Buffer.concat(chunks).toString("utf8"),
-					computedSha256: hash.digest("hex"),
-				}));
+				response.on("end", () => {
+					source?.destroy();
+					let computedSha256: string | undefined;
+					if (!digested) {
+						digested = true;
+						computedSha256 = hash.digest("hex");
+					}
+					resolve({
+						status: response.statusCode ?? 0,
+						text: Buffer.concat(chunks).toString("utf8"),
+						computedSha256,
+					});
+				});
 				response.on("error", reject);
 			});
 			this.inflight = request;
 			request.on("socket", (socket) => socket.unref());
 			request.on("timeout", () => request.destroy(new Error(`no response within ${REQUEST_TIMEOUT_MS / 1000} s`)));
 			request.on("error", reject);
-			request.on("close", () => { if (this.inflight === request) this.inflight = undefined; });
+			request.on("close", () => {
+				source?.destroy();
+				if (this.inflight === request) this.inflight = undefined;
+			});
 
 			if (req.rawBytes <= 0) {
 				request.end();
 				return;
 			}
-			const source = createReadStream(req.path, {
+			source = createReadStream(req.path, {
 				start: req.offset,
 				end: req.offset + req.rawBytes - 1,
 				highWaterMark: STAGE_LINE_SCAN_CHUNK_BYTES,
 			});
 			source.on("data", (chunk: Buffer | string) => {
-				hash.update(chunk);
+				if (!digested) hash.update(chunk);
 			});
 			source.on("error", (error) => {
 				request.destroy(error);
@@ -1167,7 +1181,9 @@ export class Uploader {
 					this.noteError(this.halted);
 					return "stop";
 				}
-				if (stageResponse.status === 413) return await this.tooLarge(batch);
+				if (stageResponse.status === 413) {
+					return await this.tooLargeItem({ kind: "line", key: stream.key, offset: stream.offset });
+				}
 				if (stageResponse.status !== 200 && stageResponse.status !== 201) {
 					this.noteError(`stage-line answered ${stageResponse.status}${stageResponse.text ? `: ${stageResponse.text.slice(0, 200)}` : ""}`);
 					return "retry";
@@ -1257,7 +1273,10 @@ export class Uploader {
 			else this.oneItem = true;
 			return "progress";
 		}
-		const item = batch.first!;
+		return await this.tooLargeItem(batch.first!);
+	}
+
+	private async tooLargeItem(item: Item): Promise<Outcome> {
 		const id = itemId(item);
 		const strikes = (this.strikes.get(id) ?? 0) + 1;
 		if (strikes < MAX_TOO_LARGE) {
@@ -1274,6 +1293,7 @@ export class Uploader {
 	private async park(item: Item): Promise<void> {
 		let what: string;
 		if (item.kind === "line") {
+			this.stagedCache.delete(`${item.key}:${item.offset}`);
 			const stream = this.streams.get(item.key);
 			what = `the line at byte ${item.offset} of ${item.key}`;
 			if (stream) {

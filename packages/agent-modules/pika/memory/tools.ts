@@ -37,7 +37,7 @@ const scopeText = (scope: Partial<Scope> | undefined) => scope?.kind === "user" 
  */
 export function writeSummary(action: WriteAction, details: unknown, text: string, withScope = true): string {
 	const note = (details as WriteDetails | undefined)?.note;
-	if (typeof note?.revision !== "number") return firstLine(text);
+	if (typeof note?.revision !== "number") return firstLine(sanitize(text));
 	return [action, `rev ${note.revision}`, withScope ? scopeText(note.scope) : ""].filter(Boolean).join(" · ");
 }
 

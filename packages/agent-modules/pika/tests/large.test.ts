@@ -25,7 +25,7 @@ const big = (pi: ExtensionAPI) => {
 	});
 };
 
-const units = (body: MockIngest["bodies"][number]) => (body.streams ?? []).reduce((count, stream) => count + stream.lines.length, 0)
+const units = (body: MockIngest["bodies"][number]) => (body.streams ?? []).reduce((count, stream) => count + stream.lines.length + (stream.stagedLines?.length ?? 0), 0)
 	+ (body.blobs?.length ?? 0) + (body.requests?.length ?? 0) + (body.documents?.length ?? 0);
 const reconstructs = (id: string) => { try { ingest.payload(id); return true; } catch { return false; } };
 
@@ -47,7 +47,12 @@ it("keeps batches under the budget and sends a 20 MiB block and line alone, so l
 		for (const [index, body] of ingest.bodies.entries()) {
 			if (ingest.sizes[index]! > MAX_BATCH_BYTES) expect(units(body)).toBe(1);
 		}
-		expect(ingest.sizes.filter((size) => size > HUGE)).toHaveLength(2);
+		// The 20 MiB block goes alone in a batch; the 20 MiB line streams via stage-line and is referenced alone in a small batch.
+		expect(ingest.sizes.filter((size) => size > HUGE)).toHaveLength(1);
+		expect(ingest.stagedSizes.filter((size) => size > HUGE)).toHaveLength(1);
+		const stagedBatches = ingest.bodies.filter((body) => body.streams?.some((stream) => (stream.stagedLines?.length ?? 0) > 0));
+		expect(stagedBatches).toHaveLength(1);
+		expect(units(stagedBatches[0]!)).toBe(1);
 		// The later request references the same block and does not send it again.
 		const sent = ingest.bodies.flatMap((body) => body.blobs ?? []).filter((blob) => blob.data.length > HUGE);
 		expect(sent).toHaveLength(1);
@@ -81,11 +86,13 @@ it("parks a block and a line the server keeps refusing as too large, reports the
 		for (const request of later) expect(request.blocks.filter((hash) => !ingest.blobs.has(hash))).toHaveLength(1);
 		for (const size of ingest.sizes) expect(size).toBeLessThanOrEqual(MAX_BATCH_BYTES);
 
-		// Nothing else is retried. Only batch requests count: relay retries its health check, which this server answers with 404, on its own schedule.
+		// Nothing else is retried. Only batch and stage-line requests count: relay retries its health check, which this server answers with 404, on its own schedule.
 		await new Promise((resolve) => setTimeout(resolve, 1_000));
 		const sent = ingest.batchRequests;
+		const stagedSent = ingest.stageLineRequests;
 		await new Promise((resolve) => setTimeout(resolve, 1_500));
 		expect(ingest.batchRequests).toBe(sent);
+		expect(ingest.stageLineRequests).toBe(stagedSent);
 		expect(ingest.responses.filter((code) => code === 413)).toHaveLength(6);
 	} finally { await h.shutdown(); }
 }, 40_000);

@@ -1,4 +1,4 @@
-import { randomBytes, randomInt, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { gunzipSync } from "node:zlib";
@@ -6,7 +6,8 @@ import { sha256 } from "../../blocks.ts";
 
 export const TOKEN = "test-token";
 
-interface StreamItem { key: string; kind: string; offset: number; lines: string[]; path?: string; meta?: unknown }
+interface StagedLineItem { stagedKey: string; rawBytes: number; sha256: string }
+interface StreamItem { key: string; kind: string; offset: number; lines: string[]; stagedLines?: StagedLineItem[]; path?: string; meta?: unknown }
 interface DocumentItem { key: string; kind: string; runId: string; content: string; sha256: string }
 interface RequestItem { id: string; sessionId: string; seq: number; fidelity: string; skeleton: unknown; blocks: string[]; assistant?: { timestamp: number; responseId?: string }; [key: string]: unknown }
 interface BatchBody {
@@ -99,9 +100,15 @@ export class MockIngest {
 	readonly bodies: BatchBody[] = [];
 	/** The uncompressed size of each body in `bodies`. */
 	readonly sizes: number[] = [];
+	/** Staged lines uploaded via `PUT /api/ingest/v1/stage-line`, keyed by `stagedKey`. */
+	readonly staged = new Map<string, Buffer>();
+	/** The uncompressed size of each accepted `PUT /api/ingest/v1/stage-line` upload. */
+	readonly stagedSizes: number[] = [];
 	readonly responses: number[] = [];
 	/** How many requests reached the batch endpoint, whatever their answer. */
 	batchRequests = 0;
+	/** How many requests reached the stage-line endpoint, whatever their answer. */
+	stageLineRequests = 0;
 	readonly gaps: string[] = [];
 	readonly conflicts: string[] = [];
 	readonly headers: IncomingMessage["headers"][] = [];
@@ -426,6 +433,20 @@ export class MockIngest {
 			if (this.boardStatus !== 200) return this.reply(response, this.boardStatus, { error: "test" });
 			return this.reply(response, 200, { sessionId, status: "stored", updatedAt: new Date(body.updatedAt as number).toISOString() });
 		}
+		if (request.method === "PUT" && path === "/pika/api/ingest/v1/stage-line") {
+			this.stageLineRequests++;
+			const bearer = request.headers.authorization?.startsWith("Bearer ") ? request.headers.authorization.slice("Bearer ".length) : undefined;
+			if (this.mode === "unauthorized" || bearer === undefined || !this.tokens.has(bearer)) return this.reply(response, 401, { error: "unauthorized" });
+			let raw = Buffer.concat(chunks);
+			if (raw.length > this.maxBody) return this.reply(response, 413, { error: "too_large" });
+			if (request.headers["content-encoding"] === "gzip") raw = gunzipSync(raw);
+			if (raw.length > this.maxBody) return this.reply(response, 413, { error: "too_large" });
+			const stagedKey = `u/mock/staging/${randomUUID()}`;
+			const digest = createHash("sha256").update(raw).digest("hex");
+			this.staged.set(stagedKey, raw);
+			this.stagedSizes.push(raw.length);
+			return this.reply(response, 200, { stagedKey, rawBytes: raw.length, sha256: digest });
+		}
 		if (request.method !== "POST" || path !== "/pika/api/ingest/v1/batch") return this.reply(response, 404, { error: "not found" });
 		this.batchRequests++;
 		const bearer = request.headers.authorization?.startsWith("Bearer ") ? request.headers.authorization.slice("Bearer ".length) : undefined;
@@ -447,7 +468,18 @@ export class MockIngest {
 				this.gaps.push(item.key);
 				return this.reply(response, 409, { error: "gap", key: item.key, length: committed.length });
 			}
-			const bytes = Buffer.from(item.lines.map((line) => `${line}\n`).join(""), "utf8");
+			const parts: Buffer[] = [];
+			if (item.lines.length) parts.push(Buffer.from(item.lines.map((line) => `${line}\n`).join(""), "utf8"));
+			for (const staged of item.stagedLines ?? []) {
+				const stagedRaw = this.staged.get(staged.stagedKey);
+				if (!stagedRaw) return this.reply(response, 404, { error: "staged_line_not_found" });
+				if (stagedRaw.length !== staged.rawBytes || createHash("sha256").update(stagedRaw).digest("hex") !== staged.sha256) {
+					return this.reply(response, 409, { error: "staged_line_mismatch" });
+				}
+				const trimmed = stagedRaw.length > 0 && stagedRaw[stagedRaw.length - 1] === 0x0a ? stagedRaw.subarray(0, stagedRaw.length - 1) : stagedRaw;
+				parts.push(trimmed, Buffer.from("\n"));
+			}
+			const bytes = parts.length === 0 ? Buffer.alloc(0) : parts.length === 1 ? parts[0]! : Buffer.concat(parts);
 			const overlap = Math.min(bytes.length, committed.length - item.offset);
 			if (!bytes.subarray(0, overlap).equals(committed.subarray(item.offset, item.offset + overlap))) {
 				this.conflicts.push(item.key);

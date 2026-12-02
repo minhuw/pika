@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { withoutCredentials } from "../../agent-client.ts";
 import { request, timing } from "../../memory/client.ts";
+import { formatMemoryLog, memoryLogItems } from "../../memory/log.ts";
+import { firstLine, readFilters, saveAction, writeSummary } from "../../memory/tools.ts";
 import { FakePika } from "../support/pika-server.ts";
 import { waitFor } from "../support/runtime.ts";
-import { plainTheme, styledTheme } from "../support/ui.ts";
 import { callTool, type Harness, note, PROJECT, PROJECT_SCOPE, REPOSITORY, setCredentials, startSession, USER_SCOPE, Workspace } from "./support/runtime.ts";
 
 let workspace: Workspace;
@@ -294,12 +295,9 @@ it("memory_save passes tier: archival after capability check, formats per-scope 
 	expect(pinned.isError).toBe(false);
 	expect(pika.requestsTo("memory")).toHaveLength(beforeGet);
 
-	const renderCall = (name: string, callArgs: object) =>
-		h.session.extensionRunner.getToolDefinition(name)!.renderCall!(callArgs as never, plainTheme, { args: callArgs, expanded: false, isError: false } as never)
-			.render(500).map((line) => line.trimEnd()).join("\n");
-	expect(renderCall("memory_save", args)).toBe("memory_save Migration notes · project · new · archival");
-	expect(renderCall("memory_save", { ...args, tier: "pinned" })).toBe("memory_save Migration notes · project · new");
-	expect(renderCall("memory_read", { query: "migration", tier: "archival" })).toBe('memory_read "migration" · archival tier');
+	expect(readFilters({ query: "migration", tier: "archival" })).toBe('"migration" · archival tier');
+	expect(h.session.extensionRunner.getToolDefinition("memory_save")?.renderCall).toBeUndefined();
+	expect(h.session.extensionRunner.getToolDefinition("memory_read")?.renderCall).toBeUndefined();
 });
 
 it("memory_save explains a full memory (per-scope v26 vs combined legacy v25) and passes a bad request's message", async () => {
@@ -398,51 +396,47 @@ it("memory_forget posts the revision, repository, and session id", async () => {
 	expect(conflict.text).toContain("If it should still go, call memory_forget again with expectedRevision 5.");
 });
 
-it("collapses a successful save or forget to its action, revision, and scope, since the call line shows the title", async () => {
-	const last = (name: string) => h.session.messages.filter((message) => message.role === "toolResult" && message.toolName === name).at(-1);
-	const render = (name: string, args: object, { expanded = false, isError = false, result = last(name) as unknown } = {}) =>
-		h.session.extensionRunner.getToolDefinition(name)!.renderResult!(result as never, { expanded, isPartial: false }, plainTheme, { args, expanded, isError } as never)
-			.render(500).map((line) => line.trimEnd());
+it("summarizes a successful save or forget by action, revision, and scope without TUI renderers", async () => {
 	const created = note({ title: "Pitfall", hook: "Run npm ci first" });
 	pika.routes.set("POST memory/notes", (request) => ({ body: written((request.body as { id?: string }).id ? { ...created, scope: USER_SCOPE, revision: 4 } : created) }));
 	const save = { expectedRevision: 0, scope: "project", category: "project", title: "Pitfall", hook: "Run npm ci first", body: "b" };
 	const first = await callTool(h, "memory_save", save);
-	expect(render("memory_save", save)).toEqual([`created · rev 1 · project ${PROJECT}`]);
-	expect(render("memory_save", save, { expanded: true })).toEqual(first.text.split("\n"));
+	expect(first.isError).toBe(false);
+	expect(writeSummary(saveAction(save), first.details, first.text)).toBe(`created · rev 1 · project ${PROJECT}`);
 	const update = { ...save, id: `[${created.id}]`, expectedRevision: 3, scope: "user" };
-	await callTool(h, "memory_save", update);
-	expect(render("memory_save", update)).toEqual(["updated · rev 4 · user"]);
+	const updated = await callTool(h, "memory_save", update);
+	expect(updated.isError).toBe(false);
+	expect(writeSummary(saveAction(update), updated.details, updated.text)).toBe("updated · rev 4 · user");
 
 	const gone = note({ revision: 3, deletedAt: "2026-11-08T10:00:00Z" });
 	pika.routes.set(`POST memory/notes/${gone.id}/forget`, { body: written(gone) });
 	const forgot = await callTool(h, "memory_forget", { id: gone.id, expectedRevision: 2 });
-	expect(render("memory_forget", { id: gone.id })).toEqual([`forgot · rev 3 · project ${PROJECT}`]);
-	expect(render("memory_forget", { id: gone.id }, { expanded: true })).toEqual(forgot.text.split("\n"));
-	// A result without the note in its details shows its first line.
-	const bare = { content: [{ type: "text", text: "Forgot note x (now revision 3) in user: T — H\nmore" }], details: {} };
-	expect(render("memory_forget", { id: "x" }, { result: bare })).toEqual(["Forgot note x (now revision 3) in user: T — H"]);
-	expect(render("memory_save", save, { result: { ...bare, details: undefined } })).toEqual(["Forgot note x (now revision 3) in user: T — H"]);
+	expect(forgot.isError).toBe(false);
+	expect(writeSummary("forgot", forgot.details, forgot.text)).toBe(`forgot · rev 3 · project ${PROJECT}`);
+	// A result without the note in its details falls back to its first line.
+	const bareText = "Forgot note x (now revision 3) in user: T — H\nmore";
+	expect(writeSummary("forgot", {}, bareText)).toBe("Forgot note x (now revision 3) in user: T — H");
+	expect(writeSummary(saveAction(save), undefined, bareText)).toBe("Forgot note x (now revision 3) in user: T — H");
 
-	// Errors render as before: their first line, and the whole text expanded.
+	// Errors keep their full message text, with firstLine extracting the summary line.
 	pika.routes.set("POST memory/notes", { status: 409, body: { error: "revision_conflict", note: { ...created, revision: 5 } } });
 	const refused = await callTool(h, "memory_save", update);
-	expect(render("memory_save", update, { isError: true })).toEqual([refused.text.split("\n")[0]]);
-	expect(render("memory_save", update, { isError: true, expanded: true })).toEqual(refused.text.split("\n"));
+	expect(refused.isError).toBe(true);
+	expect(firstLine(refused.text)).toBe(refused.text.split("\n")[0]);
+
+	for (const name of ["memory_read", "memory_save", "memory_forget"] as const) {
+		const def = h.session.extensionRunner.getToolDefinition(name);
+		expect(def?.renderCall).toBeUndefined();
+		expect(def?.renderResult).toBeUndefined();
+	}
 });
 
-it("strips ANSI/OSC/CSI control sequences from rendered memory tool output while preserving raw result.content and theme styling", async () => {
+it("strips ANSI/OSC/CSI control sequences from memory summaries and log output while preserving raw result.content", async () => {
 	const OSC52 = "\x1b]52;c;SGVsbG8=\x07";
 	const CSI_RED = "\x1b[31m";
 	const CSI_RESET = "\x1b[0m";
 	const CSI_CLEAR = "\x1b[2J";
 	const DIRTY = `${OSC52}${CSI_RED}danger${CSI_RESET}${CSI_CLEAR}`;
-	const last = (name: string) => h.session.messages.filter((message) => message.role === "toolResult" && message.toolName === name).at(-1);
-	const renderResult = (name: string, args: object, { expanded = false, isError = false, theme = plainTheme, result = last(name) as unknown } = {}) =>
-		h.session.extensionRunner.getToolDefinition(name)!.renderResult!(result as never, { expanded, isPartial: false }, theme, { args, expanded, isError } as never)
-			.render(500).map((line) => line.trimEnd()).join("\n");
-	const renderCall = (name: string, args: object, theme = plainTheme) =>
-		h.session.extensionRunner.getToolDefinition(name)!.renderCall!(args as never, theme, { args, expanded: false, isError: false } as never)
-			.render(500).map((line) => line.trimEnd()).join("\n");
 
 	const dirtyScope = { ...PROJECT_SCOPE, label: `proj-${DIRTY}` };
 	const dirtyNote = note({ scope: dirtyScope, title: `Title ${DIRTY}`, hook: `Hook ${DIRTY}`, body: `Body ${DIRTY}` });
@@ -455,44 +449,24 @@ it("strips ANSI/OSC/CSI control sequences from rendered memory tool output while
 	const saveOut = await callTool(h, "memory_save", saveArgs);
 	const forgetOut = await callTool(h, "memory_forget", { id: dirtyNote.id, expectedRevision: 1 });
 
-	for (const [name, args, out] of [
-		["memory_read", {}, readOut],
-		["memory_save", saveArgs, saveOut],
-		["memory_forget", { id: dirtyNote.id, expectedRevision: 1 }, forgetOut],
-	] as const) {
+	for (const out of [readOut, saveOut, forgetOut]) {
 		expect(out.isError).toBe(false);
 		expect(out.text).toContain(OSC52);
 		expect(out.text).toContain(CSI_RED);
 		expect(out.text).toContain(CSI_CLEAR);
-
-		for (const expanded of [false, true]) {
-			const rendered = renderResult(name, args, { expanded });
-			expect(rendered).not.toContain("\x1b");
-			expect(rendered).not.toContain("\x07");
-			if (expanded) expect(rendered).toContain("danger");
-
-			const styled = renderResult(name, args, { expanded, theme: styledTheme });
-			expect(styled).not.toContain(OSC52);
-			expect(styled).not.toContain(CSI_RED);
-			expect(styled).not.toContain(CSI_CLEAR);
-			expect(styled).not.toContain("\x07");
-			if (!expanded || name === "memory_read") expect(styled).toContain("\x1b[32m");
-		}
-
-		// Error rendering (collapsed + expanded) strips control sequences without mutating content.
-		const errRes = { content: [{ type: "text", text: `boom ${DIRTY}\nline 2 ${DIRTY}` }], details: {} };
-		expect(renderResult(name, args, { isError: true, result: errRes })).not.toContain("\x1b");
-		expect(renderResult(name, args, { isError: true, expanded: true, result: errRes })).not.toContain("\x1b");
-		expect(errRes.content[0]!.text).toContain(OSC52);
 	}
 
-	expect(renderResult("memory_save", saveArgs)).toBe("created · rev 1 · project proj-danger");
-	expect(renderResult("memory_forget", { id: dirtyNote.id })).toBe("forgot · rev 2 · project proj-danger");
+	expect(writeSummary("created", saveOut.details, saveOut.text)).toBe("created · rev 1 · project proj-danger");
+	expect(writeSummary("forgot", forgetOut.details, forgetOut.text)).toBe("forgot · rev 2 · project proj-danger");
+	expect(writeSummary("created", {}, `boom ${DIRTY}\nline 2 ${DIRTY}`)).toBe("boom danger");
+	expect(readFilters({ ids: [DIRTY], query: DIRTY })).toBe('ids danger · "danger"');
 
-	// renderCall strips control sequences from call arguments too.
-	expect(renderCall("memory_read", { ids: [DIRTY], query: DIRTY })).toBe('memory_read ids danger · "danger"');
-	expect(renderCall("memory_save", { id: DIRTY, scope: "project", title: DIRTY })).toBe("memory_save danger · project · update danger");
-	expect(renderCall("memory_forget", { id: DIRTY })).toBe("memory_forget danger");
+	const formattedLog = formatMemoryLog(memoryLogItems(h.session.sessionManager.getBranch()));
+	expect(formattedLog).not.toContain("\x1b");
+	expect(formattedLog).not.toContain("\x07");
+	expect(formattedLog).toContain("created · rev 1 · project proj-danger");
+	expect(formattedLog).toContain("forgot · rev 2 · project proj-danger");
+	expect(formattedLog).toContain("memory_save Title danger (project)");
 });
 
 it("without a git repository, project saves fail and user saves still work", async () => {
