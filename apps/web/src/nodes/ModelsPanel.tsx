@@ -63,7 +63,13 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 			if (event.type === "models.login_event") {
 				const payload = event.event;
 				setLogin((prev) => {
-					if (!prev || prev.loginId !== event.loginId) return prev;
+					if (prev && prev.loginId !== event.loginId) return prev;
+					const base: LoginProgressState = prev ?? {
+						loginId: event.loginId,
+						providerId: payload.type === "complete" ? payload.providerId : "",
+						status: "running",
+						events: [],
+					};
 					const status =
 						payload.type === "complete"
 							? "complete"
@@ -71,11 +77,11 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 								? "error"
 								: payload.type === "cancelled"
 									? "cancelled"
-									: prev.status;
+									: base.status;
 					return {
-						...prev,
+						...base,
 						status,
-						events: [...prev.events, payload],
+						events: [...base.events, payload],
 						...(status !== "running" ? { prompt: undefined } : {}),
 					};
 				});
@@ -84,8 +90,14 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 				}
 			} else if (event.type === "models.login_prompt") {
 				setLogin((prev) => {
-					if (!prev || prev.loginId !== event.loginId) return prev;
-					return { ...prev, prompt: { promptId: event.promptId, spec: event.prompt } };
+					if (prev && prev.loginId !== event.loginId) return prev;
+					const base: LoginProgressState = prev ?? {
+						loginId: event.loginId,
+						providerId: "",
+						status: "running",
+						events: [],
+					};
+					return { ...base, prompt: { promptId: event.promptId, spec: event.prompt } };
 				});
 				setPromptValue("");
 			} else if (event.type === "models.login_prompt_cancel") {
@@ -103,7 +115,11 @@ export function ModelsPanel({ nodeId, nodeName, client }: ModelsPanelProps) {
 		setErrorReqId(null);
 		try {
 			const { loginId } = await client.modelsLoginStart(nodeId, providerId, authType);
-			setLogin({ loginId, providerId, status: "running", events: [] });
+			setLogin((prev) =>
+				prev && prev.loginId === loginId
+					? { ...prev, providerId: prev.providerId || providerId }
+					: { loginId, providerId, status: "running", events: [] },
+			);
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : String(cause));
 			setErrorReqId(cause instanceof NodeRequestError && cause.requestId ? cause.requestId : null);

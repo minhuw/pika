@@ -1109,14 +1109,18 @@ export function AgentThreadView({
 					</Callout>
 				))}
 
-				{pendingRequests.map((request) => (
-					<ApprovalCard
-						key={`${agent.agentId}:${request.id}`}
-						agentId={agent.agentId}
-						request={request}
-						onRespond={(requestId, response) => onRespond(agent.agentId, requestId, response)}
-					/>
-				))}
+				{pendingRequests.length > 0 && (
+					<div className="space-y-2" data-agent-approvals="">
+						{pendingRequests.map((request) => (
+							<ApprovalCard
+								key={`${agent.agentId}:${request.id}`}
+								agentId={agent.agentId}
+								request={request}
+								onRespond={(requestId, response) => onRespond(agent.agentId, requestId, response)}
+							/>
+						))}
+					</div>
+				)}
 			</div>
 
 			<AgentLivePanels

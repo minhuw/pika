@@ -648,6 +648,11 @@ export async function startMockNodeHub(opts: {
 			res.end(JSON.stringify(body));
 		};
 
+		if (req.method === "OPTIONS") {
+			res.writeHead(204);
+			res.end();
+			return;
+		}
 		if (pathname === "/api/health") {
 			return json(200, { ok: true, version: "0.9.0", basePath: "/", features: ["inline_timing_v1", "relay", "nodes", "agent", "public"] });
 		}
@@ -685,7 +690,13 @@ export async function startMockNodeHub(opts: {
 		if (pathname === "/api/v1/facets") {
 			return json(200, { devices: [], projects: [], models: [], repositories: [] });
 		}
-		if (pathname === "/api/v1/workspace/projects" || pathname === "/api/v1/sessions" || pathname === "/api/v1/relay/sessions" || pathname === "/api/v1/relay/events" || pathname === "/api/v1/auth/sessions") {
+		if (pathname === "/api/v1/workspace/projects") {
+			return json(200, { projects: [] });
+		}
+		if (pathname === "/api/v1/workspace/project-keys") {
+			return json(200, { keys: [] });
+		}
+		if (pathname === "/api/v1/sessions" || pathname === "/api/v1/relay/sessions" || pathname === "/api/v1/relay/events" || pathname === "/api/v1/auth/sessions") {
 			return json(200, { items: [] });
 		}
 		return json(200, { ok: true, items: [] });
@@ -693,6 +704,7 @@ export async function startMockNodeHub(opts: {
 
 	const wss = new WebSocketServer({ server, path: "/api/v1/node/connect" });
 	let chanSeq = 0;
+	let watchSeq = 0;
 
 	wss.on("connection", (ws, req) => {
 		wsUrls.push(req.url ?? "");
@@ -843,6 +855,21 @@ export async function startMockNodeHub(opts: {
 								break;
 							case "clients.list":
 								await reply({ clients: [], pending: [] });
+								break;
+							case "fs.readDir":
+								await reply({ entries: [], truncated: false });
+								break;
+							case "fs.watch":
+								await reply({ watch: `w-${++watchSeq}` });
+								break;
+							case "fs.unwatch":
+								await reply({});
+								break;
+							case "fs.list":
+								await reply({ files: [], truncated: false });
+								break;
+							case "git.status":
+								await reply({ top: "/home/mock", branch: "main", changes: [], truncated: false });
 								break;
 							case "models.status":
 								await reply({

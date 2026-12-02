@@ -1512,7 +1512,7 @@ test("14. RFC-006 System & Cost telemetry view (/statistics?view=system) and X-P
 	expect(await desktop.page.locator("[data-gross-usd-card]").innerText()).toContain("$2.34");
 	expect(await desktop.page.locator("[data-net-usd-card]").count()).toBe(0);
 
-	const telemetryReq = hub.httpRequests.find((r) => r.url.startsWith("/api/v1/telemetry"));
+	const telemetryReq = hub.httpRequests.find((r) => r.method === "GET" && r.url.startsWith("/api/v1/telemetry"));
 	expect(telemetryReq).toBeDefined();
 	expect(telemetryReq!.reqId).toMatch(/^[A-Za-z0-9_-]{8,24}$/);
 	expect(desktop.pageErrors).toEqual([]);

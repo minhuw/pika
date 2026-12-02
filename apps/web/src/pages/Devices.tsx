@@ -636,6 +636,10 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 	const desktop = useDesktop();
 	const runtime = useOptionalWorkspaceRuntime();
 	const client = runtime?.client ?? null;
+	const ensureClient = runtime?.ensureClient;
+	useEffect(() => {
+		if (ensureClient && !client) ensureClient();
+	}, [client, ensureClient]);
 	const snapshot = useSyncExternalStore(client?.subscribe ?? noop, client?.getSnapshot ?? (() => EMPTY_SNAP));
 
 	const [notice, setNotice] = useState<Notice | null>(null);

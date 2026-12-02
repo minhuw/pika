@@ -93,7 +93,12 @@ export class FileTree {
 			const { entries, truncated } = await this.files.readDir(dir);
 			if (this.#loads.get(dir) !== load) return;
 			// Names stay as the node sent them, so paths built from them name the real files; views sanitize them.
-			this.#update(dir, { status: "ready", entries, truncated, error: undefined });
+			this.#update(dir, {
+				status: "ready",
+				entries: Array.isArray(entries) ? entries : [],
+				truncated: Boolean(truncated),
+				error: undefined,
+			});
 		} catch (error) {
 			if (this.#loads.get(dir) !== load) return;
 			const message = error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
