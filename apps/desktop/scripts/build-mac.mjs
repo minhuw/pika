@@ -201,21 +201,36 @@ function validatePrivateKeyPem(pemText, source) {
 		throw new Error(`Invalid ${source}: expected a PKCS#8 private key PEM containing "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}".`);
 	}
 
-	const lines = pemText.split("\n").map((line) => line.trim());
-	if (lines.length < 3 || lines[0] !== BEGIN_PRIVATE_KEY || lines[lines.length - 1] !== END_PRIVATE_KEY) {
+	const trimmed = pemText.trim();
+	if (!trimmed.startsWith(BEGIN_PRIVATE_KEY) || !trimmed.endsWith(END_PRIVATE_KEY)) {
 		throw new Error(`Invalid ${source}: expected a PKCS#8 private key PEM containing "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}".`);
 	}
 
-	const bodyLines = lines.slice(1, -1).filter((line) => line.length > 0);
-	if (bodyLines.length === 0) {
-		throw new Error(`Invalid ${source}: private key PEM body between "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}" is empty.`);
-	}
-
-	if (bodyLines.some((line) => line.includes("-----BEGIN ") || line.includes("-----END "))) {
+	const inner = trimmed.slice(BEGIN_PRIVATE_KEY.length, trimmed.length - END_PRIVATE_KEY.length);
+	if (inner.includes("-----BEGIN ") || inner.includes("-----END ")) {
 		throw new Error(`Invalid ${source}: expected a single PKCS#8 private key PEM block.`);
 	}
 
-	return `${[BEGIN_PRIVATE_KEY, ...bodyLines, END_PRIVATE_KEY].join("\n")}\n`;
+	const lines = trimmed.split("\n").map((line) => line.trim());
+	if (lines.length >= 3 && lines[0] === BEGIN_PRIVATE_KEY && lines[lines.length - 1] === END_PRIVATE_KEY) {
+		const bodyLines = lines.slice(1, -1).filter((line) => line.length > 0);
+		if (bodyLines.length === 0) {
+			throw new Error(`Invalid ${source}: private key PEM body between "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}" is empty.`);
+		}
+		return `${[BEGIN_PRIVATE_KEY, ...bodyLines, END_PRIVATE_KEY].join("\n")}\n`;
+	}
+
+	// Single-line / space-collapsed PEM (common when pasting a .p8 key into a 1Password
+	// single-line password/text field): strip whitespace and re-wrap into canonical 64-char lines.
+	const compactBody = inner.replace(/\s+/g, "");
+	if (compactBody.length === 0) {
+		throw new Error(`Invalid ${source}: private key PEM body between "${BEGIN_PRIVATE_KEY}" and "${END_PRIVATE_KEY}" is empty.`);
+	}
+	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compactBody) || compactBody.length % 4 === 1) {
+		throw new Error(`Invalid ${source}: private key PEM body is not valid base64.`);
+	}
+	const wrappedLines = compactBody.match(/.{1,64}/g) ?? [];
+	return `${[BEGIN_PRIVATE_KEY, ...wrappedLines, END_PRIVATE_KEY].join("\n")}\n`;
 }
 
 /**

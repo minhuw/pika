@@ -437,6 +437,15 @@ describe("macOS notarization credential detection", () => {
 		).toThrow(/Invalid APPLE_API_KEY_BASE64.*BEGIN PRIVATE KEY/);
 	});
 
+	it("normalizes single-line space-collapsed PEM fields (e.g. from 1Password password/text fields) to 64-char wrapped PEM", () => {
+		const b64Body = "A".repeat(64) + "B".repeat(64) + "C".repeat(12);
+		const collapsed = `-----BEGIN PRIVATE KEY----- ${b64Body.slice(0, 64)} ${b64Body.slice(64, 128)} ${b64Body.slice(128)} -----END PRIVATE KEY-----`;
+		const normalized = buildMac.parseInlineAppleApiKey("APPLE_API_KEY_CONTENT", collapsed);
+		expect(normalized).toBe(
+			`-----BEGIN PRIVATE KEY-----\n${"A".repeat(64)}\n${"B".repeat(64)}\n${"C".repeat(12)}\n-----END PRIVATE KEY-----\n`,
+		);
+	});
+
 	it("fails fast on partial Apple ID or Keychain credentials", () => {
 		expect(() => buildMac.detectNotarizationConfig({ APPLE_ID: "dev@example.com" })).toThrow(
 			/Incomplete Apple ID.*missing APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID/,
