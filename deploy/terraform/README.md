@@ -28,7 +28,7 @@ This directory provisions Pika's persistent Cloudflare infrastructure using an *
      - `Account > Queues > Edit`
      - `Account > Workers Scripts > Edit`
      - `Account > Account Settings > Read`
-   - If using `enable_custom_domain = true`, also grant zone-scoped permissions for your target zone:
+   - If setting `custom_domain` (`PIKA_CUSTOM_DOMAIN`), also grant zone-scoped permissions for your target zone:
      - `Zone > Workers Routes > Edit`
      - `Zone > DNS > Edit`
      - `Zone > SSL and Certificates > Edit`
@@ -52,7 +52,7 @@ Pika uses the **same variable names** across local 1Password and GitHub Actions 
 cp .env.op.example .env.op
 ```
 
-Edit `.env.op` (gitignored) so the Cloudflare section points to your 1Password vault/items (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_ENABLE_CUSTOM_DOMAIN`, `PIKA_AUTH_PASSWORD_HASH` / `PIKA_AUTH_PASSWORD`).
+Edit `.env.op` (gitignored) so the Cloudflare section points to your 1Password vault/items (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_AUTH_PASSWORD_HASH` / `PIKA_AUTH_PASSWORD`).
 
 You can verify what `with-secrets.sh` will resolve without invoking `op` or running a command:
 
@@ -77,8 +77,9 @@ wrangler r2 bucket create pika-tfstate
   - `R2_SECRET_ACCESS_KEY` → `AWS_SECRET_ACCESS_KEY`
   - `CLOUDFLARE_ACCOUNT_ID` → `TF_VAR_account_id`
   - `CLOUDFLARE_ZONE_ID` → `TF_VAR_zone_id`
-  - `PIKA_CUSTOM_DOMAIN` → `TF_VAR_custom_domain`
-  - `PIKA_ENABLE_CUSTOM_DOMAIN` → `TF_VAR_enable_custom_domain`
+  - `PIKA_CUSTOM_DOMAIN` → `TF_VAR_custom_domain` *(setting it automatically attaches the custom domain; pass `TF_VAR_custom_domain=""` on initial bootstrap if it's already in `.env.op`)*
+  - `PIKA_TURN_KEY_ID` → `TF_VAR_cloudflare_turn_key_id`
+  - `PIKA_TAIL_INGEST_SECRET` → sets `TF_VAR_enable_tail_worker=true` when non-empty *(the secret value itself is never passed to Terraform or stored in state)*
 
   On `./scripts/tf-edge.sh init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and you do not pass `-backend=false` or `-backend-config`), it automatically passes `-backend-config` for `bucket`, `key` (`${TF_STATE_KEY:-pika/edge/terraform.tfstate}`), and the R2 S3 endpoint.
 
@@ -89,7 +90,7 @@ cp deploy/terraform/backend.hcl.example deploy/terraform/backend.hcl
 cp deploy/terraform/terraform.tfvars.example deploy/terraform/terraform.tfvars
 ```
 
-Keep `enable_custom_domain = false` for the initial bootstrap so Terraform does not try to attach a custom domain before the Worker script exists.
+Leave `custom_domain` unset for the initial bootstrap so Terraform does not try to attach a custom domain before the Worker script exists.
 
 ## 3. Initial Provisioning (`terraform apply`)
 
@@ -172,12 +173,11 @@ cd workers/pika-edge && wrangler secret put PIKA_AUTH_PASSWORD
 
 ## 6. Optional: Attach a Custom Domain (Second Apply)
 
-Once the first deploy succeeds and the Worker script exists in Cloudflare, enable the custom domain either via `.env.op` (`CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_ENABLE_CUSTOM_DOMAIN`) or in `deploy/terraform/terraform.tfvars`:
+Once the first deploy succeeds and the Worker script exists in Cloudflare, enable the custom domain simply by setting `PIKA_CUSTOM_DOMAIN` + `CLOUDFLARE_ZONE_ID` in `.env.op`, or setting them in `deploy/terraform/terraform.tfvars`:
 
 ```hcl
-enable_custom_domain = true
-custom_domain        = "pika.example.com"
-zone_id              = "<32-char-cloudflare-zone-id>"
+custom_domain = "pika.example.com"
+zone_id       = "<32-char-cloudflare-zone-id>"
 # Optional: set workers_dev = true to keep *.workers.dev active during cutover
 # (when omitted/null, workers_dev automatically switches to false).
 ```
@@ -193,4 +193,4 @@ Because `routes` is intentionally omitted from `wrangler.toml`, Terraform remain
 
 ## CI / GitHub Actions
 
-See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_ENABLE_CUSTOM_DOMAIN`); 1Password is never invoked in CI.
+See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TAIL_INGEST_SECRET`); setting `PIKA_TAIL_INGEST_SECRET` automatically enables `pika-tail` (`TF_VAR_enable_tail_worker=true`) without storing the secret in Terraform state. 1Password is never invoked in CI.

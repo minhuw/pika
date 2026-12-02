@@ -136,15 +136,8 @@ variable "worker_cpu_ms" {
   }
 }
 
-variable "enable_custom_domain" {
-  description = "Attach a Workers Custom Domain (cloudflare_workers_custom_domain). Keep false until the first wrangler deploy creates the Worker script, then set true with custom_domain and zone_id."
-  type        = bool
-  default     = false
-  nullable    = false
-}
-
 variable "custom_domain" {
-  description = "Hostname for the Workers Custom Domain (e.g. pika.example.com). Required when enable_custom_domain is true."
+  description = "Optional hostname for the Workers Custom Domain (e.g. pika.example.com). Setting a non-empty value automatically attaches cloudflare_workers_custom_domain (requires zone_id and an existing Worker script from an initial wrangler deploy). Leave null or empty for *.workers.dev."
   type        = string
   default     = null
   nullable    = true
@@ -156,7 +149,7 @@ variable "custom_domain" {
 }
 
 variable "zone_id" {
-  description = "Cloudflare Zone ID containing custom_domain. Required when enable_custom_domain is true."
+  description = "Cloudflare Zone ID containing custom_domain. Required when custom_domain is set."
   type        = string
   default     = null
   nullable    = true
@@ -168,7 +161,7 @@ variable "zone_id" {
 }
 
 variable "workers_dev" {
-  description = "Controls workers_dev in wrangler.toml. When null (default), resolves to !enable_custom_domain (true for *.workers.dev, false once a custom domain is attached)."
+  description = "Controls workers_dev in wrangler.toml. When null (default), resolves to custom_domain == \"\" (true for *.workers.dev, false once custom_domain is set)."
   type        = bool
   default     = null
   nullable    = true

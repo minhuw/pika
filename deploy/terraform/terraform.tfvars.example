@@ -16,12 +16,13 @@ account_id = "<32-char-cloudflare-account-id>"
 # queue_max_retries      = 3
 # worker_cpu_ms          = 300000
 
-# Optional Workers Custom Domain (keep false on initial bootstrap until the first
-# `scripts/deploy-edge.sh` deploy creates the Worker script, then set true and re-apply).
-enable_custom_domain = false
-# custom_domain      = "pika.example.com"
-# zone_id            = "<32-char-cloudflare-zone-id>"
-# workers_dev        = false # Defaults to !enable_custom_domain when null
+# Optional Workers Custom Domain (setting custom_domain automatically attaches
+# cloudflare_workers_custom_domain; leave commented out on initial bootstrap until
+# the first `scripts/deploy-edge.sh` deploy creates the Worker script, then set
+# custom_domain + zone_id and re-apply).
+# custom_domain = "pika.example.com"
+# zone_id       = "<32-char-cloudflare-zone-id>"
+# workers_dev   = false # Defaults to true when custom_domain is unset, false when set
 
 # Optional runtime [vars] written to workers/pika-edge/wrangler.toml
 # pika_base_path      = "/"

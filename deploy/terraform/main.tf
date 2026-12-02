@@ -1,8 +1,9 @@
 locals {
   r2_bucket_location     = var.r2_bucket_location == null ? null : (trimspace(var.r2_bucket_location) == "" ? null : lower(trimspace(var.r2_bucket_location)))
   custom_domain          = var.custom_domain == null ? "" : trimspace(var.custom_domain)
+  has_custom_domain      = local.custom_domain != ""
   zone_id                = var.zone_id == null ? "" : trimspace(var.zone_id)
-  effective_workers_dev  = var.workers_dev != null ? var.workers_dev : !var.enable_custom_domain
+  effective_workers_dev  = var.workers_dev != null ? var.workers_dev : !local.has_custom_domain
   cloudflare_turn_key_id = var.cloudflare_turn_key_id == null ? "" : trimspace(var.cloudflare_turn_key_id)
 }
 
@@ -95,7 +96,7 @@ resource "cloudflare_queue" "jobs_dlq" {
 }
 
 resource "cloudflare_workers_custom_domain" "pika" {
-  count = var.enable_custom_domain ? 1 : 0
+  count = local.has_custom_domain ? 1 : 0
 
   account_id = var.account_id
   zone_id    = local.zone_id
@@ -104,13 +105,8 @@ resource "cloudflare_workers_custom_domain" "pika" {
 
   lifecycle {
     precondition {
-      condition     = local.custom_domain != ""
-      error_message = "custom_domain must be set to a non-empty hostname when enable_custom_domain is true."
-    }
-
-    precondition {
       condition     = can(regex("^[0-9a-fA-F]{32}$", local.zone_id))
-      error_message = "zone_id must be a valid 32-character hexadecimal Cloudflare Zone ID when enable_custom_domain is true."
+      error_message = "zone_id must be a valid 32-character hexadecimal Cloudflare Zone ID when custom_domain is set."
     }
   }
 }

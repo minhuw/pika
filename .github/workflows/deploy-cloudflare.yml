@@ -21,17 +21,19 @@ name: Deploy Cloudflare Edge
 #
 # Optional Repository Variables:
 #   - TF_STATE_KEY               R2 object key for Terraform state (default: pika/edge/terraform.tfstate)
-#   - PIKA_CUSTOM_DOMAIN         Custom domain hostname (required when `enable_custom_domain` is true)
+#   - PIKA_CUSTOM_DOMAIN         Optional custom domain hostname; when set, automatically attaches
+#                                `cloudflare_workers_custom_domain` (requires `CLOUDFLARE_ZONE_ID`
+#                                and an existing Worker script from an initial deploy)
 #   - CLOUDFLARE_ZONE_ID         Cloudflare Zone ID for `PIKA_CUSTOM_DOMAIN` (Variable or Secret;
-#                                required when `enable_custom_domain` is true)
-#   - PIKA_ENABLE_CUSTOM_DOMAIN  Set to "true" if custom domain is already enabled in production so
-#                                PR `terraform plan` matches live state (default: false)
+#                                required when `PIKA_CUSTOM_DOMAIN` is set)
 #   - PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (RFC-005 §3.2)
-#   - PIKA_ENABLE_TAIL_WORKER    Set to "true" if `pika-tail` consumer is enabled in production (default: false)
 #
 # Optional Runtime Worker Secrets (synced via `deploy-edge.sh` when present; NEVER in Terraform state):
 #   - PIKA_TURN_API_TOKEN        Cloudflare Realtime TURN API token (RFC-005 §3.2)
-#   - PIKA_TAIL_INGEST_SECRET    Shared secret between `workers/pika-tail` and `workers/pika-edge` (RFC-006 §3.1.3)
+#   - PIKA_TAIL_INGEST_SECRET    Shared secret between `workers/pika-tail` and `workers/pika-edge`
+#                                (RFC-006 §3.1.3); when set, automatically enables and deploys
+#                                `workers/pika-tail` (`TF_VAR_enable_tail_worker=true`) and syncs
+#                                the secret to both Workers (secret value never enters Terraform state)
 #
 # Runtime Worker auth secrets (`PIKA_AUTH_PASSWORD_HASH` or `PIKA_AUTH_PASSWORD`) are NEVER
 # managed by Terraform or this workflow; set them once via `wrangler secret put` in `workers/pika-edge/`.
@@ -56,16 +58,6 @@ on:
           - apply
           - deploy
           - apply-and-deploy
-      enable_custom_domain:
-        description: Enable cloudflare_workers_custom_domain (requires PIKA_CUSTOM_DOMAIN + CLOUDFLARE_ZONE_ID and an existing Worker)
-        type: boolean
-        required: false
-        default: false
-      enable_tail_worker:
-        description: Enable and deploy non-recursive workers/pika-tail telemetry consumer (RFC-006 §3.1.3)
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
@@ -132,12 +124,16 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
-          TF_VAR_enable_custom_domain: ${{ vars.PIKA_ENABLE_CUSTOM_DOMAIN == 'true' }}
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_tail_worker: ${{ vars.PIKA_ENABLE_TAIL_WORKER == 'true' }}
+          PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
+          if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
+            export TF_VAR_enable_tail_worker=true
+          else
+            export TF_VAR_enable_tail_worker=false
+          fi
           terraform -chdir="$TF_DIR" init -input=false -reconfigure \
             -backend-config="bucket=${TF_STATE_BUCKET}" \
             -backend-config="key=${TF_STATE_KEY}" \
@@ -159,7 +155,6 @@ jobs:
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || secrets.TF_STATE_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          ENABLE_CUSTOM_DOMAIN: ${{ inputs.enable_custom_domain }}
           PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
         run: |
@@ -169,8 +164,7 @@ jobs:
           [[ -n "$TF_STATE_BUCKET" ]] || missing+=(TF_STATE_BUCKET)
           [[ -n "$AWS_ACCESS_KEY_ID" ]] || missing+=(R2_ACCESS_KEY_ID)
           [[ -n "$AWS_SECRET_ACCESS_KEY" ]] || missing+=(R2_SECRET_ACCESS_KEY)
-          if [[ "$ENABLE_CUSTOM_DOMAIN" == "true" ]]; then
-            [[ -n "$PIKA_CUSTOM_DOMAIN" ]] || missing+=(PIKA_CUSTOM_DOMAIN)
+          if [[ -n "$PIKA_CUSTOM_DOMAIN" ]]; then
             [[ -n "$CLOUDFLARE_ZONE_ID" ]] || missing+=(CLOUDFLARE_ZONE_ID)
           fi
           if [[ "${#missing[@]}" -gt 0 ]]; then
@@ -207,12 +201,17 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
-          TF_VAR_enable_custom_domain: ${{ inputs.enable_custom_domain }}
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_tail_worker: ${{ inputs.enable_tail_worker }}
-        run: terraform -chdir="$TF_DIR" plan -input=false
+          PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
+        run: |
+          if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
+            export TF_VAR_enable_tail_worker=true
+          else
+            export TF_VAR_enable_tail_worker=false
+          fi
+          terraform -chdir="$TF_DIR" plan -input=false
 
       - name: Terraform plan and apply
         if: inputs.action == 'apply' || inputs.action == 'apply-and-deploy'
@@ -221,12 +220,16 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
-          TF_VAR_enable_custom_domain: ${{ inputs.enable_custom_domain }}
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_tail_worker: ${{ inputs.enable_tail_worker }}
+          PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
+          if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
+            export TF_VAR_enable_tail_worker=true
+          else
+            export TF_VAR_enable_tail_worker=false
+          fi
           terraform -chdir="$TF_DIR" plan -input=false -out="$RUNNER_TEMP/edge.tfplan"
           terraform -chdir="$TF_DIR" apply -input=false -auto-approve "$RUNNER_TEMP/edge.tfplan"
 

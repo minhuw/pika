@@ -33,12 +33,13 @@ Wraps Terraform/OpenTofu for `deploy/terraform`:
   automatically in CI, when `--no-op` / `PIKA_NO_OP=1` is set, or when secrets
   are already loaded).
 - Maps Cloudflare/R2 env vars without overwriting explicit overrides:
-    R2_ACCESS_KEY_ID          -> AWS_ACCESS_KEY_ID
-    R2_SECRET_ACCESS_KEY      -> AWS_SECRET_ACCESS_KEY
-    CLOUDFLARE_ACCOUNT_ID     -> TF_VAR_account_id
-    CLOUDFLARE_ZONE_ID        -> TF_VAR_zone_id
-    PIKA_CUSTOM_DOMAIN        -> TF_VAR_custom_domain
-    PIKA_ENABLE_CUSTOM_DOMAIN -> TF_VAR_enable_custom_domain
+    R2_ACCESS_KEY_ID        -> AWS_ACCESS_KEY_ID
+    R2_SECRET_ACCESS_KEY    -> AWS_SECRET_ACCESS_KEY
+    CLOUDFLARE_ACCOUNT_ID   -> TF_VAR_account_id
+    CLOUDFLARE_ZONE_ID      -> TF_VAR_zone_id
+    PIKA_CUSTOM_DOMAIN      -> TF_VAR_custom_domain (setting it attaches the custom domain; pass TF_VAR_custom_domain="" to skip during bootstrap)
+    PIKA_TURN_KEY_ID        -> TF_VAR_cloudflare_turn_key_id
+    PIKA_TAIL_INGEST_SECRET -> TF_VAR_enable_tail_worker=true when non-empty (secret value is never passed to Terraform)
 - For `init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and
   neither `-backend=false` nor `-backend-config` was passed), automatically
   passes R2 `-backend-config` flags (`bucket`, `key`, `endpoints`).
@@ -57,9 +58,10 @@ Environment:
   CLOUDFLARE_ACCOUNT_ID      32-char Cloudflare Account ID (mapped to TF_VAR_account_id + R2 endpoint)
   R2_ACCESS_KEY_ID           R2 S3 access key ID (mapped to AWS_ACCESS_KEY_ID)
   R2_SECRET_ACCESS_KEY       R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY)
-  CLOUDFLARE_ZONE_ID         Optional Cloudflare Zone ID (mapped to TF_VAR_zone_id)
-  PIKA_CUSTOM_DOMAIN         Optional custom domain (mapped to TF_VAR_custom_domain)
-  PIKA_ENABLE_CUSTOM_DOMAIN  Optional boolean string (mapped to TF_VAR_enable_custom_domain)
+  CLOUDFLARE_ZONE_ID         Optional Cloudflare Zone ID (mapped to TF_VAR_zone_id; required when PIKA_CUSTOM_DOMAIN is set)
+  PIKA_CUSTOM_DOMAIN         Optional custom domain hostname (mapped to TF_VAR_custom_domain; setting it enables custom domain attachment)
+  PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (mapped to TF_VAR_cloudflare_turn_key_id)
+  PIKA_TAIL_INGEST_SECRET    Optional pika-tail shared secret (sets TF_VAR_enable_tail_worker=true when non-empty; secret never enters Terraform state)
   PIKA_NO_OP, CI             Bypass 1Password when set to 1/true
   PIKA_OP_ENV_FILE           Override default `.env.op` path
 EOF
@@ -196,8 +198,15 @@ map_env_if_unset R2_ACCESS_KEY_ID AWS_ACCESS_KEY_ID
 map_env_if_unset R2_SECRET_ACCESS_KEY AWS_SECRET_ACCESS_KEY
 map_env_if_unset CLOUDFLARE_ACCOUNT_ID TF_VAR_account_id
 map_env_if_unset CLOUDFLARE_ZONE_ID TF_VAR_zone_id
-map_env_if_unset PIKA_CUSTOM_DOMAIN TF_VAR_custom_domain
-map_env_if_unset PIKA_ENABLE_CUSTOM_DOMAIN TF_VAR_enable_custom_domain
+map_env_if_unset PIKA_TURN_KEY_ID TF_VAR_cloudflare_turn_key_id
+# Respect an explicit empty TF_VAR_custom_domain="" override (useful for initial bootstrap).
+if [[ -z "${TF_VAR_custom_domain+x}" && -n "${PIKA_CUSTOM_DOMAIN-}" ]]; then
+  export "TF_VAR_custom_domain=${PIKA_CUSTOM_DOMAIN}"
+fi
+# Enable pika-tail when PIKA_TAIL_INGEST_SECRET is set without passing the secret itself to Terraform.
+if [[ -z "${TF_VAR_enable_tail_worker+x}" && -n "${PIKA_TAIL_INGEST_SECRET-}" ]]; then
+  export TF_VAR_enable_tail_worker=true
+fi
 
 # For `init`, auto-supply R2 S3 backend config flags when env vars are set
 # and the caller did not explicitly pass `-backend=false` or `-backend-config`.

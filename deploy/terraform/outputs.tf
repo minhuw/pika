@@ -84,13 +84,13 @@ output "dlq_name" {
 }
 
 output "custom_domain_hostname" {
-  description = "Attached Workers Custom Domain hostname, or null when enable_custom_domain is false."
-  value       = var.enable_custom_domain ? cloudflare_workers_custom_domain.pika[0].hostname : null
+  description = "Attached Workers Custom Domain hostname, or null when custom_domain is unset."
+  value       = local.has_custom_domain ? cloudflare_workers_custom_domain.pika[0].hostname : null
 }
 
 output "custom_domain_id" {
-  description = "Attached Workers Custom Domain ID, or null when enable_custom_domain is false."
-  value       = var.enable_custom_domain ? cloudflare_workers_custom_domain.pika[0].id : null
+  description = "Attached Workers Custom Domain ID, or null when custom_domain is unset."
+  value       = local.has_custom_domain ? cloudflare_workers_custom_domain.pika[0].id : null
 }
 
 output "workers_dev" {

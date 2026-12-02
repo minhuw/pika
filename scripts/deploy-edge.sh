@@ -244,12 +244,20 @@ fi
 
 tmp_file=""
 tail_tmp_file=""
+tail_log_tmp=""
+bootstrap_toml=""
 cleanup() {
   if [[ -n "$tmp_file" && -f "$tmp_file" ]]; then
     rm -f "$tmp_file"
   fi
   if [[ -n "$tail_tmp_file" && -f "$tail_tmp_file" ]]; then
     rm -f "$tail_tmp_file"
+  fi
+  if [[ -n "$tail_log_tmp" && -f "$tail_log_tmp" ]]; then
+    rm -f "$tail_log_tmp"
+  fi
+  if [[ -n "$bootstrap_toml" && -f "$bootstrap_toml" ]]; then
+    rm -f "$bootstrap_toml"
   fi
 }
 trap cleanup EXIT
@@ -440,10 +448,38 @@ fi
 
 if (( tail_enabled == 1 )); then
   echo "deploy-edge: deploying workers/pika-tail via $wrangler_bin"
-  (
+  tail_log_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-tail-deploy.XXXXXX")"
+  if (
     cd "$tail_worker_dir"
     "$wrangler_bin" deploy
-  )
+  ) >"$tail_log_tmp" 2>&1; then
+    cat "$tail_log_tmp"
+  else
+    cat "$tail_log_tmp" >&2
+    # First-time bootstrap: `pika-tail` binds `PIKA_EDGE` while `pika-edge` binds `tail_consumers`.
+    # Break the cycle by deploying `pika-edge` once without `tail_consumers`, then `pika-tail`,
+    # then re-deploying `pika-edge` with the full config below.
+    if grep -qE 'code: 10143|was not found' "$tail_log_tmp"; then
+      echo "deploy-edge: target edge Worker does not exist yet; bootstrapping workers/pika-edge without tail_consumers first"
+      bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
+      grep -v '^tail_consumers = ' "$wrangler_toml" > "$bootstrap_toml"
+      (
+        cd "$worker_dir"
+        "$wrangler_bin" deploy -c "$bootstrap_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
+      )
+      rm -f "$bootstrap_toml"
+      bootstrap_toml=""
+      echo "deploy-edge: retrying workers/pika-tail deploy via $wrangler_bin"
+      (
+        cd "$tail_worker_dir"
+        "$wrangler_bin" deploy
+      )
+    else
+      exit 1
+    fi
+  fi
+  rm -f "$tail_log_tmp"
+  tail_log_tmp=""
 fi
 
 echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
