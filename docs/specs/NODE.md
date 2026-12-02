@@ -1,23 +1,23 @@
-# pika nodes v1 (shared contract)
+# pika nodes v1 / v2 transport (shared contract)
 
-pika nodes let the owner use terminals, files, and pi pane status on their machines from the pika web UI, instead of Orca. Each machine runs a `pika-node` daemon. The daemon owns the PTYs, a headless screen per terminal, file access, and pane status. The pika server only routes traffic: it keeps no terminal state, and it cannot read or inject terminal traffic.
+pika nodes let the owner run headless `AgentSession` SDK workers (`agent-host`), inspect `BrowserTab` / `DesktopTab` streams, manage provider auth (`models.*`), edit files, manage git checkouts, and use auxiliary PTY `ShellTab` terminals (`term.*`) on their physical machines from the pika web/desktop Workspace. Each machine runs an OS-supervised `pika-node` daemon. The daemon owns the `agent-host` pool, PTYs, file access, checkouts, and optional on-demand `pika-rtc-helper` WebRTC sidecar. The pika server only routes traffic: it keeps no terminal or inner agent RPC state, and it cannot read or inject end-to-end channel traffic.
 
 - **Protocol:** `packages/protocol/` (`@pika/protocol`, zero runtime dependencies): `src/protocol.ts` is the canonical copy of every frame in this document and `src/crypto.ts` implements the end-to-end layer with WebCrypto only.
-- **Daemon:** `packages/pika-node/` (TypeScript run by Node ≥ 22.19 directly, no build step), installed per user; its state lives in `~/.pika-node/` (see §8). Re-exports `@pika/protocol` from `src/{protocol,crypto}.ts`.
-- **Server:** `crates/pika-server/` (Rust), a `nodes` module next to `relay`. It authenticates nodes and the owner's browser, tracks presence, and forwards opaque channel frames.
-- **Web:** `apps/web/`, with terminals (xterm.js), a file tree, and Monaco. It imports `@pika/protocol` directly.
-- **Bridge:** a pi extension that runs inside panes the daemon spawns. It reports pane status and asks the UI to open files or diffs over a local unix socket. It keeps its own copy of the bridge-socket subset of `protocol.ts`; it imports no other extension.
+- **Daemon:** `packages/pika-node/` (TypeScript run by Node ≥ 22.19 directly, no build step), supervised as a user-level OS service; its state lives in `$PIKA_NODE_HOME` (default `~/.pika-node/`, see §8). Re-exports `@pika/protocol` from `src/{protocol,crypto}.ts`.
+- **WebRTC sidecar (on demand):** `crates/pika-rtc-helper/` (pure-Rust `str0m` binary, `0 MB` idle), spawned only while WebRTC sessions (`pika-term/1` or opt-in `DesktopTab`) are open.
+- **Server:** `crates/pika-backend/src/{ws_hub,nodes_v2}.rs` (shared by `workers/pika-edge` and `crates/pika-server`). Authenticates nodes (`pkn_`) and owner clients (`cookie` / `pko_`), tracks presence, and forwards opaque channel frames.
+- **Web & Desktop:** `apps/web/` (Workspace with `AgentRail`, `AgentThreadView`, `ShellTab`, `BrowserTab`, `DesktopTab`, Monaco) and `apps/desktop/` (hardened Electron shell with local `clients.json` `admin` bootstrap). Both import `@pika/protocol` directly.
+- **Bridge:** a pi extension that runs inside auxiliary PTY panes the daemon spawns. It reports pane status and asks the UI to open files or diffs over a local unix socket.
 
 Layers, outside in:
 
-1. **Node ↔ server**, a WebSocket per node (node credential).
-2. **Client ↔ server**, a WebSocket per browser tab (owner session).
-3. **Channels:** the server pairs one client with one node in a *channel* and forwards its frames verbatim. Each channel carries one **end-to-end session**: a signed ECDH handshake, then AES-256-GCM records.
-4. **Inner messages:** terminals, files, checkouts, and pane status, as JSON inside the records.
-5. **Bridge socket:** NDJSON between the bridge and its daemon on the same machine.
-6. **ssh fallback:** `ssh <node> pika-node attach` speaks the inner messages over stdio without the server.
-
-Deferred, not in v1: binary frames, multiple owners, port forwarding, a desktop shell that serves the UI itself (security option A), resumable uploads.
+1. **Node ↔ server**, a WebSocket per node (`Bearer pkn_`), supporting `?v=2` client-initiated ping (`TransportVersion = 2`).
+2. **Client ↔ server**, a WebSocket per client tab/window (owner `cookie` or `Bearer pko_`), supporting `?v=2` client-initiated ping.
+3. **Channels:** the server pairs one client with one node in a *channel* and forwards its frames verbatim. Each channel carries one **end-to-end session** (`PROTOCOL_VERSION = 1`): a signed ECDH handshake, then AES-256-GCM records (Plane 1).
+4. **Inner messages:** `agent.*`, `models.*`, `browser.*`, `rtc.*`, `clients.*`, `node.*`, `term.*`, `files`, `checkouts`, and pane status, as JSON inside the records.
+5. **Parallel WebRTC plane (Plane 2, on demand, RFC-005):** `RTCPeerConnection` (DTLS-SRTP + SCTP DataChannels `pika-term/1`, `pika-browser/1`, `desktop-input/1`, H.264 `MediaStreamTrack`), strictly bound to Plane 1 authorization (`0 s` revocation fence) and single-fingerprint DTLS pinning.
+6. **Bridge socket:** NDJSON between the bridge and its daemon on the same machine.
+7. **ssh fallback:** `ssh <node> pika-node attach` speaks the inner messages over stdio without the server.
 
 ## Security model (option B)
 
@@ -29,14 +29,17 @@ Deferred, not in v1: binary frames, multiple owners, port forwarding, a desktop 
 - **What a compromised server can do:** drop, delay, or reorder traffic, which closes the channel; list nodes and when they are online; and refuse service.
 - **Limit of option B, stated plainly:** the UI's JavaScript comes from the pika server. An actively compromised server can serve modified JavaScript. While the owner has that page open, the modified code can use the stored non-extractable private key without exporting it, open channels, and type into every node that allowlists that browser. Option B protects against a leaked database or backup, a passive observer, and a server that is broken into but does not change the UI. It does not protect against an attacker who controls the server while the owner uses it. Option A (a client the server does not serve) closes that gap and needs no change to the protocol. Until then, keep nodes whose compromise would matter (shared servers) off the allowlist of any browser, and reach them only with `ssh <node> pika-node attach`.
 
-### Server hardening
+### Server hardening & unified `pkn_` credentials (v2)
 
-- **Node credentials** are separate from device tokens. A node credential is `pkn_` followed by 43 base64url characters (32 random bytes). The server stores only its SHA-256, in a `nodes` table (`id`, `name`, `token_hash`, `created_at`, `last_seen_at`, `last_host`, `public_key`). Node routes accept only node credentials. Every other route (ingest, relay, agent, pairing `bind`) answers 401 to a node credential. A capture device token never reaches a node route: it gets 401 `unauthorized` before the upgrade.
-- **Getting a credential:** `pika node create <name>` prints the credential once on stdout; there is no pairing flow for nodes in v1. On the node, `pika-node server <url>` stores it (read from stdin) in `config.json`. `pika node list`, `pika node revoke <node>`, and `pika node rename <node> <name>` work like their `pika token` equivalents. Node names are at most 64 UTF-16 units. Revoking deletes the node's row and closes its socket with 4401 within 2 s (the server rechecks credentials across processes).
-- **Browser socket:** it needs a valid owner session (see "Authentication" in `SPEC.md`), checked before the upgrade, and an `Origin` header equal to the accepted origin, else 403 `{ error: "forbidden_origin" }` (a missing `Origin` is rejected too). Two origins are accepted: `PIKA_PUBLIC_URL`'s, and the server's own as the request reached it (the `Host` header, with `https` only when a trusted proxy reports HTTPS, so behind a TLS proxy set `PIKA_PUBLIC_URL` or `PIKA_TRUST_PROXY=1`). In `PIKA_AUTH=none` the route answers 404 `nodes_disabled` unless `PIKA_NODES_INSECURE=1` is set.
-- **Feature switch:** `PIKA_NODES` = `off` (default) | `on`. When off, every node route answers 404 `{ error: "nodes_disabled" }` before authentication, and health does not list `"nodes"`.
-- **Content Security Policy:** with nodes on, every UI response carries `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. With script injection blocked, an XSS bug in the UI cannot use the key either. Monaco and xterm are bundled, never loaded from a CDN.
-- **Limits:** 64 open channels per node, 16 per browser socket, 30 channel opens per minute per browser socket, 32 online nodes per server, and (in password mode) 4 browser sockets per owner session, the 5th closed with 4429. Every refused channel open answers `refused` with `too_many_channels`, whichever limit it hit.
+- **Unified `pkn_` node credentials:** A node credential is `pkn_` followed by 43 base64url characters (32 random bytes). The server stores only its SHA-256 in `nodes(id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host)` (`read_access` defaults to `0` until granted by the owner). In v2, `pkn_` is the sole per-machine credential: it authenticates `/api/node/v1/connect`, `/api/ingest/v1/*`, `/api/agent/v1/*` (only when `read_access == 1`, else `403`), and `/api/relay/v2/connect`. It is **never** accepted on owner `/api/v1/*` routes (including `/api/v1/rtc/ice-servers`, `/api/v1/telemetry`, and `/api/v1/nodes/*`).
+- **Getting a credential & zero-trust `admin` binding:**
+  - **Join Ticket (`pika-node join <PIKA_URL>`):** An interactive browser owner session mints a short-lived `pkt_<43_chars>` ticket via `POST /api/v1/nodes/join-tickets` (cookie-only; `Bearer pko_` returns `403` unconditionally; `10 min` TTL, max `16` active). An `admin` client appends `.<sha256_hex(adminSpki)>` locally. `pika-node join <PIKA_URL>` reads the full ticket from prompt/stdin (never `argv`), signs `SHA-256("pika-node/1 join" || pktSecret || nodeSpki)` with `identity.json`, redeems it via `POST /api/v1/nodes/join` (`60 s` idempotent retry for identical `(pktSecret, nodeSpki)`), and writes `adminClient` to `clients.json` (`role: "admin"`) **if and only if `sha256_hex(adminClient.spki) === expectedAdminHash`**.
+  - **Desktop local bootstrap:** During `apps/desktop`'s browser-approved PKCE flow, a single-use `localJoinTicket` enrolls the local node while Electron writes its own P-256 `admin` key directly into local `$PIKA_NODE_HOME/clients.json` (`0600`) without trusting hub-supplied `adminClient` payloads.
+  - **CLI fallback:** `pika node create <name>` prints `pkn_…` once on stdout; on the node, `pika-node server <url>` reads it from stdin into `config.json`. `pika node list`, `revoke`, `rename`, `read-access`, and `adopt-device` manage nodes from the CLI. Revoking (`DELETE /api/v1/nodes/:id` or `pika node revoke`) deletes the node row and closes both `NodeSocket` and `/api/relay/v2/connect` with `4401` within `2 s`.
+- **Client socket:** Needs a valid owner session cookie (or `Bearer pko_` from `apps/desktop`) checked before the upgrade, and an `Origin` header equal to the accepted origin (when cookie-authenticated), else `403 { error: "forbidden_origin" }`. Two origins are accepted: `PIKA_PUBLIC_URL`'s, and the server's own as the request reached it. In `PIKA_AUTH=none` the route answers `404 nodes_disabled` unless `PIKA_NODES_INSECURE=1` is set.
+- **Feature switch:** `PIKA_NODES` = `off` (default) | `on`. When off, every node route answers `404 { error: "nodes_disabled" }` before authentication, and health does not list `"nodes"`.
+- **Content Security Policy:** With nodes on, every UI response carries a strict `Content-Security-Policy` blocking arbitrary inline scripts while permitting bundled assets and WebRTC media (`apps/desktop` uses `app://pika` + hardened `@electron/fuses`). Monaco and xterm are bundled, never loaded from a CDN.
+- **Limits:** 64 open channels per node, 16 per browser socket, 30 channel opens per minute per browser socket, 32 online nodes per server, and (in password mode) 4 browser sockets per owner session, the 5th closed with `4429`. Every refused channel open answers `refused` with `too_many_channels`, whichever limit it hit.
 
 ## Constants
 
@@ -63,6 +66,13 @@ Deferred, not in v1: binary frames, multiple owners, port forwarding, a desktop 
 | Watches per channel | 64 |
 | Pending enrolments per node | 16, each expiring after 10 min |
 | Bridge socket line | ≤ 1 MiB |
+| Resident `agent-host` workers (`maxHostWorkers`) | 32 (FIFO `busy_queued` above 32 or under RAM pressure) |
+| Catalog agents per node (`maxCatalogAgents`) | 512 |
+| Idle `agent-host` hibernation timeout (`IDLE_HIBERNATE_MS`) | 15 min (`AgentSessionRuntime.dispose()` → 0 idle workers) |
+| Agent delta coalescing interval | 33 ms (flushed synchronously before lifecycle barriers) |
+| Oversized `SessionEntry` stub threshold / `agent.entry_read` chunk | > 256 KiB stubbed / ≤ 512 KiB per read chunk |
+| `BrowserTab` CDP screencast frame cap (`maxBrowserFrameBytes`) | ≤ 256 KiB (≤ 12 fps Plane 1, 2-frame credit, 1,500 ms ack timeout) |
+| `node.diagnostics` log tail cap (`maxDiagnosticsLogBytes`) | ≤ 64 KiB / ≤ 100 lines (`admin`-only, secret-redacted) |
 
 ## Conventions (every layer)
 
@@ -75,19 +85,23 @@ Deferred, not in v1: binary frames, multiple owners, port forwarding, a desktop 
 
 ## 1. Node ↔ server
 
-`GET {base}/api/node/v1/connect` with `Authorization: Bearer <node credential>`, checked before the upgrade: 401 `{ error: "unauthorized" }` otherwise. A proxy that authenticates must leave `/api/node/` open, like `/api/relay/`. The nginx location needs the same WebSocket headers as relay's.
+`GET {base}/api/node/v1/connect` (or `?v=2` for outer transport v2) with `Authorization: Bearer <pkn_ credential>`, checked before the upgrade: `401 { error: "unauthorized" }` otherwise. A proxy that authenticates must leave `/api/node/` open, like `/api/relay/`. The nginx location needs the same WebSocket headers as relay's.
+
+**Outer WS `?v=2` client-initiated ping (RFC-006):** Connecting with `?v=2` negotiates outer `transportVersion: 2` (reported in `welcome.transportVersion`; inner E2E `PROTOCOL_VERSION` remains `1`). Under `transportVersion: 2`, the node sends literal `{"type":"ping"}` every `20 s` (`ClientPing`), matched by Cloudflare Durable Object `setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'))` so idle sockets generate **`0` DO wakes**. Server-initiated timestamped `{"type":"ping","at":...}` continues for v1 sockets without `?v=2`.
 
 Node → server:
 - `hello`, exactly once, first: `{ type: "hello", host, version, protocolVersions: number[], publicKey }`. `host` is cut to 255 characters; `version` is the daemon's version; `publicKey` is the node's SPKI (base64url). The server stores `publicKey` for display and changes it only on `hello`. It is not trusted: clients verify the node key in the handshake.
 - `frame`: `{ type: "frame", channel, body }` for an open channel.
 - `close`: `{ type: "close", channel, code, reason? }` ends a channel; `code` is a channel close code (§7).
-- `pong`: `{ type: "pong" }` in answer to `ping`; any frame counts as liveness.
+- `ping`: literal `{"type":"ping"}` every `20 s` when `?v=2` is negotiated (`transportVersion: 2`).
+- `pong`: `{ type: "pong" }` in answer to server `ping` (`transportVersion: 1`); any frame counts as liveness.
 
 Server → node:
-- `welcome`: `{ type: "welcome", node, nodeName, serverVersion, limits: { heartbeatSeconds, maxFrameBytes, maxChannels } }`. `node` is the node's id (fixed at creation, a UUID); the node uses it in handshakes.
+- `welcome`: `{ type: "welcome", node, nodeName, serverVersion, limits: { heartbeatSeconds, maxFrameBytes, maxChannels }, transportVersion?: 1 | 2 }`. `node` is the node's id (fixed at creation, a UUID); the node uses it in handshakes.
 - `open`: `{ type: "open", channel, client: { session, userAgent?, ip? } }`. A client asks for a channel. `session` is the first 12 hex characters of the owner session's id hash. `client` is informational only and comes from the server.
 - `frame`, `close`: as above, for the other direction.
-- `ping`: `{ type: "ping", at }` every heartbeat (`at` in Unix milliseconds).
+- `ping` (`transportVersion: 1`): `{ type: "ping", at }` every heartbeat (`at` in Unix milliseconds).
+- `pong` (`transportVersion: 2`): literal `{"type":"pong"}` auto-response to `{"type":"ping"}`.
 
 **Ownership of a node id:** one socket per node. A second `hello` for the same node closes the older socket with 4410; its channels close with `node_offline`.
 
@@ -95,18 +109,18 @@ Server → node:
 
 ## 2. Client ↔ server
 
-`GET {base}/api/v1/node/connect` with the owner session cookie and a same-origin `Origin` (see "Server hardening"). There is no hello: right after the upgrade the server sends `welcome`, then `nodes`.
+`GET {base}/api/v1/node/connect` (or `?v=2` for outer transport v2) with the owner session cookie (and same-origin `Origin`) or `Bearer pko_` (Electron desktop client). There is no hello: right after the upgrade the server sends `welcome` (including `transportVersion?: 1 | 2`), then `nodes`. When `?v=2` is negotiated, the client sends literal `{"type":"ping"}` every `20 s` and receives literal `{"type":"pong"}` via DO auto-response (`0` idle DO wakes), while inner E2E channels continue using `PROTOCOL_VERSION = 1`.
 
 Server → client:
-- `welcome`: `{ type: "welcome", serverVersion, limits: { heartbeatSeconds, maxFrameBytes, maxChannels } }`.
+- `welcome`: `{ type: "welcome", serverVersion, limits: { heartbeatSeconds, maxFrameBytes, maxChannels }, transportVersion?: 1 | 2 }`.
 - `nodes`: `{ type: "nodes", items: NodeInfo[] }`, the full list. It is sent on connect and again after every change (latest wins). `NodeInfo = { id, name, host?, online, version?, publicKey?, connectedAt?, lastSeenAt? }`. It covers every node with a credential, sorted by name case-insensitively, then by id.
 - `opened`: `{ type: "opened", ref, channel, node }` answers `open`.
 - `refused`: `{ type: "refused", ref, code }`, where `code` is `unknown_node`, `node_offline`, or `too_many_channels`.
-- `frame`, `close`, `ping`: as in §1.
+- `frame`, `close`, `ping` (v1), `pong` (v2): as in §1.
 
 Client → server:
 - `open`: `{ type: "open", ref, node }`, where `ref` is the client's correlation id (a request id). The server assigns `channel`, a 128-bit random base64url id, and sends the node `open`.
-- `frame`, `close`, `pong`: as in §1.
+- `frame`, `close`, `ping` (v2 literal `{"type":"ping"}`), `pong` (v1): as in §1.
 
 The browser socket never carries anything but these frames. In particular it has no route that types into a node, and the node accepts only channel records that decrypt.
 
@@ -152,13 +166,31 @@ The receiver requires `n` to equal the next expected number. A smaller `n` is `r
 
 Other commands: `pika-node clients` (or `clients list`) lists allowed and pending keys, `pika-node clients remove <prefix>` revokes a key, and `pika-node identity` (alias `fingerprint`) prints the node fingerprint. See §8 for the rest. Fingerprints are displayed as 8 groups of 4 hex characters (the first 32), and compared in full by code.
 
-`clients.json` is `{ version: 1, clients: [{ fingerprint, publicKey, label, addedAt }] }`, mode 0600. A pending entry is created only after a valid `hs3` signature, so the server cannot add keys whose private half it does not hold. Even so, a compromised server can plant its own key as a pending entry. It cannot make the user's command match that entry without a 2⁸⁰ prefix collision.
+`clients.json` is `{ version: 1, clients: [{ fingerprint, publicKey, label, addedAt, role?: "admin" | "member" }] }`, mode `0600`. A pending entry is created only after a valid `hs3` signature, so the server cannot add keys whose private half it does not hold. Even so, a compromised server can plant its own key as a pending entry. It cannot make the user's command match that entry without a 2⁸⁰ prefix collision.
+
+### Privilege matrix (`role: "admin" | "member"`)
+
+Each allowlisted entry in `clients.json` carries `role: "admin" | "member"` (omitted defaults to `"member"`). Under option B, browser clients are always `"member"`; `"admin"` is reserved for locally anchored clients (`apps/desktop` writing `$PIKA_NODE_HOME/clients.json` locally) or remote join clients verified by SHA-256 hash inside `pkt_<secret>.<sha256_hex(adminSpki)>`. The daemon reports the negotiated `role` in `welcome.role` and enforces `role === "admin"` (answering error code `forbidden` to `"member"` clients) on:
+
+| Request / Operation | `"member"` | `"admin"` |
+| --- | --- | --- |
+| `term.*`, `fs.*`, `git.status`, `checkouts.list`, `checkout.add/hide/unhide/update`, `worktree.*`, `clients.list` | Allowed | Allowed |
+| `agent.list/spawn/attach/entries/entry_read/detach/command/respond/archive/resume/stop` | Allowed | Allowed |
+| `browser.*`, `rtc.open` (`terminal`/`browser`/`desktop` view-only), `rtc.close` | Allowed | Allowed |
+| `node.diagnostics({ includeLogs: false })` | Allowed (metrics only) | Allowed |
+| `clients.allow`, `clients.remove` | `forbidden` | Allowed |
+| `models.*` (`status`, `login_start`, `login_respond`, `login_cancel`, `logout`, `sync_magpie`) | `forbidden` | Allowed |
+| `checkout.clone`, `checkout.create` | `forbidden` | Allowed |
+| `agent.delete` | `forbidden` | Allowed |
+| `node.upgrade` | `forbidden` | Allowed |
+| `node.diagnostics({ includeLogs: true })` (redacted `<= 64 KiB` log tails) | `forbidden` | Allowed |
+| `DesktopTab` `rtc.control({ mode: "interactive" })` & `rtc.clipboard` | `forbidden` | Allowed (requires `desktop: "control"`) |
 
 ## 4. Inner messages (client ↔ node)
 
-Requests are `{ type, id, ...params }`. The node answers each with exactly one `reply`: `{ type: "reply", id, result }` or `{ type: "reply", id, error: { code, message } }`. Events have no `id`. Messages without an `id` (`term.input`, `term.resize`, `pane.seen`, `pane.unread`) get no reply; when one fails, the node sends an `error` event `{ type: "error", code, message, terminalId? }`.
+Requests are `{ type, id, ...params }`. The node answers each with exactly one `reply`: `{ type: "reply", id, result }` or `{ type: "reply", id, error: { code, message } }`. Events have no `id`. Messages without an `id` (`term.input`, `term.resize`, `pane.seen`, `pane.unread`, `browser.ack`, `browser.input`, `rtc.offer`, `rtc.answer`, `rtc.ice`) get no reply; when one fails, the node sends an `error` event `{ type: "error", code, message, terminalId? }`.
 
-**`welcome`** (node → client, first record): `{ type: "welcome", node, name, host, home, version, protocolVersion, capabilities: string[], limits: { maxRecordBytes, maxSnapshotBytes, maxReadBytes, maxUploadBytes, maxUploadChunkBytes } }`. The v1 capabilities are `terminal`, `files`, `status`. A daemon lists more for what it added later, and a client uses those requests, notices, and fields only when the capability is listed (an older daemon answers a request it does not know with `unsupported`, and drops such a notice): `checkouts` (every request and event of "Checkouts", `term.placed`, and `TerminalInfo.checkoutId`/`worktreePath`), `term.rename`, `pane.unread`, and `term.restart` (`term.restart` and `term.removed`'s `replacedBy`). Workspace shows an item that needs a missing capability disabled, saying to update pika-node.
+**`welcome`** (node → client, first record): `{ type: "welcome", node, name, host, home, version, protocolVersion, role?: "admin" | "member", capabilities: string[], limits: { maxRecordBytes, maxSnapshotBytes, maxReadBytes, maxUploadBytes, maxUploadChunkBytes } }`. The full capability set (`CAPABILITIES`) is: `terminal`, `files`, `status`, `checkouts`, `term.rename`, `pane.unread`, `term.restart`, `agent`, `models`, `browser`, `rtc`, `diagnostics`, and `upgrade`. A client uses optional requests, notices, and fields only when the daemon lists the corresponding capability (an older daemon answers unknown requests with `unsupported` and drops unknown notices).
 
 ### Terminals
 
@@ -168,7 +200,7 @@ Requests are `{ type, id, ...params }`. The node answers each with exactly one `
 | --- | --- | --- |
 | `term.create` | `cols` (1–1000), `rows` (1–500), `cwd?`, `argv?: string[]` (default: the user's login shell), `env?: Record<string, string>` (≤ 64 entries; see "Spawning") | `{ terminal: TerminalInfo }` |
 | `term.list` | — | `{ terminals: TerminalInfo[] }`, newest first |
-| `term.attach` | `terminalId` | `{ terminal, snapshot: Snapshot }` |
+| `term.attach` | `terminalId` | `{ terminal, snapshot: Snapshot, writerEpoch?: number }` |
 | `term.detach` | `terminalId` | `{}` |
 | `term.kill` | `terminalId`, `signal?` (`SIGTERM` default, `SIGHUP`, `SIGINT`, `SIGKILL`) | `{}` |
 | `term.cwd` | `terminalId` | `{ cwd }` |
@@ -181,7 +213,7 @@ Requests are `{ type, id, ...params }`. The node answers each with exactly one `
 
 `term.restart` starts an exited terminal again as a new one: the same requested `argv` (or the login shell) and `env`, its start `cwd`, its size, `role`, and `label`, created as by `term.create` with the asker as size owner (so a setup script reruns with its `PIKA_WORKTREE_*` variables, which clients never see). The reply carries the new terminal; then `term.created` goes out as usual, and after it the old terminal is removed as by `term.kill`, with `term.removed { terminalId, replacedBy }` naming the new one, so a client can show the new terminal where the old one was. A live terminal answers `busy`, an unknown one `not_found`; a start that fails (its cwd is gone: `not_found`; `limit`) leaves the old terminal listed. The old one does not count toward the terminal limit. A daemon without it answers `unsupported`.
 
-Without a reply: `term.input { terminalId, data }` (UTF-8 text, ≤ 64 KiB) writes to the PTY. `term.resize { terminalId, cols, rows, claim? }` resizes it (see "Resize").
+Without a reply: `term.input { terminalId, data, writerEpoch?, inSeq? }` (UTF-8 text, ≤ 64 KiB) writes to the PTY (when `writerEpoch` and `inSeq` are supplied, the daemon deduplicates replays across Plane 2 ↔ Plane 1 switchover and replies with `term.input_ack { terminalId, writerEpoch, upToInSeq }`). `term.resize { terminalId, cols, rows, claim? }` resizes it (see "Resize").
 
 Events:
 - `term.created { terminal: TerminalInfo }`: to every channel, the creator's included (after its reply), when a terminal is created.
@@ -258,6 +290,8 @@ CheckoutSettings = { worktreeLocation?, worktreeBase?, setupScript? }
 | --- | --- | --- |
 | `checkouts.list` | — | `{ checkouts: Checkout[], truncated: boolean }` |
 | `checkout.add` | `path` (a directory) | `{ checkout: Checkout }` |
+| `checkout.clone` (`admin`) | `url`, `targetPath`, `branch?` | `{ checkout: Checkout }` |
+| `checkout.create` (`admin`) | `targetPath`, `name?`, `initGit?: boolean` | `{ checkout: Checkout }` |
 | `checkout.hide` | `checkoutId` | `{}` |
 | `checkout.unhide` | `checkoutId` | `{ checkout: Checkout }` |
 | `checkout.update` | `checkoutId`, `name?: string \| null` (1–120 characters, one line), `settings?: CheckoutSettings` | `{ checkout: Checkout }` |
@@ -265,7 +299,9 @@ CheckoutSettings = { worktreeLocation?, worktreeBase?, setupScript? }
 | `worktree.remove` | `checkoutId`, `path`, `deleteBranch?: boolean` (default false), `force?: boolean` (default false) | `{ checkout: Checkout, branch?: { name, deleted: boolean, message? } }` |
 
 - **List:** sorted by `name` case-insensitively, then `path`. At most 512 checkouts; if the encoded reply would still pass the record limit, the daemon drops checkouts from the end until it fits. `truncated` says either happened. It is the node's, so every browser shows the same checkouts.
-- **Add:** the real path of a directory (`not_found`, `not_a_directory`). In a git work tree it adds that repository's checkout (a path inside a linked worktree adds its main checkout) and records the main worktree's path; otherwise it records the folder. Its `id` leaves `hiddenCheckouts`. Adding a listed checkout records it (its `source` becomes `configured`) and changes nothing else.
+- **Add:** the real path of a directory (`not_found`, `not_a_directory`; paths resolving inside `$PIKA_NODE_HOME` or `~/.pi/agent` are denied). In a git work tree it adds that repository's checkout (a path inside a linked worktree adds its main checkout) and records the main worktree's path; otherwise it records the folder. Its `id` leaves `hiddenCheckouts`. Adding a listed checkout records it (its `source` becomes `configured`) and changes nothing else.
+- **Clone (`checkout.clone`, `admin`-only):** clones a remote repository into `targetPath` (which must not resolve inside `$PIKA_NODE_HOME` or `~/.pi/agent`). Rejects adversarial URLs containing embedded `userinfo` (`user:pass@`), leading `-`, `ext::`, or `file://` (`invalid`), and runs `git clone` with hardened environment `GIT_ALLOW_PROTOCOL=https:ssh`, `GIT_TERMINAL_PROMPT=0`, and `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`.
+- **Create (`checkout.create`, `admin`-only):** initializes a new project folder at `targetPath` (optionally running `git init` when `initGit: true` and applying `name`), refusing sensitive paths (`$PIKA_NODE_HOME`, `~/.pi/agent`).
 - **Hide:** the checkout leaves the list ("Remove from Workspace"): its `id` joins `hiddenCheckouts`; `checkouts` is left alone, so `checkout.unhide` undoes it exactly. Nothing on disk changes. A `checkoutId` that is neither listed nor hidden answers `not_found`. (Requests name a checkout `checkoutId`, since `id` is the request's.)
 - **Unhide:** the id leaves `hiddenCheckouts`; it answers the checkout, or `not_found` when the id was not hidden or the checkout is no longer found (its directory is gone, or nothing lists it).
 - **Update:** only a listed checkout (`not_found`). `name` sets the name every browser shows, trimmed; `null`, blank text, or `project` itself clears it. `settings`, when given, replaces the checkout's settings whole (`{}` clears them); `worktreeLocation` must be an existing directory (`not_found`, `not_a_directory`) and is stored as its real path. A `folder` checkout takes no settings (`invalid`).
@@ -285,7 +321,7 @@ CheckoutSettings = { worktreeLocation?, worktreeBase?, setupScript? }
 
 ### Files
 
-Paths are absolute. The daemon follows symlinks and does not limit file access to `roots`: an allowed client already has a shell. `Stat = { size, mtimeMs, hash? }`, where `hash` is the lowercase hex SHA-256 of the content.
+Paths are absolute. **Credential & daemon state path deny (RFC-004):** before executing any `fs.*`, `git.*`, or `checkout.*` operation, the daemon resolves symlinks via `realpath` (walking up to the nearest existing ancestor for new paths) and **unconditionally denies** any path inside `$PIKA_NODE_HOME`—except `$PIKA_NODE_HOME/uploads/`—or inside `~/.pi/agent` (answering `forbidden` / `permission_denied`). Outside those protected directories, the daemon follows symlinks without restricting access to `roots`. `Stat = { size, mtimeMs, hash? }`, where `hash` is the lowercase hex SHA-256 of the content.
 
 | Request | Params | Result |
 | --- | --- | --- |
@@ -342,6 +378,83 @@ PaneView      = { state: "idle" | "busy" | "waiting", program?: ProgramStatus, b
 
 `pane.open { terminalId, path, line?, column? }` and `pane.diff { terminalId, path, staged }` go to every channel. The daemon has already checked `path` (see §5); the UI opens the file in Monaco, or the diff against the index or `HEAD`, and may ignore them when no window is focused.
 
+### Agents (`agent.*`, RFC-004 headless `agent-host` SDK)
+
+Each hydrated root-session lineage (`rootSessionId` + its in-process `subagents`/`council` children) runs in **1 dedicated `agent-host` Node child process** (`execArgv: ["--max-old-space-size=1536"]`, `agentDir = $PIKA_NODE_HOME/agent`, spool `$PIKA_NODE_HOME/pika/`, `{ url, token: pkn_ }` injected over IPC into `Symbol.for("pi-pika.host-config")` so `bash`/MCP child processes do not inherit ambient `PIKA_TOKEN` env vars, `process.chdir.disabled = true`, explicitly registering `mcp`, `codemode`, and `tool_search` plus `packages/agent-modules/` with `pika` last). All workers share one daemon-owned `fff` IPC sidecar (`src/fff-host.ts`) pooled per canonical `cwd`.
+
+- **Capacity, hibernation, & RAM guard:** up to **`MAX_HOST_WORKERS = 32`** resident workers (`MAX_CATALOG_AGENTS = 512` catalog sessions in `$PIKA_NODE_HOME/agents.json`). Above `32`—or whenever `os.freemem() < max(2 GiB, 0.10 * os.totalmem())`—the daemon evicts the oldest warm-idle (`15 min`) unpinned worker first or queues hydration FIFO (`busy_queued`). After `15 min` idle (`isIdle`, `pendingRequests.size === 0`, no active `selfdrive`/`goal` or one-shot `processes` job), `agent-host` runs `await AgentSessionRuntime.dispose()` (flushing `pika` uploads and closing `agent-browser` cleanly) and exits (`0` idle workers; `processes` `kind: "service"` stays alive across hibernation).
+- **Delta-only `33 ms` coalescing:** `agent-host` emits delta-only `message_update` and `bash_execution_update` events coalesced over `33 ms`, **synchronously flushing buffered deltas before `message_end`, `entry_appended`, `turn_end`, `extension_ui_request`, or `host_exit`**.
+
+| Request | Params | Result |
+| --- | --- | --- |
+| `agent.list` | `includeArchived?: boolean` | `{ agents: AgentInfo[], truncated?: boolean }` |
+| `agent.spawn` | `cwd`, `name?`, `provider?`, `model?`, `thinking?` | `{ agent: AgentInfo }` |
+| `agent.attach` | `agentId`, `afterEntryId?`, `limit?` (default `200`, max `1,000`) | `{ generation, sessionId, leafId, entries: AgentAttachEntry[], hasMoreBefore, resync, inflight?, runState, pendingRequests, agent? }` |
+| `agent.entries` | `agentId`, `beforeEntryId`, `limit` | `{ generation, sessionId, entries: AgentAttachEntry[], hasMoreBefore }` |
+| `agent.entry_read` | `agentId`, `entryId`, `offset`, `length` (`<= 512 KiB`) | `{ entryId, offset, byteLength, data, encoding?, eof }` |
+| `agent.detach` | `agentId` | `{}` |
+| `agent.command` | `agentId`, `command: AgentCommand` | `{ response: { command, data? } }` |
+| `agent.respond` | `agentId`, `requestId`, `response: AgentUIResponse` | `{ agent: AgentInfo }` |
+| `agent.archive` | `agentId`, `archived: boolean`, `pinned?: boolean` | `{ agent: AgentInfo }` |
+| `agent.resume` | `sessionId` | `{ agent: AgentInfo }` |
+| `agent.delete` (`admin`) | `sessionId` | `{ sessionId, deleted: boolean, deletedFiles?: number }` |
+| `agent.stop` | `agentId`, `signal?: "SIGTERM" \| "SIGKILL"` | `{}` |
+
+- **`AgentCommand` (10 commands):** `prompt` (`message`, `images?`, `streamingBehavior?`), `steer`, `follow_up`, `abort`, `set_model` (`provider`, `modelId`), `set_thinking_level` (`off|minimal|low|medium|high|xhigh|max`), `compact` (`customInstructions?`), `new_session` (`parentSession?`), `fork` (`entryId`), and `navigate_tree` (`targetId`, `summarize?`, `customInstructions?`, `replaceInstructions?`, `label?`).
+- **Oversized entries (`> 256 KiB`):** `agent.attach` and `agent.entries` return `{ id, type, parentId, oversized: true, byteLength, preview }` stubs for any entry exceeding `256 KiB`; clients stream the full payload in `<= 512 KiB` chunks via `agent.entry_read` (fitting safely inside `crypto.ts`'s `1 MiB` record cap).
+- **Crash isolation (`host_exit`):** On unexpected worker exit (`SIGKILL`/OOM/fatal error), the daemon emits `agent.event { agentId, event: { type: "host_exit", agentId, code, signal, lostRun } }`, invalidates all `pendingRequests`, sets `runState: "interrupted"`, and **never auto-replays tool side effects**; on the next user prompt/Continue, reopening the `.jsonl` appends a synthetic interrupted `toolResult` for any unmatched trailing `toolCall`.
+- **Header-verified `agent.resume` & owner-first `agent.delete`:** `agent.resume({ sessionId })` resolves `sessionId` strictly from the node's local index (never client-supplied paths) and verifies the `.jsonl` exists with header `id === sessionId` (returning `origin_unavailable` if missing). `agent.archive({ archived: true })` unloads the worker and suppresses Relay room wakeups unless `pinned: true`. `agent.delete` (`admin`-only) runs after owner `DELETE /api/v1/sessions/:id` on the hub (and drains `pending_node_deletes` on reconnect), killing lineage workers/services, purging `$PIKA_NODE_HOME/pika/` cursors, and recursively unlinking root + child `.jsonl` files.
+- **Events:** `agent.created`, `agent.status`, `agent.removed`, and `agent.event` (`message_update`, `bash_execution_update`, `host_exit`, `subagents_telemetry`, `herder_run`, `processes_state`, `extension_ui_request` for `select`/`confirm`/`input`/`editor`/`diff_review`/`findings_picker`/`herder_review`).
+
+### Models & Providers (`models.*`, `admin`-only, RFC-004)
+
+Bridges cancelable `ModelRuntime.login(providerId, authType, AuthInteraction)` into `0600` `$PIKA_NODE_HOME/agent/auth.json` (synchronized across `agent-host` workers via `proper-lockfile`):
+
+| Request | Params | Result |
+| --- | --- | --- |
+| `models.status` | — | `{ providers: ModelProviderStatus[] }` |
+| `models.login_start` | `providerId`, `authType: "api_key" \| "oauth"` | `{ loginId, providerId, authType }` |
+| `models.login_respond` | `loginId`, `promptId`, `value?`, `cancelled?: true` | `{}` |
+| `models.login_cancel` | `loginId` | `{}` |
+| `models.logout` | `providerId` | `{}` |
+| `models.sync_magpie` | `providerId?`, `apiKey`, `baseUrl?`, `env?` | `{ providerId, synced: boolean }` |
+
+- **Events:** `models.login_event` (`info`, `auth_url`, `device_code`, `progress`, `complete`, `error`, `cancelled`), `models.login_prompt` (`text`, `secret`, `select`, `manual_code`, with `60 s` prompt timeout), and `models.login_prompt_cancel`.
+- **Secret direction:** `models.sync_magpie` accepts only freshly entered credentials from the initiating `admin` client; the daemon never reads stored secrets back out of `auth.json`.
+
+### Node operations (`clients.*`, `node.upgrade`, `node.diagnostics`)
+
+| Request | Params | Result |
+| --- | --- | --- |
+| `clients.list` | — | `{ clients: ClientKey[], pending: PendingClient[] }` |
+| `clients.allow` (`admin`) | `fingerprint`, `role?: "admin" \| "member"`, `label?` | `{ client: ClientKey }` |
+| `clients.remove` (`admin`) | `fingerprint` | `{ removed?: boolean }` |
+| `node.upgrade` (`admin`) | `version?`, `force?: boolean`, `drainTimeoutSec?` (default `300`) | `{ status: "upgrading" \| "up_to_date" \| "drained" \| "aborted", currentVersion, targetVersion?, buildNumber?, activeRuns?, message? }` |
+| `node.diagnostics` | `includeLogs?: boolean` (`admin`-only when `true`) | `NodeDiagnosticsResult` |
+
+- **Bounded monotonic `node.upgrade`:** fetches release manifests strictly from an independent release origin (default GitHub Releases `DEFAULT_RELEASE_URL`; **strictly rejects any origin matching `PIKA_URL`**), verifies an embedded Ed25519 publisher signature + artifact SHA-256 + **strictly increasing `buildNumber`** (downgrade protection), drains active runs up to `drainTimeoutSec` (default `300 s`, aborting cleanly unless `force: true`), and atomically flips the runtime symlink.
+- **Scrubbed `node.diagnostics` (RFC-006):** returns OS/arch, Node/daemon versions, uptime, daemon RSS, `$PIKA_NODE_HOME` + checkout `statfs` `disks[]` (`lowSpace: true` below `10%` free), per-session `workers[]` (`rootSessionId`, `pid`, `rssBytes`, `heapUsedBytes`, `runState`, `uptimeMs`), `activeProcessesCount`, `rttMs`, `iceCandidateType`, `rtcP2pBytes`, `rtcTurnBytes`, `rawSdkDeltas`, and `coalescedWsFrames`. When `includeLogs: true` (`role === "admin"` required; `"member"` receives `forbidden`), includes `daemon.log` + worker `stderr` redacted of secrets (`pkn_`, `pko_`, `pkt_`, `Bearer`, API keys) and capped at **`<= 64 KiB` / `<= 100` lines**.
+
+### Zero-display CDP `BrowserTab` (`browser.*` & `Human Browser Lease`, RFC-005)
+
+Attaches strictly to the `127.0.0.1` loopback CDP target (`pi-<sessionId>`) of an `agentId` registered in `$PIKA_NODE_HOME/agents.json` (unowned sessions are rejected):
+
+- **Requests:** `browser.attach({ agentId, maxWidth?, maxHeight?, quality? })`, `browser.detach({ agentId })`, `browser.control({ agentId, mode: "view_only" | "interactive", pauseRun?: boolean })`.
+- **Notices:** `browser.ack({ agentId, frameSeq })`, `browser.input({ agentId, event: BrowserInputEvent })` (only when caller holds the active `Human Browser Lease`).
+- **Events:** `browser.frame` (`<= 256 KiB` JPEG/PNG/WebP, `<= 12 fps` over Plane 1 `NodeSocket` or opportunistic `pika-browser/1` DataChannel; each viewer gets a `2`-frame credit window and `1,500 ms` ack timeout so one stalled viewer never blocks others; `Page.stopScreencast` runs when the last viewer detaches) and `browser.lease_state`.
+- **Full-surface `Human Browser Lease`:** Opens `view_only` by default. `browser.control({ mode: "interactive" })` writes `$PIKA_NODE_HOME/run/leases/browser-<sessionId>.json` (`5 min` idle expiry), broadcasts over IPC to live and newly spawned workers (`Symbol.for("pi-pika.browser-human-lease")`), drains any in-flight `agent_browser` call up to `3 s`, and pauses **every** `agent_browser` observation and mutation (`screenshot`, `snapshot`, `get`, `eval`, `click`, `fill`, `type`, `open`) until handed back so passwords and 2FA codes never enter transcripts.
+
+### WebRTC Plane 2 (`rtc.*`, `pika-term/1`, `DesktopTab`, & `Human Input Lease`, RFC-005)
+
+`RTCPeerConnection` opens on demand as a parallel secondary transport (`DTLS-SRTP` + `SCTP` DataChannels + H.264 `MediaStreamTrack`), leaving Plane 1 (`crypto.ts`) as the authoritative control/signaling channel:
+
+- **Requests:** `rtc.open({ iceServers?, targets: RtcTarget[], desktopMode? })` → `{ rtcId, generation, permittedTargets, desktopCapability? }`; `rtc.close({ rtcId, reason? })`; `rtc.control({ rtcId, mode, pauseRun?, displayId? })`; `rtc.clipboard({ rtcId, text })` (`admin` + active `Human Input Lease` only).
+- **Notices & Events:** `rtc.offer`, `rtc.answer` (`{ rtcId, sdp, dtlsSha256 }`), `rtc.ice` (`{ rtcId, candidate, sdpMid?, sdpMLineIndex? }`), `rtc.close`, `rtc.state` (`opening|connecting|connected|suspended|closed|failed`, `transport: "p2p"|"relay"|"unknown"`, `p2pBytes`, `turnBytes`).
+- **`0 s` revocation fence:** Every `rtcId` is bound to `(parentChannelId, clientFingerprint, generation, permittedTargets)` and `lastHubPongAt` (`maxAuthAge = 60 s`). On `clients.remove`, hub `4401`, `now - lastHubPongAt > 60 s`, or Plane 1 channel disconnect, `pika-node` **immediately (`0 s`)** drops `desktop-input/1` & `BrowserTab` input, pauses outbound media and `pika-term/1`, releases active leases, and synthesizes `keyup`/`mouseup` for all held keys/buttons (resuming on transient drop within `<= 30 s` only after same-fingerprint Plane 1 re-auth).
+- **Single-fingerprint DTLS pinning:** Both endpoints run `verifySdpSingleFingerprint(sdp, dtlsSha256)` requiring `>= 1` `a=fingerprint:` attribute and ensuring **every** session- and media-level `a=fingerprint:` attribute uses `sha-256` matching `dtlsSha256` carried inside Plane 1 `crypto.ts`.
+- **`pika-term/1` (`ShellTab` failover):** Ordered reliable DataChannel reusing `term.attach` (`<= 1,000` rows / `<= 512 KiB` bounded snapshot) with monotonic `writerEpoch` and `(writerEpoch, inSeq)` / `term.input_ack` at-most-once input deduplication across Plane 2 ↔ Plane 1 failover.
+- **Opt-in `DesktopTab` & `Human Input Lease`:** Governed by `config.json` `desktop: "off" | "view" | "control"` (default `"off"`; configured via `pika-node config set desktop <off|view|control>` or local desktop Settings). Spawns pure-Rust `str0m` `crates/pika-rtc-helper` on demand (`0 MB` idle; codesigned macOS `.app` preserving TCC grants across symlink upgrades). `rtc.control({ mode: "interactive" })` requires `desktop === "control"` and `role === "admin"`, acquires `$PIKA_NODE_HOME/run/leases/desktop.json` (`3 s` in-flight drain, `5 min` idle expiry), pauses **all** `agent_desktop` observation and mutation (`screenshot`, `snapshot`, and both `headed: true` and `headed: false` input calls), and synthesizes `keyup`/`mouseup` on any stall (`> 2 s`), lease release, or teardown.
+
 ## 5. Bridge ↔ daemon (unix socket)
 
 The daemon listens on `~/.pika-node/run/daemon.sock` (directory mode 0700). It spawns each terminal with `PIKA_NODE_SOCKET` (that path) and `PIKA_NODE_PANE_ID` (the terminal's `terminalId`) in the environment. The bridge is active only when both are set. Each line is one JSON object (NDJSON), ≤ 1 MiB; a longer line closes the socket.
@@ -364,7 +477,7 @@ The socket admits only the owning user (the directory's mode). Any process of th
 
 ## 7. Versioning and errors
 
-- **Versions:** the routing protocol is versioned by its paths (`/api/node/v1/`, `/api/v1/node/`). The end-to-end and inner protocol version is `PROTOCOL_VERSION = 1`: `hs1.v`, `welcome.protocolVersion`, and the bridge `hello`. `hello.protocolVersions` lists what the daemon speaks. A client that needs a newer version shows "update pika-node". New fields and frame types may be added within a version; anything incompatible bumps it.
+- **Versions:** the outer routing WebSockets live at `/api/node/v1/connect`, `/api/v1/node/connect`, and `/api/relay/v2/connect` and support `?v=2` (`transportVersion: 2`, client-initiated literal `{"type":"ping"}`). The end-to-end and inner protocol version remains **`PROTOCOL_VERSION = 1`** (`hs1.v`, `welcome.protocolVersion`, and the bridge `hello`). `hello.protocolVersions` lists what the daemon speaks. A client that needs a newer version shows "update pika-node". New fields and frame types may be added within a version; anything incompatible bumps it.
 - **Health:** `GET {base}/api/health` lists `"nodes"` in `features` when nodes are on.
 
 **Socket close codes:**
@@ -382,13 +495,18 @@ The socket admits only the owning user (the directory's mode). Any process of th
 
 **Channel close codes** (`close.code`, `hs_error.code`): `closed` (normal), `node_offline`, `client_gone`, `unknown_node`, `too_many_channels`, `handshake_timeout`, `handshake_failed`, `unsupported_version`, `client_not_allowed`, `client_removed`, `node_key_changed` (client side), `replay`, `out_of_order`, `decrypt_failed`, `rekey_required`, `too_large`, `protocol_error`.
 
-**Inner error codes:** `invalid` (bad params), `unsupported` (unknown request type), `not_found`, `exists`, `conflict`, `too_large`, `permission_denied`, `is_a_directory`, `not_a_directory`, `outside_roots`, `exited` (the terminal has exited), `busy` (live terminals use the worktree), `limit` (too many terminals, watches, or uploads), `io` (any other OS error, with its `errno` name in `message`).
+**Inner error codes:** `invalid` (bad params), `unsupported` (unknown request type), `not_found`, `exists`, `conflict`, `too_large`, `permission_denied`, `forbidden` (insufficient `role` or denied sensitive path), `is_a_directory`, `not_a_directory`, `outside_roots`, `exited` (the terminal has exited), `busy` (live terminals use the worktree), `busy_queued` (`MAX_HOST_WORKERS = 32` or low-RAM queue), `origin_unavailable` (`agent.resume` missing/mismatched local `.jsonl`), `limit` (too many terminals, watches, or uploads), `io` (any other OS error, with its `errno` name in `message`).
 
-## 8. Daemon process and files (spike)
+## 8. Daemon process, OS service supervision, and files
 
-- **Install:** `scripts/install.sh` in a checkout of `packages/pika-node/` refuses platforms other than Linux and macOS and Node below 22.19, runs `pnpm --filter @pika/node... install --frozen-lockfile` (node-pty builds from source where it has no prebuild; N-API, so it survives Node upgrades), runs a native preflight (node-pty spawns `/bin/sh -c 'exit 0'` in a PTY), and records the real path of `node` in `.node-path` last. `bin/pika-node` runs `src/cli.ts` with that path, so a nix profile switch or GC cannot retarget it, and fails with exit 127 when it is gone (rerun the install). Not yet: immutable `~/.pika-node/<version>/` installs with `.install-complete` and a `current` record swapped by `mv -f`, preflight before stopping the old daemon.
-- **Commands:** `start` (detached; waits until the socket answers), `stop` (SIGTERM: hangs up every PTY, then exits), `status` (exit 3 when not running), `run` (foreground), `attach` (§6; starts the daemon when none runs), `clients [list|add|remove]`, `identity` / `fingerprint`, `server <url>` (credential on stdin or `PIKA_NODE_CREDENTIAL`), and `server clear`.
-- **Lifetime:** the daemon never exits on its own, with or without terminals; only `stop` (or SIGTERM/SIGINT) ends it. It ignores SIGHUP and logs, rather than dies on, an uncaught exception, so one bad handler does not hang up every PTY.
-- **Files:** `$PIKA_NODE_HOME` (default `~/.pika-node/`, mode 0700) holds `config.json`, `identity.json`, `clients.json`, `pending.json`, `daemon.log`, `logs/<terminalId>.log` (each terminal's raw output, 8 MiB per generation, one previous generation `.1`; deleted when the terminal is removed or the daemon stops), `uploads/`, and `run/` (mode 0700): `daemon.sock`, `daemon.pid`, and `state.json` (pid, version, start time, node fingerprint, terminal counts, and the server link's state, for `status`).
+- **Install:** `scripts/install.sh` in `packages/pika-node/` requires Node ≥ 22.19, runs `pnpm --filter @pika/node... install --frozen-lockfile`, runs a native `node-pty` preflight, and records the real path of `node` in `.node-path`. `bin/pika-node` runs `src/cli.ts` with that path and fails with exit 127 if it is gone.
+- **OS service supervision (`pika-node service install [--dry-run]`):** Installs `pika-node` as an independent user-level background service so quitting `apps/desktop` (`⌘Q`) never kills active agent runs:
+  - **macOS:** `launchd` LaunchAgent (`~/Library/LaunchAgents/...plist`).
+  - **Linux:** `systemd --user` unit (`Restart=always`), checking `loginctl show-user $USER -p Linger` and surfacing `loginctl enable-linger` guidance in Workspace when `Linger=no`.
+  - **Windows:** Task Scheduler (`schtasks /SC ONLOGON`).
+  - **Container / headless fallback:** reports container foreground mode (`pika-node run`).
+- **Commands:** `start` (detached; waits until the socket answers), `stop` (SIGTERM: disposes workers and hangs up PTYs, then exits), `status` (exit 3 when not running), `run` (foreground), `attach` (§6; starts the daemon when none runs), `clients [list|add|remove]`, `identity` / `fingerprint`, `join <url>` (reads `pkt_<secret>.<adminSpkiSha256>` from prompt/stdin, never `argv`), `server <url>` (credential on stdin or `PIKA_NODE_CREDENTIAL`), `server clear`, `service install [--dry-run]`, `upgrade [--force]` (Ed25519 + monotonic `buildNumber` from independent release origin), and `config set desktop <off|view|control>`.
+- **Lifetime:** the daemon never exits on its own, with or without terminals or agents; only `stop` (or SIGTERM/SIGINT) ends it. It ignores SIGHUP and logs uncaught exceptions so one bad handler does not kill running sessions.
+- **Files:** `$PIKA_NODE_HOME` (default `~/.pika-node/`, mode `0700`) holds `config.json` (including `desktop: "off" | "view" | "control"`, `buildNumber`, `releaseUrl`), `identity.json` (`0600`), `clients.json` (`0600`, with `role: "admin" | "member"`), `pending.json`, `agents.json` (session catalog), `agent/auth.json` (`0600`, `proper-lockfile` guarded), `pika/` (per-stream upload cursors & spool), `daemon.log`, `logs/<terminalId>.log`, `uploads/`, and `run/` (mode `0700`): `daemon.sock`, `daemon.pid`, `state.json`, `relay-dedupe.json` (`0600`), and `leases/{desktop.json, browser-<sessionId>.json}`.
 - **Socket bind:** a socket file nobody answers on is stale and is replaced under `run/daemon.sock.lock`, so two daemons starting at once cannot both bind; a daemon that finds another one answering exits.
-- **Server link:** reconnects with exponential backoff from 1 s to 60 s (straight to 60 s after 4401 or 4410), and treats 45 s without a frame as dead.
+- **Server link:** connects with `?v=2` client-initiated `{"type":"ping"}`, reconnects with exponential backoff from 1 s to 60 s (straight to 60 s after 4401 or 4410), and treats 45 s without a frame as dead.

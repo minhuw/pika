@@ -1,12 +1,51 @@
-# pika relay v1 (shared contract)
+# pika relay v1 / v2 (shared contract)
 
-Relay lets a running pi session send text messages to any other running pi session on any machine logged into the same pika server, and shows every active session on a dashboard in the web UI. It is open by default and uses pika's existing device tokens; there is no separate key or login.
+Relay lets a running (or hibernated) pi session send text messages to any other pi session on any machine connected to the same pika server, and shows every active session on a dashboard in the web UI. It is open by default and uses pika's unified node credentials (`pkn_`) in v2 (with `/api/relay/v1/*` retained for backwards compatibility).
 
-- **Server:** `crates/pika-server/` (Rust), a `relay` module next to ingest. The server is the only route between sessions, including two sessions on the same machine.
-- **Extension:** `packages/agent-modules/pika/relay/`, part of the pika extension (TypeScript pi extension). It reads pika's credentials through the `globalThis` registry that `packages/agent-modules/pika/credentials.ts` publishes, so module copies loaded for other cwds share them.
+- **Server:** `crates/pika-backend/src/ws_hub.rs` (shared by `workers/pika-edge` and `crates/pika-server`). The server is the only route between sessions, including two sessions on the same machine.
+- **Node daemon (v2 primary):** `packages/pika-node/src/relay.ts` (`RelayV2Client`) owns **1** multiplexed `/api/relay/v2/connect` WebSocket per physical node (`Bearer pkn_`), multiplexing up to `512` catalog sessions (live or hibernated). Headless `agent-host` workers (`packages/agent-modules/pika/relay/`) open **`0` direct Relay sockets** and delegate `relay_*` tools over Node IPC.
+- **Standalone extension (v1 compatibility):** `packages/agent-modules/pika/relay/` reads credentials through `globalThis[Symbol.for("pi-extensions.pika.credentials")]`.
 - **Web:** `apps/web/`, an "Active sessions" dashboard.
 
-Deferred, not in v1: addressing subagent and Herder child sessions, a same-machine shortcut, attachments, a blocking ask tool.
+Deferred: addressing subagent and Herder child sessions directly, a same-machine shortcut, attachments, a blocking ask tool.
+
+## Multiplexed Node Relay v2: `GET {base}/api/relay/v2/connect` (RFC-004 & RFC-006)
+
+Relay v2 replaces per-session `/api/relay/v1/connect` sockets (`<= 64`/device) with **1 multiplexed WebSocket per physical node** so up to `512` catalog sessions can hibernate at `0 MB` RAM while still waking on 1:1 messages and room `@mentions`:
+
+- **Auth & transport:** `Authorization: Bearer <pkn_ credential>`, validated against `nodes.token_hash` before the upgrade (`401` otherwise). Defaults to outer transport `protocolVersion: 2`: the node sends literal `{"type":"ping"}` every `20 s`, matched by Cloudflare Durable Object `setWebSocketAutoResponse` with literal `{"type":"pong"}` (`0` idle DO wakes). Revoking the node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes both `NodeSocket` and `/api/relay/v2/connect` with `4401` within `2 s`.
+- **Ownership & v26 provenance:** ownership checks (`session.upsert`, `send`, room actions) accept sessions whose `sessions.device` equals the node's `id` **or** any id in `nodes.legacy_device_ids_json` (populated via `POST /api/v1/nodes/:id/adopt-device`), preventing `4403` after migrating v26 sessions.
+- **Frame cap:** `64 KiB` UTF-8 JSON text frames (`4400` on invalid JSON, binary frames, or frames `> 64 KiB`).
+
+### Node → server frames (v2)
+
+- **`hello`** (optional idempotent metadata refresh): `{ type: "hello", host? }` → server answers `welcome { type: "welcome", node, nodeName, serverVersion, limits, transportVersion: 2 }`.
+- **`session.upsert`** (`<= 64 KiB` batched frames, up to **`512` catalog sessions** per node):
+  `{ type: "session.upsert", sessions: [{ sessionId, name?, title?, cwd, project?, host?, model?, busy?, state?, runState?, piVersion?, archived?, pinned?, subscribeRoomWakeups?, rooms?: string[] }] }` (also accepts a single top-level session object).
+  - `pika-node` (`batchSessionUpserts`) splits up to `512` catalog sessions into JSON frames each strictly `<= 64 KiB` UTF-8 (`MAX_RELAY_UPSERT_BATCH_BYTES = 65_536`).
+  - Upserts `relay_online` (tagged `relay_version = "2"`) and `relay_remembered`, registers listed existing `rooms`, answers `session.upsert.ok { count, total }` (or `error { code: "catalog_limit_exceeded", maxSessions: 512 }`), and immediately pushes every un-ACKed, unexpired `relay_mailbox` item for the upserted sessions.
+- **`session.remove`**: `{ type: "session.remove", sessionIds?: string[], sessionId?: string }` → removes the sessions from `relay_online`, records offline ownership in `relay_remembered` for the TTL window, and answers `session.remove.ok { count }`.
+- **`send`**: `{ type: "send", fromSessionId, clientId, to? | room?, text, mentions?: string[], urgent?, replyTo?, hops }` → same validation, 1:1 / room `@mention` routing, `sent`, and `status` semantics as v1.
+- **`ack`**: `{ type: "ack", sessionId, messageId }` (alias `id`) → deletes `(messageId, sessionId)` from `relay_mailbox`, marks the `relay_events` row `delivered`, and sends `status: "delivered"` to the sender's current connection.
+- **`room.join` / `room.leave`**: `{ type: "room.join" | "room.leave", room, sessionId }` → joins or leaves an existing chatroom for a node-owned session.
+- **`ping`**: literal `{"type":"ping"}` every `20 s` (outer WS v2 keepalive).
+
+### Server → node frames (v2)
+
+- **`message`**: `{ type: "message", toSessionId, messageId, id, room?, mentions?, from: Sender, text, urgent, replyTo?, hops, sentAt }`.
+- **`session.upsert.ok`**, **`session.remove.ok`**, **`sent`**, **`status`**, **`room`**, **`welcome`**, **`pong`**, **`error`**.
+
+### Hibernation wakeup, persistent ACK-after-persist dedupe, & archive suppression (`pika-node`)
+
+- **1:1 & room `@mention` wakeup:** `pika-node` wakes hibernated sessions (spawning an `agent-host` worker within `MAX_HOST_WORKERS = 32`, or holding messages un-ACKed in `relay_mailbox` while all `32` slots are full) on **both** direct 1:1 `toSessionId` messages and `#chatroom` `@mentions`. Waking a session on project `cwd` immediately cancels any in-flight `dream` worker on that `cwd`.
+- **Persistent ACK-after-persist dedupe:** `pika-node` keeps a bounded persistent `(sessionId, messageId)` dedupe log (`$PIKA_NODE_HOME/run/relay-dedupe.json`, mode `0600`, up to `10,000` entries). On receipt of `message`:
+  1. If `(toSessionId, messageId)` is already in `relay-dedupe.json`, `pika-node` immediately sends `ack { sessionId: toSessionId, messageId }` without re-running a turn.
+  2. Otherwise `pika-node` wakes/delivers the message into the session, durably commits the receipt and updates `relay-dedupe.json` atomically, and sends `ack` **only after** durable receipt commit succeeds. If delivery or durable commit throws, no `ack` is sent so the server retains the message in `relay_mailbox` and retries without dropping or double-running turns across daemon restarts.
+- **`agent.archive` room-wakeup suppression:** Calling `agent.archive({ agentId, archived: true })` sets `subscribeRoomWakeups = false` on the session's `session.upsert` record (unless `pinned === true`), suppressing unsolicited room `@mention` wakeups for archived sessions. Unarchiving or pinning re-enables room wakeups.
+
+---
+
+## Legacy v1 Contract & Shared Semantics
 
 ## Terms
 
@@ -106,7 +145,7 @@ Message ids are server-generated and URL-safe, carrying 72 random bits plus a co
 - **Timers:** expiry and the 2 s ack wait are cancelled or ignored once a message is acknowledged; the number of pending timers never exceeds the number of queued messages plus sends in their 2 s ack wait.
 - **Stopping the server** (SIGTERM or Ctrl+C) closes every relay connection with 1001, waits up to 3 s for them to finish, and flushes pending persistence writes to SQLite. A closing connection reads the peer's answer to its close frame for up to 2 s, because a socket closed with that answer unread is reset and the peer never sees the close frame.
 - **Dead connections:** the server closes a connection after 45 s without any frame and marks the session offline. Unacknowledged messages stay queued for their remaining TTL.
-- **Revoking a token** closes every relay connection made with it with 4401 at once: from the Devices route, and when a pairing that continues a device revokes its old token. `pika token revoke` runs in another process, so the server also checks each connection's token every heartbeat and closes it within one heartbeat.
+- **Revoking a node** (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes every relay connection made with its `pkn_` credential (both `/api/relay/v2/connect` and any `/api/relay/v1/connect`) with `4401` within `2 s`.
 - `PIKA_RELAY=off` at startup disables everything. There is no runtime toggle in v1.
 
 ### Device HTTP route

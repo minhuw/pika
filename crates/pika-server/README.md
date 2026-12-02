@@ -4,7 +4,7 @@
 
 The embedded web UI lets you filter and search sessions, inspect transcripts and captured model requests, and follow turns, model calls, and tool calls on a zoomable timeline. Session views include per-tool rendering, inline subagents, and time to first token. The session list can show children as a tree; a separate agent tree shows the whole family with timing and costs. Herder run views show orchestrated work. A read API exposes the recorded data, and [Relay](#relay) connects running Pi sessions across your machines.
 
-pika is designed for one user in a homelab. It serves plain HTTP behind a reverse proxy that terminates TLS. Devices authenticate with per-device tokens, usually obtained by pairing with the web UI. Protect the owner UI with pika's password login and server-side sessions, or an authenticating reverse proxy. The default password mode refuses to start without a password; `PIKA_AUTH=none` disables viewer authentication for local development.
+pika is designed for a single owner (either self-hosted behind a reverse proxy terminating TLS, or deployed to Cloudflare via `workers/pika-edge`). In v2, every non-cookie credential is either an owner client token (`pko_`) or a unified physical node credential (`pkn_`), typically obtained by redeeming a cookie-minted Join Ticket (`pkt_`) with `pika-node join` or via `pika node create`. Protect the owner UI with pika's password login and server-side sessions, or an authenticating reverse proxy. The default password mode refuses to start without a password; `PIKA_AUTH=none` disables viewer authentication for local development.
 
 ## Documentation
 
@@ -28,7 +28,7 @@ Build the web UI first: release builds embed `apps/web/dist` at compile time. Wi
 ## CLI
 
 ```text
-pika [--data-dir DIR] <command>
+pika [--data-dir DIR] [--user UID] <command>
 
 pika serve [--bind ADDR] [--base-path PATH] [--auth password|proxy|none] [--password-file FILE]
            [--password PASSWORD] [--cookie-secure auto|always|never] [--trust-proxy] [--max-body SIZE]
@@ -36,15 +36,13 @@ pika serve [--bind ADDR] [--base-path PATH] [--auth password|proxy|none] [--pass
            [--nodes] [--nodes-insecure] [--public-url URL]
 pika password set
 pika password clear
-pika token create <name> [--no-read-access]
-pika token list
-pika token revoke <device>
-pika token rename <device> <name>
-pika token read-access <device> on|off
-pika node create <name>
+pika node create <name> [--no-read-access]
 pika node list
 pika node revoke <node>
 pika node rename <node> <name>
+pika node read-access <node> on|off
+pika node adopt-device <node> <legacy-device-id>
+pika migrate-v2 <source-v26-sqlite>
 pika reindex
 pika export <sessionId>
 pika delete session <sessionId> [--yes]
@@ -53,26 +51,24 @@ pika delete project <name> [--yes]
 
 | Command | What it does |
 | --- | --- |
-| `serve` | Serves ingest, pairing, the read API, and the web UI. Stops cleanly on Ctrl-C or SIGTERM. In `password` mode (the default) it exits with status 2 when no password is configured. |
-| `password set` | Stores a new UI password (at least 12 characters) as a salted PBKDF2-HMAC-SHA256 hash and signs every browser out. Reads it twice without echo from the terminal, or once from stdin. |
+| `serve` | Serves ingest, Relay, Workspace/node routing, the read API, telemetry, and the web UI. Stops cleanly on Ctrl-C or SIGTERM. In `password` mode (the default) it exits with status 2 when no password is configured. |
+| `password set` | Stores a new UI password (at least 12 characters) as an argon2id PHC hash and signs every browser out. Reads it twice without echo from the terminal, or once from stdin. |
 | `password clear` | Removes the stored password and signs every browser out. |
-| `token create <name>` | Creates a new device named `<name>` and prints its token once on stdout; stderr says `created device <id> (<name>)`. pi agents on the device may read your trajectories (see [Agent read access](#agent-read-access)); `--no-read-access` creates it without that. Only the token's SHA-256 is stored. A name is any text of 1–64 characters without control characters (quote it in the shell); names need not be unique. The device gets a new random id. Pairing (see [First run](#first-run)) is the easier way to add a machine. |
-| `token list` | Lists devices with a token, tab-separated: id, name, creation time, how the token was made (`cli` or `pairing`), last upload (`never`), the host it came from (`-`), and `read` when the device has agent read access (`-`), sorted by name. |
-| `token revoke <device>` | Revokes a device's token at once and prints `revoked <name> (<id>)`. Its uploaded data, name, and id stay. |
-| `token rename <device> <name>` | Renames a device, with or without a token, and prints `renamed <id> to <name>`. Its id, and everything recorded under it, stay. |
-| `token read-access <device> on\|off` | Turns agent read access on or off for a device (see [Agent read access](#agent-read-access)) and prints `read access on for <name> (<id>)` or `read access off for <name> (<id>)`. |
-| `node create <name>` | Creates a [node](#nodes) named `<name>` and prints its credential (`pkn_…`) once on stdout; stderr says `created node <id> (<name>)`. Only the credential's SHA-256 is stored. Names follow the device name rule. |
-| `node list` | Lists nodes, tab-separated: id, name, creation time, last seen (`never`), last host (`-`), and the first 32 hex characters of the node key's fingerprint in groups of 4 (`-` before its first connection), sorted by name. |
-| `node revoke <node>` | Deletes a node and its credential and prints `revoked <id>`. A running server closes the node's socket with 4401 within 2 seconds. |
+| `node create <name>` | Creates a [node](#nodes) named `<name>` and prints its unified `pkn_…` credential once on stdout; stderr says `created node <id> (<name>)`. Only the credential's SHA-256 is stored. A name is 1–64 characters without control characters; names need not be unique. Pass `--no-read-access` to ensure agent read access is disabled (`read_access` defaults to `off` for newly joined nodes; see [Agent read access](#agent-read-access)). |
+| `node list` | Lists nodes, tab-separated: id, name, creation time, last seen (`never`), last host (`-`), `read` when agent read access is enabled (`-`), and the first 32 hex characters of the node key's fingerprint in groups of 4 (`-` before its first connection), sorted by name. |
+| `node revoke <node>` | Deletes a node and its `pkn_` credential and prints `revoked <id>`. A running server closes both its `NodeSocket` and `/api/relay/v2/connect` socket with `4401` within 2 seconds, and blocks `/api/ingest/v1/*` and `/api/agent/v1/*` at once. |
 | `node rename <node> <name>` | Renames a node and prints `renamed <id> to <name>`. |
+| `node read-access <node> on\|off` | Turns agent read access (`/api/agent/v1/*`) on or off for a node and prints `read access on for <name> (<id>)` or `read access off for <name> (<id>)`. |
+| `node adopt-device <node> <legacy-device-id>` | Appends `<legacy-device-id>` to `nodes.legacy_device_ids_json` and rebinds matching migrated `sessions`, `streams`, `herder_runs`, `documents`, and `local:<project>@<legacy-device-id>` memory scopes to `<node.id>`. |
+| `migrate-v2 <source>` | Opens a legacy v26 SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY`) and migrates sessions, streams, memory scopes/notes, nodes, and legacy device provenance into the v2 store while the v1 server stays live. |
 | `reindex` | Rebuilds every derived table (sessions, entries, turns, model and tool calls, links, Herder runs, search index) from the stored verbatim lines. |
 | `export <sessionId>` | Writes a session's JSONL to stdout, byte-identical to the original file. |
 | `delete session <sessionId>` | Deletes a session and every session it started (subagents, Herder steps, tickets), for good; see [Deleting and hiding](#deleting-and-hiding). Says what it will delete and asks `Delete? [y/N]` on a terminal; `--yes` (`-y`) skips the question. Without a terminal and without `--yes` it refuses. Prints the counts afterwards. |
 | `delete project <name>` | Deletes every session of a project, the sessions they started, and the project's Herder runs, and unpublishes it, asking as `delete session` does. |
 
-`<device>` is a device id, or a name that exactly one device has; when several share it, the command fails and lists their ids, so use one of those. `revoke` considers only devices that have a token. `<node>` works the same way for nodes.
+`<node>` is a node id, or a name that exactly one node has; when several share it, the command fails and lists their ids, so use one of those.
 
-Every command opens the data directory and creates it if needed. Use the same `--data-dir` or `PIKA_DATA_DIR` as the server when running administrative commands. `password`, `token`, `node`, `reindex`, `export`, and `delete` can run while the server is running; a new stored password, revoked tokens, and deletions apply at once.
+Every command opens the data directory and creates it if needed. Use the same `--data-dir` or `PIKA_DATA_DIR` as the server when running administrative commands. `password`, `node`, `migrate-v2`, `reindex`, `export`, and `delete` can run while the server is running; a new stored password, revoked credentials, and deletions apply at once.
 
 | Flag | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
@@ -91,6 +87,10 @@ Every command opens the data directory and creates it if needed. Use the same `-
 | `--nodes-insecure` | `PIKA_NODES_INSECURE` | off | With `--auth none`, allows the browser's node socket, which then needs no login. Without it, that socket answers 404 in `none` mode. |
 | `--public-url` | `PIKA_PUBLIC_URL` | none | The URL browsers open pika at, such as `https://pika.example.com/pika/`. The browser's node socket accepts its origin besides the origin the request itself names (`Host`, and HTTPS from a trusted proxy). |
 | `--prices` | `PIKA_PRICES` | `https://models.dev/api.json` | Where pika finds prices for Magpie calls that recorded no cost (see [Usage statistics](#usage-statistics-and-performance)): a models.dev-format catalog URL or file, fetched daily and kept in `prices.json` in the data directory. `off` counts recorded costs only; empty means the default. |
+| — | `PIKA_TURN_KEY_ID` / `PIKA_TURN_API_TOKEN` | none | Cloudflare Realtime TURN credentials for `POST /api/v1/rtc/ice-servers` (preferred when both are set). |
+| — | `PIKA_TURN_URLS` / `PIKA_TURN_SECRET` | none | Optional self-hosted `coturn` comma-separated TURN URLs and HMAC-SHA1 shared secret for `POST /api/v1/rtc/ice-servers` when Cloudflare TURN is unset. |
+| — | `PIKA_TAIL_INGEST_SECRET` | none | Shared secret authenticating `POST /__internal/tail-ingest` (`X-Pika-Tail-Secret`) from `workers/pika-tail`. |
+| — | `PIKA_TELEMETRY_NET_USD` | off | Set to `1` after reconciling one live Cloudflare billing cycle to enable Net USD cards in `GET /api/v1/telemetry`. |
 
 Flags win over environment variables. `PIKA_DEBUG=1` turns on debug logging. In `password` mode the password comes from `--password-file`, else `--password`, else `pika password set`; the server logs when a configured password overrides a stored one. Prefer `pika password set` or a password file over `--password` and `PIKA_PASSWORD`, which other users can see in the process list or the container's configuration.
 
@@ -99,13 +99,14 @@ Flags win over environment variables. `PIKA_DEBUG=1` turns on debug logging. In 
 Every route is under the base path:
 
 - `GET api/health` returns `{ "ok": true, "version", "basePath", "features", "revision" }`, without authentication. `features` lists `"relay"` when relay is on, `"agent"` always, and `"nodes"` when nodes are on; `revision` is the commit the server was built from, which the published images record and a plain `cargo build` leaves out (set `PIKA_REVISION` to record one).
-- `POST api/ingest/v1/batch` takes uploads from devices with `Authorization: Bearer <token>`.
-- `POST api/pair/v1/start` and `poll` let a device ask for a token, without authentication; you approve it in the UI. `POST api/pair/v1/bind` lets a device with a token register its device key.
-- `GET api/relay/v1/connect` (a WebSocket) and `GET api/relay/v1/sessions` are the relay's device routes, with `Authorization: Bearer <token>`.
-- `GET api/node/v1/connect` (a WebSocket) is the `pika-node` daemons' route, with `Authorization: Bearer <node credential>` (see [Nodes](#nodes)).
-- `api/agent/v1/*` is the read API for pi agents on devices with read access, with `Authorization: Bearer <token>` and credentials scrubbed (see [Agent read access](#agent-read-access)).
-- `api/v1/*` is the read API used by the UI (including the owner-only `extension-usage` aggregate of tool calls and extension commands), plus login, browser sessions (`auth/sessions`), devices, pairing approval, the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), and Workspace projects (`workspace/project-keys`, `workspace/projects`, plus legacy `deck/*` aliases).
-- `api/public/v1/*` provides anonymous read access to published projects only (see [Publishing projects](#publishing-projects)), plus anonymous usage aggregates that any site may query (see [Usage API for other sites](#usage-api-for-other-sites)).
+- `POST api/ingest/v1/batch` (`<= 8 MiB` raw body cap) and `PUT api/ingest/v1/stage-line` (`> 8 MiB` up to `32 MiB` single line) take uploads from nodes with `Authorization: Bearer <pkn_ credential>`.
+- `POST api/v1/nodes/join` redeems a short-lived `pkt_` join ticket with a P-256 possession signature (no prior bearer token required; returns `{ nodeId, name, token: "pkn_…", adminClient? }`). Legacy `/api/pair/v1/*` routes and `devices`/`tokens`/`pairings` tables are removed in v2.
+- `GET api/relay/v2/connect` (node-multiplexed WebSocket, 1 per node, `Authorization: Bearer <pkn_>`) and `GET api/relay/v1/*` are the relay's node routes.
+- `GET api/node/v1/connect` (WebSocket, supporting `?v=2` client-initiated ping) is the `pika-node` daemons' route, with `Authorization: Bearer <pkn_ credential>` (see [Nodes](#nodes)).
+- `api/agent/v1/*` is the read and memory API for pi agents on nodes with `read_access` enabled, with `Authorization: Bearer <pkn_ credential>` and credentials scrubbed (see [Agent read access](#agent-read-access)).
+- `api/v1/*` is the owner read and management API (`cookie` or `Bearer pko_`): sessions, search, statistics, `GET api/v1/telemetry?days=7|30|90`, `POST api/v1/rtc/ice-servers` (`30/h`), login/sessions (`auth/sessions`), node CRUD (`GET/POST/PATCH/DELETE api/v1/nodes`, `POST api/v1/nodes/:id/adopt-device`), cookie-only `POST api/v1/nodes/join-tickets` (`Bearer pko_` returns `403`), the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), and Workspace projects (`workspace/project-keys`, `workspace/projects`, plus legacy `deck/*` aliases). Owner `/api/v1/*` responses carry `X-Pika-Req-Id` and `Server-Timing`.
+- `POST /__internal/tail-ingest` ingests batched CPU-ms and fatal-outcome summaries from `workers/pika-tail` (`X-Pika-Tail-Secret`).
+- `api/public/v1/*` provides anonymous read access to published projects only (see [Publishing projects](#publishing-projects)), plus anonymous usage aggregates that any site may query (see [Usage API for other sites](#usage-api-for-other-sites)). `Server-Timing` is stripped on `/public/*`.
 - `docs` and `docs/*` serve the public documentation without a pika login.
 - Every other path serves the UI. The server injects `<meta name="pika-base">` into `index.html`, so one build works under any base path.
 
@@ -117,34 +118,34 @@ The protocol and the read API are specified in [`docs/specs/SPEC.md`](../../docs
 
    ```bash
    PIKA_DATA_DIR=/srv/pika pika password set     # asks twice, at least 12 characters
-   PIKA_DATA_DIR=/srv/pika pika serve
+   PIKA_DATA_DIR=/srv/pika pika serve --nodes --relay
    ```
 
    Instead of `password set`, you can point `PIKA_PASSWORD_FILE` at a file holding the password (a Docker secret, for example; see [Docker](#docker)). If your reverse proxy authenticates every request, start with `PIKA_AUTH=proxy` and no password (see [Reverse proxy](#reverse-proxy)). Without any of these, `pika serve` refuses to start and says so.
 
-2. Add each machine by pairing. In pi on that machine, run `/pika login`, enter the public URL including the base path, and choose **Pair with the pika web UI**. pi shows a code such as `K7PM-2QXD` and a link to the UI's Devices page (`<url>/devices?pair=<code>`); open it, log in, check the code, and approve. pi receives its token within a few seconds and uploads start right away. The code is valid for 10 minutes. `/pika logout` removes the token again.
+2. Add each machine as a node:
+   - **Recommended (Join Ticket):** log in to the owner UI (interactive browser cookie), open **Nodes / Workspace → Add Node**, mint a short-lived `pkt_<secret>.<adminSpkiSha256>` Join Ticket (`POST /api/v1/nodes/join-tickets`, valid 10 minutes), and run on the machine:
 
-   Logging in again from the same pi install continues the same device: pika recognizes it by its current token or by its device key (a random key the extension keeps in `<agentDir>/pika/device-key.json`; the server stores only its hash), and the approval card offers to continue it, which keeps its history together and makes its old token stop working. You can choose a new device instead, or continue any other device.
+     ```bash
+     pika-node join https://homelab.example/pika   # reads ticket from stdin, never argv
+     pika-node service install                     # installs launchd / systemd --user / schtasks service
+     ```
 
-   Alternatively, create a token on the server and paste it at the **Paste a token** prompt of `/pika login`, or write it into `~/.pi/agent/pika.json` by hand and start a new pi session. The token is printed once:
+   - **CLI bootstrap:** create a node credential directly on the server and paste the `pkn_…` secret into `pika-node server` on stdin:
 
-   ```bash
-   PIKA_DATA_DIR=/srv/pika pika token create "Ana's laptop"
-   ```
+     ```bash
+     PIKA_DATA_DIR=/srv/pika pika node create "Ana's laptop"
+     ```
 
-   ```json
-   { "url": "https://homelab.example/pika", "token": "pika_…" }
-   ```
+     Then on the node: `pika-node server https://homelab.example/pika` and `pika-node start`. To allow agents on that node to read historical trajectories and memory (`/api/agent/v1/*`), enable **Agents can read** in the UI or run `pika node read-access "Ana's laptop" on`.
 
-   `/pika` in pi shows whether uploads work. See the [extension README](../../packages/agent-modules/pika/README.md#configuration) for every field, `PIKA_URL`/`PIKA_TOKEN`/`PIKA_DISABLED`, and the exclude list.
+### Logins, sessions, and nodes
 
-### Logins, sessions, and devices
-
-- **Sessions:** logging in creates a server-side session that lasts 30 days. The browser holds only a random id in the `pika_session` cookie (HttpOnly, `SameSite=Lax`, scoped to the base path); the database keeps its SHA-256. The UI lists the browsers that are logged in, signs out one of them, or signs out everywhere. Logging out ends the session on the server, so a copied cookie stops working too. Changing the password, with `pika password set` or by starting with a different `PIKA_PASSWORD`/`PIKA_PASSWORD_FILE`, signs every browser out.
+- **Sessions & owner tokens:** logging in creates a server-side session lasting 30 days (`pika_session` cookie, HttpOnly, `SameSite=Lax`, scoped to the base path; only SHA-256 stored). Native clients (`apps/desktop`) obtain `pko_` owner tokens via Loopback + PKCE consent. Changing the password (`pika password set` or changing `PIKA_PASSWORD`/`PIKA_PASSWORD_FILE`) signs every browser out.
 - **`Secure` cookies:** with the default `--cookie-secure auto`, the cookie is `Secure` when a trusted proxy (`PIKA_TRUST_PROXY=1`) reports `X-Forwarded-Proto: https`. Set `PIKA_COOKIE_SECURE=always` if the proxy does not send that header; `never` is for plain-HTTP setups.
-- **Rate limits:** after 5 failed logins from one client address in 15 minutes, that address gets `429 Too Many Requests` with `Retry-After` until the oldest failure is 15 minutes old; a successful login clears its count. After 100 failed logins in an hour from all addresses together, every login is refused until the hour frees up. Pairing allows 5 starts per address in 10 minutes and 10 pending pairings at a time. An IPv6 client counts by its /64, since one client usually holds a whole /64. The counts live in memory and reset when the server restarts. Behind a reverse proxy, set `PIKA_TRUST_PROXY=1`, or every client shares the proxy's address and its limits.
-- **If logins are blocked:** because of the global limit, anyone who can reach the login page can block new logins for up to an hour by sending wrong passwords from many addresses. Browsers that are already logged in keep working, and devices keep uploading. To get back in, use a browser that is still logged in, or restart pika (`docker restart pika`, or stop and start `pika serve`), which clears every limit. Then block the offending addresses at the reverse proxy, or put an authenticating proxy in front with `PIKA_AUTH=proxy` if it keeps happening.
-- **Devices:** each device has an id, which never changes and keys everything it uploaded, and a name, a free label of up to 64 characters that you can change at any time; two devices may share a name. The UI's Devices page lists each device with its name and id, how its token was made, when it last uploaded, and from which host (updated at most once a minute), renames devices, and revokes tokens; ingest refuses a revoked token at once, and the device's relay connections close at once. A revoked device keeps its name and history, and a later pairing can continue it. The page's **Agents can read** switch, on for every device unless you turn it off, controls agent read access (see [Agent read access](#agent-read-access)). `pika token list`, `pika token rename`, and `pika token revoke` do the same from the command line; a running server notices a token revoked by `pika token revoke` within one relay heartbeat (20 s) and closes that device's relay connections then.
+- **Rate limits:** after 5 failed logins from one client address in 15 minutes, that address gets `429 Too Many Requests` with `Retry-After` until the oldest failure is 15 minutes old; a successful login clears its count. After 100 failed logins in an hour from all addresses together, every login is refused until the hour frees up. Join tickets allow at most 16 active unexpired tickets (10 min TTL each), and `POST /api/v1/rtc/ice-servers` is limited to 30 mints/hour. An IPv6 client counts by its /64. Behind a reverse proxy, set `PIKA_TRUST_PROXY=1`, or every client shares the proxy's address and its limits.
+- **If logins are blocked:** because of the global limit, anyone who can reach the login page can block new logins for up to an hour by sending wrong passwords from many addresses. Browsers that are already logged in keep working, and nodes keep uploading. To get back in, use a browser that is still logged in, or restart pika (`docker restart pika`, or stop and start `pika serve`), which clears every limit. Then block the offending addresses at the reverse proxy, or put an authenticating proxy in front with `PIKA_AUTH=proxy` if it keeps happening.
+- **Nodes:** each physical machine has one `nodes` row with an immutable UUID `id`, an editable `name` (up to 64 characters), a single SHA-256-hashed `pkn_` credential, `read_access` (default `0` / off until granted by the owner), `public_key` (P-256 SPKI), and `legacy_device_ids_json` (for adopted v1/v26 provenance). Deleting a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) atomically closes its `NodeSocket` and `/api/relay/v2/connect` socket with `4401` within 2 seconds and immediately blocks `/api/ingest/v1/*` and `/api/agent/v1/*`.
 
 ### Usage statistics and performance
 
@@ -234,33 +235,37 @@ The database stores a keyed digest, view totals, country and published project, 
 
 ### Relay
 
-Relay lets a running Pi session send a text message to any other running Pi session on any machine logged into this server, and the UI's **Active sessions** page lists every online session and lets you message one. The [pika extension](../../packages/agent-modules/pika/README.md), which includes relay and recall, connects each top-level Pi session over a WebSocket, using its existing device token; there is no separate key or login. The protocol is specified in [`docs/specs/RELAY.md`](../../docs/specs/RELAY.md).
+Relay lets a running Pi session send a text message to any other running Pi session on any machine connected to this server, and the UI's **Active sessions** page lists every online session and lets you message one. In v2, each `pika-node` daemon opens a single multiplexed `/api/relay/v2/connect` WebSocket using its unified `pkn_` credential (supporting up to `512` catalog sessions per node in `<= 64 KiB` `session.upsert` batches, waking hibernated sessions on both 1:1 messages and room `@mentions`, with persistent ACK-after-persist dedupe). The protocol is specified in [`docs/specs/RELAY.md`](../../docs/specs/RELAY.md).
 
-- **Open by default:** relay is on unless you start the server with `PIKA_RELAY=off`. Any device token may connect, so **a device token now also lets that device see and message every online session**, not only upload. Revoke a device to cut it off; its relay connections close at once.
-- **Messages:** up to 32 KiB of text each, queued until the target session accepts them or 5 minutes pass. Online presence lives in memory; chatrooms (members, representatives, and the last 200 messages per room), the last 500 relay events, and unexpired queued messages are persisted in SQLite across restarts and spared by `pika reindex`. Session transcripts, which pika already stores, are the permanent record. Messages carry an informational hop count, with no hop-based chain limit. Each sending session may send 60 messages a minute and each device 300 a minute across its sessions; the server keeps at most 100 queued messages per target and 10,000 in total.
-- **Turning it off:** set `PIKA_RELAY=off` in the environment and restart the server (`--relay` is a value-less flag and cannot take `off`). Health then omits `"relay"` from `features`, so extensions stay offline and the UI hides the page.
-- **Behind a proxy:** `/api/relay/` must stay open to devices and needs WebSocket upgrades (see [Reverse proxy](#reverse-proxy)).
+- **Open by default:** relay is on unless you start the server with `PIKA_RELAY=off`. Any node `pkn_` credential may connect, so **a node credential lets that node see and message every online session**. Revoke a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) to cut it off; both its `NodeSocket` and `/api/relay/v2/connect` socket close with `4401` within 2 seconds.
+- **Messages:** up to 32 KiB of text each, queued until the target session accepts them or 5 minutes pass. Online presence lives in memory; chatrooms (members, representatives, and the last 200 messages per room), the last 500 relay events, and unexpired queued messages are persisted in SQLite across restarts and spared by `pika reindex`. Session transcripts, which pika already stores, are the permanent record. Messages carry an informational hop count, with no hop-based chain limit. Each sending session may send 60 messages a minute and each node 300 a minute across its sessions; the server keeps at most 100 queued messages per target and 10,000 in total.
+- **Turning it off:** set `PIKA_RELAY=off` in the environment and restart the server (`--relay` is a value-less flag and cannot take `off`). Health then omits `"relay"` from `features`, so nodes stay offline from relay and the UI hides the page.
+- **Behind a proxy:** `/api/relay/` must stay open to nodes and needs WebSocket upgrades (see [Reverse proxy](#reverse-proxy)).
 
 `PIKA_RELAY_TTL_SECS` and `PIKA_RELAY_HEARTBEAT_SECS` shorten the message lifetime and the heartbeat. They exist for tests and the end-to-end script only; do not set them in production.
 
 ### Agent read access
 
-pi agents can search and read your past trajectories, from every machine and project, to recall how something was done before, earlier decisions, and past errors and their fixes. They use the token pika's extension already has, so every device can read by default, with no extra step. You can turn it off per device: turn off **Agents can read** for the device on the Devices page, or run `pika token read-access <device> off` (`pika token create <name> --no-read-access` creates a device without it). Revoking a device's token stops its agents, as the token is gone, but leaves the switch as it was; a pairing that continues a device keeps it.
+pi agents can search and read your past trajectories, from every machine and project, to recall how something was done before, earlier decisions, and past errors and their fixes. They authenticate with the node's unified `pkn_` credential (injected over IPC by `pika-node` into headless `agent-host` workers). For least privilege, newly joined nodes start with `read_access` **off** (`0`) until granted by the owner on the Nodes/Devices page (`PATCH /api/v1/nodes/:id` `{ "readAccess": true }`) or via `pika node read-access <node> on`.
 
-Agents read under `api/agent/v1/`: the session list, sessions, their trees, turns, entries, and traces, and search, as the UI reads them under `api/v1/`, unpublished and hidden trajectories included. Every text is scrubbed of credentials as on the public pages (see [Redaction](#redaction)), and images come without their bytes. A device whose read access is off gets 403 `{ "error": "read_access_denied" }`; a missing or revoked token gets 401. These routes always take device tokens, whatever `PIKA_AUTH` says, so an authenticating proxy must leave `/api/agent/` open (see [Reverse proxy](#reverse-proxy)). The switch is stored in schema version 13, which the server adds when it first opens the database, on for every existing device and without a reindex; older binaries cannot open the database afterwards. The API is specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md#agent-read-api).
+Agents read under `api/agent/v1/`: the session list, sessions, their trees, turns, entries, and traces, search, Herder runs, and memory, unpublished and hidden trajectories included. Every text is scrubbed of credentials as on the public pages (see [Redaction](#redaction)), and images come without their bytes. A node whose read access is off gets 403 `{ "error": "read_access_denied" }`; a missing or revoked `pkn_` credential gets 401. These routes always take `pkn_` credentials, whatever `PIKA_AUTH` says, so an authenticating proxy must leave `/api/agent/` open (see [Reverse proxy](#reverse-proxy)). The API is specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md#agent-read-api).
 
 ### Nodes
 
-Nodes let you use terminals, files, and pi pane status on your machines from the UI's **Workspace** (`/workspace`; legacy `/deck` redirects), which fills the browser window like a desktop app. Each machine runs a `pika-node` daemon (see [`packages/pika-node`](../../packages/pika-node/)), which owns the terminals; pika only authenticates the daemons and your browser, tracks which nodes are online, and forwards traffic between them. The browser and the daemon encrypt it end to end, so pika cannot read or type into a terminal. The protocol, and what a compromised server could still do, are in [`docs/specs/NODE.md`](../../docs/specs/NODE.md).
+Nodes let you run headless `AgentSession` SDK workers, inspect `BrowserTab` / `DesktopTab` streams, and use auxiliary `ShellTab` terminals and files on your machines from the UI's **Workspace** (`/workspace`; legacy `/deck` redirects), which fills the browser window like a desktop app. Each machine runs an OS-supervised `pika-node` daemon (see [`packages/pika-node`](../../packages/pika-node/)), plus the on-demand pure-Rust `crates/pika-rtc-helper` `str0m` sidecar when WebRTC (`pika-term/1` or opt-in `DesktopTab`) is active. The server authenticates daemons and your browser/desktop client, tracks which nodes are online, and forwards E2E-encrypted channel frames. The protocol, privilege matrix (`role: "admin" | "member"`), and threat model are in [`docs/specs/NODE.md`](../../docs/specs/NODE.md).
 
 - **Off by default:** start the server with `PIKA_NODES=on`. Health then lists `"nodes"`, the band shows the Workspace tab, and every UI response carries a strict `Content-Security-Policy`.
-- **Credentials:** `pika node create <name>` prints a node credential (`pkn_…`) for the daemon. It is not a device token: node routes accept only node credentials, and ingest, relay, agent, and pairing routes refuse them. `pika node revoke` cuts a node off.
-- **The browser:** its node socket needs your login session and an `Origin` equal to pika's own. Behind a TLS proxy, run with `PIKA_TRUST_PROXY=1` or set `PIKA_PUBLIC_URL`, so that pika knows its HTTPS origin. Signing out closes the socket.
+- **Unified `pkn_` credentials:** `pika-node join <url>` (using a cookie-minted `pkt_` ticket from `POST /api/v1/nodes/join-tickets`) or `pika node create <name>` provisions one unified `pkn_…` credential per physical machine, used across `/api/node/v1/connect`, `/api/ingest/v1/*`, `/api/agent/v1/*` (when `read_access == 1`), and `/api/relay/v2/connect`. `pika node revoke` or `DELETE /api/v1/nodes/:id` cuts off all routes and closes both WebSockets with `4401` within 2 seconds.
+- **Migrating v1 provenance:** after running `pika migrate-v2 <legacy-v26-sqlite>`, bind historical `local:<project>@<legacyDeviceId>` memory scopes and session ownership onto a v2 node via `POST /api/v1/nodes/:id/adopt-device` or `pika node adopt-device <node> <legacy-device-id>`.
+- **The browser:** its node socket needs your login session (or `Bearer pko_` in Electron) and an `Origin` equal to pika's own. Behind a TLS proxy, run with `PIKA_TRUST_PROXY=1` or set `PIKA_PUBLIC_URL`, so that pika knows its HTTPS origin. Signing out closes the socket.
 - **Limits:** 32 online nodes, 64 open channels per node, 16 per browser tab, 30 channel opens a minute per tab, and 4 tabs per login session.
 - **Behind a proxy:** `/api/node/` must stay open to daemons and needs WebSocket upgrades, like `/api/relay/` (see [Reverse proxy](#reverse-proxy)). The browser's socket is under `api/v1/` and stays behind the proxy's login.
-- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`, with legacy `api/v1/deck/project-keys` alias): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names and collapsed states you set in Workspace are stored on the server (`api/v1/workspace/projects`, backed by the `deck_projects` SQLite table for v26 schema compatibility), so every browser shows them; `pika reindex` leaves them alone.
+- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`, with legacy `api/v1/deck/project-keys` alias): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names and collapsed states you set in Workspace are stored on the server (`api/v1/workspace/projects`, backed by the `deck_projects` SQLite table for schema compatibility), so every browser shows them; `pika reindex` leaves them alone.
 
-Nodes are stored in schema version 21 and Workspace projects in version 22, which the server adds when it first opens the database, without a reindex; older binaries cannot open the database afterwards.
+### Upgrading from v1 (`pika-v1` / schema v26)
+
+- **Two-token v2 auth & `pika migrate-v2`:** v2 replaces legacy `devices`/`tokens`/`pairings` tables, `pika_` tokens, and `/api/pair/v1/*` with unified `nodes` (`pkn_`) and `owner_tokens` (`pko_`). Run `pika migrate-v2 /path/to/v26.db` (which opens the v26 SQLite file strictly read-only so a live v1 server stays uninterrupted), enroll each machine with `pika-node join`, and call `pika node adopt-device <node> <legacy-device-id>` (or `POST /api/v1/nodes/:id/adopt-device`) to rebind historical sessions and `local:<project>@<legacyDeviceId>` memory scopes.
+- **Telemetry & bounded memory:** v2 adds zero-timer `telemetry_hourly` and `telemetry_anomalies` tables, `GET /api/v1/telemetry?days=7|30|90`, `PUT /api/ingest/v1/stage-line` (`<= 32 MiB`) alongside `8 MiB` `/api/ingest/v1/batch`, `POST /api/v1/rtc/ice-servers`, and optional `workers/pika-tail` (`POST /__internal/tail-ingest`).
 
 ### Upgrading from 0.18
 
@@ -334,7 +339,7 @@ Nodes are stored in schema version 21 and Workspace projects in version 22, whic
 └── objects/             Content-addressed compressed segments, blobs, and search index files
 ```
 
-`users/<uid>.sqlite` holds the per-user catalog, active tail chunks, derived projections, auth state, device tokens, relay state, and memory notes. `objects/` holds compressed immutable segments, request blocks, oversized lines, and search index splits. Objects are immutable; deleting sessions or projects tombstones and garbage-collects unreferenced objects.
+`users/<uid>.sqlite` holds the per-user catalog, active tail chunks, derived projections, auth state, node credentials (`nodes`), owner tokens (`owner_tokens`), join tickets (`join_tickets`), telemetry rollups/anomalies, relay state, and memory notes. `objects/` holds compressed immutable segments, request blocks, oversized lines, and search index splits. Objects are immutable; deleting sessions or projects tombstones and garbage-collects unreferenced objects.
 
 ### Backup
 
@@ -399,7 +404,7 @@ docker run -d --name pika --restart unless-stopped \
   -e PIKA_TRUST_PROXY=1 \
   ghcr.io/minhuw/pika:latest
 
-docker exec pika pika token list
+docker exec pika pika node list
 ```
 
 Instead of `password set`, mount the password as a file, such as a Docker or Compose secret, and point `PIKA_PASSWORD_FILE` at it (`-v /srv/secrets/pika-password:/run/secrets/pika_password:ro -e PIKA_PASSWORD_FILE=/run/secrets/pika_password`; the file must be readable by uid 10001). [`deploy/compose.yaml`](../../deploy/compose.yaml) does this with a Compose secret. With `-e PIKA_AUTH=proxy` the proxy authenticates instead. Without a password or `PIKA_AUTH`, the container exits at once and `docker logs pika` says why.
@@ -422,7 +427,7 @@ Then use `pika` in place of `ghcr.io/minhuw/pika:latest` in the commands here.
 
 ### Configuration
 
-The image sets `PIKA_BIND=0.0.0.0:7171`, `PIKA_DATA_DIR=/data`, and `PIKA_BASE_PATH=/`, declares `/data` as a volume, and exposes 7171. Its entrypoint is `pika` and its default command is `serve`, so `docker run … ghcr.io/minhuw/pika:latest token list` runs any other command against the same volume. Pass `PIKA_AUTH`, `PIKA_PASSWORD_FILE`, `PIKA_TRUST_PROXY`, `PIKA_COOKIE_SECURE`, `PIKA_MAX_BODY`, `PIKA_RELAY`, `PIKA_NODES`, `PIKA_PUBLIC_URL`, `PIKA_PRICES`, `PIKA_VISITOR_ANALYTICS`, or `PIKA_BASE_PATH` with `-e`. The image keeps the default `PIKA_TRUST_PROXY` (off); turn it on when the published port is reachable only by your proxy, as with `-p 127.0.0.1:7171:7171`.
+The image sets `PIKA_BIND=0.0.0.0:7171`, `PIKA_DATA_DIR=/data`, and `PIKA_BASE_PATH=/`, declares `/data` as a volume, and exposes 7171. Its entrypoint is `pika` and its default command is `serve`, so `docker run … ghcr.io/minhuw/pika:latest node list` runs any other command against the same volume. Pass `PIKA_AUTH`, `PIKA_PASSWORD_FILE`, `PIKA_TRUST_PROXY`, `PIKA_COOKIE_SECURE`, `PIKA_MAX_BODY`, `PIKA_RELAY`, `PIKA_NODES`, `PIKA_PUBLIC_URL`, `PIKA_PRICES`, `PIKA_VISITOR_ANALYTICS`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TURN_URLS`, `PIKA_TURN_SECRET`, `PIKA_TAIL_INGEST_SECRET`, `PIKA_TELEMETRY_NET_USD`, or `PIKA_BASE_PATH` with `-e`. The image keeps the default `PIKA_TRUST_PROXY` (off); turn it on when the published port is reachable only by your proxy, as with `-p 127.0.0.1:7171:7171`.
 
 The `HEALTHCHECK` requests `http://127.0.0.1:<port from PIKA_BIND><PIKA_BASE_PATH>/api/health` with `curl` every 30 s, normalizing the base path as the server does (`pika`, `pika/`, and `/pika/` all mean `/pika`). It reads only the environment, so set the base path and bind address with `-e PIKA_BASE_PATH` and `-e PIKA_BIND`, not as `serve --base-path` or `--bind` arguments: with a flag the server moves but the health check does not, and the container stays unhealthy. `docker ps` shows the result, and you can check it by hand:
 
@@ -504,8 +509,8 @@ homelab.example {
 
 The proxy can handle viewer authentication with basic auth, forward auth through Authelia or Authentik, or restricted access through a VPN. Start pika with `PIKA_AUTH=proxy` and exempt these paths from the proxy's login, including your base path (for example `/pika/api/ingest/`):
 
-- `api/ingest/`, `api/relay/`, and `api/agent/`: devices authenticate with their own `Authorization: Bearer` tokens; `api/node/` likewise for node daemons.
-- `api/pair/`: a device requesting pairing has no login yet; approval remains in the owner UI.
+- `api/ingest/`, `api/relay/`, `api/agent/`, and `api/node/`: nodes authenticate with their unified `Authorization: Bearer pkn_…` credentials.
+- `api/v1/nodes/join`: a joining node redeems its short-lived `pkt_` ticket with a P-256 signature without a browser cookie (`api/v1/nodes/join-tickets` remains behind owner cookie authentication!).
 - `api/health`: monitoring needs no login.
 - `public`, `public/*`, `api/public/*`, `docs`, `docs/*`, and `assets/*`: the public gallery, documentation, and their assets.
 
@@ -548,6 +553,6 @@ bash scripts/perf.sh    # one year of generated data from five machines; latency
 
 Neither calls a live provider or downloads a browser; the UI checks use a locally installed Chrome.
 
-`e2e.sh` installs workspace dependencies via `pnpm`, builds the web UI, release binary, `pika-node`, and `apps/desktop`, checks that the binary refuses to start without a password (status 2), serves it under `/pika` with a password, and runs [`e2e/driver.ts`](../../e2e/driver.ts): a real pi runtime with Subagents, Herder, and pika, pika last, against a mock OpenAI-compatible provider. It checks that every entry of the main, subagent, and Herder step sessions reaches the read API within 5 s and exports byte for byte, that every stored request equals the body the provider received (or the pi context, for a provider without a payload), the links to the Agent call and the Herder step, delivery after a server outage and a pi restart with no duplicate requests, and then drives the UI in Chrome, including a 5,000-entry session, in the light and dark themes. Then a second machine with its own agent dir runs `/pika login` and chooses pairing while the browser opens `/devices?pair=<code>`, denies the first request and approves the second; the machine saves the token with mode 0600 and uploads as the paired device. Revoking that device on the Devices page makes ingest refuse its token and `/pika` report the 401; signing out and signing out everywhere retire the session cookies; and, last, because every client shares 127.0.0.1, five wrong passwords on the login page lead to its "Too many attempts" message. Only those deliberate 401 and 429 answers are allowed; any other console error, page error, or failed request fails the run. It prints the directory with the screenshots. `PIKA_CHROME` selects the browser binary, `PIKA_E2E_SKIP_BUILD=1` reuses earlier installs and builds, and `PIKA_E2E_KEEP=1` keeps the temporary workspace and server data.
+`e2e.sh` installs workspace dependencies via `pnpm`, builds the web UI, release binary, `pika-node`, and `apps/desktop`, checks that the binary refuses to start without a password (status 2), serves it under `/pika` with a password, and runs [`e2e/driver.ts`](../../e2e/driver.ts) and the `apps/desktop` Playwright E2E suite against a mock OpenAI-compatible provider. It verifies v2 node enrollment (`POST /api/v1/nodes/join-tickets` + `POST /api/v1/nodes/join`), trajectory ingest (including `PUT /api/ingest/v1/stage-line` and byte-identical export), captured request blocks, child-session links, Relay v2, `GET /api/v1/telemetry`, `POST /api/v1/rtc/ice-servers`, node revocation (`4401` on both `NodeSocket` and Relay v2), session sign-out, login rate-limiting (`429`), and Workspace/UI checks in light and dark themes. `PIKA_CHROME` selects the browser binary, `PIKA_E2E_SKIP_BUILD=1` reuses earlier installs and builds, and `PIKA_E2E_KEEP=1` keeps the temporary workspace and server data.
 
 The ingest protocol, request blocks, link entries, child-session hook, read API, and configuration are specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md).

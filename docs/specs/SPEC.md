@@ -1,17 +1,15 @@
-# pika spec v1 (shared contract for every task)
+# pika spec v2 (shared contract)
 
-pika stores every pi trajectory from several machines on one self-hosted service.
+pika stores every pi trajectory from several machines on one self-hosted or Cloudflare-hosted service (`workers/pika-edge` + `crates/pika-server`, sharing `crates/pika-core` and `crates/pika-backend`).
 
-- `packages/agent-modules/pika/` is a TypeScript pi extension that captures and uploads.
-- `crates/pika-server/` is a Rust binary `pika`: ingest, storage, read API, and the embedded web UI built from `apps/web/`.
-
-Single user, homelab, plain HTTP behind a reverse proxy.
+- `packages/agent-modules/pika/` is a headless TypeScript pi module that captures and uploads (supervised inside `packages/pika-node/` `agent-host` workers).
+- `crates/pika-server/` is the standalone native Rust binary `pika`; `workers/pika-edge/` is the Cloudflare Worker (`EdgeWorker` / `QueueWorker`) + Zero-Bulk-I/O Durable Object (`PikaDO`) deployment; `apps/web/` and `apps/desktop/` provide the Dashboard and Workspace UIs.
 
 ## Identity
-- **Device:** authenticated by a bearer token; the server maps token → device id and stores only the token's SHA-256 hash. A device gets its token by pairing (see "Pairing"), or from `pika token create <name>`, which creates a new device and prints its token once. `pika token list`, `revoke`, `rename`, and `read-access` manage them, as do the UI's Devices page and "Devices" routes.
-  - **Device id:** the identity, which never changes. Every `device` field and column (streams, requests, documents, sessions, Herder runs, relay) holds it. Devices from before 0.4 keep their old name as their id; new devices get a random UUID v4, lowercase and hyphenated. Every id matches `^[A-Za-z0-9._-]{1,64}$`, which ids in URLs and the CLI must match.
-  - **Device name:** a display label. Valid when, after trimming whitespace at both ends, it is 1–64 Unicode scalar values and contains no control characters (general category Cc, including U+0085) and no U+2028 or U+2029. Names need not be unique; the trimmed form is stored and returned. Responses carry it as `deviceName` next to `device`; a device without a `devices` row is named by its id.
-  - **Device key:** 32 random bytes as 64 lowercase hex characters, which the pi extension keeps per agent dir, so that a later pairing from the same install can continue its device. The server stores only `sha256(key)` (hex) and never logs or returns a key.
+- **Two-token v2 model (`pko_` + `pkn_`):** v2 removes legacy `devices`, `tokens`, and `pairings` tables, `pika_` device tokens, and `/api/pair/v1/*` routes. Every non-cookie credential is either an **owner client token (`pko_`)** or a **physical node credential (`pkn_`)** stored as SHA-256 in `nodes(id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host)` (`read_access` defaults to `0` until enabled by the owner).
+  - **Node / Device id:** the immutable identity (`nodes.id`, lowercase hyphenated UUID v4 for v2 nodes; migrated v26 sessions retain historical device ids until adopted via `POST /api/v1/nodes/:id/adopt-device`). Every `device` column (streams, requests, documents, sessions, Herder runs, relay) holds it. Every id matches `^[A-Za-z0-9._-]{1,64}$`.
+  - **Display name:** `nodes.name` (trimmed 1–64 Unicode scalar values, no Cc / U+2028 / U+2029 control characters; names need not be unique). Responses carry it as `deviceName` next to `device`; an unadopted legacy device id without a `nodes` row is named by its id.
+  - **Legacy provenance (`nodes.legacy_device_ids_json`):** populated via `POST /api/v1/nodes/:id/adopt-device` (or `pika node adopt-device <node> <legacy-device-id>`) after running read-only `pika migrate-v2 <source-v26-sqlite>`.
 - **Session:** the pi session header `id`. Its stream key is `session:<sessionId>`.
 - **Herder run:** stream key `herder:<runId>`. Its documents are keyed `herder:<runId>:goal.md` and `herder:<runId>:plan.md`.
 
@@ -75,10 +73,11 @@ Rules:
 - **Duplicates:** lines that fall entirely below the committed length are ignored when they are byte-identical. If they differ, the server answers 409 `{ "error": "conflict", "key", "length" }`.
 - **Gaps:** if `offset` is greater than the committed length, the server answers 409 `{ "error": "gap", "key", "length" }` and the client resends from `length`.
 - **Deleted streams:** the server keeps a tombstone for every stream key it deleted (see "Deleting and hiding"). Lines of a tombstoned stream are accepted and discarded, whatever their `offset`, and its `length` is `offset` plus the bytes of the lines sent, so the client moves on and never resends the stream; it never answers 409 for such a stream. Requests whose `sessionId` is a deleted session, and documents of a deleted Herder run (by `runId`, else by key), are accepted and discarded too, as are blobs only such requests reference, unless a stored request waits for them. A session stream whose recorded parent session or Herder run is tombstoned is deleted, with its family, in the same transaction once the batch is derived (see "Deleting and hiding"): the answer reports the `length` the stream reached, without a 409, `missingBlobs` leaves out blocks only its requests needed, and from then on its key is tombstoned.
-- **Atomicity:** each batch is applied in one SQLite transaction.
+- **Atomicity:** each batch is applied in one SQLite transaction (`/__internal/commit-batch` on `PikaDO`, capped at `<= 4 MiB` wire payload under `commit_batch: Semaphore(1)`).
 - **Errors and limits:**
-  - 401 for a missing or unknown token.
-  - 413 above the maximum body size (default 32 MiB). The client keeps batches under 8 MiB.
+  - `401` for a missing, unknown, or revoked `pkn_` credential.
+  - **`POST {base}/api/ingest/v1/batch` raw body cap (`8 MiB`):** `MAX_BATCH_RAW_BYTES = 8 MiB` (both uncompressed and after byte-by-byte streaming gzip decompression; gzip bombs stop at `8 MiB + 1 B` with `413`). If extracted `CommitPlan` metadata exceeds `PikaDO`'s `4 MiB` commit RPC cap, `EdgeWorker` returns `413` so the uploader halves its batch size automatically.
+  - **`PUT {base}/api/ingest/v1/stage-line` (`> 8 MiB` up to `32 MiB`, RFC-007):** accepts a single oversized JSONL line (`Bearer pkn_`, optional `Content-Encoding: gzip` decoded with byte-by-byte `MAX_STAGE_LINE_RAW_BYTES = 32 MiB` enforcement), registers an `object_intents` row, and streams chunks (`<= 256 KiB`) through a pooled `5 MiB` `BufferedObjectWriter` straight into `u/<uid>/staging/<ulid>`, returning `200 { "stagedKey": "u/<uid>/staging/<ulid>", "rawBytes": <n>, "sha256": "<hex>" }` (or `413 payload_too_large` / `400 invalid_gzip` / `503` on `IsolateMemoryPool` pressure). The subsequent `POST /api/ingest/v1/batch` references the staged line via `stagedLines`.
 - **Idempotency:** resending a request id (with any `timing`) or a blob is a no-op. Documents are upserted by key; the newest `sha256` wins.
 
 ## Request blocks (client splits, server reconstructs)
@@ -279,10 +278,10 @@ Publication is opt-in and uses the existing `sessions.project` name (the reposit
 
 ## Agent read API
 
-pi agents search and read the owner's trajectories, to recall how something was done before, with the device token their pika extension already holds. Reading is a per-device switch, on by default, that the owner can turn off for a device (see "Devices").
+pi agents search and read the owner's trajectories, to recall how something was done before, with their node's unified `pkn_` credential (injected over IPC into `agent-host` workers by `pika-node`). Reading is gated by `nodes.read_access`, which **defaults to `0` (off)** for newly joined nodes until explicitly enabled by the owner (`PATCH /api/v1/nodes/:id` `{ "readAccess": true }` or `pika node read-access <node> on`).
 
-- **Routes:** under `{base}/api/agent/v1/`, only `GET facets`, `sessions`, `sessions/:id`, `sessions/:id/tree`, `sessions/:id/turns`, `sessions/:id/entries`, `sessions/:id/trace`, `search`, `herder/runs`, and `herder/runs/:id`, and the memory routes `GET memory`, `GET memory/search`, `POST memory/notes`, `POST memory/notes/:id/forget`, `POST memory/used`, `POST memory/dream/lease`, `POST memory/dream/:id/renew`, `POST memory/dream/:id/commit`, and `POST memory/dream/:id/release` (see "Memory"). Parameters, shapes, limits, and cursors are those of their `/api/v1/` counterparts, including `search`'s `group` and `exclude` and `herder/runs`' `repo`. Any other path under the namespace is 404 `{ error: "not_found" }`, before authentication and never the UI; there are no raw lines, images, updates, exports, request payloads, statistics, or management routes.
-- **Authentication:** every route needs `Authorization: Bearer <device token>`, in every `--auth` mode, as ingest and relay do; a session cookie or proxy login counts for nothing here. A missing, unknown, or revoked token is 401 `{ error: "unauthorized" }`; the token of a device whose read access is off is 403 `{ error: "read_access_denied" }`. Read access is read on every request, so turning it on or off, or revoking the token, applies to the next one, also from `pika token` in another process.
+- **Routes:** under `{base}/api/agent/v1/`, only `GET facets`, `sessions`, `sessions/:id`, `sessions/:id/tree`, `sessions/:id/turns`, `sessions/:id/entries`, `sessions/:id/trace`, `search`, `herder/runs`, and `herder/runs/:id`, and the memory routes `GET memory`, `GET memory/search`, `POST memory/notes`, `POST memory/notes/:id/forget`, `POST memory/used`, `POST memory/dream/lease`, `POST memory/dream/:id/renew`, `POST memory/dream/:id/commit`, and `POST memory/dream/:id/release` (see "Memory"). Parameters, shapes, limits, and cursors are those of their `/api/v1/` counterparts, including `search`'s `group` and `exclude` and `herder/runs`' `repo`. Any other path under the namespace is 404 `{ error: "not_found" }`, before authentication and never the UI; there are no raw lines, images, updates, exports, request payloads, statistics, telemetry, or management routes.
+- **Authentication:** every route needs `Authorization: Bearer <pkn_ credential>`, in every `--auth` mode, as ingest and relay do; a session cookie, `pko_` owner token, or proxy login counts for nothing here. A missing, unknown, or revoked `pkn_` credential is `401 { error: "unauthorized" }`; a node with `read_access == 0` gets `403 { error: "read_access_denied" }`. `read_access` is checked on every request, so toggling it or revoking the node applies immediately.
 - **Visibility:** the owner's: every recorded session, published or not, hidden or not, and every parent, child, and tree link. Session summaries keep the owner's fields (`link`, `herderRunId`, `hidden`, `hiddenBy`); `link` is scrubbed as below.
 - **Redaction:** session text is scrubbed exactly as in public responses (see "Redaction" under "Project publishing"): session titles, turns' user and final text and both Spokesman texts, entries, trace texts (LLM text and errors, tool summaries, child titles and descriptions), search titles and snippets, and session summaries' `link` (in `sessions`, `sessions/:id` and its `children`, and `sessions/:id/tree`), the whole session-link entry scrubbed as session content in the response's scope, so a secret-named field such as a spawner's `token` becomes `[REDACTED]`. Herder runs are scrubbed the same way, each response in one scope: run titles as text; a run's goal, plan, and its steps' `key`, `id`, `role`, `task`, `label`, and `phase` as text; every string of a journal event's `data` as text whatever its field is called, so a step's `key` is not taken for a secret-named field, except a step's structured `data` and a launch's `args`, which are session content. A run's summary fields other than its title, and a step's `status`, `attempts`, `sessionId`, `commit`, and times, are kept as they are. As in public responses, entries omit `requestId` and agent memory (see "Scrubbing" under "Memory"), each image block's `data` becomes `""`, and traces have no `ticket` and no memory call arguments; entries' image blocks have no `src`, as there is no image route. A trace's `requestId`, `sentAt`, `responseAt`, `firstTokenAt`, and `firstToken` are kept.
 - **Caching:** every response, errors and unknown paths included, has `Cache-Control: no-store`. Traces are gzipped as the owner's are (`Accept-Encoding`, `Vary`) but have no `ETag` and never answer 304. No route sends CORS headers.
@@ -358,11 +357,17 @@ The owner can delete sessions and projects for good, and hide sessions from the 
 - **CLI:** `pika delete session <id>` and `pika delete project <name>` delete as the routes do. Each prints what it will delete to stderr; on a terminal it asks `Delete? [y/N]` and goes on only for `y` or `yes`; `--yes` (`-y`) skips the question; without a terminal and without `--yes` it refuses and exits with status 1. Afterwards it prints `deleted <n> sessions and <n> Herder runs`. An unknown session or project exits with status 1 (`pika: no session "<id>"`, `pika: no project "<name>"`). It may run while `pika serve` uses the same data directory: the deletion is one write transaction, which waits for the server's.
 
 ## Authentication
-`--auth` / `PIKA_AUTH` selects who authenticates viewers of the UI and the read API: `password` (default), `proxy`, or `none`. Ingest (`{base}/api/ingest/`), the relay's device routes (`{base}/api/relay/`), and the agent read API (`{base}/api/agent/`) always use device tokens; the node daemon socket (`{base}/api/node/`, when `PIKA_NODES=on`; see `NODE.md`) always uses node credentials (`pkn_…`); pairing (`{base}/api/pair/`), `{base}/api/health`, and the public API (`{base}/api/public/`) are always open.
+`--auth` / `PIKA_AUTH` selects who authenticates viewers of the UI and the owner read/management API: `password` (default), `proxy`, or `none`.
 
-- **`password`:** the owner's UI data and every `/api/v1/*` route except `login` and `me` (including `{base}/api/v1/node/connect`) require a valid session cookie. **The server refuses to start when no password is configured:** it exits with status 2 and prints `pika: no password configured. Run 'pika password set', set PIKA_PASSWORD_FILE or PIKA_PASSWORD, or set PIKA_AUTH=proxy if your reverse proxy authenticates (PIKA_AUTH=none disables authentication).`
-- **`proxy`:** pika does no viewer authentication; the reverse proxy must authenticate every path (including `{base}/api/v1/node/`, with WebSocket upgrade headers when nodes are enabled) except `/api/ingest/`, `/api/pair/`, `/api/relay/`, `/api/agent/`, `/api/node/`, `/api/health`, and the public gallery, docs, API, and static assets listed in "Project publishing". The server logs one warning at startup.
-- **`none`:** no viewer authentication at all, for local development and benchmarks (device-token and node-credential routes still require their bearer tokens, and `{base}/api/v1/node/connect` still answers 404 `nodes_disabled` unless `PIKA_NODES_INSECURE=1`). The server logs one warning at startup.
+**Two-token v2 boundary (`pko_` + `pkn_` only):**
+- **Owner credentials:** interactive browser session cookie (`pika_session`, `HttpOnly; SameSite=Lax`) or native client owner token (`Authorization: Bearer pko_…`, minted via Loopback + PKCE consent in `owner_tokens`). Note that `POST /api/v1/nodes/join-tickets` strictly requires an **interactive owner cookie** (`Bearer pko_` returns `403` unconditionally).
+- **Node credentials (`pkn_…`):** authenticate `/api/node/v1/connect`, `/api/ingest/v1/*`, `/api/agent/v1/*` (`read_access == 1`, else `403`), and `/api/relay/v2/connect` (plus legacy `/api/relay/v1/*`). Node credentials are rejected (`401`/`403`) on all owner `/api/v1/*` routes (including `/api/v1/rtc/ice-servers`, `/api/v1/telemetry`, and `/api/v1/nodes/*`).
+- **Removed in v2:** legacy `devices`, `tokens`, and `pairings` tables, `pika_` tokens, and `/api/pair/v1/*` routes are omitted in v2.
+- **Unauthenticated endpoints:** `POST {base}/api/v1/nodes/join` (authenticated by short-lived `pkt_` ticket + P-256 possession signature), `{base}/api/health`, `{base}/api/public/v1/*`, and `{base}/docs/*`.
+
+- **`password`:** the owner's UI data and every `/api/v1/*` route except `login`, `me`, and `nodes/join` require a valid session cookie (or `Bearer pko_` where allowed). **The server refuses to start when no password is configured:** it exits with status 2 and prints `pika: no password configured. Run 'pika password set', set PIKA_PASSWORD_FILE or PIKA_PASSWORD, or set PIKA_AUTH=proxy if your reverse proxy authenticates (PIKA_AUTH=none disables authentication).`
+- **`proxy`:** pika does no viewer authentication; the reverse proxy must authenticate every path (including `{base}/api/v1/node/` with WebSocket upgrade headers and `{base}/api/v1/nodes/join-tickets`) except `/api/ingest/`, `/api/v1/nodes/join`, `/api/relay/`, `/api/agent/`, `/api/node/`, `/api/health`, and the public gallery, docs, API, and static assets listed in "Project publishing". The server logs one warning at startup.
+- **`none`:** no viewer authentication at all, for local development and benchmarks (`pkn_` routes still require their bearer credentials, and `{base}/api/v1/node/connect` still answers 404 `nodes_disabled` unless `PIKA_NODES_INSECURE=1`). The server logs one warning at startup.
 
 ### Passwords
 In `password` mode the first of these sources wins:
@@ -409,64 +414,81 @@ Kept in memory, so a restart resets it.
 - **Counting:** an attempt counts as failed before its password is checked, and a correct password takes it back. A request cancelled during the check still counts.
 - **Password checks:** at most 2 run at once. A login waits up to 5 s for one, then gets 429 `too_many_attempts` with `retryAfter: 1`. A check whose request was cancelled keeps its slot until argon2 finishes.
 
-## Devices
-- **`devices` table:** `id` (primary key), `name`, `key_hash` (unique, nullable), `created_at`, and `read_access` (`0` or `1`, default `1`). Every path that creates a device inserts its row in the same transaction as its token. Revoking a device deletes its token only; the row, with its name and key, stays.
-- **Read access:** whether pi agents on the device may use the agent read API (see "Agent read API"). A new device starts with it, from `pika token create` (unless `--no-read-access`) or a pairing; a pairing that continues a device keeps the device's value, although it replaces the token. Revoking the token (`DELETE devices/:id`, `pika token revoke`) leaves it unchanged: a device without a token cannot read, and a pairing that later continues the device keeps the owner's choice. The version 5 migration creates a row for every existing token (`id` and `name` = the token's name) and for every other distinct `streams.device` (`created_at` = its earliest stream), without a reindex.
-- **`tokens` table:** `name` (the device id; at most one token per device), `hash`, `created_at`, `created_via` (`cli` | `pairing`, default `cli`), `last_seen_at`, and `last_host`. Ingest updates the last two at most once a minute per device, from the batch's `client.host`.
-- **Routes** under `{base}/api/v1/`, authenticated:
-  - `GET devices` → `{ items: [{ id, name, createdAt, createdVia, lastSeenAt?, lastHost?, hasKey, readAccess }] }`, the devices with a token, sorted by name case-insensitively, then by id. `createdAt` and `createdVia` describe the token; `hasKey` says whether a device key is bound to the device; `readAccess` is whether its read access is on.
-  - `PATCH devices/:id` with body `{ name?: string, readAccess?: boolean }` → 200 `{ id, name, readAccess }` (the stored, trimmed name and the read access after the change). Both given fields apply in one transaction, to devices with or without a token, and nothing changes when either is invalid. A given `name` that fails the name rule, and a body with neither field (such as `{}`), are 400 `{ error: "invalid_name" }`; a given `readAccess` that is not a JSON boolean is 400 `{ error: "invalid_body" }`; a device that does not exist is 404 `{ error: "unknown_device" }`. A rename shows in relay at once.
-  - `DELETE devices/:id` → 204, or 404. Ingest refuses a revoked token immediately, and the device's relay connections close with 4401 at once.
-- **CLI:**
-  - `pika token create <name> [--no-read-access]` creates a new device with a new id, with read access unless `--no-read-access` is given; stdout is the token only, and stderr says `created device <id> (<name>)`.
-  - `pika token list` prints one tab-separated line per device with a token: id, name, creation time, `created_via`, last-seen time (`never`), last host (`-`), and `read` when it has read access (`-`), sorted like `GET devices`.
-  - `pika token revoke <device>`, `pika token rename <device> <name>`, and `pika token read-access <device> on|off` take a device id (exact), or else a name that exactly one device has (for `revoke`, only devices with a token count). Several matches fail with an error naming their ids and ending `; <subcommand> by id`; none fails with `pika: no device "<device>"`. Revoke prints `revoked <name> (<id>)`; `read-access` prints `read access on for <name> (<id>)` or `read access off for <name> (<id>)`.
+## Nodes, Join Tickets, & v26 Migration (v2)
 
-## Pairing
-Device authorization, like OAuth's device flow. The unauthenticated routes live under `{base}/api/pair/v1/`; a proxy that authenticates must leave `/api/pair/` open, as it does `/api/ingest/`.
+In v2, legacy `devices`, `tokens`, and `pairings` tables, `pika_` device tokens, and `/api/pair/v1/*` routes are **removed**. Every physical machine is represented by a single row in `nodes` authenticated by one unified `pkn_` credential (`pkn_` + 43 base64url chars; SHA-256 stored in `nodes.token_hash`).
 
-- **`POST start`** with body `{ device: string, host?: string, pikaVersion?: string, key?: string }`, and optionally `Authorization: Bearer <token>`.
-  - **Validation:** `device` is the requested name and follows the name rule (see "Identity"); `host` is at most 255 characters. Otherwise, or for a body that is not such JSON, 400 `{ error: "invalid_device" }`. A `key` that is not 64 lowercase hex characters is 400 `{ error: "invalid_key" }`. `pikaVersion` is cut to 64 characters.
-  - **Recognition:** a bearer token that belongs to a device matches that device (`token`); otherwise a `key` whose hash is some device's `key_hash` matches that device (`key`). A bearer token that belongs to no device is ignored, without a 401: re-pairing usually happens because the token is gone. The match and the key's hash are stored with the pairing; the response never reveals a match.
-  - **Response:** 200 `{ pairingId, code, expiresAt, expiresIn: 600, interval: 2 }`.
-    - `pairingId` is a random 32-byte base64url secret known only to the device; the server stores its SHA-256.
-    - `code` is 8 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, formatted `XXXX-XXXX`, unique among stored pairings. Codes match case-insensitively, with or without the hyphen.
-  - **Limits:**
-    - at most 10 pending, unexpired pairings at a time, otherwise 429 `{ error: "too_many_pairings" }`. Expired pairings do not count; each start deletes those that expired more than 10 minutes ago;
-    - at most 5 starts per client IP per 10 minutes, otherwise 429 `{ error: "too_many_attempts", retryAfter }` with `Retry-After`. Every valid start counts, except one refused for `too_many_pairings`, which is checked first.
-  - **Recorded:** the request's client IP, requested name, host, pikaVersion, key hash, and match.
-- **`POST poll`** with body `{ pairingId }` answers 200 with `status`, except an unknown id, which answers 404 `{ error: "unknown_pairing" }` (a body that is not JSON gets 400):
-  - `{ status: "pending" }` until it's decided;
-  - `{ status: "approved", device: <id>, name, token, continued: boolean }`, only once. The server creates the device token at this moment, in one transaction: if the approved device has a `devices` row (`continued: true`), it sets its name and revokes its current token, whose relay connections close with 4401 at once, and keeps its read access; otherwise it inserts the row. It stores the new token's hash with `created_via = 'pairing'`. If the pairing carried a key, the key moves to this device: it is cleared from any other device and set on this one, so a machine's key points at the device it was last paired as. Then it deletes the pairing. **No plaintext token is ever stored.**
-  - `{ status: "denied" }`, after which the pairing is deleted;
-  - `{ status: "expired" }`, after which the pairing is deleted. An expired pairing is kept for this answer until the next start deletes it (see the limits above); after that its poll gets 404.
-- **`POST bind`** with `Authorization: Bearer <token>` and body `{ key }` binds a device key to a device that has none, so that devices paired before keys existed, and pasted-token logins, become recognizable:
-  - 401 `{ error: "unauthorized" }` without a valid token; 400 `{ error: "invalid_key" }` for a malformed key;
-  - 204 when the token's device already has this key, or when it has no key and no other device has this one (then it is set);
-  - otherwise 409 `{ error: "key_conflict" }`. Bind never overwrites or moves a key.
-- **Authenticated `/api/v1` routes:**
-  - `GET pairings` → `{ items: [{ code, name, host?, ip?, pikaVersion?, requestedAt, expiresAt, match? }] }`, pending and unexpired only, newest first. `name` is the requested name. `match` is `{ id, name, by: "token" | "key", active }` when the request was recognized: the device, its current name, how it was recognized, and whether it has a token.
-  - `POST pairings/:code/approve` with body `{ name?: string, continues?: string | null }`:
-    - `continues` chooses the device: omitted, the match (a new device when there is none); `null`, a new device; a string, that existing device id, with or without a token, else 404 `{ error: "unknown_device" }`;
-    - `name` defaults to the continued device's current name, or the requested name for a new device, and follows the name rule (400 `{ error: "invalid_name" }`);
-    - 404 `{ error: "unknown_pairing" }` when the pairing is missing, expired, or no longer pending;
-    - 200 `{ device: <id>, name, continued: boolean }` on success, marking the pairing approved with that device (a fresh UUID for a new device) and name. Nothing else changes until the device polls.
-  - `POST pairings/:code/deny` with a JSON body → 204, or 404 `{ error: "unknown_pairing" }`.
-- **Approval page:** the UI route `{base}/devices?pair=<code>`. The extension builds this URL from its configured server URL.
+- **`nodes` table:** `id` (UUID v4 primary key), `name` (1–64 trimmed chars, no control chars), `token_hash` (SHA-256 hex of `pkn_`), `read_access` (`0` or `1`, **default `0`** until granted by the owner), `public_key` (nullable P-256 SPKI base64url), `legacy_device_ids_json` (JSON string array of adopted v1/v26 device ids, default `'[]'`), `created_at`, `last_seen_at`, `last_host`.
+- **Owner routes** under `{base}/api/v1/`:
+  - `GET nodes` → `{ items: [{ id, name, readAccess, publicKey?, legacyDeviceIds, createdAt, lastSeenAt?, lastHost?, online? }] }`, sorted by name case-insensitively, then by id.
+  - `POST nodes` with `{ name?, label?, hostname? }` → `201 { id, name, token }` (prints `pkn_` once).
+  - `PATCH nodes/:id` with `{ name?: string, readAccess?: boolean }` → `200 { id, name, readAccess }` (or `400 invalid_name` / `nothing_to_update`, `404 unknown_node`). Toggling `readAccess` takes effect on `/api/agent/v1/*` immediately; renaming shows in Relay and Workspace at once.
+  - `DELETE nodes/:id` → `204` (or `404 unknown_node`). Atomically closes both `NodeSocket` (`node:<id>`) and `/api/relay/v2/connect` (`node:<id>` + `tok:<hash>`) with `4401` within `2 s`, and blocks `/api/ingest/v1/*` and `/api/agent/v1/*` at once.
+- **Cookie-only Join Tickets (`POST {base}/api/v1/nodes/join-tickets`):**
+  - **Strict interactive cookie auth:** accepts **interactive owner session cookie ONLY**; `Authorization: Bearer pko_…` returns **`403 { error: "forbidden" }`** unconditionally (`Bearer pkn_` is also rejected).
+  - Request: `{ name?: string, adminClient?: { spki, publicKey?, fingerprint?, label? } }`.
+  - Mints a random `pkt_<43_chars>` secret (`10 min` TTL, max `16` active unexpired rows in `join_tickets`, else `429 too_many_join_tickets`), storing only `SHA-256(ticket)` and metadata. Returns `201 { ticket, expiresAt, expiresAtMs }`. (`crates/pika-core/src/redact.rs` scrubs `pkt_[A-Za-z0-9_-]+(\.[0-9a-f]{64})?`.)
+  - When minting a remote join ticket from an `admin` client, the client appends `.<sha256_hex(adminSpki)>` locally before handing the string to the operator (`pika-node join <url>`). During `apps/desktop`'s browser-approved PKCE consent, the consent screen may authorize a single-use `localJoinTicket` while Electron writes its own P-256 `admin` key directly to local `$PIKA_NODE_HOME/clients.json`.
+- **Node Join Redemption (`POST {base}/api/v1/nodes/join`, unauthenticated):**
+  - Request: `{ ticket, nodeSpki, signature, name?, host? }` (aliases `pktSecret`, `nodePublicKey`/`publicKey`, `sig`).
+  - Verifies the P-256 ECDSA possession signature against `nodeSpki` over `SHA-256("pika-node/1 join" || pktSecret || nodeSpki)` (`401 invalid_signature` on failure).
+  - **Idempotent `60 s` retry:** if the ticket was already claimed by the exact same `nodeSpki` within `60 s` (`JOIN_IDEMPOTENCY_MS`), replays the cached `JoinNodeResponse` cleanly instead of failing with `ticket_already_used`.
+  - Otherwise creates a `nodes` row (`read_access = 0`, `legacy_device_ids_json = "[]"`) and returns `200 { nodeId, name, nodeName, token, credential, adminClient? }` (`token`/`credential` is the new `pkn_…`).
+- **Historical Provenance Adoption (`POST {base}/api/v1/nodes/:id/adopt-device`):**
+  - Request: `{ legacyDeviceId }` (`400 invalid_legacy_device_id` if empty, `> 128` chars, contains `@`, or control chars; `404 not_found` if node missing).
+  - In one transaction: appends `legacyDeviceId` to `nodes.legacy_device_ids_json`; updates `device = node.id` across `sessions`, `streams`, `herder_runs`, and `documents`; and rebinds matching `local:<project>@<legacyDeviceId>` memory scopes (including `memory_notes`, `memory_revisions`, `memory_dream_leases`, `memory_dream_batches`, and max-merged `memory_checkpoints`) to **`local:<project>@<node.id>`**.
+  - Response: `200 { nodeId, legacyDeviceId, legacyDeviceIds, reboundSessions, reboundScopes }`.
+- **Read-only v26 Migration (`pika migrate-v2 <source>`):**
+  - Opens the legacy v26 SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY`, safe while a live v1 server keeps running) and copies sessions, streams, memory scopes/notes, nodes, and legacy device provenance into the v2 store (`users/<uid>.sqlite`). Operators then adopt legacy device ids onto v2 nodes via `POST /api/v1/nodes/:id/adopt-device` or `pika node adopt-device`.
+- **CLI (`pika node`):**
+  - `pika node create <name> [--no-read-access]` — creates a node and prints `pkn_…` once on stdout (`created node <id> (<name>)` on stderr).
+  - `pika node list` — tab-separated `id`, `name`, `created_at`, `last_seen_at`, `last_host`, `read`/`-`, and fingerprint.
+  - `pika node revoke <node>` — deletes the node and closes its sockets with `4401` within `2 s`.
+  - `pika node rename <node> <name>`, `pika node read-access <node> on|off`, and `pika node adopt-device <node> <legacy-device-id>`.
 
 ## Relay
-Relay lets running pi sessions send text messages to each other through the server, and lists the online sessions in the web UI. Its contract, including frames, close codes, limits, and the extension and web sides, is [`docs/RELAY.md`](RELAY.md); this section lists what the server adds.
+Relay lets running and hibernated pi sessions send text messages to each other through the server, and lists the online sessions in the web UI. Its contract, including Relay v2 multiplexed frames, close codes, limits, and the daemon/extension/web sides, is [`docs/specs/RELAY.md`](RELAY.md); this section lists what the server adds.
 
 - **Routes:**
-  - `GET {base}/api/relay/v1/connect`: the device WebSocket, authenticated with `Authorization: Bearer <device token>` before the upgrade (401 `{ error: "unauthorized" }` otherwise). Any device token may connect.
-  - `GET {base}/api/relay/v1/sessions`, `GET {base}/api/relay/v1/rooms`, `POST {base}/api/relay/v1/rooms`, and `GET {base}/api/relay/v1/rooms/{name}` with the bearer token.
+  - `GET {base}/api/relay/v2/connect` (primary in v2): node-multiplexed WebSocket (`1` per node, `Authorization: Bearer <pkn_>`, defaulting to outer `?v=2` client-initiated `{"type":"ping"}`, supporting `64 KiB`-batched `session.upsert` up to `512` catalog sessions, `session.remove`, `send`, `message`, `ack`, `room.join`/`room.leave`, and `adopt-device` provenance ownership).
+  - `GET {base}/api/relay/v1/connect`, `GET {base}/api/relay/v1/sessions`, `GET {base}/api/relay/v1/rooms`, `POST {base}/api/relay/v1/rooms`, and `GET {base}/api/relay/v1/rooms/{name}` with `Authorization: Bearer <pkn_>`.
   - Under the authenticated `{base}/api/v1/`: `GET relay/sessions`, `POST relay/messages`, `GET relay/events?limit=`, `GET relay/rooms`, `POST relay/rooms`, `GET relay/rooms/{name}`, `DELETE relay/rooms/{name}`, and `POST relay/rooms/{name}/members`.
-  - Swarm boards (see "Boards" in `RELAY.md`): `PUT {base}/api/relay/v1/boards/{sessionId}` with the bearer token, and `GET relay/boards/{sessionId}` and `GET relay/rooms/{name}/boards` under `{base}/api/v1/`.
+  - Swarm boards (see "Boards" in `RELAY.md`): `PUT {base}/api/relay/v1/boards/{sessionId}` with `Bearer pkn_`, and `GET relay/boards/{sessionId}` and `GET relay/rooms/{name}/boards` under `{base}/api/v1/`.
   - `GET {base}/api/health` lists `"relay"` in `features` when relay is on, before `"agent"`.
 - **Settings:** `--relay` / `PIKA_RELAY`: `on` (default) or `off`, with the same spellings as `PIKA_TRUST_PROXY`; empty means on. When off, every relay route answers 404 `{ error: "relay_disabled" }`, before any authentication. `PIKA_RELAY_TTL_SECS` (default 300) and `PIKA_RELAY_HEARTBEAT_SECS` (default 20) exist for tests and the end-to-end script only, and are hidden from `--help`.
-- **State:** online sessions live in memory; chatrooms, recent events, and unexpired mailbox entries persist in SQLite (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, added by schema version 18 without a reindex and left intact by `pika reindex`), and swarm boards in `relay_boards` (schema version 20, likewise). Ownership checks and `recorded` use the `sessions` table. Ownership, addressing, limits, and revocation are keyed by device id; `deviceName` fields are looked up when an object is serialized, so a rename shows in the next list and in every frame sent after it.
-- **Revocation:** revoking a token closes every relay connection made with it with 4401 at once, both from `DELETE devices/:id` and when a pairing that continues a device deletes its old token. A token revoked by another process (`pika token revoke`) is noticed within one heartbeat, because each connection re-checks its token every heartbeat; it is also checked again at `hello`.
-- **Shutdown:** stopping the server closes every relay connection with 1001.
+- **State:** online sessions live in memory/DO SQLite; chatrooms, recent events, and unexpired mailbox entries persist in SQLite (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, left intact by `pika reindex`), and swarm boards in `relay_boards`. Ownership checks and `recorded` use `sessions` and `nodes.legacy_device_ids_json`. `deviceName` fields are resolved from `nodes.name`.
+- **Revocation:** deleting a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes both `NodeSocket` and `/api/relay/v2/connect` with `4401` within `2 s`.
+- **Shutdown:** stopping the server closes every relay connection with `1001`.
+
+## WebRTC ICE/TURN (`POST /api/v1/rtc/ice-servers`, RFC-005)
+
+Mints short-lived (`ttl = 3600 s`) ICE/TURN server credentials for RFC-005 Plane 2 WebRTC connections:
+
+- **Owner-only authentication:** accepts **owner `cookie` or `Bearer pko_` ONLY**. `Bearer pkn_` node credentials are unconditionally rejected (`403` / `401`) so a compromised node cannot mint billable TURN relay credentials. Owner clients pass the returned `iceServers` to `pika-node` inside E2E `rtc.open`.
+- **Rate limit:** strictly **`30` mints per hour** (`RTC_ICE_MAX_PER_HOUR = 30`, sliding `1 h` window stored in SQLite settings); excess requests return `429` with `Retry-After` and `Cache-Control: no-store`.
+- **Provider selection:**
+  1. **Cloudflare Realtime TURN** (`provider: "cloudflare"`): when `PIKA_TURN_KEY_ID` and `PIKA_TURN_API_TOKEN` are configured.
+  2. **Self-hosted `coturn`** (`provider: "coturn"`): optional fallback when `PIKA_TURN_URLS` (comma-separated) and `PIKA_TURN_SECRET` are configured, generating HMAC-SHA1 ephemeral credentials (`<expiry>:pika`).
+  3. **STUN-only fallback** (`provider: "stun_only"`): returns `stun:stun.cloudflare.com:3478` when neither TURN provider is configured.
+- **Response (`200`, `Cache-Control: no-store`):** `{ "iceServers": [{ "urls": ["..."], "username"?, "credential"? }], "ttl": 3600, "provider": "cloudflare" | "coturn" | "stun_only" }`.
+
+## Infrastructure Telemetry & Observability (RFC-006)
+
+- **`GET {base}/api/v1/telemetry?days=7|30|90`** (owner `cookie` / `Bearer pko_` only; `401`/`403` to `pkn_`, unmounted on `/public/*`):
+  - Returns provenance-labeled (`{ unit, observer, quality: "exact" | "best_effort" | "estimated" }`) infrastructure telemetry folded from persisted zero-timer `telemetry_hourly` buckets (`<= 2 KiB` zstd, `<= 2,160` rows / `< 4.5 MiB`) plus uncommitted in-RAM `TelemetryBuffer` deltas:
+    - `storage`: `doSqlite` (`dbSizeBytes`, `capBytes: 10_000_000_000`, `pctOf10Gb`, `slopeBytesPerDay7d`, `projectedDaysTo10Gb`, `warn` at `>= 7.0 GB` or `< 90` days, live `tableRows`), `committedR2` (`pjlBytes`, `pdxBytes`, `pixBytes`, `pposBytes`, `pdcBytes`, `stagedBytes`, `documentBytes`, `rawJsonlBytes`, `bytesUnmeasuredCount`), `reconciledR2` (`physicalR2Bytes`, `stagingBytes`, `retiredBytes`, `reconciledAtMs`), and the four efficiency `ratios` (`transcriptCompression`, `searchIndexMultiplier`, `compactionWriteAmplification`, `stagingRetiredShare`).
+    - `compute`: `queryTags` (`rows` on `wasm32`, `local_vm_steps` on native `rusqlite`), `doWakesTotal`, `doActiveWallMs`, `doActiveGbS` (`(wall_ms / 1000) * 0.128`), `workerCpuMs` & `queueCpuMs` (from `workers/pika-tail`), `queueBatchesOk`, `queueRetries`, `memPoolShed503Total`, `heapPeakKb` (`CapAlloc`), and `wasmMb`.
+    - `network`: `wsFramesIn` (including `billedDoRequests20To1`), `wsFramesOut`, `wsBytesIn`, `wsBytesOut`, `wsDrops` (`1008`/`4429`), `r2ClassAOps`, `r2ClassBOps`, `isolateFooterCacheHitRatio`, `rtcP2pBytes`, `rtcTurnBytes`.
+    - `latency`: 16-bucket log-2 `p50Ms`/`p95Ms`/`p99Ms` histograms (`traceOwnerMs`, `tracePublicMs`, `searchTotalMs`, `searchCollectMs`, `searchProjectMs`, `ingestStageR2Ms`, `nodeSessionRehydrateMs`).
+    - `topProjects`: computed **dynamically at read time** from live `sessions` (`0` project names persisted in `telemetry_hourly`, guaranteeing `0` post-`DELETE` residue).
+    - `anomalies`: latest `<= 200` allowlisted `telemetry_anomalies` rows (`slow_search`, `slow_trace`, `http_5xx`, `search_busy`, `mem_watermark_96mb`, `oom_128mb`, `cpu_exceeded`, `queue_retry`, `job_quarantined`, `gc_error`; rate-limited `<= 1` per `(kind, entry)` / `60 s` with `suppressedCount`).
+    - `costEstimate`: `ratesEffectiveDate`, `grossUsd` + `breakdownGrossUsd`, and `netUsd` (non-null only when `PIKA_TELEMETRY_NET_USD=1` after reconciling against a live Cloudflare billing cycle).
+- **`POST {base}/__internal/tail-ingest`** (secret-authenticated via `X-Pika-Tail-Secret` matching `PIKA_TAIL_INGEST_SECRET`, constant-time compared): ingests batched `workers/pika-tail` entrypoint `cpuTime` / `wallTime` totals and fatal `exceededMemory` / `exceededCpu` / `exception` anomalies.
+- **Owner-only `Server-Timing`:** Attached on owner `/api/v1/*` responses and **stripped completely on `/public/*`**:
+  - On **`wasm32`** (`workers/pika-edge`): reports **count-only SQL** (never fake `0 ms` synchronous durations under Cloudflare's frozen clock):
+    `Server-Timing: sql;desc="rows_r=<r>,rows_w=<w>", mem;desc="peak_kb=<kb>,wasm_mb=<mb>", r2_collect;dur=<ms>;desc="gets=<g>,splits=<s>,cache_hit=<h>", r2_project;dur=<ms>;desc="pdc_gets=<p>"`
+  - On **native `crates/pika-server`**: may include `sql;dur=<ms>;desc="rows_r=<r>,rows_w=<w>"`.
+- **Cloud Correlation ID (`X-Pika-Req-Id`):** Validated against `^[A-Za-z0-9_-]{8,24}$` (else regenerated as a random 16-character URL-safe base64url ID), echoed on responses, and propagated through `EdgeWorker` → `PikaDO` → `pika-jobs` Queue messages and `telemetry_anomalies`. Inner `NodeSocket` `Request.id` values remain sealed inside `crypto.ts` and are never exposed to `PikaDO`.
 
 ## Workspace
 
@@ -509,13 +531,17 @@ Workspace (`{base}/workspace`, with legacy `{base}/deck` redirect; the web UI fo
   - `--nodes-insecure` / `PIKA_NODES_INSECURE`: default off; allows `{base}/api/v1/node/connect` in `PIKA_AUTH=none` (see `NODE.md`)
   - `--public-url` / `PIKA_PUBLIC_URL`, optional; public URL whose origin `{base}/api/v1/node/connect` accepts besides the request's own (see `NODE.md`)
   - `--prices` / `PIKA_PRICES`: the models.dev-format price catalog, an `http(s)` URL or a file, default `https://models.dev/api.json`; empty means the default, and `off` (or `0`, `false`, `no`) turns estimates off (see "Prices")
-- **Data dir layout:**
-  - `pika.db`: SQLite in WAL mode.
+  - `PIKA_TURN_KEY_ID` & `PIKA_TURN_API_TOKEN`: optional Cloudflare Realtime TURN credentials for `POST /api/v1/rtc/ice-servers`
+  - `PIKA_TURN_URLS` & `PIKA_TURN_SECRET`: optional self-hosted `coturn` URLs (CSV) and HMAC-SHA1 secret for `POST /api/v1/rtc/ice-servers`
+  - `PIKA_TAIL_INGEST_SECRET`: shared secret authenticating `POST /__internal/tail-ingest` (`X-Pika-Tail-Secret`)
+  - `PIKA_TELEMETRY_NET_USD`: set to `1` after reconciling one live Cloudflare billing cycle to enable Net USD estimates in `GET /api/v1/telemetry`
+- **Data dir layout (native `pika-server`):**
+  - `users/<uid>.sqlite`: per-user SQLite in WAL mode (default `users/default.sqlite`).
   - `prices.json`: the prices from the last catalog fetch (see "Prices").
-  - `blobs/<h[0..2]>/<h[2..4]>/<h>.zst`: zstd-compressed content-addressed blobs.
-- **Storage model:**
-  - Verbatim lines are kept in SQLite as the source of truth. Lines over 1 MiB go to the blob store, referenced by hash.
-  - All typed tables are derived from the verbatim lines, so `pika reindex` can rebuild them; `session_hidden` derives from them and `hidden_sessions`. The settings, tokens, `devices`, `auth_sessions`, `pairings`, `visitor_day_key`, `visitor_views`, `deleted_streams`, `hidden_sessions`, memory (`memory_scopes`, `memory_notes`, `memory_revisions`, `memory_notes_fts`, `memory_dream_leases`, `memory_dream_batches`, `memory_checkpoints`), and relay (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, `relay_boards`), `nodes`, and `deck_projects` tables are not derived, and `reindex` leaves them alone, except that it replaces the `derived_generation` setting with random bytes, which the trace's `ETag` includes.
+  - `objects/`: zstd-compressed immutable `.pjl`/`.pdx` segments, request blocks, staged lines, and `.pix`/`.ppos`/`.pdc` `ObjectSearchIndex` splits.
+- **Storage model (v2):**
+  - Verbatim lines are kept in unsealed `tail_chunks` / sealed `.pjl` + `.pdx` segments as the source of truth; oversized lines `> 8 MiB` (up to `32 MiB`) stream via `PUT /api/ingest/v1/stage-line` into `u/<uid>/staging/<ulid>`.
+  - All typed tables are derived from the verbatim lines, so `pika reindex` can rebuild them; `session_hidden` derives from them and `hidden_sessions`. Non-derived v2 tables spared by `pika reindex` are: `settings`, `auth_sessions`, `owner_tokens`, `nodes`, `join_tickets`, `pending_node_deletes`, `visitor_day_key`, `visitor_views`, `deleted_streams`, `hidden_sessions`, `telemetry_hourly`, `telemetry_anomalies`, memory (`memory_scopes`, `memory_notes`, `memory_revisions`, `memory_notes_fts`, `memory_dream_leases`, `memory_dream_batches`, `memory_checkpoints`), relay (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, `relay_boards`), and `deck_projects` (`reindex` replaces `derived_generation` with random bytes for trace `ETag` invalidation). Legacy `devices`, `tokens`, and `pairings` tables are omitted in v2.
   - Schema version 26 adds `tier` (`'pinned'` or `'archival'`, default `'pinned'`) to `memory_notes` and `memory_revisions`, and `memory_notes_fts` (backfilled from live notes with `pika_cjk`), without a reindex.
   - Schema version 25 adds partial indexes `session_links_dream` on `session_links(sid) WHERE agent_type = 'memory-dream'` and `sessions_repo_last` on `sessions(repository, last_at, id) WHERE repository IS NOT NULL` for dream scope session listing, without a reindex.
   - Schema version 24 drops the four unused `sessions_root*` partial indexes (`sessions_root`, `sessions_root_device`, `sessions_root_project`, `sessions_root_device_project`), without a reindex.
@@ -535,19 +561,15 @@ Workspace (`{base}/workspace`, with legacy `{base}/deck` redirect; the web UI fo
 - **Embedded UI:** the binary embeds `apps/web/dist` when present. `cargo test` and debug builds must work without it, serving a placeholder page.
 
 ## Extension configuration
-- **Config file:** `<agentDir>/pika.json`, normally `~/.pi/agent/pika.json`:
+- **Managed `agent-host` configuration (v2 primary):** When running inside `pika-node`'s per-session `agent-host` workers, `pika-node` injects `{ url, token: "pkn_…" }` over Node IPC into `Symbol.for("pi-pika.host-config")` (avoiding ambient `PIKA_TOKEN` env var inheritance into `bash`/MCP children) and stores upload cursors and spool under `$PIKA_NODE_HOME/pika/`. Nodes enroll via `pika-node join <url>` (see "Nodes, Join Tickets, & v26 Migration (v2)") rather than legacy `/api/pair/v1/*` pairing.
+- **Standalone config file (optional/legacy):** `<agentDir>/pika.json`, normally `~/.pi/agent/pika.json`:
   ```
-  { "url": "https://host/pika", "token": "…", "enabled": true, "exclude": ["<cwd prefix or glob>"] }
+  { "url": "https://host/pika", "token": "pkn_…", "enabled": true, "exclude": ["<cwd prefix or glob>"] }
   ```
 - **Environment overrides:** `PIKA_URL` and `PIKA_TOKEN` override the file. `PIKA_DISABLED=1` always disables pika.
-- **Local state:** kept under `<agentDir>/pika/`: per-stream cursors, a disk spool for pending requests and blobs, the set of hashes the server has acknowledged, and the device key in `device-key.json` (`{ "v": 1, "key", "machine" }`, mode 0600; a file copied from another machine is replaced, and `/pika logout` keeps it).
-- **Login command:** `/pika login` asks for the server URL, then `ctx.ui.select("How should this machine log in?", ["Pair with the pika web UI (recommended)", "Paste a token"])`; cancelling changes nothing.
-  - **Pairing:** it asks for the device name (any name per the rule in "Identity"; default: the hostname without a trailing `.local`, cut to 64 characters, else `pi`) and calls `POST start` with the device key, and with the configured token as the bearer only when the configured URL is the one being logged in to. A 404 (a pika older than 0.2) means the server cannot pair: it says so and continues with the token prompt. It shows the code and `<url>/devices?pair=<code>` (in the TUI with the remaining time and "Esc cancels"; elsewhere as a notification, waiting until the pairing ends or `ctx.signal` aborts), and polls every `interval` seconds until approved, denied, expired, unknown, cancelled, or 10 minutes have passed.
-  - On approval the token is validated and saved exactly like a pasted one, and the login takes effect at once. Denied, expired, or cancelled changes nothing.
-  - After every successful login, and once per pi process when pika is enabled with a URL and token, it calls `POST bind` with the device key and ignores every failure.
-  - Messages never include the `pairingId` or the token.
-- **Status command:** `/pika` shows whether pika is enabled, the server URL, queued items and bytes, the last successful upload, and the last error.
-- **Load order:** the extension is listed last in this repository's `package.json` `pi.extensions`, so its `before_provider_request` handler runs after every other extension's.
+- **Local state:** kept under `$PIKA_NODE_HOME/pika/` (or `<agentDir>/pika/` standalone): per-stream cursors, a disk spool for pending requests and blobs, and the set of hashes the server has acknowledged.
+- **Status & login commands:** `/pika` shows whether pika is enabled, the server URL, queued items and bytes, the last successful upload, and the last error. `/pika login` supports configuring a server URL and `pkn_` credential in standalone mode.
+- **Load order:** `packages/agent-modules/pika/index.ts` is listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`), so its `before_provider_request` and trajectory capture hooks run after every other module.
 
 ### Visitor origins
 

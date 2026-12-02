@@ -153,7 +153,7 @@ components:
 
 **Creative North Star: "The work is the ground; only status speaks in colour."**
 
-Workspace (`/workspace/*`; legacy `/deck/*` redirects) is the owner's agents on every node, in one rail sorted by what they need, beside split tab groups of terminals, files and diffs, with the Explorer and Changes on the right. It is an Operate surface used for hours at a time, next to a real editor and terminal, in both themes, and it should feel like a desktop app (Zed, VS Code, Orca) rather than a web page: it fills the window with its own frame, and its chrome behaves like native chrome. It takes the density and calm of an IDE, one accent for "where you are", and four status colours that mean exactly one thing each.
+Workspace (`/workspace/*`; legacy `/deck/*` redirects) is an **agent-first** Operate surface for the owner's headless `AgentSession` threads across every physical node, organized in `AgentRail` / `Inbox` sorted by what needs attention, beside split tab groups of agent transcripts, files, diffs, and auxiliary `ShellTab`, `BrowserTab`, and `DesktopTab` panes, with Explorer and Changes on the right. Used for hours at a time next to a real editor and terminal in both themes, it behaves like a native desktop app (Zed, VS Code, Orca) rather than a web page: it fills the window with its own frame, keeps cool neutral grounds, spends one accent solely on "where you are", and reserves four status colours for status alone.
 
 It is scoped. `docs/specs/DESIGN.md` (Swiss Typographic Concordance) owns `/docs/*`; the rest of the pika dashboard keeps its monochrome identity, where red is the only colour. Both Dashboard and Workspace share one semantic token set in `apps/web/src/styles.css` and one stock Base UI primitive layer in `apps/web/src/components/ui-shadcn/`; `[data-workspace]` in `apps/web/src/nodes/chrome/workspace.css` adds only the Workspace desktop-chrome overrides (font, cursor/selection, status ring, compact control height).
 
@@ -303,7 +303,44 @@ Workspace is an app of its own inside pika: its route renders outside the dashbo
 - The workspace header shows the focused pane's state as glyph plus label in the state's ink, never a boxed pill. "New terminal" is a quiet framed button; the accent is not spent on it.
 - An empty tab group offers "New terminal" once, as a labelled button in its body; its strip has no `+` until it holds a tab.
 
-## Terminal chrome
+## Agent-first Workspace surface (RFC-004 & RFC-005)
+
+Workspace treats headless `AgentSession` runs (`agent-host` SDK workers managed by `pika-node`) as first-class threads while keeping PTY shells, headless Chromium inspection, and Remote Desktop as auxiliary tabs on the same split-group grid.
+
+### `AgentRail`, `Inbox`, & thread lifecycle (`AgentRail.tsx`, `AgentThreadView.tsx`)
+
+- **Agent-first `Inbox`:** `AgentRail` and `Inbox` track `AgentSession` threads across every connected node by `AgentRunState` (`waiting_approval` / `waiting_input` → **Needs you**, `interrupted` → **Failed**, unread settled → **Done**, `running` / `queued` → **Working**, `idle` / `hibernated` → **Quiet**).
+- **Lossless paged/ranged transcript (`AgentThreadView.tsx`):** Attaches with `agent.attach({ agentId, afterEntryId?, limit })`, paginates upward via `agent.entries({ beforeEntryId, limit })`, and expands oversized entry stubs (`> 256 KiB`) on demand via ranged `agent.entry_read` (`<= 512 KiB` chunks). Live streaming deltas coalesce on the node at `33 ms` and flush synchronously before lifecycle barriers.
+- **Crash recovery (`host_exit`):** An unexpected `agent-host` exit marks the thread `interrupted`, clears pending approval cards, and shows an explicit recovery banner (**Continue** / new prompt) without ever auto-replaying trailing `toolCall` side effects.
+- **Safe `Archive`, `Resume`, & `Delete`:**
+  - **Archive (`⌘W`):** Calls `agent.archive({ agentId, archived: true })`, hiding the thread from the active rail and unloading the worker (and suppressing Relay room wakeups unless pinned) while leaving `.jsonl` and server records intact.
+  - **Resume in Workspace:** Calls `agent.resume({ sessionId })` with header verification on the node; missing local transcripts surface `origin_unavailable` rather than opening a blank session.
+  - **Delete:** Owner-first confirmation dialog calls `DELETE /api/v1/sessions/:id` on the hub first (computing recursive `session-link` child closure and queuing `pending_node_deletes`), then invokes `admin`-only `agent.delete({ sessionId })` on the node.
+- **Node operations dialogs (zero TUI):**
+  - `AddNodeModal.tsx`: mints cookie-only `pkt_<secret>.<sha256_hex(adminSpki)>` Join Tickets (never callable via `Bearer pko_`) and copies the `pika-node join <url>` command.
+  - `ModelsPanel.tsx`: drives cancelable `models.*` provider auth (`api_key`, OAuth URL, device code, manual prompt, `AbortSignal` cancel) and **Sync Magpie to Nodes** (pushing freshly entered credentials only).
+  - `CloneCheckoutDialog.tsx`: drives `admin`-only `checkout.clone` / `checkout.create`.
+  - `NodeClientsPanel.tsx`: manages `clients.json` allowlist entries and `role: "admin" | "member"` badges.
+  - `NodeDiagnosticsModal.tsx`: displays `node.diagnostics` (OS/arch, `< 10%` free disk warnings, per-session worker RSS/heap table, RTT, ICE/TURN stats, and `admin`-only redacted `<= 64 KiB` log tails).
+
+### Live execution panels & native approval cards (`AgentLivePanels.tsx`)
+
+- **Live panels:** Subscribed per-session `agent.event` streams drive three collapsible panels beside or below the thread:
+  - **Subagent Tree** (`subagents_telemetry`): live tree of delegated child sessions, roles, states, and progress.
+  - **Herder progress** (`herder_run`): current phase, step statuses, verification results, and commits for active Herder runs.
+  - **Processes Drawer** (`processes_state`): managed background `service` and `job` processes (`kind: "service"` stays alive across `15 min` agent hibernation) with status and stop controls.
+- **Native structured approval cards:** `extension_ui_request` cards locked to `(agentId, requestId)` render inline in React (never raw terminal prompts) for both standard prompts (`select`, `confirm`, `input`, `editor`) and structured workflows:
+  - **`diff_review`:** side-by-side/unified before-and-after diff with file path, tool badge (`edit`/`write`), optional lint/findings annotations, and `apply` / `reject` + optional note actions.
+  - **`findings_picker`:** selectable audit findings list with severity/effort/risk/confidence badges, dependency hints, recommended pre-selection, and `selected[]` submission.
+  - **`herder_review`:** rendered Markdown goal, plan, or delivery summary (`kind: "goal" | "delivery" | "confirm"`) with `approve` / `reject` + optional note actions.
+
+### Auxiliary `ShellTab`, `BrowserTab`, & `DesktopTab`
+
+- **`ShellTab` (`TerminalView.tsx`, `TerminalSplitView.tsx`):** Auxiliary PTY shell (`term.*`) with `xterm.js` and the zero-toolbar chrome below. When RFC-005 Plane 2 is active, `ShellTab` upgrades to ordered reliable `pika-term/1` (`term.attach` bounded snapshot + `(writerEpoch, inSeq)` input deduplication across Plane 2 ↔ Plane 1 failover) and displays a quiet **`P2P`** or **`TURN Relay`** transport badge in the status strip.
+- **`BrowserTab` (`BrowserTab.tsx`):** Zero-display loopback CDP screencast (`browser.attach` / `browser.frame`, `<= 256 KiB` JPEG/PNG/WebP frames, `<= 12 fps` over `NodeSocket` or opportunistic `pika-browser/1`) for an `agentId`-owned `agent-browser` daemon. Opens strictly in **`view_only`** mode; clicking **Take Control** (or **Pause Run & Take Control**) acquires a **`Human Browser Lease`** (`browser.control`), draining any in-flight `agent_browser` call and pausing all agent observation and mutation (`screenshot`, `snapshot`, `click`, `fill`) while the interactive takeover banner and **Hand Back to Agent** action are shown.
+- **`DesktopTab` (`DesktopTab.tsx`):** Opt-in remote desktop view (`desktop: "off" | "view" | "control"` in node config; default `"off"`), streaming hardware H.264 video from `pika-rtc-helper` over WebRTC (`rtc.open`) with a live **`P2P` / `TURN Relay`** badge. Opens in **`view_only`** mode; `admin` clients on `desktop: "control"` nodes may click **Take Control** (or **Pause Run & Take Control**) to acquire a **`Human Input Lease`** (`rtc.control`), pausing all `agent_desktop` observation and mutation, enabling `desktop-input/1` pointer/keyboard forwarding, and offering explicit **Send Clipboard** (`rtc.clipboard`). Any Plane 1 disconnect, `clients.remove`, or `4401` immediately (`0 s`) suspends media/input and releases held keys.
+
+## Terminal chrome (`ShellTab`)
 
 A terminal has no toolbar of its own: the box under the tab strip is all terminal, as in VS Code, Zed or Ghostty, so a tab costs the app bar and one strip, never a third bar (`TerminalView.tsx`). What used to sit in its 36px bar moved to the chrome that already exists, or floats over the grid only while it is true. Nothing floating takes layout, so showing or hiding it never changes the size the terminal fits, and the fit measures the whole box.
 

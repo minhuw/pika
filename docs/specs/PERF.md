@@ -200,3 +200,54 @@ its searches after 10 minutes; the other classes were already well within their 
 relevance-sorted quoted phrases of common words: the window's 20,000 newest matches need position checks over many
 candidate documents and a bm25 score each, so that subclass alone sits near the class limit, in plain and grouped
 search alike.
+
+## Bounded-memory execution & Zero-OOM architecture (RFC-007)
+
+Cloudflare Workers, Queue consumers, and Durable Objects (`PikaDO`) share a hard **128 MB** per-isolate memory ceiling covering V8 JS heap and monotonically growing `wasm32` linear memory combined. Pika enforces **Zero-OOM by Construction** across `pika-core`, `pika-backend`, `workers/pika-edge`, `crates/pika-server`, and `packages/pika-node`:
+
+```text
+V8 Runtime + Streaming FFI (<= 24 MiB) + WASM Static + Slabs + Sum(in-flight Permits <= 80 MiB) <= 104 MiB < 128 MiB
+```
+
+### 1. Physical control/data plane split (`Zero-Bulk-I/O PikaDO`)
+
+- **`PikaDO` (`<= 24 MiB` permanent control-plane ceiling):** owns SQLite metadata and WebSocket routing exclusively and makes **`0` R2 calls** (`workers/pika-edge/src/durable_object.rs` never binds `PIKA_OBJECTS` or instantiates `R2Objects`, enforced by CI source gate).
+- **Hard DO frame & query limits:** `PikaDO::fetch` rejects control RPCs `> 1 MiB` (`413`), except `/__internal/commit-batch` which caps at `<= 4 MiB` under `commit_batch: Semaphore(1)` (`max_concurrent_commits = 1`). WebSocket frames cap at `<= 1 MiB` (`NodeSocket` plaintext) / `<= 64 KiB` (`Relay`), and every `PikaDO` SQLite `SELECT` carries an explicit `LIMIT <= 500` (unsealed inline `tail_chunks` stream via per-chunk `/__internal/read-tail-chunk` `<= 384 KiB` RPCs).
+- **Disposable `EdgeWorker` & `QueueWorker` data planes:** `EdgeWorker` executes streaming ingest (`POST /api/ingest/v1/batch` `<= 8 MiB` raw, `PUT /api/ingest/v1/stage-line` up to `32 MiB` into `u/<uid>/staging/<ulid>`) and `ReadPin` / `SearchPlan` R2 Range reads; `QueueWorker` (`pika-jobs`, `max_batch_size = 1`) runs `Seal`, `FlushHot`, `CompactSplits`, `RepriceChunk`, and `SweepGc`.
+- **Durable `attempt_count` half-split & poison quarantine:** before a job begins, `PikaDO` increments durable `attempt_count`. On attempt `2` after an uncommitted crash/OOM, work-unit size halves (`MAX_SEAL_SLICE_BYTES / 2`, `flush_hot_bytes / 2`, or `2`-way merge); after `3` consecutive failures, `PikaDO` quarantines the target, records a `job_quarantined` anomaly, and halts automatic retries.
+
+### 2. `O(Block)` streaming primitives & JS ↔ WASM FFI law
+
+- **`PjlFrameCursor` (`crates/pika-core/src/pjl_cursor.rs`):** Range-reads and decompresses at most **1** `.pjl` frame (`<= 256 KiB` normal) at a time for `entries`, streaming `export`, and `/public` / `/agent` Pass-1 redaction (enforcing a fail-closed **`MAX_SCOPE_BYTES = 2 MiB`** secret-set cap returning `503` if exceeded).
+- **Bounded `seal_stream` slices:** seals at most **`MAX_SEAL_SLICE_BYTES = 16 MiB`** (or `<= 1,024` lines) per segment so arbitrarily large unsealed backlogs seal incrementally.
+- **Pooled `5 MiB` `BufferedObjectWriter` (`crates/pika-core/src/object_writer.rs`):** borrows fixed `5,242,880 B` slabs from a per-isolate `SlabPool` to avoid `wasm32` `dlmalloc` fragmentation; objects `< 5 MiB` finish as a single `Objects::put`, while larger objects register `upload_id` in `object_intents` and flush uniform `5 MiB` R2 multipart parts sequentially.
+- **Bounded index compaction (`DEFAULT_MAX_SPLIT_DOCS = 100_000`):** Phase A streams `.pdc` through one `5 MiB` `BufferedObjectWriter` and returns its slab before Phase B streams `.pix` and `.ppos` through two `5 MiB` writers + `1 MiB` `SequentialRangeReader`s (~`28 MiB` deterministic peak).
+- **Non-DOM scanning for lines `> 2 MiB` (`<= 32 MiB`):** `extract_line` and `redact` build `serde_json::Value` trees only when `line.len() <= 2 MiB`; larger lines use a streaming `serde::Deserializer` / `RawValue` scanner in `<= 4 MiB` flat RAM.
+- **`ReadableStream` FFI law (`workers/pika-edge`):** bans `Request::bytes()`, `R2ObjectBody::bytes()`, `Response::from_bytes()`, and `req.clone_mut()` on bulk routes `> 1 MiB` (CI source gate), bridging JS ↔ WASM strictly in `<= 256 KiB` `Uint8Array` chunks through `ChunkedGzipDecoder` / `StreamingGzipDecoder` (stopping gzip bombs at `limit + 1 B` with `413`).
+
+### 3. `IsolateMemoryPool`, `IsolateCaps`, & `CapAlloc`
+
+`IsolateCaps` (`crates/pika-backend/src/platform.rs`) replaces ad-hoc counting semaphores with one weighted FIFO byte reservoir (`IsolateMemoryPool`, `2 s` wait timeout → `503 Service Unavailable`, `Retry-After: 1`, `reason = "mem_pool_busy"`) alongside Cloudflare's `r2_fetch: Semaphore(6)` outbound connection cap and `commit_batch: Semaphore(1)`:
+
+| Isolate Role | `IsolateMemoryPool` Capacity | Upfront Byte `Permit` Classes (`MemOpClass`) |
+| --- | --- | --- |
+| **`PikaDO`** | `16 MiB` | `control_rpc` / `ws_msg`: `512 KiB` · `commit_batch` (`<= 4 MiB` wire, max `1`): `8 MiB` · `alarm_enqueue`: `1 MiB` |
+| **`EdgeWorker`** | `80 MiB` | `small_api`: `512 KiB` · `paged_read` (`entries`/`trace`/`export`): `8 MiB` · `public_two_pass_read`: `16 MiB` · `search`: `16 MiB` · `ingest_prepare` (`<= 8 MiB` batch / `stage-line`): `24 MiB` |
+| **`QueueWorker`** | `80 MiB` | `seal_slice` (`<= 16 MiB`): `48 MiB` · `flush_hot`: `48 MiB` · `compact_splits` (`<= 100k` docs): `64 MiB` · `sweep_gc` / `reprice`: `8 MiB` |
+
+- **`CapAlloc` (`crates/pika-core/src/mem_cap.rs`):** thin `#[global_allocator]` wrapper tracking live and task-scoped peak heap bytes (`AtomicUsize` on `wasm32`, thread-local `64 KiB`-batched counter on native `pika-server`) without ever aborting production isolates. In `cargo test`, `assert_mem_cap(permit_bytes, future)` fails CI if any handler or job exceeds its declared permit by `>= 1 byte`. Exports exact `heap_peak_kb` and `wasm_mb` (`wasm32::memory_size(0) * 64 KiB`), logging `mem_watermark_96mb` if `wasm_mb >= 96`.
+- **`pika-node` host memory envelope:** launches each per-root-session `agent-host` worker with `--max-old-space-size=1536` (configurable `hostWorkerMaxOldSpaceMb`) and checks `os.freemem() >= max(2 GiB, 0.10 * os.totalmem())` before spawning, proactively hibernating the oldest warm-idle (`15 min`) unpinned worker or queuing FIFO (`busy_queued`) under RAM pressure.
+
+## Built-in infrastructure telemetry & `workers/pika-tail` (RFC-006)
+
+Because Cloudflare Workers and Durable Objects freeze `Date.now()` / `performance.now()` during synchronous CPU execution and charge by active decimal `GB-s` + SQLite rows, Pika records zero-timer, hibernation-preserving telemetry:
+
+- **Zero-timer storage (`< 5 MiB` total SQLite footprint):**
+  - `telemetry_hourly(hour_utc INTEGER PRIMARY KEY, payload BLOB NOT NULL) WITHOUT ROWID` — zstd-compressed `HourlyBucket` strictly `<= 2,048 B` (`90`-day retention `<= 2,160` rows, `< 4.5 MiB`). `TelemetryState` accumulates deltas in RAM with **`0` timers or telemetry alarms**, flushing at event-end at most once per `60 s` (or UTC hour rollover; `<= 1,440` flushes/day) and clearing RAM deltas **strictly after SQLite commit succeeds**. `GET /api/v1/telemetry?days=7|30|90` folds uncommitted RAM deltas into its response.
+  - `telemetry_anomalies(seq, at_ms, kind, entry, detail)` — ring-pruned to `<= 200` rows (`<= 100 KiB`), allowlisted schema (`slow_search`, `slow_trace`, `http_5xx`, `search_busy`, `mem_watermark_96mb`, `oom_128mb`, `cpu_exceeded`, `queue_retry`, `job_quarantined`, `gc_error`), rate-limited to `<= 1` insert per `(kind, entry)` / `60 s` with bursts folded into `suppressed_count`.
+- **Honest meters & `workers/pika-tail`:**
+  - Scoped `QueryTagGuard`s (`ingest_commit`, `search_begin`, `search_hot_scan`, `search_flush`, `trace_meta`, `stats_rollup`, `memory_rw`, `relay_state`, `gc_sweep`, `telemetry_flush`) record billed `rows_read` / `rows_written` on `wasm32` (`unit: "rows"`) and `sqlite3_stmt_status` `local_vm_steps` on native `rusqlite`.
+  - `do_active_gb_s = (do_active_wall_ms / 1000.0) * 0.128`; `?v=2` client-initiated `{"type":"ping"}` uses DO `setWebSocketAutoResponse` for `0` idle DO wakes.
+  - Dedicated non-recursive **`workers/pika-tail`** Worker (`0` outbound tailed logs) captures true V8 `cpuTime`, `wallTime`, and `"exceededMemory"` / `"exceededCpu"` / fatal `"exception"` outcomes and batches them to `POST /__internal/tail-ingest` (`X-Pika-Tail-Secret`).
+  - Owner-only `Server-Timing` on `/api/v1/*` reports **count-only SQL** on `wasm32` (`sql;desc="rows_r=...,rows_w=..."`, `mem;desc="peak_kb=...,wasm_mb=..."`, plus async `r2_collect` / `r2_project` `dur=`) and is stripped on `/public/*`. `X-Pika-Req-Id` correlates HTTP → Worker → `PikaDO` → `pika-jobs` → anomalies.
+  - Committed compressed R2 byte columns (`segments.pjl_bytes/pdx_bytes`, `index_segments.pix_bytes/ppos_bytes/pdc_bytes`, `tail_chunks.staged_bytes`, `documents.object_bytes`) are reported separately from `sweep_gc`-reconciled physical bucket bytes (`as_of`), alongside dynamic read-time Top-10 projects (`0` post-`DELETE` project-name residue) and Gross + opt-in Net USD estimates (`PIKA_TELEMETRY_NET_USD=1`).
