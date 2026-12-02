@@ -28,7 +28,7 @@ export const readFilters = (args: { ids?: string[]; query?: string; category?: s
 
 export type WriteAction = "created" | "updated" | "forgot";
 /** What a `memory_save` with these arguments does: it updates the note its id names, else creates one. */
-export const saveAction = (args: { id?: unknown }): WriteAction => typeof args.id === "string" && noteId(args.id) ? "updated" : "created";
+export const saveAction = (args: { id?: unknown; [key: string]: unknown }): WriteAction => typeof args.id === "string" && noteId(args.id) ? "updated" : "created";
 
 const scopeText = (scope: Partial<Scope> | undefined) => scope?.kind === "user" ? "user" : scope?.kind === "project" ? `project ${sanitize(scope.label ?? "")}`.trim() : "";
 /**
