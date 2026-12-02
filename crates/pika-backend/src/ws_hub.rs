@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use pika_core::catalog::{
-    delete_node_channel, delete_node_channels_for_conn, delete_relay_online, get_node_channel,
-    get_ws_rate_limit, list_relay_remembered, upsert_node_channel, upsert_relay_online,
-    upsert_relay_remembered, upsert_ws_rate_limit,
+    delete_node_channel, delete_node_channels_for_conn, delete_pending_node_delete,
+    delete_relay_online, get_node_channel, get_ws_rate_limit, list_pending_node_deletes,
+    list_relay_remembered, upsert_node_channel, upsert_relay_online, upsert_relay_remembered,
+    upsert_ws_rate_limit,
 };
 use pika_core::memory_search::normalize_repository;
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, SqlRow, SqlVal};
@@ -43,10 +44,14 @@ fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
     }
 }
 
+fn default_transport_version() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WsKind {
-    RelayDevice,
+    RelayNode,
     RelayBrowser,
     NodeAgent,
     NodeBrowser,
@@ -55,7 +60,7 @@ pub enum WsKind {
 impl WsKind {
     pub fn kind_tag(self) -> &'static str {
         match self {
-            Self::RelayDevice => "kind:relay_device",
+            Self::RelayNode => "kind:relay_node",
             Self::RelayBrowser => "kind:relay_browser",
             Self::NodeAgent => "kind:node_agent",
             Self::NodeBrowser => "kind:node_browser",
@@ -70,6 +75,8 @@ pub struct WsAttachment {
     pub accepted_at_ms: i64,
     pub last_seen_ms: i64,
     pub hello_done: bool,
+    #[serde(default = "default_transport_version")]
+    pub transport_version: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,7 +202,12 @@ pub fn close_conns_by_tag<M: Meta>(
     closed
 }
 
-pub const NODE_MAX_FRAME_BYTES: usize = 2_097_152;
+/// Hard `PikaDO` / `NodeSocket` WebSocket frame cap (`1 MiB`, RFC-007 §3.1.1).
+pub const NODE_MAX_FRAME_BYTES: usize = 1_048_576;
+/// Hard `PikaDO` / Relay v2 WebSocket frame cap (`64 KiB`, RFC-007 §3.1.1).
+pub const RELAY_MAX_FRAME_BYTES: usize = 65_536;
+/// Maximum catalog sessions multiplexed over a single `/api/relay/v2/connect` socket (`RFC-004` §3.2.4).
+pub const RELAY_MAX_CATALOG_SESSIONS: usize = 512;
 pub const NODE_MAX_CHANNELS: usize = 16;
 pub const LAST_SEEN_REFRESH_MS: i64 = 10_000;
 
@@ -220,7 +232,7 @@ fn build_nodes_list_json<M: Meta>(
     }
     let mut items = meta.read(|tx| {
         let rows = tx.query(
-            "SELECT id, name, last_host, public_key, last_seen_at FROM nodes",
+            "SELECT id, name, last_host, public_key, last_seen_at, read_access, legacy_device_ids_json FROM nodes LIMIT 500",
             &[],
         )?;
         let mut out = Vec::with_capacity(rows.len());
@@ -230,12 +242,17 @@ fn build_nodes_list_json<M: Meta>(
             let host = r.get_opt_str(2)?.map(str::to_owned);
             let public_key = r.get_opt_str(3)?.map(str::to_owned);
             let last_seen_at = r.get_opt_i64(4)?;
+            let read_access = r.get_bool(5)?;
+            let legacy_device_ids: Vec<String> =
+                serde_json::from_str(r.get_str(6)?).unwrap_or_default();
             let connected_at = online_by_node.get(&id).copied();
             let online = connected_at.is_some();
             let mut obj = json!({
                 "id": id,
                 "name": name,
                 "online": online,
+                "readAccess": read_access,
+                "legacyDeviceIds": legacy_device_ids,
             });
             if let Some(h) = host {
                 obj["host"] = json!(h);
@@ -264,9 +281,18 @@ pub fn build_node_browser_initial_frames<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
 ) -> Vec<String> {
+    build_node_browser_initial_frames_with_version(meta, transport, 1)
+}
+
+pub fn build_node_browser_initial_frames_with_version<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    transport_version: u8,
+) -> Vec<String> {
     let welcome = json!({
         "type": "welcome",
         "serverVersion": env!("CARGO_PKG_VERSION"),
+        "transportVersion": transport_version,
         "limits": {
             "heartbeatSeconds": 20,
             "maxFrameBytes": NODE_MAX_FRAME_BYTES,
@@ -278,6 +304,52 @@ pub fn build_node_browser_initial_frames<M: Meta>(
         .unwrap_or_else(|_| json!({ "type": "nodes", "items": [] }))
         .to_string();
     vec![welcome, nodes]
+}
+
+pub fn build_relay_node_welcome(node_id: &str, node_name: &str, transport_version: u8) -> String {
+    json!({
+        "type": "welcome",
+        "nodeId": node_id,
+        "nodeName": node_name,
+        "serverVersion": env!("CARGO_PKG_VERSION"),
+        "transportVersion": transport_version,
+        "maxSessions": RELAY_MAX_CATALOG_SESSIONS,
+        "maxFrameBytes": RELAY_MAX_FRAME_BYTES,
+    })
+    .to_string()
+}
+
+/// Immediately pushes pending offline session deletes to a node's active `NodeSocket`, if connected.
+pub fn push_pending_node_deletes(
+    transport: &dyn WsTransport,
+    node_id: &str,
+    session_ids: &[String],
+) -> bool {
+    if session_ids.is_empty() {
+        return false;
+    }
+    let frame = json!({
+        "type": "pending_deletes",
+        "sessionIds": session_ids,
+    })
+    .to_string();
+    let mut sent = false;
+    for (cid, att) in transport.list_conns_with_tag(&format!("node:{node_id}")) {
+        if att.kind == WsKind::NodeAgent && att.hello_done && transport.send_text(&cid, &frame) {
+            sent = true;
+        }
+    }
+    sent
+}
+
+/// Returns `true` iff any active socket uses legacy v1 server-ping or has not finished `hello`.
+/// When `false` (all sockets are `?v=2` using client-initiated ping + `setWebSocketAutoResponse`),
+/// `PikaDO` avoids arming `alarm_ws` so idle sockets cause `0` DO wakes (`RFC-006` §3.2.A).
+pub fn has_v1_or_pending_sockets(transport: &dyn WsTransport) -> bool {
+    transport
+        .list_conns()
+        .into_iter()
+        .any(|(_, att)| !att.hello_done || att.transport_version < 2)
 }
 
 pub fn broadcast_nodes_to_browsers<M: Meta>(meta: &M, transport: &dyn WsTransport) {
@@ -322,7 +394,7 @@ fn refresh_ws_last_seen_db<M: Meta>(
     let kind = att.kind;
     meta.tx(|tx| {
         match kind {
-            WsKind::RelayDevice | WsKind::RelayBrowser => {
+            WsKind::RelayNode | WsKind::RelayBrowser => {
                 if let Some(ref s) = sid {
                     tx.execute(
                         "UPDATE relay_online SET last_seen_at = ?1 WHERE session_id = ?2",
@@ -332,6 +404,14 @@ fn refresh_ws_last_seen_db<M: Meta>(
                     tx.execute(
                         "UPDATE relay_online SET last_seen_at = ?1 WHERE conn_id = ?2",
                         &[SqlVal::Int(now), SqlVal::Text(cid.clone())],
+                    )?;
+                }
+                if kind == WsKind::RelayNode
+                    && let Some(ref n) = nid
+                {
+                    tx.execute(
+                        "UPDATE nodes SET last_seen_at = ?1 WHERE id = ?2",
+                        &[SqlVal::Int(now), SqlVal::Text(n.clone())],
                     )?;
                 }
             }
@@ -426,7 +506,7 @@ pub fn on_ws_message<M: Meta>(
 
     let max_bytes = match att.kind {
         WsKind::NodeAgent | WsKind::NodeBrowser => NODE_MAX_FRAME_BYTES,
-        WsKind::RelayDevice | WsKind::RelayBrowser => 1024 * 1024,
+        WsKind::RelayNode | WsKind::RelayBrowser => RELAY_MAX_FRAME_BYTES,
     };
     if raw_text.len() > max_bytes {
         transport.close_conn(conn_id, WS_CLOSE_POLICY, "frame_too_large");
@@ -446,7 +526,11 @@ pub fn on_ws_message<M: Meta>(
     if msg_type == "ping" {
         transport.update_attachment(conn_id, &att);
         let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, false);
-        let pong = json!({ "type": "pong", "ts": now, "at": now }).to_string();
+        let pong = if att.transport_version >= 2 {
+            r#"{"type":"pong"}"#.to_owned()
+        } else {
+            json!({ "type": "pong", "ts": now, "at": now }).to_string()
+        };
         transport.send_text(conn_id, &pong);
         return Ok(());
     }
@@ -463,7 +547,10 @@ pub fn on_ws_message<M: Meta>(
     let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, false);
 
     match att.kind {
-        WsKind::RelayDevice | WsKind::RelayBrowser => {
+        WsKind::RelayNode => {
+            handle_relay_v2_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
+        }
+        WsKind::RelayBrowser => {
             handle_relay_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
         }
         WsKind::NodeAgent | WsKind::NodeBrowser => {
@@ -481,7 +568,50 @@ fn handle_ws_hello<M: Meta>(
     now: i64,
 ) -> anyhow::Result<()> {
     match att.kind {
-        WsKind::RelayDevice | WsKind::RelayBrowser => {
+        WsKind::RelayNode => {
+            let Some(ref nid) = att.node_id else {
+                transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
+                return Ok(());
+            };
+            let host = val
+                .get("host")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(255).collect::<String>());
+            let nid_c = nid.clone();
+            let node_name_opt = meta.tx(|tx| {
+                let Some(row) = tx.query_opt(
+                    "SELECT name FROM nodes WHERE id = ?1",
+                    &[SqlVal::Text(nid_c.clone())],
+                )?
+                else {
+                    return Ok(None);
+                };
+                let name = row.get_str(0)?.to_owned();
+                tx.execute(
+                    "UPDATE nodes SET last_seen_at = ?1, last_host = COALESCE(?2, last_host) WHERE id = ?3",
+                    &[SqlVal::Int(now), host.clone().into(), SqlVal::Text(nid_c)],
+                )?;
+                Ok(Some(name))
+            })?;
+            let Some(node_name) = node_name_opt else {
+                transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
+                return Ok(());
+            };
+            for (other_cid, other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
+                if other_cid != conn_id && other_att.kind == WsKind::RelayNode {
+                    transport.close_conn(&other_cid, WS_CLOSE_GONE, "replaced_by_new_connection");
+                    let _ = on_ws_close(meta, transport, &other_cid);
+                }
+            }
+            att.hello_done = true;
+            att.last_seen_ms = now;
+            transport.update_attachment(conn_id, &att);
+            transport.send_text(
+                conn_id,
+                &build_relay_node_welcome(nid, &node_name, att.transport_version),
+            );
+        }
+        WsKind::RelayBrowser => {
             let sess_obj = val.get("session").and_then(Value::as_object);
             let session_id = sess_obj
                 .and_then(|o| o.get("id"))
@@ -491,8 +621,8 @@ fn handle_ws_hello<M: Meta>(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
 
-            if att.kind == WsKind::RelayDevice
-                && !session_id.as_deref().is_some_and(valid_session_id)
+            if let Some(ref sid) = session_id
+                && !valid_session_id(sid)
             {
                 transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "invalid_session_id");
                 return Ok(());
@@ -560,7 +690,7 @@ fn handle_ws_hello<M: Meta>(
             let (dev_display_name, mailbox_items) = meta.tx(|tx| {
                 let dev_disp = tx
                     .query_opt(
-                        "SELECT name FROM devices WHERE id = ?1",
+                        "SELECT name FROM nodes WHERE id = ?1",
                         &[SqlVal::Text(dev_name.clone())],
                     )?
                     .and_then(|r| r.get_str(0).ok().map(str::to_owned))
@@ -585,11 +715,7 @@ fn handle_ws_hello<M: Meta>(
                         "SELECT device FROM sessions WHERE id = ?1",
                         &[SqlVal::Text(sid.clone())],
                     )? {
-                        let owner_dev = row.get_str(0)?;
-                        if owner_dev != dev_name && att.kind == WsKind::RelayDevice {
-                            conflict_code = Some((WS_CLOSE_FORBIDDEN, "session_owned_by_other"));
-                            return Ok((dev_disp, Vec::new()));
-                        }
+                        let _owner_dev = row.get_str(0)?;
                     }
 
                     upsert_relay_online(
@@ -758,6 +884,7 @@ fn handle_ws_hello<M: Meta>(
                 "node": nid,
                 "nodeName": node_name,
                 "serverVersion": env!("CARGO_PKG_VERSION"),
+                "transportVersion": att.transport_version,
                 "limits": {
                     "heartbeatSeconds": 20,
                     "maxFrameBytes": NODE_MAX_FRAME_BYTES,
@@ -766,13 +893,30 @@ fn handle_ws_hello<M: Meta>(
             })
             .to_string();
             transport.send_text(conn_id, &welcome);
+
+            // RFC-004 §3.3.2: drain queued offline deletes for this node on connect.
+            if let Ok(pending) = meta.read(|r| list_pending_node_deletes(r, nid, 500))
+                && !pending.is_empty()
+            {
+                let session_ids: Vec<String> =
+                    pending.into_iter().map(|p| p.root_session_id).collect();
+                let frame = json!({
+                    "type": "pending_deletes",
+                    "sessionIds": session_ids,
+                })
+                .to_string();
+                transport.send_text(conn_id, &frame);
+            }
+
             broadcast_nodes_to_browsers(meta, transport);
         }
         WsKind::NodeBrowser => {
             att.hello_done = true;
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
-            for frame in build_node_browser_initial_frames(meta, transport) {
+            for frame in
+                build_node_browser_initial_frames_with_version(meta, transport, att.transport_version)
+            {
                 transport.send_text(conn_id, &frame);
             }
         }
@@ -820,6 +964,566 @@ fn record_rejected_relay_event<M: Meta>(
         )?;
         Ok(())
     })?;
+    Ok(())
+}
+
+/// Handles multiplexed Relay v2 frames on `/api/relay/v2/connect` (`Bearer pkn_`, `RFC-004` §3.2.4):
+/// - `hello` (optional idempotent metadata update)
+/// - `session.upsert` (batched `<= 64 KiB` frames, up to `512` catalog sessions per node)
+/// - `session.remove` (single or batched session removal)
+/// - `send` (1:1 `toSessionId` AND room `@mentions`)
+/// - `ack` (`{ sessionId, messageId }`: removes from `relay_mailbox` strictly after durable receipt)
+/// - `room.join` / `room.leave`
+fn handle_relay_v2_ws_frame<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    id_gen: &dyn IdGen,
+    att: &WsAttachment,
+    msg_type: &str,
+    val: &Value,
+    now: i64,
+) -> anyhow::Result<()> {
+    let Some(ref node_id) = att.node_id else {
+        transport.close_conn(&att.conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
+        return Ok(());
+    };
+    let token_hash = att.token_hash.clone().unwrap_or_default();
+
+    match msg_type {
+        "hello" => {
+            let host = val
+                .get("host")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(255).collect::<String>());
+            let nid_c = node_id.clone();
+            let node_name_opt = meta.tx(|tx| {
+                let Some(row) = tx.query_opt(
+                    "SELECT name FROM nodes WHERE id = ?1",
+                    &[SqlVal::Text(nid_c.clone())],
+                )?
+                else {
+                    return Ok(None);
+                };
+                let name = row.get_str(0)?.to_owned();
+                tx.execute(
+                    "UPDATE nodes SET last_seen_at = ?1, last_host = COALESCE(?2, last_host) WHERE id = ?3",
+                    &[SqlVal::Int(now), host.clone().into(), SqlVal::Text(nid_c)],
+                )?;
+                Ok(Some(name))
+            })?;
+            let Some(node_name) = node_name_opt else {
+                transport.close_conn(&att.conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
+                return Ok(());
+            };
+            transport.send_text(
+                &att.conn_id,
+                &build_relay_node_welcome(node_id, &node_name, att.transport_version),
+            );
+        }
+        "session.upsert" => {
+            let entries: Vec<&Value> = if let Some(arr) = val.get("sessions").and_then(Value::as_array)
+            {
+                arr.iter().collect()
+            } else if val.get("sessionId").is_some() || val.get("session_id").is_some() {
+                vec![val]
+            } else {
+                transport.send_text(
+                    &att.conn_id,
+                    &json!({"type":"error","code":"invalid_session_upsert"}).to_string(),
+                );
+                return Ok(());
+            };
+
+            let cid = att.conn_id.clone();
+            let nid = node_id.clone();
+            let th = token_hash.clone();
+
+            let (upserted_count, total_count, pending_msgs, rejected_limit) = meta.tx(|tx| {
+                let node_row = tx.query_opt(
+                    "SELECT name, legacy_device_ids_json, COALESCE(last_host, 'localhost') FROM nodes WHERE id = ?1",
+                    &[SqlVal::Text(nid.clone())],
+                )?;
+                let Some(node_row) = node_row else {
+                    return Ok((0usize, 0usize, Vec::new(), Some("node_revoked")));
+                };
+                let legacy_ids: Vec<String> =
+                    serde_json::from_str(node_row.get_str(1)?).unwrap_or_default();
+                let default_host = node_row.get_str(2)?.to_owned();
+
+                let existing_rows = tx.query(
+                    "SELECT session_id FROM relay_online WHERE conn_id = ?1 LIMIT 600",
+                    &[SqlVal::Text(cid.clone())],
+                )?;
+                let mut existing_sids: HashSet<String> = existing_rows
+                    .into_iter()
+                    .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
+                    .collect();
+
+                let mut upserted_sids = Vec::with_capacity(entries.len());
+                for item in &entries {
+                    let Some(sid) = item
+                        .get("sessionId")
+                        .or_else(|| item.get("session_id"))
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| valid_session_id(s))
+                    else {
+                        continue;
+                    };
+
+                    if !existing_sids.contains(sid)
+                        && existing_sids.len() >= RELAY_MAX_CATALOG_SESSIONS
+                    {
+                        return Ok((
+                            upserted_sids.len(),
+                            existing_sids.len(),
+                            Vec::new(),
+                            Some("catalog_limit_exceeded"),
+                        ));
+                    }
+
+                    // Verify ownership (node_id OR adopted legacy_device_ids).
+                    if let Some(srow) = tx.query_opt(
+                        "SELECT device FROM sessions WHERE id = ?1",
+                        &[SqlVal::Text(sid.to_owned())],
+                    )? {
+                        let owner_dev = srow.get_str(0)?;
+                        if !owner_dev.is_empty()
+                            && owner_dev != nid
+                            && !legacy_ids.iter().any(|l| l == owner_dev)
+                        {
+                            continue;
+                        }
+                    }
+
+                    let name = item
+                        .get("name")
+                        .or_else(|| item.get("label"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().chars().take(200).collect::<String>())
+                        .filter(|s| !s.is_empty());
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().chars().take(200).collect::<String>())
+                        .filter(|s| !s.is_empty());
+                    let cwd = item
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(1024)
+                        .collect::<String>();
+                    let project = item
+                        .get("project")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(255)
+                        .collect::<String>();
+                    let host = item
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(255).collect::<String>())
+                        .unwrap_or_else(|| default_host.clone());
+                    let model = item
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().chars().take(200).collect::<String>())
+                        .filter(|s| !s.is_empty());
+                    let busy = item
+                        .get("busy")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| {
+                            item.get("state").and_then(Value::as_str) == Some("busy")
+                                || item.get("runState").and_then(Value::as_str) == Some("running")
+                        });
+                    let pi_version = item
+                        .get("piVersion")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+
+                    upsert_relay_online(
+                        tx,
+                        &RelayOnlineRow {
+                            session_id: sid.to_owned(),
+                            conn_id: cid.clone(),
+                            device: nid.clone(),
+                            token_hash: th.clone(),
+                            host,
+                            name: name.clone(),
+                            title: title.clone(),
+                            cwd,
+                            project: project.clone(),
+                            model: model.clone(),
+                            busy,
+                            pi_version,
+                            relay_version: "2".to_owned(),
+                            connected_at: att.accepted_at_ms,
+                            state_since: now,
+                            last_seen_at: now,
+                        },
+                    )?;
+                    upsert_relay_remembered(
+                        tx,
+                        &OfflineOwnerRow {
+                            session_id: sid.to_owned(),
+                            device: nid.clone(),
+                            until_ms: now + MAILBOX_TTL_MS,
+                            seq: now as u64,
+                        },
+                    )?;
+
+                    // Optional room memberships carried on session.upsert.
+                    if let Some(rooms) = item.get("rooms").and_then(Value::as_array) {
+                        for r_val in rooms {
+                            if let Some(raw_r) = r_val.as_str() {
+                                let rname = normalize_room_name(raw_r);
+                                if valid_room_name(rname) {
+                                    let room_exists = tx
+                                        .query_opt(
+                                            "SELECT 1 FROM relay_rooms WHERE name = ?1",
+                                            &[SqlVal::Text(rname.to_owned())],
+                                        )?
+                                        .is_some();
+                                    if room_exists {
+                                        tx.execute(
+                                            "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, joined_at)
+                                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                             ON CONFLICT(room, session_id) DO UPDATE SET
+                                                 device = excluded.device,
+                                                 name = COALESCE(excluded.name, relay_room_members.name),
+                                                 title = COALESCE(excluded.title, relay_room_members.title),
+                                                 project = COALESCE(excluded.project, relay_room_members.project),
+                                                 model = COALESCE(excluded.model, relay_room_members.model)",
+                                            &[
+                                                SqlVal::Text(rname.to_owned()),
+                                                SqlVal::Text(sid.to_owned()),
+                                                SqlVal::Text(nid.clone()),
+                                                name.clone().into(),
+                                                title.clone().into(),
+                                                (!project.is_empty()).then_some(project.clone()).into(),
+                                                model.clone().into(),
+                                                SqlVal::Int(now),
+                                            ],
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    existing_sids.insert(sid.to_owned());
+                    upserted_sids.push(sid.to_owned());
+                }
+
+                // Drain un-ACKed mailbox items for all upserted sessions (kept in relay_mailbox until `ack`).
+                let cutoff = now - MAILBOX_TTL_MS;
+                let mut msgs = Vec::new();
+                for sid in &upserted_sids {
+                    let mb_rows = tx.query(
+                        "SELECT id, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at
+                         FROM relay_mailbox
+                         WHERE session_id = ?1 AND sent_at > ?2
+                         ORDER BY seq ASC
+                         LIMIT 100",
+                        &[SqlVal::Text(sid.clone()), SqlVal::Int(cutoff)],
+                    )?;
+                    for r in mb_rows {
+                        msgs.push((
+                            sid.clone(),
+                            r.get_str(0)?.to_owned(),
+                            r.get_opt_str(1)?.map(str::to_owned),
+                            r.get_str(2)?.to_owned(),
+                            r.get_str(3)?.to_owned(),
+                            r.get_str(4)?.to_owned(),
+                            r.get_bool(5)?,
+                            r.get_opt_str(6)?.map(str::to_owned),
+                            r.get_i64(7)?,
+                            r.get_i64(8)?,
+                        ));
+                    }
+                }
+                Ok((upserted_sids.len(), existing_sids.len(), msgs, None))
+            })?;
+
+            if let Some(err_code) = rejected_limit {
+                if err_code == "node_revoked" {
+                    transport.close_conn(&att.conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
+                } else {
+                    transport.send_text(
+                        &att.conn_id,
+                        &json!({"type":"error","code":err_code,"maxSessions":RELAY_MAX_CATALOG_SESSIONS}).to_string(),
+                    );
+                }
+                return Ok(());
+            }
+
+            transport.send_text(
+                &att.conn_id,
+                &json!({
+                    "type": "session.upsert.ok",
+                    "count": upserted_count,
+                    "total": total_count,
+                })
+                .to_string(),
+            );
+
+            for (to_sid, mid, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at)
+                in pending_msgs
+            {
+                let from_val =
+                    serde_json::from_str::<Value>(&from_json).unwrap_or(Value::String(from_json));
+                let mentions: Vec<String> =
+                    serde_json::from_str(&mentions_json).unwrap_or_default();
+                let mut msg = json!({
+                    "type": "message",
+                    "toSessionId": to_sid,
+                    "messageId": mid,
+                    "id": mid,
+                    "from": from_val,
+                    "text": text,
+                    "urgent": urgent,
+                    "hops": hops,
+                    "sentAt": sent_at,
+                });
+                if let Some(rm) = room {
+                    msg["room"] = json!(rm);
+                }
+                if !mentions.is_empty() {
+                    msg["mentions"] = json!(mentions);
+                }
+                if let Some(rt) = reply_to {
+                    msg["replyTo"] = json!(rt);
+                }
+                transport.send_text(&att.conn_id, &msg.to_string());
+            }
+        }
+        "session.remove" => {
+            let mut sids: Vec<String> = Vec::new();
+            if let Some(arr) = val.get("sessionIds").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        sids.push(s.to_owned());
+                    }
+                }
+            }
+            if let Some(s) = val
+                .get("sessionId")
+                .or_else(|| val.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sids.push(s.to_owned());
+            }
+            let cid = att.conn_id.clone();
+            let nid = node_id.clone();
+            let removed = meta.tx(|tx| {
+                let mut n = 0usize;
+                for sid in &sids {
+                    let del = tx.execute(
+                        "DELETE FROM relay_online WHERE session_id = ?1 AND conn_id = ?2",
+                        &[SqlVal::Text(sid.clone()), SqlVal::Text(cid.clone())],
+                    )?;
+                    if del > 0 {
+                        n += del;
+                        upsert_relay_remembered(
+                            tx,
+                            &OfflineOwnerRow {
+                                session_id: sid.clone(),
+                                device: nid.clone(),
+                                until_ms: now + MAILBOX_TTL_MS,
+                                seq: now as u64,
+                            },
+                        )?;
+                    }
+                }
+                Ok(n)
+            })?;
+            transport.send_text(
+                &att.conn_id,
+                &json!({"type":"session.remove.ok","count":removed}).to_string(),
+            );
+        }
+        "ack" => {
+            let Some(msg_id) = val
+                .get("messageId")
+                .or_else(|| val.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(());
+            };
+            let session_id = val
+                .get("sessionId")
+                .or_else(|| val.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mid_c = msg_id.to_owned();
+            let sid_c = session_id.clone();
+            let ack_info = meta.tx(|tx| {
+                let mb_deleted = if let Some(ref sid) = sid_c {
+                    tx.execute(
+                        "DELETE FROM relay_mailbox WHERE id = ?1 AND session_id = ?2",
+                        &[SqlVal::Text(mid_c.clone()), SqlVal::Text(sid.clone())],
+                    )?
+                } else {
+                    tx.execute(
+                        "DELETE FROM relay_mailbox WHERE id = ?1",
+                        &[SqlVal::Text(mid_c.clone())],
+                    )?
+                };
+                let ev_updated = tx.execute(
+                    "UPDATE relay_events SET status = 'delivered', delivered_at = ?1 WHERE id = ?2 AND status = 'queued'",
+                    &[SqlVal::Int(now), SqlVal::Text(mid_c.clone())],
+                )?;
+                if mb_deleted == 0 && ev_updated == 0 {
+                    return Ok(None);
+                }
+                let Some(r) = tx.query_opt(
+                    "SELECT from_json, to_json FROM relay_events WHERE id = ?1",
+                    &[SqlVal::Text(mid_c)],
+                )? else {
+                    return Ok(None);
+                };
+                let from_val: Value =
+                    serde_json::from_str(r.get_str(0)?).unwrap_or(Value::Null);
+                let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
+                let sender_sid = from_val
+                    .get("sessionId")
+                    .or_else(|| from_val.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let sender_conns = if let Some(ref s_sid) = sender_sid {
+                    tx.query(
+                        "SELECT conn_id FROM relay_online WHERE session_id = ?1 LIMIT 64",
+                        &[SqlVal::Text(s_sid.clone())],
+                    )?
+                    .into_iter()
+                    .filter_map(|cr| cr.get_str(0).ok().map(str::to_owned))
+                    .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                Ok(Some((sender_conns, to_val)))
+            })?;
+            if let Some((sender_conns, to_val)) = ack_info {
+                let status_frame = json!({
+                    "type": "status",
+                    "id": msg_id,
+                    "messageId": msg_id,
+                    "status": "delivered",
+                    "to": to_val,
+                    "at": now,
+                })
+                .to_string();
+                for scid in sender_conns {
+                    transport.send_text(&scid, &status_frame);
+                }
+            }
+        }
+        "room.join" => {
+            let room_raw = val.get("room").and_then(Value::as_str).unwrap_or("");
+            let rname = normalize_room_name(room_raw).to_owned();
+            let sid = val
+                .get("sessionId")
+                .or_else(|| val.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if valid_room_name(&rname) && valid_session_id(sid) {
+                let nid = node_id.clone();
+                let sid_c = sid.to_owned();
+                meta.tx(|tx| {
+                    let exists = tx
+                        .query_opt(
+                            "SELECT 1 FROM relay_rooms WHERE name = ?1",
+                            &[SqlVal::Text(rname.clone())],
+                        )?
+                        .is_some();
+                    if exists {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO relay_room_members (room, session_id, device, joined_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            &[
+                                SqlVal::Text(rname.clone()),
+                                SqlVal::Text(sid_c),
+                                SqlVal::Text(nid),
+                                SqlVal::Int(now),
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        "room.leave" => {
+            let room_raw = val.get("room").and_then(Value::as_str).unwrap_or("");
+            let rname = normalize_room_name(room_raw).to_owned();
+            let sid = val
+                .get("sessionId")
+                .or_else(|| val.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !rname.is_empty() && !sid.is_empty() {
+                let sid_c = sid.to_owned();
+                meta.tx(|tx| {
+                    tx.execute(
+                        "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+                        &[SqlVal::Text(rname), SqlVal::Text(sid_c)],
+                    )?;
+                    Ok(())
+                })?;
+            }
+        }
+        "send" => {
+            let from_sid = val
+                .get("fromSessionId")
+                .or_else(|| val.get("from_session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut virtual_att = att.clone();
+            virtual_att.device_id = Some(node_id.clone());
+            virtual_att.session_id = from_sid;
+            return handle_relay_ws_frame(meta, transport, id_gen, &virtual_att, msg_type, val, now);
+        }
+        "board_update" | "state" => {
+            let sid = val
+                .get("sessionId")
+                .or_else(|| val.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut virtual_att = att.clone();
+            virtual_att.device_id = Some(node_id.clone());
+            virtual_att.session_id = sid;
+            return handle_relay_ws_frame(meta, transport, id_gen, &virtual_att, msg_type, val, now);
+        }
+        _ => {
+            transport.send_text(
+                &att.conn_id,
+                &json!({
+                    "type": "error",
+                    "code": "unsupported_message_type",
+                    "message_type": msg_type,
+                })
+                .to_string(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -967,7 +1671,8 @@ fn handle_relay_ws_frame<M: Meta>(
         "send" | "relay" | "message" => {
             let client_id = val.get("clientId").and_then(Value::as_str).map(str::to_owned);
             let target_sid = val
-                .get("to")
+                .get("toSessionId")
+                .or_else(|| val.get("to"))
                 .or_else(|| val.get("to_session_id"))
                 .or_else(|| val.get("target_session_id"))
                 .and_then(Value::as_str)
@@ -990,7 +1695,7 @@ fn handle_relay_ws_frame<M: Meta>(
                 let dev_id = att.device_id.clone().unwrap_or_else(|| "web".to_owned());
                 let dev_name = tx
                     .query_opt(
-                        "SELECT name FROM devices WHERE id = ?1",
+                        "SELECT name FROM nodes WHERE id = ?1",
                         &[SqlVal::Text(dev_id.clone())],
                     )?
                     .and_then(|r| r.get_str(0).ok().map(str::to_owned))
@@ -1233,7 +1938,7 @@ fn handle_relay_ws_frame<M: Meta>(
                     transport,
                     &target,
                     &to_json,
-                    Some(&att.conn_id),
+                    (att.kind != WsKind::RelayNode).then_some(att.conn_id.as_str()),
                     val.get("payload").map(|_| &payload_val),
                     &spec,
                 )?;
@@ -1263,7 +1968,7 @@ fn handle_relay_ws_frame<M: Meta>(
                 .to_string();
                 for (cid, other) in transport.list_conns() {
                     if cid != att.conn_id
-                        && matches!(other.kind, WsKind::RelayDevice | WsKind::RelayBrowser)
+                        && matches!(other.kind, WsKind::RelayNode | WsKind::RelayBrowser)
                         && other.hello_done
                     {
                         transport.send_text(&cid, &out_frame);
@@ -1308,7 +2013,7 @@ fn handle_relay_ws_frame<M: Meta>(
             .to_string();
             for (cid, other) in transport.list_conns() {
                 if cid != att.conn_id
-                    && matches!(other.kind, WsKind::RelayDevice | WsKind::RelayBrowser)
+                    && matches!(other.kind, WsKind::RelayNode | WsKind::RelayBrowser)
                     && other.hello_done
                 {
                     transport.send_text(&cid, &bcast);
@@ -1518,6 +2223,39 @@ fn handle_node_ws_frame<M: Meta>(
             meta.tx(|tx| delete_node_channel(tx, &ch_c))?;
             transport.send_text(&target, &val.to_string());
         }
+        "pending_deletes_ack" | "pending_delete_ack" => {
+            if att.kind != WsKind::NodeAgent {
+                return Ok(());
+            }
+            let Some(ref node_id) = att.node_id else {
+                return Ok(());
+            };
+            let mut sids: Vec<String> = Vec::new();
+            if let Some(arr) = val.get("sessionIds").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        sids.push(s.to_owned());
+                    }
+                }
+            }
+            if let Some(s) = val
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sids.push(s.to_owned());
+            }
+            if !sids.is_empty() {
+                let nid = node_id.clone();
+                meta.tx(|tx| {
+                    for sid in &sids {
+                        delete_pending_node_delete(tx, &nid, sid)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         _ => {
             transport.send_text(
                 &att.conn_id,
@@ -1554,7 +2292,7 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
         return Ok(None);
     }
     let mut has_pending_hello = false;
-    let mut alive_count = 0usize;
+    let mut v1_alive_count = 0usize;
     let mut node_agent_closed = false;
 
     for (cid, att) in conns {
@@ -1571,29 +2309,18 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
                 );
             } else {
                 has_pending_hello = true;
-                alive_count += 1;
+                v1_alive_count += 1;
             }
             continue;
         }
 
-        // Check out-of-process revocation (e.g. CLI `pika token revoke` / `pika node revoke`).
+        // Check out-of-process revocation (e.g. CLI `pika node revoke`).
         let revoked = match att.kind {
-            WsKind::NodeAgent => att.token_hash.as_deref().is_some_and(|h| {
+            WsKind::NodeAgent | WsKind::RelayNode => att.token_hash.as_deref().is_some_and(|h| {
                 let h = h.to_owned();
                 meta.read(|r| {
                     Ok(r.query_opt(
                         "SELECT 1 FROM nodes WHERE token_hash = ?1",
-                        &[SqlVal::Text(h)],
-                    )?
-                    .is_none())
-                })
-                .unwrap_or(false)
-            }),
-            WsKind::RelayDevice => att.token_hash.as_deref().is_some_and(|h| {
-                let h = h.to_owned();
-                meta.read(|r| {
-                    Ok(r.query_opt(
-                        "SELECT 1 FROM tokens WHERE hash = ?1",
                         &[SqlVal::Text(h)],
                     )?
                     .is_none())
@@ -1639,6 +2366,12 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
             continue;
         }
 
+        // RFC-006 §3.2.A: `?v=2` sockets use client-initiated `{"type":"ping"}` matched by
+        // `setWebSocketAutoResponse` so idle sockets cause 0 DO wakes and do NOT arm `alarm_ws`.
+        if att.transport_version >= 2 {
+            continue;
+        }
+
         if now_ms - att.last_seen_ms >= dead_after_ms {
             close_alarm_conn(
                 meta,
@@ -1651,7 +2384,7 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
             );
             continue;
         }
-        alive_count += 1;
+        v1_alive_count += 1;
         if now_ms - att.last_seen_ms >= heartbeat_ms {
             let ping = json!({ "type": "ping", "at": now_ms, "ts": now_ms }).to_string();
             transport.send_text(&cid, &ping);
@@ -1662,7 +2395,7 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
         broadcast_nodes_to_browsers(meta, transport);
     }
 
-    if alive_count == 0 {
+    if v1_alive_count == 0 {
         Ok(None)
     } else if has_pending_hello {
         Ok(Some(now_ms + WS_HELLO_TIMEOUT_MS.min(heartbeat_ms)))
@@ -1836,32 +2569,35 @@ fn deliver_room_message<M: Meta>(
         Err(rejected) => return Ok(rejected),
     };
 
-    if !resolved.online_conns.is_empty() {
-        let mut push_frame = json!({
-            "type": "message",
-            "id": msg.msg_id,
-            "room": room,
-            "from": msg.from_val,
-            "text": msg.text,
-            "urgent": msg.urgent,
-            "hops": msg.hops,
-            "sentAt": msg.now,
-        });
-        if !resolved.resolved_ids.is_empty() {
-            push_frame["mentions"] = json!(resolved.resolved_ids);
-        }
-        if let Some(rt) = msg.reply_to {
-            push_frame["replyTo"] = json!(rt);
-        }
-        let push_str = push_frame.to_string();
-        for (_msid, mcid) in resolved.online_conns {
-            transport.send_text(&mcid, &push_str);
-        }
-    }
-    if !resolved.offline_sessions.is_empty() {
+    if !resolved.online_conns.is_empty() || !resolved.offline_sessions.is_empty() {
         let mentions_json =
             serde_json::to_string(&resolved.resolved_ids).unwrap_or_else(|_| "[]".to_owned());
+        // RFC-004 §3.2.4: persist EVERY notified recipient into `relay_mailbox` first so un-ACKed
+        // room `@mentions` survive daemon restart or `MAX_ACTIVE_RUNS` backpressure until `ack`.
+        let mut online_envelopes: Vec<(String, String, String)> =
+            Vec::with_capacity(resolved.online_conns.len());
         meta.tx(|tx| {
+            for (msid, mcid) in &resolved.online_conns {
+                let mb_id = id_gen.next_ulid(msg.now);
+                let mb_to = json!({ "sessionId": msid }).to_string();
+                tx.execute(
+                    "INSERT INTO relay_mailbox (id, session_id, owner, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at) VALUES (?1, ?2, 'owner', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    &[
+                        SqlVal::Text(mb_id.clone()),
+                        SqlVal::Text(msid.clone()),
+                        SqlVal::Text(msg.from_json.to_owned()),
+                        SqlVal::Text(mb_to),
+                        SqlVal::Text(room.to_owned()),
+                        SqlVal::Text(mentions_json.clone()),
+                        SqlVal::Text(msg.text.to_owned()),
+                        SqlVal::Int(i64::from(msg.urgent)),
+                        msg.reply_to.map(str::to_owned).into(),
+                        SqlVal::Int(msg.hops),
+                        SqlVal::Int(msg.now),
+                    ],
+                )?;
+                online_envelopes.push((msid.clone(), mcid.clone(), mb_id));
+            }
             for msid in &resolved.offline_sessions {
                 let mb_id = id_gen.next_ulid(msg.now);
                 let mb_to = json!({ "sessionId": msid }).to_string();
@@ -1884,6 +2620,28 @@ fn deliver_room_message<M: Meta>(
             }
             Ok(())
         })?;
+
+        for (msid, mcid, mb_id) in online_envelopes {
+            let mut push_frame = json!({
+                "type": "message",
+                "toSessionId": msid,
+                "messageId": mb_id,
+                "id": mb_id,
+                "room": room,
+                "from": msg.from_val,
+                "text": msg.text,
+                "urgent": msg.urgent,
+                "hops": msg.hops,
+                "sentAt": msg.now,
+            });
+            if !resolved.resolved_ids.is_empty() {
+                push_frame["mentions"] = json!(resolved.resolved_ids);
+            }
+            if let Some(rt) = msg.reply_to {
+                push_frame["replyTo"] = json!(rt);
+            }
+            transport.send_text(&mcid, &push_frame.to_string());
+        }
     }
 
     Ok(RoomSendOutcome::Delivered {
@@ -1941,6 +2699,8 @@ fn deliver_direct_message<M: Meta>(
 
     let mut out_frame = json!({
         "type": "message",
+        "toSessionId": target,
+        "messageId": msg.msg_id,
         "id": msg.msg_id,
         "from": msg.from_val,
         "text": msg.text,
@@ -2191,10 +2951,24 @@ fn resolve_room_mentions(
 }
 
 fn load_device_names(tx: &dyn MetaRead) -> anyhow::Result<BTreeMap<String, String>> {
-    let rows = tx.query("SELECT id, name FROM devices", &[])?;
     let mut map = BTreeMap::new();
+    if let Some(blob) = pika_core::catalog::get_blob_setting(tx, "legacy_device_names")?
+        && let Ok(legacy_map) = serde_json::from_slice::<BTreeMap<String, String>>(&blob)
+    {
+        map.extend(legacy_map);
+    }
+    let rows = tx.query(
+        "SELECT id, name, legacy_device_ids_json FROM nodes LIMIT 500",
+        &[],
+    )?;
     for r in rows {
-        map.insert(r.get_str(0)?.to_owned(), r.get_str(1)?.to_owned());
+        let id = r.get_str(0)?.to_owned();
+        let name = r.get_str(1)?.to_owned();
+        let legacy: Vec<String> = serde_json::from_str(r.get_str(2)?).unwrap_or_default();
+        for lid in legacy {
+            map.insert(lid, name.clone());
+        }
+        map.insert(id, name);
     }
     Ok(map)
 }
@@ -2441,8 +3215,8 @@ pub fn http_relay_sessions<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
                     o.connected_at, o.state_since, o.last_seen_at, \
                     EXISTS(SELECT 1 FROM sessions s WHERE s.id = o.session_id) \
              FROM relay_online o \
-             LEFT JOIN devices d ON d.id = o.device \
-             ORDER BY LOWER(COALESCE(d.name, o.device)) ASC, o.device ASC, o.connected_at DESC, o.session_id ASC",
+             LEFT JOIN nodes d ON d.id = o.device \
+             ORDER BY LOWER(COALESCE(d.name, o.device)) ASC, o.device ASC, o.connected_at DESC, o.session_id ASC LIMIT 500",
             &[],
         )?;
         let mut items = Vec::with_capacity(rows.len());
@@ -2481,7 +3255,7 @@ fn build_room_summary_tx(
          m.joined_at, o.busy \
          FROM relay_room_members m \
          LEFT JOIN relay_online o ON o.session_id = m.session_id \
-         LEFT JOIN devices d ON d.id = COALESCE(o.device, m.device) \
+         LEFT JOIN nodes d ON d.id = COALESCE(o.device, m.device) \
          WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
         &[SqlVal::Text(rname.to_owned())],
     )?;
@@ -2909,7 +3683,7 @@ pub fn http_relay_room_members_list<M: Meta>(
              m.joined_at, o.busy \
              FROM relay_room_members m \
              LEFT JOIN relay_online o ON o.session_id = m.session_id \
-             LEFT JOIN devices d ON d.id = COALESCE(o.device, m.device) \
+             LEFT JOIN nodes d ON d.id = COALESCE(o.device, m.device) \
              WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
             &[SqlVal::Text(clean)],
         )?;
@@ -3598,7 +4372,7 @@ pub fn http_relay_room_boards<M: Meta>(meta: &M, name: &str) -> Result<Option<Va
              JOIN relay_room_members m ON m.session_id = b.session_id \
              LEFT JOIN relay_online o ON o.session_id = b.session_id \
              LEFT JOIN sessions s ON s.id = b.session_id \
-             LEFT JOIN devices d ON d.id = b.device \
+             LEFT JOIN nodes d ON d.id = b.device \
              WHERE m.room = ?1 ORDER BY b.updated_at DESC",
             &[SqlVal::Text(rname.clone())],
         )?;
@@ -3624,7 +4398,7 @@ pub fn http_relay_board_detail<M: Meta>(
              FROM relay_boards b \
              LEFT JOIN relay_online o ON o.session_id = b.session_id \
              LEFT JOIN sessions s ON s.id = b.session_id \
-             LEFT JOIN devices d ON d.id = b.device \
+             LEFT JOIN nodes d ON d.id = b.device \
              WHERE b.session_id = ?1",
             &[SqlVal::Text(session_id.to_owned())],
         )?;
@@ -4124,7 +4898,7 @@ pub fn http_node_rename<M: Meta>(
     node_id: &str,
     name: &str,
 ) -> Result<Option<String>, HubHttpError> {
-    let Some(valid) = crate::auth::device_name(name) else {
+    let Some(valid) = crate::auth::validate_node_name(name) else {
         return Err(HubHttpError::new(400, "invalid_name"));
     };
     let clean = valid.to_owned();

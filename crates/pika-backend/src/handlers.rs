@@ -1,69 +1,80 @@
 use std::collections::BTreeMap;
 
+use pika_core::catalog::{ObjectIntentRow, insert_object_intents, insert_pending_node_delete};
 use pika_core::fold::refresh_hidden_and_dream;
 use pika_core::gc::{delete_project_tx, delete_session_tx, plan_project, plan_session};
-use pika_core::ingest::{commit_batch_tx, prepare_batch, Batch, CommitOutcome, PrepareOutcome};
+use pika_core::ingest::{
+    Batch, CommitOutcome, DocumentBatch, PrepareOutcome, StreamBatch, commit_batch_tx,
+    prepare_batch,
+};
+use pika_core::mem_cap::{current_heap_bytes, wasm_memory_mb};
+use pika_core::object_writer::BufferedObjectWriter;
 use pika_core::pricing::PriceTable;
 use pika_core::read_pin::ReadScope;
-use pika_core::traits::{Clock, IdGen, Meta, Objects, SqlVal, ZstdCodec};
-use pika_core::util::{encode_path_segment, valid_project};
-use pika_core::{CoreError, EngineConfig};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use pika_core::traits::{Clock, IdGen, Meta, Objects, QueryTagCounters, SqlVal, ZstdCodec};
+use pika_core::util::{encode_path_segment, sha256_hex, valid_project};
+use pika_core::{CoreError, EngineConfig, staging_key};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 
 use crate::auth::{
-    approve_pairing, authenticate_device, authenticate_owner, build_callback_redirect_url,
-    build_clear_session_cookie, build_set_session_cookie, canonical_pair_bind,
-    canonical_pair_poll, canonical_pair_start, check_api_v1_csrf,
-    create_device, delete_auth_session, delete_device, delete_pairing, deny_pairing,
-    device_key_hash, enforce_owner_token_boundary, exchange_pkce_code,
-    generate_authorize_csrf_token, handle_login, handle_logout,
-    is_same_origin_or_public, issue_pkce_code, list_auth_sessions, list_devices, list_owner_tokens,
-    list_pairings, mint_owner_token, pair_bind, pair_poll, pair_start, parse_authorize_params,
-    parse_bearer_token, parse_cookie, patch_device, render_pkce_authorize_html,
-    revoke_all_auth_sessions, revoke_owner_token, session_cookie_path,
-    verify_authorize_csrf_token, AuthError, AuthMode, CanonicalBindOutcome,
-    CanonicalPairStartReq, CanonicalPollOutcome, LoginRequest, OwnerPrincipal, PairingContinues,
-    PkceTokenExchangeRequest, WorkerConfig, AUTHORIZE_CSP, SESSION_COOKIE_NAME,
-};
-use crate::maintenance::{
-    record_search_hot_activity, request_search_busy_flush, IDLE_FLUSH_HOT_MS,
+    AUTHORIZE_CSP, AuthError, AuthMode, CreateJoinTicketRequest, JoinNodeRequest, LoginRequest,
+    NoopTurnHttpClient, OwnerPrincipal, PkceTokenExchangeRequest, RTC_ICE_TTL_SECS,
+    TurnHttpClient, WorkerConfig, adopt_device, authenticate_node_pkn, authenticate_owner,
+    build_callback_redirect_url, build_clear_session_cookie, build_coturn_ice_servers,
+    build_set_session_cookie, build_stun_only_ice_servers, check_and_record_rtc_ice_rate_limit,
+    check_api_v1_csrf, create_join_ticket, delete_auth_session, enforce_owner_token_boundary,
+    exchange_pkce_code, generate_authorize_csrf_token, handle_login, handle_logout,
+    is_same_origin_or_public, issue_pkce_code, list_auth_sessions, list_owner_tokens,
+    mint_owner_token, parse_authorize_params, parse_bearer_token, patch_node, redeem_join_ticket,
+    render_pkce_authorize_html, revoke_all_auth_sessions, revoke_owner_token, session_cookie_path,
+    verify_authorize_csrf_token,
 };
 use crate::jobs::JobMessage;
-use crate::memory::{
-    handle_acquire_dream_lease, handle_commit_dream_lease, handle_forget_note,
-    handle_list_batches, handle_list_revisions, handle_owner_delete_note,
-    handle_owner_scope_notes, handle_owner_scopes, handle_release_dream_lease,
-    handle_renew_dream_lease, handle_revert_batch, handle_save_note, handle_search_memory,
-    handle_used_notes, handle_view_memory, DreamCommitRequest, DreamLeaseRequest,
-    DreamReleaseRequest, ForgetNoteRequest, MemoryError, SaveNoteRequest, UsedNotesRequest,
-    ViewMode,
+use crate::maintenance::{
+    IDLE_FLUSH_HOT_MS, record_search_hot_activity, request_search_busy_flush,
 };
-use crate::platform::{decode_gzip_body, BodyDecodeError, EdgeSemaphores};
+use crate::memory::{
+    DreamCommitRequest, DreamLeaseRequest, DreamReleaseRequest, ForgetNoteRequest, MemoryError,
+    SaveNoteRequest, UsedNotesRequest, ViewMode, handle_acquire_dream_lease,
+    handle_commit_dream_lease, handle_forget_note, handle_list_batches, handle_list_revisions,
+    handle_owner_delete_note, handle_owner_scope_notes, handle_owner_scopes,
+    handle_release_dream_lease, handle_renew_dream_lease, handle_revert_batch, handle_save_note,
+    handle_search_memory, handle_used_notes, handle_view_memory,
+};
+use crate::platform::{
+    BodyDecodeError, IsolateCaps, MAX_BATCH_RAW_BYTES, MAX_STAGE_LINE_RAW_BYTES, MemOpClass,
+    decode_gzip_body,
+};
 use crate::read::{
+    EntriesQuery, HerderListQuery, PatchPublishingRequest, ReadError, SearchQuery,
+    SessionListQuery, StatisticsQuery, TurnsQuery, UsageQuery, VisitorViewRequest,
     handle_extension_usage, handle_facets, handle_get_publishing, handle_get_session,
     handle_herder_run_detail, handle_herder_runs, handle_list_sessions, handle_patch_publishing,
     handle_record_visitor_view, handle_search, handle_session_entries, handle_session_export,
     handle_session_image, handle_session_raw, handle_session_trace, handle_session_turns,
     handle_session_updates, handle_statistics, handle_tree, handle_usage, handle_visitor_origins,
-    parse_bool_param, parse_time_str, EntriesQuery, HerderListQuery, PatchPublishingRequest,
-    ReadError, SearchQuery, SessionListQuery, StatisticsQuery, TurnsQuery, UsageQuery,
-    VisitorViewRequest,
+    parse_bool_param, parse_time_str,
 };
-use crate::ui::{serve_ui, user_mount_base, UiAssetStore};
+use crate::telemetry_api::{
+    HEADER_PIKA_REQ_ID, HEADER_PIKA_TAIL_SECRET, ServerTimingMetrics, TailIngestPayload,
+    TelemetryState, handle_get_telemetry, handle_tail_ingest, resolve_req_id,
+    verify_tail_ingest_secret,
+};
+use crate::ui::{UiAssetStore, serve_ui, user_mount_base};
 use crate::ws_hub::{
-    authenticate_node, broadcast_nodes_to_browsers, build_node_browser_initial_frames,
-    close_conns_by_tag, http_deck_project_create, http_deck_project_delete,
-    http_deck_project_keys, http_deck_project_patch, http_deck_projects_list, http_node_create,
-    http_node_delete, http_node_rename, http_nodes_list, http_relay_board_detail, http_relay_device_room_action,
-    http_relay_events, http_relay_post_message, http_relay_put_board, http_relay_remembered,
-    http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
+    CreateRelayRoomInput, DeckProjectInput, HubHttpError, PostRelayMessageInput,
+    RoomMemberActionInput, WS_CLOSE_GOING_AWAY, WS_CLOSE_UNAUTHORIZED, WS_HEARTBEAT_INTERVAL_MS,
+    WS_HELLO_TIMEOUT_MS, WsAttachment, WsKind, WsTransport, broadcast_nodes_to_browsers,
+    build_node_browser_initial_frames_with_version, build_relay_node_welcome, close_conns_by_tag,
+    http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
+    http_deck_project_patch, http_deck_projects_list, http_node_create, http_node_delete,
+    http_nodes_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
+    http_relay_remembered, http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
     http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
-    http_relay_rooms_list, http_relay_sessions, BoardPutError, CreateRelayRoomInput,
-    DeckProjectInput, HubHttpError, PostRelayMessageInput, RoomMemberActionInput, WsAttachment,
-    WsKind, WsTransport, WS_CLOSE_GOING_AWAY, WS_CLOSE_UNAUTHORIZED, WS_HEARTBEAT_INTERVAL_MS,
-    WS_HELLO_TIMEOUT_MS,
+    http_relay_rooms_list, http_relay_sessions, push_pending_node_deletes,
 };
 
 pub const MAX_REPREPARE_ATTEMPTS: usize = 8;
@@ -176,7 +187,7 @@ pub struct DispatchEffects {
 }
 
 impl DispatchEffects {
-    fn push_alarm(&mut self, ts: i64) {
+    pub(crate) fn push_alarm(&mut self, ts: i64) {
         self.schedule_alarm_ms = Some(match self.schedule_alarm_ms {
             Some(prev) => prev.min(ts),
             None => ts,
@@ -215,7 +226,23 @@ fn map_auth_err(e: AuthError) -> HttpResponse {
     )
 }
 
+pub fn mem_pool_busy_response(message: Option<&str>) -> HttpResponse {
+    let mut val = json!({
+        "error": "mem_pool_busy",
+        "reason": "mem_pool_busy",
+    });
+    if let Some(m) = message {
+        val["message"] = json!(m);
+    }
+    HttpResponse::json(503, &val)
+        .with_header("retry-after", "1")
+        .with_no_store()
+}
+
 fn map_read_err(e: ReadError) -> HttpResponse {
+    if e.error == "mem_pool_busy" {
+        return mem_pool_busy_response(e.message.as_deref());
+    }
     error_json_response(
         e.status,
         e.error,
@@ -223,6 +250,66 @@ fn map_read_err(e: ReadError) -> HttpResponse {
         e.retry_after_secs,
         false,
     )
+}
+
+/// Optional per-request runtime hooks (`TelemetryState`, Cloudflare TURN client, `is_wasm` flag,
+/// live DO SQLite size, and per-request `QueryTagCounters`).
+pub struct HandlerContext<'a, T: TurnHttpClient = NoopTurnHttpClient> {
+    pub telemetry: Option<&'a TelemetryState>,
+    pub turn_client: &'a T,
+    pub is_wasm: bool,
+    pub db_size_bytes: Option<u64>,
+    pub query_counters: Option<&'a QueryTagCounters>,
+    pub sql_dur_ms: Option<f64>,
+}
+
+impl Default for HandlerContext<'static, NoopTurnHttpClient> {
+    fn default() -> Self {
+        static NOOP_TURN: NoopTurnHttpClient = NoopTurnHttpClient;
+        Self {
+            telemetry: None,
+            turn_client: &NOOP_TURN,
+            is_wasm: cfg!(target_arch = "wasm32"),
+            db_size_bytes: None,
+            query_counters: None,
+            sql_dur_ms: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedLineRef {
+    pub staged_key: String,
+    pub raw_bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IngestStreamWire {
+    key: String,
+    kind: String,
+    offset: u64,
+    #[serde(default)]
+    lines: Vec<String>,
+    #[serde(default)]
+    staged_lines: Vec<StagedLineRef>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    meta: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IngestBatchWire {
+    #[serde(default)]
+    client: Option<Value>,
+    #[serde(default)]
+    streams: Vec<IngestStreamWire>,
+    #[serde(default)]
+    documents: Vec<DocumentBatch>,
 }
 
 fn map_memory_err(e: MemoryError) -> HttpResponse {
@@ -333,17 +420,178 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
     codec: &Z,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     prices: &PriceTable,
     ws_transport: &dyn WsTransport,
     assets: Option<&dyn UiAssetStore>,
     uid: &str,
     req: &HttpRequest,
 ) -> (HttpResponse, DispatchEffects) {
+    let ctx = HandlerContext::default();
+    handle_http_request_with_ctx(
+        worker_cfg,
+        engine_cfg,
+        meta,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        caps,
+        prices,
+        ws_transport,
+        assets,
+        &ctx,
+        uid,
+        req,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_http_request_with_ctx<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClient>(
+    worker_cfg: &WorkerConfig,
+    engine_cfg: &EngineConfig,
+    meta: &M,
+    objs: &O,
+    codec: &Z,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    caps: &IsolateCaps,
+    prices: &PriceTable,
+    ws_transport: &dyn WsTransport,
+    assets: Option<&dyn UiAssetStore>,
+    ctx: &HandlerContext<'_, T>,
+    uid: &str,
+    req: &HttpRequest,
+) -> (HttpResponse, DispatchEffects) {
+    let req_id = resolve_req_id(req.header(HEADER_PIKA_REQ_ID), id_gen);
+    let path_norm = req.rel_path.trim_end_matches('/');
+    let path_norm = if path_norm.is_empty() { "/" } else { path_norm };
+
+    let (mut resp, mut effects) = dispatch_http_inner(
+        worker_cfg,
+        engine_cfg,
+        meta,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        caps,
+        prices,
+        ws_transport,
+        assets,
+        ctx,
+        uid,
+        &req_id,
+        req,
+    )
+    .await;
+
+    // Attach validated Cloud correlation ID (`X-Pika-Req-Id`) to every response & queued job.
+    for (job, _) in &mut effects.queued_jobs {
+        if job.req_id().is_none() {
+            *job = job.clone().with_req_id(Some(req_id.clone()));
+        }
+    }
+    resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(HEADER_PIKA_REQ_ID));
+    resp.headers.push((HEADER_PIKA_REQ_ID.to_owned(), req_id));
+
+    let now_ms = clock.now_ms();
+    if let Some(telem) = ctx.telemetry {
+        if resp.status == 503
+            && std::str::from_utf8(&resp.body)
+                .is_ok_and(|b| b.contains("mem_pool_busy"))
+        {
+            telem.record(now_ms, |b| {
+                b.mem_pool_shed_503_total = b.mem_pool_shed_503_total.saturating_add(1);
+            });
+        }
+        telem.record_mem_high_water(now_ms);
+        if let Some(qc) = ctx.query_counters {
+            telem.record_query_counts(now_ms, &qc.snapshot());
+        }
+        let _ = telem.maybe_flush(meta, codec, now_ms);
+    }
+
+    let is_public_path = path_norm == "/public"
+        || path_norm.starts_with("/public/")
+        || path_norm == "/api/public/v1"
+        || path_norm.starts_with("/api/public/v1/");
+    if is_public_path {
+        // RFC-006 §3.3.1: strip `Server-Timing` completely on `/public/*`.
+        resp.headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("server-timing"));
+    } else if (path_norm == "/api/v1" || path_norm.starts_with("/api/v1/"))
+        && resp.ws_accept.is_none()
+        && resp.status != 401
+        && resp.status != 403
+    {
+        let totals = ctx.query_counters.map(|q| q.totals()).unwrap_or_default();
+        let metrics = ServerTimingMetrics {
+            rows_read: totals.rows_read,
+            rows_written: totals.rows_written,
+            sql_dur_ms: (!ctx.is_wasm).then_some(ctx.sql_dur_ms.unwrap_or(0.0)),
+            peak_kb: (current_heap_bytes() / 1024) as u64,
+            wasm_mb: wasm_memory_mb(),
+            ..Default::default()
+        };
+        let timing_val = metrics.format_header(ctx.is_wasm);
+        resp.headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("server-timing"));
+        resp.headers.push(("server-timing".to_owned(), timing_val));
+    }
+
+    (resp, effects)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClient>(
+    worker_cfg: &WorkerConfig,
+    engine_cfg: &EngineConfig,
+    meta: &M,
+    objs: &O,
+    codec: &Z,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    caps: &IsolateCaps,
+    prices: &PriceTable,
+    ws_transport: &dyn WsTransport,
+    assets: Option<&dyn UiAssetStore>,
+    ctx: &HandlerContext<'_, T>,
+    uid: &str,
+    req_id: &str,
+    req: &HttpRequest,
+) -> (HttpResponse, DispatchEffects) {
     let mut effects = DispatchEffects::default();
     let method = req.method.as_str();
     let path = req.rel_path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
+
+    if method == "POST" && path == "/__internal/tail-ingest" {
+        if !verify_tail_ingest_secret(
+            worker_cfg.tail_ingest_secret.as_deref(),
+            req.header(HEADER_PIKA_TAIL_SECRET),
+        ) {
+            return (HttpResponse::err(403, "forbidden").with_no_store(), effects);
+        }
+        let payload: TailIngestPayload = match parse_json_body(req) {
+            Ok(v) => v,
+            Err(r) => return (r, effects),
+        };
+        let fallback_telem = TelemetryState::new();
+        let telem = ctx.telemetry.unwrap_or(&fallback_telem);
+        return match handle_tail_ingest(meta, codec, clock, telem, payload) {
+            Ok(val) => (HttpResponse::json(200, &val).with_no_store(), effects),
+            Err(e) => (
+                HttpResponse::json(
+                    e.http_status(),
+                    &json!({ "error": "tail_ingest_error", "message": e.to_string() }),
+                )
+                .with_no_store(),
+                effects,
+            ),
+        };
+    }
 
     if method == "GET" && path == "/api/health" {
         let mut features = vec!["inline_timing_v1"];
@@ -385,6 +633,21 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         return (HttpResponse::json(200, &body), effects);
     }
 
+    if method == "PUT" && path == "/api/ingest/v1/stage-line" {
+        let resp = handle_stage_line_route(
+            engine_cfg,
+            meta,
+            objs,
+            clock,
+            id_gen,
+            caps,
+            uid,
+            req,
+        )
+        .await;
+        return (resp, effects);
+    }
+
     if method == "POST" && path == "/api/ingest/v1/batch" {
         let resp = handle_ingest_route(
             worker_cfg,
@@ -394,9 +657,10 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             codec,
             clock,
             id_gen,
-            sems,
+            caps,
             prices,
             uid,
+            req_id,
             req,
             &mut effects,
         )
@@ -404,233 +668,19 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         return (resp, effects);
     }
 
-    if method == "POST" && path == "/api/pair/v1/start" {
-        let raw_val: Value = if req.body.is_empty() {
-            json!({})
-        } else {
-            match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return (r, effects),
-            }
-        };
-        let use_legacy = (raw_val.get("label").is_some() || raw_val.get("target").is_some())
-            && raw_val.get("device").is_none();
-        let resp = if use_legacy {
-            #[derive(Deserialize, Default)]
-            struct StartBody {
-                #[serde(default)]
-                label: Option<String>,
-                #[serde(default)]
-                target: Option<String>,
-            }
-            let body: StartBody = match serde_json::from_value(raw_val) {
-                Ok(v) => v,
-                Err(_) => return (HttpResponse::err(400, "invalid_json"), effects),
-            };
-            match pair_start(
-                meta,
-                clock,
-                id_gen,
-                &client_ip(req, worker_cfg),
-                body.label.as_deref(),
-                body.target.as_deref(),
-            ) {
-                Ok(res) => HttpResponse::json(200, &res),
-                Err(e) => map_auth_err(e),
-            }
-        } else {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct CanonicalStartBody {
-                device: String,
-                #[serde(default)]
-                host: Option<String>,
-                #[serde(default)]
-                pika_version: Option<String>,
-                #[serde(default)]
-                key: Option<String>,
-            }
-            let body: CanonicalStartBody = match serde_json::from_value(raw_val) {
-                Ok(v) => v,
-                Err(_) => return (HttpResponse::err(400, "invalid_json"), effects),
-            };
-            let bearer = parse_bearer_token(req.header("authorization"));
-            let c_req = CanonicalPairStartReq {
-                device: &body.device,
-                host: body.host.as_deref(),
-                pika_version: body.pika_version.as_deref(),
-                key: body.key.as_deref(),
-                bearer_token: bearer,
-            };
-            match canonical_pair_start(meta, clock, id_gen, &client_ip(req, worker_cfg), c_req) {
-                Ok(res) => HttpResponse::json(200, &res),
-                Err(e) => map_auth_err(e),
-            }
-        };
-        return (resp.with_no_store(), effects);
-    }
-
-    if method == "POST" && path == "/api/pair/v1/poll" {
-        let raw_val: Value = match parse_json_body(req) {
+    if method == "POST" && path == "/api/v1/nodes/join" {
+        if !worker_cfg.nodes_enabled {
+            return (HttpResponse::err(404, "nodes_disabled"), effects);
+        }
+        let body: JoinNodeRequest = match parse_json_body(req) {
             Ok(v) => v,
             Err(r) => return (r, effects),
         };
-        let use_legacy = raw_val.get("code").is_some() && raw_val.get("claim_secret").is_some();
-        let resp = if use_legacy {
-            #[derive(Deserialize)]
-            struct PollBody {
-                code: String,
-                claim_secret: String,
-            }
-            let body: PollBody = match serde_json::from_value(raw_val) {
-                Ok(v) => v,
-                Err(_) => return (HttpResponse::err(400, "invalid_json"), effects),
-            };
-            match pair_poll(meta, clock, &body.code, &body.claim_secret) {
-                Ok(res) => HttpResponse::json(200, &res),
-                Err(e) => map_auth_err(e),
-            }
-        } else {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct CanonicalPollBody {
-                #[serde(alias = "id")]
-                pairing_id: String,
-            }
-            let body: CanonicalPollBody = match serde_json::from_value(raw_val) {
-                Ok(v) => v,
-                Err(_) => return (HttpResponse::err(400, "invalid_json"), effects),
-            };
-            match canonical_pair_poll(meta, clock, id_gen, &body.pairing_id) {
-                Ok(None) => HttpResponse::err(404, "unknown_pairing"),
-                Ok(Some(CanonicalPollOutcome::Pending)) => {
-                    HttpResponse::json(200, &json!({ "status": "pending" }))
-                }
-                Ok(Some(CanonicalPollOutcome::Approved {
-                    device,
-                    name,
-                    token,
-                    continued,
-                    revoked_hashes,
-                })) => {
-                    for old_hash in &revoked_hashes {
-                        close_conns_by_tag(
-                            meta,
-                            ws_transport,
-                            &format!("tok:{old_hash}"),
-                            WS_CLOSE_UNAUTHORIZED,
-                            "device_superseded",
-                        );
-                    }
-                    HttpResponse::json(
-                        200,
-                        &json!({
-                            "status": "approved",
-                            "device": device,
-                            "name": name,
-                            "token": token,
-                            "continued": continued,
-                        }),
-                    )
-                }
-                Ok(Some(CanonicalPollOutcome::Denied)) => {
-                    HttpResponse::json(200, &json!({ "status": "denied" }))
-                }
-                Ok(Some(CanonicalPollOutcome::Expired)) => {
-                    HttpResponse::json(200, &json!({ "status": "expired" }))
-                }
-                Err(e) => map_auth_err(e),
-            }
+        let resp = match redeem_join_ticket(meta, clock, id_gen, body) {
+            Ok(joined) => HttpResponse::json(200, &joined).with_no_store(),
+            Err(e) => map_auth_err(e).with_no_store(),
         };
-        return (resp.with_no_store(), effects);
-    }
-
-    if method == "POST" && path == "/api/pair/v1/bind" {
-        let raw_val: Value = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return (r, effects),
-        };
-        if raw_val.get("key").is_some() && raw_val.get("code").is_none() {
-            let Some(bearer) = parse_bearer_token(req.header("authorization")) else {
-                return (HttpResponse::err(401, "unauthorized"), effects);
-            };
-            let Some(raw_key) = raw_val.get("key").and_then(Value::as_str) else {
-                return (HttpResponse::err(400, "invalid_key"), effects);
-            };
-            let Some(kh) = device_key_hash(raw_key) else {
-                return (HttpResponse::err(400, "invalid_key"), effects);
-            };
-            return match canonical_pair_bind(meta, bearer, &kh) {
-                Ok(CanonicalBindOutcome::Bound) => {
-                    (HttpResponse::empty(204).with_no_store(), effects)
-                }
-                Ok(CanonicalBindOutcome::Unauthorized) => {
-                    (HttpResponse::err(401, "unauthorized"), effects)
-                }
-                Ok(CanonicalBindOutcome::Conflict) => {
-                    (HttpResponse::err(409, "key_conflict"), effects)
-                }
-                Err(e) => (map_auth_err(e), effects),
-            };
-        }
-        if let Err(e) = check_csrf(req, worker_cfg, req.header("authorization").is_some()) {
-            return (map_auth_err(e), effects);
-        }
-        let ip = client_ip(req, worker_cfg);
-        let principal = match authenticate_owner(
-            meta,
-            worker_cfg,
-            clock,
-            req.header("authorization"),
-            req.header("cookie"),
-            Some(&ip),
-        ) {
-            Ok(p) => p,
-            Err(e) => return (map_auth_err(e), effects),
-        };
-        if !principal.is_interactive_session() {
-            return (HttpResponse::err(403, "forbidden"), effects);
-        }
-        #[derive(Deserialize)]
-        struct BindBody {
-            code: String,
-            #[serde(default)]
-            label: Option<String>,
-            #[serde(default = "default_true")]
-            read_access: bool,
-            #[serde(default)]
-            replace_device_id: Option<String>,
-        }
-        fn default_true() -> bool {
-            true
-        }
-        let body: BindBody = match serde_json::from_value(raw_val) {
-            Ok(v) => v,
-            Err(_) => return (HttpResponse::err(400, "invalid_json"), effects),
-        };
-        match pair_bind(
-            meta,
-            clock,
-            id_gen,
-            &body.code,
-            body.label.as_deref(),
-            body.read_access,
-            body.replace_device_id.as_deref(),
-        ) {
-            Ok(res) => {
-                for old_hash in &res.superseded_token_hashes {
-                    close_conns_by_tag(
-                        meta,
-                        ws_transport,
-                        &format!("tok:{old_hash}"),
-                        WS_CLOSE_UNAUTHORIZED,
-                        "device_superseded",
-                    );
-                }
-                return (HttpResponse::json(200, &json!(res)).with_no_store(), effects);
-            }
-            Err(e) => return (map_auth_err(e), effects),
-        }
+        return (resp, effects);
     }
 
     if path == "/auth/client/authorize" {
@@ -672,16 +722,12 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
         return (resp, effects);
     }
 
-    if path == "/api/relay/v1" || path.starts_with("/api/relay/v1/") {
+    if path == "/api/relay/v2/connect" {
         if !worker_cfg.relay_enabled {
             return (HttpResponse::err(404, "relay_disabled"), effects);
         }
-        if path == "/api/relay/v1/connect" {
-            let resp = handle_relay_ws_connect(worker_cfg, meta, clock, id_gen, req, &mut effects);
-            return (resp, effects);
-        }
-        let resp = handle_relay_device_routes(worker_cfg, meta, ws_transport, clock, req, path);
-        return (resp.with_no_store(), effects);
+        let resp = handle_relay_v2_ws_connect(meta, clock, id_gen, req, &mut effects);
+        return (resp, effects);
     }
     if path == "/api/node/v1/connect" {
         let resp =
@@ -714,7 +760,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             codec,
             clock,
             id_gen,
-            sems,
+            caps,
             uid,
             &mount_base,
             req,
@@ -737,7 +783,7 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             codec,
             clock,
             id_gen,
-            sems,
+            caps,
             uid,
             req,
             path,
@@ -897,7 +943,13 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
     }
 
     if path == "/api/v1" || path.starts_with("/api/v1/") {
-        let uses_bearer = parse_bearer_token(req.header("authorization")).is_some();
+        let bearer_opt = parse_bearer_token(req.header("authorization"));
+        // RFC-004 / RFC-005 / RFC-006: `Bearer pkn_` node tokens are strictly rejected with 403
+        // on all owner `/api/v1/*` routes (including `/api/v1/telemetry` & `/api/v1/rtc/ice-servers`).
+        if bearer_opt.is_some_and(|b| b.starts_with("pkn_")) {
+            return (HttpResponse::err(403, "forbidden").with_no_store(), effects);
+        }
+        let uses_bearer = bearer_opt.is_some();
         if let Err(e) = check_csrf(req, worker_cfg, uses_bearer) {
             return (map_auth_err(e), effects);
         }
@@ -940,8 +992,9 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
             codec,
             clock,
             id_gen,
-            sems,
+            caps,
             ws_transport,
+            ctx,
             uid,
             &principal,
             req,
@@ -969,6 +1022,157 @@ pub async fn handle_http_request<M: Meta, O: Objects, Z: ZstdCodec>(
     )
 }
 
+/// `PUT /api/ingest/v1/stage-line` (`Bearer pkn_`, RFC-007 §3.1.2):
+/// Streams up to `32 MiB` raw (optional gzip with byte-by-byte output cap) straight into
+/// `u/<uid>/staging/<ulid>` via `BufferedObjectWriter`, returning `{ stagedKey, rawBytes, sha256 }`.
+#[allow(clippy::too_many_arguments)]
+async fn handle_stage_line_route<M: Meta, O: Objects>(
+    engine_cfg: &EngineConfig,
+    meta: &M,
+    objs: &O,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    caps: &IsolateCaps,
+    uid: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    if let Err(e) = authenticate_node_pkn(meta, req.header("authorization")) {
+        return map_auth_err(e);
+    }
+    let _permit = match caps.try_acquire(MemOpClass::EdgeIngestPrepare) {
+        Ok(p) => p,
+        Err(err) => return mem_pool_busy_response(Some(&err.to_string())),
+    };
+
+    let is_gzip = req
+        .header("content-encoding")
+        .map(|s| s.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false);
+
+    if !is_gzip && req.body.len() > MAX_STAGE_LINE_RAW_BYTES {
+        return HttpResponse::err(413, "payload_too_large");
+    }
+
+    let now_ms = clock.now_ms();
+    let ulid = id_gen.next_ulid(now_ms);
+    let key = staging_key(uid, &ulid);
+    let expires_at = now_ms.saturating_add(engine_cfg.intent_ttl_ms);
+
+    // Register object_intent before writing to object store so crash/abort cleans up via GC.
+    if meta
+        .tx(|tx| {
+            insert_object_intents(
+                tx,
+                &[ObjectIntentRow {
+                    key: key.clone(),
+                    upload_id: None,
+                    expires_at,
+                }],
+            )
+        })
+        .is_err()
+    {
+        return HttpResponse::err(500, "internal_error");
+    }
+
+    let mut hasher = Sha256::new();
+    let mut raw_bytes = 0usize;
+    let mut writer = BufferedObjectWriter::with_global_pool(key.clone());
+    let mut on_upload_id = |upload_id: &str| {
+        meta.tx(|tx| {
+            insert_object_intents(
+                tx,
+                &[ObjectIntentRow {
+                    key: key.clone(),
+                    upload_id: Some(upload_id.to_owned()),
+                    expires_at,
+                }],
+            )
+        })
+        .map_err(CoreError::Internal)
+    };
+
+    if is_gzip {
+        let mut dec = crate::platform::ChunkedGzipDecoder::new(MAX_STAGE_LINE_RAW_BYTES);
+        for part in req.body.chunks(256 * 1024) {
+            let chunk = match dec.feed_chunk(part) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = writer.abort(objs).await;
+                    return match err {
+                        BodyDecodeError::TooLarge { .. } => {
+                            HttpResponse::err(413, "payload_too_large")
+                        }
+                        BodyDecodeError::InvalidGzip(_) => HttpResponse::err(400, "invalid_gzip"),
+                    };
+                }
+            };
+            if !chunk.is_empty() {
+                hasher.update(&chunk);
+                raw_bytes = raw_bytes.saturating_add(chunk.len());
+                if let Err(err) = writer.write(objs, &chunk, &mut on_upload_id).await {
+                    let _ = writer.abort(objs).await;
+                    return HttpResponse::json(
+                        err.http_status(),
+                        &json!({ "error": "stage_failed", "message": err.to_string() }),
+                    );
+                }
+            }
+        }
+        let tail = match dec.finish() {
+            Ok((_total, tail)) => tail,
+            Err(err) => {
+                let _ = writer.abort(objs).await;
+                return match err {
+                    BodyDecodeError::TooLarge { .. } => HttpResponse::err(413, "payload_too_large"),
+                    BodyDecodeError::InvalidGzip(_) => HttpResponse::err(400, "invalid_gzip"),
+                };
+            }
+        };
+        if !tail.is_empty() {
+            hasher.update(&tail);
+            raw_bytes = raw_bytes.saturating_add(tail.len());
+            if let Err(err) = writer.write(objs, &tail, &mut on_upload_id).await {
+                let _ = writer.abort(objs).await;
+                return HttpResponse::json(
+                    err.http_status(),
+                    &json!({ "error": "stage_failed", "message": err.to_string() }),
+                );
+            }
+        }
+    } else {
+        for chunk in req.body.chunks(256 * 1024) {
+            hasher.update(chunk);
+            raw_bytes = raw_bytes.saturating_add(chunk.len());
+            if let Err(err) = writer.write(objs, chunk, &mut on_upload_id).await {
+                let _ = writer.abort(objs).await;
+                return HttpResponse::json(
+                    err.http_status(),
+                    &json!({ "error": "stage_failed", "message": err.to_string() }),
+                );
+            }
+        }
+    }
+
+    if let Err(err) = writer.finish(objs).await {
+        return HttpResponse::json(
+            err.http_status(),
+            &json!({ "error": "stage_failed", "message": err.to_string() }),
+        );
+    }
+
+    let digest = hex::encode(hasher.finalize());
+    HttpResponse::json(
+        200,
+        &json!({
+            "stagedKey": key,
+            "rawBytes": raw_bytes,
+            "sha256": digest,
+        }),
+    )
+    .with_no_store()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_ingest_route<M: Meta, O: Objects>(
     worker_cfg: &WorkerConfig,
@@ -978,79 +1182,126 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     prices: &PriceTable,
     uid: &str,
+    req_id: &str,
     req: &HttpRequest,
     effects: &mut DispatchEffects,
 ) -> HttpResponse {
     let auth_hdr = req.header("authorization");
-    let mut device_name = "owner".to_owned();
-    if let Some(bearer) = parse_bearer_token(auth_hdr) {
-        if bearer.starts_with("pko_") {
-            if let Err(e) = authenticate_owner(meta, worker_cfg, clock, auth_hdr, None, None) {
-                return map_auth_err(e);
+    let device_name = if let Some(bearer) = parse_bearer_token(auth_hdr) {
+        if bearer.starts_with("pkn_") {
+            match authenticate_node_pkn(meta, auth_hdr) {
+                Ok(node) => node.node_id,
+                Err(e) => return map_auth_err(e),
             }
-        } else if let Ok(dev) = authenticate_device(meta, worker_cfg, auth_hdr) {
-            device_name = dev.device_id;
         } else {
+            // RFC-004 Phase 1: legacy `pika_` tokens and non-`pkn_` bearers rejected with 401.
             return HttpResponse::err(401, "unauthorized");
         }
-    } else if worker_cfg.auth_mode == AuthMode::Password
-        && parse_cookie(req.header("cookie"), SESSION_COOKIE_NAME).is_none()
-    {
+    } else {
         return HttpResponse::err(401, "unauthorized");
-    } else if let Err(e) =
-        authenticate_owner(meta, worker_cfg, clock, None, req.header("cookie"), None)
-    {
-        return map_auth_err(e);
-    }
+    };
 
-    if req.body.len() > worker_cfg.ingest_max_body_bytes {
-        return HttpResponse::err(413, "payload_too_large");
-    }
+    let _permit = match caps.try_acquire(MemOpClass::EdgeIngestPrepare) {
+        Ok(p) => p,
+        Err(err) => return mem_pool_busy_response(Some(&err.to_string())),
+    };
 
+    let raw_cap = worker_cfg.ingest_max_body_bytes.min(MAX_BATCH_RAW_BYTES);
     let is_gzip = req
         .header("content-encoding")
         .map(|s| s.to_ascii_lowercase().contains("gzip"))
         .unwrap_or(false);
 
+    if !is_gzip && req.body.len() > raw_cap {
+        return HttpResponse::err(413, "payload_too_large");
+    }
+
     let decoded_bytes = if is_gzip {
-        let _large_permit = if req.body.len() > 256 * 1024 {
-            Some(sems.extract_large.acquire().await)
-        } else {
-            None
-        };
-        match decode_gzip_body(&req.body, worker_cfg.ingest_max_body_bytes) {
+        match decode_gzip_body(&req.body, raw_cap) {
             Ok(b) => b,
-            Err(BodyDecodeError::TooLarge) => return HttpResponse::err(413, "payload_too_large"),
+            Err(BodyDecodeError::TooLarge { .. }) => {
+                return HttpResponse::err(413, "payload_too_large");
+            }
             Err(BodyDecodeError::InvalidGzip(_)) => return HttpResponse::err(400, "invalid_gzip"),
         }
     } else {
         req.body.clone()
     };
 
-    let batch: Batch = match serde_json::from_slice(&decoded_bytes) {
+    let wire_batch: IngestBatchWire = match serde_json::from_slice(&decoded_bytes) {
         Ok(b) => b,
         Err(_) => return HttpResponse::err(400, "invalid_json"),
     };
 
+    // Resolve any `stagedLines` uploaded via `PUT /api/ingest/v1/stage-line`.
+    let staging_prefix = format!("u/{uid}/staging/");
+    let mut has_staged_lines = false;
+    let mut resolved_streams = Vec::with_capacity(wire_batch.streams.len());
+    for s in wire_batch.streams {
+        let mut lines = s.lines;
+        for staged in s.staged_lines {
+            if !staged.staged_key.starts_with(&staging_prefix)
+                || staged.staged_key[staging_prefix.len()..].contains('/')
+                || staged.raw_bytes > MAX_STAGE_LINE_RAW_BYTES
+            {
+                return HttpResponse::err(400, "invalid_staged_line");
+            }
+            let raw = match objs.get_all(&staged.staged_key).await {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::err(404, "staged_line_not_found"),
+            };
+            if raw.len() != staged.raw_bytes || sha256_hex(&raw) != staged.sha256 {
+                return HttpResponse::err(409, "staged_line_mismatch");
+            }
+            let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
+            let Ok(line_str) = std::str::from_utf8(trimmed) else {
+                return HttpResponse::err(400, "invalid_staged_utf8");
+            };
+            lines.push(line_str.to_owned());
+            has_staged_lines = true;
+        }
+        resolved_streams.push(StreamBatch {
+            key: s.key,
+            kind: s.kind,
+            offset: s.offset,
+            lines,
+            path: s.path,
+            meta: s.meta,
+        });
+    }
+
+    let batch = Batch {
+        client: wire_batch.client,
+        streams: resolved_streams,
+        documents: wire_batch.documents,
+    };
+
+    let mut effective_cfg = engine_cfg.clone();
+    if has_staged_lines {
+        effective_cfg.max_batch_bytes = effective_cfg
+            .max_batch_bytes
+            .max(MAX_STAGE_LINE_RAW_BYTES.saturating_add(1024));
+    }
+
     for _attempt in 0..MAX_REPREPARE_ATTEMPTS {
-        let prep = match prepare_batch(engine_cfg, uid, meta, objs, codec, clock, id_gen, &batch)
-            .await
-        {
-            Ok(p) => p,
-            Err(CoreError::PayloadTooLarge(_)) => {
-                return HttpResponse::err(413, "payload_too_large")
-            }
-            Err(CoreError::Conflict(_)) => return HttpResponse::err(409, "conflict"),
-            Err(e) => {
-                return HttpResponse::json(
-                    400,
-                    &json!({ "error": "bad_request", "message": e.to_string() }),
-                )
-            }
-        };
+        let prep =
+            match prepare_batch(&effective_cfg, uid, meta, objs, codec, clock, id_gen, &batch).await
+            {
+                Ok(p) => p,
+                Err(CoreError::PayloadTooLarge(_)) => {
+                    return HttpResponse::err(413, "payload_too_large");
+                }
+                Err(CoreError::Conflict(_)) => return HttpResponse::err(409, "conflict"),
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        &json!({ "error": "bad_request", "message": e.to_string() }),
+                    );
+                }
+            };
 
         let prepared = match prep {
             PrepareOutcome::Prepared(p) => p,
@@ -1071,7 +1322,7 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
         let now = clock.now_ms();
         let outcome = match commit_batch_tx(
             meta,
-            engine_cfg,
+            &effective_cfg,
             uid,
             &device_name,
             now,
@@ -1103,7 +1354,6 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
                 );
             }
             CommitOutcome::Committed(resp) => {
-                // Check which touched streams now exceed inline tail threshold and enqueue Seal
                 let mut seal_ids = Vec::new();
                 let mut has_hot = false;
                 if let Ok((sids, hot)) = meta.read(|tx| {
@@ -1134,6 +1384,7 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
                         JobMessage::Seal {
                             uid: uid.to_owned(),
                             stream_id: sid,
+                            req_id: Some(req_id.to_owned()),
                         },
                         None,
                     ));
@@ -1144,6 +1395,7 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
                         JobMessage::FlushHot {
                             uid: uid.to_owned(),
                             force_all: false,
+                            req_id: Some(req_id.to_owned()),
                         },
                         None,
                     ));
@@ -1333,209 +1585,57 @@ fn handle_pkce_authorize_route<M: Meta>(
     HttpResponse::err(405, "method_not_allowed").with_no_store()
 }
 
-fn map_board_err(e: BoardPutError) -> HttpResponse {
-    let mut val = json!({ "error": e.error });
-    if let Some(ref msg) = e.message {
-        val["message"] = json!(msg);
+fn parse_transport_version(req: &HttpRequest, default_version: u8) -> u8 {
+    let qp = req.query_params();
+    match qp.get("v").and_then(|s| s.trim().parse::<u8>().ok()) {
+        Some(v) if v >= 2 => 2,
+        Some(1) => 1,
+        _ => default_version,
     }
-    HttpResponse::json(e.status, &val)
 }
 
-fn handle_relay_device_routes<M: Meta>(
-    worker_cfg: &WorkerConfig,
-    meta: &M,
-    ws_transport: &dyn WsTransport,
-    clock: &dyn Clock,
-    req: &HttpRequest,
-    path: &str,
-) -> HttpResponse {
-    let dev = match authenticate_device(meta, worker_cfg, req.header("authorization")) {
-        Ok(d) => d,
-        Err(e) => return map_auth_err(e),
-    };
-    let subpath = path.strip_prefix("/api/relay/v1").unwrap_or("");
-    let subpath = if subpath.is_empty() { "/" } else { subpath };
-
-    if subpath == "/sessions" {
-        if req.method != "GET" {
-            return HttpResponse::err(405, "method_not_allowed");
-        }
-        return match http_relay_sessions(meta) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_hub_err(e),
-        };
-    }
-    if subpath == "/rooms" {
-        return match req.method.as_str() {
-            "GET" => match http_relay_rooms_list(meta) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_hub_err(e),
-            },
-            "POST" => {
-                let body: Value = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(_) => return HttpResponse::err(400, "invalid"),
-                };
-                match http_relay_device_room_action(
-                    meta,
-                    ws_transport,
-                    clock,
-                    &dev.device_id,
-                    &body,
-                ) {
-                    Ok(v) => HttpResponse::json(200, &v),
-                    Err(e) => map_hub_err(e),
-                }
-            }
-            _ => HttpResponse::err(405, "method_not_allowed"),
-        };
-    }
-    if let Some(name_raw) = subpath.strip_prefix("/rooms/")
-        && !name_raw.contains('/')
-        && !name_raw.is_empty()
-    {
-        if req.method != "GET" {
-            return HttpResponse::err(405, "method_not_allowed");
-        }
-        let name = pct_decode(name_raw);
-        let qp = req.query_params();
-        let limit = match qp.get("limit") {
-            None => 100usize,
-            Some(raw) => match raw.trim().parse::<usize>() {
-                Ok(l) if l >= 1 => l,
-                _ => return HttpResponse::err(400, "invalid"),
-            },
-        };
-        let after = match qp.get("after") {
-            None => 0u64,
-            Some(raw) => match raw.trim().parse::<u64>() {
-                Ok(a) => a,
-                Err(_) => return HttpResponse::err(400, "invalid"),
-            },
-        };
-        return match http_relay_room_detail(meta, &name, limit, after) {
-            Ok(Some(v)) => HttpResponse::json(200, &v),
-            Ok(None) => HttpResponse::err(404, "not_found"),
-            Err(e) => map_hub_err(e),
-        };
-    }
-    if let Some(sid_raw) = subpath.strip_prefix("/boards/")
-        && !sid_raw.contains('/')
-        && !sid_raw.is_empty()
-    {
-        if req.method != "PUT" {
-            return HttpResponse::err(405, "method_not_allowed");
-        }
-        let sid = pct_decode(sid_raw);
-        return match http_relay_put_board(meta, clock, &dev.device_id, &sid, &req.body) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_board_err(e),
-        };
-    }
-
-    HttpResponse::err(404, "not_found")
-}
-
-fn handle_relay_ws_connect<M: Meta>(
-    worker_cfg: &WorkerConfig,
+fn handle_relay_v2_ws_connect<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
     req: &HttpRequest,
     effects: &mut DispatchEffects,
 ) -> HttpResponse {
-    let auth_hdr = req.header("authorization");
-    let now = clock.now_ms();
-    let conn_id = id_gen.next_ulid(now);
-
-    let att = if let Some(bearer) = parse_bearer_token(auth_hdr) {
-        if bearer.starts_with("pko_") {
-            let principal =
-                match authenticate_owner(meta, worker_cfg, clock, auth_hdr, None, None) {
-                    Ok(p) => p,
-                    Err(e) => return map_auth_err(e),
-                };
-            let OwnerPrincipal::OwnerToken { id, token_hash, .. } = principal else {
-                return HttpResponse::err(401, "unauthorized");
-            };
-            WsAttachment {
-                conn_id,
-                kind: WsKind::RelayBrowser,
-                accepted_at_ms: now,
-                last_seen_ms: now,
-                hello_done: false,
-                device_id: None,
-                node_id: None,
-                session_id: None,
-                token_hash: None,
-                owner_token_hash: Some(token_hash),
-                owner_token_id: Some(id),
-                owner_session_hash: None,
-            }
-        } else {
-            let dev = match authenticate_device(meta, worker_cfg, auth_hdr) {
-                Ok(d) => d,
-                Err(e) => return map_auth_err(e),
-            };
-            WsAttachment {
-                conn_id,
-                kind: WsKind::RelayDevice,
-                accepted_at_ms: now,
-                last_seen_ms: now,
-                hello_done: false,
-                device_id: Some(dev.device_id),
-                node_id: None,
-                session_id: None,
-                token_hash: Some(dev.token_hash),
-                owner_token_hash: None,
-                owner_token_id: None,
-                owner_session_hash: None,
-            }
-        }
-    } else {
-        if req.header("origin").is_none() {
-            return HttpResponse::err(403, "forbidden_origin");
-        }
-        if let Err(e) = is_same_origin_or_public(
-            req.header("origin"),
-            req.header("referer"),
-            req.header("host"),
-            is_https(req, worker_cfg),
-            worker_cfg.public_origin.as_deref(),
-        ) {
-            return map_auth_err(e);
-        }
-        let principal =
-            match authenticate_owner(meta, worker_cfg, clock, None, req.header("cookie"), None) {
-                Ok(p) => p,
-                Err(e) => return map_auth_err(e),
-            };
-        let owner_sh = match principal {
-            OwnerPrincipal::Cookie { session_hash } => Some(session_hash),
-            _ => None,
-        };
-        WsAttachment {
-            conn_id,
-            kind: WsKind::RelayBrowser,
-            accepted_at_ms: now,
-            last_seen_ms: now,
-            hello_done: false,
-            device_id: None,
-            node_id: None,
-            session_id: None,
-            token_hash: None,
-            owner_token_hash: None,
-            owner_token_id: None,
-            owner_session_hash: owner_sh,
-        }
+    let node = match authenticate_node_pkn(meta, req.header("authorization")) {
+        Ok(n) => n,
+        Err(e) => return map_auth_err(e),
     };
-
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
-
-    effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
-    HttpResponse::ws_accept(att, Vec::new())
+    let now = clock.now_ms();
+    let conn_id = id_gen.next_ulid(now);
+    // RFC-006 §5.1: `/api/relay/v2/connect` defaults to v2 client-initiated ping/pong.
+    let transport_version = parse_transport_version(req, 2);
+    let att = WsAttachment {
+        conn_id,
+        kind: WsKind::RelayNode,
+        accepted_at_ms: now,
+        last_seen_ms: now,
+        hello_done: true,
+        device_id: None,
+        node_id: Some(node.node_id.clone()),
+        session_id: None,
+        token_hash: Some(node.token_hash),
+        owner_token_hash: None,
+        owner_token_id: None,
+        owner_session_hash: None,
+        transport_version,
+    };
+    if transport_version < 2 {
+        effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
+    }
+    let initial_frames = vec![build_relay_node_welcome(
+        &node.node_id,
+        &node.name,
+        transport_version,
+    )];
+    HttpResponse::ws_accept(att, initial_frames)
 }
 
 fn handle_node_agent_ws_connect<M: Meta>(
@@ -1549,20 +1649,20 @@ fn handle_node_agent_ws_connect<M: Meta>(
     if !worker_cfg.nodes_enabled {
         return HttpResponse::err(404, "nodes_disabled");
     }
-    let Some(token) = parse_bearer_token(req.header("authorization"))
+    let auth_header = req
+        .header("authorization")
         .map(str::to_owned)
-        .or_else(|| req.header("x-pika-node-token").map(str::to_owned))
-    else {
-        return HttpResponse::err(401, "unauthorized");
-    };
-    let Ok(Some((node_id, tok_hash))) = authenticate_node(meta, &token) else {
-        return HttpResponse::err(401, "unauthorized");
+        .or_else(|| req.header("x-pika-node-token").map(|t| format!("Bearer {t}")));
+    let node = match authenticate_node_pkn(meta, auth_header.as_deref()) {
+        Ok(n) => n,
+        Err(e) => return map_auth_err(e),
     };
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = clock.now_ms();
     let conn_id = id_gen.next_ulid(now);
+    let transport_version = parse_transport_version(req, 1);
     let att = WsAttachment {
         conn_id,
         kind: WsKind::NodeAgent,
@@ -1570,12 +1670,13 @@ fn handle_node_agent_ws_connect<M: Meta>(
         last_seen_ms: now,
         hello_done: false,
         device_id: None,
-        node_id: Some(node_id),
+        node_id: Some(node.node_id),
         session_id: None,
-        token_hash: Some(tok_hash),
+        token_hash: Some(node.token_hash),
         owner_token_hash: None,
         owner_token_id: None,
         owner_session_hash: None,
+        transport_version,
     };
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
     HttpResponse::ws_accept(att, Vec::new())
@@ -1633,6 +1734,7 @@ fn handle_node_browser_ws_connect<M: Meta>(
     }
     let now = clock.now_ms();
     let conn_id = id_gen.next_ulid(now);
+    let transport_version = parse_transport_version(req, 1);
     let (owner_token_hash, owner_token_id, owner_session_hash) = match principal {
         OwnerPrincipal::OwnerToken { id, token_hash, .. } => (Some(token_hash), Some(id), None),
         OwnerPrincipal::Cookie { session_hash } => (None, None, Some(session_hash)),
@@ -1651,9 +1753,14 @@ fn handle_node_browser_ws_connect<M: Meta>(
         owner_token_hash,
         owner_token_id,
         owner_session_hash,
+        transport_version,
     };
-    effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
-    let initial_frames = build_node_browser_initial_frames(meta, ws_transport);
+    // RFC-006 §5.1: Only arm `alarm_ws` for legacy v1 sockets; `?v=2` sockets use CF auto-response.
+    if transport_version < 2 {
+        effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
+    }
+    let initial_frames =
+        build_node_browser_initial_frames_with_version(meta, ws_transport, transport_version);
     HttpResponse::ws_accept(att, initial_frames)
 }
 
@@ -1785,7 +1892,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     objs: &O,
     codec: &Z,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     uid: &str,
     mount_base: &str,
     scope: ReadScope,
@@ -1859,7 +1966,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             cursor: qp.get("cursor").cloned(),
         };
         return Some(
-            match handle_search(cfg, meta, objs, codec, clock, sems, uid, scope, query).await {
+            match handle_search(cfg, meta, objs, codec, clock, caps, uid, scope, query).await {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err(e) => {
                     if e.busy_search {
@@ -1869,6 +1976,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                             JobMessage::FlushHot {
                                 uid: uid.to_owned(),
                                 force_all: true,
+                                req_id: None,
                             },
                             None,
                         ));
@@ -1902,7 +2010,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     {
         let run_id = pct_decode(run_id_raw);
         return Some(
-            match handle_herder_run_detail(cfg, meta, objs, codec, clock, sems, scope, &run_id)
+            match handle_herder_run_detail(cfg, meta, objs, codec, clock, caps, scope, &run_id)
                 .await
             {
                 Ok(v) => HttpResponse::json(200, &v),
@@ -1955,7 +2063,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                         objs,
                         codec,
                         clock,
-                        sems,
+                        caps,
                         &sid,
                         scope,
                         q,
@@ -1986,7 +2094,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                             objs,
                             codec,
                             clock,
-                            sems,
+                            caps,
                             &sid,
                             scope,
                             seq,
@@ -2029,7 +2137,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                             objs,
                             codec,
                             clock,
-                            sems,
+                            caps,
                             &sid,
                             scope,
                             Some(seq),
@@ -2066,7 +2174,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     .unwrap_or(-1);
                 return Some(
                     match handle_session_updates(
-                        cfg, meta, objs, codec, clock, sems, &sid, scope, since_seq,
+                        cfg, meta, objs, codec, clock, caps, &sid, scope, since_seq,
                     )
                     .await
                     {
@@ -2087,7 +2195,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 };
                 return Some(
                     match handle_session_turns(
-                        cfg, meta, objs, codec, clock, sems, &sid, scope, tq,
+                        cfg, meta, objs, codec, clock, caps, &sid, scope, tq,
                     )
                     .await
                     {
@@ -2104,7 +2212,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                         objs,
                         codec,
                         clock,
-                        sems,
+                        caps,
                         &sid,
                         scope,
                         req.header("if-none-match"),
@@ -2146,7 +2254,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             Some("export") if scope != ReadScope::Agent => {
                 return Some(
                     match handle_session_export(
-                        cfg, meta, objs, codec, clock, sems, &sid, scope,
+                        cfg, meta, objs, codec, clock, caps, &sid, scope,
                     )
                     .await
                     {
@@ -2179,7 +2287,7 @@ async fn handle_public_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     codec: &Z,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     uid: &str,
     mount_base: &str,
     req: &HttpRequest,
@@ -2249,7 +2357,7 @@ async fn handle_public_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         objs,
         codec,
         clock,
-        sems,
+        caps,
         uid,
         mount_base,
         ReadScope::Public,
@@ -2334,7 +2442,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     codec: &Z,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     uid: &str,
     req: &HttpRequest,
     path: &str,
@@ -2347,11 +2455,11 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         return HttpResponse::err(404, "not_found");
     }
 
-    let dev = match authenticate_device(meta, worker_cfg, req.header("authorization")) {
-        Ok(d) => d,
+    let node = match authenticate_node_pkn(meta, req.header("authorization")) {
+        Ok(n) => n,
         Err(e) => return map_auth_err(e),
     };
-    if !dev.read_access {
+    if !node.read_access {
         return HttpResponse::err(403, "read_access_denied");
     }
 
@@ -2362,7 +2470,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         objs,
         codec,
         clock,
-        sems,
+        caps,
         uid,
         &mount_base,
         ReadScope::Agent,
@@ -2390,7 +2498,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             };
             match handle_view_memory(
                 meta,
-                &dev.device_id,
+                &node.node_id,
                 qp.get("project").map(String::as_str),
                 qp.get("repository").map(String::as_str),
                 mode,
@@ -2416,7 +2524,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             };
             match handle_search_memory(
                 meta,
-                &dev.device_id,
+                &node.node_id,
                 q,
                 qp.get("scope").map(String::as_str),
                 qp.get("category").map(String::as_str),
@@ -2434,7 +2542,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match handle_save_note(meta, clock, id_gen, &dev.device_id, "agent", body) {
+            match handle_save_note(meta, clock, id_gen, &node.node_id, "agent", body) {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err(e) => map_memory_err(e),
             }
@@ -2449,7 +2557,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match handle_forget_note(meta, clock, &dev.device_id, &nid, body) {
+            match handle_forget_note(meta, clock, &node.node_id, &nid, body) {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err(e) => map_memory_err(e),
             }
@@ -2459,7 +2567,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match handle_used_notes(meta, clock, &dev.device_id, body) {
+            match handle_used_notes(meta, clock, &node.node_id, body) {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err(e) => map_memory_err(e),
             }
@@ -2469,7 +2577,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match handle_acquire_dream_lease(meta, clock, id_gen, &dev.device_id, body) {
+            match handle_acquire_dream_lease(meta, clock, id_gen, &node.node_id, body) {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err(e) => map_memory_err(e),
             }
@@ -2480,7 +2588,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             let lease_id = pct_decode(segs.next().unwrap_or(""));
             match segs.next() {
                 Some("renew") => {
-                    match handle_renew_dream_lease(meta, clock, &dev.device_id, &lease_id) {
+                    match handle_renew_dream_lease(meta, clock, &node.node_id, &lease_id) {
                         Ok(v) => HttpResponse::json(200, &v),
                         Err(e) => map_memory_err(e),
                     }
@@ -2494,7 +2602,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                         meta,
                         clock,
                         id_gen,
-                        &dev.device_id,
+                        &node.node_id,
                         &lease_id,
                         body,
                     ) {
@@ -2507,7 +2615,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                         Ok(v) => v,
                         Err(r) => return r,
                     };
-                    match handle_release_dream_lease(meta, clock, &dev.device_id, &lease_id, body)
+                    match handle_release_dream_lease(meta, clock, &node.node_id, &lease_id, body)
                     {
                         Ok(v) => HttpResponse::json(200, &v),
                         Err(e) => map_memory_err(e),
@@ -2521,7 +2629,7 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
+async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClient>(
     worker_cfg: &WorkerConfig,
     engine_cfg: &EngineConfig,
     meta: &M,
@@ -2529,8 +2637,9 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
     codec: &Z,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     ws_transport: &dyn WsTransport,
+    ctx: &HandlerContext<'_, T>,
     uid: &str,
     principal: &OwnerPrincipal,
     req: &HttpRequest,
@@ -2675,145 +2784,62 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         }
     }
 
-    if req.method == "GET" && subpath == "/devices" {
-        return match list_devices(meta) {
-            Ok(list) => HttpResponse::json(200, &json!({ "items": list })).with_no_store(),
-            Err(e) => map_auth_err(e),
+    // RFC-006 §4.2: Owner-only telemetry endpoint (`cookie` / `Bearer pko_` only; `pkn_` rejected above).
+    if req.method == "GET" && subpath == "/telemetry" {
+        let qp = req.query_params();
+        let days = match qp.get("days") {
+            None => None,
+            Some(s) => match s.trim().parse::<u32>() {
+                Ok(7) => Some(7),
+                Ok(30) => Some(30),
+                Ok(90) => Some(90),
+                _ => return HttpResponse::err(400, "invalid_days"),
+            },
+        };
+        let fallback_tel = TelemetryState::new();
+        let tel = ctx.telemetry.unwrap_or(&fallback_tel);
+        return match handle_get_telemetry(
+            meta,
+            codec,
+            clock,
+            tel,
+            days,
+            ctx.db_size_bytes,
+            ctx.is_wasm,
+            worker_cfg.telemetry_net_usd_enabled,
+        ) {
+            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+            Err(_) => HttpResponse::err(500, "internal_error"),
         };
     }
-    if req.method == "POST" && subpath == "/devices" {
-        #[derive(Deserialize, Default)]
-        struct CreateDevBody {
-            #[serde(default, alias = "name")]
-            label: Option<String>,
-            #[serde(default = "default_true", alias = "readAccess")]
-            read_access: bool,
+
+    // RFC-005 §3.2: Owner-only ephemeral ICE/TURN credentials (`30` mints/hour, `ttl = 3600 s`).
+    if req.method == "POST" && subpath == "/rtc/ice-servers" {
+        let now_ms = clock.now_ms();
+        if let Err(e) = check_and_record_rtc_ice_rate_limit(meta, now_ms) {
+            return map_auth_err(e).with_no_store();
         }
-        fn default_true() -> bool {
-            true
+        if let (Some(key_id), Some(api_token)) = (
+            worker_cfg.turn_key_id.as_deref(),
+            worker_cfg.turn_api_token.as_deref(),
+        ) && !key_id.is_empty()
+            && !api_token.is_empty()
+            && let Ok(resp) = ctx
+                .turn_client
+                .generate_cloudflare_turn(key_id, api_token, RTC_ICE_TTL_SECS)
+                .await
+        {
+            return HttpResponse::json(200, &resp).with_no_store();
         }
-        let body: CreateDevBody = if req.body.is_empty() {
-            CreateDevBody::default()
-        } else {
-            match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            }
-        };
-        let label = body.label.as_deref().unwrap_or("CLI Device");
-        return match create_device(meta, clock, id_gen, label, body.read_access) {
-            Ok(issued) => HttpResponse::json(201, &json!(issued)).with_no_store(),
-            Err(e) => map_auth_err(e),
-        };
-    }
-    if req.method == "PATCH" && subpath.starts_with("/devices/") {
-        let did = pct_decode(subpath.strip_prefix("/devices/").unwrap_or(""));
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct PatchDevBody {
-            #[serde(default, alias = "label")]
-            name: Option<String>,
-            #[serde(default, alias = "read_access")]
-            read_access: Option<bool>,
+        if !worker_cfg.turn_urls.is_empty()
+            && let Some(secret) = worker_cfg.turn_secret.as_deref()
+            && !secret.is_empty()
+        {
+            let resp = build_coturn_ice_servers(&worker_cfg.turn_urls, secret, now_ms);
+            return HttpResponse::json(200, &resp).with_no_store();
         }
-        let body: PatchDevBody = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        return match patch_device(meta, &did, body.name.as_deref(), body.read_access) {
-            Ok((name, read_access)) => HttpResponse::json(
-                200,
-                &json!({
-                    "id": did,
-                    "name": name,
-                    "readAccess": read_access,
-                }),
-            )
-            .with_no_store(),
-            Err(e) => map_auth_err(e),
-        };
-    }
-    if req.method == "DELETE" && subpath.starts_with("/devices/") {
-        let did = pct_decode(subpath.strip_prefix("/devices/").unwrap_or(""));
-        return match delete_device(meta, &did) {
-            Ok(hashes) if !hashes.is_empty() => {
-                for hash in hashes {
-                    close_conns_by_tag(
-                        meta,
-                        ws_transport,
-                        &format!("tok:{hash}"),
-                        WS_CLOSE_UNAUTHORIZED,
-                        "device_revoked",
-                    );
-                }
-                HttpResponse::empty(204).with_no_store()
-            }
-            Ok(_) => HttpResponse::err(404, "unknown_device"),
-            Err(e) => map_auth_err(e),
-        };
-    }
-    if req.method == "GET" && subpath == "/pairings" {
-        return match list_pairings(meta, clock.now_ms()) {
-            Ok(list) => HttpResponse::json(200, &json!({ "items": list })).with_no_store(),
-            Err(e) => map_auth_err(e),
-        };
-    }
-    if req.method == "POST"
-        && let Some(rest) = subpath.strip_prefix("/pairings/")
-    {
-        if let Some(code_raw) = rest.strip_suffix("/approve") {
-            let code = pct_decode(code_raw);
-            let raw_val: Value = if req.body.is_empty() {
-                json!({})
-            } else {
-                match parse_json_body(req) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                }
-            };
-            let Some(obj) = raw_val.as_object() else {
-                return HttpResponse::err(400, "invalid_json");
-            };
-            let name = match obj.get("name") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(_) => return HttpResponse::err(400, "invalid_name"),
-            };
-            let continues_field = if obj.contains_key("continues") {
-                obj.get("continues")
-            } else {
-                obj.get("device")
-            };
-            let continues = match continues_field {
-                None => PairingContinues::Match,
-                Some(Value::Null) => PairingContinues::New,
-                Some(Value::String(s)) if s.trim().is_empty() => {
-                    return HttpResponse::err(400, "invalid_json");
-                }
-                Some(Value::String(s)) => PairingContinues::Device(s.clone()),
-                Some(_) => return HttpResponse::err(400, "invalid_json"),
-            };
-            return match approve_pairing(meta, clock, id_gen, &code, name.as_deref(), continues) {
-                Ok(res) => HttpResponse::json(200, &json!(res)).with_no_store(),
-                Err(e) => map_auth_err(e),
-            };
-        }
-        if let Some(code_raw) = rest.strip_suffix("/deny") {
-            let code = pct_decode(code_raw);
-            return match deny_pairing(meta, clock, &code) {
-                Ok(true) => HttpResponse::empty(204).with_no_store(),
-                Ok(false) => HttpResponse::err(404, "unknown_pairing"),
-                Err(e) => map_auth_err(e),
-            };
-        }
-    }
-    if req.method == "DELETE" && subpath.starts_with("/pairings/") {
-        let code = pct_decode(subpath.strip_prefix("/pairings/").unwrap_or(""));
-        return match delete_pairing(meta, &code) {
-            Ok(true) => HttpResponse::empty(204).with_no_store(),
-            Ok(false) => HttpResponse::err(404, "unknown_pairing"),
-            Err(e) => map_auth_err(e),
-        };
+        let resp = build_stun_only_ice_servers();
+        return HttpResponse::json(200, &resp).with_no_store();
     }
 
     if req.method == "GET" && subpath == "/nodes" {
@@ -2852,29 +2878,75 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             Err(e) => map_hub_err(e),
         };
     }
-    if req.method == "PATCH" && subpath.starts_with("/nodes/") {
-        let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
+    // RFC-004 §3.2: Join tickets — strictly interactive cookie ONLY (`Bearer pko_` -> 403).
+    if req.method == "POST" && subpath == "/nodes/join-tickets" {
+        let body: CreateJoinTicketRequest = if req.body.is_empty() {
+            CreateJoinTicketRequest::default()
+        } else {
+            match parse_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            }
+        };
+        return match create_join_ticket(meta, clock, id_gen, principal, body) {
+            Ok(issued) => HttpResponse::json(201, &issued).with_no_store(),
+            Err(e) => map_auth_err(e).with_no_store(),
+        };
+    }
+    if req.method == "POST"
+        && let Some(rest) = subpath.strip_prefix("/nodes/")
+        && let Some(nid_raw) = rest.strip_suffix("/adopt-device")
+        && !nid_raw.is_empty()
+        && !nid_raw.contains('/')
+    {
+        let nid = pct_decode(nid_raw);
         #[derive(Deserialize)]
-        struct RenameNodeBody {
-            name: String,
+        #[serde(rename_all = "camelCase")]
+        struct AdoptDeviceBody {
+            #[serde(alias = "legacy_device_id")]
+            legacy_device_id: String,
         }
-        let body: RenameNodeBody = match parse_json_body(req) {
+        let body: AdoptDeviceBody = match parse_json_body(req) {
             Ok(v) => v,
             Err(r) => return r,
         };
-        return match http_node_rename(meta, &nid, &body.name) {
-            Ok(Some(name)) => {
+        return match adopt_device(meta, &nid, &body.legacy_device_id) {
+            Ok(res) => {
                 broadcast_nodes_to_browsers(meta, ws_transport);
-                HttpResponse::json(200, &json!({ "id": nid, "name": name })).with_no_store()
+                HttpResponse::json(200, &res).with_no_store()
+            }
+            Err(e) => map_auth_err(e).with_no_store(),
+        };
+    }
+    if req.method == "PATCH" && subpath.starts_with("/nodes/") {
+        let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PatchNodeBody {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default, alias = "read_access")]
+            read_access: Option<bool>,
+        }
+        let body: PatchNodeBody = match parse_json_body(req) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        return match patch_node(meta, &nid, body.name.as_deref(), body.read_access) {
+            Ok(Some(res)) => {
+                broadcast_nodes_to_browsers(meta, ws_transport);
+                HttpResponse::json(200, &res).with_no_store()
             }
             Ok(None) => HttpResponse::err(404, "unknown_node"),
-            Err(e) => map_hub_err(e),
+            Err(e) => map_auth_err(e),
         };
     }
     if req.method == "DELETE" && subpath.starts_with("/nodes/") {
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
         return match http_node_delete(meta, &nid) {
             Ok(Some(hash)) => {
+                // Atomically close BOTH `NodeSocket` (`node:<id>`) and `/api/relay/v2/connect`
+                // (`node:<id>` + `tok:<hash>`) with 4401.
                 close_conns_by_tag(
                     meta,
                     ws_transport,
@@ -2904,7 +2976,7 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         objs,
         codec,
         clock,
-        sems,
+        caps,
         uid,
         &mount_base,
         ReadScope::Owner,
@@ -3022,6 +3094,7 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                         effects.queued_jobs.push((
                             JobMessage::CompactSplits {
                                 uid: uid.to_owned(),
+                                req_id: None,
                             },
                             None,
                         ));
@@ -3036,10 +3109,48 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             }
             if req.method == "DELETE" {
                 let now = clock.now_ms();
-                let del_res =
-                    meta.tx(|tx| Ok(delete_session_tx(tx, engine_cfg, uid, &sid, now)?));
+                let del_res = meta.tx(|tx| {
+                    // RFC-004: collect owning node IDs across the recursive session-link closure
+                    // before deleting rows so `pending_node_deletes` covers offline & online nodes.
+                    let mut owning_nodes: std::collections::BTreeSet<String> =
+                        std::collections::BTreeSet::new();
+                    if let Some(plan) = plan_session(tx, &sid)? {
+                        let node_rows = tx.query(
+                            "SELECT id, legacy_device_ids_json FROM nodes LIMIT 500",
+                            &[],
+                        )?;
+                        let mut dev_to_node: BTreeMap<String, String> = BTreeMap::new();
+                        for nr in node_rows {
+                            let nid = nr.get_str(0)?.to_owned();
+                            dev_to_node.insert(nid.clone(), nid.clone());
+                            let legacy: Vec<String> =
+                                serde_json::from_str(nr.get_str(1)?).unwrap_or_default();
+                            for lid in legacy {
+                                dev_to_node.insert(lid, nid.clone());
+                            }
+                        }
+                        for ps in &plan.sessions {
+                            if let Some(row) = tx.query_opt(
+                                "SELECT device FROM sessions WHERE id = ?1",
+                                &[SqlVal::Text(ps.clone())],
+                            )? {
+                                let dev = row.get_str(0)?;
+                                if let Some(nid) = dev_to_node.get(dev) {
+                                    owning_nodes.insert(nid.clone());
+                                }
+                            }
+                        }
+                    }
+                    let outcome = delete_session_tx(tx, engine_cfg, uid, &sid, now)?;
+                    if outcome.is_some() {
+                        for nid in &owning_nodes {
+                            insert_pending_node_delete(tx, nid, &sid, now)?;
+                        }
+                    }
+                    Ok((outcome, owning_nodes.into_iter().collect::<Vec<_>>()))
+                });
                 match del_res {
-                    Ok(Some(outcome)) => {
+                    Ok((Some(outcome), owning_nodes)) => {
                         for close_sid in &outcome.close_session_ids {
                             close_conns_by_tag(
                                 meta,
@@ -3049,15 +3160,20 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                                 "session_deleted",
                             );
                         }
+                        for nid in &owning_nodes {
+                            push_pending_node_deletes(ws_transport, nid, std::slice::from_ref(&sid));
+                        }
                         effects.queued_jobs.push((
                             JobMessage::SweepGc {
                                 uid: uid.to_owned(),
+                                req_id: None,
                             },
                             Some(900),
                         ));
                         effects.queued_jobs.push((
                             JobMessage::CompactSplits {
                                 uid: uid.to_owned(),
+                                req_id: None,
                             },
                             None,
                         ));
@@ -3070,7 +3186,7 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                             }),
                         );
                     }
-                    Ok(None) => return HttpResponse::err(404, "not_found"),
+                    Ok((None, _)) => return HttpResponse::err(404, "not_found"),
                     Err(_) => return HttpResponse::err(500, "internal_error"),
                 }
             }
@@ -3119,12 +3235,14 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     effects.queued_jobs.push((
                         JobMessage::SweepGc {
                             uid: uid.to_owned(),
+                            req_id: None,
                         },
                         Some(1800),
                     ));
                     effects.queued_jobs.push((
                         JobMessage::CompactSplits {
                             uid: uid.to_owned(),
+                            req_id: None,
                         },
                         None,
                     ));

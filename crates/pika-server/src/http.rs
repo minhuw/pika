@@ -10,9 +10,16 @@ use axum::extract::{ConnectInfo, FromRequestParts, Request, State, WebSocketUpgr
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
-use pika_backend::auth::{BackendConfig, stored_password_hash};
-use pika_backend::handlers::{HttpRequest, HttpResponse, handle_http_request};
-use pika_backend::routing::{RouteError, is_internal_route, resolve_worker_request};
+use pika_backend::auth::{
+    AuthError, BackendConfig, IceServersResponse, TurnHttpClient, cloudflare_turn_url,
+    parse_cloudflare_turn_response, stored_password_hash,
+};
+use pika_backend::handlers::{
+    HandlerContext, HttpRequest, HttpResponse, handle_http_request_with_ctx,
+};
+use pika_backend::routing::{
+    RouteError, is_internal_route, is_tail_ingest_route, resolve_worker_request,
+};
 use pika_backend::ui::{UiAsset, UiAssetStore, content_type_for_path};
 use pika_backend::ws_hub::NODE_MAX_FRAME_BYTES;
 use pika_core::{DEFAULT_UID, EngineConfig};
@@ -87,7 +94,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
             return into_axum_response(HttpResponse::err(404, "not_found"), false);
         }
     };
-    if is_internal_route(&resolved.rel_path) {
+    if is_internal_route(&resolved.rel_path) && !is_tail_ingest_route(&resolved.rel_path) {
         return into_axum_response(HttpResponse::err(404, "not_found"), false);
     }
 
@@ -153,22 +160,46 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     let (mut resp, effects) = match state
         .core_pool
         .run(move || async move {
-            handle_http_request(
+            let turn_client = UreqTurnClient;
+            let counters = Arc::new(pika_core::traits::QueryTagCounters::new());
+            let timed_meta = TimedMeta {
+                inner: user_c.meta.as_ref(),
+                counters: Arc::clone(&counters),
+            };
+            let started = std::time::Instant::now();
+            let ctx = HandlerContext {
+                telemetry: Some(&user_c.telemetry),
+                turn_client: &turn_client,
+                is_wasm: false,
+                db_size_bytes: user_c.meta.db_size_bytes(),
+                query_counters: Some(counters.as_ref()),
+                sql_dur_ms: Some(0.0),
+            };
+            let (mut resp, effects) = handle_http_request_with_ctx(
                 worker_cfg.as_ref(),
                 &engine_cfg,
-                user_c.meta.as_ref(),
+                &timed_meta,
                 &objects,
                 &RealZstd,
                 &SystemClock,
                 &UlidIdGen,
-                &user_c.sems,
+                &user_c.caps,
                 prices.as_ref(),
                 user_c.ws.as_ref(),
                 Some(&EmbeddedUiAssets),
+                &ctx,
                 &uid_c,
                 &backend_req,
             )
-            .await
+            .await;
+            // Refine native `sql;dur=` on owner `/api/v1/*` responses with real measured wall time.
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            for (k, v) in &mut resp.headers {
+                if k.eq_ignore_ascii_case("server-timing") && v.contains("sql;dur=0.0;") {
+                    *v = v.replacen("sql;dur=0.0;", &format!("sql;dur={elapsed_ms:.1};"), 1);
+                }
+            }
+            (resp, effects)
         })
         .await
     {
@@ -194,6 +225,60 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     }
 
     into_axum_response(resp, is_head)
+}
+
+struct TimedMeta<'a, M> {
+    inner: &'a M,
+    counters: Arc<pika_core::traits::QueryTagCounters>,
+}
+
+impl<M: pika_core::traits::Meta> pika_core::traits::Meta for TimedMeta<'_, M> {
+    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&dyn pika_core::traits::MetaRead) -> anyhow::Result<R>,
+    {
+        pika_core::traits::with_query_tag_counters(Arc::clone(&self.counters), || self.inner.read(f))
+    }
+
+    fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut dyn pika_core::traits::MetaTx) -> anyhow::Result<R>,
+    {
+        pika_core::traits::with_query_tag_counters(Arc::clone(&self.counters), || self.inner.tx(f))
+    }
+}
+
+/// Native `ureq`-backed Cloudflare Realtime TURN client (`RFC-005` §3.2).
+struct UreqTurnClient;
+
+impl TurnHttpClient for UreqTurnClient {
+    async fn generate_cloudflare_turn(
+        &self,
+        key_id: &str,
+        api_token: &str,
+        ttl_secs: u32,
+    ) -> std::result::Result<IceServersResponse, AuthError> {
+        let url = cloudflare_turn_url(key_id);
+        let auth_hdr = format!("Bearer {api_token}");
+        let payload = serde_json::json!({ "ttl": ttl_secs }).to_string();
+        let body_res = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
+            let mut resp = ureq::post(&url)
+                .header("Authorization", &auth_hdr)
+                .header("Content-Type", "application/json")
+                .send(payload.as_bytes())
+                .map_err(|e| format!("cloudflare turn request failed: {e}"))?;
+            let bytes = resp
+                .body_mut()
+                .read_to_vec()
+                .map_err(|e| format!("cloudflare turn read failed: {e}"))?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| AuthError::new(502, "turn_upstream_error"))?;
+
+        let bytes = body_res.map_err(|_| AuthError::new(502, "turn_upstream_error"))?;
+        parse_cloudflare_turn_response(&bytes)
+    }
 }
 
 fn extract_headers(map: &HeaderMap) -> Vec<(String, String)> {

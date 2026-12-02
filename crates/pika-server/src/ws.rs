@@ -7,7 +7,8 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use pika_backend::handlers::WsAcceptPlan;
 use pika_backend::ws_hub::{
-    self, WS_CLOSE_BAD_FRAME, WsAttachment, WsKind, WsTransport,
+    self, NODE_MAX_FRAME_BYTES, RELAY_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME, WsAttachment, WsKind,
+    WsTransport,
 };
 use pika_core::traits::Clock;
 use tokio::sync::mpsc;
@@ -176,6 +177,14 @@ pub async fn drive_socket(
                 match next_msg {
                     Some(Ok(Message::Text(text))) => {
                         let text = text.to_string();
+                        let max_bytes = match kind {
+                            WsKind::NodeAgent | WsKind::NodeBrowser => NODE_MAX_FRAME_BYTES,
+                            WsKind::RelayNode | WsKind::RelayBrowser => RELAY_MAX_FRAME_BYTES,
+                        };
+                        if text.len() > max_bytes {
+                            user.ws.close_conn(&conn_id, WS_CLOSE_BAD_FRAME, "frame_too_large");
+                            break;
+                        }
                         let user_c = Arc::clone(&user);
                         let cid_c = conn_id.clone();
                         let res = tokio::task::spawn_blocking(move || {

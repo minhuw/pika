@@ -1,15 +1,33 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-use std::io::Read;
+use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use flate2::read::MultiGzDecoder;
+use flate2::write::MultiGzDecoder;
+pub use pika_core::mem_cap::{
+    DEFAULT_MEM_POOL_TIMEOUT_MS, IsolateMemoryPool, IsolateRole, MemOpClass, MemPermit,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use pika_core::traits::Clock;
 use pika_core::traits::IdGen;
+
+/// Maximum concurrent outbound R2 connections per Cloudflare Worker isolate (`RFC-007` / CF limit).
+pub const R2_FETCH_CONCURRENCY: usize = 6;
+
+/// Default raw batch cap for `POST /api/ingest/v1/batch` (`8 MiB`, RFC-007 §3.1.2).
+pub const MAX_BATCH_RAW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum single line size for `PUT /api/ingest/v1/stage-line` (`32 MiB`, RFC-007 §3.1.2).
+pub const MAX_STAGE_LINE_RAW_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard control RPC frame cap for `PikaDO::fetch` (`1 MiB`, RFC-007 §3.1.1).
+pub const DO_MAX_CONTROL_RPC_BYTES: usize = 1024 * 1024;
+
+/// Hard `/__internal/commit-batch` frame cap for `PikaDO::fetch` (`4 MiB`, RFC-007 §3.1.1).
+pub const DO_MAX_COMMIT_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,14 +59,16 @@ pub type HostIdGen = CryptoIdGen;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyDecodeError {
-    TooLarge,
+    TooLarge { limit_bytes: usize },
     InvalidGzip(String),
 }
 
 impl fmt::Display for BodyDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLarge => write!(f, "request body too large"),
+            Self::TooLarge { limit_bytes } => {
+                write!(f, "request body exceeds {limit_bytes} byte limit")
+            }
             Self::InvalidGzip(msg) => write!(f, "{msg}"),
         }
     }
@@ -56,15 +76,205 @@ impl fmt::Display for BodyDecodeError {
 
 impl std::error::Error for BodyDecodeError {}
 
-pub fn decode_gzip_body(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, BodyDecodeError> {
-    let mut out = Vec::new();
-    MultiGzDecoder::new(bytes)
-        .take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| BodyDecodeError::InvalidGzip(format!("invalid gzip body: {e}")))?;
-    if out.len() > max_bytes {
-        return Err(BodyDecodeError::TooLarge);
+struct BoundedCallbackWriter<F> {
+    max_bytes: usize,
+    written: usize,
+    overflowed: bool,
+    on_chunk: F,
+}
+
+impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> Write for BoundedCallbackWriter<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let next = self.written.saturating_add(buf.len());
+        if next > self.max_bytes {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "decompressed output exceeded byte cap",
+            ));
+        }
+        (self.on_chunk)(buf).map_err(|e| match e {
+            BodyDecodeError::TooLarge { .. } => {
+                self.overflowed = true;
+                io::Error::new(io::ErrorKind::WriteZero, "output limit exceeded")
+            }
+            BodyDecodeError::InvalidGzip(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),
+        })?;
+        self.written = next;
+        Ok(buf.len())
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streaming gzip decoder enforcing `max_raw_bytes` strictly byte-by-byte (`413` at
+/// `max_raw_bytes + 1 B` on gzip bombs without buffering the remaining decompressed stream).
+pub struct StreamingGzipDecoder<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> {
+    decoder: MultiGzDecoder<BoundedCallbackWriter<F>>,
+    max_bytes: usize,
+}
+
+/// Async-friendly chunked streaming gzip decoder: each `feed_chunk` call feeds one
+/// compressed slice and immediately drains any newly decompressed bytes while strictly
+/// enforcing `max_raw_bytes` byte-by-byte (`413` at `max_raw_bytes + 1 B`).
+pub struct ChunkedGzipDecoder {
+    decoder: MultiGzDecoder<BoundedVecWriter>,
+    max_bytes: usize,
+}
+
+struct BoundedVecWriter {
+    max_bytes: usize,
+    written: usize,
+    overflowed: bool,
+    pending: Vec<u8>,
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let next = self.written.saturating_add(buf.len());
+        if next > self.max_bytes {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "decompressed output exceeded byte cap",
+            ));
+        }
+        self.pending.extend_from_slice(buf);
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ChunkedGzipDecoder {
+    pub fn new(max_bytes: usize) -> Self {
+        let sink = BoundedVecWriter {
+            max_bytes,
+            written: 0,
+            overflowed: false,
+            pending: Vec::new(),
+        };
+        Self {
+            decoder: MultiGzDecoder::new(sink),
+            max_bytes,
+        }
+    }
+
+    pub fn written_bytes(&self) -> usize {
+        self.decoder.get_ref().written
+    }
+
+    pub fn feed_chunk(&mut self, compressed_chunk: &[u8]) -> Result<Vec<u8>, BodyDecodeError> {
+        if !compressed_chunk.is_empty()
+            && let Err(err) = self.decoder.write_all(compressed_chunk)
+        {
+            if self.decoder.get_ref().overflowed {
+                return Err(BodyDecodeError::TooLarge {
+                    limit_bytes: self.max_bytes,
+                });
+            }
+            return Err(BodyDecodeError::InvalidGzip(format!(
+                "invalid gzip body: {err}"
+            )));
+        }
+        Ok(std::mem::take(&mut self.decoder.get_mut().pending))
+    }
+
+    pub fn finish(self) -> Result<(usize, Vec<u8>), BodyDecodeError> {
+        let max_bytes = self.max_bytes;
+        match self.decoder.finish() {
+            Ok(sink) => Ok((sink.written, sink.pending)),
+            Err(err) => {
+                if err.kind() == io::ErrorKind::WriteZero {
+                    Err(BodyDecodeError::TooLarge {
+                        limit_bytes: max_bytes,
+                    })
+                } else {
+                    Err(BodyDecodeError::InvalidGzip(format!(
+                        "invalid gzip body: {err}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> StreamingGzipDecoder<F> {
+    pub fn new(max_bytes: usize, on_chunk: F) -> Self {
+        let sink = BoundedCallbackWriter {
+            max_bytes,
+            written: 0,
+            overflowed: false,
+            on_chunk,
+        };
+        Self {
+            decoder: MultiGzDecoder::new(sink),
+            max_bytes,
+        }
+    }
+
+    pub fn written_bytes(&self) -> usize {
+        self.decoder.get_ref().written
+    }
+
+    pub fn feed(&mut self, compressed_chunk: &[u8]) -> Result<(), BodyDecodeError> {
+        if compressed_chunk.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = self.decoder.write_all(compressed_chunk) {
+            if self.decoder.get_ref().overflowed {
+                return Err(BodyDecodeError::TooLarge {
+                    limit_bytes: self.max_bytes,
+                });
+            }
+            return Err(BodyDecodeError::InvalidGzip(format!(
+                "invalid gzip body: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(usize, F), BodyDecodeError> {
+        let max_bytes = self.max_bytes;
+        match self.decoder.finish() {
+            Ok(sink) => Ok((sink.written, sink.on_chunk)),
+            Err(err) => {
+                if err.kind() == io::ErrorKind::WriteZero {
+                    Err(BodyDecodeError::TooLarge {
+                        limit_bytes: max_bytes,
+                    })
+                } else {
+                    Err(BodyDecodeError::InvalidGzip(format!(
+                        "invalid gzip body: {err}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// Decodes gzip `bytes` in bounded chunks enforcing `max_bytes` strictly byte-by-byte.
+pub fn decode_gzip_body(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, BodyDecodeError> {
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut dec = StreamingGzipDecoder::new(max_bytes, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    });
+    for part in bytes.chunks(256 * 1024) {
+        dec.feed(part)?;
+    }
+    let _ = dec.finish()?;
     Ok(out)
 }
 
@@ -75,6 +285,8 @@ struct SemaphoreState {
 }
 
 /// Pure-Rust, `wasm32`-clean, cancel-safe async semaphore (`Send + Sync`).
+/// Kept specifically for Cloudflare's 6-concurrent-outbound-connection `r2_fetch` cap
+/// and `PikaDO`'s `max_concurrent_commits = 1` gate (`RFC-007` §3.1, §3.3).
 #[derive(Clone)]
 pub struct Semaphore {
     state: Arc<Mutex<SemaphoreState>>,
@@ -219,26 +431,112 @@ impl Drop for Acquire {
     }
 }
 
-/// Per-isolate concurrency caps (`RFC-001` §7):
-/// - `extract_large`: 1 concurrent `> 256 KiB` line extraction
-/// - `reads`: 2 concurrent trace/read operations
-/// - `searches`: 2 concurrent search/flush/compact operations
-/// - `r2_fetch`: 6 concurrent R2 operations (Cloudflare Workers 6-connection cap)
+/// Unified per-isolate memory & connection caps (`RFC-007` §3.3):
+/// - `mem_pool`: single weighted FIFO byte reservoir (`16 MiB` `PikaDO`, `80 MiB` `EdgeWorker` / `QueueWorker`)
+/// - `r2_fetch`: `Semaphore(6)` preserving Cloudflare Workers' 6-concurrent-outbound-connection cap
+/// - `commit_batch`: `Semaphore(1)` preserving `PikaDO`'s `max_concurrent_commits = 1` invariant
 #[derive(Clone)]
-pub struct EdgeSemaphores {
-    pub extract_large: Semaphore,
-    pub reads: Semaphore,
-    pub searches: Semaphore,
+pub struct IsolateCaps {
+    pub role: IsolateRole,
+    pub mem_pool: IsolateMemoryPool,
     pub r2_fetch: Semaphore,
+    pub commit_batch: Semaphore,
 }
 
-impl Default for EdgeSemaphores {
-    fn default() -> Self {
+impl IsolateCaps {
+    pub fn for_role(role: IsolateRole) -> Self {
         Self {
-            extract_large: Semaphore::new(1),
-            reads: Semaphore::new(2),
-            searches: Semaphore::new(2),
-            r2_fetch: Semaphore::new(6),
+            role,
+            mem_pool: IsolateMemoryPool::for_role(role),
+            r2_fetch: Semaphore::new(R2_FETCH_CONCURRENCY),
+            commit_batch: Semaphore::new(1),
         }
+    }
+
+    pub fn with_capacity(role: IsolateRole, capacity_bytes: usize) -> Self {
+        Self {
+            role,
+            mem_pool: IsolateMemoryPool::new(capacity_bytes),
+            r2_fetch: Semaphore::new(R2_FETCH_CONCURRENCY),
+            commit_batch: Semaphore::new(1),
+        }
+    }
+
+    pub fn try_acquire(&self, op: MemOpClass) -> pika_core::CoreResult<MemPermit> {
+        self.mem_pool.try_acquire_class(op)
+    }
+
+    pub async fn acquire_with_timeout<T: Future>(
+        &self,
+        op: MemOpClass,
+        timeout_fut: T,
+    ) -> pika_core::CoreResult<MemPermit> {
+        self.mem_pool.acquire_class_with_timeout(op, timeout_fut).await
+    }
+}
+
+impl Default for IsolateCaps {
+    fn default() -> Self {
+        Self::for_role(IsolateRole::EdgeWorker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::*;
+
+    #[test]
+    fn streaming_gzip_bomb_stops_at_limit_plus_one() {
+        // 80 MiB of zeros compresses to ~80 KiB (~1000x gzip bomb!)
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let zeros = vec![b'A'; 1024 * 1024];
+        for _ in 0..80 {
+            enc.write_all(&zeros).unwrap();
+        }
+        let gz = enc.finish().unwrap();
+        assert!(gz.len() < 512 * 1024);
+
+        let err = decode_gzip_body(&gz, MAX_BATCH_RAW_BYTES).unwrap_err();
+        assert_eq!(
+            err,
+            BodyDecodeError::TooLarge {
+                limit_bytes: MAX_BATCH_RAW_BYTES
+            }
+        );
+
+        // Exact 8 MiB succeeds
+        let mut enc_ok = GzEncoder::new(Vec::new(), Compression::fast());
+        for _ in 0..8 {
+            enc_ok.write_all(&zeros).unwrap();
+        }
+        let gz_ok = enc_ok.finish().unwrap();
+        let decoded = decode_gzip_body(&gz_ok, MAX_BATCH_RAW_BYTES).unwrap();
+        assert_eq!(decoded.len(), MAX_BATCH_RAW_BYTES);
+
+        // 8 MiB + 1 byte fails
+        let mut enc_plus_one = GzEncoder::new(Vec::new(), Compression::fast());
+        for _ in 0..8 {
+            enc_plus_one.write_all(&zeros).unwrap();
+        }
+        enc_plus_one.write_all(b"B").unwrap();
+        let gz_plus_one = enc_plus_one.finish().unwrap();
+        let err = decode_gzip_body(&gz_plus_one, MAX_BATCH_RAW_BYTES).unwrap_err();
+        assert_eq!(
+            err,
+            BodyDecodeError::TooLarge {
+                limit_bytes: MAX_BATCH_RAW_BYTES
+            }
+        );
+    }
+
+    #[test]
+    fn isolate_caps_preserves_r2_fetch_6() {
+        let caps = IsolateCaps::for_role(IsolateRole::EdgeWorker);
+        assert_eq!(caps.mem_pool.capacity_bytes(), 80 * 1024 * 1024);
+        assert_eq!(caps.r2_fetch.max_permits(), 6);
+        assert_eq!(caps.commit_batch.max_permits(), 1);
     }
 }

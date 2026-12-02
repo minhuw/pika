@@ -94,6 +94,18 @@ pub struct ServerConfig {
     pub nodes: NodesConfig,
     /// The models.dev-format catalog URL or file, or `None` when disabled.
     pub prices: Option<String>,
+    /// Optional Cloudflare Realtime TURN key ID (`PIKA_TURN_KEY_ID`, RFC-005).
+    pub turn_key_id: Option<String>,
+    /// Optional Cloudflare Realtime TURN API token (`PIKA_TURN_API_TOKEN`, RFC-005).
+    pub turn_api_token: Option<String>,
+    /// Optional self-hosted coturn URLs (`PIKA_TURN_URLS`, comma-separated, RFC-005).
+    pub turn_urls: Vec<String>,
+    /// Optional self-hosted coturn HMAC-SHA1 shared secret (`PIKA_TURN_SECRET`, RFC-005).
+    pub turn_secret: Option<String>,
+    /// Optional secret authenticating `POST /__internal/tail-ingest` (`PIKA_TAIL_INGEST_SECRET`).
+    pub tail_ingest_secret: Option<String>,
+    /// Enable Net USD estimates in `GET /api/v1/telemetry` (`PIKA_TELEMETRY_NET_USD=1`).
+    pub telemetry_net_usd_enabled: bool,
 }
 
 /// The price catalog `--prices` names: `off` (or `0`, `false`, `no`) for none, empty for the default.
@@ -177,6 +189,12 @@ impl ServerConfig {
             relay: RelayConfig::default(),
             nodes: NodesConfig::default(),
             prices: Some(crate::pricing::DEFAULT_SOURCE.into()),
+            turn_key_id: env_non_empty("PIKA_TURN_KEY_ID"),
+            turn_api_token: env_non_empty("PIKA_TURN_API_TOKEN"),
+            turn_urls: env_csv("PIKA_TURN_URLS"),
+            turn_secret: env_non_empty("PIKA_TURN_SECRET"),
+            tail_ingest_secret: env_non_empty("PIKA_TAIL_INGEST_SECRET"),
+            telemetry_net_usd_enabled: env_flag_enabled("PIKA_TELEMETRY_NET_USD"),
         }
     }
 
@@ -221,10 +239,44 @@ impl ServerConfig {
             relay_enabled: self.relay.enabled,
             relay_ttl_ms: i64::try_from(self.relay.ttl.as_millis()).unwrap_or(300_000),
             relay_heartbeat_ms: i64::try_from(self.relay.heartbeat.as_millis()).unwrap_or(20_000),
-            ingest_max_body_bytes: self.max_body,
+            ingest_max_body_bytes: self.max_body.min(pika_backend::platform::MAX_BATCH_RAW_BYTES),
+            turn_key_id: self.turn_key_id.clone(),
+            turn_api_token: self.turn_api_token.clone(),
+            turn_urls: self.turn_urls.clone(),
+            turn_secret: self.turn_secret.clone(),
+            tail_ingest_secret: self.tail_ingest_secret.clone(),
+            telemetry_net_usd_enabled: self.telemetry_net_usd_enabled,
             ..BackendConfig::default()
         }
     }
+}
+
+pub fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn env_csv(name: &str) -> Vec<String> {
+    env_non_empty(name)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn env_flag_enabled(name: &str) -> bool {
+    env_non_empty(name).is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Normalizes `pika/`, `/pika/`, and `/pika` to `/pika`, and an empty path to `/`.

@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    delete_owner_token, get_blob_setting, get_owner_token_by_hash, insert_owner_token,
-    set_blob_setting, touch_owner_token, OwnerTokenRow,
+    JoinTicketRow, OwnerTokenRow, delete_owner_token, get_blob_setting, get_node_by_token_hash,
+    get_owner_token_by_hash, insert_join_ticket, insert_owner_token, prune_expired_join_tickets,
+    set_blob_setting, touch_owner_token,
 };
 use pika_core::traits::{Clock, IdGen, Meta, SqlVal};
 use pika_core::util::{
@@ -12,26 +13,34 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
+use crate::platform::MAX_BATCH_RAW_BYTES;
+
 pub const OWNER_TOKEN_PREFIX: &str = "pko_";
+pub const NODE_TOKEN_PREFIX: &str = "pkn_";
+pub const JOIN_TICKET_PREFIX: &str = "pkt_";
 pub const SESSION_COOKIE_NAME: &str = "pika_session";
 pub const SETTING_PASSWORD_HASH: &str = "password_hash";
 pub const MIN_PASSWORD_CHARS: usize = 12;
 pub const SETTING_LOGIN_LIMITS: &str = "worker_login_limits";
-pub const SETTING_PAIR_LIMITS: &str = "worker_pair_limits";
 pub const SETTING_PKCE_CODES: &str = "worker_pkce_codes";
 pub const SETTING_PKCE_CSRF_SECRET: &str = "worker_pkce_csrf_secret";
+pub const SETTING_JOIN_TICKET_META: &str = "worker_join_ticket_meta";
+pub const SETTING_RTC_ICE_LIMITS: &str = "worker_rtc_ice_limits";
 
 pub const LOGIN_IP_WINDOW_MS: i64 = 15 * 60 * 1000;
 pub const LOGIN_IP_MAX_ATTEMPTS: u32 = 5;
 pub const LOGIN_GLOBAL_WINDOW_MS: i64 = 60 * 60 * 1000;
 pub const LOGIN_GLOBAL_MAX_ATTEMPTS: u32 = 100;
 
-pub const PAIR_IP_WINDOW_MS: i64 = 10 * 60 * 1000;
-pub const PAIR_IP_MAX_ATTEMPTS: u32 = 5;
-
 pub const PKCE_TTL_MS: i64 = 60 * 1000;
 pub const PKCE_MAX_ACTIVE: usize = 16;
-pub const PAIRING_TTL_MS: i64 = 10 * 60 * 1000;
+pub const JOIN_TICKET_TTL_MS: i64 = 10 * 60 * 1000;
+pub const JOIN_TICKET_MAX_ACTIVE: usize = 16;
+pub const JOIN_IDEMPOTENCY_MS: i64 = 60 * 1000;
+pub const RTC_ICE_WINDOW_MS: i64 = 60 * 60 * 1000;
+pub const RTC_ICE_MAX_PER_HOUR: u32 = 30;
+pub const RTC_ICE_TTL_SECS: u32 = 3_600;
+pub const DEFAULT_STUN_URL: &str = "stun:stun.cloudflare.com:3478";
 pub const AUTHORIZE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' http://127.0.0.1:*";
 
 fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
@@ -135,6 +144,12 @@ pub struct WorkerConfig {
     pub agent_enabled: bool,
     pub public_enabled: bool,
     pub ingest_max_body_bytes: usize,
+    pub turn_key_id: Option<String>,
+    pub turn_api_token: Option<String>,
+    pub turn_urls: Vec<String>,
+    pub turn_secret: Option<String>,
+    pub tail_ingest_secret: Option<String>,
+    pub telemetry_net_usd_enabled: bool,
 }
 
 impl Default for WorkerConfig {
@@ -157,7 +172,13 @@ impl Default for WorkerConfig {
             relay_heartbeat_ms: 20_000,
             agent_enabled: true,
             public_enabled: true,
-            ingest_max_body_bytes: 32 * 1024 * 1024,
+            ingest_max_body_bytes: MAX_BATCH_RAW_BYTES,
+            turn_key_id: None,
+            turn_api_token: None,
+            turn_urls: Vec::new(),
+            turn_secret: None,
+            tail_ingest_secret: None,
+            telemetry_net_usd_enabled: false,
         }
     }
 }
@@ -180,12 +201,15 @@ impl OwnerPrincipal {
     }
 }
 
+/// Authenticated physical node principal (`Bearer pkn_`, RFC-004 §3.1).
 #[derive(Debug, Clone)]
-pub struct DevicePrincipal {
-    pub device_id: String,
+pub struct NodePrincipal {
+    pub node_id: String,
     pub name: String,
     pub token_hash: String,
     pub read_access: bool,
+    pub public_key: Option<String>,
+    pub legacy_device_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -589,11 +613,7 @@ pub fn enforce_owner_token_boundary(
     if p == "/api/v1/node/connect" {
         return Ok(());
     }
-    let blocked = p == "/api/v1/devices"
-        || p.starts_with("/api/v1/devices/")
-        || p == "/api/v1/pairings"
-        || p.starts_with("/api/v1/pairings/")
-        || p == "/api/v1/nodes"
+    let blocked = p == "/api/v1/nodes"
         || p.starts_with("/api/v1/nodes/")
         || p == "/api/v1/auth/clients"
         || p.starts_with("/api/v1/auth/clients/")
@@ -609,35 +629,35 @@ pub fn enforce_owner_token_boundary(
     Ok(())
 }
 
-pub fn authenticate_device<M: Meta>(
+/// Authenticates a physical node strictly via `Bearer pkn_` (`RFC-004` §3.1).
+/// Rejects legacy `pika_` tokens, owner `pko_` tokens, and unknown credentials with `401`.
+pub fn authenticate_node_pkn<M: Meta>(
     meta: &M,
-    _cfg: &WorkerConfig,
     auth_header: Option<&str>,
-) -> Result<DevicePrincipal, AuthError> {
+) -> Result<NodePrincipal, AuthError> {
     let Some(token) = parse_bearer_token(auth_header) else {
         return Err(AuthError::new(401, "unauthorized"));
     };
+    if !token.starts_with(NODE_TOKEN_PREFIX) {
+        return Err(AuthError::new(401, "unauthorized"));
+    }
     let hash = sha256_hex(token.as_bytes());
-    let dev = meta
-        .read(|tx| {
-            let Some(row) = tx.query_opt(
-                "SELECT t.name, COALESCE(d.name, t.name), COALESCE(d.read_access, 0) \
-                 FROM tokens t LEFT JOIN devices d ON d.id = t.name \
-                 WHERE t.hash = ?1",
-                &[SqlVal::Text(hash.clone())],
-            )?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(DevicePrincipal {
-                device_id: row.get_str(0)?.to_owned(),
-                name: row.get_str(1)?.to_owned(),
-                token_hash: hash.clone(),
-                read_access: row.get_bool(2)?,
-            }))
-        })
+    let row = meta
+        .read(|r| get_node_by_token_hash(r, &hash))
         .map_err(|_| AuthError::new(500, "internal_error"))?;
-    dev.ok_or_else(|| AuthError::new(401, "unauthorized"))
+    let Some(node) = row else {
+        return Err(AuthError::new(401, "unauthorized"));
+    };
+    let legacy_device_ids: Vec<String> =
+        serde_json::from_str(&node.legacy_device_ids_json).unwrap_or_default();
+    Ok(NodePrincipal {
+        node_id: node.id,
+        name: node.name,
+        token_hash: node.token_hash,
+        read_access: node.read_access,
+        public_key: node.public_key,
+        legacy_device_ids,
+    })
 }
 
 fn prune_ip_windows(map: &mut BTreeMap<String, Vec<i64>>, cutoff: i64) {
@@ -706,38 +726,6 @@ impl LoginRateState {
         self.prune(now_ms);
         self.ip_failures.remove(ip);
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PairRateState {
-    ip_attempts: BTreeMap<String, Vec<i64>>,
-}
-
-pub fn check_and_record_pair_start_rate_limit<M: Meta>(
-    meta: &M,
-    ip: &str,
-    now_ms: i64,
-) -> Result<(), AuthError> {
-    let ip_key = if ip.is_empty() { "unknown" } else { ip }.to_owned();
-    let res = meta
-        .tx(|tx| {
-            let mut state: PairRateState = get_blob_setting(tx, SETTING_PAIR_LIMITS)?
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            prune_ip_windows(&mut state.ip_attempts, now_ms - PAIR_IP_WINDOW_MS);
-            if let Some(ts) = state.ip_attempts.get(&ip_key)
-                && let Some(retry_s) =
-                    retry_after_if_limited(ts, PAIR_IP_MAX_ATTEMPTS, PAIR_IP_WINDOW_MS, now_ms)
-            {
-                return Ok(Err(retry_s));
-            }
-            push_ip_capped(&mut state.ip_attempts, ip_key, now_ms);
-            let raw = serde_json::to_vec(&state)?;
-            set_blob_setting(tx, SETTING_PAIR_LIMITS, &raw)?;
-            Ok(Ok(()))
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    res.map_err(AuthError::too_many)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -992,6 +980,8 @@ pub struct PkcePendingCode {
     pub code_challenge: String,
     pub code_challenge_method: String,
     pub client_name: String,
+    #[serde(default)]
+    pub issue_local_join_ticket: bool,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -1003,6 +993,7 @@ pub struct PkceAuthorizeParams {
     pub code_challenge_method: String,
     pub state: Option<String>,
     pub client_name: String,
+    pub local_join_ticket: bool,
 }
 
 pub fn validate_loopback_redirect_uri(raw: &str) -> Result<String, AuthError> {
@@ -1081,12 +1072,18 @@ pub fn parse_authorize_params(params: &BTreeMap<String, String>) -> Result<PkceA
         .take(64)
         .collect::<String>();
 
+    let local_join_ticket = params
+        .get("local_join_ticket")
+        .or_else(|| params.get("localJoinTicket"))
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
     Ok(PkceAuthorizeParams {
         redirect_uri: canonical_redirect,
         code_challenge: challenge.to_owned(),
         code_challenge_method: method.to_owned(),
         state,
         client_name,
+        local_join_ticket,
     })
 }
 
@@ -1126,13 +1123,14 @@ fn authorize_csrf_payload(
     params: &PkceAuthorizeParams,
 ) -> String {
     format!(
-        "pkce-csrf|{}|{}|{}|{}|{}|{}",
+        "pkce-csrf|{}|{}|{}|{}|{}|{}|{}",
         exp_ms,
         uid,
         principal_csrf_binding(principal),
         params.redirect_uri,
         params.code_challenge,
-        params.state.as_deref().unwrap_or("")
+        params.state.as_deref().unwrap_or(""),
+        u8::from(params.local_join_ticket)
     )
 }
 
@@ -1145,7 +1143,7 @@ pub fn generate_authorize_csrf_token<M: Meta>(
     params: &PkceAuthorizeParams,
 ) -> Result<String, AuthError> {
     let secret = ensure_pkce_csrf_secret(meta, id_gen)?;
-    let exp_ms = clock.now_ms() + PAIRING_TTL_MS;
+    let exp_ms = clock.now_ms() + JOIN_TICKET_TTL_MS;
     let payload = authorize_csrf_payload(exp_ms, uid, principal, params);
     let mac = hmac_sha256(&secret, payload.as_bytes());
     Ok(format!("{exp_ms}.{}", hex::encode(mac)))
@@ -1207,6 +1205,11 @@ pub fn render_pkce_authorize_html(
     } else {
         String::new()
     };
+    let local_ticket_input = if params.local_join_ticket {
+        r#"<input type="hidden" name="local_join_ticket" value="1">"#
+    } else {
+        ""
+    };
     let name = escape_html(&params.client_name);
     let user = escape_html(uid);
     let redirect = escape_html(&params.redirect_uri);
@@ -1215,7 +1218,7 @@ pub fn render_pkce_authorize_html(
     let challenge = escape_html(&params.code_challenge);
     let method = escape_html(&params.code_challenge_method);
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="{csrf}"><title>Authorize Client — pika</title><style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:3.5rem auto;padding:0 1.25rem;color:#1f2328;line-height:1.5}}.card{{border:1px solid #d0d7de;border-radius:10px;padding:1.5rem;background:#fff}}.warn{{background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:.85rem 1rem;margin:1rem 0;font-size:.92rem}}code{{background:#f6f8fa;padding:.15rem .35rem;border-radius:4px;word-break:break-all}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{background:#1f2328;color:#fff;border:0;border-radius:6px;padding:.65rem 1.2rem;font-size:.95rem;cursor:pointer}}button.deny{{background:#f6f8fa;color:#24292f;border:1px solid #d0d7de}}</style></head><body><div class="card"><h1>Authorize {name}</h1><p>User: {user}</p><p><strong>{name}</strong> is requesting access to your pika account and will redirect back to <code>{redirect}</code>.</p><div class="warn"><strong>Full owner access:</strong> Approving grants this client full owner-equivalent access to read and delete sessions, read memory, post in relay rooms, and open channels to connected nodes.</div><form method="POST" action="{action_esc}"><input type="hidden" name="csrf_token" value="{csrf}"><input type="hidden" name="response_type" value="code"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="{method}"><input type="hidden" name="name" value="{name}"><input type="hidden" name="client_name" value="{name}">{state_input}<div class="actions"><button type="submit" name="approve" value="1">Approve Full Owner Access</button><button type="submit" class="deny" name="approve" value="0">Deny</button></div></form></div></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="{csrf}"><title>Authorize Client — pika</title><style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:3.5rem auto;padding:0 1.25rem;color:#1f2328;line-height:1.5}}.card{{border:1px solid #d0d7de;border-radius:10px;padding:1.5rem;background:#fff}}.warn{{background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:.85rem 1rem;margin:1rem 0;font-size:.92rem}}code{{background:#f6f8fa;padding:.15rem .35rem;border-radius:4px;word-break:break-all}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{background:#1f2328;color:#fff;border:0;border-radius:6px;padding:.65rem 1.2rem;font-size:.95rem;cursor:pointer}}button.deny{{background:#f6f8fa;color:#24292f;border:1px solid #d0d7de}}</style></head><body><div class="card"><h1>Authorize {name}</h1><p>User: {user}</p><p><strong>{name}</strong> is requesting access to your pika account and will redirect back to <code>{redirect}</code>.</p><div class="warn"><strong>Full owner access:</strong> Approving grants this client full owner-equivalent access to read and delete sessions, read memory, post in relay rooms, and open channels to connected nodes.</div><form method="POST" action="{action_esc}"><input type="hidden" name="csrf_token" value="{csrf}"><input type="hidden" name="response_type" value="code"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="{method}"><input type="hidden" name="name" value="{name}"><input type="hidden" name="client_name" value="{name}">{state_input}{local_ticket_input}<div class="actions"><button type="submit" name="approve" value="1">Approve Full Owner Access</button><button type="submit" class="deny" name="approve" value="0">Deny</button></div></form></div></body></html>"#
     )
 }
 
@@ -1236,6 +1239,7 @@ pub fn issue_pkce_code<M: Meta>(
         code_challenge: params.code_challenge.clone(),
         code_challenge_method: params.code_challenge_method.clone(),
         client_name: params.client_name.clone(),
+        issue_local_join_ticket: params.local_join_ticket,
         created_at: now,
         expires_at: now + PKCE_TTL_MS,
     };
@@ -1281,10 +1285,13 @@ pub struct PkceTokenExchangeRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OwnerTokenIssued {
     pub id: String,
     pub name: String,
     pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_join_ticket: Option<String>,
 }
 
 pub fn exchange_pkce_code<M: Meta>(
@@ -1305,6 +1312,8 @@ pub fn exchange_pkce_code<M: Meta>(
     let raw_token = generate_owner_token(id_gen);
     let token_hash = sha256_hex(raw_token.as_bytes());
     let token_id = id_gen.next_ulid(now);
+    let candidate_local_ticket = generate_join_ticket_secret(id_gen);
+    let candidate_local_ticket_hash = sha256_hex(candidate_local_ticket.as_bytes());
 
     let result = meta
         .tx(|tx| {
@@ -1346,10 +1355,28 @@ pub fn exchange_pkce_code<M: Meta>(
                 last_ip: None,
             };
             insert_owner_token(tx, &row)?;
+            let local_join_ticket = if entry.issue_local_join_ticket {
+                let _ = prune_expired_join_tickets(tx, now)?;
+                insert_join_ticket(
+                    tx,
+                    &JoinTicketRow {
+                        token_hash: candidate_local_ticket_hash.clone(),
+                        expires_at: now + JOIN_TICKET_TTL_MS,
+                        created_at: now,
+                        claimed_node_spki_hash: None,
+                        claimed_response_json: None,
+                        claimed_at: None,
+                    },
+                )?;
+                Some(candidate_local_ticket.clone())
+            } else {
+                None
+            };
             Ok(Ok(OwnerTokenIssued {
                 id: token_id.clone(),
                 name: entry.client_name,
                 token: raw_token.clone(),
+                local_join_ticket,
             }))
         })
         .map_err(|_| AuthError::new(500, "internal_error"))?;
@@ -1426,6 +1453,7 @@ pub fn mint_owner_token<M: Meta>(
         id,
         name: label,
         token: raw_token,
+        local_join_ticket: None,
     })
 }
 
@@ -1449,999 +1477,7 @@ pub fn revoke_owner_token<M: Meta>(meta: &M, id: &str) -> Result<Option<String>,
     .map_err(|_| AuthError::new(500, "internal_error"))
 }
 
-// =========================================================================
-// Device Pairing & Management (`pairings` + `devices` schema)
-// =========================================================================
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PairStartResponse {
-    pub code: String,
-    pub claim_secret: String,
-    pub expires_at: i64,
-}
-
-pub fn pair_start<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
-    client_ip: &str,
-    label: Option<&str>,
-    target_device_id: Option<&str>,
-) -> Result<PairStartResponse, AuthError> {
-    let now = clock.now_ms();
-    check_and_record_pair_start_rate_limit(meta, client_ip, now)?;
-
-    let mut code_bytes = [0u8; 6];
-    random_bytes(id_gen, &mut code_bytes);
-    let code = format!(
-        "{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}",
-        code_bytes[0], code_bytes[1], code_bytes[2], code_bytes[3], code_bytes[4], code_bytes[5]
-    );
-    let mut secret_bytes = [0u8; 24];
-    random_bytes(id_gen, &mut secret_bytes);
-    let claim_secret = base64url_encode(&secret_bytes);
-    let id_hash = sha256_hex(claim_secret.as_bytes());
-    let expires_at = now + PAIRING_TTL_MS;
-    let device_id = id_gen.next_ulid(now);
-    let clean_label: String = label
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("CLI Device")
-        .chars()
-        .take(64)
-        .collect();
-    let target_clean = target_device_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let code_c = code.clone();
-    meta.tx(|tx| {
-        tx.execute(
-            "DELETE FROM pairings WHERE expires_at <= ?1",
-            &[SqlVal::Int(now)],
-        )?;
-        tx.execute(
-            "INSERT INTO pairings (id_hash, code, device, ip, requested_at, expires_at, status, name, target) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
-            &[
-                SqlVal::Text(id_hash),
-                SqlVal::Text(code_c),
-                SqlVal::Text(device_id),
-                SqlVal::Text(client_ip.to_owned()),
-                SqlVal::Int(now),
-                SqlVal::Int(expires_at),
-                SqlVal::Text(clean_label),
-                target_clean.into(),
-            ],
-        )?;
-        Ok(())
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))?;
-
-    Ok(PairStartResponse {
-        code,
-        claim_secret,
-        expires_at,
-    })
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PairPollResponse {
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-}
-
-pub fn pair_poll<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    code: &str,
-    claim_secret: &str,
-) -> Result<PairPollResponse, AuthError> {
-    let now = clock.now_ms();
-    let claim_hash = sha256_hex(claim_secret.as_bytes());
-    let code_norm = code.trim().to_ascii_uppercase();
-    let res = meta
-        .tx(|tx| {
-            let Some(row) = tx.query_opt(
-                "SELECT id_hash, status, expires_at, device, matched FROM pairings WHERE code = ?1",
-                &[SqlVal::Text(code_norm.clone())],
-            )?
-            else {
-                return Ok(Err((404u16, "not_found")));
-            };
-            let stored_hash = row.get_str(0)?.to_owned();
-            if !constant_time_eq(stored_hash.as_bytes(), claim_hash.as_bytes()) {
-                return Ok(Err((401u16, "unauthorized")));
-            }
-            let status = row.get_str(1)?.to_owned();
-            let expires_at = row.get_i64(2)?;
-            if expires_at <= now && status == "pending" {
-                tx.execute(
-                    "DELETE FROM pairings WHERE code = ?1",
-                    &[SqlVal::Text(code_norm)],
-                )?;
-                return Ok(Err((410u16, "expired")));
-            }
-            let device_id = row.get_str(3)?.to_owned();
-            let temp_tok = row.get_opt_str(4)?.map(str::to_owned);
-            if status == "bound" {
-                tx.execute(
-                    "DELETE FROM pairings WHERE code = ?1",
-                    &[SqlVal::Text(code_norm)],
-                )?;
-                return Ok(Ok(PairPollResponse {
-                    status: "bound".to_owned(),
-                    token: temp_tok,
-                    device_id: Some(device_id),
-                }));
-            }
-            Ok(Ok(PairPollResponse {
-                status,
-                token: None,
-                device_id: None,
-            }))
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    res.map_err(|(s, e)| AuthError::new(s, e))
-}
-
-const PAIR_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-pub const PAIR_TTL_SECS: i64 = 600;
-pub const PAIR_POLL_INTERVAL_SECS: i64 = 2;
-pub const PAIR_MAX_PENDING: i64 = 10;
-const PAIR_EXPIRED_KEEP_MS: i64 = 600_000;
-
-pub fn valid_device_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-pub fn device_name(input: &str) -> Option<&str> {
-    let name = input.trim();
-    let count = name.chars().count();
-    let forbidden = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    ((1..=64).contains(&count) && !name.chars().any(forbidden)).then_some(name)
-}
-
-fn mint_pika_token(id_gen: &dyn IdGen) -> (String, String) {
-    let mut tok_bytes = [0u8; 32];
-    random_bytes(id_gen, &mut tok_bytes);
-    let raw_token = format!("pika_{}", hex::encode(tok_bytes));
-    let tok_hash = sha256_hex(raw_token.as_bytes());
-    (raw_token, tok_hash)
-}
-
-pub fn device_key_hash(key: &str) -> Option<String> {
-    pika_core::util::is_hash(key).then(|| sha256_hex(key.as_bytes()))
-}
-
-pub fn format_pairing_code(code: &str) -> String {
-    if code.len() == 8 && !code.contains('-') {
-        format!("{}-{}", &code[..4], &code[4..])
-    } else {
-        code.to_owned()
-    }
-}
-
-pub fn normalize_pairing_code(input: &str) -> Option<String> {
-    let code: String = input
-        .chars()
-        .filter(|c| *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    (code.len() == 8 && code.bytes().all(|b| PAIR_CODE_ALPHABET.contains(&b))).then_some(code)
-}
-
-fn random_pairing_code(id_gen: &dyn IdGen) -> String {
-    let mut raw = [0u8; 8];
-    random_bytes(id_gen, &mut raw);
-    raw.iter()
-        .map(|b| PAIR_CODE_ALPHABET[usize::from(b & 31)] as char)
-        .collect()
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PairBindResult {
-    pub device_id: String,
-    pub label: String,
-    pub read_access: bool,
-    pub superseded_token_hashes: Vec<String>,
-}
-
-pub fn pair_bind<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
-    code: &str,
-    label_override: Option<&str>,
-    read_access: bool,
-    replace_device_id: Option<&str>,
-) -> Result<PairBindResult, AuthError> {
-    let now = clock.now_ms();
-    let code_norm = code.trim().to_ascii_uppercase();
-    let (raw_token, tok_hash) = mint_pika_token(id_gen);
-    let new_device_id = uuid_v4(id_gen);
-    let override_clean = label_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(64).collect::<String>());
-    let replace_clean = replace_device_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let res = meta
-        .tx(|tx| {
-            let Some(row) = tx.query_opt(
-                "SELECT name, status, expires_at, target FROM pairings WHERE code = ?1",
-                &[SqlVal::Text(code_norm.clone())],
-            )?
-            else {
-                return Ok(Err((404u16, "not_found")));
-            };
-            let existing_label = row.get_opt_str(0)?.unwrap_or("CLI Device").to_owned();
-            let status = row.get_str(1)?.to_owned();
-            let expires_at = row.get_i64(2)?;
-            let pairing_target = row.get_opt_str(3)?.map(str::to_owned);
-            if expires_at <= now {
-                tx.execute(
-                    "DELETE FROM pairings WHERE code = ?1",
-                    &[SqlVal::Text(code_norm)],
-                )?;
-                return Ok(Err((410u16, "expired")));
-            }
-            if status != "pending" {
-                return Ok(Err((409u16, "already_bound")));
-            }
-            let final_label = override_clean.unwrap_or(existing_label);
-            let mut superseded_hashes = Vec::new();
-            let target_replace = replace_clean.or(pairing_target);
-            if let Some(old_did) = target_replace {
-                for trow in tx.query(
-                    "SELECT hash FROM tokens WHERE name = ?1",
-                    &[SqlVal::Text(old_did.clone())],
-                )? {
-                    superseded_hashes.push(trow.get_str(0)?.to_owned());
-                }
-                tx.execute(
-                    "DELETE FROM tokens WHERE name = ?1",
-                    &[SqlVal::Text(old_did.clone())],
-                )?;
-                if let Some(sr) = tx.query_opt(
-                    "SELECT key_hash FROM devices WHERE id = ?1",
-                    &[SqlVal::Text(old_did.clone())],
-                )? && let Some(h) = sr.get_opt_str(0)?
-                {
-                    superseded_hashes.push(h.to_owned());
-                }
-                tx.execute(
-                    "DELETE FROM devices WHERE id = ?1",
-                    &[SqlVal::Text(old_did)],
-                )?;
-            }
-
-            tx.execute(
-                "INSERT INTO devices (id, name, key_hash, created_at, read_access) VALUES (?1, ?2, NULL, ?3, ?4)",
-                &[
-                    SqlVal::Text(new_device_id.clone()),
-                    SqlVal::Text(final_label.clone()),
-                    SqlVal::Int(now),
-                    SqlVal::Int(if read_access { 1 } else { 0 }),
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO tokens (name, hash, created_at, created_via) VALUES (?1, ?2, ?3, 'pairing')",
-                &[
-                    SqlVal::Text(new_device_id.clone()),
-                    SqlVal::Text(tok_hash.clone()),
-                    SqlVal::Int(now),
-                ],
-            )?;
-            tx.execute(
-                "UPDATE pairings SET status = 'bound', device = ?1, key_hash = ?2, matched = ?3 WHERE code = ?4",
-                &[
-                    SqlVal::Text(new_device_id.clone()),
-                    SqlVal::Text(tok_hash),
-                    SqlVal::Text(raw_token),
-                    SqlVal::Text(code_norm),
-                ],
-            )?;
-            Ok(Ok(PairBindResult {
-                device_id: new_device_id,
-                label: final_label,
-                read_access,
-                superseded_token_hashes: superseded_hashes,
-            }))
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    res.map_err(|(s, e)| AuthError::new(s, e))
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceSummary {
-    pub id: String,
-    pub name: String,
-    pub created_at: String,
-    pub created_via: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_seen_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_host: Option<String>,
-    pub has_key: bool,
-    pub read_access: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DeviceIssued {
-    pub id: String,
-    pub label: String,
-    pub token: String,
-    pub read_access: bool,
-    pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingMatchSummary {
-    pub id: String,
-    pub name: String,
-    pub by: String,
-    pub active: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingSummary {
-    pub code: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pika_version: Option<String>,
-    pub requested_at: String,
-    pub expires_at: String,
-    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
-    pub matched: Option<PairingMatchSummary>,
-}
-
-pub fn list_devices<M: Meta>(meta: &M) -> Result<Vec<DeviceSummary>, AuthError> {
-    let mut devices = meta
-        .read(|tx| {
-            let rows = tx.query(
-                "SELECT t.name, COALESCE(d.name, t.name), t.created_at, t.created_via, \
-                        t.last_seen_at, t.last_host, d.key_hash IS NOT NULL, COALESCE(d.read_access, 0) \
-                 FROM tokens t LEFT JOIN devices d ON d.id = t.name",
-                &[],
-            )?;
-            let mut out = Vec::with_capacity(rows.len());
-            for r in rows {
-                out.push(DeviceSummary {
-                    id: r.get_str(0)?.to_owned(),
-                    name: r.get_str(1)?.to_owned(),
-                    created_at: pika_core::util::format_iso_ms(r.get_i64(2)?),
-                    created_via: r.get_str(3)?.to_owned(),
-                    last_seen_at: r.get_opt_i64(4)?.map(pika_core::util::format_iso_ms),
-                    last_host: r.get_opt_str(5)?.map(str::to_owned),
-                    has_key: r.get_bool(6)?,
-                    read_access: r.get_bool(7)?,
-                });
-            }
-            Ok(out)
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    devices.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    Ok(devices)
-}
-
-pub fn create_device<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
-    label: &str,
-    read_access: bool,
-) -> Result<DeviceIssued, AuthError> {
-    let clean = label.trim();
-    let final_label: String = if clean.is_empty() {
-        "CLI Device".to_owned()
-    } else {
-        clean.chars().take(64).collect()
-    };
-    let (raw_token, tok_hash) = mint_pika_token(id_gen);
-    let now = clock.now_ms();
-    let id = uuid_v4(id_gen);
-    let id_c = id.clone();
-    let label_c = final_label.clone();
-
-    meta.tx(|tx| {
-        tx.execute(
-            "INSERT INTO devices (id, name, key_hash, created_at, read_access) VALUES (?1, ?2, NULL, ?3, ?4)",
-            &[
-                SqlVal::Text(id_c.clone()),
-                SqlVal::Text(label_c),
-                SqlVal::Int(now),
-                SqlVal::Int(if read_access { 1 } else { 0 }),
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO tokens (name, hash, created_at, created_via) VALUES (?1, ?2, ?3, 'cli')",
-            &[
-                SqlVal::Text(id_c),
-                SqlVal::Text(tok_hash),
-                SqlVal::Int(now),
-            ],
-        )?;
-        Ok(())
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))?;
-
-    Ok(DeviceIssued {
-        id,
-        label: final_label,
-        token: raw_token,
-        read_access,
-        created_at: now,
-    })
-}
-
-pub fn patch_device<M: Meta>(
-    meta: &M,
-    device_id: &str,
-    name: Option<&str>,
-    read_access: Option<bool>,
-) -> Result<(String, bool), AuthError> {
-    let clean_name = match name {
-        None => None,
-        Some(raw) => match device_name(raw) {
-            Some(valid) => Some(valid.to_owned()),
-            None => return Err(AuthError::new(400, "invalid_name")),
-        },
-    };
-    if clean_name.is_none() && read_access.is_none() {
-        return Err(AuthError::new(400, "invalid_name"));
-    }
-    if !valid_device_id(device_id) {
-        return Err(AuthError::new(404, "unknown_device"));
-    }
-    let did = device_id.to_owned();
-    let res = meta
-        .tx(|tx| {
-            let Some(row) = tx.query_opt(
-                "SELECT name, read_access FROM devices WHERE id = ?1",
-                &[SqlVal::Text(did.clone())],
-            )?
-            else {
-                return Ok(None);
-            };
-            let next_name = clean_name
-                .clone()
-                .unwrap_or_else(|| row.get_str(0).unwrap_or_default().to_owned());
-            let next_read = read_access.unwrap_or_else(|| row.get_bool(1).unwrap_or(false));
-            tx.execute(
-                "UPDATE devices SET name = ?1, read_access = ?2 WHERE id = ?3",
-                &[
-                    SqlVal::Text(next_name.clone()),
-                    SqlVal::Int(if next_read { 1 } else { 0 }),
-                    SqlVal::Text(did),
-                ],
-            )?;
-            Ok(Some((next_name, next_read)))
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    res.ok_or_else(|| AuthError::new(404, "unknown_device"))
-}
-
-pub fn delete_device<M: Meta>(meta: &M, device_id: &str) -> Result<Vec<String>, AuthError> {
-    if !valid_device_id(device_id) {
-        return Ok(Vec::new());
-    }
-    let did = device_id.to_owned();
-    meta.tx(|tx| {
-        let rows = tx.query(
-            "SELECT hash FROM tokens WHERE name = ?1",
-            &[SqlVal::Text(did.clone())],
-        )?;
-        let hashes: Vec<String> = rows
-            .into_iter()
-            .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-            .collect();
-        if !hashes.is_empty() {
-            tx.execute("DELETE FROM tokens WHERE name = ?1", &[SqlVal::Text(did)])?;
-        }
-        Ok(hashes)
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CanonicalPairStarted {
-    pub pairing_id: String,
-    pub code: String,
-    pub expires_at: String,
-    pub expires_in: i64,
-    pub interval: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct CanonicalPairStartReq<'a> {
-    pub device: &'a str,
-    pub host: Option<&'a str>,
-    pub pika_version: Option<&'a str>,
-    pub key: Option<&'a str>,
-    pub bearer_token: Option<&'a str>,
-}
-
-pub fn canonical_pair_start<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
-    client_ip: &str,
-    req: CanonicalPairStartReq<'_>,
-) -> Result<CanonicalPairStarted, AuthError> {
-    let Some(name) = device_name(req.device).filter(|_| {
-        req.host.is_none_or(|h| h.chars().count() <= 255)
-    }) else {
-        return Err(AuthError::new(400, "invalid_device"));
-    };
-    let key_hash = match req.key.map(device_key_hash) {
-        Some(None) => return Err(AuthError::new(400, "invalid_key")),
-        Some(Some(h)) => Some(h),
-        None => None,
-    };
-    let now = clock.now_ms();
-    let pending = meta
-        .read(|tx| {
-            let r = tx.query_opt(
-                "SELECT count(*) FROM pairings WHERE status = 'pending' AND expires_at > ?1",
-                &[SqlVal::Int(now)],
-            )?;
-            Ok(r.and_then(|x| x.get_i64(0).ok()).unwrap_or(0))
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    if pending >= PAIR_MAX_PENDING {
-        return Err(AuthError::new(429, "too_many_pairings"));
-    }
-    check_and_record_pair_start_rate_limit(meta, client_ip, now)?;
-
-    let mut secret_bytes = [0u8; 32];
-    random_bytes(id_gen, &mut secret_bytes);
-    let pairing_id = base64url_encode(&secret_bytes);
-    let id_hash = sha256_hex(pairing_id.as_bytes());
-    let expires_at = now + PAIR_TTL_SECS * 1000;
-    let tok_hash = req.bearer_token.map(|t| sha256_hex(t.as_bytes()));
-    let host_clean = req.host.filter(|h| !h.is_empty()).map(str::to_owned);
-    let ip_clean = (!client_ip.is_empty()).then(|| client_ip.to_owned());
-    let ver_clean = req
-        .pika_version
-        .filter(|v| !v.is_empty())
-        .map(|v| v.chars().take(64).collect::<String>());
-    let name_owned = name.to_owned();
-
-    let mut code = random_pairing_code(id_gen);
-    let inserted = meta
-        .tx(|tx| {
-            tx.execute(
-                "DELETE FROM pairings WHERE expires_at <= ?1",
-                &[SqlVal::Int(now - PAIR_EXPIRED_KEEP_MS)],
-            )?;
-            let cur_pending = tx
-                .query_opt(
-                    "SELECT count(*) FROM pairings WHERE status = 'pending' AND expires_at > ?1",
-                    &[SqlVal::Int(now)],
-                )?
-                .and_then(|r| r.get_i64(0).ok())
-                .unwrap_or(0);
-            if cur_pending >= PAIR_MAX_PENDING {
-                return Ok(false);
-            }
-            for _ in 0..32 {
-                if tx
-                    .query_opt(
-                        "SELECT 1 FROM pairings WHERE code = ?1",
-                        &[SqlVal::Text(code.clone())],
-                    )?
-                    .is_none()
-                {
-                    break;
-                }
-                code = random_pairing_code(id_gen);
-            }
-            let by_token: Option<String> = match &tok_hash {
-                Some(h) => tx
-                    .query_opt("SELECT name FROM tokens WHERE hash = ?1", &[SqlVal::Text(h.clone())])?
-                    .and_then(|r| r.get_str(0).ok().map(str::to_owned)),
-                None => None,
-            };
-            let matched = match (by_token, &key_hash) {
-                (Some(id), _) => Some((id, "token")),
-                (None, Some(kh)) => tx
-                    .query_opt(
-                        "SELECT id FROM devices WHERE key_hash = ?1",
-                        &[SqlVal::Text(kh.clone())],
-                    )?
-                    .and_then(|r| r.get_str(0).ok().map(str::to_owned))
-                    .map(|id| (id, "key")),
-                (None, None) => None,
-            };
-            let (matched_id, matched_by) = match matched {
-                Some((id, by)) => (Some(id), Some(by.to_owned())),
-                None => (None, None),
-            };
-            tx.execute(
-                "INSERT INTO pairings (id_hash, code, device, host, ip, pika_version, requested_at, expires_at, key_hash, matched, matched_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                &[
-                    SqlVal::Text(id_hash),
-                    SqlVal::Text(code.clone()),
-                    SqlVal::Text(name_owned),
-                    host_clean.into(),
-                    ip_clean.into(),
-                    ver_clean.into(),
-                    SqlVal::Int(now),
-                    SqlVal::Int(expires_at),
-                    key_hash.into(),
-                    matched_id.into(),
-                    matched_by.into(),
-                ],
-            )?;
-            Ok(true)
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-
-    if !inserted {
-        return Err(AuthError::new(429, "too_many_pairings"));
-    }
-    Ok(CanonicalPairStarted {
-        pairing_id,
-        code: format_pairing_code(&code),
-        expires_at: pika_core::util::format_iso_ms(expires_at),
-        expires_in: PAIR_TTL_SECS,
-        interval: PAIR_POLL_INTERVAL_SECS,
-    })
-}
-
-#[derive(Debug, Clone)]
-pub enum CanonicalPollOutcome {
-    Pending,
-    Approved {
-        device: String,
-        name: String,
-        token: String,
-        continued: bool,
-        revoked_hashes: Vec<String>,
-    },
-    Denied,
-    Expired,
-}
-
-pub fn canonical_pair_poll<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
-    pairing_id: &str,
-) -> Result<Option<CanonicalPollOutcome>, AuthError> {
-    let hash = sha256_hex(pairing_id.as_bytes());
-    let now = clock.now_ms();
-    let row = meta
-        .read(|tx| {
-            let r = tx.query_opt(
-                "SELECT status, expires_at FROM pairings WHERE id_hash = ?1",
-                &[SqlVal::Text(hash.clone())],
-            )?;
-            Ok(r.map(|x| (x.get_str(0).unwrap_or("").to_owned(), x.get_i64(1).unwrap_or(0))))
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-    match row {
-        None => return Ok(None),
-        Some((ref status, expires_at)) if status == "pending" && expires_at > now => {
-            return Ok(Some(CanonicalPollOutcome::Pending));
-        }
-        Some(_) => {}
-    }
-    let (raw_token, tok_hash) = mint_pika_token(id_gen);
-
-    meta.tx(|tx| {
-        let Some(r) = tx.query_opt(
-            "SELECT status, expires_at, name, target, replace, key_hash FROM pairings WHERE id_hash = ?1",
-            &[SqlVal::Text(hash.clone())],
-        )?
-        else {
-            return Ok(None);
-        };
-        let status = r.get_str(0)?.to_owned();
-        let expires_at = r.get_i64(1)?;
-        let name_opt = r.get_opt_str(2)?.map(str::to_owned);
-        let target = r.get_opt_str(3)?.map(str::to_owned);
-        let replace = r.get_bool(4)?;
-        let key_hash = r.get_opt_str(5)?.map(str::to_owned);
-
-        let answer = if expires_at <= now {
-            CanonicalPollOutcome::Expired
-        } else if status == "pending" {
-            return Ok(Some(CanonicalPollOutcome::Pending));
-        } else if status == "approved" {
-            if let Some(name) = name_opt {
-                let has_legacy_tok = tx
-                    .query_opt("SELECT 1 FROM tokens WHERE name = ?1", &[SqlVal::Text(name.clone())])?
-                    .is_some();
-                if target.is_none() && !replace && has_legacy_tok {
-                    CanonicalPollOutcome::Denied
-                } else {
-                    let device = target.unwrap_or_else(|| name.clone());
-                    let updated = tx.execute(
-                        "UPDATE devices SET name = ?2 WHERE id = ?1",
-                        &[SqlVal::Text(device.clone()), SqlVal::Text(name.clone())],
-                    )?;
-                    let continued = updated > 0;
-                    if !continued {
-                        tx.execute(
-                            "INSERT INTO devices (id, name, created_at) VALUES (?1, ?2, ?3)",
-                            &[
-                                SqlVal::Text(device.clone()),
-                                SqlVal::Text(name.clone()),
-                                SqlVal::Int(now),
-                            ],
-                        )?;
-                    }
-                    let revoked_hashes: Vec<String> = tx
-                        .query(
-                            "SELECT hash FROM tokens WHERE name = ?1",
-                            &[SqlVal::Text(device.clone())],
-                        )?
-                        .into_iter()
-                        .filter_map(|tr| tr.get_str(0).ok().map(str::to_owned))
-                        .collect();
-                    tx.execute("DELETE FROM tokens WHERE name = ?1", &[SqlVal::Text(device.clone())])?;
-                    tx.execute(
-                        "INSERT INTO tokens (name, hash, created_at, created_via) VALUES (?1, ?2, ?3, 'pairing')",
-                        &[
-                            SqlVal::Text(device.clone()),
-                            SqlVal::Text(tok_hash),
-                            SqlVal::Int(now),
-                        ],
-                    )?;
-                    if let Some(kh) = key_hash {
-                        tx.execute(
-                            "UPDATE devices SET key_hash = NULL WHERE key_hash = ?1 AND id <> ?2",
-                            &[SqlVal::Text(kh.clone()), SqlVal::Text(device.clone())],
-                        )?;
-                        tx.execute(
-                            "UPDATE devices SET key_hash = ?1 WHERE id = ?2",
-                            &[SqlVal::Text(kh), SqlVal::Text(device.clone())],
-                        )?;
-                    }
-                    CanonicalPollOutcome::Approved {
-                        device,
-                        name,
-                        token: raw_token,
-                        continued,
-                        revoked_hashes,
-                    }
-                }
-            } else {
-                CanonicalPollOutcome::Denied
-            }
-        } else {
-            CanonicalPollOutcome::Denied
-        };
-        tx.execute("DELETE FROM pairings WHERE id_hash = ?1", &[SqlVal::Text(hash)])?;
-        Ok(Some(answer))
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))
-}
-
-pub enum CanonicalBindOutcome {
-    Bound,
-    Unauthorized,
-    Conflict,
-}
-
-pub fn canonical_pair_bind<M: Meta>(
-    meta: &M,
-    token: &str,
-    key_hash: &str,
-) -> Result<CanonicalBindOutcome, AuthError> {
-    let hash = sha256_hex(token.as_bytes());
-    let kh = key_hash.to_owned();
-    meta.tx(|tx| {
-        let Some(tok_row) = tx.query_opt(
-            "SELECT name FROM tokens WHERE hash = ?1",
-            &[SqlVal::Text(hash)],
-        )?
-        else {
-            return Ok(CanonicalBindOutcome::Unauthorized);
-        };
-        let device_id = tok_row.get_str(0)?.to_owned();
-        let Some(dev_row) = tx.query_opt(
-            "SELECT key_hash FROM devices WHERE id = ?1",
-            &[SqlVal::Text(device_id.clone())],
-        )?
-        else {
-            return Ok(CanonicalBindOutcome::Conflict);
-        };
-        if let Some(current_kh) = dev_row.get_opt_str(0)? {
-            return Ok(if current_kh == kh {
-                CanonicalBindOutcome::Bound
-            } else {
-                CanonicalBindOutcome::Conflict
-            });
-        }
-        if tx
-            .query_opt(
-                "SELECT 1 FROM devices WHERE key_hash = ?1",
-                &[SqlVal::Text(kh.clone())],
-            )?
-            .is_some()
-        {
-            return Ok(CanonicalBindOutcome::Conflict);
-        }
-        tx.execute(
-            "UPDATE devices SET key_hash = ?2 WHERE id = ?1",
-            &[SqlVal::Text(device_id), SqlVal::Text(kh)],
-        )?;
-        Ok(CanonicalBindOutcome::Bound)
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))
-}
-
-pub fn list_pairings<M: Meta>(meta: &M, now_ms: i64) -> Result<Vec<PairingSummary>, AuthError> {
-    meta.read(|tx| {
-        let rows = tx.query(
-            "SELECT p.code, p.device, p.host, p.ip, p.pika_version, p.requested_at, p.expires_at, \
-                    p.matched, COALESCE(d.name, p.matched), p.matched_by, \
-                    EXISTS (SELECT 1 FROM tokens t WHERE t.name = p.matched) \
-             FROM pairings p LEFT JOIN devices d ON d.id = p.matched \
-             WHERE p.status = 'pending' AND p.expires_at > ?1 \
-             ORDER BY p.requested_at DESC, p.code",
-            &[SqlVal::Int(now_ms)],
-        )?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let matched = match (
-                r.get_opt_str(7)?,
-                r.get_opt_str(8)?,
-                r.get_opt_str(9)?,
-            ) {
-                (Some(id), Some(name), Some(by)) => Some(PairingMatchSummary {
-                    id: id.to_owned(),
-                    name: name.to_owned(),
-                    by: by.to_owned(),
-                    active: r.get_bool(10)?,
-                }),
-                _ => None,
-            };
-            out.push(PairingSummary {
-                code: format_pairing_code(r.get_str(0)?),
-                name: r.get_str(1)?.to_owned(),
-                host: r.get_opt_str(2)?.map(str::to_owned),
-                ip: r.get_opt_str(3)?.map(str::to_owned),
-                pika_version: r.get_opt_str(4)?.map(str::to_owned),
-                requested_at: pika_core::util::format_iso_ms(r.get_i64(5)?),
-                expires_at: pika_core::util::format_iso_ms(r.get_i64(6)?),
-                matched,
-            });
-        }
-        Ok(out)
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))
-}
-
-#[derive(Debug, Clone)]
-pub enum PairingContinues {
-    Match,
-    New,
-    Device(String),
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PairingApprovalResponse {
-    pub device: String,
-    pub name: String,
-    pub continued: bool,
-}
-
-pub fn approve_pairing<M: Meta>(
-    meta: &M,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
-    raw_code: &str,
-    name: Option<&str>,
-    continues: PairingContinues,
-) -> Result<PairingApprovalResponse, AuthError> {
-    let Some(code) = normalize_pairing_code(raw_code) else {
-        return Err(AuthError::new(404, "unknown_pairing"));
-    };
-    let now = clock.now_ms();
-    let name_arg = name.map(str::to_owned);
-    let fresh_id = uuid_v4(id_gen);
-    meta.tx(|tx| {
-        let Some(row) = tx.query_opt(
-            "SELECT device, matched FROM pairings WHERE code = ?1 AND status = 'pending' AND expires_at > ?2",
-            &[SqlVal::Text(code.clone()), SqlVal::Int(now)],
-        )?
-        else {
-            return Ok(Err(AuthError::new(404, "unknown_pairing")));
-        };
-        let requested = row.get_str(0)?.to_owned();
-        let matched = row.get_opt_str(1)?.map(str::to_owned);
-        let (chosen, explicit) = match continues {
-            PairingContinues::Match => (matched, false),
-            PairingContinues::New => (None, false),
-            PairingContinues::Device(id) => (Some(id), true),
-        };
-        let existing = match chosen {
-            Some(id) => match tx
-                .query_opt("SELECT name FROM devices WHERE id = ?1", &[SqlVal::Text(id.clone())])?
-                .and_then(|r| r.get_str(0).ok().map(str::to_owned))
-            {
-                Some(current) => Some((id, current)),
-                None if explicit => return Ok(Err(AuthError::new(404, "unknown_device"))),
-                None => None,
-            },
-            None => None,
-        };
-        let default_name = existing
-            .as_ref()
-            .map_or(requested.as_str(), |(_, current)| current.as_str());
-        let Some(final_name) = device_name(name_arg.as_deref().unwrap_or(default_name)).map(str::to_owned) else {
-            return Ok(Err(AuthError::new(400, "invalid_name")));
-        };
-        let continued = existing.is_some();
-        let device = existing.map_or(fresh_id, |(id, _)| id);
-        tx.execute(
-            "UPDATE pairings SET status = 'approved', name = ?2, target = ?3 WHERE code = ?1",
-            &[
-                SqlVal::Text(code),
-                SqlVal::Text(final_name.clone()),
-                SqlVal::Text(device.clone()),
-            ],
-        )?;
-        Ok(Ok(PairingApprovalResponse {
-            device,
-            name: final_name,
-            continued,
-        }))
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))?
-}
-
-pub fn deny_pairing<M: Meta>(meta: &M, clock: &dyn Clock, raw_code: &str) -> Result<bool, AuthError> {
-    let Some(code) = normalize_pairing_code(raw_code) else {
-        return Ok(false);
-    };
-    let now = clock.now_ms();
-    meta.tx(|tx| {
-        let n = tx.execute(
-            "UPDATE pairings SET status = 'denied' WHERE code = ?1 AND status = 'pending' AND expires_at > ?2",
-            &[SqlVal::Text(code), SqlVal::Int(now)],
-        )?;
-        Ok(n > 0)
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))
-}
-
-pub fn delete_pairing<M: Meta>(meta: &M, code: &str) -> Result<bool, AuthError> {
-    let norm = normalize_pairing_code(code).unwrap_or_else(|| code.trim().to_ascii_uppercase());
-    meta.tx(|tx| {
-        let n = tx.execute("DELETE FROM pairings WHERE code = ?1", &[SqlVal::Text(norm)])?;
-        Ok(n > 0)
-    })
-    .map_err(|_| AuthError::new(500, "internal_error"))
-}
+pub use crate::nodes_v2::*;
 
 #[cfg(test)]
 mod tests {

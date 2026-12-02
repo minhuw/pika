@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use anyhow::{Result, anyhow};
 use pika_core::catalog;
 use pika_core::traits::{
-    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, ObjectListPage, Objects, SqlRow,
-    SqlVal, ZstdCodec, assert_bind_limit, validate_multipart_part_sizes,
+    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, MultipartUploadedPart,
+    ObjectListPage, Objects, SqlRow, SqlVal, ZstdCodec, assert_bind_limit,
+    validate_multipart_part_sizes,
 };
 use pika_core::{ObjResult, ObjectsError};
 use rusqlite::types::{Value, ValueRef};
@@ -175,6 +176,8 @@ impl Meta for SqliteTestMeta {
 #[derive(Default)]
 pub struct MemoryObjectsState {
     pub objects: BTreeMap<String, Vec<u8>>,
+    pub multiparts: BTreeMap<String, BTreeMap<u16, Vec<u8>>>,
+    pub next_upload_seq: u64,
     pub aborted_multiparts: Vec<(String, String)>,
     pub delete_batch_calls: Vec<Vec<String>>,
     pub range_get_calls: Vec<(String, u64, u64)>,
@@ -265,8 +268,62 @@ impl Objects for MemoryTestObjects {
         Ok(())
     }
 
+    async fn create_multipart(&self, _key: &str) -> ObjResult<String> {
+        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
+        st.next_upload_seq += 1;
+        let id = format!("upload-{}", st.next_upload_seq);
+        st.multiparts.insert(id.clone(), BTreeMap::new());
+        Ok(id)
+    }
+
+    async fn upload_multipart_part(
+        &self,
+        _key: &str,
+        upload_id: &str,
+        part_number: u16,
+        data: &[u8],
+    ) -> ObjResult<MultipartUploadedPart> {
+        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
+        let parts = st
+            .multiparts
+            .get_mut(upload_id)
+            .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+        parts.insert(part_number, data.to_vec());
+        Ok(MultipartUploadedPart {
+            part_number,
+            etag: format!("etag-{part_number}"),
+            size: data.len(),
+        })
+    }
+
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[MultipartUploadedPart],
+    ) -> ObjResult<()> {
+        let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
+        validate_multipart_part_sizes(&sizes)?;
+        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
+        let map = st
+            .multiparts
+            .remove(upload_id)
+            .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+        let mut combined = Vec::new();
+        for p in parts {
+            let data = map
+                .get(&p.part_number)
+                .ok_or_else(|| ObjectsError::NotFound(format!("part {}", p.part_number)))?;
+            combined.extend_from_slice(data);
+        }
+        st.multipart_calls.push((key.to_owned(), sizes));
+        st.objects.insert(key.to_owned(), combined);
+        Ok(())
+    }
+
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
         let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
+        st.multiparts.remove(upload_id);
         st.aborted_multiparts
             .push((key.to_owned(), upload_id.to_owned()));
         Ok(())

@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
-use pika_backend::platform::EdgeSemaphores;
+use pika_backend::platform::IsolateCaps;
+use pika_backend::telemetry_api::TelemetryState;
 use pika_backend::ws_hub::WS_CLOSE_GOING_AWAY;
+use pika_core::mem_cap::IsolateRole;
 use pika_core::validate_uid;
 
 use crate::meta::RusqliteMeta;
@@ -17,7 +19,8 @@ pub struct UserHandle {
     pub uid: String,
     pub meta: Arc<RusqliteMeta>,
     pub ws: Arc<NativeWsTransport>,
-    pub sems: EdgeSemaphores,
+    pub caps: IsolateCaps,
+    pub telemetry: TelemetryState,
 }
 
 /// Registry managing lazy per-user SQLite DBs and native WebSocket transports.
@@ -77,7 +80,8 @@ impl UserRegistry {
             uid: uid.to_owned(),
             meta,
             ws: Arc::new(NativeWsTransport::new()),
-            sems: EdgeSemaphores::default(),
+            caps: IsolateCaps::for_role(IsolateRole::EdgeWorker),
+            telemetry: TelemetryState::new(),
         });
         self.users
             .lock()

@@ -8,14 +8,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pika_backend::auth::{
-    self, MIN_PASSWORD_CHARS, clear_stored_password, create_device, delete_device, device_name,
-    list_devices, patch_device, set_stored_password,
+    self, MIN_PASSWORD_CHARS, adopt_device, clear_stored_password, patch_node,
+    set_stored_password, validate_node_name,
 };
-use pika_backend::platform::EdgeSemaphores;
+use pika_backend::platform::IsolateCaps;
 use pika_backend::read::handle_session_export;
 use pika_backend::ws_hub::{http_node_create, http_node_delete, http_node_rename};
 use pika_core::catalog::get_published_projects;
 use pika_core::gc::{DeleteOutcome, delete_project_tx, delete_session_tx, plan_project, plan_session};
+use pika_core::mem_cap::IsolateRole;
 use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Clock, Meta};
 use pika_core::util::{base64_decode, format_iso_ms, sha256_hex, valid_project};
@@ -77,15 +78,15 @@ enum Command {
         #[arg(long, env = "PIKA_RELAY_HEARTBEAT_SECS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         relay_heartbeat_secs: Option<u64>,
     },
-    /// Manage devices and their tokens.
-    Token {
-        #[command(subcommand)]
-        action: TokenAction,
-    },
     /// Manage pika-node credentials.
     Node {
         #[command(subcommand)]
         action: NodeAction,
+    },
+    /// Migrate a legacy v26 SQLite database read-only into the v2 store.
+    MigrateV2 {
+        /// Path to the source v26 SQLite database (opened strictly read-only).
+        source: PathBuf,
     },
     /// Manage the stored login password.
     Password {
@@ -118,24 +119,17 @@ enum DeleteAction {
 }
 
 #[derive(Subcommand)]
-enum TokenAction {
+enum NodeAction {
     Create {
         name: String,
         #[arg(long)]
         no_read_access: bool,
     },
     List,
-    Revoke { device: String },
-    Rename { device: String, name: String },
-    ReadAccess { device: String, access: Switch },
-}
-
-#[derive(Subcommand)]
-enum NodeAction {
-    Create { name: String },
-    List,
     Revoke { node: String },
     Rename { node: String, name: String },
+    ReadAccess { node: String, access: Switch },
+    AdoptDevice { node: String, legacy_device_id: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -212,12 +206,6 @@ fn resolve_named_id(
     }
 }
 
-fn resolve_device_id(store: &RusqliteMeta, selector: &str, action: &str) -> Result<(String, String)> {
-    let devices = list_devices(store).map_err(auth_err)?;
-    let pairs: Vec<(&str, &str)> = devices.iter().map(|d| (d.id.as_str(), d.name.as_str())).collect();
-    resolve_named_id("device", &pairs, selector, action)
-}
-
 struct NodeRow {
     id: String,
     name: String,
@@ -225,12 +213,13 @@ struct NodeRow {
     last_seen_at: Option<i64>,
     last_host: Option<String>,
     public_key: Option<String>,
+    read_access: bool,
 }
 
 fn list_node_rows(store: &RusqliteMeta) -> Result<Vec<NodeRow>> {
     let mut rows = store.read(|r| {
         let raw = r.query(
-            "SELECT id, name, created_at, last_seen_at, last_host, public_key FROM nodes",
+            "SELECT id, name, created_at, last_seen_at, last_host, public_key, read_access FROM nodes LIMIT 500",
             &[],
         )?;
         raw.into_iter()
@@ -242,6 +231,7 @@ fn list_node_rows(store: &RusqliteMeta) -> Result<Vec<NodeRow>> {
                     last_seen_at: row.get_opt_i64(3)?,
                     last_host: row.get_opt_str(4)?.map(str::to_owned),
                     public_key: row.get_opt_str(5)?.map(str::to_owned),
+                    read_access: row.get_bool(6)?,
                 })
             })
             .collect::<Result<Vec<_>>>()
@@ -326,6 +316,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 relay: relay_config,
                 nodes: nodes_cfg,
                 prices: config::price_source(&prices),
+                turn_key_id: config::env_non_empty("PIKA_TURN_KEY_ID"),
+                turn_api_token: config::env_non_empty("PIKA_TURN_API_TOKEN"),
+                turn_urls: config::env_csv("PIKA_TURN_URLS"),
+                turn_secret: config::env_non_empty("PIKA_TURN_SECRET"),
+                tail_ingest_secret: config::env_non_empty("PIKA_TAIL_INGEST_SECRET"),
+                telemetry_net_usd_enabled: config::env_flag_enabled("PIKA_TELEMETRY_NET_USD"),
             };
             let level = if std::env::var_os("PIKA_DEBUG").is_some() {
                 tracing::Level::DEBUG
@@ -338,55 +334,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .build()?
                 .block_on(crate::http::serve(config))?;
         }
-        Command::Token { action } => {
-            let (_, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
-            match action {
-                TokenAction::Create { name, no_read_access } => {
-                    let Some(valid_name) = device_name(&name) else {
-                        bail!("device names use 1-64 characters, without control characters");
-                    };
-                    let device = create_device(&store, &SystemClock, &UlidIdGen, valid_name, !no_read_access)
-                        .map_err(auth_err)?;
-                    println!("{}", device.token);
-                    eprintln!("created device {} ({})", device.id, device.label);
-                }
-                TokenAction::List => {
-                    for d in list_devices(&store).map_err(auth_err)? {
-                        let seen = d.last_seen_at.as_deref().unwrap_or("never");
-                        let host = d.last_host.as_deref().unwrap_or("-");
-                        let read = if d.read_access { "read" } else { "-" };
-                        println!("{}\t{}\t{}\t{}\t{seen}\t{host}\t{read}", d.id, d.name, d.created_at, d.created_via);
-                    }
-                }
-                TokenAction::Revoke { device } => {
-                    let (id, name) = resolve_device_id(&store, &device, "revoke")?;
-                    let revoked = delete_device(&store, &id).map_err(auth_err)?;
-                    if revoked.is_empty() {
-                        bail!("no device {device:?}");
-                    }
-                    eprintln!("revoked {name} ({id})");
-                }
-                TokenAction::Rename { device, name } => {
-                    if device_name(&name).is_none() {
-                        bail!("device names use 1-64 characters, without control characters");
-                    }
-                    let (id, _) = resolve_device_id(&store, &device, "rename")?;
-                    let (updated, _) = patch_device(&store, &id, Some(&name), None).map_err(auth_err)?;
-                    eprintln!("renamed {id} to {updated}");
-                }
-                TokenAction::ReadAccess { device, access } => {
-                    let (id, _) = resolve_device_id(&store, &device, "read-access")?;
-                    let on = matches!(access, Switch::On);
-                    let (name, _) = patch_device(&store, &id, None, Some(on)).map_err(auth_err)?;
-                    eprintln!("read access {} for {name} ({id})", if on { "on" } else { "off" });
-                }
-            }
+        Command::MigrateV2 { source } => {
+            let (uid, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
+            let stats = crate::migrate::migrate_v2_db(&source, &store)?;
+            eprintln!(
+                "migrated into user {uid}: {} sessions, {} streams, {} memory scopes, {} memory notes, {} nodes, {} legacy devices",
+                stats.sessions,
+                stats.streams,
+                stats.memory_scopes,
+                stats.memory_notes,
+                stats.nodes,
+                stats.legacy_devices
+            );
         }
         Command::Node { action } => {
             let (_, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
             match action {
-                NodeAction::Create { name } => {
-                    let Some(valid_name) = device_name(&name) else {
+                NodeAction::Create { name, no_read_access } => {
+                    let Some(valid_name) = validate_node_name(&name) else {
                         bail!("node names use 1-64 characters, without control characters");
                     };
                     let val = http_node_create(&store, &SystemClock, &UlidIdGen, valid_name, None)
@@ -394,6 +359,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     let id = val["id"].as_str().unwrap_or_default();
                     let label = val["name"].as_str().unwrap_or(valid_name);
                     let token = val["token"].as_str().unwrap_or_default();
+                    if no_read_access {
+                        let _ = patch_node(&store, id, None, Some(false)).map_err(auth_err)?;
+                    }
                     println!("{token}");
                     eprintln!("created node {id} ({label})");
                 }
@@ -402,12 +370,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         let seen = n.last_seen_at.map_or_else(|| "never".into(), format_iso_ms);
                         let created = format_iso_ms(n.created_at);
                         let host = n.last_host.as_deref().unwrap_or("-");
+                        let read = if n.read_access { "read" } else { "-" };
                         let fp = n
                             .public_key
                             .as_deref()
                             .and_then(display_node_fingerprint)
                             .unwrap_or_else(|| "-".into());
-                        println!("{}\t{}\t{created}\t{seen}\t{host}\t{fp}", n.id, n.name);
+                        println!("{}\t{}\t{created}\t{seen}\t{host}\t{read}\t{fp}", n.id, n.name);
                     }
                 }
                 NodeAction::Revoke { node } => {
@@ -418,7 +387,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     eprintln!("revoked {id}");
                 }
                 NodeAction::Rename { node, name } => {
-                    if device_name(&name).is_none() {
+                    if validate_node_name(&name).is_none() {
                         bail!("node names use 1-64 characters, without control characters");
                     }
                     let id = resolve_node_id(&store, &node, "rename")?;
@@ -426,6 +395,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         Some(updated) => eprintln!("renamed {id} to {updated}"),
                         None => bail!("no node {node:?}"),
                     }
+                }
+                NodeAction::ReadAccess { node, access } => {
+                    let id = resolve_node_id(&store, &node, "read-access")?;
+                    let on = matches!(access, Switch::On);
+                    match patch_node(&store, &id, None, Some(on)).map_err(auth_err)? {
+                        Some(res) => eprintln!(
+                            "read access {} for {} ({})",
+                            if res.read_access { "on" } else { "off" },
+                            res.name,
+                            res.id
+                        ),
+                        None => bail!("no node {node:?}"),
+                    }
+                }
+                NodeAction::AdoptDevice { node, legacy_device_id } => {
+                    let id = resolve_node_id(&store, &node, "adopt-device")?;
+                    let res = adopt_device(&store, &id, &legacy_device_id).map_err(auth_err)?;
+                    eprintln!(
+                        "adopted {} onto {} (rebound {} sessions, {} memory scopes)",
+                        res.legacy_device_id,
+                        res.node_id,
+                        res.rebound_sessions,
+                        res.rebound_scopes
+                    );
                 }
             }
         }
@@ -477,7 +470,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (_, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
             let objects = LocalObjects::new(cli.data_dir.join("objects"))?;
             let cfg = EngineConfig::default();
-            let sems = EdgeSemaphores::default();
+            let caps = IsolateCaps::for_role(IsolateRole::EdgeWorker);
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             match rt.block_on(handle_session_export(
                 &cfg,
@@ -485,7 +478,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &objects,
                 &RealZstd,
                 &SystemClock,
-                &sems,
+                &caps,
                 &session_id,
                 ReadScope::Owner,
             )) {

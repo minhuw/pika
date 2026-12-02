@@ -4,12 +4,18 @@
 //! and the thin native `crates/pika-server` wrapper (Axum + rusqlite + LocalObjects).
 
 pub mod auth;
+pub mod crypto;
 pub mod handlers;
 pub mod jobs;
 pub mod maintenance;
 pub mod memory;
+pub mod nodes_v2;
 pub mod platform;
 pub mod read;
 pub mod routing;
+pub mod split_rpc;
+pub mod telemetry_api;
 pub mod ui;
 pub mod ws_hub;
+
+pub use serde;

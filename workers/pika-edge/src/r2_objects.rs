@@ -3,10 +3,11 @@ mod wasm_impl {
     use anyhow::{Result, anyhow};
     use futures_util::StreamExt;
     use pika_core::traits::{
-        MAX_DELETE_BATCH_KEYS, ObjectListPage, Objects, validate_multipart_part_sizes,
+        MAX_DELETE_BATCH_KEYS, MultipartUploadedPart, ObjectListPage, Objects,
+        validate_multipart_part_sizes,
     };
     use pika_core::{ObjResult, ObjectsError};
-    use worker::{Bucket, Range};
+    use worker::{Bucket, Range, UploadedPart};
 
     use crate::platform::Semaphore;
 
@@ -144,6 +145,70 @@ mod wasm_impl {
             Ok(())
         }
 
+        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+            let _permit = self.r2_sem.acquire().await;
+            let upload = self
+                .bucket
+                .create_multipart_upload(key)
+                .execute()
+                .await
+                .map_err(|e| map_worker_err("create_multipart_upload", key, e))?;
+            Ok(upload.upload_id().await)
+        }
+
+        async fn upload_multipart_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u16,
+            data: &[u8],
+        ) -> ObjResult<MultipartUploadedPart> {
+            let _permit = self.r2_sem.acquire().await;
+            let upload = self
+                .bucket
+                .resume_multipart_upload(key, upload_id)
+                .map_err(|e| map_worker_err("resume_multipart_upload", key, e))?;
+            let uploaded = upload
+                .upload_part(part_number, data.to_vec())
+                .await
+                .map_err(|e| map_worker_err("upload_part", key, e))?;
+            Ok(MultipartUploadedPart {
+                part_number: uploaded.part_number(),
+                etag: uploaded.etag(),
+                size: data.len(),
+            })
+        }
+
+        async fn complete_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[MultipartUploadedPart],
+        ) -> ObjResult<()> {
+            let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
+            validate_multipart_part_sizes(&sizes)?;
+            if parts.len() > MAX_R2_MULTIPART_PARTS {
+                return Err(ObjectsError::InvalidInput(format!(
+                    "multipart upload part count {} exceeds R2 limit ({MAX_R2_MULTIPART_PARTS})",
+                    parts.len()
+                )));
+            }
+            let _permit = self.r2_sem.acquire().await;
+            let upload = self
+                .bucket
+                .resume_multipart_upload(key, upload_id)
+                .map_err(|e| map_worker_err("resume_multipart_upload", key, e))?;
+            let worker_parts: Vec<UploadedPart> = parts
+                .iter()
+                .map(|p| UploadedPart::new(p.part_number, p.etag.clone()))
+                .collect();
+            upload
+                .complete(worker_parts)
+                .await
+                .map_err(|e| map_worker_err("complete_multipart_upload", key, e))?;
+            Ok(())
+        }
+
         async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
             let _permit = self.r2_sem.acquire().await;
             let upload = self
@@ -193,9 +258,15 @@ mod wasm_impl {
             let body = obj
                 .body()
                 .ok_or_else(|| ObjectsError::NotFound(format!("missing R2 body for {key}")))?;
-            body.bytes()
-                .await
-                .map_err(|e| map_worker_err("get_range_bytes", key, e))
+            let mut stream = body
+                .stream()
+                .map_err(|e| map_worker_err("get_range_stream", key, e))?;
+            let mut out = Vec::with_capacity(usize::try_from(length).unwrap_or(0).min(256 * 1024));
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|e| map_worker_err("get_range_chunk", key, e))?;
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
         }
 
         async fn get_stream(

@@ -5,9 +5,15 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use pika_core::catalog::init_schema;
-use pika_core::traits::{Meta, MetaRead, MetaTx, SqlRow, SqlVal, assert_bind_limit};
+use pika_core::traits::{
+    Meta, MetaRead, MetaTx, SqlRow, SqlRowCounts, SqlVal, assert_bind_limit,
+    record_query_row_counts,
+};
 use rusqlite::types::{Value as RValue, ValueRef};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, StatementStatus, Transaction, TransactionBehavior,
+    params_from_iter,
+};
 
 const MAX_POOLED_READERS: usize = 8;
 
@@ -58,6 +64,11 @@ impl RusqliteMeta {
         let out = f(&mut tx)?;
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Returns the on-disk SQLite file size in bytes (for native `GET /api/v1/telemetry`).
+    pub fn db_size_bytes(&self) -> Option<u64> {
+        std::fs::metadata(&self.path).ok().map(|m| m.len())
     }
 
     fn checkout_reader(&self) -> Result<Connection> {
@@ -152,6 +163,15 @@ impl MetaTx for TxWrapper<'_, '_> {
         let rparams = to_rvalues(params);
         let mut stmt = self.0.prepare_cached(sql)?;
         let count = stmt.execute(params_from_iter(rparams))?;
+        let vm_steps = u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0);
+        let fullscan_steps =
+            u64::try_from(stmt.get_status(StatementStatus::FullscanStep)).unwrap_or(0);
+        record_query_row_counts(SqlRowCounts {
+            rows_read: vm_steps.saturating_add(fullscan_steps),
+            rows_written: count as u64,
+            vm_steps,
+            fullscan_steps,
+        });
         Ok(count)
     }
 
@@ -201,6 +221,15 @@ fn query_conn(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Vec<Sql
     let rows = stmt
         .query_map(params_from_iter(rparams), |row| row_to_sqlrow(row, col_count))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let vm_steps = u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0);
+    let fullscan_steps =
+        u64::try_from(stmt.get_status(StatementStatus::FullscanStep)).unwrap_or(0);
+    record_query_row_counts(SqlRowCounts {
+        rows_read: vm_steps.saturating_add(fullscan_steps),
+        rows_written: 0,
+        vm_steps,
+        fullscan_steps,
+    });
     Ok(rows)
 }
 
@@ -212,5 +241,14 @@ fn query_opt_conn(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Opt
     let row = stmt
         .query_row(params_from_iter(rparams), |row| row_to_sqlrow(row, col_count))
         .optional()?;
+    let vm_steps = u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0);
+    let fullscan_steps =
+        u64::try_from(stmt.get_status(StatementStatus::FullscanStep)).unwrap_or(0);
+    record_query_row_counts(SqlRowCounts {
+        rows_read: vm_steps.saturating_add(fullscan_steps),
+        rows_written: 0,
+        vm_steps,
+        fullscan_steps,
+    });
     Ok(row)
 }

@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use pika_core::traits::{
-    IdGen, MAX_DELETE_BATCH_KEYS, ObjResult, ObjectListPage, Objects, ObjectsError,
-    validate_multipart_part_sizes,
+    IdGen, MAX_DELETE_BATCH_KEYS, MultipartUploadedPart, ObjResult, ObjectListPage, Objects,
+    ObjectsError, validate_multipart_part_sizes,
 };
+use pika_core::util::sha256_hex;
 
 use super::runtime::UlidIdGen;
 
@@ -249,6 +250,145 @@ impl Objects for LocalObjects {
         })
         .await
         .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("put_multipart join failed: {e}")))?
+    }
+
+    async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+        let _ = self.resolve_key(key)?;
+        let upload_id = Self::next_ulid();
+        let stage_dir = self.root.join(MULTIPART_DIR).join(&upload_id);
+        let uid_c = upload_id.clone();
+        tokio::task::spawn_blocking(move || -> ObjResult<String> {
+            std::fs::create_dir_all(&stage_dir)
+                .map_err(|e| io_err("create multipart stage dir", e))?;
+            Ok(uid_c)
+        })
+        .await
+        .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("create_multipart join failed: {e}")))?
+    }
+
+    async fn upload_multipart_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u16,
+        data: &[u8],
+    ) -> ObjResult<MultipartUploadedPart> {
+        let _ = self.resolve_key(key)?;
+        validate_upload_id(upload_id)?;
+        if part_number == 0 {
+            return Err(ObjectsError::InvalidInput(
+                "multipart part_number must be >= 1".to_owned(),
+            ));
+        }
+        let stage_dir = self.root.join(MULTIPART_DIR).join(upload_id);
+        let part_path = stage_dir.join(format!("part-{part_number:06}"));
+        let data_owned = data.to_vec();
+        let uid_owned = upload_id.to_owned();
+        tokio::task::spawn_blocking(move || -> ObjResult<MultipartUploadedPart> {
+            if !stage_dir.is_dir() {
+                return Err(ObjectsError::NotFound(format!(
+                    "multipart upload {uid_owned}"
+                )));
+            }
+            let etag = sha256_hex(&data_owned);
+            let mut file = std::fs::File::create(&part_path)
+                .map_err(|e| io_err("create multipart part file", e))?;
+            file.write_all(&data_owned)
+                .map_err(|e| io_err("write multipart part file", e))?;
+            file.sync_all()
+                .map_err(|e| io_err("sync multipart part file", e))?;
+            let size = data_owned.len();
+            Ok(MultipartUploadedPart {
+                part_number,
+                etag,
+                size,
+            })
+        })
+        .await
+        .map_err(|e| {
+            ObjectsError::Transient(anyhow::anyhow!("upload_multipart_part join failed: {e}"))
+        })?
+    }
+
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[MultipartUploadedPart],
+    ) -> ObjResult<()> {
+        let dest = self.resolve_key(key)?;
+        validate_upload_id(upload_id)?;
+        if parts.is_empty() {
+            return Err(ObjectsError::InvalidInput(
+                "complete_multipart requires at least one part".to_owned(),
+            ));
+        }
+        let mut ordered: Vec<u16> = parts.iter().map(|p| p.part_number).collect();
+        ordered.sort_unstable();
+        let root = self.root.clone();
+        let stage_dir = self.root.join(MULTIPART_DIR).join(upload_id);
+        let uid_owned = upload_id.to_owned();
+        tokio::task::spawn_blocking(move || -> ObjResult<()> {
+            if !stage_dir.is_dir() {
+                return Err(ObjectsError::NotFound(format!(
+                    "multipart upload {uid_owned}"
+                )));
+            }
+            let mut sizes = Vec::with_capacity(ordered.len());
+            for pn in &ordered {
+                let p = stage_dir.join(format!("part-{pn:06}"));
+                let meta = std::fs::metadata(&p).map_err(|e| {
+                    if e.kind() == ErrorKind::NotFound {
+                        ObjectsError::NotFound(format!("multipart part {pn}"))
+                    } else {
+                        io_err("stat multipart part", e)
+                    }
+                })?;
+                sizes.push(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+            }
+            validate_multipart_part_sizes(&sizes)?;
+
+            let assembled = stage_dir.join("assembled");
+            let res: ObjResult<()> = (|| {
+                let mut out = std::fs::File::create(&assembled)
+                    .map_err(|e| io_err("create multipart assembled file", e))?;
+                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                for pn in &ordered {
+                    let p = stage_dir.join(format!("part-{pn:06}"));
+                    let mut inp = std::fs::File::open(&p)
+                        .map_err(|e| io_err("open multipart part", e))?;
+                    loop {
+                        let n = inp
+                            .read(&mut buf)
+                            .map_err(|e| io_err("read multipart part", e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.write_all(&buf[..n])
+                            .map_err(|e| io_err("write multipart assembled", e))?;
+                    }
+                }
+                out.sync_all()
+                    .map_err(|e| io_err("sync multipart assembled file", e))?;
+                drop(out);
+                if let Some(parent) = dest.parent() {
+                    ensure_parent_dir(&root, parent)
+                        .map_err(|e| io_err("create multipart dest dir", e))?;
+                }
+                std::fs::rename(&assembled, &dest)
+                    .map_err(|e| io_err("rename multipart object", e))?;
+                if let Some(parent) = dest.parent() {
+                    sync_dir(parent).map_err(|e| io_err("sync multipart dest dir", e))?;
+                }
+                Ok(())
+            })();
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            res
+        })
+        .await
+        .map_err(|e| {
+            ObjectsError::Transient(anyhow::anyhow!("complete_multipart join failed: {e}"))
+        })?
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {

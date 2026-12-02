@@ -43,7 +43,7 @@ use pika_edge::durable_object::{
 };
 use pika_edge::jobs::{CompactOutcome, JobMessage, JobRunOutcome, run_job};
 use pika_edge::platform::{
-    BodyDecodeError, EdgeSemaphores, HostIdGen, Semaphore, SystemClock, decode_gzip_body,
+    BodyDecodeError, HostIdGen, IsolateCaps, Semaphore, SystemClock, decode_gzip_body,
 };
 use pika_edge::zstd_codec::StructuredZstdCodec;
 use pika_edge::{is_internal_route, parse_worker_route};
@@ -130,7 +130,7 @@ fn sqlite_test_meta_initializes_53_tables_rolls_back_and_enforces_bind_limit() {
             Ok(rows.len())
         })
         .unwrap();
-    assert_eq!(table_count, 53);
+    assert_eq!(table_count, 54);
 
     // Rollback on Err
     let rollback_res: anyhow::Result<()> = meta.tx(|tx| {
@@ -251,25 +251,26 @@ async fn platform_clock_idgen_gzip_and_cancel_safe_semaphores() {
     let mut multi_gz = gzip_bytes(b"hello ");
     multi_gz.extend_from_slice(&gzip_bytes(b"world"));
     assert_eq!(decode_gzip_body(&multi_gz, 64).unwrap(), b"hello world");
-    assert_eq!(decode_gzip_body(&multi_gz, 5), Err(BodyDecodeError::TooLarge));
+    assert_eq!(
+        decode_gzip_body(&multi_gz, 5),
+        Err(BodyDecodeError::TooLarge { limit_bytes: 5 })
+    );
     assert!(matches!(
         decode_gzip_body(b"not-gzip", 64),
         Err(BodyDecodeError::InvalidGzip(_))
     ));
 
-    // EdgeSemaphores defaults
-    let sems = EdgeSemaphores::default();
-    assert_eq!(sems.extract_large.max_permits(), 1);
-    assert_eq!(sems.reads.max_permits(), 2);
-    assert_eq!(sems.searches.max_permits(), 2);
+    // IsolateCaps defaults: preserves r2_fetch Semaphore(6) + commit_batch Semaphore(1)
+    let sems = IsolateCaps::default();
     assert_eq!(sems.r2_fetch.max_permits(), 6);
+    assert_eq!(sems.commit_batch.max_permits(), 1);
 
     // Multi-task tokio contention cap verification
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
     for _ in 0..16 {
-        let sem = sems.reads.clone();
+        let sem = sems.r2_fetch.clone();
         let active = active.clone();
         let peak = peak.clone();
         handles.push(tokio::spawn(async move {
@@ -283,8 +284,8 @@ async fn platform_clock_idgen_gzip_and_cancel_safe_semaphores() {
     for h in handles {
         h.await.unwrap();
     }
-    assert!(peak.load(Ordering::SeqCst) <= 2);
-    assert_eq!(sems.reads.available_permits(), 2);
+    assert!(peak.load(Ordering::SeqCst) <= 6);
+    assert_eq!(sems.r2_fetch.available_permits(), 6);
 
     // Cancel-safety: drop a woken/pending Acquire future and confirm remaining waiter acquires.
     let sem = Semaphore::new(1);
@@ -326,7 +327,7 @@ async fn jobs_seal_flush_hot_and_search_roundtrip() {
     let codec = StructuredZstdCodec;
     let clock = ManualClock::new(1_700_000_000_000);
     let id_gen = SeqIdGen::new();
-    let sems = EdgeSemaphores::default();
+    let sems = IsolateCaps::default();
     let prices = PriceTable::default();
 
     let lines = make_session_lines("sess-seal-1", "2026-01-01T00:00:00Z");
@@ -389,6 +390,7 @@ async fn jobs_seal_flush_hot_and_search_roundtrip() {
         &JobMessage::Seal {
             uid: DEFAULT_UID.into(),
             stream_id,
+            req_id: None,
         },
     )
     .await
@@ -428,6 +430,7 @@ async fn jobs_seal_flush_hot_and_search_roundtrip() {
         &JobMessage::FlushHot {
             uid: DEFAULT_UID.into(),
             force_all: true,
+            req_id: None,
         },
     )
     .await
@@ -465,7 +468,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
     let codec = StructuredZstdCodec;
     let clock = ManualClock::new(1_700_000_000_000);
     let id_gen = SeqIdGen::new();
-    let sems = EdgeSemaphores::default();
+    let sems = IsolateCaps::default();
     let prices = PriceTable::default();
 
     // Create 5 small splits (fan_in = 4 -> 1 tier group of 4 + 1 leftover)
@@ -503,6 +506,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
             &JobMessage::FlushHot {
                 uid: DEFAULT_UID.into(),
                 force_all: true,
+                req_id: None,
             },
         )
         .await
@@ -545,6 +549,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
             &JobMessage::FlushHot {
                 uid: DEFAULT_UID.into(),
                 force_all: true,
+                req_id: None,
             },
         )
         .await
@@ -563,6 +568,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &prices,
         &JobMessage::CompactSplits {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -586,6 +592,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &prices,
         &JobMessage::CompactSplits {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -609,6 +616,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &prices,
         &JobMessage::CompactSplits {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -655,6 +663,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &JobMessage::FlushHot {
             uid: DEFAULT_UID.into(),
             force_all: true,
+            req_id: None,
         },
     )
     .await
@@ -674,6 +683,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &prices,
         &JobMessage::CompactSplits {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -725,6 +735,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &JobMessage::FlushHot {
             uid: DEFAULT_UID.into(),
             force_all: true,
+            req_id: None,
         },
     )
     .await
@@ -746,6 +757,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &prices,
         &JobMessage::CompactSplits {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -770,6 +782,7 @@ async fn jobs_compact_splits_enforces_single_merge_tombstone_thresholds_and_purg
         &prices,
         &JobMessage::CompactSplits {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -797,7 +810,7 @@ async fn jobs_reprice_chunk_batches_50_and_sweep_gc_respects_15m_grace() {
     let codec = StructuredZstdCodec;
     let clock = ManualClock::new(1_700_000_000_000);
     let id_gen = SeqIdGen::new();
-    let sems = EdgeSemaphores::default();
+    let sems = IsolateCaps::default();
 
     let prices = PriceTable::new([(
         "claude-sonnet".to_owned(),
@@ -830,6 +843,7 @@ async fn jobs_reprice_chunk_batches_50_and_sweep_gc_respects_15m_grace() {
         &JobMessage::RepriceChunk {
             uid: DEFAULT_UID.into(),
             target_price_gen: 1,
+            req_id: None,
         },
     )
     .await
@@ -855,6 +869,7 @@ async fn jobs_reprice_chunk_batches_50_and_sweep_gc_respects_15m_grace() {
         &JobMessage::RepriceChunk {
             uid: DEFAULT_UID.into(),
             target_price_gen: 1,
+            req_id: None,
         },
     )
     .await
@@ -910,6 +925,7 @@ async fn jobs_reprice_chunk_batches_50_and_sweep_gc_respects_15m_grace() {
         &prices,
         &JobMessage::SweepGc {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -935,6 +951,7 @@ async fn jobs_reprice_chunk_batches_50_and_sweep_gc_respects_15m_grace() {
         &prices,
         &JobMessage::SweepGc {
             uid: DEFAULT_UID.into(),
+            req_id: None,
         },
     )
     .await
@@ -955,7 +972,7 @@ async fn alarm_tick_runs_full_maintenance_daily_reconcile_and_ws() {
     let codec = StructuredZstdCodec;
     let clock = ManualClock::new(1_700_100_000_000);
     let id_gen = SeqIdGen::new();
-    let sems = EdgeSemaphores::default();
+    let sems = IsolateCaps::default();
     let prices = PriceTable::new([(
         "claude-sonnet".to_owned(),
         Price {
@@ -1050,6 +1067,8 @@ async fn alarm_tick_runs_full_maintenance_daily_reconcile_and_ws() {
                 end_seq: 1,
                 object: old_live_key.clone(),
                 sidecar: "u/default/s/000003e7/d/0000000000000000-01.pdx".into(),
+                pjl_bytes: 4,
+                pdx_bytes: 0,
             },
         )?;
 
@@ -1546,7 +1565,7 @@ async fn decode_gzip_usize_max_route_blocking_and_do_hardening() {
     let codec = StructuredZstdCodec;
     let clock = ManualClock::new(1_700_000_000_000);
     let id_gen = SeqIdGen::new();
-    let sems = EdgeSemaphores::default();
+    let sems = IsolateCaps::default();
     let prices = PriceTable::default();
     meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_PRICE_GEN, u64::MAX))
         .unwrap();

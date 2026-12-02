@@ -10,11 +10,14 @@ use pika_core::fold::{
 };
 use pika_core::gc::{GcStats, sweep_gc};
 use pika_core::pdx::PdxStreamKind;
+use pika_core::pjl_cursor::stream_pinned_lines;
 use pika_core::pricing::PriceTable;
-use pika_core::read_pin::{ReadScope, acquire_read_pin, read_pinned_lines};
+use pika_core::read_pin::{ReadScope, acquire_read_pin};
 use pika_core::reprice::{RepriceChunkResult, reprice_chunk, reprice_session};
-use pika_core::seal::{SealOutcome, seal_stream};
-use pika_core::search_index::ops::{flush_search_hot, sweep_search_tombstones};
+use pika_core::seal::SealOutcome;
+use pika_core::search_index::ops::{
+    flush_search_hot, plan_size_tiered_merges, sweep_search_tombstones, tombstone_gc_status,
+};
 use pika_core::traits::{
     Clock, IdGen, Meta, MetaTx, Objects, SqlVal, ZstdCodec, assert_bind_limit,
 };
@@ -24,10 +27,11 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::jobs::{
-    CompactOutcome, DEFAULT_GC_BATCH_LIMIT, JobRunOutcome, downcast_core_err,
-    run_compact_step,
+    CompactOutcome, DEFAULT_GC_BATCH_LIMIT, JobMessage, JobRunOutcome,
+    SETTING_COMPACT_QUARANTINED_AT, SETTING_FLUSH_HOT_QUARANTINED_AT, downcast_core_err,
+    run_compact_step, run_job,
 };
-use crate::platform::EdgeSemaphores;
+use crate::platform::{IsolateCaps, MemOpClass};
 
 pub const SETTING_WORKER_UID: &str = "worker_uid";
 pub const SETTING_SEARCH_BUSY_FLUSH: &str = "worker_search_busy_flush";
@@ -176,7 +180,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
 
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
     let dead_relay_rows = tx.query(
-        "SELECT conn_id FROM relay_online WHERE last_seen_at <= ?1 ORDER BY conn_id ASC",
+        "SELECT conn_id FROM relay_online WHERE last_seen_at <= ?1 ORDER BY conn_id ASC LIMIT 500",
         &[SqlVal::Int(dead_cutoff)],
     )?;
     let dead_relay_conns = dead_relay_rows
@@ -185,7 +189,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let dead_node_rows = tx.query(
-        "SELECT node_conn_id, client_conn_id FROM node_channels WHERE last_seen_at <= ?1 ORDER BY channel ASC",
+        "SELECT node_conn_id, client_conn_id FROM node_channels WHERE last_seen_at <= ?1 ORDER BY channel ASC LIMIT 500",
         &[SqlVal::Int(dead_cutoff)],
     )?;
     let mut dead_node_set = BTreeSet::new();
@@ -367,6 +371,168 @@ pub async fn reconcile_orphan_objects<M: Meta, O: Objects>(
     Ok(retired_count)
 }
 
+/// Pure-SQLite alarm plan computed inside `PikaDO::alarm()` (`0` R2 calls, `RFC-007` §3.1.2).
+/// `PikaDO` enqueues `jobs` onto `PIKA_JOBS` so disposable `QueueWorker` isolates run all R2 I/O.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlarmPlan {
+    pub jobs: Vec<JobMessage>,
+    pub ws_pruned: WsMaintenanceStats,
+    pub alert_over_22h: bool,
+    pub next_alarm_ms: Option<i64>,
+}
+
+/// Computes lightweight SQLite-only maintenance work for `PikaDO::alarm()` (`0` R2 I/O).
+pub fn plan_alarm_jobs<M: Meta>(
+    cfg: &EngineConfig,
+    meta: &M,
+    now_ms: i64,
+    uid: &str,
+) -> CoreResult<AlarmPlan> {
+    validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
+
+    let ws_pruned = meta
+        .tx(|tx| ws_maintenance_tick(tx, now_ms).map_err(anyhow::Error::new))
+        .map_err(downcast_core_err)?;
+
+    let mut jobs = Vec::new();
+    let (alert_over_22h, next_alarm_ms) = meta
+        .read(|r| {
+            // 1. Unsealed, non-quarantined streams
+            let seal_limit = i64::try_from(MAX_SEALS_PER_TICK).unwrap_or(8);
+            let pending_streams = r.query(
+                "SELECT DISTINCT tc.stream_id
+                 FROM tail_chunks tc
+                 JOIN streams s ON s.id = tc.stream_id
+                 WHERE s.quarantined_at IS NULL
+                 ORDER BY tc.stream_id ASC
+                 LIMIT ?1",
+                &[SqlVal::Int(seal_limit)],
+            )?;
+            for row in pending_streams {
+                jobs.push(JobMessage::Seal {
+                    uid: uid.to_owned(),
+                    stream_id: row.get_i64(0)?,
+                    req_id: None,
+                });
+            }
+
+            // 2. SearchHot flush (unless quarantined)
+            let flush_quarantined = catalog::get_u64_setting(r, SETTING_FLUSH_HOT_QUARANTINED_AT)?
+                .is_some_and(|v| v > 0);
+            let mut next_hot_flush: Option<i64> = None;
+            if !flush_quarantined {
+                let busy = catalog::get_u64_setting(r, SETTING_SEARCH_BUSY_FLUSH)?
+                    .is_some_and(|v| v != 0);
+                let last_write = catalog::get_u64_setting(r, SETTING_LAST_HOT_WRITE_MS)?
+                    .and_then(|v| i64::try_from(v).ok());
+                let row = r
+                    .query_opt(
+                        "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + 96), 0), MAX(at_ms) FROM search_hot",
+                        &[],
+                    )?
+                    .expect("aggregate query returns one row");
+                let count = usize::try_from(row.get_i64(0)?.max(0)).unwrap_or(0);
+                let bytes = usize::try_from(row.get_i64(1)?.max(0)).unwrap_or(0);
+                let max_at = row.get_opt_i64(2)?;
+                if count > 0 {
+                    let eff_ts = last_write.or(max_at);
+                    if busy {
+                        jobs.push(JobMessage::FlushHot {
+                            uid: uid.to_owned(),
+                            force_all: true,
+                            req_id: None,
+                        });
+                    } else if bytes >= cfg.flush_hot_bytes {
+                        jobs.push(JobMessage::FlushHot {
+                            uid: uid.to_owned(),
+                            force_all: false,
+                            req_id: None,
+                        });
+                    } else if let Some(ts) = eff_ts {
+                        if now_ms.saturating_sub(ts) >= IDLE_FLUSH_HOT_MS {
+                            jobs.push(JobMessage::FlushHot {
+                                uid: uid.to_owned(),
+                                force_all: true,
+                                req_id: None,
+                            });
+                        } else {
+                            next_hot_flush = Some(ts.saturating_add(IDLE_FLUSH_HOT_MS));
+                        }
+                    }
+                }
+            }
+
+            // 3. Compaction / tombstone GC (unless quarantined)
+            let status = tombstone_gc_status(cfg, r, now_ms).map_err(anyhow::Error::new)?;
+            let compact_quarantined = catalog::get_u64_setting(r, SETTING_COMPACT_QUARANTINED_AT)?
+                .is_some_and(|v| v > 0);
+            if !compact_quarantined {
+                let tiers = plan_size_tiered_merges(cfg, r, now_ms).map_err(anyhow::Error::new)?;
+                if !tiers.is_empty() || status.dead_upto_count + status.dead_doc_count > 0 {
+                    jobs.push(JobMessage::CompactSplits {
+                        uid: uid.to_owned(),
+                        req_id: None,
+                    });
+                }
+            }
+
+            // 4. Reprice chunks
+            let target_price_gen = catalog::get_u64_setting(r, SETTING_PRICE_GEN)?.unwrap_or(0);
+            let target_i64 = i64::try_from(target_price_gen).unwrap_or(i64::MAX);
+            let has_unpriced = r
+                .query_opt(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
+                    &[SqlVal::Int(target_i64)],
+                )?
+                .map(|row| row.get_bool(0))
+                .transpose()?
+                .unwrap_or(false);
+            if has_unpriced {
+                jobs.push(JobMessage::RepriceChunk {
+                    uid: uid.to_owned(),
+                    target_price_gen,
+                    req_id: None,
+                });
+            }
+
+            // 5. Sweep GC
+            let due_intent = r
+                .query_opt(
+                    "SELECT MIN(expires_at) FROM object_intents",
+                    &[],
+                )?
+                .and_then(|row| row.get_opt_i64(0).ok().flatten());
+            let due_retired = r
+                .query_opt(
+                    "SELECT MIN(delete_after) FROM retired_objects",
+                    &[],
+                )?
+                .and_then(|row| row.get_opt_i64(0).ok().flatten());
+            if due_intent.is_some_and(|t| t <= now_ms) || due_retired.is_some_and(|t| t <= now_ms) {
+                jobs.push(JobMessage::SweepGc {
+                    uid: uid.to_owned(),
+                    req_id: None,
+                });
+            }
+
+            let mut next: Option<i64> = next_hot_flush;
+            for cand in [due_intent, due_retired].into_iter().flatten() {
+                if cand > now_ms {
+                    next = Some(next.map_or(cand, |n| n.min(cand)));
+                }
+            }
+            Ok((status.alert_over_22h, next))
+        })
+        .map_err(downcast_core_err)?;
+
+    Ok(AlarmPlan {
+        jobs,
+        ws_pruned,
+        alert_over_22h,
+        next_alarm_ms,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_alarm_tick<M: Meta, O: Objects>(
     cfg: &EngineConfig,
@@ -375,19 +541,24 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    semaphores: &EdgeSemaphores,
+    caps: &IsolateCaps,
     prices: &PriceTable,
     uid: &str,
 ) -> CoreResult<AlarmTickReport> {
     validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
     let now_ms = clock.now_ms();
 
-    // 1. Pending seals
+    // 1. Pending seals (skip quarantined streams; use durable attempt_count via run_job)
     let seal_limit = i64::try_from(MAX_SEALS_PER_TICK + 1).unwrap_or(9);
     let pending_streams: Vec<i64> = meta
         .read(|r| {
             let rows = r.query(
-                "SELECT DISTINCT stream_id FROM tail_chunks ORDER BY stream_id ASC LIMIT ?1",
+                "SELECT DISTINCT tc.stream_id
+                 FROM tail_chunks tc
+                 JOIN streams s ON s.id = tc.stream_id
+                 WHERE s.quarantined_at IS NULL
+                 ORDER BY tc.stream_id ASC
+                 LIMIT ?1",
                 &[SqlVal::Int(seal_limit)],
             )?;
             rows.into_iter().map(|row| row.get_i64(0)).collect()
@@ -398,10 +569,15 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     let mut sealed_count = 0usize;
     for &stream_id in pending_streams.iter().take(MAX_SEALS_PER_TICK) {
         seals_attempted += 1;
-        match seal_stream(cfg, uid, stream_id, meta, objs, codec, clock, id_gen).await? {
-            SealOutcome::Sealed { .. } => sealed_count += 1,
-            SealOutcome::NothingToSeal => {}
-            SealOutcome::RetryConcurrent => more_seals = true,
+        let msg = JobMessage::Seal {
+            uid: uid.to_owned(),
+            stream_id,
+            req_id: None,
+        };
+        match run_job(cfg, meta, objs, codec, clock, id_gen, caps, prices, &msg).await? {
+            JobRunOutcome::Seal(SealOutcome::Sealed { .. }) => sealed_count += 1,
+            JobRunOutcome::Seal(SealOutcome::RetryConcurrent) => more_seals = true,
+            _ => {}
         }
     }
 
@@ -440,7 +616,7 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
         };
 
         if let Some(force_all) = force_mode {
-            let _permit = semaphores.searches.acquire().await;
+            let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
             let seg =
                 flush_search_hot(cfg, meta, objs, codec, clock, id_gen, uid, force_all).await?;
             flushed_hot = seg.is_some();
@@ -456,7 +632,7 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
 
     // 3. Pending compact_splits (max 1 merge) & tombstone purge
     let compact_outcome = {
-        let _permit = semaphores.searches.acquire().await;
+        let _permit = caps.try_acquire(MemOpClass::QueueCompactSplits)?;
         run_compact_step(cfg, meta, objs, codec, clock, id_gen, uid).await?
     };
     let alert_over_22h = compact_outcome.status.alert_over_22h;
@@ -698,20 +874,24 @@ pub async fn reindex_user<M: Meta, O: Objects>(
     for (id, key, kind, device, meta_json) in streams {
         let now = clock.now_ms();
         let pin = meta.read(|r| Ok(acquire_read_pin(r, cfg, &key, ReadScope::Owner, now)?))?;
-        let lines = read_pinned_lines(
+        let mut raw_lines = Vec::new();
+        stream_pinned_lines(
             &pin,
             meta,
             objs,
             codec,
             clock,
-            0,
-            pin.snapshot_end_off,
+            None,
+            Some((0, pin.snapshot_end_off)),
+            None,
+            |_seq, _off, bytes| {
+                let s = String::from_utf8(bytes.to_vec())
+                    .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
+                raw_lines.push(s);
+                Ok(())
+            },
         )
         .await?;
-        let mut raw_lines = Vec::with_capacity(lines.len());
-        for line in lines {
-            raw_lines.push(String::from_utf8(line.bytes)?);
-        }
         stats.streams += 1;
         stats.lines += raw_lines.len() as u64;
         stream_lines.push(StreamSnapshot {

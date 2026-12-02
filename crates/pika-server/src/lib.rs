@@ -8,6 +8,7 @@ pub mod config;
 pub mod http;
 pub mod jobs;
 pub mod meta;
+pub mod migrate;
 pub mod objects;
 pub mod pricing;
 pub mod runtime;

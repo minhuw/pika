@@ -10,7 +10,7 @@ use pika::ServerRuntime;
 use pika::config::{AuthMode, ServerConfig};
 use pika::http::router;
 use pika::runtime::{SystemClock, UlidIdGen};
-use pika_backend::auth::{create_device, mint_owner_token};
+use pika_backend::auth::mint_owner_token;
 use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, http_node_create, http_node_delete};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -186,27 +186,35 @@ async fn relay_ws_delivers_queued_message() {
 
     let (addr, rt, task) = spawn_test_server(cfg).await;
     let user = rt.users.get_or_open("default").unwrap();
-    let dev = create_device(user.meta.as_ref(), &SystemClock, &UlidIdGen, "dev1", true).unwrap();
+    let node = http_node_create(user.meta.as_ref(), &SystemClock, &UlidIdGen, "node1", None).unwrap();
+    let node_token = node["token"].as_str().unwrap().to_owned();
 
-    let mut req = format!("ws://{addr}/api/relay/v1/connect")
+    let mut req = format!("ws://{addr}/api/relay/v2/connect")
         .into_client_request()
         .unwrap();
     req.headers_mut().insert(
         "authorization",
-        format!("Bearer {}", dev.token).parse().unwrap(),
+        format!("Bearer {node_token}").parse().unwrap(),
     );
     let (mut ws, _) = connect_async(req).await.unwrap();
+    let welcome = next_json(&mut ws).await;
+    assert_eq!(welcome["type"], "welcome");
+    assert_eq!(welcome["transportVersion"], 2);
+
     ws.send(Message::Text(
-        json!({ "type": "hello", "session": { "id": "relay-sess-1", "name": "worker" } })
-            .to_string()
-            .into(),
+        json!({
+            "type": "session.upsert",
+            "sessions": [{ "id": "relay-sess-1", "name": "worker" }]
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
-    let welcome = next_json(&mut ws).await;
-    assert_eq!(welcome["type"], "welcome");
+    let upserted = next_json(&mut ws).await;
+    assert_eq!(upserted["type"], "session.upsert.ok");
 
-    // Post a message via HTTP API and verify live WS delivery.
+    // Post a message via HTTP API and verify live Relay v2 WS delivery with toSessionId + messageId.
     let url = format!("http://{addr}/api/v1/relay/messages");
     let resp = tokio::task::spawn_blocking(move || {
         ureq::post(&url)
@@ -237,6 +245,21 @@ async fn relay_ws_delivers_queued_message() {
     .await
     .unwrap();
     assert_eq!(msg["text"], "ping from owner");
+    assert_eq!(msg["toSessionId"], "relay-sess-1");
+    let message_id = msg["messageId"].as_str().unwrap().to_owned();
+
+    // Send ACK and verify clean delivery lifecycle.
+    ws.send(Message::Text(
+        json!({
+            "type": "ack",
+            "sessionId": "relay-sess-1",
+            "messageId": message_id,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
 
     task.abort();
     rt.shutdown().await;
@@ -291,42 +314,14 @@ fn cli_binary_contracts() {
     assert!(clear_out.status.success());
     assert!(String::from_utf8_lossy(&clear_out.stderr).contains("stored password removed"));
 
-    // token create / list / rename / read-access / revoke
-    let tok_create = Command::new(bin)
-        .args(["--data-dir", data, "token", "create", "my-laptop"])
-        .output()
-        .unwrap();
-    assert!(tok_create.status.success(), "{}", String::from_utf8_lossy(&tok_create.stderr));
-    let tok = String::from_utf8_lossy(&tok_create.stdout).trim().to_owned();
-    assert!(tok.starts_with("pika_") && tok.len() == 69, "{tok}");
-
-    let tok_list = Command::new(bin)
+    // Legacy `pika token` CLI is hard-removed in RFC-004 v2.
+    let tok_removed = Command::new(bin)
         .args(["--data-dir", data, "token", "list"])
         .output()
         .unwrap();
-    assert!(tok_list.status.success());
-    let list_str = String::from_utf8_lossy(&tok_list.stdout);
-    assert!(list_str.contains("my-laptop") && list_str.contains("\tcli\t") && list_str.contains("\tread"));
+    assert!(!tok_removed.status.success());
 
-    let tok_rename = Command::new(bin)
-        .args(["--data-dir", data, "token", "rename", "my-laptop", "work-laptop"])
-        .output()
-        .unwrap();
-    assert!(tok_rename.status.success());
-
-    let tok_ro = Command::new(bin)
-        .args(["--data-dir", data, "token", "read-access", "work-laptop", "off"])
-        .output()
-        .unwrap();
-    assert!(tok_ro.status.success());
-
-    let tok_rev = Command::new(bin)
-        .args(["--data-dir", data, "token", "revoke", "work-laptop"])
-        .output()
-        .unwrap();
-    assert!(tok_rev.status.success());
-
-    // node create / list / rename / revoke
+    // node create / list / rename / read-access / revoke
     let node_create = Command::new(bin)
         .args(["--data-dir", data, "node", "create", "build-box"])
         .output()
@@ -340,13 +335,31 @@ fn cli_binary_contracts() {
         .output()
         .unwrap();
     assert!(node_list.status.success());
-    assert!(String::from_utf8_lossy(&node_list.stdout).contains("build-box"));
+    let list_str = String::from_utf8_lossy(&node_list.stdout);
+    assert!(list_str.contains("build-box") && list_str.contains("\t-\t"), "{list_str}");
 
     let node_rename = Command::new(bin)
         .args(["--data-dir", data, "node", "rename", "build-box", "prod-box"])
         .output()
         .unwrap();
     assert!(node_rename.status.success());
+
+    let node_ra_on = Command::new(bin)
+        .args(["--data-dir", data, "node", "read-access", "prod-box", "on"])
+        .output()
+        .unwrap();
+    assert!(node_ra_on.status.success());
+    let node_list_on = Command::new(bin)
+        .args(["--data-dir", data, "node", "list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&node_list_on.stdout).contains("\tread\t"));
+
+    let node_ro = Command::new(bin)
+        .args(["--data-dir", data, "node", "read-access", "prod-box", "off"])
+        .output()
+        .unwrap();
+    assert!(node_ro.status.success());
 
     let node_rev = Command::new(bin)
         .args(["--data-dir", data, "node", "revoke", "prod-box"])

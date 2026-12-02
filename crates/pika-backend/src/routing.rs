@@ -31,6 +31,12 @@ pub fn is_internal_route(rel_path: &str) -> bool {
     trimmed == "__internal" || trimmed.starts_with("__internal/")
 }
 
+/// Returns `true` for the secret-authenticated Cloudflare Tail Worker ingest route
+/// (`POST /__internal/tail-ingest`, RFC-006 §5.5).
+pub fn is_tail_ingest_route(rel_path: &str) -> bool {
+    rel_path.trim_start_matches('/') == "__internal/tail-ingest"
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteError {
     InvalidUid,

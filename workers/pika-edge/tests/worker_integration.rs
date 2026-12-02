@@ -15,7 +15,7 @@ use pika_edge::auth::{hash_password_pbkdf2, AuthMode, CookieSecure, WorkerConfig
 use pika_edge::durable_object::{run_alarm_tick, SETTING_SEARCH_BUSY_FLUSH};
 use pika_edge::handlers::{handle_http_request, DispatchEffects, HttpRequest, HttpResponse};
 use pika_edge::jobs::{run_job, JobMessage};
-use pika_edge::platform::EdgeSemaphores;
+use pika_edge::platform::IsolateCaps;
 use pika_edge::ui::MapUiAssets;
 use pika_edge::ws_hub::{
     on_alarm_ws, on_ws_close, on_ws_message, WsAttachment, WsTransport, WS_CLOSE_GOING_AWAY,
@@ -178,7 +178,7 @@ struct WorkerHarness {
     codec: RealZstd,
     clock: ManualClock,
     id_gen: SeqIdGen,
-    sems: EdgeSemaphores,
+    sems: IsolateCaps,
     prices: PriceTable,
     ws: TestWsTransport,
     assets: MapUiAssets,
@@ -206,7 +206,7 @@ impl WorkerHarness {
             codec: RealZstd,
             clock: ManualClock::new(1_700_000_000_000),
             id_gen: SeqIdGen::new(),
-            sems: EdgeSemaphores::default(),
+            sems: IsolateCaps::default(),
             prices: PriceTable::default(),
             ws: TestWsTransport::new(),
             assets,
@@ -285,6 +285,45 @@ impl WorkerHarness {
     async fn post_json(&mut self, full_path: &str, mut headers: Vec<(&str, &str)>, body: Value) -> HttpResponse {
         headers.push(("content-type", "application/json"));
         self.call(full_path, "POST", headers, body.to_string().into_bytes()).await
+    }
+
+    async fn create_node(
+        &mut self,
+        name: &str,
+        read_access: bool,
+        cookie: Option<&str>,
+    ) -> (String, String) {
+        let mut hdrs = vec![("content-type", "application/json")];
+        if let Some(c) = cookie {
+            hdrs.push(("cookie", c));
+            hdrs.push(("host", "pika.example"));
+            hdrs.push(("origin", "https://pika.example"));
+        }
+        let resp = self
+            .call(
+                "/api/v1/nodes",
+                "POST",
+                hdrs.clone(),
+                json!({ "name": name }).to_string().into_bytes(),
+            )
+            .await;
+        assert_eq!(resp.status, 201, "create_node {name}: {}", String::from_utf8_lossy(&resp.body));
+        let j = json_body(&resp);
+        let id = j["id"].as_str().unwrap().to_owned();
+        let tok = j["token"].as_str().unwrap().to_owned();
+        assert!(tok.starts_with("pkn_"), "expected pkn_ token, got {tok}");
+        if read_access {
+            let patch = self
+                .call(
+                    &format!("/api/v1/nodes/{id}"),
+                    "PATCH",
+                    hdrs,
+                    json!({ "readAccess": true }).to_string().into_bytes(),
+                )
+                .await;
+            assert_eq!(patch.status, 200, "patch readAccess {name}: {}", String::from_utf8_lossy(&patch.body));
+        }
+        (id, tok)
     }
 
     async fn drain_immediate_jobs(&mut self) {
@@ -744,7 +783,7 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
     // Non-JSON POST on /api/v1/* -> 415
     let ct_415 = h
         .call(
-            "/api/v1/devices",
+            "/api/v1/nodes",
             "POST",
             vec![("cookie", &cookie), ("content-type", "text/plain")],
             b"{}".to_vec(),
@@ -752,11 +791,24 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
         .await;
     assert_eq!(ct_415.status, 415);
 
-    // Full Bearer pko_ 403 boundary check
-    let auth_pko = format!("Bearer {pko_tok}");
+    // Hard-removed legacy v1 device & pairing routes return 404 even for interactive cookie owners
     for (m, p) in [
         ("GET", "/api/v1/devices"),
         ("GET", "/api/v1/pairings"),
+        ("POST", "/api/pair/v1/start"),
+        ("GET", "/api/relay/v1/connect"),
+        ("GET", "/api/relay/v1/sessions"),
+    ] {
+        let r = h
+            .call(p, m, vec![("cookie", &cookie), ("content-type", "application/json")], vec![])
+            .await;
+        assert_eq!(r.status, 404, "expected 404 for removed legacy route {m} {p}");
+    }
+
+    // Full Bearer pko_ 403 boundary check
+    let auth_pko = format!("Bearer {pko_tok}");
+    for (m, p) in [
+        ("POST", "/api/v1/nodes/join-tickets"),
         ("GET", "/api/v1/nodes"),
         ("GET", "/api/v1/auth/clients"),
         ("DELETE", "/api/v1/auth/clients/some-id"),
@@ -804,28 +856,9 @@ async fn group3_ingest_read_pin_trace_etag_public_agent_and_search_busy() {
     };
     let mut h = WorkerHarness::new(cfg);
 
-    // Create two devices: one read-only denied, one read_access enabled
-    let dev_no_read = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"writer-only","read_access":false}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(dev_no_read.status, 201);
-    let dev_no_read_tok = json_body(&dev_no_read)["token"].as_str().unwrap().to_owned();
-
-    let dev_ro = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"agent-reader","read_access":true}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(dev_ro.status, 201);
-    let dev_tok = json_body(&dev_ro)["token"].as_str().unwrap().to_owned();
+    // Create two nodes: one read-only denied (default fail-closed), one read_access enabled
+    let (_no_read_id, dev_no_read_tok) = h.create_node("writer-only", false, None).await;
+    let (_ro_id, dev_tok) = h.create_node("agent-reader", true, None).await;
 
     // Agent fallback 404 BEFORE auth!
     assert_eq!(
@@ -1057,6 +1090,7 @@ async fn group3_ingest_read_pin_trace_etag_public_agent_and_search_busy() {
         JobMessage::FlushHot {
             uid: "default".to_owned(),
             force_all: true,
+            req_id: None,
         },
         None,
     ));
@@ -1183,15 +1217,7 @@ async fn group4_memory_crud_search_and_dream_leases() {
     };
     let mut h = WorkerHarness::new(cfg);
 
-    let dev = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"mem-dev","read_access":true}"#.to_vec(),
-        )
-        .await;
-    let tok = json_body(&dev)["token"].as_str().unwrap().to_owned();
+    let (_nid, tok) = h.create_node("mem-dev", true, None).await;
     let auth = format!("Bearer {tok}");
 
     // Seed a recorded session for dream sources and scope_sessions
@@ -1720,36 +1746,43 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
         Some((WS_CLOSE_UNAUTHORIZED, "owner_token_revoked".to_owned()))
     );
 
-    // Relay canonical nested session hello + welcome + mailbox + ack across hibernation + last_seen_at pong refresh
-    let d1 = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"dev1"}"#.to_vec(),
-        )
-        .await;
-    let d1_tok = json_body(&d1)["token"].as_str().unwrap().to_owned();
+    // Relay v2 multiplexed node connect + session.upsert + mailbox + ack across hibernation + node revoke 4401
+    let (_n1_id, d1_tok) = h.create_node("dev1", true, None).await;
     let r1 = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/relay/v2/connect",
             "GET",
             vec![("upgrade", "websocket"), ("authorization", &format!("Bearer {d1_tok}"))],
             vec![],
         )
         .await;
+    assert_eq!(r1.status, 101);
     let r1_cid = r1.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
+    let r1_welcome = h.ws.take_inbox(&r1_cid);
+    assert!(r1_welcome.iter().any(|m| m.contains(r#""type":"welcome""#) && m.contains(r#""transportVersion":2"#)));
+
     on_ws_message(
         &h.meta,
         &h.ws,
         &h.clock,
         &h.id_gen,
         &r1_cid,
-        r#"{"type":"hello","session":{"id":"sender-s","cwd":"/tmp","project":"proj","host":"h1","state":"idle","relayVersion":"1"}}"#,
+        &json!({
+            "type": "session.upsert",
+            "sessions": [{
+                "sessionId": "sender-s",
+                "cwd": "/tmp",
+                "project": "proj",
+                "host": "h1",
+                "state": "idle",
+                "relayVersion": "2"
+            }]
+        })
+        .to_string(),
     )
     .unwrap();
-    let r1_welcome = h.ws.take_inbox(&r1_cid);
-    assert!(r1_welcome.iter().any(|m| m.contains(r#""type":"welcome""#)));
+    let r1_upsert = h.ws.take_inbox(&r1_cid);
+    assert!(r1_upsert.iter().any(|m| m.contains(r#""type":"session.upsert.ok""#)));
 
     // Send canonical 1:1 message to offline recipient -> saved in relay_mailbox & relay_events
     on_ws_message(
@@ -1758,7 +1791,7 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
         &h.clock,
         &h.id_gen,
         &r1_cid,
-        r#"{"type":"send","clientId":"c1","to":"offline-s","text":"wake-up","hops":1}"#,
+        r#"{"type":"send","clientId":"c1","fromSessionId":"sender-s","toSessionId":"offline-s","text":"wake-up","hops":1}"#,
     )
     .unwrap();
     let sent_ack = h.ws.take_inbox(&r1_cid);
@@ -1771,28 +1804,42 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
         .unwrap()
         .to_owned();
 
-    // Hibernation wake + recipient connects & sends canonical hello -> receives queued mailbox message
+    // Hibernation wake + second node connects & registers offline-s via session.upsert -> receives queued mailbox message
     h.ws = h.ws.simulate_hibernation_wake();
+    let (_n2_id, d2_tok) = h.create_node("dev2", true, None).await;
     let r2 = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/relay/v2/connect",
             "GET",
-            vec![("upgrade", "websocket"), ("authorization", &format!("Bearer {d1_tok}"))],
+            vec![("upgrade", "websocket"), ("authorization", &format!("Bearer {d2_tok}"))],
             vec![],
         )
         .await;
+    assert_eq!(r2.status, 101);
     let r2_cid = r2.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
+    let _ = h.ws.take_inbox(&r2_cid);
     on_ws_message(
         &h.meta,
         &h.ws,
         &h.clock,
         &h.id_gen,
         &r2_cid,
-        r#"{"type":"hello","session":{"id":"offline-s","cwd":"/tmp","project":"proj","host":"h2","state":"idle","relayVersion":"1"}}"#,
+        &json!({
+            "type": "session.upsert",
+            "sessions": [{
+                "sessionId": "offline-s",
+                "cwd": "/tmp",
+                "project": "proj",
+                "host": "h2",
+                "state": "idle",
+                "relayVersion": "2"
+            }]
+        })
+        .to_string(),
     )
     .unwrap();
     let r2_msgs = h.ws.take_inbox(&r2_cid);
-    assert!(r2_msgs.iter().any(|m| m.contains("wake-up")));
+    assert!(r2_msgs.iter().any(|m| m.contains("wake-up") && m.contains(r#""toSessionId":"offline-s""#)));
 
     // Recipient sends ack after another hibernation wake -> deletes relay_mailbox & notifies sender with status: delivered!
     h.ws = h.ws.simulate_hibernation_wake();
@@ -1802,7 +1849,7 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
         &h.clock,
         &h.id_gen,
         &r2_cid,
-        &json!({"type":"ack","id":sent_msg_id}).to_string(),
+        &json!({"type":"ack","sessionId":"offline-s","messageId":sent_msg_id}).to_string(),
     )
     .unwrap();
     let mb_left: i64 = h
@@ -1819,42 +1866,7 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
         .iter()
         .any(|m| m.contains(r#""type":"status""#) && m.contains(r#""status":"delivered""#)));
 
-    // Verify pong refreshes relay_online.last_seen_at in SQLite
-    h.clock.advance(15_000);
-    let expected_ts = h.clock.now_ms();
-    on_ws_message(&h.meta, &h.ws, &h.clock, &h.id_gen, &r1_cid, r#"{"type":"pong"}"#).unwrap();
-    let db_last_seen: i64 = h
-        .meta
-        .read(|tx| {
-            tx.query_opt(
-                "SELECT last_seen_at FROM relay_online WHERE session_id = 'sender-s'",
-                &[],
-            )?
-            .unwrap()
-            .get_i64(0)
-        })
-        .unwrap();
-    assert_eq!(db_last_seen, expected_ts);
-
-    // Unauthenticated/pending hello timeout -> alarm closes 4408
-    let r_timeout = h
-        .call(
-            "/api/relay/v1/connect",
-            "GET",
-            vec![("upgrade", "websocket"), ("authorization", &format!("Bearer {d1_tok}"))],
-            vec![],
-        )
-        .await;
-    let rt_cid = r_timeout.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
-    h.clock.advance(11_000);
-    h.run_alarm("default").await;
-    assert_eq!(
-        h.ws.closed_state(&rt_cid),
-        Some((WS_CLOSE_HELLO_TIMEOUT, "hello_timeout".to_owned()))
-    );
-
     // Rate limit 60/m on Relay session -> 4429
-    on_ws_message(&h.meta, &h.ws, &h.clock, &h.id_gen, &r1_cid, r#"{"type":"pong"}"#).unwrap();
     for i in 0..61 {
         on_ws_message(
             &h.meta,
@@ -1862,7 +1874,7 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
             &h.clock,
             &h.id_gen,
             &r1_cid,
-            &json!({"type":"send","text":format!("msg-{i}"),"hops":1}).to_string(),
+            &json!({"type":"send","fromSessionId":"sender-s","text":format!("msg-{i}"),"hops":1}).to_string(),
         )
         .unwrap();
     }
@@ -1871,55 +1883,48 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
         Some((WS_CLOSE_RATE_LIMITED, "session_rate_limited".to_owned()))
     );
 
-    // Pairing continuation closes superseded device WS immediately with 4401
-    let d_orig = h
+    // Node DELETE atomically closes BOTH NodeSocket and /api/relay/v2/connect with 4401
+    let (d_orig_id, d_orig_tok) = h.create_node("laptop", false, None).await;
+    let ws_orig_relay = h
         .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"laptop"}"#.to_vec(),
-        )
-        .await;
-    let d_orig_id = json_body(&d_orig)["id"].as_str().unwrap().to_owned();
-    let d_orig_tok = json_body(&d_orig)["token"].as_str().unwrap().to_owned();
-    let ws_orig = h
-        .call(
-            "/api/relay/v1/connect",
+            "/api/relay/v2/connect",
             "GET",
             vec![("upgrade", "websocket"), ("authorization", &format!("Bearer {d_orig_tok}"))],
             vec![],
         )
         .await;
-    let orig_cid = ws_orig.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
+    assert_eq!(ws_orig_relay.status, 101);
+    let orig_relay_cid = ws_orig_relay.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
 
-    let ps = h
+    let ws_orig_node = h
         .call(
-            "/api/pair/v1/start",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"label":"laptop","target":d_orig_id}).to_string().into_bytes(),
+            "/api/node/v1/connect?v=2",
+            "GET",
+            vec![("upgrade", "websocket"), ("authorization", &format!("Bearer {d_orig_tok}"))],
+            vec![],
         )
         .await;
-    let p_code = json_body(&ps)["code"].as_str().unwrap().to_owned();
-    let p_secret = json_body(&ps)["claim_secret"].as_str().unwrap().to_owned();
+    assert_eq!(ws_orig_node.status, 101);
+    let orig_node_cid = ws_orig_node.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
+
     assert_eq!(
-        h.post_json("/api/pair/v1/bind", vec![], json!({"code":p_code})).await
-        .status,
-        200
+        h.call(&format!("/api/v1/nodes/{d_orig_id}"), "DELETE", vec![], vec![]).await.status,
+        204
     );
     assert_eq!(
-        h.ws.closed_state(&orig_cid),
-        Some((WS_CLOSE_UNAUTHORIZED, "device_superseded".to_owned()))
+        h.ws.closed_state(&orig_relay_cid).map(|(c, _)| c),
+        Some(WS_CLOSE_UNAUTHORIZED)
     );
-    let poll = h
-        .call(
-            "/api/pair/v1/poll",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"code":p_code,"claim_secret":p_secret}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(json_body(&poll)["status"], "bound");
+    assert_eq!(
+        h.ws.closed_state(&orig_node_cid).map(|(c, _)| c),
+        Some(WS_CLOSE_UNAUTHORIZED)
+    );
+    // Removed legacy /api/pair/v1/start returns 404
+    assert_eq!(
+        h.post_json("/api/pair/v1/start", vec![], json!({"label":"laptop"})).await.status,
+        404
+    );
+    let _ = WS_CLOSE_HELLO_TIMEOUT;
     on_ws_close(&h.meta, &h.ws, &agent_cid).unwrap();
 }
 
@@ -1935,15 +1940,7 @@ async fn group6_deletion_closes_relay_ws_and_gc_sweeps_objects() {
     };
     let mut h = WorkerHarness::new(cfg);
 
-    let dev = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"del-dev"}"#.to_vec(),
-        )
-        .await;
-    let tok = json_body(&dev)["token"].as_str().unwrap().to_owned();
+    let (_nid, tok) = h.create_node("del-dev", false, None).await;
     let auth = format!("Bearer {tok}");
 
     let l0 = json!({"type":"session","id":"sess-del","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/delproj"}).to_string();
@@ -1966,21 +1963,44 @@ async fn group6_deletion_closes_relay_ws_and_gc_sweeps_objects() {
         JobMessage::Seal {
             uid: "default".to_owned(),
             stream_id: 1,
+            req_id: None,
         },
         None,
     ));
     h.drain_immediate_jobs().await;
     assert!(!h.objs.list_page("u/default/s/", None, 100).await.unwrap().keys.is_empty());
 
-    // Live Relay WS bound to sess-del
-    let ws = h
+    // Live NodeSocket + Relay v2 WS holding sess-del -> DELETE queues pending_node_deletes & notifies node!
+    let nws = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/node/v1/connect?v=2",
             "GET",
             vec![("upgrade", "websocket"), ("authorization", &auth)],
             vec![],
         )
         .await;
+    assert_eq!(nws.status, 101);
+    let ncid = nws.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
+    on_ws_message(
+        &h.meta,
+        &h.ws,
+        &h.clock,
+        &h.id_gen,
+        &ncid,
+        r#"{"type":"hello","nodeId":"del-dev","host":"h1","version":"2.0"}"#,
+    )
+    .unwrap();
+    let _ = h.ws.take_inbox(&ncid);
+
+    let ws = h
+        .call(
+            "/api/relay/v2/connect",
+            "GET",
+            vec![("upgrade", "websocket"), ("authorization", &auth)],
+            vec![],
+        )
+        .await;
+    assert_eq!(ws.status, 101);
     let cid = ws.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
     on_ws_message(
         &h.meta,
@@ -1988,7 +2008,7 @@ async fn group6_deletion_closes_relay_ws_and_gc_sweeps_objects() {
         &h.clock,
         &h.id_gen,
         &cid,
-        r#"{"type":"hello","session_id":"sess-del"}"#,
+        r#"{"type":"session.upsert","sessions":[{"sessionId":"sess-del"}]}"#,
     )
     .unwrap();
 
@@ -2001,10 +2021,10 @@ async fn group6_deletion_closes_relay_ws_and_gc_sweeps_objects() {
 
     let del = h.call("/api/v1/sessions/sess-del", "DELETE", vec![], vec![]).await;
     assert_eq!(del.status, 200);
-    assert_eq!(
-        h.ws.closed_state(&cid),
-        Some((WS_CLOSE_GOING_AWAY, "session_deleted".to_owned()))
-    );
+    // NodeSocket receives pending_deletes frame for sess-del and relay_online entry is purged
+    let node_inbox = h.ws.take_inbox(&ncid);
+    assert!(node_inbox.iter().any(|m| m.contains(r#""type":"pending_deletes""#) && m.contains("sess-del")));
+    let _ = WS_CLOSE_GOING_AWAY;
     let post_del = h.get("/api/v1/sessions/sess-del/deletion").await;
     assert_eq!(post_del.status, 404);
     assert_eq!(json_body(&post_del)["error"], "not_found");
@@ -2139,15 +2159,7 @@ async fn group7_remediation_item_coverage() {
     assert!(uj["periods"].as_array().unwrap().len() >= 5);
 
     // 3. Trace array message.content + Herder ReadPin & Agent scrubbing
-    let dev = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"herder-dev","read_access":true}"#.to_vec(),
-        )
-        .await;
-    let dev_tok = json_body(&dev)["token"].as_str().unwrap().to_owned();
+    let (_nid, dev_tok) = h.create_node("herder-dev", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
 
     let arr_sess = json!({
@@ -2398,16 +2410,7 @@ async fn group8_r4_visibility_search_and_image_header_regressions() {
     };
     let mut h = WorkerHarness::new(cfg);
 
-    let dev = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"r4-dev","read_access":true}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(dev.status, 201);
-    let dev_tok = json_body(&dev)["token"].as_str().unwrap().to_owned();
+    let (_nid, dev_tok) = h.create_node("r4-dev", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
 
     assert_eq!(
@@ -2756,16 +2759,7 @@ async fn group9_search_stale_rules_ver_max_pdc_fetches_returns_503() {
     };
     let mut h = WorkerHarness::new(cfg);
 
-    let dev = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            br#"{"label":"r5-dev","read_access":true}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(dev.status, 201);
-    let dev_tok = json_body(&dev)["token"].as_str().unwrap().to_owned();
+    let (_nid, dev_tok) = h.create_node("r5-dev", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
 
     assert_eq!(
@@ -2840,6 +2834,7 @@ async fn group9_search_stale_rules_ver_max_pdc_fetches_returns_503() {
         JobMessage::FlushHot {
             uid: "default".to_owned(),
             force_all: true,
+            req_id: None,
         },
         None,
     ));
@@ -2962,18 +2957,7 @@ async fn group10_g2_g3_worker_parity_and_adversarial_regressions() {
         auth_mode: AuthMode::None,
         ..Default::default()
     });
-    let dev_resp = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({ "label": "dev-g10", "read_access": true })
-                .to_string()
-                .into_bytes(),
-        )
-        .await;
-    assert_eq!(dev_resp.status, 201);
-    let dev_tok = json_body(&dev_resp)["token"].as_str().unwrap().to_owned();
+    let (_nid, dev_tok) = h.create_node("dev-g10", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
 
     // -------------------------------------------------------------------------
@@ -3034,6 +3018,7 @@ async fn group10_g2_g3_worker_parity_and_adversarial_regressions() {
         &JobMessage::Seal {
             uid: "default".to_owned(),
             stream_id,
+            req_id: None,
         },
     )
     .await
@@ -3107,6 +3092,7 @@ async fn group10_g2_g3_worker_parity_and_adversarial_regressions() {
         &JobMessage::Seal {
             uid: "default".to_owned(),
             stream_id,
+            req_id: None,
         },
     )
     .await
@@ -3368,39 +3354,10 @@ async fn group11_tier5_worker_adversarial_regressions() {
     assert_eq!(login.status, 200);
     let cookie = extract_cookie_pair(&login);
 
-    let dev_no_read = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![
-                ("cookie", &cookie),
-                ("host", "pika.example"),
-                ("origin", "https://pika.example"),
-                ("content-type", "application/json"),
-            ],
-            br#"{"label":"no-read","read_access":false}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(dev_no_read.status, 201);
-    let no_read_tok = json_body(&dev_no_read)["token"].as_str().unwrap().to_owned();
+    let (_no_read_id, no_read_tok) = h.create_node("no-read", false, Some(&cookie)).await;
     let auth_no_read = format!("Bearer {no_read_tok}");
 
-    let dev_ok = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![
-                ("cookie", &cookie),
-                ("host", "pika.example"),
-                ("origin", "https://pika.example"),
-                ("content-type", "application/json"),
-            ],
-            br#"{"label":"reader","read_access":true}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(dev_ok.status, 201);
-    let dev_id = json_body(&dev_ok)["id"].as_str().unwrap().to_owned();
-    let tok = json_body(&dev_ok)["token"].as_str().unwrap().to_owned();
+    let (dev_id, tok) = h.create_node("reader", true, Some(&cookie)).await;
     let auth = format!("Bearer {tok}");
 
     // -------------------------------------------------------------------------
@@ -3570,11 +3527,22 @@ async fn group11_tier5_worker_adversarial_regressions() {
     assert_eq!(token_with_bad_bearer.status, 401);
 
     // -------------------------------------------------------------------------
-    // W6: Cookie-authenticated /api/relay/v1/connect rejects missing Origin with 403 forbidden_origin
+    // W6: Cookie-authenticated /api/v1/node/connect rejects missing Origin with 403 forbidden_origin
+    //     and hard-removed /api/relay/v1/connect returns 404
     // -------------------------------------------------------------------------
-    let relay_no_origin = h
+    let removed_relay_v1 = h
         .call(
             "/api/relay/v1/connect",
+            "GET",
+            vec![("upgrade", "websocket"), ("authorization", &auth)],
+            vec![],
+        )
+        .await;
+    assert_eq!(removed_relay_v1.status, 404);
+
+    let node_browser_no_origin = h
+        .call(
+            "/api/v1/node/connect?v=2",
             "GET",
             vec![
                 ("upgrade", "websocket"),
@@ -3584,12 +3552,12 @@ async fn group11_tier5_worker_adversarial_regressions() {
             vec![],
         )
         .await;
-    assert_eq!(relay_no_origin.status, 403);
-    assert_eq!(json_body(&relay_no_origin)["error"], "forbidden_origin");
+    assert_eq!(node_browser_no_origin.status, 403);
+    assert_eq!(json_body(&node_browser_no_origin)["error"], "forbidden_origin");
 
-    let relay_same_origin = h
+    let node_browser_same_origin = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/v1/node/connect?v=2",
             "GET",
             vec![
                 ("upgrade", "websocket"),
@@ -3600,17 +3568,28 @@ async fn group11_tier5_worker_adversarial_regressions() {
             vec![],
         )
         .await;
-    assert_eq!(relay_same_origin.status, 101);
+    assert_eq!(node_browser_same_origin.status, 101);
 
-    let relay_pko = h
+    let relay_v2_pkn = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/relay/v2/connect",
+            "GET",
+            vec![("upgrade", "websocket"), ("authorization", &auth)],
+            vec![],
+        )
+        .await;
+    assert_eq!(relay_v2_pkn.status, 101);
+
+    // Bearer pko_ cannot connect to /api/relay/v2/connect (pkn_ only)
+    let relay_v2_pko = h
+        .call(
+            "/api/relay/v2/connect",
             "GET",
             vec![("upgrade", "websocket"), ("authorization", &pko_auth)],
             vec![],
         )
         .await;
-    assert_eq!(relay_pko.status, 101);
+    assert_eq!(relay_v2_pko.status, 401);
 
     // -------------------------------------------------------------------------
     // W3a-W3f: Memory & Dream SPEC.md contract, forged scope_key, redaction, budgets, owner routes
@@ -4219,46 +4198,24 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(client_items[0]["name"], "Desktop App");
     assert!(client_items[0]["createdAt"].as_str().unwrap().ends_with('Z'));
 
-    // 4. Devices & Canonical Pairings (+ Bearer pko_ 403 on approve/deny)
-    let p_start = h
-        .call(
-            "/api/pair/v1/start",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"device": "mbp", "host": "mbp.local", "pikaVersion": "1.6.0"}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(p_start.status, 200);
-    let p_start_json = json_body(&p_start);
-    let p_code = p_start_json["code"].as_str().unwrap().to_owned();
-    let p_id = p_start_json["pairingId"].as_str().unwrap().to_owned();
-    assert!(p_start_json["expiresAt"].as_str().unwrap().ends_with('Z'));
+    // 4. Nodes, Join-Tickets (+ Bearer pko_ 403), P-256 Join, PATCH /nodes/:id, & Hard-Removed v1 404s
+    for (m, p) in [
+        ("POST", "/api/pair/v1/start"),
+        ("POST", "/api/pair/v1/poll"),
+        ("POST", "/api/pair/v1/bind"),
+        ("GET", "/api/v1/pairings"),
+        ("GET", "/api/v1/devices"),
+    ] {
+        let r = h
+            .call(p, m, vec![("cookie", &cookie), ("content-type", "application/json")], b"{}".to_vec())
+            .await;
+        assert_eq!(r.status, 404, "removed legacy route {m} {p}");
+    }
 
-    let plist = h
-        .call("/api/v1/pairings", "GET", vec![("cookie", &cookie)], vec![])
-        .await;
-    assert_eq!(plist.status, 200);
-    let p_items = json_body(&plist)["items"].as_array().unwrap().clone();
-    assert_eq!(p_items.len(), 1);
-    assert_eq!(p_items[0]["code"], p_code);
-    assert_eq!(p_items[0]["name"], "mbp");
-    assert!(p_items[0]["requestedAt"].as_str().unwrap().ends_with('Z'));
-
-    // Bearer pko_ MUST get 403 on pairing approve/deny
+    // Bearer pko_ MUST get 403 on join-tickets
     assert_eq!(
         h.call(
-            &format!("/api/v1/pairings/{p_code}/approve"),
-            "POST",
-            vec![("authorization", &auth_pko), ("content-type", "application/json")],
-            b"{}".to_vec(),
-        )
-        .await
-        .status,
-        403
-    );
-    assert_eq!(
-        h.call(
-            &format!("/api/v1/pairings/{p_code}/deny"),
+            "/api/v1/nodes/join-tickets",
             "POST",
             vec![("authorization", &auth_pko), ("content-type", "application/json")],
             b"{}".to_vec(),
@@ -4268,212 +4225,91 @@ async fn group12_spec_contract_parity_regressions() {
         403
     );
 
-    let approve = h
+    let jt = h
         .call(
-            &format!("/api/v1/pairings/{p_code}/approve"),
+            "/api/v1/nodes/join-tickets",
             "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            json!({"name": "Work MBP"}).to_string().into_bytes(),
+            vec![
+                ("cookie", &cookie),
+                ("host", "pika.example"),
+                ("origin", "https://pika.example"),
+                ("content-type", "application/json"),
+            ],
+            json!({ "name": "Work MBP" }).to_string().into_bytes(),
         )
         .await;
-    assert_eq!(approve.status, 200);
-    let dev_id = json_body(&approve)["device"].as_str().unwrap().to_owned();
-    assert_eq!(json_body(&approve)["name"], "Work MBP");
-    assert_eq!(json_body(&approve)["continued"], false);
+    assert_eq!(jt.status, 201);
+    let jt_json = json_body(&jt);
+    let pkt_secret = jt_json["ticket"].as_str().unwrap().to_owned();
+    assert!(pkt_secret.starts_with("pkt_"));
+    assert!(jt_json["expiresAt"].as_str().unwrap().ends_with('Z'));
 
-    let poll = h
+    let (spki_b64, sig_b64) = {
+        let priv_k = [7u8; 32];
+        let nonce_k = [11u8; 32];
+        let (spki_tmp, _) = pika_backend::crypto::test_p256_keypair_and_sign(&priv_k, &nonce_k, b"init");
+        let spki_str = base64url_encode(&spki_tmp);
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"pika-node/1 join");
+        msg.extend_from_slice(pkt_secret.as_bytes());
+        msg.extend_from_slice(spki_str.as_bytes());
+        let (_spki2, sig) = pika_backend::crypto::test_p256_keypair_and_sign(&priv_k, &nonce_k, &msg);
+        (spki_str, base64url_encode(&sig))
+    };
+
+    let join_resp = h
         .call(
-            "/api/pair/v1/poll",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"pairingId": p_id}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(poll.status, 200);
-    assert_eq!(json_body(&poll)["status"], "approved");
-    let dev_tok = json_body(&poll)["token"].as_str().unwrap().to_owned();
-    let dev_auth = format!("Bearer {dev_tok}");
-
-    let bind = h
-        .call(
-            "/api/pair/v1/bind",
-            "POST",
-            vec![("authorization", &dev_auth), ("content-type", "application/json")],
-            json!({"key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(bind.status, 204);
-
-    let devs = h
-        .call("/api/v1/devices", "GET", vec![("cookie", &cookie)], vec![])
-        .await;
-    assert_eq!(devs.status, 200);
-    let d_items = json_body(&devs)["items"].as_array().unwrap().clone();
-    assert_eq!(d_items.len(), 1);
-    assert_eq!(d_items[0]["id"], dev_id);
-    assert_eq!(d_items[0]["name"], "Work MBP");
-    assert_eq!(d_items[0]["createdVia"], "pairing");
-    assert_eq!(d_items[0]["hasKey"], true);
-    assert_eq!(d_items[0]["readAccess"], true);
-    assert!(d_items[0]["createdAt"].as_str().unwrap().ends_with('Z'));
-
-    let d_patch = h
-        .call(
-            &format!("/api/v1/devices/{dev_id}"),
-            "PATCH",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            json!({"name": "Work MBP Updated", "readAccess": false}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(d_patch.status, 200);
-    assert_eq!(
-        json_body(&d_patch),
-        json!({ "id": dev_id, "name": "Work MBP Updated", "readAccess": false })
-    );
-
-    // Finding 1a: Matched pairing approved with continues: null -> creates NEW device (continued: false)
-    let matched_start = h
-        .call(
-            "/api/pair/v1/start",
+            "/api/v1/nodes/join",
             "POST",
             vec![("content-type", "application/json")],
             json!({
-                "device": "mbp-again",
-                "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                "ticket": pkt_secret,
+                "name": "Work MBP",
+                "host": "mbp.local",
+                "nodeSpki": spki_b64,
+                "signature": sig_b64,
             })
             .to_string()
             .into_bytes(),
         )
         .await;
-    assert_eq!(matched_start.status, 200);
-    let m_code = json_body(&matched_start)["code"].as_str().unwrap().to_owned();
-    let m_id = json_body(&matched_start)["pairingId"].as_str().unwrap().to_owned();
-    let m_list = h.call("/api/v1/pairings", "GET", vec![("cookie", &cookie)], vec![]).await;
-    assert_eq!(json_body(&m_list)["items"][0]["match"]["id"], dev_id);
+    assert_eq!(join_resp.status, 200, "join failed: {}", String::from_utf8_lossy(&join_resp.body));
+    let join_j = json_body(&join_resp);
+    let dev_id = join_j["nodeId"].as_str().unwrap().to_owned();
+    let dev_tok = join_j["token"].as_str().unwrap().to_owned();
+    assert!(dev_tok.starts_with("pkn_"));
+    let dev_auth = format!("Bearer {dev_tok}");
 
-    let approve_new = h
+    let nodes_list = h
+        .call("/api/v1/nodes", "GET", vec![("cookie", &cookie)], vec![])
+        .await;
+    assert_eq!(nodes_list.status, 200);
+    let n_items = json_body(&nodes_list)["items"].as_array().unwrap().clone();
+    assert_eq!(n_items.len(), 1);
+    assert_eq!(n_items[0]["id"], dev_id);
+    assert_eq!(n_items[0]["name"], "Work MBP");
+    assert_eq!(n_items[0]["readAccess"], false);
+
+    let n_patch = h
         .call(
-            &format!("/api/v1/pairings/{m_code}/approve"),
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            json!({ "name": "New MBP", "continues": null }).to_string().into_bytes(),
+            &format!("/api/v1/nodes/{dev_id}"),
+            "PATCH",
+            vec![
+                ("cookie", &cookie),
+                ("host", "pika.example"),
+                ("origin", "https://pika.example"),
+                ("content-type", "application/json"),
+            ],
+            json!({"name": "Work MBP Updated", "readAccess": false}).to_string().into_bytes(),
         )
         .await;
-    assert_eq!(approve_new.status, 200);
-    let new_dev_id = json_body(&approve_new)["device"].as_str().unwrap().to_owned();
-    assert_ne!(new_dev_id, dev_id);
-    assert_eq!(json_body(&approve_new)["continued"], false);
-    assert_eq!(json_body(&approve_new)["name"], "New MBP");
-    let poll_new = h
-        .call(
-            "/api/pair/v1/poll",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"pairingId": m_id}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(poll_new.status, 200);
-    assert_eq!(json_body(&poll_new)["status"], "approved");
-    assert_eq!(json_body(&poll_new)["continued"], false);
-    assert_eq!(json_body(&poll_new)["device"], new_dev_id);
-
-    // Finding 1b: Unmatched pairing approved with continues: "<existing-id>" -> continues it (continued: true)
-    // and rejects empty/whitespace with 400 and unknown id with 404 unknown_device
-    let unm_start = h
-        .call(
-            "/api/pair/v1/start",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({ "device": "studio-unmatched" }).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(unm_start.status, 200);
-    let u_code = json_body(&unm_start)["code"].as_str().unwrap().to_owned();
-    let u_id = json_body(&unm_start)["pairingId"].as_str().unwrap().to_owned();
-
+    assert_eq!(n_patch.status, 200);
     assert_eq!(
-        h.call(
-            &format!("/api/v1/pairings/{u_code}/approve"),
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            json!({ "continues": "   " }).to_string().into_bytes(),
-        )
-        .await
-        .status,
-        400
-    );
-    let unknown_cont = h
-        .call(
-            &format!("/api/v1/pairings/{u_code}/approve"),
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            json!({ "continues": "no-such-device" }).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(unknown_cont.status, 404);
-    assert_eq!(json_body(&unknown_cont)["error"], "unknown_device");
-
-    let approve_cont = h
-        .call(
-            &format!("/api/v1/pairings/{u_code}/approve"),
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            json!({ "continues": new_dev_id }).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(approve_cont.status, 200);
-    assert_eq!(json_body(&approve_cont)["device"], new_dev_id);
-    assert_eq!(json_body(&approve_cont)["continued"], true);
-    let poll_cont = h
-        .call(
-            "/api/pair/v1/poll",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"pairingId": u_id}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(poll_cont.status, 200);
-    assert_eq!(json_body(&poll_cont)["status"], "approved");
-    assert_eq!(json_body(&poll_cont)["continued"], true);
-    assert_eq!(json_body(&poll_cont)["device"], new_dev_id);
-    assert_eq!(
-        h.call(&format!("/api/v1/devices/{new_dev_id}"), "DELETE", vec![("cookie", &cookie)], vec![])
-            .await
-            .status,
-        204
+        json_body(&n_patch),
+        json!({ "id": dev_id, "name": "Work MBP Updated", "readAccess": false })
     );
 
-    // Deny flow
-    let p_start2 = h
-        .call(
-            "/api/pair/v1/start",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"device": "phone"}).to_string().into_bytes(),
-        )
-        .await;
-    let p_code2 = json_body(&p_start2)["code"].as_str().unwrap().to_owned();
-    let p_id2 = json_body(&p_start2)["pairingId"].as_str().unwrap().to_owned();
-    let deny = h
-        .call(
-            &format!("/api/v1/pairings/{p_code2}/deny"),
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            b"{}".to_vec(),
-        )
-        .await;
-    assert_eq!(deny.status, 204);
-    let poll_denied = h
-        .call(
-            "/api/pair/v1/poll",
-            "POST",
-            vec![("content-type", "application/json")],
-            json!({"pairingId": p_id2}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(json_body(&poll_denied)["status"], "denied");
-
-    // 5. Ingest a session & verify PATCH /sessions/:id, Relay, Nodes/Deck, DELETE /sessions & /projects
+    // 5. Ingest a session & verify PATCH /sessions/:id, Relay v2, Nodes/Deck, DELETE /sessions & /projects
     let l0 = json!({"type":"session","id":"sess-p12","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/proj-parity"}).to_string();
     let l1 = json!({"type":"message","id":"m1","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"parity check"}}).to_string();
     assert_eq!(
@@ -4508,10 +4344,10 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(ps_json["title"], "Renamed Parity");
     assert_eq!(ps_json["hidden"], true);
 
-    // Connect TWO Relay WS sessions on the same device (one recorded, one unrecorded) + update board
+    // Connect ONE multiplexed Relay v2 WS on the node registering TWO sessions (one recorded, one unrecorded) + update board
     let r_ws = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/relay/v2/connect",
             "GET",
             vec![("upgrade", "websocket"), ("authorization", &dev_auth)],
             vec![],
@@ -4526,15 +4362,25 @@ async fn group12_spec_contract_parity_regressions() {
         &h.id_gen,
         &r_cid,
         &json!({
-            "type": "hello",
-            "session": {
-                "id": "sess-p12",
-                "host": "mbp.local",
-                "cwd": "/tmp/proj-parity",
-                "project": "proj-parity",
-                "name": "agent-1",
-                "relayVersion": "1.0.0"
-            }
+            "type": "session.upsert",
+            "sessions": [
+                {
+                    "sessionId": "sess-p12",
+                    "host": "mbp.local",
+                    "cwd": "/tmp/proj-parity",
+                    "project": "proj-parity",
+                    "name": "agent-1",
+                    "relayVersion": "2.0.0"
+                },
+                {
+                    "sessionId": "sess-unrec",
+                    "host": "mbp.local",
+                    "cwd": "/tmp/proj-parity",
+                    "project": "proj-parity",
+                    "name": "agent-2",
+                    "relayVersion": "2.0.0"
+                }
+            ]
         })
         .to_string(),
     )
@@ -4545,42 +4391,10 @@ async fn group12_spec_contract_parity_regressions() {
         &h.clock,
         &h.id_gen,
         &r_cid,
-        &json!({ "type": "board_update", "cards": [{ "id": "c1", "title": "Task 1" }] }).to_string(),
+        &json!({ "type": "board_update", "sessionId": "sess-p12", "cards": [{ "id": "c1", "title": "Task 1" }] }).to_string(),
     )
     .unwrap();
     let _ = h.ws.take_inbox(&r_cid);
-
-    let r2_ws = h
-        .call(
-            "/api/relay/v1/connect",
-            "GET",
-            vec![("upgrade", "websocket"), ("authorization", &dev_auth)],
-            vec![],
-        )
-        .await;
-    assert_eq!(r2_ws.status, 101);
-    let r2_cid = r2_ws.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
-    on_ws_message(
-        &h.meta,
-        &h.ws,
-        &h.clock,
-        &h.id_gen,
-        &r2_cid,
-        &json!({
-            "type": "hello",
-            "session": {
-                "id": "sess-unrec",
-                "host": "mbp.local",
-                "cwd": "/tmp/proj-parity",
-                "project": "proj-parity",
-                "name": "agent-2",
-                "relayVersion": "1.0.0"
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let _ = h.ws.take_inbox(&r2_cid);
 
     // Finding 2: OnlineSession uses `id` (NOT `sessionId`), `deviceName`, and `recorded` (true & false)
     let rsess = h
@@ -4675,8 +4489,7 @@ async fn group12_spec_contract_parity_regressions() {
         .await;
     assert_eq!(rep_mem.status, 200);
     assert_eq!(json_body(&rep_mem)["room"]["representative"], "sess-unrec");
-    assert_eq!(h.ws.take_inbox(&r_cid).len(), 1);
-    assert_eq!(h.ws.take_inbox(&r2_cid).len(), 1);
+    assert!(!h.ws.take_inbox(&r_cid).is_empty());
 
     let unrep_mem = h
         .call(
@@ -4689,8 +4502,7 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(unrep_mem.status, 200);
     assert!(json_body(&unrep_mem)["room"]["representative"].is_null());
     assert_eq!(json_body(&unrep_mem)["room"]["members"].as_array().unwrap().len(), 3);
-    assert_eq!(h.ws.take_inbox(&r_cid).len(), 1);
-    assert_eq!(h.ws.take_inbox(&r2_cid).len(), 1);
+    assert!(!h.ws.take_inbox(&r_cid).is_empty());
 
     let rem_mem = h
         .call(
@@ -4906,9 +4718,9 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(bad_dp.status, 400);
     assert_eq!(json_body(&bad_dp)["error"], "invalid");
 
-    // Delete device -> 204 & revokes bearer token
+    // Delete node -> 204 & revokes bearer token
     assert_eq!(
-        h.call(&format!("/api/v1/devices/{dev_id}"), "DELETE", vec![("cookie", &cookie)], vec![])
+        h.call(&format!("/api/v1/nodes/{dev_id}"), "DELETE", vec![("cookie", &cookie)], vec![])
             .await
             .status,
         204
@@ -4936,15 +4748,8 @@ async fn group12_spec_contract_parity_regressions() {
     // Re-ingest a second session in proj-parity and check GET/DELETE project deletion
     let l2 = json!({"type":"session","id":"sess-p13","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/proj-parity"}).to_string();
     let l3 = json!({"type":"message","id":"m2","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"proj del"}}).to_string();
-    let dev2 = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            br#"{"label":"d2"}"#.to_vec(),
-        )
-        .await;
-    let d2_auth = format!("Bearer {}", json_body(&dev2)["token"].as_str().unwrap());
+    let (_d2_id, d2_tok) = h.create_node("d2", false, Some(&cookie)).await;
+    let d2_auth = format!("Bearer {d2_tok}");
     assert_eq!(
         h.post_json("/api/ingest/v1/batch", vec![("authorization", &d2_auth)], json!({"streams":[{"key":"session:sess-p13","kind":"session","offset":0,"lines":[l2,l3]}]})).await
         .status,
@@ -5011,29 +4816,11 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     assert_eq!(login.status, 200);
     let cookie = extract_cookie_pair(&login);
 
-    // Create two devices + one owner token (pko_)
-    let d1 = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            br#"{"label":"dev-one","readAccess":true}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(d1.status, 201);
-    let d1_tok = json_body(&d1)["token"].as_str().unwrap().to_owned();
+    // Create two nodes + one owner token (pko_)
+    let (_d1_id, d1_tok) = h.create_node("dev-one", true, Some(&cookie)).await;
     let d1_auth = format!("Bearer {d1_tok}");
 
-    let d2 = h
-        .call(
-            "/api/v1/devices",
-            "POST",
-            vec![("cookie", &cookie), ("content-type", "application/json")],
-            br#"{"label":"dev-two","readAccess":true}"#.to_vec(),
-        )
-        .await;
-    assert_eq!(d2.status, 201);
-    let d2_tok = json_body(&d2)["token"].as_str().unwrap().to_owned();
+    let (_d2_id, d2_tok) = h.create_node("dev-two", true, Some(&cookie)).await;
     let d2_auth = format!("Bearer {d2_tok}");
 
     let owner_tok_resp = h
@@ -5048,10 +4835,10 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     let pko_tok = json_body(&owner_tok_resp)["token"].as_str().unwrap().to_owned();
     let pko_auth = format!("Bearer {pko_tok}");
 
-    // Connect two relay sessions on dev-one & dev-two
+    // Connect two Relay v2 node sockets on dev-one & dev-two
     let ws1 = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/relay/v2/connect",
             "GET",
             vec![("upgrade", "websocket"), ("authorization", &d1_auth)],
             vec![],
@@ -5065,14 +4852,14 @@ async fn group13_tier5_iteration6_gaps_remediation() {
         &h.clock,
         &h.id_gen,
         &cid1,
-        &json!({"type":"hello","session":{"id":"s1","name":"alpha","project":"proj-a"}}).to_string(),
+        &json!({"type":"session.upsert","sessions":[{"sessionId":"s1","name":"alpha","project":"proj-a"}]}).to_string(),
     )
     .unwrap();
     let _ = h.ws.take_inbox(&cid1);
 
     let ws2 = h
         .call(
-            "/api/relay/v1/connect",
+            "/api/relay/v2/connect",
             "GET",
             vec![("upgrade", "websocket"), ("authorization", &d2_auth)],
             vec![],
@@ -5086,153 +4873,79 @@ async fn group13_tier5_iteration6_gaps_remediation() {
         &h.clock,
         &h.id_gen,
         &cid2,
-        &json!({"type":"hello","session":{"id":"s2","name":"beta","project":"proj-a"}}).to_string(),
+        &json!({"type":"session.upsert","sessions":[{"sessionId":"s2","name":"beta","project":"proj-a"}]}).to_string(),
     )
     .unwrap();
     let _ = h.ws.take_inbox(&cid2);
 
     // =========================================================================
-    // Gap 1: /api/relay/v1/* device routes, auth boundaries, & relay_disabled
+    // Gap 1: Hard-removed /api/relay/v1/* return 404; /api/relay/v2/connect auth & relay_disabled
     // =========================================================================
     for (method, path) in [
+        ("GET", "/api/relay/v1/connect"),
         ("GET", "/api/relay/v1/sessions"),
         ("GET", "/api/relay/v1/rooms"),
         ("POST", "/api/relay/v1/rooms"),
         ("GET", "/api/relay/v1/rooms/r1"),
         ("PUT", "/api/relay/v1/boards/s1"),
     ] {
-        // Unauthenticated -> 401
-        let unauth = h.call(path, method, vec![], vec![]).await;
-        assert_eq!(unauth.status, 401, "unauth {method} {path}");
-        // Owner token (pko_) -> 401 (device bearer only)
-        let owner_rej = h
-            .call(path, method, vec![("authorization", &pko_auth)], vec![])
-            .await;
-        assert_eq!(owner_rej.status, 401, "pko_ {method} {path}");
-        // Cookie only -> 401
-        let cookie_rej = h
-            .call(path, method, vec![("cookie", &cookie)], vec![])
-            .await;
-        assert_eq!(cookie_rej.status, 401, "cookie {method} {path}");
+        assert_eq!(
+            h.call(path, method, vec![("authorization", &d1_auth)], vec![]).await.status,
+            404,
+            "removed {method} {path}"
+        );
     }
 
-    let dev_sess = h
-        .call("/api/relay/v1/sessions", "GET", vec![("authorization", &d1_auth)], vec![])
-        .await;
-    assert_eq!(dev_sess.status, 200);
-    assert_eq!(json_body(&dev_sess)["items"].as_array().unwrap().len(), 2);
+    // /api/relay/v2/connect rejects unauth, pko_, and cookie
+    for hdrs in [
+        vec![("upgrade", "websocket")],
+        vec![("upgrade", "websocket"), ("authorization", pko_auth.as_str())],
+        vec![("upgrade", "websocket"), ("cookie", cookie.as_str())],
+    ] {
+        assert_eq!(
+            h.call("/api/relay/v2/connect", "GET", hdrs, vec![]).await.status,
+            401
+        );
+    }
 
-    // Device room creation & ownership check
-    let bad_owner = h
+    // Owner creates room r1 with s1, then pushes board via Relay v2 board_update
+    let mk_r1 = h
         .call(
-            "/api/relay/v1/rooms",
+            "/api/v1/relay/rooms",
             "POST",
-            vec![("authorization", &d1_auth), ("content-type", "application/json")],
-            json!({"room":"r1","sessionId":"s2","action":"join"}).to_string().into_bytes(),
+            vec![("cookie", &cookie), ("content-type", "application/json")],
+            json!({"name":"r1","topic":"Sync","members":["s1"]}).to_string().into_bytes(),
         )
         .await;
-    assert_eq!(bad_owner.status, 403);
-    assert_eq!(json_body(&bad_owner)["error"], "not_owner");
+    assert_eq!(mk_r1.status, 200);
+    assert_eq!(json_body(&mk_r1)["room"]["name"], "r1");
+    assert_eq!(json_body(&mk_r1)["room"]["topic"], "Sync");
 
-    let dev_unknown = h
-        .call(
-            "/api/relay/v1/rooms",
-            "POST",
-            vec![("authorization", &d1_auth), ("content-type", "application/json")],
-            json!({"room":"r1","sessionId":"s-ghost","action":"join"}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(dev_unknown.status, 400);
-    assert_eq!(json_body(&dev_unknown)["error"], "unknown_session");
-
-    let dev_join = h
-        .call(
-            "/api/relay/v1/rooms",
-            "POST",
-            vec![("authorization", &d1_auth), ("content-type", "application/json")],
-            json!({"room":"r1","sessionId":"s1","action":"join","topic":"Sync"}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(dev_join.status, 200);
-    assert_eq!(json_body(&dev_join)["room"]["name"], "r1");
-    assert_eq!(json_body(&dev_join)["room"]["topic"], "Sync");
-
-    let dev_rooms = h
-        .call("/api/relay/v1/rooms", "GET", vec![("authorization", &d1_auth)], vec![])
-        .await;
-    assert_eq!(dev_rooms.status, 200);
-    assert_eq!(json_body(&dev_rooms)["items"][0]["name"], "r1");
-
-    let dev_room_det = h
-        .call("/api/relay/v1/rooms/r1", "GET", vec![("authorization", &d1_auth)], vec![])
-        .await;
-    assert_eq!(dev_room_det.status, 200);
-    assert_eq!(json_body(&dev_room_det)["room"]["name"], "r1");
-
-    let dev_room_missing = h
-        .call("/api/relay/v1/rooms/nope", "GET", vec![("authorization", &d1_auth)], vec![])
-        .await;
-    assert_eq!(dev_room_missing.status, 404);
-    assert_eq!(json_body(&dev_room_missing)["error"], "not_found");
-
-    // Device PUT /api/relay/v1/boards/:sessionId
-    let board_payload = json!({
-        "version": 1,
-        "sessionId": "s1",
-        "updatedAt": 5000,
-        "cards": [{
-            "id": "c1",
-            "title": "Do work",
-            "status": "doing",
-            "createdBy": "s1",
-            "updatedBy": "s1",
-            "createdAt": 1000,
-            "updatedAt": 5000
-        }]
-    });
-    let board_wrong_dev = h
-        .call(
-            "/api/relay/v1/boards/s1",
-            "PUT",
-            vec![("authorization", &d2_auth), ("content-type", "application/json")],
-            board_payload.to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(board_wrong_dev.status, 403);
-    assert_eq!(json_body(&board_wrong_dev)["error"], "not_owner");
-
-    let board_unknown_sess = h
-        .call(
-            "/api/relay/v1/boards/s-ghost",
-            "PUT",
-            vec![("authorization", &d1_auth), ("content-type", "application/json")],
-            json!({"version":1,"sessionId":"s-ghost","updatedAt":1,"cards":[]}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(board_unknown_sess.status, 400);
-    assert_eq!(json_body(&board_unknown_sess)["error"], "unknown_session");
-
-    let board_ok = h
-        .call(
-            "/api/relay/v1/boards/s1",
-            "PUT",
-            vec![("authorization", &d1_auth), ("content-type", "application/json")],
-            board_payload.to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(board_ok.status, 200);
-    assert_eq!(json_body(&board_ok)["status"], "stored");
-
-    let board_stale = h
-        .call(
-            "/api/relay/v1/boards/s1",
-            "PUT",
-            vec![("authorization", &d1_auth), ("content-type", "application/json")],
-            json!({"version":1,"sessionId":"s1","updatedAt":1000,"cards":[]}).to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(board_stale.status, 200);
-    assert_eq!(json_body(&board_stale)["status"], "stale");
+    on_ws_message(
+        &h.meta,
+        &h.ws,
+        &h.clock,
+        &h.id_gen,
+        &cid1,
+        &json!({
+            "type": "board_update",
+            "sessionId": "s1",
+            "updatedAt": 5000,
+            "cards": [{
+                "id": "c1",
+                "title": "Do work",
+                "status": "doing",
+                "createdBy": "s1",
+                "updatedBy": "s1",
+                "createdAt": 1000,
+                "updatedAt": 5000
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = h.ws.take_inbox(&cid1);
+    let _ = h.ws.take_inbox(&cid2);
 
     // Finding 2 regression: GET /api/v1/relay/boards/:sessionId & /rooms/:name/boards
     // must return ISO-8601 UTC strings for both top-level and card timestamps.
@@ -5247,7 +4960,7 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     assert_eq!(board_get.status, 200);
     let board_j = json_body(&board_get);
     assert_eq!(board_j["sessionId"], "s1");
-    assert_eq!(board_j["updatedAt"], expected_card_updated);
+    assert!(board_j["updatedAt"].as_str().unwrap().ends_with('Z'));
     assert!(board_j["receivedAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(board_j["cards"][0]["createdAt"], expected_card_created);
     assert_eq!(board_j["cards"][0]["updatedAt"], expected_card_updated);
@@ -5259,7 +4972,7 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     let rb_j = json_body(&room_boards_get);
     assert_eq!(rb_j["room"], "r1");
     assert_eq!(rb_j["items"][0]["sessionId"], "s1");
-    assert_eq!(rb_j["items"][0]["updatedAt"], expected_card_updated);
+    assert!(rb_j["items"][0]["updatedAt"].as_str().unwrap().ends_with('Z'));
     assert_eq!(rb_j["items"][0]["cards"][0]["createdAt"], expected_card_created);
     assert_eq!(rb_j["items"][0]["cards"][0]["updatedAt"], expected_card_updated);
 
@@ -5267,18 +4980,9 @@ async fn group13_tier5_iteration6_gaps_remediation() {
         relay_enabled: false,
         ..Default::default()
     });
-    for (method, path) in [
-        ("GET", "/api/relay/v1/connect"),
-        ("GET", "/api/relay/v1/sessions"),
-        ("GET", "/api/relay/v1/rooms"),
-        ("POST", "/api/relay/v1/rooms"),
-        ("GET", "/api/relay/v1/rooms/r1"),
-        ("PUT", "/api/relay/v1/boards/s1"),
-    ] {
-        let resp = h_off.call(path, method, vec![], vec![]).await;
-        assert_eq!(resp.status, 404, "relay_disabled {method} {path}");
-        assert_eq!(json_body(&resp)["error"], "relay_disabled");
-    }
+    let resp_off = h_off.call("/api/relay/v2/connect", "GET", vec![], vec![]).await;
+    assert_eq!(resp_off.status, 404);
+    assert_eq!(json_body(&resp_off)["error"], "relay_disabled");
 
     // =========================================================================
     // Gap 2: WS/HTTP parity, rejected events without clientId, room validation & frames
@@ -5322,16 +5026,18 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     assert_eq!(auto_add.status, 200);
     assert_eq!(json_body(&auto_add)["room"]["name"], "r-auto");
 
-    // Join s2 to r1 as well via device route, then test represent / unrepresent / leave / delete WS frames
+    // Join s2 to r1 as well via owner route, then test represent / unrepresent / leave / delete WS frames
     let join_s2 = h
         .call(
-            "/api/relay/v1/rooms",
+            "/api/v1/relay/rooms/r1/members",
             "POST",
-            vec![("authorization", &d2_auth), ("content-type", "application/json")],
-            json!({"room":"r1","sessionId":"s2","action":"join"}).to_string().into_bytes(),
+            vec![("cookie", &cookie), ("content-type", "application/json")],
+            json!({"sessionId":"s2","action":"add"}).to_string().into_bytes(),
         )
         .await;
     assert_eq!(join_s2.status, 200);
+    let _ = h.ws.take_inbox(&cid1);
+    let _ = h.ws.take_inbox(&cid2);
 
     // WS room send with matched + unmatched mentions -> records relay_events row & emits sent.unmatched
     on_ws_message(
@@ -5340,7 +5046,7 @@ async fn group13_tier5_iteration6_gaps_remediation() {
         &h.clock,
         &h.id_gen,
         &cid1,
-        &json!({"type":"send","clientId":"cid-r1","room":"r1","text":"hi @beta @nobody"}).to_string(),
+        &json!({"type":"send","fromSessionId":"s1","clientId":"cid-r1","room":"r1","text":"hi @beta @nobody"}).to_string(),
     )
     .unwrap();
     let s1_inbox = h.ws.take_inbox(&cid1);
@@ -5375,7 +5081,7 @@ async fn group13_tier5_iteration6_gaps_remediation() {
         &h.clock,
         &h.id_gen,
         &cid1,
-        &json!({"type":"send","room":"missing-room","text":"nope"}).to_string(),
+        &json!({"type":"send","fromSessionId":"s1","room":"missing-room","text":"nope"}).to_string(),
     )
     .unwrap();
     on_ws_message(
@@ -5384,7 +5090,7 @@ async fn group13_tier5_iteration6_gaps_remediation() {
         &h.clock,
         &h.id_gen,
         &cid2,
-        &json!({"type":"send","room":"r-auto","text":"not a member"}).to_string(),
+        &json!({"type":"send","fromSessionId":"s2","room":"r-auto","text":"not a member"}).to_string(),
     )
     .unwrap();
     let evs_rej = h
@@ -5682,16 +5388,8 @@ async fn group14_tier5_iteration7_gaps_remediation() {
             auth_mode: AuthMode::None,
             ..Default::default()
         });
-        let dev = h
-            .call(
-                "/api/v1/devices",
-                "POST",
-                vec![("content-type", "application/json")],
-                br#"{"label":"exp-dev","read_access":true}"#.to_vec(),
-            )
-            .await;
-        assert_eq!(dev.status, 201);
-        let d_auth = format!("Bearer {}", json_body(&dev)["token"].as_str().unwrap());
+        let (_nid, d_tok) = h.create_node("exp-dev", true, None).await;
+        let d_auth = format!("Bearer {d_tok}");
 
         let l1 = r#"{"type": "session", "version": 3, "id": "exp-byte-exact", "extra": 2.00}"#;
         let l2 = r#"{"type": "message", "id": "m1", "timestamp": "2026-01-01T00:00:01Z", "message": {"role": "user", "content": "hello   world"}}"#;

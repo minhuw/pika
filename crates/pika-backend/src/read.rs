@@ -19,10 +19,11 @@ use pika_core::pdx::{
     PdxOwnerTraceSummaries, PdxSpokesmanRewrite, PdxStreamKind, PdxToolCall, PdxTurn,
     PdxUsageEvent, RunProgressState, SessionFoldCheckpoint,
 };
+use pika_core::pjl_cursor::stream_pinned_lines;
 use pika_core::read_pin::{
-    acquire_read_pin, omit_memory, read_pinned_lines, redact_and_finish_public_trace,
-    redact_entries_batch, redact_raw_line, PublicTrace, PublicTraceChild, PublicTraceRecord,
-    PublicTraceTurn, ReadPin, ReadScope,
+    acquire_read_pin, omit_memory, redact_and_finish_public_trace, redact_entries_batch,
+    redact_raw_line, stream_two_pass_redacted_session, PublicTrace, PublicTraceChild,
+    PublicTraceRecord, PublicTraceTurn, ReadPin, ReadScope,
 };
 use pika_core::redact::{scrub_content, scrub_cut_text, Scope};
 use pika_core::requests::{FIRST_TOKEN_KINDS, MAX_TIME_MS};
@@ -37,7 +38,31 @@ use pika_core::{CoreError, EngineConfig, ObjectsError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::platform::EdgeSemaphores;
+use crate::platform::{IsolateCaps, MemOpClass, MemPermit};
+
+fn map_mem_pool_err(err: CoreError) -> ReadError {
+    match err {
+        CoreError::MemPoolBusy(msg) => ReadError {
+            status: 503,
+            error: "mem_pool_busy",
+            message: Some(msg),
+            retry_after_secs: Some(1),
+            busy_search: false,
+        },
+        CoreError::ScopeLimitExceeded(msg) => ReadError::with_message(503, "scope_limit_exceeded", msg),
+        CoreError::NotFound(_) => ReadError::not_found(),
+        CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg),
+        CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg),
+        CoreError::ServiceUnavailable(msg) | CoreError::Conflict(msg) => {
+            ReadError::with_message(503, "read_unavailable", msg)
+        }
+        CoreError::Internal(e) => ReadError::from_err(e),
+    }
+}
+
+fn acquire_read_permit(caps: &IsolateCaps, op: MemOpClass) -> Result<MemPermit, ReadError> {
+    caps.try_acquire(op).map_err(map_mem_pool_err)
+}
 
 pub const MAX_TEXT_FIELD_CHARS: usize = 65_536;
 const DAY_MS: i64 = 86_400_000;
@@ -996,8 +1021,22 @@ struct TreeNodeInternal {
 
 fn load_device_names_tx(tx: &dyn MetaRead) -> anyhow::Result<HashMap<String, String>> {
     let mut map = HashMap::new();
-    for r in tx.query("SELECT id, name FROM devices", &[])? {
-        map.insert(r.get_str(0)?.to_owned(), r.get_str(1)?.to_owned());
+    if let Some(blob) = pika_core::catalog::get_blob_setting(tx, "legacy_device_names")?
+        && let Ok(legacy_map) = serde_json::from_slice::<HashMap<String, String>>(&blob)
+    {
+        map.extend(legacy_map);
+    }
+    for r in tx.query(
+        "SELECT id, name, legacy_device_ids_json FROM nodes LIMIT 500",
+        &[],
+    )? {
+        let id = r.get_str(0)?.to_owned();
+        let name = r.get_str(1)?.to_owned();
+        let legacy: Vec<String> = serde_json::from_str(r.get_str(2)?).unwrap_or_default();
+        for lid in legacy {
+            map.insert(lid, name.clone());
+        }
+        map.insert(id, name);
     }
     Ok(map)
 }
@@ -2260,7 +2299,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     scope: ReadScope,
     run_id: &str,
 ) -> Result<RunDetail, ReadError> {
@@ -2361,31 +2400,45 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                 metas.insert(ev.seq, ev);
             }
         }
-        let _permit = sems.reads.acquire().await;
-        let lines = read_pinned_lines(&pin, meta, objs, codec, clock, 0, pin.snapshot_end_off)
-            .await
-            .map_err(|e| match e {
-                CoreError::NotFound(_) => ReadError::not_found(),
-                _ => ReadError::new(503, "read_unavailable"),
-            })?;
-        for line in lines {
-            let raw = String::from_utf8_lossy(&line.bytes).into_owned();
-            let parsed = parse_json_lenient(&raw).unwrap_or(Value::String(raw.clone()));
-            let (t, at) = if let Some(m) = metas.get(&line.seq) {
-                (m.t.clone(), m.at)
+        let _permit = acquire_read_permit(
+            caps,
+            if scope == ReadScope::Owner {
+                MemOpClass::EdgePagedRead
             } else {
-                (
-                    parsed.get("t").and_then(Value::as_str).map(str::to_owned),
-                    pika_core::fold::time_field(&parsed, "at"),
-                )
-            };
-            events.push(HerderEvent {
-                seq: i64::from(line.seq),
-                t,
-                at: at.map(format_iso_ms),
-                data: parsed,
-            });
-        }
+                MemOpClass::EdgePublicTwoPassRead
+            },
+        )?;
+        stream_pinned_lines(
+            &pin,
+            meta,
+            objs,
+            codec,
+            clock,
+            None,
+            Some((0, pin.snapshot_end_off)),
+            None,
+            |seq, _off, bytes| {
+                let raw = String::from_utf8_lossy(bytes).into_owned();
+                let parsed = parse_json_lenient(&raw).unwrap_or(Value::String(raw.clone()));
+                let (t, at) = if let Some(m) = metas.get(&seq) {
+                    (m.t.clone(), m.at)
+                } else {
+                    (
+                        parsed.get("t").and_then(Value::as_str).map(str::to_owned),
+                        pika_core::fold::time_field(&parsed, "at"),
+                    )
+                };
+                events.push(HerderEvent {
+                    seq: i64::from(seq),
+                    t,
+                    at: at.map(format_iso_ms),
+                    data: parsed,
+                });
+                Ok(())
+            },
+        )
+        .await
+        .map_err(map_mem_pool_err)?;
     }
 
     let mut goal = load_herder_document(meta, objs, &format!("herder:{run_id}:goal.md")).await?;
@@ -2654,55 +2707,28 @@ pub fn handle_record_visitor_view<M: Meta>(
 // ReadPin Stream-Backed Reads
 // =========================================================================
 
-#[allow(clippy::too_many_arguments)]
-async fn load_session_pinned_lines<M: Meta, O: Objects>(
+/// Acquires a compact (`< 128 KiB`) [`ReadPin`] for a visible session without loading any R2 bytes.
+pub fn acquire_session_read_pin<M: Meta>(
     cfg: &EngineConfig,
     meta: &M,
-    objs: &O,
-    codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
     session_id: &str,
     scope: ReadScope,
-) -> Result<(pika_core::read_pin::ReadPin, Vec<pika_core::pjl::PjlLine>), ReadError> {
+) -> Result<ReadPin, ReadError> {
     let sid_str = session_id.to_owned();
-    let pin = meta
-        .read(|tx| {
-            let (_, ext_id, _) = match verify_session_visible_tx(tx, &sid_str, scope) {
-                Ok(v) => v,
-                Err(e) => return Ok(Err(e)),
-            };
-            let skey = session_stream_key(&ext_id);
-            match acquire_read_pin(tx, cfg, &skey, scope, clock.now_ms()) {
-                Ok(pin) => Ok(Ok(pin)),
-                Err(CoreError::NotFound(_)) => Ok(Err(ReadError::not_found())),
-                Err(_) => Ok(Err(ReadError::new(503, "read_unavailable"))),
-            }
-        })
-        .map_err(ReadError::from_err)??;
-
-    let _read_permit = sems.reads.acquire().await;
-    let _large_permit = if pin.snapshot_end_off > 256 * 1024 {
-        Some(sems.extract_large.acquire().await)
-    } else {
-        None
-    };
-
-    let lines = read_pinned_lines(
-        &pin,
-        meta,
-        objs,
-        codec,
-        clock,
-        0,
-        pin.snapshot_end_off,
-    )
-    .await
-    .map_err(|e| match e {
-        CoreError::NotFound(_) => ReadError::not_found(),
-        _ => ReadError::new(503, "read_unavailable"),
-    })?;
-    Ok((pin, lines))
+    meta.read(|tx| {
+        let (_, ext_id, _) = match verify_session_visible_tx(tx, &sid_str, scope) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        let skey = session_stream_key(&ext_id);
+        match acquire_read_pin(tx, cfg, &skey, scope, clock.now_ms()) {
+            Ok(pin) => Ok(Ok(pin)),
+            Err(CoreError::NotFound(_)) => Ok(Err(ReadError::not_found())),
+            Err(_) => Ok(Err(ReadError::new(503, "read_unavailable"))),
+        }
+    })
+    .map_err(ReadError::from_err)?
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2738,7 +2764,7 @@ pub async fn handle_session_entries<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
     query: EntriesQuery,
@@ -2753,21 +2779,48 @@ pub async fn handle_session_entries<M: Meta, O: Objects>(
         return Ok(json!({ "items": [] }));
     }
     let from_u32 = u32::try_from(from.max(0)).unwrap_or(u32::MAX);
-    let to_u32 = u32::try_from(to).unwrap_or(u32::MAX);
     let limit = if query.limit == 0 {
         200
     } else {
         query.limit.clamp(1, 1000)
     };
+    let page_to_u32 = u32::try_from(to)
+        .unwrap_or(u32::MAX)
+        .min(from_u32.saturating_add(u32::try_from(limit).unwrap_or(1000).saturating_sub(1)));
 
-    let (pin, raw_lines) =
-        load_session_pinned_lines(cfg, meta, objs, codec, clock, sems, session_id, scope).await?;
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
+    let _permit = acquire_read_permit(
+        caps,
+        if scope == ReadScope::Owner {
+            MemOpClass::EdgePagedRead
+        } else {
+            MemOpClass::EdgePublicTwoPassRead
+        },
+    )?;
 
-    let filtered: Vec<&pika_core::pjl::PjlLine> = raw_lines
-        .iter()
-        .filter(|l| l.seq >= from_u32 && l.seq <= to_u32)
-        .take(limit)
-        .collect();
+    let mut filtered: Vec<pika_core::pjl::PjlLine> = Vec::with_capacity(limit.min(256));
+    stream_pinned_lines(
+        &pin,
+        meta,
+        objs,
+        codec,
+        clock,
+        Some((from_u32, page_to_u32)),
+        None,
+        None,
+        |seq, offset, bytes| {
+            if filtered.len() < limit && seq >= from_u32 && seq <= page_to_u32 {
+                filtered.push(pika_core::pjl::PjlLine {
+                    seq,
+                    offset,
+                    bytes: bytes.to_vec(),
+                });
+            }
+            Ok(())
+        },
+    )
+    .await
+    .map_err(map_mem_pool_err)?;
 
     if filtered.is_empty() {
         return Ok(json!({ "items": [] }));
@@ -2869,22 +2922,45 @@ pub async fn handle_session_raw<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
     seq: i64,
     omit_memory_flag: bool,
 ) -> Result<String, ReadError> {
-    if seq < 0 {
+    let Ok(seq_u32) = u32::try_from(seq) else {
         return Err(ReadError::not_found());
-    }
-    let (pin, raw_lines) =
-        load_session_pinned_lines(cfg, meta, objs, codec, clock, sems, session_id, scope).await?;
-    let line = raw_lines
-        .into_iter()
-        .find(|l| i64::from(l.seq) == seq)
-        .ok_or_else(ReadError::not_found)?;
-    let raw_str = String::from_utf8(line.bytes)
+    };
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
+    let _permit = acquire_read_permit(
+        caps,
+        if scope == ReadScope::Owner {
+            MemOpClass::EdgePagedRead
+        } else {
+            MemOpClass::EdgePublicTwoPassRead
+        },
+    )?;
+    let mut found: Option<Vec<u8>> = None;
+    stream_pinned_lines(
+        &pin,
+        meta,
+        objs,
+        codec,
+        clock,
+        Some((seq_u32, seq_u32)),
+        None,
+        None,
+        |line_seq, _off, bytes| {
+            if line_seq == seq_u32 && found.is_none() {
+                found = Some(bytes.to_vec());
+            }
+            Ok(())
+        },
+    )
+    .await
+    .map_err(map_mem_pool_err)?;
+    let line_bytes = found.ok_or_else(ReadError::not_found)?;
+    let raw_str = String::from_utf8(line_bytes)
         .map_err(|e| ReadError::from_err(anyhow::anyhow!("invalid utf8 entry line: {e}")))?;
 
     if scope == ReadScope::Owner {
@@ -2974,7 +3050,7 @@ pub async fn handle_session_updates<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
     since_seq: i64,
@@ -2990,7 +3066,7 @@ pub async fn handle_session_updates<M: Meta, O: Objects>(
         });
     }
 
-    let asm = assemble_session_data(cfg, meta, objs, codec, clock, sems, session_id, scope, false).await?;
+    let asm = assemble_session_data(cfg, meta, objs, codec, clock, caps, session_id, scope, false).await?;
     let mut turns = build_turns_from_assembly(&asm, cfg, scope);
     turns.retain(|t| {
         t.end_seq > since_seq
@@ -3022,7 +3098,7 @@ pub async fn handle_session_turns<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
     query: TurnsQuery,
@@ -3038,7 +3114,7 @@ pub async fn handle_session_turns<M: Meta, O: Objects>(
         None
     };
 
-    let asm = assemble_session_data(cfg, meta, objs, codec, clock, sems, session_id, scope, false).await?;
+    let asm = assemble_session_data(cfg, meta, objs, codec, clock, caps, session_id, scope, false).await?;
     let turns = build_turns_from_assembly(&asm, cfg, scope);
     let filtered: Vec<Turn> = turns
         .into_iter()
@@ -3055,39 +3131,61 @@ pub async fn handle_session_image<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
     seq_target: Option<i64>,
     block_index: usize,
 ) -> Result<(String, Vec<u8>), ReadError> {
-    if let Some(t) = seq_target
-        && t < 0
-    {
-        return Err(ReadError::not_found());
-    }
-    let (pin, raw_lines) =
-        load_session_pinned_lines(cfg, meta, objs, codec, clock, sems, session_id, scope).await?;
+    let seq_bounds = match seq_target {
+        Some(t) if t < 0 => return Err(ReadError::not_found()),
+        Some(t) => {
+            let Ok(u) = u32::try_from(t) else {
+                return Err(ReadError::not_found());
+            };
+            Some((u, u))
+        }
+        None => None,
+    };
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
+    let _permit = acquire_read_permit(caps, MemOpClass::EdgePagedRead)?;
     let mut found_idx = 0usize;
-    for pl in raw_lines {
-        if let Some(target) = seq_target
-            && i64::from(pl.seq) != target
-        {
-            continue;
-        }
-        let s = String::from_utf8_lossy(&pl.bytes);
-        let Ok(mut val) = serde_json::from_str::<Value>(&s).or_else(|_| parse_json_lenient(&s))
-        else {
-            continue;
-        };
-        if scope != ReadScope::Owner {
-            omit_memory(&mut val, &pin.memory_calls);
-        }
-        if let Some((mime, bytes)) = extract_image_from_value(&val, block_index, &mut found_idx) {
-            return Ok((validate_image_mime(Some(&mime)).to_owned(), bytes));
-        }
-    }
-    Err(ReadError::not_found())
+    let mut result: Option<(String, Vec<u8>)> = None;
+    stream_pinned_lines(
+        &pin,
+        meta,
+        objs,
+        codec,
+        clock,
+        seq_bounds,
+        None,
+        None,
+        |line_seq, _off, bytes| {
+            if result.is_some() {
+                return Ok(());
+            }
+            if let Some(target) = seq_target
+                && i64::from(line_seq) != target
+            {
+                return Ok(());
+            }
+            let s = String::from_utf8_lossy(bytes);
+            let Ok(mut val) = serde_json::from_str::<Value>(&s).or_else(|_| parse_json_lenient(&s))
+            else {
+                return Ok(());
+            };
+            if scope != ReadScope::Owner {
+                omit_memory(&mut val, &pin.memory_calls);
+            }
+            if let Some((mime, data)) = extract_image_from_value(&val, block_index, &mut found_idx) {
+                result = Some((validate_image_mime(Some(&mime)).to_owned(), data));
+            }
+            Ok(())
+        },
+    )
+    .await
+    .map_err(map_mem_pool_err)?;
+    result.ok_or_else(ReadError::not_found)
 }
 
 fn extract_image_from_value(
@@ -3494,7 +3592,7 @@ async fn assemble_session_data_from_pin<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     pin: ReadPin,
     priced_chunks: &[(i64, Vec<u8>)],
     need_raw_sealed: bool,
@@ -3622,21 +3720,6 @@ async fn assemble_session_data_from_pin<M: Meta, O: Objects>(
 
     let need_full_scan =
         need_raw_sealed || !sealed_timing_seqs.is_empty() || !spilled_seqs.is_empty();
-    let all_lines = if pin.snapshot_end_off > 0
-        && (need_full_scan || pin.snapshot_end_off > pin.sealed_len)
-    {
-        let _permit = sems.reads.acquire().await;
-        let start_off = if need_full_scan { 0 } else { pin.sealed_len };
-        read_pinned_lines(&pin, meta, objs, codec, clock, start_off, pin.snapshot_end_off)
-            .await
-            .map_err(|e| match e {
-                CoreError::NotFound(_) => ReadError::not_found(),
-                _ => ReadError::new(503, "read_unavailable"),
-            })?
-    } else {
-        Vec::new()
-    };
-
     let mut raw_by_seq: HashMap<u32, String> = HashMap::new();
     let mut cur_turn: Option<PdxTurn> = turns_map
         .keys()
@@ -3662,31 +3745,51 @@ async fn assemble_session_data_from_pin<M: Meta, O: Objects>(
         .map(|cp| cp.run_progress.clone())
         .unwrap_or_default();
 
-    for l in &all_lines {
-        let s = String::from_utf8_lossy(&l.bytes).into_owned();
-        if need_raw_sealed || l.offset >= pin.sealed_len || spilled_seqs.contains(&l.seq) {
-            raw_by_seq.insert(l.seq, s.clone());
-        }
-        if l.offset < pin.sealed_len {
-            if sealed_timing_seqs.contains(&l.seq) {
-                let ex = extract_line(PdxStreamKind::Session, l.seq, l.offset, &s, cfg);
-                if let LineFactPayload::Session(SessionLineFact::Timing {
-                    target_entry_id,
-                    timing_json,
-                    ..
-                }) = ex.facts.payload
-                    && let Some(&idx) = timing_by_entry.get(&target_entry_id)
-                    && idx != usize::MAX
-                    && let Some(mc) = model_calls.get_mut(idx)
-                    && mc.seq < l.seq
-                    && mc.timing.is_none()
+    if pin.snapshot_end_off > 0 && (need_full_scan || pin.snapshot_end_off > pin.sealed_len) {
+        let _permit = acquire_read_permit(
+            caps,
+            if pin.scope == ReadScope::Owner {
+                MemOpClass::EdgePagedRead
+            } else {
+                MemOpClass::EdgePublicTwoPassRead
+            },
+        )?;
+        let start_off = if need_full_scan { 0 } else { pin.sealed_len };
+        stream_pinned_lines(
+            &pin,
+            meta,
+            objs,
+            codec,
+            clock,
+            None,
+            Some((start_off, pin.snapshot_end_off)),
+            None,
+            |line_seq, line_offset, line_bytes| {
+                let s = String::from_utf8_lossy(line_bytes).into_owned();
+                if need_raw_sealed || line_offset >= pin.sealed_len || spilled_seqs.contains(&line_seq)
                 {
-                    mc.timing = Some(timing_json);
+                    raw_by_seq.insert(line_seq, s.clone());
                 }
-            }
-            continue;
-        }
-        let mut ex = extract_line(PdxStreamKind::Session, l.seq, l.offset, &s, cfg);
+                if line_offset < pin.sealed_len {
+                    if sealed_timing_seqs.contains(&line_seq) {
+                        let ex = extract_line(PdxStreamKind::Session, line_seq, line_offset, &s, cfg);
+                        if let LineFactPayload::Session(SessionLineFact::Timing {
+                            target_entry_id,
+                            timing_json,
+                            ..
+                        }) = ex.facts.payload
+                            && let Some(&idx) = timing_by_entry.get(&target_entry_id)
+                            && idx != usize::MAX
+                            && let Some(mc) = model_calls.get_mut(idx)
+                            && mc.seq < line_seq
+                            && mc.timing.is_none()
+                        {
+                            mc.timing = Some(timing_json);
+                        }
+                    }
+                    return Ok(());
+                }
+                let mut ex = extract_line(PdxStreamKind::Session, line_seq, line_offset, &s, cfg);
         rehydrate_line_facts_for_pdx(PdxStreamKind::Session, &s, &mut ex.facts, cfg);
         let f = ex.facts;
         if let LineFactPayload::Session(ref sf) = f.payload {
@@ -4051,6 +4154,11 @@ async fn assemble_session_data_from_pin<M: Meta, O: Objects>(
             tool_call_ids: f.tool_call_ids,
             turn: cur_turn.as_ref().map(|t| t.idx),
         });
+        Ok(())
+        },
+        )
+        .await
+        .map_err(map_mem_pool_err)?;
     }
     if let Some(last) = cur_turn {
         turns_map.insert(last.idx, last);
@@ -4083,7 +4191,7 @@ async fn assemble_session_data<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
     need_raw_sealed: bool,
@@ -4120,7 +4228,7 @@ async fn assemble_session_data<M: Meta, O: Objects>(
         objs,
         codec,
         clock,
-        sems,
+        caps,
         pin,
         &priced_chunks,
         need_raw_sealed,
@@ -4135,7 +4243,7 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
     if_none_match: Option<&str>,
@@ -4285,7 +4393,7 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
         objs,
         codec,
         clock,
-        sems,
+        caps,
         pin,
         &priced_chunks,
         redact,
@@ -4796,6 +4904,74 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
     })
 }
 
+/// Streams a session JSONL export frame-by-frame (`O(1 frame)` RAM) directly into `out`.
+/// For `ReadScope::Public` / `ReadScope::Agent`, runs `stream_two_pass_redacted_session` with the
+/// fail-closed `2 MiB` `Scope::discover` cap (`503` if exceeded).
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_session_export<M: Meta, O: Objects, W: std::io::Write>(
+    cfg: &EngineConfig,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    caps: &IsolateCaps,
+    session_id: &str,
+    scope: ReadScope,
+    out: &mut W,
+) -> Result<(), ReadError> {
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
+    let _permit = acquire_read_permit(
+        caps,
+        if scope == ReadScope::Owner {
+            MemOpClass::EdgePagedRead
+        } else {
+            MemOpClass::EdgePublicTwoPassRead
+        },
+    )?;
+
+    if scope == ReadScope::Owner {
+        stream_pinned_lines(
+            &pin,
+            meta,
+            objs,
+            codec,
+            clock,
+            None,
+            Some((0, pin.snapshot_end_off)),
+            None,
+            |_seq, _off, bytes| {
+                out.write_all(bytes)
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                out.write_all(b"\n")
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                Ok(())
+            },
+        )
+        .await
+        .map_err(map_mem_pool_err)?;
+        return Ok(());
+    }
+
+    stream_two_pass_redacted_session(
+        &pin,
+        meta,
+        objs,
+        codec,
+        clock,
+        None,
+        None,
+        out,
+        |_seq, writer| {
+            writer
+                .write_all(b"\n")
+                .map_err(|e| CoreError::Internal(e.into()))
+        },
+    )
+    .await
+    .map_err(map_mem_pool_err)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_session_export<M: Meta, O: Objects>(
     cfg: &EngineConfig,
@@ -4803,34 +4979,12 @@ pub async fn handle_session_export<M: Meta, O: Objects>(
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     session_id: &str,
     scope: ReadScope,
 ) -> Result<Vec<u8>, ReadError> {
-    let (pin, raw_lines) =
-        load_session_pinned_lines(cfg, meta, objs, codec, clock, sems, session_id, scope).await?;
-    if scope == ReadScope::Owner {
-        let cap: usize = raw_lines.iter().map(|l| l.bytes.len() + 1).sum();
-        let mut out = Vec::with_capacity(cap);
-        for l in raw_lines {
-            out.extend_from_slice(&l.bytes);
-            out.push(b'\n');
-        }
-        return Ok(out);
-    }
-    let batch_input: Vec<(u32, u64, &[u8], Option<&str>)> = raw_lines
-        .iter()
-        .map(|l| (l.seq, l.offset, l.bytes.as_slice(), None))
-        .collect();
-    let scrubbed = redact_entries_batch(&batch_input, scope, &pin.memory_calls, None)
-        .map_err(|e| ReadError::from_err(anyhow::anyhow!("{e}")))?;
     let mut out = Vec::new();
-    for e in scrubbed {
-        if let Ok(line) = serde_json::to_string(&e.raw) {
-            out.extend_from_slice(line.as_bytes());
-            out.push(b'\n');
-        }
-    }
+    stream_session_export(cfg, meta, objs, codec, clock, caps, session_id, scope, &mut out).await?;
     Ok(out)
 }
 
@@ -4854,12 +5008,12 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
     objs: &O,
     codec: &Z,
     clock: &dyn Clock,
-    sems: &EdgeSemaphores,
+    caps: &IsolateCaps,
     uid: &str,
     scope: ReadScope,
     query: SearchQuery,
 ) -> Result<Value, ReadError> {
-    let _permit = sems.searches.acquire().await;
+    let _permit = acquire_read_permit(caps, MemOpClass::EdgeSearch)?;
     let search_scope = match scope {
         ReadScope::Owner => SearchScope::Owner,
         ReadScope::Public => SearchScope::Public,
@@ -4891,6 +5045,16 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
                 });
             }
             return Err(match err {
+                CoreError::MemPoolBusy(msg) => ReadError {
+                    status: 503,
+                    error: "mem_pool_busy",
+                    message: Some(msg),
+                    retry_after_secs: Some(1),
+                    busy_search: false,
+                },
+                CoreError::ScopeLimitExceeded(msg) => {
+                    ReadError::with_message(503, "scope_limit_exceeded", msg)
+                }
                 CoreError::ServiceUnavailable(msg) | CoreError::Conflict(msg) => {
                     ReadError::with_message(503, "service_unavailable", msg)
                 }

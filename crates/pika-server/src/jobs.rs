@@ -150,6 +150,7 @@ impl JobScheduler {
                     let _ = inner.tx.send(JobMessage::RepriceChunk {
                         uid,
                         target_price_gen,
+                        req_id: None,
                     });
                 }
             }
@@ -200,7 +201,7 @@ async fn run_job_loop(
                     &RealZstd,
                     &SystemClock,
                     &UlidIdGen,
-                    &user.sems,
+                    &user.caps,
                     prices.as_ref(),
                     &msg_for_run,
                 )
@@ -302,7 +303,7 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
                         &RealZstd,
                         &SystemClock,
                         &UlidIdGen,
-                        &user.sems,
+                        &user.caps,
                         prices.as_ref(),
                         &uid_c,
                     )

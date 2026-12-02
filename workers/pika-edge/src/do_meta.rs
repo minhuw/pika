@@ -4,7 +4,10 @@ mod wasm_impl {
 
     use anyhow::{Result, anyhow};
     use pika_core::catalog;
-    use pika_core::traits::{Meta, MetaRead, MetaTx, SqlRow, SqlVal, assert_bind_limit};
+    use pika_core::traits::{
+        Meta, MetaRead, MetaTx, SqlRow, SqlRowCounts, SqlVal, assert_bind_limit,
+        record_query_row_counts,
+    };
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::ScopedClosure;
     use wasm_bindgen::prelude::*;
@@ -36,6 +39,10 @@ mod wasm_impl {
                 sql,
                 schema_ready: Cell::new(false),
             }
+        }
+
+        pub fn database_size(&self) -> u64 {
+            self.sql.database_size() as u64
         }
 
         fn ensure_schema(&self) -> Result<()> {
@@ -155,6 +162,12 @@ mod wasm_impl {
             let row = item.map_err(|e| anyhow!("DO SQLite row error: {e}"))?;
             out.push(SqlRow(row.into_iter().map(from_sql_storage_val).collect()));
         }
+        record_query_row_counts(SqlRowCounts {
+            rows_read: cursor.rows_read() as u64,
+            rows_written: cursor.rows_written() as u64,
+            vm_steps: 0,
+            fullscan_steps: 0,
+        });
         Ok(out)
     }
 
@@ -186,7 +199,14 @@ mod wasm_impl {
             for item in cursor.raw() {
                 item.map_err(|e| anyhow!("DO SQLite execute drain error: {e}"))?;
             }
-            Ok(cursor.rows_written())
+            let written = cursor.rows_written();
+            record_query_row_counts(SqlRowCounts {
+                rows_read: cursor.rows_read() as u64,
+                rows_written: written as u64,
+                vm_steps: 0,
+                fullscan_steps: 0,
+            });
+            Ok(written)
         }
 
         fn execute_batch(&mut self, sql: &str) -> Result<()> {

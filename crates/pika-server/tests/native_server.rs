@@ -11,7 +11,8 @@ use pika::ServerRuntime;
 use pika::config::{AuthMode, ServerConfig};
 use pika::http::router;
 use pika::runtime::UlidIdGen;
-use pika_backend::auth::{create_device, set_stored_password};
+use pika_backend::auth::set_stored_password;
+use pika_backend::ws_hub::http_node_create;
 use pika_core::traits::Clock;
 use pika_core::util::base64url_encode;
 use serde_json::{Value, json};
@@ -289,13 +290,16 @@ async fn password_login_cookies_csrf_and_pkce_owner_token_boundary() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // ...and is blocked on admin routes (RFC-002 boundary -> 403).
+    // ...and is unconditionally blocked on join-tickets (RFC-004 boundary -> 403).
     let (st, _, err_body) = send(
         &app,
-        Method::GET,
-        "/app/api/v1/devices",
-        &[("authorization", &bearer)],
-        vec![],
+        Method::POST,
+        "/app/api/v1/nodes/join-tickets",
+        &[
+            ("authorization", &bearer),
+            ("content-type", "application/json"),
+        ],
+        serde_json::to_vec(&json!({ "name": "blocked" })).unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -338,19 +342,19 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
     cfg.max_body = 64 * 1024;
     let rt = ServerRuntime::open(cfg).unwrap();
     let user = rt.users.get_or_open("default").unwrap();
-    let device = create_device(
+    let node = http_node_create(
         user.meta.as_ref(),
         &pika::runtime::SystemClock,
         &UlidIdGen,
         "laptop",
-        true,
+        None,
     )
     .unwrap();
-    assert!(device.token.starts_with("pika_"));
-    assert_eq!(device.token.len(), 5 + 64);
+    let node_token = node["token"].as_str().unwrap().to_owned();
+    assert!(node_token.starts_with("pkn_"), "{node_token}");
 
     let app = router(rt.app_state());
-    let dev_auth = format!("Bearer {}", device.token);
+    let dev_auth = format!("Bearer {node_token}");
 
     // Oversized body rejected cleanly with 413.
     let (st, _, _) = send(
