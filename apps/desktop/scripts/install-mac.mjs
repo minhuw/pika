@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -460,11 +460,17 @@ export function atomicSwapAppBundle(
 /**
  * Restarts the `com.pika.node` macOS LaunchAgent if installed and loaded so the local
  * daemon picks up the newly installed `Contents/Resources/pika-node` immediately.
+ * When `destPath` is provided and the plist still references a bundled `cli.ts` inside
+ * a different `.app` bundle (e.g. `apps/desktop/dist/...`), rewrites it to `destPath`
+ * and reloads launchd cleanly.
  */
 export function restartLocalNodeLaunchAgent({
 	homeDir = homedir(),
 	uid = typeof process.getuid === "function" ? process.getuid() : undefined,
+	destPath = null,
 	exists = existsSync,
+	readFile = readFileSync,
+	writeFile = writeFileSync,
 	execFn = defaultExec,
 	log = console.log,
 } = {}) {
@@ -474,6 +480,44 @@ export function restartLocalNodeLaunchAgent({
 	}
 
 	const serviceTarget = `gui/${uid}/${LAUNCHD_LABEL}`;
+	let plistRewritten = false;
+	if (destPath) {
+		const expectedCli = join(destPath, "Contents", "Resources", "pika-node", "packages", "pika-node", "src", "cli.ts");
+		if (exists(expectedCli)) {
+			try {
+				const rawPlist = readFile(plistPath, "utf8");
+				const bundledCliRe = /<string>[^<]*?\.app\/Contents\/Resources\/pika-node\/packages\/pika-node\/src\/cli\.ts<\/string>/;
+				const match = bundledCliRe.exec(rawPlist);
+				const desiredTag = `<string>${expectedCli}</string>`;
+				if (match && match[0] !== desiredTag) {
+					writeFile(plistPath, rawPlist.replace(bundledCliRe, desiredTag), "utf8");
+					plistRewritten = true;
+					log(`[install-mac] Updated ${LAUNCHD_LABEL} plist to ${expectedCli}.`);
+				}
+			} catch {
+				// Best-effort plist reconciliation.
+			}
+		}
+	}
+
+	if (plistRewritten) {
+		try {
+			execFn("launchctl", ["bootout", serviceTarget]);
+		} catch {
+			// Service may not be loaded yet.
+		}
+		try {
+			execFn("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
+			execFn("launchctl", ["kickstart", "-k", serviceTarget]);
+			log(`[install-mac] Reloaded ${LAUNCHD_LABEL} LaunchAgent (${serviceTarget}).`);
+			return { restarted: true, serviceTarget, reloaded: true };
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			log(`[install-mac] Warning: could not reload ${LAUNCHD_LABEL} (${message}); ${APP_BUNDLE_NAME} will reconcile it on launch.`);
+			return { restarted: false, reason: "reload-failed", error: message };
+		}
+	}
+
 	try {
 		execFn("launchctl", ["print", serviceTarget]);
 	} catch {
@@ -571,7 +615,10 @@ export async function installMacApp(options = {}) {
 		? restartLocalNodeLaunchAgent({
 				homeDir,
 				uid: options.uid,
+				destPath,
 				exists,
+				readFile,
+				writeFile: options.writeFile,
 				execFn,
 				log,
 			})

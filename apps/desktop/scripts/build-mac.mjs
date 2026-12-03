@@ -8,6 +8,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	readFileSync,
 	renameSync,
 	rmSync,
 	writeFileSync,
@@ -881,6 +882,61 @@ export function pruneStagedPikaNode(stageDir, arch = process.arch) {
 }
 
 /**
+ * Writes a symlink-free `.mjs` re-export shim under `node_modules/@pika/<pkg>` mirroring every
+ * subpath declared in the staged workspace package's real `package.json` `exports` map so Node's
+ * built-in TypeScript stripping resolves `.ts` sources placed under `packages/<dir>/`.
+ */
+export function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, relativePackagesDir }) {
+	const rawPkg = JSON.parse(readFileSync(join(stagedPkgDir, "package.json"), "utf8"));
+	const rawExports =
+		typeof rawPkg.exports === "string"
+			? { ".": rawPkg.exports }
+			: rawPkg.exports && typeof rawPkg.exports === "object"
+				? rawPkg.exports
+				: { ".": "./src/index.ts" };
+	const shimExports = {};
+	mkdirSync(shimDir, { recursive: true });
+
+	for (const [subpath, targetSpec] of Object.entries(rawExports)) {
+		const target =
+			typeof targetSpec === "string"
+				? targetSpec
+				: targetSpec && typeof targetSpec === "object"
+					? (targetSpec.import ?? targetSpec.default)
+					: null;
+		if (typeof target !== "string" || target.length === 0) continue;
+
+		const cleanSubpath = subpath === "." ? "index" : subpath.replace(/^\.\//, "");
+		const shimRelPath = `./${cleanSubpath}.mjs`;
+		const shimAbsPath = join(shimDir, `${cleanSubpath}.mjs`);
+		const depth = cleanSubpath.split("/").length - 1;
+		const up = "../".repeat(3 + depth);
+		const normalizedTarget = target.replace(/^\.\//, "");
+
+		mkdirSync(dirname(shimAbsPath), { recursive: true });
+		writeFileSync(shimAbsPath, `export * from "${up}packages/${relativePackagesDir}/${normalizedTarget}";\n`, "utf8");
+		shimExports[subpath] = shimRelPath;
+	}
+
+	writeFileSync(
+		join(shimDir, "package.json"),
+		`${JSON.stringify(
+			{
+				name: pkgName,
+				version: typeof rawPkg.version === "string" ? rawPkg.version : "0.1.0",
+				private: true,
+				type: "module",
+				exports: shimExports,
+			},
+			null,
+			2,
+		)}\n`,
+		"utf8",
+	);
+	return shimExports;
+}
+
+/**
  * Stages a self-contained, symlink-free `pika-node` runtime under `apps/desktop/build/pika-node/`
  * for `electron-builder.mac.yml` `extraResources` (`Contents/Resources/pika-node`).
  *
@@ -967,54 +1023,44 @@ export function stagePikaNodeRuntime({
 			chmodSync(launcherBin, 0o755);
 		}
 
-		// Write thin `.mjs` re-export shims under `node_modules/@pika/*` (zero symlinks!).
-		const protocolShimDir = join(targetNodeModules, "@pika", "protocol");
-		mkdirSync(protocolShimDir, { recursive: true });
-		writeFileSync(
-			join(protocolShimDir, "package.json"),
-			`${JSON.stringify(
-				{
-					name: "@pika/protocol",
-					version: "0.1.0",
-					private: true,
-					type: "module",
-					exports: {
-						".": "./index.mjs",
-						"./protocol": "./protocol.mjs",
-						"./crypto": "./crypto.mjs",
-					},
-				},
-				null,
-				2,
-			)}\n`,
-			"utf8",
-		);
-		writeFileSync(join(protocolShimDir, "index.mjs"), 'export * from "../../../packages/protocol/src/index.ts";\n', "utf8");
-		writeFileSync(join(protocolShimDir, "protocol.mjs"), 'export * from "../../../packages/protocol/src/protocol.ts";\n', "utf8");
-		writeFileSync(join(protocolShimDir, "crypto.mjs"), 'export * from "../../../packages/protocol/src/crypto.ts";\n', "utf8");
-
-		const agentModulesShimDir = join(targetNodeModules, "@pika", "agent-modules");
-		mkdirSync(agentModulesShimDir, { recursive: true });
-		writeFileSync(
-			join(agentModulesShimDir, "package.json"),
-			`${JSON.stringify(
-				{
-					name: "@pika/agent-modules",
-					version: "0.1.0",
-					private: true,
-					type: "module",
-					exports: {
-						"./manifest": "./manifest.mjs",
-					},
-				},
-				null,
-				2,
-			)}\n`,
-			"utf8",
-		);
-		writeFileSync(join(agentModulesShimDir, "manifest.mjs"), 'export * from "../../../packages/agent-modules/manifest.ts";\n', "utf8");
+		// Write thin `.mjs` re-export shims under `node_modules/@pika/*` dynamically from each
+		// workspace package's real `package.json` `exports` map (zero symlinks, never misses new subpaths!).
+		writeWorkspacePackageShim({
+			pkgName: "@pika/protocol",
+			stagedPkgDir: stagedProtocolDir,
+			shimDir: join(targetNodeModules, "@pika", "protocol"),
+			relativePackagesDir: "protocol",
+		});
+		writeWorkspacePackageShim({
+			pkgName: "@pika/agent-modules",
+			stagedPkgDir: stagedAgentModulesDir,
+			shimDir: join(targetNodeModules, "@pika", "agent-modules"),
+			relativePackagesDir: "agent-modules",
+		});
 
 		pruneStagedPikaNode(stageDir, arch);
+
+		// Fast import smoke test so missing subpath exports or broken shims fail at build time.
+		if (!isTruthyFlag(env.PIKA_SKIP_STAGE_SMOKE)) {
+			const stagedCli = join(stagedNodePkgDir, "src", "cli.ts");
+			const stagedAgentHost = join(stagedNodePkgDir, "src", "agent-host.ts");
+			// Pass target via env so `process.argv[1]` stays empty and `agent-host.ts`'s
+			// `isRunningAsEntrypoint()` guard does not start a worker loop during smoke import.
+			execFileSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.env.PIKA_SMOKE_MODULE).href);',
+				],
+				{
+					cwd: stageDir,
+					env: { ...env, PIKA_SMOKE_MODULE: stagedAgentHost },
+					stdio: ["ignore", "pipe", "pipe"],
+				},
+			);
+			execFileSync(process.execPath, [stagedCli, "--version"], { cwd: stageDir, env, stdio: ["ignore", "pipe", "pipe"] });
+		}
 
 		return {
 			staged: true,

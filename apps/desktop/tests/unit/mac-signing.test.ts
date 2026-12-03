@@ -109,6 +109,12 @@ interface BuildMacModule {
 		cleanup: () => void;
 	};
 	pruneStagedPikaNode: (stageDir: string, arch?: string) => void;
+	writeWorkspacePackageShim: (options: {
+		pkgName: string;
+		stagedPkgDir: string;
+		shimDir: string;
+		relativePackagesDir: string;
+	}) => Record<string, string>;
 	main: (
 		argv?: string[],
 		env?: Record<string, string | undefined>,
@@ -176,10 +182,13 @@ interface InstallMacModule {
 	restartLocalNodeLaunchAgent: (options?: {
 		homeDir?: string;
 		uid?: number;
+		destPath?: string | null;
 		exists?: (path: string) => boolean;
+		readFile?: (path: string, encoding: BufferEncoding) => string;
+		writeFile?: (path: string, data: string, encoding: BufferEncoding) => void;
 		execFn?: (file: string, args: string[]) => string;
 		log?: (msg: string) => void;
-	}) => { restarted: boolean; reason?: string; serviceTarget?: string };
+	}) => { restarted: boolean; reason?: string; serviceTarget?: string; reloaded?: boolean };
 	installMacApp: (options?: Record<string, unknown>) => Promise<{
 		sourcePath: string;
 		destPath: string;
@@ -1294,6 +1303,78 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 			expect(existsSync(join(nm, "foo.js.map"))).toBe(false);
 		});
 	});
+
+	it("dynamically mirrors every workspace package export into symlink-free .mjs shims", () => {
+		const repoRoot = resolve(desktopRoot, "../..");
+		withTempDir("pika-mac-shims-", (dir) => {
+			// Mirror real workspace `@pika/agent-modules` exports (including `./runtime-registry`).
+			const agentShimDir = join(dir, "node_modules", "@pika", "agent-modules");
+			const agentExports = buildMac.writeWorkspacePackageShim({
+				pkgName: "@pika/agent-modules",
+				stagedPkgDir: resolve(repoRoot, "packages", "agent-modules"),
+				shimDir: agentShimDir,
+				relativePackagesDir: "agent-modules",
+			});
+			expect(agentExports).toMatchObject({
+				"./manifest": "./manifest.mjs",
+				"./runtime-registry": "./runtime-registry.mjs",
+			});
+			expect(readFileSync(join(agentShimDir, "manifest.mjs"), "utf8")).toBe(
+				'export * from "../../../packages/agent-modules/manifest.ts";\n',
+			);
+			expect(readFileSync(join(agentShimDir, "runtime-registry.mjs"), "utf8")).toBe(
+				'export * from "../../../packages/agent-modules/runtime-registry.ts";\n',
+			);
+			const agentPkg = JSON.parse(readFileSync(join(agentShimDir, "package.json"), "utf8")) as {
+				name: string;
+				type: string;
+				exports: Record<string, string>;
+			};
+			expect(agentPkg.name).toBe("@pika/agent-modules");
+			expect(agentPkg.type).toBe("module");
+			expect(agentPkg.exports["./runtime-registry"]).toBe("./runtime-registry.mjs");
+
+			// Mirror real workspace `@pika/protocol` exports (`.`, `./protocol`, `./crypto`).
+			const protocolShimDir = join(dir, "node_modules", "@pika", "protocol");
+			const protocolExports = buildMac.writeWorkspacePackageShim({
+				pkgName: "@pika/protocol",
+				stagedPkgDir: resolve(repoRoot, "packages", "protocol"),
+				shimDir: protocolShimDir,
+				relativePackagesDir: "protocol",
+			});
+			expect(protocolExports).toEqual({
+				".": "./index.mjs",
+				"./protocol": "./protocol.mjs",
+				"./crypto": "./crypto.mjs",
+			});
+			expect(readFileSync(join(protocolShimDir, "index.mjs"), "utf8")).toBe('export * from "../../../packages/protocol/src/index.ts";\n');
+
+			// Verify nested subpaths and conditional object exports compute the exact relative depth.
+			const customPkgDir = join(dir, "packages", "custom");
+			mkdirSync(customPkgDir, { recursive: true });
+			writeFileSync(
+				join(customPkgDir, "package.json"),
+				JSON.stringify({
+					name: "@pika/custom",
+					version: "1.2.3",
+					exports: {
+						"./nested/helper": { import: "./src/nested/helper.ts" },
+					},
+				}),
+			);
+			const customShimDir = join(dir, "node_modules", "@pika", "custom");
+			const customExports = buildMac.writeWorkspacePackageShim({
+				pkgName: "@pika/custom",
+				stagedPkgDir: customPkgDir,
+				shimDir: customShimDir,
+				relativePackagesDir: "custom",
+			});
+			expect(customExports).toEqual({ "./nested/helper": "./nested/helper.mjs" });
+			expect(readFileSync(join(customShimDir, "nested", "helper.mjs"), "utf8")).toBe(
+				'export * from "../../../../packages/custom/src/nested/helper.ts";\n',
+			);
+		});
+	});
 });
 
 describe("macOS local installer (scripts/install-mac.mjs)", () => {
@@ -1473,6 +1554,74 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			["launchctl", ["print", "gui/501/com.pika.node"]],
 			["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]],
 		]);
+	});
+
+	it("rewrites stale bundled .app cli.ts paths in com.pika.node.plist and reloads launchd", () => {
+		withTempDir("pika-install-plist-reconcile-", (dir) => {
+			const homeDir = join(dir, "home");
+			const destPath = join(dir, "Applications", "pika.app");
+			const plistPath = join(homeDir, "Library", "LaunchAgents", "com.pika.node.plist");
+			const expectedCli = join(destPath, "Contents", "Resources", "pika-node", "packages", "pika-node", "src", "cli.ts");
+			const staleCli =
+				"/Users/dev/Code/pika/apps/desktop/dist/mac-arm64/pika.app/Contents/Resources/pika-node/packages/pika-node/src/cli.ts";
+
+			mkdirSync(dirname(plistPath), { recursive: true });
+			mkdirSync(dirname(expectedCli), { recursive: true });
+			writeFileSync(expectedCli, "// cli\n");
+			writeFileSync(
+				plistPath,
+				[
+					'<?xml version="1.0" encoding="UTF-8"?>',
+					'<plist version="1.0"><dict>',
+					"  <key>ProgramArguments</key><array>",
+					"    <string>/opt/homebrew/bin/node</string>",
+					`    <string>${staleCli}</string>`,
+					"    <string>run</string>",
+					"  </array>",
+					"</dict></plist>",
+				].join("\n"),
+			);
+
+			const calls: Array<[string, string[]]> = [];
+			const res = installMac.restartLocalNodeLaunchAgent({
+				homeDir,
+				uid: 501,
+				destPath,
+				execFn: (file, args) => {
+					calls.push([file, args]);
+					return "";
+				},
+				log: () => {},
+			});
+
+			expect(res).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node", reloaded: true });
+			const updatedPlist = readFileSync(plistPath, "utf8");
+			expect(updatedPlist).toContain(`<string>${expectedCli}</string>`);
+			expect(updatedPlist).not.toContain(staleCli);
+			expect(calls).toEqual([
+				["launchctl", ["bootout", "gui/501/com.pika.node"]],
+				["launchctl", ["bootstrap", "gui/501", plistPath]],
+				["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]],
+			]);
+
+			// Second run sees the plist already points at destPath and simply kickstarts without bootout/bootstrap.
+			calls.length = 0;
+			const second = installMac.restartLocalNodeLaunchAgent({
+				homeDir,
+				uid: 501,
+				destPath,
+				execFn: (file, args) => {
+					calls.push([file, args]);
+					return "";
+				},
+				log: () => {},
+			});
+			expect(second).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node" });
+			expect(calls).toEqual([
+				["launchctl", ["print", "gui/501/com.pika.node"]],
+				["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]],
+			]);
+		});
 	});
 
 	it("orchestrates pre-verify, quit, swap, post-verify, LaunchAgent kickstart, and relaunch", async () => {
