@@ -4,12 +4,7 @@ import { useSignOut } from "../components/Layout";
 import { ModelMark } from "../components/ModelName";
 import { BUTTON, Callout, cx } from "../components/ui";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../components/ui-shadcn/dialog";
-import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuItem,
-	DropdownMenuTrigger,
-} from "../components/ui-shadcn/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui-shadcn/dropdown-menu";
 import { PortalContainer } from "../components/ui-shadcn/portal";
 import { useApi, type PikaApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
@@ -25,7 +20,16 @@ import { NodeRequestError } from "../nodes/channel";
 import { agentLabel, homePath, liveBridge, NodesClient, paneLabel, paneSession, type NodesSnapshot, type NodeView } from "../nodes/client";
 import { CloneCheckoutDialog } from "../nodes/CloneCheckoutDialog";
 import type { CodeEditorSelection } from "../nodes/CodeEditor";
-import { displayFingerprint, sanitize, type AgentImage, type AgentInfo, type AgentModelProviderCatalog, type Checkout, type NodeEvent, type TerminalInfo } from "../nodes/contract";
+import {
+	displayFingerprint,
+	sanitize,
+	type AgentImage,
+	type AgentInfo,
+	type AgentModelProviderCatalog,
+	type Checkout,
+	type NodeEvent,
+	type TerminalInfo,
+} from "../nodes/contract";
 import { ModelsPanel } from "../nodes/ModelsPanel";
 import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
@@ -33,7 +37,17 @@ import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChange
 import { baseName } from "../nodes/files";
 import { currentKeymap, focusOf, resolveKey, type PageCommands } from "../nodes/keys";
 import { LAYOUT_BOUNDS, LAYOUT_KEY, loadLayout, saveLayout, type NodesLayout } from "../nodes/layout";
-import { ClosedPanes, closePane, keepsPaneOnExit, paneEvent, replacePane, rerunPane, shellPane, splitPane, type PaneHost } from "../nodes/panes/actions";
+import {
+	ClosedPanes,
+	closePane,
+	keepsPaneOnExit,
+	paneEvent,
+	replacePane,
+	rerunPane,
+	shellPane,
+	splitPane,
+	type PaneHost,
+} from "../nodes/panes/actions";
 import { BrowserTab, type BrowserController, type BrowserInspectPinPayload, type BrowserLiveState } from "../nodes/panes/BrowserTab";
 import { DesktopTab, type DesktopController, type DesktopLiveState, type DesktopSnapshotCapturePayload } from "../nodes/panes/DesktopTab";
 import { focusNext, focusPrevious } from "../nodes/panes/pane-tree";
@@ -43,17 +57,42 @@ import { ActivityRail } from "../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, SidebarGlyph, WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import type { ModeActivityMap } from "../nodes/chrome/ModeArcSwitcher";
 import { menuBelow, useMenu, type MenuEntry } from "../nodes/chrome/Menu";
-import { getPikaArchiveSectionLabel, PikaArchiveCanvas, PikaArchiveSidebar, type PikaArchiveSection } from "../nodes/chrome/PikaArchiveView";
+import {
+	getPikaArchiveSectionLabel,
+	PikaArchiveCanvas,
+	PikaArchiveSidebar,
+	type PikaArchiveSection,
+} from "../nodes/chrome/PikaArchiveView";
 import { WORKSPACE_ROOT } from "../nodes/chrome/tokens";
-import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, KeysHelp, NewWorktreeDialog, preloadOverlays, QuickOpen, RemoveWorktreeDialog, UndoToast } from "../nodes/chrome/OnDemand";
+import {
+	AddCheckoutDialog,
+	CheckoutSettingsDialog,
+	ConfirmDialog,
+	KeysHelp,
+	NewWorktreeDialog,
+	preloadOverlays,
+	QuickOpen,
+	RemoveWorktreeDialog,
+	UndoToast,
+} from "../nodes/chrome/OnDemand";
 import type { UndoNotice } from "../nodes/chrome/RailDialogs";
 import { WorkspaceTooltips, tip } from "../nodes/chrome/Tooltips";
 import { AgentRail, InboxBadge, railAgents, useInbox, type RailOps } from "../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../nodes/workspace/AgentSpawnDialog";
 import { AgentOverflowMenu, AgentThreadView } from "../nodes/workspace/AgentThreadView";
-import { BrowserModeSidebar, type BrowserConsoleError, type BrowserPageItem, type BrowserPinnedElement } from "../nodes/workspace/BrowserModeSidebar";
+import {
+	BrowserModeSidebar,
+	type BrowserConsoleError,
+	type BrowserPageItem,
+	type BrowserPinnedElement,
+} from "../nodes/workspace/BrowserModeSidebar";
 import { CompanionAgentPane, DEFAULT_COMPANION_WIDTH, type CompanionSessionOption } from "../nodes/workspace/CompanionAgentPane";
-import { DesktopModeSidebar, type DesktopSidebarDisplay, type DesktopSidebarNode, type DesktopSidebarSnapshot } from "../nodes/workspace/DesktopModeSidebar";
+import {
+	DesktopModeSidebar,
+	type DesktopSidebarDisplay,
+	type DesktopSidebarNode,
+	type DesktopSidebarSnapshot,
+} from "../nodes/workspace/DesktopModeSidebar";
 import { DraftThreadView, type DraftThreadSubmitParams } from "../nodes/workspace/DraftThreadView";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
@@ -99,7 +138,18 @@ import {
 	type WorkspaceTab,
 } from "../nodes/workspace/model";
 import { paneLeaves } from "../nodes/workspace/panes";
-import { placeKey, placeOfTerminal, placePath, placeWords, railNode, splitPlace, worktreeCards, type RailNode, type RailProject, type RailWorktree } from "../nodes/workspace/places";
+import {
+	placeKey,
+	placeOfTerminal,
+	placePath,
+	placeWords,
+	railNode,
+	splitPlace,
+	worktreeCards,
+	type RailNode,
+	type RailProject,
+	type RailWorktree,
+} from "../nodes/workspace/places";
 import { SlotRegistry } from "../nodes/workspace/slots";
 import { OTHER, type NodeWorkspaces } from "../nodes/workspace/store";
 import type { SetupAction } from "../nodes/workspace/SetupFooter";
@@ -197,10 +247,7 @@ function WorkspacePageInner() {
 				}
 				sidebar={
 					showSidebar ? (
-						<aside
-							className="flex w-[228px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
-							aria-label="Pika Archive"
-						>
+						<aside className="flex w-[228px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]" aria-label="Pika Archive">
 							{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" aria-hidden="true" />}
 							<PikaArchiveSidebar
 								section={fallbackPikaSection}
@@ -230,10 +277,7 @@ function WorkspacePageInner() {
 				overlays={help ? <KeysHelp onClose={() => setHelp(false)} /> : undefined}
 			>
 				{fallbackDomain === "pika" ? (
-					<div
-						className="flex min-h-0 flex-1 flex-col"
-						data-workspace-subview={fallbackPikaSection === "active" ? "active" : undefined}
-					>
+					<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview={fallbackPikaSection === "active" ? "active" : undefined}>
 						<PikaArchiveCanvas section={fallbackPikaSection} chatroomsPath="/workspace/chatrooms" />
 					</div>
 				) : fallbackDomain === "chatrooms" ? (
@@ -435,10 +479,18 @@ function useEditors(client: NodesClient | null, snapshot: NodesSnapshot): { edit
  * checkouts appear, and the owner's presentation of each project. A server without the routes (an older one) leaves
  * every checkout a project of its own, unfolded, under its own name.
  */
-function useWorkspaceProjects(api: PikaApi, snapshot: NodesSnapshot): { keys: ProjectKeys; keysVersion: number; presentation: WorkspaceProjects; projects: WorkspaceProjectsSnapshot } {
+function useWorkspaceProjects(
+	api: PikaApi,
+	snapshot: NodesSnapshot,
+): { keys: ProjectKeys; keysVersion: number; presentation: WorkspaceProjects; projects: WorkspaceProjectsSnapshot } {
 	const keys = useMemo(() => new ProjectKeys(async (items) => (await api.workspaceProjectKeys(items)).keys), [api]);
 	const presentation = useMemo(
-		() => new WorkspaceProjects({ list: () => api.workspaceProjects(), patch: (key, body) => api.patchWorkspaceProject(key, body), remove: (key) => api.deleteWorkspaceProject(key) }),
+		() =>
+			new WorkspaceProjects({
+				list: () => api.workspaceProjects(),
+				patch: (key, body) => api.patchWorkspaceProject(key, body),
+				remove: (key) => api.deleteWorkspaceProject(key),
+			}),
 		[api],
 	);
 	useEffect(() => () => keys.dispose(), [keys]);
@@ -474,7 +526,8 @@ function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
 	}, [commands]);
 }
 
-const shown = (element: Element | null | undefined): element is HTMLElement => element instanceof HTMLElement && element.getClientRects().length > 0;
+const shown = (element: Element | null | undefined): element is HTMLElement =>
+	element instanceof HTMLElement && element.getClientRects().length > 0;
 
 /** Focuses the first element `selectors` names that is on screen; false when none is. */
 function focusFirst(...selectors: string[]): boolean {
@@ -561,15 +614,13 @@ function usePaneAlerts(
 	useEffect(() => {
 		const visible = document.visibilityState === "visible";
 		const fired = alerts.current.update(snapshot.nodes, { node: nodeId, terminalId, agentId: activeAgentId, visible });
-		const onScreen = nodeId && activeAgentId
-			? `agent:${nodeId}:${activeAgentId}`
-			: nodeId && terminalId
-				? `${nodeId}\n${terminalId}`
-				: undefined;
+		const onScreen =
+			nodeId && activeAgentId ? `agent:${nodeId}:${activeAgentId}` : nodeId && terminalId ? `${nodeId}\n${terminalId}` : undefined;
 		// Looking at the pane or agent thread answers its notification.
 		if (visible && onScreen) {
 			if (desktop.bridge) {
-				const id = activeAgentId && nodeId ? `agent:${nodeId}:${activeAgentId}` : nodeId && terminalId ? `term:${nodeId}:${terminalId}` : undefined;
+				const id =
+					activeAgentId && nodeId ? `agent:${nodeId}:${activeAgentId}` : nodeId && terminalId ? `term:${nodeId}:${terminalId}` : undefined;
 				if (id) desktop.bridge.closeNotification(id);
 			} else {
 				notifications.current.get(onScreen)?.close();
@@ -694,9 +745,7 @@ const INITIAL_DESKTOP_LIVE_STATE: DesktopLiveState = {
 	error: null,
 };
 
-const DEFAULT_DESKTOP_DISPLAYS: readonly DesktopSidebarDisplay[] = [
-	{ id: "primary", label: "Display 1", active: true },
-];
+const DEFAULT_DESKTOP_DISPLAYS: readonly DesktopSidebarDisplay[] = [{ id: "primary", label: "Display 1", active: true }];
 
 function mimeFromDataUrl(dataUrl: string): string {
 	const match = /^data:([^;,]+);base64,/i.exec(dataUrl);
@@ -758,9 +807,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		if (resumeSessionId) setDomain("workspaces");
 	}, [resumeSessionId]);
 	const placeMenu = useMenu();
-	const onlineRelaySessions = useOnlineSessions(
-		relayOn && (domain === "workspaces" || domain === "pika") ? RELAY_BADGE_POLL_MS : false,
-	);
+	const onlineRelaySessions = useOnlineSessions(relayOn && (domain === "workspaces" || domain === "pika") ? RELAY_BADGE_POLL_MS : false);
 	const onlineSessions = onlineRelaySessions.sessions.data?.items.length ?? 0;
 	const { editorFor, hasDirty } = useEditors(client, snapshot);
 	const hubVersion = useSyncExternalStore(hub.subscribe, hub.getVersion);
@@ -772,7 +819,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const railNodes = useMemo(() => {
 		const out = new Map<string, RailNode>();
 		for (const view of snapshot.nodes) {
-			if (view.checkouts) out.set(view.info.id, railNode(view.info.id, view.checkouts, { keyOf: (item) => keys.keyOf(item), rows: workspaceProjects.rows }));
+			if (view.checkouts)
+				out.set(view.info.id, railNode(view.info.id, view.checkouts, { keyOf: (item) => keys.keyOf(item), rows: workspaceProjects.rows }));
 		}
 		return out;
 		// keysVersion: a key learned regroups.
@@ -830,7 +878,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	latest.current = { snapshot, railNodes, nodeId, routeTerminal };
 
 	const viewOf = useCallback((node: string) => latest.current.snapshot.nodes.find((item) => item.info.id === node), []);
-	const terminalOf = useCallback((node: string, terminalId: string) => viewOf(node)?.terminals.find((item) => item.terminalId === terminalId), [viewOf]);
+	const terminalOf = useCallback(
+		(node: string, terminalId: string) => viewOf(node)?.terminals.find((item) => item.terminalId === terminalId),
+		[viewOf],
+	);
 	const agentOf = useCallback((node: string, agentId: string) => viewOf(node)?.agents?.find((item) => item.agentId === agentId), [viewOf]);
 	const checkoutOf = (node: string, checkoutId: string) => viewOf(node)?.checkouts?.find((item) => item.id === checkoutId);
 	const homeOf = (node: string) => {
@@ -841,7 +892,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	 * Where a terminal or RPC agent is: the worktree its node places it in (`checkoutId`, `worktreePath`, following its
 	 * shell's cwd), else "Other". A hidden checkout's items fall to "Other" at once, and an undo brings them back.
 	 */
-	const placeFor = useCallback((node: string, item: Pick<TerminalInfo, "checkoutId" | "worktreePath">) => placeOfTerminal(latest.current.railNodes.get(node)?.places ?? NO_PLACES, item), []);
+	const placeFor = useCallback(
+		(node: string, item: Pick<TerminalInfo, "checkoutId" | "worktreePath">) =>
+			placeOfTerminal(latest.current.railNodes.get(node)?.places ?? NO_PLACES, item),
+		[],
+	);
 	const placeShown = useCallback(
 		(node: string) => {
 			const view = viewOf(node);
@@ -954,7 +1009,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			store.setFiles(files);
 			const ws = hub.get(node);
 			const wanted = new Map<string, FileTabSpec | DiffTabSpec>();
-			for (const layoutOf of ws.getSnapshot().layouts.values()) for (const tab of Object.values(layoutOf.tabs)) if (tab.kind === "file" || tab.kind === "diff") wanted.set(tab.id, tab);
+			for (const layoutOf of ws.getSnapshot().layouts.values())
+				for (const tab of Object.values(layoutOf.tabs)) if (tab.kind === "file" || tab.kind === "diff") wanted.set(tab.id, tab);
 			for (const [key, tab] of wanted) {
 				if (store.tab(key)) continue;
 				if (tab.kind === "diff") {
@@ -978,7 +1034,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	 * focused group. Focus moves to it only when `focus` says so.
 	 */
 	const openEditor = useCallback(
-		(node: string, tab: FileTabSpec | DiffTabSpec, options: { source?: string; focus?: boolean; at?: { line: number; column?: number } } = {}): string => {
+		(
+			node: string,
+			tab: FileTabSpec | DiffTabSpec,
+			options: { source?: string; focus?: boolean; at?: { line: number; column?: number } } = {},
+		): string => {
 			const ws = hub.get(node);
 			const place = (options.source && ws.placeOf(options.source)) || placeShown(node);
 			const layoutOf = ws.layout(place);
@@ -1011,7 +1071,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		return client.onEvent((node, event) => onNodeEvent.current(node, event));
 	}, [client]);
 	// Terminals hung up by closing their pane leave the node's list once they exit.
-	const closedPanes = useMemo(() => client && new ClosedPanes(client, (error) => setActionError(error instanceof Error ? error.message : String(error))), [client]);
+	const closedPanes = useMemo(
+		() => client && new ClosedPanes(client, (error) => setActionError(error instanceof Error ? error.message : String(error))),
+		[client],
+	);
 
 	// --- Panes -----------------------------------------------------------------------------------------------
 
@@ -1030,11 +1093,19 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				},
 				write: (tab) => {
 					for (const id of paneLeaves(tab.tree)) ws.know(id);
-					ws.update(place, (current) => setPanes(current, tabId, tab.tree, tab.focused), focus ? { tabId, terminalId: tab.focused } : undefined);
+					ws.update(
+						place,
+						(current) => setPanes(current, tabId, tab.tree, tab.focused),
+						focus ? { tabId, terminalId: tab.focused } : undefined,
+					);
 				},
 				closeTab: () => ws.update(place, (current) => closeTab(current, tabId, { forget: true })),
 				// The client's list now, not the last render's: an event can arrive before the render that lists its terminal.
-				terminal: (id) => client.getSnapshot().nodes.find((view) => view.info.id === node)?.terminals.find((item) => item.terminalId === id),
+				terminal: (id) =>
+					client
+						.getSnapshot()
+						.nodes.find((view) => view.info.id === node)
+						?.terminals.find((item) => item.terminalId === id),
 			};
 		},
 		[client, closedPanes, hub],
@@ -1098,7 +1169,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		if (event.type !== "pane.open" && event.type !== "pane.diff") return;
 		if (document.visibilityState !== "visible") return;
 		const tab = event.type === "pane.open" ? fileTab(event.path) : diffTab(event.path, event.staged ? "staged" : "worktree");
-		const at = event.type === "pane.open" && event.line ? { line: event.line, ...(event.column ? { column: event.column } : {}) } : undefined;
+		const at =
+			event.type === "pane.open" && event.line ? { line: event.line, ...(event.column ? { column: event.column } : {}) } : undefined;
 		const place = openEditor(node, tab, { source: event.terminalId, ...(at ? { at } : {}) });
 		const ws = hub.get(node);
 		if (ws.active !== place) ws.setActive(place);
@@ -1119,7 +1191,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					const created = await client.createTerminal(node, { cols: 80, rows: 24 }, placePath(place), argv);
 					ws.know(created.terminalId);
 					const tab = terminalTab(created.terminalId);
-					ws.update(place, (current) => addTab(current, tab, groupId ? { groupId } : {}), { tabId: tab.id, terminalId: created.terminalId });
+					ws.update(place, (current) => addTab(current, tab, groupId ? { groupId } : {}), {
+						tabId: tab.id,
+						terminalId: created.terminalId,
+					});
 					if (ws.active !== place) ws.setActive(place);
 				} finally {
 					release();
@@ -1164,7 +1239,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				release();
 			}
 		});
-	const onSetupAction = useCallback((node: string, terminalId: string, action: SetupAction) => setupAction.current(node, terminalId, action), []);
+	const onSetupAction = useCallback(
+		(node: string, terminalId: string, action: SetupAction) => setupAction.current(node, terminalId, action),
+		[],
+	);
 
 	/** Closes a tab, asking first when its file has unsaved edits. A terminal tab's terminals keep running. */
 	const requestClose = (node: string, place: string, tabId: string) => {
@@ -1365,13 +1443,22 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const rootKey = `${ready?.info.id}\n${place}`;
 	// With an editor in focus, the place's last focused pane: opening a file must not move the tree under it.
 	const rootPane = onScreenInfo ?? headerInfo;
-	const placeRoot = (place && placePath(place)) ?? (activeAgentInfo ? sanitize(activeAgentInfo.cwd) : undefined) ?? (rootPane ? paneSession(rootPane).cwd : home);
+	const placeRoot =
+		(place && placePath(place)) ??
+		(activeAgentInfo ? sanitize(activeAgentInfo.cwd) : undefined) ??
+		(rootPane ? paneSession(rootPane).cwd : home);
 	const root = picked?.key === rootKey ? picked.root : placeRoot;
 	// The node's worktrees, for the explorer's folder menu and quick open.
-	const roots = useMemo(() => [...(rail?.places.values() ?? [])].map((info) => ({ path: info.worktree.path, label: placeWords(info) ?? info.worktree.title })), [rail]);
+	const roots = useMemo(
+		() => [...(rail?.places.values() ?? [])].map((info) => ({ path: info.worktree.path, label: placeWords(info) ?? info.worktree.title })),
+		[rail],
+	);
 
 	// git's changes for the folder, polled while the list or a diff of this node shows.
-	const changes = useMemo(() => (readyFiles && editors ? new ChangesStore(readyFiles, root, { onChanged: (paths) => editors.refreshDiffs(paths) }) : undefined), [readyFiles, editors, root]);
+	const changes = useMemo(
+		() => (readyFiles && editors ? new ChangesStore(readyFiles, root, { onChanged: (paths) => editors.refreshDiffs(paths) }) : undefined),
+		[readyFiles, editors, root],
+	);
 	useEffect(() => () => changes?.dispose(), [changes]);
 	const changesView = useChanges(changes);
 	const visible = usePageVisible();
@@ -1450,12 +1537,14 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			const channel = client.channel(view.info.id);
 			if (view.link.kind !== "ready" || !channel) continue;
 			const placed = new Set<string>();
-			for (const layoutOf of hub.get(view.info.id).getSnapshot().layouts.values()) for (const tab of Object.values(layoutOf.tabs)) for (const id of tabTerminals(tab)) placed.add(id);
+			for (const layoutOf of hub.get(view.info.id).getSnapshot().layouts.values())
+				for (const tab of Object.values(layoutOf.tabs)) for (const id of tabTerminals(tab)) placed.add(id);
 			if (codeTermOpen && layout.majorMode === "code" && ready?.info.id === view.info.id && codeDrawerTerminal) {
 				placed.add(codeDrawerTerminal.terminalId);
 			}
 			for (const terminal of view.terminals) {
-				if (placed.has(terminal.terminalId)) out.push({ node: view.info.id, epoch: view.epoch, channel, terminal, home: view.link.welcome.home });
+				if (placed.has(terminal.terminalId))
+					out.push({ node: view.info.id, epoch: view.epoch, channel, terminal, home: view.link.welcome.home });
 			}
 		}
 		return out;
@@ -1472,7 +1561,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	);
 	const onLayerKill = useCallback((node: string, terminal: TerminalInfo) => setKilling({ node, terminal }), []);
 	const onLayerOpen = useCallback(
-		(node: string, terminalId: string, path: string, at?: { line: number; column?: number }) => void openEditor(node, fileTab(path), { source: terminalId, ...(at ? { at } : {}) }),
+		(node: string, terminalId: string, path: string, at?: { line: number; column?: number }) =>
+			void openEditor(node, fileTab(path), { source: terminalId, ...(at ? { at } : {}) }),
 		[openEditor],
 	);
 	const onSeen = useCallback((node: string, terminalId: string) => client?.seen(node, terminalId), [client]);
@@ -1572,7 +1662,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					closeOthers: (tabId) => {
 						const current = ws.layout(place);
 						const group = groupOf(current, tabId);
-						const dirtyOther = group?.tabOrder.find((id) => id !== tabId && !current.tabs[id]?.pinned && editors?.tab(id) && isDirty(editors.tab(id)!));
+						const dirtyOther = group?.tabOrder.find(
+							(id) => id !== tabId && !current.tabs[id]?.pinned && editors?.tab(id) && isDirty(editors.tab(id)!),
+						);
 						if (dirtyOther) return requestClose(ready.info.id, place, dirtyOther);
 						ws.update(place, (next) => closeOthers(next, tabId));
 					},
@@ -1602,7 +1694,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		const at = activeId ? order.indexOf(activeId) : -1;
 		const next = order[(at + step + order.length) % order.length]!;
 		actions.activate(next);
-		ws!.requestFocus(place!, next, ws!.layout(place!).tabs[next]?.kind === "terminal" ? (ws!.layout(place!).tabs[next] as { focused: string }).focused : undefined);
+		ws!.requestFocus(
+			place!,
+			next,
+			ws!.layout(place!).tabs[next]?.kind === "terminal" ? (ws!.layout(place!).tabs[next] as { focused: string }).focused : undefined,
+		);
 	};
 	const goKey = (key: string | undefined) => {
 		if (!key) return false;
@@ -1645,7 +1741,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	page["tab.reopen"] = () => {
 		if (!ws || !place || !ready) return false;
 		const live = new Set(ready.terminals.filter((item) => !item.exited).map((item) => item.terminalId));
-		const liveAgents = new Set((ready.agents ?? []).filter((item) => item.runState !== "hibernated" && !item.archived && !item.exited).map((item) => item.agentId));
+		const liveAgents = new Set(
+			(ready.agents ?? []).filter((item) => item.runState !== "hibernated" && !item.archived && !item.exited).map((item) => item.agentId),
+		);
 		const usable = (tab: WorkspaceTab) =>
 			tab.kind === "draft"
 				? false
@@ -1659,17 +1757,6 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		if (reopened) ws.requestFocus(place, reopened.id, reopened.kind === "terminal" ? reopened.focused : undefined);
 	};
 	page["sidebar.left"] = () => setLayout({ railOpen: !layout.railOpen });
-	page["files.toggle"] = () => {
-		if (!ready) return false;
-		if (domain === "workspaces" && layout.majorMode === "code" && layout.railOpen) {
-			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "agent");
-			setLayout({ majorMode: "agent" });
-		} else {
-			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
-			setDomain("workspaces");
-			setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "files" });
-		}
-	};
 	/** The terminal tab focus is in, with its pane. */
 	const focusedPane = () => {
 		if (!workspace) return undefined;
@@ -1777,7 +1864,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		return client;
 	};
 	/** A change that needs no busy state (folding), its failure shown. */
-	const report = (change: Promise<unknown>) => void change.catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error)));
+	const report = (change: Promise<unknown>) =>
+		void change.catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error)));
 	/** "Remove from Workspace": the checkout is hidden at once; Undo unhides it, for five seconds. */
 	const hideCheckout = (node: string, checkout: Checkout) =>
 		void run(async () => {
@@ -1918,10 +2006,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				const argv = old.argv.length === 2 && old.argv[1] === "-l" ? undefined : old.argv;
 				const release = ws.holdNewTerminals();
 				try {
-					const created = onNode ? await client.restartTerminal(node, terminalId) : await client.createTerminal(node, { cols: old.cols, rows: old.rows }, old.cwd, argv);
+					const created = onNode
+						? await client.restartTerminal(node, terminalId)
+						: await client.createTerminal(node, { cols: old.cols, rows: old.rows }, old.cwd, argv);
 					ws.know(created.terminalId);
 					const host = found && paneHost(found.node, found.place, found.tabId);
-					if (!(host && replacePane(host, terminalId, created.terminalId, true)) && !ws.placeOf(created.terminalId)) ws.reveal(place, created.terminalId);
+					if (!(host && replacePane(host, terminalId, created.terminalId, true)) && !ws.placeOf(created.terminalId))
+						ws.reveal(place, created.terminalId);
 					if (!onNode) {
 						if (old.label) await client.renameTerminal(node, created.terminalId, old.label).catch(() => {});
 						await client.killTerminal(node, terminalId);
@@ -1993,33 +2084,6 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				: undefined,
 		[client, readyNodeId, reportActionError, archiveAgent, openBrowserTab, newTerminal, place],
 	);
-	const handleSelectDomain = useCallback(
-		(next: ShellDomain) => {
-			setDomain(next);
-			if (next === "pika") {
-				setLayout({ domain: "pika", railOpen: true });
-				if (routeView === "chatrooms") navigate(lastWorkspacePathRef.current);
-			} else if (next === "chatrooms") {
-				setLayout({ domain: "chatrooms" });
-				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
-			} else {
-				setLayout({ domain: "workspaces" });
-				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
-			}
-		},
-		[navigate, routeView, setLayout],
-	);
-
-	const handleSelectPikaSection = useCallback(
-		(next: PikaArchiveSection) => {
-			setPikaSection(next);
-			if (routeView === "active" && next !== "active") {
-				navigate("/workspace", { replace: true });
-			}
-		},
-		[navigate, routeView],
-	);
-
 	const selectMajorMode = useCallback(
 		(next: MajorMode) => {
 			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, next);
@@ -2049,15 +2113,84 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				if (next === "agent" && ready && ws && place) {
 					const current = ws.layout(place);
 					const currentTab = activeTab(current);
-					if (currentTab && currentTab.kind !== "agent" && currentTab.kind !== "draft") {
+					if (!currentTab || (currentTab.kind !== "agent" && currentTab.kind !== "draft")) {
 						const boundTab = resolvedBoundAgentId ? tabOfAgent(current, resolvedBoundAgentId) : undefined;
-						const threadTab = boundTab ?? Object.values(current.tabs).find((tab) => tab.kind === "agent" || tab.kind === "draft");
-						if (threadTab) ws.update(place, (state) => activate(state, threadTab.id), { tabId: threadTab.id });
+						if (boundTab) {
+							const boundKey = `${ready.info.id}:${boundTab.agentId}`;
+							saveSessionMajorMode(boundKey, "agent");
+							prevSessionKeyRef.current = boundKey;
+							ws.update(place, (state) => activate(state, boundTab.id), { tabId: boundTab.id });
+						} else if (
+							resolvedBoundAgentId &&
+							(ready.agents ?? []).some((agent) => agent.agentId === resolvedBoundAgentId && !agent.archived)
+						) {
+							const boundKey = `${ready.info.id}:${resolvedBoundAgentId}`;
+							saveSessionMajorMode(boundKey, "agent");
+							prevSessionKeyRef.current = boundKey;
+							showAgent(ready.info.id, resolvedBoundAgentId);
+						} else {
+							const threadTab = Object.values(current.tabs).find((tab) => tab.kind === "agent" || tab.kind === "draft");
+							if (threadTab) {
+								if (threadTab.kind === "agent") {
+									const threadKey = `${ready.info.id}:${threadTab.agentId}`;
+									saveSessionMajorMode(threadKey, "agent");
+									prevSessionKeyRef.current = threadKey;
+								}
+								ws.update(place, (state) => activate(state, threadTab.id), { tabId: threadTab.id });
+							} else if (client?.capabilities(ready.info.id).has("agent")) {
+								openDraftThread(ready.info.id, place);
+							}
+						}
 					}
 				}
 			}
 		},
-		[activeSessionKey, desktopNodeId, domain, navigate, place, ready, resolvedBoundAgentId, routeView, setLayout, ws],
+		[
+			activeSessionKey,
+			client,
+			desktopNodeId,
+			domain,
+			navigate,
+			openDraftThread,
+			place,
+			ready,
+			resolvedBoundAgentId,
+			routeView,
+			setLayout,
+			showAgent,
+			ws,
+		],
+	);
+
+	const handleSelectDomain = useCallback(
+		(next: ShellDomain) => {
+			if (next === "workspaces" && domain === "workspaces" && layout.majorMode !== "agent") {
+				selectMajorMode("agent");
+				return;
+			}
+			setDomain(next);
+			if (next === "pika") {
+				setLayout({ domain: "pika", railOpen: true });
+				if (routeView === "chatrooms") navigate(lastWorkspacePathRef.current);
+			} else if (next === "chatrooms") {
+				setLayout({ domain: "chatrooms" });
+				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
+			} else {
+				setLayout({ domain: "workspaces" });
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+			}
+		},
+		[domain, layout.majorMode, navigate, routeView, selectMajorMode, setLayout],
+	);
+
+	const handleSelectPikaSection = useCallback(
+		(next: PikaArchiveSection) => {
+			setPikaSection(next);
+			if (routeView === "active" && next !== "active") {
+				navigate("/workspace", { replace: true });
+			}
+		},
+		[navigate, routeView],
 	);
 
 	const onSelectChangedFile = useCallback(
@@ -2209,7 +2342,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		(payload: BrowserInspectPinPayload) => {
 			const selector =
 				payload.result.selector?.trim() ||
-				(payload.result.tagName ? payload.result.tagName.toLowerCase() : `point(${payload.point.x.toFixed(2)},${payload.point.y.toFixed(2)})`);
+				(payload.result.tagName
+					? payload.result.tagName.toLowerCase()
+					: `point(${payload.point.x.toFixed(2)},${payload.point.y.toFixed(2)})`);
 			const pinId = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 			const pin: BrowserPinnedElement = {
 				id: pinId,
@@ -2259,9 +2394,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				selector: pin.selector,
 				...(pin.text ? { snippet: pin.text } : {}),
 				...(pin.box ? { box: pin.box } : {}),
-				...(imageDataUrl
-					? { image: { mimeType: mimeFromDataUrl(imageDataUrl), data: imageDataUrl, name: `${pin.selector}.jpg` } }
-					: {}),
+				...(imageDataUrl ? { image: { mimeType: mimeFromDataUrl(imageDataUrl), data: imageDataUrl, name: `${pin.selector}.jpg` } } : {}),
 				dismissible: true,
 			};
 			setPinnedSurfaceChips((prev) => [...prev.filter((item) => item.id !== chip.id), chip]);
@@ -2306,10 +2439,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const handleDesktopCaptureSnapshot = useCallback(
 		(payload: DesktopSnapshotCapturePayload) => {
 			const snapId = `snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-			const label =
-				payload.kind === "crop"
-					? `Desktop crop (${payload.rect.x.toFixed(2)},${payload.rect.y.toFixed(2)})`
-					: "Desktop frame";
+			const label = payload.kind === "crop" ? `Desktop crop (${payload.rect.x.toFixed(2)},${payload.rect.y.toFixed(2)})` : "Desktop frame";
 			const snapshotItem: DesktopSidebarSnapshot = {
 				id: snapId,
 				label,
@@ -2350,9 +2480,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				kind: "desktop-frame",
 				label: snap.label,
 				...(snap.rect ? { box: snap.rect } : {}),
-				...(imageDataUrl
-					? { image: { mimeType: mimeFromDataUrl(imageDataUrl), data: imageDataUrl, name: `${snap.id}.jpg` } }
-					: {}),
+				...(imageDataUrl ? { image: { mimeType: mimeFromDataUrl(imageDataUrl), data: imageDataUrl, name: `${snap.id}.jpg` } } : {}),
 				dismissible: true,
 			};
 			setPinnedSurfaceChips((prev) => [...prev.filter((item) => item.id !== chip.id), chip]);
@@ -2374,8 +2502,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const activeDesktopNodeId = desktopNodeId ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;
 	const activeDesktopNodeView = activeDesktopNodeId ? snapshot.nodes.find((item) => item.info.id === activeDesktopNodeId) : undefined;
 	const activeDesktopNodeName = activeDesktopNodeView?.info.name ?? ready?.info.name ?? "Desktop";
-	const activeDesktopDisplay =
-		DEFAULT_DESKTOP_DISPLAYS.find((item) => item.id === desktopDisplayId) ?? DEFAULT_DESKTOP_DISPLAYS[0]!;
+	const activeDesktopDisplay = DEFAULT_DESKTOP_DISPLAYS.find((item) => item.id === desktopDisplayId) ?? DEFAULT_DESKTOP_DISPLAYS[0]!;
 
 	const browserConsoleErrors = useMemo(() => {
 		const out: BrowserConsoleError[] = [...browserEventErrors];
@@ -2494,6 +2621,15 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	);
 
 	// Workspace v2 Major Mode & surface shortcuts (`keys.ts`).
+	page["files.toggle"] = () => {
+		if (!ready) return false;
+		if (domain === "workspaces" && layout.majorMode === "code" && layout.railOpen) {
+			selectMajorMode("agent");
+		} else {
+			selectMajorMode("code");
+			setLayout({ sidebar: "files" });
+		}
+	};
 	page["mode.switcher"] = () => setModeSwitcherOpen((open) => !open);
 	page["mode.agent"] = () => selectMajorMode("agent");
 	page["mode.code"] = () => selectMajorMode("code");
@@ -2569,8 +2705,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				<div className="p-8">
 					{snapshot.status === "insecure" ? (
 						<Callout tone="red" title="Nodes need a secure context">
-							This page reached pika over plain http, where browsers offer no WebCrypto. Open pika over https (or on localhost) to
-							use nodes.
+							This page reached pika over plain http, where browsers offer no WebCrypto. Open pika over https (or on localhost) to use
+							nodes.
 						</Callout>
 					) : (
 						<Callout tone="red" title="This browser's node key could not be loaded">
@@ -2600,11 +2736,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		if (groupIds.length !== 1) return [];
 		const onlyGroup = workspace.groups[groupIds[0]!];
 		if (!onlyGroup) return [];
-		return onlyGroup.tabOrder
-			.map((id) => workspace.tabs[id])
-			.filter((tab): tab is WorkspaceTab => tab !== undefined);
+		return onlyGroup.tabOrder.map((id) => workspace.tabs[id]).filter((tab): tab is WorkspaceTab => tab !== undefined);
 	})();
-	const isSingleGroupCode = domain === "workspaces" && layout.majorMode === "code" && Boolean(workspace) && Object.keys(workspace!.groups).length === 1;
+	const isSingleGroupCode =
+		domain === "workspaces" && layout.majorMode === "code" && Boolean(workspace) && Object.keys(workspace!.groups).length === 1;
 
 	const companionSessions: CompanionSessionOption[] = (() => {
 		if (!ready) return [];
@@ -2676,11 +2811,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const currentPlacePath = place ? placePath(place) : undefined;
 	const currentPlaceLabel =
 		placeWords(currentPlaceInfo) ??
-		(place === OTHER
-			? "Other"
-			: currentPlacePath
-				? sanitize(currentPlacePath.slice(currentPlacePath.lastIndexOf("/") + 1))
-				: "Other");
+		(place === OTHER ? "Other" : currentPlacePath ? sanitize(currentPlacePath.slice(currentPlacePath.lastIndexOf("/") + 1)) : "Other");
 
 	const stripTitle =
 		domain === "pika"
@@ -2704,13 +2835,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 											: "Workspace";
 
 	const stripStatusBadge =
-		domain === "workspaces"
-			? activeAgentInfo && activeAgentRunState
-				? <AgentBadge agent={activeAgentInfo} runState={activeAgentRunState} />
-				: onScreenInfo
-					? <PaneBadge terminal={onScreenInfo} />
-					: undefined
-			: undefined;
+		domain === "workspaces" ? (
+			activeAgentInfo && activeAgentRunState ? (
+				<AgentBadge agent={activeAgentInfo} runState={activeAgentRunState} />
+			) : onScreenInfo ? (
+				<PaneBadge terminal={onScreenInfo} />
+			) : undefined
+		) : undefined;
 
 	const stripOverflow =
 		domain === "workspaces" && layout.majorMode === "agent" && ready && place ? (
@@ -2770,11 +2901,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				onNavigate={(action, nextUrl) => browserControllerRef.current?.navigate(action, nextUrl)}
 			/>
 		) : layout.majorMode === "desktop" ? (
-			<DesktopTopLeft
-				nodeName={activeDesktopNodeName}
-				displayLabel={activeDesktopDisplay.label}
-				transport={desktopLiveState.transport}
-			/>
+			<DesktopTopLeft nodeName={activeDesktopNodeName} displayLabel={activeDesktopDisplay.label} transport={desktopLiveState.transport} />
 		) : undefined;
 
 	const studioActions: ReactNode =
@@ -3039,13 +3166,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			)}
 			{killing && (killing.agent || killing.terminal) && (
 				<ConfirmDialog
-					title={
-						killing.agent
-							? "Stop this agent?"
-							: killing.terminal!.exited
-								? "Remove this terminal?"
-								: "Kill this terminal?"
-					}
+					title={killing.agent ? "Stop this agent?" : killing.terminal!.exited ? "Remove this terminal?" : "Kill this terminal?"}
 					confirmLabel={killing.agent ? "Stop" : killing.terminal!.exited ? "Remove" : "Kill"}
 					busy={busy}
 					onCancel={() => setKilling(null)}
@@ -3101,7 +3222,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					<DialogContent className="max-w-[680px]" data-workspace-models-dialog="">
 						<DialogTitle>Providers &amp; Models · {viewOf(managingModels.node)?.info.name ?? managingModels.node}</DialogTitle>
 						<DialogDescription>
-							Connect or manage model providers on {viewOf(managingModels.node)?.info.name ?? managingModels.node}. Newly authenticated providers appear at the top of the model picker.
+							Connect or manage model providers on {viewOf(managingModels.node)?.info.name ?? managingModels.node}. Newly authenticated
+							providers appear at the top of the model picker.
 						</DialogDescription>
 						<div className="mt-3 max-h-[65vh] overflow-y-auto pr-0.5">
 							<ModelsPanel
@@ -3181,7 +3303,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				<AddCheckoutDialog
 					nodeName={viewOf(addingCheckout)?.info.name ?? addingCheckout}
 					home={homeOf(addingCheckout)}
-					listFolders={async (dir) => (await nodeFiles(addingCheckout).readDir(dir)).entries.filter((entry) => entry.kind === "dir").map((entry) => entry.name)}
+					listFolders={async (dir) =>
+						(await nodeFiles(addingCheckout).readDir(dir)).entries.filter((entry) => entry.kind === "dir").map((entry) => entry.name)
+					}
 					onAdd={async (path) => {
 						const node = addingCheckout;
 						const added = await nodeClient().addCheckout(node, path);
@@ -3194,7 +3318,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			)}
 			{creatingWorktree && checkoutOf(creatingWorktree.node, creatingWorktree.checkoutId) && (
 				<NewWorktreeDialog
-					projectName={railNodes.get(creatingWorktree.node)?.projects.find((item) => item.checkouts.some((entry) => entry.checkout.id === creatingWorktree.checkoutId))?.name ?? ""}
+					projectName={
+						railNodes
+							.get(creatingWorktree.node)
+							?.projects.find((item) => item.checkouts.some((entry) => entry.checkout.id === creatingWorktree.checkoutId))?.name ?? ""
+					}
 					checkout={checkoutOf(creatingWorktree.node, creatingWorktree.checkoutId)!}
 					home={homeOf(creatingWorktree.node)}
 					onCreate={async ({ name, base, startAgent }) => {
@@ -3226,12 +3354,20 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					prunable={removingWorktree.worktree.prunable}
 					liveTerminals={
 						viewOf(removingWorktree.node)?.terminals.filter(
-							(terminal) => !terminal.exited && terminal.checkoutId === removingWorktree.checkout.id && terminal.worktreePath === removingWorktree.worktree.path,
+							(terminal) =>
+								!terminal.exited &&
+								terminal.checkoutId === removingWorktree.checkout.id &&
+								terminal.worktreePath === removingWorktree.worktree.path,
 						).length ?? 0
 					}
 					onRemove={async ({ deleteBranch, force }) => {
 						const { node, checkout, worktree } = removingWorktree;
-						const result = await nodeClient().removeWorktree(node, { checkoutId: checkout.id, path: worktree.path, ...(deleteBranch ? { deleteBranch } : {}), ...(force ? { force } : {}) });
+						const result = await nodeClient().removeWorktree(node, {
+							checkoutId: checkout.id,
+							path: worktree.path,
+							...(deleteBranch ? { deleteBranch } : {}),
+							...(force ? { force } : {}),
+						});
 						const ws = hub.get(node);
 						if (ws.active === worktree.place) {
 							const main = result.checkout.worktrees.find((item) => item.isMain);
@@ -3243,7 +3379,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							const name = sanitize(branch.name);
 							setNotice({
 								id: Date.now(),
-								message: branch.deleted ? `Removed the worktree and the branch ${name}` : `Removed the worktree; kept the branch ${name}: ${sanitize(branch.message ?? "git refused to delete it")}`,
+								message: branch.deleted
+									? `Removed the worktree and the branch ${name}`
+									: `Removed the worktree; kept the branch ${name}: ${sanitize(branch.message ?? "git refused to delete it")}`,
 							});
 						}
 					}}
@@ -3277,8 +3415,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						});
 					}}
 				>
-					This browser forgets the node's pinned key and closes its channel. Pairing again shows the fingerprint to check. The node's terminals keep
-					running.
+					This browser forgets the node's pinned key and closes its channel. Pairing again shows the fingerprint to check. The node's
+					terminals keep running.
 				</ConfirmDialog>
 			)}
 			{notice && <UndoToast key={notice.id} notice={notice} onDone={() => setNotice(null)} />}
@@ -3288,10 +3426,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	return (
 		<WorkspaceFrame activityRail={activityRail} sidebar={sidebar} topStrip={topStrip} overlays={overlays}>
 			{domain === "pika" ? (
-				<div
-					className="flex min-h-0 flex-1 flex-col"
-					data-workspace-subview={pikaSection === "active" ? "active" : undefined}
-				>
+				<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview={pikaSection === "active" ? "active" : undefined}>
 					<PikaArchiveCanvas section={pikaSection} chatroomsPath="/workspace/chatrooms" />
 				</div>
 			) : domain === "chatrooms" ? (
@@ -3313,7 +3448,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							<Callout tone="red">
 								<span>{actionError ?? ready?.error}</span>
 								{(actionErrorRequestId ?? ready?.errorRequestId) && (
-									<span className="ml-2 font-mono text-[11px] opacity-80" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
+									<span
+										className="ml-2 font-mono text-[11px] opacity-80"
+										data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}
+									>
 										Request ID: {actionErrorRequestId ?? ready?.errorRequestId}
 									</span>
 								)}
@@ -3429,11 +3567,16 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 									<NodeGate client={client} view={selected} fingerprint={snapshot.fingerprint} />
 								) : (
 									<div className="flex flex-1">
-										<WorkspaceEmpty title={snapshot.nodes.length ? "Pick a node" : snapshot.status === "open" ? "No nodes yet" : "Connecting…"}>
-											{snapshot.nodes.length > 0 && <>Choose a node at the top of the agent list, or an agent under it, to open its workspace.</>}
+										<WorkspaceEmpty
+											title={snapshot.nodes.length ? "Pick a node" : snapshot.status === "open" ? "No nodes yet" : "Connecting…"}
+										>
+											{snapshot.nodes.length > 0 && (
+												<>Choose a node at the top of the agent list, or an agent under it, to open its workspace.</>
+											)}
 											{snapshot.nodes.length === 0 && snapshot.status === "open" && (
 												<>
-													Create a node credential with <code className="code-chip">pika node create &lt;name&gt;</code> and start pika-node with it.
+													Create a node credential with <code className="code-chip">pika node create &lt;name&gt;</code> and start pika-node
+													with it.
 												</>
 											)}
 										</WorkspaceEmpty>
@@ -3471,6 +3614,33 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 									setBoundAgentByNode((current) => ({ ...current, [ready.info.id]: sessionId }));
 								}}
 								{...(canAgent ? { onNewSession: () => setCompanionDraft(true) } : {})}
+								headerActions={
+									<button
+										type="button"
+										aria-label="Open in Agent view"
+										data-companion-expand=""
+										onClick={() => selectMajorMode("agent")}
+										{...tip("Open in Agent view", "mode.agent")}
+										className="flex size-6 shrink-0 items-center justify-center rounded-[5px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+									>
+										<svg
+											width="13"
+											height="13"
+											viewBox="0 0 24 24"
+											fill="none"
+											stroke="currentColor"
+											strokeWidth="1.5"
+											strokeLinecap="round"
+											strokeLinejoin="round"
+											aria-hidden="true"
+										>
+											<path d="M15 3h6v6" />
+											<path d="M9 21H3v-6" />
+											<path d="M21 3l-7 7" />
+											<path d="M3 21l7-7" />
+										</svg>
+									</button>
+								}
 								onCollapse={() => setLayout({ companionOpen: false })}
 							>
 								{!companionDraft && boundAgentInfo && agentActions ? (
@@ -3740,10 +3910,15 @@ function PaneBadge({ terminal }: { terminal: TerminalInfo }) {
 	const mark = paneMark(terminal);
 	if (mark === "idle") return null;
 	const kind = terminal.status?.program?.kind;
-	const label = mark === "waiting" ? (kind === "permission" ? "Needs permission" : kind === "auth" ? "Needs login" : "Waiting") : markLabel(mark);
+	const label =
+		mark === "waiting" ? (kind === "permission" ? "Needs permission" : kind === "auth" ? "Needs login" : "Waiting") : markLabel(mark);
 	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
 	return (
-		<span className={cx("inline-flex items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")} {...tip(terminal.status?.program?.message)} data-pane-badge={mark}>
+		<span
+			className={cx("inline-flex items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")}
+			{...tip(terminal.status?.program?.message)}
+			data-pane-badge={mark}
+		>
 			<StatusGlyph mark={mark} size={11} />
 			{label}
 		</span>
@@ -3764,7 +3939,11 @@ function CommandLine({ command }: { command: string }) {
 	return (
 		<div className="mt-2 flex items-stretch rounded-sm border border-line bg-code" data-enrol-command={command}>
 			<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[13px] whitespace-nowrap select-all">{command}</code>
-			<button type="button" className="shrink-0 border-l border-line px-3 text-[12.5px] text-muted hover:text-ink" onClick={() => void copy(command)}>
+			<button
+				type="button"
+				className="shrink-0 border-l border-line px-3 text-[12.5px] text-muted hover:text-ink"
+				onClick={() => void copy(command)}
+			>
 				{copied ? "Copied" : "Copy"}
 			</button>
 		</div>
@@ -3799,13 +3978,18 @@ function NodeGate({ client, view, fingerprint }: { client: NodesClient; view: No
 			<Panel>
 				<Callout tone="red" title={`${name}'s key changed`}>
 					<p>
-						The node answered with a different key than the one this browser pinned, so the channel was closed before anything was
-						sent. If you reinstalled pika-node or reset its identity on {name}, forget the pin and pair again. Otherwise, something
-						between you and the node may be impersonating it.
+						The node answered with a different key than the one this browser pinned, so the channel was closed before anything was sent. If
+						you reinstalled pika-node or reset its identity on {name}, forget the pin and pair again. Otherwise, something between you and
+						the node may be impersonating it.
 					</p>
 					{link.pinnedFingerprint && <Fingerprint label="Pinned key" value={link.pinnedFingerprint} attr="pinned-fingerprint" />}
 					{link.nodeFingerprint && <Fingerprint label="Key it presented" value={link.nodeFingerprint} attr="presented-fingerprint" />}
-					<button type="button" className={cx(BUTTON.secondary, "mt-4")} disabled={busy} onClick={() => void run(() => client.forgetPin(view.info.id))}>
+					<button
+						type="button"
+						className={cx(BUTTON.secondary, "mt-4")}
+						disabled={busy}
+						onClick={() => void run(() => client.forgetPin(view.info.id))}
+					>
 						Forget the pin
 					</button>
 				</Callout>
@@ -3817,7 +4001,9 @@ function NodeGate({ client, view, fingerprint }: { client: NodesClient; view: No
 		return (
 			<Panel>
 				<h2 className="text-[18px] font-semibold">Allow this browser on {name}</h2>
-				<p className="mt-2 text-muted">{name} does not know this browser's key yet. On {name}, run:</p>
+				<p className="mt-2 text-muted">
+					{name} does not know this browser's key yet. On {name}, run:
+				</p>
 				<CommandLine command={enrolCommand(link.clientFingerprint)} />
 				<p className="mt-4 text-muted">It prints this browser's fingerprint and the node's. Check both against these:</p>
 				<Fingerprint label="This browser" value={link.clientFingerprint} attr="enrol-client" />
@@ -3841,7 +4027,13 @@ function NodeGate({ client, view, fingerprint }: { client: NodesClient; view: No
 				</p>
 				<Fingerprint label={name} value={link.nodeFingerprint} attr="confirm-node" />
 				<div className="mt-5 flex gap-2">
-					<button type="button" className={BUTTON.primary} disabled={busy} onClick={() => void run(() => client.confirmPin(view.info.id))} data-confirm-pin="">
+					<button
+						type="button"
+						className={BUTTON.primary}
+						disabled={busy}
+						onClick={() => void run(() => client.confirmPin(view.info.id))}
+						data-confirm-pin=""
+					>
 						It matches, pin it
 					</button>
 					<button type="button" className={BUTTON.secondary} disabled={busy} onClick={() => client.rejectPin(view.info.id)}>
@@ -3897,7 +4089,11 @@ export function PaneHeading({ node, terminal, home }: { node: string; terminal?:
 				</span>
 			)}
 			{session?.disconnected && (
-				<span className="shrink-0 text-[11.5px] text-muted" {...tip("pi's bridge to pika-node closed; this is the last session it reported")} data-bridge-disconnected="">
+				<span
+					className="shrink-0 text-[11.5px] text-muted"
+					{...tip("pi's bridge to pika-node closed; this is the last session it reported")}
+					data-bridge-disconnected=""
+				>
 					Bridge disconnected
 				</span>
 			)}
@@ -3921,7 +4117,9 @@ function PaneDetail({ terminal }: { terminal: TerminalInfo }) {
 					{message}
 				</span>
 			)}
-			{activities > 0 && <span className="shrink-0">{activities === 1 ? "1 background activity" : `${activities} background activities`}</span>}
+			{activities > 0 && (
+				<span className="shrink-0">{activities === 1 ? "1 background activity" : `${activities} background activities`}</span>
+			)}
 		</span>
 	);
 }
@@ -3948,8 +4146,7 @@ function NodeLinkState({ view, client }: { view: NodeView; client: NodesClient }
 				.then((status) => {
 					if (cancelled) return;
 					const matchesLocal = Boolean(
-						status.nodeRegistered &&
-							(!status.nodePublicKey || !view.info.publicKey || status.nodePublicKey === view.info.publicKey),
+						status.nodeRegistered && (!status.nodePublicKey || !view.info.publicKey || status.nodePublicKey === view.info.publicKey),
 					);
 					setLocalStatus({
 						matchesLocal,
@@ -4024,21 +4221,26 @@ function NodeLinkState({ view, client }: { view: NodeView; client: NodesClient }
 			</>
 		);
 	}
-	if (link.kind === "opening" || link.kind === "handshaking") return <p className="mt-2 text-muted" role="status">Connecting…</p>;
+	if (link.kind === "opening" || link.kind === "handshaking")
+		return (
+			<p className="mt-2 text-muted" role="status">
+				Connecting…
+			</p>
+		);
 	if (!view.pin && (link.kind === "idle" || link.kind === "closed")) {
 		return (
 			<>
 				{link.kind === "closed" && link.code === "fingerprint_mismatch" && (
 					<div className="mt-3">
 						<Callout tone="red" title="Not pinned">
-							The fingerprints did not match, so this browser pinned nothing and sent nothing. Check that you ran the command on the
-							right machine.
+							The fingerprints did not match, so this browser pinned nothing and sent nothing. Check that you ran the command on the right
+							machine.
 						</Callout>
 					</div>
 				)}
 				<p className="mt-2 text-muted">
-					This browser has not been paired with {view.info.name}. Pairing shows a command to run there, then asks you to confirm the
-					node's fingerprint.
+					This browser has not been paired with {view.info.name}. Pairing shows a command to run there, then asks you to confirm the node's
+					fingerprint.
 				</p>
 				<button type="button" className={cx(BUTTON.primary, "mt-4")} onClick={() => client.pair(id)} data-pair-node="">
 					Pair this browser

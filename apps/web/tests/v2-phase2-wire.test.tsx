@@ -233,7 +233,9 @@ async function mountPhase2Workspace({
 	const repo = gitCheckout("c", REPO, { source: "configured" });
 	const agents: AgentInfo[] = [
 		makeAgent({ agentId: "ag-1", name: "Primary Agent", checkoutId: repo.id }),
-		...(secondAgent ? [makeAgent({ agentId: "ag-2", sessionId: "sess-2", rootSessionId: "sess-2", name: "Review Agent", checkoutId: repo.id })] : []),
+		...(secondAgent
+			? [makeAgent({ agentId: "ag-2", sessionId: "sess-2", rootSessionId: "sess-2", name: "Review Agent", checkoutId: repo.id })]
+			: []),
 	];
 	const terminals: TerminalInfo[] = withTerminal ? [makeTerminal("t-1", repo.id)] : [];
 
@@ -428,10 +430,9 @@ async function mountPhase2Workspace({
 	const fakeFetch = (async (input: RequestInfo | URL) => {
 		const url = String(input);
 		if (url.includes("/api/health")) {
-			return new Response(
-				JSON.stringify({ ok: true, version: "0.9.0", revision: "p2wire", basePath: "/", features: ["nodes", "relay"] }),
-				{ status: 200 },
-			);
+			return new Response(JSON.stringify({ ok: true, version: "0.9.0", revision: "p2wire", basePath: "/", features: ["nodes", "relay"] }), {
+				status: 200,
+			});
 		}
 		if (url.includes("/api/v1/rtc/ice-servers")) {
 			return new Response(JSON.stringify({ iceServers: [], ttl: 60, provider: "stun_only" }), { status: 200 });
@@ -652,9 +653,7 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			fireEvent.click(document.querySelector(`[data-hunk-revert="${secondHunkId}"]`)!);
 			await waitFor(() =>
 				expect(
-					ctx.recordedRpc.some(
-						(m) => m.type === "fs.write" && m.path === changedPath && m.data === "line 1\nnew auth\nline 3\nold tail\n",
-					),
+					ctx.recordedRpc.some((m) => m.type === "fs.write" && m.path === changedPath && m.data === "line 1\nnew auth\nline 3\nold tail\n"),
 				).toBe(true),
 			);
 
@@ -704,6 +703,49 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			await waitFor(() => expect(document.querySelector("[data-companion-agent]")).toBeNull());
 			fireEvent.click(document.querySelector("[data-workspace-bar] [data-toggle-companion]")!);
 			await waitFor(() => expect(document.querySelector("[data-companion-agent]")).not.toBeNull());
+
+			// Return from Code view -> Agent view via ModeArcSwitcher after switching companion session to ag-2
+			// (must stay in Agent mode showing ag-2 thread and never snap back to Code mode or leave the diff editor showing).
+			fireEvent.click(document.querySelector("[data-mode-switcher-trigger]")!);
+			const returnArc = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-mode-arc-overlay]");
+				if (!el) throw new Error("ModeArcSwitcher overlay did not open from code-mode");
+				return el;
+			});
+			fireEvent.click(returnArc.querySelector('[data-major-mode="agent"]')!);
+			await waitFor(() => {
+				expect(document.querySelector("[data-mode-switcher-trigger]")?.getAttribute("data-current-mode")).toBe("agent");
+				expect(document.querySelector("[data-companion-agent]")).toBeNull();
+				expect(document.querySelector("[data-agent-thread='ag-2']")).not.toBeNull();
+			});
+
+			// Switch back to Code view, then return to Agent view via ActivityRail Workspaces icon and Companion expand button.
+			fireEvent.click(document.querySelector("[data-mode-switcher-trigger]")!);
+			const codeArcAgain = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-mode-arc-overlay]");
+				if (!el) throw new Error("ModeArcSwitcher overlay did not open");
+				return el;
+			});
+			fireEvent.click(codeArcAgain.querySelector('[data-major-mode="code"]')!);
+			await waitFor(() => expect(document.querySelector("[data-mode-switcher-trigger]")?.getAttribute("data-current-mode")).toBe("code"));
+			fireEvent.click(document.querySelector('[data-rail-domain="workspaces"]')!);
+			await waitFor(() => expect(document.querySelector("[data-mode-switcher-trigger]")?.getAttribute("data-current-mode")).toBe("agent"));
+
+			// Switch to Code view once more and return via CompanionAgentPane's expand-to-agent button.
+			fireEvent.click(document.querySelector("[data-mode-switcher-trigger]")!);
+			const codeArcThird = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-mode-arc-overlay]");
+				if (!el) throw new Error("ModeArcSwitcher overlay did not open");
+				return el;
+			});
+			fireEvent.click(codeArcThird.querySelector('[data-major-mode="code"]')!);
+			const expandBtn = await waitFor(() => {
+				const el = document.querySelector<HTMLButtonElement>("[data-companion-expand]");
+				if (!el) throw new Error("Companion expand button not visible");
+				return el;
+			});
+			fireEvent.click(expandBtn);
+			await waitFor(() => expect(document.querySelector("[data-mode-switcher-trigger]")?.getAttribute("data-current-mode")).toBe("agent"));
 
 			expect(FORBIDDEN_SLOP_RE.test(document.body.textContent ?? "")).toBe(false);
 		} finally {
@@ -768,9 +810,7 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			);
 			await waitFor(() => expect(document.querySelector("[data-browser-sidebar] [data-browser-pin-row]")).not.toBeNull());
 			expect(document.querySelector("[data-browser-sidebar] [data-browser-pin-row]")?.textContent).toContain("button.submit-login");
-			await waitFor(() =>
-				expect(document.querySelector('[data-companion-agent] [data-surface-chip-kind="browser-pin"]')).not.toBeNull(),
-			);
+			await waitFor(() => expect(document.querySelector('[data-companion-agent] [data-surface-chip-kind="browser-pin"]')).not.toBeNull());
 
 			// Take Control -> Hand Back & Continue releases browser.control AND sends resume prompt to Companion Agent
 			fireEvent.click(topBar.querySelector("[data-browser-lease-toggle]")!);
@@ -875,9 +915,7 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			fireEvent.pointerUp(regionOverlay, { pointerId: 1, button: 0, clientX: 240, clientY: 120 });
 
 			await waitFor(() => expect(document.querySelector("[data-desktop-sidebar] [data-desktop-snapshot-row]")).not.toBeNull());
-			await waitFor(() =>
-				expect(document.querySelector('[data-companion-agent] [data-surface-chip-kind="desktop-frame"]')).not.toBeNull(),
-			);
+			await waitFor(() => expect(document.querySelector('[data-companion-agent] [data-surface-chip-kind="desktop-frame"]')).not.toBeNull());
 
 			expect(FORBIDDEN_SLOP_RE.test(document.body.textContent ?? "")).toBe(false);
 		} finally {
@@ -893,7 +931,11 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			received.push(msg);
 			if ("id" in msg) {
 				if (msg.type === "rtc.open") {
-					return void node.send({ type: "reply", id: msg.id, result: { rtcId: "rtc-hb", generation: 1, desktopCapability: "control" } } as NodeMessage);
+					return void node.send({
+						type: "reply",
+						id: msg.id,
+						result: { rtcId: "rtc-hb", generation: 1, desktopCapability: "control" },
+					} as NodeMessage);
 				}
 				if (msg.type === "rtc.control") {
 					return void node.send({ type: "reply", id: msg.id, result: { mode: msg.mode } } as NodeMessage);
@@ -946,12 +988,16 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 		await act(async () => {
 			await controllerRef.current?.setControl("interactive", false);
 		});
-		await waitFor(() => expect(received).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "interactive" })));
+		await waitFor(() =>
+			expect(received).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "interactive" })),
+		);
 
 		await act(async () => {
 			await controllerRef.current?.handBackAndContinue();
 		});
-		await waitFor(() => expect(received).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "view_only" })));
+		await waitFor(() =>
+			expect(received).toContainEqual(expect.objectContaining({ type: "rtc.control", rtcId: "rtc-hb", mode: "view_only" })),
+		);
 		expect(onHandBack).toHaveBeenCalledTimes(1);
 
 		client.dispose();

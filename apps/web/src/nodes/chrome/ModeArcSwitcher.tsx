@@ -148,7 +148,11 @@ export function ModeArcSwitcher({
 	const triggerRef = useRef<HTMLButtonElement | null>(null);
 	const arcRowRef = useRef<HTMLDivElement | null>(null);
 	const draggingRef = useRef(false);
+	const dragMovedRef = useRef(false);
 	const downTimeRef = useRef(0);
+	const downXRef = useRef(0);
+	const dragStartIdxRef = useRef(2);
+	const openClientXRef = useRef<number | null>(null);
 	const suppressClickRef = useRef(false);
 	const prevOpenRef = useRef(false);
 
@@ -178,6 +182,8 @@ export function ModeArcSwitcher({
 		}
 		if (!isOpen) {
 			draggingRef.current = false;
+			dragMovedRef.current = false;
+			openClientXRef.current = null;
 		}
 		prevOpenRef.current = isOpen;
 	}, [isOpen, mode, updateFocused]);
@@ -185,6 +191,7 @@ export function ModeArcSwitcher({
 	const commitMode = useCallback(
 		(nextMode: MajorMode) => {
 			draggingRef.current = false;
+			dragMovedRef.current = false;
 			setOpenState(false);
 			onSelectMode(nextMode);
 		},
@@ -193,6 +200,7 @@ export function ModeArcSwitcher({
 
 	const cancelAndClose = useCallback(() => {
 		draggingRef.current = false;
+		dragMovedRef.current = false;
 		setOpenState(false);
 	}, [setOpenState]);
 
@@ -206,6 +214,32 @@ export function ModeArcSwitcher({
 			if (!row) return;
 			const rect = row.getBoundingClientRect();
 			if (rect.width <= 0) return;
+
+			if (draggingRef.current) {
+				const dx = event.clientX - downXRef.current;
+				if (!dragMovedRef.current && Math.abs(dx) < 10) return;
+				dragMovedRef.current = true;
+				if (event.clientX >= rect.left && event.clientX <= rect.right) {
+					const ratio = Math.max(0, Math.min(0.9999, (event.clientX - rect.left) / rect.width));
+					const idx = Math.floor(ratio * ARC_MODE_ORDER.length);
+					const next = ARC_MODE_ORDER[idx];
+					if (next && next !== focusedModeRef.current) updateFocused(next);
+				} else {
+					// Sweeping left/right directly from the top-right trigger pill moves smoothly from the starting mode.
+					const deltaSteps = Math.round(dx / 64);
+					const idx = Math.max(0, Math.min(ARC_MODE_ORDER.length - 1, dragStartIdxRef.current + deltaSteps));
+					const next = ARC_MODE_ORDER[idx];
+					if (next && next !== focusedModeRef.current) updateFocused(next);
+				}
+				return;
+			}
+
+			// After opening via click, ignore tiny hand tremor over the top-right trigger pill until
+			// the pointer enters the arc row or moves deliberately.
+			if (openClientXRef.current !== null && Math.abs(event.clientX - openClientXRef.current) < 10) {
+				if (event.clientX < rect.left || event.clientX > rect.right) return;
+			}
+			openClientXRef.current = null;
 			const ratio = Math.max(0, Math.min(0.9999, (event.clientX - rect.left) / rect.width));
 			const idx = Math.floor(ratio * ARC_MODE_ORDER.length);
 			const next = ARC_MODE_ORDER[idx];
@@ -217,8 +251,12 @@ export function ModeArcSwitcher({
 		const handlePointerUp = () => {
 			if (!draggingRef.current) return;
 			const heldMs = Date.now() - downTimeRef.current;
+			const didDrag = dragMovedRef.current;
 			draggingRef.current = false;
-			if (heldMs > ARC_HOLD_THRESHOLD_MS) {
+			dragMovedRef.current = false;
+			// Only commit on release when the user actually swept while holding — a deliberate
+			// click (>180 ms without dragging on a trackpad) keeps the arc fan open for selection.
+			if (heldMs > ARC_HOLD_THRESHOLD_MS && didDrag) {
 				commitMode(focusedModeRef.current);
 			}
 			// Clear click suppression after the synchronous browser click turn completes.
@@ -229,6 +267,7 @@ export function ModeArcSwitcher({
 
 		const handlePointerCancel = () => {
 			draggingRef.current = false;
+			dragMovedRef.current = false;
 			suppressClickRef.current = false;
 		};
 
@@ -304,6 +343,11 @@ export function ModeArcSwitcher({
 		if (event.button !== undefined && event.button !== 0) return;
 		event.preventDefault();
 		downTimeRef.current = Date.now();
+		downXRef.current = event.clientX;
+		openClientXRef.current = event.clientX;
+		dragMovedRef.current = false;
+		const startIdx = ARC_MODE_ORDER.indexOf(mode);
+		dragStartIdxRef.current = startIdx >= 0 ? startIdx : 2;
 		suppressClickRef.current = true;
 		if (!isOpen) {
 			draggingRef.current = true;

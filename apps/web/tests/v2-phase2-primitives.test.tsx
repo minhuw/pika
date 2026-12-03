@@ -179,6 +179,43 @@ describe("ModeArcSwitcher", () => {
 		expect(document.querySelector("[data-mode-arc-overlay]")).toBeNull();
 	});
 
+	it("keeps overlay open on slow click without dragging and sweeps smoothly left from a right-aligned trigger", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-03T18:00:00Z"));
+		const onSelectMode = vi.fn();
+		render(<ModeArcSwitcher mode="code" onSelectMode={onSelectMode} />);
+
+		const trigger = document.querySelector<HTMLButtonElement>("[data-mode-switcher-trigger]")!;
+
+		// Deliberate >180ms click without pointer movement keeps the arc fan open instead of immediately re-committing "code".
+		fireEvent.pointerDown(trigger, { button: 0, clientX: 1120 });
+		expect(document.querySelector("[data-mode-arc-overlay]")).not.toBeNull();
+		mockArcRowRect(500, 340);
+		act(() => {
+			vi.advanceTimersByTime(ARC_HOLD_THRESHOLD_MS + 80);
+		});
+		fireEvent.pointerUp(window);
+		expect(onSelectMode).not.toHaveBeenCalled();
+		expect(document.querySelector("[data-mode-arc-overlay]")).not.toBeNull();
+
+		// Clicking the Agent card commits "agent".
+		fireEvent.click(document.querySelector('[data-major-mode="agent"]')!);
+		expect(onSelectMode).toHaveBeenCalledWith("agent");
+		expect(document.querySelector("[data-mode-arc-overlay]")).toBeNull();
+
+		// Sweeping slightly right while holding from a right-aligned trigger (clientX > rect.right) moves relative to start.
+		onSelectMode.mockClear();
+		fireEvent.pointerDown(trigger, { button: 0, clientX: 1120 });
+		mockArcRowRect(500, 340);
+		fireEvent.pointerMove(window, { clientX: 1190 }); // +70px -> +1 step from "code" -> "agent"
+		expect(document.querySelector('[data-major-mode="agent"]')?.getAttribute("data-arc-focused")).toBe("true");
+		act(() => {
+			vi.advanceTimersByTime(ARC_HOLD_THRESHOLD_MS + 40);
+		});
+		fireEvent.pointerUp(window);
+		expect(onSelectMode).toHaveBeenCalledWith("agent");
+	});
+
 	it("supports full keyboard navigation (ArrowLeft, ArrowRight, Enter, Space, 1-5, Escape)", () => {
 		const onSelectMode = vi.fn();
 		render(<ModeArcSwitcher mode="agent" onSelectMode={onSelectMode} />);
