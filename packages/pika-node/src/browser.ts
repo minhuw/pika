@@ -9,7 +9,17 @@
  */
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { type BrowserInputEvent, type ClientRole, type ControlMode, LIMITS, type NodeEvent, type Results } from "@pika/protocol/protocol";
+import {
+	type BrowserInputEvent,
+	type BrowserInspectBox,
+	type BrowserInspectResult,
+	type ClientRole,
+	type ControlMode,
+	LIMITS,
+	type NodeEvent,
+	type Results,
+	sanitize,
+} from "@pika/protocol/protocol";
 import WebSocket from "ws";
 import { NodeError } from "./errors.ts";
 import { type Paths, writeAtomic } from "./paths.ts";
@@ -28,6 +38,13 @@ const MIN_QUALITY = 10;
 const MIN_WIDTH = 320;
 const MIN_HEIGHT = 200;
 const CDP_REQUEST_TIMEOUT_MS = 10_000;
+const INSPECT_MAX_SELECTOR = 256;
+const INSPECT_MAX_ID = 128;
+const INSPECT_MAX_CLASS_LEN = 128;
+const INSPECT_MAX_CLASSES = 8;
+const INSPECT_MAX_TEXT = 200;
+const INSPECT_MAX_ARIA_LABEL = 160;
+const INSPECT_TAG_RE = /^[a-z][a-z0-9:._-]{0,63}$/;
 
 export interface BrowserPeer {
 	readonly name: string;
@@ -147,6 +164,284 @@ function assertLoopbackCdpUrl(rawUrl: string): URL {
 function base64DecodedBytes(b64: string): number {
 	const trimmed = b64.replace(/=+$/, "");
 	return Math.floor((trimmed.length * 3) / 4);
+}
+
+function sanitizeSingleLine(value: unknown, maxLen: number): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const clean = sanitize(value)
+		.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, maxLen)
+		.trim();
+	return clean.length > 0 ? clean : undefined;
+}
+
+function clampRatio(value: number): number {
+	const clamped = Math.min(1, Math.max(0, value));
+	const rounded = Math.round(clamped * 1_000_000) / 1_000_000;
+	return rounded === 0 ? 0 : rounded;
+}
+
+function normalizeInspectBox(value: unknown): BrowserInspectBox | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const rec = value as Record<string, unknown>;
+	const rawX = rec.x;
+	const rawY = rec.y;
+	const rawW = rec.width;
+	const rawH = rec.height;
+	if (
+		typeof rawX !== "number" ||
+		typeof rawY !== "number" ||
+		typeof rawW !== "number" ||
+		typeof rawH !== "number" ||
+		!Number.isFinite(rawX) ||
+		!Number.isFinite(rawY) ||
+		!Number.isFinite(rawW) ||
+		!Number.isFinite(rawH)
+	) {
+		return undefined;
+	}
+	const x = clampRatio(rawX);
+	const y = clampRatio(rawY);
+	const width = clampRatio(Math.min(Math.max(0, rawW), Math.max(0, 1 - x)));
+	const height = clampRatio(Math.min(Math.max(0, rawH), Math.max(0, 1 - y)));
+	return { x, y, width, height };
+}
+
+function normalizeInspectResult(value: unknown): BrowserInspectResult {
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		return { found: false };
+	}
+	const rec = value as Record<string, unknown>;
+	if (rec.found !== true) {
+		return { found: false };
+	}
+
+	const selector = sanitizeSingleLine(rec.selector, INSPECT_MAX_SELECTOR);
+	const rawTag = typeof rec.tagName === "string" ? rec.tagName.trim().toLowerCase() : "";
+	const tagName = INSPECT_TAG_RE.test(rawTag) ? rawTag : undefined;
+	const id = sanitizeSingleLine(rec.id, INSPECT_MAX_ID);
+	const text = sanitizeSingleLine(rec.text, INSPECT_MAX_TEXT);
+	const ariaLabel = sanitizeSingleLine(rec.ariaLabel, INSPECT_MAX_ARIA_LABEL);
+	const box = normalizeInspectBox(rec.box);
+
+	let classes: string[] | undefined;
+	if (Array.isArray(rec.classes)) {
+		const cleaned: string[] = [];
+		for (const item of rec.classes) {
+			const token = sanitizeSingleLine(item, INSPECT_MAX_CLASS_LEN);
+			if (token && !/\s/.test(token)) {
+				cleaned.push(token);
+				if (cleaned.length >= INSPECT_MAX_CLASSES) break;
+			}
+		}
+		if (cleaned.length > 0) classes = cleaned;
+	}
+
+	return {
+		found: true,
+		...(selector !== undefined ? { selector } : {}),
+		...(tagName !== undefined ? { tagName } : {}),
+		...(id !== undefined ? { id } : {}),
+		...(classes !== undefined ? { classes } : {}),
+		...(text !== undefined ? { text } : {}),
+		...(ariaLabel !== undefined ? { ariaLabel } : {}),
+		...(box !== undefined ? { box } : {}),
+	};
+}
+
+/**
+ * Builds the read-only in-page `Runtime.evaluate` script for `browser.inspect`.
+ * Maps normalized viewport ratios `(xRatio, yRatio)` in `[0, 1]` to CSS viewport pixels `(px, py)`,
+ * calls `document.elementFromPoint(px, py)`, and builds a concise deterministic CSS selector + geometry.
+ */
+export function buildInspectExpression(xRatio: number, yRatio: number, fallbackWidth: number, fallbackHeight: number): string {
+	const nx = Number.isFinite(xRatio) ? Math.min(1, Math.max(0, xRatio)) : 0;
+	const ny = Number.isFinite(yRatio) ? Math.min(1, Math.max(0, yRatio)) : 0;
+	const fw = Number.isFinite(fallbackWidth) && fallbackWidth > 0 ? Math.round(fallbackWidth) : DEFAULT_MAX_WIDTH;
+	const fh = Number.isFinite(fallbackHeight) && fallbackHeight > 0 ? Math.round(fallbackHeight) : DEFAULT_MAX_HEIGHT;
+	return `((nx, ny, fw, fh) => {
+try {
+	if (typeof document === "undefined" || typeof document.elementFromPoint !== "function") return { found: false };
+	const docEl = document.documentElement;
+	const vw = (typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0)
+		? window.innerWidth
+		: (docEl && typeof docEl.clientWidth === "number" && docEl.clientWidth > 0 ? docEl.clientWidth : fw);
+	const vh = (typeof window !== "undefined" && typeof window.innerHeight === "number" && window.innerHeight > 0)
+		? window.innerHeight
+		: (docEl && typeof docEl.clientHeight === "number" && docEl.clientHeight > 0 ? docEl.clientHeight : fh);
+	if (!(vw > 0 && vh > 0)) return { found: false };
+	const px = Math.min(Math.max(0, nx * vw), Math.max(0, vw - 1));
+	const py = Math.min(Math.max(0, ny * vh), Math.max(0, vh - 1));
+	const el = document.elementFromPoint(px, py);
+	if (!el || typeof el.tagName !== "string") return { found: false };
+	const cleanLine = (v, max) => {
+		if (typeof v !== "string" || v.length === 0) return "";
+		const trimmed = v.trim();
+		if (!trimmed) return "";
+		const bounded = trimmed.length > max * 4 ? trimmed.slice(0, max * 4) : trimmed;
+		return bounded.replace(/[\\x00-\\x1f\\x7f-\\x9f]/g, " ").replace(/\\s+/g, " ").trim().slice(0, max).trim();
+	};
+	const escapeCss = (raw) => {
+		if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(raw);
+		return String(raw).replace(/(^[0-9]|^-[0-9]|[^a-zA-Z0-9_-])/g, (ch) => "\\\\" + ch);
+	};
+	const isUnique = (sel) => {
+		if (!sel || typeof document.querySelectorAll !== "function") return false;
+		try {
+			return document.querySelectorAll(sel).length === 1;
+		} catch {
+			return false;
+		}
+	};
+	const getClasses = (node) => {
+		const out = [];
+		if (node.classList && typeof node.classList.length === "number") {
+			for (let i = 0; i < node.classList.length; i++) {
+				const token = cleanLine(String(node.classList[i] ?? ""), 128);
+				if (token && !/\\s/.test(token)) out.push(token);
+			}
+			return out;
+		}
+		const raw = typeof node.className === "string"
+			? node.className
+			: (node.className && typeof node.className.baseVal === "string" ? node.className.baseVal : "");
+		for (const part of raw.trim().split(/\\s+/)) {
+			const token = cleanLine(part, 128);
+			if (token && !/\\s/.test(token)) out.push(token);
+		}
+		return out;
+	};
+	const nthOfType = (node) => {
+		const parent = node.parentElement;
+		if (!parent || !parent.children) return 0;
+		const tag = String(node.tagName || "").toLowerCase();
+		let index = 0;
+		let total = 0;
+		for (let i = 0; i < parent.children.length; i++) {
+			const sibling = parent.children[i];
+			if (sibling && String(sibling.tagName || "").toLowerCase() === tag) {
+				total++;
+				if (sibling === node) index = total;
+			}
+		}
+		return total > 1 && index > 0 ? index : 0;
+	};
+	const buildSegment = (node, maxClasses) => {
+		const t = String(node.tagName || "").toLowerCase();
+		const cls = getClasses(node).slice(0, maxClasses);
+		return t + cls.map((c) => "." + escapeCss(c)).join("");
+	};
+	const buildSelector = (target) => {
+		const targetTag = String(target.tagName || "").toLowerCase();
+		const rawTargetId = typeof target.id === "string" ? target.id : "";
+		if (rawTargetId && rawTargetId === rawTargetId.trim() && !/\\s/.test(rawTargetId)) {
+			const idSel = "#" + escapeCss(rawTargetId);
+			if (idSel.length <= 256 && isUnique(idSel)) return idSel;
+		}
+		const targetClasses = getClasses(target);
+		if (targetClasses.length >= 1) {
+			const oneClass = targetTag + "." + escapeCss(targetClasses[0]);
+			if (oneClass.length <= 256 && isUnique(oneClass)) return oneClass;
+		}
+		const selfSeg = buildSegment(target, 2);
+		if (selfSeg.length <= 256 && isUnique(selfSeg)) return selfSeg;
+		const chain = [{ node: target, seg: selfSeg, anchored: false }];
+		let cur = target.parentElement;
+		while (cur && chain.length < 4) {
+			const curTag = String(cur.tagName || "").toLowerCase();
+			if (curTag === "html") break;
+			const rawCurId = typeof cur.id === "string" ? cur.id : "";
+			if (rawCurId && rawCurId === rawCurId.trim() && !/\\s/.test(rawCurId)) {
+				const idSel = "#" + escapeCss(rawCurId);
+				if (idSel.length <= 256 && isUnique(idSel)) {
+					chain.unshift({ node: cur, seg: idSel, anchored: true });
+					break;
+				}
+			}
+			chain.unshift({ node: cur, seg: buildSegment(cur, 2), anchored: false });
+			const candidate = chain.map((item) => item.seg).join(" > ");
+			if (candidate.length <= 256 && isUnique(candidate)) return candidate;
+			if (curTag === "body") break;
+			cur = cur.parentElement;
+		}
+		let candidate = chain.map((item) => item.seg).join(" > ");
+		if (!isUnique(candidate)) {
+			for (let i = chain.length - 1; i >= 0; i--) {
+				if (chain[i].anchored) continue;
+				const nth = nthOfType(chain[i].node);
+				if (nth > 0) {
+					chain[i].seg = chain[i].seg + ":nth-of-type(" + nth + ")";
+					candidate = chain.map((item) => item.seg).join(" > ");
+					if (candidate.length <= 256 && isUnique(candidate)) return candidate;
+				}
+			}
+		}
+		while (chain.length > 1 && chain.map((item) => item.seg).join(" > ").length > 256) {
+			chain.shift();
+		}
+		candidate = chain.map((item) => item.seg).join(" > ");
+		if (candidate.length <= 256) return candidate;
+		if (targetClasses.length >= 1) {
+			const fallbackOne = targetTag + "." + escapeCss(targetClasses[0]);
+			if (fallbackOne.length <= 256) return fallbackOne;
+		}
+		return targetTag.slice(0, 256);
+	};
+	const tagName = String(el.tagName || "").toLowerCase();
+	const id = cleanLine(typeof el.id === "string" ? el.id : "", 128);
+	const classes = getClasses(el).slice(0, 8);
+	const ariaLabel = typeof el.getAttribute === "function" ? cleanLine(el.getAttribute("aria-label") ?? "", 160) : "";
+	const isPassword = tagName === "input" && typeof el.type === "string" && el.type.toLowerCase() === "password";
+	let rawText = "";
+	if (!isPassword && (tagName === "input" || tagName === "textarea") && typeof el.value === "string" && el.value.trim()) {
+		rawText = el.value;
+	} else if (tagName === "select" && el.options && typeof el.selectedIndex === "number" && el.options[el.selectedIndex]) {
+		rawText = String(el.options[el.selectedIndex].text || el.value || "");
+	} else if (typeof el.innerText === "string" && el.innerText.trim()) {
+		rawText = el.innerText;
+	} else if (typeof el.textContent === "string" && el.textContent.trim()) {
+		rawText = el.textContent;
+	}
+	const text = cleanLine(rawText, 200);
+	let box;
+	if (typeof el.getBoundingClientRect === "function") {
+		const rect = el.getBoundingClientRect();
+		if (rect) {
+			const rLeft = Number.isFinite(rect.left) ? rect.left : rect.x;
+			const rTop = Number.isFinite(rect.top) ? rect.top : rect.y;
+			const rRight = Number.isFinite(rect.right) ? rect.right : (Number.isFinite(rLeft) && Number.isFinite(rect.width) ? rLeft + rect.width : NaN);
+			const rBottom = Number.isFinite(rect.bottom) ? rect.bottom : (Number.isFinite(rTop) && Number.isFinite(rect.height) ? rTop + rect.height : NaN);
+			if (Number.isFinite(rLeft) && Number.isFinite(rTop) && Number.isFinite(rRight) && Number.isFinite(rBottom)) {
+				const left = Math.max(0, Math.min(vw, rLeft));
+				const top = Math.max(0, Math.min(vh, rTop));
+				const right = Math.max(left, Math.min(vw, rRight));
+				const bottom = Math.max(top, Math.min(vh, rBottom));
+				box = {
+					x: left / vw,
+					y: top / vh,
+					width: (right - left) / vw,
+					height: (bottom - top) / vh,
+				};
+			}
+		}
+	}
+	const selector = buildSelector(el);
+	return {
+		found: true,
+		...(selector ? { selector } : {}),
+		...(tagName ? { tagName } : {}),
+		...(id ? { id } : {}),
+		...(classes.length > 0 ? { classes } : {}),
+		...(text ? { text } : {}),
+		...(ariaLabel ? { ariaLabel } : {}),
+		...(box ? { box } : {}),
+	};
+} catch {
+	return { found: false };
+}
+})(${nx}, ${ny}, ${fw}, ${fh})`;
 }
 
 async function awaitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
@@ -669,6 +964,60 @@ export class BrowserManager {
 					await session.cdp.send("Page.navigateToHistoryEntry", { entryId: entry.id });
 				}
 			}
+		}
+	}
+
+	async inspect(peer: BrowserPeer, params: { agentId: string; x: number; y: number }): Promise<Results["browser.inspect"]> {
+		if (
+			typeof params.x !== "number" ||
+			typeof params.y !== "number" ||
+			!Number.isFinite(params.x) ||
+			!Number.isFinite(params.y) ||
+			params.x < 0 ||
+			params.x > 1 ||
+			params.y < 0 ||
+			params.y > 1
+		) {
+			throw new NodeError("invalid", "browser.inspect coordinates x and y must be finite ratios in [0, 1]");
+		}
+
+		const resolved = this.#options.resolveAgent(params.agentId);
+		if (!resolved) {
+			throw new NodeError("not_found", `unknown or unowned agent: ${params.agentId}`);
+		}
+
+		const session = this.#sessions.get(params.agentId);
+		if (!session || session.closed) {
+			return { found: false };
+		}
+
+		if (!session.viewers.has(peer)) {
+			throw new NodeError("permission_denied", `peer must be attached to browser session: ${params.agentId}`);
+		}
+
+		const expression = buildInspectExpression(
+			params.x,
+			params.y,
+			session.width ?? session.maxWidth,
+			session.height ?? session.maxHeight,
+		);
+
+		try {
+			const response = await session.cdp.send("Runtime.evaluate", {
+				expression,
+				returnByValue: true,
+				awaitPromise: false,
+				userGesture: false,
+				silent: true,
+			});
+			if (response.exceptionDetails !== undefined) {
+				return { found: false };
+			}
+			const resultObj = response.result as { value?: unknown } | undefined;
+			return normalizeInspectResult(resultObj?.value);
+		} catch (error) {
+			this.#log(`browser[${params.agentId}]: inspect failed: ${error instanceof Error ? error.message : String(error)}`);
+			return { found: false };
 		}
 	}
 

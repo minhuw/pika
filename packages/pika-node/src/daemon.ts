@@ -662,6 +662,8 @@ export class Daemon {
 				}
 				return await this.browser.control(peer, request);
 			}
+			case "browser.inspect":
+				return await this.browser.inspect(peer, request);
 
 			// RFC-005 WebRTC Plane 2
 			case "rtc.open": {

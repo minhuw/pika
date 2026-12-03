@@ -1,7 +1,15 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LIMITS, type NodeEvent } from "@pika/protocol/protocol";
+import { runInNewContext } from "node:vm";
+import {
+	type BrowserInspectResult,
+	isBrowserInspectResult,
+	LIMITS,
+	type NodeEvent,
+	type NodeMessage,
+	parseNodeMessage,
+} from "@pika/protocol/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	BROWSER_ACK_TIMEOUT_MS,
@@ -12,8 +20,10 @@ import {
 	BrowserManager,
 	type BrowserPeer,
 } from "../src/browser.ts";
+import { Daemon, type Peer } from "../src/daemon.ts";
 import type { NodeError } from "../src/errors.ts";
 import { ensureDirs, paths as makePaths, type Paths } from "../src/paths.ts";
+import { Inbox, innerClient } from "./support.ts";
 
 class MockCdpClient implements BrowserCdpClient {
 	readonly calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
@@ -27,11 +37,15 @@ class MockCdpClient implements BrowserCdpClient {
 			{ id: 12, url: "https://example.com/third" },
 		],
 	};
+	onEvaluate?: (params: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
 
 	async send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>> {
 		this.calls.push({ method, ...(params !== undefined ? { params } : {}) });
 		if (method === "Page.getNavigationHistory") {
 			return { ...this.navigationHistory };
+		}
+		if (method === "Runtime.evaluate" && this.onEvaluate) {
+			return await this.onEvaluate(params ?? {});
 		}
 		return {};
 	}
@@ -494,5 +508,589 @@ describe("BrowserManager", () => {
 		expect(manager.getActiveLease("sess-rev")).toBeUndefined();
 
 		manager.dispose();
+	});
+
+	describe("browser.inspect", () => {
+		interface MockDomElement {
+			tagName: string;
+			id: string;
+			classes: string[];
+			classList: string[];
+			innerText?: string;
+			textContent?: string;
+			value?: string;
+			type?: string;
+			ariaLabel?: string;
+			rect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+			parentElement: MockDomElement | null;
+			children: MockDomElement[];
+			getAttribute: (name: string) => string | null;
+			getBoundingClientRect: () => { left: number; top: number; right: number; bottom: number; width: number; height: number };
+		}
+
+		function makeDomNode(opts: {
+			tagName: string;
+			id?: string;
+			classes?: string[];
+			innerText?: string;
+			textContent?: string;
+			value?: string;
+			type?: string;
+			ariaLabel?: string;
+			rect?: { left: number; top: number; width: number; height: number };
+			children?: MockDomElement[];
+		}): MockDomElement {
+			const rectInput = opts.rect ?? { left: 0, top: 0, width: 100, height: 40 };
+			const rect = {
+				left: rectInput.left,
+				top: rectInput.top,
+				right: rectInput.left + rectInput.width,
+				bottom: rectInput.top + rectInput.height,
+				width: rectInput.width,
+				height: rectInput.height,
+			};
+			const classes = opts.classes ?? [];
+			const node: MockDomElement = {
+				tagName: opts.tagName.toUpperCase(),
+				id: opts.id ?? "",
+				classes,
+				classList: classes,
+				...(opts.innerText !== undefined ? { innerText: opts.innerText } : {}),
+				...(opts.textContent !== undefined ? { textContent: opts.textContent } : {}),
+				...(opts.value !== undefined ? { value: opts.value } : {}),
+				...(opts.type !== undefined ? { type: opts.type } : {}),
+				...(opts.ariaLabel !== undefined ? { ariaLabel: opts.ariaLabel } : {}),
+				rect,
+				parentElement: null,
+				children: opts.children ?? [],
+				getAttribute: (name: string) => (name === "aria-label" ? (opts.ariaLabel ?? null) : null),
+				getBoundingClientRect: () => ({ ...rect }),
+			};
+			for (const child of node.children) {
+				child.parentElement = node;
+			}
+			return node;
+		}
+
+		function matchesSimpleSelector(node: MockDomElement, part: string): boolean {
+			let rest = part.trim();
+			let expectedNth: number | undefined;
+			const nthMatch = /:nth-of-type\((\d+)\)$/.exec(rest);
+			if (nthMatch) {
+				expectedNth = Number(nthMatch[1]);
+				rest = rest.slice(0, nthMatch.index);
+			}
+			if (rest.startsWith("#")) {
+				const targetId = rest.slice(1).replace(/\\(.)/g, "$1");
+				if (node.id !== targetId) return false;
+			} else {
+				const segments = rest.split(".");
+				const tag = segments[0];
+				if (tag && node.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+				for (const cls of segments.slice(1)) {
+					const unescaped = cls.replace(/\\(.)/g, "$1");
+					if (!node.classes.includes(unescaped)) return false;
+				}
+			}
+			if (expectedNth !== undefined) {
+				const parent = node.parentElement;
+				if (!parent) return false;
+				const sameTag = parent.children.filter((c) => c.tagName.toLowerCase() === node.tagName.toLowerCase());
+				if (sameTag.indexOf(node) + 1 !== expectedNth) return false;
+			}
+			return true;
+		}
+
+		function matchesSelector(node: MockDomElement, selector: string): boolean {
+			const parts = selector.split(">").map((s) => s.trim());
+			let cur: MockDomElement | null = node;
+			for (let i = parts.length - 1; i >= 0; i--) {
+				if (!cur || !matchesSimpleSelector(cur, parts[i]!)) return false;
+				cur = cur.parentElement;
+			}
+			return true;
+		}
+
+		function createMockDomSandbox(opts: {
+			root: MockDomElement;
+			innerWidth?: number;
+			innerHeight?: number;
+			hitTest: (px: number, py: number) => MockDomElement | null;
+		}) {
+			const allNodes: MockDomElement[] = [];
+			const walk = (n: MockDomElement) => {
+				allNodes.push(n);
+				for (const c of n.children) walk(c);
+			};
+			walk(opts.root);
+			const hitCalls: Array<{ px: number; py: number }> = [];
+			const document = {
+				documentElement: { clientWidth: opts.innerWidth ?? 0, clientHeight: opts.innerHeight ?? 0 },
+				elementFromPoint(px: number, py: number) {
+					hitCalls.push({ px, py });
+					return opts.hitTest(px, py);
+				},
+				querySelectorAll(selector: string) {
+					return allNodes.filter((n) => matchesSelector(n, selector));
+				},
+			};
+			const windowObj =
+				opts.innerWidth !== undefined && opts.innerHeight !== undefined
+					? { innerWidth: opts.innerWidth, innerHeight: opts.innerHeight }
+					: {};
+			return {
+				hitCalls,
+				evaluate(expression: string): Record<string, unknown> {
+					const value = runInNewContext(expression, { document, window: windowObj });
+					return { result: { type: "object", value } };
+				},
+			};
+		}
+
+		it("inspects elements read-only in view_only mode without requiring a Human Browser Lease", async () => {
+			const saveBtn = makeDomNode({
+				tagName: "button",
+				id: "submit",
+				classes: ["save-btn", "primary"],
+				innerText: "  Save\n  Changes  ",
+				ariaLabel: "Save profile settings",
+				rect: { left: 128, top: 160, width: 256, height: 40 },
+			});
+			const body = makeDomNode({ tagName: "body", children: [saveBtn] });
+			const dom = createMockDomSandbox({
+				root: body,
+				innerWidth: 1280,
+				innerHeight: 800,
+				hitTest: (px, py) => (px >= 128 && px <= 384 && py >= 160 && py <= 200 ? saveBtn : null),
+			});
+
+			const cdp = new MockCdpClient();
+			cdp.onEvaluate = (params) => dom.evaluate(String(params.expression ?? ""));
+			const manager = new BrowserManager({
+				paths: nodePaths,
+				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-inspect", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
+				connectCdp: async () => cdp,
+			});
+
+			const peer1 = makePeer({ name: "viewer-1", channelId: "ch-1", clientFingerprint: "1".repeat(64) });
+			const peer2 = makePeer({ name: "viewer-2", channelId: "ch-2", clientFingerprint: "2".repeat(64) });
+			await manager.attach(peer1, { agentId: "ag-1" });
+			await manager.attach(peer2, { agentId: "ag-1" });
+
+			// No lease active; peer1 is strictly view_only and can inspect safely.
+			expect(manager.getActiveLease("sess-inspect")).toBeUndefined();
+			const result = await manager.inspect(peer1, { agentId: "ag-1", x: 0.2, y: 0.225 });
+			expect(isBrowserInspectResult(result)).toBe(true);
+			expect(result).toEqual({
+				found: true,
+				selector: "#submit",
+				tagName: "button",
+				id: "submit",
+				classes: ["save-btn", "primary"],
+				text: "Save Changes",
+				ariaLabel: "Save profile settings",
+				box: { x: 0.1, y: 0.2, width: 0.2, height: 0.05 },
+			});
+			expect(dom.hitCalls).toEqual([{ px: 256, py: 180 }]);
+
+			// Verify read-only Runtime.evaluate flags and zero mutation calls / leases.
+			const evalCall = cdp.calls.find((c) => c.method === "Runtime.evaluate");
+			expect(evalCall?.params).toMatchObject({
+				returnByValue: true,
+				awaitPromise: false,
+				userGesture: false,
+				silent: true,
+			});
+			expect(cdp.calls.some((c) => c.method.startsWith("Input.") || c.method === "Page.navigate")).toBe(false);
+			expect(manager.getActiveLease("sess-inspect")).toBeUndefined();
+
+			// Even while peer1 holds an interactive lease, attached view_only peer2 can still inspect read-only.
+			await manager.control(peer1, { agentId: "ag-1", mode: "interactive" });
+			const peer2Result = await manager.inspect(peer2, { agentId: "ag-1", x: 0.2, y: 0.225 });
+			expect(peer2Result.found).toBe(true);
+			expect(peer2Result.selector).toBe("#submit");
+
+			// Point with no matching element returns { found: false } cleanly.
+			const miss = await manager.inspect(peer1, { agentId: "ag-1", x: 0.9, y: 0.9 });
+			expect(miss).toEqual({ found: false });
+
+			manager.dispose();
+		});
+
+		it("builds deterministic concise selectors (#id, tag.class, ancestor path <= 4 segments, nth-of-type) and masks password inputs", async () => {
+			const uniqueClassBtn = makeDomNode({
+				tagName: "button",
+				classes: ["save-btn", "btn-lg"],
+				innerText: "Save",
+				rect: { left: 10, top: 10, width: 80, height: 30 },
+			});
+			const dupBtn1 = makeDomNode({
+				tagName: "button",
+				id: "dup",
+				classes: ["action"],
+				innerText: "Cancel",
+				rect: { left: 10, top: 60, width: 80, height: 30 },
+			});
+			const dupBtn2 = makeDomNode({
+				tagName: "button",
+				id: "dup",
+				classes: ["action"],
+				innerText: "Confirm",
+				rect: { left: 100, top: 60, width: 80, height: 30 },
+			});
+			const modal = makeDomNode({
+				tagName: "section",
+				id: "checkout-modal",
+				children: [dupBtn1, dupBtn2],
+			});
+			const deepSpan = makeDomNode({
+				tagName: "span",
+				classes: ["leaf"],
+				textContent: "Deep text",
+				rect: { left: 300, top: 300, width: 50, height: 20 },
+			});
+			const deepTree = makeDomNode({
+				tagName: "div",
+				classes: ["l1"],
+				children: [
+					makeDomNode({
+						tagName: "div",
+						classes: ["l2"],
+						children: [
+							makeDomNode({
+								tagName: "div",
+								classes: ["l3"],
+								children: [
+									makeDomNode({
+										tagName: "div",
+										classes: ["l4"],
+										children: [
+											makeDomNode({
+												tagName: "div",
+												classes: ["l5"],
+												children: [deepSpan],
+											}),
+										],
+									}),
+								],
+							}),
+						],
+					}),
+				],
+			});
+			// Add a second identical 5-level deep tree so the selector builder must climb and cap at 4 segments.
+			const makeRepeatedDeepTree = (leaf: MockDomElement) =>
+				makeDomNode({
+					tagName: "div",
+					classes: ["g1"],
+					children: [
+						makeDomNode({
+							tagName: "div",
+							classes: ["g2"],
+							children: [
+								makeDomNode({
+									tagName: "div",
+									classes: ["g3"],
+									children: [
+										makeDomNode({
+											tagName: "div",
+											classes: ["g4"],
+											children: [
+												makeDomNode({
+													tagName: "div",
+													classes: ["g5"],
+													children: [leaf],
+												}),
+											],
+										}),
+									],
+								}),
+							],
+						}),
+					],
+				});
+			const cappedLeaf1 = makeDomNode({ tagName: "span", classes: ["dup-leaf"], textContent: "Branch 1" });
+			const cappedLeaf2 = makeDomNode({ tagName: "span", classes: ["dup-leaf"], textContent: "Branch 2" });
+			const deepSpanTwin = makeDomNode({ tagName: "span", classes: ["leaf"], textContent: "Other" });
+			const passwordInput = makeDomNode({
+				tagName: "input",
+				id: "pw",
+				type: "password",
+				value: "super-secret-password",
+				ariaLabel: "Password",
+				rect: { left: -20, top: 780, width: 220, height: 60 },
+			});
+			const textInput = makeDomNode({
+				tagName: "input",
+				id: "email",
+				type: "email",
+				value: "alice@example.com",
+				rect: { left: 400, top: 100, width: 200, height: 32 },
+			});
+			const body = makeDomNode({
+				tagName: "body",
+				children: [
+					uniqueClassBtn,
+					modal,
+					deepTree,
+					deepSpanTwin,
+					makeRepeatedDeepTree(cappedLeaf1),
+					makeRepeatedDeepTree(cappedLeaf2),
+					passwordInput,
+					textInput,
+				],
+			});
+
+			let targetNode: MockDomElement | null = null;
+			const dom = createMockDomSandbox({
+				root: body,
+				innerWidth: 1000,
+				innerHeight: 800,
+				hitTest: () => targetNode,
+			});
+
+			const cdp = new MockCdpClient();
+			cdp.onEvaluate = (params) => dom.evaluate(String(params.expression ?? ""));
+			const manager = new BrowserManager({
+				paths: nodePaths,
+				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-sel", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
+				connectCdp: async () => cdp,
+			});
+			const peer = makePeer();
+			await manager.attach(peer, { agentId: "ag-1" });
+
+			// 1. Unique class -> button.save-btn
+			targetNode = uniqueClassBtn;
+			const r1 = await manager.inspect(peer, { agentId: "ag-1", x: 0.05, y: 0.03 });
+			expect(r1.selector).toBe("button.save-btn");
+
+			// 2. Non-unique #dup inside unique #checkout-modal -> #checkout-modal > button.action:nth-of-type(2)
+			targetNode = dupBtn2;
+			const r2 = await manager.inspect(peer, { agentId: "ag-1", x: 0.14, y: 0.09 });
+			expect(r2.selector).toBe("#checkout-modal > button.action:nth-of-type(2)");
+			expect(r2.id).toBe("dup");
+			expect(r2.text).toBe("Confirm");
+
+			// 3a. Stops at minimal unique ancestor path (2 segments) when already unique
+			targetNode = deepSpan;
+			const r3a = await manager.inspect(peer, { agentId: "ag-1", x: 0.32, y: 0.38 });
+			expect(r3a.found).toBe(true);
+			expect(r3a.selector).toBe("div.l5 > span.leaf");
+
+			// 3b. Ambiguous deeply nested element -> ancestor path capped at <= 4 segments
+			targetNode = cappedLeaf1;
+			const r3b = await manager.inspect(peer, { agentId: "ag-1", x: 0.32, y: 0.38 });
+			expect(r3b.found).toBe(true);
+			expect(r3b.selector!.split(" > ").length).toBeLessThanOrEqual(4);
+			expect(r3b.selector).toBe("div.g3 > div.g4 > div.g5 > span.dup-leaf");
+
+			// 4. Password input -> never exposes password value, clamps partially off-screen box into [0, 1]
+			targetNode = passwordInput;
+			const r4 = await manager.inspect(peer, { agentId: "ag-1", x: 0.05, y: 1 });
+			expect(r4).toEqual({
+				found: true,
+				selector: "#pw",
+				tagName: "input",
+				id: "pw",
+				ariaLabel: "Password",
+				box: { x: 0, y: 0.975, width: 0.2, height: 0.025 },
+			});
+			expect(r4.text).toBeUndefined();
+			// Right/bottom edge ratio 1.0 clamps to vw-1 / vh-1 so elementFromPoint stays inside viewport
+			expect(dom.hitCalls.at(-1)).toEqual({ px: 50, py: 799 });
+
+			// 5. Normal input -> extracts value
+			targetNode = textInput;
+			const r5 = await manager.inspect(peer, { agentId: "ag-1", x: 0.5, y: 0.15 });
+			expect(r5.text).toBe("alice@example.com");
+
+			manager.dispose();
+		});
+
+		it("falls back to screencast viewport dimensions when window.innerWidth is unavailable", async () => {
+			const boxNode = makeDomNode({
+				tagName: "div",
+				id: "hero",
+				rect: { left: 320, top: 200, width: 640, height: 400 },
+			});
+			const dom = createMockDomSandbox({
+				root: boxNode,
+				hitTest: () => boxNode,
+			});
+
+			const cdp = new MockCdpClient();
+			cdp.onEvaluate = (params) => dom.evaluate(String(params.expression ?? ""));
+			const manager = new BrowserManager({
+				paths: nodePaths,
+				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-vp", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
+				connectCdp: async () => cdp,
+			});
+			const peer = makePeer();
+			await manager.attach(peer, { agentId: "ag-1" });
+			cdp.emit("Page.screencastFrame", {
+				sessionId: 1,
+				data: makeJpegBase64(1024),
+				metadata: { deviceWidth: 1600, deviceHeight: 1000 },
+			});
+
+			const res = await manager.inspect(peer, { agentId: "ag-1", x: 0.5, y: 0.25 });
+			expect(dom.hitCalls).toEqual([{ px: 800, py: 250 }]);
+			expect(res.box).toEqual({ x: 0.2, y: 0.2, width: 0.4, height: 0.4 });
+			manager.dispose();
+		});
+
+		it("sanitizes untrusted CDP payloads and returns { found: false } on CDP errors, missing sessions, or exceptions", async () => {
+			const cdp = new MockCdpClient();
+			const manager = new BrowserManager({
+				paths: nodePaths,
+				resolveAgent: (agentId) =>
+					agentId === "ag-1" ? { agentId, sessionId: "sess-san", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" } : undefined,
+				connectCdp: async () => cdp,
+			});
+
+			const peer1 = makePeer({ name: "p1", channelId: "ch-1" });
+			const peer2 = makePeer({ name: "p2", channelId: "ch-2" });
+
+			// Unknown agent -> not_found
+			await expect(manager.inspect(peer1, { agentId: "unknown", x: 0.5, y: 0.5 })).rejects.toMatchObject({
+				code: "not_found",
+			});
+
+			// Invalid coordinates -> invalid
+			await expect(manager.inspect(peer1, { agentId: "ag-1", x: 1.2, y: 0.5 })).rejects.toMatchObject({
+				code: "invalid",
+			});
+			await expect(manager.inspect(peer1, { agentId: "ag-1", x: Number.NaN, y: 0.5 })).rejects.toMatchObject({
+				code: "invalid",
+			});
+
+			// Known agent with no live CDP session -> cleanly returns { found: false }
+			expect(await manager.inspect(peer1, { agentId: "ag-1", x: 0.5, y: 0.5 })).toEqual({ found: false });
+
+			// Attach peer1; unattached peer2 gets permission_denied
+			await manager.attach(peer1, { agentId: "ag-1" });
+			await expect(manager.inspect(peer2, { agentId: "ag-1", x: 0.5, y: 0.5 })).rejects.toMatchObject({
+				code: "permission_denied",
+			});
+
+			// Hostile/oversized CDP return value gets strictly sanitized & bounded
+			cdp.onEvaluate = () => ({
+				result: {
+					value: {
+						found: true,
+						selector: `\x1b[31mbutton.save\x07\n${"a".repeat(300)}`,
+						tagName: "BUTTON",
+						id: `my-id\t${"x".repeat(200)}`,
+						classes: ["c1", "c2", "bad class", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"],
+						text: `Hello\r\n\t\x1b[1mWorld\x1b[0m ${"z".repeat(250)}`,
+						ariaLabel: `Label\x00${"y".repeat(200)}`,
+						box: { x: -0.5, y: 0.8, width: 2.0, height: 0.5 },
+					},
+				},
+			});
+			const sanitized = await manager.inspect(peer1, { agentId: "ag-1", x: 0.5, y: 0.5 });
+			expect(isBrowserInspectResult(sanitized)).toBe(true);
+			expect(sanitized.found).toBe(true);
+			expect(sanitized.selector!.length).toBeLessThanOrEqual(256);
+			expect(sanitized.selector).not.toContain("\x1b");
+			expect(sanitized.tagName).toBe("button");
+			expect(sanitized.id!.length).toBeLessThanOrEqual(128);
+			expect(sanitized.classes).toEqual(["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]);
+			expect(sanitized.text!.length).toBeLessThanOrEqual(200);
+			expect(sanitized.text).toMatch(/^Hello World /);
+			expect(sanitized.ariaLabel!.length).toBeLessThanOrEqual(160);
+			expect(sanitized.box).toEqual({ x: 0, y: 0.8, width: 1, height: 0.2 });
+
+			// CDP exceptionDetails -> { found: false }
+			cdp.onEvaluate = () => ({ exceptionDetails: { text: "Execution context was destroyed" } });
+			expect(await manager.inspect(peer1, { agentId: "ag-1", x: 0.5, y: 0.5 })).toEqual({ found: false });
+
+			// CDP transport rejection -> { found: false }
+			cdp.onEvaluate = () => Promise.reject(new Error("CDP WebSocket closed"));
+			expect(await manager.inspect(peer1, { agentId: "ag-1", x: 0.5, y: 0.5 })).toEqual({ found: false });
+
+			// After detach closes session -> { found: false }
+			manager.detach(peer1, "ag-1");
+			expect(await manager.inspect(peer1, { agentId: "ag-1", x: 0.5, y: 0.5 })).toEqual({ found: false });
+
+			manager.dispose();
+		});
+
+		it("dispatches browser.inspect end-to-end through Daemon in view_only mode for admin and member peers", async () => {
+			const cdp = new MockCdpClient();
+			cdp.onEvaluate = () => ({
+				result: {
+					value: {
+						found: true,
+						selector: "button.save-btn",
+						tagName: "button",
+						classes: ["save-btn"],
+						text: "Save",
+						box: { x: 0.25, y: 0.5, width: 0.1, height: 0.05 },
+					},
+				},
+			});
+
+			const daemon = new Daemon({
+				paths: nodePaths,
+				browserOptions: {
+					resolveAgent: (agentId) =>
+						agentId === "ag-1" ? { agentId, sessionId: "sess-daemon", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" } : undefined,
+					connectCdp: async () => cdp,
+				},
+			});
+
+			const connect = (role: "admin" | "member", idx: number) => {
+				const inbox = new Inbox();
+				let closed = false;
+				const peer: Peer = {
+					name: `${role}-${idx}`,
+					channelId: `ch-${idx}`,
+					clientFingerprint: `${idx}`.padStart(64, "c"),
+					role,
+					get closed() {
+						return closed;
+					},
+					send(message: NodeMessage) {
+						if (closed) return;
+						const parsed = parseNodeMessage(message);
+						if (!parsed.ok) throw new Error(`invalid daemon message: ${JSON.stringify(message)}`);
+						inbox.push(message as NodeMessage & Record<string, unknown>);
+					},
+					buffered: () => 0,
+				};
+				daemon.addPeer(peer);
+				return innerClient(
+					inbox,
+					(msg) => daemon.handle(peer, msg),
+					() => {
+						closed = true;
+						daemon.removePeer(peer);
+					},
+				);
+			};
+
+			try {
+				const member = connect("member", 1);
+				await member.request("browser.attach", { agentId: "ag-1" });
+				const result = await member.request<BrowserInspectResult>("browser.inspect", { agentId: "ag-1", x: 0.3, y: 0.52 });
+				expect(isBrowserInspectResult(result)).toBe(true);
+				expect(result).toEqual({
+					found: true,
+					selector: "button.save-btn",
+					tagName: "button",
+					classes: ["save-btn"],
+					text: "Save",
+					box: { x: 0.25, y: 0.5, width: 0.1, height: 0.05 },
+				});
+
+				// Out-of-range coordinates rejected at protocol boundary with code: "invalid"
+				const err = await member.requestError("browser.inspect", { agentId: "ag-1", x: 1.5, y: 0.5 });
+				expect(err.code).toBe("invalid");
+				member.close();
+			} finally {
+				await daemon.shutdown();
+			}
+		});
 	});
 });

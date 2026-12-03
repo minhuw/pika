@@ -579,6 +579,22 @@ export type BrowserInputEvent =
     | { kind: "wheel"; x: number; y: number; deltaX: number; deltaY: number; modifiers?: number }
     | { kind: "key"; action: "down" | "up" | "char"; key: string; code?: string; text?: string; modifiers?: number }
     | { kind: "navigate"; action: "goto" | "back" | "forward" | "reload"; url?: string };
+export interface BrowserInspectBox {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+export interface BrowserInspectResult {
+    found: boolean;
+    selector?: string;
+    tagName?: string;
+    id?: string;
+    classes?: string[];
+    text?: string;
+    ariaLabel?: string;
+    box?: BrowserInspectBox;
+}
 
 export interface RtcIceServer {
     urls: string | string[];
@@ -627,6 +643,7 @@ export interface Requests {
     "browser.attach": { agentId: string; maxWidth?: number; maxHeight?: number; quality?: number };
     "browser.detach": { agentId: string };
     "browser.control": { agentId: string; mode: ControlMode; pauseRun?: boolean };
+    "browser.inspect": { agentId: string; x: number; y: number };
     "rtc.open": { iceServers?: RtcIceServer[]; targets: RtcTarget[]; desktopMode?: ControlMode };
     "rtc.close": { rtcId: string; reason?: string };
     "rtc.control": { rtcId: string; mode: ControlMode; pauseRun?: boolean; displayId?: string };
@@ -713,6 +730,7 @@ export interface Results {
     };
     "browser.detach": Record<never, never>;
     "browser.control": { agentId: string; mode: ControlMode; leaseHolder?: string; expiresAt?: number };
+    "browser.inspect": BrowserInspectResult;
     "rtc.open": { rtcId: string; generation: number; permittedTargets: RtcTarget[]; desktopCapability?: DesktopCapability };
     "rtc.close": Record<never, never>;
     "rtc.control": { rtcId: string; mode: ControlMode; leaseHolder?: string; expiresAt?: number };
@@ -906,6 +924,7 @@ const requestId: Check = value => typeof value === "string" && REQUEST_ID.test(v
 const safeId: Check = value => typeof value === "string" && SAFE_ID.test(value) && !value.includes("..");
 const int = (min: number, max = Number.MAX_SAFE_INTEGER): Check => value => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 const finiteNum: Check = value => typeof value === "number" && Number.isFinite(value);
+const unitRatio: Check = value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 const time = int(0);
 const bool: Check = value => typeof value === "boolean";
 const literal = (...values: unknown[]): Check => value => values.includes(value);
@@ -1346,6 +1365,7 @@ export const parseClientMessage = parser<ClientMessage>({
     "browser.ack": { agentId: id, frameSeq: int(1) },
     "browser.input": { agentId: id, event: browserInputEvent },
     "browser.control": { id: requestId, agentId: id, mode: controlMode, "?pauseRun": bool },
+    "browser.inspect": { id: requestId, agentId: id, x: unitRatio, y: unitRatio },
     "rtc.open": { id: requestId, "?iceServers": arrayOf(rtcIceServer, 16), targets: arrayOf(rtcTarget, 32, 1), "?desktopMode": controlMode },
     "rtc.offer": rtcOfferAnswerSpec,
     "rtc.answer": rtcOfferAnswerSpec,
@@ -1480,6 +1500,35 @@ export const isAgentModelProviderCatalog: Check = agentModelProviderCatalog;
 export const isAgentModelsResult: Check = object({
     providers: arrayOf(agentModelProviderCatalog, 512),
 });
+
+const BROWSER_TAG = /^[a-z][a-z0-9:._-]{0,63}$/;
+const browserTagName: Check = value => typeof value === "string" && BROWSER_TAG.test(value);
+const browserClassName: Check = value => label(128)(value) && !/\s/.test(value as string);
+const browserInspectBox = object({
+    x: unitRatio,
+    y: unitRatio,
+    width: unitRatio,
+    height: unitRatio,
+});
+export const isBrowserInspectBox: Check = browserInspectBox;
+export const isBrowserInspectResult: Check = object({
+    found: bool,
+    "?selector": label(256),
+    "?tagName": browserTagName,
+    "?id": label(128),
+    "?classes": arrayOf(browserClassName, 8),
+    "?text": label(200),
+    "?ariaLabel": label(160),
+    "?box": browserInspectBox,
+}, result => result.found === true || (
+    result.selector === undefined
+    && result.tagName === undefined
+    && result.id === undefined
+    && result.classes === undefined
+    && result.text === undefined
+    && result.ariaLabel === undefined
+    && result.box === undefined
+));
 
 const agentInfo = object({
     agentId: id,

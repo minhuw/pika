@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-    becameDone, CAPABILITIES, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentContextUsage, isAgentInfo, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isCheckout, isCloneUrl, isOversizedSessionEntryStub, isWorktree,
+    becameDone, CAPABILITIES, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentContextUsage, isAgentInfo, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isOversizedSessionEntryStub, isWorktree,
     encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SETUP_ROLE,
     parseBridgeMessage, parseChannelBody, parseClientMessage, parseClientToServer, parseDaemonToBridge, parseNodeMessage,
     parseNodeToServer, parseProgramStatus, parseServerToClient, parseServerToNode, toBase64Url, utf8Length, verifySdpSingleFingerprint,
@@ -682,6 +682,72 @@ describe("checkouts", () => {
         expect(parseClientMessage({ type: "browser.ack", agentId: "a1", frameSeq: 0 }).ok).toBe(false);
         expect(parseClientMessage({ type: "browser.control", id: "b3", agentId: "a1", mode: "interactive", pauseRun: true }).ok).toBe(true);
         expect(parseClientMessage({ type: "browser.control", id: "b3", agentId: "a1", mode: "admin" }).ok).toBe(false);
+        expect(parseClientMessage({ type: "browser.inspect", id: "b4", agentId: "a1", x: 0, y: 0 })).toEqual({
+            ok: true,
+            message: { type: "browser.inspect", id: "b4", agentId: "a1", x: 0, y: 0 },
+        });
+        expect(parseClientMessage({ type: "browser.inspect", id: "b4", agentId: "a1", x: 0.42, y: 0.78, extra: "dropped" })).toEqual({
+            ok: true,
+            message: { type: "browser.inspect", id: "b4", agentId: "a1", x: 0.42, y: 0.78 },
+        });
+        expect(parseClientMessage({ type: "browser.inspect", id: "b4", agentId: "a1", x: 1, y: 1 }).ok).toBe(true);
+        for (const badInspect of [
+            { type: "browser.inspect", agentId: "a1", x: 0.5, y: 0.5 },
+            { type: "browser.inspect", id: "b4", agentId: "bad id", x: 0.5, y: 0.5 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: -0.001, y: 0.5 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: 1.001, y: 0.5 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: 0.5, y: -1 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: 0.5, y: 1.5 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: Number.NaN, y: 0.5 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: Number.POSITIVE_INFINITY, y: 0.5 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: 0.5, y: Number.NEGATIVE_INFINITY },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: "0.5", y: 0.5 },
+            { type: "browser.inspect", id: "b4", agentId: "a1", x: 0.5 },
+        ]) {
+            expect(parseClientMessage(badInspect).ok, JSON.stringify(badInspect)).toBe(false);
+        }
+
+        // BrowserInspectResult & BrowserInspectBox validators
+        expect(isBrowserInspectBox({ x: 0, y: 0, width: 1, height: 1 })).toBe(true);
+        expect(isBrowserInspectBox({ x: 0.125, y: 0.25, width: 0.5, height: 0.1 })).toBe(true);
+        expect(isBrowserInspectBox({ x: -0.1, y: 0, width: 0.2, height: 0.2 })).toBe(false);
+        expect(isBrowserInspectBox({ x: 0, y: 0, width: 1.1, height: 0.2 })).toBe(false);
+        expect(isBrowserInspectBox({ x: 0, y: Number.NaN, width: 0.2, height: 0.2 })).toBe(false);
+
+        expect(isBrowserInspectResult({ found: false })).toBe(true);
+        expect(isBrowserInspectResult({ found: true })).toBe(true);
+        expect(isBrowserInspectResult({
+            found: true,
+            selector: "button.save-btn",
+            tagName: "button",
+            id: "submit",
+            classes: ["save-btn", "hover:bg-black/5", "w-[120px]"],
+            text: "Save changes",
+            ariaLabel: "Save profile",
+            box: { x: 0.1, y: 0.2, width: 0.15, height: 0.05 },
+        })).toBe(true);
+        for (const badResult of [
+            { found: "yes" },
+            { found: false, selector: "#submit" },
+            { found: true, selector: "x".repeat(257) },
+            { found: true, selector: "   " },
+            { found: true, selector: "div\nspan" },
+            { found: true, tagName: "BUTTON" },
+            { found: true, tagName: "a".repeat(65) },
+            { found: true, tagName: "bad tag" },
+            { found: true, id: "i".repeat(129) },
+            { found: true, id: "" },
+            { found: true, classes: ["a", "b", "c", "d", "e", "f", "g", "h", "i"] },
+            { found: true, classes: ["has space"] },
+            { found: true, classes: [""] },
+            { found: true, text: "t".repeat(201) },
+            { found: true, text: "line1\nline2" },
+            { found: true, ariaLabel: "a".repeat(161) },
+            { found: true, ariaLabel: "bad\tlabel" },
+            { found: true, box: { x: 0.1, y: 0.2, width: -0.1, height: 0.2 } },
+        ]) {
+            expect(isBrowserInspectResult(badResult), JSON.stringify(badResult)).toBe(false);
+        }
         expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "mouse", action: "click", x: 100, y: 200, button: "left" } }).ok).toBe(true);
         expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "wheel", x: 10, y: 20, deltaX: 0, deltaY: -120 } }).ok).toBe(true);
         expect(parseClientMessage({ type: "browser.input", agentId: "a1", event: { kind: "key", action: "down", key: "Enter" } }).ok).toBe(true);
