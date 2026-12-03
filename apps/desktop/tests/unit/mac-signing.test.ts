@@ -158,7 +158,7 @@ interface InstallMacModule {
 		exists?: (path: string) => boolean;
 	}) => string;
 	resolveDestAppPath: (options?: { dest?: string | null; cwd?: string; homeDir?: string }) => string;
-	findAppProcesses: (psOutput: string, appPath: string) => { mainPids: number[]; allPids: number[] };
+	findAppProcesses: (psOutput: string, appPathOrPaths: string | string[]) => { mainPids: number[]; allPids: number[] };
 	atomicSwapAppBundle: (
 		sourcePath: string,
 		destPath: string,
@@ -1685,6 +1685,23 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 				"launchctl kickstart",
 				"open -a",
 			]);
+		});
+	});
+
+	it("matches and terminates leftover source dist/pika.app processes alongside /Applications/pika.app", () => {
+		const dest = "/Applications/pika.app";
+		const source = "/Users/dev/Code/pika/apps/desktop/dist/mac-arm64/pika.app";
+		const psOutput = [
+			` 1001 ${dest}/Contents/MacOS/pika`,
+			` 1002 ${dest}/Contents/Frameworks/pika Helper (Renderer).app/Contents/MacOS/pika Helper (Renderer) --type=renderer`,
+			` 2001 ${source}/Contents/MacOS/pika`,
+			` 2002 ${source}/Contents/Frameworks/pika Helper.app/Contents/MacOS/pika Helper --type=gpu-process`,
+			` 3001 /opt/homebrew/bin/node ${dest}/Contents/Resources/pika-node/packages/pika-node/src/cli.ts run`,
+		].join("\n");
+
+		expect(installMac.findAppProcesses(psOutput, [dest, source])).toEqual({
+			mainPids: [1001, 2001],
+			allPids: [1001, 1002, 2001, 2002],
 		});
 	});
 

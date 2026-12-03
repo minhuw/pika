@@ -9,13 +9,7 @@ import { LocalNodeController } from "./localNode";
 import { MacOsIntegration } from "./macos";
 import { setupNetworkAuth, WebSocketBridge } from "./network";
 import { handleAppProtocolRequest } from "./protocol";
-import {
-	isAllowedRendererUrl,
-	openExternalWithEnv,
-	parseServerUrl,
-	resolveDevRendererUrl,
-	resolveSafeUpdateOrigin,
-} from "./security";
+import { isAllowedRendererUrl, openExternalWithEnv, parseServerUrl, resolveDevRendererUrl, resolveSafeUpdateOrigin } from "./security";
 import { TokenStore } from "./tokenStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -24,6 +18,13 @@ const here = dirname(fileURLToPath(import.meta.url));
 const customUserDataDir = process.env.PIKA_USER_DATA_DIR?.trim();
 if (customUserDataDir) {
 	app.setPath("userData", customUserDataDir);
+}
+
+// Prevent concurrent app instances sharing the same userData profile from locking
+// Chromium's LevelDB IndexedDB backing store (e.g., an unpacked dist/pika.app alongside /Applications/pika.app).
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+	app.quit();
 }
 
 // Register app:// as standard + secure before app ready.
@@ -64,10 +65,7 @@ function resolvePreloadPath(): string {
 }
 
 function updateGlobalUpdateOrigin(pikaOrigin: string | null | undefined): void {
-	(globalThis as Record<string, unknown>).__pikaUpdateOrigin = resolveSafeUpdateOrigin(
-		process.env.PIKA_UPDATE_URL,
-		pikaOrigin,
-	);
+	(globalThis as Record<string, unknown>).__pikaUpdateOrigin = resolveSafeUpdateOrigin(process.env.PIKA_UPDATE_URL, pikaOrigin);
 }
 
 let mainWindow: BrowserWindow | null = null;
@@ -131,87 +129,96 @@ let wsBridge: WebSocketBridge | null = null;
 let macosIntegration: MacOsIntegration | null = null;
 let localNodeController: LocalNodeController | null = null;
 
-void app.whenReady().then(async () => {
-	const userDataDir = app.getPath("userData");
-	const tokenStore = new TokenStore(userDataDir, safeStorage, {
-		forcedBackend: process.env.PIKA_DESKTOP_FORCE_STORAGE_BACKEND?.trim() || undefined,
-		initialServerUrl: initialUrlRaw,
-	});
-
-	pairingController = new PkcePairingController();
-	macosIntegration = new MacOsIntegration(() => mainWindow);
-	localNodeController = new LocalNodeController({
-		userDataDir,
-		nodeHome: resolveDesktopNodeHome(customUserDataDir),
-		resourcesPath: process.resourcesPath,
-		isPackaged: app.isPackaged,
-		devRepoRoot: resolve(here, "../../../.."),
-		rtcHelperResourcesPath: process.resourcesPath,
-	});
-
-	let stateController: DesktopStateController;
-	wsBridge = new WebSocketBridge(tokenStore, () => {
-		stateController.handleAuthRevoked();
-	});
-
-	const autoStartLocalNode =
-		process.env.PIKA_DESKTOP_HEADLESS !== "1" && process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART !== "1";
-
-	stateController = new DesktopStateController(
-		tokenStore,
-		pairingController,
-		wsBridge,
-		macosIntegration,
-		() => mainWindow,
-		localNodeController,
-		{ autoStartLocalNode },
-	);
-
-	await stateController.initializeAuthState();
-	updateGlobalUpdateOrigin(stateController.getConfig().origin || null);
-
-	const devOrigin = resolveDevRendererUrl(process.env.PIKA_DESKTOP_DEV_URL, app.isPackaged);
-	const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
-
-	const webDistDir = resolveWebDistDir();
-	protocol.handle("app", (request) =>
-		handleAppProtocolRequest(request, webDistDir, () => stateController.getConfig()),
-	);
-
-	setupNetworkAuth(session.defaultSession, tokenStore);
-
-	session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-		callback(isAllowedRendererUrl(webContents.getURL(), devOrigin) && permission === "notifications");
-	});
-	session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
-		return isAllowedRendererUrl(requestingOrigin, devOrigin) && permission === "notifications";
-	});
-
-	stateController.registerIpcHandlers();
-	macosIntegration.installMenu();
-	macosIntegration.registerGlobalSummon();
-
-	const appIcon = resolveAppIconPath();
-	if (process.platform === "darwin" && appIcon && process.env.PIKA_DESKTOP_HEADLESS !== "1") {
-		try {
-			app.dock?.setIcon(appIcon);
-		} catch {
-			// Ignore dock icon errors in restricted environments.
-		}
-	}
-
-	mainWindow = createMainWindow(devOrigin);
-	await mainWindow.loadURL(startUrl);
-
-	app.on("activate", () => {
-		if (BrowserWindow.getAllWindows().length === 0) {
-			mainWindow = createMainWindow(devOrigin);
-			void mainWindow.loadURL(startUrl);
+if (hasSingleInstanceLock) {
+	app.on("second-instance", () => {
+		if (mainWindow && !mainWindow.isDestroyed()) {
+			if (mainWindow.isMinimized()) mainWindow.restore();
+			mainWindow.show();
+			mainWindow.focus();
 		} else {
 			macosIntegration?.focusWindow();
 		}
 	});
-});
+
+	void app.whenReady().then(async () => {
+		const userDataDir = app.getPath("userData");
+		const tokenStore = new TokenStore(userDataDir, safeStorage, {
+			forcedBackend: process.env.PIKA_DESKTOP_FORCE_STORAGE_BACKEND?.trim() || undefined,
+			initialServerUrl: initialUrlRaw,
+		});
+
+		pairingController = new PkcePairingController();
+		macosIntegration = new MacOsIntegration(() => mainWindow);
+		localNodeController = new LocalNodeController({
+			userDataDir,
+			nodeHome: resolveDesktopNodeHome(customUserDataDir),
+			resourcesPath: process.resourcesPath,
+			isPackaged: app.isPackaged,
+			devRepoRoot: resolve(here, "../../../.."),
+			rtcHelperResourcesPath: process.resourcesPath,
+		});
+
+		let stateController: DesktopStateController;
+		wsBridge = new WebSocketBridge(tokenStore, () => {
+			stateController.handleAuthRevoked();
+		});
+
+		const autoStartLocalNode = process.env.PIKA_DESKTOP_HEADLESS !== "1" && process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART !== "1";
+
+		stateController = new DesktopStateController(
+			tokenStore,
+			pairingController,
+			wsBridge,
+			macosIntegration,
+			() => mainWindow,
+			localNodeController,
+			{ autoStartLocalNode },
+		);
+
+		await stateController.initializeAuthState();
+		updateGlobalUpdateOrigin(stateController.getConfig().origin || null);
+
+		const devOrigin = resolveDevRendererUrl(process.env.PIKA_DESKTOP_DEV_URL, app.isPackaged);
+		const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
+
+		const webDistDir = resolveWebDistDir();
+		protocol.handle("app", (request) => handleAppProtocolRequest(request, webDistDir, () => stateController.getConfig()));
+
+		setupNetworkAuth(session.defaultSession, tokenStore);
+
+		session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+			callback(isAllowedRendererUrl(webContents.getURL(), devOrigin) && permission === "notifications");
+		});
+		session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+			return isAllowedRendererUrl(requestingOrigin, devOrigin) && permission === "notifications";
+		});
+
+		stateController.registerIpcHandlers();
+		macosIntegration.installMenu();
+		macosIntegration.registerGlobalSummon();
+
+		const appIcon = resolveAppIconPath();
+		if (process.platform === "darwin" && appIcon && process.env.PIKA_DESKTOP_HEADLESS !== "1") {
+			try {
+				app.dock?.setIcon(appIcon);
+			} catch {
+				// Ignore dock icon errors in restricted environments.
+			}
+		}
+
+		mainWindow = createMainWindow(devOrigin);
+		await mainWindow.loadURL(startUrl);
+
+		app.on("activate", () => {
+			if (BrowserWindow.getAllWindows().length === 0) {
+				mainWindow = createMainWindow(devOrigin);
+				void mainWindow.loadURL(startUrl);
+			} else {
+				macosIntegration?.focusWindow();
+			}
+		});
+	});
+}
 
 app.on("will-quit", () => {
 	macosIntegration?.unregisterShortcuts();

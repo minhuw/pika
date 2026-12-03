@@ -248,13 +248,17 @@ export function validateAppBundle(bundlePath, { exists = existsSync, readFile = 
 
 /**
  * Parse `ps -axo pid=,command=` output and split processes running inside `appPath`
- * into the main app executable PIDs vs helper/renderer process PIDs.
+ * (or any of an array of `.app` paths) into the main app executable PIDs vs
+ * helper/renderer process PIDs.
  */
-export function findAppProcesses(psOutput, appPath) {
-	const resolvedApp = resolve(appPath);
-	const macOsPrefix = `${resolvedApp}/Contents/MacOS/`;
-	const frameworksPrefix = `${resolvedApp}/Contents/Frameworks/`;
-	const mainExec = `${macOsPrefix}${APP_EXECUTABLE_NAME}`;
+export function findAppProcesses(psOutput, appPathOrPaths) {
+	const rawPaths = Array.isArray(appPathOrPaths) ? appPathOrPaths : [appPathOrPaths];
+	const resolvedApps = [...new Set(rawPaths.filter(Boolean).map((p) => resolve(p)))];
+	const prefixes = resolvedApps.map((resolvedApp) => ({
+		macOsPrefix: `${resolvedApp}/Contents/MacOS/`,
+		frameworksPrefix: `${resolvedApp}/Contents/Frameworks/`,
+		mainExec: `${resolvedApp}/Contents/MacOS/${APP_EXECUTABLE_NAME}`,
+	}));
 	const mainPids = [];
 	const allPids = [];
 
@@ -267,10 +271,11 @@ export function findAppProcesses(psOutput, appPath) {
 		// Match only executables launched directly from the .app bundle (main binary and
 		// Electron helpers under Contents/Frameworks), never background daemons such as
 		// `node .../Contents/Resources/pika-node/...` managed by launchd.
-		if (!command.startsWith(macOsPrefix) && !command.startsWith(frameworksPrefix)) continue;
+		const matched = prefixes.find((entry) => command.startsWith(entry.macOsPrefix) || command.startsWith(entry.frameworksPrefix));
+		if (!matched) continue;
 
 		allPids.push(pid);
-		if (command === mainExec || (command.startsWith(`${mainExec} `) && !command.includes("--type="))) {
+		if (command === matched.mainExec || (command.startsWith(`${matched.mainExec} `) && !command.includes("--type="))) {
 			mainPids.push(pid);
 		}
 	}
@@ -303,7 +308,7 @@ function queryRunningAppProcesses(appPath, execFn) {
  * only if processes remain after the grace period.
  */
 export async function quitRunningApp(
-	appPath,
+	appPathOrPaths,
 	{
 		execFn = defaultExec,
 		killFn = process.kill.bind(process),
@@ -313,13 +318,14 @@ export async function quitRunningApp(
 		log = console.log,
 	} = {},
 ) {
-	const initial = queryRunningAppProcesses(appPath, execFn);
+	const labelPath = Array.isArray(appPathOrPaths) ? (appPathOrPaths[0] ?? APP_BUNDLE_NAME) : appPathOrPaths;
+	const initial = queryRunningAppProcesses(appPathOrPaths, execFn);
 	if (initial.allPids.length === 0) {
 		return { wasRunning: false, terminatedPids: [] };
 	}
 
 	const primaryTargets = initial.mainPids.length > 0 ? initial.mainPids : initial.allPids;
-	log(`[install-mac] Stopping running ${basename(appPath)} (pid ${primaryTargets.join(", ")})...`);
+	log(`[install-mac] Stopping running ${basename(labelPath)} (pid ${primaryTargets.join(", ")})...`);
 	for (const pid of primaryTargets) {
 		try {
 			killFn(pid, "SIGTERM");
@@ -329,10 +335,10 @@ export async function quitRunningApp(
 	}
 
 	const deadline = Date.now() + timeoutMs;
-	let remaining = queryRunningAppProcesses(appPath, execFn);
+	let remaining = queryRunningAppProcesses(appPathOrPaths, execFn);
 	while (remaining.allPids.length > 0 && Date.now() < deadline) {
 		await sleepFn(pollMs);
-		remaining = queryRunningAppProcesses(appPath, execFn);
+		remaining = queryRunningAppProcesses(appPathOrPaths, execFn);
 	}
 
 	if (remaining.allPids.length > 0) {
@@ -345,10 +351,10 @@ export async function quitRunningApp(
 			}
 		}
 		const secondDeadline = Date.now() + 2500;
-		remaining = queryRunningAppProcesses(appPath, execFn);
+		remaining = queryRunningAppProcesses(appPathOrPaths, execFn);
 		while (remaining.allPids.length > 0 && Date.now() < secondDeadline) {
 			await sleepFn(pollMs);
-			remaining = queryRunningAppProcesses(appPath, execFn);
+			remaining = queryRunningAppProcesses(appPathOrPaths, execFn);
 		}
 	}
 
@@ -584,7 +590,9 @@ export async function installMacApp(options = {}) {
 		execFn("codesign", ["--verify", "--deep", "--strict", sourcePath]);
 	}
 
-	await quitRunningApp(destPath, {
+	// Stop both the installed bundle and any leftover unpacked source bundle so two instances
+	// never contend for the same Chromium userData IndexedDB LevelDB lock.
+	await quitRunningApp([destPath, sourcePath], {
 		execFn,
 		killFn: options.killFn,
 		sleepFn: options.sleepFn,
