@@ -26,6 +26,12 @@ import { rankPaths } from "../fuzzy";
 import { ModeStatusPill } from "./ModeStatusPill";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
+import {
+	extractContextImages,
+	prependSurfaceContext,
+	type SurfaceContextChip,
+	type SurfaceContextChipKind,
+} from "./surfaceContext";
 import { cycleThinkingLevel, ThinkingEffortPicker } from "./ThinkingEffortPicker";
 
 export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
@@ -200,6 +206,101 @@ function ChevronGlyph() {
 	);
 }
 
+function ChipCloseGlyph() {
+	return (
+		<svg
+			width="10"
+			height="10"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.75}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className="shrink-0"
+		>
+			<path d="M18 6 6 18M6 6l12 12" />
+		</svg>
+	);
+}
+
+function SurfaceChipGlyph({ kind }: { kind: SurfaceContextChipKind }) {
+	const paths = (() => {
+		switch (kind) {
+			case "code-selection":
+				return (
+					<>
+						<path d="m16 18 6-6-6-6" />
+						<path d="m8 6-6 6 6 6" />
+					</>
+				);
+			case "writing-range":
+				return (
+					<>
+						<path d="M12 20h9" />
+						<path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+					</>
+				);
+			case "compile-error":
+				return (
+					<>
+						<circle cx="12" cy="12" r="9" />
+						<path d="M12 8v4.5M12 16h.01" />
+					</>
+				);
+			case "browser-url":
+				return (
+					<>
+						<circle cx="12" cy="12" r="9" />
+						<path d="M3 12h18" />
+						<path d="M12 3a13 13 0 0 1 0 18" />
+						<path d="M12 3a13 13 0 0 0 0 18" />
+					</>
+				);
+			case "browser-pin":
+				return (
+					<>
+						<circle cx="12" cy="12" r="5" />
+						<path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
+					</>
+				);
+			case "desktop-display":
+				return (
+					<>
+						<rect x="2.5" y="3.5" width="19" height="13" rx="2" />
+						<path d="M8 20.5h8M12 16.5v4" />
+					</>
+				);
+			case "desktop-frame":
+				return (
+					<>
+						<rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+						<circle cx="9" cy="9.5" r="1.25" />
+						<path d="m20.5 15.5-4.5-4.5-6.5 6.5" />
+					</>
+				);
+		}
+	})();
+
+	return (
+		<svg
+			width="11.5"
+			height="11.5"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.5}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className="shrink-0 text-subtle"
+		>
+			{paths}
+		</svg>
+	);
+}
+
 /**
  * Quiet docked diff review strip rendered directly above the composer when workspace files have changed.
  */
@@ -326,6 +427,9 @@ export interface ComposerDockProps {
 	/** Optional docked diff review strip shown above the composer when `count > 0`. */
 	changedFiles?: HarnessChangedFileSummary;
 	onReviewChanges?: () => void;
+	/** Transparent removable surface context chips (code selection, browser pin, desktop frame, etc.). */
+	surfaceChips?: readonly SurfaceContextChip[];
+	onDismissSurfaceChip?: (id: string) => void;
 	/** Workspace file paths for `@file` mention autocomplete. */
 	filePaths?: readonly string[];
 	/** Registered slash commands for `/` autocomplete. */
@@ -373,6 +477,8 @@ export function ComposerDock({
 	onCompact,
 	changedFiles,
 	onReviewChanges,
+	surfaceChips,
+	onDismissSurfaceChip,
 	filePaths = [],
 	availableCommands = [],
 	running = false,
@@ -556,8 +662,19 @@ export function ComposerDock({
 		if (!canSubmit) return;
 		const rawDraft = draft;
 		const prevImages = [...images];
-		const message = draft.trim() || "(image)";
-		const attachedImages = [...images];
+		const activeChips = surfaceChips ?? [];
+		const baseMessage = draft.trim() || "(image)";
+		const message = activeChips.length > 0 ? prependSurfaceContext(baseMessage, activeChips) : baseMessage;
+		const contextImages = activeChips.length > 0 ? extractContextImages(activeChips) : [];
+		const seenImages = new Set<string>();
+		const attachedImages: AgentImage[] = [];
+		for (const img of [...images, ...contextImages]) {
+			if (attachedImages.length >= LIMITS.maxAgentImages) break;
+			const key = `${img.mimeType}:${img.data}`;
+			if (seenImages.has(key)) continue;
+			seenImages.add(key);
+			attachedImages.push(img);
+		}
 
 		setSubmitting(true);
 		setDismissedTriggerKey(null);
@@ -750,6 +867,48 @@ export function ComposerDock({
 					</Popover>
 				)}
 
+				{surfaceChips && surfaceChips.length > 0 && (
+					<div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5" data-surface-context-strip="">
+						{surfaceChips.map((chip) => {
+							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
+							const chipImageCheck = chip.image
+								? classifyImageContent({
+										mimeType: chip.image.mimeType,
+										data: chip.image.data.replace(/^data:[^;,]+;base64,/i, ""),
+									})
+								: undefined;
+							const chipThumb = chipImageCheck?.kind === "allowed" ? chipImageCheck.src : undefined;
+							return (
+								<span
+									key={chip.id}
+									data-surface-chip={chip.id}
+									data-surface-chip-kind={chip.kind}
+									className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-[var(--ws-subtle,var(--color-soft))] py-0.5 pr-1.5 pl-2 text-[11.5px] text-muted"
+								>
+									{chipThumb ? (
+										<img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" />
+									) : (
+										<SurfaceChipGlyph kind={chip.kind} />
+									)}
+									<span className="max-w-[220px] truncate text-ink">{cleanLabel}</span>
+									{chip.dismissible !== false && onDismissSurfaceChip && (
+										<button
+											type="button"
+											disabled={disabled}
+											onClick={() => onDismissSurfaceChip(chip.id)}
+											aria-label={`Remove ${cleanLabel}`}
+											data-dismiss-surface-chip={chip.id}
+											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+										>
+											<ChipCloseGlyph />
+										</button>
+									)}
+								</span>
+							);
+						})}
+					</div>
+				)}
+
 				{images.length > 0 && (
 					<div className="flex flex-wrap gap-1.5 px-3 pt-2.5" data-composer-images="">
 						{images.map((img, index) => {
@@ -772,7 +931,7 @@ export function ComposerDock({
 										data-remove-image={index}
 										className="inline-flex size-4 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink"
 									>
-										×
+										<ChipCloseGlyph />
 									</button>
 								</div>
 							);

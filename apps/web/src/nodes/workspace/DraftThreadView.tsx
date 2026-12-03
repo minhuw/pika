@@ -21,6 +21,7 @@ import { loadFilePathsCached } from "./AgentThreadView";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, worktreePathFor, worktreeSlug } from "./places";
+import type { SurfaceContextChip } from "./surfaceContext";
 
 export interface DraftThreadSubmitParams {
 	cwd: string;
@@ -51,6 +52,11 @@ export interface DraftThreadViewProps {
 	/** Optional escape hatch to open the custom spawn dialog (e.g. for custom session naming). */
 	onOpenSpawnDialog?: () => void;
 	connected?: boolean;
+	/** Transparent removable surface context chips forwarded to `ComposerDock`. */
+	surfaceChips?: readonly SurfaceContextChip[];
+	onDismissSurfaceChip?: (id: string) => void;
+	/** Compact layout for the right-docked `CompanionAgentPane`. */
+	compact?: boolean;
 	onSubmitDraft: (params: DraftThreadSubmitParams) => Promise<void>;
 	className?: string;
 }
@@ -158,6 +164,9 @@ export function DraftThreadView({
 	onConnectProvider,
 	onOpenSpawnDialog,
 	connected = true,
+	surfaceChips,
+	onDismissSurfaceChip,
+	compact = false,
 	onSubmitDraft,
 	className,
 }: DraftThreadViewProps) {
@@ -334,12 +343,13 @@ export function DraftThreadView({
 	return (
 		<div
 			className={cx(
-				"flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto bg-[var(--ws-inset,var(--color-page))] px-5 py-8 text-ink",
+				"flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--ws-inset,var(--color-page))] text-ink",
+				compact ? "justify-end px-3 py-3" : "items-center justify-center px-5 py-8",
 				className,
 			)}
 			data-draft-thread=""
 		>
-			<div className="mx-auto flex w-full max-w-[680px] flex-col gap-3">
+			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-[680px]")}>
 				<div className="space-y-2 px-0.5">
 					<h1 className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New thread</h1>
 
@@ -510,14 +520,17 @@ export function DraftThreadView({
 						if (hasMention !== mentionRequested) setMentionRequested(hasMention);
 					}}
 					availableCommands={availableCommands}
+					{...(surfaceChips ? { surfaceChips } : {})}
+					{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 					sending={submitting}
 					disabled={!connected}
-					autoFocus
+					autoFocus={!compact}
 					error={error}
 					placeholder={submitting ? "Starting thread…" : "What would you like to work on?"}
 					onSubmit={handleSubmit}
 					modelPreferences={prefs}
 					onModelPreferencesChange={setPrefs}
+					{...(compact ? { className: "max-w-none" } : {})}
 				/>
 			</div>
 		</div>

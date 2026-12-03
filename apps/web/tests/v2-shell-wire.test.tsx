@@ -212,7 +212,8 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(topStrip.querySelector("[data-workspace-title]")?.textContent).toBe("Refactor Shell");
 			expect(topStrip.querySelector("[data-agent-header-status='running']")).not.toBeNull();
 			await waitFor(() => expect(topStrip.querySelector("[data-workspace-place]")?.textContent).toBe("main · repo"));
-			expect(topStrip.querySelector("[data-major-mode='agent'][data-active='true']")).not.toBeNull();
+			expect(topStrip.querySelector("[data-major-mode-bar]")).toBeNull();
+			expect(topStrip.querySelector("[data-mode-switcher-trigger][data-current-mode='agent']")).not.toBeNull();
 			expect(topStrip.querySelector("[data-agent-overflow-menu]")).not.toBeNull();
 
 			// Compact 28 px Quick Open search icon button (no 440 px "Go to file…" box text)
@@ -343,8 +344,14 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
 			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).not.toBeNull());
 
-			// Switch to Code Major Mode via top strip button
-			fireEvent.click(document.querySelector("[data-major-mode='code']")!);
+			// Switch to Code Major Mode via ModeArcSwitcher pill -> Arc Fan card
+			fireEvent.click(document.querySelector("[data-mode-switcher-trigger]")!);
+			const arcOverlay = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-mode-arc-overlay]");
+				if (!el) throw new Error("ModeArcSwitcher overlay did not open");
+				return el;
+			});
+			fireEvent.click(arcOverlay.querySelector("[data-major-mode='code']")!);
 			await waitFor(() => expect(document.querySelector("[data-file-panel]")).not.toBeNull());
 			expect(document.querySelector("[data-agent-list]")).toBeNull();
 			expect(document.querySelector("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("false");
@@ -383,10 +390,11 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			fireEvent.click(fileButton);
 
 			// Clicking a changed file opens its diff tab and switches to code-mode with Left Sidebar Changes
-			await waitFor(() => expect(document.querySelector("[data-major-mode='code'][data-active='true']")).not.toBeNull());
+			await waitFor(() => expect(document.querySelector("[data-mode-switcher-trigger][data-current-mode='code']")).not.toBeNull());
 			await waitFor(() => expect(document.querySelector("[data-file-panel]")).not.toBeNull());
 			expect(document.querySelector("[data-file-panel] [data-activity='changes']")?.getAttribute("aria-pressed")).toBe("true");
-			await waitFor(() => expect(document.querySelector("[data-tab-kind='diff']")).not.toBeNull());
+			await waitFor(() => expect(document.querySelector("[data-workspace-bar] [data-tab-kind='diff']")).not.toBeNull());
+			expect(document.querySelector("[data-tab-strip]")).toBeNull();
 		} finally {
 			await ctx.cleanup();
 		}

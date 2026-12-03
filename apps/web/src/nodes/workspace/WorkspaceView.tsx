@@ -30,6 +30,7 @@ import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
 import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentUIResponse, type Checkout, type ClientRole, type TerminalInfo } from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
+import type { CodeEditorSelection } from "../CodeEditor";
 import { EditorTabBody, diffKind } from "../FilePanel";
 import { baseName, type NodeFiles } from "../files";
 import { BrowserTab } from "../panes/BrowserTab";
@@ -39,10 +40,12 @@ import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { AgentOverflowMenu, AgentThreadView } from "./AgentThreadView";
 import type { HarnessChangedFileSummary } from "./ComposerDock";
+import { ReviewCommentsCard } from "./DiffReviewControls";
 import { DraftThreadView, type DraftThreadSubmitParams } from "./DraftThreadView";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import type { MajorMode } from "./majorMode";
 import type { HarnessModelProvider } from "./modelPreferences";
+import type { ReviewComment } from "./reviewComments";
 import { dropZone, TAB_STRIP_HEIGHT, zonePreview, type Box, type DropZone } from "./drop-zone";
 import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
 import { activeTab, groupOf, tabTerminals, type AgentTab, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
@@ -121,6 +124,17 @@ export interface WorkspaceViewProps {
 	theme: Theme;
 	diffInline: boolean;
 	onDiffInline: (inline: boolean) => void;
+	/** Non-empty Monaco selection emitted for Composer Context Chips. */
+	onEditorSelectionChange?: (selection: CodeEditorSelection | null) => void;
+	/** Batched inline review comments across open diff tabs. */
+	reviewComments?: readonly ReviewComment[];
+	onAddReviewComment?: (comment: ReviewComment) => void;
+	onRemoveReviewComment?: (id: string) => void;
+	onClearReviewComments?: () => void;
+	onSendReviewComments?: (prompt: string) => void | Promise<void>;
+	sendingReviewComments?: boolean;
+	onRefreshChanges?: () => void;
+	onQuickOpen?: () => void;
 	actions: WorkspaceActions;
 	/** Called after every layout this view commits, so terminals can follow slots that moved without resizing. */
 	onLayout: () => void;
@@ -265,6 +279,16 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 							data-tab-drop={`${target.groupId}:${target.zone}`}
 						/>
 					)}
+					{props.reviewComments && props.reviewComments.length > 0 && props.onSendReviewComments && props.onRemoveReviewComment && (
+						<ReviewCommentsCard
+							comments={props.reviewComments}
+							onRemoveComment={props.onRemoveReviewComment}
+							{...(props.onClearReviewComments ? { onClearComments: props.onClearReviewComments } : {})}
+							onSendToAgent={props.onSendReviewComments}
+							sending={Boolean(props.sendingReviewComments)}
+							className="absolute right-4 bottom-4 z-20"
+						/>
+					)}
 				</div>
 				<DragOverlay dropAnimation={null}>
 					{draggedTab && (
@@ -399,7 +423,14 @@ function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Grou
 	const active = activeTab(ws, group.id);
 	const focused = ws.activeGroupId === group.id;
 	const multi = Object.keys(ws.groups).length > 1;
-	const hideTabStrip = view.majorMode === "agent" && !multi && (active?.kind === "agent" || active?.kind === "draft");
+	const hideTabStrip =
+		!multi &&
+		((view.majorMode === "agent" && (active?.kind === "agent" || active?.kind === "draft")) ||
+			view.majorMode === "code" ||
+			view.majorMode === "browser" ||
+			view.majorMode === "desktop");
+	const codePlaceholder =
+		view.majorMode === "code" && !multi && (!active || active.kind === "agent" || active.kind === "draft");
 	const ref = useCallback(
 		(element: HTMLDivElement | null) => {
 			if (!element) return;
@@ -427,8 +458,27 @@ function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Grou
 		>
 			{!hideTabStrip && <TabStrip group={group} view={view} focused={focused && multi} onMenu={onMenu} />}
 			<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-group-body={group.id}>
-				{active ? <TabBody tab={active} view={view} /> : <EmptyGroup onNew={() => actions.newTerminal(group.id)} />}
+				{codePlaceholder ? (
+					<EmptyCodeCanvas onQuickOpen={view.onQuickOpen} />
+				) : active ? (
+					<TabBody tab={active} view={view} />
+				) : (
+					<EmptyGroup onNew={() => actions.newTerminal(group.id)} />
+				)}
 			</div>
+		</div>
+	);
+}
+
+function EmptyCodeCanvas({ onQuickOpen }: { onQuickOpen?: () => void }) {
+	return (
+		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-muted" data-code-empty="">
+			<p>Select a file or changed diff from the sidebar to inspect or edit.</p>
+			{onQuickOpen && (
+				<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={onQuickOpen}>
+					Open file
+				</button>
+			)}
 		</div>
 	);
 }
@@ -570,6 +620,9 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 				diffInline={view.diffInline}
 				onDiffInline={view.onDiffInline}
 				onEdit={() => actions.promote(tab.id)}
+				{...(view.onEditorSelectionChange ? { onSelectionChange: view.onEditorSelectionChange } : {})}
+				{...(view.onAddReviewComment ? { onAddReviewComment: view.onAddReviewComment } : {})}
+				{...(view.onRefreshChanges ? { onRefreshChanges: view.onRefreshChanges } : {})}
 			/>
 		</div>
 	);

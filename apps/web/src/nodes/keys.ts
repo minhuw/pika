@@ -47,8 +47,8 @@ export type ActionId =
 	| "rail.rename"
 	| "rail.remove";
 
-/** Switch between Workspace v2's five Emacs-inspired Major Modes. */
-export type ModeActionId = "mode.agent" | "mode.code" | "mode.writing" | "mode.browser" | "mode.desktop";
+/** Switch between Workspace v2's five Emacs-inspired Major Modes (and summon the Magnetic Arc Fan switcher). */
+export type ModeActionId = "mode.switcher" | "mode.agent" | "mode.code" | "mode.writing" | "mode.browser" | "mode.desktop";
 
 /** "Go to tab N" in the focused group; tab 9 is the last tab, as in browsers. */
 export type TabNumberId = "tab.1" | "tab.2" | "tab.3" | "tab.4" | "tab.5" | "tab.6" | "tab.7" | "tab.8" | "tab.9";
@@ -79,6 +79,9 @@ export const ACTIONS: readonly ActionSpec[] = [
 	//   Major Modes therefore bind Cmd+Alt+Shift+1..5 on macOS and Ctrl+Shift+F1..F5 elsewhere (all terminal-safe).
 	// - Cmd+\ (files.toggle), Cmd+Shift+\ (sidebar.left), and Cmd+Alt+\ (split.right) are already taken, so
 	//   companion.toggle uses Cmd+Ctrl+\ on macOS and Ctrl+Shift+L elsewhere.
+	// - Cmd+Shift+M is handled locally inside ComposerDock for Model Picker, so mode.switcher uses Cmd+Ctrl+M on macOS
+	//   and Ctrl+Shift+Alt+M elsewhere (both terminal-safe and non-colliding).
+	{ id: "mode.switcher", label: "Open mode switcher", group: "General", mac: ["Cmd+Ctrl+M"], other: ["Ctrl+Shift+Alt+M"], terminal: true, text: true },
 	{ id: "mode.agent", label: "Switch to Agent mode", group: "General", mac: ["Cmd+Alt+Shift+1"], other: ["Ctrl+Shift+F1"], terminal: true, text: true },
 	{ id: "mode.code", label: "Switch to Code mode", group: "General", mac: ["Cmd+Alt+Shift+2"], other: ["Ctrl+Shift+F2"], terminal: true, text: true },
 	{ id: "mode.writing", label: "Switch to Writing mode", group: "General", mac: ["Cmd+Alt+Shift+3"], other: ["Ctrl+Shift+F3"], terminal: true, text: true },

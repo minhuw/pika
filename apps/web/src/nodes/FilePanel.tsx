@@ -5,13 +5,20 @@ import { BUTTON, Callout, cx, Segmented } from "../components/ui";
 import type { Theme } from "../lib/theme";
 import { CHANGE_GROUPS, changeMode, type Change, type ChangesSnapshot, type ChangesStore } from "./changes";
 import { homePath } from "./client";
-import type { DiffControl } from "./CodeEditor";
+import type { CodeEditorSelection, DiffControl } from "./CodeEditor";
 import { sanitize } from "./contract";
 import { type DiffTab, type EditorStore, type EditorTab, type FileTab } from "./editor";
 import { baseName, dirName, joinPath, READ_LIMIT_LABEL, type NodeFiles } from "./files";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "./chrome/Menu";
 import { tip } from "./chrome/Tooltips";
 import { FileTree, visibleEntries, type TreeSnapshot } from "./tree";
+import {
+	applyDiffHunkRevert,
+	DiffHunkInlineControls,
+	InlineReviewNoteComposer,
+	ReviewNoteTrigger,
+} from "./workspace/DiffReviewControls";
+import { computeDiffHunks, type DiffHunk, type ReviewComment } from "./workspace/reviewComments";
 
 /**
  * Workspace's file views (NODE.md §4 "Files"): the explorer's tree under a project, git's changes, and the body
@@ -214,6 +221,12 @@ export interface EditorTabBodyProps {
 	onDiffInline: (inline: boolean) => void;
 	/** The buffer changed: an edited preview is kept. */
 	onEdit?: (key: string) => void;
+	/** Emits non-empty Monaco selection (or null) for Composer Context Chips. */
+	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
+	/** Adds a batched inline review comment from a diff tab. */
+	onAddReviewComment?: (comment: ReviewComment) => void;
+	/** Refreshes git changes after a single-hunk revert writes to disk. */
+	onRefreshChanges?: () => void;
 }
 
 /** The diffs on screen, by `(node, tab key)`, for the diff shortcuts: the one focus is in moves. */
@@ -406,6 +419,7 @@ function TabBody(
 					props.onEdit?.(key);
 				}}
 				onSave={(key) => void store.save(key)}
+				{...(props.onSelectionChange ? { onSelectionChange: props.onSelectionChange } : {})}
 				diffInline={props.diffInline}
 				onDiff={props.onDiff}
 			/>
@@ -442,14 +456,58 @@ function TabBody(
 	);
 }
 
-/** A diff tab: what it compares, moving between changes, the layout, and the diff (or why there is none to show). */
+/** A diff tab: what it compares, moving between changes, per-hunk Keep/Revert, inline review notes, and the diff. */
 function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode; diffChanges?: number; diffControl: MutableRefObject<DiffControl | null> }) {
-	const { tab, store, editor, diffChanges } = props;
+	const { tab, store, editor, diffChanges, onAddReviewComment, onRefreshChanges } = props;
 	const name = sanitize(tab.name);
 	const sideLabel = tab.blocked ? lowerLabel(tab.labels[tab.blocked.side === "original" ? 0 : 1]) : "";
 	const from = tab.from && homePath(sanitize(tab.from), props.home);
 	const empty = tab.status === "ready" && !tab.blocked && tab.original === tab.modified;
 	const showsDiff = tab.status !== "failed" && !tab.blocked && !empty && !(tab.status === "loading" && !tab.original && !tab.modified);
+
+	const hunks = useMemo(() => (showsDiff ? computeDiffHunks(tab.original, tab.modified) : []), [showsDiff, tab.original, tab.modified]);
+	const [keptHunkIds, setKeptHunkIds] = useState<ReadonlySet<string>>(() => new Set());
+	const [revertingId, setRevertingId] = useState<string | null>(null);
+	const [revertError, setRevertError] = useState<string | null>(null);
+	const [noteOpen, setNoteOpen] = useState(false);
+
+	useEffect(() => {
+		setKeptHunkIds(new Set());
+		setRevertError(null);
+	}, [tab.key, tab.original, tab.modified]);
+
+	const handleKeepHunk = (hunk: DiffHunk) => {
+		setKeptHunkIds((current) => {
+			const next = new Set(current);
+			next.add(hunk.id);
+			return next;
+		});
+	};
+
+	const handleRevertHunk = (hunk: DiffHunk) => {
+		if (revertingId !== null || tab.mode === "staged") return;
+		setRevertingId(hunk.id);
+		setRevertError(null);
+		void applyDiffHunkRevert(store, tab, hunk)
+			.then((changed) => {
+				if (changed) onRefreshChanges?.();
+			})
+			.catch((error: unknown) => {
+				setRevertError(error instanceof Error ? error.message : String(error));
+			})
+			.finally(() => {
+				setRevertingId(null);
+			});
+	};
+
+	const firstPendingHunk = hunks.find((h) => !keptHunkIds.has(h.id)) ?? hunks[0];
+	const defaultStartLine = firstPendingHunk ? Math.max(1, firstPendingHunk.newStart) : 1;
+	const defaultEndLine =
+		firstPendingHunk && firstPendingHunk.newCount > 1 ? defaultStartLine + firstPendingHunk.newCount - 1 : defaultStartLine;
+	const defaultSnippet = firstPendingHunk
+		? (firstPendingHunk.newLines.length > 0 ? firstPendingHunk.newLines : firstPendingHunk.oldLines).slice(0, 8).join("\n")
+		: undefined;
+
 	return (
 		// Focus anywhere in here counts as being in the diff, for its shortcuts.
 		<div className="flex min-h-0 flex-1 flex-col" data-diff-view={tab.key} data-diff-node={props.node}>
@@ -467,7 +525,18 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 						{diffChanges === 1 ? "1 change" : `${diffChanges.toLocaleString("en")} changes`}
 					</span>
 				)}
+				{showsDiff && hunks.length > 0 && (
+					<DiffHunkInlineControls
+						hunks={hunks}
+						keptIds={keptHunkIds}
+						canRevert={tab.mode !== "staged"}
+						revertingId={revertingId}
+						onKeep={handleKeepHunk}
+						onRevert={handleRevertHunk}
+					/>
+				)}
 				<span className="ml-auto flex shrink-0 items-center gap-1">
+					{showsDiff && onAddReviewComment && <ReviewNoteTrigger open={noteOpen} onToggle={() => setNoteOpen((open) => !open)} />}
 					{showsDiff && (
 						<>
 							<button
@@ -509,6 +578,22 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 					</button>
 				</span>
 			</div>
+			{showsDiff && onAddReviewComment && (
+				<InlineReviewNoteComposer
+					file={tab.path}
+					defaultStartLine={defaultStartLine}
+					defaultEndLine={defaultEndLine}
+					{...(defaultSnippet ? { defaultSnippet } : {})}
+					open={noteOpen}
+					onOpenChange={setNoteOpen}
+					onAddComment={onAddReviewComment}
+				/>
+			)}
+			{revertError && (
+				<div className="shrink-0 border-b border-line bg-red/5 px-3 py-1.5 text-[12px] text-red" role="alert" data-hunk-revert-error="">
+					{sanitize(revertError)}
+				</div>
+			)}
 			{tab.status === "failed" ? (
 				<div className="p-3">
 					<Callout tone="red" title="Could not load the diff">

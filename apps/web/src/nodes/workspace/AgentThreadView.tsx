@@ -31,6 +31,7 @@ import { ComposerDock, type ComposerSubmitPayload, type HarnessChangedFileSummar
 import { FloatingHighlightsCard, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { agentMark, StatusGlyph } from "./status";
+import type { SurfaceContextChip } from "./surfaceContext";
 import { groupTranscriptEntries, WorklogGroupView, type AssistantProseItem } from "./WorklogGroup";
 
 export interface AgentThreadViewProps {
@@ -62,6 +63,11 @@ export interface AgentThreadViewProps {
 	onDelete?: (agent: AgentInfo) => void;
 	onOpenBrowser?: (agentId: string) => void;
 	onOpenShell?: () => void;
+	/** Transparent removable surface context chips forwarded to `ComposerDock`. */
+	surfaceChips?: readonly SurfaceContextChip[];
+	onDismissSurfaceChip?: (id: string) => void;
+	/** Compact layout for the right-docked `CompanionAgentPane`. */
+	compact?: boolean;
 	/** Hide the internal thread header when embedded in a Workspace tab whose strip renders agent actions. */
 	hideHeader?: boolean;
 }
@@ -894,6 +900,9 @@ export function AgentThreadView({
 	onDelete,
 	onOpenBrowser,
 	onOpenShell,
+	surfaceChips,
+	onDismissSurfaceChip,
+	compact = false,
 	hideHeader = false,
 }: AgentThreadViewProps) {
 	const agentId = agent?.agentId;
@@ -1189,12 +1198,13 @@ export function AgentThreadView({
 				<div
 					ref={scrollRef}
 					className={cx(
-						"min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text",
-						effectiveHighlightsOpen && "lg:pr-[252px] 2xl:pr-5",
+						"min-h-0 flex-1 overflow-y-auto select-text",
+						compact ? "px-3 py-3" : "px-5 py-5",
+						!compact && effectiveHighlightsOpen && "lg:pr-[252px] 2xl:pr-5",
 					)}
 					data-agent-stream=""
 				>
-					<div className="mx-auto flex w-full max-w-[680px] flex-col gap-4">
+					<div className={cx("mx-auto flex w-full flex-col", compact ? "gap-3" : "max-w-[680px] gap-4")}>
 					{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 						<div className="flex justify-center">
 							<button
@@ -1305,9 +1315,9 @@ export function AgentThreadView({
 				</div>
 			</div>
 
-			<div className="shrink-0 bg-[var(--ws-inset,var(--color-page))] px-5 pt-2 pb-4">
+			<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
 				{commandError && (
-					<div className="mx-auto mb-1.5 w-full max-w-[680px] px-1">
+					<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[680px]")}>
 						<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
 							{commandError}
 						</p>
@@ -1327,8 +1337,10 @@ export function AgentThreadView({
 					onToggleSelfdrive={handleToggleSelfdrive}
 					contextUsage={agent.contextUsage}
 					onCompact={() => void runCmd({ type: "compact" })}
-					changedFiles={changedFiles}
+					changedFiles={compact ? undefined : changedFiles}
 					onReviewChanges={onReviewChanges}
+					{...(surfaceChips ? { surfaceChips } : {})}
+					{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 					filePaths={resolvedFilePaths}
 					availableCommands={thread?.availableCommands}
 					running={running}
@@ -1338,6 +1350,7 @@ export function AgentThreadView({
 					onAbort={() => void runCmd({ type: "abort" })}
 					modelPreferences={modelPrefs}
 					onModelPreferencesChange={setModelPrefs}
+					{...(compact ? { className: "max-w-none" } : {})}
 				/>
 			</div>
 		</div>

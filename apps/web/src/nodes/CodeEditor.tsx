@@ -101,6 +101,35 @@ export interface DiffControl {
 	changes: number;
 }
 
+/** Non-empty text selection emitted from Monaco to surface a removable `code-selection` Context Chip. */
+export interface CodeEditorSelection {
+	path: string;
+	startLine: number;
+	endLine: number;
+	snippet: string;
+}
+
+const MAX_SELECTION_SNIPPET_CHARS = 4_000;
+
+function readEditorSelection(
+	editor: monaco.editor.IStandaloneCodeEditor,
+	model: monaco.editor.ITextModel | null | undefined,
+	path: string,
+): CodeEditorSelection | null {
+	if (!model || typeof editor.getSelection !== "function" || typeof model.getValueInRange !== "function") return null;
+	const sel = editor.getSelection();
+	if (!sel || sel.isEmpty()) return null;
+	const raw = model.getValueInRange(sel);
+	const snippet = raw.trim();
+	if (!snippet) return null;
+	return {
+		path,
+		startLine: sel.startLineNumber,
+		endLine: sel.endLineNumber,
+		snippet: snippet.length > MAX_SELECTION_SNIPPET_CHARS ? `${snippet.slice(0, MAX_SELECTION_SNIPPET_CHARS)}\n…` : snippet,
+	};
+}
+
 export interface CodeEditorProps {
 	/** The node, so two nodes' tabs for the same path keep their own models. */
 	scope: string;
@@ -110,6 +139,8 @@ export interface CodeEditorProps {
 	theme: Theme;
 	onChange: (key: string, text: string) => void;
 	onSave: (key: string) => void;
+	/** Emits non-empty selections from Monaco (or `null` when cleared) for Composer Context Chips. */
+	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
 	/** Diffs one column above the other. */
 	diffInline?: boolean;
 	/** The diff on screen's controls whenever Monaco computes it; null when it goes. */
@@ -125,7 +156,14 @@ export default function CodeEditor(props: CodeEditorProps) {
 
 	const view =
 		tab.kind === "diff" ? (
-			<DiffView key="diff" tab={tab} theme={theme} inline={props.diffInline === true} onDiff={props.onDiff} />
+			<DiffView
+				key="diff"
+				tab={tab}
+				theme={theme}
+				inline={props.diffInline === true}
+				onDiff={props.onDiff}
+				onSelectionChange={props.onSelectionChange}
+			/>
 		) : tab.body.kind !== "text" ? null : tab.compare && tab.disk && tab.disk.kind !== "deleted" && tab.disk.text !== undefined ? (
 			<CompareView key={`compare:${scope}\0${tab.key}`} {...props} tab={tab} disk={tab.disk.text} />
 		) : (
@@ -200,9 +238,18 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			active.text = next;
 			handlers.current.onChange(active.key, active.text);
 		});
+		const selection =
+			typeof editor.onDidChangeCursorSelection === "function"
+				? editor.onDidChangeCursorSelection(() => {
+						const active = current.current;
+						if (!active || active.scope !== handlers.current.scope) return;
+						handlers.current.onSelectionChange?.(readEditorSelection(editor, active.model, handlers.current.tab.path));
+					})
+				: undefined;
 		return () => {
 			const active = current.current;
 			if (active) active.view = editor.saveViewState();
+			selection?.dispose();
 			changes.dispose();
 			editor.setModel(null);
 			if (active) detach(active);
@@ -283,13 +330,27 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
  * A read-only diff of two versions of a file, from git; it follows the tab's text as the store refreshes it. Side by
  * side stays side by side however narrow the panel, as the toggle says.
  */
-function DiffView({ tab, theme, inline, onDiff }: { tab: DiffTab; theme: Theme; inline: boolean; onDiff?: (control: DiffControl | null) => void }) {
+function DiffView({
+	tab,
+	theme,
+	inline,
+	onDiff,
+	onSelectionChange,
+}: {
+	tab: DiffTab;
+	theme: Theme;
+	inline: boolean;
+	onDiff?: (control: DiffControl | null) => void;
+	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
+}) {
 	const host = useRef<HTMLDivElement>(null);
 	const diffRef = useRef<{ diff: monaco.editor.IStandaloneDiffEditor; original: monaco.editor.ITextModel; modified: monaco.editor.ITextModel } | null>(null);
 	const initialTheme = useRef(theme);
 	const initialInline = useRef(inline);
 	const report = useRef(onDiff);
 	report.current = onDiff;
+	const reportSelection = useRef(onSelectionChange);
+	reportSelection.current = onSelectionChange;
 
 	useEffect(() => {
 		const id = language(tab.path);
@@ -305,9 +366,10 @@ function DiffView({ tab, theme, inline, onDiff }: { tab: DiffTab; theme: Theme; 
 		});
 		diff.setModel({ original, modified });
 		diffRef.current = { diff, original, modified };
+		const modifiedEditor = diff.getModifiedEditor();
 		const go = (direction: "next" | "previous") => {
 			diff.goToDiff(direction);
-			diff.getModifiedEditor().focus();
+			modifiedEditor.focus();
 		};
 		let shown = false;
 		const updates = diff.onDidUpdateDiff(() => {
@@ -319,7 +381,14 @@ function DiffView({ tab, theme, inline, onDiff }: { tab: DiffTab; theme: Theme; 
 			}
 			report.current?.({ go, changes });
 		});
+		const selection =
+			typeof modifiedEditor.onDidChangeCursorSelection === "function"
+				? modifiedEditor.onDidChangeCursorSelection(() => {
+						reportSelection.current?.(readEditorSelection(modifiedEditor, modified, tab.path));
+					})
+				: undefined;
 		return () => {
+			selection?.dispose();
 			updates.dispose();
 			report.current?.(null);
 			diff.setModel(null);

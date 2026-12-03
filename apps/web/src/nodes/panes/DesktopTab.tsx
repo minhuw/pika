@@ -1,10 +1,24 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from "react";
+import {
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+	useSyncExternalStore,
+	type KeyboardEvent,
+	type MouseEvent,
+	type MutableRefObject,
+} from "react";
 import { Icon } from "../../components/icons";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
 import type { IceServersResponse } from "../../lib/types";
 import type { NodeChannel } from "../channel";
-import type { ClientRole } from "../contract";
+import type { ClientRole, ControlMode } from "../contract";
 import { RtcSession, type RtcSessionSnapshot, type RtcTransportKind } from "../rtc";
+import {
+	captureElementRegionDataUrl,
+	VisualPinOverlay,
+	type NormalizedRect,
+} from "./VisualPinOverlay";
 
 const NOOP_SUBSCRIBE = () => () => {};
 const IDLE_RTC_SNAPSHOT: RtcSessionSnapshot = {
@@ -13,6 +27,36 @@ const IDLE_RTC_SNAPSHOT: RtcSessionSnapshot = {
 	desktopMode: "view_only",
 	leaseActive: false,
 };
+
+export interface DesktopLiveState {
+	state: RtcSessionSnapshot["state"];
+	transport: RtcTransportKind;
+	desktopMode: ControlMode;
+	desktopCapability?: RtcSessionSnapshot["desktopCapability"];
+	leaseActive: boolean;
+	leaseHolder?: string;
+	canControl: boolean;
+	interactive: boolean;
+	busy: boolean;
+	error: string | null;
+}
+
+export interface DesktopController {
+	setControl: (mode: ControlMode, pauseRun?: boolean) => Promise<void>;
+	handBackAndContinue: () => Promise<void>;
+	sendClipboard: (text: string) => Promise<void>;
+	captureFrame: (rect?: NormalizedRect) => string | null;
+}
+
+export interface DesktopSnapshotCapturePayload {
+	node: string;
+	nodeName: string;
+	displayId?: string;
+	rect: NormalizedRect;
+	kind: "crop" | "full";
+	imageDataUrl: string | null;
+	timestamp: number;
+}
 
 export interface DesktopTabProps {
 	node: string;
@@ -23,6 +67,21 @@ export interface DesktopTabProps {
 	mintIceServers: () => Promise<IceServersResponse>;
 	/** Optional injectable factory for unit tests. */
 	createPeerConnection?: (config: RTCConfiguration) => RTCPeerConnection;
+	/** Hide the internal toolbar when hosted inside `desktop-mode`'s fused 40 px top strip. */
+	hideToolbar?: boolean;
+	/** Whether visual region-crop / full-frame snapshot overlay (`VisualPinOverlay`) is active. */
+	snapshotMode?: boolean;
+	onSnapshotModeChange?: (active: boolean) => void;
+	/** Fired when user drags a crop rect or clicks for full frame in `snapshotMode`. */
+	onCaptureSnapshot?: (payload: DesktopSnapshotCapturePayload) => void;
+	/** Fired after releasing an interactive lease via `Hand Back & Continue`. */
+	onHandBackAndContinue?: () => void;
+	/** Reports live WebRTC & lease state to a fused studio top strip / sidebar. */
+	onDesktopStateChange?: (state: DesktopLiveState) => void;
+	/** Registers imperative lease / clipboard / capture callbacks for a fused studio top strip. */
+	onControllerChange?: (controller: DesktopController | null) => void;
+	/** Optional mutable ref receiving the live `DesktopController`. */
+	controllerRef?: MutableRefObject<DesktopController | null>;
 }
 
 /** Shared live WebRTC transport badge (`P2P` vs `TURN Relay`) used by `DesktopTab` and `ShellTab`. */
@@ -49,12 +108,13 @@ export function RtcTransportBadge({ transport }: { transport: RtcTransportKind }
 }
 
 /**
- * RFC-005 Phase 3: Opt-in Remote Desktop (`DesktopTab`).
+ * RFC-005 Phase 3 & Workspace v2 `desktop-mode` viewport:
  * - Renders incoming H.264 `MediaStreamTrack` in `<video>`
  * - Defaults to `view_only`
- * - `admin`-only Take Control / Pause Run & Take Control / Hand Back to Agent (`rtc.control` `Human Input Lease`)
+ * - `admin`-only Take Control / Pause Run & Take Control / Hand Back & Continue (`rtc.control` `Human Input Lease`)
  * - Forwards keyboard & pointer events over `desktop-input/1` ONLY in `interactive` mode
  * - Explicit paste / Send Clipboard (`rtc.clipboard`), never passive clipboard sync
+ * - On-demand full-frame or crop-region visual snapshot via `VisualPinOverlay` (`mode="region"`)
  * - Live `P2P` / `TURN Relay` candidate badge
  */
 export function DesktopTab({
@@ -65,6 +125,14 @@ export function DesktopTab({
 	displayId,
 	mintIceServers,
 	createPeerConnection,
+	hideToolbar = false,
+	snapshotMode = false,
+	onSnapshotModeChange,
+	onCaptureSnapshot,
+	onHandBackAndContinue,
+	onDesktopStateChange,
+	onControllerChange,
+	controllerRef,
 }: DesktopTabProps) {
 	const [session, setSession] = useState<RtcSession | null>(null);
 	const [clipboardText, setClipboardText] = useState("");
@@ -72,6 +140,16 @@ export function DesktopTab({
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const videoRef = useRef<HTMLVideoElement>(null);
+	const busyRef = useRef(busy);
+	busyRef.current = busy;
+	const onHandBackRef = useRef(onHandBackAndContinue);
+	onHandBackRef.current = onHandBackAndContinue;
+	const onCaptureSnapshotRef = useRef(onCaptureSnapshot);
+	onCaptureSnapshotRef.current = onCaptureSnapshot;
+	const onSnapshotModeChangeRef = useRef(onSnapshotModeChange);
+	onSnapshotModeChangeRef.current = onSnapshotModeChange;
+	const onDesktopStateChangeRef = useRef(onDesktopStateChange);
+	onDesktopStateChangeRef.current = onDesktopStateChange;
 
 	useEffect(() => {
 		if (!channel) {
@@ -106,35 +184,138 @@ export function DesktopTab({
 	const isAdmin = clientRole === "admin";
 	const canControl = isAdmin && snapshot.desktopCapability !== "off" && snapshot.desktopCapability !== "view";
 	const interactive = isAdmin && snapshot.desktopMode === "interactive" && snapshot.state === "connected";
+	const canControlRef = useRef(canControl);
+	canControlRef.current = canControl;
+	const interactiveRef = useRef(interactive);
+	interactiveRef.current = interactive;
 
-	const setControl = async (mode: "view_only" | "interactive", pauseRun = false) => {
-		if (!session || !canControl || busy) return;
+	const setControl = useCallback(
+		async (mode: ControlMode, pauseRun = false) => {
+			if (!session || !canControlRef.current || busyRef.current) return;
+			setBusy(true);
+			setActionError(null);
+			try {
+				await session.setControl(mode, { ...(pauseRun ? { pauseRun: true } : {}), ...(displayId ? { displayId } : {}) });
+			} catch (cause) {
+				setActionError(cause instanceof Error ? cause.message : String(cause));
+			} finally {
+				setBusy(false);
+			}
+		},
+		[displayId, session],
+	);
+
+	const handBackAndContinue = useCallback(async () => {
+		if (!session || !canControlRef.current || busyRef.current) return;
 		setBusy(true);
 		setActionError(null);
 		try {
-			await session.setControl(mode, { ...(pauseRun ? { pauseRun: true } : {}), ...(displayId ? { displayId } : {}) });
+			await session.setControl("view_only", { ...(displayId ? { displayId } : {}) });
+			onHandBackRef.current?.();
 		} catch (cause) {
 			setActionError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
 			setBusy(false);
 		}
-	};
+	}, [displayId, session]);
+
+	const sendClipboardText = useCallback(
+		async (text: string) => {
+			if (!session || !interactiveRef.current || !text) return;
+			setBusy(true);
+			setActionError(null);
+			setClipboardStatus(null);
+			try {
+				await session.sendClipboard(text);
+				setClipboardStatus("Sent to remote clipboard");
+			} catch (cause) {
+				setActionError(cause instanceof Error ? cause.message : String(cause));
+				throw cause;
+			} finally {
+				setBusy(false);
+			}
+		},
+		[session],
+	);
 
 	const sendClipboard = async () => {
-		if (!session || !interactive || !clipboardText) return;
-		setBusy(true);
-		setActionError(null);
-		setClipboardStatus(null);
+		if (!clipboardText) return;
 		try {
-			await session.sendClipboard(clipboardText);
-			setClipboardStatus("Sent to remote clipboard");
+			await sendClipboardText(clipboardText);
 			setClipboardText("");
-		} catch (cause) {
-			setActionError(cause instanceof Error ? cause.message : String(cause));
-		} finally {
-			setBusy(false);
+		} catch {
+			// Action error already recorded.
 		}
 	};
+
+	const captureFrame = useCallback((rect?: NormalizedRect): string | null => {
+		return captureElementRegionDataUrl(videoRef.current, rect, {
+			mimeType: "image/jpeg",
+			quality: 0.85,
+			maxDimension: 1280,
+		});
+	}, []);
+
+	// Expose live state to fused top strip & DesktopModeSidebar host.
+	useEffect(() => {
+		onDesktopStateChangeRef.current?.({
+			state: snapshot.state,
+			transport: snapshot.transport,
+			desktopMode: snapshot.desktopMode,
+			...(snapshot.desktopCapability ? { desktopCapability: snapshot.desktopCapability } : {}),
+			leaseActive: snapshot.leaseActive,
+			...(snapshot.leaseHolder ? { leaseHolder: snapshot.leaseHolder } : {}),
+			canControl,
+			interactive,
+			busy,
+			error: actionError ?? snapshot.error ?? null,
+		});
+	}, [
+		actionError,
+		busy,
+		canControl,
+		interactive,
+		snapshot.desktopCapability,
+		snapshot.desktopMode,
+		snapshot.error,
+		snapshot.leaseActive,
+		snapshot.leaseHolder,
+		snapshot.state,
+		snapshot.transport,
+	]);
+
+	// Register imperative controller callbacks for fused top strip controls.
+	useEffect(() => {
+		const controller: DesktopController = {
+			setControl,
+			handBackAndContinue,
+			sendClipboard: sendClipboardText,
+			captureFrame,
+		};
+		if (controllerRef) controllerRef.current = controller;
+		onControllerChange?.(controller);
+		return () => {
+			if (controllerRef && controllerRef.current === controller) controllerRef.current = null;
+			onControllerChange?.(null);
+		};
+	}, [captureFrame, controllerRef, handBackAndContinue, onControllerChange, sendClipboardText, setControl]);
+
+	const handleSelectRegion = useCallback(
+		(rect: NormalizedRect, kind: "crop" | "full") => {
+			const imageDataUrl = captureFrame(kind === "crop" ? rect : undefined);
+			onCaptureSnapshotRef.current?.({
+				node,
+				nodeName,
+				...(displayId ? { displayId } : {}),
+				rect,
+				kind,
+				imageDataUrl,
+				timestamp: Date.now(),
+			});
+			onSnapshotModeChangeRef.current?.(false);
+		},
+		[captureFrame, displayId, node, nodeName],
+	);
 
 	const toVideoCoords = (event: MouseEvent<HTMLDivElement>): { x: number; y: number } | undefined => {
 		const video = videoRef.current;
@@ -147,7 +328,7 @@ export function DesktopTab({
 	};
 
 	const handlePointer = (action: "move" | "down" | "up", event: MouseEvent<HTMLDivElement>) => {
-		if (!session || !interactive) return;
+		if (!session || !interactive || snapshotMode) return;
 		const coords = toVideoCoords(event);
 		if (!coords) return;
 		session.sendDesktopInput({
@@ -160,7 +341,7 @@ export function DesktopTab({
 	};
 
 	const handleKey = (action: "down" | "up", event: KeyboardEvent<HTMLDivElement>) => {
-		if (!session || !interactive) return;
+		if (!session || !interactive || snapshotMode) return;
 		event.preventDefault();
 		session.sendDesktopInput({
 			kind: "key",
@@ -181,56 +362,58 @@ export function DesktopTab({
 			data-control-mode={snapshot.desktopMode}
 			data-rtc-state={snapshot.state}
 		>
-			<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-[12px]">
-				<Icon name="device" size={14} className="shrink-0 text-muted" />
-				<span className="font-medium">{nodeName} Desktop</span>
-				<RtcTransportBadge transport={snapshot.transport} />
-				<Pill tone={interactive ? "yellow" : "neutral"} data-desktop-mode-badge="">
-					{interactive ? "Interactive Lease" : "View Only"}
-				</Pill>
-				<div className="ml-auto flex flex-wrap items-center gap-1.5">
-					{isAdmin ? (
-						!interactive ? (
-							<>
+			{!hideToolbar && (
+				<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-[12px]">
+					<Icon name="device" size={14} className="shrink-0 text-muted" />
+					<span className="font-medium">{nodeName} Desktop</span>
+					<RtcTransportBadge transport={snapshot.transport} />
+					<Pill tone={interactive ? "yellow" : "neutral"} data-desktop-mode-badge="">
+						{interactive ? "Interactive Lease" : "View Only"}
+					</Pill>
+					<div className="ml-auto flex flex-wrap items-center gap-1.5">
+						{isAdmin ? (
+							!interactive ? (
+								<>
+									<button
+										type="button"
+										disabled={!canControl || snapshot.state !== "connected" || busy}
+										onClick={() => void setControl("interactive", false)}
+										className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
+										data-desktop-take-control=""
+									>
+										Take Control
+									</button>
+									<button
+										type="button"
+										disabled={!canControl || snapshot.state !== "connected" || busy}
+										onClick={() => void setControl("interactive", true)}
+										className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+										data-desktop-pause-take-control=""
+									>
+										Pause Run &amp; Take Control
+									</button>
+								</>
+							) : (
 								<button
 									type="button"
-									disabled={!canControl || snapshot.state !== "connected" || busy}
-									onClick={() => void setControl("interactive", false)}
-									className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
-									data-desktop-take-control=""
-								>
-									Take Control
-								</button>
-								<button
-									type="button"
-									disabled={!canControl || snapshot.state !== "connected" || busy}
-									onClick={() => void setControl("interactive", true)}
+									disabled={busy}
+									onClick={() => void setControl("view_only", false)}
 									className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
-									data-desktop-pause-take-control=""
+									data-desktop-hand-back=""
 								>
-									Pause Run &amp; Take Control
+									Hand Back to Agent
 								</button>
-							</>
+							)
 						) : (
-							<button
-								type="button"
-								disabled={busy}
-								onClick={() => void setControl("view_only", false)}
-								className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
-								data-desktop-hand-back=""
-							>
-								Hand Back to Agent
-							</button>
-						)
-					) : (
-						<span className="text-[11.5px] text-subtle" data-desktop-admin-only="">
-							Admin role required for interactive control
-						</span>
-					)}
-				</div>
-			</header>
+							<span className="text-[11.5px] text-subtle" data-desktop-admin-only="">
+								Admin role required for interactive control
+							</span>
+						)}
+					</div>
+				</header>
+			)}
 
-			{interactive && (
+			{interactive && !hideToolbar && (
 				<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1.5 text-[11.5px]" data-desktop-lease-banner="">
 					<span className="text-ink">
 						Human Input Lease active: agent_desktop observation and actions are paused.
@@ -319,6 +502,13 @@ export function DesktopTab({
 								: `Session ${snapshot.state}`}
 					</div>
 				)}
+				<VisualPinOverlay
+					active={snapshotMode}
+					mode="region"
+					onSelectRegion={handleSelectRegion}
+					onCancel={() => onSnapshotModeChange?.(false)}
+					ariaLabel="Capture desktop snapshot or crop region"
+				/>
 			</div>
 		</div>
 	);

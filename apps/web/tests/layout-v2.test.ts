@@ -205,6 +205,7 @@ describe("Workspace v2 layout persistence & migration", () => {
 
 describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 	const V2_ACTIONS: readonly ActionId[] = [
+		"mode.switcher",
 		"mode.agent",
 		"mode.code",
 		"mode.writing",
@@ -263,6 +264,7 @@ describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 
 		// Option+Shift+Cmd+digit produces a transformed character on macOS, so physical Digit code must match.
 		const modeEvents: readonly [ActionId, KeyEventLike][] = [
+			["mode.switcher", key("m", { metaKey: true, ctrlKey: true, code: "KeyM" })],
 			["mode.agent", key("⁄", { metaKey: true, altKey: true, shiftKey: true, code: "Digit1" })],
 			["mode.code", key("€", { metaKey: true, altKey: true, shiftKey: true, code: "Digit2" })],
 			["mode.writing", key("‹", { metaKey: true, altKey: true, shiftKey: true, code: "Digit3" })],
@@ -287,6 +289,7 @@ describe("Workspace v2 Major Mode & Minor Mode keybindings", () => {
 		expect(formatChord(other.bindings.get("highlights.toggle")![0]!, false)).toBe("Ctrl+Alt+Shift+H");
 
 		const modeEvents: readonly [ActionId, KeyEventLike][] = [
+			["mode.switcher", key("M", { ctrlKey: true, shiftKey: true, altKey: true, code: "KeyM" })],
 			["mode.agent", key("F1", { ctrlKey: true, shiftKey: true })],
 			["mode.code", key("F2", { ctrlKey: true, shiftKey: true })],
 			["mode.writing", key("F3", { ctrlKey: true, shiftKey: true })],

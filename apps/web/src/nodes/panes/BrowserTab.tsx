@@ -1,8 +1,51 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type WheelEvent } from "react";
+import {
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+	type KeyboardEvent,
+	type MouseEvent,
+	type MutableRefObject,
+	type ReactNode,
+	type WheelEvent,
+} from "react";
 import { Icon } from "../../components/icons";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
 import type { NodeChannel } from "../channel";
-import { sanitize, type BrowserInputEvent, type ControlMode } from "../contract";
+import { sanitize, type BrowserInputEvent, type BrowserInspectResult, type ControlMode } from "../contract";
+import {
+	captureElementRegionDataUrl,
+	VisualPinOverlay,
+	type NormalizedPoint,
+	type NormalizedRect,
+} from "./VisualPinOverlay";
+
+export interface BrowserLiveState {
+	attached: boolean;
+	mode: ControlMode;
+	url: string;
+	title: string;
+	leaseActive: boolean;
+	leaseHolder?: string;
+	busy: boolean;
+	error: string | null;
+	hasFrame: boolean;
+}
+
+export interface BrowserController {
+	navigate: (action: "goto" | "back" | "forward" | "reload", nextUrl?: string) => void;
+	setControl: (nextMode: ControlMode, pauseRun?: boolean) => Promise<void>;
+	handBackAndContinue: () => Promise<void>;
+	captureFrame: (rect?: NormalizedRect) => string | null;
+}
+
+export interface BrowserInspectPinPayload {
+	point: NormalizedPoint;
+	result: BrowserInspectResult;
+	url: string;
+	title: string;
+	imageDataUrl: string | null;
+}
 
 export interface BrowserTabProps {
 	node: string;
@@ -13,6 +56,21 @@ export interface BrowserTabProps {
 	dataChannel?: RTCDataChannel;
 	/** Whether an agent turn is currently running (shows Pause Run & Take Control). */
 	agentRunning?: boolean;
+	/** Hide the internal toolbar when hosted inside `browser-mode`'s fused 40 px top strip. */
+	hideToolbar?: boolean;
+	/** Whether visual point-pin inspection overlay (`VisualPinOverlay`) is active. */
+	pinMode?: boolean;
+	onPinModeChange?: (active: boolean) => void;
+	/** Fired after clicking in `pinMode`, calling `browser.inspect`, and capturing a cropped thumbnail. */
+	onInspectPin?: (pin: BrowserInspectPinPayload) => void;
+	/** Fired after releasing an interactive lease via `Hand Back & Continue`. */
+	onHandBackAndContinue?: () => void;
+	/** Reports live browser state (url, title, lease mode, busy, etc.) to a fused studio top strip & sidebar. */
+	onBrowserStateChange?: (state: BrowserLiveState) => void;
+	/** Registers imperative navigation / lease control callbacks for a fused studio top strip. */
+	onControllerChange?: (controller: BrowserController | null) => void;
+	/** Optional mutable ref receiving the live `BrowserController`. */
+	controllerRef?: MutableRefObject<BrowserController | null>;
 }
 
 interface FrameState {
@@ -28,12 +86,62 @@ function eventModifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean
 	return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 }
 
+function NavSvg({ children }: { children: ReactNode }) {
+	return (
+		<svg
+			width="12"
+			height="12"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.6}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className="shrink-0"
+		>
+			{children}
+		</svg>
+	);
+}
+
+function paddedInspectRect(point: NormalizedPoint, box?: BrowserInspectResult["box"]): NormalizedRect {
+	if (box && Number.isFinite(box.width) && Number.isFinite(box.height) && box.width > 0 && box.height > 0) {
+		const pad = 0.02;
+		const x = Math.max(0, Math.min(1, box.x - pad));
+		const y = Math.max(0, Math.min(1, box.y - pad));
+		const x2 = Math.max(x, Math.min(1, box.x + box.width + pad));
+		const y2 = Math.max(y, Math.min(1, box.y + box.height + pad));
+		return { x, y, width: Math.max(0.01, x2 - x), height: Math.max(0.01, y2 - y) };
+	}
+	const half = 0.12;
+	const x = Math.max(0, Math.min(1 - half * 2, point.x - half));
+	const y = Math.max(0, Math.min(1 - half * 2, point.y - half));
+	return { x, y, width: Math.min(half * 2, 1 - x), height: Math.min(half * 2, 1 - y) };
+}
+
 /**
- * RFC-005 Phase 1: Zero-display CDP `BrowserTab` over Plane 1 `NodeSocket` (`<= 12 fps`)
- * with opportunistic `pika-browser/1` DataChannel upgrade and `Human Browser Lease` takeover.
- * Always opens in `view_only` mode (`0` pointer/keyboard forwarding until explicit Take Control).
+ * RFC-005 Phase 1 & Workspace v2 `browser-mode` viewport:
+ * Zero-display CDP `BrowserTab` over Plane 1 `NodeSocket` (`<= 12 fps`) with opportunistic `pika-browser/1`
+ * DataChannel upgrade, `Human Browser Lease` takeover, `Hand Back & Continue`, and visual DOM pinning via
+ * `VisualPinOverlay` + `browser.inspect`. Always opens in `view_only` mode (`0` pointer/keyboard forwarding
+ * until explicit Take Control).
  */
-export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunning = false }: BrowserTabProps) {
+export function BrowserTab({
+	nodeName,
+	agentId,
+	channel,
+	dataChannel,
+	agentRunning = false,
+	hideToolbar = false,
+	pinMode = false,
+	onPinModeChange,
+	onInspectPin,
+	onHandBackAndContinue,
+	onBrowserStateChange,
+	onControllerChange,
+	controllerRef,
+}: BrowserTabProps) {
 	const [mode, setMode] = useState<ControlMode>("view_only");
 	const [attached, setAttached] = useState(false);
 	const [url, setUrl] = useState("");
@@ -47,6 +155,22 @@ export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunni
 	const imgRef = useRef<HTMLImageElement>(null);
 	const modeRef = useRef<ControlMode>(mode);
 	modeRef.current = mode;
+	const busyRef = useRef(busy);
+	busyRef.current = busy;
+	const urlRef = useRef(url);
+	urlRef.current = url;
+	const titleRef = useRef(title);
+	titleRef.current = title;
+	const frameRef = useRef(frame);
+	frameRef.current = frame;
+	const onHandBackRef = useRef(onHandBackAndContinue);
+	onHandBackRef.current = onHandBackAndContinue;
+	const onInspectPinRef = useRef(onInspectPin);
+	onInspectPinRef.current = onInspectPin;
+	const onPinModeChangeRef = useRef(onPinModeChange);
+	onPinModeChangeRef.current = onPinModeChange;
+	const onBrowserStateChangeRef = useRef(onBrowserStateChange);
+	onBrowserStateChangeRef.current = onBrowserStateChange;
 
 	const sendAck = useCallback(
 		(frameSeq: number) => {
@@ -167,25 +291,132 @@ export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunni
 		return () => dataChannel.removeEventListener("message", onMessage);
 	}, [agentId, dataChannel, sendAck]);
 
-	const setControl = async (nextMode: ControlMode, pauseRun = false) => {
-		if (!channel || busy) return;
+	const setControl = useCallback(
+		async (nextMode: ControlMode, pauseRun = false) => {
+			if (!channel || busyRef.current) return;
+			setBusy(true);
+			setError(null);
+			try {
+				const res = await channel.request("browser.control", {
+					agentId,
+					mode: nextMode,
+					...(pauseRun ? { pauseRun: true } : {}),
+				});
+				setMode(res.mode);
+				setLeaseActive(res.mode === "interactive");
+				setLeaseHolder(res.leaseHolder);
+			} catch (cause) {
+				setError(cause instanceof Error ? cause.message : String(cause));
+			} finally {
+				setBusy(false);
+			}
+		},
+		[agentId, channel],
+	);
+
+	const handBackAndContinue = useCallback(async () => {
+		if (!channel || busyRef.current) return;
 		setBusy(true);
 		setError(null);
 		try {
 			const res = await channel.request("browser.control", {
 				agentId,
-				mode: nextMode,
-				...(pauseRun ? { pauseRun: true } : {}),
+				mode: "view_only",
 			});
 			setMode(res.mode);
 			setLeaseActive(res.mode === "interactive");
 			setLeaseHolder(res.leaseHolder);
+			if (res.mode === "view_only") {
+				onHandBackRef.current?.();
+			}
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
 			setBusy(false);
 		}
-	};
+	}, [agentId, channel]);
+
+	const navigateUrl = useCallback(
+		(action: "goto" | "back" | "forward" | "reload", nextUrl?: string) => {
+			if (modeRef.current !== "interactive") return;
+			sendInput({ kind: "navigate", action, ...(nextUrl ? { url: nextUrl } : {}) });
+		},
+		[sendInput],
+	);
+
+	const captureFrame = useCallback((rect?: NormalizedRect): string | null => {
+		const captured = captureElementRegionDataUrl(imgRef.current, rect, {
+			mimeType: "image/jpeg",
+			quality: 0.85,
+			maxDimension: 960,
+		});
+		if (captured) return captured;
+		const currentFrame = frameRef.current;
+		return currentFrame ? `data:${currentFrame.mimeType};base64,${currentFrame.data}` : null;
+	}, []);
+
+	// Expose live state to fused top strip / sidebar host.
+	const hasFrame = frame !== null;
+	useEffect(() => {
+		onBrowserStateChangeRef.current?.({
+			attached,
+			mode,
+			url,
+			title,
+			leaseActive,
+			...(leaseHolder ? { leaseHolder } : {}),
+			busy,
+			error,
+			hasFrame,
+		});
+	}, [attached, busy, error, hasFrame, leaseActive, leaseHolder, mode, title, url]);
+
+	// Register imperative controller callbacks for fused top strip controls.
+	useEffect(() => {
+		const controller: BrowserController = {
+			navigate: navigateUrl,
+			setControl,
+			handBackAndContinue,
+			captureFrame,
+		};
+		if (controllerRef) controllerRef.current = controller;
+		onControllerChange?.(controller);
+		return () => {
+			if (controllerRef && controllerRef.current === controller) controllerRef.current = null;
+			onControllerChange?.(null);
+		};
+	}, [captureFrame, controllerRef, handBackAndContinue, navigateUrl, onControllerChange, setControl]);
+
+	const handlePinPoint = useCallback(
+		async (point: NormalizedPoint) => {
+			if (!channel) {
+				onPinModeChangeRef.current?.(false);
+				return;
+			}
+			setError(null);
+			try {
+				const result = await channel.request("browser.inspect", {
+					agentId,
+					x: point.x,
+					y: point.y,
+				});
+				const cropRect = paddedInspectRect(point, result.box);
+				const imageDataUrl = captureFrame(cropRect);
+				onInspectPinRef.current?.({
+					point,
+					result,
+					url: urlRef.current,
+					title: titleRef.current,
+					imageDataUrl,
+				});
+			} catch (cause) {
+				setError(cause instanceof Error ? cause.message : String(cause));
+			} finally {
+				onPinModeChangeRef.current?.(false);
+			}
+		},
+		[agentId, captureFrame, channel],
+	);
 
 	const toRemoteCoords = (event: MouseEvent<HTMLDivElement>): { x: number; y: number } | undefined => {
 		const img = imgRef.current;
@@ -200,7 +431,7 @@ export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunni
 	const mouseButton = (button: number): "left" | "middle" | "right" => (button === 1 ? "middle" : button === 2 ? "right" : "left");
 
 	const handlePointer = (action: "move" | "down" | "up" | "click", event: MouseEvent<HTMLDivElement>) => {
-		if (mode !== "interactive") return;
+		if (mode !== "interactive" || pinMode) return;
 		const coords = toRemoteCoords(event);
 		if (!coords) return;
 		sendInput({
@@ -215,7 +446,7 @@ export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunni
 	};
 
 	const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
-		if (mode !== "interactive") return;
+		if (mode !== "interactive" || pinMode) return;
 		const coords = toRemoteCoords(event);
 		if (!coords) return;
 		sendInput({
@@ -229,7 +460,7 @@ export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunni
 	};
 
 	const handleKey = (action: "down" | "up", event: KeyboardEvent<HTMLDivElement>) => {
-		if (mode !== "interactive") return;
+		if (mode !== "interactive" || pinMode) return;
 		event.preventDefault();
 		sendInput({
 			kind: "key",
@@ -241,107 +472,111 @@ export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunni
 		});
 	};
 
-	const navigateUrl = (action: "goto" | "back" | "forward" | "reload", nextUrl?: string) => {
-		if (mode !== "interactive") return;
-		sendInput({ kind: "navigate", action, ...(nextUrl ? { url: nextUrl } : {}) });
-	};
-
 	const interactive = mode === "interactive";
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-browser-tab={agentId} data-control-mode={mode}>
-			<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-[12px]">
-				<Icon name="globe" size={14} className="shrink-0 text-muted" />
-				<span className="max-w-[180px] truncate font-medium" title={title || url || "Browser"}>
-					{title || "Agent Browser"}
-				</span>
-				<Pill tone={interactive ? "yellow" : "neutral"} data-browser-mode-badge="">
-					{interactive ? "Interactive Lease" : "View Only"}
-				</Pill>
-				{dataChannel?.readyState === "open" && <Pill tone="green">pika-browser/1</Pill>}
-				<form
-					className="flex min-w-[160px] flex-1 items-center gap-1"
-					onSubmit={(event) => {
-						event.preventDefault();
-						if (interactive && urlDraft.trim()) navigateUrl("goto", urlDraft.trim());
-					}}
-				>
-					<button
-						type="button"
-						disabled={!interactive}
-						onClick={() => navigateUrl("back")}
-						className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
-						aria-label="Back"
+			{!hideToolbar && (
+				<header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sidebar/70 px-3 py-1.5 text-[12px]">
+					<Icon name="globe" size={14} className="shrink-0 text-muted" />
+					<span className="max-w-[180px] truncate font-medium" title={title || url || "Browser"}>
+						{title || "Agent Browser"}
+					</span>
+					<Pill tone={interactive ? "yellow" : "neutral"} data-browser-mode-badge="">
+						{interactive ? "Interactive Lease" : "View Only"}
+					</Pill>
+					{dataChannel?.readyState === "open" && <Pill tone="green">pika-browser/1</Pill>}
+					<form
+						className="flex min-w-[160px] flex-1 items-center gap-1"
+						onSubmit={(event) => {
+							event.preventDefault();
+							if (interactive && urlDraft.trim()) navigateUrl("goto", urlDraft.trim());
+						}}
 					>
-						←
-					</button>
-					<button
-						type="button"
-						disabled={!interactive}
-						onClick={() => navigateUrl("forward")}
-						className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
-						aria-label="Forward"
-					>
-						→
-					</button>
-					<button
-						type="button"
-						disabled={!interactive}
-						onClick={() => navigateUrl("reload")}
-						className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
-						aria-label="Reload"
-					>
-						↻
-					</button>
-					<input
-						type="url"
-						value={urlDraft || url}
-						readOnly={!interactive}
-						onChange={(event) => setUrlDraft(event.target.value)}
-						placeholder="about:blank"
-						aria-label="Browser URL"
-						className="h-6 min-w-0 flex-1 rounded-[3px] border border-line bg-page px-2 font-mono text-[11.5px] text-ink outline-none focus:border-accent"
-						data-browser-url=""
-					/>
-				</form>
-				<div className="flex shrink-0 items-center gap-1.5">
-					{!interactive ? (
-						<>
-							<button
-								type="button"
-								disabled={!channel || busy}
-								onClick={() => void setControl("interactive", false)}
-								className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
-								data-browser-take-control=""
-							>
-								Take Control
-							</button>
-							<button
-								type="button"
-								disabled={!channel || busy}
-								onClick={() => void setControl("interactive", true)}
-								className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
-								title={agentRunning ? "Pause active agent turn and acquire Human Browser Lease" : "Pause run and take control"}
-								data-browser-pause-take-control=""
-							>
-								Pause Run &amp; Take Control
-							</button>
-						</>
-					) : (
 						<button
 							type="button"
-							disabled={!channel || busy}
-							onClick={() => void setControl("view_only", false)}
-							className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
-							data-browser-hand-back=""
+							disabled={!interactive}
+							onClick={() => navigateUrl("back")}
+							className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+							aria-label="Back"
 						>
-							Hand Back to Agent
+							<NavSvg>
+								<path d="M19 12H5M11 18l-6-6 6-6" />
+							</NavSvg>
 						</button>
-					)}
-				</div>
-			</header>
+						<button
+							type="button"
+							disabled={!interactive}
+							onClick={() => navigateUrl("forward")}
+							className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+							aria-label="Forward"
+						>
+							<NavSvg>
+								<path d="M5 12h14M13 6l6 6-6 6" />
+							</NavSvg>
+						</button>
+						<button
+							type="button"
+							disabled={!interactive}
+							onClick={() => navigateUrl("reload")}
+							className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11px]")}
+							aria-label="Reload"
+						>
+							<NavSvg>
+								<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+								<path d="M21 3v5h-5" />
+							</NavSvg>
+						</button>
+						<input
+							type="url"
+							value={urlDraft || url}
+							readOnly={!interactive}
+							onChange={(event) => setUrlDraft(event.target.value)}
+							placeholder="about:blank"
+							aria-label="Browser URL"
+							className="h-6 min-w-0 flex-1 rounded-[3px] border border-line bg-page px-2 font-mono text-[11.5px] text-ink outline-none focus:border-accent"
+							data-browser-url=""
+						/>
+					</form>
+					<div className="flex shrink-0 items-center gap-1.5">
+						{!interactive ? (
+							<>
+								<button
+									type="button"
+									disabled={!channel || busy}
+									onClick={() => void setControl("interactive", false)}
+									className={cx(BUTTON.secondary, "h-7 px-2 text-[12px]")}
+									data-browser-take-control=""
+								>
+									Take Control
+								</button>
+								<button
+									type="button"
+									disabled={!channel || busy}
+									onClick={() => void setControl("interactive", true)}
+									className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+									title={agentRunning ? "Pause active agent turn and acquire Human Browser Lease" : "Pause run and take control"}
+									data-browser-pause-take-control=""
+								>
+									Pause Run &amp; Take Control
+								</button>
+							</>
+						) : (
+							<button
+								type="button"
+								disabled={!channel || busy}
+								onClick={() => void setControl("view_only", false)}
+								className={cx(BUTTON.primary, "h-7 px-2 text-[12px]")}
+								data-browser-hand-back=""
+							>
+								Hand Back to Agent
+							</button>
+						)}
+					</div>
+				</header>
+			)}
 
-			{interactive && (
+			{interactive && !hideToolbar && (
 				<div className="shrink-0 border-b border-yellow-glyph/30 bg-yellow-glyph/10 px-3 py-1 text-[11.5px] text-ink" data-browser-lease-banner="">
 					Human Browser Lease active: all agent_browser observation and mutations are paused so credentials and 2FA codes stay out of transcripts.
 				</div>
@@ -376,22 +611,40 @@ export function BrowserTab({ nodeName, agentId, channel, dataChannel, agentRunni
 				data-browser-viewport=""
 			>
 				{frame ? (
-					<img
-						ref={imgRef}
-						src={`data:${frame.mimeType};base64,${frame.data}`}
-						alt={title ? `Browser view: ${title}` : "Agent browser screencast"}
-						className="max-h-full max-w-full rounded-[4px] border border-line bg-page shadow-sm select-none"
-						draggable={false}
-						data-browser-frame={frame.seq}
-					/>
-				) : (
-					<div className="text-center text-[13px] text-muted" data-browser-waiting="">
-						{!channel
-							? `Connect to ${nodeName} to view the agent browser.`
-							: attached
-								? "Waiting for screencast frames from agent-browser…"
-								: "Attaching to agent-browser CDP session…"}
+					<div className="relative inline-flex max-h-full max-w-full">
+						<img
+							ref={imgRef}
+							src={`data:${frame.mimeType};base64,${frame.data}`}
+							alt={title ? `Browser view: ${title}` : "Agent browser screencast"}
+							className="max-h-full max-w-full rounded-[4px] border border-line bg-page shadow-sm select-none"
+							draggable={false}
+							data-browser-frame={frame.seq}
+						/>
+						<VisualPinOverlay
+							active={pinMode}
+							mode="point"
+							onPinPoint={(point) => void handlePinPoint(point)}
+							onCancel={() => onPinModeChange?.(false)}
+							ariaLabel="Pin browser element"
+						/>
 					</div>
+				) : (
+					<>
+						<div className="text-center text-[13px] text-muted" data-browser-waiting="">
+							{!channel
+								? `Connect to ${nodeName} to view the agent browser.`
+								: attached
+									? "Waiting for screencast frames from agent-browser…"
+									: "Attaching to agent-browser CDP session…"}
+						</div>
+						<VisualPinOverlay
+							active={pinMode}
+							mode="point"
+							onPinPoint={(point) => void handlePinPoint(point)}
+							onCancel={() => onPinModeChange?.(false)}
+							ariaLabel="Pin browser element"
+						/>
+					</>
 				)}
 			</div>
 		</div>

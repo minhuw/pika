@@ -10,7 +10,8 @@
 import type { ReactNode } from "react";
 import { cx } from "../../components/ui";
 import { actionShortcut } from "../keys";
-import { MAJOR_MODES, type MajorMode, type ShellDomain } from "../workspace/majorMode";
+import type { MajorMode, ShellDomain } from "../workspace/majorMode";
+import { ModeArcSwitcher, type ModeActivityMap } from "./ModeArcSwitcher";
 import { tip } from "./Tooltips";
 
 /** Compact 28 px ghost toolbar button: neutral tonal hover/active fill, crisp 6 px radius. */
@@ -66,6 +67,27 @@ function HighlightsGlyph() {
 	);
 }
 
+/** Crisp 1.5 px stroke right-docked Companion Agent toggle glyph (`[◨]`). */
+export function CompanionGlyph({ open }: { open: boolean }) {
+	return (
+		<StripSvg size={15}>
+			<rect x="3" y="4" width="18" height="16" rx="2.5" />
+			<path d="M15 4v16" />
+			{open && <rect x="16" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" opacity="0.22" />}
+		</StripSvg>
+	);
+}
+
+/** Crisp 1.5 px stroke bottom terminal drawer toggle glyph (`[>_]`). */
+export function TerminalDrawerGlyph() {
+	return (
+		<StripSvg size={14}>
+			<path d="m5 8 4 4-4 4" />
+			<path d="M11.5 16h7.5" />
+		</StripSvg>
+	);
+}
+
 function BranchGlyph() {
 	return (
 		<StripSvg size={13}>
@@ -111,6 +133,11 @@ export interface WorkspaceTopStripProps {
 	/** Active Major Mode when `domain === "workspaces"`. */
 	majorMode: MajorMode;
 	onSelectMajorMode?: (mode: MajorMode) => void;
+	/** Live activity dots surfaced on `ModeArcSwitcher` resting pill & arc cards. */
+	modeActivity?: ModeActivityMap;
+	/** Controlled open state for `ModeArcSwitcher` (e.g. toggled via `mode.switcher` shortcut). */
+	modeSwitcherOpen?: boolean;
+	onModeSwitcherOpenChange?: (open: boolean) => void;
 	/** Whether the left sidebar is open. When false, shows the `[◧]` reveal trigger. */
 	sidebarOpen: boolean;
 	onToggleSidebar?: () => void;
@@ -124,8 +151,24 @@ export interface WorkspaceTopStripProps {
 	statusBadge?: ReactNode;
 	/** Optional borderless worktree/node selector button (`data-workspace-place=""`). */
 	place?: WorkspacePlaceControl;
+	/** Optional fused mode-specific left/center region (e.g. code file tabs, browser URL bar, desktop display label). */
+	studioLeft?: ReactNode;
+	/** Optional fused mode-specific right actions placed before `ModeArcSwitcher` (e.g. lease/pin/clipboard/snapshot). */
+	studioActions?: ReactNode;
 	/** Compact 28 px Quick Open search trigger (`data-quick-open-bar=""`). */
 	onQuickOpen?: () => void;
+	/** Override visibility of the Quick Open button (defaults to Agent/Code/Writing in Workspaces). */
+	showQuickOpen?: boolean;
+	/** Optional bottom terminal drawer toggle shown in `code` Major Mode (`data-toggle-code-terminal=""`). */
+	codeTerminal?: {
+		open: boolean;
+		onToggle: () => void;
+	};
+	/** Optional Docked Right Companion Agent toggle shown in human-driven Major Modes (`data-toggle-companion=""`). */
+	companion?: {
+		open: boolean;
+		onToggle: () => void;
+	};
 	/** Optional Floating Highlights card toggle shown in `agent` Major Mode (`data-toggle-highlights=""`). */
 	highlights?: {
 		open: boolean;
@@ -141,6 +184,9 @@ export function WorkspaceTopStrip({
 	domain,
 	majorMode,
 	onSelectMajorMode,
+	modeActivity,
+	modeSwitcherOpen,
+	onModeSwitcherOpenChange,
 	sidebarOpen,
 	onToggleSidebar,
 	sidebarBadge,
@@ -148,7 +194,12 @@ export function WorkspaceTopStrip({
 	title,
 	statusBadge,
 	place,
+	studioLeft,
+	studioActions,
 	onQuickOpen,
+	showQuickOpen,
+	codeTerminal,
+	companion,
 	highlights,
 	overflowMenu,
 	meta,
@@ -156,6 +207,9 @@ export function WorkspaceTopStrip({
 	const borderless = domain === "workspaces" && majorMode === "agent";
 	const quickKeys = actionShortcut("quickOpen");
 	const highlightsKeys = actionShortcut("highlights.toggle");
+	const companionKeys = actionShortcut("companion.toggle");
+	const renderQuickOpen =
+		showQuickOpen ?? (domain === "workspaces" && (majorMode === "agent" || majorMode === "code" || majorMode === "writing"));
 
 	return (
 		<header
@@ -167,6 +221,7 @@ export function WorkspaceTopStrip({
 			data-workspace-bar=""
 			data-borderless={borderless ? "true" : "false"}
 			data-domain={domain}
+			data-major-mode-strip={domain === "workspaces" ? majorMode : undefined}
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 		>
 			<div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -185,69 +240,49 @@ export function WorkspaceTopStrip({
 					</button>
 				)}
 
-				{(statusBadge || title) && (
-					<div className="flex min-w-0 items-center gap-2">
-						{statusBadge}
-						{title && (
-							<span className="min-w-0 truncate text-[13px] font-medium text-ink" data-workspace-title="">
-								{title}
-							</span>
+				{studioLeft ?? (
+					<>
+						{(statusBadge || title) && (
+							<div className="flex min-w-0 items-center gap-2">
+								{statusBadge}
+								{title && (
+									<span className="min-w-0 truncate text-[13px] font-medium text-ink" data-workspace-title="">
+										{title}
+									</span>
+								)}
+							</div>
 						)}
-					</div>
-				)}
 
-				{place && (
-					<button
-						type="button"
-						disabled={place.disabled || !place.onOpen}
-						aria-haspopup={place.onOpen ? "menu" : undefined}
-						aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
-						onClick={(event) => place.onOpen?.(event.currentTarget)}
-						className={cx(
-							"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-60",
-							place.open && "bg-[var(--ws-active,var(--color-hover))] text-ink",
+						{place && (
+							<button
+								type="button"
+								disabled={place.disabled || !place.onOpen}
+								aria-haspopup={place.onOpen ? "menu" : undefined}
+								aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
+								onClick={(event) => place.onOpen?.(event.currentTarget)}
+								className={cx(
+									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-60",
+									place.open && "bg-[var(--ws-active,var(--color-hover))] text-ink",
+								)}
+								{...tip(place.title ?? place.label)}
+								data-workspace-place=""
+							>
+								<BranchGlyph />
+								<span className="min-w-0 truncate">{place.label}</span>
+								{place.detail && <span className="shrink-0 text-[11.5px] text-subtle max-md:hidden">{place.detail}</span>}
+								{place.onOpen && <ChevronDownGlyph />}
+							</button>
 						)}
-						{...tip(place.title ?? place.label)}
-						data-workspace-place=""
-					>
-						<BranchGlyph />
-						<span className="min-w-0 truncate">{place.label}</span>
-						{place.detail && <span className="shrink-0 text-[11.5px] text-subtle max-md:hidden">{place.detail}</span>}
-						{place.onOpen && <ChevronDownGlyph />}
-					</button>
-				)}
 
-				{meta}
+						{meta}
+					</>
+				)}
 			</div>
 
 			<div className="flex shrink-0 items-center gap-1">
-				{domain === "workspaces" && onSelectMajorMode && (
-					<nav className="flex items-center gap-0.5" aria-label="Major modes" data-major-mode-bar="">
-						{MAJOR_MODES.map((item) => {
-							const active = majorMode === item.id;
-							const shortcut = actionShortcut(`mode.${item.id}` as const);
-							return (
-								<button
-									key={item.id}
-									type="button"
-									aria-pressed={active}
-									data-major-mode={item.id}
-									data-active={active ? "true" : undefined}
-									onClick={() => onSelectMajorMode(item.id)}
-									{...tip(shortcut ? `${item.label} mode (${shortcut})` : `${item.label} mode`)}
-									className={cx(
-										"inline-flex h-7 items-center rounded-[6px] px-2 text-[12px] ws-ghost",
-										active && "font-medium text-ink",
-									)}
-								>
-									{item.shortLabel}
-								</button>
-							);
-						})}
-					</nav>
-				)}
+				{studioActions}
 
-				{domain === "workspaces" && (
+				{renderQuickOpen && (
 					<button
 						type="button"
 						className={BAR_BUTTON}
@@ -264,6 +299,50 @@ export function WorkspaceTopStrip({
 						data-quick-open-bar=""
 					>
 						<SearchGlyph />
+					</button>
+				)}
+
+				{domain === "workspaces" && codeTerminal && (
+					<button
+						type="button"
+						className={BAR_BUTTON}
+						aria-pressed={codeTerminal.open}
+						aria-label={codeTerminal.open ? "Hide terminal drawer" : "Show terminal drawer"}
+						data-active={codeTerminal.open ? "true" : undefined}
+						data-toggle-code-terminal=""
+						onClick={codeTerminal.onToggle}
+						{...tip(codeTerminal.open ? "Hide terminal drawer" : "Show terminal drawer")}
+					>
+						<TerminalDrawerGlyph />
+					</button>
+				)}
+
+				{domain === "workspaces" && onSelectMajorMode && (
+					<ModeArcSwitcher
+						mode={majorMode}
+						onSelectMode={onSelectMajorMode}
+						{...(modeActivity ? { activity: modeActivity } : {})}
+						{...(modeSwitcherOpen !== undefined ? { open: modeSwitcherOpen } : {})}
+						{...(onModeSwitcherOpenChange ? { onOpenChange: onModeSwitcherOpenChange } : {})}
+					/>
+				)}
+
+				{domain === "workspaces" && majorMode !== "agent" && companion && (
+					<button
+						type="button"
+						className={BAR_BUTTON}
+						aria-pressed={companion.open}
+						aria-label={companion.open ? "Hide companion agent" : "Show companion agent"}
+						data-active={companion.open ? "true" : undefined}
+						data-toggle-companion=""
+						onClick={companion.onToggle}
+						{...tip(
+							companionKeys
+								? `${companion.open ? "Hide" : "Show"} companion agent (${companionKeys})`
+								: `${companion.open ? "Hide" : "Show"} companion agent`,
+						)}
+					>
+						<CompanionGlyph open={companion.open} />
 					</button>
 				)}
 

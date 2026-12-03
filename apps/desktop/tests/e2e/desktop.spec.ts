@@ -206,6 +206,8 @@ test("3. Dashboard <-> Workspace switching (<PikaLogo /> & Meta+Shift+D) and mac
 	expect(desktop.page.url()).toContain("/workspace");
 	expect(await desktop.page.locator("[data-workspace-header]").count()).toBe(0);
 	expect(await desktop.page.locator("[data-workspace-status]").count()).toBe(0);
+	expect(await desktop.page.locator("[data-major-mode-bar]").count()).toBe(0);
+	await desktop.page.waitForSelector('[data-mode-switcher-trigger][data-current-mode="agent"]', { timeout: 10_000 });
 
 	const barBox = await desktop.page.locator("[data-workspace-bar]").first().boundingBox();
 	expect(barBox).not.toBeNull();
@@ -1428,6 +1430,16 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 				});
 				return true;
 			}
+			if (msg.type === "browser.inspect") {
+				await reply({
+					found: true,
+					selector: "button.e2e-submit",
+					tagName: "button",
+					text: "Continue",
+					box: { x: 0.3, y: 0.4, width: 0.2, height: 0.1 },
+				});
+				return true;
+			}
 			if (msg.type === "browser.detach") {
 				await reply({});
 				return true;
@@ -1474,21 +1486,42 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 	await desktop.page.waitForSelector("[data-agent-interrupted]", { timeout: 10_000 });
 	expect(await desktop.page.locator("[data-agent-interrupted]").innerText()).toContain("SIGKILL");
 
-	// Open BrowserTab via v2 top-strip overflow menu -> starts in view_only, receives CDP frame, sends browser.ack, toggles Human Browser Lease.
+	// Open Browser Studio via v2 top-strip overflow menu -> fused 40px strip, BrowserModeSidebar, CompanionAgentPane, VisualPinOverlay -> browser.inspect, and Hand Back & Continue.
 	await desktop.page.click("[data-workspace-bar] [data-agent-overflow-menu]");
 	await desktop.page.waitForSelector("[data-open-browser-tab]", { timeout: 10_000 });
 	await desktop.page.click("[data-open-browser-tab]");
 	await desktop.page.waitForSelector('[data-browser-tab="ag-mock-1"][data-control-mode="view_only"]', { timeout: 10_000 });
 	await desktop.page.waitForSelector('[data-browser-frame="1"]', { timeout: 10_000 });
+	await desktop.page.waitForSelector("[data-browser-sidebar]", { timeout: 10_000 });
+	await desktop.page.waitForSelector("[data-companion-agent]", { timeout: 10_000 });
+	expect(await desktop.page.locator('[data-browser-tab="ag-mock-1"] header').count()).toBe(0);
+	expect(await desktop.page.locator("[data-tab-strip]").count()).toBe(0);
 	await waitFor(
 		() => hub.receivedRpc.some((m) => m.type === "browser.ack" && m.agentId === "ag-mock-1" && m.frameSeq === 1),
 		10_000,
 		"browser.ack credit sent",
 	);
+	await desktop.page.click("[data-browser-pin-toggle]");
+	await desktop.page.waitForSelector('[data-visual-pin-overlay="point"]', { timeout: 10_000 });
+	await desktop.page.click('[data-visual-pin-overlay="point"]');
+	await desktop.page.waitForSelector("[data-browser-sidebar] [data-browser-pin-row]", { timeout: 10_000 });
+	await desktop.page.waitForSelector('[data-companion-agent] [data-surface-chip-kind="browser-pin"]', { timeout: 10_000 });
 	await desktop.page.click("[data-browser-take-control]");
 	await desktop.page.waitForSelector('[data-browser-tab="ag-mock-1"][data-control-mode="interactive"]', { timeout: 10_000 });
 	await desktop.page.click("[data-browser-hand-back]");
 	await desktop.page.waitForSelector('[data-browser-tab="ag-mock-1"][data-control-mode="view_only"]', { timeout: 10_000 });
+	await waitFor(
+		() =>
+			hub.receivedRpc.some(
+				(m) =>
+					m.type === "agent.command" &&
+					m.agentId === "ag-mock-1" &&
+					(m.command as { type?: string; message?: string } | undefined)?.type === "prompt" &&
+					(m.command as { message?: string } | undefined)?.message === "Handed browser control back — please continue.",
+			),
+		10_000,
+		"Hand Back & Continue resume prompt",
+	);
 
 	// 3. Navigate to `/devices` (v2 Nodes UI) -> test CloneCheckoutDialog & ModelsPanel cancelable login!
 	await desktop.page.goto("app://pika/devices");
