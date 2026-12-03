@@ -16,7 +16,7 @@ export const SECTION_LABELS: Record<Section, string> = {
 	failed: "Failed",
 	done: "Done",
 	working: "Working",
-	quiet: "Quiet",
+	quiet: "Recents",
 };
 
 /**

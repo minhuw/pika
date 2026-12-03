@@ -286,14 +286,19 @@ export function ActivityRail({
 			aria-label="Activity"
 			data-activity-rail=""
 			className={cx(
-				"flex w-[44px] shrink-0 flex-col items-center justify-between border-r border-line bg-[var(--ws-shell,var(--color-sidebar))] pb-2.5 select-none",
-				!darwinDesktop && "pt-2.5",
+				"flex w-[44px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))] select-none",
+				!darwinDesktop && "border-r border-line pt-2.5 pb-2.5",
 				className,
 			)}
 		>
-			<div className="flex w-full flex-col items-center">
-				{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" data-rail-drag="" aria-hidden="true" />}
+			{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" data-rail-drag="" aria-hidden="true" />}
 
+			<div
+				className={cx(
+					"flex min-h-0 w-full flex-1 flex-col items-center justify-between",
+					darwinDesktop && "border-r border-line pt-0.5 pb-2.5",
+				)}
+			>
 				<nav className="flex flex-col items-center gap-1" aria-label="Workspace domains">
 					<button
 						type="button"
@@ -350,7 +355,6 @@ export function ActivityRail({
 						)}
 					</button>
 				</nav>
-			</div>
 
 			<div className="flex flex-col items-center gap-1">
 				<button
@@ -565,6 +569,7 @@ export function ActivityRail({
 						)}
 					</DropdownMenuContent>
 				</DropdownMenu>
+			</div>
 			</div>
 		</aside>
 	);

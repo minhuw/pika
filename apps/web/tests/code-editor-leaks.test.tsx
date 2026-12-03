@@ -2,7 +2,7 @@
  * Regression tests for Monaco model lifecycle, render-phase purity, per-(node, key) view state scoping,
  * and multi-node `beforeunload` dirty checks across `CodeEditor`, `FilePanel`, and `Deck`.
  */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { Route, Routes } from "react-router";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Theme } from "../src/lib/theme";
@@ -692,8 +692,7 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		});
 		await waitFor(() => expect(fireBeforeUnload()).toBe(true));
 
-		// Switch Deck to node-2 (which has no dirty tabs) by clicking node-2 in Projects view.
-		fireEvent.click(screen.getByRole("button", { name: "Projects" }));
+		// Switch Deck to node-2 (which has no dirty tabs) by clicking node-2 in Projects view (default).
 		await waitFor(() => expect(document.querySelector("[data-node='node-2']")).not.toBeNull());
 		fireEvent.click(document.querySelector("[data-node='node-2']")!);
 		await waitFor(() => expect(document.querySelector("[data-code-editor]")).toBeNull());

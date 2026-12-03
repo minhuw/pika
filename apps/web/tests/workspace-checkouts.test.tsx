@@ -152,7 +152,6 @@ describe("Deck on checkouts", () => {
 		);
 		await waitFor(() => expect(document.querySelector("[data-agent-list]")).not.toBeNull());
 		await act(() => settle(40));
-		fireEvent.click(screen.getByRole("button", { name: "Projects" }));
 		await waitFor(() => expect(document.querySelector("[data-project-heading]")).not.toBeNull());
 		return server;
 	}

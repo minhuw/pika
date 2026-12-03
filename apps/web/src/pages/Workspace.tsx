@@ -2157,7 +2157,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				data-agent-list={domain === "workspaces" && !isCodeSidebar ? "" : undefined}
 				data-file-panel={isCodeSidebar ? "" : undefined}
 			>
-				{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" aria-hidden="true" />}
+				{darwinDesktop && domain === "pika" && <div className="h-10 w-full shrink-0" data-electron-drag="" aria-hidden="true" />}
 				{domain === "pika" ? (
 					<PikaArchiveSidebar
 						section={pikaSection}
@@ -2171,6 +2171,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						sidebar={layout.sidebar}
 						onSidebar={(sidebar) => setLayout({ sidebar })}
 						onCollapse={() => setLayout({ railOpen: false })}
+						darwinDesktop={darwinDesktop}
 						ready={ready}
 						readyFiles={readyFiles}
 						editors={editors}
@@ -2196,6 +2197,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						nodes={snapshot.nodes}
 						agents={agentMap}
 						inbox={inbox}
+						darwinDesktop={darwinDesktop}
 						{...(selectedKey ? { selected: selectedKey } : {})}
 						{...(nodeId ? { currentNode: nodeId } : {})}
 						{...(place ? { currentPlace: place } : {})}
@@ -2234,6 +2236,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							else void run(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
 						}}
 						{...(ready && place && canAgent ? { onNewThread: () => openDraftThread(ready.info.id, place), canNewThread: !busy } : {})}
+						onAddNode={() => {
+							setDomain("pika");
+							setPikaSection("devices");
+							setLayout({ domain: "pika", railOpen: true });
+							if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
+						}}
 						onCollapse={() => setLayout({ railOpen: false })}
 						ops={ops}
 						commands={commands}
@@ -2646,6 +2654,7 @@ function CodeSidebar({
 	sidebar,
 	onSidebar,
 	onCollapse,
+	darwinDesktop = false,
 	ready,
 	readyFiles,
 	editors,
@@ -2665,6 +2674,7 @@ function CodeSidebar({
 	sidebar: "files" | "changes";
 	onSidebar: (next: "files" | "changes") => void;
 	onCollapse: () => void;
+	darwinDesktop?: boolean;
 	ready?: NodeView;
 	readyFiles: ReturnType<NodesClient["files"]> | undefined;
 	editors?: EditorStore;
@@ -2683,7 +2693,12 @@ function CodeSidebar({
 }) {
 	return (
 		<>
-			<div className="flex h-9 shrink-0 items-center gap-1 px-2.5" role="toolbar" aria-label="Explorer views">
+			<div
+				className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2.5")}
+				role="toolbar"
+				aria-label="Explorer views"
+				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+			>
 				<button
 					type="button"
 					aria-pressed={sidebar === "changes"}

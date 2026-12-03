@@ -221,9 +221,66 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(quickOpen.textContent?.trim()).toBe("");
 
 			// Slim flat Left Sidebar without RPC micro-badges and zero separate right Explorer
-			expect(document.querySelector("[data-agent-list]")).not.toBeNull();
+			const agentRail = document.querySelector<HTMLElement>("[data-agent-list]")!;
+			expect(agentRail).not.toBeNull();
 			expect(document.querySelector("[data-file-panel]")).toBeNull();
-			expect(document.querySelector("[data-agent-list]")?.textContent).not.toContain("RPC");
+			expect(agentRail.textContent).not.toContain("RPC");
+
+			// Antigravity + Codex sidebar craft invariants:
+			// 1. Aligned 40 px top header (first child of sidebar, zero dead vertical gap) with compact [🔍] [⋯] [◧] icon controls only
+			const railHeader = agentRail.querySelector<HTMLElement>("[data-rail-header]")!;
+			expect(railHeader.className).toContain("h-10");
+			expect(agentRail.firstElementChild).toBe(railHeader);
+			expect(railHeader.querySelectorAll("button")).toHaveLength(3);
+			// 2. Clean full-width flat "New thread" action row
+			const newThreadRow = agentRail.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!;
+			expect(newThreadRow).not.toBeNull();
+			expect(newThreadRow.textContent).toContain("New thread");
+			// 3. Filter input hidden by default; toggle reveals & focuses it, Escape collapses it back
+			expect(agentRail.querySelector("[data-agent-filter]")).toBeNull();
+			fireEvent.click(agentRail.querySelector("[data-rail-filter-toggle]")!);
+			const filterInput = agentRail.querySelector<HTMLInputElement>("[data-agent-filter]")!;
+			expect(filterInput).not.toBeNull();
+			expect(document.activeElement).toBe(filterInput);
+			fireEvent.keyDown(filterInput, { key: "Escape" });
+			expect(agentRail.querySelector("[data-agent-filter]")).toBeNull();
+			// 4. Single online node hides lonely node chip / header
+			expect(agentRail.querySelector("[data-node-strip]")).toBeNull();
+			expect(agentRail.querySelector("[data-node]")).toBeNull();
+			// 5. Projects view is default; 1-worktree project flattens cleanly to single-line 30 px thread rows
+			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("projects");
+			expect(agentRail.querySelector("[data-project-name]")?.textContent).toBe("repo");
+			expect(agentRail.querySelector("[data-worktree-card]")).toBeNull();
+			const threadRow = agentRail.querySelector<HTMLElement>("[data-agent-row='agent:ag-v2']")!;
+			expect(threadRow.className).toContain("h-[30px]");
+			expect(threadRow.textContent).toContain("Refactor Shell");
+			expect(threadRow.textContent).not.toContain("main · repo");
+			expect(threadRow.getAttribute("data-tip")).toContain("main · repo");
+			// 6. Hidden-when-empty "Needs you" and zero "Quiet" / "Nothing needs you" jargon in Recents view too
+			expect(agentRail.textContent).not.toContain("Nothing needs you");
+			expect(agentRail.textContent).not.toContain("Needs you");
+			expect(agentRail.textContent).not.toContain("Quiet");
+			fireEvent.click(agentRail.querySelector("[data-rail-menu]")!);
+			const optionsMenu = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-rail-options-menu]");
+				if (!el) throw new Error("rail options menu not open");
+				return el;
+			});
+			expect(optionsMenu.querySelector("[data-menu-item='add-node']")).not.toBeNull();
+			fireEvent.click(optionsMenu.querySelector("[data-menu-item='view-status']")!);
+			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("status");
+			expect(agentRail.querySelector("[data-rail-section='needs']")).toBeNull();
+			expect(agentRail.querySelector("[data-nothing-needs-you]")).toBeNull();
+			expect(agentRail.querySelector("[data-node-strip]")).toBeNull();
+			// Switch back to Projects view cleanly
+			fireEvent.click(agentRail.querySelector("[data-rail-menu]")!);
+			const backMenu = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-rail-options-menu]");
+				if (!el) throw new Error("rail options menu not open");
+				return el;
+			});
+			fireEvent.click(backMenu.querySelector("[data-menu-item='view-projects']")!);
+			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("projects");
 
 			// Health Dot popover in Activity Rail replaces WorkspaceStatusBar
 			fireEvent.click(document.querySelector("[data-health-trigger]")!);
