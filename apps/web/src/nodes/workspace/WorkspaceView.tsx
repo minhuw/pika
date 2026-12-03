@@ -40,6 +40,8 @@ import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { AgentOverflowMenu, AgentThreadView } from "./AgentThreadView";
 import type { HarnessChangedFileSummary } from "./ComposerDock";
 import { DraftThreadView, type DraftThreadSubmitParams } from "./DraftThreadView";
+import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import type { MajorMode } from "./majorMode";
 import type { HarnessModelProvider } from "./modelPreferences";
 import { dropZone, TAB_STRIP_HEIGHT, zonePreview, type Box, type DropZone } from "./drop-zone";
 import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
@@ -97,6 +99,11 @@ export interface WorkspaceViewProps {
 	files?: NodeFiles;
 	modelProviders?: readonly HarnessModelProvider[];
 	changedFiles?: HarnessChangedFileSummary;
+	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	onSelectChangedFile?: (path: string) => void;
+	majorMode?: MajorMode;
+	highlightsOpen?: boolean;
+	onCloseHighlights?: () => void;
 	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
 	onSubmitDraft?: (tabId: string, params: DraftThreadSubmitParams) => Promise<void>;
@@ -392,6 +399,7 @@ function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Grou
 	const active = activeTab(ws, group.id);
 	const focused = ws.activeGroupId === group.id;
 	const multi = Object.keys(ws.groups).length > 1;
+	const hideTabStrip = view.majorMode === "agent" && !multi && (active?.kind === "agent" || active?.kind === "draft");
 	const ref = useCallback(
 		(element: HTMLDivElement | null) => {
 			if (!element) return;
@@ -417,7 +425,7 @@ function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Grou
 			data-group-id={group.id}
 			data-group-focused={focused ? "" : undefined}
 		>
-			<TabStrip group={group} view={view} focused={focused && multi} onMenu={onMenu} />
+			{!hideTabStrip && <TabStrip group={group} view={view} focused={focused && multi} onMenu={onMenu} />}
 			<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-group-body={group.id}>
 				{active ? <TabBody tab={active} view={view} /> : <EmptyGroup onNew={() => actions.newTerminal(group.id)} />}
 			</div>
@@ -475,6 +483,10 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					providers={view.modelProviders}
 					files={view.files}
 					changedFiles={view.changedFiles}
+					changedFileItems={view.changedFileItems}
+					onSelectChangedFile={view.onSelectChangedFile}
+					highlightsOpen={view.highlightsOpen}
+					onCloseHighlights={view.onCloseHighlights}
 					onReviewChanges={view.onReviewChanges}
 					onConnectProvider={view.onConnectProvider}
 					onAttach={(id) => view.agentActions?.attach(id)}
@@ -589,10 +601,11 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 		event.preventDefault();
 	};
 
+	const multi = Object.keys(ws.groups).length > 1;
 	return (
 		<div
 			ref={strip}
-			className={cx("flex shrink-0 items-stretch border-b border-line bg-sidebar", focused && "shadow-[inset_0_2px_0_var(--color-accent)]")}
+			className={cx("flex shrink-0 items-stretch border-b border-line bg-[var(--ws-shell,var(--color-sidebar))]", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
 			style={{ height: TAB_STRIP_HEIGHT }}
 			data-tab-strip={group.id}
 		>
@@ -603,7 +616,7 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 				})}
 			</div>
 			{active?.kind === "terminal" && <TerminalActions tab={active} view={view} />}
-			{active?.kind === "agent" && <AgentActions tab={active} view={view} />}
+			{active?.kind === "agent" && (view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
 			{/* An empty group says the same in its body, with a labelled button: one offer, not two. */}
 			{group.tabOrder.length > 0 && (
 				<button
@@ -743,7 +756,7 @@ function TabItem({
 			ref={setNodeRef}
 			className={cx(
 				"group relative flex max-w-[220px] shrink-0 items-center border-r border-line text-[12.5px]",
-				active ? "bg-page font-medium text-ink shadow-[inset_0_-2px_0_var(--color-accent)]" : "text-muted hover:bg-hover",
+				active ? "bg-[var(--ws-inset,var(--color-page))] font-medium text-ink" : "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
 				isDragging && "opacity-40",
 			)}
 			onKeyDown={(event) => onKeyDown(event, tab.id)}

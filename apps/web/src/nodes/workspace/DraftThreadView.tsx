@@ -314,12 +314,12 @@ export function DraftThreadView({
 	return (
 		<div
 			className={cx(
-				"flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto bg-page px-4 py-8 text-ink",
+				"flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto bg-[var(--ws-inset,var(--color-page))] px-5 py-8 text-ink",
 				className,
 			)}
 			data-draft-thread=""
 		>
-			<div className="mx-auto flex w-full max-w-[780px] flex-col gap-3">
+			<div className="mx-auto flex w-full max-w-[680px] flex-col gap-3">
 				<div className="space-y-2 px-0.5">
 					<h1 className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New thread</h1>
 

@@ -826,12 +826,14 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		fireEvent.change(composer, { target: { value: "Implement OAuth callback" } });
 		fireEvent.click(document.querySelector("[data-agent-send]")!);
 
-		// Draft tab is replaced by the live AgentThreadView (zero internal header; actions live in TabStrip, status in WorkspaceHeader).
+		// Draft tab is replaced by the live AgentThreadView (v2 zero-chin: zero WorkspaceHeader, zero TabStrip; status & overflow live in the borderless top strip).
 		await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-draft-1']")).not.toBeNull());
 		expect(document.querySelector("[data-draft-thread]")).toBeNull();
 		expect(document.querySelector("[data-agent-thread='ag-draft-1'] header")).toBeNull();
-		expect(document.querySelector("[data-tab-strip] [data-agent-actions='agent:ag-draft-1']")).not.toBeNull();
-		expect(document.querySelector("[data-workspace-header] [data-agent-header-status='running']")?.textContent).toContain("Working");
+		expect(document.querySelector("[data-workspace-header]")).toBeNull();
+		expect(document.querySelector("[data-tab-strip]")).toBeNull();
+		expect(document.querySelector("[data-workspace-bar] [data-agent-overflow-menu]")).not.toBeNull();
+		expect(document.querySelector("[data-workspace-bar] [data-agent-header-status='running']")?.textContent).toContain("Working");
 
 		// Verify exact RPC ordering: worktree.create -> agent.spawn -> agent.attach -> /selfdrive -> user prompt!
 		await waitFor(() => {

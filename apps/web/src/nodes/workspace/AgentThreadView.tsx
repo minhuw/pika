@@ -27,8 +27,8 @@ import {
 	type SessionEntryRecord,
 } from "../contract";
 import type { NodeFiles } from "../files";
-import { AgentLivePanels } from "./AgentLivePanels";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessChangedFileSummary } from "./ComposerDock";
+import { FloatingHighlightsCard, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { agentMark, StatusGlyph } from "./status";
 import { groupTranscriptEntries, WorklogGroupView, type AssistantProseItem } from "./WorklogGroup";
@@ -45,6 +45,10 @@ export interface AgentThreadViewProps {
 	filePaths?: readonly string[];
 	files?: NodeFiles;
 	changedFiles?: HarnessChangedFileSummary;
+	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	onSelectChangedFile?: (path: string) => void;
+	highlightsOpen?: boolean;
+	onCloseHighlights?: () => void;
 	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
 	onAttach: (agentId: string) => void;
@@ -678,7 +682,7 @@ function SessionEntryView({
 		const { text, images } = extractTextFromContent(msg?.content);
 		return (
 			<div
-				className="group/entry ml-auto max-w-[85%] rounded-[6px] border border-line bg-accent-soft px-3.5 py-2 text-[13px] leading-[1.5] text-ink"
+				className="group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-[13.5px] leading-[1.5] text-ink"
 				data-agent-user-prompt=""
 				data-entry-id={rec.id}
 			>
@@ -727,11 +731,14 @@ export interface AgentOverflowMenuProps {
 	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
 	onArchive?: (agentId: string, archived: boolean) => Promise<void>;
 	onDelete?: (agent: AgentInfo) => void;
+	onOpenBrowser?: (agentId: string) => void;
+	onOpenShell?: () => void;
+	onOpenDesktop?: () => void;
 	onError?: (error: unknown) => void;
 	triggerClassName?: string;
 }
 
-/** Shared `⋯` thread overflow menu used in WorkspaceView's TabStrip and standalone AgentThreadView headers. */
+/** Shared `⋯` thread overflow menu used in the v2 top strip, WorkspaceView's TabStrip, and standalone headers. */
 export function AgentOverflowMenu({
 	agent,
 	home,
@@ -741,12 +748,16 @@ export function AgentOverflowMenu({
 	onStop,
 	onArchive,
 	onDelete,
+	onOpenBrowser,
+	onOpenShell,
+	onOpenDesktop,
 	onError,
 	triggerClassName,
 }: AgentOverflowMenuProps) {
 	const reportError = (failure: unknown) => {
 		onError?.(failure);
 	};
+	const hasSurfaceActions = Boolean(onOpenShell || onOpenBrowser || onOpenDesktop);
 
 	return (
 		<DropdownMenu modal={false}>
@@ -757,12 +768,32 @@ export function AgentOverflowMenu({
 				data-agent-overflow-menu=""
 				className={
 					triggerClassName ??
-					"inline-flex size-7 items-center justify-center rounded-[4px] text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+					"inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost outline-none focus-visible:outline-2 focus-visible:outline-accent"
 				}
 			>
 				<MoreDotsGlyph />
 			</DropdownMenuTrigger>
-			<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[190px]" data-agent-overflow-content="">
+			<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[200px]" data-agent-overflow-content="">
+				{hasSurfaceActions && (
+					<>
+						{onOpenShell && (
+							<DropdownMenuItem disabled={!connected} onClick={() => onOpenShell()} data-open-shell-tab="">
+								New Shell
+							</DropdownMenuItem>
+						)}
+						{onOpenBrowser && (
+							<DropdownMenuItem disabled={!connected} onClick={() => onOpenBrowser(agent.agentId)} data-open-browser-tab="">
+								Open Browser
+							</DropdownMenuItem>
+						)}
+						{onOpenDesktop && (
+							<DropdownMenuItem disabled={!connected} onClick={() => onOpenDesktop()} data-open-desktop="">
+								Open Desktop
+							</DropdownMenuItem>
+						)}
+						<DropdownMenuSeparator />
+					</>
+				)}
 				<DropdownMenuItem
 					disabled={!connected}
 					onClick={() => void onCommand(agent.agentId, { type: "compact" }).catch(reportError)}
@@ -846,6 +877,10 @@ export function AgentThreadView({
 	filePaths,
 	files,
 	changedFiles,
+	changedFileItems,
+	onSelectChangedFile,
+	highlightsOpen,
+	onCloseHighlights,
 	onReviewChanges,
 	onConnectProvider,
 	onAttach,
@@ -879,6 +914,7 @@ export function AgentThreadView({
 	const [commandError, setCommandError] = useState<string>();
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: string[] } | null>(null);
+	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(true);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
 
@@ -890,6 +926,17 @@ export function AgentThreadView({
 			setModelPrefs(loadModelPreferences());
 		}
 	}, [agentId]);
+
+	const modeLabel = useMemo(() => {
+		const modes = (agent?.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
+		const labels: string[] = [modes.includes("selfdrive") ? "Selfdrive" : "Interactive"];
+		for (const mode of modes) {
+			if (mode === "selfdrive" || mode === "interactive") continue;
+			const pretty = mode[0]!.toUpperCase() + mode.slice(1);
+			if (!labels.includes(pretty)) labels.push(pretty);
+		}
+		return labels.join(" · ");
+	}, [agent?.sessionModes]);
 
 	// Lazily load file paths for `@file` mention autocomplete via `fs.list(agent.cwd)` when not explicitly provided.
 	useEffect(() => {
@@ -1018,15 +1065,18 @@ export function AgentThreadView({
 		queued: "text-blue",
 	};
 
+	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
+	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+
 	return (
 		<div
-			className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink"
+			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
 			data-agent-thread={agent.agentId}
 			data-agent-status={runState}
 			aria-label={agentLabel(agent)}
 		>
 			{!hideHeader && (
-				<header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-sidebar/60 px-4 text-[12.5px]">
+				<header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] px-4 text-[12.5px]">
 					<div className="flex min-w-0 flex-1 items-center gap-2">
 						<StatusGlyph mark={mark} size={12} />
 						<span className="truncate font-semibold text-ink" data-agent-title="">
@@ -1046,7 +1096,7 @@ export function AgentThreadView({
 								type="button"
 								disabled={!connected}
 								onClick={() => onOpenBrowser(agent.agentId)}
-								className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
+								className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
 								data-tip="Open BrowserTab for this agent"
 								data-open-browser-tab=""
 							>
@@ -1059,7 +1109,7 @@ export function AgentThreadView({
 								type="button"
 								disabled={!connected}
 								onClick={onOpenShell}
-								className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
+								className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
 								data-tip="Open auxiliary ShellTab"
 								data-open-shell-tab=""
 							>
@@ -1096,8 +1146,8 @@ export function AgentThreadView({
 			)}
 
 			{interrupted && (
-				<div className="shrink-0 border-b border-line bg-red/5 px-4 py-2.5" data-agent-interrupted="">
-					<div className="mx-auto w-full max-w-[780px]">
+				<div className="shrink-0 border-b border-line bg-red/5 px-5 py-2.5" data-agent-interrupted="">
+					<div className="mx-auto w-full max-w-[680px]">
 						<Callout tone="red" title="Agent worker exited unexpectedly (interrupted)">
 							<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
 								<span>
@@ -1121,8 +1171,30 @@ export function AgentThreadView({
 				</div>
 			)}
 
-			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 select-text" data-agent-stream="">
-				<div className="mx-auto flex w-full max-w-[780px] flex-col gap-3">
+			<div className="relative flex min-h-0 flex-1 flex-col">
+				<FloatingHighlightsCard
+					open={effectiveHighlightsOpen}
+					onClose={handleCloseHighlights}
+					modeLabel={modeLabel}
+					runState={runState}
+					contextUsage={agent.contextUsage}
+					subagentsTelemetry={thread?.subagentsTelemetry}
+					herderRuns={thread?.herderRuns}
+					processes={thread?.processes}
+					changedFiles={changedFileItems}
+					onSelectChangedFile={onSelectChangedFile}
+					className="absolute top-3 right-5 z-20 max-h-[calc(100%-24px)] overflow-y-auto max-lg:hidden"
+				/>
+
+				<div
+					ref={scrollRef}
+					className={cx(
+						"min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text",
+						effectiveHighlightsOpen && "lg:pr-[252px] 2xl:pr-5",
+					)}
+					data-agent-stream=""
+				>
+					<div className="mx-auto flex w-full max-w-[680px] flex-col gap-4">
 					{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 						<div className="flex justify-center">
 							<button
@@ -1229,18 +1301,13 @@ export function AgentThreadView({
 							))}
 						</div>
 					)}
+					</div>
 				</div>
 			</div>
 
-			<AgentLivePanels
-				subagentsTelemetry={thread?.subagentsTelemetry}
-				herderRuns={thread?.herderRuns}
-				processes={thread?.processes}
-			/>
-
-			<div className="shrink-0 bg-page px-4 pt-2 pb-3">
+			<div className="shrink-0 bg-[var(--ws-inset,var(--color-page))] px-5 pt-2 pb-4">
 				{commandError && (
-					<div className="mx-auto mb-1.5 w-full max-w-[780px] px-1">
+					<div className="mx-auto mb-1.5 w-full max-w-[680px] px-1">
 						<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
 							{commandError}
 						</p>

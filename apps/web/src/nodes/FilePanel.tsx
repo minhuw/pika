@@ -334,9 +334,10 @@ function TreeLevel({
 							role="treeitem"
 							aria-expanded={folder ? open : undefined}
 							aria-selected={path === activePath}
+							data-active={path === activePath ? "true" : undefined}
 							className={cx(
-								"flex h-[22px] w-full items-center gap-1.5 pr-2 text-left text-[12.5px]",
-								path === activePath ? "bg-accent-soft font-medium" : "hover:bg-hover",
+								"flex h-[24px] w-full items-center gap-1.5 rounded-[5px] pr-2 text-left text-[12.5px] ws-nav-row",
+								path === activePath && "font-medium",
 							)}
 							style={indent}
 							{...tip(sanitize(path))}

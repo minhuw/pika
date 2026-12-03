@@ -282,7 +282,7 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		});
 	});
 
-	it("renders live Subagent Tree, Herder progress, and Processes Drawer panels", () => {
+	it("renders live Subagents, Herder progress, and Processes inside FloatingHighlightsCard", () => {
 		render(
 			<AgentThreadView
 				node="n1"
@@ -303,21 +303,17 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 			/>,
 		);
 
-		const panels = document.querySelector("[data-agent-live-panels]")!;
-		expect(panels).not.toBeNull();
-		expect(panels.textContent).toContain("Subagent Tree");
-		expect(panels.textContent).toContain("Herder Progress");
-		expect(panels.textContent).toContain("Processes");
-
-		fireEvent.click(document.querySelector("[data-panel-toggle='subagents']")!);
-		expect(panels.textContent).toContain("Running tests");
-		expect(panels.textContent).toContain("running");
-
-		fireEvent.click(document.querySelector("[data-panel-toggle='herder']")!);
-		expect(panels.textContent).toContain("run-7");
-
-		fireEvent.click(document.querySelector("[data-panel-toggle='processes']")!);
-		expect(panels.textContent).toContain("pnpm test");
+		expect(document.querySelector("[data-agent-live-panels]")).toBeNull();
+		const card = document.querySelector("[data-floating-highlights]")!;
+		expect(card).not.toBeNull();
+		expect(card.textContent).toContain("Overview");
+		expect(card.textContent).toContain("Subagents");
+		expect(card.textContent).toContain("Running tests");
+		expect(card.textContent).toContain("running");
+		expect(card.textContent).toContain("Tasks");
+		expect(card.textContent).toContain("run-7");
+		expect(card.textContent).toContain("2/5");
+		expect(card.textContent).toContain("pnpm test");
 	});
 
 	it("supports agent.command types via composer and session controls", async () => {
@@ -521,18 +517,18 @@ describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first
 		);
 
 		const overflowBtn = await waitFor(() => {
-			const btn = document.querySelector<HTMLButtonElement>("[data-tab-strip] [data-agent-actions='agent:ag-del'] [data-agent-overflow-menu]");
+			const btn = document.querySelector<HTMLButtonElement>("[data-workspace-bar] [data-agent-overflow-menu]");
 			if (!btn) throw new Error("not ready");
 			return btn;
 		});
-		// Embedded Workspace agent tabs render zero internal third header bar; actions live in TabStrip and status in WorkspaceHeader.
+		// Workspace v2 zero-chin agent-mode: zero WorkspaceHeader, zero TabStrip, zero internal thread header; status & overflow live in the borderless top strip.
 		const threadEl = document.querySelector("[data-agent-thread='ag-del']")!;
 		expect(threadEl).not.toBeNull();
 		expect(threadEl.getAttribute("data-agent-status")).toBe("running");
 		expect(threadEl.querySelector("header")).toBeNull();
-		expect(document.querySelector("[data-tab-strip] [data-open-browser-tab]")).not.toBeNull();
-		expect(document.querySelector("[data-tab-strip] [data-open-shell-tab]")).not.toBeNull();
-		const headerBadge = document.querySelector("[data-workspace-header] [data-agent-header-status='running']");
+		expect(document.querySelector("[data-workspace-header]")).toBeNull();
+		expect(document.querySelector("[data-tab-strip]")).toBeNull();
+		const headerBadge = document.querySelector("[data-workspace-bar] [data-agent-header-status='running']");
 		expect(headerBadge?.textContent).toContain("Working");
 
 		fireEvent.click(overflowBtn);
@@ -541,6 +537,8 @@ describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first
 			if (!btn) throw new Error("delete item not open");
 			return btn;
 		});
+		expect(document.querySelector("[data-open-browser-tab]")).not.toBeNull();
+		expect(document.querySelector("[data-open-shell-tab]")).not.toBeNull();
 		fireEvent.click(delBtn);
 		const dialog = await screen.findByRole("alertdialog");
 		fireEvent.click(within(dialog).getByRole("button", { name: "Delete session" }));

@@ -265,31 +265,38 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 			if (!el) throw new Error("no deck bar");
 			return el;
 		}, firstRender);
-		expect(deckBar.className).toContain("pl-[76px]");
 		expect(deckBar.hasAttribute("data-electron-drag")).toBe(true);
+		expect(document.querySelector("[data-activity-rail] [data-rail-drag][data-electron-drag]")).not.toBeNull();
 
-		// Switch between Workspace, Active sessions, and Chatrooms inside Deck mode.
-		fireEvent.click(screen.getByRole("button", { name: /Active/ }));
-		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/active"));
-		expect(document.querySelector("[data-workspace-subview='active']")).not.toBeNull();
+		// Switch between embedded Pika Archive (Active fleet) and Chatrooms inside Workspace v2.
+		fireEvent.click(document.querySelector("[data-rail-domain='pika']")!);
+		await waitFor(() => expect(document.querySelector("[data-pika-archive-sidebar]")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-pika-section='active']")!);
+		await waitFor(() => expect(document.querySelector("[data-workspace-subview='active']")).not.toBeNull());
 
-		fireEvent.click(screen.getByRole("button", { name: "Chatrooms" }));
+		fireEvent.click(document.querySelector("[data-rail-domain='chatrooms']")!);
 		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/chatrooms"));
 		expect(document.querySelector("[data-workspace-subview='chatrooms']")).not.toBeNull();
 
-		// Toggle Deck -> Dashboard via PikaLogo button (`data-workspace-toggle`).
-		fireEvent.click(deckBar.querySelector("[data-workspace-toggle]")!);
+		// Toggle Workspace -> Dashboard via ⌘⇧D shortcut.
+		fireEvent.keyDown(window, { key: "D", code: "KeyD", metaKey: true, shiftKey: true });
 		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/sessions"));
 		const signBand = document.querySelector<HTMLElement>("[data-sign-band]")!;
 		expect(signBand.className).toContain("pl-[76px]");
 		expect(signBand.hasAttribute("data-electron-drag")).toBe(true);
 
-		// Toggle Dashboard -> Deck via ⌘⇧D shortcut, returning to last visited Deck route (`/workspace/chatrooms`).
+		// Toggle Dashboard -> Workspace via ⌘⇧D shortcut, returning to last visited Workspace route (`/workspace/chatrooms`).
 		fireEvent.keyDown(window, { key: "D", code: "KeyD", metaKey: true, shiftKey: true });
 		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/chatrooms"));
 
-		// Sign out in Electron delegates to bridge.signOut().
-		fireEvent.click(document.querySelector("[data-sign-out]")!);
+		// Sign out in Electron lives in the Activity Rail settings/app menu and delegates to bridge.signOut().
+		fireEvent.click(document.querySelector("[data-app-menu-open]")!);
+		const signOutItem = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-sign-out]");
+			if (!el) throw new Error("sign-out menu item not open");
+			return el;
+		});
+		fireEvent.click(signOutItem);
 		expect(signOutSpy).toHaveBeenCalledTimes(1);
 	});
 
@@ -375,8 +382,14 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 					src: "https://hub.example.com/api/v1/sessions/s1/images/0",
 				});
 
-				// Sign out clears pika-api-base.
-				fireEvent.click(document.querySelector("[data-sign-out]")!);
+				// Sign out clears pika-api-base (from the Activity Rail app menu).
+				fireEvent.click(document.querySelector("[data-app-menu-open]")!);
+				const signOutBtn = await waitFor(() => {
+					const el = document.querySelector<HTMLElement>("[data-sign-out]");
+					if (!el) throw new Error("sign-out menu item not open");
+					return el;
+				});
+				fireEvent.click(signOutBtn);
 				await waitFor(() => expect(screen.getByRole("heading", { name: "Connect to pika" })).toBeTruthy());
 				expect(document.querySelector('meta[name="pika-api-base"]')).toBeNull();
 				expect(classifyImageSrc("https://hub.example.com/u/alice/api/v1/img.png").kind).toBe("external");

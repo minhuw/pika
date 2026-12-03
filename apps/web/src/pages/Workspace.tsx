@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { Icon } from "../components/icons";
+import { useSignOut } from "../components/Layout";
 import { ModelMark } from "../components/ModelName";
 import { BUTTON, Callout, cx } from "../components/ui";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../components/ui-shadcn/dialog";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuTrigger,
+} from "../components/ui-shadcn/dropdown-menu";
 import { PortalContainer } from "../components/ui-shadcn/portal";
 import { useApi, type PikaApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
@@ -11,6 +17,7 @@ import { useDesktop } from "../lib/desktop";
 import { bareModelOf } from "../lib/model";
 import { whenIdle } from "../lib/onDemand";
 import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
+import { storageKey } from "../lib/storage";
 import { useAppliedTheme, useTheme } from "../lib/theme";
 import { countedTitle, paneCounts, PaneAlerts } from "../nodes/alerts";
 import { changeMode, ChangesStore, type Change } from "../nodes/changes";
@@ -23,21 +30,26 @@ import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapsh
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
 import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChanges, usePageVisible } from "../nodes/FilePanel";
 import { currentKeymap, focusOf, resolveKey, type PageCommands } from "../nodes/keys";
-import { clampWidth, LAYOUT_BOUNDS, loadLayout, saveLayout, type NodesLayout } from "../nodes/layout";
+import { LAYOUT_BOUNDS, LAYOUT_KEY, loadLayout, saveLayout, type NodesLayout } from "../nodes/layout";
 import { ClosedPanes, closePane, keepsPaneOnExit, paneEvent, replacePane, rerunPane, shellPane, splitPane, type PaneHost } from "../nodes/panes/actions";
 import { focusNext, focusPrevious } from "../nodes/panes/pane-tree";
 import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from "../nodes/runtime";
 import { Splitter } from "../nodes/Splitter";
-import { BAR_BUTTON, WorkspaceAppBar, WorkspaceStatusBar, type WorkspaceSubView } from "../nodes/chrome/Chrome";
+import { ActivityRail } from "../nodes/chrome/ActivityRail";
+import { BAR_BUTTON, SidebarGlyph, WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import { menuBelow, useMenu, type MenuEntry } from "../nodes/chrome/Menu";
+import { getPikaArchiveSectionLabel, PikaArchiveCanvas, PikaArchiveSidebar, type PikaArchiveSection } from "../nodes/chrome/PikaArchiveView";
 import { WORKSPACE_ROOT } from "../nodes/chrome/tokens";
 import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, KeysHelp, NewWorktreeDialog, preloadOverlays, QuickOpen, RemoveWorktreeDialog, UndoToast } from "../nodes/chrome/OnDemand";
 import type { UndoNotice } from "../nodes/chrome/RailDialogs";
 import { WorkspaceTooltips, tip } from "../nodes/chrome/Tooltips";
 import { AgentRail, InboxBadge, railAgents, useInbox, type RailOps } from "../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../nodes/workspace/AgentSpawnDialog";
+import { AgentOverflowMenu } from "../nodes/workspace/AgentThreadView";
 import type { DraftThreadSubmitParams } from "../nodes/workspace/DraftThreadView";
+import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
+import { loadSessionMajorMode, saveSessionMajorMode, type MajorMode, type ShellDomain } from "../nodes/workspace/majorMode";
 import { agentMark, markLabel, paneMark, StatusGlyph, type PaneMark } from "../nodes/workspace/status";
 import {
 	activate,
@@ -76,7 +88,6 @@ import { OTHER, type NodeWorkspaces } from "../nodes/workspace/store";
 import type { SetupAction } from "../nodes/workspace/SetupFooter";
 import { layerKey, preloadTerminalView, TerminalLayer, type LayerTerminal } from "../nodes/workspace/TerminalLayer";
 import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../nodes/workspace/WorkspaceView";
-import { ActiveSessionsPage } from "./ActiveSessions";
 import { ChatroomsPage } from "./Chatrooms";
 
 export { NodesClientFactory };
@@ -113,24 +124,106 @@ export function WorkspacePage() {
 	);
 }
 
+type WorkspaceRouteView = "workspace" | "active" | "chatrooms";
+
 function WorkspacePageInner() {
 	const health = useHealth();
+	const desktop = useDesktop();
+	const navigate = useNavigate();
+	const signOut = useSignOut();
 	const { theme, toggle } = useTheme();
 	const { pathname } = useLocation();
 	const [help, setHelp] = useState(false);
-	const subView: WorkspaceSubView =
+	const [fallbackDomain, setFallbackDomain] = useState<ShellDomain>("workspaces");
+	const [fallbackPikaSection, setFallbackPikaSection] = useState<PikaArchiveSection>("sessions");
+	const [fallbackSidebarOpen, setFallbackSidebarOpen] = useState(true);
+	const darwinDesktop = desktop.bridge?.platform === "darwin";
+	const relayOn = health.data?.features?.includes("relay") ?? false;
+	const routeView: WorkspaceRouteView =
 		pathname === "/workspace/active"
 			? "active"
 			: pathname === "/workspace/chatrooms" || pathname.startsWith("/workspace/chatrooms/")
 				? "chatrooms"
 				: "workspace";
-	if (subView === "active" || subView === "chatrooms") {
-		return <NodesWorkspace onTheme={toggle} subView={subView} />;
+	if (routeView === "active" || routeView === "chatrooms") {
+		return <NodesWorkspace onTheme={toggle} routeView={routeView} />;
 	}
 	if (health.isPending || !health.data?.features?.includes("nodes")) {
+		const showSidebar = fallbackDomain === "pika" && fallbackSidebarOpen;
 		return (
-			<WorkspaceFrame bar={<WorkspaceAppBar theme={theme} onTheme={toggle} onHelp={() => setHelp(true)} view={subView} />}>
-				{health.isPending ? (
+			<WorkspaceFrame
+				activityRail={
+					<ActivityRail
+						domain={fallbackDomain}
+						onSelectDomain={(next) => {
+							setFallbackDomain(next);
+							if (next === "pika") setFallbackSidebarOpen(true);
+						}}
+						darwinDesktop={darwinDesktop}
+						showChatrooms={relayOn}
+						socket="loading"
+						online={0}
+						nodes={0}
+						{...(health.data?.version ? { version: health.data.version } : {})}
+						{...(health.data?.revision ? { revision: health.data.revision } : {})}
+						theme={theme}
+						onTheme={toggle}
+						onSettings={() => {
+							setFallbackDomain("pika");
+							setFallbackPikaSection("settings");
+							setFallbackSidebarOpen(true);
+						}}
+						onHelp={() => setHelp(true)}
+						onDocs={() => navigate("/docs")}
+						{...(signOut ? { onSignOut: () => void signOut() } : {})}
+					/>
+				}
+				sidebar={
+					showSidebar ? (
+						<aside
+							className="flex w-[228px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
+							aria-label="Pika Archive"
+						>
+							{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" aria-hidden="true" />}
+							<PikaArchiveSidebar
+								section={fallbackPikaSection}
+								onSelectSection={setFallbackPikaSection}
+								showActive={relayOn}
+								onCollapse={() => setFallbackSidebarOpen(false)}
+							/>
+						</aside>
+					) : undefined
+				}
+				topStrip={
+					<WorkspaceTopStrip
+						domain={fallbackDomain}
+						majorMode="agent"
+						sidebarOpen={showSidebar}
+						{...(fallbackDomain === "pika" ? { onToggleSidebar: () => setFallbackSidebarOpen((open) => !open) } : {})}
+						darwinDesktop={darwinDesktop}
+						title={
+							fallbackDomain === "pika"
+								? getPikaArchiveSectionLabel(fallbackPikaSection)
+								: fallbackDomain === "chatrooms"
+									? "Chatrooms"
+									: "Workspace"
+						}
+					/>
+				}
+				overlays={help ? <KeysHelp onClose={() => setHelp(false)} /> : undefined}
+			>
+				{fallbackDomain === "pika" ? (
+					<div
+						className="flex min-h-0 flex-1 flex-col"
+						data-workspace-subview={fallbackPikaSection === "active" ? "active" : undefined}
+					>
+						<PikaArchiveCanvas section={fallbackPikaSection} chatroomsPath="/workspace/chatrooms" />
+					</div>
+				) : fallbackDomain === "chatrooms" ? (
+					<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
+						<ChatroomsPage baseRoute="/workspace/chatrooms" />
+					</div>
+				) : health.isPending ? (
 					<div className="p-8 text-muted" role="status">
 						Loading…
 					</div>
@@ -139,11 +232,10 @@ function WorkspacePageInner() {
 						Start pika with <code className="code-chip">PIKA_NODES=on</code> to reach terminals on your machines.
 					</WorkspaceEmpty>
 				)}
-				{help && <KeysHelp onClose={() => setHelp(false)} />}
 			</WorkspaceFrame>
 		);
 	}
-	return <NodesWorkspace onTheme={toggle} subView={subView} />;
+	return <NodesWorkspace onTheme={toggle} routeView={routeView} />;
 }
 
 /** An empty workspace: what is missing and what to do, centred in the space it leaves. */
@@ -159,27 +251,63 @@ function WorkspaceEmpty({ title, children }: { title: string; children?: ReactNo
 }
 
 /**
- * Workspace's window: the app bar, the body, and the status bar, filling the viewport without a page scroll. The root
- * carries the Deck tokens, its tooltips listen on it, and the primitives' popups (menus, dialogs, toasts) portal into
- * it so they take the tokens too.
+ * Workspace v2 Codex-inspired recessed shell + rounded inset canvas sheet (`docs/specs/DESIGN.workspace.v2.md` §2).
+ *
+ * Far-left `ActivityRail` + optional Mode-Native Left Sidebar share the recessed `.ws-shell` ground; the right
+ * stage floats inside `.ws-inset-sheet` (`rounded-[10px]`) with ONE unified 40 px top strip and zero bottom bar.
  */
-function WorkspaceFrame({ bar, status, children }: { bar: ReactNode; status?: ReactNode; children: ReactNode }) {
+function WorkspaceFrame({
+	activityRail,
+	sidebar,
+	topStrip,
+	children,
+	overlays,
+}: {
+	activityRail: ReactNode;
+	sidebar?: ReactNode;
+	topStrip?: ReactNode;
+	children: ReactNode;
+	overlays?: ReactNode;
+}) {
 	const [root, setRoot] = useState<HTMLDivElement | null>(null);
+	const hasSidebar = Boolean(sidebar);
 	return (
-		<div ref={setRoot} className="flex h-full min-h-0 flex-col overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
+		<div ref={setRoot} className="ws-shell flex h-full min-h-0 overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
 			<PortalContainer.Provider value={root}>
-				{bar}
-				<div className="relative flex min-h-0 flex-1 flex-col">{children}</div>
-				{status}
+				{activityRail}
+				{sidebar}
+				<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col p-1.5", hasSidebar && "pl-0")}>
+					<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+						{topStrip}
+						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+					</div>
+				</div>
+				{overlays}
 				<WorkspaceTooltips root={root} />
 			</PortalContainer.Provider>
 		</div>
 	);
 }
 
-/** The page's pane sizes: state while dragging, stored when a drag or key ends. */
+const V2_DEFAULT_RAIL = 228;
+
+function loadInitialWorkspaceLayout(): NodesLayout {
+	const loaded = loadLayout();
+	try {
+		const raw = globalThis.localStorage?.getItem(storageKey(LAYOUT_KEY));
+		if (raw) {
+			const parsed = JSON.parse(raw) as Record<string, unknown>;
+			if (parsed && typeof parsed === "object" && typeof parsed.rail === "number") return loaded;
+		}
+	} catch {
+		// Fall through to v2 slim sidebar default.
+	}
+	return { ...loaded, rail: V2_DEFAULT_RAIL };
+}
+
+/** The page's pane sizes and v2 shell state: live while dragging, stored when committed. */
 function useLayout(): [NodesLayout, (change: Partial<NodesLayout>, commit?: boolean) => void] {
-	const [layout, setLayout] = useState(loadLayout);
+	const [layout, setLayout] = useState(loadInitialWorkspaceLayout);
 	const update = useCallback((change: Partial<NodesLayout>, commit = true) => {
 		setLayout((current) => {
 			const next = { ...current, ...change };
@@ -524,24 +652,60 @@ interface RemovingWorktree {
 	worktree: RailWorktree;
 }
 
-function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: WorkspaceSubView }) {
+function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView: WorkspaceRouteView }) {
 	const { client, ensureClient, hub, recentTerminals } = useWorkspaceRuntime();
 	useEffect(() => {
 		if (!client) ensureClient();
 	}, [client, ensureClient]);
 	const desktop = useDesktop();
+	const darwinDesktop = desktop.bridge?.platform === "darwin";
+	const signOut = useSignOut();
 	const health = useHealth();
 	const relayOn = health.data?.features?.includes("relay") ?? false;
-	const onlineRelaySessions = useOnlineSessions(relayOn && subView === "workspace" ? RELAY_BADGE_POLL_MS : false);
-	const onlineSessions = onlineRelaySessions.sessions.data?.items.length ?? 0;
 	const snapshot = useSnapshot(client);
 	const navigate = useNavigate();
+	const { pathname, search } = useLocation();
 	const theme = useAppliedTheme();
 	const { node: nodeId, terminal: routeTerminal } = useParams();
 	const [searchParams, setSearchParams] = useSearchParams();
 	const resumeSessionId = searchParams.get("resume");
 	const selected = snapshot.nodes.find((item) => item.info.id === nodeId);
 	const [layout, setLayout] = useLayout();
+	const lastWorkspacePathRef = useRef<string>(routeView === "workspace" ? `${pathname}${search}` : "/workspace");
+	if (routeView === "workspace") {
+		lastWorkspacePathRef.current = `${pathname}${search}`;
+	}
+	const [domain, setDomain] = useState<ShellDomain>(() =>
+		routeView === "chatrooms"
+			? "chatrooms"
+			: routeView === "active"
+				? "pika"
+				: nodeId || routeTerminal || resumeSessionId
+					? "workspaces"
+					: layout.domain,
+	);
+	const [pikaSection, setPikaSection] = useState<PikaArchiveSection>(() => (routeView === "active" ? "active" : "sessions"));
+	const prevRouteViewRef = useRef<WorkspaceRouteView>(routeView);
+	useEffect(() => {
+		const prev = prevRouteViewRef.current;
+		prevRouteViewRef.current = routeView;
+		if (routeView === "chatrooms") {
+			setDomain("chatrooms");
+		} else if (routeView === "active") {
+			setDomain("pika");
+			setPikaSection("active");
+		} else if (prev !== "workspace") {
+			setDomain("workspaces");
+		}
+	}, [routeView]);
+	useEffect(() => {
+		if (resumeSessionId) setDomain("workspaces");
+	}, [resumeSessionId]);
+	const placeMenu = useMenu();
+	const onlineRelaySessions = useOnlineSessions(
+		relayOn && (domain === "workspaces" || domain === "pika") ? RELAY_BADGE_POLL_MS : false,
+	);
+	const onlineSessions = onlineRelaySessions.sessions.data?.items.length ?? 0;
 	const { editorFor, hasDirty } = useEditors(client, snapshot);
 	const hubVersion = useSyncExternalStore(hub.subscribe, hub.getVersion);
 	const registry = useMemo(() => new SlotRegistry(), []);
@@ -1073,11 +1237,44 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const changesView = useChanges(changes);
 	const visible = usePageVisible();
 	const diffOpen = editorSnapshot.tabs.some((tab) => tab.kind === "diff");
+	const codeSidebarChanges =
+		domain === "workspaces" &&
+		(layout.majorMode === "code" || layout.majorMode === "writing") &&
+		layout.railOpen &&
+		layout.sidebar === "changes";
 	useEffect(
-		() => changes?.setActive(visible && ((layout.filesOpen && layout.sidebar === "changes") || diffOpen || Boolean(activeAgent))),
-		[changes, visible, layout.filesOpen, layout.sidebar, diffOpen, activeAgent],
+		() => changes?.setActive(visible && (codeSidebarChanges || diffOpen || Boolean(activeAgent))),
+		[changes, visible, codeSidebarChanges, diffOpen, activeAgent],
 	);
 	const changedFiles = changesView.status === "ready" && changesView.count > 0 ? { count: changesView.count } : undefined;
+	const allChanges = useMemo(() => {
+		if (changesView.status !== "ready") return [] as Change[];
+		const seen = new Set<string>();
+		const out: Change[] = [];
+		for (const group of ["conflicts", "unstaged", "staged", "untracked"] as const) {
+			for (const item of changesView.groups[group]) {
+				if (seen.has(item.path)) continue;
+				seen.add(item.path);
+				out.push(item);
+			}
+		}
+		return out;
+	}, [changesView]);
+	const changedFileItems: readonly FloatingHighlightsChangedFile[] | undefined = useMemo(
+		() => (allChanges.length > 0 ? allChanges.map((change) => ({ path: change.path })) : undefined),
+		[allChanges],
+	);
+	const activeSessionKey = ready && activeAgent ? `${ready.info.id}:${activeAgent}` : undefined;
+	const prevSessionKeyRef = useRef<string | undefined>(activeSessionKey);
+	useEffect(() => {
+		if (prevSessionKeyRef.current === activeSessionKey) return;
+		prevSessionKeyRef.current = activeSessionKey;
+		if (!activeSessionKey) return;
+		const remembered = loadSessionMajorMode(activeSessionKey);
+		if (remembered !== layout.majorMode) {
+			setLayout({ majorMode: remembered });
+		}
+	}, [activeSessionKey, layout.majorMode, setLayout]);
 
 	// Unsaved edits on any open node ask before the page goes.
 	useEffect(() => {
@@ -1320,7 +1517,17 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 		if (reopened) ws.requestFocus(place, reopened.id, reopened.kind === "terminal" ? reopened.focused : undefined);
 	};
 	page["sidebar.left"] = () => setLayout({ railOpen: !layout.railOpen });
-	page["files.toggle"] = () => (ready ? setLayout({ filesOpen: !layout.filesOpen }) : false);
+	page["files.toggle"] = () => {
+		if (!ready) return false;
+		if (domain === "workspaces" && layout.majorMode === "code" && layout.railOpen) {
+			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "agent");
+			setLayout({ majorMode: "agent" });
+		} else {
+			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
+			setDomain("workspaces");
+			setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "files" });
+		}
+	};
 	/** The terminal tab focus is in, with its pane. */
 	const focusedPane = () => {
 		if (!workspace) return undefined;
@@ -1363,8 +1570,10 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	page["focus.files"] = () => {
 		if (!ready) return false;
 		if (focusFirst(...FOCUS_FILES)) return;
-		// The sidebar is hidden: show it, then focus once it has drawn and listed something (or given up, after a second).
-		setLayout({ filesOpen: true });
+		// The mode-native Explorer is not showing: switch to Code mode with the Left Sidebar open, then focus.
+		if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
+		setDomain("workspaces");
+		setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "files" });
 		let tries = 0;
 		const retry = () => {
 			if (!focusFirst(...FOCUS_FILES.slice(0, -1)) && ++tries < 20) setTimeout(retry, 50);
@@ -1503,7 +1712,8 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 		revealPlace: (node, where) => {
 			openPlace(node, where);
 			setPicked(undefined);
-			setLayout({ filesOpen: true, sidebar: "files" });
+			setDomain("workspaces");
+			setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "files" });
 		},
 		renameProject: (project: RailProject, name) => {
 			if (project.serverKey) report(presentation.rename(project.serverKey, name));
@@ -1629,49 +1839,147 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 				: undefined,
 		[client, readyNodeId, reportActionError, archiveAgent, openBrowserTab, newTerminal, place],
 	);
-	const onWorkspaceView = useCallback(
-		(next: WorkspaceSubView) => {
-			if (next === "active") navigate("/workspace/active");
-			else if (next === "chatrooms") navigate("/workspace/chatrooms");
-			else navigate(nodeId ? `/workspace/${encodeURIComponent(nodeId)}` : "/workspace");
+	const handleSelectDomain = useCallback(
+		(next: ShellDomain) => {
+			setDomain(next);
+			if (next === "pika") {
+				setLayout({ domain: "pika", railOpen: true });
+				if (routeView === "chatrooms") navigate(lastWorkspacePathRef.current);
+			} else if (next === "chatrooms") {
+				setLayout({ domain: "chatrooms" });
+				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
+			} else {
+				setLayout({ domain: "workspaces" });
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+			}
 		},
-		[navigate, nodeId],
+		[navigate, routeView, setLayout],
 	);
 
-	const filesShown = Boolean(subView === "workspace" && ready && layout.filesOpen);
-	const bar = (
-		<WorkspaceAppBar
-			theme={theme}
-			onTheme={onTheme}
-			onHelp={() => setHelp(true)}
-			view={subView}
-			onView={onWorkspaceView}
-			onlineSessions={onlineSessions}
-			{...(subView === "workspace" && readyFiles ? { onQuickOpen: () => setQuickOpen(true) } : {})}
-			{...(subView === "workspace"
-				? {
-						rail: { open: layout.railOpen, onToggle: () => setLayout({ railOpen: !layout.railOpen }), badge: <InboxBadge badge={badge} /> },
-						...(ready ? { files: { open: layout.filesOpen, onToggle: () => setLayout({ filesOpen: !layout.filesOpen }) } } : {}),
-					}
-				: {})}
-		/>
+	const handleSelectPikaSection = useCallback(
+		(next: PikaArchiveSection) => {
+			setPikaSection(next);
+			if (routeView === "active" && next !== "active") {
+				navigate("/workspace", { replace: true });
+			}
+		},
+		[navigate, routeView],
 	);
-	const status = (
-		<WorkspaceStatusBar
+
+	const selectMajorMode = useCallback(
+		(next: MajorMode) => {
+			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, next);
+			if (domain !== "workspaces") {
+				setDomain("workspaces");
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+			}
+			if (next === "code") {
+				setLayout({ domain: "workspaces", majorMode: "code", railOpen: true });
+			} else if (next === "browser") {
+				setLayout({ domain: "workspaces", majorMode: "browser" });
+				if (ready && activeAgent) openBrowserTab(ready.info.id, activeAgent);
+			} else if (next === "desktop") {
+				setLayout({ domain: "workspaces", majorMode: "desktop" });
+				if (ready && client?.capabilities(ready.info.id).has("rtc")) openDesktopTab(ready.info.id);
+			} else {
+				setLayout({ domain: "workspaces", majorMode: next });
+				if (next === "agent" && ready && ws && place) {
+					const currentTab = activeTab(ws.layout(place));
+					if (currentTab && currentTab.kind !== "agent" && currentTab.kind !== "draft") {
+						const threadTab = Object.values(ws.layout(place).tabs).find((tab) => tab.kind === "agent" || tab.kind === "draft");
+						if (threadTab) ws.update(place, (current) => activate(current, threadTab.id), { tabId: threadTab.id });
+					}
+				}
+			}
+		},
+		[activeAgent, activeSessionKey, client, domain, navigate, openBrowserTab, openDesktopTab, place, ready, routeView, setLayout, ws],
+	);
+
+	const onSelectChangedFile = useCallback(
+		(filePath: string) => {
+			if (!ready) return;
+			const match = allChanges.find((item) => item.path === filePath);
+			if (match) openChange(ready.info.id, match);
+			else openEditor(ready.info.id, diffTab(filePath, "worktree"), { focus: true });
+			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
+			setDomain("workspaces");
+			setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "changes" });
+		},
+		[activeSessionKey, allChanges, openChange, openEditor, ready, setLayout],
+	);
+
+	// Workspace v2 Major Mode & surface shortcuts (`keys.ts`).
+	page["mode.agent"] = () => selectMajorMode("agent");
+	page["mode.code"] = () => selectMajorMode("code");
+	page["mode.writing"] = () => selectMajorMode("writing");
+	page["mode.browser"] = () => selectMajorMode("browser");
+	page["mode.desktop"] = () => selectMajorMode("desktop");
+	page["highlights.toggle"] = () => setLayout({ highlightsOpen: !layout.highlightsOpen });
+	page["companion.toggle"] = () => setLayout({ companionOpen: !layout.companionOpen });
+
+	const nodeHealthItems = useMemo(
+		() =>
+			snapshot.nodes.map((view) => ({
+				id: view.info.id,
+				name: view.info.name,
+				online: view.info.online,
+				...(view.info.host ? { detail: view.info.host } : {}),
+			})),
+		[snapshot.nodes],
+	);
+
+	const activityRail = (
+		<ActivityRail
+			domain={domain}
+			onSelectDomain={handleSelectDomain}
+			darwinDesktop={darwinDesktop}
+			showChatrooms={relayOn}
+			onlineSessions={onlineSessions}
 			socket={snapshot.status}
 			online={snapshot.nodes.filter((view) => view.info.online).length}
 			nodes={snapshot.nodes.length}
 			needs={inbox.layout.needs.length}
 			failed={inbox.layout.failed.length}
 			working={inbox.layout.working.length}
+			nodeItems={nodeHealthItems}
 			{...(permission === "default" && snapshot.nodes.length > 0 ? { onNotify: requestPermission } : {})}
 			{...(rendererFallback ? { renderer: rendererFallback } : {})}
+			{...(health.data?.version ? { version: health.data.version } : {})}
+			{...(health.data?.revision ? { revision: health.data.revision } : {})}
+			theme={theme}
+			onTheme={onTheme}
+			onSettings={() => {
+				setDomain("pika");
+				setPikaSection("settings");
+				setLayout({ domain: "pika", railOpen: true });
+				if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
+			}}
+			{...(ready || snapshot.nodes[0]
+				? {
+						onModels: () => setManagingModels({ node: (ready ?? snapshot.nodes[0]!).info.id }),
+					}
+				: {})}
+			onHelp={() => setHelp(true)}
+			onDocs={() => navigate("/docs")}
+			{...(signOut ? { onSignOut: () => void signOut() } : {})}
 		/>
 	);
 
-	if (subView === "workspace" && (snapshot.status === "insecure" || snapshot.status === "failed")) {
+	if (domain === "workspaces" && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
-			<WorkspaceFrame bar={<WorkspaceAppBar theme={theme} onTheme={onTheme} onHelp={() => setHelp(true)} view={subView} onView={onWorkspaceView} onlineSessions={onlineSessions} />}>
+			<WorkspaceFrame
+				activityRail={activityRail}
+				topStrip={
+					<WorkspaceTopStrip
+						domain="workspaces"
+						majorMode={layout.majorMode}
+						sidebarOpen={false}
+						darwinDesktop={darwinDesktop}
+						title="Workspace"
+					/>
+				}
+				overlays={help ? <KeysHelp onClose={() => setHelp(false)} /> : undefined}
+			>
 				<div className="p-8">
 					{snapshot.status === "insecure" ? (
 						<Callout tone="red" title="Nodes need a secure context">
@@ -1684,248 +1992,270 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 						</Callout>
 					)}
 				</div>
-				{help && <KeysHelp onClose={() => setHelp(false)} />}
 			</WorkspaceFrame>
 		);
 	}
 
-	return (
-		<WorkspaceFrame bar={bar} status={status}>
-			{subView === "active" ? (
-				<div className="min-h-0 flex-1 overflow-y-auto bg-page text-ink" data-workspace-subview="active">
-					<ActiveSessionsPage chatroomsPath="/workspace/chatrooms" embedded />
-				</div>
-			) : subView === "chatrooms" ? (
-				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
-					<ChatroomsPage baseRoute="/workspace/chatrooms" />
-				</div>
-			) : (
-			/* Narrow windows shrink the sidebars to their least widths first, then scroll. */
-			<div className="flex min-h-0 flex-1 overflow-x-auto">
-			{layout.railOpen && (
-				<>
-					<aside className="flex min-w-[220px] flex-col bg-sidebar" style={{ flex: `0 1 ${layout.rail}px` }} aria-label="Agents" data-agent-list="">
-						<AgentRail
-							nodes={snapshot.nodes}
-							agents={agentMap}
-							inbox={inbox}
-							{...(selectedKey ? { selected: selectedKey } : {})}
-							{...(nodeId ? { currentNode: nodeId } : {})}
-							{...(place ? { currentPlace: place } : {})}
-							railNodeOf={(node) => railNodes.get(node)}
-							homeOf={homeOf}
-							onHover={setHovering}
-							onAgent={(key) => {
-								const agentId = agentIdOfKey(key);
-								const { node, terminalId } = splitKey(key);
-								if (agentId !== undefined) showAgent(node, agentId, agentMap.get(key)?.place);
-								else showPane(node, terminalId, agentMap.get(key)?.place);
-							}}
-							onNode={(node) => navigate(`/workspace/${encodeURIComponent(node)}`)}
-							onPlace={(node, next) => {
-								hub.get(node).setActive(next);
-								revealed.current = undefined;
-								navigate(`/workspace/${encodeURIComponent(node)}`);
-							}}
-							canClosePane={(key) => paneTabOf(key) !== undefined}
-							onClosePane={(key) => {
-								const found = paneTabOf(key);
-								if (!found) return;
-								if (found.agentId) hub.get(found.node).update(found.place, (current) => closeTab(current, found.tabId));
-								else if (found.terminalId) closePaneOf(found.node, found.place, found.tabId, found.terminalId);
-							}}
-							onKill={(key, confirm) => {
-								const agent = agentMap.get(key);
-								if (!agent) return;
-								if (agent.agent) {
-									if (confirm) setKilling({ node: agent.node.info.id, agent: agent.agent });
-									else void run(() => client!.stopAgent(agent.node.info.id, agent.agent!.agentId));
-									return;
-								}
-								if (!agent.terminal) return;
-								if (confirm) setKilling({ node: agent.node.info.id, terminal: agent.terminal });
-								else void run(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
-							}}
-							header={<h1 className="text-[12px] font-semibold text-muted">Agents</h1>}
-							ops={ops}
-							commands={commands}
-						/>
-					</aside>
-					<Splitter
-						name="rail"
-						label="Resize the agent list"
-						side="left"
-						value={layout.rail}
-						min={LAYOUT_BOUNDS.rail[0]}
-						max={LAYOUT_BOUNDS.rail[1]}
-						onChange={(rail) => setLayout({ rail }, false)}
-						onCommit={(rail) => setLayout({ rail })}
-					/>
-				</>
-			)}
-			<section className="flex min-w-[360px] flex-1 flex-col" aria-label="Workspace">
-				{ready && place && (
-					<WorkspaceHeader
-						view={ready}
-						home={home}
-						place={place}
-						{...(rail ? { rail } : {})}
-						terminal={onScreenInfo}
-						{...(activeAgentInfo ? { agent: activeAgentInfo, agentRunState: activeAgentThread?.runState ?? activeAgentInfo.runState } : {})}
-						session={activeAgentInfo ? undefined : headerInfo}
-						busy={busy}
-						onNew={() => newTerminal(ready.info.id, place)}
-						{...(client?.capabilities(ready.info.id).has("agent") ? { onNewRpcAgent: () => openDraftThread(ready.info.id, place) } : {})}
-						{...(client?.capabilities(ready.info.id).has("rtc") ? { onOpenDesktop: () => openDesktopTab(ready.info.id) } : {})}
-						onPlace={(next) => {
-							hub.get(ready.info.id).setActive(next);
+	const activeWorkspaceTab = workspace ? activeTab(workspace) : undefined;
+	const activeAgentRunState = activeAgentInfo ? (activeAgentThread?.runState ?? activeAgentInfo.runState) : undefined;
+	const activeAgentRunning =
+		activeAgentRunState === "running" || activeAgentRunState === "waiting_approval" || activeAgentRunState === "queued";
+	const canAgent = Boolean(ready && client?.capabilities(ready.info.id).has("agent"));
+	const canRtc = Boolean(ready && client?.capabilities(ready.info.id).has("rtc"));
+	const isCodeSidebar = domain === "workspaces" && (layout.majorMode === "code" || layout.majorMode === "writing");
+	const sidebarShown = domain !== "chatrooms" && layout.railOpen;
+
+	const openPlaceMenu = (button: HTMLElement) => {
+		if (!ready || !place) return;
+		if (placeMenu.openFor === "Worktrees") {
+			placeMenu.close();
+			return;
+		}
+		const items: MenuEntry[] = [];
+		for (const project of rail?.projects ?? []) {
+			items.push({ kind: "header", label: project.name });
+			for (const { worktrees } of project.checkouts) {
+				for (const worktree of worktrees) {
+					items.push({
+						id: `place:${worktree.place}`,
+						label: worktree.meta ? `${worktree.title} · ${worktree.meta}` : worktree.title,
+						hint: homePath(sanitize(worktree.path), home),
+						checked: worktree.place === place,
+						run: () => {
+							hub.get(ready.info.id).setActive(worktree.place);
 							revealed.current = undefined;
+						},
+					});
+				}
+			}
+		}
+		if (items.length) items.push("separator");
+		items.push({
+			id: `place:${OTHER}`,
+			label: "Other terminals",
+			checked: place === OTHER,
+			run: () => {
+				hub.get(ready.info.id).setActive(OTHER);
+				revealed.current = undefined;
+			},
+		});
+		placeMenu.open({ ...menuBelow(button), items, label: "Worktrees", attrs: { "data-place-menu": "" } });
+	};
+
+	const currentPlaceInfo = place ? rail?.places.get(place) : undefined;
+	const currentPlacePath = place ? placePath(place) : undefined;
+	const currentPlaceLabel =
+		placeWords(currentPlaceInfo) ??
+		(place === OTHER
+			? "Other"
+			: currentPlacePath
+				? sanitize(currentPlacePath.slice(currentPlacePath.lastIndexOf("/") + 1))
+				: "Other");
+
+	const stripTitle =
+		domain === "pika"
+			? getPikaArchiveSectionLabel(pikaSection)
+			: domain === "chatrooms"
+				? "Chatrooms"
+				: activeAgentInfo
+					? agentLabel(activeAgentInfo)
+					: activeWorkspaceTab?.kind === "draft"
+						? "New thread"
+						: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff"
+							? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
+							: activeWorkspaceTab?.kind === "browser"
+								? "Browser"
+								: activeWorkspaceTab?.kind === "desktop"
+									? "Desktop"
+									: onScreenInfo
+										? paneLabel(onScreenInfo)
+										: ready
+											? ready.info.name
+											: "Workspace";
+
+	const stripStatusBadge =
+		domain === "workspaces"
+			? activeAgentInfo && activeAgentRunState
+				? <AgentBadge agent={activeAgentInfo} runState={activeAgentRunState} />
+				: onScreenInfo
+					? <PaneBadge terminal={onScreenInfo} />
+					: undefined
+			: undefined;
+
+	const stripOverflow =
+		domain === "workspaces" && ready && place ? (
+			activeAgentInfo && agentActions ? (
+				<AgentOverflowMenu
+					agent={activeAgentInfo}
+					home={home}
+					connected={Boolean(client?.channel(ready.info.id))}
+					running={activeAgentRunning}
+					onCommand={agentActions.command}
+					onStop={agentActions.stop}
+					{...(agentActions.archive ? { onArchive: agentActions.archive } : {})}
+					{...(agentActions.deleteSession ? { onDelete: agentActions.deleteSession } : {})}
+					onOpenBrowser={(id) => openBrowserTab(ready.info.id, id)}
+					onOpenShell={() => newTerminal(ready.info.id, place)}
+					{...(canRtc ? { onOpenDesktop: () => openDesktopTab(ready.info.id) } : {})}
+					onError={reportActionError}
+				/>
+			) : (
+				<WorkspaceOverflowMenu
+					disabled={busy}
+					onNewShell={() => newTerminal(ready.info.id, place)}
+					{...(canAgent ? { onNewThread: () => openDraftThread(ready.info.id, place) } : {})}
+					{...(canRtc ? { onOpenDesktop: () => openDesktopTab(ready.info.id) } : {})}
+				/>
+			)
+		) : undefined;
+
+	const topStrip = (
+		<WorkspaceTopStrip
+			domain={domain}
+			majorMode={layout.majorMode}
+			onSelectMajorMode={selectMajorMode}
+			sidebarOpen={sidebarShown}
+			{...(domain !== "chatrooms"
+				? {
+						onToggleSidebar: () => setLayout({ railOpen: !layout.railOpen }),
+						sidebarBadge: <InboxBadge badge={badge} />,
+					}
+				: {})}
+			darwinDesktop={darwinDesktop}
+			title={stripTitle}
+			statusBadge={stripStatusBadge}
+			{...(domain === "workspaces" && ready && place
+				? {
+						place: {
+							label: currentPlaceLabel,
+							title: currentPlacePath ? `${homePath(sanitize(currentPlacePath), home)}: switch worktree` : "Switch worktree",
+							open: placeMenu.openFor === "Worktrees",
+							onOpen: openPlaceMenu,
+						},
+					}
+				: {})}
+			{...(domain === "workspaces" && onScreenInfo && !activeAgentInfo ? { meta: <PaneDetail terminal={onScreenInfo} /> } : {})}
+			{...(domain === "workspaces" && readyFiles ? { onQuickOpen: () => setQuickOpen(true) } : {})}
+			{...(domain === "workspaces" && layout.majorMode === "agent" && activeAgentInfo
+				? {
+						highlights: {
+							open: layout.highlightsOpen,
+							onToggle: () => setLayout({ highlightsOpen: !layout.highlightsOpen }),
+						},
+					}
+				: {})}
+			overflowMenu={stripOverflow}
+		/>
+	);
+
+	const sidebar = sidebarShown ? (
+		<>
+			<aside
+				className="flex min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
+				style={{ width: layout.rail }}
+				aria-label={domain === "pika" ? "Pika Archive" : isCodeSidebar ? "Files" : "Agents"}
+				data-agent-list={domain === "workspaces" && !isCodeSidebar ? "" : undefined}
+				data-file-panel={isCodeSidebar ? "" : undefined}
+			>
+				{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" aria-hidden="true" />}
+				{domain === "pika" ? (
+					<PikaArchiveSidebar
+						section={pikaSection}
+						onSelectSection={handleSelectPikaSection}
+						onlineSessions={onlineSessions}
+						showActive={relayOn}
+						onCollapse={() => setLayout({ railOpen: false })}
+					/>
+				) : isCodeSidebar ? (
+					<CodeSidebar
+						sidebar={layout.sidebar}
+						onSidebar={(sidebar) => setLayout({ sidebar })}
+						onCollapse={() => setLayout({ railOpen: false })}
+						ready={ready}
+						readyFiles={readyFiles}
+						editors={editors}
+						root={root}
+						roots={roots}
+						home={home}
+						changesView={changesView}
+						activeId={activeId}
+						activePath={workspace && activeTab(workspace)?.kind === "file" ? (activeTab(workspace) as FileTabSpec).path : undefined}
+						hidden={layout.hidden}
+						onHidden={(hidden) => setLayout({ hidden })}
+						onRoot={(next) => setPicked({ key: rootKey, root: next })}
+						onOpenChange={(change) => {
+							if (ready) openChange(ready.info.id, change);
+						}}
+						onRefreshChanges={() => void changes?.refresh()}
+						onOpenFile={(path, how) => {
+							if (ready) openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true });
 						}}
 					/>
-				)}
-				{lingerWarning && (
-					<div className="shrink-0 px-3 pt-2" data-linger-banner="">
-						<Callout tone="yellow" title="Linux user linger is disabled">
-							Background agents stop when your desktop session logs out unless linger is enabled. Run{" "}
-							<code className="code-chip">loginctl enable-linger $USER</code> to keep <code className="code-chip">pika-node</code> alive.
-						</Callout>
-					</div>
-				)}
-				{(actionError || ready?.error) && (
-					<div className="shrink-0 px-3 pt-2">
-						<Callout tone="red">
-							<span>{actionError ?? ready?.error}</span>
-							{(actionErrorRequestId ?? ready?.errorRequestId) && (
-								<span className="ml-2 font-mono text-[11px] opacity-80" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
-									Request ID: {actionErrorRequestId ?? ready?.errorRequestId}
-								</span>
-							)}
-							{actionError && (
-								<button
-									type="button"
-									className={cx(BUTTON.quiet, "ml-2 h-6 px-1.5")}
-									onClick={() => {
-										setActionError(null);
-										setActionErrorRequestId(null);
-									}}
-								>
-									Dismiss
-								</button>
-							)}
-						</Callout>
-					</div>
-				)}
-				{/* The terminal layer lives here whatever shows, so no terminal is built again for a node or place switch. */}
-				<div className="relative flex min-h-0 flex-1">
-					{ready && workspace && editors && slots && actions ? (
-						<WorkspaceView
-							node={ready.info.id}
-							nodeName={ready.info.name}
-							home={home}
-							ws={workspace}
-							{...(client?.channel(ready.info.id) ? { channel: client.channel(ready.info.id) } : {})}
-							{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
-							checkouts={ready.checkouts ?? []}
-							activeWorktreePath={placeRoot}
-							{...(readyFiles ? { files: readyFiles } : {})}
-							modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
-							{...(changedFiles ? { changedFiles } : {})}
-							onReviewChanges={() => setLayout({ filesOpen: true, sidebar: "changes" })}
-							onConnectProvider={(providerId) => setManagingModels({ node: ready.info.id, ...(providerId ? { providerId } : {}) })}
-							onSubmitDraft={(tabId, params) => submitDraftThread(ready.info.id, place!, tabId, params)}
-							onOpenSpawnDialog={() => setSpawningAgent({ node: ready.info.id, place: place! })}
-							terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
-							agents={agentsMap}
-							agentThreads={ready.agentThreads}
-							agentConnected={Boolean(client?.channel(ready.info.id))}
-							{...(agentActions ? { agentActions } : {})}
-							editors={editors}
-							editorSnapshot={editorSnapshot}
-							editorKeys={editorSnapshot.tabs.map((tab) => tab.key)}
-							slots={slots}
-							theme={theme}
-							diffInline={layout.diffInline}
-							onDiffInline={(diffInline) => setLayout({ diffInline })}
-							actions={actions}
-							onLayout={onLayout}
-						/>
-					) : client && selected ? (
-						<NodeGate client={client} view={selected} fingerprint={snapshot.fingerprint} />
-					) : (
-						<div className="flex flex-1">
-							<WorkspaceEmpty title={snapshot.nodes.length ? "Pick a node" : snapshot.status === "open" ? "No nodes yet" : "Connecting…"}>
-								{snapshot.nodes.length > 0 && <>Choose a node at the top of the agent list, or an agent under it, to open its workspace.</>}
-								{snapshot.nodes.length === 0 && snapshot.status === "open" && (
-									<>
-										Create a node credential with <code className="code-chip">pika node create &lt;name&gt;</code> and start pika-node with it.
-									</>
-								)}
-							</WorkspaceEmpty>
-						</div>
-					)}
-					<TerminalLayer
-						registry={registry}
-						terminals={layerTerminals}
-						theme={theme}
-						onFocus={onLayerFocus}
-						onKill={onLayerKill}
-						onOpenFile={onLayerOpen}
-						onSeen={onSeen}
-						onSetupAction={onSetupAction}
+				) : (
+					<AgentRail
+						nodes={snapshot.nodes}
+						agents={agentMap}
+						inbox={inbox}
+						{...(selectedKey ? { selected: selectedKey } : {})}
+						{...(nodeId ? { currentNode: nodeId } : {})}
+						{...(place ? { currentPlace: place } : {})}
+						railNodeOf={(node) => railNodes.get(node)}
+						homeOf={homeOf}
+						onHover={setHovering}
+						onAgent={(key) => {
+							const agentId = agentIdOfKey(key);
+							const { node, terminalId } = splitKey(key);
+							if (agentId !== undefined) showAgent(node, agentId, agentMap.get(key)?.place);
+							else showPane(node, terminalId, agentMap.get(key)?.place);
+						}}
+						onNode={(node) => navigate(`/workspace/${encodeURIComponent(node)}`)}
+						onPlace={(node, next) => {
+							hub.get(node).setActive(next);
+							revealed.current = undefined;
+							navigate(`/workspace/${encodeURIComponent(node)}`);
+						}}
+						canClosePane={(key) => paneTabOf(key) !== undefined}
+						onClosePane={(key) => {
+							const found = paneTabOf(key);
+							if (!found) return;
+							if (found.agentId) hub.get(found.node).update(found.place, (current) => closeTab(current, found.tabId));
+							else if (found.terminalId) closePaneOf(found.node, found.place, found.tabId, found.terminalId);
+						}}
+						onKill={(key, confirm) => {
+							const agent = agentMap.get(key);
+							if (!agent) return;
+							if (agent.agent) {
+								if (confirm) setKilling({ node: agent.node.info.id, agent: agent.agent });
+								else void run(() => client!.stopAgent(agent.node.info.id, agent.agent!.agentId));
+								return;
+							}
+							if (!agent.terminal) return;
+							if (confirm) setKilling({ node: agent.node.info.id, terminal: agent.terminal });
+							else void run(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
+						}}
+						{...(ready && place && canAgent ? { onNewThread: () => openDraftThread(ready.info.id, place), canNewThread: !busy } : {})}
+						onCollapse={() => setLayout({ railOpen: false })}
+						ops={ops}
+						commands={commands}
 					/>
-				</div>
-			</section>
-			{filesShown && ready && editors && (
-				<>
-					<Splitter
-						name="files"
-						label="Resize the explorer"
-						side="right"
-						value={layout.files}
-						min={LAYOUT_BOUNDS.files[0]}
-						max={LAYOUT_BOUNDS.files[1]}
-						onChange={(files) => setLayout({ files }, false)}
-						onCommit={(files) => setLayout({ files: clampWidth("files", files) })}
-					/>
-					<aside className="flex min-h-0 min-w-[200px] flex-col bg-sidebar" style={{ flex: `0 1 ${layout.files}px` }} aria-label="Files" data-file-panel="">
-						<div className="flex h-9 shrink-0 items-stretch border-b border-line" role="toolbar" aria-label="Sidebar">
-							<ActivityButton active={layout.sidebar === "files"} onClick={() => setLayout({ sidebar: "files" })} id="files">
-								<Icon name="file" size={13} />
-								Explorer
-							</ActivityButton>
-							<ActivityButton active={layout.sidebar === "changes"} onClick={() => setLayout({ sidebar: "changes" })} id="changes">
-								<Icon name="branch" size={13} />
-								{changesView.status === "ready" && changesView.count > 0 ? `Changes ${changesView.count.toLocaleString("en")}` : "Changes"}
-							</ActivityButton>
-						</div>
-						{layout.sidebar === "changes" ? (
-							<ChangesPanel
-								connected={Boolean(readyFiles)}
-								root={root}
-								view={changesView}
-								home={home}
-								{...(activeId ? { activeKey: activeId } : {})}
-								onOpen={(change) => openChange(ready.info.id, change)}
-								onRefresh={() => void changes?.refresh()}
-							/>
-						) : (
-							<Explorer
-								files={readyFiles || undefined}
-								home={home}
-								root={root}
-								roots={roots}
-								onRoot={(next) => setPicked({ key: rootKey, root: next })}
-								hidden={layout.hidden}
-								onHidden={(hidden) => setLayout({ hidden })}
-								{...(workspace && activeTab(workspace)?.kind === "file" ? { activePath: (activeTab(workspace) as FileTabSpec).path } : {})}
-								onOpenFile={(path, how) => openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true })}
-							/>
-						)}
-					</aside>
-				</>
-			)}
-			</div>
-			)}
+				)}
+			</aside>
+			<Splitter
+				name="rail"
+				label="Resize sidebar"
+				side="left"
+				value={layout.rail}
+				min={LAYOUT_BOUNDS.rail[0]}
+				max={LAYOUT_BOUNDS.rail[1]}
+				onChange={(rail) => setLayout({ rail }, false)}
+				onCommit={(rail) => setLayout({ rail })}
+			/>
+		</>
+	) : undefined;
+
+	const overlays = (
+		<>
+			{placeMenu.menu}
 			{help && <KeysHelp onClose={() => setHelp(false)} />}
 			{quickOpen && ready && readyFiles && (
 				<QuickOpen
@@ -2187,141 +2517,289 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 				</ConfirmDialog>
 			)}
 			{notice && <UndoToast key={notice.id} notice={notice} onDone={() => setNotice(null)} />}
+		</>
+	);
+
+	return (
+		<WorkspaceFrame activityRail={activityRail} sidebar={sidebar} topStrip={topStrip} overlays={overlays}>
+			{domain === "pika" ? (
+				<div
+					className="flex min-h-0 flex-1 flex-col"
+					data-workspace-subview={pikaSection === "active" ? "active" : undefined}
+				>
+					<PikaArchiveCanvas section={pikaSection} chatroomsPath="/workspace/chatrooms" />
+				</div>
+			) : domain === "chatrooms" ? (
+				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
+					<ChatroomsPage baseRoute="/workspace/chatrooms" />
+				</div>
+			) : (
+				<section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Workspace">
+					{lingerWarning && (
+						<div className="shrink-0 px-3 pt-2" data-linger-banner="">
+							<Callout tone="yellow" title="Linux user linger is disabled">
+								Background agents stop when your desktop session logs out unless linger is enabled. Run{" "}
+								<code className="code-chip">loginctl enable-linger $USER</code> to keep <code className="code-chip">pika-node</code> alive.
+							</Callout>
+						</div>
+					)}
+					{(actionError || ready?.error) && (
+						<div className="shrink-0 px-3 pt-2">
+							<Callout tone="red">
+								<span>{actionError ?? ready?.error}</span>
+								{(actionErrorRequestId ?? ready?.errorRequestId) && (
+									<span className="ml-2 font-mono text-[11px] opacity-80" data-error-request-id={actionErrorRequestId ?? ready?.errorRequestId}>
+										Request ID: {actionErrorRequestId ?? ready?.errorRequestId}
+									</span>
+								)}
+								{actionError && (
+									<button
+										type="button"
+										className={cx(BUTTON.quiet, "ml-2 h-6 px-1.5")}
+										onClick={() => {
+											setActionError(null);
+											setActionErrorRequestId(null);
+										}}
+									>
+										Dismiss
+									</button>
+								)}
+							</Callout>
+						</div>
+					)}
+					{/* The terminal layer lives here whatever shows, so no terminal is built again for a node or place switch. */}
+					<div className="relative flex min-h-0 flex-1">
+						{ready && workspace && editors && slots && actions ? (
+							<WorkspaceView
+								node={ready.info.id}
+								nodeName={ready.info.name}
+								home={home}
+								ws={workspace}
+								majorMode={layout.majorMode}
+								highlightsOpen={layout.highlightsOpen}
+								onCloseHighlights={() => setLayout({ highlightsOpen: false })}
+								{...(client?.channel(ready.info.id) ? { channel: client.channel(ready.info.id) } : {})}
+								{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
+								checkouts={ready.checkouts ?? []}
+								activeWorktreePath={placeRoot}
+								{...(readyFiles ? { files: readyFiles } : {})}
+								modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
+								{...(changedFiles ? { changedFiles } : {})}
+								{...(changedFileItems ? { changedFileItems } : {})}
+								onSelectChangedFile={onSelectChangedFile}
+								onReviewChanges={() => {
+									if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
+									setDomain("workspaces");
+									setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "changes" });
+								}}
+								onConnectProvider={(providerId) => setManagingModels({ node: ready.info.id, ...(providerId ? { providerId } : {}) })}
+								onSubmitDraft={(tabId, params) => submitDraftThread(ready.info.id, place!, tabId, params)}
+								onOpenSpawnDialog={() => setSpawningAgent({ node: ready.info.id, place: place! })}
+								terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
+								agents={agentsMap}
+								agentThreads={ready.agentThreads}
+								agentConnected={Boolean(client?.channel(ready.info.id))}
+								{...(agentActions ? { agentActions } : {})}
+								editors={editors}
+								editorSnapshot={editorSnapshot}
+								editorKeys={editorSnapshot.tabs.map((tab) => tab.key)}
+								slots={slots}
+								theme={theme}
+								diffInline={layout.diffInline}
+								onDiffInline={(diffInline) => setLayout({ diffInline })}
+								actions={actions}
+								onLayout={onLayout}
+							/>
+						) : client && selected ? (
+							<NodeGate client={client} view={selected} fingerprint={snapshot.fingerprint} />
+						) : (
+							<div className="flex flex-1">
+								<WorkspaceEmpty title={snapshot.nodes.length ? "Pick a node" : snapshot.status === "open" ? "No nodes yet" : "Connecting…"}>
+									{snapshot.nodes.length > 0 && <>Choose a node at the top of the agent list, or an agent under it, to open its workspace.</>}
+									{snapshot.nodes.length === 0 && snapshot.status === "open" && (
+										<>
+											Create a node credential with <code className="code-chip">pika node create &lt;name&gt;</code> and start pika-node with it.
+										</>
+									)}
+								</WorkspaceEmpty>
+							</div>
+						)}
+						<TerminalLayer
+							registry={registry}
+							terminals={layerTerminals}
+							theme={theme}
+							onFocus={onLayerFocus}
+							onKill={onLayerKill}
+							onOpenFile={onLayerOpen}
+							onSeen={onSeen}
+							onSetupAction={onSetupAction}
+						/>
+					</div>
+				</section>
+			)}
 		</WorkspaceFrame>
 	);
 }
 
-function ActivityButton({ active, onClick, id, children }: { active: boolean; onClick: () => void; id: string; children: ReactNode }) {
+/** Mode-native Left Sidebar for Code / Writing modes: borderless Changes & Explorer switcher on the recessed shell ground. */
+function CodeSidebar({
+	sidebar,
+	onSidebar,
+	onCollapse,
+	ready,
+	readyFiles,
+	editors,
+	root,
+	roots,
+	home,
+	changesView,
+	activeId,
+	activePath,
+	hidden,
+	onHidden,
+	onRoot,
+	onOpenChange,
+	onRefreshChanges,
+	onOpenFile,
+}: {
+	sidebar: "files" | "changes";
+	onSidebar: (next: "files" | "changes") => void;
+	onCollapse: () => void;
+	ready?: NodeView;
+	readyFiles: ReturnType<NodesClient["files"]> | undefined;
+	editors?: EditorStore;
+	root: string;
+	roots: readonly { path: string; label: string }[];
+	home: string;
+	changesView: ReturnType<typeof useChanges>;
+	activeId?: string;
+	activePath?: string;
+	hidden: boolean;
+	onHidden: (hidden: boolean) => void;
+	onRoot: (root: string) => void;
+	onOpenChange: (change: Change) => void;
+	onRefreshChanges: () => void;
+	onOpenFile: (path: string, how: "preview" | "open") => void;
+}) {
 	return (
-		<button
-			type="button"
-			aria-pressed={active}
-			className={cx("flex items-center gap-1.5 px-3 text-[12.5px]", active ? "font-medium text-ink shadow-[inset_0_-2px_0_var(--color-accent)]" : "text-muted hover:text-ink")}
-			onClick={onClick}
-			data-activity={id}
-		>
-			{children}
-		</button>
+		<>
+			<div className="flex h-9 shrink-0 items-center gap-1 px-2.5" role="toolbar" aria-label="Explorer views">
+				<button
+					type="button"
+					aria-pressed={sidebar === "changes"}
+					data-active={sidebar === "changes" ? "true" : undefined}
+					data-activity="changes"
+					onClick={() => onSidebar("changes")}
+					className={cx(
+						"inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost",
+						sidebar === "changes" && "font-medium text-ink",
+					)}
+				>
+					<span>Changes</span>
+					{changesView.status === "ready" && changesView.count > 0 && (
+						<span className="text-[11px] text-subtle tnum">{changesView.count.toLocaleString("en")}</span>
+					)}
+				</button>
+				<button
+					type="button"
+					aria-pressed={sidebar === "files"}
+					data-active={sidebar === "files" ? "true" : undefined}
+					data-activity="files"
+					onClick={() => onSidebar("files")}
+					className={cx(
+						"inline-flex h-7 items-center rounded-[6px] px-2 text-[12px] ws-ghost",
+						sidebar === "files" && "font-medium text-ink",
+					)}
+				>
+					Files
+				</button>
+				<button
+					type="button"
+					className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+					aria-label="Hide sidebar"
+					aria-pressed={true}
+					onClick={onCollapse}
+					{...tip("Hide sidebar", "sidebar.left")}
+					data-toggle-rail=""
+				>
+					<SidebarGlyph open />
+				</button>
+			</div>
+			{ready && editors ? (
+				sidebar === "changes" ? (
+					<ChangesPanel
+						connected={Boolean(readyFiles)}
+						root={root}
+						view={changesView}
+						home={home}
+						{...(activeId ? { activeKey: activeId } : {})}
+						onOpen={onOpenChange}
+						onRefresh={onRefreshChanges}
+					/>
+				) : (
+					<Explorer
+						files={readyFiles || undefined}
+						home={home}
+						root={root}
+						roots={roots}
+						onRoot={onRoot}
+						hidden={hidden}
+						onHidden={onHidden}
+						{...(activePath ? { activePath } : {})}
+						onOpenFile={onOpenFile}
+					/>
+				)
+			) : (
+				<p className="px-3 py-4 text-[12px] text-subtle">Connect a node to browse files.</p>
+			)}
+		</>
 	);
 }
 
-/**
- * Above the workspace, a breadcrumb: the place (a menu of the node's worktrees, by project), the node and the session
- * the header follows, the focused pane's state; New terminal on the right.
- */
-function WorkspaceHeader({
-	view,
-	home,
-	place,
-	rail,
-	terminal,
-	agent,
-	agentRunState,
-	session,
-	busy,
-	onNew,
-	onNewRpcAgent,
+/** Compact `⋯` overflow menu for non-agent workspace views (Draft thread, Shell, File/Diff, Empty). */
+function WorkspaceOverflowMenu({
+	disabled,
+	onNewThread,
+	onNewShell,
 	onOpenDesktop,
-	onPlace,
 }: {
-	view: NodeView;
-	home: string;
-	place: string;
-	rail?: RailNode;
-	/** The pane on screen, for its status. */
-	terminal?: TerminalInfo;
-	/** The managed RPC agent on screen, for its status. */
-	agent?: AgentInfo;
-	agentRunState?: AgentInfo["runState"];
-	/** The pane whose session the heading shows (`RecentTerminals`). */
-	session?: TerminalInfo;
-	busy: boolean;
-	onNew: () => void;
-	onNewRpcAgent?: () => void;
+	disabled: boolean;
+	onNewThread?: () => void;
+	onNewShell: () => void;
 	onOpenDesktop?: () => void;
-	onPlace: (place: string) => void;
 }) {
-	const { menu, open, close, openFor } = useMenu();
-	const info = rail?.places.get(place);
-	const choose = (button: HTMLElement) => {
-		const items: MenuEntry[] = [];
-		for (const project of rail?.projects ?? []) {
-			items.push({ kind: "header", label: project.name });
-			for (const { worktrees } of project.checkouts) {
-				for (const worktree of worktrees) {
-					items.push({
-						id: `place:${worktree.place}`,
-						label: worktree.meta ? `${worktree.title} · ${worktree.meta}` : worktree.title,
-						hint: homePath(sanitize(worktree.path), home),
-						checked: worktree.place === place,
-						run: () => onPlace(worktree.place),
-					});
-				}
-			}
-		}
-		if (items.length) items.push("separator");
-		items.push({ id: `place:${OTHER}`, label: "Other terminals", checked: place === OTHER, run: () => onPlace(OTHER) });
-		open({ ...menuBelow(button), items, label: "Worktrees", attrs: { "data-place-menu": "" } });
-	};
-	const path = placePath(place);
 	return (
-		<header className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2" data-workspace-header={place}>
-			<button
+		<DropdownMenu modal={false}>
+			<DropdownMenuTrigger
 				type="button"
-				className={cx(BAR_BUTTON, "px-2 text-[13px] font-medium text-ink")}
-				aria-haspopup="menu"
-				aria-expanded={openFor === "Worktrees"}
-				onClick={(event) => (openFor === "Worktrees" ? close() : choose(event.currentTarget))}
-				{...tip(path ? `${homePath(sanitize(path), home)}: switch worktree` : "Switch worktree")}
-				data-workspace-place={place}
+				disabled={disabled}
+				aria-label="Workspace actions"
+				data-tip="Workspace actions"
+				data-workspace-overflow-menu=""
+				className={BAR_BUTTON}
 			>
-				{placeWords(info) ?? (place === OTHER ? "Other" : path ? sanitize(path.slice(path.lastIndexOf("/") + 1)) : "Other")}
-				<svg width="9" height="9" viewBox="0 0 10 10" className="text-subtle" aria-hidden="true">
-					<path d="M2.5 3.75 5 6.25l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+				<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+					<circle cx="3.5" cy="8" r="1.25" />
+					<circle cx="8" cy="8" r="1.25" />
+					<circle cx="12.5" cy="8" r="1.25" />
 				</svg>
-			</button>
-			<svg width="8" height="8" viewBox="0 0 10 10" className="shrink-0 text-subtle" aria-hidden="true">
-				<path d="M3.5 2 6.5 5l-3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-			</svg>
-			<PaneHeading node={view.info.name} terminal={session} home={home} />
-			{terminal && <PaneDetail terminal={terminal} />}
-			{!terminal && agent && <AgentBadge agent={agent} runState={agentRunState ?? agent.runState} />}
-			<div className="ml-auto flex items-center gap-1">
-				{onNewRpcAgent && (
-					<button
-						type="button"
-						className={cx(BAR_BUTTON, "px-2 text-[12px]")}
-						disabled={busy}
-						onClick={onNewRpcAgent}
-						aria-label="New Agent (RPC)"
-						{...tip("New Agent", "agent.new")}
-						data-new-rpc-agent=""
-					>
-						<Icon name="sparkle" size={13} />
-						<span className="hidden sm:inline">Agent</span>
-					</button>
+			</DropdownMenuTrigger>
+			<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[180px]" data-workspace-overflow-content="">
+				{onNewThread && (
+					<DropdownMenuItem onClick={onNewThread} data-overflow-new-thread="">
+						New Thread
+					</DropdownMenuItem>
 				)}
+				<DropdownMenuItem onClick={onNewShell} data-new-terminal="">
+					New Shell
+				</DropdownMenuItem>
 				{onOpenDesktop && (
-					<button
-						type="button"
-						className={cx(BAR_BUTTON, "px-2 text-[12px]")}
-						disabled={busy}
-						onClick={onOpenDesktop}
-						aria-label="Open Desktop"
-						{...tip("Open Desktop (WebRTC)")}
-						data-open-desktop=""
-					>
-						<Icon name="device" size={13} />
-						<span className="hidden md:inline">Desktop</span>
-					</button>
+					<DropdownMenuItem onClick={onOpenDesktop} data-open-desktop="">
+						Open Desktop
+					</DropdownMenuItem>
 				)}
-				<button type="button" className={cx(BAR_BUTTON, "px-2 text-[12px]")} disabled={busy} onClick={onNew} aria-label="New terminal" {...tip("Open auxiliary shell", "terminal.new")} data-new-terminal="">
-					<Icon name="plus" size={14} />
-					<span className="hidden sm:inline">Shell</span>
-				</button>
-			</div>
-			{menu}
-		</header>
+			</DropdownMenuContent>
+		</DropdownMenu>
 	);
 }
 

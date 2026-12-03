@@ -14,21 +14,39 @@ afterEach(() => {
 });
 
 describe("Workspace's frame", () => {
-	it("fills the window with its own bar instead of the band, and reaches pika's sections from the app menu", async () => {
+	it("fills the window with its own v2 recessed shell, embedded Pika Archive, and app menu", async () => {
 		const server = createFakeServer({ features: [] });
 		renderApp("/workspace", server.fetch);
 		await screen.findByText("Nodes are off on this server", {}, firstRender);
 		expect(document.querySelector("[data-workspace] [data-workspace-bar]")).not.toBeNull();
+		expect(document.querySelector("[data-activity-rail]")).not.toBeNull();
 		expect(document.querySelector("[data-sign-band]")).toBeNull();
+		expect(document.querySelector("[data-workspace-header]")).toBeNull();
+		expect(document.querySelector("[data-workspace-status]")).toBeNull();
+		// Relay is off: Chatrooms domain is not offered on the Activity Rail.
+		expect(document.querySelector("[data-rail-domain='chatrooms']")).toBeNull();
 
-		fireEvent.click(screen.getByRole("button", { name: /Workspace/ }));
-		const menu = screen.getByRole("menu", { name: "pika" });
-		const labels = [...menu.querySelectorAll("[role='menuitem']")].map((item) => item.textContent);
-		// Relay is off: its sections are not offered.
-		expect(labels).toEqual(expect.arrayContaining(["Sessions", "Statistics", "Devices", "Settings", "Documentation"]));
-		expect(labels).not.toContain("Chatrooms");
-		fireEvent.click(screen.getByRole("menuitem", { name: "Statistics" }));
-		await waitFor(() => expect(document.querySelector("[data-sign-band]")).not.toBeNull());
+		// Embedded Pika Archive renders inside the inset sheet without jumping out of the shell.
+		fireEvent.click(document.querySelector("[data-rail-domain='pika']")!);
+		const archiveSidebar = document.querySelector("[data-pika-archive-sidebar]")!;
+		expect(archiveSidebar).not.toBeNull();
+		const sectionLabels = [...archiveSidebar.querySelectorAll("[data-pika-section]")].map((el) => el.textContent);
+		expect(sectionLabels).toEqual(expect.arrayContaining(["Sessions", "Statistics", "Devices", "Settings"]));
+		expect(sectionLabels).not.toContain("Active fleet");
+
+		fireEvent.click(archiveSidebar.querySelector("[data-pika-section='statistics']")!);
+		await waitFor(() => expect(document.querySelector("[data-pika-archive-canvas='statistics']")).not.toBeNull());
+		expect(document.querySelector("[data-workspace-bar]")).not.toBeNull();
+
+		// App menu in the Activity Rail still reaches Documentation cleanly.
+		fireEvent.click(document.querySelector("[data-app-menu-open]")!);
+		const docsItem = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-menu-item='docs']");
+			if (!el) throw new Error("app menu not open");
+			return el;
+		});
+		fireEvent.click(docsItem);
+		await waitFor(() => expect(screen.getByRole("navigation", { name: "Documentation sections" })).toBeTruthy());
 		expect(document.querySelector("[data-workspace-bar]")).toBeNull();
 	});
 

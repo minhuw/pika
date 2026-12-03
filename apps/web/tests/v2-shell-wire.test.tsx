@@ -1,0 +1,337 @@
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { Route, Routes } from "react-router";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { NodesClient } from "../src/nodes/client";
+import type { AgentInfo, ClientMessage, NodeMessage } from "../src/nodes/contract";
+import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
+import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
+import { gitCheckout } from "./support/checkouts";
+import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
+import { renderWithApi } from "./support/render";
+
+beforeAll(() => {
+	vi.stubGlobal("crypto", nodeCrypto);
+	Element.prototype.scrollIntoView = () => {};
+});
+
+const HOME = "/home/dev";
+const REPO = `${HOME}/repo`;
+const FORBIDDEN_SLOP_RE = /[⚡🛡💬⚠⊕⊞◔]/u;
+
+function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
+	return {
+		agentId: "ag-v2",
+		sessionId: "sess-v2",
+		rootSessionId: "sess-v2",
+		name: "Refactor Shell",
+		cwd: REPO,
+		checkoutId: "c1",
+		worktreePath: REPO,
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		thinking: "medium",
+		sessionModes: ["selfdrive"],
+		contextUsage: { tokens: 42_000, contextWindow: 200_000, percent: 21 },
+		runState: "running",
+		archived: false,
+		pinned: false,
+		generation: 1,
+		leafId: null,
+		pendingRequests: [],
+		pid: 4242,
+		createdAt: 1_700_000_000_000,
+		...overrides,
+	};
+}
+
+async function mountWiredWorkspace({
+	gitFiles = [],
+	initialPath = "/workspace/n1/agent:ag-v2",
+}: {
+	gitFiles?: readonly { path: string; x?: string; y?: string }[];
+	initialPath?: string;
+} = {}) {
+	const fake = await FakeNode.create("n1");
+	const repo = gitCheckout("c", REPO, { source: "configured" });
+	const agent = makeAgent({ checkoutId: repo.id });
+	const baseWelcome = fake.welcome.bind(fake);
+	fake.welcome = () => ({
+		...baseWelcome(),
+		home: HOME,
+		capabilities: [...baseWelcome().capabilities, "agent", "checkouts", "files", "git.status", "rtc"],
+	});
+
+	const baseOnMessage = fake.onMessage;
+	fake.onMessage = (message: ClientMessage, node: FakeNode) => {
+		if ("id" in message) {
+			if (message.type === "term.list") {
+				return void node.send({ type: "reply", id: message.id, result: { terminals: [] } } as NodeMessage);
+			}
+			if (message.type === "checkouts.list") {
+				return void node.send({ type: "reply", id: message.id, result: { checkouts: [repo], truncated: false } } as NodeMessage);
+			}
+			if (message.type === "agent.list") {
+				return void node.send({ type: "reply", id: message.id, result: { agents: [agent] } } as NodeMessage);
+			}
+			if (message.type === "agent.attach") {
+				return void node.send({
+					type: "reply",
+					id: message.id,
+					result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: agent.runState },
+				} as NodeMessage);
+			}
+			if (message.type === "git.status") {
+				return void node.send({
+					type: "reply",
+					id: message.id,
+					result: {
+						top: REPO,
+						branch: "main",
+						entries: gitFiles.map((file) => ({
+							path: file.path,
+							x: file.x ?? ".",
+							y: file.y ?? "M",
+							conflict: false,
+						})),
+						truncated: false,
+					},
+				} as NodeMessage);
+			}
+			if (message.type === "fs.read") {
+				return void node.send({
+					type: "reply",
+					id: message.id,
+					result: { encoding: "utf8", data: "export const ok = true;\n", stat: { size: 24, mtimeMs: 1, mode: 0o644 } },
+				} as NodeMessage);
+			}
+			if (message.type === "fs.gitShow") {
+				return void node.send({
+					type: "reply",
+					id: message.id,
+					result: { encoding: "utf8", data: "export const ok = false;\n" },
+				} as NodeMessage);
+			}
+			if (message.type === "fs.readDir") {
+				return void node.send({
+					type: "reply",
+					id: message.id,
+					result: { entries: [{ name: "src", kind: "dir", size: 0, mtimeMs: 1 }], truncated: false },
+				} as NodeMessage);
+			}
+			if (message.type === "fs.list") {
+				return void node.send({
+					type: "reply",
+					id: message.id,
+					result: { paths: gitFiles.map((f) => f.path), truncated: false, source: "git" },
+				} as NodeMessage);
+			}
+		}
+		baseOnMessage(message, node);
+	};
+
+	const store = new MemoryKeyStore();
+	const id = await clientIdentity(store);
+	fake.allowed.add(id.fingerprint);
+	await store.pin({ node: fake.id, fingerprint: fake.identity.fingerprint, publicKey: "k", name: "mac", pinnedAt: 1 });
+
+	let client: NodesClient | undefined;
+	const factory = (options: ConstructorParameters<typeof NodesClient>[0]) => {
+		client = new NodesClient({ ...options, store, socket: { create: socketTo(fake) } });
+		return client;
+	};
+
+	const fakeFetch = (async (input: RequestInfo | URL) => {
+		const url = String(input);
+		if (url.includes("/api/health")) {
+			return new Response(
+				JSON.stringify({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] }),
+				{ status: 200 },
+			);
+		}
+		if (url.includes("/api/v1/workspace/projects")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+		if (url.includes("/api/v1/workspace/project-keys")) return new Response(JSON.stringify({ keys: [] }), { status: 200 });
+		if (url.includes("/api/v1/sessions")) return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+		if (url.includes("/api/v1/relay/sessions")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+		if (url.includes("/api/v1/chatrooms")) return new Response(JSON.stringify({ rooms: [] }), { status: 200 });
+		return new Response(JSON.stringify({}), { status: 200 });
+	}) as typeof fetch;
+
+	const view = renderWithApi(
+		<NodesClientFactory.Provider value={factory}>
+			<Routes>
+				<Route path="/workspace/active" element={<WorkspacePage />} />
+				<Route path="/workspace/chatrooms/*" element={<WorkspacePage />} />
+				<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
+			</Routes>
+		</NodesClientFactory.Provider>,
+		fakeFetch,
+		initialPath,
+	);
+
+	await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-v2']")).not.toBeNull());
+
+	return {
+		view,
+		cleanup: async () => {
+			view.unmount();
+			client?.dispose();
+			await act(() => settle(10));
+		},
+	};
+}
+
+beforeEach(() => {
+	localStorage.clear();
+});
+
+afterEach(() => {
+	cleanup();
+	localStorage.clear();
+	vi.restoreAllMocks();
+});
+
+describe("Workspace v2 Wave 2 full shell wiring", () => {
+	it("renders zero WorkspaceHeader, zero WorkspaceStatusBar, borderless agent-mode strip, zero TabStrip, and passes anti-slop audit", async () => {
+		const ctx = await mountWiredWorkspace();
+		try {
+			// Codex recessed shell + rounded inset canvas sheet
+			expect(document.querySelector("[data-workspace].ws-shell")).not.toBeNull();
+			expect(document.querySelector(".ws-inset-sheet")).not.toBeNull();
+			expect(document.querySelector("[data-activity-rail]")).not.toBeNull();
+
+			// Zero legacy double/triple chin chrome
+			expect(document.querySelector("[data-workspace-header]")).toBeNull();
+			expect(document.querySelector("[data-workspace-status]")).toBeNull();
+			expect(document.querySelector("[data-tab-strip]")).toBeNull();
+			expect(document.querySelector("[data-agent-thread='ag-v2'] header")).toBeNull();
+
+			// Borderless 40 px inset strip with quiet title, status, worktree selector, Major Modes, compact Quick Open icon, and single overflow menu
+			const topStrip = document.querySelector<HTMLElement>("[data-workspace-bar]")!;
+			expect(topStrip.getAttribute("data-borderless")).toBe("true");
+			expect(topStrip.className).toContain("border-transparent");
+			expect(topStrip.querySelector("[data-workspace-title]")?.textContent).toBe("Refactor Shell");
+			expect(topStrip.querySelector("[data-agent-header-status='running']")).not.toBeNull();
+			await waitFor(() => expect(topStrip.querySelector("[data-workspace-place]")?.textContent).toBe("main · repo"));
+			expect(topStrip.querySelector("[data-major-mode='agent'][data-active='true']")).not.toBeNull();
+			expect(topStrip.querySelector("[data-agent-overflow-menu]")).not.toBeNull();
+
+			// Compact 28 px Quick Open search icon button (no 440 px "Go to file…" box text)
+			const quickOpen = topStrip.querySelector("[data-quick-open-bar]")!;
+			expect(quickOpen).not.toBeNull();
+			expect(quickOpen.textContent?.trim()).toBe("");
+
+			// Slim flat Left Sidebar without RPC micro-badges and zero separate right Explorer
+			expect(document.querySelector("[data-agent-list]")).not.toBeNull();
+			expect(document.querySelector("[data-file-panel]")).toBeNull();
+			expect(document.querySelector("[data-agent-list]")?.textContent).not.toContain("RPC");
+
+			// Health Dot popover in Activity Rail replaces WorkspaceStatusBar
+			fireEvent.click(document.querySelector("[data-health-trigger]")!);
+			const healthPopover = await waitFor(() => {
+				const el = document.querySelector("[data-health-popover]");
+				if (!el) throw new Error("health popover not open");
+				return el;
+			});
+			expect(healthPopover.textContent).toContain("pika 0.4.0");
+			expect(healthPopover.querySelector("[data-status-nodes]")?.textContent).toContain("1 node online");
+
+			// Anti-slop audit: zero forbidden emojis or raw Unicode icon glyphs anywhere in shell text
+			expect(FORBIDDEN_SLOP_RE.test(document.body.textContent ?? "")).toBe(false);
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+
+	it("switches ActivityRail domains cleanly between Workspaces, embedded Pika Archive, and Chatrooms", async () => {
+		const ctx = await mountWiredWorkspace();
+		try {
+			// Switch to embedded Pika Archive: Left Sidebar becomes PikaArchiveSidebar, Inset Sheet renders PikaArchiveCanvas
+			fireEvent.click(document.querySelector("[data-rail-domain='pika']")!);
+			await waitFor(() => expect(document.querySelector("[data-pika-archive-sidebar]")).not.toBeNull());
+			expect(document.querySelector("[data-pika-archive-canvas='sessions']")).not.toBeNull();
+			expect(document.querySelector("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("false");
+			expect(document.querySelector("[data-sign-band]")).toBeNull();
+
+			// Switch embedded Pika Archive section to Active fleet
+			fireEvent.click(document.querySelector("[data-pika-section='active']")!);
+			await waitFor(() => expect(document.querySelector("[data-pika-archive-canvas='active']")).not.toBeNull());
+			expect(document.querySelector("[data-workspace-subview='active']")).not.toBeNull();
+
+			// Switch to Chatrooms: no duplicate Workspace Left Sidebar
+			fireEvent.click(document.querySelector("[data-rail-domain='chatrooms']")!);
+			await waitFor(() => expect(document.querySelector("[data-workspace-subview='chatrooms']")).not.toBeNull());
+			expect(document.querySelector("[data-agent-list]")).toBeNull();
+			expect(document.querySelector("[data-pika-archive-sidebar]")).toBeNull();
+
+			// Switch back to Workspaces: live agent thread and borderless strip are intact
+			fireEvent.click(document.querySelector("[data-rail-domain='workspaces']")!);
+			await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-v2']")).not.toBeNull());
+			expect(document.querySelector("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("true");
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+
+	it("switches the Mode-Native Left Sidebar between Agent Threads and Code Explorer/Changes, and toggles Highlights", async () => {
+		const ctx = await mountWiredWorkspace();
+		try {
+			// Initially in agent-mode: Left Sidebar is Agent Threads and FloatingHighlightsCard is visible
+			expect(document.querySelector("[data-agent-list]")).not.toBeNull();
+			expect(document.querySelector("[data-file-panel]")).toBeNull();
+			expect(document.querySelector("[data-floating-highlights]")).not.toBeNull();
+
+			// Toggle Highlights card via top strip button
+			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
+			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).toBeNull());
+			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
+			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).not.toBeNull());
+
+			// Switch to Code Major Mode via top strip button
+			fireEvent.click(document.querySelector("[data-major-mode='code']")!);
+			await waitFor(() => expect(document.querySelector("[data-file-panel]")).not.toBeNull());
+			expect(document.querySelector("[data-agent-list]")).toBeNull();
+			expect(document.querySelector("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("false");
+			expect(document.querySelector("[data-file-panel] [data-activity='changes']")).not.toBeNull();
+			expect(document.querySelector("[data-file-panel] [data-activity='files']")).not.toBeNull();
+
+			// Switch back to Agent Major Mode via keyboard shortcut (`mode.agent`: Ctrl+Shift+F1 on non-mac, Cmd+Alt+Shift+1 on mac)
+			fireEvent.keyDown(window, { key: "F1", code: "F1", ctrlKey: true, shiftKey: true });
+			await waitFor(() => expect(document.querySelector("[data-agent-list]")).not.toBeNull());
+			expect(document.querySelector("[data-file-panel]")).toBeNull();
+			expect(document.querySelector("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("true");
+
+			// Toggle Highlights via keyboard shortcut (`highlights.toggle`: Ctrl+Shift+Alt+H on non-mac)
+			fireEvent.keyDown(window, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true, altKey: true });
+			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).toBeNull());
+			fireEvent.keyDown(window, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true, altKey: true });
+			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).not.toBeNull());
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+
+	it("opens a changed file's diff and switches to code-mode when clicked inside FloatingHighlightsCard", async () => {
+		const ctx = await mountWiredWorkspace({
+			gitFiles: [{ path: "src/auth.ts", x: ".", y: "M" }],
+		});
+		try {
+			const changedPath = `${REPO}/src/auth.ts`;
+			const fileButton = await waitFor(() => {
+				const el = document.querySelector<HTMLButtonElement>(`[data-floating-highlights] [data-highlights-file="${changedPath}"]`);
+				if (!el) throw new Error("changed file not yet listed in FloatingHighlightsCard");
+				return el;
+			});
+
+			expect(fileButton.textContent).toContain("auth.ts");
+			fireEvent.click(fileButton);
+
+			// Clicking a changed file opens its diff tab and switches to code-mode with Left Sidebar Changes
+			await waitFor(() => expect(document.querySelector("[data-major-mode='code'][data-active='true']")).not.toBeNull());
+			await waitFor(() => expect(document.querySelector("[data-file-panel]")).not.toBeNull());
+			expect(document.querySelector("[data-file-panel] [data-activity='changes']")?.getAttribute("aria-pressed")).toBe("true");
+			await waitFor(() => expect(document.querySelector("[data-tab-kind='diff']")).not.toBeNull());
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+});

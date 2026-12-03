@@ -165,10 +165,8 @@ export function ModeStatusPill({
 							: "Interactive mode — asks before guarded approvals"
 					}
 					className={cx(
-						"inline-flex h-[26px] items-center gap-1.5 rounded-[4px] px-1.5 text-[12px] transition-colors duration-100 outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
-						isSelfdrive
-							? "border border-accent/40 bg-accent-soft text-ink hover:border-accent/60"
-							: "text-muted hover:bg-hover hover:text-ink",
+						"inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+						isSelfdrive && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 					)}
 				>
 					<ModeGlyph selfdrive={isSelfdrive} />
@@ -221,7 +219,7 @@ export function ModeStatusPill({
 						aria-label={`${meta.label}: ${meta.description}`}
 						data-runtime-mode={mode}
 						data-tip={meta.description}
-						className="inline-flex h-[22px] items-center rounded-[4px] border border-line bg-sidebar px-1.5 text-[11px] font-medium text-muted select-none"
+						className="inline-flex h-[22px] items-center rounded-[5px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 text-[11px] font-medium text-muted select-none"
 					>
 						{meta.label}
 					</span>

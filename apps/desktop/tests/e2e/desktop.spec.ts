@@ -201,22 +201,31 @@ test("3. Dashboard <-> Workspace switching (<PikaLogo /> & Meta+Shift+D) and mac
 	const desktop = await launchDesktop({ serverUrl: srv.url, userDataDir: ud });
 	cleanups.push(() => desktop.close());
 
-	// Default initial route in Electron is /workspace
+	// Default initial route in Electron is /workspace (Workspace v2 recessed shell + zero-chin inset strip)
 	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
 	expect(desktop.page.url()).toContain("/workspace");
+	expect(await desktop.page.locator("[data-workspace-header]").count()).toBe(0);
+	expect(await desktop.page.locator("[data-workspace-status]").count()).toBe(0);
 
 	const barBox = await desktop.page.locator("[data-workspace-bar]").first().boundingBox();
 	expect(barBox).not.toBeNull();
 	expect(barBox!.height).toBeGreaterThanOrEqual(36);
 	expect(barBox!.height).toBeLessThanOrEqual(44);
 
-	// Toggle Deck -> Dashboard via <PikaLogo /> ([data-workspace-toggle])
-	await desktop.page.click("[data-workspace-toggle]");
+	// Switch to embedded Pika Archive via Activity Rail without leaving the inset shell, then back to Workspaces
+	await desktop.page.click('[data-rail-domain="pika"]');
+	await desktop.page.waitForSelector("[data-pika-archive-sidebar]", { timeout: 10_000 });
+	await desktop.page.waitForSelector("[data-pika-archive-canvas]", { timeout: 10_000 });
+	await desktop.page.click('[data-rail-domain="workspaces"]');
+	await desktop.page.waitForSelector("[data-workspace-bar][data-borderless='true']", { timeout: 10_000 });
+
+	// Toggle Workspace -> Dashboard via Meta+Shift+D (or Control+Shift+D on Linux/Win)
+	const toggleShortcut = process.platform === "darwin" ? "Meta+Shift+D" : "Control+Shift+D";
+	await desktop.page.keyboard.press(toggleShortcut);
 	await desktop.page.waitForSelector("[data-sign-band]", { timeout: 10_000 });
 	expect(desktop.page.url()).not.toContain("/workspace");
 
-	// Toggle Dashboard -> Deck via Meta+Shift+D (or Control+Shift+D on Linux/Win)
-	const toggleShortcut = process.platform === "darwin" ? "Meta+Shift+D" : "Control+Shift+D";
+	// Toggle Dashboard -> Workspace via shortcut
 	await desktop.page.keyboard.press(toggleShortcut);
 	await desktop.page.waitForSelector("[data-workspace-bar]", { timeout: 10_000 });
 	expect(desktop.page.url()).toContain("/workspace");
@@ -391,9 +400,11 @@ test("4. Main-process pko_ custody, fetch/WS injection, /u/alice/ prefix, sign-o
 
 	await desktop2.page.waitForSelector("[data-desktop-pairing]", { timeout: 8_000 });
 
-	// Re-pair and test sign-out (DELETE /api/v1/auth/clients/self)
+	// Re-pair and test sign-out (DELETE /api/v1/auth/clients/self) via Activity Rail app menu
 	await pairDesktopWithServer(desktop2, srv.url, srv.password);
 	await desktop2.page.waitForSelector("[data-workspace-bar]", { timeout: 15_000 });
+	await desktop2.page.click("[data-app-menu-open]");
+	await desktop2.page.waitForSelector("[data-sign-out]", { timeout: 10_000 });
 	await desktop2.page.click("[data-sign-out]");
 	await desktop2.page.waitForSelector("[data-desktop-pairing]", { timeout: 10_000 });
 
@@ -456,9 +467,13 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 	await desktop.page.fill("[data-agent-composer]", "TRIGGER_CONFIRM req-desktop-1");
 	await desktop.page.click("[data-agent-send]");
 
-	// Blocking approval card appears + Needs you badge updates
+	// Blocking approval card appears + Activity Rail Health Dot turns yellow ("needs") and popover shows "needs you"
 	await desktop.page.waitForSelector('[data-agent-approvals] button:has-text("Approve")', { timeout: 15_000 });
-	await desktop.page.waitForSelector("[data-status-needs]", { timeout: 10_000 });
+	expect(await desktop.page.locator("[data-workspace-status]").count()).toBe(0);
+	await desktop.page.waitForSelector('[data-health-trigger][data-health-tone="needs"]', { timeout: 10_000 });
+	await desktop.page.click("[data-health-trigger]");
+	await desktop.page.waitForSelector("[data-health-popover] [data-status-needs]", { timeout: 10_000 });
+	await desktop.page.click("[data-health-trigger]");
 
 	// Click Approve -> mock-agent-host resolves confirm and transitions back to idle
 	await desktop.page.click('[data-agent-approvals] button:has-text("Approve")');
@@ -1459,7 +1474,9 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 	await desktop.page.waitForSelector("[data-agent-interrupted]", { timeout: 10_000 });
 	expect(await desktop.page.locator("[data-agent-interrupted]").innerText()).toContain("SIGKILL");
 
-	// Open BrowserTab -> starts in view_only, receives CDP frame, sends browser.ack, toggles Human Browser Lease.
+	// Open BrowserTab via v2 top-strip overflow menu -> starts in view_only, receives CDP frame, sends browser.ack, toggles Human Browser Lease.
+	await desktop.page.click("[data-workspace-bar] [data-agent-overflow-menu]");
+	await desktop.page.waitForSelector("[data-open-browser-tab]", { timeout: 10_000 });
 	await desktop.page.click("[data-open-browser-tab]");
 	await desktop.page.waitForSelector('[data-browser-tab="ag-mock-1"][data-control-mode="view_only"]', { timeout: 10_000 });
 	await desktop.page.waitForSelector('[data-browser-frame="1"]', { timeout: 10_000 });

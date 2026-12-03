@@ -1,281 +1,291 @@
 /**
- * Workspace's frame, in place of the site's masthead band: a 40 px app bar (the app menu with pika's other sections,
- * quick open in the middle, the layout toggles and the theme on the right) and a 24 px status bar (the socket, the
- * nodes, what the agents need, notifications, the server's build).
+ * Workspace v2 Inset-Sheet Top Strip (`docs/specs/DESIGN.workspace.v2.md` §2.3).
+ *
+ * Replaces the legacy 40 px `WorkspaceAppBar`, 36 px `WorkspaceHeader`, and 24 px `WorkspaceStatusBar`
+ * with ONE unified 40 px top strip inside `.ws-inset-sheet`. In `agent` Major Mode the strip is
+ * borderless (`border-b border-transparent`), letting the conversation breathe seamlessly from the
+ * top edge of the inset canvas.
  */
 
 import type { ReactNode } from "react";
-import { useNavigate } from "react-router";
-import { Icon, PikaLogo, type IconName } from "../../components/icons";
 import { cx } from "../../components/ui";
-import { useSignOut } from "../../components/Layout";
-import { useDesktop } from "../../lib/desktop";
-import { useHealth } from "../../lib/relay";
-import type { Theme } from "../../lib/theme";
-import { useWorkspaceMode } from "../../lib/workspaceMode";
 import { actionShortcut } from "../keys";
-import type { Renderer } from "../renderer";
-import { menuBelow, useMenu, type MenuEntry } from "./Menu";
+import { MAJOR_MODES, type MajorMode, type ShellDomain } from "../workspace/majorMode";
 import { tip } from "./Tooltips";
-import { WORKSPACE } from "./tokens";
 
-/** A 28 px icon button of the bars: the arrow cursor, a quiet hover, its name in a tooltip. */
+/** Compact 28 px ghost toolbar button: neutral tonal hover/active fill, crisp 6 px radius. */
 export const BAR_BUTTON =
-	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[4px] px-1.5 text-muted hover:bg-hover hover:text-ink disabled:opacity-45 disabled:hover:bg-transparent aria-pressed:text-ink";
+	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[6px] px-1.5 ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
 
-export type WorkspaceSubView = "workspace" | "active" | "chatrooms";
-
-export interface AppBarProps {
-	theme: Theme;
-	onTheme: () => void;
-	onHelp: () => void;
-	/** Current Workspace sub-view when switching between Workspace, Active sessions, and Chatrooms. */
-	view?: WorkspaceSubView;
-	onView?: (view: WorkspaceSubView) => void;
-	onlineSessions?: number;
-	/** Undefined until a node is ready: there is nothing to open yet. */
-	onQuickOpen?: () => void;
-	/** The layout toggles; absent while there is no workspace to lay out. */
-	rail?: { open: boolean; onToggle: () => void; badge?: ReactNode };
-	files?: { open: boolean; onToggle: () => void };
-}
-
-const SECTIONS: readonly { to: string; label: string; icon: IconName; relay?: boolean }[] = [
-	{ to: "/", label: "Sessions", icon: "sessions" },
-	{ to: "/statistics", label: "Statistics", icon: "statistics" },
-	{ to: "/extensions", label: "Extensions", icon: "tool" },
-	{ to: "/runs", label: "Herder runs", icon: "herder" },
-	{ to: "/active", label: "Active sessions", icon: "pulse", relay: true },
-	{ to: "/chatrooms", label: "Chatrooms", icon: "message", relay: true },
-	{ to: "/devices", label: "Devices", icon: "device" },
-	{ to: "/memory", label: "Memory", icon: "memory" },
-	{ to: "/search", label: "Search", icon: "search" },
-];
-
-export function WorkspaceAppBar({ theme, onTheme, onHelp, view = "workspace", onView, onlineSessions = 0, onQuickOpen, rail, files }: AppBarProps) {
-	const navigate = useNavigate();
-	const desktop = useDesktop();
-	const workspace = useWorkspaceMode();
-	const health = useHealth();
-	const signOut = useSignOut();
-	const { menu, open, close, openFor } = useMenu();
-	const relay = health.data?.features?.includes("relay") ?? false;
-	const quickKeys = actionShortcut("quickOpen");
-	const darwinDesktop = desktop.bridge?.platform === "darwin";
-
-	const appMenu = (button: HTMLElement) => {
-		const sections = SECTIONS.map((section) =>
-			section.to === "/" && desktop.bridge ? { ...section, to: "/sessions" } : section,
-		);
-		const items: MenuEntry[] = [
-			{ id: "switch-dashboard", label: "Dashboard", icon: "sessions", run: () => workspace.switchToDashboard() },
-			"separator",
-			...sections.filter((section) => !section.relay || relay).map((section) => ({ id: `go:${section.to}`, label: section.label, icon: section.icon, run: () => navigate(section.to) })),
-			"separator",
-			{ id: "go:/settings", label: "Settings", icon: "settings", run: () => navigate("/settings") },
-			{ id: "go:/docs", label: "Documentation", icon: "file", run: () => navigate("/docs") },
-			{ id: "help", label: "Keyboard shortcuts", icon: "keyboard", run: onHelp, ...(actionShortcut("help") ? { shortcut: actionShortcut("help")! } : {}) },
-			...(signOut ? (["separator", { id: "sign-out", label: "Sign out", icon: "signOut", run: () => void signOut() }] as MenuEntry[]) : []),
-		];
-		open({ ...menuBelow(button), items, label: "pika", attrs: { "data-app-menu": "" } });
-	};
-
-	const switchView = (next: WorkspaceSubView) => {
-		if (onView) onView(next);
-		else navigate(next === "workspace" ? "/workspace" : next === "active" ? "/workspace/active" : "/workspace/chatrooms");
-	};
-
+function StripSvg({ size = 15, children }: { size?: number; children: ReactNode }) {
 	return (
-		<header
-			className={cx(
-				"flex h-10 shrink-0 items-center gap-1 border-b border-line bg-sidebar pr-2",
-				darwinDesktop ? "pl-[76px]" : "pl-1.5",
-			)}
-			data-workspace-bar=""
-			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.5}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className="shrink-0"
+			aria-hidden="true"
 		>
-			<button
-				type="button"
-				className={cx(BAR_BUTTON, "px-1.5 text-ink")}
-				onClick={workspace.toggleWorkspace}
-				aria-label="Switch to Dashboard"
-				{...tip("Switch to Dashboard (⌘⇧D)")}
-				data-workspace-toggle=""
-			>
-				<PikaLogo size={17} />
-			</button>
-			<button
-				type="button"
-				className={cx(BAR_BUTTON, "gap-1.5 px-2 text-ink")}
-				aria-haspopup="menu"
-				aria-expanded={openFor === "pika"}
-				onClick={(event) => (openFor === "pika" ? close() : appMenu(event.currentTarget))}
-				{...tip("pika's other sections")}
-				data-app-menu-open=""
-			>
-				<span className="text-[13px] font-semibold">{WORKSPACE}</span>
-				<svg width="9" height="9" viewBox="0 0 10 10" className="text-subtle" aria-hidden="true">
-					<path d="M2.5 3.75 5 6.25l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-				</svg>
-			</button>
-			{(relay || view !== "workspace") && (
-				<nav className="ml-1 flex h-7 items-center gap-0.5 rounded-[4px] border border-line bg-page p-0.5 text-[12px]" aria-label="Workspace views" data-workspace-views="">
-					<button
-						type="button"
-						aria-pressed={view === "workspace"}
-						onClick={() => switchView("workspace")}
-						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "workspace" ? "bg-accent-soft font-medium text-ink" : "text-muted hover:text-ink")}
-						data-workspace-view="workspace"
-					>
-						<Icon name="terminal" size={12} />
-						<span className="max-lg:sr-only">Workspace</span>
-					</button>
-					<button
-						type="button"
-						aria-pressed={view === "active"}
-						onClick={() => switchView("active")}
-						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "active" ? "bg-accent-soft font-medium text-ink" : "text-muted hover:text-ink")}
-						data-workspace-view="active"
-					>
-						<Icon name="pulse" size={12} />
-						<span className="max-lg:sr-only">Active</span>
-						{onlineSessions > 0 && <span className="rounded-full bg-accent-soft px-1 text-[10.5px] font-semibold text-accent tabular-nums">{onlineSessions}</span>}
-					</button>
-					<button
-						type="button"
-						aria-pressed={view === "chatrooms"}
-						onClick={() => switchView("chatrooms")}
-						className={cx("flex h-full items-center gap-1 rounded-[3px] px-2", view === "chatrooms" ? "bg-accent-soft font-medium text-ink" : "text-muted hover:text-ink")}
-						data-workspace-view="chatrooms"
-					>
-						<Icon name="message" size={12} />
-						<span className="max-lg:sr-only">Chatrooms</span>
-					</button>
-				</nav>
-			)}
-			<div className="flex min-w-0 flex-1 justify-center px-3">
-				{view === "workspace" && (
-					<button
-						type="button"
-						className="flex h-7 w-full max-w-[440px] min-w-0 items-center gap-2 rounded-[5px] border border-line bg-page px-2.5 text-[12.5px] text-subtle hover:border-line-strong hover:text-muted disabled:opacity-60 disabled:hover:border-line"
-						disabled={!onQuickOpen}
-						onClick={onQuickOpen}
-						{...tip(onQuickOpen ? "Open a file by name" : "Open a file once a node is connected", "quickOpen")}
-						data-quick-open-bar=""
-					>
-						<Icon name="search" size={13} className="shrink-0" />
-						<span className="min-w-0 flex-1 truncate text-left">Go to file…</span>
-						{quickKeys && <kbd className="shrink-0 font-sans text-[11.5px] tracking-[0.04em] text-subtle">{quickKeys}</kbd>}
-					</button>
-				)}
-			</div>
-			{view === "workspace" && rail && (
-				<button type="button" className={BAR_BUTTON} aria-pressed={rail.open} aria-label={rail.open ? "Hide the agent list" : "Show the agent list"} onClick={rail.onToggle} {...tip(rail.open ? "Hide the agent list" : "Show the agent list", "sidebar.left")} data-toggle-rail="">
-					<PanelGlyph side="left" filled={rail.open} />
-					{!rail.open && rail.badge}
-				</button>
-			)}
-			{view === "workspace" && files && (
-				<button type="button" className={BAR_BUTTON} aria-pressed={files.open} aria-label={files.open ? "Hide the explorer" : "Show the explorer"} onClick={files.onToggle} {...tip(files.open ? "Hide the explorer" : "Show the explorer", "files.toggle")} data-toggle-files="">
-					<PanelGlyph side="right" filled={files.open} />
-				</button>
-			)}
-			<span className="mx-1 h-4 w-px shrink-0 bg-line" aria-hidden="true" />
-			<button type="button" className={cx(BAR_BUTTON, "text-[13px] font-medium")} aria-label="Keyboard shortcuts" onClick={onHelp} {...tip("Keyboard shortcuts", "help")} data-keys-open="">
-				?
-			</button>
-			<button
-				type="button"
-				className={BAR_BUTTON}
-				aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-				onClick={onTheme}
-				{...tip(theme === "dark" ? "Light theme" : "Dark theme")}
-				data-theme-toggle=""
-			>
-				<Icon name={theme === "dark" ? "sun" : "moon"} size={14} />
-			</button>
-			{desktop.bridge && signOut && (
-				<button
-					type="button"
-					className={BAR_BUTTON}
-					aria-label="Sign out"
-					onClick={() => void signOut()}
-					{...tip("Sign out")}
-					data-sign-out=""
-				>
-					<Icon name="signOut" size={14} />
-				</button>
-			)}
-			{menu}
-		</header>
-	);
-}
-
-/** A window with its left or right panel, filled while the panel shows (the desktop's sidebar toggle). */
-function PanelGlyph({ side, filled }: { side: "left" | "right"; filled: boolean }) {
-	const x = side === "left" ? 2.5 : 9.5;
-	return (
-		<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
-			<rect x="2" y="2.5" width="12" height="11" rx="1.5" />
-			<path d={side === "left" ? "M6.5 2.5v11" : "M9.5 2.5v11"} />
-			{filled && <rect x={x} y="3" width="4" height="10" fill="currentColor" stroke="none" opacity="0.45" />}
+			{children}
 		</svg>
 	);
 }
 
-export interface StatusBarProps {
-	socket: "loading" | "open" | "closed" | "insecure" | "failed" | string;
-	online: number;
-	nodes: number;
-	needs: number;
-	failed?: number;
-	working: number;
-	/** Shown while the browser has not been asked for notifications. */
-	onNotify?: () => void;
-	/** Why a terminal on screen draws with xterm's DOM renderer, when one does (`SlotRegistry.fallback`). */
-	renderer?: Renderer;
+/** Crisp 1.5 px stroke sidebar toggle glyph (`[◧]`), shared by the reveal button and sidebar collapse trigger. */
+export function SidebarGlyph({ open }: { open: boolean }) {
+	return (
+		<StripSvg size={15}>
+			<rect x="3" y="4" width="18" height="16" rx="2.5" />
+			<path d="M9 4v16" />
+			{open && <rect x="4" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" opacity="0.22" />}
+		</StripSvg>
+	);
 }
 
-/** What the status bar says when a terminal on screen draws without WebGL, and why, for its tooltip. */
-const DOM_RENDERER: Partial<Record<Renderer, string>> = {
-	"no-webgl": "WebGL is unavailable here, so terminals draw with the DOM renderer, which is slower for heavy output.",
-	"webgl-failed": "WebGL failed to start, so this terminal draws with the DOM renderer, which is slower for heavy output.",
-	"context-lost": "The WebGL context was lost, so this terminal draws with the DOM renderer until it shows again.",
-};
-
-/** The status bar: the socket and nodes on the left, what the agents need, then notifications, the renderer and the build. */
-export function WorkspaceStatusBar({ socket, online, nodes, needs, failed = 0, working, onNotify, renderer }: StatusBarProps) {
-	const health = useHealth();
-	const version = health.data?.version;
-	const connected = socket === "open";
+function SearchGlyph() {
 	return (
-		<footer className="flex h-6 shrink-0 items-center gap-4 border-t border-line bg-sidebar px-3 text-[11.5px] text-muted tabular-nums" data-workspace-status="">
-			<span className="flex items-center gap-1.5" role="status" data-socket-status={socket}>
-				<span className={cx("size-[7px] rounded-full", connected ? "bg-muted" : "border-[1.5px] border-dashed border-subtle")} aria-hidden="true" />
-				{connected ? "Connected" : socket === "closed" ? "Reconnecting…" : "Connecting…"}
-			</span>
-			{connected && nodes > 0 && <span data-status-nodes="">{online === nodes ? `${nodes} ${nodes === 1 ? "node" : "nodes"} online` : `${online} of ${nodes} nodes online`}</span>}
-			{needs > 0 && <span className="font-medium text-yellow" data-status-needs="">{needs === 1 ? "1 needs you" : `${needs} need you`}</span>}
-			{failed > 0 && <span className="font-medium text-red" data-status-failed="">{failed} failed</span>}
-			{working > 0 && <span data-status-working="">{working} working</span>}
-			<span className="ml-auto flex items-center gap-4">
-				{renderer && DOM_RENDERER[renderer] && (
-					<span {...tip(DOM_RENDERER[renderer])} data-renderer={renderer}>
-						DOM renderer
-						<span className="sr-only">: {DOM_RENDERER[renderer]}</span>
-					</span>
-				)}
-				{onNotify && (
-					<button type="button" className="h-5 rounded-[3px] px-1 hover:bg-hover hover:text-ink" onClick={onNotify} {...tip("Notify me when an agent waits or finishes")} data-notify-enable="">
-						Turn on notifications
+		<StripSvg size={14}>
+			<circle cx="11" cy="11" r="7" />
+			<path d="m20 20-3.8-3.8" />
+		</StripSvg>
+	);
+}
+
+function HighlightsGlyph() {
+	return (
+		<StripSvg size={14}>
+			<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+			<path d="M14.5 4.5v15" />
+			<path d="M7.5 9.5h3.5M7.5 13h2.5" />
+		</StripSvg>
+	);
+}
+
+function BranchGlyph() {
+	return (
+		<StripSvg size={13}>
+			<circle cx="6" cy="6" r="2.2" />
+			<circle cx="18" cy="8" r="2.2" />
+			<circle cx="6" cy="18" r="2.2" />
+			<path d="M6 8.2v7.6M18 10.2a6 6 0 0 1-6 6H8.2" />
+		</StripSvg>
+	);
+}
+
+function ChevronDownGlyph() {
+	return (
+		<svg
+			width="11"
+			height="11"
+			viewBox="0 0 12 12"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.5"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className="shrink-0 opacity-65"
+			aria-hidden="true"
+		>
+			<path d="m3 4.5 3 3 3-3" />
+		</svg>
+	);
+}
+
+export interface WorkspacePlaceControl {
+	label: string;
+	detail?: string;
+	title?: string;
+	disabled?: boolean;
+	open?: boolean;
+	onOpen?: (button: HTMLElement) => void;
+}
+
+export interface WorkspaceTopStripProps {
+	/** Active far-left Activity Rail domain. */
+	domain: ShellDomain;
+	/** Active Major Mode when `domain === "workspaces"`. */
+	majorMode: MajorMode;
+	onSelectMajorMode?: (mode: MajorMode) => void;
+	/** Whether the left sidebar is open. When false, shows the `[◧]` reveal trigger. */
+	sidebarOpen: boolean;
+	onToggleSidebar?: () => void;
+	/** Subtle attention dot shown on the reveal button when the left sidebar is closed. */
+	sidebarBadge?: ReactNode;
+	/** Enables macOS `hiddenInset` drag region (and left traffic-light clearance when sidebar is hidden). */
+	darwinDesktop?: boolean;
+	/** Quiet title on the left (active thread name, file name, or domain heading). */
+	title?: string;
+	/** Optional subtle status indicator placed next to the title. */
+	statusBadge?: ReactNode;
+	/** Optional borderless worktree/node selector button (`data-workspace-place=""`). */
+	place?: WorkspacePlaceControl;
+	/** Compact 28 px Quick Open search trigger (`data-quick-open-bar=""`). */
+	onQuickOpen?: () => void;
+	/** Optional Floating Highlights card toggle shown in `agent` Major Mode (`data-toggle-highlights=""`). */
+	highlights?: {
+		open: boolean;
+		onToggle: () => void;
+	};
+	/** Single `⋯` overflow menu slot on the far right. */
+	overflowMenu?: ReactNode;
+	/** Optional quiet secondary metadata on the left after the place trigger. */
+	meta?: ReactNode;
+}
+
+export function WorkspaceTopStrip({
+	domain,
+	majorMode,
+	onSelectMajorMode,
+	sidebarOpen,
+	onToggleSidebar,
+	sidebarBadge,
+	darwinDesktop = false,
+	title,
+	statusBadge,
+	place,
+	onQuickOpen,
+	highlights,
+	overflowMenu,
+	meta,
+}: WorkspaceTopStripProps) {
+	const borderless = domain === "workspaces" && majorMode === "agent";
+	const quickKeys = actionShortcut("quickOpen");
+	const highlightsKeys = actionShortcut("highlights.toggle");
+
+	return (
+		<header
+			className={cx(
+				"flex h-10 shrink-0 items-center gap-1.5 bg-[var(--ws-inset,var(--color-page))] pr-2.5",
+				borderless ? "border-b border-transparent" : "border-b border-line",
+				darwinDesktop && !sidebarOpen ? "pl-[34px]" : "pl-2.5",
+			)}
+			data-workspace-bar=""
+			data-borderless={borderless ? "true" : "false"}
+			data-domain={domain}
+			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+		>
+			<div className="flex min-w-0 flex-1 items-center gap-1.5">
+				{!sidebarOpen && onToggleSidebar && (
+					<button
+						type="button"
+						className={BAR_BUTTON}
+						aria-pressed={false}
+						aria-label="Show sidebar"
+						onClick={onToggleSidebar}
+						{...tip("Show sidebar", "sidebar.left")}
+						data-toggle-rail=""
+					>
+						<SidebarGlyph open={false} />
+						{sidebarBadge}
 					</button>
 				)}
-				{version && (
-					<span className="text-subtle" data-selectable="" {...tip(health.data?.revision ? `Built from commit ${health.data.revision}` : `pika ${version}`)} data-server-version="">
-						pika {version}
-					</span>
+
+				{(statusBadge || title) && (
+					<div className="flex min-w-0 items-center gap-2">
+						{statusBadge}
+						{title && (
+							<span className="min-w-0 truncate text-[13px] font-medium text-ink" data-workspace-title="">
+								{title}
+							</span>
+						)}
+					</div>
 				)}
-			</span>
-		</footer>
+
+				{place && (
+					<button
+						type="button"
+						disabled={place.disabled || !place.onOpen}
+						aria-haspopup={place.onOpen ? "menu" : undefined}
+						aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
+						onClick={(event) => place.onOpen?.(event.currentTarget)}
+						className={cx(
+							"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-60",
+							place.open && "bg-[var(--ws-active,var(--color-hover))] text-ink",
+						)}
+						{...tip(place.title ?? place.label)}
+						data-workspace-place=""
+					>
+						<BranchGlyph />
+						<span className="min-w-0 truncate">{place.label}</span>
+						{place.detail && <span className="shrink-0 text-[11.5px] text-subtle max-md:hidden">{place.detail}</span>}
+						{place.onOpen && <ChevronDownGlyph />}
+					</button>
+				)}
+
+				{meta}
+			</div>
+
+			<div className="flex shrink-0 items-center gap-1">
+				{domain === "workspaces" && onSelectMajorMode && (
+					<nav className="flex items-center gap-0.5" aria-label="Major modes" data-major-mode-bar="">
+						{MAJOR_MODES.map((item) => {
+							const active = majorMode === item.id;
+							const shortcut = actionShortcut(`mode.${item.id}` as const);
+							return (
+								<button
+									key={item.id}
+									type="button"
+									aria-pressed={active}
+									data-major-mode={item.id}
+									data-active={active ? "true" : undefined}
+									onClick={() => onSelectMajorMode(item.id)}
+									{...tip(shortcut ? `${item.label} mode (${shortcut})` : `${item.label} mode`)}
+									className={cx(
+										"inline-flex h-7 items-center rounded-[6px] px-2 text-[12px] ws-ghost",
+										active && "font-medium text-ink",
+									)}
+								>
+									{item.shortLabel}
+								</button>
+							);
+						})}
+					</nav>
+				)}
+
+				{domain === "workspaces" && (
+					<button
+						type="button"
+						className={BAR_BUTTON}
+						disabled={!onQuickOpen}
+						aria-label="Go to file"
+						onClick={onQuickOpen}
+						{...tip(
+							onQuickOpen
+								? quickKeys
+									? `Go to file… (${quickKeys})`
+									: "Go to file…"
+								: "Open a file once a node is connected",
+						)}
+						data-quick-open-bar=""
+					>
+						<SearchGlyph />
+					</button>
+				)}
+
+				{domain === "workspaces" && majorMode === "agent" && highlights && (
+					<button
+						type="button"
+						className={BAR_BUTTON}
+						aria-pressed={highlights.open}
+						aria-label={highlights.open ? "Hide session highlights" : "Show session highlights"}
+						data-active={highlights.open ? "true" : undefined}
+						data-toggle-highlights=""
+						onClick={highlights.onToggle}
+						{...tip(
+							highlightsKeys ? `Session highlights (${highlightsKeys})` : "Session highlights",
+						)}
+					>
+						<HighlightsGlyph />
+					</button>
+				)}
+
+				{overflowMenu}
+			</div>
+		</header>
 	);
 }

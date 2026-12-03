@@ -11,7 +11,6 @@ import {
 } from "react";
 import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
-import { Button } from "../../components/ui-shadcn/button";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -219,7 +218,7 @@ export function ChangesReviewBar({
 
 	return (
 		<div
-			className="mx-2 flex items-center justify-between gap-2 rounded-t-[6px] border border-b-0 border-line bg-sidebar px-3 py-1.5 text-[12px]"
+			className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[8px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 text-[12px]"
 			data-composer-diff-bar=""
 		>
 			<div className="flex min-w-0 items-center gap-2">
@@ -235,17 +234,15 @@ export function ChangesReviewBar({
 				)}
 			</div>
 			{onReviewChanges && (
-				<Button
+				<button
 					type="button"
-					variant="outline"
-					size="sm"
 					disabled={disabled}
 					onClick={onReviewChanges}
-					className="h-[22px] px-2 text-[11.5px]"
+					className="inline-flex h-[22px] items-center rounded-[5px] px-2 text-[11.5px] font-medium ws-ghost disabled:opacity-45"
 					data-composer-review-changes=""
 				>
 					Review
-				</Button>
+				</button>
 			)}
 		</div>
 	);
@@ -648,7 +645,7 @@ export function ComposerDock({
 			: "Ask anything, @ to mention files, / for commands…");
 
 	return (
-		<div className={cx("mx-auto w-full max-w-[780px]", className)} onKeyDown={handleDockKeyDown} data-composer-dock="">
+		<div className={cx("mx-auto w-full max-w-[680px]", className)} onKeyDown={handleDockKeyDown} data-composer-dock="">
 			{error && (
 				<p role="alert" className="mb-1.5 px-1 text-[12px] text-red" data-composer-error="">
 					{error}
@@ -665,8 +662,8 @@ export function ComposerDock({
 				onDragLeave={handleDragLeave}
 				onDrop={handleDrop}
 				className={cx(
-					"rounded-[8px] border bg-page transition-colors duration-100 focus-within:border-accent",
-					dragActive ? "border-accent bg-accent-soft/25" : "border-line-strong",
+					"rounded-[14px] bg-[var(--ws-inset,var(--color-page))] shadow-[var(--ws-composer-shadow,0_0_0_1px_var(--color-line-strong))] transition-shadow duration-150",
+					dragActive && "ring-2 ring-accent/50",
 				)}
 				data-composer-frame=""
 			>
@@ -922,7 +919,7 @@ export function ComposerDock({
 								data-tip="Stop"
 								data-tip-keys="Esc"
 								data-composer-stop=""
-								className="inline-flex size-7 items-center justify-center rounded-[5px] border border-line-strong bg-ink text-page transition-opacity duration-100 outline-none hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
+								className="inline-flex size-7 items-center justify-center rounded-full bg-ink text-page transition-opacity duration-100 outline-none hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-35"
 							>
 								<StopSquareGlyph />
 							</button>
@@ -937,8 +934,8 @@ export function ComposerDock({
 								data-composer-send=""
 								data-agent-send=""
 								className={cx(
-									"inline-flex h-7 items-center justify-center gap-1 rounded-[5px] bg-accent text-on-accent transition-colors duration-100 outline-none not-disabled:hover:bg-[color-mix(in_srgb,var(--color-accent)_88%,var(--color-ink))] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-40",
-									running && hasDraft ? "px-2 text-[12px] font-medium" : "w-7",
+									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-ink text-page transition-opacity duration-100 outline-none not-disabled:hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-30",
+									running && hasDraft ? "px-2.5 text-[12px] font-medium" : "w-7",
 								)}
 							>
 								{running && hasDraft && <span>{delivery === "steer" ? "Steer" : "Queue"}</span>}
