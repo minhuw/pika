@@ -8,14 +8,19 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import {
+	hasActiveStandingGrants,
+	hasAnySessionMode,
+	RUNTIME_REGISTRY_KEYS,
+} from "../runtime-registry.ts";
 import { CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, repositoryRoot, type LintFinding } from "./lint.ts";
 import { CHOICES, DEFAULT_CONTEXT, diffPatch, hasStructuredUiBridge, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-/** selfdrive publishes its grants here while the user is away; read it, never import selfdrive. */
-export const STANDING_APPROVAL_KEY = Symbol.for("pi-extensions.standing-approval");
-/** selfdrive publishes its active session mode here while the user is away; read it, never import selfdrive. */
-export const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
+/** selfdrive publishes its grants here while the user is away; read it via runtime-registry. */
+export const STANDING_APPROVAL_KEY = RUNTIME_REGISTRY_KEYS.standingApproval;
+/** selfdrive publishes its active session mode here while the user is away; read it via runtime-registry. */
+export const SESSION_MODES_KEY = RUNTIME_REGISTRY_KEYS.sessionModes;
 
 export { CHOICES };
 /** The diff lines (hunk headers and body) the dialog shows at most. */
@@ -47,15 +52,7 @@ export function isChildSession(ctx: Pick<ExtensionContext, "mode" | "sessionMana
 
 /** Whether the user is away: some session of this process holds a selfdrive standing approval or active selfdrive mode. */
 export function userAway(): boolean {
-	const shared = globalThis as Record<symbol, unknown>;
-	const registry = shared[STANDING_APPROVAL_KEY] as { grants?: unknown } | undefined;
-	if (registry?.grants instanceof Map && registry.grants.size > 0) return true;
-	const modesRegistry = shared[SESSION_MODES_KEY] as { modes?: unknown } | undefined;
-	if (!(modesRegistry?.modes instanceof Map)) return false;
-	for (const modes of modesRegistry.modes.values()) {
-		if (modes instanceof Set && modes.has("selfdrive")) return true;
-	}
-	return false;
+	return hasActiveStandingGrants() || hasAnySessionMode("selfdrive");
 }
 
 // ---- Paths (as selfdrive's guard resolves them; extensions do not import each other) ----

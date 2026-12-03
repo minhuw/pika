@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { forEachChild, parse, type Assignment, type Command, type SyntaxNode } from "unbash";
+import { hasAnySessionMode } from "../runtime-registry.ts";
 import { grants, type StandingApproval } from "./grants.ts";
 
 /** Runtime seams for tests. */
@@ -26,17 +27,8 @@ export const reasons = {
 	nesting: `${BLOCKED} shell command exceeds maximum inspection nesting depth under selfdrive standing approval.`,
 };
 
-const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
-
 /** Whether any session in this process has `"selfdrive"` active in the shared session-modes registry. */
-function hasSelfdriveMode(): boolean {
-	const registry = (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY] as { modes?: unknown } | undefined;
-	if (!(registry?.modes instanceof Map)) return false;
-	for (const modes of registry.modes.values()) {
-		if (modes instanceof Set && modes.has("selfdrive")) return true;
-	}
-	return false;
-}
+const hasSelfdriveMode = (): boolean => hasAnySessionMode("selfdrive");
 
 /** Registers the `tool_call` guard that holds while any standing grant or active selfdrive session exists in this process. */
 export function registerGuard(pi: ExtensionAPI): void {

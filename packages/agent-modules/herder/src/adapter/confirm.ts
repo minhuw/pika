@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getStructuredUiRequest, RUNTIME_REGISTRY_KEYS } from "../../../runtime-registry.ts";
 
-export const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
+export const STRUCTURED_UI_KEY = RUNTIME_REGISTRY_KEYS.structuredUi;
 
 /** A deliberate yes or no, or undefined when the dialog closed without an answer (dismissed or aborted). */
 export type Answer = boolean | undefined;
@@ -15,27 +16,6 @@ export interface HerderReviewPayload {
 	summary?: string;
 	goalMarkdown?: string;
 	footerNote?: string;
-}
-
-type StructuredUiRequestFn = (
-	kind: string,
-	payload: unknown,
-	options?: { signal?: AbortSignal },
-) => Promise<unknown>;
-
-type StructuredUiBridge =
-	| StructuredUiRequestFn
-	| {
-			request: StructuredUiRequestFn;
-	  };
-
-function getStructuredUiRequest(): StructuredUiRequestFn | undefined {
-	const raw = (globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] as StructuredUiBridge | undefined;
-	if (typeof raw === "function") return raw;
-	if (raw && typeof raw === "object" && typeof raw.request === "function") {
-		return raw.request.bind(raw);
-	}
-	return undefined;
 }
 
 function normalizeBooleanAnswer(raw: unknown): Answer {

@@ -8,43 +8,21 @@
  */
 
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import {
+  getOrCreateExternalAgentsRegistry,
+  RUNTIME_REGISTRY_KEYS,
+  type ExternalAgent,
+  type ExternalAgentRegistry,
+} from "../../runtime-registry.ts";
 import type { AgentRecord } from "./types.js";
 import type { AgentActivity } from "./ui/agent-widget.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 
-export const EXTERNAL_AGENTS = Symbol.for("pi-extensions.external-agents");
-
-export interface ExternalAgent {
-  /** Unique across sources, e.g. `herder:<runId>:<stepKey>:<attempt>@<attemptStartMs>`. */
-  id: string;
-  source: string;
-  /** The Pi session that started it; other sessions do not show it. */
-  ownerSessionId?: string;
-  /** Heading the agent is listed under, e.g. `Herder <runId> · launch 2`. */
-  group?: string;
-  name: string;
-  role: string;
-  /** The first line of the agent's prompt. */
-  description?: string;
-  model?: string;
-  thinking?: string;
-  status: "running" | "completed" | "failed" | "stopped";
-  startedAt: number;
-  completedAt?: number;
-  /** The live session while the agent runs; removed once it is disposed. */
-  session?: AgentSession;
-  /** A persisted transcript, when the source keeps one. */
-  sessionFile?: string;
-}
-
-export interface ExternalAgentRegistry {
-  readonly agents: Map<string, ExternalAgent>;
-  readonly listeners: Set<(id: string) => void>;
-}
+export const EXTERNAL_AGENTS = RUNTIME_REGISTRY_KEYS.externalAgents;
+export type { ExternalAgent, ExternalAgentRegistry };
 
 export function externalAgents(): ExternalAgentRegistry {
-  const shared = globalThis as { [EXTERNAL_AGENTS]?: ExternalAgentRegistry };
-  return shared[EXTERNAL_AGENTS] ??= { agents: new Map(), listeners: new Set() };
+  return getOrCreateExternalAgentsRegistry();
 }
 
 /** An external agent with the live stats Subagents keeps for its own agents. */

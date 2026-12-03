@@ -8,24 +8,18 @@
  */
 
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import {
+  getChildSessionHooks as readChildSessionHooks,
+  RUNTIME_REGISTRY_KEYS,
+  type ChildSessionHook,
+} from "../../runtime-registry.ts";
 
-export const CHILD_SESSION_HOOKS_KEY = Symbol.for("pi-extensions.child-session-hooks");
-
-export interface ChildSessionHook {
-  name: string;
-  extensionFactory: ExtensionFactory;
-}
+export const CHILD_SESSION_HOOKS_KEY = RUNTIME_REGISTRY_KEYS.childSessionHooks;
+export type { ChildSessionHook };
 
 /** Registered hooks, in insertion order. Malformed members are skipped. */
 export function getChildSessionHooks(): ChildSessionHook[] {
-  const hooks = (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS_KEY];
-  if (!(hooks instanceof Set)) return [];
-  return [...hooks].filter(
-    (hook): hook is ChildSessionHook =>
-      typeof hook === "object" && hook !== null
-      && typeof (hook as ChildSessionHook).name === "string"
-      && typeof (hook as ChildSessionHook).extensionFactory === "function",
-  );
+  return readChildSessionHooks();
 }
 
 /** Hooks as named loader factories, appended last to a child's `extensionFactories`. */

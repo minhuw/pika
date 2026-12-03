@@ -1,40 +1,21 @@
-// Herder's copy of the standing-approval contract: selfdrive publishes grants while self-driving mode is on, Herder
-// reads them. Extensions do not import each other; the other side declares the same types.
+// Herder's side of the standing-approval contract: selfdrive publishes grants while self-driving mode is on, Herder
+// reads them via the shared runtime-registry contract.
 import { realpathSync } from "node:fs";
+import {
+	getOrCreateStandingApprovalRegistry,
+	RUNTIME_REGISTRY_KEYS,
+	type StandingApproval,
+	type StandingApprovalRegistry,
+} from "../../../runtime-registry.ts";
 
-export const STANDING_APPROVAL_KEY = Symbol.for("pi-extensions.standing-approval");
-
-export interface StandingApproval {
-	/** The granting session's id; also the map key. */
-	id: string;
-	/** realpath of the repository's git common dir the grant covers. */
-	commonDir: string;
-	/** realpath of the main worktree's top level (the user's checkout). */
-	toplevel: string;
-	/** One paragraph: what the user confirmed. Journaled with each approval it gives. */
-	text: string;
-	/** ISO time the user granted it. */
-	since: string;
-	/** Returns the block reason if `command` run in `cwd` violates selfdrive's command guard, or undefined when allowed. */
-	checkCommand?: (command: string, cwd: string) => string | undefined;
-}
-interface StandingApprovalRegistry { grants: Map<string, StandingApproval> }
+export const STANDING_APPROVAL_KEY = RUNTIME_REGISTRY_KEYS.standingApproval;
+export type { StandingApproval };
 
 /** The process-global registry; whoever reads it first creates it. */
-export function standingRegistry(): StandingApprovalRegistry {
-	const global = globalThis as Record<symbol, unknown>;
-	const existing = global[STANDING_APPROVAL_KEY] as StandingApprovalRegistry | undefined;
-	if (existing) return existing;
-	const registry: StandingApprovalRegistry = { grants: new Map() };
-	global[STANDING_APPROVAL_KEY] = registry;
-	return registry;
-}
+export const standingRegistry = (): StandingApprovalRegistry => getOrCreateStandingApprovalRegistry();
 
-/** Whether any grant exists, so callers can skip git when none does. */
-export function hasStandingGrants(): boolean {
-	const { grants } = standingRegistry();
-	return grants instanceof Map && grants.size > 0;
-}
+/** Whether any grant exists, so callers can skip git when none does (creates the registry on first read). */
+export const hasStandingGrants = (): boolean => standingRegistry().grants.size > 0;
 
 const real = (path: string) => {
 	try { return realpathSync(path); } catch { return path; }

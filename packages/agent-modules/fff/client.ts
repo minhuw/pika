@@ -2,6 +2,11 @@ import { type ChildProcess, fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	getFffBackendSlot,
+	RUNTIME_REGISTRY_KEYS,
+	setFffBackendSlot,
+} from "../runtime-registry.ts";
 import type {
 	GrepOptions,
 	GrepResult,
@@ -599,7 +604,7 @@ export function createIpcFffBackend(transport: FffIpcTransport): FffBackend {
 	};
 }
 
-export const SHARED_BACKEND_KEY = Symbol.for("pi-extensions.fff.backend");
+export const SHARED_BACKEND_KEY = RUNTIME_REGISTRY_KEYS.fffBackend;
 
 function isFffBackend(value: unknown): value is FffBackend {
 	return (
@@ -620,26 +625,24 @@ function isFffIpcTransport(value: unknown): value is FffIpcTransport {
 }
 
 export function setSharedFffBackend(backend: FffBackend | FffIpcTransport | undefined): void {
-	const store = globalThis as unknown as Record<symbol, unknown>;
 	if (backend === undefined) {
-		delete store[SHARED_BACKEND_KEY];
+		setFffBackendSlot(undefined);
 	} else {
-		store[SHARED_BACKEND_KEY] = isFffBackend(backend) ? backend : createIpcFffBackend(backend);
+		setFffBackendSlot(isFffBackend(backend) ? backend : createIpcFffBackend(backend));
 	}
 }
 
 export function getSharedFffBackend(): FffBackend {
-	const store = globalThis as unknown as Record<symbol, unknown>;
-	const existing = store[SHARED_BACKEND_KEY];
+	const existing = getFffBackendSlot();
 	if (isFffBackend(existing)) {
 		return existing;
 	}
 	if (isFffIpcTransport(existing)) {
 		const adapted = createIpcFffBackend(existing);
-		store[SHARED_BACKEND_KEY] = adapted;
+		setFffBackendSlot(adapted);
 		return adapted;
 	}
 	const created = new SidecarFffBackend();
-	store[SHARED_BACKEND_KEY] = created;
+	setFffBackendSlot(created);
 	return created;
 }

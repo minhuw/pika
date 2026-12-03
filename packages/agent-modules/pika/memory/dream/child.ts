@@ -3,13 +3,14 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-	createAgentSession, DefaultResourceLoader, type ExtensionFactory, type InlineExtension, SessionManager, SettingsManager,
+	createAgentSession, DefaultResourceLoader, type InlineExtension, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { getChildSessionHooks, RUNTIME_REGISTRY_KEYS } from "../../../runtime-registry.ts";
 import { ensureIgnoredDir } from "../../project.ts";
 import { DREAM_PROMPT } from "./prompt.ts";
 import { type DreamChild, dreamLimits, type SpawnOptions } from "./run.ts";
 
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
 const DREAM_AGENT_TYPE = "memory-dream";
 /** The built-in tools a dream gets: reading the code, never changing it. */
@@ -329,13 +330,9 @@ const pikaDirGuard = (cwd: string): InlineExtension => ({
 	},
 });
 
-/** The hooks registered in `globalThis[Symbol.for("pi-extensions.child-session-hooks")]`; the Set may not exist. */
+/** The hooks registered in the shared child-session-hooks registry. */
 function childSessionHooks(): InlineExtension[] {
-	const hooks = (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS];
-	if (!(hooks instanceof Set)) return [];
-	return [...hooks as Set<{ name?: unknown; extensionFactory?: unknown }>]
-		.filter((hook): hook is { name: string; extensionFactory: ExtensionFactory } => typeof hook?.name === "string" && typeof hook.extensionFactory === "function")
-		.map((hook) => ({ name: hook.name, factory: hook.extensionFactory }));
+	return getChildSessionHooks().map((hook) => ({ name: hook.name, factory: hook.extensionFactory }));
 }
 
 async function settle(promise: Promise<unknown>, ms: number): Promise<void> {

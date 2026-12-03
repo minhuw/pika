@@ -1,17 +1,14 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
+import {
+	getHostConfig,
+	RUNTIME_REGISTRY_KEYS,
+	type RuntimeHostConfig,
+} from "../runtime-registry.ts";
 
-export const HOST_CONFIG_KEY = Symbol.for("pi-pika.host-config");
-
-export interface PikaHostConfig {
-	url?: string;
-	token?: string;
-	exclude?: string[];
-	disabled?: boolean;
-	spoolDir?: string;
-	nodeHome?: string;
-}
+export const HOST_CONFIG_KEY = RUNTIME_REGISTRY_KEYS.hostConfig;
+export type PikaHostConfig = RuntimeHostConfig;
 
 export interface PikaConfig {
 	url: string;
@@ -29,21 +26,9 @@ export type ConfigResult =
 		/** The file cannot be read or parsed; `reason` never embeds parser messages or file contents. */ unreadable?: true;
 	};
 
-function readHostConfig(): PikaHostConfig | undefined {
-	const raw = (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-	return raw as PikaHostConfig;
-}
-
-/**
- * Reads Pika server credentials.
- * In hosted RFC-004 `agent-host` workers, `{ url, token }` comes strictly from
- * `Symbol.for("pi-pika.host-config")` (avoiding ambient `PIKA_TOKEN` env inheritance and legacy `pika.json` pairing).
- * When `host-config` is absent, reads `<agentDir>/pika.json` with `PIKA_URL`/`PIKA_TOKEN` overrides.
- */
 export function loadConfig(agentDir: string, env: NodeJS.ProcessEnv = process.env): ConfigResult {
 	const file = join(agentDir, "pika.json");
-	const hostConfig = readHostConfig();
+	const hostConfig = getHostConfig();
 	if (hostConfig !== undefined) {
 		const url = typeof hostConfig.url === "string" ? hostConfig.url.trim() : "";
 		const token = typeof hostConfig.token === "string" ? hostConfig.token.trim() : "";

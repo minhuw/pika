@@ -1,8 +1,15 @@
 import { structuredPatch, type StructuredPatch, type StructuredPatchHunk } from "diff";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	getStructuredUiRequest,
+	RUNTIME_REGISTRY_KEYS,
+	type StructuredUiBridge,
+	type StructuredUiRequestFn,
+} from "../runtime-registry.ts";
 import type { LintFinding } from "./lint.ts";
 
-export const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
+export const STRUCTURED_UI_KEY = RUNTIME_REGISTRY_KEYS.structuredUi;
+export type { StructuredUiBridge, StructuredUiRequestFn };
 
 export const CHOICES = { apply: "Apply", reject: "Reject", note: "Reject with a note" } as const;
 export type ReviewChoice = (typeof CHOICES)[keyof typeof CHOICES];
@@ -39,18 +46,6 @@ export interface ReviewDecision {
 	choice: ReviewChoice;
 	note?: string;
 }
-
-export type StructuredUiRequestFn = (
-	kind: string,
-	payload: unknown,
-	options?: { signal?: AbortSignal },
-) => Promise<unknown>;
-
-export type StructuredUiBridge =
-	| StructuredUiRequestFn
-	| {
-			request: StructuredUiRequestFn;
-	  };
 
 export const DEFAULT_CONTEXT = 3;
 /** The new findings the dialog lists at most. */
@@ -97,15 +92,6 @@ export function diffStats(before: string, after: string, context = DEFAULT_CONTE
 		}
 	}
 	return { added, removed, hunks: patch.hunks.length };
-}
-
-function getStructuredUiRequest(): StructuredUiRequestFn | undefined {
-	const raw = (globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] as StructuredUiBridge | undefined;
-	if (typeof raw === "function") return raw;
-	if (raw && typeof raw === "object" && typeof raw.request === "function") {
-		return raw.request.bind(raw);
-	}
-	return undefined;
 }
 
 export function hasStructuredUiBridge(): boolean {

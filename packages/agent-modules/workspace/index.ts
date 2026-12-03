@@ -37,15 +37,19 @@ import {
 	type WorkspaceTouchResult,
 } from "./registry.ts";
 
+import {
+	getOrCreateProcessSingleton,
+	RUNTIME_REGISTRY_KEYS,
+	syncNamedChildSessionHook,
+	type ChildSessionHook,
+} from "../runtime-registry.ts";
+
 export const WORKSPACE_SHARED_KEY = Symbol.for("pi-extensions.workspace");
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
 export const TELEMETRY_TYPE = "pi-extensions.workspace";
 
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export type { ChildSessionHook };
 
 export interface WorkspaceSharedState {
 	activeSessionIds: Set<string>;
@@ -60,51 +64,22 @@ export interface WorkspaceSharedState {
 const boundApis = new WeakSet<ExtensionAPI>();
 
 function getSharedState(): WorkspaceSharedState {
-	const g = globalThis as Record<symbol, unknown>;
-	let state = g[WORKSPACE_SHARED_KEY] as WorkspaceSharedState | undefined;
-	if (!state) {
-		state = {
-			activeSessionIds: new Set<string>(),
-			sessionAllowedPaths: new Map<string, Set<string>>(),
-			openInstances: new Set<object>(),
-			sessionByFile: new Map<string, string>(),
-			sweeps: new Map<string, Promise<void>>(),
-		};
-		g[WORKSPACE_SHARED_KEY] = state;
-	}
+	const state = getOrCreateProcessSingleton<WorkspaceSharedState>(WORKSPACE_SHARED_KEY, () => ({
+		activeSessionIds: new Set<string>(),
+		sessionAllowedPaths: new Map<string, Set<string>>(),
+		openInstances: new Set<object>(),
+		sessionByFile: new Map<string, string>(),
+		sweeps: new Map<string, Promise<void>>(),
+	}));
 	// State published by an older load of this module in the same process.
 	state.sweeps ??= new Map<string, Promise<void>>();
 	return state;
 }
 
-function getChildHooksSet(): Set<ChildSessionHook> {
-	const g = globalThis as Record<symbol, unknown>;
-	let hooks = g[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-	if (!(hooks instanceof Set)) {
-		hooks = new Set<ChildSessionHook>();
-		g[CHILD_SESSION_HOOKS] = hooks;
-	}
-	return hooks;
-}
-
 function syncChildSessionHook(): void {
 	const state = getSharedState();
 	state.hook ??= { name: "workspace", extensionFactory: workspaceExtension };
-	const hooks = getChildHooksSet();
-	if (state.openInstances.size > 0) {
-		for (const item of [...hooks]) {
-			if (item.name === "workspace" && item !== state.hook) {
-				hooks.delete(item);
-			}
-		}
-		hooks.add(state.hook);
-	} else {
-		for (const item of [...hooks]) {
-			if (item.name === "workspace") {
-				hooks.delete(item);
-			}
-		}
-	}
+	syncNamedChildSessionHook("workspace", state.hook, state.openInstances.size > 0);
 }
 
 /** Resolves when every automatic sweep running in this process has finished. */

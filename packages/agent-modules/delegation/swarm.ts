@@ -8,7 +8,8 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { formatBoard, isConversation, isCoordinator, pruneSettled, sessionModes, swarmBoards, type SwarmBoard } from "./board.ts";
+import { setSessionMode } from "../runtime-registry.ts";
+import { formatBoard, isConversation, isCoordinator, pruneSettled, swarmBoards, type SwarmBoard } from "./board.ts";
 
 const NAME = "swarm";
 const STATUS = "🐝 swarm";
@@ -111,23 +112,7 @@ async function writeDefault(enabled: boolean): Promise<void> {
 
 /** Keep "swarm" in the session's set exactly while the mode is on, and tell every listener about a change. */
 function publish(sessionId: string, active: boolean): void {
-	const registry = sessionModes();
-	const modes = registry.modes.get(sessionId);
-	if (active === (modes?.has(NAME) ?? false)) return;
-	if (active) {
-		if (modes) modes.add(NAME);
-		else registry.modes.set(sessionId, new Set([NAME]));
-	} else if (modes) {
-		modes.delete(NAME);
-		if (modes.size === 0) registry.modes.delete(sessionId);
-	}
-	for (const listener of [...registry.listeners]) {
-		try {
-			const result: unknown = listener(sessionId);
-			// An async listener's rejection would otherwise go unhandled.
-			if (result instanceof Promise) result.catch(() => {});
-		} catch {}
-	}
+	setSessionMode(sessionId, NAME, active);
 }
 
 function formatSwarmStatus(sessionId: string, active: boolean): string | undefined {

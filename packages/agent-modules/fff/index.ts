@@ -35,6 +35,12 @@ import {
 	piDataDir,
 	resolveDbPaths,
 } from "./paths.ts";
+import {
+	getOrCreateProcessSingleton,
+	RUNTIME_REGISTRY_KEYS,
+	syncNamedChildSessionHook,
+	type ChildSessionHook,
+} from "../runtime-registry.ts";
 import { buildQuery, rootCovers, routePathConstraint } from "./query.ts";
 
 // ---------------------------------------------------------------------------
@@ -42,18 +48,13 @@ import { buildQuery, rootCovers, routePathConstraint } from "./query.ts";
 // ---------------------------------------------------------------------------
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-export const CHILD_SESSION_HOOKS = Symbol.for(
-	"pi-extensions.child-session-hooks",
-);
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 const FFF_SHARED_SESSION_STATE_KEY = Symbol.for(
 	"pi-extensions.fff.session-state",
 );
 const LOAD_PROBE_EVENT = "pi-extensions.fff.load-probe";
 
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export type { ChildSessionHook };
 
 interface FffSharedSessionState {
 	boundApis: WeakSet<object>;
@@ -61,47 +62,25 @@ interface FffSharedSessionState {
 	hook?: ChildSessionHook;
 }
 
-function getSharedSessionState(): FffSharedSessionState {
-	const store = globalThis as unknown as Record<symbol, unknown>;
-	let state = store[FFF_SHARED_SESSION_STATE_KEY] as
-		| FffSharedSessionState
-		| undefined;
-	if (!state) {
-		state = {
+const getSharedSessionState = (): FffSharedSessionState =>
+	getOrCreateProcessSingleton<FffSharedSessionState>(
+		FFF_SHARED_SESSION_STATE_KEY,
+		() => ({
 			boundApis: new WeakSet<object>(),
 			openInstances: new Set<object>(),
-		};
-		store[FFF_SHARED_SESSION_STATE_KEY] = state;
-	}
-	return state;
-}
-
-function getChildHooksSet(): Set<ChildSessionHook> {
-	const store = globalThis as unknown as Record<symbol, unknown>;
-	let hooks = store[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-	if (!(hooks instanceof Set)) {
-		hooks = new Set<ChildSessionHook>();
-		store[CHILD_SESSION_HOOKS] = hooks;
-	}
-	return hooks;
-}
+		}),
+	);
 
 function syncChildSessionHook(nextHook?: ChildSessionHook): void {
 	const state = getSharedSessionState();
 	if (nextHook) {
 		state.hook = nextHook;
 	}
-	const hooks = getChildHooksSet();
-	for (const item of [...hooks]) {
-		if (item.name === "fff" && item !== state.hook) {
-			hooks.delete(item);
-		}
-	}
-	if (state.openInstances.size > 0 && state.hook) {
-		hooks.add(state.hook);
-	} else if (state.hook) {
-		hooks.delete(state.hook);
-	}
+	syncNamedChildSessionHook(
+		"fff",
+		state.hook,
+		state.openInstances.size > 0 && state.hook !== undefined,
+	);
 }
 
 function hasAnyTool(
@@ -201,20 +180,12 @@ interface CursorStore {
 const CURSOR_STORE_KEY = Symbol.for("pi-extensions.fff.cursors");
 const CURSOR_CACHE_MAX = 1_000;
 
-function getCursorStore(): CursorStore {
-	const globalStore = globalThis as unknown as Record<symbol, unknown>;
-	const existing = globalStore[CURSOR_STORE_KEY] as CursorStore | undefined;
-	if (existing) {
-		return existing;
-	}
-	const created: CursorStore = {
+const getCursorStore = (): CursorStore =>
+	getOrCreateProcessSingleton<CursorStore>(CURSOR_STORE_KEY, () => ({
 		grep: new Map<string, GrepCursor>(),
 		find: new Map<string, FindCursor>(),
 		seq: 0,
-	};
-	globalStore[CURSOR_STORE_KEY] = created;
-	return created;
-}
+	}));
 
 function setBoundedCursor<V>(map: Map<string, V>, id: string, value: V): void {
 	if (map.has(id)) {
@@ -683,6 +654,7 @@ export function createFffExtension(
 		// Set on session_start; the only handle to the UI outside an event handler.
 		// setStatus is TUI/RPC-only, hence optional.
 		let uiCtx: {
+			mode?: string;
 			ui: {
 				notify: (message: string, type?: "info" | "warning" | "error") => void;
 				setStatus?: (key: string, text: string | undefined) => void;
@@ -784,7 +756,7 @@ export function createFffExtension(
 		// Poll the live progress until it settles, then clear the footer.
 		function trackHomeScanStatus(root: string): void {
 			stopHomeScanStatus();
-			if (childSession || !uiCtx?.ui.setStatus) return;
+			if (childSession || uiCtx?.mode !== "tui" || !uiCtx?.ui.setStatus) return;
 
 			const gen = homeScanGeneration;
 			const tick = async () => {

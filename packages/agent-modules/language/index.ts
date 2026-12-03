@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir, type AgentBeforeSettleEvent, type CustomEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { resolveHostAgentDir } from "../runtime-registry.ts";
 
 const ENTRY = "language";
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
@@ -30,7 +31,8 @@ const resetText = (base: string | undefined) => `${RESET_TEXT} Respond in ${base
 const correctionText = (language: string) => `Your last answer was not in ${language}. Write it again in ${language}, in full; keep code, identifiers, commands, and paths unchanged.`;
 const hidden = (content: string) => ({ message: { customType: ENTRY, content, display: false } });
 
-const configPath = () => join(getAgentDir(), "language.json");
+const agentConfigDir = () => resolveHostAgentDir() ?? getAgentDir();
+const configPath = () => join(agentConfigDir(), "language.json");
 const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const sessionDefault = ({ base, fallback }: Pick<LanguageState, "base" | "fallback">) => base ?? fallback;
 const isSwitched = ({ active, base }: Pick<LanguageState, "active" | "base">) => active !== undefined && !sameName(active, base ?? "");
@@ -196,7 +198,7 @@ async function readDefault(ctx: ExtensionContext): Promise<string | undefined> {
 async function writeDefault(name: string): Promise<void> {
 	const path = configPath();
 	const temporary = `${path}.${randomUUID()}.tmp`;
-	await mkdir(getAgentDir(), { recursive: true });
+	await mkdir(agentConfigDir(), { recursive: true });
 	try {
 		await writeFile(temporary, `${JSON.stringify({ default: name })}\n`, { flag: "wx", mode: 0o600 });
 		await rename(temporary, path);
@@ -208,10 +210,6 @@ function finalAnswer({ context }: AgentBeforeSettleEvent): string | undefined {
 	const message = context.contextMessages.findLast((candidate) => candidate.role === "assistant");
 	if (message?.role !== "assistant" || message.stopReason !== "stop") return undefined;
 	return message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
-}
-
-function setStatus(ctx: ExtensionContext, label: string | undefined): void {
-	try { ctx.ui.setStatus(ENTRY, label); } catch {}
 }
 
 function warnInvalidName(ctx: ExtensionContext): void {
@@ -287,20 +285,16 @@ export default function languageExtension(pi: ExtensionAPI): void {
 		ctx.ui.notify(`Active language: ${statusLabel(state, configured) ?? "none"}\nSession default: ${pinned}\nDefault for new sessions: ${configured ?? "none"}`, "info");
 	}
 
-	async function showBranch(_event: unknown, ctx: ExtensionContext): Promise<void> {
-		if (!isEligible(ctx)) return;
-		const state = readBranch(ctx);
-		setStatus(ctx, statusLabel(state, state.base === undefined ? await readDefault(ctx) : undefined));
-	}
-
 	/** The language the current run was told to answer in, fixed at its start: a switch during a run applies to the next one. */
 	let runLanguage: string | undefined;
 	/** Whether a run is in progress: a continuation emits `agent_start` again within the same run. */
 	let running = false;
 	let corrected = false;
 
-	pi.on("session_start", showBranch);
-	pi.on("session_tree", showBranch);
+	pi.on("session_start", async (_event, ctx) => {
+		if (!isEligible(ctx)) return;
+		if (readBranch(ctx).base === undefined) await readDefault(ctx);
+	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		runLanguage = undefined;
@@ -309,7 +303,6 @@ export default function languageExtension(pi: ExtensionAPI): void {
 		if (!state.pinned) {
 			await writePin(state, ctx);
 			state = readBranch(ctx);
-			setStatus(ctx, state.active);
 		}
 		runLanguage = state.active;
 		// Set on every run: Pi diffs each run's sections against the transcript, so a missing one would be removed.
@@ -358,7 +351,6 @@ export default function languageExtension(pi: ExtensionAPI): void {
 			} else if (!text) report(ctx, configured);
 			else if (text.toLowerCase() === "reset") reset(ctx, configured);
 			else switchTo(args, ctx, configured);
-			setStatus(ctx, statusLabel(readBranch(ctx), configured));
 		},
 	});
 }

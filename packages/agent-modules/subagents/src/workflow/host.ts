@@ -9,6 +9,7 @@
 
 import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { checkStandingApprovalCommands } from "../../../runtime-registry.ts";
 import type { AgentManager } from "../agent-manager.js";
 import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
 import type { ToolActivity } from "../agent-runner.js";
@@ -154,43 +155,12 @@ const GATE_SHELL: readonly [string, string] =
   process.platform === "win32" ? ["cmd", "/c"] : ["sh", "-c"];
 
 /**
- * Selfdrive's process-global standing-approval contract. Declared locally to
- * preserve cross-extension isolation (never import from `extensions/selfdrive/`).
- */
-const STANDING_APPROVAL_KEY = Symbol.for("pi-extensions.standing-approval");
-
-interface StandingApprovalGrant {
-  id: string;
-  commonDir: string;
-  toplevel: string;
-  checkCommand?: (command: string, cwd: string) => string | undefined;
-}
-
-interface StandingApprovalRegistry {
-  grants?: Map<string, StandingApprovalGrant>;
-}
-
-/**
  * Check `command` in `cwd` against every active standing-approval grant that
  * exposes `checkCommand`. Returns the first non-empty block reason, or
  * undefined when no grant blocks the command. Fails closed if a guard throws.
  */
 function checkStandingApproval(command: string, cwd: string): string | undefined {
-  const registry = (globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] as
-    | StandingApprovalRegistry
-    | undefined;
-  if (!(registry?.grants instanceof Map) || registry.grants.size === 0) return undefined;
-  for (const grant of registry.grants.values()) {
-    if (!grant || typeof grant.checkCommand !== "function") continue;
-    try {
-      const reason = grant.checkCommand(command, cwd);
-      if (typeof reason === "string" && reason.length > 0) return reason;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return `Blocked by self-driving mode: command guard failed (${message})`;
-    }
-  }
-  return undefined;
+  return checkStandingApprovalCommands(command, cwd);
 }
 
 export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {

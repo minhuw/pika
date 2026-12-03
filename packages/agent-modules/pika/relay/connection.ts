@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { getRelayIpcBridgeSlot, RUNTIME_REGISTRY_KEYS } from "../../runtime-registry.ts";
 import { errorText } from "../util.ts";
 import {
 	BASE_REJECTIONS, CLOSE_REASONS, type HelloSession, type MessageFrame, type RoomFrame, type SentFrame, type StatusFrame, TERMINAL_CLOSES, timing, type Welcome,
@@ -10,7 +11,7 @@ export interface Credentials { url: string; token: string }
  * Process-global symbol where the hosted `pika-node` daemon injects its multiplexed Relay IPC bridge.
  * Under RFC-004, `packages/agent-modules/pika` never opens direct `/api/relay/v1/connect` WebSockets.
  */
-export const RELAY_IPC_KEY = Symbol.for("pi-pika.relay-ipc");
+export const RELAY_IPC_KEY = RUNTIME_REGISTRY_KEYS.relayIpc;
 
 export interface RelayIpcHandle {
 	send(frame: Record<string, unknown>): boolean | void;
@@ -31,14 +32,8 @@ export interface RelayIpcBridge {
 	fetch?(options: RelayHttpFetchOptions): Promise<unknown>;
 }
 
-type RelayIpcBridgeValue = RelayIpcBridge | ((options: RelayIpcConnectOptions) => RelayIpcHandle | Promise<RelayIpcHandle>);
-
 export function getRelayIpcBridge(): RelayIpcBridge | undefined {
-	const raw = (globalThis as Record<PropertyKey, unknown>)[RELAY_IPC_KEY] as RelayIpcBridgeValue | undefined;
-	if (!raw) return undefined;
-	if (typeof raw === "function") return { connect: raw };
-	if (typeof raw === "object" && typeof raw.connect === "function") return raw;
-	return undefined;
+	return getRelayIpcBridgeSlot<RelayIpcBridge>();
 }
 
 /**

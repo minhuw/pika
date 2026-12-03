@@ -6,12 +6,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	getBrowserHumanLeaseSlot,
+	getHostConfig as getRuntimeHostConfig,
+	getOrCreateProcessSingleton,
+	resolveHostNodeHome,
+	RUNTIME_REGISTRY_KEYS,
+	syncNamedChildSessionHook,
+	type ChildSessionHook,
+} from "../runtime-registry.ts";
 
 export const AGENT_BROWSER_STATUS_KEY = "agent-browser";
 export const AGENT_BROWSER_SHARED_KEY = Symbol.for("pi-extensions.agent-browser");
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
-export const BROWSER_HUMAN_LEASE_KEY = Symbol.for("pi-pika.browser-human-lease");
-export const HOST_CONFIG_KEY = Symbol.for("pi-pika.host-config");
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
+export const BROWSER_HUMAN_LEASE_KEY = RUNTIME_REGISTRY_KEYS.browserHumanLease;
+export const HOST_CONFIG_KEY = RUNTIME_REGISTRY_KEYS.hostConfig;
 export const HUMAN_TAKEOVER_PAUSED_MESSAGE =
 	"Paused: owner holds live takeover in Workspace; ask them to click Hand Back to Agent when finished";
 
@@ -24,10 +33,7 @@ export const MAX_RESULT_LINES = 2000;
 export const INSTALL_HINT =
 	"agent-browser CLI is not installed or not in PATH. Install it with: npm install -g agent-browser && agent-browser install";
 
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export type { ChildSessionHook };
 
 interface AgentBrowserSharedState {
 	openInstances: Set<object>;
@@ -133,46 +139,15 @@ const META_SUBCOMMANDS = new Set([
 
 const boundApis = new WeakSet<ExtensionAPI>();
 
-function getSharedState(): AgentBrowserSharedState {
-	const g = globalThis as Record<symbol, unknown>;
-	let state = g[AGENT_BROWSER_SHARED_KEY] as AgentBrowserSharedState | undefined;
-	if (!state) {
-		state = {
-			openInstances: new Set<object>(),
-		};
-		g[AGENT_BROWSER_SHARED_KEY] = state;
-	}
-	return state;
-}
-
-function getChildHooksSet(): Set<ChildSessionHook> {
-	const g = globalThis as Record<symbol, unknown>;
-	let hooks = g[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-	if (!(hooks instanceof Set)) {
-		hooks = new Set<ChildSessionHook>();
-		g[CHILD_SESSION_HOOKS] = hooks;
-	}
-	return hooks;
-}
+const getSharedState = (): AgentBrowserSharedState =>
+	getOrCreateProcessSingleton<AgentBrowserSharedState>(AGENT_BROWSER_SHARED_KEY, () => ({
+		openInstances: new Set<object>(),
+	}));
 
 function ensureChildSessionHook(active: boolean): void {
 	const state = getSharedState();
 	state.hook ??= { name: "agent-browser", extensionFactory: agentBrowserExtension };
-	const hooks = getChildHooksSet();
-	if (active) {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-browser" && item !== state.hook) {
-				hooks.delete(item);
-			}
-		}
-		hooks.add(state.hook);
-	} else {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-browser") {
-				hooks.delete(item);
-			}
-		}
-	}
+	syncNamedChildSessionHook("agent-browser", state.hook, active);
 }
 
 export function deriveBrowserSessionId(ctx?: {
@@ -388,29 +363,15 @@ export interface BrowserCdpRecord {
 	updatedAt: string;
 }
 
-interface HostConfigLike {
-	nodeHome?: string;
-	pikaNodeHome?: string;
-}
-
-function getHostConfig(): HostConfigLike | undefined {
-	const raw = (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
-	return raw && typeof raw === "object" ? (raw as HostConfigLike) : undefined;
-}
-
 export function resolvePikaNodeHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const hostCfg = getHostConfig();
-	const fromHost =
-		(typeof hostCfg?.nodeHome === "string" && hostCfg.nodeHome.trim()) ||
-		(typeof hostCfg?.pikaNodeHome === "string" && hostCfg.pikaNodeHome.trim()) ||
-		undefined;
+	const fromHost = resolveHostNodeHome();
 	if (fromHost) return fromHost;
 	const fromEnv = env.PIKA_NODE_HOME?.trim();
 	return fromEnv || undefined;
 }
 
 export function isHostedBrowserEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
-	return resolvePikaNodeHome(env) !== undefined || getHostConfig() !== undefined;
+	return resolvePikaNodeHome(env) !== undefined || getRuntimeHostConfig() !== undefined;
 }
 
 function sanitizeLeaseSegment(raw: string): string {
@@ -454,7 +415,7 @@ export async function isHumanBrowserLeaseActive(
 ): Promise<boolean> {
 	const nowMs = options.nowMs ?? Date.now();
 	const candidates = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
-	const globalLease = (globalThis as Record<symbol, unknown>)[BROWSER_HUMAN_LEASE_KEY];
+	const globalLease = getBrowserHumanLeaseSlot();
 
 	if (typeof globalLease === "function") {
 		for (const id of candidates) {

@@ -10,17 +10,20 @@ import { resolveRepository, type RepositoryInfo } from "./repository.ts";
 import memoryExtension from "./memory/index.ts";
 import recallExtension from "./recall/index.ts";
 import relayExtension from "./relay/index.ts";
+import {
+	getOrCreateChildSessionHooks,
+	getOrCreateProcessSingleton,
+	RUNTIME_REGISTRY_KEYS,
+	type ChildSessionHook,
+} from "../runtime-registry.ts";
 import { acquireUploader, currentUploader, releaseUploader, type Uploader, type UploaderOptions } from "./uploader.ts";
 import { usageExtension } from "./usage.ts";
 
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 const SHUTDOWN_FLUSH_MS = 2_000;
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
 
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export type { ChildSessionHook };
 
 // Module copies loaded for other cwds share this state, so it lives on globalThis.
 const SHARED = Symbol.for("pi-extensions.pika");
@@ -37,9 +40,15 @@ interface Shared {
 	/** pika instances whose session has started and not shut down, enabled or not. */
 	open: Set<object>;
 }
-const global = globalThis as { [SHARED]?: Shared; [CHILD_SESSION_HOOKS]?: Set<ChildSessionHook> };
-const shared = (): Shared => global[SHARED] ??= { members: new Map(), detached: new Map(), captures: new Map(), excluded: new Set(), open: new Set() };
-const hooks = (): Set<ChildSessionHook> => global[CHILD_SESSION_HOOKS] ??= new Set();
+const shared = (): Shared =>
+	getOrCreateProcessSingleton<Shared>(SHARED, () => ({
+		members: new Map(),
+		detached: new Map(),
+		captures: new Map(),
+		excluded: new Set(),
+		open: new Set(),
+	}));
+const hooks = (): Set<ChildSessionHook> => getOrCreateChildSessionHooks();
 
 const USAGE = "Usage: /pika [status|login [url]|logout|project]";
 const SUBCOMMANDS = ["status", "login", "logout", "project"];
@@ -120,8 +129,13 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		if (!joined) {
 			joined = true;
 			state.members.set(self, detach);
-			state.hook ??= { name: "pika", extensionFactory: (child) => captureExtension(child) };
-			hooks().add(state.hook);
+			const hook = (state.hook ??= {
+				name: "pika",
+				extensionFactory: (child) => {
+					captureExtension(child);
+				},
+			});
+			hooks().add(hook);
 		}
 		return uploader;
 	}

@@ -2,9 +2,10 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
 	createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager, SettingsManager,
-	type AgentSession, type CreateAgentSessionOptions, type ExtensionFactory, type InlineExtension,
+	type AgentSession, type CreateAgentSessionOptions, type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
-import { CHILD_SESSION_HOOKS, SESSION_LINK_TYPE, STRUCTURED_OUTPUT_REJECTIONS, STRUCTURED_OUTPUT_TOOL, THINKING_LEVELS } from "../config.ts";
+import { getChildSessionHooks } from "../../../runtime-registry.ts";
+import { SESSION_LINK_TYPE, STRUCTURED_OUTPUT_REJECTIONS, STRUCTURED_OUTPUT_TOOL, THINKING_LEVELS } from "../config.ts";
 import { AgentError, type AgentRunner, type AgentRunRequest, type AgentRunResult, type OutputStore, type Usage } from "../types.ts";
 import { classifyMessage, toAgentError } from "./classify.ts";
 import { allowedTools } from "./roles.ts";
@@ -36,16 +37,9 @@ export interface PiRunnerOptions {
 	sessions?: { dir: string; runId: string; repo: string; parentSessionId?: string; parentSessionFile?: string };
 }
 
-/** An entry of the shared child-session hook Set; extensions register these without importing each other. */
-interface ChildSessionHook { name: string; extensionFactory: ExtensionFactory }
-
-/** Hooks registered in `globalThis[Symbol.for("pi-extensions.child-session-hooks")]`; the Set may not exist. */
+/** Hooks registered in the shared child-session-hooks registry. */
 function childSessionHooks(): InlineExtension[] {
-	const hooks = (globalThis as Record<symbol, unknown>)[Symbol.for(CHILD_SESSION_HOOKS)];
-	if (!(hooks instanceof Set)) return [];
-	return [...hooks as Set<Partial<ChildSessionHook>>]
-		.filter((hook): hook is ChildSessionHook => typeof hook?.name === "string" && typeof hook.extensionFactory === "function")
-		.map((hook) => ({ name: hook.name, factory: hook.extensionFactory }));
+	return getChildSessionHooks().map((hook) => ({ name: hook.name, factory: hook.extensionFactory }));
 }
 
 /** How long a step session's `session_shutdown` handlers may run before it is disposed anyway. */

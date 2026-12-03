@@ -1,48 +1,18 @@
 // Herder's side of the external-agent registry: Subagents shows the entries in its widget, `/agents` list, and viewer.
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import {
+	getOrCreateExternalAgentsRegistry,
+	RUNTIME_REGISTRY_KEYS,
+	type ExternalAgent,
+	type ExternalAgentRegistry,
+} from "../../../runtime-registry.ts";
 import { EXTERNAL_AGENT_TTL_MS } from "../config.ts";
 import type { StepActivity } from "./runtime.ts";
 
-/**
- * The registry contract, shared through `globalThis` because extensions do not import each other; Subagents keeps an
- * identical copy (`extensions/subagents/src/external-agents.ts`). Whoever needs the registry first creates it.
- * Publishers replace an entry's object on every change and call each listener with its id after every add, update,
- * or remove.
- */
-export const EXTERNAL_AGENTS = Symbol.for("pi-extensions.external-agents");
+export const EXTERNAL_AGENTS = RUNTIME_REGISTRY_KEYS.externalAgents;
+export type { ExternalAgent, ExternalAgentRegistry };
 
-export interface ExternalAgent {
-	/** Unique across sources, e.g. `herder:<runId>:<stepKey>:<attempt>@<attemptStartMs>`. */
-	id: string;
-	source: string;
-	/** The Pi session that started it; other sessions do not show it. */
-	ownerSessionId?: string;
-	/** Heading the agent is listed under, e.g. `Herder <runId> · launch 2`. */
-	group?: string;
-	name: string;
-	role: string;
-	/** The first line of the agent's prompt. */
-	description?: string;
-	model?: string;
-	thinking?: string;
-	status: "running" | "completed" | "failed" | "stopped";
-	startedAt: number;
-	completedAt?: number;
-	/** The live session while the agent runs; removed once it is disposed. */
-	session?: AgentSession;
-	/** A persisted transcript, when the source keeps one. */
-	sessionFile?: string;
-}
-
-export interface ExternalAgentRegistry {
-	readonly agents: Map<string, ExternalAgent>;
-	readonly listeners: Set<(id: string) => void>;
-}
-
-export function externalAgents(): ExternalAgentRegistry {
-	const shared = globalThis as { [EXTERNAL_AGENTS]?: ExternalAgentRegistry };
-	return shared[EXTERNAL_AGENTS] ??= { agents: new Map(), listeners: new Set() };
-}
+export const externalAgents = (): ExternalAgentRegistry => getOrCreateExternalAgentsRegistry();
 
 /** Where a session's steps belong: its Pi session, run, and running launch. */
 interface StepScope { ownerSessionId: string; runId: string; launch?: number }

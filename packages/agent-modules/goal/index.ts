@@ -1,15 +1,14 @@
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { getOrCreateSessionModesRegistry, hasSessionMode } from "../runtime-registry.ts";
 
 const SNAPSHOT = "goal-state";
 const MESSAGE = "goal-instruction";
-const MODES = Symbol.for("pi-extensions.session-modes");
 const GOAL_MENTION = /(?:^|\s)\/goal(?=\s|$)|\bgoal_update\b|extensions\/goal\b/i;
 type State = "active" | "paused" | "blocked" | "waiting" | "budget" | "completed" | "stopped";
 type Target = { kind: "subagents"; ids: string[] } | { kind: "executions"; executions: { id: string; executionId: string }[] } | { kind: "herder"; runId: string; launch: number };
 interface Goal { version: 1; objective: string; state: State; budget: number | null; usage: number; reason: string }
-interface Registry { modes: Map<string, Set<string>>; listeners: Set<(id: string) => void> }
 const HELP = "Usage: /goal <objective> | /goal --budget <tokens> <objective> | /goal status | pause | resume | stop | budget <tokens> | help. Use /goal -- <objective> for an objective beginning with a command word.";
 function readGoal(ctx: ExtensionContext): Goal | undefined {
  const entry = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === SNAPSHOT);
@@ -26,10 +25,7 @@ function tokens(value: string): number {
  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error("Budget must be a positive whole number of tokens.");
  return Number(value);
 }
-function registry(): Registry {
- const shared = globalThis as Record<symbol, unknown>;
- return (shared[MODES] ??= { modes: new Map(), listeners: new Set() }) as Registry;
-}
+const registry = () => getOrCreateSessionModesRegistry();
 function stable(value: unknown): string {
  return JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v) ?? "undefined";
 }
@@ -77,7 +73,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
  const consumed = new Set<string>();
  let sessionId: string | undefined, sessionCtx: ExtensionContext | undefined;
  const eligible = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
- const selfdrive = () => sessionId !== undefined && registry().modes.get(sessionId)?.has("selfdrive") === true;
+ const selfdrive = () => hasSessionMode(sessionId, "selfdrive");
  function activateTool() {
   if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
   const active = pi.getActiveTools();

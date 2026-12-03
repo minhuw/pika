@@ -1,0 +1,3 @@
+# Override root `.pi/` ignore so template-driven E2E test fixtures are tracked in git worktrees & fresh clones.
+!.pi/
+!.pi/**

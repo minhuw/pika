@@ -23,7 +23,7 @@ When a run is about to end, the extension checks that its final answer is in the
 
 Hidden messages preserve the prompt cache. On Magpie, changing a system prompt section rewrites the head of the context and requires the context to be cached again. Appending a message leaves the cached prefix intact. A switch's message is sent once, and again only after a compaction drops it or on a branch that does not contain it, so the context does not gain a copy with every prompt. Pi 1.3 and 1.4 cannot report what the model sees, so there the message is sent with every prompt.
 
-The default for new sessions lives in `<agentDir>/language.json` as `{ "default": "English" }`. `<agentDir>` is usually `~/.pi/agent`. A missing file means no default; an unreadable or invalid file also means no default and produces a warning.
+The default for new sessions lives in `<agentDir>/language.json` as `{ "default": "English" }`. Under `pika-node`, `<agentDir>` is `$PIKA_NODE_HOME/agent` (standalone Pi falls back to `~/.pi/agent`). A missing file means no default; an unreadable or invalid file also means no default and produces a warning.
 
 Behavior worth knowing:
 
@@ -34,6 +34,4 @@ Behavior worth knowing:
 - Subagents, Herder steps, and print and JSON modes are not affected, and `/language` only shows a warning there.
 - If compaction drops the hidden message during a long run, the rest of that run may fall back to the default. The next prompt sends the message again.
 
-The footer status bar shows the active language. Before a session's first prompt, it shows the default that prompt will use.
-
-Run `npm run test:language` for offline tests that drive real Pi sessions on a local faux provider and check what the provider receives.
+Run `pnpm --filter @pika/agent-modules run test:language` for offline tests that drive real Pi sessions on a local faux provider and check what the provider receives.

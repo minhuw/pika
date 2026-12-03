@@ -1,45 +1,22 @@
 import { errorText } from "./util.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	getOrCreateSwarmBoardsRegistry,
+	RUNTIME_REGISTRY_KEYS,
+	type SwarmBoard,
+	type SwarmBoardsRegistry,
+	type SwarmCard,
+	type SwarmCardStatus,
+} from "../runtime-registry.ts";
 import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
 
-/**
- * The process-global registry of swarm boards that a coordinator's extension publishes. Extensions never import each
- * other, so whoever needs it first creates it.
- */
-export const SWARM_BOARDS = Symbol.for("pi-extensions.swarm-boards");
+export const SWARM_BOARDS = RUNTIME_REGISTRY_KEYS.swarmBoards;
+export type CardStatus = SwarmCardStatus;
+export type SwarmBoards = SwarmBoardsRegistry;
+export type { SwarmBoard, SwarmCard };
 
-export type CardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
-
-export interface SwarmCard {
-	id: string;
-	title: string;
-	status: CardStatus;
-	agentId?: string;
-	agent?: string;
-	note?: string;
-	createdBy: string;
-	updatedBy: string;
-	createdAt: number;
-	updatedAt: number;
-}
-
-export interface SwarmBoard {
-	version: 1;
-	/** The coordinator session. */
-	sessionId: string;
-	/** Unix milliseconds. */
-	updatedAt: number;
-	cards: SwarmCard[];
-}
-
-export interface SwarmBoards {
-	version: 1;
-	boards: Map<string, SwarmBoard>;
-	listeners: Set<(board: SwarmBoard) => void>;
-}
-
-const global = globalThis as { [SWARM_BOARDS]?: SwarmBoards; [SYNC]?: BoardSync };
-export const swarmBoards = (): SwarmBoards => global[SWARM_BOARDS] ??= { version: 1, boards: new Map(), listeners: new Set() };
+const global = globalThis as { [SYNC]?: BoardSync };
+export const swarmBoards = (): SwarmBoards => getOrCreateSwarmBoardsRegistry();
 
 /** At most one upload per board in this time. */
 const BOARD_INTERVAL_MS = 1_000;

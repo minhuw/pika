@@ -15,6 +15,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { type AgentSession, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { hasSessionMode } from "../../runtime-registry.ts";
 import { abortable } from "./abortable.js";
 import { AgentManager, assertValidSpawnCwd, isTopLevelAgent } from "./agent-manager.js";
 import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, reopenTarget, worktreeLost } from "./agent-record-entry.js";
@@ -1079,7 +1080,7 @@ export default function (pi: ExtensionAPI) {
     invalidatePackageCache();
     clearSessionModelOverrides();
     reloadCustomAgents(false, ctx.cwd);
-    if (ctx.hasUI) {
+    if (ctx.hasUI && ctx.mode !== "rpc" && ctx.mode !== "print" && ctx.mode !== "json") {
       widget.setUICtx(ctx.ui);
     }
     externalAgentTracker.start();
@@ -1487,16 +1488,8 @@ export default function (pi: ExtensionAPI) {
   function getBackgroundByDefault(): boolean { return backgroundByDefault; }
   function setBackgroundByDefault(b: boolean) { backgroundByDefault = b; }
 
-  const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
   function isSwarmModeActive(ctx: ExtensionContext): boolean {
-    const sessionId = ctx.sessionManager?.getSessionId?.();
-    if (!sessionId) return false;
-    const registry = (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY] as
-      | { modes?: Map<string, Set<string>> }
-      | undefined;
-    if (typeof registry?.modes?.get !== "function") return false;
-    const modes = registry.modes.get(sessionId);
-    return typeof modes?.has === "function" && modes.has("swarm") === true;
+    return hasSessionMode(ctx.sessionManager?.getSessionId?.(), "swarm");
   }
 
   // Master switch for the schedule subagent feature. Defaults to enabled.
@@ -1723,8 +1716,10 @@ export default function (pi: ExtensionAPI) {
   // Grab UI context from first tool execution + clear lingering widget on new turn
   pi.on("tool_execution_start", async (_event, ctx) => {
     activeCwd = ctx.cwd;
-    widget.setUICtx(ctx.ui as UICtx);
-    widget.onTurnStart();
+    if (ctx.mode !== "rpc" && ctx.mode !== "print" && ctx.mode !== "json") {
+      widget.setUICtx(ctx.ui as UICtx);
+      widget.onTurnStart();
+    }
   });
 
   // The parent's tool batch is done and its next model call not yet made: the
@@ -2031,8 +2026,10 @@ Terse command-style prompts produce shallow, generic work.
       if (!normalized.ok) return { ...textResult(normalized.error), isError: true };
       const normalizedCallParams = normalized.params;
 
-      // Ensure we have UI context for widget rendering
-      widget.setUICtx(ctx.ui as UICtx);
+      // Ensure we have UI context for TUI widget rendering (skip in headless RPC/print/json modes)
+      if (ctx.mode !== "rpc" && ctx.mode !== "print" && ctx.mode !== "json") {
+        widget.setUICtx(ctx.ui as UICtx);
+      }
 
       // Reload custom agents so new project/global .md files are picked up without restart
       reloadCustomAgents();
@@ -2594,11 +2591,14 @@ Terse command-style prompts produce shallow, generic work.
         }
       };
 
-      // Animate spinner at ~80ms (smooth rotation through 10 braille frames)
-      const spinnerInterval = setInterval(() => {
-        spinnerFrame++;
-        streamUpdate();
-      }, 80);
+      // Animate Braille spinner at ~80ms in TUI mode only; headless RPC receives event-driven updates via fgCallbacks.
+      const spinnerInterval =
+        ctx.mode !== "rpc" && ctx.mode !== "print" && ctx.mode !== "json"
+          ? setInterval(() => {
+              spinnerFrame++;
+              streamUpdate();
+            }, 80)
+          : undefined;
 
       streamUpdate();
 
@@ -2656,7 +2656,7 @@ Terse command-style prompts produce shallow, generic work.
         // Runs on both paths, so a startup throw — which now propagates, see
         // the background spawn above (#179) — no longer leaves the spinner
         // ticking or a finished agent on the widget.
-        clearInterval(spinnerInterval);
+        if (spinnerInterval) clearInterval(spinnerInterval);
         if (handoffId !== undefined) foregroundHandoffs.delete(handoffId);
         // A handed-off run is still working: its row stays, and the
         // background settle in `onComplete` tears it down when it really ends.

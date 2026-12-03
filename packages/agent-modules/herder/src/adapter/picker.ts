@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
+import { getStructuredUiRequest, RUNTIME_REGISTRY_KEYS, type StructuredUiRequestFn } from "../../../runtime-registry.ts";
 import type { StandingApproval } from "./standing.ts";
 
-export const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
+export const STRUCTURED_UI_KEY = RUNTIME_REGISTRY_KEYS.structuredUi;
 
 const optional = (description: string) => Type.Optional(Type.String({ description }));
 const FindingSchema = Type.Object({
@@ -33,18 +34,6 @@ export interface FindingsPickerPayload {
 	findings: readonly Finding[];
 	recommendedIds: string[];
 }
-
-type StructuredUiRequestFn = (
-	kind: string,
-	payload: unknown,
-	options?: { signal?: AbortSignal },
-) => Promise<unknown>;
-
-type StructuredUiBridge =
-	| StructuredUiRequestFn
-	| {
-			request: StructuredUiRequestFn;
-	  };
 
 export const VISIBLE_ROWS = 12;
 
@@ -143,15 +132,6 @@ function unlessAborted<T>(promise: Promise<T | undefined>, signal: AbortSignal |
 		else signal.addEventListener("abort", onAbort, { once: true });
 	});
 	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
-}
-
-function getStructuredUiRequest(): StructuredUiRequestFn | undefined {
-	const raw = (globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] as StructuredUiBridge | undefined;
-	if (typeof raw === "function") return raw;
-	if (raw && typeof raw === "object" && typeof raw.request === "function") {
-		return raw.request.bind(raw);
-	}
-	return undefined;
 }
 
 function normalizeStructuredPickResponse(raw: unknown, findings: readonly Finding[]): PickDetails {

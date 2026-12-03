@@ -1,11 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	getOrCreateChildSessionHooks,
+	getOrCreateProcessSingleton,
+	RUNTIME_REGISTRY_KEYS,
+	type ChildSessionHook,
+} from "../../runtime-registry.ts";
 
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
-
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
+export type { ChildSessionHook };
 
 /** What a relay instance lets the child hook do to it. */
 export interface Member {
@@ -32,9 +34,13 @@ interface Shared {
 	unsupportedNotified: boolean;
 }
 
-const global = globalThis as { [SHARED]?: Shared; [CHILD_SESSION_HOOKS]?: Set<ChildSessionHook> };
-export const shared = (): Shared => global[SHARED] ??= { children: new Set(), members: new Map(), unsupportedNotified: false };
-const hooks = (): Set<ChildSessionHook> => global[CHILD_SESSION_HOOKS] ??= new Set();
+export const shared = (): Shared =>
+	getOrCreateProcessSingleton<Shared>(SHARED, () => ({
+		children: new Set(),
+		members: new Map(),
+		unsupportedNotified: false,
+	}));
+const hooks = (): Set<ChildSessionHook> => getOrCreateChildSessionHooks();
 
 /**
  * The factory Subagents and Herder append last to every child session. It only records the

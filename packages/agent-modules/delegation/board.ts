@@ -1,28 +1,24 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+	getOrCreateSessionModesRegistry,
+	getOrCreateSwarmBoardsRegistry,
+	getSessionModesRegistry,
+	syncNamedChildSessionHook,
+	type SessionModesRegistry,
+	type SwarmBoard,
+	type SwarmBoardsRegistry,
+	type SwarmCard,
+	type SwarmCardStatus,
+	type SwarmCoordinatorInstance,
+} from "../runtime-registry.ts";
 
 /*
- * The swarm board: a kanban board a coordinator session and its subagents share, in a registry other extensions in the
- * Pi process read (pika displays it). Cross-extension contract, keep this shape:
- *
- *   globalThis[Symbol.for("pi-extensions.swarm-boards")]: SwarmBoards — whoever needs it first creates it with ??=.
- *   interface SwarmBoards { version: 1; boards: Map<string, SwarmBoard>; listeners: Set<(board: SwarmBoard) => void> }
- *   interface SwarmBoard { version: 1; sessionId: string; updatedAt: number; cards: SwarmCard[] }
- *   type CardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
- *   interface SwarmCard { id: string; title: string; status: CardStatus; agentId?: string; agent?: string; note?: string;
- *     createdBy: string; updatedBy: string; createdAt: number; updatedAt: number }
- *
- * `boards` is keyed by the coordinator's session id (`SwarmBoard.sessionId`). Card ids are `c1`, `c2`, … in creation
- * order. `agentId` links a card to a Subagents agent, and `agent` is its display label (the agent type; the title
- * carries its description). `createdBy` and `updatedBy` are "coordinator" or the agent id of the subagent that wrote.
- * Every mutation replaces the board object in `boards`, with a later `updatedAt`, and then calls every listener with
- * it: treat boards as immutable. A coordinator's board leaves `boards` when its session shuts down, without a call.
+ * The swarm board: a kanban board a coordinator session and its subagents share, in the process-global
+ * runtime registry (`runtime-registry.ts`, backed by `Symbol.for("pi-extensions.swarm-boards")`).
  */
 
-const BOARDS = Symbol.for("pi-extensions.swarm-boards");
-const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
-const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 /** The coordinator's snapshot entries: the latest on the branch is its board. */
 const ENTRY_TYPE = "swarm-board";
@@ -41,73 +37,25 @@ export const MAX_NOTE_CHARS = 500;
 export const MAX_CARDS = 200;
 export const MAX_BYTES = 60 * 1024;
 
-type CardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
-
-export interface SwarmCard {
-	id: string;
-	title: string;
-	status: CardStatus;
-	agentId?: string;
-	agent?: string;
-	note?: string;
-	createdBy: string;
-	updatedBy: string;
-	createdAt: number;
-	updatedAt: number;
-}
-
-export interface SwarmBoard {
-	version: 1;
-	sessionId: string;
-	updatedAt: number;
-	cards: SwarmCard[];
-	nextId?: number;
-}
-
-interface CoordinatorInstance {
-	isActive(): boolean;
-}
-
-/** The modes each top-level session has on, shared in the process: Relay reads it, as a room's representative needs swarm mode. */
-export interface SessionModesRegistry {
-	/** Mode names ("swarm") active on each top-level session's current branch, by session id. */
-	modes: Map<string, Set<string>>;
-	/** Called with a session id whenever its set changes. */
-	listeners: Set<(sessionId: string) => void>;
-}
-
-export interface SwarmBoards {
-	version: 1;
-	boards: Map<string, SwarmBoard>;
-	listeners: Set<(board: SwarmBoard) => void>;
-	/** Not part of the contract: each subagent session's coordinator session, nested children included. */
-	members?: Map<string, string>;
-	/** Not part of the contract: open coordinator instances in this process, for dynamic child-hook sync. */
-	coordinators?: Set<CoordinatorInstance>;
-}
+type CardStatus = SwarmCardStatus;
+export type SwarmBoards = SwarmBoardsRegistry;
+export type { SessionModesRegistry, SwarmBoard, SwarmCard };
 
 const STATUSES: readonly CardStatus[] = ["doing", "blocked", "todo", "done", "failed", "dropped"];
 const OPEN: readonly CardStatus[] = ["doing", "blocked", "todo"];
 const TERMINAL: readonly CardStatus[] = ["done", "failed", "dropped"];
 
 /** The registry, created here unless another extension came first. */
-export function swarmBoards(): SwarmBoards {
-	const shared = globalThis as Record<symbol, unknown>;
-	return (shared[BOARDS] ??= { version: 1, boards: new Map(), listeners: new Set() }) as SwarmBoards;
-}
+export const swarmBoards = (): SwarmBoards => getOrCreateSwarmBoardsRegistry();
 
 const members = () => (swarmBoards().members ??= new Map());
 const coordinators = () => (swarmBoards().coordinators ??= new Set());
 
 /** The registry, created here unless another extension came first. */
-export function sessionModes(): SessionModesRegistry {
-	const shared = globalThis as Record<symbol, unknown>;
-	return (shared[SESSION_MODES] ??= { modes: new Map(), listeners: new Set() }) as SessionModesRegistry;
-}
+export const sessionModes = (): SessionModesRegistry => getOrCreateSessionModesRegistry();
 
 function unsubscribeModeListener(listener: (sessionId: string) => void): void {
-	const registry = (globalThis as Record<symbol, unknown>)[SESSION_MODES] as SessionModesRegistry | undefined;
-	registry?.listeners.delete(listener);
+	getSessionModesRegistry()?.listeners.delete(listener);
 }
 
 /** Replace a coordinator's board and tell every listener. A failing listener is logged and does not stop the others. */
@@ -532,17 +480,7 @@ const childHookEntry = { name: HOOK_NAME, extensionFactory: childExtension };
 function syncChildHook(): void {
 	const registry = swarmBoards();
 	const active = registry.boards.size > 0 || [...coordinators()].some((instance) => instance.isActive());
-	const shared = globalThis as Record<symbol, unknown>;
-	let hooks = shared[CHILD_SESSION_HOOKS] as Set<{ name: string; extensionFactory: ExtensionFactory }> | undefined;
-	if (!active) {
-		if (hooks instanceof Set) {
-			for (const hook of [...hooks]) if (hook.name === HOOK_NAME) hooks.delete(hook);
-		}
-		return;
-	}
-	if (!(hooks instanceof Set)) shared[CHILD_SESSION_HOOKS] = hooks = new Set();
-	for (const hook of [...hooks]) if (hook.name === HOOK_NAME && hook !== childHookEntry) hooks.delete(hook);
-	hooks.add(childHookEntry);
+	syncNamedChildSessionHook(HOOK_NAME, childHookEntry, active);
 }
 
 interface Telemetry {
@@ -580,7 +518,7 @@ export function registerBoard(pi: ExtensionAPI, isOn: (ctx: ExtensionContext) =>
 	let persisted: number | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
-	const instance: CoordinatorInstance = {
+	const instance: SwarmCoordinatorInstance = {
 		isActive: () => {
 			if (current === undefined) return false;
 			try { return isOn(current); } catch { return false; }

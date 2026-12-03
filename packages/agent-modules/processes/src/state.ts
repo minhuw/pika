@@ -1,5 +1,6 @@
 // Process-wide state shared by every extension instance of this Node process: Pi recreates extensions per session
 // (reload, /new, /resume, fork) and binds them again in child sessions, while processes outlive all of those.
+import { getOrCreateProcessSingleton } from "../../runtime-registry.ts";
 import type { ProcessManager } from "./types.ts";
 
 export const MANAGER_KEY = Symbol.for("pi-extensions.processes.manager");
@@ -29,16 +30,19 @@ export interface SharedState {
 
 export function sharedState(): SharedState {
 	type LegacyState = Omit<SharedState, "userStops" | "requested"> & { requested: Map<string, LegacyStop> };
-	const shared = globalThis as { [MANAGER_KEY]?: SharedState | LegacyState };
-	const state = (shared[MANAGER_KEY] ??= {
-		manager: undefined,
-		root: undefined,
-		handoff: false,
-		exitHookInstalled: false,
-		userStops: new Map(),
-		waits: new Map(),
-		reportedReady: new Set(),
-	} satisfies SharedState);
+	const state = getOrCreateProcessSingleton<SharedState | LegacyState>(
+		MANAGER_KEY,
+		() =>
+			({
+				manager: undefined,
+				root: undefined,
+				handoff: false,
+				exitHookInstalled: false,
+				userStops: new Map(),
+				waits: new Map(),
+				reportedReady: new Set(),
+			}) satisfies SharedState,
+	);
 	if ("userStops" in state) return state;
 
 	const userStops = new Map<string, number>();

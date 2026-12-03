@@ -1,6 +1,13 @@
 import { spawn } from "node:child_process";
 import type { CustomEntry, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+	getOrCreateProcessSingleton,
+	RUNTIME_REGISTRY_KEYS,
+	setSessionMode,
+	syncNamedChildSessionHook,
+	type ChildSessionHook,
+} from "../runtime-registry.ts";
 import { publishGrant, repositoryOf, withdrawGrant } from "./grants.ts";
 import { bashBlockReason, canonical, registerGuard } from "./guard.ts";
 import { buildReport, costOf, countByStatus, elapsed, foldLedger, isOpen, nextTaskId, type CostEntry, type Task } from "./report.ts";
@@ -8,17 +15,13 @@ import { buildReport, costOf, countByStatus, elapsed, foldLedger, isOpen, nextTa
 const ENTRY = "selfdrive";
 const TASK_ENTRY = "selfdrive-task";
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-const SESSION_MODES = Symbol.for("pi-extensions.session-modes");
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 const CHILD_GUARD_SHARED_KEY = Symbol.for("pi-extensions.selfdrive.child-guard");
 const GUARD_LOAD_PROBE_EVENT = "pi-extensions.selfdrive.guard-load-probe";
 const OFF_ERROR = "self-driving mode is off";
 const TEXT_CAP = 300;
 
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export type { ChildSessionHook };
 
 interface ChildGuardSharedState {
 	boundGuardApis: WeakSet<object>;
@@ -26,25 +29,11 @@ interface ChildGuardSharedState {
 	hook?: ChildSessionHook;
 }
 
-function getChildGuardState(): ChildGuardSharedState {
-	const shared = globalThis as Record<symbol, unknown>;
-	let state = shared[CHILD_GUARD_SHARED_KEY] as ChildGuardSharedState | undefined;
-	if (!state) {
-		state = { boundGuardApis: new WeakSet<object>(), openInstances: new Set<object>() };
-		shared[CHILD_GUARD_SHARED_KEY] = state;
-	}
-	return state;
-}
-
-function getChildHooksSet(): Set<ChildSessionHook> {
-	const shared = globalThis as Record<symbol, unknown>;
-	let hooks = shared[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-	if (!(hooks instanceof Set)) {
-		hooks = new Set<ChildSessionHook>();
-		shared[CHILD_SESSION_HOOKS] = hooks;
-	}
-	return hooks;
-}
+const getChildGuardState = (): ChildGuardSharedState =>
+	getOrCreateProcessSingleton<ChildGuardSharedState>(CHILD_GUARD_SHARED_KEY, () => ({
+		boundGuardApis: new WeakSet<object>(),
+		openInstances: new Set<object>(),
+	}));
 
 function registerGuardOnce(pi: ExtensionAPI): void {
 	const state = getChildGuardState();
@@ -78,17 +67,7 @@ const childGuardHook: ChildSessionHook = {
 function syncChildSessionHook(nextHook?: ChildSessionHook): void {
 	const state = getChildGuardState();
 	if (nextHook) state.hook = nextHook;
-	const hooks = getChildHooksSet();
-	if (state.openInstances.size > 0 && state.hook) {
-		for (const item of [...hooks]) {
-			if (item.name === ENTRY && item !== state.hook) hooks.delete(item);
-		}
-		hooks.add(state.hook);
-	} else {
-		for (const item of [...hooks]) {
-			if (item.name === ENTRY) hooks.delete(item);
-		}
-	}
+	syncNamedChildSessionHook(ENTRY, state.hook, state.openInstances.size > 0 && state.hook !== undefined);
 }
 
 /** Delays, exported so tests can shorten them. */
@@ -186,26 +165,7 @@ interface Runtime {
 
 /** Shared with other mode publishers and consumers in this process. */
 function publishMode(id: string, active: boolean): void {
-	const shared = globalThis as Record<symbol, unknown>;
-	const registry = (shared[SESSION_MODES] ??= { modes: new Map(), listeners: new Set() }) as {
-		modes: Map<string, Set<string>>;
-		listeners: Set<(sessionId: string) => void>;
-	};
-	const modes = registry.modes.get(id);
-	if (active === (modes?.has(ENTRY) ?? false)) return;
-	if (active) {
-		if (modes) modes.add(ENTRY);
-		else registry.modes.set(id, new Set([ENTRY]));
-	} else if (modes) {
-		modes.delete(ENTRY);
-		if (!modes.size) registry.modes.delete(id);
-	}
-	for (const listener of [...registry.listeners]) {
-		try {
-			const result: unknown = listener(id);
-			if (result instanceof Promise) result.catch(() => {});
-		} catch {}
-	}
+	setSessionMode(id, ENTRY, active);
 }
 
 const hasSessionLink = (ctx: ExtensionContext) =>
@@ -390,8 +350,11 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		r.awake = runtime.keepAwake();
 		registerTools();
 		if (r.interval) clearInterval(r.interval);
-		r.interval = setInterval(() => setStatus(r), timing.statusMs);
-		r.interval.unref?.();
+		r.interval = undefined;
+		if (ctx.mode === "tui") {
+			r.interval = setInterval(() => setStatus(r), timing.statusMs);
+			r.interval.unref?.();
+		}
 		if (!r.done) r.dueAt = Date.now() + (kickoff ? timing.startMs : timing.continueMs);
 		setStatus(r);
 		arm(r);

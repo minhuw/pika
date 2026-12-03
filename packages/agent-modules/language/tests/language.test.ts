@@ -95,17 +95,14 @@ async function reopen(h: Harness, mode?: ExtensionContext["mode"]) {
 describe("first runs", () => {
 	it("AC-1 sends no section and no message without a default or /language", async () => {
 		const h = await start();
-		expect(h.status).toBeUndefined();
 		expectUntouched(await h.run("one"));
 		expectUntouched(await h.run("two"));
-		expect(h.status).toBeUndefined();
 		expect(h.errors).toEqual([]);
 	});
 
 	it.each(["tui", "rpc"] as const)("AC-2 puts the default in a section at the first run in %s mode", async (mode) => {
 		await writeConfig({ default: "English" });
 		const h = await start({ mode });
-		expect(h.status).toBe("English");
 		const first = await h.run("one");
 		expect(first.system).toContain(section("English"));
 		expect(h.entries()).toEqual([{ base: "English" }]);
@@ -168,13 +165,11 @@ describe("switching", () => {
 		const h = await start();
 		await h.run("one");
 		await h.command("/language Deutsch");
-		expect(h.status).toBe("Deutsch");
 		expect(afterPrompt(await h.run("two"), "two")).toEqual([switchMessage("Deutsch")]);
 		const third = await h.run("three");
 		expect(afterPrompt(third, "three")).toEqual([]);
 		expect(languageMessages(third)).toEqual([switchMessage("Deutsch")]);
 		expect(afterPrompt(await h.run("four"), "four")).toEqual([]);
-		expect(h.status).toBe("Deutsch");
 		expect(h.hiddenMessages().map((entry) => entry.display)).toEqual([false]);
 	});
 
@@ -264,7 +259,6 @@ describe("switching", () => {
 		await h.command("/language Deutsch");
 		const before = await h.run("one");
 		await h.command("/language reset");
-		expect(h.status).toBe("English");
 		const reset = await h.run("two");
 		expect(afterPrompt(reset, "two")).toEqual([resetMessage("English")]);
 		expect(reset.system).toBe(before.system);
@@ -278,7 +272,6 @@ describe("switching", () => {
 		await h.command("/language Deutsch");
 		await h.run("one");
 		await h.command("/language eNgLiSh");
-		expect(h.status).toBe("English");
 		expect(h.entries().at(-1)).toEqual({ active: null, reset: true });
 		expect(afterPrompt(await h.run("two"), "two")).toEqual([resetMessage("English")]);
 		expect(afterPrompt(await h.run("three"), "three")).toEqual([]);
@@ -289,7 +282,6 @@ describe("switching", () => {
 		await h.command("/language Deutsch");
 		await h.run("one");
 		await h.command("/language reset");
-		expect(h.status).toBeUndefined();
 		const reset = await h.run("two");
 		expect(afterPrompt(reset, "two")).toEqual([RESET_TO_USER]);
 		expect(reset.system).not.toContain("<language>");
@@ -303,7 +295,6 @@ describe("switching", () => {
 		await first.run("one");
 		await first.command("/language reset");
 		const resumed = await reopen(first);
-		expect(resumed.status).toBe("English");
 		expect(afterPrompt(await resumed.run("two"), "two")).toEqual([resetMessage("English")]);
 		const again = await reopen(resumed);
 		expect(afterPrompt(await again.run("three"), "three")).toEqual([]);
@@ -337,7 +328,6 @@ describe("switching", () => {
 		const h = await start();
 		await h.command("/language Deutsch");
 		await h.command("/language reset");
-		expect(h.status).toBe("English");
 		const first = await h.run("one");
 		expect(first.system).toContain(section("English"));
 		expect(afterPrompt(first, "one")).toEqual([resetMessage("English")]);
@@ -372,15 +362,12 @@ describe("the default for new sessions", () => {
 		expect(JSON.parse(await readFile(configPath(), "utf8"))).toEqual({ default: "English" });
 		expect(await readdir(agentDir())).toEqual(["language.json"]);
 		expect(h.lastNote).toEqual({ message: "Default for new sessions: English. Sessions that have had a first run keep their language.", type: "info" });
-		expect(h.status).toBe("English");
 		expect((await h.run("one")).system).toContain(section("English"));
 
 		await h.runtime.newSession();
-		expect(h.status).toBe("English");
 		await h.command("/language default off");
 		await expect(access(configPath())).rejects.toThrow();
 		expect(h.lastNote?.message).toContain("first run");
-		expect(h.status).toBeUndefined();
 		expectUntouched(await h.run("two"));
 		expect(h.errors).toEqual([]);
 	});
@@ -411,10 +398,8 @@ describe("the default for new sessions", () => {
 		if (base) await writeConfig({ default: base });
 		const h = await start();
 		const before = await h.run("one");
-		const status = h.status;
 		await h.command("/language default Italiano");
 		expect(h.lastNote?.message).toContain("first run");
-		expect(h.status).toBe(status);
 		const changed = await h.run("two");
 		await h.command("/language default off");
 		const removed = await h.run("three");
@@ -467,9 +452,7 @@ describe("restoring a session", () => {
 
 	it("AC-9 restores after a reload", async () => {
 		const { h, first } = await switchedSession();
-		h.statuses.clear();
 		await h.session.reload();
-		expect(h.status).toBe("Deutsch");
 		const run = await h.run("three");
 		expect(run.system).toBe(first.system);
 		// Run two's message is still in the context.
@@ -484,9 +467,7 @@ describe("restoring a session", () => {
 		const { h, first } = await switchedSession();
 		const file = h.session.sessionFile!;
 		await h.runtime.newSession();
-		expect(h.status).toBe("Italiano");
 		await h.runtime.switchSession(file);
-		expect(h.status).toBe("Deutsch");
 		const run = await h.run("three");
 		expect(run.system).toBe(first.system);
 		expect(afterPrompt(run, "three")).toEqual([]);
@@ -494,7 +475,6 @@ describe("restoring a session", () => {
 		await h.compactAway();
 
 		const resumed = await reopen(h);
-		expect(resumed.status).toBe("Deutsch");
 		const later = await resumed.run("four");
 		expect(later.system).toBe(first.system);
 		expect(afterPrompt(later, "four")).toEqual([switchMessage("Deutsch")]);
@@ -508,13 +488,11 @@ describe("restoring a session", () => {
 		const beforeSwitch = manager().getBranch().find((entry) => entry.type === "message" && entry.message.role === "assistant")!;
 
 		await h.session.navigateTree(beforeSwitch.id);
-		expect(h.status).toBe("English");
 		const other = await h.run("other branch");
 		expect(other.system).toBe(first.system);
 		expect(afterPrompt(other, "other branch")).toEqual([]);
 
 		await h.session.navigateTree(switchedLeaf);
-		expect(h.status).toBe("Deutsch");
 		const back = await h.run("three");
 		expect(back.system).toBe(first.system);
 		// Run two's message is on this branch.
@@ -523,7 +501,6 @@ describe("restoring a session", () => {
 
 		// Editing prompt two leaves its message off the new branch, but not the switch before it.
 		await h.session.navigateTree(h.entryOf("two").id);
-		expect(h.status).toBe("Deutsch");
 		expect(h.visibleMessages()).toEqual([]);
 		const edited = await h.run("two again");
 		expect(afterPrompt(edited, "two again")).toEqual([switchMessage("Deutsch")]);
@@ -537,7 +514,6 @@ describe("restoring a session", () => {
 		const switchedLeaf = h.session.sessionManager.getLeafId()!;
 		await h.command("/language reset");
 		await h.session.navigateTree(switchedLeaf);
-		expect(h.status).toBe("Deutsch");
 		const run = await h.run("three");
 		expect(afterPrompt(run, "three")).toEqual([]);
 		expect(languageMessages(run)).toEqual([switchMessage("Deutsch")]);
@@ -546,7 +522,6 @@ describe("restoring a session", () => {
 	it("AC-9 shows the session's pin when /tree moves before it, not the configured default", async () => {
 		const { h, first } = await switchedSession();
 		await h.session.navigateTree(h.session.sessionManager.getBranch()[0]!.id);
-		expect(h.status).toBe("English");
 		await h.command("/language");
 		expect(h.lastNote?.message).toBe("Active language: English\nSession default: English\nDefault for new sessions: Italiano");
 		await h.command("/language english");
@@ -572,10 +547,8 @@ describe("restoring a session", () => {
 	it("AC-9 keeps the pin in a fork taken before the switch", async () => {
 		const { h, first } = await switchedSession();
 		const source = h.session.sessionFile;
-		h.statuses.clear();
 		await h.runtime.fork(h.entryOf("one").id);
 		expect(h.session.sessionManager.getHeader()?.parentSession).toBe(source);
-		expect(h.status).toBe("English");
 		const run = await h.run("forked");
 		expect(run.system).toBe(first.system);
 		expect(run.system).toContain(section("English"));
@@ -585,18 +558,14 @@ describe("restoring a session", () => {
 
 	it("AC-9 keeps the active language in a fork taken after the switch", async () => {
 		const { h, first } = await switchedSession();
-		h.statuses.clear();
 		await h.runtime.fork(h.entryOf("two").id);
-		expect(h.status).toBe("Deutsch");
 		const run = await h.run("forked");
 		expect(run.system).toBe(first.system);
 		expect(afterPrompt(run, "forked")).toEqual([switchMessage("Deutsch")]);
 
 		await h.command("/language Français");
 		expect(h.lastNote?.type).toBe("info");
-		expect(h.status).toBe("Français");
 		const resumed = await reopen(h);
-		expect(resumed.status).toBe("Français");
 		expect(afterPrompt(await resumed.run("later"), "later")).toEqual([switchMessage("Français")]);
 	});
 
@@ -604,7 +573,6 @@ describe("restoring a session", () => {
 		const { h } = await switchedSession();
 		await h.command("/language reset");
 		await h.runtime.fork(h.session.sessionManager.getLeafId()!, { position: "at" });
-		expect(h.status).toBe("English");
 		expect(afterPrompt(await h.run("forked"), "forked")).toEqual([resetMessage("English")]);
 		expect(afterPrompt(await h.run("later"), "later")).toEqual([]);
 	});
@@ -627,7 +595,6 @@ describe("sessions that predate the extension", () => {
 		const before = await old.run("old");
 		await writeConfig({ default: "English" });
 		const h = await reopen(old);
-		expect(h.status).toBe("English");
 		const first = await h.run("one");
 		expectSamePrefix(first, before);
 		expect(first.system).not.toContain("<language>");
@@ -637,7 +604,6 @@ describe("sessions that predate the extension", () => {
 		expectSamePrefix(second, first);
 		expect(afterPrompt(second, "two")).toEqual([]);
 		expect(languageMessages(second)).toEqual([switchMessage("English")]);
-		expect(h.status).toBe("English");
 	});
 
 	it("adds nothing to such a session when no default is configured", async () => {
@@ -655,7 +621,6 @@ describe("sessions that predate the extension", () => {
 		const h = await reopen(old);
 		await h.command("/language Deutsch");
 		expect(afterPrompt(await h.run("one"), "one")).toEqual([switchMessage("Deutsch")]);
-		expect(h.status).toBe("Deutsch");
 	});
 
 	it("keeps a reset used before such a session's first run", async () => {
@@ -677,7 +642,6 @@ describe("sessions that predate the extension", () => {
 		await h.command("/language reset");
 		expect(afterPrompt(await h.run("one"), "one")).toEqual([resetMessage("English")]);
 		expect(afterPrompt(await h.run("two"), "two")).toEqual([switchMessage("English")]);
-		expect(h.status).toBe("English");
 	});
 
 	it("AC-10 sends the default on a branch that leaves before such a session's pin", async () => {
@@ -761,7 +725,6 @@ describe("a default sent as a message", () => {
 		const run = await h.run(prompt);
 		expect(afterPrompt(run, prompt)).toEqual([sent]);
 		expect(run.system).not.toContain("<language>");
-		expect(h.status).toBe(sent === switchMessage("Deutsch") ? "Deutsch" : "English");
 		return run;
 	};
 	/** The run gets no hidden message and no section: the latest language message the model sees is still `seen`. */
@@ -770,7 +733,6 @@ describe("a default sent as a message", () => {
 		expect(afterPrompt(run, prompt)).toEqual([]);
 		expect(languageMessages(run).at(-1)).toBe(seen);
 		expect(run.system).not.toContain("<language>");
-		expect(h.status).toBe(seen === switchMessage("Deutsch") ? "Deutsch" : "English");
 		return run;
 	};
 
@@ -781,7 +743,6 @@ describe("a default sent as a message", () => {
 		const switched = await expectSent(h, "two", switchMessage("Deutsch"));
 		await h.command("/language reset");
 		expect(h.lastNote).toEqual({ message: "Language reset to English. Takes effect with the next prompt.", type: "info" });
-		expect(h.status).toBe("English");
 		expect(h.entries()).toEqual([{ base: null, fallback: "English" }, { active: "Deutsch" }, { active: null, reset: true }]);
 		const reset = await expectSent(h, "three", resetMessage("English"));
 		expectSamePrefix(reset, switched);
@@ -810,7 +771,6 @@ describe("a default sent as a message", () => {
 		await h.command("/language reset");
 		expect(h.lastNote).toEqual({ message: "No language switch is active.", type: "info" });
 		expect(h.entries()).toEqual(entries);
-		expect(h.status).toBe("English");
 		await expectSeen(h, "two", switchMessage("English"));
 		await expectSeen(h, "three", switchMessage("English"));
 	});
@@ -822,10 +782,8 @@ describe("a default sent as a message", () => {
 		await first.command("/language reset");
 		await writeConfig({ default: "Italiano" });
 		const resumed = await reopen(first);
-		expect(resumed.status).toBe("English");
 		await expectSent(resumed, "three", resetMessage("English"));
 		const again = await reopen(resumed);
-		expect(again.status).toBe("English");
 		await expectSent(again, "four", switchMessage("English"));
 	});
 
@@ -837,7 +795,6 @@ describe("a default sent as a message", () => {
 		await h.command("/language reset");
 		await h.session.compact();
 		expect(h.session.sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(true);
-		expect(h.status).toBe("English");
 		await expectSent(h, "four", resetMessage("English"));
 		await expectSent(h, "five", switchMessage("English"));
 		expect(h.errors).toEqual([]);
@@ -849,7 +806,6 @@ describe("a default sent as a message", () => {
 		await h.run("two");
 		await h.command("/language eNgLiSh");
 		expect(h.lastNote?.message).toBe("Language reset to English. Takes effect with the next prompt.");
-		expect(h.status).toBe("English");
 		expect(h.entries().at(-1)).toEqual({ active: null, reset: true });
 		await expectSent(h, "three", resetMessage("English"));
 		await expectSent(h, "four", switchMessage("English"));
@@ -877,10 +833,8 @@ describe("a default sent as a message", () => {
 	it("AC-8 keeps the default when the configured default changes or goes away", async () => {
 		const h = await fallbackSession();
 		await h.command("/language default Italiano");
-		expect(h.status).toBe("English");
 		const changed = await expectSeen(h, "two", switchMessage("English"));
 		await h.command("/language default off");
-		expect(h.status).toBe("English");
 		const removed = await expectSeen(h, "three", switchMessage("English"));
 		expectSamePrefix(removed, changed);
 		await h.command("/language Deutsch");
@@ -889,7 +843,6 @@ describe("a default sent as a message", () => {
 		await expectSent(h, "five", resetMessage("English"));
 		await expectSent(h, "six", switchMessage("English"));
 		await h.session.reload();
-		expect(h.status).toBe("English");
 		await expectSeen(h, "seven", switchMessage("English"));
 	});
 
@@ -901,7 +854,6 @@ describe("a default sent as a message", () => {
 		await writeConfig({ default: "Italiano" });
 		await h.session.navigateTree(target(h));
 		expect(h.entries()).toEqual([]);
-		expect(h.status).toBe("English");
 		await h.command("/language");
 		expect(h.lastNote?.message).toBe("Active language: English\nSession default: English\nDefault for new sessions: Italiano");
 		await expectSent(h, "other", switchMessage("English"));
@@ -926,9 +878,7 @@ describe("a default sent as a message", () => {
 	it("AC-9 keeps the default in a fork", async () => {
 		const h = await fallbackSession();
 		await writeConfig({ default: "Italiano" });
-		h.statuses.clear();
 		await h.runtime.fork(h.entryOf("one").id);
-		expect(h.status).toBe("English");
 		expect(h.entries()).toEqual([{ base: null, fallback: "English" }]);
 		await expectSent(h, "forked", switchMessage("English"));
 		await h.command("/language Deutsch");
@@ -944,7 +894,6 @@ describe("a default sent as a message", () => {
 		await h.run("two");
 		await h.command("/language reset");
 		await h.runtime.fork(h.session.sessionManager.getLeafId()!, { position: "at" });
-		expect(h.status).toBe("English");
 		await expectSent(h, "forked", resetMessage("English"));
 		await expectSent(h, "later", switchMessage("English"));
 	});
@@ -956,7 +905,6 @@ describe("a default sent as a message", () => {
 		const switchedLeaf = h.session.sessionManager.getLeafId()!;
 		await h.command("/language reset");
 		await h.session.navigateTree(switchedLeaf);
-		expect(h.status).toBe("Deutsch");
 		await expectSeen(h, "three", switchMessage("Deutsch"));
 	});
 
@@ -973,19 +921,15 @@ describe("a default sent as a message", () => {
 		const h = await fallbackSession();
 		await writeConfig({ default: "Italiano" });
 		const defaulted = await restore(h);
-		expect(defaulted.status).toBe("English");
 		const kept = await expectSeen(defaulted, "two", switchMessage("English"));
 		await defaulted.command("/language Deutsch");
 		const switched = await restore(defaulted);
-		expect(switched.status).toBe("Deutsch");
 		const run = await expectSent(switched, "three", switchMessage("Deutsch"));
 		expectSamePrefix(run, kept);
 		await switched.command("/language reset");
 		const reset = await restore(switched);
-		expect(reset.status).toBe("English");
 		expectSamePrefix(await expectSent(reset, "four", resetMessage("English")), run);
 		const later = await restore(reset);
-		expect(later.status).toBe("English");
 		await expectSent(later, "five", switchMessage("English"));
 		expect(later.hiddenMessages().filter((entry) => entry.content === resetMessage("English")).length).toBe(1);
 	});
@@ -1039,7 +983,6 @@ describe("a default sent as a message", () => {
 		await h.run("two");
 		await h.command("/language reset");
 		await h.command("/language Français");
-		expect(h.status).toBe("Français");
 		expect(afterPrompt(await h.run("three"), "three")).toEqual([switchMessage("Français")]);
 		await h.command("/language reset");
 		await expectSent(h, "four", resetMessage("English"));
@@ -1080,7 +1023,6 @@ describe("a default sent as a message", () => {
 			return fauxAssistantMessage("ok");
 		});
 		expect(afterPrompt(await h.run("two"), "two")).toEqual([switchMessage("Deutsch")]);
-		expect(h.status).toBe("English");
 		await expectSent(h, "three", resetMessage("English"));
 		await expectSent(h, "four", switchMessage("English"));
 		await expectSeen(h, "five", switchMessage("English"));
@@ -1100,7 +1042,6 @@ describe("a default sent as a message", () => {
 			await h.command("/language reset");
 		};
 		expect(afterPrompt(await h.run("one"), "one")).toEqual([switchMessage("Deutsch")]);
-		expect(h.status).toBe("English");
 		await expectSent(h, "two", resetMessage("English"));
 		await expectSent(h, "three", switchMessage("English"));
 	});
@@ -1115,11 +1056,9 @@ describe("a default sent as a message", () => {
 		const sent = h.session.sessionManager.getLeafId()!;
 		await expectSent(h, "four", switchMessage("English"));
 		await h.session.navigateTree(pending);
-		expect(h.status).toBe("English");
 		await expectSent(h, "other", resetMessage("English"));
 		await expectSent(h, "other later", switchMessage("English"));
 		await h.session.navigateTree(sent);
-		expect(h.status).toBe("English");
 		await expectSent(h, "back", switchMessage("English"));
 	});
 
@@ -1128,7 +1067,7 @@ describe("a default sent as a message", () => {
 		["after the switch", "two", "Deutsch", switchMessage("Deutsch")],
 		["at a pending reset", "three", "English", resetMessage("English")],
 		["after the reset was sent", "four", "English", switchMessage("English")],
-	])("AC-9 takes the language of a fork landing %s", async (_name, prompt, status, sent) => {
+	])("AC-9 takes the language of a fork landing %s", async (_name, prompt, _status, sent) => {
 		const h = await fallbackSession();
 		await h.command("/language Deutsch");
 		await h.run("two");
@@ -1136,9 +1075,7 @@ describe("a default sent as a message", () => {
 		await h.run("three");
 		await h.run("four");
 		await writeConfig({ default: "Italiano" });
-		h.statuses.clear();
 		await h.runtime.fork(h.entryOf(prompt).id);
-		expect(h.status).toBe(status);
 		await expectSent(h, "forked", sent);
 		expect(h.entries()[0]).toEqual({ base: null, fallback: "English" });
 	});
@@ -1151,7 +1088,6 @@ describe("a default sent as a message", () => {
 		await h.runtime.fork(h.entryOf("other").id);
 		await h.command("/language default off");
 		const resumed = await reopen(h);
-		expect(resumed.status).toBe("English");
 		expect(resumed.entries()).toEqual([{ base: null, fallback: "English" }]);
 		await expectSent(resumed, "forked", switchMessage("English"));
 		await resumed.command("/language Deutsch");
@@ -1180,10 +1116,8 @@ describe("a default sent as a message", () => {
 		await writeConfig({ default: "Italiano" });
 		await h.session.navigateTree(beforePin(h).id);
 		await h.command("/language Deutsch");
-		expect(h.status).toBe("Deutsch");
 		await h.command("/language reset");
 		expect(h.lastNote?.message).toBe("Language reset to English. Takes effect with the next prompt.");
-		expect(h.status).toBe("English");
 		await expectSent(h, "other", resetMessage("English"));
 		await expectSent(h, "later", switchMessage("English"));
 	});
@@ -1211,7 +1145,6 @@ describe("a default sent as a message", () => {
 		await h.command("/language Deutsch");
 		await h.run("two");
 		await h.command(`/language ${named}`);
-		expect(h.status).toBe(name);
 		expect(afterPrompt(await h.run("three"), "three")).toEqual([resetMessage(name)]);
 		expect(afterPrompt(await h.run("four"), "four")).toEqual([switchMessage(name)]);
 	});
@@ -1225,10 +1158,8 @@ describe("a default sent as a message", () => {
 		const h = await reopen(old);
 		expectUntouched(await h.run("one"));
 		expect(h.entries()).toStrictEqual([{ base: null }]);
-		expect(h.status).toBeUndefined();
 		await writeConfig({ default: "English" });
 		expectUntouched(await h.run("two"));
-		expect(h.status).toBeUndefined();
 	});
 });
 
@@ -1248,7 +1179,6 @@ describe("a session that pinned no default", () => {
 		const run = await h.run("two");
 		expectSamePrefix(run, first);
 		expect(afterPrompt(run, "two")).toEqual([]);
-		expect(h.status).toBeUndefined();
 		await h.command("/language");
 		expect(h.lastNote?.message).toBe("Active language: none\nSession default: none\nDefault for new sessions: English");
 		await h.command("/language reset");
@@ -1256,7 +1186,6 @@ describe("a session that pinned no default", () => {
 		await h.command("/language English");
 		await h.run("three");
 		await h.command("/language reset");
-		expect(h.status).toBeUndefined();
 		expect(afterPrompt(await h.run("four"), "four")).toEqual([RESET_TO_USER]);
 		expect(afterPrompt(await h.run("five"), "five")).toEqual([]);
 	});
@@ -1271,7 +1200,6 @@ describe("a session that pinned no default", () => {
 		expect(run.system).toBe(first.system);
 		expect(languageMessages(run)).toEqual([]);
 		expect(h.entries()).toEqual([{ base: null }]);
-		expect(h.status).toBeUndefined();
 	});
 });
 
@@ -1320,10 +1248,8 @@ describe("forks with no pin", () => {
 
 	it("AC-2 puts the default in a section at the first run of a fork with no conversation", async () => {
 		const h = await oldSession("old");
-		h.statuses.clear();
 		await h.runtime.fork(h.entryOf("old").id);
 		expect(h.session.sessionManager.getHeader()?.parentSession).toBeTruthy();
-		expect(h.status).toBe("English");
 		const first = await h.run("forked");
 		expect(first.system).toContain(section("English"));
 		expect(languageMessages(first)).toEqual([]);
@@ -1334,10 +1260,8 @@ describe("forks with no pin", () => {
 
 	it("AC-10 sends the default as a hidden message to a fork that keeps conversation", async () => {
 		const h = await oldSession("old", "forked here");
-		h.statuses.clear();
 		await h.runtime.fork(h.entryOf("forked here").id);
 		expect(h.session.sessionManager.getHeader()?.parentSession).toBeTruthy();
-		expect(h.status).toBe("English");
 		const first = await h.run("forked");
 		expect(first.system).not.toContain("<language>");
 		expect(afterPrompt(first, "forked")).toEqual([switchMessage("English")]);
@@ -1350,7 +1274,6 @@ describe("forks with no pin", () => {
 		await h.runtime.fork(h.entryOf(prompts.at(-1)!).id);
 		await h.command("/language Deutsch");
 		expect(h.lastNote?.type).toBe("info");
-		expect(h.status).toBe("Deutsch");
 		expect(h.entries()).toEqual([{ active: "Deutsch" }]);
 		expect(afterPrompt(await h.run("forked"), "forked")).toEqual([switchMessage("Deutsch")]);
 	});
@@ -1358,14 +1281,11 @@ describe("forks with no pin", () => {
 	it("AC-9 restores a switch in a clone taken before the session's next run", async () => {
 		const h = await oldSession("old");
 		await h.command("/language Deutsch");
-		h.statuses.clear();
 		await h.runtime.fork(h.session.sessionManager.getLeafId()!, { position: "at" });
 		expect(h.entries()).toEqual([{ active: "Deutsch" }]);
-		expect(h.status).toBe("Deutsch");
 		const run = await h.run("cloned");
 		expect(run.system).not.toContain("<language>");
 		expect(afterPrompt(run, "cloned")).toEqual([switchMessage("Deutsch")]);
-		expect(h.status).toBe("Deutsch");
 	});
 });
 
@@ -1384,7 +1304,6 @@ describe("invalid input", () => {
 		expect(h.lastNote?.type).toBe("warning");
 		await h.command(`/language default ${name}`);
 		expect(h.lastNote?.type).toBe("warning");
-		expect(h.status).toBe("English");
 		expect(h.entries()).toEqual(entries);
 		expect(JSON.parse(await readFile(configPath(), "utf8"))).toEqual({ default: "English" });
 		const after = await h.run("two");
@@ -1403,7 +1322,6 @@ describe("invalid input", () => {
 		const name = "😀".repeat(40);
 		const h = await start();
 		await h.command(`/language ${name}`);
-		expect(h.status).toBe(name);
 		expect(afterPrompt(await h.run("one"), "one")).toEqual([switchMessage(name)]);
 	});
 
@@ -1412,7 +1330,6 @@ describe("invalid input", () => {
 		const h = await start();
 		expect((await h.run("one")).system).toContain(section("中文"));
 		await h.command("/language    Deutsch   ");
-		expect(h.status).toBe("Deutsch");
 	});
 
 	it.each([["spaces", "/language default    English   "], ["a tab", "/language default\tEnglish"], ["a line break", "/language default\nEnglish"]])("takes %s between default and the name as a separator", async (_name, command) => {
@@ -1429,7 +1346,6 @@ describe("invalid input", () => {
 		expect(h.lastNote).toEqual({ message: "Default for new sessions: English.", type: "info" });
 		await h.command("/language Deutsch");
 		await h.command("/language   reset\n");
-		expect(h.status).toBe("English");
 		await h.command("/language default   off  ");
 		await expect(access(configPath())).rejects.toThrow();
 	});
@@ -1441,9 +1357,7 @@ describe("invalid input", () => {
 		await h.command("/language default OFF");
 		await expect(access(configPath())).rejects.toThrow();
 		await h.command("/language off");
-		expect(h.status).toBe("off");
 		await h.command("/language RESET");
-		expect(h.status).toBeUndefined();
 	});
 
 	it.each([
@@ -1455,7 +1369,6 @@ describe("invalid input", () => {
 		await writeConfig(content);
 		const h = await start();
 		expect(h.lastNote).toMatchObject({ message: expect.stringContaining(configPath()), type: "warning" });
-		expect(h.status).toBeUndefined();
 		expectUntouched(await h.run("one"));
 		expect(h.entries()).toEqual([{ base: null }]);
 
@@ -1483,22 +1396,13 @@ describe("invalid input", () => {
 	});
 });
 
-describe("the footer status", () => {
-	it("shows the pinned language after the first run", async () => {
+describe("headless status boundary", () => {
+	it("does not call no-op ctx.ui.setStatus in headless sessions", async () => {
 		await writeConfig({ default: "English" });
 		const h = await start();
-		h.statuses.clear();
 		await h.run("one");
-		expect(h.status).toBe("English");
-	});
-
-	it("survives a stale context", async () => {
-		await writeConfig({ default: "English" });
-		const h = await start();
-		h.control.failStatus = true;
-		expect((await h.run("one")).system).toContain(section("English"));
 		await h.command("/language Deutsch");
-		expect(h.entries()).toEqual([{ base: "English" }, { active: "Deutsch" }]);
+		expect(h.statuses.size).toBe(0);
 		expect(h.errors).toEqual([]);
 	});
 });
@@ -1601,7 +1505,6 @@ describe("contract edges", () => {
 		duringNextRequest(h, "/language Deutsch");
 		const during = await h.run("two");
 		expect(afterPrompt(during, "two")).toEqual([]);
-		expect(h.status).toBe("Deutsch");
 		const next = await h.run("three");
 		expectSamePrefix(next, during);
 		expect(afterPrompt(next, "three")).toEqual([switchMessage("Deutsch")]);
@@ -1641,7 +1544,6 @@ describe("contract edges", () => {
 			await h.command("/language reset");
 		};
 		await h.run("two");
-		expect(h.status).toBe("English");
 		await h.run("three");
 		const sent = languageMessages(await h.run("four"));
 		expect(sent.filter((text) => text === resetMessage("English")).length).toBe(1);
@@ -1655,7 +1557,6 @@ describe("contract edges", () => {
 		await h.run("one");
 		await h.command("/language reset");
 		await h.session.reload();
-		expect(h.status).toBe("English");
 		expect(afterPrompt(await h.run("two"), "two")).toEqual([resetMessage("English")]);
 		await h.session.reload();
 		expect(afterPrompt(await h.run("three"), "three")).toEqual([]);
@@ -1709,7 +1610,6 @@ describe("contract edges", () => {
 		const before = await first.run("one");
 		await writeConfig({ default: "English" });
 		const resumed = await reopen(first);
-		expect(resumed.status).toBeUndefined();
 		const run = await resumed.run("two");
 		expectSamePrefix(run, before);
 		expect(afterPrompt(run, "two")).toEqual([]);
@@ -1722,7 +1622,6 @@ describe("contract edges", () => {
 		const h = await reopen(old);
 		await h.command("/language Deutsch");
 		await h.command("/language reset");
-		expect(h.status).toBe("English");
 		const first = await h.run("one");
 		expect(first.system).not.toContain("<language>");
 		expect(afterPrompt(first, "one").join("\n")).toContain("English");
@@ -1772,7 +1671,6 @@ describe("contract edges", () => {
 		const name = "x".repeat(40);
 		await writeConfig({ default: `  ${name}  ` });
 		const h = await start();
-		expect(h.status).toBe(name);
 		await h.command(`/language    ${name}y`);
 		expect(h.lastNote?.type).toBe("warning");
 		expect((await h.run("one")).system).toContain(section(name));
@@ -1872,7 +1770,6 @@ describe("sessions that name a parent", () => {
 	it.each(["tui", "rpc"] as const)("AC-2 treats a session with only a parent in its header as top-level in %s mode", async (mode) => {
 		await writeConfig({ default: "English" });
 		const h = await start({ sessionManager: newManager({ parentSession: "/parent.jsonl" }), mode });
-		expect(h.status).toBe("English");
 		expect((await h.run("one")).system).toContain(section("English"));
 		expect(h.entries()).toEqual([{ base: "English" }]);
 	});
@@ -1888,9 +1785,7 @@ describe("sessions that name a parent", () => {
 
 	it("AC-2 puts the default in a section at the first run of an empty fork in tui mode", async () => {
 		const { h } = await oldSession(["old"], "tui");
-		h.statuses.clear();
 		await forkAt(h, "old");
-		expect(h.status).toBe("English");
 		const first = await h.run("forked");
 		expect(first.system).toContain(section("English"));
 		expect(languageMessages(first)).toEqual([]);
@@ -1899,9 +1794,7 @@ describe("sessions that name a parent", () => {
 
 	it.each(["tui", "rpc"] as const)("AC-10 keeps a fork's prefix and sends the default as a hidden message in %s mode", async (mode) => {
 		const { h, before } = await oldSession(["old", "kept"], mode);
-		h.statuses.clear();
 		await forkAt(h, "kept");
-		expect(h.status).toBe("English");
 		const first = await h.run("forked");
 		expectSamePrefix(first, before);
 		expect(first.system).not.toContain("<language>");
@@ -1916,7 +1809,6 @@ describe("sessions that name a parent", () => {
 	it("AC-2 puts the default in a section at the first run of an unsaved fork", async () => {
 		const h = await unsavedSession();
 		await forkAt(h, "old");
-		expect(h.status).toBe("English");
 		const first = await h.run("forked");
 		expect(first.system).toContain(section("English"));
 		expect(languageMessages(first)).toEqual([]);
@@ -1926,7 +1818,6 @@ describe("sessions that name a parent", () => {
 	it("AC-10 sends the default as a hidden message to an unsaved fork that keeps conversation", async () => {
 		const h = await unsavedSession();
 		await forkAt(h, "kept");
-		expect(h.status).toBe("English");
 		const first = await h.run("forked");
 		expect(first.system).not.toContain("<language>");
 		expect(afterPrompt(first, "forked")).toEqual([switchMessage("English")]);
@@ -1946,7 +1837,6 @@ describe("sessions that name a parent", () => {
 	it.each([["no conversation", ["old"]], ["conversation", ["old", "kept"]]])("AC-1 adds no language to a fork with %s when no default is configured", async (_name, prompts) => {
 		const { h } = await oldSession(prompts, undefined, null);
 		await forkAt(h, prompts.at(-1)!);
-		expect(h.status).toBeUndefined();
 		expectUntouched(await h.run("forked"));
 		expect(h.entries()).toEqual([{ base: null }]);
 	});
@@ -1956,7 +1846,6 @@ describe("sessions that name a parent", () => {
 		h.notes.length = 0;
 		await forkAt(h, "old");
 		expect(h.lastNote).toMatchObject({ message: expect.stringContaining(configPath()), type: "warning" });
-		expect(h.status).toBeUndefined();
 		expectUntouched(await h.run("forked"));
 		expect(h.entries()).toEqual([{ base: null }]);
 	});
@@ -1967,11 +1856,9 @@ describe("sessions that name a parent", () => {
 		const first = await h.run("forked");
 		await writeConfig({ default: "Italiano" });
 		await h.session.reload();
-		expect(h.status).toBe("English");
 		const reloaded = await h.run("reloaded");
 		expectSamePrefix(reloaded, first);
 		const resumed = await reopen(h);
-		expect(resumed.status).toBe("English");
 		expectSamePrefix(await resumed.run("resumed"), reloaded);
 	});
 
@@ -1979,11 +1866,9 @@ describe("sessions that name a parent", () => {
 		const { h } = await oldSession(["old", "kept"]);
 		await forkAt(h, "kept");
 		await h.session.reload();
-		expect(h.status).toBe("English");
 		await h.run("forked");
 		await writeConfig({ default: "Italiano" });
 		const resumed = await reopen(h);
-		expect(resumed.status).toBe("English");
 		const run = await resumed.run("later");
 		expect(run.system).not.toContain("<language>");
 		expect(afterPrompt(run, "later")).toEqual([]);
@@ -1997,20 +1882,17 @@ describe("sessions that name a parent", () => {
 		await h.command("/language Deutsch");
 		await h.runtime.fork(h.session.sessionManager.getLeafId()!, { position: "at" });
 		const resumed = await reopen(h);
-		expect(resumed.status).toBe("Deutsch");
 		expect(afterPrompt(await resumed.run("later"), "later")).toEqual([switchMessage("Deutsch")]);
 	});
 
 	it.each<[string, unknown, string | undefined, string]>([
 		["with a default", { default: "English" }, "English", resetMessage("English")],
 		["with no default", null, undefined, RESET_TO_USER],
-	])("AC-9 restores a reset in a clone taken before the next run, %s", async (_name, config, status, sent) => {
+	])("AC-9 restores a reset in a clone taken before the next run, %s", async (_name, config, _status, sent) => {
 		const { h } = await oldSession(["old"], undefined, config);
 		await h.command("/language Deutsch");
 		await h.command("/language reset");
-		h.statuses.clear();
 		await h.runtime.fork(h.session.sessionManager.getLeafId()!, { position: "at" });
-		expect(h.status).toBe(status);
 		expect(afterPrompt(await h.run("cloned"), "cloned")).toEqual([sent]);
 	});
 
@@ -2021,9 +1903,7 @@ describe("sessions that name a parent", () => {
 		await h.command("/language Deutsch");
 		const switched = h.session.sessionManager.getLeafId()!;
 		await h.session.navigateTree(before);
-		expect(h.status).toBe("English");
 		await h.session.navigateTree(switched);
-		expect(h.status).toBe("Deutsch");
 		expect(afterPrompt(await h.run("forked"), "forked")).toEqual([switchMessage("Deutsch")]);
 	});
 
@@ -2031,7 +1911,6 @@ describe("sessions that name a parent", () => {
 		const { h } = await oldSession(["old", "kept", "more"]);
 		await forkAt(h, "more");
 		await forkAt(h, "kept");
-		expect(h.status).toBe("English");
 		const run = await h.run("forked");
 		expect(run.system).not.toContain("<language>");
 		expect(afterPrompt(run, "forked")).toEqual([switchMessage("English")]);
@@ -2055,7 +1934,6 @@ describe("control characters in a name", () => {
 			expect(h.notes.map((note) => note.type), JSON.stringify(name)).toEqual(["warning", "warning"]);
 		}
 		expect(h.entries()).toEqual(entries);
-		expect(h.status).toBe("Italiano");
 		expect(JSON.parse(await readFile(configPath(), "utf8"))).toEqual({ default: "Italiano" });
 		const later = await h.run("two");
 		expectSamePrefix(later, first);
@@ -2071,7 +1949,6 @@ describe("control characters in a name", () => {
 			expect(h.notes[0]?.type, JSON.stringify(name)).toBe("warning");
 			expect(h.lastNote?.message, JSON.stringify(name)).toContain("Default for new sessions: none");
 		}
-		expect(h.status).toBeUndefined();
 		expectUntouched(await h.run("one"));
 		expect(h.entries()).toEqual([{ base: null }]);
 	});
@@ -2083,7 +1960,6 @@ describe("control characters in a name", () => {
 		await writeConfig({ default: name });
 		const h = await start();
 		expect(h.lastNote).toMatchObject({ message: expect.stringContaining(configPath()), type: "warning" });
-		expect(h.status).toBeUndefined();
 		expectUntouched(await h.run("one"));
 		expect(h.entries()).toEqual([{ base: null }]);
 	});
@@ -2099,7 +1975,6 @@ describe("control characters in a name", () => {
 		await h.command(command);
 		expect(h.notes.map((note) => note.type)).toEqual(["warning"]);
 		expect(h.entries()).toEqual([]);
-		expect(h.status).toBe("Italiano");
 		expect(JSON.parse(await readFile(configPath(), "utf8"))).toEqual({ default: "Italiano" });
 	});
 });
@@ -2148,5 +2023,5 @@ describe("a Pi without session projections", () => {
 it("leaves the system prompt to Pi and imports no other extension", async () => {
 	const source = await readFile(extensionPath, "utf8");
 	expect(source).not.toMatch(/forceSystemPrompt|\bsystemPrompt\s*:/);
-	expect([...source.matchAll(/from "([^"]+)"/g)].map(([, from]) => from).filter((from) => from!.startsWith("."))).toEqual([]);
+	expect([...source.matchAll(/from "([^"]+)"/g)].map(([, from]) => from).filter((from) => from!.startsWith(".") && from !== "../runtime-registry.ts")).toEqual([]);
 });

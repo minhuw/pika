@@ -6,12 +6,20 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Type, type Static } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	getDesktopHumanLeaseSlot,
+	getOrCreateProcessSingleton,
+	resolveHostNodeHome,
+	RUNTIME_REGISTRY_KEYS,
+	syncNamedChildSessionHook,
+	type ChildSessionHook,
+} from "../runtime-registry.ts";
 
 export const AGENT_DESKTOP_STATUS_KEY = "agent-desktop";
 export const AGENT_DESKTOP_SHARED_KEY = Symbol.for("pi-extensions.agent-desktop");
-export const CHILD_SESSION_HOOKS = Symbol.for("pi-extensions.child-session-hooks");
-export const DESKTOP_HUMAN_LEASE_KEY = Symbol.for("pi-pika.desktop-human-lease");
-export const HOST_CONFIG_KEY = Symbol.for("pi-pika.host-config");
+export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
+export const DESKTOP_HUMAN_LEASE_KEY = RUNTIME_REGISTRY_KEYS.desktopHumanLease;
+export const HOST_CONFIG_KEY = RUNTIME_REGISTRY_KEYS.hostConfig;
 export const HUMAN_TAKEOVER_PAUSED_MESSAGE =
 	"Paused: owner holds live takeover in Workspace; ask them to click Hand Back to Agent when finished";
 
@@ -50,10 +58,7 @@ export const META_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	"-V",
 ]);
 
-export interface ChildSessionHook {
-	name: string;
-	extensionFactory: (pi: ExtensionAPI) => void;
-}
+export type { ChildSessionHook };
 
 interface AgentDesktopSharedState {
 	openInstances: Set<object>;
@@ -198,46 +203,15 @@ function normalizeArgv(argv: readonly unknown[] | undefined): string[] {
 	return argv.filter((a): a is string => typeof a === "string" && a.trim().length > 0);
 }
 
-function getSharedState(): AgentDesktopSharedState {
-	const g = globalThis as Record<symbol, unknown>;
-	let state = g[AGENT_DESKTOP_SHARED_KEY] as AgentDesktopSharedState | undefined;
-	if (!state) {
-		state = {
-			openInstances: new Set<object>(),
-		};
-		g[AGENT_DESKTOP_SHARED_KEY] = state;
-	}
-	return state;
-}
-
-function getChildHooksSet(): Set<ChildSessionHook> {
-	const g = globalThis as Record<symbol, unknown>;
-	let hooks = g[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-	if (!(hooks instanceof Set)) {
-		hooks = new Set<ChildSessionHook>();
-		g[CHILD_SESSION_HOOKS] = hooks;
-	}
-	return hooks;
-}
+const getSharedState = (): AgentDesktopSharedState =>
+	getOrCreateProcessSingleton<AgentDesktopSharedState>(AGENT_DESKTOP_SHARED_KEY, () => ({
+		openInstances: new Set<object>(),
+	}));
 
 function ensureChildSessionHook(active: boolean): void {
 	const state = getSharedState();
 	state.hook ??= { name: "agent-desktop", extensionFactory: agentDesktopExtension };
-	const hooks = getChildHooksSet();
-	if (active) {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-desktop" && item !== state.hook) {
-				hooks.delete(item);
-			}
-		}
-		hooks.add(state.hook);
-	} else {
-		for (const item of [...hooks]) {
-			if (item.name === "agent-desktop") {
-				hooks.delete(item);
-			}
-		}
-	}
+	syncNamedChildSessionHook("agent-desktop", state.hook, active);
 }
 
 export function deriveDesktopSessionId(ctx?: {
@@ -617,21 +591,9 @@ export interface DesktopLeaseEntry {
 	expiresAt?: number | string;
 }
 
-interface HostConfigLike {
-	nodeHome?: string;
-	pikaNodeHome?: string;
-}
-
 function resolvePikaNodeHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const raw = (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
-	if (raw && typeof raw === "object") {
-		const cfg = raw as HostConfigLike;
-		const fromHost =
-			(typeof cfg.nodeHome === "string" && cfg.nodeHome.trim()) ||
-			(typeof cfg.pikaNodeHome === "string" && cfg.pikaNodeHome.trim()) ||
-			undefined;
-		if (fromHost) return fromHost;
-	}
+	const fromHost = resolveHostNodeHome();
+	if (fromHost) return fromHost;
 	const fromEnv = env.PIKA_NODE_HOME?.trim();
 	return fromEnv || undefined;
 }
@@ -661,7 +623,7 @@ export async function isHumanDesktopLeaseActive(
 	options: { nodeHome?: string; nowMs?: number } = {},
 ): Promise<boolean> {
 	const nowMs = options.nowMs ?? Date.now();
-	const globalLease = (globalThis as Record<symbol, unknown>)[DESKTOP_HUMAN_LEASE_KEY];
+	const globalLease = getDesktopHumanLeaseSlot();
 	if (typeof globalLease === "function") {
 		try {
 			if (isDesktopLeaseValueActive((globalLease as () => unknown)(), nowMs)) return true;
