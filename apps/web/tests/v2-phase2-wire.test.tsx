@@ -614,6 +614,8 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 
 			// Submitting prompt from Companion Agent prepends `<workspace_context>` to prompt text
 			const companionInput = companion.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+			expect(companionInput.placeholder).toBe("Ask anything…");
+			expect(document.querySelector("[data-diff-review-row]")).not.toBeNull();
 			fireEvent.change(companionInput, { target: { value: "Explain this change" } });
 			fireEvent.click(companion.querySelector("[data-composer-send]")!);
 			await waitFor(() =>

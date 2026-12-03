@@ -526,10 +526,11 @@ export function DraftThreadView({
 					disabled={!connected}
 					autoFocus={!compact}
 					error={error}
-					placeholder={submitting ? "Starting thread…" : "What would you like to work on?"}
+					placeholder={submitting ? "Starting thread…" : compact ? "Ask anything…" : "What would you like to work on?"}
 					onSubmit={handleSubmit}
 					modelPreferences={prefs}
 					onModelPreferencesChange={setPrefs}
+					compact={compact}
 					{...(compact ? { className: "max-w-none" } : {})}
 				/>
 			</div>

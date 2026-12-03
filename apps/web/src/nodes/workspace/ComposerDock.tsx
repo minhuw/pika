@@ -444,6 +444,8 @@ export interface ComposerDockProps {
 	onAbort?: () => void;
 	modelPreferences?: ModelPreferences;
 	onModelPreferencesChange?: (prefs: ModelPreferences) => void;
+	/** Compact mode for narrow docked sidebars (e.g. `CompanionAgentPane` at 340px). */
+	compact?: boolean;
 	className?: string;
 }
 
@@ -491,6 +493,7 @@ export function ComposerDock({
 	onAbort,
 	modelPreferences,
 	onModelPreferencesChange,
+	compact = false,
 	className,
 }: ComposerDockProps) {
 	const [localDraft, setLocalDraft] = useState(defaultValue);
@@ -757,9 +760,15 @@ export function ComposerDock({
 		placeholder ??
 		(running
 			? delivery === "steer"
-				? "Steer the agent, or type @file…"
-				: "Queue a follow-up message…"
-			: "Ask anything, @ to mention files, / for commands…");
+				? compact
+					? "Steer agent…"
+					: "Steer the agent, or type @file…"
+				: compact
+					? "Queue follow-up…"
+					: "Queue a follow-up message…"
+			: compact
+				? "Ask anything…"
+				: "Ask anything, @ to mention files, / for commands…");
 
 	return (
 		<div className={cx("mx-auto w-full max-w-[680px]", className)} onKeyDown={handleDockKeyDown} data-composer-dock="">
@@ -976,7 +985,10 @@ export function ComposerDock({
 					}}
 					data-composer-textarea=""
 					data-agent-composer=""
-					className="block max-h-48 min-h-[42px] w-full resize-none border-0 bg-transparent px-3 pt-2.5 pb-1 text-[13.5px] leading-[1.45] text-ink outline-none placeholder:text-subtle"
+					className={cx(
+						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3 leading-[1.45] text-ink outline-none placeholder:text-subtle",
+						compact ? "min-h-[38px] pt-2 pb-1 text-[13px]" : "min-h-[42px] pt-2.5 pb-1 text-[13.5px]",
+					)}
 				/>
 
 				<div className="flex flex-wrap items-center justify-between gap-1.5 px-2 pt-1 pb-2" data-composer-controls="">

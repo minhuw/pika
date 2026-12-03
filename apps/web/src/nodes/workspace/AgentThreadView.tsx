@@ -1350,6 +1350,7 @@ export function AgentThreadView({
 					onAbort={() => void runCmd({ type: "abort" })}
 					modelPreferences={modelPrefs}
 					onModelPreferencesChange={setModelPrefs}
+					compact={compact}
 					{...(compact ? { className: "max-w-none" } : {})}
 				/>
 			</div>

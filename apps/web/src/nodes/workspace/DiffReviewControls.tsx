@@ -128,19 +128,19 @@ export function DiffHunkInlineControls({
 		);
 	}
 
-	// Render up to 3 hunks inline cleanly; if larger, keep the single header compact by showing first 3 + count.
-	const visible = pending.slice(0, 3);
+	// Cap to 2 inline hunk pills + remaining count so the compact 2-row diff header never wraps to a 3rd row.
+	const visible = pending.slice(0, 2);
 	const remaining = pending.length - visible.length;
 
 	return (
-		<div className="flex flex-wrap items-center gap-1" data-diff-hunks="">
+		<div className="flex min-w-0 items-center gap-1 overflow-hidden" data-diff-hunks="">
 			{visible.map((hunk) => {
 				const busy = revertingId === hunk.id;
 				return (
 					<span
 						key={hunk.id}
 						data-diff-hunk={hunk.id}
-						className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[5px] bg-[var(--ws-subtle,var(--color-soft))] pr-1 pl-2 text-[11px]"
+						className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] bg-[var(--ws-subtle,var(--color-soft))] pr-1 pl-1.5 text-[11px]"
 					>
 						<span className="font-mono text-subtle tnum">{formatHunkRange(hunk)}</span>
 						<button
@@ -148,7 +148,7 @@ export function DiffHunkInlineControls({
 							disabled={revertingId !== null}
 							onClick={() => onKeep(hunk)}
 							data-hunk-keep={hunk.id}
-							className="inline-flex h-[18px] items-center rounded-[4px] px-1.5 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+							className="inline-flex h-[16px] items-center rounded-[4px] px-1 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
 						>
 							Keep
 						</button>
@@ -158,14 +158,14 @@ export function DiffHunkInlineControls({
 							onClick={() => onRevert(hunk)}
 							data-hunk-revert={hunk.id}
 							title={canRevert ? "Revert this hunk back to original" : "Unstage file to revert hunk on disk"}
-							className="inline-flex h-[18px] items-center rounded-[4px] px-1.5 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+							className="inline-flex h-[16px] items-center rounded-[4px] px-1 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
 						>
 							{busy ? "Reverting…" : "Revert"}
 						</button>
 					</span>
 				);
 			})}
-			{remaining > 0 && <span className="text-[11px] text-subtle tnum">+{remaining} more</span>}
+			{remaining > 0 && <span className="shrink-0 text-[11px] text-subtle tnum">+{remaining}</span>}
 		</div>
 	);
 }
@@ -189,7 +189,7 @@ export function ReviewNoteTrigger({ open, onToggle }: { open: boolean; onToggle:
 			data-add-review-note=""
 			data-active={open ? "true" : undefined}
 			onClick={onToggle}
-			className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] ws-ghost"
+			className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] ws-ghost"
 		>
 			<PlusGlyph />
 			<span>Review note</span>

@@ -508,75 +508,88 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 		? (firstPendingHunk.newLines.length > 0 ? firstPendingHunk.newLines : firstPendingHunk.oldLines).slice(0, 8).join("\n")
 		: undefined;
 
+	const hasReviewRow = showsDiff && (hunks.length > 0 || Boolean(onAddReviewComment));
+
 	return (
 		// Focus anywhere in here counts as being in the diff, for its shortcuts.
 		<div className="flex min-h-0 flex-1 flex-col" data-diff-view={tab.key} data-diff-node={props.node}>
-			{/* Wraps in a narrow panel, the controls going to a second line, rather than clipping them. */}
-			<div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-3 py-1 text-[12px] text-muted" data-diff-header={tab.path}>
-				<span className="min-w-0 max-w-full truncate" {...tip(sanitize(tab.path))}>
-					{homePath(sanitize(tab.path), props.home)}
-				</span>
-				<span className="shrink-0" data-diff-labels="">
-					{tab.mode === "untracked" ? "Untracked: every line is new" : `${tab.labels[0]} → ${tab.labels[1]}`}
-					{from && <span title={sanitize(tab.from)}>, renamed from {from}</span>}
-				</span>
-				{showsDiff && diffChanges !== undefined && (
-					<span className="shrink-0 tabular-nums" data-diff-count={diffChanges}>
-						{diffChanges === 1 ? "1 change" : `${diffChanges.toLocaleString("en")} changes`}
+			<div className="flex shrink-0 flex-col border-b border-line px-3 py-1 text-[11.5px] text-muted" data-diff-header={tab.path}>
+				<div className="flex min-h-7 items-center gap-2">
+					<div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+						<span className="max-w-[180px] shrink-0 truncate font-medium text-ink" {...tip(homePath(sanitize(tab.path), props.home))}>
+							{baseName(sanitize(tab.path))}
+						</span>
+						<span className="min-w-0 truncate text-[11px] text-subtle" data-diff-labels="">
+							{tab.mode === "untracked" ? "Untracked: every line is new" : `${tab.labels[0]} → ${tab.labels[1]}`}
+							{from && <span title={sanitize(tab.from)}>, renamed from {from}</span>}
+						</span>
+						{showsDiff && diffChanges !== undefined && (
+							<span className="shrink-0 text-[11px] text-subtle tabular-nums" data-diff-count={diffChanges}>
+								{diffChanges === 1 ? "1 change" : `${diffChanges.toLocaleString("en")} changes`}
+							</span>
+						)}
+					</div>
+					<span className="ml-auto flex shrink-0 items-center gap-1">
+						{showsDiff && (
+							<>
+								<button
+									type="button"
+									className={cx(BUTTON.quiet, "h-6 px-1.5")}
+									{...tip("Previous change", "diff.previous")}
+									disabled={!diffChanges}
+									onClick={() => props.diffControl.current?.go("previous")}
+									data-diff-previous=""
+								>
+									<Icon name="arrowDown" size={12} className="rotate-180" />
+									<span className="sr-only">Previous change</span>
+								</button>
+								<button
+									type="button"
+									className={cx(BUTTON.quiet, "h-6 px-1.5")}
+									{...tip("Next change", "diff.next")}
+									disabled={!diffChanges}
+									onClick={() => props.diffControl.current?.go("next")}
+									data-diff-next=""
+								>
+									<Icon name="arrowDown" size={12} />
+									<span className="sr-only">Next change</span>
+								</button>
+								<Segmented
+									label="Diff layout"
+									size="sm"
+									value={props.diffInline ? "inline" : "split"}
+									options={[
+										["split", "Split"],
+										["inline", "Inline"],
+									]}
+									onChange={(value) => props.onDiffInline(value === "inline")}
+								/>
+							</>
+						)}
+						<button type="button" className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11.5px]")} onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
+							Refresh
+						</button>
 					</span>
-				)}
-				{showsDiff && hunks.length > 0 && (
-					<DiffHunkInlineControls
-						hunks={hunks}
-						keptIds={keptHunkIds}
-						canRevert={tab.mode !== "staged"}
-						revertingId={revertingId}
-						onKeep={handleKeepHunk}
-						onRevert={handleRevertHunk}
-					/>
-				)}
-				<span className="ml-auto flex shrink-0 items-center gap-1">
-					{showsDiff && onAddReviewComment && <ReviewNoteTrigger open={noteOpen} onToggle={() => setNoteOpen((open) => !open)} />}
-					{showsDiff && (
-						<>
-							<button
-								type="button"
-								className={cx(BUTTON.quiet, "h-7 px-2")}
-								{...tip("Previous change", "diff.previous")}
-								disabled={!diffChanges}
-								onClick={() => props.diffControl.current?.go("previous")}
-								data-diff-previous=""
-							>
-								<Icon name="arrowDown" size={13} className="rotate-180" />
-								<span className="sr-only">Previous change</span>
-							</button>
-							<button
-								type="button"
-								className={cx(BUTTON.quiet, "h-7 px-2")}
-								{...tip("Next change", "diff.next")}
-								disabled={!diffChanges}
-								onClick={() => props.diffControl.current?.go("next")}
-								data-diff-next=""
-							>
-								<Icon name="arrowDown" size={13} />
-								<span className="sr-only">Next change</span>
-							</button>
-							<Segmented
-								label="Diff layout"
-								size="sm"
-								value={props.diffInline ? "inline" : "split"}
-								options={[
-									["split", "Side by side"],
-									["inline", "Inline"],
-								]}
-								onChange={(value) => props.onDiffInline(value === "inline")}
+				</div>
+				{hasReviewRow && (
+					<div className="flex min-h-[26px] items-center gap-1.5 pt-1" data-diff-review-row="">
+						{hunks.length > 0 && (
+							<DiffHunkInlineControls
+								hunks={hunks}
+								keptIds={keptHunkIds}
+								canRevert={tab.mode !== "staged"}
+								revertingId={revertingId}
+								onKeep={handleKeepHunk}
+								onRevert={handleRevertHunk}
 							/>
-						</>
-					)}
-					<button type="button" className={cx(BUTTON.quiet, "h-7 px-2")} onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
-						Refresh
-					</button>
-				</span>
+						)}
+						{onAddReviewComment && (
+							<span className="ml-auto shrink-0">
+								<ReviewNoteTrigger open={noteOpen} onToggle={() => setNoteOpen((open) => !open)} />
+							</span>
+						)}
+					</div>
+				)}
 			</div>
 			{showsDiff && onAddReviewComment && (
 				<InlineReviewNoteComposer
