@@ -56,11 +56,7 @@ function formatFatalClose(close: SocketCloseInfo | undefined): string {
 	return `Closed (${close.code}): ${reason}`;
 }
 
-export type NodeLink =
-	| { kind: "idle" }
-	| { kind: "opening" }
-	| { kind: "refused"; code: string }
-	| ChannelState;
+export type NodeLink = { kind: "idle" } | { kind: "opening" } | { kind: "refused"; code: string } | ChannelState;
 
 export interface StreamingMessageState {
 	messageId: string;
@@ -194,6 +190,9 @@ interface NodeEntry {
 	error?: string;
 	errorRequestId?: string;
 	epoch: number;
+	lastAttemptConnectedAt?: number;
+	handshakeRetries: number;
+	retryTimer?: ReturnType<typeof setTimeout>;
 }
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -235,7 +234,11 @@ function emptyThread(agentId: string, attached: boolean, agent?: AgentInfo): Age
 	};
 }
 
-function mergeEntriesById(existing: readonly AgentAttachEntry[], incoming: readonly AgentAttachEntry[], prepend = false): AgentAttachEntry[] {
+function mergeEntriesById(
+	existing: readonly AgentAttachEntry[],
+	incoming: readonly AgentAttachEntry[],
+	prepend = false,
+): AgentAttachEntry[] {
 	const seen = new Set<string>();
 	const out: AgentAttachEntry[] = [];
 	const order = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
@@ -273,7 +276,9 @@ function parseDiffReviewPayload(raw: unknown): DiffReviewPayload | undefined {
 		...(obj.tool === "edit" || obj.tool === "write" ? { tool: obj.tool } : {}),
 		...(typeof obj.existed === "boolean" ? { existed: obj.existed } : {}),
 		...(typeof obj.diff === "string" ? { diff: obj.diff } : {}),
-		...(Array.isArray(obj.findings) ? { findings: obj.findings.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined) } : {}),
+		...(Array.isArray(obj.findings)
+			? { findings: obj.findings.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined) }
+			: {}),
 		...(typeof obj.lintError === "string" ? { lintError: sanitize(obj.lintError) } : {}),
 	};
 }
@@ -340,7 +345,14 @@ export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0):
 		}
 		case "input": {
 			const placeholder = typeof req.placeholder === "string" ? sanitize(req.placeholder) : undefined;
-			return { id, method: "input", title, ...(placeholder !== undefined ? { placeholder } : {}), ...(timeout !== undefined ? { timeout } : {}), createdAt };
+			return {
+				id,
+				method: "input",
+				title,
+				...(placeholder !== undefined ? { placeholder } : {}),
+				...(timeout !== undefined ? { timeout } : {}),
+				createdAt,
+			};
 		}
 		case "editor": {
 			const prefill = typeof req.prefill === "string" ? sanitize(req.prefill) : undefined;
@@ -366,12 +378,7 @@ export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0):
 	}
 }
 
-const VALID_SLASH_SOURCES: ReadonlySet<NonNullable<AgentSlashCommand["source"]>> = new Set([
-	"builtin",
-	"extension",
-	"prompt",
-	"skill",
-]);
+const VALID_SLASH_SOURCES: ReadonlySet<NonNullable<AgentSlashCommand["source"]>> = new Set(["builtin", "extension", "prompt", "skill"]);
 
 function parseAgentContextUsage(raw: unknown): AgentContextUsage | undefined {
 	const rec = asRecord(raw);
@@ -542,7 +549,11 @@ export class NodesClient {
 
 	dispose(): void {
 		this.#disposed = true;
-		for (const entry of this.#entries.values()) entry.channel?.close("closed");
+		for (const entry of this.#entries.values()) {
+			clearTimeout(entry.retryTimer);
+			entry.retryTimer = undefined;
+			entry.channel?.close("closed");
+		}
 		this.#socket?.dispose();
 	}
 
@@ -641,6 +652,7 @@ export class NodesClient {
 
 	/** Tries a node again after a close that does not reconnect on its own. */
 	retry(node: string): void {
+		this.#entry(node).handshakeRetries = 0;
 		this.#connect(node);
 	}
 
@@ -775,7 +787,7 @@ export class NodesClient {
 				};
 			}
 		}
-		const afterEntryId = options.afterEntryId ?? (existing?.leafId ?? undefined);
+		const afterEntryId = options.afterEntryId ?? existing?.leafId ?? undefined;
 		const limit = options.limit ?? 200;
 		const promise = (async () => {
 			const result = await this.#ask(node, "agent.attach", {
@@ -801,7 +813,8 @@ export class NodesClient {
 							? {
 									...existingAgent,
 									generation: result.generation,
-									sessionId: typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : existingAgent.sessionId,
+									sessionId:
+										typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : existingAgent.sessionId,
 									leafId: result.leafId !== undefined ? result.leafId : existingAgent.leafId,
 									runState,
 									pendingRequests: cleanedPending,
@@ -812,10 +825,7 @@ export class NodesClient {
 			}
 			const current = entry.agentThreads.get(agentId) ?? emptyThread(agentId, false, result.agent);
 			const stillAttached = entry.activeAgentAttachments.has(agentId) && (!channel || entry.channel === channel);
-			const nextEntries =
-				result.resync || !afterEntryId
-					? [...result.entries]
-					: mergeEntriesById(current.entries, result.entries, false);
+			const nextEntries = result.resync || !afterEntryId ? [...result.entries] : mergeEntriesById(current.entries, result.entries, false);
 			const nextCommands = cleanedCommands !== undefined ? cleanedCommands : current.availableCommands;
 			const nextThread: AgentThreadState = {
 				...current,
@@ -1280,6 +1290,7 @@ export class NodesClient {
 				activeAgentAttachments: new Set(),
 				attachingAgents: new Map(),
 				epoch: 0,
+				handshakeRetries: 0,
 			};
 			this.#entries.set(node, entry);
 		}
@@ -1326,7 +1337,20 @@ export class NodesClient {
 				}
 				if (!entry.pin || !info.online) continue;
 				const link = entry.link;
-				if (link.kind === "idle" || (link.kind === "refused" && TRANSIENT.has(link.code)) || (link.kind === "closed" && TRANSIENT.has(link.code))) {
+				const reconnectedAfterHandshakeTimeout =
+					link.kind === "closed" &&
+					link.code === "handshake_timeout" &&
+					info.connectedAt !== undefined &&
+					info.connectedAt !== entry.lastAttemptConnectedAt;
+				if (reconnectedAfterHandshakeTimeout) {
+					entry.handshakeRetries = 0;
+				}
+				if (
+					link.kind === "idle" ||
+					reconnectedAfterHandshakeTimeout ||
+					(link.kind === "refused" && TRANSIENT.has(link.code)) ||
+					(link.kind === "closed" && TRANSIENT.has(link.code))
+				) {
 					this.#connect(info.id);
 				}
 			}
@@ -1340,6 +1364,7 @@ export class NodesClient {
 		if (!socket || !identity) return;
 		const entry = this.#entry(node);
 		this.#drop(entry, "closed");
+		entry.lastAttemptConnectedAt = socket.nodes.find((item) => item.id === node)?.connectedAt;
 		entry.link = { kind: "opening" };
 		entry.error = undefined;
 		entry.errorRequestId = undefined;
@@ -1374,6 +1399,8 @@ export class NodesClient {
 	}
 
 	#drop(entry: NodeEntry, code?: string): void {
+		clearTimeout(entry.retryTimer);
+		entry.retryTimer = undefined;
 		const channel = entry.channel;
 		entry.channel = undefined;
 		entry.files?.dispose();
@@ -1387,6 +1414,7 @@ export class NodesClient {
 		if (entry.channel !== channel) return;
 		entry.link = state;
 		if (state.kind === "ready") {
+			entry.handshakeRetries = 0;
 			void this.refreshTerminals(node).catch(() => {});
 			void this.refreshCheckouts(node).catch((error: unknown) => this.#fail(node, error));
 			if (this.capabilities(node).has("agent")) {
@@ -1400,7 +1428,21 @@ export class NodesClient {
 		if (state.kind === "closed") {
 			this.#drop(entry);
 			// A transient close reconnects once the node is back; `#sync` does it now if it already is.
-			if (TRANSIENT.has(state.code)) queueMicrotask(() => this.#sync());
+			if (TRANSIENT.has(state.code)) {
+				queueMicrotask(() => this.#sync());
+			} else if (state.code === "handshake_timeout" && entry.pin && !this.#disposed && entry.handshakeRetries < 2) {
+				const attempt = ++entry.handshakeRetries;
+				const delayMs = 1_500 * attempt;
+				entry.retryTimer = setTimeout(() => {
+					entry.retryTimer = undefined;
+					if (this.#disposed) return;
+					const latest = this.#entries.get(node);
+					const online = this.#socket?.nodes.some((item) => item.id === node && item.online);
+					if (latest === entry && latest.link.kind === "closed" && latest.link.code === "handshake_timeout" && online) {
+						this.#connect(node);
+					}
+				}, delayMs);
+			}
 		}
 		this.#emit();
 	}
@@ -1451,7 +1493,9 @@ export class NodesClient {
 			case "term.placed":
 				update(event.terminalId, (info) => {
 					const { checkoutId: _checkout, worktreePath: _worktree, ...rest } = info;
-					return event.checkoutId && event.worktreePath ? { ...rest, checkoutId: event.checkoutId, worktreePath: event.worktreePath } : rest;
+					return event.checkoutId && event.worktreePath
+						? { ...rest, checkoutId: event.checkoutId, worktreePath: event.worktreePath }
+						: rest;
 				});
 				return;
 			case "checkouts.changed":
@@ -1625,7 +1669,10 @@ export class NodesClient {
 				}
 				const notices =
 					event.aborted === true
-						? [...existing.notices, { id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info" as const, message: "Turn aborted" }]
+						? [
+								...existing.notices,
+								{ id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info" as const, message: "Turn aborted" },
+							]
 						: existing.notices;
 				nextThread = {
 					...existing,

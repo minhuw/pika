@@ -227,7 +227,10 @@ fn build_nodes_list_json<M: Meta>(
             && a.hello_done
             && let Some(nid) = a.node_id
         {
-            online_by_node.insert(nid, a.accepted_at_ms);
+            online_by_node
+                .entry(nid)
+                .and_modify(|ts| *ts = (*ts).max(a.accepted_at_ms))
+                .or_insert(a.accepted_at_ms);
         }
     }
     let mut items = meta.read(|tx| {
@@ -596,8 +599,10 @@ fn handle_ws_hello<M: Meta>(
                 transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
                 return Ok(());
             };
-            for (other_cid, other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
+            for (other_cid, mut other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
                 if other_cid != conn_id && other_att.kind == WsKind::RelayNode {
+                    other_att.hello_done = false;
+                    transport.update_attachment(&other_cid, &other_att);
                     transport.close_conn(&other_cid, WS_CLOSE_GONE, "replaced_by_new_connection");
                     let _ = on_ws_close(meta, transport, &other_cid);
                 }
@@ -866,9 +871,12 @@ fn handle_ws_hello<M: Meta>(
                 return Ok(());
             };
 
-            // Enforce single active socket per node id
-            for (other_cid, other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
+            // Enforce single active socket per node id. Mark replaced sockets `hello_done = false`
+            // immediately so Cloudflare DO hibernation queries never select a closing socket.
+            for (other_cid, mut other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
                 if other_cid != conn_id && other_att.kind == WsKind::NodeAgent {
+                    other_att.hello_done = false;
+                    transport.update_attachment(&other_cid, &other_att);
                     transport.close_conn(&other_cid, WS_CLOSE_GONE, "replaced_by_new_connection");
                     let _ = on_ws_close(meta, transport, &other_cid);
                 }
@@ -2101,33 +2109,25 @@ fn handle_node_ws_frame<M: Meta>(
                 return Ok(());
             }
 
-            let agent_conns = transport.list_conns_with_tag(&format!("node:{node_id}"));
-            let Some((agent_cid, _)) = agent_conns
+            let mut agent_conns: Vec<(String, WsAttachment)> = transport
+                .list_conns_with_tag(&format!("node:{node_id}"))
                 .into_iter()
-                .find(|(_, a)| a.kind == WsKind::NodeAgent && a.hello_done)
-            else {
+                .filter(|(_, a)| a.kind == WsKind::NodeAgent && a.hello_done)
+                .collect();
+            // Prefer the newest accepted connection so a closing/stale socket from a rapid
+            // reconnect never steals channel opens.
+            agent_conns.sort_by_key(|a| std::cmp::Reverse(a.1.accepted_at_ms));
+            if agent_conns.is_empty() {
                 transport.send_text(
                     &att.conn_id,
                     &json!({"type":"refused","ref":req_ref,"code":"node_offline"}).to_string(),
                 );
                 return Ok(());
-            };
+            }
 
             let mut ch_bytes = [0u8; 16];
             random_bytes(id_gen, &mut ch_bytes);
             let channel_id = base64url_encode(&ch_bytes);
-
-            let row = NodeChannelRow {
-                channel: channel_id.clone(),
-                node_id: node_id.clone(),
-                node_conn_id: agent_cid.clone(),
-                client_conn_id: att.conn_id.clone(),
-                owner_session_hash: att.owner_session_hash.clone(),
-                owner_token_id: att.owner_token_id.clone(),
-                created_at: now,
-                last_seen_at: now,
-            };
-            meta.tx(|tx| upsert_node_channel(tx, &row))?;
 
             let client_session_short: String = att
                 .owner_session_hash
@@ -2138,6 +2138,46 @@ fn handle_node_ws_frame<M: Meta>(
                 .take(12)
                 .collect();
 
+            let open_frame = json!({
+                "type": "open",
+                "channel": channel_id,
+                "client": {
+                    "session": client_session_short,
+                }
+            })
+            .to_string();
+
+            // Deliver `open` to a live node socket BEFORE answering `opened` to the browser so a
+            // closing/dead node socket refuses cleanly instead of hanging until `handshake_timeout`.
+            let mut delivered = false;
+            for (agent_cid, _) in agent_conns {
+                let row = NodeChannelRow {
+                    channel: channel_id.clone(),
+                    node_id: node_id.clone(),
+                    node_conn_id: agent_cid.clone(),
+                    client_conn_id: att.conn_id.clone(),
+                    owner_session_hash: att.owner_session_hash.clone(),
+                    owner_token_id: att.owner_token_id.clone(),
+                    created_at: now,
+                    last_seen_at: now,
+                };
+                meta.tx(|tx| upsert_node_channel(tx, &row))?;
+                if transport.send_text(&agent_cid, &open_frame) {
+                    delivered = true;
+                    break;
+                }
+                let ch_c = channel_id.clone();
+                let _ = meta.tx(|tx| delete_node_channel(tx, &ch_c));
+            }
+
+            if !delivered {
+                transport.send_text(
+                    &att.conn_id,
+                    &json!({"type":"refused","ref":req_ref,"code":"node_offline"}).to_string(),
+                );
+                return Ok(());
+            }
+
             transport.send_text(
                 &att.conn_id,
                 &json!({
@@ -2145,17 +2185,6 @@ fn handle_node_ws_frame<M: Meta>(
                     "ref": req_ref,
                     "channel": channel_id,
                     "node": node_id,
-                })
-                .to_string(),
-            );
-            transport.send_text(
-                &agent_cid,
-                &json!({
-                    "type": "open",
-                    "channel": channel_id,
-                    "client": {
-                        "session": client_session_short,
-                    }
                 })
                 .to_string(),
             );
@@ -2176,10 +2205,10 @@ fn handle_node_ws_frame<M: Meta>(
             let Some(ch) = ch_opt else {
                 return Ok(());
             };
-            let target = if att.conn_id == ch.client_conn_id {
-                ch.node_conn_id.clone()
+            let (target, peer_gone_code) = if att.conn_id == ch.client_conn_id {
+                (ch.node_conn_id.clone(), "node_offline")
             } else if att.conn_id == ch.node_conn_id {
-                ch.client_conn_id.clone()
+                (ch.client_conn_id.clone(), "client_gone")
             } else {
                 transport.close_conn(&att.conn_id, WS_CLOSE_FORBIDDEN, "not_channel_participant");
                 return Ok(());
@@ -2192,7 +2221,7 @@ fn handle_node_ws_frame<M: Meta>(
                 )?;
                 Ok(())
             });
-            transport.send_text(
+            let sent = transport.send_text(
                 &target,
                 &json!({
                     "type": "frame",
@@ -2201,6 +2230,19 @@ fn handle_node_ws_frame<M: Meta>(
                 })
                 .to_string(),
             );
+            if !sent {
+                let ch_c = channel_id.to_owned();
+                let _ = meta.tx(|tx| delete_node_channel(tx, &ch_c));
+                transport.send_text(
+                    &att.conn_id,
+                    &json!({
+                        "type": "close",
+                        "channel": channel_id,
+                        "code": peer_gone_code,
+                    })
+                    .to_string(),
+                );
+            }
         }
         "close" => {
             let Some(channel_id) = val.get("channel").and_then(Value::as_str) else {
@@ -4945,10 +4987,12 @@ mod tests {
 
     struct StubMeta {
         channels: Vec<(String, String, String)>,
+        node_ids: Vec<String>,
     }
 
     struct StubTx<'a> {
         channels: &'a Vec<(String, String, String)>,
+        node_ids: &'a Vec<String>,
     }
 
     impl MetaRead for StubTx<'_> {
@@ -4974,7 +5018,38 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn query_opt(&self, _sql: &str, _params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
+        fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
+            if sql.contains("FROM nodes WHERE id") {
+                let nid = match params.first() {
+                    Some(SqlVal::Text(s)) => s.as_str(),
+                    _ => "",
+                };
+                if self.node_ids.iter().any(|id| id == nid) {
+                    return Ok(Some(SqlRow(vec![SqlVal::Int(1)])));
+                }
+            }
+            if sql.contains("SELECT COUNT(*) FROM node_channels") {
+                return Ok(Some(SqlRow(vec![SqlVal::Int(0)])));
+            }
+            if sql.contains("SELECT channel, node_id, node_conn_id, client_conn_id") {
+                let ch_id = match params.first() {
+                    Some(SqlVal::Text(s)) => s.as_str(),
+                    _ => "",
+                };
+                if let Some((ch, n_cid, c_cid)) = self.channels.iter().find(|(ch, _, _)| ch == ch_id)
+                {
+                    return Ok(Some(SqlRow(vec![
+                        SqlVal::Text(ch.clone()),
+                        SqlVal::Text("node-1".to_owned()),
+                        SqlVal::Text(n_cid.clone()),
+                        SqlVal::Text(c_cid.clone()),
+                        SqlVal::Null,
+                        SqlVal::Null,
+                        SqlVal::Int(1),
+                        SqlVal::Int(1),
+                    ])));
+                }
+            }
             Ok(None)
         }
     }
@@ -4996,6 +5071,7 @@ mod tests {
         {
             let tx = StubTx {
                 channels: &self.channels,
+                node_ids: &self.node_ids,
             };
             f(&tx)
         }
@@ -5006,8 +5082,16 @@ mod tests {
         {
             let mut tx = StubTx {
                 channels: &self.channels,
+                node_ids: &self.node_ids,
             };
             f(&mut tx)
+        }
+    }
+
+    struct FixedIdGen;
+    impl IdGen for FixedIdGen {
+        fn random_u128(&self) -> u128 {
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210
         }
     }
 
@@ -5015,10 +5099,14 @@ mod tests {
     struct RecordingTransport {
         atts: Mutex<BTreeMap<String, WsAttachment>>,
         sent: Mutex<Vec<(String, String)>>,
+        dead_conns: Mutex<HashSet<String>>,
     }
 
     impl WsTransport for RecordingTransport {
         fn send_text(&self, conn_id: &str, text: &str) -> bool {
+            if self.dead_conns.lock().unwrap().contains(conn_id) {
+                return false;
+            }
             self.sent
                 .lock()
                 .unwrap()
@@ -5086,6 +5174,7 @@ mod tests {
                 ("ch-1".to_owned(), "node-1".to_owned(), "browser-1".to_owned()),
                 ("ch-2".to_owned(), "node-2".to_owned(), "browser-2".to_owned()),
             ],
+            node_ids: vec![],
         };
         let transport = RecordingTransport::default();
         transport.update_attachment("node-1", &make_att("node-1", WsKind::NodeAgent));
@@ -5111,5 +5200,102 @@ mod tests {
         assert_eq!(close_frames[1].0, "node-2");
         assert_eq!(close_frames[1].1["channel"], "ch-2");
         assert_eq!(close_frames[1].1["code"], Value::String("client_gone".to_owned()));
+    }
+
+    #[test]
+    fn open_prefers_newest_node_agent_and_refuses_when_all_sockets_dead() {
+        let meta = StubMeta {
+            channels: vec![],
+            node_ids: vec!["node-1".to_owned()],
+        };
+        let transport = RecordingTransport::default();
+        let mut old_agent = make_att("agent-old", WsKind::NodeAgent);
+        old_agent.node_id = Some("node-1".to_owned());
+        old_agent.accepted_at_ms = 100;
+        let mut new_agent = make_att("agent-new", WsKind::NodeAgent);
+        new_agent.node_id = Some("node-1".to_owned());
+        new_agent.accepted_at_ms = 200;
+        let browser = make_att("browser-1", WsKind::NodeBrowser);
+
+        transport.update_attachment("agent-old", &old_agent);
+        transport.update_attachment("agent-new", &new_agent);
+        transport.update_attachment("browser-1", &browser);
+
+        handle_node_ws_frame(
+            &meta,
+            &transport,
+            &FixedIdGen,
+            &browser,
+            "open",
+            &json!({"type": "open", "ref": "open-1", "node": "node-1"}),
+            300,
+        )
+        .unwrap();
+
+        {
+            let sent = transport.sent.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            // Node receives `open` on the newest socket BEFORE browser receives `opened`.
+            assert_eq!(sent[0].0, "agent-new");
+            let node_frame: Value = serde_json::from_str(&sent[0].1).unwrap();
+            assert_eq!(node_frame["type"], "open");
+            assert_eq!(sent[1].0, "browser-1");
+            let browser_frame: Value = serde_json::from_str(&sent[1].1).unwrap();
+            assert_eq!(browser_frame["type"], "opened");
+        }
+
+        // When all candidate node sockets fail `send_text`, browser gets `refused` (`node_offline`), never `opened`.
+        transport.sent.lock().unwrap().clear();
+        transport.dead_conns.lock().unwrap().insert("agent-old".to_owned());
+        transport.dead_conns.lock().unwrap().insert("agent-new".to_owned());
+
+        handle_node_ws_frame(
+            &meta,
+            &transport,
+            &FixedIdGen,
+            &browser,
+            "open",
+            &json!({"type": "open", "ref": "open-2", "node": "node-1"}),
+            400,
+        )
+        .unwrap();
+
+        let sent = transport.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "browser-1");
+        let browser_frame: Value = serde_json::from_str(&sent[0].1).unwrap();
+        assert_eq!(browser_frame["type"], "refused");
+        assert_eq!(browser_frame["code"], "node_offline");
+    }
+
+    #[test]
+    fn frame_closes_channel_immediately_when_peer_socket_send_fails() {
+        let meta = StubMeta {
+            channels: vec![("ch-live".to_owned(), "agent-dead".to_owned(), "browser-1".to_owned())],
+            node_ids: vec!["node-1".to_owned()],
+        };
+        let transport = RecordingTransport::default();
+        let browser = make_att("browser-1", WsKind::NodeBrowser);
+        transport.update_attachment("browser-1", &browser);
+        transport.dead_conns.lock().unwrap().insert("agent-dead".to_owned());
+
+        handle_node_ws_frame(
+            &meta,
+            &transport,
+            &FixedIdGen,
+            &browser,
+            "frame",
+            &json!({"type": "frame", "channel": "ch-live", "body": {"t": "hs1"}}),
+            500,
+        )
+        .unwrap();
+
+        let sent = transport.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "browser-1");
+        let close_frame: Value = serde_json::from_str(&sent[0].1).unwrap();
+        assert_eq!(close_frame["type"], "close");
+        assert_eq!(close_frame["channel"], "ch-live");
+        assert_eq!(close_frame["code"], "node_offline");
     }
 }

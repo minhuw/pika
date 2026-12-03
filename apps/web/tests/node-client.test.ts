@@ -10,7 +10,16 @@ beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
 });
 
-const shell: TerminalInfo = { terminalId: "t1", title: "bash", cwd: "/home/me", cols: 80, rows: 24, pid: 7, createdAt: 1, argv: ["/bin/bash", "-l"] };
+const shell: TerminalInfo = {
+	terminalId: "t1",
+	title: "bash",
+	cwd: "/home/me",
+	cols: 80,
+	rows: 24,
+	pid: 7,
+	createdAt: 1,
+	argv: ["/bin/bash", "-l"],
+};
 
 /** The pika server in memory: one browser socket, routing channels to fake nodes, frames verbatim. */
 class FakeServer {
@@ -156,7 +165,12 @@ describe("Deck client", () => {
 		await node.send({
 			type: "pane.status",
 			terminalId: "t2",
-			status: { state: "waiting", bridgeConnected: false, unread: false, program: { state: "blocked", app: "pi", kind: "question", at: 1 } },
+			status: {
+				state: "waiting",
+				bridgeConnected: false,
+				unread: false,
+				program: { state: "blocked", app: "pi", kind: "question", at: 1 },
+			},
 		});
 		await settle();
 		const terminals = client.getSnapshot().nodes[0]!.terminals;
@@ -173,7 +187,9 @@ describe("Deck client", () => {
 		node.onMessage = (message, fake) => {
 			if (message.type === "term.list") void fake.send({ type: "reply", id: message.id, result: { terminals: [shell] } });
 			if (message.type === "term.create") {
-				void fake.send({ type: "reply", id: message.id, result: { terminal: other } }).then(() => fake.send({ type: "term.created", terminal: other }));
+				void fake
+					.send({ type: "reply", id: message.id, result: { terminal: other } })
+					.then(() => fake.send({ type: "term.created", terminal: other }));
 			}
 			if (message.type === "term.kill") void fake.send({ type: "reply", id: message.id, result: {} });
 		};
@@ -212,7 +228,8 @@ describe("Deck client", () => {
 		const { node, client: c } = await setup();
 		node.onMessage = (message, fake) => {
 			if (message.type === "term.list") void fake.send({ type: "reply", id: message.id, result: { terminals: [shell] } });
-			if (message.type === "term.rename") void fake.send({ type: "reply", id: message.id, result: { terminal: { ...shell, label: "Built" } } });
+			if (message.type === "term.rename")
+				void fake.send({ type: "reply", id: message.id, result: { terminal: { ...shell, label: "Built" } } });
 		};
 		const welcome = node.welcome.bind(node);
 		node.welcome = () => ({ ...welcome(), capabilities: [...welcome().capabilities, "term.rename", "pane.unread"] });
@@ -276,13 +293,21 @@ describe("Deck client", () => {
 		const zed = gitCheckout("b", "/home/me/Zed");
 		const fix = worktree("/home/me/repo-fix", "fix");
 		const withFix: Checkout = { ...repo, worktrees: [...repo.worktrees, fix] };
-		const setupTerminal = { ...shell, terminalId: "t9", argv: ["sh", "-c", "npm ci"], cwd: fix.path, checkoutId: repo.id, worktreePath: fix.path };
+		const setupTerminal = {
+			...shell,
+			terminalId: "t9",
+			argv: ["sh", "-c", "npm ci"],
+			cwd: fix.path,
+			checkoutId: repo.id,
+			worktreePath: fix.path,
+		};
 		node.onMessage = (message, fake) => {
 			const reply = (result: object) => void fake.send({ type: "reply", id: (message as { id: string }).id, result } as never);
 			if (message.type === "term.list") reply({ terminals: [shell] });
 			if (message.type === "checkouts.list") reply({ checkouts: [zed, repo], truncated: false });
 			if (message.type === "worktree.create") reply({ checkout: withFix, worktree: fix, setupTerminal });
-			if (message.type === "worktree.remove") reply({ checkout: repo, branch: { name: "fix", deleted: false, message: "not fully merged" } });
+			if (message.type === "worktree.remove")
+				reply({ checkout: repo, branch: { name: "fix", deleted: false, message: "not fully merged" } });
 			if (message.type === "checkout.hide") reply({});
 			if (message.type === "checkout.unhide") reply({ checkout: zed });
 			if (message.type === "checkout.update") reply({ checkout: { ...repo, name: "Atlas", named: true } });
@@ -318,7 +343,11 @@ describe("Deck client", () => {
 		expect(view().terminals.map((item) => item.terminalId)).toEqual(["t9", "t1"]);
 		const removed = await c.removeWorktree("node-1", { checkoutId: repo.id, path: fix.path, deleteBranch: true });
 		expect(removed.branch).toEqual({ name: "fix", deleted: false, message: "not fully merged" });
-		expect(node.received.find((message) => message.type === "worktree.remove")).toMatchObject({ checkoutId: repo.id, path: fix.path, deleteBranch: true });
+		expect(node.received.find((message) => message.type === "worktree.remove")).toMatchObject({
+			checkoutId: repo.id,
+			path: fix.path,
+			deleteBranch: true,
+		});
 		expect(view().checkouts![0]!.worktrees).toHaveLength(1);
 		await c.updateCheckout("node-1", repo.id, { name: "Atlas" });
 		expect(view().checkouts![0]).toMatchObject({ name: "Atlas", named: true });
@@ -328,7 +357,8 @@ describe("Deck client", () => {
 		await c.hideCheckout("node-1", zed.id);
 		expect(view().checkouts!.map((item) => item.id)).toEqual([repo.id]);
 		// The node's refusals are the caller's to show, not the node's error line.
-		node.onMessage = (message, fake) => void fake.send({ type: "reply", id: (message as { id: string }).id, error: { code: "busy", message: "1 terminal uses it" } });
+		node.onMessage = (message, fake) =>
+			void fake.send({ type: "reply", id: (message as { id: string }).id, error: { code: "busy", message: "1 terminal uses it" } });
 		await expect(c.removeWorktree("node-1", { checkoutId: repo.id, path: fix.path })).rejects.toMatchObject({ code: "busy" });
 		expect(view().error).toBeUndefined();
 	});
@@ -361,7 +391,12 @@ describe("Deck client", () => {
 		client = new NodesClient({ socketUrl: "ws://pika.test/x", store, label: "Test", socket: { create: server.create } });
 		await client.start();
 		await settle();
-		expect(link(client)).toMatchObject({ kind: "closed", code: "node_key_changed", pinnedFingerprint: "f".repeat(64), nodeFingerprint: node.identity.fingerprint });
+		expect(link(client)).toMatchObject({
+			kind: "closed",
+			code: "node_key_changed",
+			pinnedFingerprint: "f".repeat(64),
+			nodeFingerprint: node.identity.fingerprint,
+		});
 		expect(node.received).toEqual([]);
 		const opens = server.toServer.filter((frame) => frame.type === "open").length;
 		await settle();
@@ -407,6 +442,38 @@ describe("Deck client", () => {
 			nodeFingerprint: node.identity.fingerprint,
 		});
 		expect(store.pinned.get("local-node-1")?.fingerprint).toBe(node.identity.fingerprint);
+	});
+
+	it("auto-recovers from handshake_timeout when the node reconnects with a newer connectedAt", async () => {
+		const { node, store, client: first } = await setup();
+		node.allowed.add(first.getSnapshot().fingerprint!);
+		first.pair("node-1");
+		await settle();
+		await first.confirmPin("node-1");
+		await settle();
+		first.dispose();
+
+		// Next client connects to a node whose initial socket drops hs1 (producing handshake_timeout),
+		// then the node reconnects with a newer `connectedAt`.
+		const server2 = new FakeServer();
+		server2.nodes.set(node.id, node);
+		let connectedAt = 1_000;
+		server2.nodeList = () => [{ id: node.id, name: "node01", online: true, connectedAt }];
+		client = new NodesClient({ socketUrl: "ws://pika.test/x", store, label: "Test", socket: { create: server2.create } });
+		await client.start();
+		await settle();
+		expect(link(client).kind).toBe("ready");
+
+		// Simulate a channel closing with `handshake_timeout` on the old connection epoch.
+		node.closeChannel("handshake_timeout");
+		await settle();
+		expect(link(client)).toMatchObject({ kind: "closed", code: "handshake_timeout" });
+
+		// Hub broadcasts the node's fresh connection (`connectedAt` advanced) -> client immediately reconnects.
+		connectedAt = 2_000;
+		server2.socket!.emit({ type: "nodes", items: server2.nodeList() });
+		await settle(40);
+		expect(link(client).kind).toBe("ready");
 	});
 });
 

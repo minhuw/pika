@@ -75,6 +75,7 @@ export class NodeSocket {
 	#transportVersion: TransportVersion = 1;
 	#disposed = false;
 	#fatalClose: SocketCloseInfo | undefined;
+	#onVisibilityChange: (() => void) | undefined;
 	/** Why the last socket closed, for display. */
 	lastClose: SocketCloseInfo | undefined;
 
@@ -82,6 +83,15 @@ export class NodeSocket {
 		this.url = url;
 		this.#create = options.create ?? ((target) => new WebSocket(target));
 		this.#backoff = options.backoffMs ?? BACKOFF_MS;
+		if (typeof document !== "undefined") {
+			this.#onVisibilityChange = () => {
+				if (document.visibilityState !== "visible" || this.#disposed) return;
+				if (this.#ws && this.#ws.readyState === OPEN && this.#status === "open" && this.#transportVersion === 2) {
+					this.#ws.send('{"type":"ping"}');
+				}
+			};
+			document.addEventListener("visibilitychange", this.#onVisibilityChange);
+		}
 		this.#connect();
 	}
 
@@ -121,6 +131,10 @@ export class NodeSocket {
 
 	dispose(): void {
 		this.#disposed = true;
+		if (this.#onVisibilityChange && typeof document !== "undefined") {
+			document.removeEventListener("visibilitychange", this.#onVisibilityChange);
+			this.#onVisibilityChange = undefined;
+		}
 		clearTimeout(this.#retryTimer);
 		this.#retryTimer = undefined;
 		this.#teardown("disconnected");

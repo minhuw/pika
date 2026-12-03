@@ -90,6 +90,9 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 			webSecurity: true,
 			allowRunningInsecureContent: false,
 			webviewTag: false,
+			// Keep WebSocket v2 heartbeats (20 s) and live agent/terminal streams unthrottled
+			// when the desktop window is occluded or behind other apps.
+			backgroundThrottling: false,
 		},
 	});
 
