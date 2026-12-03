@@ -461,23 +461,22 @@ pub fn on_ws_close<M: Meta>(
             let ch_id = r.get_str(0)?.to_owned();
             let n_cid = r.get_str(1)?.to_owned();
             let c_cid = r.get_str(2)?.to_owned();
-            let (peer, reason) = if n_cid == cid {
+            let (peer, code) = if n_cid == cid {
                 (c_cid, "node_offline")
             } else {
                 (n_cid, "client_gone")
             };
-            peers.push((ch_id, peer, reason));
+            peers.push((ch_id, peer, code));
         }
         delete_node_channels_for_conn(tx, &cid)?;
         Ok(peers)
     })?;
 
-    for (ch_id, peer_cid, reason) in orphaned_channels {
+    for (ch_id, peer_cid, code) in orphaned_channels {
         let msg = json!({
             "type": "close",
             "channel": ch_id,
-            "code": 1001,
-            "reason": reason,
+            "code": code,
         })
         .to_string();
         transport.send_text(&peer_cid, &msg);
@@ -4936,4 +4935,181 @@ pub fn http_node_delete<M: Meta>(
         Ok(Some(hash))
     })
     .map_err(HubHttpError::from_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pika_core::traits::MetaTx;
+    use std::sync::Mutex;
+
+    struct StubMeta {
+        channels: Vec<(String, String, String)>,
+    }
+
+    struct StubTx<'a> {
+        channels: &'a Vec<(String, String, String)>,
+    }
+
+    impl MetaRead for StubTx<'_> {
+        fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
+            if sql.contains("FROM node_channels") {
+                let cid = match params.first() {
+                    Some(SqlVal::Text(s)) => s.as_str(),
+                    _ => "",
+                };
+                return Ok(self
+                    .channels
+                    .iter()
+                    .filter(|(_, n, c)| n == cid || c == cid)
+                    .map(|(ch, n, c)| {
+                        SqlRow(vec![
+                            SqlVal::Text(ch.clone()),
+                            SqlVal::Text(n.clone()),
+                            SqlVal::Text(c.clone()),
+                        ])
+                    })
+                    .collect());
+            }
+            Ok(Vec::new())
+        }
+
+        fn query_opt(&self, _sql: &str, _params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
+            Ok(None)
+        }
+    }
+
+    impl MetaTx for StubTx<'_> {
+        fn execute(&mut self, _sql: &str, _params: &[SqlVal]) -> anyhow::Result<usize> {
+            Ok(0)
+        }
+
+        fn execute_batch(&mut self, _sql: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Meta for StubMeta {
+        fn read<F, R>(&self, f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
+        {
+            let tx = StubTx {
+                channels: &self.channels,
+            };
+            f(&tx)
+        }
+
+        fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
+        {
+            let mut tx = StubTx {
+                channels: &self.channels,
+            };
+            f(&mut tx)
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingTransport {
+        atts: Mutex<BTreeMap<String, WsAttachment>>,
+        sent: Mutex<Vec<(String, String)>>,
+    }
+
+    impl WsTransport for RecordingTransport {
+        fn send_text(&self, conn_id: &str, text: &str) -> bool {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((conn_id.to_owned(), text.to_owned()));
+            true
+        }
+
+        fn close_conn(&self, _conn_id: &str, _code: u16, _reason: &str) -> bool {
+            true
+        }
+
+        fn update_attachment(&self, conn_id: &str, att: &WsAttachment) {
+            self.atts
+                .lock()
+                .unwrap()
+                .insert(conn_id.to_owned(), att.clone());
+        }
+
+        fn get_attachment(&self, conn_id: &str) -> Option<WsAttachment> {
+            self.atts.lock().unwrap().get(conn_id).cloned()
+        }
+
+        fn list_conns(&self) -> Vec<(String, WsAttachment)> {
+            self.atts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
+
+        fn list_conns_with_tag(&self, tag: &str) -> Vec<(String, WsAttachment)> {
+            self.atts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| v.tags().iter().any(|t| t == tag))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
+    }
+
+    fn make_att(conn_id: &str, kind: WsKind) -> WsAttachment {
+        WsAttachment {
+            conn_id: conn_id.to_owned(),
+            kind,
+            accepted_at_ms: 1,
+            last_seen_ms: 1,
+            hello_done: true,
+            transport_version: 2,
+            device_id: None,
+            node_id: None,
+            session_id: None,
+            token_hash: None,
+            owner_token_hash: None,
+            owner_token_id: None,
+            owner_session_hash: None,
+        }
+    }
+
+    #[test]
+    fn on_ws_close_emits_string_channel_close_codes() {
+        let meta = StubMeta {
+            channels: vec![
+                ("ch-1".to_owned(), "node-1".to_owned(), "browser-1".to_owned()),
+                ("ch-2".to_owned(), "node-2".to_owned(), "browser-2".to_owned()),
+            ],
+        };
+        let transport = RecordingTransport::default();
+        transport.update_attachment("node-1", &make_att("node-1", WsKind::NodeAgent));
+        transport.update_attachment("browser-2", &make_att("browser-2", WsKind::NodeBrowser));
+
+        on_ws_close(&meta, &transport, "node-1").unwrap();
+        on_ws_close(&meta, &transport, "browser-2").unwrap();
+
+        let sent = transport.sent.lock().unwrap();
+        let close_frames: Vec<(String, Value)> = sent
+            .iter()
+            .filter_map(|(peer, raw)| {
+                let v: Value = serde_json::from_str(raw).ok()?;
+                (v["type"] == "close").then(|| (peer.clone(), v))
+            })
+            .collect();
+
+        assert_eq!(close_frames.len(), 2);
+        assert_eq!(close_frames[0].0, "browser-1");
+        assert_eq!(close_frames[0].1["channel"], "ch-1");
+        assert_eq!(close_frames[0].1["code"], Value::String("node_offline".to_owned()));
+
+        assert_eq!(close_frames[1].0, "node-2");
+        assert_eq!(close_frames[1].1["channel"], "ch-2");
+        assert_eq!(close_frames[1].1["code"], Value::String("client_gone".to_owned()));
+    }
 }

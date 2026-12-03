@@ -65,6 +65,11 @@ interface WorktreeTargetOption {
 	canCreateWorktree: boolean;
 }
 
+function normalizeDirPath(path: string | undefined): string {
+	if (!path) return "";
+	return path.length > 1 ? path.replace(/\/+$/, "") : path;
+}
+
 function buildTargetOptions(checkouts: readonly Checkout[]): WorktreeTargetOption[] {
 	const options: WorktreeTargetOption[] = [];
 	for (const checkout of checkouts) {
@@ -197,19 +202,34 @@ export function DraftThreadView({
 	const canIsolateWorktree = !isCustomMode && Boolean(selectedTarget?.canCreateWorktree);
 	const isolateActive = canIsolateWorktree && createWorktree;
 
-	const [loadedFilePaths, setLoadedFilePaths] = useState<string[]>([]);
-	const activeDirectory = isCustomMode ? expandHome(customPath.trim(), home) : selectedTarget.path;
+	const [loadedFiles, setLoadedFiles] = useState<{ root: string; paths: string[] } | null>(null);
+	const [mentionRequested, setMentionRequested] = useState(false);
+
+	const normalizedHome = useMemo(() => normalizeDirPath(home), [home]);
+	const activeDirectory = useMemo(
+		() => normalizeDirPath(isCustomMode ? expandHome(customPath.trim(), home) : selectedTarget.path),
+		[customPath, home, isCustomMode, selectedTarget],
+	);
+	const isBroadRoot = !activeDirectory || activeDirectory === "/" || (normalizedHome !== "" && activeDirectory === normalizedHome);
+	const shouldLoadFilePaths =
+		filePaths === undefined &&
+		Boolean(files) &&
+		connected &&
+		!isBroadRoot &&
+		(!isCustomMode || mentionRequested);
+
 	useEffect(() => {
-		if (filePaths !== undefined || !files || !connected || !activeDirectory) return;
+		if (!shouldLoadFilePaths || !files) return;
 		let cancelled = false;
 		void loadFilePathsCached(files, activeDirectory).then((paths) => {
-			if (!cancelled) setLoadedFilePaths(paths);
+			if (!cancelled) setLoadedFiles({ root: activeDirectory, paths });
 		});
 		return () => {
 			cancelled = true;
 		};
-	}, [activeDirectory, connected, filePaths, files]);
-	const resolvedFilePaths = filePaths ?? loadedFilePaths;
+	}, [activeDirectory, files, shouldLoadFilePaths]);
+	const resolvedFilePaths =
+		filePaths ?? (shouldLoadFilePaths && loadedFiles?.root === activeDirectory ? loadedFiles.paths : []);
 
 	const previewWorktreePath = useMemo(() => {
 		if (!isolateActive || !selectedTarget) return undefined;
@@ -451,6 +471,7 @@ export function DraftThreadView({
 								disabled={!connected || submitting}
 								onChange={(event) => {
 									setCustomPath(event.target.value);
+									setMentionRequested(false);
 									if (error) setError(undefined);
 								}}
 								placeholder="/path/to/repo or ~/project"
@@ -484,6 +505,10 @@ export function DraftThreadView({
 					selfdrive={selfdrive}
 					onToggleSelfdrive={setSelfdrive}
 					filePaths={resolvedFilePaths}
+					onValueChange={(nextValue) => {
+						const hasMention = /(?:^|\s)@/.test(nextValue);
+						if (hasMention !== mentionRequested) setMentionRequested(hasMention);
+					}}
 					availableCommands={availableCommands}
 					sending={submitting}
 					disabled={!connected}

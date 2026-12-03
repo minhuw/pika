@@ -23,9 +23,9 @@ export const LIMITS = {
     maxClientBacklogBytes: 1 * MiB,
     maxReadBytes: 512 * KiB,
     maxReadDirEntries: 5_000,
-    /** `fs.list`: at most this many paths, whose UTF-8 bytes together stay under `maxListBytes` (one record). */
+    /** `fs.list` / `git.status`: at most this many paths, whose UTF-8 bytes together stay under `maxListBytes` so the encrypted base64url WS frame stays under the 1 MiB server cap. */
     maxListEntries: 50_000,
-    maxListBytes: 768 * KiB,
+    maxListBytes: 512 * KiB,
     /** `git.status`: at most this many entries, tracked changes before untracked files. */
     maxStatusEntries: 5_000,
     /** `checkouts.list` and `checkouts.changed`: at most this many checkouts, each with at most `maxWorktrees`. */

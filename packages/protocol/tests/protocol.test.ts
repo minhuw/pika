@@ -20,6 +20,9 @@ describe("routing frames", () => {
         expect(parseServerToNode({ type: "frame", channel: "c1", body: { t: "rec" } }).ok).toBe(true);
         expect(parseServerToClient({ type: "nodes", items: [{ id: "n1", name: "node01", online: true }] }).ok).toBe(true);
         expect(parseServerToClient({ type: "refused", ref: "r1", code: "node_offline" }).ok).toBe(true);
+        expect(parseServerToClient({ type: "close", channel: "c1", code: "node_offline" }).ok).toBe(true);
+        expect(parseServerToNode({ type: "close", channel: "c1", code: "client_gone" }).ok).toBe(true);
+        expect(parseServerToClient({ type: "close", channel: "c1", code: 1001 })).toMatchObject({ ok: false, reason: "invalid", type: "close" });
         expect(parseClientToServer({ type: "open", ref: "r1", node: "n1" }).ok).toBe(true);
     });
 
@@ -343,6 +346,11 @@ describe("checkouts", () => {
         expect(PROTOCOL_VERSION).toBe(1);
         expect(PROTOCOL_VERSIONS).toEqual([1]);
         expect(LIMITS.maxRecordBytes).toBe(1024 * 1024);
+        expect(LIMITS.maxListBytes).toBe(512 * 1024);
+        // Worst-case base64url encrypted WS frame for a max-sized `fs.list` reply stays comfortably below the 1 MiB server cap (`NODE_MAX_FRAME_BYTES`).
+        const maxListPlainBytes = LIMITS.maxListBytes + 256;
+        const maxListEnvelopeBytes = Math.ceil((maxListPlainBytes + 16) * 4 / 3) + 256;
+        expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
         expect(LIMITS.maxHostWorkers).toBe(32);
         expect(LIMITS.maxAgents).toBe(32);
         expect(LIMITS.maxCatalogAgents).toBe(512);

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentAttachEntry } from "../src/nodes/contract";
+import type { NodeFiles } from "../src/nodes/files";
 import { DraftThreadView } from "../src/nodes/workspace/DraftThreadView";
 import { saveLastSelection, type HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import { groupTranscriptEntries, summarizeToolCall, WorklogGroupView, type WorklogBlock } from "../src/nodes/workspace/WorklogGroup";
@@ -363,5 +364,74 @@ describe("DraftThreadView", () => {
 		expect(await screen.findByText("Enter a branch name for the new isolated worktree.")).toBeTruthy();
 		expect(onSubmitDraft).not.toHaveBeenCalled();
 		expect(textarea.value).toBe("Start work");
+	});
+
+	it("avoids unprompted fs.list on home/custom paths and loads custom path files lazily on @ mention", async () => {
+		const repo = gitCheckout("a", `${HOME}/pika`);
+		const request = vi.fn(async (_method: string, params: { root: string }) => ({
+			paths: params.root === `${HOME}/scratch/demo` ? ["src/app.ts", "README.md"] : ["src/index.ts"],
+			truncated: false,
+			source: "git" as const,
+		}));
+		const fakeFiles = { request } as unknown as NodeFiles;
+
+		render(
+			<DraftThreadView
+				nodeName="macbook"
+				home={HOME}
+				checkouts={[repo]}
+				files={fakeFiles}
+				providers={PROVIDERS}
+				onSubmitDraft={vi.fn(async () => {})}
+			/>,
+		);
+
+		// Explicit non-home checkout preloads fs.list.
+		await waitFor(() => expect(request).toHaveBeenCalledWith("fs.list", { root: `${HOME}/pika` }));
+
+		// Switching to Custom path… defaults to HOME and must NOT trigger fs.list(HOME).
+		fireEvent.click(document.querySelector("[data-draft-worktree-picker]")!);
+		fireEvent.click(await screen.findByText("Custom path…"));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(request).not.toHaveBeenCalledWith("fs.list", { root: HOME });
+
+		// Typing a custom directory must NOT eagerly fire fs.list before @ mention.
+		const pathInput = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!;
+		fireEvent.change(pathInput, { target: { value: "~/scratch/demo" } });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(request).not.toHaveBeenCalledWith("fs.list", { root: `${HOME}/scratch/demo` });
+
+		// Typing @ in the composer lazily loads fs.list for the non-home custom directory.
+		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		fireEvent.change(textarea, { target: { value: "Inspect @app", selectionStart: 12 } });
+		await waitFor(() => expect(request).toHaveBeenCalledWith("fs.list", { root: `${HOME}/scratch/demo` }));
+		const popup = await waitFor(() => {
+			const el = document.querySelector("[data-composer-autocomplete='file']");
+			if (!el) throw new Error("autocomplete not open");
+			return el;
+		});
+		expect(popup.textContent).toContain("app.ts");
+		expect(popup.textContent).toContain("src");
+	});
+
+	it("never fires fs.list on home when mounting with zero checkouts", async () => {
+		const request = vi.fn(async () => ({ paths: [], truncated: false, source: "walk" as const }));
+		const fakeFiles = { request } as unknown as NodeFiles;
+
+		render(
+			<DraftThreadView
+				nodeName="macbook"
+				home={HOME}
+				checkouts={[]}
+				files={fakeFiles}
+				providers={PROVIDERS}
+				onSubmitDraft={vi.fn(async () => {})}
+			/>,
+		);
+
+		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		fireEvent.change(textarea, { target: { value: "@foo", selectionStart: 4 } });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(request).not.toHaveBeenCalled();
 	});
 });
