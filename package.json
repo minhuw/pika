@@ -27,6 +27,8 @@
 		"build": "pnpm run build:web && pnpm run build:desktop",
 		"build:web": "pnpm --filter @pika/web build",
 		"build:desktop": "pnpm --filter @pika/desktop build",
+		"install:desktop": "pnpm --filter @pika/desktop run install:mac",
+		"build:desktop:install": "pnpm run build:web && pnpm --filter @pika/desktop run build:install:mac",
 		"dev:web": "pnpm --filter @pika/web dev",
 		"dev:desktop": "pnpm --filter @pika/desktop dev",
 		"rust:test": "PIKA_PRICES=off CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$HOME/.cache/pika-target}\" cargo test --locked --workspace",

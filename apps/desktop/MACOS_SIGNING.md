@@ -9,6 +9,8 @@ This guide covers signing and notarizing the Pika Electron desktop app for macOS
 | `pack:local` | `electron-builder.yml` | `mac*/pika.app` | Strictly unsigned (`identity: null`, `hardenedRuntime: false`) | Disabled |
 | `pack:mac:signed` | `electron-builder.mac.yml` | `mac*/pika.app` | Signed (`Developer ID Application`, Hardened Runtime) | Skipped by default (fast local dogfooding) |
 | `dist:mac` | `electron-builder.mac.yml` | `*.dmg`, `*.zip`, `mac*/pika.app` | Signed (`Developer ID Application`, Hardened Runtime) | Auto-enabled when credentials are set |
+| `install:mac` | `scripts/install-mac.mjs` | `/Applications/pika.app` | Verifies existing signed bundle (`--no-verify` to skip) | N/A (installs already-built `.app`) |
+| `build:install:mac` | `electron-builder.mac.yml` | `/Applications/pika.app` | Signed (`Developer ID Application`, Hardened Runtime) | Skipped (`--no-op --install`, fast local update) |
 
 All signed builds run `scripts/after-pack.mjs` (`@electron/fuses`) **before** `electron-builder` signs the `.app`, so the Developer ID signature covers both the flipped fuses and embedded ASAR integrity metadata. `electron-builder.yml` stays strictly unsigned so local development and Playwright E2E tests work without an Apple Developer certificate or 1Password.
 
@@ -175,9 +177,29 @@ pnpm --filter @pika/desktop run dist:mac -- --no-op
 
 # Validate flags & credentials and print the electron-builder command without building
 pnpm --filter @pika/desktop run dist:mac -- --dry-run
+
+# Install the already-built dist/mac-*/pika.app into /Applications/pika.app and relaunch
+pnpm run install:desktop
+
+# Fast full local update (web + desktop + bundled pika-node + Developer ID sign -> /Applications/pika.app)
+pnpm run build:desktop:install
+
+# Build, notarize, and immediately install into /Applications/pika.app
+pnpm --filter @pika/desktop run dist:mac -- --require-notarize --install
 ```
 
+### Automated Local Installation (`scripts/install-mac.mjs`)
+
+`pnpm run install:desktop` (and `--install` on `scripts/build-mac.mjs`) automates updating `/Applications/pika.app` without mounting or dragging a `.dmg`:
+
+1. Verifies the source bundle signature (`codesign --verify --deep --strict`) before touching `/Applications/pika.app`.
+2. Gracefully stops any running `/Applications/pika.app` Electron processes via `SIGTERM` (leaving `launchd`-managed `com.pika.node` untouched during the swap).
+3. Copies the new bundle via `ditto` into a sibling staging path and atomically swaps it into `/Applications/pika.app` with automatic rollback on failure.
+4. Re-verifies `/Applications/pika.app`, kickstarts the `com.pika.node` LaunchAgent when loaded so the local daemon immediately picks up the updated bundled `pika-node`, and launches `/Applications/pika.app` (pass `--no-launch` to skip opening).
+
 ### Additional flags & signing env vars
+
+- `--install`, `--no-launch`, `--dest <path>`: install the built `pika.app` into `/Applications` (or a custom directory/`.app` path) after `electron-builder` succeeds.
 
 - `--arm64`, `--x64`, `--universal`: override target architecture (defaults to host architecture, e.g. `arm64` on Apple Silicon).
 - `--no-op` / `PIKA_NO_OP=1`: disable local `scripts/with-secrets.sh` / 1Password re-exec and use current environment variables only.

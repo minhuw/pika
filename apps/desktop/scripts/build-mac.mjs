@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { installMacApp } from "./install-mac.mjs";
 
 export const MAC_CONFIG_FILE = "electron-builder.mac.yml";
 export const RTC_HELPER_BUNDLE_NAME = "PikaRtcHelper.app";
@@ -127,6 +128,9 @@ export function buildOnePasswordReexecArgs({ scriptPath = DEFAULT_SCRIPT_PATH, a
  * - `--no-op`
  * - `--dry-run`
  * - `--arm64` | `--x64` | `--universal`
+ * - `--install`
+ * - `--no-launch`
+ * - `--dest <path>` / `--dest=<path>`
  * - `-h` | `--help`
  */
 export function parseCliArgs(argv) {
@@ -136,6 +140,9 @@ export function parseCliArgs(argv) {
 	let noOp = false;
 	let dryRun = false;
 	let arch = null;
+	let install = false;
+	let noLaunch = false;
+	let dest = null;
 	let help = false;
 
 	const setArch = (nextArch) => {
@@ -195,6 +202,31 @@ export function parseCliArgs(argv) {
 			dryRun = true;
 			continue;
 		}
+		if (arg === "--install") {
+			install = true;
+			continue;
+		}
+		if (arg === "--no-launch") {
+			noLaunch = true;
+			continue;
+		}
+		if (arg === "--dest") {
+			const next = argv[i + 1];
+			if (!next || next.startsWith("-")) {
+				throw new Error("Missing value for --dest.");
+			}
+			dest = next;
+			i += 1;
+			continue;
+		}
+		if (arg.startsWith("--dest=")) {
+			const value = arg.slice("--dest=".length);
+			if (!value) {
+				throw new Error("Missing value for --dest.");
+			}
+			dest = value;
+			continue;
+		}
 		if (arg === "--arm64" || arg === "--x64" || arg === "--universal") {
 			setArch(arg.slice(2));
 			continue;
@@ -206,7 +238,7 @@ export function parseCliArgs(argv) {
 		throw new Error("Cannot combine --require-notarize and --no-notarize.");
 	}
 
-	return { mode, requireNotarize, noNotarize, noOp, dryRun, arch, help };
+	return { mode, requireNotarize, noNotarize, noOp, dryRun, arch, install, noLaunch, dest, help };
 }
 
 function validatePrivateKeyPem(pemText, source) {
@@ -617,6 +649,9 @@ export function formatUsage() {
 		"  --no-op              Skip local 1Password (.env.op) secret injection and use current env vars only",
 		"  --dry-run            Validate flags & credentials and print the build plan without running electron-builder",
 		"  --arm64|--x64|--universal  Override target macOS architecture (defaults to host arch)",
+		"  --install            Atomically install built pika.app into /Applications (or --dest) and relaunch",
+		"  --no-launch          When used with --install, skip opening pika.app after installation",
+		"  --dest <path>        Override target install directory or .app path when used with --install",
 		"  -h, --help           Show this help message",
 	].join("\n");
 }
@@ -775,8 +810,7 @@ function removeMatchingEntries(dirPath, predicate) {
  * valid macOS Mach-O binaries for the target architecture.
  */
 export function pruneStagedPikaNode(stageDir, arch = process.arch) {
-	const allowedDarwinArches =
-		arch === "universal" ? new Set(["darwin-arm64", "darwin-x64"]) : new Set([`darwin-${arch || process.arch}`]);
+	const allowedDarwinArches = arch === "universal" ? new Set(["darwin-arm64", "darwin-x64"]) : new Set([`darwin-${arch || process.arch}`]);
 
 	const nodeModulesDir = join(stageDir, "node_modules");
 
@@ -823,12 +857,7 @@ export function pruneStagedPikaNode(stageDir, arch = process.arch) {
 	const agentDesktopBinDir = join(nodeModulesDir, "agent-desktop", "bin");
 	if (existsSync(agentDesktopBinDir)) {
 		for (const entry of readdirSync(agentDesktopBinDir)) {
-			if (
-				entry.includes("-linux-") ||
-				entry.includes("-win32-") ||
-				entry.endsWith(".exe") ||
-				entry.endsWith(".exe.sha256")
-			) {
+			if (entry.includes("-linux-") || entry.includes("-win32-") || entry.endsWith(".exe") || entry.endsWith(".exe.sha256")) {
 				rmSync(join(agentDesktopBinDir, entry), { recursive: true, force: true });
 				continue;
 			}
@@ -983,11 +1012,7 @@ export function stagePikaNodeRuntime({
 			)}\n`,
 			"utf8",
 		);
-		writeFileSync(
-			join(agentModulesShimDir, "manifest.mjs"),
-			'export * from "../../../packages/agent-modules/manifest.ts";\n',
-			"utf8",
-		);
+		writeFileSync(join(agentModulesShimDir, "manifest.mjs"), 'export * from "../../../packages/agent-modules/manifest.ts";\n', "utf8");
 
 		pruneStagedPikaNode(stageDir, arch);
 
@@ -1042,6 +1067,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 	console.log(`[build-mac] mode=${plan.mode} config=${plan.configFile} arch=${plan.arch ?? `${process.arch} (host)`}`);
 	console.log(`[build-mac] notarization=${plan.notarize ? "enabled" : "skipped"} (${plan.reason})`);
 	console.log(`[build-mac] command: electron-builder ${plan.args.join(" ")}`);
+	if (parsed.install) {
+		console.log(`[build-mac] post-build install: dest=${parsed.dest ?? "/Applications/pika.app"} launch=${!parsed.noLaunch}`);
+	}
 
 	if (parsed.dryRun) {
 		console.log("[build-mac] --dry-run set; skipping electron-builder execution.");
@@ -1070,8 +1098,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 	}
 
 	const builderBin = options.builderBin ?? resolveElectronBuilderBin(appRoot);
+	let exitCode = 1;
 	try {
-		return await withPreparedBuildEnv(
+		exitCode = await withPreparedBuildEnv(
 			plan,
 			env,
 			(childEnv, cleanup) =>
@@ -1091,6 +1120,20 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 		stagedRtcHelper.cleanup();
 		stagedPikaNode.cleanup();
 	}
+
+	if (exitCode === 0 && parsed.install) {
+		const installer = options.installFn ?? installMacApp;
+		await installer({
+			appRoot,
+			cwd,
+			arch: plan.arch,
+			dest: parsed.dest,
+			launch: !parsed.noLaunch,
+			platform,
+		});
+	}
+
+	return exitCode;
 }
 
 const isDirectExecution = process.argv[1] !== undefined && resolve(process.argv[1]) === DEFAULT_SCRIPT_PATH;

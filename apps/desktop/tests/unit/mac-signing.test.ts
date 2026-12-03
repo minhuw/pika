@@ -1,5 +1,16 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -12,6 +23,9 @@ interface ParsedCliArgs {
 	noOp: boolean;
 	dryRun: boolean;
 	arch: "arm64" | "x64" | "universal" | null;
+	install: boolean;
+	noLaunch: boolean;
+	dest: string | null;
 	help: boolean;
 }
 
@@ -87,12 +101,7 @@ interface BuildMacModule {
 	formatUsage: () => string;
 	RTC_HELPER_BUNDLE_NAME: string;
 	RTC_HELPER_BUNDLE_ID: string;
-	stageRtcHelperApp: (options?: {
-		appRoot?: string;
-		repoRoot?: string;
-		env?: Record<string, string | undefined>;
-		version?: string;
-	}) => {
+	stageRtcHelperApp: (options?: { appRoot?: string; repoRoot?: string; env?: Record<string, string | undefined>; version?: string }) => {
 		staged: boolean;
 		appPath: string;
 		bundleId: string;
@@ -113,15 +122,74 @@ interface BuildMacModule {
 			builderBin?: string;
 			tempBaseDir?: string;
 			platform?: string;
+			installFn?: (options: Record<string, unknown>) => Promise<unknown>;
 		},
 	) => Promise<number>;
+}
+
+interface InstallMacModule {
+	APP_BUNDLE_NAME: string;
+	LAUNCHD_LABEL: string;
+	parseInstallArgs: (argv: string[]) => {
+		source: string | null;
+		dest: string | null;
+		arch: "arm64" | "x64" | "universal" | null;
+		launch: boolean;
+		verify: boolean;
+		restartNode: boolean;
+		dryRun: boolean;
+		help: boolean;
+	};
+	formatInstallUsage: () => string;
+	getDistAppCandidates: (options?: { appRoot?: string; arch?: string | null; hostArch?: string }) => string[];
+	resolveSourceAppPath: (options?: {
+		source?: string | null;
+		appRoot?: string;
+		arch?: string | null;
+		hostArch?: string;
+		cwd?: string;
+		homeDir?: string;
+		exists?: (path: string) => boolean;
+	}) => string;
+	resolveDestAppPath: (options?: { dest?: string | null; cwd?: string; homeDir?: string }) => string;
+	findAppProcesses: (psOutput: string, appPath: string) => { mainPids: number[]; allPids: number[] };
+	atomicSwapAppBundle: (
+		sourcePath: string,
+		destPath: string,
+		options?: {
+			execFn?: (file: string, args: string[]) => string;
+			exists?: (path: string) => boolean;
+			mkdir?: typeof mkdirSync;
+			rename?: (oldPath: string, newPath: string) => void;
+			rm?: typeof rmSync;
+			now?: () => number;
+			pid?: number;
+		},
+	) => { stagingPath: string; backupPath: string; replacedExisting: boolean };
+	restartLocalNodeLaunchAgent: (options?: {
+		homeDir?: string;
+		uid?: number;
+		exists?: (path: string) => boolean;
+		execFn?: (file: string, args: string[]) => string;
+		log?: (msg: string) => void;
+	}) => { restarted: boolean; reason?: string; serviceTarget?: string };
+	installMacApp: (options?: Record<string, unknown>) => Promise<{
+		sourcePath: string;
+		destPath: string;
+		dryRun: boolean;
+		replacedExisting?: boolean;
+		launched?: boolean;
+		nodeRestart?: { restarted: boolean; reason?: string };
+	}>;
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = resolve(here, "../..");
 const buildMacScriptPath = resolve(desktopRoot, "scripts", "build-mac.mjs");
+const installMacScriptPath = resolve(desktopRoot, "scripts", "install-mac.mjs");
 
 const buildMac = (await import(pathToFileURL(buildMacScriptPath).href)) as BuildMacModule;
+const installMac = (await import(pathToFileURL(installMacScriptPath).href)) as InstallMacModule;
 
 type YamlScalar = string | boolean | null;
 type YamlValue = YamlScalar | YamlScalar[] | Record<string, YamlScalar | YamlScalar[]>;
@@ -857,6 +925,9 @@ describe("build-mac CLI parsing, build plan resolution, and electron-builder arg
 			noOp: false,
 			dryRun: false,
 			arch: null,
+			install: false,
+			noLaunch: false,
+			dest: null,
 			help: false,
 		});
 		expect(buildMac.parseCliArgs(["--mode=dist", "--", "--require-notarize", "--no-op", "--arm64", "--dry-run"])).toEqual({
@@ -866,19 +937,26 @@ describe("build-mac CLI parsing, build plan resolution, and electron-builder arg
 			noOp: true,
 			dryRun: true,
 			arch: "arm64",
+			install: false,
+			noLaunch: false,
+			dest: null,
 			help: false,
 		});
-		expect(buildMac.parseCliArgs(["--dir", "--no-notarize", "--universal"])).toEqual({
+		expect(buildMac.parseCliArgs(["--dir", "--no-notarize", "--universal", "--install", "--no-launch", "--dest=/tmp/Apps"])).toEqual({
 			mode: "dir",
 			requireNotarize: false,
 			noNotarize: true,
 			noOp: false,
 			dryRun: false,
 			arch: "universal",
+			install: true,
+			noLaunch: true,
+			dest: "/tmp/Apps",
 			help: false,
 		});
 
 		expect(buildMac.formatUsage()).toContain("--no-op");
+		expect(buildMac.formatUsage()).toContain("--install");
 
 		expect(() => buildMac.parseCliArgs(["--require-notarize", "--no-notarize"])).toThrow(
 			/Cannot combine --require-notarize and --no-notarize/,
@@ -1110,6 +1188,8 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 		expect(pkg.scripts["pack:local"]).toBe("pnpm run build && electron-builder --dir -c electron-builder.yml");
 		expect(pkg.scripts["pack:mac:signed"]).toBe("pnpm run build && node scripts/build-mac.mjs --mode dir");
 		expect(pkg.scripts["dist:mac"]).toBe("pnpm run build && node scripts/build-mac.mjs --mode dist");
+		expect(pkg.scripts["install:mac"]).toBe("node scripts/install-mac.mjs");
+		expect(pkg.scripts["build:install:mac"]).toBe("pnpm run build && node scripts/build-mac.mjs --mode dir --no-op --install");
 	});
 
 	it("stages PikaRtcHelper.app (dev.pika.rtc-helper) in build-mac.mjs and declares extraResources in electron-builder.mac.yml", () => {
@@ -1172,7 +1252,10 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 			mkdirSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64"), { recursive: true });
 			mkdirSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-x64"), { recursive: true });
 			mkdirSync(join(nm, "@earendil-works", "pi-tui", "native", "linux", "prebuilds", "linux-x64"), { recursive: true });
-			writeFileSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64", "darwin-platform.node"), "arm64");
+			writeFileSync(
+				join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64", "darwin-platform.node"),
+				"arm64",
+			);
 			writeFileSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-x64", "darwin-platform.node"), "x64");
 			writeFileSync(join(nm, "@earendil-works", "pi-tui", "native", "linux", "prebuilds", "linux-x64", "linux-platform-x11.node"), "linux");
 
@@ -1194,11 +1277,257 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 			expect(existsSync(join(nm, "agent-desktop", "bin", "agent-desktop-darwin-x64"))).toBe(false);
 			expect(existsSync(join(nm, "agent-desktop", "bin", "agent-desktop-linux-arm64"))).toBe(false);
 			expect(existsSync(join(nm, "agent-desktop", "bin", "agent-desktop-win32-x64.exe"))).toBe(false);
-			expect(existsSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64", "darwin-platform.node"))).toBe(true);
+			expect(
+				existsSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-arm64", "darwin-platform.node")),
+			).toBe(true);
 			expect(existsSync(join(nm, "@earendil-works", "pi-tui", "native", "darwin", "prebuilds", "darwin-x64"))).toBe(false);
 			expect(existsSync(join(nm, "@earendil-works", "pi-tui", "native", "linux"))).toBe(false);
 			expect(existsSync(join(dir, "packages", "pika-node", "tests"))).toBe(false);
 			expect(existsSync(join(nm, "foo.js.map"))).toBe(false);
+		});
+	});
+});
+
+describe("macOS local installer (scripts/install-mac.mjs)", () => {
+	it("parses install CLI flags and rejects invalid options", () => {
+		expect(installMac.parseInstallArgs([])).toEqual({
+			source: null,
+			dest: null,
+			arch: null,
+			launch: true,
+			verify: true,
+			restartNode: true,
+			dryRun: false,
+			help: false,
+		});
+
+		expect(
+			installMac.parseInstallArgs([
+				"--",
+				"--source",
+				"./dist/mac-arm64/pika.app",
+				"--dest=~/Applications",
+				"--arm64",
+				"--no-launch",
+				"--no-verify",
+				"--no-restart-node",
+				"--dry-run",
+			]),
+		).toEqual({
+			source: "./dist/mac-arm64/pika.app",
+			dest: "~/Applications",
+			arch: "arm64",
+			launch: false,
+			verify: false,
+			restartNode: false,
+			dryRun: true,
+			help: false,
+		});
+
+		expect(installMac.formatInstallUsage()).toContain("--no-launch");
+		expect(() => installMac.parseInstallArgs(["--arm64", "--x64"])).toThrow(/Conflicting architecture flags/);
+		expect(() => installMac.parseInstallArgs(["--source"])).toThrow(/Missing value for --source/);
+		expect(() => installMac.parseInstallArgs(["--unknown"])).toThrow(/Unknown argument: --unknown/);
+	});
+
+	it("resolves dist/mac-* source candidates and expands destination paths safely", () => {
+		const fakeAppRoot = "/repo/apps/desktop";
+		expect(installMac.getDistAppCandidates({ appRoot: fakeAppRoot, hostArch: "arm64" })[0]).toBe(
+			"/repo/apps/desktop/dist/mac-arm64/pika.app",
+		);
+		expect(installMac.getDistAppCandidates({ appRoot: fakeAppRoot, arch: "universal" })).toEqual([
+			"/repo/apps/desktop/dist/mac-universal/pika.app",
+		]);
+
+		const found = installMac.resolveSourceAppPath({
+			appRoot: fakeAppRoot,
+			hostArch: "arm64",
+			exists: (p) => p === "/repo/apps/desktop/dist/mac-universal/pika.app",
+		});
+		expect(found).toBe("/repo/apps/desktop/dist/mac-universal/pika.app");
+
+		expect(installMac.resolveDestAppPath({ dest: null })).toBe("/Applications/pika.app");
+		expect(installMac.resolveDestAppPath({ dest: "~/Applications", homeDir: "/Users/alice" })).toBe("/Users/alice/Applications/pika.app");
+		expect(installMac.resolveDestAppPath({ dest: "~/Applications/Custom.app", homeDir: "/Users/alice" })).toBe(
+			"/Users/alice/Applications/Custom.app",
+		);
+	});
+
+	it("matches only pika.app Electron processes and ignores background pika-node launchd daemons", () => {
+		const ps = [
+			"  101 /Applications/pika.app/Contents/MacOS/pika",
+			"  102 /Applications/pika.app/Contents/Frameworks/pika Helper (Renderer).app/Contents/MacOS/pika Helper (Renderer) --type=renderer",
+			"  103 /Applications/pika.app/Contents/Frameworks/pika Helper (GPU).app/Contents/MacOS/pika Helper (GPU) --type=gpu-process",
+			"  104 /opt/homebrew/bin/node /Applications/pika.app/Contents/Resources/pika-node/packages/pika-node/src/cli.ts daemon",
+			"  105 /repo/apps/desktop/dist/mac-arm64/pika.app/Contents/MacOS/pika",
+		].join("\n");
+
+		expect(installMac.findAppProcesses(ps, "/Applications/pika.app")).toEqual({
+			mainPids: [101],
+			allPids: [101, 102, 103],
+		});
+	});
+
+	it("atomically swaps an existing bundle and rolls back cleanly if rename fails", () => {
+		withTempDir("pika-install-swap-", (dir) => {
+			const source = join(dir, "src", "pika.app");
+			const destDir = join(dir, "Applications");
+			const dest = join(destDir, "pika.app");
+
+			mkdirSync(join(source, "Contents", "MacOS"), { recursive: true });
+			writeFileSync(join(source, "Contents", "version.txt"), "new-version");
+
+			mkdirSync(join(dest, "Contents", "MacOS"), { recursive: true });
+			writeFileSync(join(dest, "Contents", "version.txt"), "old-version");
+
+			const fakeDitto = (file: string, args: string[]) => {
+				if (file === "ditto") {
+					const [from, to] = args;
+					mkdirSync(join(to!, "Contents", "MacOS"), { recursive: true });
+					writeFileSync(join(to!, "Contents", "version.txt"), readFileSync(join(from!, "Contents", "version.txt"), "utf8"));
+				}
+				return "";
+			};
+
+			const result = installMac.atomicSwapAppBundle(source, dest, {
+				execFn: fakeDitto,
+				now: () => 1000,
+				pid: 42,
+			});
+			expect(result.replacedExisting).toBe(true);
+			expect(readFileSync(join(dest, "Contents", "version.txt"), "utf8")).toBe("new-version");
+			expect(existsSync(result.backupPath)).toBe(false);
+			expect(existsSync(result.stagingPath)).toBe(false);
+
+			// Now simulate a swap failure after moving dest -> backup and verify automatic rollback.
+			writeFileSync(join(source, "Contents", "version.txt"), "broken-version");
+			let renameCalls = 0;
+			expect(() =>
+				installMac.atomicSwapAppBundle(source, dest, {
+					execFn: fakeDitto,
+					rename: (oldPath, newPath) => {
+						renameCalls += 1;
+						if (renameCalls === 2) {
+							throw new Error("EXDEV simulated swap failure");
+						}
+						// Use real fs rename for backup + rollback steps.
+						renameSync(oldPath, newPath);
+					},
+					now: () => 2000,
+					pid: 42,
+				}),
+			).toThrow(/EXDEV simulated swap failure/);
+
+			expect(readFileSync(join(dest, "Contents", "version.txt"), "utf8")).toBe("new-version");
+		});
+	});
+
+	it("restarts com.pika.node LaunchAgent only when plist exists and service is loaded", () => {
+		const calls: Array<[string, string[]]> = [];
+		const okExec = (file: string, args: string[]) => {
+			calls.push([file, args]);
+			return "";
+		};
+
+		expect(
+			installMac.restartLocalNodeLaunchAgent({
+				homeDir: "/Users/alice",
+				uid: 501,
+				exists: () => false,
+				execFn: okExec,
+				log: () => {},
+			}),
+		).toEqual({ restarted: false, reason: "not-installed" });
+
+		expect(
+			installMac.restartLocalNodeLaunchAgent({
+				homeDir: "/Users/alice",
+				uid: 501,
+				exists: () => true,
+				execFn: (_file, args) => {
+					if (args[0] === "print") throw new Error("Could not find service");
+					return "";
+				},
+				log: () => {},
+			}),
+		).toEqual({ restarted: false, reason: "not-loaded" });
+
+		expect(
+			installMac.restartLocalNodeLaunchAgent({
+				homeDir: "/Users/alice",
+				uid: 501,
+				exists: () => true,
+				execFn: okExec,
+				log: () => {},
+			}),
+		).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node" });
+		expect(calls).toEqual([
+			["launchctl", ["print", "gui/501/com.pika.node"]],
+			["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]],
+		]);
+	});
+
+	it("orchestrates pre-verify, quit, swap, post-verify, LaunchAgent kickstart, and relaunch", async () => {
+		await withTempDirAsync("pika-install-full-", async (dir) => {
+			const source = join(dir, "dist", "mac-arm64", "pika.app");
+			const destDir = join(dir, "Applications");
+			const dest = join(destDir, "pika.app");
+			const homeDir = join(dir, "home");
+			mkdirSync(join(source, "Contents", "MacOS"), { recursive: true });
+			writeFileSync(join(source, "Contents", "MacOS", "pika"), "#!/bin/sh\n", { mode: 0o755 });
+			writeFileSync(
+				join(source, "Contents", "Info.plist"),
+				"<plist><dict><key>CFBundleIdentifier</key><string>dev.pika.desktop</string><key>CFBundleShortVersionString</key><string>0.1.0</string></dict></plist>",
+			);
+			mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+			writeFileSync(join(homeDir, "Library", "LaunchAgents", "com.pika.node.plist"), "<plist/>");
+
+			const calls: Array<[string, string[]]> = [];
+			const killed: Array<[number, string]> = [];
+			let running = true;
+
+			const res = await installMac.installMacApp({
+				platform: "darwin",
+				source,
+				dest: destDir,
+				homeDir,
+				uid: 501,
+				log: () => {},
+				sleepFn: async () => {},
+				killFn: (pid: number, sig: string) => {
+					killed.push([pid, sig]);
+					running = false;
+				},
+				execFn: (file: string, args: string[]) => {
+					calls.push([file, args]);
+					if (file === "ps") {
+						return running ? ` 9001 ${dest}/Contents/MacOS/pika\n` : "";
+					}
+					if (file === "ditto") {
+						const [, to] = args;
+						mkdirSync(join(to!, "Contents", "MacOS"), { recursive: true });
+						writeFileSync(join(to!, "Contents", "MacOS", "pika"), "#!/bin/sh\n");
+						writeFileSync(join(to!, "Contents", "Info.plist"), "<plist/>");
+					}
+					return "";
+				},
+			});
+
+			expect(res.destPath).toBe(dest);
+			expect(res.launched).toBe(true);
+			expect(res.nodeRestart).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node" });
+			expect(killed).toEqual([[9001, "SIGTERM"]]);
+			expect(calls.map(([cmd, args]) => `${cmd} ${args[0]}`)).toEqual([
+				"codesign --verify",
+				"ps -axo",
+				"ps -axo",
+				`ditto ${source}`,
+				"xattr -dr",
+				"codesign --verify",
+				"launchctl print",
+				"launchctl kickstart",
+				"open -a",
+			]);
 		});
 	});
 });

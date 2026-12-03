@@ -14,7 +14,9 @@
 		"test:e2e": "playwright test",
 		"pack:local": "pnpm run build && electron-builder --dir -c electron-builder.yml",
 		"pack:mac:signed": "pnpm run build && node scripts/build-mac.mjs --mode dir",
-		"dist:mac": "pnpm run build && node scripts/build-mac.mjs --mode dist"
+		"dist:mac": "pnpm run build && node scripts/build-mac.mjs --mode dist",
+		"install:mac": "node scripts/install-mac.mjs",
+		"build:install:mac": "pnpm run build && node scripts/build-mac.mjs --mode dir --no-op --install"
 	},
 	"dependencies": {
 		"@pika/protocol": "workspace:*",
