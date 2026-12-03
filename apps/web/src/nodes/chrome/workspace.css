@@ -1,14 +1,27 @@
 /*
- * Workspace chrome rules (`docs/specs/DESIGN.workspace.md`), scoped under `[data-workspace]`.
+ * Workspace chrome rules (`docs/specs/DESIGN.workspace.md` & `docs/specs/DESIGN.workspace.v2.md`),
+ * scoped under `[data-workspace]`.
  *
- * Palette tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]`). This sheet adds only the
- * desktop-chrome overrides Workspace needs: translucent hover ink, arrow cursor, non-selectable chrome,
+ * Palette tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]`). This sheet adds the
+ * desktop-chrome overrides Workspace needs: recessed-shell + inset-sheet v2 surfaces, 95% neutral tonal
+ * hover/active fills, floating card elevation, translucent hover ink, arrow cursor, non-selectable chrome,
  * 28 px dialog/toolbar buttons, and the synchronized working ring.
  */
 
 [data-workspace] {
 	--color-hover: rgb(22 26 31 / 0.055);
 	--color-soft: var(--color-sidebar);
+
+	/* Workspace v2 recessed shell, rounded inset canvas sheet, neutral tonal states, and subtle elevation. */
+	--ws-shell: #f4f4f5;
+	--ws-inset: #ffffff;
+	--ws-inset-shadow: 0 0 0 1px rgb(15 17 21 / 0.065), 0 1px 2px rgb(15 17 21 / 0.025);
+	--ws-subtle: rgb(15 17 21 / 0.045);
+	--ws-hover: rgb(15 17 21 / 0.055);
+	--ws-active: rgb(15 17 21 / 0.075);
+	--ws-line: rgb(15 17 21 / 0.075);
+	--ws-float-shadow: 0 8px 28px rgb(15 17 21 / 0.07), 0 0 0 1px rgb(15 17 21 / 0.06);
+	--ws-composer-shadow: 0 2px 10px rgb(15 17 21 / 0.04), 0 0 0 1px rgb(15 17 21 / 0.09);
 
 	font-size: 13px;
 	line-height: 1.45;
@@ -25,6 +38,16 @@
 	--color-red-soft: rgb(255 122 107 / 0.12);
 	--color-yellow-soft: rgb(242 163 58 / 0.12);
 	--color-green-soft: rgb(79 196 127 / 0.12);
+
+	--ws-shell: #121316;
+	--ws-inset: #181a1e;
+	--ws-inset-shadow: 0 0 0 1px rgb(255 255 255 / 0.065);
+	--ws-subtle: rgb(255 255 255 / 0.05);
+	--ws-hover: rgb(255 255 255 / 0.065);
+	--ws-active: rgb(255 255 255 / 0.095);
+	--ws-line: rgb(255 255 255 / 0.075);
+	--ws-float-shadow: 0 12px 34px rgb(0 0 0 / 0.42), 0 0 0 1px rgb(255 255 255 / 0.075);
+	--ws-composer-shadow: 0 4px 16px rgb(0 0 0 / 0.24), 0 0 0 1px rgb(255 255 255 / 0.11);
 }
 
 @layer base {
@@ -71,6 +94,73 @@
 @media (prefers-reduced-motion: reduce) {
 	.ws-working-ring {
 		animation: none;
+	}
+	[data-workspace] .ws-ghost,
+	[data-workspace] .ws-nav-row,
+	[data-workspace] .ws-transition {
+		transition: none;
+	}
+}
+
+/* Workspace v2 chrome utilities: Codex-inspired recessed shell, inset canvas sheet, and neutral tonal states. */
+@layer components {
+	[data-workspace].ws-shell,
+	[data-workspace] .ws-shell {
+		background: var(--ws-shell);
+	}
+
+	[data-workspace] .ws-inset-sheet {
+		background: var(--ws-inset);
+		border-radius: 10px;
+		box-shadow: var(--ws-inset-shadow);
+	}
+
+	[data-workspace] .ws-float-card {
+		background: var(--ws-inset);
+		box-shadow: var(--ws-float-shadow);
+	}
+
+	[data-workspace] .ws-ghost {
+		color: var(--color-muted);
+		transition:
+			background-color 140ms ease,
+			color 140ms ease;
+	}
+	[data-workspace] .ws-ghost:not(:disabled):hover {
+		background: var(--ws-hover);
+		color: var(--color-ink);
+	}
+	[data-workspace] .ws-ghost[data-active="true"],
+	[data-workspace] .ws-ghost[aria-pressed="true"],
+	[data-workspace] .ws-ghost[aria-current="page"] {
+		background: var(--ws-active);
+		color: var(--color-ink);
+	}
+
+	[data-workspace] .ws-nav-row {
+		color: var(--color-muted);
+		transition:
+			background-color 140ms ease,
+			color 140ms ease;
+	}
+	[data-workspace] .ws-nav-row:not(:disabled):hover {
+		background: var(--ws-hover);
+		color: var(--color-ink);
+	}
+	[data-workspace] .ws-nav-row[data-active="true"],
+	[data-workspace] .ws-nav-row[aria-current="page"],
+	[data-workspace] .ws-nav-row[aria-selected="true"] {
+		background: var(--ws-active);
+		color: var(--color-ink);
+	}
+
+	[data-workspace] .ws-transition {
+		transition:
+			background-color 140ms ease,
+			border-color 140ms ease,
+			color 140ms ease,
+			opacity 140ms ease,
+			transform 140ms ease;
 	}
 }
 
