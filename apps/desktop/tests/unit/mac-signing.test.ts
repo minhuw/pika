@@ -164,8 +164,15 @@ interface InstallMacModule {
 			rm?: typeof rmSync;
 			now?: () => number;
 			pid?: number;
+			deferBackupCleanup?: boolean;
+			log?: (msg: string) => void;
 		},
-	) => { stagingPath: string; backupPath: string; replacedExisting: boolean };
+	) => {
+		stagingPath: string;
+		backupPath: string;
+		replacedExisting: boolean;
+		cleanupBackup: () => { removed: boolean; skipped?: boolean; error?: string };
+	};
 	restartLocalNodeLaunchAgent: (options?: {
 		homeDir?: string;
 		uid?: number;
@@ -178,6 +185,7 @@ interface InstallMacModule {
 		destPath: string;
 		dryRun: boolean;
 		replacedExisting?: boolean;
+		backupCleanup?: { removed: boolean; skipped?: boolean; error?: string };
 		launched?: boolean;
 		nodeRestart?: { restarted: boolean; reason?: string };
 	}>;
@@ -1528,6 +1536,233 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 				"launchctl kickstart",
 				"open -a",
 			]);
+		});
+	});
+
+	it("supports deferred backup cleanup in atomicSwapAppBundle with retries and idempotency", () => {
+		withTempDir("pika-install-defer-cleanup-", (dir) => {
+			const source = join(dir, "src", "pika.app");
+			const dest = join(dir, "Applications", "pika.app");
+
+			mkdirSync(join(source, "Contents", "MacOS"), { recursive: true });
+			writeFileSync(join(source, "Contents", "version.txt"), "v2");
+			mkdirSync(join(dest, "Contents", "MacOS"), { recursive: true });
+			writeFileSync(join(dest, "Contents", "version.txt"), "v1");
+
+			const rmCalls: Array<{ path: string; options: Parameters<typeof rmSync>[1] }> = [];
+			const fakeDitto = (file: string, args: string[]) => {
+				if (file === "ditto") {
+					const [from, to] = args;
+					mkdirSync(join(to!, "Contents", "MacOS"), { recursive: true });
+					writeFileSync(join(to!, "Contents", "version.txt"), readFileSync(join(from!, "Contents", "version.txt"), "utf8"));
+				}
+				return "";
+			};
+
+			const swap = installMac.atomicSwapAppBundle(source, dest, {
+				execFn: fakeDitto,
+				rm: (target, options) => {
+					rmCalls.push({ path: String(target), options });
+					rmSync(target, options);
+				},
+				now: () => 5000,
+				pid: 77,
+				deferBackupCleanup: true,
+			});
+
+			expect(swap.replacedExisting).toBe(true);
+			expect(readFileSync(join(dest, "Contents", "version.txt"), "utf8")).toBe("v2");
+			expect(existsSync(swap.backupPath)).toBe(true);
+			expect(rmCalls).toEqual([]);
+
+			expect(swap.cleanupBackup()).toEqual({ removed: true });
+			expect(existsSync(swap.backupPath)).toBe(false);
+			expect(rmCalls).toEqual([
+				{
+					path: swap.backupPath,
+					options: { recursive: true, force: true, maxRetries: 5, retryDelay: 200 },
+				},
+			]);
+
+			// Calling cleanupBackup() a second time is an idempotent no-op.
+			expect(swap.cleanupBackup()).toEqual({ removed: false, skipped: true });
+			expect(rmCalls).toHaveLength(1);
+		});
+	});
+
+	it("restarts com.pika.node before removing backupPath and logs a non-fatal warning on stubborn ENOTEMPTY", async () => {
+		const createFixture = (dir: string) => {
+			const source = join(dir, "dist", "mac-arm64", "pika.app");
+			const destDir = join(dir, "Applications");
+			const dest = join(destDir, "pika.app");
+			const homeDir = join(dir, "home");
+
+			mkdirSync(join(source, "Contents", "MacOS"), { recursive: true });
+			writeFileSync(join(source, "Contents", "MacOS", "pika"), "#!/bin/sh\n", { mode: 0o755 });
+			writeFileSync(
+				join(source, "Contents", "Info.plist"),
+				"<plist><dict><key>CFBundleIdentifier</key><string>dev.pika.desktop</string><key>CFBundleShortVersionString</key><string>0.2.0</string></dict></plist>",
+			);
+
+			mkdirSync(join(dest, "Contents", "Resources", "pika-node", "node_modules"), { recursive: true });
+			writeFileSync(join(dest, "Contents", "Resources", "pika-node", "node_modules", "marker.txt"), "old-daemon");
+
+			mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+			writeFileSync(join(homeDir, "Library", "LaunchAgents", "com.pika.node.plist"), "<plist/>");
+
+			return { source, destDir, dest, homeDir };
+		};
+
+		const simulateDitto = (to: string) => {
+			mkdirSync(join(to, "Contents", "MacOS"), { recursive: true });
+			writeFileSync(join(to, "Contents", "MacOS", "pika"), "#!/bin/sh\n");
+			writeFileSync(join(to, "Contents", "Info.plist"), "<plist/>");
+		};
+
+		// 1. Verify launchctl kickstart runs BEFORE backupPath removal, and backupPath is removed before open -a.
+		await withTempDirAsync("pika-install-order-", async (dir) => {
+			const { source, destDir, dest, homeDir } = createFixture(dir);
+			const expectedBackupPath = join(destDir, ".pika.app.backup-4242-9000");
+			const timeline: string[] = [];
+			let backupExistsAtKickstart = false;
+			let backupRmOptions: Parameters<typeof rmSync>[1] | undefined;
+
+			const res = await installMac.installMacApp({
+				platform: "darwin",
+				source,
+				dest: destDir,
+				homeDir,
+				uid: 501,
+				pid: 4242,
+				now: () => 9000,
+				log: () => {},
+				rm: (target: Parameters<typeof rmSync>[0], options: Parameters<typeof rmSync>[1]) => {
+					const targetPath = String(target);
+					if (targetPath === expectedBackupPath) {
+						timeline.push("rm backup");
+						backupRmOptions = options;
+					}
+					rmSync(target, options);
+				},
+				execFn: (file: string, args: string[]) => {
+					if (file === "ps") return "";
+					if (file === "ditto") {
+						timeline.push("ditto");
+						simulateDitto(args[1]!);
+						return "";
+					}
+					if (file === "launchctl" && args[0] === "kickstart") {
+						backupExistsAtKickstart = existsSync(expectedBackupPath);
+					}
+					timeline.push(`${file} ${args[0]}`);
+					return "";
+				},
+			});
+
+			expect(res.destPath).toBe(dest);
+			expect(res.replacedExisting).toBe(true);
+			expect(res.nodeRestart).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node" });
+			expect(res.backupCleanup).toEqual({ removed: true });
+			expect(res.launched).toBe(true);
+			expect(backupExistsAtKickstart).toBe(true);
+			expect(existsSync(expectedBackupPath)).toBe(false);
+			expect(existsSync(join(dest, "Contents", "Resources", "pika-node", "node_modules", "marker.txt"))).toBe(false);
+			expect(backupRmOptions).toEqual({ recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+			expect(timeline).toEqual([
+				"codesign --verify",
+				"ditto",
+				"xattr -dr",
+				"codesign --verify",
+				"launchctl print",
+				"launchctl kickstart",
+				"rm backup",
+				"open -a",
+			]);
+		});
+
+		// 2. Verify backup cleanup still runs when restartNode is disabled or LaunchAgent is not-installed / not-loaded.
+		for (const scenario of ["disabled", "not-installed", "not-loaded"] as const) {
+			await withTempDirAsync(`pika-install-cleanup-${scenario}-`, async (dir) => {
+				const { source, destDir, homeDir } = createFixture(dir);
+				const expectedBackupPath = join(destDir, ".pika.app.backup-5151-1000");
+				if (scenario === "not-installed") {
+					rmSync(join(homeDir, "Library", "LaunchAgents", "com.pika.node.plist"), { force: true });
+				}
+
+				const res = await installMac.installMacApp({
+					platform: "darwin",
+					source,
+					dest: destDir,
+					homeDir,
+					uid: 501,
+					pid: 5151,
+					now: () => 1000,
+					restartNode: scenario !== "disabled",
+					log: () => {},
+					execFn: (file: string, args: string[]) => {
+						if (file === "ps") return "";
+						if (file === "ditto") {
+							simulateDitto(args[1]!);
+							return "";
+						}
+						if (scenario === "not-loaded" && file === "launchctl" && args[0] === "print") {
+							throw new Error("Could not find service");
+						}
+						return "";
+					},
+				});
+
+				expect(res.replacedExisting, scenario).toBe(true);
+				expect(res.nodeRestart, scenario).toEqual({ restarted: false, reason: scenario });
+				expect(res.backupCleanup, scenario).toEqual({ removed: true });
+				expect(existsSync(expectedBackupPath), `${scenario} should still remove backupPath`).toBe(false);
+			});
+		}
+
+		// 3. Verify a stubborn ENOTEMPTY on backup cleanup logs a warning without aborting app launch.
+		await withTempDirAsync("pika-install-enotempty-", async (dir) => {
+			const { source, destDir, dest, homeDir } = createFixture(dir);
+			const expectedBackupPath = join(destDir, ".pika.app.backup-6262-2000");
+			const logs: string[] = [];
+			const execCalls: Array<[string, string[]]> = [];
+
+			const res = await installMac.installMacApp({
+				platform: "darwin",
+				source,
+				dest: destDir,
+				homeDir,
+				uid: 501,
+				pid: 6262,
+				now: () => 2000,
+				log: (msg: string) => logs.push(msg),
+				rm: (target: Parameters<typeof rmSync>[0], options: Parameters<typeof rmSync>[1]) => {
+					if (String(target) === expectedBackupPath) {
+						const err = Object.assign(new Error(`ENOTEMPTY: directory not empty, rmdir '${expectedBackupPath}'`), {
+							code: "ENOTEMPTY",
+						});
+						throw err;
+					}
+					rmSync(target, options);
+				},
+				execFn: (file: string, args: string[]) => {
+					execCalls.push([file, args]);
+					if (file === "ps") return "";
+					if (file === "ditto") {
+						simulateDitto(args[1]!);
+						return "";
+					}
+					return "";
+				},
+			});
+
+			expect(res.replacedExisting).toBe(true);
+			expect(res.nodeRestart).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node" });
+			expect(res.backupCleanup?.removed).toBe(false);
+			expect(res.backupCleanup?.error).toContain("ENOTEMPTY");
+			expect(res.launched).toBe(true);
+			expect(execCalls).toContainEqual(["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]]);
+			expect(execCalls).toContainEqual(["open", ["-a", dest]]);
+			expect(logs.some((line) => line.includes("Warning: could not remove backup bundle") && line.includes("ENOTEMPTY"))).toBe(true);
 		});
 	});
 });

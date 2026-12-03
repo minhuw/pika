@@ -370,6 +370,10 @@ export async function quitRunningApp(
 /**
  * Copies `sourcePath` into a sibling staging path using `ditto`, strips quarantine xattrs,
  * and atomically swaps it into `destPath` with automatic rollback on failure.
+ *
+ * When `deferBackupCleanup` is `true`, the previous bundle moved to `backupPath` is kept on
+ * disk until the caller invokes the returned `cleanupBackup()` helper (e.g. after restarting
+ * background daemons that may still hold open files inside the old bundle).
  */
 export function atomicSwapAppBundle(
 	sourcePath,
@@ -382,6 +386,8 @@ export function atomicSwapAppBundle(
 		rm = rmSync,
 		now = Date.now,
 		pid = process.pid,
+		deferBackupCleanup = false,
+		log = console.log,
 	} = {},
 ) {
 	const parentDir = dirname(destPath);
@@ -394,8 +400,12 @@ export function atomicSwapAppBundle(
 		mkdir(parentDir, { recursive: true });
 	}
 
-	rm(stagingPath, { recursive: true, force: true });
-	rm(backupPath, { recursive: true, force: true });
+	if (exists(stagingPath)) {
+		rm(stagingPath, { recursive: true, force: true });
+	}
+	if (exists(backupPath)) {
+		rm(backupPath, { recursive: true, force: true });
+	}
 
 	let movedExistingToBackup = false;
 	try {
@@ -424,11 +434,27 @@ export function atomicSwapAppBundle(
 		throw error;
 	}
 
-	if (movedExistingToBackup) {
-		rm(backupPath, { recursive: true, force: true });
+	let backupCleaned = false;
+	const cleanupBackup = () => {
+		if (!movedExistingToBackup || backupCleaned) {
+			return { removed: false, skipped: true };
+		}
+		try {
+			rm(backupPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+			backupCleaned = true;
+			return { removed: true };
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			log(`[install-mac] Warning: could not remove backup bundle ${backupPath} (${message}); remove it manually if needed.`);
+			return { removed: false, error: message };
+		}
+	};
+
+	if (!deferBackupCleanup) {
+		cleanupBackup();
 	}
 
-	return { stagingPath, backupPath, replacedExisting: movedExistingToBackup };
+	return { stagingPath, backupPath, replacedExisting: movedExistingToBackup, cleanupBackup };
 }
 
 /**
@@ -532,6 +558,8 @@ export async function installMacApp(options = {}) {
 		rm: options.rm,
 		now: options.now,
 		pid: options.pid,
+		deferBackupCleanup: true,
+		log,
 	});
 
 	if (verify) {
@@ -549,6 +577,8 @@ export async function installMacApp(options = {}) {
 			})
 		: { restarted: false, reason: "disabled" };
 
+	const backupCleanup = swap.cleanupBackup();
+
 	if (launch) {
 		log(`[install-mac] Launching ${destPath}...`);
 		execFn("open", ["-a", destPath]);
@@ -561,6 +591,7 @@ export async function installMacApp(options = {}) {
 		dryRun: false,
 		metadata,
 		replacedExisting: swap.replacedExisting,
+		backupCleanup,
 		nodeRestart,
 		launched: launch,
 	};
