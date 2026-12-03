@@ -40,7 +40,19 @@ import {
 	type ExtensionUIContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { AGENT_PROMPTS, AGENT_RUNTIME_MODULES, AGENT_SKILLS } from "@pika/agent-modules/manifest";
+import { resolveRuntimeManifest } from "@pika/agent-modules/manifest";
+import {
+	getOrCreateSessionModesRegistry,
+	readSessionModes,
+	setBrowserHumanLeaseSlot,
+	setDesktopHumanLeaseSlot,
+	setFffBackendSlot,
+	setHostConfig,
+	setRelayIpcBridge,
+	setStructuredUiBridge,
+	type RuntimeHostConfig,
+	type SessionModesRegistry,
+} from "@pika/agent-modules/runtime-registry";
 import {
 	LIMITS,
 	type AgentCommand,
@@ -57,23 +69,13 @@ import {
 export const IDLE_HIBERNATE_MS = 15 * 60_000;
 export const DEFAULT_COALESCE_MS = 33;
 
-const HOST_CONFIG_KEY = Symbol.for("pi-pika.host-config");
-const FFF_SHARED_BACKEND_KEY = Symbol.for("pi-extensions.fff.backend");
-const RELAY_IPC_KEY = Symbol.for("pi-pika.relay-ipc");
-const STRUCTURED_UI_KEY = Symbol.for("pi-pika.structured-ui");
-const BROWSER_HUMAN_LEASE_KEY = Symbol.for("pi-pika.browser-human-lease");
-const DESKTOP_HUMAN_LEASE_KEY = Symbol.for("pi-pika.desktop-human-lease");
-const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
-
 export const BARRIER_EVENT_TYPES = new Set(["message_end", "entry_appended", "turn_end", "extension_ui_request", "host_exit", "agent_end"]);
 
-export interface HostConfigPayload {
-	url?: string;
-	token?: string;
-	exclude?: string[];
-	disabled?: boolean;
+export interface HostConfigPayload extends RuntimeHostConfig {
 	spoolDir: string;
 	nodeHome: string;
+	agentDir?: string;
+	optionalModules?: string[];
 }
 
 export interface WorkerInitMessage {
@@ -369,8 +371,30 @@ export function disableProcessChdir(): void {
 	process.chdir = disabled as unknown as typeof process.chdir;
 }
 
+/** Parses optional module names from `hostConfig.optionalModules` and optional `PIKA_OPTIONAL_MODULES` env override. */
+export function resolveEnabledOptionalModules(
+	configured?: readonly string[],
+	env: NodeJS.ProcessEnv = process.env,
+): string[] {
+	const raw = [
+		...(configured ?? []),
+		...(typeof env.PIKA_OPTIONAL_MODULES === "string"
+			? env.PIKA_OPTIONAL_MODULES.split(/[\s,]+/).filter(Boolean)
+			: []),
+	];
+	const seen = new Set<string>();
+	const enabled: string[] = [];
+	for (const entry of raw) {
+		const name = entry.trim();
+		if (!name || seen.has(name)) continue;
+		seen.add(name);
+		enabled.push(name);
+	}
+	return enabled;
+}
+
 /** Resolves the `packages/agent-modules/` root directory and module paths with `./pika/index.ts` strictly last. */
-export function resolveAgentModulePaths(): {
+export function resolveAgentModulePaths(enabledOptional: readonly string[] = []): {
 	modulesDir: string;
 	extensionPaths: string[];
 	skillPaths: string[];
@@ -390,13 +414,14 @@ export function resolveAgentModulePaths(): {
 		const here = dirname(fileURLToPath(import.meta.url));
 		modulesDir = resolve(here, "..", "..", "agent-modules");
 	}
-	const extensionPaths = AGENT_RUNTIME_MODULES.map((rel) => resolve(modulesDir, rel));
+	const resolved = resolveRuntimeManifest(enabledOptional);
+	const extensionPaths = resolved.runtimeModules.map((rel) => resolve(modulesDir, rel));
 	const last = extensionPaths.at(-1);
 	if (!last || !last.endsWith(join("pika", "index.ts"))) {
 		throw new Error("AGENT_RUNTIME_MODULES invariant violated: ./pika/index.ts must be strictly last");
 	}
-	const skillPaths = AGENT_SKILLS.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
-	const promptPaths = AGENT_PROMPTS.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
+	const skillPaths = resolved.skills.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
+	const promptPaths = resolved.prompts.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
 	return { modulesDir, extensionPaths, skillPaths, promptPaths };
 }
 
@@ -447,53 +472,8 @@ const CORE_BUILTIN_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
 	{ name: "new", description: "Start a new session", source: "builtin" },
 ];
 
-export interface SessionModesRegistryLike {
-	modes: Map<string, Set<string> | string[]>;
-	listeners: Set<(sessionId: string) => void>;
-}
-
-/**
- * Returns the process-wide `Symbol.for("pi-extensions.session-modes")` registry shared with
- * `selfdrive`, `delegation` (`swarm`), `goal`, and `pika/relay`, creating it if absent.
- */
-export function getOrCreateSessionModesRegistry(
-	shared: Record<PropertyKey, unknown> = globalThis as Record<PropertyKey, unknown>,
-): SessionModesRegistryLike {
-	const existing = shared[SESSION_MODES_KEY];
-	if (
-		existing &&
-		typeof existing === "object" &&
-		(existing as { modes?: unknown }).modes instanceof Map &&
-		(existing as { listeners?: unknown }).listeners instanceof Set
-	) {
-		return existing as SessionModesRegistryLike;
-	}
-	const created: SessionModesRegistryLike = { modes: new Map(), listeners: new Set() };
-	shared[SESSION_MODES_KEY] = created;
-	return created;
-}
-
-/** Reads deduplicated, sorted live session modes for `sessionId` from `Symbol.for("pi-extensions.session-modes")`. */
-export function readSessionModes(
-	sessionId: string | undefined,
-	shared: Record<PropertyKey, unknown> = globalThis as Record<PropertyKey, unknown>,
-): string[] {
-	if (!sessionId) return [];
-	const reg = shared[SESSION_MODES_KEY] as { modes?: unknown; get?: (id: string) => unknown } | undefined;
-	if (!reg || typeof reg !== "object") return [];
-	const raw = reg.modes instanceof Map ? reg.modes.get(sessionId) : typeof reg.get === "function" ? reg.get(sessionId) : undefined;
-	if (!raw) return [];
-	const items = raw instanceof Set ? [...raw] : Array.isArray(raw) ? raw : [];
-	const unique = new Set<string>();
-	for (const item of items) {
-		if (typeof item !== "string") continue;
-		const trimmed = item.trim();
-		if (trimmed.length > 0 && trimmed.length <= 64 && !/[\x00-\x1f\x7f-\x9f]/.test(trimmed)) {
-			unique.add(trimmed);
-		}
-	}
-	return [...unique].sort((a, b) => a.localeCompare(b));
-}
+export type SessionModesRegistryLike = SessionModesRegistry;
+export { getOrCreateSessionModesRegistry, readSessionModes };
 
 /** Reads live context usage from `session.getContextUsage?.()`, clamping `percent` to `[0, 100]`. */
 export function extractContextUsage(
@@ -666,8 +646,7 @@ async function runWorkerMain(): Promise<void> {
 
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
-	const g = globalThis as Record<PropertyKey, unknown>;
-	const modesRegistry = getOrCreateSessionModesRegistry(g);
+	const modesRegistry = getOrCreateSessionModesRegistry();
 
 	const emitEvent = (event: AgentEventPayload, leafId?: string | null) => {
 		sendToParent({
@@ -681,7 +660,7 @@ async function runWorkerMain(): Promise<void> {
 	const emitStatus = (runState: string, session?: AgentSession, extra?: { availableCommands?: AgentSlashCommand[] }) => {
 		lastRunState = runState;
 		const contextUsage = extractContextUsage(session);
-		const sessionModes = readSessionModes(session?.sessionId, g);
+		const sessionModes = readSessionModes(session?.sessionId);
 		sendToParent({
 			type: "status",
 			runState,
@@ -698,7 +677,7 @@ async function runWorkerMain(): Promise<void> {
 	};
 
 	const hasBlockingSessionMode = (): boolean => {
-		const modes = readSessionModes(runtime?.session.sessionId, g);
+		const modes = readSessionModes(runtime?.session.sessionId);
 		return modes.some((m) => m === "selfdrive" || m === "goal");
 	};
 
@@ -881,7 +860,10 @@ async function runWorkerMain(): Promise<void> {
 		);
 
 		// 1. Strict IPC host-config injection (never ambient process.env)
-		g[HOST_CONFIG_KEY] = init.hostConfig;
+		setHostConfig({
+			...init.hostConfig,
+			agentDir: init.hostConfig.agentDir ?? init.agentDir,
+		});
 
 		// 2. Live human leases
 		if (init.browserLeases && typeof init.browserLeases === "object") {
@@ -889,13 +871,13 @@ async function runWorkerMain(): Promise<void> {
 				browserLeases.set(k, v);
 			}
 		}
-		g[BROWSER_HUMAN_LEASE_KEY] = browserLeases;
+		setBrowserHumanLeaseSlot(browserLeases);
 		if (init.desktopLease !== undefined) {
-			g[DESKTOP_HUMAN_LEASE_KEY] = init.desktopLease;
+			setDesktopHumanLeaseSlot(init.desktopLease);
 		}
 
 		// 3. Shared daemon-owned `fff` IPC transport
-		g[FFF_SHARED_BACKEND_KEY] = {
+		setFffBackendSlot({
 			call(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
 				if (signal?.aborted) return Promise.reject(new Error("aborted"));
 				const callId = `fff-${randomBytes(6).toString("hex")}`;
@@ -919,21 +901,17 @@ async function runWorkerMain(): Promise<void> {
 				});
 			},
 			getPid: () => process.ppid,
-		};
+		});
 
 		// 4. Multiplexed Relay IPC bridge (zero direct Relay sockets)
-		g[RELAY_IPC_KEY] = {
-			connect(options: {
-				hello: Record<string, unknown>;
-				onFrame: (frame: string | Record<string, unknown>) => void;
-				onClose?: (code?: number, reason?: string) => void;
-			}) {
+		setRelayIpcBridge({
+			connect(options) {
 				const handleId = `rel-${randomBytes(6).toString("hex")}`;
 				relayHandles.set(handleId, {
 					onFrame: options.onFrame,
 					...(options.onClose ? { onClose: options.onClose } : {}),
 				});
-				sendToParent({ type: "relay.connect", handleId, hello: options.hello });
+				sendToParent({ type: "relay.connect", handleId, hello: options.hello as Record<string, unknown> });
 				return {
 					send(frame: Record<string, unknown>) {
 						sendToParent({ type: "relay.send", handleId, frame });
@@ -952,10 +930,10 @@ async function runWorkerMain(): Promise<void> {
 					sendToParent({ type: "relay.http", callId, options });
 				});
 			},
-		};
+		});
 
 		// 5. Structured UI bridge (`diff_review`, `findings_picker`, `herder_review`)
-		g[STRUCTURED_UI_KEY] = {
+		setStructuredUiBridge({
 			async request(kind: string, payload: unknown, options?: { signal?: AbortSignal }) {
 				if (kind !== "diff_review" && kind !== "findings_picker" && kind !== "herder_review") {
 					return undefined;
@@ -988,7 +966,7 @@ async function runWorkerMain(): Promise<void> {
 				}
 				return await requestUi(req, options?.signal);
 			},
-		};
+		});
 
 		// 6. Per-session EventBus forwarding (`subagents:telemetry`, `herder:run`, `processes`)
 		const eventBus = createEventBus();
@@ -1029,7 +1007,7 @@ async function runWorkerMain(): Promise<void> {
 
 		const modulePaths = init.skipAgentModules
 			? { extensionPaths: [] as string[], skillPaths: [] as string[], promptPaths: [] as string[] }
-			: resolveAgentModulePaths();
+			: resolveAgentModulePaths(resolveEnabledOptionalModules(init.hostConfig.optionalModules));
 
 		const extraFactories: ExtensionFactory[] = [];
 		if (init.injectFauxProvider) {
@@ -1189,7 +1167,7 @@ async function runWorkerMain(): Promise<void> {
 		const activeTools = runtime.session.getAllTools().map((t) => t.name);
 		const availableCommands = collectAvailableCommands(runtime.session);
 		const contextUsage = extractContextUsage(runtime.session);
-		const sessionModes = readSessionModes(runtime.session.sessionId, g);
+		const sessionModes = readSessionModes(runtime.session.sessionId);
 		isReady = true;
 		sendToParent({
 			type: "ready",
@@ -1522,8 +1500,8 @@ async function runWorkerMain(): Promise<void> {
 				return;
 			}
 			case "lease.desktop": {
-				if (msg.lease === undefined || msg.lease === null) delete g[DESKTOP_HUMAN_LEASE_KEY];
-				else g[DESKTOP_HUMAN_LEASE_KEY] = msg.lease;
+				if (msg.lease === undefined || msg.lease === null) setDesktopHumanLeaseSlot(undefined);
+				else setDesktopHumanLeaseSlot(msg.lease);
 				return;
 			}
 			case "stats.query": {

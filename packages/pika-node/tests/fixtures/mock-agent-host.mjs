@@ -150,7 +150,10 @@ process.on("message", (msg) => {
 					data: {
 						hasAmbientToken: Boolean(process.env.PIKA_TOKEN),
 						hasAmbientUrl: Boolean(process.env.PIKA_URL),
+						piCodingAgentDir: process.env.PI_CODING_AGENT_DIR ?? null,
 						ipcTokenPresent: Boolean(init?.hostConfig?.token),
+						ipcAgentDir: init?.hostConfig?.agentDir ?? null,
+						ipcOptionalModules: init?.hostConfig?.optionalModules ?? null,
 						chdirDisabled: Boolean(process.chdir.disabled),
 						execArgv: process.execArgv,
 					},

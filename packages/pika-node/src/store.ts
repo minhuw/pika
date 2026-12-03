@@ -58,6 +58,8 @@ export interface Config {
 	buildNumber?: number;
 	/** Optional path to `pika-rtc-helper` binary. */
 	rtcHelperPath?: string;
+	/** Opt-in agent module names to load into `agent-host` workers (e.g. `["council"]`). */
+	optionalModules?: string[];
 }
 
 export const CREDENTIAL = /^pkn_[A-Za-z0-9_-]{43}$/;
@@ -180,6 +182,24 @@ export function loadConfig(p: Paths): Config {
 			throw new Error(`${p.config}: rtcHelperPath must be an absolute path`);
 		}
 		config.rtcHelperPath = raw.rtcHelperPath;
+	}
+	if (raw.optionalModules !== undefined) {
+		if (!Array.isArray(raw.optionalModules)) {
+			throw new Error(`${p.config}: optionalModules must be an array of module names`);
+		}
+		const seen = new Set<string>();
+		const modules: string[] = [];
+		for (const item of raw.optionalModules) {
+			if (typeof item !== "string" || !/^[a-z0-9-]+$/.test(item.trim())) {
+				throw new Error(`${p.config}: optionalModules entries must be lowercase module names`);
+			}
+			const name = item.trim();
+			if (!seen.has(name)) {
+				seen.add(name);
+				modules.push(name);
+			}
+		}
+		if (modules.length > 0) config.optionalModules = modules;
 	}
 	return config;
 }

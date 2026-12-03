@@ -1480,8 +1480,8 @@ describe("/council command and package contracts", () => {
 		expect(COUNCIL_MENTION_RE.test("Reconcile councilor notes")).toBe(false);
 	});
 
-	it("registers council in manifest after subagents and before workspace/pika, wires test:council, and documents council", async () => {
-		const [{ AGENT_PROMPTS, AGENT_RUNTIME_MODULES }, pkgRaw, councilReadme, configMd, delegationMd] = await Promise.all([
+	it("registers council as an opt-in module resolved after subagents and before pika, wires test:council, and documents council", async () => {
+		const [{ AGENT_OPTIONAL_MODULES, AGENT_PROMPTS, AGENT_RUNTIME_MODULES, resolveRuntimeManifest }, pkgRaw, councilReadme, configMd, delegationMd] = await Promise.all([
 			import("../../manifest.ts"),
 			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
 			readFile(path.join(repoRoot, "packages/agent-modules/council/README.md"), "utf8"),
@@ -1502,21 +1502,27 @@ describe("/council command and package contracts", () => {
 				"council",
 				"molt",
 				"language",
-				"soul",
 				"spokesman",
 			]),
 		);
 
-		const subagentsIdx = AGENT_RUNTIME_MODULES.indexOf("./subagents/src/index.ts");
-		const councilIdx = AGENT_RUNTIME_MODULES.indexOf("./council/index.ts");
+		expect(AGENT_RUNTIME_MODULES).not.toContain("./council/index.ts");
+		expect(AGENT_OPTIONAL_MODULES.council.entry).toBe("./council/index.ts");
 		const workspaceIdx = AGENT_RUNTIME_MODULES.indexOf("./workspace/index.ts");
 		const processesIdx = AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts");
 		const pikaIdx = AGENT_RUNTIME_MODULES.indexOf("./pika/index.ts");
-
-		expect(councilIdx).toBe(subagentsIdx + 1);
 		expect(workspaceIdx).toBe(processesIdx - 1);
 		expect(processesIdx).toBe(pikaIdx - 1);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
+
+		const withCouncil = resolveRuntimeManifest(["council"]);
+		const subagentsIdx = withCouncil.runtimeModules.indexOf("./subagents/src/index.ts");
+		const councilIdx = withCouncil.runtimeModules.indexOf("./council/index.ts");
+		const resolvedPikaIdx = withCouncil.runtimeModules.indexOf("./pika/index.ts");
+		expect(subagentsIdx).toBeGreaterThanOrEqual(0);
+		expect(councilIdx).toBeGreaterThan(subagentsIdx);
+		expect(councilIdx).toBeLessThan(resolvedPikaIdx);
+		expect(withCouncil.runtimeModules.at(-1)).toBe("./pika/index.ts");
 		expect(AGENT_PROMPTS.some((p) => p.includes("council"))).toBe(false);
 
 		expect(councilReadme).toContain("council-caspar");

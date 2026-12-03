@@ -661,12 +661,13 @@ export class AgentManager {
 		const maxOldSpaceMb = cfg.hostWorkerMaxOldSpaceMb ?? DEFAULT_HOST_WORKER_MAX_OLD_SPACE_MB;
 		const workerScript = this.#options.workerPath ?? defaultWorkerPath();
 
-		// Never leak PIKA_TOKEN or PIKA_URL through ambient child env!
+		// Never leak PIKA_TOKEN or PIKA_URL through ambient child env, and root Pi's agentDir under $PIKA_NODE_HOME/agent.
 		const cleanEnv: NodeJS.ProcessEnv = {};
 		for (const [k, v] of Object.entries(process.env)) {
 			if (k === "PIKA_TOKEN" || k === "PIKA_URL" || k === "PIKA_NODE_CREDENTIAL") continue;
 			cleanEnv[k] = v;
 		}
+		cleanEnv.PI_CODING_AGENT_DIR = this.#options.paths.agentDir;
 
 		this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
 
@@ -752,6 +753,8 @@ export class AgentManager {
 			...(cfg.server ? { url: cfg.server.url, token: cfg.server.credential } : { disabled: true }),
 			spoolDir: this.#options.paths.spoolDir,
 			nodeHome: this.#options.paths.home,
+			agentDir: this.#options.paths.agentDir,
+			...(cfg.optionalModules?.length ? { optionalModules: cfg.optionalModules } : {}),
 		};
 
 		const init: WorkerInitMessage = {

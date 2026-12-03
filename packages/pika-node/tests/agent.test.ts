@@ -33,10 +33,11 @@ import {
 	probeHeadlessBuiltins,
 	readSessionModes,
 	resolveAgentModulePaths,
+	resolveEnabledOptionalModules,
 } from "../src/agent-host.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
-import { saveConfig } from "../src/store.ts";
+import { loadConfig, saveConfig } from "../src/store.ts";
 import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, until, type InnerClient } from "./support.ts";
 
 const MOCK_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
@@ -63,6 +64,7 @@ function createEnv(
 		idleHibernateMs?: number;
 		memoryProvider?: () => { free: number; total: number };
 		hostWorkerMaxOldSpaceMb?: number;
+		optionalModules?: string[];
 		workerPath?: string;
 		injectFauxProvider?: boolean;
 		skipAgentModules?: boolean;
@@ -76,6 +78,7 @@ function createEnv(
 		roots: [workspace.dir],
 		server: { url: "https://pika.example", credential: `pkn_${"a".repeat(43)}` },
 		...(options.hostWorkerMaxOldSpaceMb ? { hostWorkerMaxOldSpaceMb: options.hostWorkerMaxOldSpaceMb } : {}),
+		...(options.optionalModules ? { optionalModules: options.optionalModules } : {}),
 	});
 
 	const daemon = new Daemon({
@@ -152,18 +155,29 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			expect(builtins.some((name) => name.includes("tool_search"))).toBe(true);
 
 			const resolved = resolveAgentModulePaths();
+			expect(resolved.extensionPaths.some((p) => p.endsWith(join("council", "index.ts")))).toBe(false);
 			expect(resolved.extensionPaths.at(-1)?.endsWith(join("pika", "index.ts"))).toBe(true);
+
+			const resolvedWithCouncil = resolveAgentModulePaths(["council"]);
+			expect(resolvedWithCouncil.extensionPaths.at(-2)?.endsWith(join("council", "index.ts"))).toBe(true);
+			expect(resolvedWithCouncil.extensionPaths.at(-1)?.endsWith(join("pika", "index.ts"))).toBe(true);
+
+			expect(resolveEnabledOptionalModules(["council", "  "], { PIKA_OPTIONAL_MODULES: "council, extra " })).toEqual([
+				"council",
+				"extra",
+			]);
 		} finally {
 			home.cleanup();
 			ws.cleanup();
 		}
 	});
 
-	it("passes host-config strictly over IPC (never ambient PIKA_TOKEN), sets --max-old-space-size, and disables process.chdir", async () => {
+	it("passes host-config strictly over IPC (never ambient PIKA_TOKEN), roots PI_CODING_AGENT_DIR under node home, sets --max-old-space-size, and disables process.chdir", async () => {
 		const prevToken = process.env.PIKA_TOKEN;
 		process.env.PIKA_TOKEN = "pkn_ambient_leak_should_be_stripped";
 		try {
-			const env = createEnv({ hostWorkerMaxOldSpaceMb: 1536 });
+			const env = createEnv({ hostWorkerMaxOldSpaceMb: 1536, optionalModules: ["council"] });
+			expect(loadConfig(env.home)?.optionalModules).toEqual(["council"]);
 			const c = env.connect("admin");
 			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "IPC Check" });
 			const { response } = await c.request<{ response: { data: Record<string, unknown> } }>("agent.command", {
@@ -172,7 +186,10 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			});
 			expect(response.data.hasAmbientToken).toBe(false);
 			expect(response.data.hasAmbientUrl).toBe(false);
+			expect(response.data.piCodingAgentDir).toBe(env.home.agentDir);
 			expect(response.data.ipcTokenPresent).toBe(true);
+			expect(response.data.ipcAgentDir).toBe(env.home.agentDir);
+			expect(response.data.ipcOptionalModules).toEqual(["council"]);
 			expect(response.data.chdirDisabled).toBe(true);
 			expect(response.data.execArgv).toContain("--max-old-space-size=1536");
 		} finally {
@@ -574,6 +591,10 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(commandNames.has("goal")).toBe(true);
 		expect(commandNames.has("swarm")).toBe(true);
 		expect(commandNames.has("workspace")).toBe(true);
+		expect(commandNames.has("council")).toBe(false);
+		expect(commandNames.has("benchmark")).toBe(false);
+		expect(commandNames.has("autoresearch")).toBe(false);
+		expect(commandNames.has("soul")).toBe(false);
 		expect((attached.availableCommands ?? []).every((cmd) => !cmd.name.startsWith("/"))).toBe(true);
 
 		// 2. Non-turn extension slash commands (`/goal status`, `/workspace`) execute cleanly without getting stuck running
