@@ -82,8 +82,9 @@
 ### 2.3 Unified `40px` Top Region (`data-workspace-bar`)
 - **`Agent` Perspective (Codex calm — 0 horizontal dividing borders):**
   - Seamless borderless `40px` macOS drag region matching `--ground` (`bg-page`).
-  - **Left:** `[◧]` sidebar toggle (when sidebar collapsed) + quiet active thread title + subtle status dot (`○ Idle` / `Working`) + optional compact worktree chip (`main · pika ⌄`) on hover/click.
-  - **Right:** Compact 5-perspective pill switcher `[Agent | Code | Write | Browser | Desktop]` (`⌘1`–`⌘5`) + `⋯` thread overflow menu (`Compact`, `New Session`, `Archive`, `Stop`, `Delete`, read-only `cwd`/`pid`).
+  - **Left:** `[◧]` sidebar toggle (when sidebar collapsed) + quiet active thread title + subtle status dot (`data-agent-header-status`) + optional compact worktree chip (`main · pika ⌄`) on hover/click.
+  - **Right:** **Single current-mode pill** (`[✦ Agent]`, with a tiny subtle dot if another mode has live activity — freeing `>200px` of top-bar clutter!) + `[Q]` Quick Open + Highlights toggle + `⋯` thread overflow menu (`Compact`, `New Session`, `Archive`, `Stop`, `Delete`, read-only `cwd`/`pid`).
+  - **Game-Style Left ↔ Right Magnetic Arc Fan Switcher:** Clicking OR press-holding (`>180ms`) the single mode pill (or pressing the mode switcher shortcut) blooms a minimalist frosted-glass **Horizontal Magnetic Arc Fan** (`Browser ← Code ← Agent → Write → Desktop`). Moving the mouse naturally left or right magnetically magnifies and lifts the focused icon card (`1.14×` spring curve) with **zero subtitle/instruction text clutter** (pure vector icons + 1-word label + subtle live dot). Releasing (on press-drag) or clicking commits immediately; `←`/`→`/`1–5`/`Enter`/`Esc` supported for keyboard flow.
   - **No tab strip in Agent mode** — threads live strictly in the Left Sidebar (`⌘K` / `⌘[` / `⌘]` to jump fast).
 - **`Code` Perspective (Strictly 1 `40px` bar, Orca style):**
   - Open file / diff tabs directly in the `40px` bar (`[api.ts ×] [auth.ts (diff) ×] [+]`) + `[Q]` (`⌘P` Quick Open icon, replacing the old 440px search bar) + `[>_]` bottom terminal drawer toggle + perspective switcher + `[◨]` Docked Agent toggle.
