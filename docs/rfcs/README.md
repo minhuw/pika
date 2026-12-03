@@ -1,0 +1,32 @@
+# Pika RFCs
+
+Architectural RFCs for Pika are split into two numbering tracks:
+
+- **Core (`001–500`)** — Storage, auth, search, headless agent runtime, WebRTC media plane, telemetry, and bounded-memory execution.
+- **Addon (`501+`)** — Optional host integration, developer-ergonomics, and workflow layers built atop Core.
+
+## State values
+
+Every RFC header includes a standardized `State` field (alongside a descriptive `Status` note for superseded subsections or deployment gates):
+
+| State | Meaning |
+| --- | --- |
+| `draft` | Proposed design; not yet implemented in the codebase. |
+| `in-progress` | Implementation is actively underway. |
+| `partial` | Initial phases are implemented; remaining planned phases are still unbuilt. |
+| `implemented` | Implemented in the codebase (deployment-gated live probes/cutovers or optional deferred phases are noted in `Status`). |
+| `superseded` | Fully replaced by a newer RFC. |
+| `rejected` | Declined and archived for historical context. |
+
+## Index
+
+| RFC | Track | State | Title | Notes |
+| --- | --- | --- | --- | --- |
+| [RFC-001](./RFC-001.md) | Core | `implemented` | Unified `.pjl` + `.pdx` session storage, per-user DO hub catalog, and `pika-core` engine | Core engine, Worker, `migrate-v2`, and Stateright/DST suites implemented; auth/Relay tables superseded by RFC-004, inline DO bulk/semaphores superseded by RFC-007; §6.2 `sync-cloud` CLI & live cutover pending |
+| [RFC-002](./RFC-002.md) | Core | `implemented` | Electron desktop client, `pko_` owner tokens, and managed `pi --mode rpc` node sessions | Phases 1–2 (`pko_` auth, PKCE, hardened `apps/desktop`) implemented; Phase 3 / §5.3 superseded by RFC-004 |
+| [RFC-003](./RFC-003.md) | Core | `implemented` | Object-storage inverted search engine (`ObjectSearchIndex`: `.pix` / `.ppos` / `.pdc`) | Engine, tokenizer, and offline parity suites implemented; `DEFAULT_MAX_SPLIT_DOCS` superseded by RFC-007; live `W_prod` cutover deployment-gated |
+| [RFC-004](./RFC-004.md) | Core | `implemented` | Headless `AgentSession` SDK host, unified `pkn_` node lifecycle, and agent-first `Workspace` | Phases 1–3 implemented |
+| [RFC-005](./RFC-005.md) | Core | `implemented` | WebRTC E2E-authenticated direct media & interactive plane (`BrowserTab`, low-RTT `ShellTab`, & Remote Desktop) | Phases 1–3 implemented; live TURN probe deployment-gated, optional Phase 4 `ghostty-web` deferred |
+| [RFC-006](./RFC-006.md) | Core | `implemented` | Built-in infrastructure telemetry, Cloudflare cost accounting, & `v0.0.1` debugging lifelines | Implemented; live `pika-tail` probe & Net USD reconciliation deployment/config-gated |
+| [RFC-007](./RFC-007.md) | Core | `implemented` | Bounded-memory execution & Zero-OOM architecture (`pika-core`, `pika-backend`, `workers/pika-edge`, & `pika-node`) | Implemented; live production cutover replay deployment-gated |
+| [RFC-501](./RFC-501.md) | Addon | `draft` | Seamless host & local-dev integration (WebRTC `127.0.0.1` port forwarding, `fs.readChunk` media preview, & native handoffs) | Not implemented |
