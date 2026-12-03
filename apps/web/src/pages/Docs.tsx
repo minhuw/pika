@@ -18,26 +18,26 @@ const homeHeadings: DocHeading[] = [
 	{ id: "extensions", title: "Extensions", depth: 2 },
 ];
 const noHeadings: DocHeading[] = [];
-const featured = ["/commit", "/review", "/herder", "/benchmark", "/autoresearch", "/goal"];
+const featured = ["/commit", "/review", "/herder", "/selfdrive", "/goal", "/swarm"];
 const featuredDescriptions: Record<string, string> = {
 	"/commit": "Commit changes as self-contained patches",
 	"/review": "Find bugs without changing code",
 	"/simplify": "Remove dead code and simplify complex paths",
 	"/verify": "Run build and test checks before finishing",
 	"/herder": "Run a task in isolated worktrees",
-	"/benchmark": "Measure a performance claim",
-	"/autoresearch": "Optimize through approved experiments",
+	"/selfdrive": "Keep working unattended through background subagents and Herder proposals",
 	"/goal": "Work toward an objective in the current session",
+	"/swarm": "Coordinate background subagents with a shared board",
 	"/recap": "Summarize session progress and next steps",
 };
 
-type CommandCategory = "featured" | "quality" | "delegation" | "performance" | "runtime" | "writing";
+type CommandCategory = "featured" | "quality" | "delegation" | "automation" | "runtime" | "writing";
 const commandCategories: { id: CommandCategory; label: string; match: (cmd: DocCommand) => boolean }[] = [
 	{ id: "featured", label: "Essential", match: (cmd) => featured.includes(cmd.command) },
-	{ id: "quality", label: "Quality & Git", match: (cmd) => ["commit", "quality"].includes(cmd.extension) },
-	{ id: "delegation", label: "Delegation", match: (cmd) => ["herder", "subagents"].includes(cmd.extension) },
-	{ id: "performance", label: "Performance", match: (cmd) => ["benchmark", "autoresearch"].includes(cmd.extension) },
-	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "recap", "pika", "magpie-provider"].includes(cmd.extension) },
+	{ id: "quality", label: "Quality & Git", match: (cmd) => ["commit", "quality", "agents-md"].includes(cmd.extension) },
+	{ id: "delegation", label: "Delegation", match: (cmd) => ["herder", "subagents", "delegation", "selfdrive", "council"].includes(cmd.extension) },
+	{ id: "automation", label: "Browser & System", match: (cmd) => ["agent-browser", "agent-desktop", "processes", "workspace", "fff"].includes(cmd.extension) },
+	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "spokesman", "recap", "continue-session", "pika", "magpie-provider"].includes(cmd.extension) },
 	{ id: "writing", label: "Writing", match: (cmd) => cmd.extension === "writer" },
 ];
 
@@ -104,11 +104,11 @@ function ReferenceHome() {
 		<section className="docs-performance" id="performance">
 			<div className="docs-section-head">
 				<h2>Performance</h2>
-				<Link to="/docs/extensions/benchmark">Read the Benchmark reference</Link>
+				<Link to="/docs/extensions/goal">Read the Goal reference</Link>
 			</div>
-			<p>Compare two implementations with alternating runs. Get medians, ranges, and a verdict on the measured difference.</p>
-			<DocCode code="/benchmark the new parser against main on the large fixture" />
-			<div className="docs-example-footer"><span>Benchmark · Example usage</span><Link to="/docs/guides/performance">Performance workflow guide</Link></div>
+			<p>Work toward a measurable performance objective with a soft token budget and concrete verification checks.</p>
+			<DocCode code="/goal --budget 100000 Investigate the slow build and identify its largest bottleneck with evidence" />
+			<div className="docs-example-footer"><span>Goal · Example usage</span><Link to="/docs/guides/performance">Performance workflow guide</Link></div>
 		</section>
 		<section className="docs-related-guides" id="related-guides">
 			<div className="docs-section-head">
@@ -142,7 +142,7 @@ function SearchPage() {
 			<p className="docs-intro">Find commands, reference pages, and sections across the collection.</p>
 		</div>
 		<label className="docs-search-label" htmlFor="docs-content-search">Search documentation content</label>
-		<input className="docs-content-search" id="docs-content-search" type="search" maxLength={256} value={query} placeholder="Try /benchmark or configuration" onChange={(event) => {
+		<input className="docs-content-search" id="docs-content-search" type="search" maxLength={256} value={query} placeholder="Try /herder or configuration" onChange={(event) => {
 			const next = new URLSearchParams(params);
 			if (event.target.value) next.set("q", event.target.value.slice(0, 256)); else next.delete("q");
 			setParams(next, { replace: true });

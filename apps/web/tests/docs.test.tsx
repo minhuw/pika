@@ -33,33 +33,33 @@ describe("public documentation", () => {
 		const view = openDocs();
 		expect(await screen.findByRole("heading", { level: 1, name: "Reference" })).toBeTruthy();
 		expect(document.title).toBe("Reference · Pi extensions");
-		expect(screen.getByRole("table").textContent).toContain("/benchmark");
+		expect(screen.getByRole("table").textContent).toContain("/herder");
 		expect(fetch).not.toHaveBeenCalled();
 		view.unmount();
 		expect(document.title).toBe("pika");
 	});
 
 	it("renders canonical articles and follows relative links under a deployment basename", async () => {
-		openDocs("/pika/docs/extensions/benchmark", "/pika");
-		expect(await screen.findByRole("heading", { level: 1, name: "Benchmark" })).toBeTruthy();
+		openDocs("/pika/docs/extensions/selfdrive", "/pika");
+		expect(await screen.findByRole("heading", { level: 1, name: "Selfdrive" })).toBeTruthy();
 		const main = screen.getByRole("main");
-		expect(within(main).getByRole("link", { name: "Autoresearch" }).getAttribute("href")).toBe("/pika/docs/extensions/autoresearch");
-		expect(within(main).getByRole("link", { name: "View source on GitHub" }).getAttribute("href")).toBe("https://github.com/minhuw/pi-extensions/blob/master/packages/agent-modules/benchmark/README.md");
-		for (const heading of docsData.pages.find((page) => page.slug === "extensions/benchmark")!.headings) {
+		expect(within(main).getByRole("link", { name: "Subagents" }).getAttribute("href")).toBe("/pika/docs/extensions/subagents");
+		expect(within(main).getByRole("link", { name: "View source on GitHub" }).getAttribute("href")).toBe("https://github.com/minhuw/pi-extensions/blob/master/packages/agent-modules/selfdrive/README.md");
+		for (const heading of docsData.pages.find((page) => page.slug === "extensions/selfdrive")!.headings) {
 			expect(document.getElementById(heading.id)?.textContent).toBe(heading.title);
 		}
-		fireEvent.click(within(main).getByRole("link", { name: "Autoresearch" }));
-		expect(await screen.findByRole("heading", { level: 1, name: "Autoresearch" })).toBeTruthy();
+		fireEvent.click(within(main).getByRole("link", { name: "Subagents" }));
+		expect(await screen.findByRole("heading", { level: 1, name: "Subagents (vendored)" })).toBeTruthy();
 	});
 
 	it("keeps the query in the URL and supports a useful empty result", async () => {
-		openDocs("/docs/search?q=%2Fbenchmark");
+		openDocs("/docs/search?q=%2Fherder");
 		const input = await screen.findByLabelText("Search documentation content");
-		expect((input as HTMLInputElement).value).toBe("/benchmark");
+		expect((input as HTMLInputElement).value).toBe("/herder");
 		const main = screen.getByRole("main");
 		const resultLinks = within(within(main).getByRole("list")).getAllByRole("link");
-		expect(resultLinks[0].textContent).toContain("/benchmark");
-		expect(resultLinks[0].getAttribute("href")).toBe("/docs/extensions/benchmark");
+		expect(resultLinks[0].textContent).toContain("/herder");
+		expect(resultLinks[0].getAttribute("href")).toBe("/docs/extensions/herder");
 		fireEvent.change(input, { target: { value: "not-a-real-docs-term-923" } });
 		expect(await screen.findByRole("heading", { name: "No results" })).toBeTruthy();
 		expect(screen.getByTestId("location").textContent).toBe("/docs/search?q=not-a-real-docs-term-923");
@@ -89,7 +89,7 @@ describe("public documentation", () => {
 		const button = await screen.findByRole("button", { name: "Copy code" });
 		fireEvent.click(button);
 		expect(await screen.findByText("Code copied")).toBeTruthy();
-		expect(writeText).toHaveBeenCalledWith("/benchmark the new parser against main on the large fixture");
+		expect(writeText).toHaveBeenCalledWith("/goal --budget 100000 Investigate the slow build and identify its largest bottleneck with evidence");
 		writeText.mockRejectedValueOnce(new Error("denied"));
 		fireEvent.click(button);
 		expect(await screen.findByText("Select and copy the code below")).toBeTruthy();
@@ -98,11 +98,16 @@ describe("public documentation", () => {
 	it("preserves fenced code text when rendering Markdown examples", async () => {
 		const writeText = vi.fn().mockResolvedValue(undefined);
 		clipboard(writeText);
-		openDocs("/docs/extensions/benchmark");
-		await screen.findByRole("heading", { level: 1, name: "Benchmark" });
+		openDocs("/docs/extensions/selfdrive");
+		await screen.findByRole("heading", { level: 1, name: "Selfdrive" });
 		fireEvent.click(screen.getAllByRole("button", { name: "Copy code" })[0]);
 		await waitFor(() => expect(writeText).toHaveBeenCalled());
-		expect(writeText.mock.calls[0][0]).toBe("/benchmark the new parser against main on the large fixture");
+		expect(writeText.mock.calls[0][0]).toBe([
+			"/selfdrive [on] [focus]   turn self-driving mode on, optionally with a focus",
+			"/selfdrive off            turn it off and show the report",
+			"/selfdrive status         on or off, since when, driver starts, tasks, and whether it is working, waiting, or done",
+			"/selfdrive report         the report so far",
+		].join("\n"));
 	});
 
 	it("exposes the directory as a disclosure and retains theme preference", async () => {
@@ -127,14 +132,14 @@ describe("public documentation", () => {
 
 describe("documentation search", () => {
 	it("ranks exact commands first, finds sections, and requires every query term", () => {
-		expect(searchDocs(docsData, "/benchmark")[0]).toMatchObject({ title: "/benchmark", kind: "command" });
-		expect(searchDocs(docsData, "METRIC format").some((result) => result.href === "/docs/extensions/benchmark#the-metric-format")).toBe(true);
-		expect(searchDocs(docsData, "benchmark not-a-real-docs-term-923")).toEqual([]);
+		expect(searchDocs(docsData, "/herder")[0]).toMatchObject({ title: "/herder", kind: "command" });
+		expect(searchDocs(docsData, "Run lifecycle").some((result) => result.href === "/docs/extensions/herder#run-lifecycle")).toBe(true);
+		expect(searchDocs(docsData, "herder not-a-real-docs-term-923")).toEqual([]);
 		expect(searchDocs(docsData, "   ")).toEqual([]);
 	});
 
 	it("does not emit every chapter when only the page title matched", () => {
-		const results = searchDocs(docsData, "benchmark");
+		const results = searchDocs(docsData, "herder");
 		expect(results.some((result) => result.kind === "heading" && result.title === "Development")).toBe(false);
 	});
 });

@@ -94,13 +94,12 @@ describe("published documentation content", () => {
 	let data: DocsData;
 	beforeAll(async () => { data = await loadDocsData(); });
 
-	it("includes exactly the 27 agent module READMEs and eight other approved sources", () => {
+	it("includes exactly the 23 agent module READMEs and eight other approved sources", () => {
 		const names = [
 			"commit", "recap", "continue-session", "agents-md", "quality", "writer",
-			"ui-sdk", "agent-browser", "agent-desktop",
+			"agent-browser", "agent-desktop",
 			"subagents", "council", "delegation", "selfdrive", "herder",
-			"autoresearch", "benchmark",
-			"goal", "molt", "language", "soul", "spokesman", "session-name", "workspace", "processes", "fff",
+			"goal", "molt", "language", "spokesman", "session-name", "workspace", "processes", "fff",
 			"pika", "magpie-provider",
 		];
 		expect(data.pages.map((page) => page.source).sort()).toEqual([
@@ -109,7 +108,7 @@ describe("published documentation content", () => {
 			"docs/guides/performance.md", "docs/guides/delegation.md", "docs/guides/code-review.md",
 		].sort());
 		expect(data.pages.find((page) => page.source === "packages/agent-modules/goal/README.md")?.slug).toBe("extensions/goal");
-		expect(new Set(data.pages.map((page) => page.slug)).size).toBe(35);
+		expect(new Set(data.pages.map((page) => page.slug)).size).toBe(31);
 		for (const page of data.pages) {
 			expect(page.slug).not.toBe("");
 			expect(page.title).toBeTruthy();
@@ -165,14 +164,14 @@ describe("published documentation content", () => {
 		expect(data.commands.map((command) => command.command)).toEqual(expect.arrayContaining([...registeredPrompts.keys()]));
 		expect(new Set(data.commands.map((command) => command.command)).size).toBe(data.commands.length);
 		expect(data.groups.map((group) => group.title)).toEqual(["Getting started", "Reference", "Guides", "pika", "Development"]);
-		expect(data.groups.find((group) => group.title === "Reference")?.items).toHaveLength(27);
+		expect(data.groups.find((group) => group.title === "Reference")?.items).toHaveLength(23);
 		expect(data.groups.find((group) => group.title === "Guides")?.items).toHaveLength(3);
 		expect(data.groups.flatMap((group) => group.items.map((item) => item.slug)).sort()).toEqual(data.pages.map((page) => page.slug).sort());
 		expect(data.commands.map((command) => command.command)).toEqual(expect.arrayContaining([
-			"/commit", "/review", "/herder", "/benchmark", "/autoresearch", "/goal",
+			"/commit", "/review", "/herder", "/goal",
 			"/handoff", "/memory", "/fast", "/magpie-auto-continue",
 			"/agent-browser", "/agent-desktop", "/council", "/swarm", "/selfdrive",
-			"/soul", "/spokesman", "/ps",
+			"/spokesman", "/ps",
 			"/fff-health", "/fff-rescan", "/fff-mode",
 		]));
 		for (const command of data.commands) {

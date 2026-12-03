@@ -14,8 +14,8 @@ The root `pnpm install` installs all JS/TS packages (`packages/*`, `apps/*`, `e2
 
 ## Agent module notes
 
-- [Subagents](../packages/agent-modules/subagents/README.md), [Autoresearch](../packages/agent-modules/autoresearch/README.md), and [FFF](../packages/agent-modules/fff/README.md) are bundled under `packages/agent-modules/` and loaded via `packages/agent-modules/manifest.ts`.
-- Avoid loading external copies of `npm:@tintinweb/pi-subagents`, `npm:pi-autoresearch`, or `npm:@ff-labs/pi-fff` in the same Pi runtime profile.
+- [Subagents](../packages/agent-modules/subagents/README.md) and [FFF](../packages/agent-modules/fff/README.md) are bundled under `packages/agent-modules/` and loaded via `packages/agent-modules/manifest.ts`.
+- Avoid loading external copies of `npm:@tintinweb/pi-subagents` or `npm:@ff-labs/pi-fff` in the same Pi runtime profile.
 
 ## Connect optional services
 

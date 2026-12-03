@@ -18,7 +18,7 @@ Standalone control plane, trajectory store, relay, local node daemon, headless a
 | [`workers/pika-tail`](workers/pika-tail/) | Dedicated non-recursive Cloudflare Tail Worker aggregating true V8 `cpuTime` and `exceededMemory` / `exceededCpu` / fatal exception anomalies into `POST /__internal/tail-ingest`. |
 | [`packages/protocol`](packages/protocol/) | Zero-dependency TypeScript wire protocol and WebCrypto E2E layer (`@pika/protocol`), implementing `docs/specs/NODE.md` for `apps/web`, `packages/pika-node`, and `e2e`. |
 | [`packages/pika-node`](packages/pika-node/) | Per-machine daemon (`@pika/node`) supervised as a user-level OS service: per-root-session headless `agent-host` SDK workers (`MAX_HOST_WORKERS = 32`), shared `fff` sidecar, multiplexed Relay v2 + `dream` scheduler, `models.*`, CDP `browser.*`, `rtc.*` (`pika-rtc-helper`), `node.upgrade`/`node.diagnostics`, files, git checkouts, and auxiliary PTY terminals (`term.*`). See [`packages/pika-node/README.md`](packages/pika-node/README.md). |
-| [`packages/agent-modules`](packages/agent-modules/) | 27 headless agent runtime modules, skills, and prompt templates (`@pika/agent-modules`) loaded by `manifest.ts` (21 runtime modules with `pika/index.ts` strictly last + 6 skill/prompt modules). |
+| [`packages/agent-modules`](packages/agent-modules/) | 23 headless agent runtime modules, skills, and prompt templates (`@pika/agent-modules`) loaded by `manifest.ts` (17 always-on runtime modules with `pika/index.ts` strictly last, 1 opt-in `council` module, and 5 prompt directories). |
 | [`apps/web`](apps/web/) | Unified React 19 + React Compiler + Vite 8 + Tailwind v4 web application (`@pika/web`) combining the trajectory Dashboard, Statistics (`Model Usage` & `System & Cost`), Relay, Docs, and agent-first end-to-end encrypted Workspace (`AgentRail`, `ShellTab`, `BrowserTab`, `DesktopTab`). |
 | [`apps/desktop`](apps/desktop/) | Hardened Electron desktop shell (`@pika/desktop`) bundling `apps/web`, async `app://pika` protocol + `@electron/fuses`, Loopback + PKCE `pko_` / `localJoinTicket` bootstrap, `⌘Q`-safe independent local `pika-node` OS service supervision, and codesigned `PikaRtcHelper` packaging. |
 | [`e2e`](e2e/) & [`scripts`](scripts/) | Real-stack end-to-end test suite (`scripts/e2e.sh`) and 1-year HTTP latency benchmark (`scripts/perf.sh`). |
@@ -89,19 +89,15 @@ The `pika` server serves repository documentation publicly at `/docs` under its 
 | [Recap](packages/agent-modules/recap/README.md) | `/recap` summarizes the current session's goal, progress, and next step. |
 | [Quality](packages/agent-modules/quality/README.md) | `/simplify`, `/review`, `/verify`, and `/deslop` prompt templates. |
 | [Writer](packages/agent-modules/writer/README.md) | Eight conference-paper writing and review prompts. |
-| [UI SDK](packages/agent-modules/ui-sdk/README.md) | Explicit-only `/skill:ui-sdk` skill for Vercel's headless UI SDK. |
 | [Agent Browser](packages/agent-modules/agent-browser/README.md) | Isolated browser automation (`agent_browser`, `/agent-browser`). |
 | [Agent Desktop](packages/agent-modules/agent-desktop/README.md) | Native desktop GUI automation (`agent_desktop`, `/agent-desktop`). |
 | [Subagents](packages/agent-modules/subagents/README.md) | Bounded delegation (`Agent`, `SubagentWorkflow`, `recon`/`worker`/`analyst`). |
-| [Council](packages/agent-modules/council/README.md) | Two-round blinded deliberation across `caspar`, `melchior`, and `balthasar` (`/council`). |
+| [Council](packages/agent-modules/council/README.md) | Opt-in two-round blinded deliberation across `caspar`, `melchior`, and `balthasar` (`/council`). |
 | [Herder](packages/agent-modules/herder/README.md) | Verified git-worktree coding runs (`/herder`, `/herder-improve`, `/herder-simplify`). |
-| [Autoresearch](packages/agent-modules/autoresearch/README.md) | Approved baseline-and-optimize experiment loops (`/autoresearch`). |
-| [Benchmark](packages/agent-modules/benchmark/README.md) | Reproducible comparative benchmarking (`benchmark_compare`, `/benchmark`). |
 | [Goal](packages/agent-modules/goal/README.md) | Objective-driven session mode (`/goal`, `goal_update`). |
 | [Molt](packages/agent-modules/molt/README.md) | Fresh sessions and model-written handovers (`/molt`, `/handoff`). |
 | [Language](packages/agent-modules/language/README.md) | Cache-safe response language control (`/language`). |
-| [Soul](packages/agent-modules/soul/README.md) | Core development principles inherited by child sessions (`/soul`). |
-| [Spokesman](packages/agent-modules/spokesman/README.md) | Secondary communicator rewrite layer (`/spokesman`). |
+| [Spokesman](packages/agent-modules/spokesman/README.md) | Optional secondary communicator rewrite layer (`/spokesman`). |
 | [Session Name](packages/agent-modules/session-name/README.md) | Automatic background session naming and title refreshes. |
 | [Delegation](packages/agent-modules/delegation/README.md) | Background-agent swarm coordination and stall coach (`/swarm`). |
 | [Selfdrive](packages/agent-modules/selfdrive/README.md) | Unattended proposal-based self-driving mode (`/selfdrive`). |
@@ -145,4 +141,4 @@ PIKA_PERF_SCALE=0.02 bash scripts/perf.sh
 
 ## License
 
-MIT for Pika's own code. The vendored UI SDK skill keeps its [Apache-2.0 license](packages/agent-modules/ui-sdk/LICENSE) and [notice](packages/agent-modules/ui-sdk/NOTICE.md).
+MIT.

@@ -11,10 +11,10 @@ pnpm test
 
 ## Verify the changed behavior
 
-Run the affected module's suite and the type checker first. For a Benchmark change:
+Run the affected module's suite and the type checker first. For a Goal change:
 
 ```bash
-pnpm --filter @pika/agent-modules run test:benchmark
+pnpm --filter @pika/agent-modules run test:goal
 pnpm run typecheck
 ```
 
@@ -48,7 +48,7 @@ Release builds embed `apps/web/dist` in the `pika` binary. Debug builds and Rust
 
 ## Keep documentation with code
 
-Update the owning module's README when changing its commands, defaults, or behavior. Update these guides when the recommended workflow across modules changes. The site publishes an explicit list of sources: the root README, the 27 agent module READMEs, the pika server README, and these six installation, configuration, development, and workflow guides. Other Markdown is not published automatically.
+Update the owning module's README when changing its commands, defaults, or behavior. Update these guides when the recommended workflow across modules changes. The site publishes an explicit list of sources: the root README, the 23 agent module READMEs, the pika server README, and these six installation, configuration, development, and workflow guides. Other Markdown is not published automatically.
 
 Use one H1 per page and repository-relative Markdown links. Those links work on GitHub; the docs build rewrites links between published pages for the site. Link to canonical reference pages instead of copying their complete command tables. To publish a new page, add it to `apps/web/docs/sources.ts`.
 

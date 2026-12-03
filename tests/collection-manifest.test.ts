@@ -4,10 +4,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
+	AGENT_OPTIONAL_MODULES,
 	AGENT_PROMPTS,
 	AGENT_RUNTIME_MODULES,
 	AGENT_SKILL_DIRS,
 	AGENT_SKILLS,
+	type OptionalAgentModule,
+	resolveRuntimeManifest,
 } from "../packages/agent-modules/manifest.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -453,13 +456,21 @@ function diffCommandParity(actualCommands: Iterable<string>, documentedCommands:
 
 describe("agent-modules manifest contracts", () => {
 	it("points every manifest.ts entry at an existing path and keeps expected counts", () => {
-		expect(AGENT_RUNTIME_MODULES).toHaveLength(21);
-		expect(AGENT_SKILL_DIRS).toHaveLength(6);
+		expect(AGENT_RUNTIME_MODULES).toHaveLength(17);
+		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["council"]);
+		expect(AGENT_SKILL_DIRS).toHaveLength(5);
 		expect(AGENT_SKILLS.length).toBeGreaterThan(0);
 		expect(AGENT_PROMPTS.length).toBeGreaterThan(0);
 
+		const optionalEntries = (Object.values(AGENT_OPTIONAL_MODULES) as readonly OptionalAgentModule[]).flatMap((spec) => [
+			spec.entry,
+			...(spec.skills ?? []),
+			...(spec.prompts ?? []),
+		]);
+
 		const groups = [
 			["AGENT_RUNTIME_MODULES", AGENT_RUNTIME_MODULES],
+			["AGENT_OPTIONAL_MODULES", optionalEntries],
 			["AGENT_SKILL_DIRS", AGENT_SKILL_DIRS],
 			["AGENT_SKILLS", AGENT_SKILLS],
 			["AGENT_PROMPTS", AGENT_PROMPTS],
@@ -477,7 +488,7 @@ describe("agent-modules manifest contracts", () => {
 		expect(missing, `Missing paths declared in packages/agent-modules/manifest.ts:\n${missing.join("\n")}`).toEqual([]);
 	});
 
-	it("keeps pika/index.ts strictly last in AGENT_RUNTIME_MODULES", () => {
+	it("keeps pika/index.ts strictly last in AGENT_RUNTIME_MODULES and resolveRuntimeManifest()", () => {
 		const normalized = AGENT_RUNTIME_MODULES.map(normalizeModuleRelative);
 		const pikaOccurrences = normalized.filter((entry) => entry === "pika/index.ts");
 		expect(
@@ -488,11 +499,23 @@ describe("agent-modules manifest contracts", () => {
 			normalized.at(-1),
 			`Expected pika/index.ts to be the last entry in AGENT_RUNTIME_MODULES, got ${AGENT_RUNTIME_MODULES.at(-1)}`,
 		).toBe("pika/index.ts");
+
+		const defaults = resolveRuntimeManifest();
+		expect(defaults.enabledOptional).toEqual([]);
+		expect(defaults.runtimeModules).toEqual([...AGENT_RUNTIME_MODULES]);
+		expect(defaults.runtimeModules).not.toContain("./council/index.ts");
+		expect(defaults.runtimeModules.at(-1)).toBe("./pika/index.ts");
+
+		const withCouncil = resolveRuntimeManifest(["council", "council", "unknown-module", "  "]);
+		expect(withCouncil.enabledOptional).toEqual(["council"]);
+		expect(withCouncil.runtimeModules).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
+		expect(withCouncil.runtimeModules.at(-2)).toBe("./council/index.ts");
+		expect(withCouncil.runtimeModules.at(-1)).toBe("./pika/index.ts");
 	});
 
 	it("accounts for every module directory with a README.md and manifest entry", () => {
 		const moduleDirs = listModuleDirs();
-		expect(moduleDirs).toHaveLength(27);
+		expect(moduleDirs).toHaveLength(23);
 
 		const missingReadmes = moduleDirs.filter((dir) => !existsSync(path.join(modulesRoot, dir, "README.md")));
 		expect(
@@ -502,6 +525,7 @@ describe("agent-modules manifest contracts", () => {
 
 		const declared = new Set([
 			...AGENT_RUNTIME_MODULES.map(moduleNameFromManifestEntry),
+			...Object.values(AGENT_OPTIONAL_MODULES).map((spec) => moduleNameFromManifestEntry(spec.entry)),
 			...AGENT_SKILL_DIRS.map(moduleNameFromManifestEntry),
 		]);
 		const undeclared = moduleDirs.filter((dir) => !declared.has(dir));

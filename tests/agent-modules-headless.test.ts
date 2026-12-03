@@ -4,9 +4,35 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { AGENT_RUNTIME_MODULES } from "../packages/agent-modules/manifest.ts";
+import {
+	checkStandingApprovalCommands,
+	getChildSessionHooks,
+	getHostConfig,
+	getOrCreateExternalAgentsRegistry,
+	getOrCreateProcessSingleton,
+	getOrCreateSessionModesRegistry,
+	getOrCreateStandingApprovalRegistry,
+	getOrCreateSwarmBoardsRegistry,
+	getStructuredUiRequest,
+	hasActiveStandingGrants,
+	hasAnySessionMode,
+	hasSessionMode,
+	RUNTIME_REGISTRY_KEYS,
+	readSessionModes,
+	resolveHostAgentDir,
+	resolveHostNodeHome,
+	setHostConfig,
+	setSessionMode,
+	setStructuredUiBridge,
+	syncNamedChildSessionHook,
+	type ChildSessionHook,
+	type GlobalSlotStore,
+} from "../packages/agent-modules/runtime-registry.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const modulesRoot = path.join(repoRoot, "packages", "agent-modules");
+const pikaNodeSrcRoot = path.join(repoRoot, "packages", "pika-node", "src");
+const runtimeRegistryFile = path.join(modulesRoot, "runtime-registry.ts");
 
 const EXCLUDED_DIRS = new Set([
 	"tests",
@@ -196,10 +222,69 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 			"packages/agent-modules/orca-bridge",
 			"packages/agent-modules/pika-node-bridge",
 			"packages/agent-modules/statusline-footer",
+			"packages/agent-modules/soul",
+			"packages/agent-modules/benchmark",
+			"packages/agent-modules/autoresearch",
+			"packages/agent-modules/ui-sdk",
 			"plugins/pika-relay",
 		]) {
 			expect(existsSync(path.join(repoRoot, deleted)), `Cut legacy path must not exist: ${deleted}`).toBe(false);
 		}
+	});
+
+	it("centralizes shared Symbol.for() registry keys in packages/agent-modules/runtime-registry.ts with zero runtime imports", () => {
+		const canonicalKeyStrings = new Set(
+			Object.values(RUNTIME_REGISTRY_KEYS)
+				.map((sym) => Symbol.keyFor(sym))
+				.filter((key): key is string => typeof key === "string"),
+		);
+		expect(canonicalKeyStrings.size).toBe(Object.keys(RUNTIME_REGISTRY_KEYS).length);
+
+		// 1. runtime-registry.ts must stay zero-dependency (only type-only imports allowed)
+		const regText = readFileSync(runtimeRegistryFile, "utf8");
+		const regSf = ts.createSourceFile(runtimeRegistryFile, regText, ts.ScriptTarget.Latest, true);
+		const runtimeImports: string[] = [];
+		for (const stmt of regSf.statements) {
+			if (ts.isImportDeclaration(stmt) && !stmt.importClause?.isTypeOnly) {
+				runtimeImports.push(stmt.getText(regSf));
+			}
+		}
+		expect(runtimeImports, `runtime-registry.ts must not have runtime imports:\n${runtimeImports.join("\n")}`).toEqual([]);
+
+		// 2. No other production file in agent-modules or pika-node/src may pass a shared key string to Symbol.for(...)
+		const violations: string[] = [];
+		const candidateFiles = [
+			...collectProductionFiles(modulesRoot).filter((f) => path.resolve(f) !== path.resolve(runtimeRegistryFile)),
+			...collectProductionFiles(pikaNodeSrcRoot),
+		];
+		for (const filePath of candidateFiles) {
+			const rel = path.relative(repoRoot, filePath).replaceAll("\\", "/");
+			const text = readFileSync(filePath, "utf8");
+			const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+			const visit = (node: ts.Node): void => {
+				if (ts.isCallExpression(node)) {
+					const expr = node.expression;
+					if (
+						ts.isPropertyAccessExpression(expr) &&
+						ts.isIdentifier(expr.expression) &&
+						expr.expression.text === "Symbol" &&
+						expr.name.text === "for" &&
+						node.arguments.length >= 1 &&
+						ts.isStringLiteral(node.arguments[0]!) &&
+						canonicalKeyStrings.has(node.arguments[0]!.text)
+					) {
+						const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+						violations.push(`${rel}:${line} -> Symbol.for(${JSON.stringify(node.arguments[0]!.text)})`);
+					}
+				}
+				ts.forEachChild(node, visit);
+			};
+			visit(sf);
+		}
+		expect(
+			violations,
+			`Shared runtime registry keys must be accessed via packages/agent-modules/runtime-registry.ts:\n${violations.join("\n")}`,
+		).toEqual([]);
 	});
 
 	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES", () => {
@@ -235,5 +320,156 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 			scan.uiCustomLocations.length,
 			`ui.custom() calls exceeded Stage-1 ratchet (${STAGE1_RATCHET.uiCustomCalls}):\n${scan.uiCustomLocations.join("\n")}`,
 		).toBeLessThanOrEqual(STAGE1_RATCHET.uiCustomCalls);
+	});
+});
+
+describe("runtime-registry contract", () => {
+	it("reads and resolves hostConfig, nodeHome, and agentDir cleanly", () => {
+		const store: GlobalSlotStore = {};
+		expect(getHostConfig(store)).toBeUndefined();
+		expect(resolveHostNodeHome(store)).toBeUndefined();
+		expect(resolveHostAgentDir(store)).toBeUndefined();
+
+		setHostConfig(
+			{ nodeHome: "  /tmp/pika-node  ", agentDir: "/tmp/pika-node/agent", optionalModules: ["council"] },
+			store,
+		);
+		expect(getHostConfig(store)?.optionalModules).toEqual(["council"]);
+		expect(resolveHostNodeHome(store)).toBe("/tmp/pika-node");
+		expect(resolveHostAgentDir(store)).toBe("/tmp/pika-node/agent");
+
+		setHostConfig({ pikaNodeHome: "/tmp/fallback-home" }, store);
+		expect(resolveHostNodeHome(store)).toBe("/tmp/fallback-home");
+		expect(resolveHostAgentDir(store)).toBeUndefined();
+
+		setHostConfig(undefined, store);
+		expect(getHostConfig(store)).toBeUndefined();
+	});
+
+	it("supports function and object structured UI bridges", async () => {
+		const store: GlobalSlotStore = {};
+		expect(getStructuredUiRequest(store)).toBeUndefined();
+
+		setStructuredUiBridge(async (kind, payload) => ({ kind, payload }), store);
+		expect(await getStructuredUiRequest(store)?.("confirm", { ok: true })).toEqual({
+			kind: "confirm",
+			payload: { ok: true },
+		});
+
+		const objBridge = {
+			prefix: "obj",
+			async request(kind: string, payload: unknown) {
+				return { prefix: this.prefix, kind, payload };
+			},
+		};
+		setStructuredUiBridge(objBridge, store);
+		expect(await getStructuredUiRequest(store)?.("diff_review", { file: "a.ts" })).toEqual({
+			prefix: "obj",
+			kind: "diff_review",
+			payload: { file: "a.ts" },
+		});
+
+		setStructuredUiBridge(undefined, store);
+		expect(getStructuredUiRequest(store)).toBeUndefined();
+	});
+
+	it("manages session modes, sanitizes reads, notifies listeners on changes, and swallows listener errors", () => {
+		const store: GlobalSlotStore = {};
+		const notified: string[] = [];
+		const reg = getOrCreateSessionModesRegistry(store);
+		reg.listeners.add((sid) => {
+			notified.push(sid);
+		});
+		reg.listeners.add(() => {
+			throw new Error("boom");
+		});
+		reg.listeners.add(() => Promise.reject(new Error("async boom")));
+
+		expect(setSessionMode("s1", "swarm", true, store)).toBe(true);
+		expect(setSessionMode("s1", "swarm", true, store)).toBe(false);
+		expect(setSessionMode("s1", "selfdrive", true, store)).toBe(true);
+		expect(notified).toEqual(["s1", "s1"]);
+		expect(readSessionModes("s1", store)).toEqual(["selfdrive", "swarm"]);
+		expect(hasSessionMode("s1", "swarm", store)).toBe(true);
+		expect(hasAnySessionMode("selfdrive", store)).toBe(true);
+
+		expect(setSessionMode("s1", "swarm", false, store)).toBe(true);
+		expect(readSessionModes("s1", store)).toEqual(["selfdrive"]);
+		expect(setSessionMode("s1", "selfdrive", false, store)).toBe(true);
+		expect(readSessionModes("s1", store)).toEqual([]);
+		expect(hasAnySessionMode("selfdrive", store)).toBe(false);
+		expect(reg.modes.has("s1")).toBe(false);
+	});
+
+	it("replaces stale named child-session hooks and filters malformed entries", () => {
+		const store: GlobalSlotStore = {};
+		const hookA: ChildSessionHook = { name: "fff", extensionFactory: () => {} };
+		const hookB: ChildSessionHook = { name: "fff", extensionFactory: () => {} };
+		const hookC: ChildSessionHook = { name: "workspace", extensionFactory: () => {} };
+
+		syncNamedChildSessionHook("fff", hookA, true, store);
+		syncNamedChildSessionHook("workspace", hookC, true, store);
+		expect(getChildSessionHooks(store)).toEqual([hookA, hookC]);
+
+		// Replacing stale hook with same name leaves unrelated hooks intact
+		syncNamedChildSessionHook("fff", hookB, true, store);
+		expect(getChildSessionHooks(store)).toEqual([hookC, hookB]);
+
+		// Malformed members inserted directly into the Set are skipped cleanly
+		(store[RUNTIME_REGISTRY_KEYS.childSessionHooks] as Set<unknown>).add({ name: "broken" });
+		expect(getChildSessionHooks(store)).toEqual([hookC, hookB]);
+
+		syncNamedChildSessionHook("fff", hookB, false, store);
+		expect(getChildSessionHooks(store)).toEqual([hookC]);
+	});
+
+	it("evaluates standing approval command guards and fails closed if a guard throws", () => {
+		const store: GlobalSlotStore = {};
+		expect(hasActiveStandingGrants(store)).toBe(false);
+		expect(checkStandingApprovalCommands("git status", "/repo", store)).toBeUndefined();
+
+		const reg = getOrCreateStandingApprovalRegistry(store);
+		reg.grants.set("s1", {
+			id: "s1",
+			commonDir: "/repo/.git",
+			toplevel: "/repo",
+			text: "approved",
+			since: "2026-01-01T00:00:00Z",
+			checkCommand: (cmd) => (cmd.includes("git push") ? "No pushing in selfdrive" : undefined),
+		});
+		expect(hasActiveStandingGrants(store)).toBe(true);
+		expect(checkStandingApprovalCommands("git status", "/repo", store)).toBeUndefined();
+		expect(checkStandingApprovalCommands("git push origin main", "/repo", store)).toBe("No pushing in selfdrive");
+
+		reg.grants.set("s2", {
+			id: "s2",
+			commonDir: "/repo/.git",
+			toplevel: "/repo",
+			text: "throwing",
+			since: "2026-01-01T00:00:00Z",
+			checkCommand: () => {
+				throw new Error("guard exploded");
+			},
+		});
+		expect(checkStandingApprovalCommands("git status", "/repo", store)).toContain("guard exploded");
+	});
+
+	it("creates and reuses swarm boards, external agents, and generic process singletons", () => {
+		const store: GlobalSlotStore = {};
+		const boards1 = getOrCreateSwarmBoardsRegistry(store);
+		const boards2 = getOrCreateSwarmBoardsRegistry(store);
+		expect(boards1).toBe(boards2);
+		expect(boards1.version).toBe(1);
+
+		const ext1 = getOrCreateExternalAgentsRegistry(store);
+		const ext2 = getOrCreateExternalAgentsRegistry(store);
+		expect(ext1).toBe(ext2);
+
+		const key = Symbol("test-singleton");
+		let calls = 0;
+		const a = getOrCreateProcessSingleton(key, () => ({ id: ++calls }), store);
+		const b = getOrCreateProcessSingleton(key, () => ({ id: ++calls }), store);
+		expect(a).toBe(b);
+		expect(calls).toBe(1);
 	});
 });

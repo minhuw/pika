@@ -10,7 +10,8 @@ Start with the defaults, then configure the services and workflows you need. Eac
 | Magpie models | Discovers a gateway at `http://127.0.0.1:3425` by default; needs a running gateway. | Run `/login magpie`, then `/model`. |
 | pika uploads, relay, and recall | Inactive until configured. | Run `/pika login` and pair with a server you control. |
 | Subagents scripted workflows | Disabled; package agent/workflow discovery is also off. | Explicitly set `workflowsEnabled: true` in `subagents.json`, then reload with no agents running. |
-| Goal work and optimization | Installation starts no goals or optimization campaigns. | Start `/goal <objective>` explicitly; `/autoresearch` measures a baseline and waits for `/autoresearch approve`. |
+| Optional runtime modules (`council`) | Disabled by default so ordinary sessions stay lean. | Add `"optionalModules": ["council"]` to `$PIKA_NODE_HOME/config.json` (or set `PIKA_OPTIONAL_MODULES=council`). |
+| Goal work | Installation starts no active goals. | Start `/goal <objective>` explicitly with an optional `--budget`. |
 | Herder | Starts only when requested. | Requires Git 2.38+, goal approval, and delivery confirmation in TUI or RPC. |
 
 ## Response language
@@ -23,7 +24,7 @@ Start with the defaults, then configure the services and workflows you need. Eac
 /language default off
 ```
 
-The [Language module](../packages/agent-modules/language/README.md) stores the new-session default in `<agentDir>/language.json`, usually `~/.pi/agent/language.json`. A session switch applies to the next prompt and is saved with that conversation. A session pins its default at its first run. Changing the default afterward does not change that session. Language settings apply to top-level sessions, not child agents.
+The [Language module](../packages/agent-modules/language/README.md) stores the new-session default in `<agentDir>/language.json` (`$PIKA_NODE_HOME/agent/language.json` under `pika-node`, or `~/.pi/agent/language.json` standalone). A session switch applies to the next prompt and is saved with that conversation. A session pins its default at its first run. Changing the default afterward does not change that session. Language settings apply to top-level sessions, not child agents.
 
 ## Model gateway
 
@@ -51,6 +52,6 @@ The [pika module reference](../packages/agent-modules/pika/README.md#configurati
 
 ## Delegation settings
 
-[Subagents](../packages/agent-modules/subagents/README.md) reads global and project `subagents.json` settings, with project settings taking precedence; its reference lists the supported locations. Individual `recon`, `worker`, and `analyst` agents (as well as the three-model [Council](../packages/agent-modules/council/README.md) via `/council` or the `council` tool) do not require scripted workflows. Enabling `workflowsEnabled` only makes the workflow tool available: orchestration still requires an explicit user request. Package discovery and nested delegation have separate opt-ins.
+[Subagents](../packages/agent-modules/subagents/README.md) reads global and project `subagents.json` settings, with project settings taking precedence; its reference lists the supported locations. Individual `recon`, `worker`, and `analyst` agents (as well as the opt-in three-model [Council](../packages/agent-modules/council/README.md) via `/council` or the `council` tool when enabled in `$PIKA_NODE_HOME/config.json` `optionalModules`) do not require scripted workflows. Enabling `workflowsEnabled` only makes the workflow tool available: orchestration still requires an explicit user request. Package discovery and nested delegation have separate opt-ins.
 
-Use the [Delegation guide](guides/delegation.md) to choose between an individual agent, a scripted workflow, and a durable Herder run. The [Performance guide](guides/performance.md) helps you choose between measurement, approved optimization, and objective-driven work.
+Use the [Delegation guide](guides/delegation.md) to choose between an individual agent, a scripted workflow, and a durable Herder run. The [Performance guide](guides/performance.md) covers objective-driven performance work with `/goal` and verified delivery with Herder.
