@@ -58,6 +58,8 @@ export interface AgentThreadViewProps {
 	onDelete?: (agent: AgentInfo) => void;
 	onOpenBrowser?: (agentId: string) => void;
 	onOpenShell?: () => void;
+	/** Hide the internal thread header when embedded in a Workspace tab whose strip renders agent actions. */
+	hideHeader?: boolean;
 }
 
 const fileListCache = new WeakMap<NodeFiles, Map<string, Promise<string[]>>>();
@@ -716,6 +718,118 @@ function MoreDotsGlyph() {
 	);
 }
 
+export interface AgentOverflowMenuProps {
+	agent: AgentInfo;
+	home: string;
+	connected: boolean;
+	running: boolean;
+	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
+	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
+	onArchive?: (agentId: string, archived: boolean) => Promise<void>;
+	onDelete?: (agent: AgentInfo) => void;
+	onError?: (error: unknown) => void;
+	triggerClassName?: string;
+}
+
+/** Shared `⋯` thread overflow menu used in WorkspaceView's TabStrip and standalone AgentThreadView headers. */
+export function AgentOverflowMenu({
+	agent,
+	home,
+	connected,
+	running,
+	onCommand,
+	onStop,
+	onArchive,
+	onDelete,
+	onError,
+	triggerClassName,
+}: AgentOverflowMenuProps) {
+	const reportError = (failure: unknown) => {
+		onError?.(failure);
+	};
+
+	return (
+		<DropdownMenu modal={false}>
+			<DropdownMenuTrigger
+				type="button"
+				aria-label="Thread actions"
+				data-tip="Thread actions"
+				data-agent-overflow-menu=""
+				className={
+					triggerClassName ??
+					"inline-flex size-7 items-center justify-center rounded-[4px] text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+				}
+			>
+				<MoreDotsGlyph />
+			</DropdownMenuTrigger>
+			<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[190px]" data-agent-overflow-content="">
+				<DropdownMenuItem
+					disabled={!connected}
+					onClick={() => void onCommand(agent.agentId, { type: "compact" }).catch(reportError)}
+					data-agent-compact=""
+				>
+					Compact
+				</DropdownMenuItem>
+				<DropdownMenuItem
+					disabled={!connected}
+					onClick={() =>
+						void onCommand(agent.agentId, { type: "new_session", parentSession: agent.sessionId }).catch(reportError)
+					}
+					data-agent-new-session=""
+				>
+					New Session
+				</DropdownMenuItem>
+				{onArchive && (
+					<DropdownMenuItem
+						disabled={!connected}
+						onClick={() => void onArchive(agent.agentId, !agent.archived).catch(reportError)}
+						data-agent-archive=""
+					>
+						{agent.archived ? "Unarchive" : "Archive"}
+					</DropdownMenuItem>
+				)}
+				{(running || onDelete) && <DropdownMenuSeparator />}
+				{running && (
+					<DropdownMenuItem
+						variant="destructive"
+						disabled={!connected}
+						onClick={() => void onStop(agent.agentId, "SIGTERM").catch(reportError)}
+						data-agent-stop=""
+					>
+						Stop process
+					</DropdownMenuItem>
+				)}
+				{onDelete && (
+					<DropdownMenuItem
+						variant="destructive"
+						onClick={() => onDelete(agent)}
+						data-agent-delete=""
+					>
+						Delete
+					</DropdownMenuItem>
+				)}
+				{(agent.cwd || agent.pid !== undefined) && (
+					<>
+						<DropdownMenuSeparator />
+						<div className="space-y-0.5 px-2 py-1 font-mono text-[11px] text-subtle select-text">
+							{agent.cwd && (
+								<div className="truncate" data-tip={agent.cwd} data-agent-cwd="">
+									{homePath(agent.cwd, home)}
+								</div>
+							)}
+							{agent.pid !== undefined && (
+								<div className="tabular-nums" data-agent-pid={agent.pid}>
+									pid {agent.pid}
+								</div>
+							)}
+						</div>
+					</>
+				)}
+			</DropdownMenuContent>
+		</DropdownMenu>
+	);
+}
+
 // =========================================================================
 // Main `AgentThreadView`
 // =========================================================================
@@ -745,6 +859,7 @@ export function AgentThreadView({
 	onDelete,
 	onOpenBrowser,
 	onOpenShell,
+	hideHeader = false,
 }: AgentThreadViewProps) {
 	const agentId = agent?.agentId;
 	const agentCwd = agent?.cwd;
@@ -904,121 +1019,81 @@ export function AgentThreadView({
 	};
 
 	return (
-		<div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink" data-agent-thread={agent.agentId}>
-			<header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-sidebar/60 px-4 text-[12.5px]">
-				<div className="flex min-w-0 flex-1 items-center gap-2">
-					<StatusGlyph mark={mark} size={12} />
-					<span className="truncate font-semibold text-ink" data-agent-title="">
-						{agentLabel(agent)}
-					</span>
-					<span className={cx("shrink-0 text-[11.5px] font-medium", statusInk[runState])} data-agent-status={runState}>
-						{statusLabel[runState]}
-					</span>
-					<span className="min-w-0 truncate font-mono text-[11.5px] text-subtle" data-tip={agent.cwd}>
-						{homePath(agent.cwd, home)}
-					</span>
-				</div>
+		<div
+			className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink"
+			data-agent-thread={agent.agentId}
+			data-agent-status={runState}
+			aria-label={agentLabel(agent)}
+		>
+			{!hideHeader && (
+				<header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-sidebar/60 px-4 text-[12.5px]">
+					<div className="flex min-w-0 flex-1 items-center gap-2">
+						<StatusGlyph mark={mark} size={12} />
+						<span className="truncate font-semibold text-ink" data-agent-title="">
+							{agentLabel(agent)}
+						</span>
+						<span className={cx("shrink-0 text-[11.5px] font-medium", statusInk[runState])}>
+							{statusLabel[runState]}
+						</span>
+						<span className="min-w-0 truncate font-mono text-[11.5px] text-subtle" data-tip={agent.cwd}>
+							{homePath(agent.cwd, home)}
+						</span>
+					</div>
 
-				<div className="ml-auto flex shrink-0 items-center gap-1">
-					{onOpenBrowser && (
-						<button
-							type="button"
-							disabled={!connected}
-							onClick={() => onOpenBrowser(agent.agentId)}
-							className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-							data-tip="Open BrowserTab for this agent"
-							data-open-browser-tab=""
-						>
-							<Icon name="globe" size={13} />
-							Browser
-						</button>
-					)}
-					{onOpenShell && (
-						<button
-							type="button"
-							disabled={!connected}
-							onClick={onOpenShell}
-							className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-							data-tip="Open auxiliary ShellTab"
-							data-open-shell-tab=""
-						>
-							<Icon name="terminal" size={13} />
-							Shell
-						</button>
-					)}
-					<DropdownMenu modal={false}>
-						<DropdownMenuTrigger
-							type="button"
-							aria-label="Thread actions"
-							data-tip="Thread actions"
-							data-agent-overflow-menu=""
-							className="inline-flex size-7 items-center justify-center rounded-[4px] text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-						>
-							<MoreDotsGlyph />
-						</DropdownMenuTrigger>
-						<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[190px]" data-agent-overflow-content="">
-							<DropdownMenuItem
+					<div className="ml-auto flex shrink-0 items-center gap-1">
+						{onOpenBrowser && (
+							<button
+								type="button"
 								disabled={!connected}
-								onClick={() => void runCmd({ type: "compact" })}
-								data-agent-compact=""
+								onClick={() => onOpenBrowser(agent.agentId)}
+								className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
+								data-tip="Open BrowserTab for this agent"
+								data-open-browser-tab=""
 							>
-								Compact
-							</DropdownMenuItem>
-							<DropdownMenuItem
+								<Icon name="globe" size={13} />
+								Browser
+							</button>
+						)}
+						{onOpenShell && (
+							<button
+								type="button"
 								disabled={!connected}
-								onClick={() => void runCmd({ type: "new_session", parentSession: agent.sessionId })}
-								data-agent-new-session=""
+								onClick={onOpenShell}
+								className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
+								data-tip="Open auxiliary ShellTab"
+								data-open-shell-tab=""
 							>
-								New Session
-							</DropdownMenuItem>
-							{onArchive && (
-								<DropdownMenuItem
-									disabled={!connected}
-									onClick={() =>
-										void onArchive(agent.agentId, !agent.archived).catch((err) => setCommandError(String(err)))
+								<Icon name="terminal" size={13} />
+								Shell
+							</button>
+						)}
+						<AgentOverflowMenu
+							agent={agent}
+							home={home}
+							connected={connected}
+							running={running}
+							onCommand={async (id, command) => {
+								setCommandError(undefined);
+								await onCommand(id, command);
+							}}
+							onStop={async (id, signal) => {
+								setCommandError(undefined);
+								await onStop(id, signal);
+							}}
+							{...(onArchive
+								? {
+										onArchive: async (id, archived) => {
+											setCommandError(undefined);
+											await onArchive(id, archived);
+										},
 									}
-									data-agent-archive=""
-								>
-									{agent.archived ? "Unarchive" : "Archive"}
-								</DropdownMenuItem>
-							)}
-							{(running || onDelete) && <DropdownMenuSeparator />}
-							{running && (
-								<DropdownMenuItem
-									variant="destructive"
-									disabled={!connected}
-									onClick={() =>
-										void onStop(agent.agentId, "SIGTERM").catch((err) => setCommandError(String(err)))
-									}
-									data-agent-stop=""
-								>
-									Stop process
-								</DropdownMenuItem>
-							)}
-							{onDelete && (
-								<DropdownMenuItem
-									variant="destructive"
-									onClick={() => onDelete(agent)}
-									data-agent-delete=""
-								>
-									Delete
-								</DropdownMenuItem>
-							)}
-							{agent.pid !== undefined && (
-								<>
-									<DropdownMenuSeparator />
-									<div
-										className="px-2 py-1 font-mono text-[11px] text-subtle tabular-nums select-text"
-										data-agent-pid={agent.pid}
-									>
-										pid {agent.pid}
-									</div>
-								</>
-							)}
-						</DropdownMenuContent>
-					</DropdownMenu>
-				</div>
-			</header>
+								: {})}
+							{...(onDelete ? { onDelete } : {})}
+							onError={(failure) => setCommandError(failure instanceof Error ? failure.message : String(failure))}
+						/>
+					</div>
+				</header>
+			)}
 
 			{interrupted && (
 				<div className="shrink-0 border-b border-line bg-red/5 px-4 py-2.5" data-agent-interrupted="">

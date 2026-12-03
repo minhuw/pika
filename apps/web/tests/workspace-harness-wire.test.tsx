@@ -11,11 +11,14 @@ import type {
 	NodeMessage,
 } from "../src/nodes/contract";
 import type { NodeFiles } from "../src/nodes/files";
+import { EditorStore } from "../src/nodes/editor";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
+import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentSpawnDialog } from "../src/nodes/workspace/AgentSpawnDialog";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import { addTab, agentTab, createWorkspace, draftTab, replaceTab, splitTab, storeWorkspace } from "../src/nodes/workspace/model";
+import { activate, addTab, agentTab, createWorkspace, draftTab, fileTab, replaceTab, splitTab, storeWorkspace } from "../src/nodes/workspace/model";
 import { loadModelPreferences, MODEL_PREFS_STORAGE_KEY } from "../src/nodes/workspace/modelPreferences";
+import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
 import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { gitCheckout } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
@@ -296,6 +299,7 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 		expect(menu.querySelector("[data-agent-archive]")).not.toBeNull();
 		expect(menu.querySelector("[data-agent-stop]")).not.toBeNull();
 		expect(menu.querySelector("[data-agent-delete]")).not.toBeNull();
+		expect(menu.querySelector("[data-agent-cwd]")?.textContent).toBe("~/repo");
 		expect(menu.querySelector("[data-agent-pid]")?.textContent).toContain("8123");
 		// Close overflow menu.
 		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
@@ -417,6 +421,130 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 			return el;
 		});
 		expect(slashPopup.textContent).toContain("/review");
+	});
+});
+
+describe("WorkspaceView zero-toolbar agent tab strip", () => {
+	it("renders compact Browser, Shell, and overflow actions inside TabStrip and hides AgentThreadView's internal header", async () => {
+		const commands: AgentCommand[] = [];
+		const openBrowser = vi.fn();
+		const openShell = vi.fn();
+		const onArchive = vi.fn(async () => {});
+		const onDelete = vi.fn();
+		const onStop = vi.fn(async () => {});
+
+		let ws = createWorkspace("g1");
+		ws = addTab(ws, fileTab("/home/me/repo/README.md"));
+		ws = addTab(ws, agentTab("ag-wire-1"));
+
+		const agent = makeAgent({ runState: "running" });
+		const thread = makeThread({ runState: "running" });
+		const slots: TerminalSlots = {
+			attach: () => {},
+			resizeEnd: () => {},
+			command: () => false,
+			offersFit: () => false,
+		};
+		const wsActions: WorkspaceActions = {
+			activate: vi.fn(),
+			focusGroup: vi.fn(),
+			close: vi.fn(),
+			closeOthers: vi.fn(),
+			setPinned: vi.fn(),
+			move: vi.fn(),
+			split: vi.fn(),
+			setRatio: vi.fn(),
+			setPanes: vi.fn(),
+			focusPane: vi.fn(),
+			splitPane: vi.fn(),
+			closePane: vi.fn(),
+			newTerminal: vi.fn(),
+			promote: vi.fn(),
+			resizeEnd: vi.fn(),
+		};
+		const agentActions: AgentThreadActions = {
+			attach: vi.fn(),
+			detach: vi.fn(),
+			command: async (_id, cmd) => {
+				commands.push(cmd);
+			},
+			respond: async () => {},
+			stop: onStop,
+			archive: onArchive,
+			deleteSession: onDelete,
+			openBrowser,
+			openShell,
+		};
+
+		const renderView = (nextWs: typeof ws) => (
+			<WorkspaceView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				ws={nextWs}
+				terminals={new Map()}
+				agents={new Map([[agent.agentId, agent]])}
+				agentThreads={new Map([[agent.agentId, thread]])}
+				agentConnected
+				agentActions={agentActions}
+				editors={new EditorStore()}
+				editorSnapshot={{ tabs: [] }}
+				editorKeys={[]}
+				slots={slots}
+				theme="dark"
+				diffInline={false}
+				onDiffInline={() => {}}
+				actions={wsActions}
+				onLayout={() => {}}
+			/>
+		);
+
+		const page = render(renderView(ws));
+		const strip = document.querySelector<HTMLElement>("[data-tab-strip='g1']")!;
+		const agentStripActions = strip.querySelector<HTMLElement>("[data-agent-actions='agent:ag-wire-1']");
+		expect(agentStripActions).not.toBeNull();
+
+		// Embedded AgentThreadView omits its internal 3rd header bar while keeping data-agent-status on the container.
+		const threadEl = document.querySelector<HTMLElement>("[data-agent-thread='ag-wire-1']")!;
+		expect(threadEl).not.toBeNull();
+		expect(threadEl.getAttribute("data-agent-status")).toBe("running");
+		expect(threadEl.querySelector("header")).toBeNull();
+
+		// Compact icon buttons live in TabStrip before the group's "+".
+		const browserBtn = agentStripActions!.querySelector<HTMLButtonElement>("[data-open-browser-tab]")!;
+		const shellBtn = agentStripActions!.querySelector<HTMLButtonElement>("[data-open-shell-tab]")!;
+		const overflowBtn = agentStripActions!.querySelector<HTMLButtonElement>("[data-agent-overflow-menu]")!;
+		expect(browserBtn.getAttribute("aria-label")).toBe("Open BrowserTab");
+		expect(shellBtn.getAttribute("aria-label")).toBe("Open auxiliary ShellTab");
+		expect(overflowBtn.getAttribute("aria-label")).toBe("Thread actions");
+		expect(strip.querySelector("[data-group-new-terminal='g1']")).not.toBeNull();
+
+		fireEvent.click(browserBtn);
+		fireEvent.click(shellBtn);
+		expect(openBrowser).toHaveBeenCalledWith("ag-wire-1");
+		expect(openShell).toHaveBeenCalledTimes(1);
+
+		// Overflow menu in TabStrip offers Compact, New Session, Archive, Stop process, Delete, cwd, and pid.
+		fireEvent.click(overflowBtn);
+		const menu = await waitFor(() => {
+			const el = document.querySelector("[data-agent-overflow-content]");
+			if (!el) throw new Error("overflow menu not open");
+			return el;
+		});
+		expect(menu.querySelector("[data-agent-cwd]")?.textContent).toBe("~/repo");
+		expect(menu.querySelector("[data-agent-pid]")?.textContent).toContain("8123");
+		expect(menu.querySelector("[data-agent-new-session]")).not.toBeNull();
+		expect(menu.querySelector("[data-agent-archive]")).not.toBeNull();
+		expect(menu.querySelector("[data-agent-stop]")).not.toBeNull();
+		expect(menu.querySelector("[data-agent-delete]")).not.toBeNull();
+
+		fireEvent.click(menu.querySelector("[data-agent-compact]")!);
+		await waitFor(() => expect(commands).toContainEqual({ type: "compact" }));
+
+		// Switching to a file tab removes AgentActions from TabStrip.
+		page.rerender(renderView(activate(ws, "file:/home/me/repo/README.md")));
+		expect(strip.querySelector("[data-agent-actions]")).toBeNull();
+		expect(strip.querySelector("[data-group-new-terminal='g1']")).not.toBeNull();
 	});
 });
 
@@ -698,9 +826,12 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		fireEvent.change(composer, { target: { value: "Implement OAuth callback" } });
 		fireEvent.click(document.querySelector("[data-agent-send]")!);
 
-		// Draft tab is replaced by the live AgentThreadView.
+		// Draft tab is replaced by the live AgentThreadView (zero internal header; actions live in TabStrip, status in WorkspaceHeader).
 		await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-draft-1']")).not.toBeNull());
 		expect(document.querySelector("[data-draft-thread]")).toBeNull();
+		expect(document.querySelector("[data-agent-thread='ag-draft-1'] header")).toBeNull();
+		expect(document.querySelector("[data-tab-strip] [data-agent-actions='agent:ag-draft-1']")).not.toBeNull();
+		expect(document.querySelector("[data-workspace-header] [data-agent-header-status='running']")?.textContent).toContain("Working");
 
 		// Verify exact RPC ordering: worktree.create -> agent.spawn -> agent.attach -> /selfdrive -> user prompt!
 		await waitFor(() => {

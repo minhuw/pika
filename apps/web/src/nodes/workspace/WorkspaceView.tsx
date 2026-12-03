@@ -8,9 +8,9 @@
  *   of a group's body it splits that edge, into the rest of the body it moves into the group (`drop-zone.ts`).
  * - **Tab strips** are tab lists: arrows move between tabs, Home and End, Delete closes, Shift+F10 or the context
  *   menu key opens the tab's menu (Move Tab to Split Right/Left/Down/Up, Pin, Close, Close Others).
- * - **Terminal actions:** while a group's active tab is a terminal, its strip ends in that terminal's actions (Find,
- *   Upload, Split Right, Split Down), and the tab's menu offers them too, with Kill. They run on the tab's focused pane
- *   through the terminal layer (`TerminalSlots.command`); the terminal itself has no toolbar.
+ * - **Terminal & agent actions:** while a group's active tab is a terminal or agent, its strip ends in that tab's
+ *   compact icon actions before the group's "+" (terminals: Find, Upload, Split Right, Split Down through
+ *   `TerminalSlots.command`; agents: Browser, Shell, and the `⋯` overflow menu). Neither tab has a toolbar of its own.
  *
  * After Orca's tab groups (`src/renderer/src/components/tab-group/`: `TabGroupSplitNodeTree.tsx`,
  * `TabGroupPanel.tsx`, `useTabDragSplit.ts`; MIT, Copyright (c) 2026 Lovecast Inc.; see ORCA-LICENSE); pika's own code.
@@ -37,13 +37,13 @@ import { DesktopTab } from "../panes/DesktopTab";
 import { TerminalSplitView } from "../panes/TerminalSplitView";
 import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "../panes/slot-contract";
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
-import { AgentThreadView } from "./AgentThreadView";
+import { AgentOverflowMenu, AgentThreadView } from "./AgentThreadView";
 import type { HarnessChangedFileSummary } from "./ComposerDock";
 import { DraftThreadView, type DraftThreadSubmitParams } from "./DraftThreadView";
 import type { HarnessModelProvider } from "./modelPreferences";
 import { dropZone, TAB_STRIP_HEIGHT, zonePreview, type Box, type DropZone } from "./drop-zone";
 import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
-import { activeTab, groupOf, tabTerminals, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
+import { activeTab, groupOf, tabTerminals, type AgentTab, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
 import { agentMark, paneMark, StatusGlyph, strongestMark } from "./status";
 
 export interface WorkspaceActions {
@@ -82,6 +82,7 @@ export interface AgentThreadActions {
 	deleteSession?(agent: AgentInfo): void;
 	openBrowser?(agentId: string): void;
 	openShell?(): void;
+	onError?(error: unknown): void;
 }
 
 export interface WorkspaceViewProps {
@@ -487,6 +488,7 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					{...(view.agentActions?.deleteSession ? { onDelete: view.agentActions.deleteSession } : {})}
 					{...(view.agentActions?.openBrowser ? { onOpenBrowser: view.agentActions.openBrowser } : {})}
 					{...(view.agentActions?.openShell ? { onOpenShell: view.agentActions.openShell } : {})}
+					hideHeader
 				/>
 			</div>
 		);
@@ -601,6 +603,7 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 				})}
 			</div>
 			{active?.kind === "terminal" && <TerminalActions tab={active} view={view} />}
+			{active?.kind === "agent" && <AgentActions tab={active} view={view} />}
 			{/* An empty group says the same in its body, with a labelled button: one offer, not two. */}
 			{group.tabOrder.length > 0 && (
 				<button
@@ -628,6 +631,63 @@ function TerminalActions({ tab, view }: { tab: TerminalTab; view: WorkspaceViewP
 			{terminal && !terminal.exited && <StripButton label="Upload files" glyph="upload" onClick={() => run("upload")} id="upload" />}
 			<StripButton label="Split right" action="split.right" glyph="split-right" onClick={() => view.actions.splitPane(tab.id, "row")} id="split-right" />
 			<StripButton label="Split down" action="split.down" glyph="split-down" onClick={() => view.actions.splitPane(tab.id, "column")} id="split-down" />
+			<span className="my-2.5 w-px bg-line" aria-hidden="true" />
+		</div>
+	);
+}
+
+const STRIP_ICON_BUTTON =
+	"flex w-7 shrink-0 items-center justify-center text-muted outline-none hover:bg-hover hover:text-ink focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)] disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted";
+
+/** The active agent tab's actions, at the strip's right end before the group's "+"; mirrors TerminalActions so agent tabs never add a third bar. */
+function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }) {
+	const agent = view.agents?.get(tab.agentId);
+	if (!agent) return null;
+	const thread = view.agentThreads?.get(tab.agentId);
+	const runState = thread?.runState ?? agent.runState;
+	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
+	const connected = Boolean(view.agentConnected);
+	const agentActions = view.agentActions;
+	return (
+		<div className="flex shrink-0 items-stretch" role="group" aria-label="Agent actions" data-agent-actions={tab.id}>
+			{agentActions?.openBrowser && (
+				<button
+					type="button"
+					disabled={!connected}
+					className={STRIP_ICON_BUTTON}
+					aria-label="Open BrowserTab"
+					{...tip("Open BrowserTab")}
+					onClick={() => agentActions.openBrowser?.(agent.agentId)}
+					data-open-browser-tab=""
+				>
+					<Icon name="globe" size={14} />
+				</button>
+			)}
+			{agentActions?.openShell && (
+				<button
+					type="button"
+					disabled={!connected}
+					className={STRIP_ICON_BUTTON}
+					aria-label="Open auxiliary ShellTab"
+					{...tip("Open auxiliary ShellTab")}
+					onClick={() => agentActions.openShell?.()}
+					data-open-shell-tab=""
+				>
+					<Icon name="terminal" size={14} />
+				</button>
+			)}
+			<AgentOverflowMenu
+				agent={agent}
+				home={view.home}
+				connected={connected}
+				running={running}
+				onCommand={(id, cmd) => agentActions?.command(id, cmd) ?? Promise.resolve()}
+				onStop={(id, signal) => agentActions?.stop(id, signal) ?? Promise.resolve()}
+				{...(agentActions?.archive ? { onArchive: agentActions.archive } : {})}
+				{...(agentActions?.deleteSession ? { onDelete: agentActions.deleteSession } : {})}
+				{...(agentActions?.onError ? { onError: agentActions.onError } : {})}
+				triggerClassName={STRIP_ICON_BUTTON}
+			/>
 			<span className="my-2.5 w-px bg-line" aria-hidden="true" />
 		</div>
 	);

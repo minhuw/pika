@@ -38,7 +38,7 @@ import { AgentRail, InboxBadge, railAgents, useInbox, type RailOps } from "../no
 import { AgentSpawnDialog } from "../nodes/workspace/AgentSpawnDialog";
 import type { DraftThreadSubmitParams } from "../nodes/workspace/DraftThreadView";
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
-import { markLabel, paneMark, StatusGlyph, type PaneMark } from "../nodes/workspace/status";
+import { agentMark, markLabel, paneMark, StatusGlyph, type PaneMark } from "../nodes/workspace/status";
 import {
 	activate,
 	activeTab,
@@ -922,6 +922,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 	const onScreenInfo = ready && onScreen ? ready.terminals.find((item) => item.terminalId === onScreen) : undefined;
 	const activeAgent = focusedAgent(workspace);
 	const activeAgentInfo = ready && activeAgent ? ready.agents?.find((item) => item.agentId === activeAgent) : undefined;
+	const activeAgentThread = ready && activeAgent ? ready.agentThreads?.get(activeAgent) : undefined;
 	// The header's session: the pane on screen, else (an editor or diff in focus) the place's last focused pane.
 	const headerInfo = ready && place ? recentTerminals.shown(ready.info.id, place, onScreen, ready.terminals) : undefined;
 	const editors = ready ? editorFor(ready.info.id) : undefined;
@@ -1623,6 +1624,7 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 						openShell: () => {
 							if (place) newTerminal(readyNodeId, place);
 						},
+						onError: reportActionError,
 					}
 				: undefined,
 		[client, readyNodeId, reportActionError, archiveAgent, openBrowserTab, newTerminal, place],
@@ -1769,7 +1771,8 @@ function NodesWorkspace({ onTheme, subView }: { onTheme: () => void; subView: Wo
 						place={place}
 						{...(rail ? { rail } : {})}
 						terminal={onScreenInfo}
-						session={headerInfo}
+						{...(activeAgentInfo ? { agent: activeAgentInfo, agentRunState: activeAgentThread?.runState ?? activeAgentInfo.runState } : {})}
+						session={activeAgentInfo ? undefined : headerInfo}
 						busy={busy}
 						onNew={() => newTerminal(ready.info.id, place)}
 						{...(client?.capabilities(ready.info.id).has("agent") ? { onNewRpcAgent: () => openDraftThread(ready.info.id, place) } : {})}
@@ -2212,6 +2215,8 @@ function WorkspaceHeader({
 	place,
 	rail,
 	terminal,
+	agent,
+	agentRunState,
 	session,
 	busy,
 	onNew,
@@ -2225,6 +2230,9 @@ function WorkspaceHeader({
 	rail?: RailNode;
 	/** The pane on screen, for its status. */
 	terminal?: TerminalInfo;
+	/** The managed RPC agent on screen, for its status. */
+	agent?: AgentInfo;
+	agentRunState?: AgentInfo["runState"];
 	/** The pane whose session the heading shows (`RecentTerminals`). */
 	session?: TerminalInfo;
 	busy: boolean;
@@ -2277,6 +2285,7 @@ function WorkspaceHeader({
 			</svg>
 			<PaneHeading node={view.info.name} terminal={session} home={home} />
 			{terminal && <PaneDetail terminal={terminal} />}
+			{!terminal && agent && <AgentBadge agent={agent} runState={agentRunState ?? agent.runState} />}
 			<div className="ml-auto flex items-center gap-1">
 				{onNewRpcAgent && (
 					<button
@@ -2313,6 +2322,32 @@ function WorkspaceHeader({
 			</div>
 			{menu}
 		</header>
+	);
+}
+
+const AGENT_STATUS_LABELS: Record<AgentInfo["runState"], string> = {
+	idle: "Idle",
+	running: "Working",
+	waiting_input: "Waiting",
+	waiting_approval: "Waiting for approval",
+	interrupted: "Interrupted",
+	hibernated: "Hibernated",
+	queued: "Queued",
+};
+
+/** The focused agent's state in the header: its glyph and what it means, in the state's own ink. */
+function AgentBadge({ agent, runState }: { agent: AgentInfo; runState: AgentInfo["runState"] }) {
+	const mark = agentMark({ ...agent, runState });
+	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
+	return (
+		<span
+			className={cx("inline-flex shrink-0 items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")}
+			data-pane-badge={mark}
+			data-agent-header-status={runState}
+		>
+			<StatusGlyph mark={mark} size={11} />
+			{AGENT_STATUS_LABELS[runState]}
+		</span>
 	);
 }
 

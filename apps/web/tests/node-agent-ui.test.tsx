@@ -374,6 +374,35 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 			expect(commands).toContainEqual({ type: "set_thinking_level", level: "high" });
 		});
 	});
+
+	it("omits internal header bar when hideHeader is true while keeping data-agent-status on container", () => {
+		render(
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState: "idle" })}
+				thread={makeThread({ runState: "idle" })}
+				connected
+				hideHeader
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={async () => {}}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+				onOpenBrowser={() => {}}
+				onOpenShell={() => {}}
+			/>,
+		);
+
+		const threadEl = document.querySelector("[data-agent-thread='ag-1']")!;
+		expect(threadEl).not.toBeNull();
+		expect(threadEl.getAttribute("data-agent-status")).toBe("idle");
+		expect(threadEl.querySelector("header")).toBeNull();
+		expect(threadEl.querySelector("[data-open-browser-tab]")).toBeNull();
+		expect(threadEl.querySelector("[data-open-shell-tab]")).toBeNull();
+		expect(threadEl.querySelector("[data-agent-overflow-menu]")).toBeNull();
+	});
 });
 
 describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first delete", () => {
@@ -492,10 +521,20 @@ describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first
 		);
 
 		const overflowBtn = await waitFor(() => {
-			const btn = document.querySelector<HTMLButtonElement>("[data-agent-overflow-menu]");
+			const btn = document.querySelector<HTMLButtonElement>("[data-tab-strip] [data-agent-actions='agent:ag-del'] [data-agent-overflow-menu]");
 			if (!btn) throw new Error("not ready");
 			return btn;
 		});
+		// Embedded Workspace agent tabs render zero internal third header bar; actions live in TabStrip and status in WorkspaceHeader.
+		const threadEl = document.querySelector("[data-agent-thread='ag-del']")!;
+		expect(threadEl).not.toBeNull();
+		expect(threadEl.getAttribute("data-agent-status")).toBe("running");
+		expect(threadEl.querySelector("header")).toBeNull();
+		expect(document.querySelector("[data-tab-strip] [data-open-browser-tab]")).not.toBeNull();
+		expect(document.querySelector("[data-tab-strip] [data-open-shell-tab]")).not.toBeNull();
+		const headerBadge = document.querySelector("[data-workspace-header] [data-agent-header-status='running']");
+		expect(headerBadge?.textContent).toContain("Working");
+
 		fireEvent.click(overflowBtn);
 		const delBtn = await waitFor(() => {
 			const btn = document.querySelector<HTMLElement>("[data-agent-delete]");
