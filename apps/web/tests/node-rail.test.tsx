@@ -365,6 +365,46 @@ describe("the agent rail", () => {
 		fireEvent.keyDown(document.activeElement!, { key: "Home" });
 		expect(document.activeElement?.getAttribute("data-section-toggle")).toBe("needs");
 	});
+
+	it("surfaces adaptive project and machine property strips on grouped cards", () => {
+		const onlineNode = node("mac", [makeAgent("a", { runState: "running" })], true);
+		onlineNode.info.host = "mini.local";
+		onlineNode.info.connectedAt = Date.now() - 2 * 3_600_000;
+		if (onlineNode.link.kind === "ready") {
+			onlineNode.link.welcome.capabilities = ["agent", "checkouts", "rtc"];
+		}
+		const offlineNode = node("gpu", [], false);
+		offlineNode.info.host = "100.64.0.14";
+		offlineNode.info.lastSeenAt = Date.now() - 3 * 3_600_000;
+
+		const single = render(<Harness nodes={[onlineNode]} calls={calls} />);
+
+		// By Project card shows branch + short path properties outside the heading button.
+		const projectCard = single.container.querySelector<HTMLElement>("[data-project]")!;
+		expect(projectCard.className).toContain("ws-card");
+		const projectProps = projectCard.querySelector<HTMLElement>("[data-project-properties]")!;
+		expect(projectProps.querySelector("[data-project-branch]")?.textContent).toBe("main");
+		expect(projectProps.querySelector("[data-project-path]")?.textContent).toBe("~/repo");
+		single.unmount();
+
+		const { container } = render(<Harness nodes={[onlineNode, offlineNode]} calls={calls} />);
+
+		// Switch to By Machine: cards show live status pill, host, repos, running count, uptime/last seen, and Desktop (RTC) capability.
+		switchView(container, "machine");
+		const macCard = container.querySelector<HTMLElement>("[data-machine-group='mac']")!;
+		expect(macCard.className).toContain("ws-card");
+		expect(macCard.querySelector("[data-machine-status-pill='online']")?.textContent).toBe("Online");
+		expect(macCard.querySelector("[data-machine-host]")?.textContent).toBe("mini.local");
+		expect(macCard.querySelector("[data-machine-repos]")?.textContent).toBe("1 repo");
+		expect(macCard.querySelector("[data-machine-running]")?.textContent).toBe("1 running");
+		expect(macCard.querySelector("[data-machine-duration]")?.textContent).toContain("up");
+		expect(macCard.querySelector("[data-machine-cap='rtc']")?.textContent).toBe("Desktop");
+
+		const gpuCard = container.querySelector<HTMLElement>("[data-machine-group='gpu']")!;
+		expect(gpuCard.querySelector("[data-machine-status-pill='offline']")?.textContent).toBe("Offline");
+		expect(gpuCard.querySelector("[data-machine-host]")?.textContent).toBe("100.64.0.14");
+		expect(gpuCard.querySelector("[data-machine-duration]")?.textContent).toContain("seen");
+	});
 });
 
 describe("the Workspace tokens", () => {

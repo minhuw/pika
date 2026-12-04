@@ -12,8 +12,12 @@
 	--color-hover: rgb(22 26 31 / 0.055);
 	--color-soft: var(--color-sidebar);
 
-	/* Workspace v2 recessed shell, rounded inset canvas sheet, neutral tonal states, and subtle elevation. */
+	/* Workspace v2 recessed shell, rounded inset canvas sheet, adaptive sidebar cards, and subtle elevation. */
 	--ws-shell: #f4f4f5;
+	--ws-card: #f9f9fb;
+	--ws-card-shadow: 0 1px 2px rgb(15 17 21 / 0.04), 0 0 0 1px rgb(15 17 21 / 0.075);
+	--ws-pill: #ffffff;
+	--ws-pill-shadow: 0 1px 2.5px rgb(15 17 21 / 0.07), 0 0 0 1px rgb(15 17 21 / 0.08);
 	--ws-inset: #ffffff;
 	--ws-inset-shadow: 0 0 0 1px rgb(15 17 21 / 0.065), 0 1px 2px rgb(15 17 21 / 0.025);
 	--ws-subtle: rgb(15 17 21 / 0.045);
@@ -40,6 +44,10 @@
 	--color-green-soft: rgb(79 196 127 / 0.12);
 
 	--ws-shell: #121316;
+	--ws-card: #191b20;
+	--ws-card-shadow: 0 1px 2px rgb(0 0 0 / 0.28), inset 0 1px 0 rgb(255 255 255 / 0.035), 0 0 0 1px rgb(255 255 255 / 0.07);
+	--ws-pill: #232730;
+	--ws-pill-shadow: 0 1px 3px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.06), 0 0 0 1px rgb(255 255 255 / 0.09);
 	--ws-inset: #181a1e;
 	--ws-inset-shadow: 0 0 0 1px rgb(255 255 255 / 0.065);
 	--ws-subtle: rgb(255 255 255 / 0.05);
@@ -115,6 +123,17 @@
 		box-shadow: var(--ws-inset-shadow);
 	}
 
+	[data-workspace] .ws-card {
+		background: var(--ws-card);
+		border-radius: 11px;
+		box-shadow: var(--ws-card-shadow);
+	}
+
+	[data-workspace] .ws-pill-cta {
+		background: var(--ws-pill);
+		box-shadow: var(--ws-pill-shadow);
+	}
+
 	[data-workspace] .ws-float-card {
 		background: var(--ws-inset);
 		box-shadow: var(--ws-float-shadow);
@@ -141,7 +160,8 @@
 		color: var(--color-muted);
 		transition:
 			background-color 140ms ease,
-			color 140ms ease;
+			color 140ms ease,
+			box-shadow 140ms ease;
 	}
 	[data-workspace] .ws-nav-row:not(:disabled):hover {
 		background: var(--ws-hover);
@@ -149,8 +169,17 @@
 	}
 	[data-workspace] .ws-nav-row[data-active="true"],
 	[data-workspace] .ws-nav-row[aria-current="page"],
+	[data-workspace] .ws-nav-row[aria-current="true"],
 	[data-workspace] .ws-nav-row[aria-selected="true"] {
 		background: var(--ws-active);
+		color: var(--color-ink);
+	}
+	[data-workspace] .ws-card .ws-nav-row[data-active="true"],
+	[data-workspace] .ws-card .ws-nav-row[aria-current="page"],
+	[data-workspace] .ws-card .ws-nav-row[aria-current="true"],
+	[data-workspace] .ws-card .ws-nav-row[aria-selected="true"] {
+		background: var(--ws-pill);
+		box-shadow: var(--ws-pill-shadow);
 		color: var(--color-ink);
 	}
 

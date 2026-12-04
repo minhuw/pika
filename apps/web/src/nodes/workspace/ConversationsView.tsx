@@ -322,7 +322,7 @@ export function ConversationsSidebar({
 				data-conversations-header=""
 				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				<h2 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-ink">Conversations</h2>
+				<h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink">Conversations</h2>
 				{onCollapse && (
 					<button
 						type="button"
@@ -338,13 +338,13 @@ export function ConversationsSidebar({
 				)}
 			</div>
 
-			<div className="shrink-0 space-y-1.5 px-2 pb-2">
+			<div className="shrink-0 space-y-2 px-2 pb-2">
 				<button
 					type="button"
 					disabled={!canSpawn}
 					onClick={onNewConversation}
 					data-new-conversation=""
-					className="group flex h-8 w-full items-center gap-2 rounded-[7px] px-2.5 text-left text-[12.5px] font-medium text-ink ws-nav-row disabled:cursor-not-allowed disabled:opacity-45"
+					className="group flex h-[34px] w-full items-center gap-2 rounded-[9px] px-3 text-left text-[12.5px] font-medium text-ink transition-opacity duration-[140ms] ws-pill-cta hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
 				>
 					<ComposeGlyph className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New Conversation</span>
@@ -354,7 +354,7 @@ export function ConversationsSidebar({
 					<p
 						role="status"
 						data-conversation-capability-notice=""
-						className="rounded-[7px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-2 text-[11.5px] leading-[1.45] text-muted"
+						className="rounded-[9px] p-2.5 text-[11.5px] leading-[1.45] text-muted ws-card"
 					>
 						Update <code className="font-mono text-[11px] text-ink">pika-node</code> on{" "}
 						{connectedNodes.map((n) => n.info.name).join(", ")} to start repo-less Conversations.
@@ -381,12 +381,12 @@ export function ConversationsSidebar({
 						aria-label="Search conversations"
 						spellCheck={false}
 						data-conversations-search=""
-						className="h-7 w-full rounded-[7px] bg-[var(--ws-subtle,var(--color-soft))] pr-2.5 pl-7 text-[12.5px] text-ink outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-[var(--ws-line,var(--color-line-strong))]"
+						className="h-8 w-full rounded-[8px] bg-[var(--ws-card,var(--color-soft))] pr-2.5 pl-7 text-[12.5px] text-ink shadow-[var(--ws-card-shadow)] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
 					/>
 				</div>
 			</div>
 
-			<div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3" data-conversations-list="">
+			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3" data-conversations-list="">
 				{filtered.length === 0 && (
 					<p className="px-2 py-2 text-[12px] text-subtle" data-conversations-empty="">
 						{needle ? `No conversations match “${query.trim()}”` : "No conversations yet"}
@@ -394,23 +394,23 @@ export function ConversationsSidebar({
 				)}
 
 				{pinned.length > 0 && (
-					<section aria-label="Pinned conversations" data-conversations-section="pinned" className="mb-2">
-						<div className="flex h-6 items-center gap-1.5 px-2 text-[11px] font-medium text-subtle">
+					<section aria-label="Pinned conversations" data-conversations-section="pinned" className="overflow-hidden ws-card">
+						<div className="flex h-8 items-center gap-1.5 border-b border-[var(--ws-line,var(--color-line))] px-2.5 text-[11px] font-medium text-subtle">
 							<PinGlyph filled />
-							<span>Pinned</span>
+							<span className="flex-1">Pinned</span>
 							<span className="tnum">{pinned.length}</span>
 						</div>
-						<ul className="space-y-0.5">{pinned.map(renderRow)}</ul>
+						<ul className="space-y-0.5 p-1.5">{pinned.map(renderRow)}</ul>
 					</section>
 				)}
 
 				{recents.length > 0 && (
-					<section aria-label="Recent conversations" data-conversations-section="recents">
-						<div className="flex h-6 items-center gap-1.5 px-2 text-[11px] font-medium text-subtle">
-							<span>Recents</span>
+					<section aria-label="Recent conversations" data-conversations-section="recents" className="overflow-hidden ws-card">
+						<div className="flex h-8 items-center gap-1.5 border-b border-[var(--ws-line,var(--color-line))] px-2.5 text-[11px] font-medium text-subtle">
+							<span className="flex-1">Recents</span>
 							<span className="tnum">{recents.length}</span>
 						</div>
-						<ul className="space-y-0.5">{recents.map(renderRow)}</ul>
+						<ul className="space-y-0.5 p-1.5">{recents.map(renderRow)}</ul>
 					</section>
 				)}
 			</div>

@@ -758,6 +758,7 @@ export function AgentRail(props: AgentRailProps) {
 		filter: filter.trim(),
 	};
 	const filterShortcut = actionShortcut("rail.filter");
+	const newThreadShortcut = actionShortcut("agent.new");
 	return (
 		<>
 			<div
@@ -765,7 +766,52 @@ export function AgentRail(props: AgentRailProps) {
 				data-rail-header=""
 				{...(props.darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				{props.header}
+				{props.header ?? (
+					<span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
+						Agents
+					</span>
+				)}
+				<div className="ml-0.5 flex min-w-0 shrink items-center" data-group-by-bar="">
+					<DropdownMenu modal={false}>
+						<DropdownMenuTrigger
+							type="button"
+							aria-label={`Group agents by ${groupByLabel(prefs.view)}`}
+							data-group-by-trigger=""
+							data-group-by-current={prefs.view}
+							className="inline-flex h-[24px] min-w-0 items-center gap-1 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2 text-[11.5px] font-medium text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+						>
+							<span className="truncate">{groupByLabel(prefs.view)}</span>
+							<svg
+								width="10"
+								height="10"
+								viewBox="0 0 12 12"
+								fill="none"
+								stroke="currentColor"
+								strokeWidth="1.6"
+								strokeLinecap="round"
+								strokeLinejoin="round"
+								className="shrink-0 opacity-65"
+								aria-hidden="true"
+							>
+								<path d="m3 4.5 3 3 3-3" />
+							</svg>
+						</DropdownMenuTrigger>
+						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
+							{AGENT_GROUP_BY_OPTIONS.map((option) => (
+								<DropdownMenuItem
+									key={option.id}
+									data-group-by-option={option.id}
+									onClick={() => setPrefs({ view: option.id })}
+								>
+									<DropdownMenuIcon>
+										{prefs.view === option.id ? <Icon name="check" size={12} /> : null}
+									</DropdownMenuIcon>
+									<span className={cx(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
+								</DropdownMenuItem>
+							))}
+						</DropdownMenuContent>
+					</DropdownMenu>
+				</div>
 				<div className="ml-auto flex shrink-0 items-center gap-0.5">
 					<button
 						type="button"
@@ -835,92 +881,56 @@ export function AgentRail(props: AgentRailProps) {
 					)}
 				</div>
 			</div>
-			{props.onNewThread && (
-				<div className="shrink-0 px-2 pb-1">
-					<button
-						type="button"
-						className="group flex h-8 w-full items-center gap-2 rounded-[7px] px-2.5 text-left text-[12.5px] font-medium text-ink ws-nav-row disabled:opacity-45"
-						disabled={props.canNewThread === false}
-						onClick={props.onNewThread}
-						{...tip("New thread", "agent.new")}
-						data-new-rpc-agent=""
-					>
-						<svg
-							width="14"
-							height="14"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.5"
-							strokeLinecap="round"
-							strokeLinejoin="round"
-							className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink"
-							aria-hidden="true"
+			{(props.onNewThread || (prefs.view === "workspace" && props.onCreateWorkspace)) && (
+				<div className="flex shrink-0 items-center gap-1.5 px-2 pb-2">
+					{props.onNewThread && (
+						<button
+							type="button"
+							className="group flex h-[34px] min-w-0 flex-1 items-center gap-2 rounded-[9px] px-3 text-left text-[12.5px] font-medium text-ink transition-opacity duration-[140ms] ws-pill-cta hover:opacity-95 disabled:opacity-45"
+							disabled={props.canNewThread === false}
+							onClick={props.onNewThread}
+							{...tip("New thread", "agent.new")}
+							data-new-rpc-agent=""
 						>
-							<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-							<path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
-						</svg>
-						<span className="min-w-0 flex-1 truncate">New thread</span>
-					</button>
+							<svg
+								width="14.5"
+								height="14.5"
+								viewBox="0 0 24 24"
+								fill="none"
+								stroke="currentColor"
+								strokeWidth="1.6"
+								strokeLinecap="round"
+								strokeLinejoin="round"
+								className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink"
+								aria-hidden="true"
+							>
+								<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+								<path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
+							</svg>
+							<span className="min-w-0 flex-1 truncate">New thread</span>
+							{newThreadShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>}
+						</button>
+					)}
+					{prefs.view === "workspace" && props.onCreateWorkspace && (
+						<button
+							type="button"
+							onClick={props.onCreateWorkspace}
+							aria-label="New Workspace"
+							data-new-workspace=""
+							{...tip("New Workspace")}
+							className={cx(
+								"inline-flex h-[34px] shrink-0 items-center justify-center gap-1 rounded-[9px] px-2.5 text-[12px] font-medium text-muted transition-colors duration-[140ms] ws-pill-cta hover:text-ink",
+								!props.onNewThread && "w-full",
+							)}
+						>
+							<PlusIcon />
+							<span>Workspace</span>
+						</button>
+					)}
 				</div>
 			)}
-			<div className="flex shrink-0 items-center justify-between gap-1 px-2 pb-1.5" data-group-by-bar="">
-				<DropdownMenu modal={false}>
-					<DropdownMenuTrigger
-						type="button"
-						aria-label={`Group agents by ${groupByLabel(prefs.view)}`}
-						data-group-by-trigger=""
-						data-group-by-current={prefs.view}
-						className="inline-flex h-6 min-w-0 items-center gap-1.5 rounded-[6px] px-2 text-[11.5px] text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-					>
-						<span className="text-subtle">Group by</span>
-						<span className="font-medium text-ink">{groupByLabel(prefs.view)}</span>
-						<svg
-							width="10"
-							height="10"
-							viewBox="0 0 12 12"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.5"
-							strokeLinecap="round"
-							strokeLinejoin="round"
-							className="shrink-0 opacity-65"
-							aria-hidden="true"
-						>
-							<path d="m3 4.5 3 3 3-3" />
-						</svg>
-					</DropdownMenuTrigger>
-					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
-						{AGENT_GROUP_BY_OPTIONS.map((option) => (
-							<DropdownMenuItem
-								key={option.id}
-								data-group-by-option={option.id}
-								onClick={() => setPrefs({ view: option.id })}
-							>
-								<DropdownMenuIcon>
-									{prefs.view === option.id ? <Icon name="check" size={12} /> : null}
-								</DropdownMenuIcon>
-								<span className={cx(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
-							</DropdownMenuItem>
-						))}
-					</DropdownMenuContent>
-				</DropdownMenu>
-				{prefs.view === "workspace" && props.onCreateWorkspace && (
-					<button
-						type="button"
-						onClick={props.onCreateWorkspace}
-						aria-label="New Workspace"
-						data-new-workspace=""
-						{...tip("New Workspace")}
-						className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] font-medium text-muted transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
-					>
-						<PlusIcon />
-						<span>Workspace</span>
-					</button>
-				)}
-			</div>
 			{showFilter && (
-				<div className="shrink-0 px-2 pb-1.5">
+				<div className="shrink-0 px-2 pb-2">
 					<div className="relative flex items-center">
 						<svg
 							width="12"
@@ -940,7 +950,7 @@ export function AgentRail(props: AgentRailProps) {
 						<input
 							ref={filterField}
 							type="search"
-							className="h-7 w-full rounded-[7px] bg-[var(--ws-subtle,var(--color-soft))] pr-2.5 pl-7 text-[12.5px] text-ink outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-[var(--ws-line,var(--color-line-strong))]"
+							className="h-8 w-full rounded-[8px] bg-[var(--ws-pill,var(--color-raised))] pr-2.5 pl-7 text-[12.5px] text-ink shadow-[0_0_0_1px_var(--ws-line,var(--color-line-strong))] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
 							placeholder={filterShortcut ? `Filter threads…  ${filterShortcut}` : "Filter threads…"}
 							aria-label="Filter threads"
 							value={filter}
@@ -971,7 +981,7 @@ export function AgentRail(props: AgentRailProps) {
 			)}
 			<div
 				ref={list}
-				className="min-h-0 flex-1 overflow-y-auto pt-0.5 pb-3"
+				className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3"
 				onPointerEnter={() => props.onHover(true)}
 				onPointerLeave={() => props.onHover(false)}
 				data-rail-list={prefs.view}
@@ -1034,19 +1044,105 @@ function Chevron({ open }: { open: boolean }) {
 function FolderGlyph({ className }: { className?: string }) {
 	return (
 		<svg
-			width="13"
-			height="13"
+			width="13.5"
+			height="13.5"
 			viewBox="0 0 24 24"
 			fill="none"
 			stroke="currentColor"
-			strokeWidth="1.5"
+			strokeWidth="1.6"
 			strokeLinecap="round"
 			strokeLinejoin="round"
-			className={cx("shrink-0 text-subtle", className)}
+			className={cx("shrink-0 text-muted", className)}
 			aria-hidden="true"
 		>
 			<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
 		</svg>
+	);
+}
+
+function RepoGlyph({ className }: { className?: string }) {
+	return (
+		<svg
+			width="13.5"
+			height="13.5"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.6"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0 text-muted", className)}
+			aria-hidden="true"
+		>
+			<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+			<path d="M8 7h6" />
+		</svg>
+	);
+}
+
+function BranchGlyph({ className }: { className?: string }) {
+	return (
+		<svg
+			width="10.5"
+			height="10.5"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.75"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0", className)}
+			aria-hidden="true"
+		>
+			<circle cx="6" cy="6" r="2.2" />
+			<circle cx="18" cy="8" r="2.2" />
+			<circle cx="6" cy="18" r="2.2" />
+			<path d="M6 8.2v7.6M18 10.2a6 6 0 0 1-6 6H8.2" />
+		</svg>
+	);
+}
+
+function countRunning(list: readonly RailAgent[], inbox: Inbox): number {
+	let count = 0;
+	for (const item of list) {
+		if (inbox.placements.get(item.key)?.section === "working") count += 1;
+	}
+	return count;
+}
+
+function formatNodeDuration(view: NodeView, state: NodeLinkState, now: number): string | undefined {
+	if (state === "online" && typeof view.info.connectedAt === "number" && Number.isFinite(view.info.connectedAt)) {
+		const diff = Math.max(0, now - view.info.connectedAt);
+		if (diff < 60_000) return "just connected";
+		return `up ${shortAgo(view.info.connectedAt, now)}`;
+	}
+	if (state !== "online" && typeof view.info.lastSeenAt === "number" && Number.isFinite(view.info.lastSeenAt)) {
+		const ago = shortAgo(view.info.lastSeenAt, now);
+		return ago === "now" ? "seen just now" : `seen ${ago} ago`;
+	}
+	return undefined;
+}
+
+function compactProjectTag(agent: RailAgent): string | undefined {
+	const name = agent.agent?.projectName?.trim();
+	if (name) return sanitize(name);
+	if (agent.where) {
+		const parts = agent.where.split(" · ").map((s) => s.trim()).filter(Boolean);
+		return parts[parts.length - 1];
+	}
+	return undefined;
+}
+
+function RunningCountPill({ count }: { count: number }) {
+	if (count <= 0) return null;
+	return (
+		<span
+			className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-soft px-1.5 py-0.5 text-[10px] font-medium text-blue tnum"
+			data-running-count={count}
+		>
+			<span className="size-1.5 rounded-full bg-blue-glyph" aria-hidden="true" />
+			{count}
+		</span>
 	);
 }
 
@@ -1057,7 +1153,7 @@ function shownByFilter(props: ViewProps, agent: RailAgent | undefined): boolean 
 	return agentMatches(agent, props.filter);
 }
 
-/** The Recents (status) view: optional node strip when 2+ nodes or offline/unpaired, then only non-empty sections. */
+/** The Recents (status) view: optional node strip when 2+ nodes or offline/unpaired, then crisp card sections. */
 function StatusView(props: ViewProps) {
 	const { inbox, prefs, setPrefs, filter } = props;
 	const matching = SECTIONS.reduce((count, section) => count + inbox.layout[section].filter((key) => shownByFilter(props, props.agents.get(key))).length, 0);
@@ -1065,12 +1161,12 @@ function StatusView(props: ViewProps) {
 		<>
 			<NodeStrip {...props} />
 			{filter && matching === 0 && (
-				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+				<p className="px-2 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No threads match “{filter}”
 				</p>
 			)}
 			{!filter && matching === 0 && (
-				<p className="px-3 py-2 text-[12px] text-subtle" data-empty-threads="">
+				<p className="px-2 py-2 text-[12px] text-subtle" data-empty-threads="">
 					No threads yet
 				</p>
 			)}
@@ -1079,26 +1175,40 @@ function StatusView(props: ViewProps) {
 				if (keys.length === 0) return null;
 				const open = Boolean(filter) || !prefs.collapsed.includes(section);
 				const id = `section:${section}`;
+				const isNeeds = section === "needs";
 				return (
-					<section key={section} aria-label={SECTION_LABELS[section]} data-rail-section={section}>
+					<section
+						key={section}
+						aria-label={SECTION_LABELS[section]}
+						data-rail-section={section}
+						className={cx(
+							"overflow-hidden rounded-[11px]",
+							isNeeds ? "border border-yellow-glyph/25 bg-yellow-soft" : "ws-card",
+						)}
+					>
 						<button
 							type="button"
-							className="flex h-7 w-full items-center gap-1.5 pr-3 pl-2.5 text-left text-[11.5px] font-medium text-subtle transition-colors duration-[140ms] hover:text-ink"
+							className={cx(
+								"flex h-8 w-full items-center gap-1.5 px-2.5 text-left text-[11.5px] font-medium text-subtle transition-colors duration-[140ms] hover:text-ink",
+								open && (isNeeds ? "border-b border-yellow-glyph/15" : "border-b border-[var(--ws-line,var(--color-line))]"),
+							)}
 							aria-expanded={open}
 							onClick={() => setPrefs({ collapsed: toggled(prefs.collapsed, section) })}
 							data-sidebar-row={id}
 							data-section-toggle={section}
 						>
 							<Chevron open={open} />
-							<span className={cx(section === "needs" && "text-yellow")}>{SECTION_LABELS[section]}</span>
-							<span className="font-normal text-subtle tnum">{keys.length}</span>
+							<span className={cx("flex-1 truncate", isNeeds ? "font-semibold text-yellow" : "text-muted")}>{SECTION_LABELS[section]}</span>
+							<span className={cx("shrink-0 font-normal tnum", isNeeds ? "text-yellow" : "text-subtle")}>{keys.length}</span>
 						</button>
 						{open && (
-							<ul className="space-y-0.5 px-1.5 pb-1.5">
+							<ul className="space-y-0.5 p-1.5">
 								{keys.map((key) => {
 									const agent = props.agents.get(key);
 									const placement = inbox.placements.get(key);
-									return agent && placement ? <AgentRow key={key} agent={agent} placement={placement} parent={id} indent="flat" {...props} /> : null;
+									return agent && placement ? (
+										<AgentRow key={key} agent={agent} placement={placement} parent={id} indent="flat" {...props} />
+									) : null;
 								})}
 							</ul>
 						)}
@@ -1114,7 +1224,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu, onlyAttention = fal
 	const visible = onlyAttention ? nodes.some((view) => nodeLinkState(view) !== "online") : shouldShowNodes(nodes);
 	if (!visible) return null;
 	return (
-		<nav className="flex flex-wrap gap-x-1 gap-y-0.5 px-2 pb-1.5" aria-label="Nodes" data-node-strip="">
+		<nav className="flex flex-wrap gap-1 pb-0.5" aria-label="Nodes" data-node-strip="">
 			{nodes.map((view) => {
 				const state = nodeLinkState(view);
 				const current = view.info.id === currentNode;
@@ -1124,7 +1234,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu, onlyAttention = fal
 						type="button"
 						aria-current={current ? "page" : undefined}
 						data-active={current ? "true" : undefined}
-						className="flex h-6 max-w-full items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-nav-row"
+						className="flex h-6 max-w-full items-center gap-1.5 rounded-[7px] bg-[var(--ws-card,var(--color-soft))] px-2 text-[11.5px] shadow-[var(--ws-card-shadow)] ws-nav-row"
 						{...tip(`${view.info.name}: ${NODE_STATE_LABELS[state]}${view.info.host ? ` (${view.info.host})` : ""}`)}
 						onClick={() => onNode(view.info.id)}
 						{...menuEvents((at) => onNodeMenu(view.info.id, at, false))}
@@ -1182,19 +1292,25 @@ function ChatroomGlyph() {
 	);
 }
 
-/** Pinned "Needs you" section rendered cleanly at the top of grouped views when any Agent requires user attention. */
+/** Pinned "Needs you" attention card rendered cleanly at the top of grouped views when any Agent requires user attention. */
 function PinnedNeedsYou(props: ViewProps) {
 	const { inbox, agents, selected, onAgent, onRowMenu, nodes } = props;
 	const keys = inbox.layout.needs.filter((key) => shownByFilter(props, agents.get(key)));
 	if (keys.length === 0) return null;
 	const multiNode = nodes.length > 1;
 	return (
-		<section aria-label="Needs you" data-pinned-needs-you="" className="mb-1.5 border-b border-[var(--ws-line,var(--color-line))] pb-1.5">
-			<div className="flex h-6 items-center gap-1.5 px-3 text-[11px] font-medium text-yellow">
-				<span>Needs you</span>
-				<span className="font-normal text-subtle tnum">{keys.length}</span>
+		<section
+			aria-label="Needs you"
+			data-pinned-needs-you=""
+			className="rounded-[11px] border border-yellow-glyph/25 bg-yellow-soft p-1.5"
+		>
+			<div className="flex items-center justify-between gap-2 px-2 pt-0.5 pb-1">
+				<span className="text-[11px] font-semibold tracking-tight text-yellow">Needs you</span>
+				<span className="rounded-full bg-yellow-soft px-1.5 py-0.2 text-[10.5px] font-semibold text-yellow tnum">
+					{keys.length}
+				</span>
 			</div>
-			<ul className="space-y-0.5 px-1.5">
+			<ul className="space-y-0.5">
 				{keys.map((key) => {
 					const agent = agents.get(key);
 					const placement = inbox.placements.get(key);
@@ -1205,13 +1321,17 @@ function PinnedNeedsYou(props: ViewProps) {
 					const current = key === selected;
 					const mark = sectionMark(placement.section, target, placement.stale);
 					const attention = attentionText(target, placement, inbox.now) ?? NEED_LABELS[needKind(target)];
+					const tag = multiNode ? agent.node.info.name : compactProjectTag(agent);
 					return (
 						<li key={key} className="ws-row group relative">
 							<button
 								type="button"
 								aria-current={current ? "true" : undefined}
 								data-active={current ? "true" : undefined}
-								className="flex h-[28px] w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row"
+								className={cx(
+									"flex h-[29px] w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row",
+									current && "bg-[var(--ws-pill,var(--color-raised))] shadow-[var(--ws-pill-shadow)]",
+								)}
 								{...tip([attention, agent.where, agent.node.info.name].filter(Boolean).join(" · "))}
 								onClick={() => onAgent(key)}
 								{...menuEvents((at) => onRowMenu(key, at))}
@@ -1220,12 +1340,12 @@ function PinnedNeedsYou(props: ViewProps) {
 							>
 								<ThreadGlyph mark={mark} />
 								<span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{label}</span>
-								{multiNode && (
+								{tag && (
 									<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle">
-										{agent.node.info.name}
+										{tag}
 									</span>
 								)}
-								<span className="shrink-0 text-[11px] text-subtle tnum">
+								<span className="shrink-0 text-[11px] text-yellow tnum">
 									<StatusSlot placement={placement} now={inbox.now} />
 								</span>
 							</button>
@@ -1237,7 +1357,7 @@ function PinnedNeedsYou(props: ViewProps) {
 	);
 }
 
-/** RFC-008 Workspace group view: collapsible Workspace groups with inline Open Chatroom, member counts, and Ungrouped bucket. */
+/** RFC-008 Workspace group view: adaptive Workspace property cards with clickable `#ws-*` chatroom chip, agent/repo counts, and Ungrouped card. */
 function WorkspaceGroupView(props: ViewProps) {
 	const {
 		nodes,
@@ -1274,13 +1394,13 @@ function WorkspaceGroupView(props: ViewProps) {
 		<>
 			<NodeStrip {...props} onlyAttention />
 			{filter && visibleGroups.length === 0 && ungrouped.length === 0 && (
-				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+				<p className="px-2 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No threads match “{filter}”
 				</p>
 			)}
 			{!filter && workspaces.length === 0 && (
-				<div className="px-3 py-2 text-[12px] text-subtle" data-no-workspaces="">
-					<p className="mb-1.5">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
+				<div className="rounded-[11px] p-3 text-[12px] text-subtle ws-card" data-no-workspaces="">
+					<p className="mb-1.5 leading-relaxed">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
 					{onCreateWorkspace && (
 						<button
 							type="button"
@@ -1297,74 +1417,118 @@ function WorkspaceGroupView(props: ViewProps) {
 				const foldKey = `ws:${workspace.id}`;
 				const open = Boolean(filter) || !prefs.folded.includes(foldKey);
 				const row = `workspace:${workspace.id}`;
+				const running = countRunning(members, inbox);
+				const distinctRepos = new Set(members.map((m) => m.agent?.projectKey || m.agent?.projectRoot || m.place).filter(Boolean)).size;
 				return (
 					<section
 						key={workspace.id}
 						aria-label={workspace.name}
 						data-workspace-group={workspace.id}
 						data-workspace-slug={workspace.slug}
-						className="mb-0.5"
+						className="overflow-hidden ws-card"
 					>
-						<div className="group relative flex items-center">
-							<button
-								type="button"
-								aria-expanded={open}
-								className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 pr-14 text-left text-[12.5px] ws-nav-row"
-								{...tip(`${workspace.name} (${workspace.roomName})`)}
-								onClick={() => fold(foldKey)}
-								{...menuEvents((at) => onWorkspaceMenu(workspace, at))}
-								data-sidebar-row={row}
-								data-workspace-heading={workspace.id}
-							>
-								<Chevron open={open} />
-								<WorkspaceGlyph />
-								<span className="min-w-0 flex-1 truncate font-medium text-ink" data-workspace-name="">
-									{workspace.name}
-								</span>
-								{workspace.unreadCount > 0 && (
-									<span
-										className="size-[6px] shrink-0 rounded-full bg-accent"
-										aria-label={`${workspace.unreadCount} unread in ${workspace.roomName}`}
-										data-workspace-unread=""
-									/>
-								)}
-								<span className="shrink-0 text-[11px] text-subtle tnum" data-workspace-count="">
-									{activeMemberCount}
-								</span>
-							</button>
-							<span className="absolute inset-y-0 right-2 flex items-center gap-0.5">
-								{onOpenWorkspaceChatroom && (
-									<InlineHoverButton
-										label={`Open ${workspace.name} chatroom`}
-										rowKey={row}
-										onClick={() => onOpenWorkspaceChatroom(workspace)}
-										attrs={{ "data-workspace-open-chatroom": workspace.id }}
-									>
-										<ChatroomGlyph />
-									</InlineHoverButton>
-								)}
-								<InlineHoverButton
-									label={`${workspace.name} actions`}
-									rowKey={row}
-									onClick={(button) => onWorkspaceMenu(workspace, menuBelow(button))}
-									attrs={{ "data-workspace-more": workspace.id, "aria-haspopup": "menu" }}
+						<div
+							className={cx(
+								"group px-2.5 py-2",
+								open && "border-b border-[var(--ws-line,var(--color-line))]",
+							)}
+						>
+							<div className="flex items-center gap-1.5">
+								<button
+									type="button"
+									aria-expanded={open}
+									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+									{...tip(`${workspace.name} (${workspace.roomName})`)}
+									onClick={() => fold(foldKey)}
+									{...menuEvents((at) => onWorkspaceMenu(workspace, at))}
+									data-sidebar-row={row}
+									data-workspace-heading={workspace.id}
 								>
-									<DotsIcon />
-								</InlineHoverButton>
-							</span>
+									<Chevron open={open} />
+									<WorkspaceGlyph />
+									<span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em] text-ink" data-workspace-name="">
+										{workspace.name}
+									</span>
+								</button>
+								<div className="flex shrink-0 items-center gap-0.5">
+									{onOpenWorkspaceChatroom && (
+										<button
+											type="button"
+											tabIndex={-1}
+											aria-label={`Open ${workspace.name} chatroom`}
+											data-workspace-open-chatroom={workspace.id}
+											data-sidebar-action-for={row}
+											onClick={(event) => {
+												event.stopPropagation();
+												onOpenWorkspaceChatroom(workspace);
+											}}
+											{...tip(`Open ${workspace.roomName}`)}
+											className="inline-flex h-[22px] max-w-[104px] items-center gap-1 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 font-mono text-[10.5px] text-muted transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+										>
+											<ChatroomGlyph />
+											<span className="truncate">{workspace.roomName}</span>
+											{workspace.unreadCount > 0 && (
+												<span
+													className="size-[6px] shrink-0 rounded-full bg-accent"
+													aria-label={`${workspace.unreadCount} unread in ${workspace.roomName}`}
+													data-workspace-unread=""
+												/>
+											)}
+										</button>
+									)}
+									{!onOpenWorkspaceChatroom && workspace.unreadCount > 0 && (
+										<span
+											className="size-[6px] shrink-0 rounded-full bg-accent"
+											aria-label={`${workspace.unreadCount} unread in ${workspace.roomName}`}
+											data-workspace-unread=""
+										/>
+									)}
+									<span className="opacity-0 transition-opacity duration-[120ms] group-focus-within:opacity-100 group-hover:opacity-100">
+										<InlineHoverButton
+											label={`${workspace.name} actions`}
+											rowKey={row}
+											onClick={(button) => onWorkspaceMenu(workspace, menuBelow(button))}
+											attrs={{ "data-workspace-more": workspace.id, "aria-haspopup": "menu" }}
+										>
+											<DotsIcon />
+										</InlineHoverButton>
+									</span>
+								</div>
+							</div>
+							{/* Workspace Property Strip */}
+							<div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-[18px] text-[11px] text-subtle tnum" data-workspace-properties="">
+								<span>
+									<span data-workspace-count="">{activeMemberCount}</span> {activeMemberCount === 1 ? "agent" : "agents"}
+								</span>
+								{distinctRepos > 0 && (
+									<span>
+										{distinctRepos} {distinctRepos === 1 ? "repo" : "repos"}
+									</span>
+								)}
+								{running > 0 && <span className="font-medium text-blue">{running} running</span>}
+							</div>
 						</div>
 						{open &&
 							(members.length > 0 ? (
-								<ul className="space-y-0.5 px-1.5" aria-label={`Agents in ${workspace.name}`}>
+								<ul className="space-y-0.5 p-1.5" aria-label={`Agents in ${workspace.name}`}>
 									{members.map((agent) => {
 										const placement = inbox.placements.get(agent.key);
 										return placement ? (
-											<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={multiNode} />
+											<AgentRow
+												key={agent.key}
+												{...props}
+												agent={agent}
+												placement={placement}
+												parent={row}
+												indent="flat"
+												showNodeBadge={multiNode}
+												secondaryTag={!multiNode ? compactProjectTag(agent) : undefined}
+											/>
 										) : null;
 									})}
 								</ul>
 							) : (
-								<p className="py-1 pr-3 pl-7 text-[11.5px] text-subtle" data-workspace-empty={workspace.id}>
+								<p className="px-3 py-2 text-[11.5px] text-subtle" data-workspace-empty={workspace.id}>
 									No agents assigned
 								</p>
 							))}
@@ -1372,11 +1536,14 @@ function WorkspaceGroupView(props: ViewProps) {
 				);
 			})}
 			{ungrouped.length > 0 && (
-				<section aria-label="Ungrouped" data-workspace-group="ungrouped" className="mb-0.5">
+				<section aria-label="Ungrouped" data-workspace-group="ungrouped" className="overflow-hidden ws-card">
 					<button
 						type="button"
 						aria-expanded={ungroupedOpen}
-						className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row"
+						className={cx(
+							"flex h-9 w-full items-center gap-1.5 px-2.5 text-left text-[12.5px] transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))]",
+							ungroupedOpen && "border-b border-[var(--ws-line,var(--color-line))]",
+						)}
 						onClick={() => fold(ungroupedFoldKey)}
 						data-sidebar-row="workspace:ungrouped"
 					>
@@ -1385,11 +1552,20 @@ function WorkspaceGroupView(props: ViewProps) {
 						<span className="shrink-0 text-[11px] text-subtle tnum">{ungrouped.length}</span>
 					</button>
 					{ungroupedOpen && (
-						<ul className="space-y-0.5 px-1.5" aria-label="Ungrouped agents">
+						<ul className="space-y-0.5 p-1.5" aria-label="Ungrouped agents">
 							{ungrouped.map((agent) => {
 								const placement = inbox.placements.get(agent.key);
 								return placement ? (
-									<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent="workspace:ungrouped" indent="project" showNodeBadge={multiNode} />
+									<AgentRow
+										key={agent.key}
+										{...props}
+										agent={agent}
+										placement={placement}
+										parent="workspace:ungrouped"
+										indent="flat"
+										showNodeBadge={multiNode}
+										secondaryTag={!multiNode ? compactProjectTag(agent) : undefined}
+									/>
 								) : null;
 							})}
 						</ul>
@@ -1400,9 +1576,9 @@ function WorkspaceGroupView(props: ViewProps) {
 	);
 }
 
-/** RFC-008 Machine group view: groups coding Agents strictly by `nodeId`. */
+/** RFC-008 Machine group view: adaptive Machine property cards backed by live NodeView properties (status, host, repos, running, uptime/last seen, Desktop RTC, version). */
 function MachineGroupView(props: ViewProps) {
-	const { nodes, agents, inbox, prefs, fold, filter, currentNode, onNode, onNodeMenu, ops } = props;
+	const { nodes, agents, inbox, prefs, fold, filter, currentNode, onNode, onNodeMenu, ops, railNodeOf } = props;
 	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
 	const matchingAgents = [...agents.values()].filter((agent) => shownByFilter(props, agent));
 	const groups = useMemo(() => groupAgentsByMachine(nodes, matchingAgents, order), [nodes, matchingAgents, order]);
@@ -1413,7 +1589,7 @@ function MachineGroupView(props: ViewProps) {
 	return (
 		<>
 			{filter && visibleGroups.length === 0 && (
-				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+				<p className="px-2 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No threads match “{filter}”
 				</p>
 			)}
@@ -1423,6 +1599,14 @@ function MachineGroupView(props: ViewProps) {
 				const foldKey = `machine:${nodeId}`;
 				const open = Boolean(filter) || !prefs.folded.includes(foldKey);
 				const row = `node:${nodeId}`;
+				const rail = railNodeOf(nodeId);
+				const repoCount = rail?.projects.length ?? view.checkouts?.length;
+				const running = countRunning(list, inbox);
+				const durationLabel = formatNodeDuration(view, state, inbox.now);
+				const caps = view.link.kind === "ready" ? (view.link.welcome?.capabilities ?? []) : [];
+				const hasDesktopRtc = caps.includes("rtc");
+				const version = view.link.kind === "ready" ? (view.link.welcome?.version ?? view.info.version) : view.info.version;
+				const online = state === "online";
 				return (
 					<section
 						key={nodeId}
@@ -1430,62 +1614,122 @@ function MachineGroupView(props: ViewProps) {
 						data-machine-group={nodeId}
 						data-node-projects={nodeId}
 						data-node-state={state}
-						className="mb-1"
+						className={cx("overflow-hidden ws-card", !online && "opacity-75")}
 					>
-						<div className="group relative flex items-center">
-							<button
-								type="button"
-								aria-current={nodeId === currentNode ? "page" : undefined}
-								aria-expanded={open}
-								className={cx(
-									"mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row",
-									ops && "group-hover:pr-8 group-focus-within:pr-8",
-									state !== "online" && "text-muted",
-								)}
-								onClick={() => {
-									fold(foldKey);
-									onNode(nodeId);
-								}}
-								{...(ops ? menuEvents((at) => onNodeMenu(nodeId, at, true)) : {})}
-								data-sidebar-row={row}
-								data-node={nodeId}
-								data-node-state={state}
-							>
-								<Chevron open={open} />
-								<NodeGlyph state={state} labelled={state !== "online"} />
-								<span className="min-w-0 flex-1 truncate">
-									<span className="font-medium text-ink">{view.info.name}</span>
-									{view.info.host && <span className="ml-1.5 text-[11px] text-subtle">{view.info.host}</span>}
-								</span>
-								{state !== "online" ? (
-									<span className="shrink-0 text-[11px] text-subtle">{NODE_STATE_LABELS[state]}</span>
-								) : (
-									<span className="shrink-0 text-[11px] text-subtle tnum">{list.length}</span>
-								)}
-							</button>
-							{ops && (
-								<span className="pointer-events-none absolute inset-y-0 right-2 flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-									<InlineHoverButton
-										label={`${view.info.name} actions`}
-										rowKey={row}
-										onClick={(button) => onNodeMenu(nodeId, menuBelow(button), true)}
-										attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
-									>
-										<DotsIcon />
-									</InlineHoverButton>
-								</span>
+						<div
+							className={cx(
+								"group px-2.5 py-2",
+								open && "border-b border-[var(--ws-line,var(--color-line))]",
 							)}
+						>
+							<div className="flex items-center gap-1.5">
+								<button
+									type="button"
+									aria-current={nodeId === currentNode ? "page" : undefined}
+									aria-expanded={open}
+									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+									{...tip([view.info.name, view.info.host, version ? `v${version}` : undefined, NODE_STATE_LABELS[state]].filter(Boolean).join(" · "))}
+									onClick={() => {
+										fold(foldKey);
+										onNode(nodeId);
+									}}
+									{...(ops ? menuEvents((at) => onNodeMenu(nodeId, at, true)) : {})}
+									data-sidebar-row={row}
+									data-node={nodeId}
+									data-node-state={state}
+								>
+									<Chevron open={open} />
+									<NodeGlyph state={state} labelled={state !== "online"} />
+									<span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em] text-ink">
+										{view.info.name}
+									</span>
+								</button>
+								<div className="flex shrink-0 items-center gap-1">
+									<span
+										className={cx(
+											"rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+											online
+												? "bg-green-soft text-green"
+												: state === "error"
+													? "bg-red-soft text-red"
+													: "bg-[var(--ws-subtle,var(--color-soft))] text-subtle",
+										)}
+										data-machine-status-pill={state}
+									>
+										{NODE_STATE_LABELS[state]}
+									</span>
+									{ops && (
+										<span className="opacity-0 transition-opacity duration-[120ms] group-focus-within:opacity-100 group-hover:opacity-100">
+											<InlineHoverButton
+												label={`${view.info.name} actions`}
+												rowKey={row}
+												onClick={(button) => onNodeMenu(nodeId, menuBelow(button), true)}
+												attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
+											>
+												<DotsIcon />
+											</InlineHoverButton>
+										</span>
+									)}
+								</div>
+							</div>
+							{/* Machine Property Strip */}
+							<div
+								className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-[18px] text-[11px] text-subtle"
+								data-machine-properties=""
+							>
+								{view.info.host && (
+									<span className="max-w-[130px] truncate font-mono text-muted" data-machine-host="">
+										{sanitize(view.info.host)}
+									</span>
+								)}
+								{repoCount !== undefined && repoCount > 0 && (
+									<span className="tnum" data-machine-repos="">
+										{repoCount} {repoCount === 1 ? "repo" : "repos"}
+									</span>
+								)}
+								{running > 0 && (
+									<span className="font-medium text-blue tnum" data-machine-running="">
+										{running} running
+									</span>
+								)}
+								{durationLabel && (
+									<span className="tnum" data-machine-duration="">
+										{durationLabel}
+									</span>
+								)}
+								{hasDesktopRtc && (
+									<span
+										className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[10px] font-medium text-muted"
+										data-machine-cap="rtc"
+									>
+										Desktop
+									</span>
+								)}
+								{version && !view.info.host && (
+									<span className="font-mono text-[10.5px] opacity-80">v{sanitize(version)}</span>
+								)}
+							</div>
 						</div>
 						{open &&
 							(list.length > 0 ? (
-								<ul className="space-y-0.5 px-1.5" aria-label={`Agents on ${view.info.name}`}>
+								<ul className="space-y-0.5 p-1.5" aria-label={`Agents on ${view.info.name}`}>
 									{list.map((agent) => {
 										const placement = inbox.placements.get(agent.key);
-										return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" /> : null;
+										return placement ? (
+											<AgentRow
+												key={agent.key}
+												{...props}
+												agent={agent}
+												placement={placement}
+												parent={row}
+												indent="flat"
+												secondaryTag={compactProjectTag(agent)}
+											/>
+										) : null;
 									})}
 								</ul>
 							) : (
-								<p className="py-1 pr-3 pl-7 text-[11.5px] text-subtle">No active agents</p>
+								<p className="px-3 py-2 text-[11.5px] text-subtle">No active agents</p>
 							))}
 					</section>
 				);
@@ -1494,9 +1738,9 @@ function MachineGroupView(props: ViewProps) {
 	);
 }
 
-/** RFC-008 Directory group view: groups coding Agents strictly by `(nodeId, cwd)`. */
+/** RFC-008 Directory group view: adaptive Directory property cards grouped by `(nodeId, cwd)`. */
 function DirectoryGroupView(props: ViewProps) {
-	const { nodes, agents, inbox, prefs, fold, filter, homeOf } = props;
+	const { nodes, agents, inbox, prefs, fold, filter, homeOf, railNodeOf } = props;
 	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
 	const matchingAgents = [...agents.values()].filter((agent) => shownByFilter(props, agent));
 	const groups = useMemo(() => groupAgentsByDirectory(matchingAgents, homeOf, order), [matchingAgents, homeOf, order]);
@@ -1506,12 +1750,12 @@ function DirectoryGroupView(props: ViewProps) {
 		<>
 			<NodeStrip {...props} onlyAttention />
 			{filter && groups.length === 0 && (
-				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+				<p className="px-2 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No threads match “{filter}”
 				</p>
 			)}
 			{!filter && groups.length === 0 && (
-				<p className="px-3 py-2 text-[12px] text-subtle" data-empty-threads="">
+				<p className="px-2 py-2 text-[12px] text-subtle" data-empty-threads="">
 					No threads yet
 				</p>
 			)}
@@ -1519,39 +1763,52 @@ function DirectoryGroupView(props: ViewProps) {
 				const foldKey = `dir:${group.key}`;
 				const open = Boolean(filter) || !prefs.folded.includes(foldKey);
 				const row = `dir:${group.key}`;
+				const running = countRunning(group.agents, inbox);
+				const firstPlace = group.agents[0]?.place;
+				const branch = firstPlace && firstPlace !== OTHER ? railNodeOf(group.nodeId)?.places.get(firstPlace)?.worktree.branch : undefined;
 				return (
 					<section
 						key={group.key}
 						aria-label={group.label}
 						data-directory-group={group.key}
 						data-directory-cwd={group.cwd}
-						className="mb-0.5"
+						className="overflow-hidden ws-card"
 					>
-						<button
-							type="button"
-							aria-expanded={open}
-							className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12px] ws-nav-row"
-							{...tip(`${group.cwd} · ${group.nodeName}`)}
-							onClick={() => fold(foldKey)}
-							data-sidebar-row={row}
-						>
-							<Chevron open={open} />
-							<FolderGlyph />
-							<span className="min-w-0 flex-1 truncate font-mono text-[11.5px] font-medium text-ink" data-directory-label="">
-								{group.label}
-							</span>
-							{multiNode && (
-								<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle">
-									{group.nodeName}
+						<div className={cx("px-2.5 py-2", open && "border-b border-[var(--ws-line,var(--color-line))]")}>
+							<button
+								type="button"
+								aria-expanded={open}
+								className="flex w-full items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+								{...tip(`${group.cwd} · ${group.nodeName}`)}
+								onClick={() => fold(foldKey)}
+								data-sidebar-row={row}
+							>
+								<Chevron open={open} />
+								<FolderGlyph />
+								<span className="min-w-0 flex-1 truncate font-mono text-[12px] font-medium text-ink" data-directory-label="">
+									{group.label}
 								</span>
+								<RunningCountPill count={open ? running : 0} />
+								<FoldedSummary list={group.agents} inbox={inbox} open={open} />
+								{open && running === 0 && <span className="shrink-0 text-[10.5px] text-subtle tnum">{group.agents.length}</span>}
+							</button>
+							{(multiNode || branch || running > 0) && (
+								<div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-[11px] text-subtle" data-directory-properties="">
+									<span>{group.nodeName}</span>
+									{branch && (
+										<span className="inline-flex items-center gap-1 font-mono text-muted">
+											<BranchGlyph />
+											<span>{sanitize(branch)}</span>
+										</span>
+									)}
+								</div>
 							)}
-							<FoldedSummary list={group.agents} inbox={inbox} open={open} />
-						</button>
+						</div>
 						{open && (
-							<ul className="space-y-0.5 px-1.5" aria-label={`Agents in ${group.label}`}>
+							<ul className="space-y-0.5 p-1.5" aria-label={`Agents in ${group.label}`}>
 								{group.agents.map((agent) => {
 									const placement = inbox.placements.get(agent.key);
-									return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" /> : null;
+									return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="flat" /> : null;
 								})}
 							</ul>
 						)}
@@ -1761,7 +2018,7 @@ function ProjectGroupView(props: ViewProps) {
 	const projectContent = (
 		<>
 			{filter && filterMatches === 0 && (
-				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+				<p className="px-2 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No threads match “{filter}”
 				</p>
 			)}
@@ -1809,12 +2066,12 @@ function ProjectGroupView(props: ViewProps) {
 				const nodeMeta = (
 					<>
 						{ready && !rail && (
-							<p className="px-3 py-1.5 text-[12px] text-subtle" role="status">
+							<p className="px-2 py-1.5 text-[12px] text-subtle" role="status">
 								Listing repositories…
 							</p>
 						)}
 						{ready && rail && rail.projects.length === 0 && !nodeHasAnyAgents && !filter && ops && (
-							<div className="px-3 py-1.5 text-[12px] text-subtle" data-no-projects={nodeId}>
+							<div className="rounded-[11px] p-3 text-[12px] text-subtle ws-card" data-no-projects={nodeId}>
 								{ops.can(nodeId, "checkouts") ? (
 									<>
 										No repositories yet.{" "}
@@ -1828,10 +2085,10 @@ function ProjectGroupView(props: ViewProps) {
 							</div>
 						)}
 						{rest.length > 0 && (
-							<>
+							<div className="space-y-2">
 								<button
 									type="button"
-									className="mx-1.5 flex h-7 w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2.5 text-left text-[11.5px] text-subtle ws-nav-row"
+									className="flex h-7 w-full items-center gap-1.5 rounded-[7px] px-2.5 text-left text-[11.5px] text-subtle ws-nav-row"
 									aria-expanded={more === nodeId}
 									onClick={() => setMore(more === nodeId ? undefined : nodeId)}
 									data-sidebar-row={`more:${nodeId}`}
@@ -1852,13 +2109,13 @@ function ProjectGroupView(props: ViewProps) {
 											active={nodeId === currentNode ? currentPlace : undefined}
 										/>
 									))}
-							</>
+							</div>
 						)}
 					</>
 				);
-				if (soleNode) return <div key={`node-meta:${nodeId}`}>{nodeMeta}</div>;
+				if (soleNode) return <div key={`node-meta:${nodeId}`} className="space-y-2">{nodeMeta}</div>;
 				return (
-					<section key={`node-meta:${nodeId}`} aria-label={view.info.name} data-node-projects={nodeId} data-node-state={state}>
+					<section key={`node-meta:${nodeId}`} aria-label={view.info.name} data-node-projects={nodeId} data-node-state={state} className="space-y-2">
 						{nodeMeta}
 					</section>
 				);
@@ -1870,7 +2127,7 @@ function ProjectGroupView(props: ViewProps) {
 		<>
 			<NodeStrip {...props} />
 			{soleNode ? (
-				<section aria-label={soleNode.info.name} data-node-projects={soleNode.info.id} data-node-state={nodeLinkState(soleNode)}>
+				<section aria-label={soleNode.info.name} data-node-projects={soleNode.info.id} data-node-state={nodeLinkState(soleNode)} className="space-y-2">
 					{projectContent}
 				</section>
 			) : (
@@ -1880,7 +2137,7 @@ function ProjectGroupView(props: ViewProps) {
 	);
 }
 
-/** Multi-node merged `repo:<url>` or canonical `local:<nodeId>:<hash>` project block. */
+/** Multi-node merged `repo:<url>` or canonical `local:<nodeId>:<hash>` adaptive project card. */
 function CanonicalProjectBlock(
 	props: ViewProps & {
 		group: ProjectGroupItem;
@@ -1916,56 +2173,91 @@ function CanonicalProjectBlock(
 			: [];
 	const worktreePlaces = new Set(matchingWorktreeCards.map(({ nodeId, worktree }) => `${nodeId}\n${worktree.place}`));
 	const flatAgents = list.filter((agent) => !worktreePlaces.has(`${agent.node.info.id}\n${agent.place}`));
+	const running = countRunning(list, inbox);
+	const isGitRepo = group.projectKey.startsWith("repo:") || Boolean(group.repository);
+	const firstWorktree = group.railProjects?.[0]?.project.checkouts[0]?.worktrees.find((wt) => wt.isMain) ?? group.railProjects?.[0]?.project.checkouts[0]?.worktrees[0];
+	const totalWorktrees = group.railProjects?.reduce((sum, rp) => sum + rp.project.checkouts.reduce((acc, c) => acc + c.worktrees.length, 0), 0) ?? 0;
+	const shortRoot = group.projectRoot && group.nodeIds[0] ? homePath(sanitize(group.projectRoot), homeOf(group.nodeIds[0])) : undefined;
+	const cleanRepoSlug = group.repository ? sanitize(group.repository).replace(/^https?:\/\//i, "").replace(/\.git$/i, "") : undefined;
+	const hasBody = flatAgents.length > 0 || matchingWorktreeCards.length > 0;
 
 	return (
-		<section aria-label={group.displayName} data-project={group.projectKey} data-project-key={group.projectKey} className="mb-0.5">
-			<button
-				type="button"
-				aria-expanded={open}
-				className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row"
-				{...tip(hint)}
-				onClick={() => fold(foldKey)}
-				data-sidebar-row={row}
-				data-project-heading=""
-			>
-				<Chevron open={open} />
-				<FolderGlyph />
-				<span className="min-w-0 flex-1 truncate font-medium text-ink" data-project-name="">
-					{group.displayName}
-				</span>
-				{group.qualifier && (
-					<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
-						{group.qualifier}
-					</span>
-				)}
-				<FoldedSummary list={list} inbox={inbox} open={open} />
-			</button>
-			{open && flatAgents.length > 0 && (
-				<ul className="space-y-0.5 px-1.5" aria-label={`Threads in ${group.displayName}`}>
-					{flatAgents.map((agent) => {
-						const placement = inbox.placements.get(agent.key);
-						return placement ? (
-							<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={showNodeBadge} />
-						) : null;
-					})}
-				</ul>
+		<section aria-label={group.displayName} data-project={group.projectKey} data-project-key={group.projectKey} className="overflow-hidden ws-card">
+			<div className={cx("group px-2.5 py-2", open && hasBody && "border-b border-[var(--ws-line,var(--color-line))]")}>
+				<div className="flex items-center gap-1.5">
+					<button
+						type="button"
+						aria-expanded={open}
+						className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+						{...tip(hint)}
+						onClick={() => fold(foldKey)}
+						data-sidebar-row={row}
+						data-project-heading=""
+					>
+						<Chevron open={open} />
+						{isGitRepo ? <RepoGlyph /> : <FolderGlyph />}
+						<span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em] text-ink" data-project-name="">
+							{group.displayName}
+						</span>
+						{group.qualifier && (
+							<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
+								{group.qualifier}
+							</span>
+						)}
+						<FoldedSummary list={list} inbox={inbox} open={open} />
+					</button>
+					{open && <RunningCountPill count={running} />}
+				</div>
+				{/* Project Property Strip */}
+				<div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-[11px] text-subtle" data-project-properties="">
+					{firstWorktree?.branch && (
+						<span className="inline-flex items-center gap-1 font-mono text-muted" data-project-branch="">
+							<BranchGlyph />
+							<span>{sanitize(firstWorktree.branch)}</span>
+						</span>
+					)}
+					{totalWorktrees > 1 && <span className="tnum">{totalWorktrees} worktrees</span>}
+					{group.nodeIds.length > 1 ? (
+						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[10px] font-medium text-muted tnum">
+							{group.nodeIds.length} machines
+						</span>
+					) : (
+						shortRoot && <span className="max-w-[160px] truncate font-mono opacity-80">{shortRoot}</span>
+					)}
+					{group.nodeIds.length > 1 && cleanRepoSlug && (
+						<span className="max-w-[150px] truncate font-mono opacity-80">{cleanRepoSlug}</span>
+					)}
+				</div>
+			</div>
+			{open && hasBody && (
+				<div className="space-y-0.5 p-1.5">
+					{flatAgents.length > 0 && (
+						<ul className="space-y-0.5" aria-label={`Threads in ${group.displayName}`}>
+							{flatAgents.map((agent) => {
+								const placement = inbox.placements.get(agent.key);
+								return placement ? (
+									<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="flat" showNodeBadge={showNodeBadge} />
+								) : null;
+							})}
+						</ul>
+					)}
+					{matchingWorktreeCards.map(({ nodeId, checkout, worktree }) => (
+						<WorktreeCard
+							key={`${nodeId}\n${worktree.place}`}
+							{...props}
+							node={nodeId}
+							home={homeOf(nodeId)}
+							checkout={checkout}
+							worktree={worktree}
+							byPlace={byPlaceByNode.get(nodeId) ?? new Map<string, RailAgent[]>()}
+							active={nodeId === currentNode ? currentPlace : undefined}
+							parent={row}
+							projectHit={false}
+							showNodeBadge={showNodeBadge}
+						/>
+					))}
+				</div>
 			)}
-			{open &&
-				matchingWorktreeCards.map(({ nodeId, checkout, worktree }) => (
-					<WorktreeCard
-						key={`${nodeId}\n${worktree.place}`}
-						{...props}
-						node={nodeId}
-						home={homeOf(nodeId)}
-						checkout={checkout}
-						worktree={worktree}
-						byPlace={byPlaceByNode.get(nodeId) ?? new Map<string, RailAgent[]>()}
-						active={nodeId === currentNode ? currentPlace : undefined}
-						parent={row}
-						projectHit={false}
-						showNodeBadge={showNodeBadge}
-					/>
-				))}
 		</section>
 	);
 }
@@ -1994,7 +2286,7 @@ function FoldedSummary({ list, inbox, open }: { list: readonly RailAgent[]; inbo
 	);
 }
 
-/** One project: collapsible heading with hover `+` and `⋯`; flattens directly to threads when there is 1 worktree, or nests crisp worktree sub-rows when 2+. */
+/** One adaptive project card: header with real git/folder properties (branch, worktrees, short path, node) and hover `+` / `⋯`, plus threads or worktrees underneath. */
 function ProjectBlock(
 	props: BlockProps & {
 		project: RailProject;
@@ -2003,7 +2295,7 @@ function ProjectBlock(
 		projectKey?: string;
 	},
 ) {
-	const { node, home, project, displayName, qualifier, projectKey, showNodeBadge, byPlace, inbox, filter, ops, renaming, setRenaming, commitRename, isCollapsed, toggleProject, onProjectMenu, parent } = props;
+	const { node, home, nodes, project, displayName, qualifier, projectKey, showNodeBadge, byPlace, inbox, filter, ops, renaming, setRenaming, commitRename, isCollapsed, toggleProject, onProjectMenu, parent } = props;
 	const row = projectRow(node, project);
 	const headingLabel = displayName ?? project.name;
 	const open = Boolean(filter) || !isCollapsed(node, project);
@@ -2012,6 +2304,8 @@ function ProjectBlock(
 	const only = onlyEntry?.checkout;
 	const singleWorktree = onlyEntry && onlyEntry.worktrees.length === 1 ? onlyEntry.worktrees[0] : undefined;
 	const primaryWorktree = project.checkouts[0]?.worktrees.find((worktree) => worktree.isMain) ?? project.checkouts[0]?.worktrees[0];
+	const totalWorktrees = project.checkouts.reduce((sum, entry) => sum + entry.worktrees.length, 0);
+	const isGitRepo = project.checkouts.some(({ checkout }) => checkout.kind === "git");
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent && primaryWorktree && !primaryWorktree.prunable);
 	const editing = renaming === row || renaming === `${row}\ncheckout`;
 	const hint = only ? homePath(sanitize(only.path), home) : project.repository;
@@ -2019,95 +2313,137 @@ function ProjectBlock(
 	const singleWorktreeAgents = singleWorktree
 		? (byPlace.get(singleWorktree.place) ?? []).filter((agent) => !filter || projectHit || shownByFilter(props, agent))
 		: [];
-	const hoverRightPad = ops ? (canStartThread ? "group-hover:pr-13 group-focus-within:pr-13" : "group-hover:pr-8 group-focus-within:pr-8") : undefined;
+	const running = countRunning(list, inbox);
+	const nodeLabel = showNodeBadge ? nodes.find((v) => v.info.id === node)?.info.name : undefined;
+	const shortPath = only ? homePath(sanitize(only.path), home) : undefined;
+	const hasBody = singleWorktree ? singleWorktreeAgents.length > 0 || Boolean(onlyEntry?.checkout.truncated) : project.checkouts.length > 0;
 
 	return (
 		<section
 			aria-label={headingLabel}
 			data-project={project.id}
 			{...(projectKey ? { "data-project-key": projectKey } : {})}
-			className="mb-0.5"
+			className="overflow-hidden ws-card"
 		>
-			<div className="group relative flex items-center">
-				{editing && ops ? (
-					<div className="flex h-[30px] w-full items-center pr-3 pl-6">
-						<InlineRename
-							initial={renaming === row && project.serverKey ? project.name : sanitize(only?.name ?? project.name)}
-							label={`Rename ${headingLabel}`}
-							onCommit={(next) => commitRename(renaming, next)}
-							onCancel={() => setRenaming(undefined)}
-						/>
-					</div>
-				) : (
-					<button
-						type="button"
-						aria-expanded={open}
-						className={cx(
-							"mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row",
-							hoverRightPad,
-						)}
-						{...tip(project.repository ? `${headingLabel} (${project.repository})` : hint)}
-						onClick={() => toggleProject(node, project)}
-						{...(ops ? menuEvents((at) => onProjectMenu(node, project, at)) : {})}
-						data-sidebar-row={row}
-						data-sidebar-parent={parent}
-						data-project-heading=""
-					>
-						<Chevron open={open} />
-						<FolderGlyph />
-						<span className="min-w-0 flex-1 truncate font-medium text-ink" data-project-name="">
-							{headingLabel}
-						</span>
-						{qualifier && (
-							<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
-								{qualifier}
-							</span>
-						)}
-						<FoldedSummary list={list} inbox={inbox} open={open} />
-					</button>
-				)}
-				{ops && !editing && (
-					<span className="pointer-events-none absolute inset-y-0 right-2 flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-						{canStartThread && primaryWorktree && (
-							<InlineHoverButton
-								label={`New thread in ${headingLabel}`}
-								rowKey={row}
-								onClick={() => ops.newRpcAgent!(node, primaryWorktree.place)}
-								attrs={{ "data-project-new-thread": project.id }}
-							>
-								<PlusIcon />
-							</InlineHoverButton>
-						)}
-						<InlineHoverButton
-							label={`${headingLabel} actions`}
-							rowKey={row}
-							onClick={(button) => onProjectMenu(node, project, menuBelow(button))}
-							attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
+			<div className={cx("group relative px-2.5 py-2", open && hasBody && "border-b border-[var(--ws-line,var(--color-line))]")}>
+				<div className="flex items-center gap-1.5">
+					{editing && ops ? (
+						<div className="flex h-[24px] min-w-0 flex-1 items-center pl-4">
+							<InlineRename
+								initial={renaming === row && project.serverKey ? project.name : sanitize(only?.name ?? project.name)}
+								label={`Rename ${headingLabel}`}
+								onCommit={(next) => commitRename(renaming, next)}
+								onCancel={() => setRenaming(undefined)}
+							/>
+						</div>
+					) : (
+						<button
+							type="button"
+							aria-expanded={open}
+							className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+							{...tip(project.repository ? `${headingLabel} (${project.repository})` : hint)}
+							onClick={() => toggleProject(node, project)}
+							{...(ops ? menuEvents((at) => onProjectMenu(node, project, at)) : {})}
+							data-sidebar-row={row}
+							data-sidebar-parent={parent}
+							data-project-heading=""
 						>
-							<DotsIcon />
-						</InlineHoverButton>
-					</span>
-				)}
+							<Chevron open={open} />
+							{isGitRepo ? <RepoGlyph /> : <FolderGlyph />}
+							<span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em] text-ink" data-project-name="">
+								{headingLabel}
+							</span>
+							{qualifier && (
+								<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
+									{qualifier}
+								</span>
+							)}
+							<FoldedSummary list={list} inbox={inbox} open={open} />
+						</button>
+					)}
+					{!editing && (
+						<div className="flex shrink-0 items-center gap-0.5">
+							{open && running > 0 && (
+								<span className={cx(ops && "group-focus-within:hidden group-hover:hidden")}>
+									<RunningCountPill count={running} />
+								</span>
+							)}
+							{ops && (
+								<span className="pointer-events-none flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+									{canStartThread && primaryWorktree && (
+										<InlineHoverButton
+											label={`New thread in ${headingLabel}`}
+											rowKey={row}
+											onClick={() => ops.newRpcAgent!(node, primaryWorktree.place)}
+											attrs={{ "data-project-new-thread": project.id }}
+										>
+											<PlusIcon />
+										</InlineHoverButton>
+									)}
+									<InlineHoverButton
+										label={`${headingLabel} actions`}
+										rowKey={row}
+										onClick={(button) => onProjectMenu(node, project, menuBelow(button))}
+										attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
+									>
+										<DotsIcon />
+									</InlineHoverButton>
+								</span>
+							)}
+						</div>
+					)}
+				</div>
+				{/* Project Property Strip (sibling outside data-project-heading button) */}
+				<div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-[11px] text-subtle" data-project-properties="">
+					{primaryWorktree?.branch && (
+						<span className="inline-flex items-center gap-1 font-mono text-muted" data-project-branch="">
+							<BranchGlyph />
+							<span>{sanitize(primaryWorktree.branch)}</span>
+						</span>
+					)}
+					{totalWorktrees > 1 && (
+						<span className="tnum" data-project-worktrees="">
+							{totalWorktrees} worktrees
+						</span>
+					)}
+					{shortPath ? (
+						<span className="max-w-[160px] truncate font-mono opacity-80" data-project-path="">
+							{shortPath}
+						</span>
+					) : (
+						project.checkouts.length > 1 && <span className="tnum">{project.checkouts.length} checkouts</span>
+					)}
+					{nodeLabel && (
+						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[10px] font-medium text-muted">
+							{nodeLabel}
+						</span>
+					)}
+				</div>
 			</div>
 			{open && singleWorktree ? (
-				<>
-					{singleWorktreeAgents.length > 0 && (
-						<ul className="space-y-0.5 px-1.5" aria-label={`Threads in ${headingLabel}`}>
-							{singleWorktreeAgents.map((agent) => {
-								const placement = inbox.placements.get(agent.key);
-								return placement ? (
-									<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={showNodeBadge} />
-								) : null;
-							})}
-						</ul>
-					)}
-					{onlyEntry?.checkout.truncated && <p className="py-0.5 pr-3 pl-7 text-[11px] text-subtle">More worktrees than the node lists</p>}
-				</>
+				hasBody && (
+					<div className="p-1.5">
+						{singleWorktreeAgents.length > 0 && (
+							<ul className="space-y-0.5" aria-label={`Threads in ${headingLabel}`}>
+								{singleWorktreeAgents.map((agent) => {
+									const placement = inbox.placements.get(agent.key);
+									return placement ? (
+										<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="flat" showNodeBadge={showNodeBadge} />
+									) : null;
+								})}
+							</ul>
+						)}
+						{onlyEntry?.checkout.truncated && <p className="px-2 py-1 text-[11px] text-subtle">More worktrees than the node lists</p>}
+					</div>
+				)
 			) : (
-				open &&
-				project.checkouts.map(({ checkout, worktrees }) => (
-					<CheckoutBlock key={checkout.id} {...props} checkout={checkout} worktrees={worktrees} showPath={project.showPaths} parent={row} projectHit={projectHit} />
-				))
+				open && (
+					<div className="space-y-1 p-1.5">
+						{project.checkouts.map(({ checkout, worktrees }) => (
+							<CheckoutBlock key={checkout.id} {...props} checkout={checkout} worktrees={worktrees} showPath={project.showPaths} parent={row} projectHit={projectHit} />
+						))}
+					</div>
+				)
 			)}
 		</section>
 	);
@@ -2120,18 +2456,18 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 	const path = homePath(sanitize(checkout.path), home);
 	const main = worktrees.find((worktree) => worktree.isMain) ?? worktrees[0];
 	return (
-		<div data-checkout={checkout.id}>
+		<div data-checkout={checkout.id} className="space-y-0.5">
 			{showPath && (
 				<div className="group relative flex items-center">
 					{renaming === row && ops ? (
-						<div className="flex h-6 w-full items-center pr-3 pl-6">
+						<div className="flex h-6 w-full items-center pr-2 pl-2">
 							<InlineRename initial={sanitize(checkout.name)} label={`Rename ${sanitize(checkout.name)} on this node`} onCommit={(next) => commitRename(row, next)} onCancel={() => setRenaming(undefined)} />
 						</div>
 					) : (
 						<button
 							type="button"
 							className={cx(
-								"mx-1.5 flex h-6 w-[calc(100%-12px)] items-center gap-1.5 rounded-[6px] pr-2 pl-5 text-left text-[11.5px] text-subtle ws-nav-row",
+								"flex h-6 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11.5px] text-subtle ws-nav-row",
 								ops && "group-hover:pr-8 group-focus-within:pr-8",
 							)}
 							{...tip(checkout.path)}
@@ -2150,7 +2486,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 						</button>
 					)}
 					{ops && renaming !== row && (
-						<span className="pointer-events-none absolute inset-y-0 right-2 flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+						<span className="pointer-events-none absolute inset-y-0 right-1 flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
 							<InlineHoverButton
 								label={`${path} actions`}
 								rowKey={row}
@@ -2166,7 +2502,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 			{worktrees.map((worktree) => (
 				<WorktreeCard key={worktree.place} {...props} checkout={checkout} worktree={worktree} parent={showPath ? row : parent} />
 			))}
-			{checkout.truncated && <p className="py-0.5 pr-3 pl-7 text-[11px] text-subtle">More worktrees than the node lists</p>}
+			{checkout.truncated && <p className="px-2 py-0.5 text-[11px] text-subtle">More worktrees than the node lists</p>}
 		</div>
 	);
 }
@@ -2182,14 +2518,14 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent && !worktree.prunable);
 	const hoverRightPad = ops ? (canStartThread ? "group-hover:pr-13 group-focus-within:pr-13" : "group-hover:pr-8 group-focus-within:pr-8") : undefined;
 	return (
-		<section aria-label={worktree.title} data-worktree-card={worktree.path}>
+		<section aria-label={worktree.title} data-worktree-card={worktree.path} className="space-y-0.5">
 			<div className="group relative flex items-center">
 				<button
 					type="button"
 					aria-current={current ? "true" : undefined}
 					data-active={current ? "true" : undefined}
 					className={cx(
-						"mx-1.5 flex h-[28px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] pr-2 pl-5 text-left text-[12px] ws-nav-row",
+						"flex h-[28px] w-full items-center gap-1.5 rounded-[7px] px-2 text-left text-[12px] ws-nav-row",
 						hoverRightPad,
 						worktree.prunable && "text-subtle",
 					)}
@@ -2210,7 +2546,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 					</span>
 				</button>
 				{ops && (
-					<span className="pointer-events-none absolute inset-y-0 right-2 flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+					<span className="pointer-events-none absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
 						{canStartThread && (
 							<InlineHoverButton
 								label={`New thread in ${worktree.label}`}
@@ -2233,7 +2569,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 				)}
 			</div>
 			{list.length > 0 && (
-				<ul className="space-y-0.5 px-1.5" aria-label={`Threads in ${worktree.label}`}>
+				<ul className="space-y-0.5" aria-label={`Threads in ${worktree.label}`}>
 					{list.map((agent) => {
 						const placement = inbox.placements.get(agent.key);
 						return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="worktree" showNodeBadge={props.showNodeBadge} /> : null;
@@ -2244,26 +2580,22 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 	);
 }
 
-/** The node's "Other" group: only rendered when non-empty, using the exact same collapsible heading + single-line 30 px thread rows. */
+/** The node's "Other" group: only rendered when non-empty, matching the adaptive card system. */
 function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 	const { node, list, inbox, filter, prefs, fold, ops, onOtherMenu, parent } = props;
 	const active = props.active === OTHER;
 	const row = OTHER_ROW(node);
 	const open = Boolean(filter) || !prefs.folded.includes(`${node}\n${OTHER}`);
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent);
-	const hoverRightPad = ops ? (canStartThread ? "group-hover:pr-13 group-focus-within:pr-13" : "group-hover:pr-8 group-focus-within:pr-8") : undefined;
 	return (
-		<section aria-label="Other" data-worktree-card={OTHER} className="mb-0.5">
-			<div className="group relative flex items-center">
+		<section aria-label="Other" data-worktree-card={OTHER} className="overflow-hidden ws-card">
+			<div className={cx("group relative flex items-center px-2.5 py-2", open && list.length > 0 && "border-b border-[var(--ws-line,var(--color-line))]")}>
 				<button
 					type="button"
 					aria-current={active ? "true" : undefined}
 					aria-expanded={open}
 					data-active={active ? "true" : undefined}
-					className={cx(
-						"mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row",
-						hoverRightPad,
-					)}
+					className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left text-[12.5px] outline-none focus-visible:outline-2 focus-visible:outline-accent"
 					{...tip("Threads outside listed repositories")}
 					onClick={() => fold(`${node}\n${OTHER}`)}
 					{...(ops ? menuEvents((at) => onOtherMenu(node, at)) : {})}
@@ -2273,11 +2605,11 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 				>
 					<Chevron open={open} />
 					<FolderGlyph className="opacity-65" />
-					<span className="min-w-0 flex-1 truncate font-medium text-muted">Other</span>
+					<span className="min-w-0 flex-1 truncate text-[13px] font-medium text-muted">Other</span>
 					<FoldedSummary list={list} inbox={inbox} open={open} />
 				</button>
 				{ops && (
-					<span className="pointer-events-none absolute inset-y-0 right-2 flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+					<span className="pointer-events-none flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
 						{canStartThread && (
 							<InlineHoverButton
 								label="New thread in Home"
@@ -2300,10 +2632,10 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 				)}
 			</div>
 			{open && list.length > 0 && (
-				<ul className="space-y-0.5 px-1.5" aria-label="Threads in Other">
+				<ul className="space-y-0.5 p-1.5" aria-label="Threads in Other">
 					{list.map((agent) => {
 						const placement = inbox.placements.get(agent.key);
-						return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={props.showNodeBadge} /> : null;
+						return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="flat" showNodeBadge={props.showNodeBadge} /> : null;
 					})}
 				</ul>
 			)}
@@ -2363,20 +2695,20 @@ type RowIndent = "flat" | "project" | "worktree";
 
 const ROW_INDENT_CLASS: Record<RowIndent, string> = {
 	flat: "px-2",
-	project: "pr-2 pl-5",
-	worktree: "pr-2 pl-7",
+	project: "px-2",
+	worktree: "pr-2 pl-5",
 };
 
 const RENAME_INDENT_CLASS: Record<RowIndent, string> = {
 	flat: "left-[28px]",
-	project: "left-[40px]",
-	worktree: "left-[48px]",
+	project: "left-[28px]",
+	worktree: "left-[40px]",
 };
 
 const ACTIVITY_INDENT_PX: Record<RowIndent, number> = {
 	flat: 28,
-	project: 40,
-	worktree: 48,
+	project: 28,
+	worktree: 40,
 };
 
 /** Single-line 30 px thread row: subtle status glyph, truncated 12.5 px title, quiet 11 px relative age swapping on hover to `⋯` + close/stop. */
@@ -2386,6 +2718,7 @@ function AgentRow({
 	parent,
 	indent,
 	showNodeBadge = false,
+	secondaryTag,
 	inbox,
 	selected,
 	homeOf,
@@ -2397,7 +2730,7 @@ function AgentRow({
 	ops,
 	renaming,
 	setRenaming,
-}: ViewProps & { agent: RailAgent; placement: Placement; parent: string; indent: RowIndent; showNodeBadge?: boolean }) {
+}: ViewProps & { agent: RailAgent; placement: Placement; parent: string; indent: RowIndent; showNodeBadge?: boolean; secondaryTag?: string | undefined }) {
 	const { node, key } = agent;
 	const target = railItemTarget(agent);
 	const rowId = railItemId(agent);
@@ -2455,6 +2788,14 @@ function AgentRow({
 						data-agent-node-badge={node.info.id}
 					>
 						{node.info.name}
+					</span>
+				)}
+				{!showNodeBadge && secondaryTag && (
+					<span
+						className="max-w-[76px] shrink-0 truncate rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle group-focus-within:hidden group-hover:hidden"
+						data-agent-project-tag=""
+					>
+						{secondaryTag}
 					</span>
 				)}
 				<span className="shrink-0 text-[11px] text-subtle tnum group-focus-within:hidden group-hover:hidden" data-status-slot="">

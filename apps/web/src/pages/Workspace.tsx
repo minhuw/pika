@@ -233,6 +233,7 @@ function WorkspacePageInner() {
 		const showSidebar = fallbackDomain === "pika" && fallbackSidebarOpen;
 		return (
 			<WorkspaceFrame
+				darwinDesktop={darwinDesktop}
 				activityRail={
 					<ActivityRail
 						domain={fallbackDomain}
@@ -261,12 +262,12 @@ function WorkspacePageInner() {
 				}
 				sidebar={
 					showSidebar ? (
-						<aside className="flex w-[228px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]" aria-label="Pika Archive">
-							{darwinDesktop && <div className="h-10 w-full shrink-0" data-electron-drag="" aria-hidden="true" />}
+						<aside className="flex w-[264px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]" aria-label="Pika Archive">
 							<PikaArchiveSidebar
 								section={fallbackPikaSection}
 								onSelectSection={setFallbackPikaSection}
 								showActive={relayOn}
+								darwinDesktop={darwinDesktop}
 								onCollapse={() => setFallbackSidebarOpen(false)}
 							/>
 						</aside>
@@ -337,28 +338,42 @@ function WorkspaceFrame({
 	activityRail,
 	sidebar,
 	topStrip,
+	darwinDesktop = false,
 	children,
 	overlays,
 }: {
 	activityRail: ReactNode;
 	sidebar?: ReactNode;
 	topStrip?: ReactNode;
+	darwinDesktop?: boolean;
 	children: ReactNode;
 	overlays?: ReactNode;
 }) {
 	const [root, setRoot] = useState<HTMLDivElement | null>(null);
 	const hasSidebar = Boolean(sidebar);
+	const liftTopStripToTitlebar = darwinDesktop && !hasSidebar;
 	return (
 		<div ref={setRoot} className="ws-shell flex h-full min-h-0 overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
 			<PortalContainer.Provider value={root}>
 				{activityRail}
 				{sidebar}
-				<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col p-1.5", hasSidebar && "pl-0")}>
-					<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-						{topStrip}
-						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+				{liftTopStripToTitlebar ? (
+					<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+						{topStrip ?? <div className="h-10 shrink-0" data-electron-drag="" aria-hidden="true" />}
+						<div className="flex min-h-0 min-w-0 flex-1 flex-col px-1.5 pb-1.5">
+							<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+							</div>
+						</div>
 					</div>
-				</div>
+				) : (
+					<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col p-1.5", hasSidebar && "pl-0")}>
+						<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+							{topStrip}
+							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+						</div>
+					</div>
+				)}
 				{overlays}
 				<WorkspaceTooltips root={root} />
 			</PortalContainer.Provider>
@@ -366,7 +381,7 @@ function WorkspaceFrame({
 	);
 }
 
-const V2_DEFAULT_RAIL = 228;
+const V2_DEFAULT_RAIL = 272;
 
 function loadInitialWorkspaceLayout(): NodesLayout {
 	const loaded = loadLayout();
@@ -2891,6 +2906,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	if ((domain === "agents" || domain === "conversations") && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
 			<WorkspaceFrame
+				darwinDesktop={darwinDesktop}
 				activityRail={activityRail}
 				topStrip={
 					<WorkspaceTopStrip
@@ -3215,13 +3231,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				data-agent-list={isAgentSidebar ? "" : undefined}
 				data-file-panel={isCodeSidebar ? "" : undefined}
 			>
-				{darwinDesktop && domain === "pika" && <div className="h-10 w-full shrink-0" data-electron-drag="" aria-hidden="true" />}
 				{domain === "pika" ? (
 					<PikaArchiveSidebar
 						section={pikaSection}
 						onSelectSection={handleSelectPikaSection}
 						onlineSessions={onlineSessions}
 						showActive={relayOn}
+						darwinDesktop={darwinDesktop}
 						onCollapse={() => setLayout({ railOpen: false })}
 					/>
 				) : domain === "conversations" ? (
@@ -3701,6 +3717,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 
 	return (
 		<WorkspaceFrame
+			darwinDesktop={darwinDesktop}
 			activityRail={activityRail}
 			sidebar={sidebar}
 			topStrip={domain === "conversations" && sidebarShown ? undefined : topStrip}
@@ -4081,39 +4098,12 @@ function CodeSidebar({
 		<>
 			<div
 				className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2.5")}
-				role="toolbar"
-				aria-label="Explorer views"
+				data-rail-header=""
 				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				<button
-					type="button"
-					aria-pressed={sidebar === "changes"}
-					data-active={sidebar === "changes" ? "true" : undefined}
-					data-activity="changes"
-					onClick={() => onSidebar("changes")}
-					className={cx(
-						"inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost",
-						sidebar === "changes" && "font-medium text-ink",
-					)}
-				>
-					<span>Changes</span>
-					{changesView.status === "ready" && changesView.count > 0 && (
-						<span className="text-[11px] text-subtle tnum">{changesView.count.toLocaleString("en")}</span>
-					)}
-				</button>
-				<button
-					type="button"
-					aria-pressed={sidebar === "files"}
-					data-active={sidebar === "files" ? "true" : undefined}
-					data-activity="files"
-					onClick={() => onSidebar("files")}
-					className={cx(
-						"inline-flex h-7 items-center rounded-[6px] px-2 text-[12px] ws-ghost",
-						sidebar === "files" && "font-medium text-ink",
-					)}
-				>
-					Files
-				</button>
+				<span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
+					Explorer
+				</span>
 				<button
 					type="button"
 					className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
@@ -4126,33 +4116,70 @@ function CodeSidebar({
 					<SidebarGlyph open />
 				</button>
 			</div>
-			{ready && editors ? (
-				sidebar === "changes" ? (
-					<ChangesPanel
-						connected={Boolean(readyFiles)}
-						root={root}
-						view={changesView}
-						home={home}
-						{...(activeId ? { activeKey: activeId } : {})}
-						onOpen={onOpenChange}
-						onRefresh={onRefreshChanges}
-					/>
+			<div className="shrink-0 px-2 pb-2" role="toolbar" aria-label="Explorer views">
+				<div className="grid grid-cols-2 rounded-[9px] bg-[var(--ws-subtle,var(--color-soft))] p-0.5 text-[12px]">
+					<button
+						type="button"
+						aria-pressed={sidebar === "files"}
+						data-active={sidebar === "files" ? "true" : undefined}
+						data-activity="files"
+						onClick={() => onSidebar("files")}
+						className={cx(
+							"flex h-[28px] items-center justify-center rounded-[7px] transition-[background-color,color,box-shadow] duration-[140ms]",
+							sidebar === "files" ? "font-medium text-ink ws-pill-cta" : "text-muted hover:text-ink",
+						)}
+					>
+						Files
+					</button>
+					<button
+						type="button"
+						aria-pressed={sidebar === "changes"}
+						data-active={sidebar === "changes" ? "true" : undefined}
+						data-activity="changes"
+						onClick={() => onSidebar("changes")}
+						className={cx(
+							"flex h-[28px] items-center justify-center gap-1.5 rounded-[7px] transition-[background-color,color,box-shadow] duration-[140ms]",
+							sidebar === "changes" ? "font-medium text-ink ws-pill-cta" : "text-muted hover:text-ink",
+						)}
+					>
+						<span>Changes</span>
+						{changesView.status === "ready" && changesView.count > 0 && (
+							<span className="rounded-full bg-accent-soft px-1.5 text-[10.5px] font-medium text-accent tnum">
+								{changesView.count.toLocaleString("en")}
+							</span>
+						)}
+					</button>
+				</div>
+			</div>
+			<div className="mx-2 mb-2 flex min-h-0 flex-1 flex-col overflow-hidden ws-card">
+				{ready && editors ? (
+					sidebar === "changes" ? (
+						<ChangesPanel
+							connected={Boolean(readyFiles)}
+							root={root}
+							view={changesView}
+							home={home}
+							{...(activeId ? { activeKey: activeId } : {})}
+							onOpen={onOpenChange}
+							onRefresh={onRefreshChanges}
+						/>
+					) : (
+						<Explorer
+							files={readyFiles || undefined}
+							home={home}
+							root={root}
+							roots={roots}
+							onRoot={onRoot}
+							hidden={hidden}
+							onHidden={onHidden}
+							{...(activePath ? { activePath } : {})}
+							onOpenFile={onOpenFile}
+						/>
+					)
 				) : (
-					<Explorer
-						files={readyFiles || undefined}
-						home={home}
-						root={root}
-						roots={roots}
-						onRoot={onRoot}
-						hidden={hidden}
-						onHidden={onHidden}
-						{...(activePath ? { activePath } : {})}
-						onOpenFile={onOpenFile}
-					/>
-				)
-			) : (
-				<p className="px-3 py-4 text-[12px] text-subtle">Connect a node to browse files.</p>
-			)}
+					<p className="px-3 py-4 text-[12px] text-subtle">Connect a node to browse files.</p>
+				)}
+			</div>
 		</>
 	);
 }

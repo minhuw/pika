@@ -205,6 +205,7 @@ export function WorkspaceTopStrip({
 	meta,
 }: WorkspaceTopStripProps) {
 	const borderless = (domain === "agents" && majorMode === "agent") || domain === "conversations";
+	const inShellTitlebar = darwinDesktop && !sidebarOpen;
 	const quickKeys = actionShortcut("quickOpen");
 	const highlightsKeys = actionShortcut("highlights.toggle");
 	const companionKeys = actionShortcut("companion.toggle");
@@ -214,12 +215,14 @@ export function WorkspaceTopStrip({
 	return (
 		<header
 			className={cx(
-				"flex h-10 shrink-0 items-center gap-1.5 bg-[var(--ws-inset,var(--color-page))] pr-2.5",
-				borderless ? "border-b border-transparent" : "border-b border-line",
-				darwinDesktop && !sidebarOpen ? "pl-[34px]" : "pl-2.5",
+				"flex h-10 shrink-0 items-center gap-1.5 pr-2.5",
+				inShellTitlebar
+					? "border-b border-transparent bg-transparent pl-7"
+					: cx("bg-[var(--ws-inset,var(--color-page))] pl-2.5", borderless ? "border-b border-transparent" : "border-b border-line"),
 			)}
 			data-workspace-bar=""
 			data-borderless={borderless ? "true" : "false"}
+			data-shell-titlebar={inShellTitlebar ? "true" : undefined}
 			data-domain={domain}
 			data-major-mode-strip={domain === "agents" ? majorMode : undefined}
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}

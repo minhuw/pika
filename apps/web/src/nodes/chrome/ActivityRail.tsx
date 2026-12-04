@@ -1,9 +1,9 @@
 /**
- * Far-left 44 px Codex-style Activity Rail for Pika Workbench (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1).
+ * Far-left 56 px Activity Rail for Pika Workbench (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1).
  *
- * Holds the four pure top-level domains at the top (`agents`, `conversations`, `chatrooms`, `pika` Archive) and the
- * compact utility cluster at the bottom (connection & node health popover, light/dark toggle, and the
- * application menu), replacing both top-right chrome clutter and the legacy 24 px bottom status bar.
+ * Holds the four pure top-level domains at the top (`agents`, `conversations`, `chatrooms`, `pika` Archive) with
+ * crisp 20 px icons and a 3 px active indicator pill, plus the compact utility cluster at the bottom (connection &
+ * node health popover, light/dark toggle, and the application menu).
  */
 
 import { useRef, useState, type ReactNode } from "react";
@@ -80,10 +80,15 @@ const DOM_RENDERER: Partial<Record<Renderer, string>> = {
 	"context-lost": "The WebGL context was lost, so this terminal draws with the DOM renderer until it shows again.",
 };
 
-const RAIL_BUTTON =
-	"relative flex size-8 items-center justify-center rounded-[7px] text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+const RAIL_DOMAIN_BUTTON =
+	"relative flex size-10 items-center justify-center rounded-[11px] text-muted transition-[background-color,color,box-shadow] duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
-function RailSvg({ size = 16, children }: { size?: number; children: ReactNode }) {
+const RAIL_DOMAIN_ACTIVE = "bg-[var(--ws-pill,var(--color-raised))] text-ink shadow-[var(--ws-pill-shadow)]";
+
+const RAIL_UTILITY_BUTTON =
+	"relative flex size-9 items-center justify-center rounded-[10px] text-muted transition-[background-color,color,box-shadow] duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+
+function RailSvg({ size = 20, strokeWidth = 1.65, children }: { size?: number; strokeWidth?: number; children: ReactNode }) {
 	return (
 		<svg
 			width={size}
@@ -91,7 +96,7 @@ function RailSvg({ size = 16, children }: { size?: number; children: ReactNode }
 			viewBox="0 0 24 24"
 			fill="none"
 			stroke="currentColor"
-			strokeWidth={1.5}
+			strokeWidth={strokeWidth}
 			strokeLinecap="round"
 			strokeLinejoin="round"
 			className="shrink-0"
@@ -102,9 +107,19 @@ function RailSvg({ size = 16, children }: { size?: number; children: ReactNode }
 	);
 }
 
+function ActiveRailPill() {
+	return (
+		<span
+			className="pointer-events-none absolute top-2 bottom-2 -left-[8px] w-[3px] rounded-r-full bg-ink"
+			data-rail-active-pill=""
+			aria-hidden="true"
+		/>
+	);
+}
+
 function AgentsGlyph() {
 	return (
-		<RailSvg size={16}>
+		<RailSvg size={20}>
 			<path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z" />
 			<path d="M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16z" />
 		</RailSvg>
@@ -113,7 +128,7 @@ function AgentsGlyph() {
 
 function ConversationsGlyph() {
 	return (
-		<RailSvg size={16}>
+		<RailSvg size={20}>
 			<path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z" />
 			<path d="M8.5 8.5h7M8.5 12h4.5" />
 		</RailSvg>
@@ -122,7 +137,7 @@ function ConversationsGlyph() {
 
 function ChatroomsGlyph() {
 	return (
-		<RailSvg size={16}>
+		<RailSvg size={20}>
 			<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18" />
 		</RailSvg>
 	);
@@ -130,7 +145,7 @@ function ChatroomsGlyph() {
 
 function ArchiveGlyph() {
 	return (
-		<RailSvg size={16}>
+		<RailSvg size={20}>
 			<circle cx="12" cy="12" r="9" />
 			<path d="M12 7v5l3 2" />
 		</RailSvg>
@@ -139,7 +154,7 @@ function ArchiveGlyph() {
 
 function SunGlyph() {
 	return (
-		<RailSvg size={15}>
+		<RailSvg size={18}>
 			<circle cx="12" cy="12" r="4" />
 			<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
 		</RailSvg>
@@ -148,15 +163,15 @@ function SunGlyph() {
 
 function MoonGlyph() {
 	return (
-		<RailSvg size={15}>
+		<RailSvg size={18}>
 			<path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z" />
 		</RailSvg>
 	);
 }
 
-function SettingsGlyph({ size = 15 }: { size?: number }) {
+function SettingsGlyph({ size = 18 }: { size?: number }) {
 	return (
-		<RailSvg size={size}>
+		<RailSvg size={size} strokeWidth={size <= 15 ? 1.5 : 1.6}>
 			<circle cx="12" cy="12" r="3" />
 			<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
 		</RailSvg>
@@ -216,20 +231,21 @@ function resolveHealthTone(socket: string, needs: number, failed: number): Healt
 	return "connected";
 }
 
-function HealthDot({ tone, allNodesOffline }: { tone: HealthTone; allNodesOffline: boolean }) {
+function HealthDot({ tone, allNodesOffline, halo = false }: { tone: HealthTone; allNodesOffline: boolean; halo?: boolean }) {
 	return (
 		<span
 			className={cx(
-				"block size-[7px] shrink-0 rounded-full transition-colors duration-[140ms]",
+				"block shrink-0 rounded-full transition-colors duration-[140ms]",
+				halo ? "size-[8px]" : "size-[7px]",
 				tone === "reconnecting"
 					? "border-[1.5px] border-dashed border-subtle"
 					: tone === "failed"
-						? "bg-red-glyph"
+						? cx("bg-red-glyph", halo && "ring-[3px] ring-red-soft")
 						: tone === "needs"
-							? "bg-yellow-glyph"
+							? cx("bg-yellow-glyph", halo && "ring-[3px] ring-yellow-soft")
 							: allNodesOffline
 								? "bg-muted"
-								: "bg-green-glyph",
+								: cx("bg-green-glyph", halo && "ring-[3px] ring-green-soft"),
 			)}
 			data-health-dot={tone}
 			aria-hidden="true"
@@ -295,8 +311,8 @@ export function ActivityRail({
 			aria-label="Activity"
 			data-activity-rail=""
 			className={cx(
-				"flex w-[44px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))] select-none",
-				!darwinDesktop && "border-r border-line pt-2.5 pb-2.5",
+				"flex w-[56px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))] select-none",
+				!darwinDesktop && "border-r border-[var(--ws-line,var(--color-line))] pt-2.5 pb-2.5",
 				className,
 			)}
 		>
@@ -305,10 +321,10 @@ export function ActivityRail({
 			<div
 				className={cx(
 					"flex min-h-0 w-full flex-1 flex-col items-center justify-between",
-					darwinDesktop && "border-r border-line pt-0.5 pb-2.5",
+					darwinDesktop && "border-r border-[var(--ws-line,var(--color-line))] pt-1 pb-2.5",
 				)}
 			>
-				<nav className="flex flex-col items-center gap-1" aria-label="Workbench domains">
+				<nav className="flex flex-col items-center gap-1.5" aria-label="Workbench domains">
 					<button
 						type="button"
 						aria-label="Agents"
@@ -317,8 +333,9 @@ export function ActivityRail({
 						data-active={domain === "agents" ? "true" : undefined}
 						onClick={() => onSelectDomain("agents")}
 						{...tip("Agents")}
-						className={cx(RAIL_BUTTON, domain === "agents" && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+						className={cx(RAIL_DOMAIN_BUTTON, domain === "agents" && RAIL_DOMAIN_ACTIVE)}
 					>
+						{domain === "agents" && <ActiveRailPill />}
 						<AgentsGlyph />
 					</button>
 
@@ -330,8 +347,9 @@ export function ActivityRail({
 						data-active={domain === "conversations" ? "true" : undefined}
 						onClick={() => onSelectDomain("conversations")}
 						{...tip("Conversations")}
-						className={cx(RAIL_BUTTON, domain === "conversations" && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+						className={cx(RAIL_DOMAIN_BUTTON, domain === "conversations" && RAIL_DOMAIN_ACTIVE)}
 					>
+						{domain === "conversations" && <ActiveRailPill />}
 						<ConversationsGlyph />
 					</button>
 
@@ -344,12 +362,13 @@ export function ActivityRail({
 							data-active={domain === "chatrooms" ? "true" : undefined}
 							onClick={() => onSelectDomain("chatrooms")}
 							{...tip("Chatrooms")}
-							className={cx(RAIL_BUTTON, domain === "chatrooms" && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+							className={cx(RAIL_DOMAIN_BUTTON, domain === "chatrooms" && RAIL_DOMAIN_ACTIVE)}
 						>
+							{domain === "chatrooms" && <ActiveRailPill />}
 							<ChatroomsGlyph />
 							{unreadChatrooms && (
 								<span
-									className="pointer-events-none absolute top-1.5 right-1.5 size-[5px] rounded-full bg-accent"
+									className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-accent ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
 									data-rail-dot="chatrooms"
 									aria-hidden="true"
 								/>
@@ -365,12 +384,13 @@ export function ActivityRail({
 						data-active={domain === "pika" ? "true" : undefined}
 						onClick={() => onSelectDomain("pika")}
 						{...tip(onlineSessions > 0 ? `Pika Archive · ${onlineSessions} online` : "Pika Archive")}
-						className={cx(RAIL_BUTTON, domain === "pika" && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+						className={cx(RAIL_DOMAIN_BUTTON, domain === "pika" && RAIL_DOMAIN_ACTIVE)}
 					>
+						{domain === "pika" && <ActiveRailPill />}
 						<ArchiveGlyph />
 						{onlineSessions > 0 && (
 							<span
-								className="pointer-events-none absolute top-1.5 right-1.5 size-[5px] rounded-full bg-green-glyph"
+								className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-green-glyph ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
 								data-rail-dot="pika"
 								aria-hidden="true"
 							/>
@@ -378,7 +398,7 @@ export function ActivityRail({
 					</button>
 				</nav>
 
-			<div className="flex flex-col items-center gap-1">
+			<div className="flex flex-col items-center gap-1.5">
 				<button
 					ref={healthTriggerRef}
 					type="button"
@@ -391,9 +411,9 @@ export function ActivityRail({
 					data-active={healthOpen ? "true" : undefined}
 					onClick={() => setHealthOpen((prev) => !prev)}
 					{...tip(healthSummary)}
-					className={cx(RAIL_BUTTON, healthOpen && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+					className={cx(RAIL_UTILITY_BUTTON, healthOpen && RAIL_DOMAIN_ACTIVE)}
 				>
-					<HealthDot tone={healthTone} allNodesOffline={allNodesOffline} />
+					<HealthDot tone={healthTone} allNodesOffline={allNodesOffline} halo />
 				</button>
 
 				{healthOpen && (
@@ -524,7 +544,7 @@ export function ActivityRail({
 					data-theme-toggle=""
 					onClick={onTheme}
 					{...tip(theme === "dark" ? "Light theme" : "Dark theme")}
-					className={RAIL_BUTTON}
+					className={RAIL_UTILITY_BUTTON}
 				>
 					{theme === "dark" ? <SunGlyph /> : <MoonGlyph />}
 				</button>
@@ -535,9 +555,9 @@ export function ActivityRail({
 						aria-label="Settings and application menu"
 						data-app-menu-open=""
 						{...tip("Settings & menu")}
-						className={cx(RAIL_BUTTON, "data-popup-open:bg-[var(--ws-active,var(--color-hover))] data-popup-open:text-ink")}
+						className={cx(RAIL_UTILITY_BUTTON, "data-popup-open:bg-[var(--ws-pill,var(--color-raised))] data-popup-open:text-ink data-popup-open:shadow-[var(--ws-pill-shadow)]")}
 					>
-						<SettingsGlyph size={15} />
+						<SettingsGlyph size={18} />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent
 						side="right"

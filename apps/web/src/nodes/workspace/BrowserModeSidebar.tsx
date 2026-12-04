@@ -178,7 +178,7 @@ function CloseGlyph() {
 
 function SectionHeading({ title, count }: { title: string; count?: number }) {
 	return (
-		<div className="flex h-7 items-center justify-between gap-2 px-3">
+		<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
 			<h3 className="text-[11.5px] font-medium text-subtle">{title}</h3>
 			{typeof count === "number" && count > 0 && <span className="text-[11px] font-normal text-subtle tnum">{count}</span>}
 		</div>
@@ -209,7 +209,7 @@ export function BrowserModeSidebar({
 				data-rail-header=""
 				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				<span className="min-w-0 truncate text-[13px] font-medium tracking-[-0.01em] text-ink" data-sidebar-heading="">
+				<span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
 					{heading}
 				</span>
 				{onCollapse && (
@@ -227,15 +227,15 @@ export function BrowserModeSidebar({
 				)}
 			</div>
 
-			<div className="min-h-0 flex-1 space-y-3 overflow-y-auto pt-0.5 pb-3">
-				<section aria-label="Pages" data-browser-pages-section="">
+			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
+				<section aria-label="Pages" data-browser-pages-section="" className="overflow-hidden ws-card">
 					<SectionHeading title="Pages" count={pages.length > 1 ? pages.length : undefined} />
 					{pages.length === 0 ? (
-						<p className="px-3 py-1 text-[11.5px] text-subtle" data-browser-pages-empty="">
+						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-browser-pages-empty="">
 							No pages visited yet.
 						</p>
 					) : (
-						<ul className="space-y-0.5 px-1.5">
+						<ul className="space-y-0.5 p-1.5">
 							{pages.map((page) => {
 								const shortUrl = formatBrowserUrlLabel(page.url);
 								const hasTitle = Boolean(page.title && page.title !== shortUrl && page.title !== page.url);
@@ -278,14 +278,14 @@ export function BrowserModeSidebar({
 					)}
 				</section>
 
-				<section aria-label="Pinned elements" data-browser-pins-section="">
+				<section aria-label="Pinned elements" data-browser-pins-section="" className="overflow-hidden ws-card">
 					<SectionHeading title="Pinned elements" count={pinnedElements.length} />
 					{pinnedElements.length === 0 ? (
-						<p className="px-3 py-1 text-[11.5px] text-subtle" data-browser-pins-empty="">
+						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-browser-pins-empty="">
 							No pinned elements yet. Use Pin Element to inspect the page.
 						</p>
 					) : (
-						<ul className="space-y-0.5 px-1.5">
+						<ul className="space-y-0.5 p-1.5">
 							{pinnedElements.map((pin) => {
 								const selector = sanitize(pin.selector.trim()) || pin.id;
 								const excerpt = pin.text?.trim() ? sanitize(pin.text.trim()) : undefined;
@@ -331,9 +331,9 @@ export function BrowserModeSidebar({
 				</section>
 
 				{consoleErrors.length > 0 && (
-					<section aria-label="Console" data-browser-console-section="">
+					<section aria-label="Console" data-browser-console-section="" className="overflow-hidden ws-card">
 						<SectionHeading title="Console" count={consoleErrors.length} />
-						<ul className="space-y-0.5 px-1.5">
+						<ul className="space-y-0.5 p-1.5">
 							{consoleErrors.map((err, index) => {
 								const rowId = err.id ?? String(index);
 								const cleanMessage = sanitize(err.message.trim());

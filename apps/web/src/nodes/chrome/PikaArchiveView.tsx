@@ -93,6 +93,8 @@ export interface PikaArchiveSidebarProps {
 	onlineSessions?: number;
 	/** Whether to include the relay-backed "Active fleet" section (defaults to `true`). */
 	showActive?: boolean;
+	/** Enables macOS `hiddenInset` drag region and left traffic-light clearance in the 40 px top header. */
+	darwinDesktop?: boolean;
 	/** Optional sidebar collapse button callback in the top row. */
 	onCollapse?: () => void;
 	className?: string;
@@ -103,6 +105,7 @@ export function PikaArchiveSidebar({
 	onSelectSection,
 	onlineSessions = 0,
 	showActive = true,
+	darwinDesktop = false,
 	onCollapse,
 	className,
 }: PikaArchiveSidebarProps) {
@@ -122,10 +125,8 @@ export function PikaArchiveSidebar({
 				data-active={active ? "true" : undefined}
 				onClick={() => onSelectSection(item.id)}
 				className={cx(
-					"flex w-full items-center gap-2 rounded-[7px] px-2.5 py-[6px] text-left text-[12.5px] transition-colors duration-[140ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-					active
-						? "bg-[var(--ws-active,var(--color-hover))] font-medium text-ink"
-						: "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+					"flex h-[30px] w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+					active && "font-medium text-ink",
 				)}
 			>
 				<Icon name={item.icon} size={14} className={cx("shrink-0", active ? "text-ink" : "opacity-65")} />
@@ -140,32 +141,32 @@ export function PikaArchiveSidebar({
 	};
 
 	return (
-		<div
-			className={cx("flex min-h-0 flex-1 flex-col px-2.5 pt-1.5 pb-3 select-none", className)}
-			data-pika-archive-sidebar=""
-		>
-			<div className="mb-1 flex h-[34px] shrink-0 items-center justify-between px-1.5">
-				<span className="text-[13px] font-semibold tracking-[-0.01em] text-ink">Pika Archive</span>
+		<div className={cx("flex min-h-0 flex-1 flex-col select-none", className)} data-pika-archive-sidebar="">
+			<div
+				className={cx("flex h-10 shrink-0 items-center justify-between gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2.5")}
+				data-rail-header=""
+				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+			>
+				<span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink">Pika Archive</span>
 				{onCollapse && (
 					<button
 						type="button"
 						aria-label="Hide sidebar"
 						onClick={onCollapse}
 						{...tip("Hide sidebar", "sidebar.left")}
-						className="flex size-7 items-center justify-center rounded-[6px] text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+						className="flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
 					>
 						<SidebarCollapseGlyph />
 					</button>
 				)}
 			</div>
 
-			<nav className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto" aria-label="Pika Archive sections">
-				{archiveItems.map(renderRow)}
+			<nav className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3" aria-label="Pika Archive sections">
+				<div className="space-y-0.5 p-1.5 ws-card">{archiveItems.map(renderRow)}</div>
 				{systemItems.length > 0 && (
-					<>
-						<div className="my-1.5 border-t border-line/60" role="separator" />
+					<div className="space-y-0.5 p-1.5 ws-card" role="group" aria-label="System">
 						{systemItems.map(renderRow)}
-					</>
+					</div>
 				)}
 			</nav>
 		</div>

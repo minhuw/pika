@@ -81,7 +81,7 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 		title: "pika",
 		...(icon ? { icon } : {}),
 		titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-		...(process.platform === "darwin" ? { trafficLightPosition: { x: 12, y: 12 } } : {}),
+		...(process.platform === "darwin" ? { trafficLightPosition: { x: 16, y: 13 } } : {}),
 		webPreferences: {
 			preload: resolvePreloadPath(),
 			contextIsolation: true,

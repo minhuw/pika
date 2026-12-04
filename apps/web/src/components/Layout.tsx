@@ -48,7 +48,7 @@ export function SignBand({ home, children, controls }: { home: string; children?
 		<header
 			className={cx(
 				"relative flex h-11 shrink-0 items-center gap-1.5 border-b border-line bg-band pr-2 text-band-ink sm:gap-2 sm:pr-3.5",
-				darwinDesktop ? "pl-[76px]" : "pl-3 sm:pl-4",
+				darwinDesktop ? "pl-[84px]" : "pl-3 sm:pl-4",
 			)}
 			data-sign-band=""
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}

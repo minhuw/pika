@@ -183,7 +183,7 @@ export function DesktopModeSidebar({
 				data-rail-header=""
 				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				<span className="min-w-0 truncate text-[13px] font-medium tracking-[-0.01em] text-ink" data-sidebar-heading="">
+				<span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
 					{heading}
 				</span>
 				{onCollapse && (
@@ -201,18 +201,18 @@ export function DesktopModeSidebar({
 				)}
 			</div>
 
-			<div className="min-h-0 flex-1 space-y-3 overflow-y-auto pt-0.5 pb-3">
-				<section aria-label="Nodes" data-desktop-nodes-section="">
-					<div className="flex h-7 items-center justify-between gap-2 px-3">
+			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
+				<section aria-label="Nodes" data-desktop-nodes-section="" className="overflow-hidden ws-card">
+					<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
 						<h3 className="text-[11.5px] font-medium text-subtle">Nodes</h3>
 						{nodes.length > 0 && <span className="text-[11px] font-normal text-subtle tnum">{nodes.length}</span>}
 					</div>
 					{nodes.length === 0 ? (
-						<p className="px-3 py-1 text-[11.5px] text-subtle" data-desktop-nodes-empty="">
+						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-desktop-nodes-empty="">
 							No nodes connected.
 						</p>
 					) : (
-						<ul className="space-y-0.5 px-1.5">
+						<ul className="space-y-0.5 p-1.5">
 							{nodes.map((node) => {
 								const active = node.id === activeNodeId;
 								const cleanName = sanitize(node.name.trim()) || node.id;
@@ -260,8 +260,8 @@ export function DesktopModeSidebar({
 					)}
 				</section>
 
-				<section aria-label="Displays" data-desktop-displays-section="">
-					<div className="flex h-7 items-center justify-between gap-2 px-3">
+				<section aria-label="Displays" data-desktop-displays-section="" className="overflow-hidden ws-card">
+					<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
 						<h3 className="text-[11.5px] font-medium text-subtle">Displays</h3>
 						<span
 							className={cx("inline-flex shrink-0 items-center gap-1.5 text-[11px]", interactive ? "font-medium text-ink" : "text-subtle")}
@@ -276,11 +276,11 @@ export function DesktopModeSidebar({
 						</span>
 					</div>
 					{displays.length === 0 ? (
-						<p className="px-3 py-1 text-[11.5px] text-subtle" data-desktop-displays-empty="">
+						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-desktop-displays-empty="">
 							No displays detected.
 						</p>
 					) : (
-						<ul className="space-y-0.5 px-1.5">
+						<ul className="space-y-0.5 p-1.5">
 							{displays.map((display) => {
 								const active = activeDisplayId !== undefined ? display.id === activeDisplayId : Boolean(display.active);
 								const cleanLabel = sanitize(display.label.trim()) || display.id;
@@ -319,17 +319,17 @@ export function DesktopModeSidebar({
 					)}
 				</section>
 
-				<section aria-label="Snapshots" data-desktop-snapshots-section="">
-					<div className="flex h-7 items-center justify-between gap-2 px-3">
+				<section aria-label="Snapshots" data-desktop-snapshots-section="" className="overflow-hidden ws-card">
+					<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
 						<h3 className="text-[11.5px] font-medium text-subtle">Snapshots</h3>
 						{snapshots.length > 0 && <span className="text-[11px] font-normal text-subtle tnum">{snapshots.length}</span>}
 					</div>
 					{snapshots.length === 0 ? (
-						<p className="px-3 py-1 text-[11.5px] text-subtle" data-desktop-snapshots-empty="">
+						<p className="px-2.5 py-2 text-[11.5px] text-subtle" data-desktop-snapshots-empty="">
 							No snapshots yet. Use Attach Frame or Crop Region.
 						</p>
 					) : (
-						<ul className="space-y-0.5 px-1.5">
+						<ul className="space-y-0.5 p-1.5">
 							{snapshots.map((snapshot) => {
 								const cleanLabel = sanitize(snapshot.label.trim()) || snapshot.id;
 								const age = formatSnapshotAge(snapshot.timestamp, clockNow);

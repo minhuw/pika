@@ -134,7 +134,7 @@ function railProps(overrides: Partial<ActivityRailProps> = {}): ActivityRailProp
 }
 
 describe("ActivityRail", () => {
-	it("renders 44px rail with macOS drag clearance, four domain buttons, and subtle activity dots without pill badges", () => {
+	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and subtle activity dots without pill badges", () => {
 		const onSelectDomain = vi.fn();
 		const { container, rerender } = render(
 			<ActivityRail
@@ -150,7 +150,7 @@ describe("ActivityRail", () => {
 
 		const rail = container.querySelector<HTMLElement>("[data-activity-rail]");
 		expect(rail).not.toBeNull();
-		expect(rail!.className).toContain("w-[44px]");
+		expect(rail!.className).toContain("w-[56px]");
 		expect(rail!.querySelector("[data-electron-drag]")).not.toBeNull();
 
 		const agentsBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="agents"]')!;
@@ -159,7 +159,10 @@ describe("ActivityRail", () => {
 		const pikaBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="pika"]')!;
 
 		expect(agentsBtn.getAttribute("aria-pressed")).toBe("true");
+		expect(agentsBtn.querySelector("[data-rail-active-pill]")).not.toBeNull();
+		expect(agentsBtn.querySelector("svg")?.getAttribute("width")).toBe("20");
 		expect(convBtn.getAttribute("aria-pressed")).toBe("false");
+		expect(convBtn.querySelector("[data-rail-active-pill]")).toBeNull();
 		expect(chatBtn.getAttribute("aria-pressed")).toBe("false");
 		expect(pikaBtn.getAttribute("aria-pressed")).toBe("false");
 

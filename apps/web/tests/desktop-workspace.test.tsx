@@ -277,12 +277,17 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		fireEvent.click(document.querySelector("[data-rail-domain='chatrooms']")!);
 		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/chatrooms"));
 		expect(document.querySelector("[data-workspace-subview='chatrooms']")).not.toBeNull();
+		// When no left sidebar is shown on macOS, WorkspaceTopStrip lifts into the seamless shell titlebar above .ws-inset-sheet so traffic lights never overlap the sheet.
+		const chatroomsBar = document.querySelector<HTMLElement>("[data-workspace-bar]")!;
+		expect(chatroomsBar.getAttribute("data-shell-titlebar")).toBe("true");
+		expect(chatroomsBar.className).toContain("pl-7");
+		expect(chatroomsBar.closest(".ws-inset-sheet")).toBeNull();
 
 		// Toggle Workspace -> Dashboard via ⌘⇧D shortcut.
 		fireEvent.keyDown(window, { key: "D", code: "KeyD", metaKey: true, shiftKey: true });
 		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/sessions"));
 		const signBand = document.querySelector<HTMLElement>("[data-sign-band]")!;
-		expect(signBand.className).toContain("pl-[76px]");
+		expect(signBand.className).toContain("pl-[84px]");
 		expect(signBand.hasAttribute("data-electron-drag")).toBe(true);
 
 		// Toggle Dashboard -> Workspace via ⌘⇧D shortcut, returning to last visited Workspace route (`/workspace/chatrooms`).

@@ -228,11 +228,12 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(agentRail.textContent).not.toContain("RPC");
 
 			// Antigravity + Codex sidebar craft invariants:
-			// 1. Aligned 40 px top header (first child of sidebar, zero dead vertical gap) with compact [🔍] [⋯] [◧] icon controls only
+			// 1. Aligned 40 px top header (first child of sidebar, zero dead vertical gap) with inline Group-by pill + [🔍] [⋯] [◧] controls
 			const railHeader = agentRail.querySelector<HTMLElement>("[data-rail-header]")!;
 			expect(railHeader.className).toContain("h-10");
 			expect(agentRail.firstElementChild).toBe(railHeader);
-			expect(railHeader.querySelectorAll("button")).toHaveLength(3);
+			expect(railHeader.querySelector("[data-group-by-trigger]")).not.toBeNull();
+			expect(railHeader.querySelectorAll("button")).toHaveLength(4);
 			// 2. Clean full-width flat "New thread" action row
 			const newThreadRow = agentRail.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!;
 			expect(newThreadRow).not.toBeNull();
