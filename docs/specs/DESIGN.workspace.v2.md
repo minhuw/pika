@@ -1,7 +1,7 @@
-# Workspace v2 — Multi-Media Agent & Human-Driven Desktop Shell
+# Workbench Shell v2 — Multi-Media Agent, Conversation & Human-Driven Desktop Shell
 
-> **Status:** Proposed (locked via `/grill-me` design interview; awaiting final sign-off before Phase 1 implementation)
-> **Scope:** Unified Electron Desktop shell (`pika.app`) in `apps/web/src/pages/Workspace.tsx`, `apps/web/src/nodes/**`, and supporting protocol/daemon RPCs in `packages/protocol` & `packages/pika-node`.
+> **Status:** Implemented (aligned with [RFC-008](../rfcs/RFC-008.md) canonical domain model: **Workbench**, **Workspace**, **Agent**, **Conversation**, **Subagent**, and **Scratch**)
+> **Scope:** Unified Electron Desktop & Web **Workbench** shell (`pika.app`) in `apps/web/src/pages/Workspace.tsx`, `apps/web/src/nodes/**`, and supporting protocol/daemon RPCs in `packages/protocol` & `packages/pika-node`.
 > **Visual tokens:** Retains the cool-neutral semantic token system defined in [DESIGN.workspace.md](./DESIGN.workspace.md) and `apps/web/src/styles.css` (1px hairlines, indigo focus accent, status colors reserved for semantic glyphs, no decorative gradients/drop-shadows except subtle elevation on floating popovers/cards).
 
 ---
@@ -59,25 +59,32 @@
 
 ### 2.1 Far-Left Activity Rail (`44px` fixed width)
 - **Top padding on macOS desktop:** Clears native traffic lights cleanly (traffic lights sit in the top-left `40px` header band above the rail + sidebar).
-- **Primary domain icons (top):**
-  1. **Workspaces (`✦`)** — Live local & remote nodes, projects, worktrees, and active Agent threads.
-  2. **Chatrooms (`💬`)** — Multi-agent relay chatrooms (shows subtle unread/activity dot).
-  3. **Pika (`◷`)** — Embedded Pika Dashboard (`Sessions`, `Active` with online badge, `Herder runs`, `Memory`, `Statistics`, `Extensions`, `Devices`, `Search`).
+- **Four pure top-level Workbench domains (top):**
+  1. **Agents** (`data-rail-domain="agents"`) — Coding **Agents** (`kind !== "conversation"`) across local & remote nodes, organized via instant **Group by** (`Workspace | Project | Machine | Directory | Recents`), plus the 5 Major Modes (`Agent`, `Code`, `Writing`, `Browser`, `Desktop`).
+  2. **Conversations** (`data-rail-domain="conversations"`) — Repo-less general AI **Conversations** (`kind === "conversation"`) in an Alma / Cherry Studio-style centered canvas with live `conversationTools` toggles (`Memory`, `Web`, `Browser`, `MCP`), Model/Thinking pickers, and zero code/git/worktree/Major-Mode chrome.
+  3. **Chatrooms** (`data-rail-domain="chatrooms"`) — Multi-agent Relay v2 chatrooms grouped cleanly into **Workspace Rooms** (`#ws-*`), **Project Peer Rooms** (`#proj-*`, shown when active `>= 2` or unread/messages), and **Custom Rooms** (`#*`); managed rooms hide delete/topic/add/remove controls while keeping Representative selection enabled.
+  4. **Pika** (`data-rail-domain="pika"`) — Embedded Pika Archive & Analytics Dashboard (`Sessions` with `All | Coding | Conversations` kind filter, `Active` with online dot, `Herder runs`, `Memory`, `Statistics`, `Extensions`, `Devices`, `Search`, `Settings`).
 - **Utility icons (bottom — replaces both top-right clutter and the old `24px` bottom StatusBar):**
-  1. **Node & Connection Health Dot (`◉`)** — Live status dot (muted solid = connected, dashed = reconnecting, amber = needs attention, red = failed). Hover/click opens a crisp popover listing connected nodes, reconnect state, notification opt-in, renderer status, and `pika` version.
-  2. **Theme Toggle (`☾` / `☀`)** — Light/dark toggle.
-  3. **Menu / Settings (`⚙`)** — Settings, Providers/Models (`ModelsPanel`), Keyboard Shortcuts (`?`), Documentation, and Sign Out.
+  1. **Node & Connection Health Dot** — Live status dot (muted solid = connected, dashed = reconnecting, amber = needs attention, red = failed). Hover/click opens a crisp popover listing connected nodes, reconnect state, notification opt-in, renderer status, and `pika` version.
+  2. **Theme Toggle** — Light/dark toggle.
+  3. **Menu / Settings** — Settings, Providers/Models (`ModelsPanel`), Keyboard Shortcuts (`?`), Documentation, and Sign Out.
 
 ### 2.2 Mode-Native Contextual Left Sidebar (`228px` default, resizable `200–360px`, collapsible via `[◧]` / `⌘B`)
 - **Single-row top control** (eliminates both the old 2-row header stack and any `[Threads | Files | Changes]` sub-tab clutter):
-  - **In Workspaces — adapts automatically to the active Major Mode:**
-    - **`agent-mode`:** **Threads & Worktrees** (Search + Pinned / Recents / Worktrees — pure Codex calm).
+  - **In Agents — adapts automatically to the active Major Mode:**
+    - **`agent-mode`:** **Agents Sidebar** with instant **`Group by`** selector (`Workspace | Project | Machine | Directory | Recents`) and `Needs you` pinned cleanly at top:
+      - **`Workspace`:** Server-authoritative collapsible Workspace groups (`GET/POST/PATCH/DELETE /api/v1/workspaces`, handling `429 workspace_limit_reached`), active member count, inline **Open Chatroom** action (`#ws-*`), `Ungrouped` bucket, and **Move to Workspace / Ungroup** (`PUT /api/v1/workspaces/agents/:nodeId/:agentId`).
+      - **`Project`:** Groups strictly by canonical `projectKey` (`repo:<url>` merges checkouts across machines with subtle Node badges; duplicate basenames disambiguate via trailing parent path or org/host).
+      - **`Machine`:** Groups by `nodeId`.
+      - **`Directory`:** Groups by `(nodeId, cwd)`.
+      - **`Recents`:** Priority status sections (`Needs you`, `Failed`, `Done`, `Working`, `Recents`).
     - **`code-mode`:** **Changes & Explorer** directly (Changed files at top with `+N/-M` counts + collapsible worktree File Tree below — pure VS Code / Zed clarity).
     - **`writing-mode`:** **Files & Document Outline** directly (Overleaf-style `.tex`/`.typ`/`.md` files with Main Document marker + live `\section` / `# Heading` Outline for instant jump).
     - **`browser-mode`:** **Browser Context** directly (Open pages/history, **Pinned DOM Elements**, and live Console/Network errors with one-click `"Fix with Agent"`).
     - **`desktop-mode`:** **Remote Nodes & Displays** directly (Online nodes, Displays selector, active Human Input Lease status, **Saved Frame Snapshots**, and recent clipboard sends).
-  - **In Chatrooms:** Chatroom filter + room list + `+` create room.
-  - **In Pika:** Section navigation (`Sessions`, `Active`, `Herder runs`, `Memory`, `Statistics`, `Extensions`, `Devices`, `Search`).
+  - **In Conversations:** Standalone Alma / Cherry Studio sidebar — `+ New Conversation` gated strictly on `welcome.capabilities.includes("conversation")` (shows legacy-node upgrade notice when no capable node is connected; never falls back to `agent.spawn`), search input, collapsible `Pinned` section, and `Recents` list.
+  - **In Chatrooms:** Chatroom filter + grouped room list (`Workspace Rooms`, `Project Peer Rooms`, `Custom Rooms`, `Direct Messages`) + `+` create custom room.
+  - **In Pika:** Section navigation (`Sessions`, `Active`, `Herder runs`, `Memory`, `Statistics`, `Extensions`, `Devices`, `Search`, `Settings`).
 
 ### 2.3 Unified `40px` Top Region (`data-workspace-bar`)
 - **`Agent` Perspective (Codex calm — 0 horizontal dividing borders):**
@@ -109,13 +116,15 @@ Every session is anchored to **one bound Agent session** `(nodeId, place, agentI
 | **`browser-mode`** (`Browser`) | `⌘4` | **Pages, Pinned & Console** (URLs, pinned DOM selectors, console errors) | Full-bleed CDP live viewport (`BrowserTab`, `view_only` by default) + visual pin overlay | **Docked Right Agent** |
 | **`desktop-mode`** (`Desktop`) | `⌘5` | **Nodes, Displays & Snapshots** (Online nodes, displays, lease, captured frames) | Full-bleed WebRTC H.264 `<video>` (`DesktopTab`, `view_only` by default) + region-crop overlay | **Docked Right Agent** |
 
-### 3.1 Agent Mode Floating Highlights Card
-- Replaces the cramped bottom `AgentLivePanels` strip with a calm, Codex/Antigravity-inspired floating card pinned to the top-right of the Agent canvas (`240px` wide, `8px` radius, `1px solid var(--line)`, subtle surface elevation).
+### 3.1 Agent Mode Floating Highlights Card & Read-Only Descendant Inspector
+- Replaces the cramped bottom `AgentLivePanels` strip with a calm, Codex/Antigravity-inspired floating card pinned to the top-right of the Agent canvas (`224px` wide, `12px` radius, `1px solid var(--line)`, subtle surface elevation).
 - **Sections (only non-empty sections render; whole card collapses to a tiny `Highlights` chip when minimized or on narrow viewports `<1080px`):**
   - **Overview:** Active mode (`Interactive` / `Selfdrive` + `Goal` / `Swarm` chips), run state, context meter.
-  - **Subagents:** Live subagent tree fed by `subagentsTelemetry`.
-  - **Background Tasks:** Active `herderRuns` and `processes`.
-  - **Changed Files:** Live `ChangesStore` file list with `+N/-M` counts; clicking any file switches smoothly to **Code** (or **Writing** for `.md`/`.typ`/`.tex`) on that file's diff while keeping the **same Agent docked on the right**.
+  - **Subagents:** Depth-indented live subagent tree fed by `subagentsTelemetry` (arbitrary depth via `parentSubagentId`/`children`); clicking any Subagent opens the **Read-Only Descendant Inspector** with **ZERO prompt composer** and a typed **Stop Subagent** action (`agent.stopTask { kind: "subagent", subagentId }`) explicitly stating subtree cancellation.
+  - **Council:** Active Council deliberations and read-only advisors (`thread.councils`); clicking opens the **Read-Only Descendant Inspector** with **Stop Council** (`agent.stopTask { kind: "council", councilId }`) strictly at the deliberation header (no per-advisor Stop button).
+  - **Tasks:** Active `herderRuns` (with clickable read-only steps) and `processes`; **Stop Launch** (`herder_launch`) and **Abort Run** (`herder_run`) appear strictly at the Herder run header (individual Herder steps render read-only with NO per-step Stop button).
+  - **Changes:** Live `ChangesStore` file list with `+N/-M` counts; clicking any file switches smoothly to **Code** (or **Writing** for `.md`/`.typ`/`.tex`) on that file's diff while keeping the **same Agent docked on the right**.
+- Descendants (Subagents, Herder steps, Council advisors) are strictly ephemeral child executions — they NEVER register as sidebar Agents, Workspace members, or Relay Chatroom members.
 
 ### 3.2 Persistent Docked Right Agent
 - Renders the exact same `AgentThreadView` (or `DraftThreadView`) in a compact companion layout (`360px` width, compact message padding, full Model/Thinking/Mode Composer Dock).

@@ -388,7 +388,9 @@ Each hydrated root-session lineage (`rootSessionId` + its in-process `subagents`
 | Request | Params | Result |
 | --- | --- | --- |
 | `agent.list` | `includeArchived?: boolean` | `{ agents: AgentInfo[], truncated?: boolean }` |
-| `agent.spawn` | `cwd`, `name?`, `provider?`, `model?`, `thinking?` | `{ agent: AgentInfo }` |
+| `agent.spawn` | `cwd`, `name?`, `provider?`, `model?`, `thinking?`, `workspaceId?` | `{ agent: AgentInfo }` |
+| `conversation.spawn` | `name?`, `provider?`, `model?`, `thinking?`, `conversationTools?: ConversationTools` | `{ agent: AgentInfo }` |
+| `conversation.updateTools` | `agentId`, `conversationTools: ConversationTools` | `{ agent: AgentInfo }` |
 | `agent.attach` | `agentId`, `afterEntryId?`, `limit?` (default `200`, max `1,000`) | `{ generation, sessionId, leafId, entries: AgentAttachEntry[], hasMoreBefore, resync, inflight?, runState, pendingRequests, agent? }` |
 | `agent.entries` | `agentId`, `beforeEntryId`, `limit` | `{ generation, sessionId, entries: AgentAttachEntry[], hasMoreBefore }` |
 | `agent.entry_read` | `agentId`, `entryId`, `offset`, `length` (`<= 512 KiB`) | `{ entryId, offset, byteLength, data, encoding?, eof }` |
@@ -399,12 +401,17 @@ Each hydrated root-session lineage (`rootSessionId` + its in-process `subagents`
 | `agent.resume` | `sessionId` | `{ agent: AgentInfo }` |
 | `agent.delete` (`admin`) | `sessionId` | `{ sessionId, deleted: boolean, deletedFiles?: number }` |
 | `agent.stop` | `agentId`, `signal?: "SIGTERM" \| "SIGKILL"` | `{}` |
+| `agent.stopTask` | `agentId`, `target: StopTaskTarget` (`{ kind: "subagent", subagentId } \| { kind: "herder_launch" \| "herder_run", runId } \| { kind: "council", councilId }`) | `{ stopped: boolean, scope: StopTaskTarget["kind"], abortedIds?: string[] }` |
 
+- **RFC-008 Canonical Domain Metadata & Capabilities:**
+  - Nodes advertising `"conversation"` in `welcome.capabilities` support `conversation.spawn` and `conversation.updateTools` (repo-less general AI **Conversations** running in `$PIKA_NODE_HOME/conversations/` with `AGENT_CONVERSATION_MODULES` and zero repo/git/worktree/Relay exposure). Clients gate `+ New Conversation` strictly on `"conversation"` capability and never silently fall back to `agent.spawn`.
+  - `AgentInfo` carries optional canonical fields: `kind?: "agent" | "conversation"`, `workspaceId?: string`, `projectKey?: string` (`repo:<url>` or `local:<nodeId>:<hash>`), `projectName?: string`, `projectRoot?: string`, `conversationTools?: { browser, mcp, memory, web }` (default `{ browser: false, mcp: false, memory: true, web: false }`), and `activeDescendants?: number`. Invariant: `kind === "conversation"` carries `conversationTools` and NEVER carries `workspaceId` / `projectKey` / `projectName` / `projectRoot`; coding Agents NEVER carry `conversationTools`.
+  - `agent.stopTask` cancels nested descendant executions strictly at runtime-supported boundaries: `subagent` cancels the target subagent and its entire nested subtree; `herder_launch` / `herder_run` cancel Herder at the launch/run level (never individual steps); `council` cancels an active deliberation at the council level (never individual advisors).
 - **`AgentCommand` (10 commands):** `prompt` (`message`, `images?`, `streamingBehavior?`), `steer`, `follow_up`, `abort`, `set_model` (`provider`, `modelId`), `set_thinking_level` (`off|minimal|low|medium|high|xhigh|max`), `compact` (`customInstructions?`), `new_session` (`parentSession?`), `fork` (`entryId`), and `navigate_tree` (`targetId`, `summarize?`, `customInstructions?`, `replaceInstructions?`, `label?`).
 - **Oversized entries (`> 256 KiB`):** `agent.attach` and `agent.entries` return `{ id, type, parentId, oversized: true, byteLength, preview }` stubs for any entry exceeding `256 KiB`; clients stream the full payload in `<= 512 KiB` chunks via `agent.entry_read` (fitting safely inside `crypto.ts`'s `1 MiB` record cap).
 - **Crash isolation (`host_exit`):** On unexpected worker exit (`SIGKILL`/OOM/fatal error), the daemon emits `agent.event { agentId, event: { type: "host_exit", agentId, code, signal, lostRun } }`, invalidates all `pendingRequests`, sets `runState: "interrupted"`, and **never auto-replays tool side effects**; on the next user prompt/Continue, reopening the `.jsonl` appends a synthetic interrupted `toolResult` for any unmatched trailing `toolCall`.
 - **Header-verified `agent.resume` & owner-first `agent.delete`:** `agent.resume({ sessionId })` resolves `sessionId` strictly from the node's local index (never client-supplied paths) and verifies the `.jsonl` exists with header `id === sessionId` (returning `origin_unavailable` if missing). `agent.archive({ archived: true })` unloads the worker and suppresses Relay room wakeups unless `pinned: true`. `agent.delete` (`admin`-only) runs after owner `DELETE /api/v1/sessions/:id` on the hub (and drains `pending_node_deletes` on reconnect), killing lineage workers/services, purging `$PIKA_NODE_HOME/pika/` cursors, and recursively unlinking root + child `.jsonl` files.
-- **Events:** `agent.created`, `agent.status`, `agent.removed`, and `agent.event` (`message_update`, `bash_execution_update`, `host_exit`, `subagents_telemetry`, `herder_run`, `processes_state`, `extension_ui_request` for `select`/`confirm`/`input`/`editor`/`diff_review`/`findings_picker`/`herder_review`).
+- **Events:** `agent.created`, `agent.status`, `agent.removed`, and `agent.event` (`message_update`, `bash_execution_update`, `host_exit`, `subagents_telemetry`, `herder_run`, `council_state`, `processes_state`, `extension_ui_request` for `select`/`confirm`/`input`/`editor`/`diff_review`/`findings_picker`/`herder_review`).
 
 ### Models & Providers (`models.*`, `admin`-only, RFC-004)
 
