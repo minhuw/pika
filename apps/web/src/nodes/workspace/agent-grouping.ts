@@ -436,6 +436,74 @@ export function effectiveWorkspaceId(
 	return item.agent?.workspaceId ?? null;
 }
 
+/** Collects normalized live `workspaceId` values (`string | null`) for every coding Agent across `nodes`. */
+export function collectLiveWorkspaceIds(nodes: readonly NodeView[]): Map<string, string | null> {
+	const out = new Map<string, string | null>();
+	for (const view of nodes) {
+		const nodeId = view.info.id;
+		for (const agent of view.agents ?? []) {
+			if (agent.kind === "conversation") continue;
+			out.set(`${nodeId}\n${agent.agentId}`, agent.workspaceId ?? null);
+		}
+	}
+	return out;
+}
+
+/**
+ * Reconciles mount-time / optimistic `agentWorkspaceOverrides` against live `agent.workspaceId` transitions
+ * broadcast via `workspace.sync` -> `agent.status`:
+ * - Whenever a live agent's `workspaceId` changes relative to `prevLive`, any now-stale entry in `overrides`
+ *   is cleared immediately so live updates are never shadowed.
+ * - Reports `externalChangedKeys` (transitions that did not match a local pending override) and
+ *   `firstSeenConflicts` (first-seen agents carrying a non-null live `workspaceId` that differs from `overrides`)
+ *   so callers refresh server-authoritative Workspaces (new Workspaces / updated member counts).
+ */
+export function reconcileWorkspaceOverrides(
+	prevLive: ReadonlyMap<string, string | null>,
+	currentLive: ReadonlyMap<string, string | null>,
+	overrides: ReadonlyMap<string, string | null>,
+): {
+	changedKeys: string[];
+	externalChangedKeys: string[];
+	firstSeenConflicts: string[];
+	overrideRemoved: boolean;
+	nextOverrides: Map<string, string | null>;
+} {
+	const changedKeys: string[] = [];
+	const externalChangedKeys: string[] = [];
+	const firstSeenConflicts: string[] = [];
+	let nextOverrides: Map<string, string | null> | null = null;
+	let overrideRemoved = false;
+
+	for (const [key, liveVal] of currentLive) {
+		if (!prevLive.has(key)) {
+			if (liveVal !== null && overrides.has(key) && overrides.get(key) !== liveVal) {
+				firstSeenConflicts.push(key);
+			}
+			continue;
+		}
+		if (prevLive.get(key) === liveVal) continue;
+		changedKeys.push(key);
+		const hadMatchingOverride = overrides.has(key) && overrides.get(key) === liveVal;
+		if (!hadMatchingOverride) {
+			externalChangedKeys.push(key);
+		}
+		if (overrides.has(key)) {
+			nextOverrides ??= new Map(overrides);
+			nextOverrides.delete(key);
+			overrideRemoved = true;
+		}
+	}
+
+	return {
+		changedKeys,
+		externalChangedKeys,
+		firstSeenConflicts,
+		overrideRemoved,
+		nextOverrides: nextOverrides ?? new Map(overrides),
+	};
+}
+
 /** Groups coding Agents into server-authoritative Workspaces plus an `ungrouped` list. */
 export function groupAgentsByWorkspace(
 	agents: readonly RailAgent[],

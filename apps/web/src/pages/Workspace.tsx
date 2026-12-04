@@ -100,6 +100,7 @@ import {
 import { CompanionAgentPane, DEFAULT_COMPANION_WIDTH, type CompanionSessionOption } from "../nodes/workspace/CompanionAgentPane";
 import { ConversationCanvas, ConversationsSidebar, conversationKey, listConversations } from "../nodes/workspace/ConversationsView";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../nodes/workspace/WorkspaceDialogs";
+import { collectLiveWorkspaceIds, reconcileWorkspaceOverrides } from "../nodes/workspace/agent-grouping";
 import {
 	DesktopModeSidebar,
 	type DesktopSidebarDisplay,
@@ -833,17 +834,25 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	// RFC-008 server-authoritative Workspaces + agent workspace assignments.
 	const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
 	const [agentWorkspaceOverrides, setAgentWorkspaceOverrides] = useState<Map<string, string | null>>(() => new Map());
+	const agentWorkspaceOverridesRef = useRef(agentWorkspaceOverrides);
+	agentWorkspaceOverridesRef.current = agentWorkspaceOverrides;
+	const prevLiveWorkspaceIdsRef = useRef<Map<string, string | null>>(new Map());
+	const workspaceSyncSeqRef = useRef(0);
+	const workspaceFetchSeqRef = useRef(0);
 	const [creatingWorkspace, setCreatingWorkspace] = useState(false);
 	const [renamingWorkspace, setRenamingWorkspace] = useState<WorkspaceSummary | null>(null);
 	const [deletingWorkspace, setDeletingWorkspace] = useState<WorkspaceSummary | null>(null);
 	const refreshWorkspaces = useCallback(async () => {
+		const fetchSeq = ++workspaceFetchSeqRef.current;
+		const seqAtStart = workspaceSyncSeqRef.current;
 		try {
 			const [wsRes, agentsRes] = await Promise.all([
 				api.workspaces().catch(() => null),
 				api.agents({ kind: "agent" }).catch(() => null),
 			]);
+			if (workspaceFetchSeqRef.current !== fetchSeq) return;
 			if (wsRes?.items) setWorkspaces(wsRes.items);
-			if (agentsRes?.items) {
+			if (agentsRes?.items && workspaceSyncSeqRef.current === seqAtStart) {
 				setAgentWorkspaceOverrides(() => {
 					const next = new Map<string, string | null>();
 					for (const item of agentsRes.items) {
@@ -856,9 +865,35 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			// Older server without `/api/v1/workspaces`: stay empty quietly.
 		}
 	}, [api]);
+	// Refresh Workspaces on mount and whenever returning to the coding Agents domain.
+	const prevDomainForWorkspacesRef = useRef<ShellDomain | null>(null);
 	useEffect(() => {
-		void refreshWorkspaces();
-	}, [refreshWorkspaces]);
+		const prev = prevDomainForWorkspacesRef.current;
+		prevDomainForWorkspacesRef.current = domain;
+		if (prev === null || (domain === "agents" && prev !== "agents")) {
+			void refreshWorkspaces();
+		}
+	}, [domain, refreshWorkspaces]);
+	// Reconcile live `workspace.sync` -> `agent.status` `workspaceId` transitions so stale mount-time
+	// overrides never shadow live moves (and refresh Workspaces so counts/new rooms stay current).
+	useEffect(() => {
+		const currentLive = collectLiveWorkspaceIds(snapshot.nodes);
+		const result = reconcileWorkspaceOverrides(
+			prevLiveWorkspaceIdsRef.current,
+			currentLive,
+			agentWorkspaceOverridesRef.current,
+		);
+		prevLiveWorkspaceIdsRef.current = currentLive;
+		if (result.changedKeys.length > 0) {
+			workspaceSyncSeqRef.current += 1;
+		}
+		if (result.overrideRemoved) {
+			setAgentWorkspaceOverrides(result.nextOverrides);
+		}
+		if (result.externalChangedKeys.length > 0 || result.firstSeenConflicts.length > 0) {
+			void refreshWorkspaces();
+		}
+	}, [snapshot.nodes, refreshWorkspaces]);
 	// RFC-008 repo-less Conversations domain state.
 	const conversations = useMemo(() => listConversations(snapshot.nodes), [snapshot.nodes]);
 	const [selectedConversationKey, setSelectedConversationKey] = useState<string | undefined>();
@@ -1433,6 +1468,21 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		void (async () => {
 			try {
 				const resumed = await client.resumeAgent(ready.info.id, resumeSessionId);
+				if (isConversationAgent(resumed)) {
+					setDomain("conversations");
+					setLayout({ domain: "conversations", railOpen: true });
+					setConversationDraft(false);
+					setSelectedConversationKey(conversationKey(ready.info.id, resumed.agentId));
+					setSearchParams(
+						(prev) => {
+							const next = new URLSearchParams(prev);
+							next.delete("resume");
+							return next;
+						},
+						{ replace: true },
+					);
+					return;
+				}
 				const targetWs = hub.get(ready.info.id);
 				const targetPlace = placeFor(ready.info.id, resumed);
 				targetWs.knowAgent(resumed.agentId);
@@ -1465,7 +1515,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				);
 			}
 		})();
-	}, [resumeSessionId, ready, client, hub, placeFor, navigate, setSearchParams, reportActionError]);
+	}, [resumeSessionId, ready, client, hub, placeFor, navigate, setLayout, setSearchParams, reportActionError]);
 
 	// The rail's inbox: every agent on every node, by what the user has to do; held still while the pointer is on it.
 	const [hovering, setHovering] = useState(false);
@@ -2256,12 +2306,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		async (targetNodeId: string, agentId: string, workspaceId: string | null) => {
 			try {
 				await api.assignAgentWorkspace(targetNodeId, agentId, workspaceId);
-				client?.setAgentWorkspaceLocal(targetNodeId, agentId, workspaceId);
+				workspaceSyncSeqRef.current += 1;
 				setAgentWorkspaceOverrides((current) => {
 					const next = new Map(current);
 					next.set(`${targetNodeId}\n${agentId}`, workspaceId);
 					return next;
 				});
+				client?.setAgentWorkspaceLocal(targetNodeId, agentId, workspaceId);
 				void refreshWorkspaces();
 			} catch (error) {
 				reportActionError(error);
@@ -3630,6 +3681,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					workspace={deletingWorkspace}
 					onDelete={async (removedId) => {
 						await api.deleteWorkspace(removedId);
+						workspaceSyncSeqRef.current += 1;
 						setDeletingWorkspace(null);
 						setAgentWorkspaceOverrides((current) => {
 							const next = new Map(current);
@@ -3670,22 +3722,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						{...(activeConversation
 							? { thread: activeConversation.node.agentThreads?.get(activeConversation.agent.agentId) }
 							: {})}
-						providers={
-							modelCatalogs.get(
-								activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id ?? "",
-							) ?? EMPTY_MODEL_PROVIDERS
-						}
-						{...(client?.clientRole(
-							activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id ?? "",
-						)
-							? {
-									clientRole: client.clientRole(
-										activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id ?? "",
-									),
-								}
-							: {})}
-						onConnectProvider={(providerId) => {
-							const targetNode = activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;
+						providersByNode={modelCatalogs}
+						clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
+						onConnectProvider={(providerId, targetNodeId) => {
+							const targetNode = targetNodeId ?? activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;
 							if (targetNode) setManagingModels({ node: targetNode, ...(providerId ? { providerId } : {}) });
 						}}
 						onSpawnConversation={handleSpawnConversation}

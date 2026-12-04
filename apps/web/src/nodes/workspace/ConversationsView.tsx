@@ -427,9 +427,15 @@ export interface ConversationCanvasProps {
 	/** Currently active Conversation (undefined when composing a fresh Draft Conversation). */
 	active?: ConversationEntry;
 	thread?: AgentThreadState;
+	/** Fallback single-node provider catalog (used when `providersByNode` is not provided). */
 	providers?: readonly HarnessModelProvider[];
+	/** Per-node provider catalogs so multi-node drafts & switches always target the selected node. */
+	providersByNode?: ReadonlyMap<string, readonly HarnessModelProvider[]>;
+	/** Fallback single-node client role (used when `clientRoleOf` is not provided). */
 	clientRole?: ClientRole;
-	onConnectProvider?: (providerId?: string) => void;
+	/** Per-node client role resolver for multi-node Conversations. */
+	clientRoleOf?: (nodeId: string) => ClientRole | undefined;
+	onConnectProvider?: (providerId?: string, nodeId?: string) => void;
 	/** Called when the user sends the first prompt from a Draft Conversation. */
 	onSpawnConversation: (
 		nodeId: string,
@@ -460,7 +466,9 @@ export function ConversationCanvas({
 	active,
 	thread,
 	providers = [],
+	providersByNode,
 	clientRole,
+	clientRoleOf,
 	onConnectProvider,
 	onSpawnConversation,
 	onUpdateTools,
@@ -509,6 +517,23 @@ export function ConversationCanvas({
 	const activeNodeId = active?.node.info.id;
 	const activeAgentId = active?.agent.agentId;
 	const activeConnected = active ? active.node.link.kind === "ready" : capableNodes.length > 0;
+	const effectiveNodeId = active
+		? active.node.info.id
+		: capableNodes.some((n) => n.info.id === draftNodeId)
+			? draftNodeId
+			: (capableNodes[0]?.info.id ?? "");
+	const resolvedProviders = useMemo(
+		() => (effectiveNodeId && providersByNode ? (providersByNode.get(effectiveNodeId) ?? []) : providers),
+		[effectiveNodeId, providersByNode, providers],
+	);
+	const resolvedClientRole = effectiveNodeId && clientRoleOf ? clientRoleOf(effectiveNodeId) : clientRole;
+	const handleConnectProvider = useMemo(
+		() =>
+			onConnectProvider
+				? (providerId?: string) => onConnectProvider(providerId, effectiveNodeId || undefined)
+				: undefined,
+		[onConnectProvider, effectiveNodeId],
+	);
 
 	const onAttachRef = useRef(onAttach);
 	onAttachRef.current = onAttach;
@@ -547,8 +572,8 @@ export function ConversationCanvas({
 			: undefined
 		: draftThinking;
 	const currentModelMeta = useMemo(
-		() => (currentProvider && currentModelId ? findModelMetadata(providers, currentProvider, currentModelId) : undefined),
-		[providers, currentProvider, currentModelId],
+		() => (currentProvider && currentModelId ? findModelMetadata(resolvedProviders, currentProvider, currentModelId) : undefined),
+		[resolvedProviders, currentProvider, currentModelId],
 	);
 
 	// Read back authoritative `AgentInfo.conversationTools` when attached to an active Conversation.
@@ -608,7 +633,7 @@ export function ConversationCanvas({
 		if (!trimmed || sending) return;
 		setError(undefined);
 		if (!active) {
-			const targetNode = draftNodeId || capableNodes[0]?.info.id;
+			const targetNode = effectiveNodeId;
 			if (!targetNode) return;
 			setSending(true);
 			try {
@@ -687,6 +712,7 @@ export function ConversationCanvas({
 			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
 			data-conversation-canvas=""
 			data-conversation-id={active?.agent.agentId ?? "draft"}
+			{...(effectiveNodeId ? { "data-conversation-node-id": effectiveNodeId } : {})}
 		>
 			<header className="flex h-10 shrink-0 items-center justify-between gap-2 px-5">
 				<div className="flex min-w-0 items-center gap-2">
@@ -706,7 +732,7 @@ export function ConversationCanvas({
 						<label className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
 							<span>Node</span>
 							<select
-								value={draftNodeId}
+								value={effectiveNodeId}
 								onChange={(event) => setDraftNodeId(event.target.value)}
 								aria-label="Conversation node"
 								data-conversation-node-select=""
@@ -944,13 +970,13 @@ export function ConversationCanvas({
 					<div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ws-line,var(--color-line))] pt-2">
 						<div className="flex flex-wrap items-center gap-1">
 							<ModelPickerPopover
-								providers={providers}
+								providers={resolvedProviders}
 								provider={currentProvider}
 								modelId={currentModelId}
 								disabled={active ? !activeConnected : capableNodes.length === 0}
 								onSelect={handleSelectModel}
-								canManageProviders={clientRole === "admin"}
-								onConnectProvider={onConnectProvider}
+								canManageProviders={resolvedClientRole === "admin"}
+								onConnectProvider={handleConnectProvider}
 								preferences={modelPrefs}
 								onPreferencesChange={setModelPrefs}
 							/>

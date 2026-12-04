@@ -1,22 +1,31 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useMemo, useState } from "react";
+import { Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../src/lib/api";
 import type { RelayRoom, WorkspaceSummary } from "../src/lib/types";
 import { isManagedRoom, isProjectRoomVisible } from "../src/components/messenger/helpers";
 import type { AgentThreadState, NodeView } from "../src/nodes/client";
 import { isConversationAgent, NodesClient, nodeSupportsConversation } from "../src/nodes/client";
-import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type StopTaskTarget } from "../src/nodes/contract";
+import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type ClientMessage, type ClientRole, type NodeMessage, type StopTaskTarget } from "../src/nodes/contract";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { AgentRail, railAgents, useInbox } from "../src/nodes/workspace/AgentRail";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ConversationCanvas, ConversationsSidebar, conversationKey, listConversations } from "../src/nodes/workspace/ConversationsView";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../src/nodes/workspace/WorkspaceDialogs";
-import { basenameOfProjectKey, disambiguateProjectGroups, normalizeRepoProjectKey } from "../src/nodes/workspace/agent-grouping";
+import {
+	basenameOfProjectKey,
+	collectLiveWorkspaceIds,
+	disambiguateProjectGroups,
+	normalizeRepoProjectKey,
+	reconcileWorkspaceOverrides,
+} from "../src/nodes/workspace/agent-grouping";
+import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import { placeOfTerminal, placeWords, type RailNode } from "../src/nodes/workspace/places";
+import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { gitCheckout, rail } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
-import { renderApp } from "./support/render";
+import { renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 const FORBIDDEN_SLOP_RE = /[\u{1F300}-\u{1FAFF}\u26A1\u26A0\u2295\u229E\u25D4\u2B24\u25CF\u2713]/u;
@@ -809,5 +818,382 @@ describe("RFC-008 NodesClient wire helpers (conversation.spawn, conversation.upd
 			expect.arrayContaining(["conversation.spawn", "conversation.updateTools", "agent.stopTask"]),
 		);
 		client.dispose();
+	});
+});
+
+describe("RFC-008 live workspace sync, multi-node draft providers, and Conversation ?resume routing", () => {
+	beforeEach(() => {
+		localStorage.clear();
+		Element.prototype.scrollIntoView = () => {};
+	});
+	afterEach(() => {
+		localStorage.clear();
+		vi.unstubAllGlobals();
+	});
+
+	it("reconciles live agent.status workspaceId transitions without stale override shadowing and refreshes Workspaces", async () => {
+		// Pure helper verification: external live transition clears stale mount-time override.
+		const prevLive = new Map<string, string | null>([["mac\nag-1", "ws-1"]]);
+		const nextLive = new Map<string, string | null>([["mac\nag-1", "ws-2"]]);
+		const staleOverrides = new Map<string, string | null>([["mac\nag-1", "ws-1"]]);
+		const rec = reconcileWorkspaceOverrides(prevLive, nextLive, staleOverrides);
+		expect(rec.changedKeys).toEqual(["mac\nag-1"]);
+		expect(rec.externalChangedKeys).toEqual(["mac\nag-1"]);
+		expect(rec.overrideRemoved).toBe(true);
+		expect(rec.nextOverrides.has("mac\nag-1")).toBe(false);
+
+		// End-to-end WorkspacePage wiring: mount-time GET /api/v1/agents populates override ("ws-1");
+		// a later live `agent.status` moving ag-1 -> "ws-2" immediately moves ag-1 even if GET /api/v1/agents fails,
+		// refreshes GET /api/v1/workspaces, and refreshes again when switching back to `domain === "agents"`.
+		vi.stubGlobal("crypto", nodeCrypto);
+		const fake = await FakeNode.create("n1");
+		const repo = gitCheckout("c", "/home/me/api", {
+			source: "configured",
+			repository: "https://github.com/acme/api",
+		});
+		const initialAgent = makeAgent("ag-1", {
+			name: "API Worker",
+			cwd: "/home/me/api",
+			checkoutId: repo.id,
+			worktreePath: "/home/me/api",
+			projectKey: "repo:https://github.com/acme/api",
+			projectName: "api",
+			projectRoot: "/home/me/api",
+			workspaceId: "ws-1",
+		});
+
+		const baseWelcome = fake.welcome.bind(fake);
+		fake.welcome = () => ({
+			...baseWelcome(),
+			home: "/home/me",
+			capabilities: [...baseWelcome().capabilities, "agent", "checkouts", "conversation"],
+		});
+		const baseOnMessage = fake.onMessage;
+		fake.onMessage = (msg: ClientMessage, node: FakeNode) => {
+			if ("id" in msg) {
+				if (msg.type === "term.list") return void node.send({ type: "reply", id: msg.id, result: { terminals: [] } } as NodeMessage);
+				if (msg.type === "checkouts.list")
+					return void node.send({ type: "reply", id: msg.id, result: { checkouts: [repo], truncated: false } } as NodeMessage);
+				if (msg.type === "agent.list")
+					return void node.send({ type: "reply", id: msg.id, result: { agents: [initialAgent] } } as NodeMessage);
+				if (msg.type === "agent.attach")
+					return void node.send({
+						type: "reply",
+						id: msg.id,
+						result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "idle" },
+					} as NodeMessage);
+				if (msg.type === "agent.detach") return void node.send({ type: "reply", id: msg.id, result: {} } as NodeMessage);
+			}
+			baseOnMessage(msg, node);
+		};
+
+		const store = new MemoryKeyStore();
+		const id = await clientIdentity(store);
+		fake.allowed.add(id.fingerprint);
+		await store.pin({ node: fake.id, fingerprint: fake.identity.fingerprint, publicKey: "k", name: "mac", pinnedAt: 1 });
+
+		let client: NodesClient | undefined;
+		const factory = (options: ConstructorParameters<typeof NodesClient>[0]) => {
+			client = new NodesClient({ ...options, store, socket: { create: socketTo(fake) } });
+			return client;
+		};
+
+		let workspaceFetchCount = 0;
+		let agentsFetchCount = 0;
+		const wsList: WorkspaceSummary[] = [
+			{
+				id: "ws-1",
+				slug: "alpha",
+				name: "Alpha",
+				roomName: "ws-alpha",
+				memberCount: 1,
+				unreadCount: 0,
+				createdAt: "2026-01-01T00:00:00Z",
+				updatedAt: "2026-01-01T00:00:00Z",
+			},
+			{
+				id: "ws-2",
+				slug: "beta",
+				name: "Beta",
+				roomName: "ws-beta",
+				memberCount: 0,
+				unreadCount: 0,
+				createdAt: "2026-01-01T00:00:00Z",
+				updatedAt: "2026-01-01T00:00:00Z",
+			},
+		];
+
+		const fakeFetch = (async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/api/health")) {
+				return new Response(JSON.stringify({ ok: true, version: "0.9.0", revision: "rfc8", basePath: "/", features: ["nodes", "relay"] }), {
+					status: 200,
+				});
+			}
+			if (url.includes("/api/v1/workspaces")) {
+				workspaceFetchCount += 1;
+				return new Response(JSON.stringify({ items: wsList }), { status: 200 });
+			}
+			if (url.includes("/api/v1/agents")) {
+				agentsFetchCount += 1;
+				if (agentsFetchCount === 1) {
+					// Initial mount populates agentWorkspaceOverrides with "ws-1".
+					return new Response(
+						JSON.stringify({
+							items: [{ nodeId: "n1", agentId: "ag-1", kind: "agent", workspaceId: "ws-1", archived: false, updatedAt: "2026-01-01T00:00:00Z" }],
+						}),
+						{ status: 200 },
+					);
+				}
+				// Subsequent refresh fails so we prove live agent.status cleared the stale override on its own.
+				return new Response("error", { status: 500 });
+			}
+			if (url.includes("/api/v1/workspace/projects")) return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+			if (url.includes("/api/v1/workspace/project-keys")) return new Response(JSON.stringify({ keys: [] }), { status: 200 });
+			if (url.includes("/api/v1/relay/sessions")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		const view = renderWithApi(
+			<NodesClientFactory.Provider value={factory}>
+				<Routes>
+					<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
+				</Routes>
+			</NodesClientFactory.Provider>,
+			fakeFetch,
+			"/workspace/n1/agent:ag-1",
+		);
+
+		try {
+			await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-1']")).not.toBeNull());
+			await waitFor(() => expect(workspaceFetchCount).toBeGreaterThanOrEqual(1));
+			await waitFor(() => expect(agentsFetchCount).toBeGreaterThanOrEqual(1));
+
+			// Switch Group by -> Workspace and confirm ag-1 is initially in ws-1.
+			selectGroupBy(document.body, "workspace");
+			await waitFor(() =>
+				expect(document.querySelector("[data-workspace-group='ws-1'] [data-agent-row='agent:ag-1']")).not.toBeNull(),
+			);
+
+			const fetchesBeforeLiveMove = workspaceFetchCount;
+			// External tab moves ag-1 -> ws-2 via workspace.sync -> live agent.status broadcast.
+			await act(async () => {
+				await fake.send({
+					type: "agent.status",
+					agent: { ...initialAgent, workspaceId: "ws-2" },
+				} as NodeMessage);
+			});
+
+			// Stale mount-time override MUST NOT shadow the live move to ws-2.
+			await waitFor(() =>
+				expect(document.querySelector("[data-workspace-group='ws-2'] [data-agent-row='agent:ag-1']")).not.toBeNull(),
+			);
+			expect(document.querySelector("[data-workspace-group='ws-1'] [data-agent-row='agent:ag-1']")).toBeNull();
+			await waitFor(() => expect(workspaceFetchCount).toBeGreaterThan(fetchesBeforeLiveMove));
+
+			// Switching away to Conversations and back to Agents triggers a fresh Workspaces refresh.
+			const fetchesBeforeSwitch = workspaceFetchCount;
+			fireEvent.click(document.querySelector("[data-rail-domain='conversations']")!);
+			await waitFor(() => expect(document.querySelector("[data-workspace-subview='conversations']")).not.toBeNull());
+			fireEvent.click(document.querySelector("[data-rail-domain='agents']")!);
+			await waitFor(() => expect(workspaceFetchCount).toBeGreaterThan(fetchesBeforeSwitch));
+		} finally {
+			view.unmount();
+			client?.dispose();
+			await act(() => settle(10));
+		}
+
+		// Sanity check collectLiveWorkspaceIds excludes conversations.
+		const collected = collectLiveWorkspaceIds([
+			makeNode("n1", [makeAgent("ag-1", { workspaceId: "ws-2" }), makeAgent("conv-1", { kind: "conversation" })]),
+		]);
+		expect(collected).toEqual(new Map([["n1\nag-1", "ws-2"]]));
+	});
+
+	it("targets the selected capable node's providers, clientRole, and ModelsPanel in multi-node Draft Conversations", async () => {
+		const legacyNode = makeNode("node-legacy", [], { capabilities: ["terminal", "agent"], name: "Legacy Mac" });
+		const nodeA = makeNode("node-a", [], { capabilities: ["terminal", "agent", "conversation"], name: "Studio A" });
+		const nodeB = makeNode("node-b", [], { capabilities: ["terminal", "agent", "conversation"], name: "Studio B" });
+
+		const providersByNode = new Map<string, readonly HarnessModelProvider[]>([
+			[
+				"node-legacy",
+				[
+					{
+						providerId: "legacy-prov",
+						name: "Legacy Provider",
+						configured: true,
+						models: [{ id: "legacy-1", name: "Legacy Model", reasoning: false }],
+					},
+				],
+			],
+			[
+				"node-a",
+				[
+					{
+						providerId: "prov-a",
+						name: "Provider A",
+						configured: true,
+						models: [{ id: "model-a1", name: "Alpha Model", reasoning: true }],
+					},
+				],
+			],
+			[
+				"node-b",
+				[
+					{
+						providerId: "prov-b",
+						name: "Provider B",
+						configured: true,
+						models: [{ id: "model-b1", name: "Beta Model", reasoning: true }],
+					},
+				],
+			],
+		]);
+		const roles: Record<string, ClientRole> = {
+			"node-legacy": "admin",
+			"node-a": "member",
+			"node-b": "admin",
+		};
+		const onConnectProvider = vi.fn();
+
+		render(
+			<ConversationCanvas
+				nodes={[legacyNode, nodeA, nodeB]}
+				providersByNode={providersByNode}
+				clientRoleOf={(nodeId) => roles[nodeId]}
+				onConnectProvider={onConnectProvider}
+				onSpawnConversation={vi.fn(async () => {})}
+				onUpdateTools={vi.fn(async () => {})}
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={vi.fn(async () => {})}
+				onRespond={vi.fn(async () => {})}
+				onStop={vi.fn(async () => {})}
+			/>,
+		);
+
+		// Skips legacyNode at index 0 -> defaults draft to first capable node (`node-a`).
+		expect(document.querySelector("[data-conversation-canvas]")?.getAttribute("data-conversation-node-id")).toBe("node-a");
+
+		// Open ModelPicker -> displays Provider A (NOT Legacy Provider), hides Connect provider (`member`).
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-model-picker-list]")?.textContent).toContain("Alpha Model"));
+		expect(document.querySelector("[data-model-picker-list]")?.textContent).not.toContain("Legacy Model");
+		expect(document.querySelector("[data-model-connect-provider]")).toBeNull();
+		// Close popover.
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+
+		// Switch draft node dropdown to `node-b` (`admin` + Provider B).
+		const select = document.querySelector<HTMLSelectElement>("[data-conversation-node-select]")!;
+		fireEvent.change(select, { target: { value: "node-b" } });
+		expect(document.querySelector("[data-conversation-canvas]")?.getAttribute("data-conversation-node-id")).toBe("node-b");
+
+		// Open ModelPicker -> shows Beta Model + Connect provider button targeting `node-b`.
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-model-picker-list]")?.textContent).toContain("Beta Model"));
+		expect(document.querySelector("[data-model-picker-list]")?.textContent).not.toContain("Alpha Model");
+		const connectBtn = document.querySelector<HTMLButtonElement>("[data-model-connect-provider]")!;
+		expect(connectBtn).not.toBeNull();
+		fireEvent.click(connectBtn);
+		expect(onConnectProvider).toHaveBeenCalledWith(undefined, "node-b");
+	});
+
+	it("routes ?resume=<sessionId> for a Conversation into the Conversations domain without opening a coding Agent tab", async () => {
+		vi.stubGlobal("crypto", nodeCrypto);
+		const fake = await FakeNode.create("n1");
+		const resumedConversation = makeAgent("conv-resumed", {
+			kind: "conversation",
+			sessionId: "sess-conv-resume",
+			rootSessionId: "sess-conv-resume",
+			name: "Resumed Chat",
+			cwd: "/home/me/.pika/conversations/sess-conv-resume",
+			conversationTools: { browser: false, mcp: true, memory: true, web: true },
+		});
+
+		const baseWelcome = fake.welcome.bind(fake);
+		fake.welcome = () => ({
+			...baseWelcome(),
+			home: "/home/me",
+			capabilities: [...baseWelcome().capabilities, "agent", "checkouts", "conversation"],
+		});
+		const baseOnMessage = fake.onMessage;
+		fake.onMessage = (msg: ClientMessage, node: FakeNode) => {
+			if ("id" in msg) {
+				if (msg.type === "term.list") return void node.send({ type: "reply", id: msg.id, result: { terminals: [] } } as NodeMessage);
+				if (msg.type === "checkouts.list")
+					return void node.send({ type: "reply", id: msg.id, result: { checkouts: [], truncated: false } } as NodeMessage);
+				if (msg.type === "agent.list")
+					return void node.send({ type: "reply", id: msg.id, result: { agents: [] } } as NodeMessage);
+				if (msg.type === "agent.resume" && msg.sessionId === "sess-conv-resume") {
+					return void node.send({ type: "reply", id: msg.id, result: { agent: resumedConversation } } as NodeMessage);
+				}
+				if (msg.type === "agent.attach") {
+					return void node.send({
+						type: "reply",
+						id: msg.id,
+						result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "idle" },
+					} as NodeMessage);
+				}
+				if (msg.type === "agent.detach") return void node.send({ type: "reply", id: msg.id, result: {} } as NodeMessage);
+			}
+			baseOnMessage(msg, node);
+		};
+
+		const store = new MemoryKeyStore();
+		const id = await clientIdentity(store);
+		fake.allowed.add(id.fingerprint);
+		await store.pin({ node: fake.id, fingerprint: fake.identity.fingerprint, publicKey: "k", name: "mac", pinnedAt: 1 });
+
+		let client: NodesClient | undefined;
+		const factory = (options: ConstructorParameters<typeof NodesClient>[0]) => {
+			client = new NodesClient({ ...options, store, socket: { create: socketTo(fake) } });
+			return client;
+		};
+
+		const fakeFetch = (async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/api/health")) {
+				return new Response(JSON.stringify({ ok: true, version: "0.9.0", revision: "rfc8", basePath: "/", features: ["nodes", "relay"] }), {
+					status: 200,
+				});
+			}
+			if (url.includes("/api/v1/workspaces")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			if (url.includes("/api/v1/agents")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			if (url.includes("/api/v1/workspace/projects")) return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+			if (url.includes("/api/v1/workspace/project-keys")) return new Response(JSON.stringify({ keys: [] }), { status: 200 });
+			if (url.includes("/api/v1/relay/sessions")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		function LocationProbe() {
+			const loc = useLocation();
+			return <span data-location-probe="">{`${loc.pathname}${loc.search}`}</span>;
+		}
+
+		const view = renderWithApi(
+			<NodesClientFactory.Provider value={factory}>
+				<LocationProbe />
+				<Routes>
+					<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
+				</Routes>
+			</NodesClientFactory.Provider>,
+			fakeFetch,
+			"/workspace/n1?resume=sess-conv-resume",
+		);
+
+		try {
+			await waitFor(() =>
+				expect(document.querySelector("[data-workspace-subview='conversations'] [data-conversation-id='conv-resumed']")).not.toBeNull(),
+			);
+			expect(document.querySelector("[data-conversation-title]")?.textContent).toBe("Resumed Chat");
+			// `?resume=` query param cleared and no coding AgentThreadView rendered.
+			expect(document.querySelector("[data-location-probe]")?.textContent).not.toContain("resume=");
+			expect(document.querySelector("[data-agent-thread='conv-resumed']")).toBeNull();
+		} finally {
+			view.unmount();
+			client?.dispose();
+			await act(() => settle(10));
+		}
 	});
 });
