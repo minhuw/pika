@@ -3,10 +3,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { AGENT_RUNTIME_MODULES } from "../packages/agent-modules/manifest.ts";
 import {
+	AGENT_CONVERSATION_MODULES,
+	AGENT_RUNTIME_MODULES,
+	resolveConversationManifest,
+} from "../packages/agent-modules/manifest.ts";
+import {
+	type ChildSessionHook,
 	checkStandingApprovalCommands,
+	type GlobalSlotStore,
 	getChildSessionHooks,
+	getCouncilHostStop,
+	getHerderHostStop,
 	getHostConfig,
 	getOrCreateExternalAgentsRegistry,
 	getOrCreateProcessSingleton,
@@ -14,19 +22,29 @@ import {
 	getOrCreateStandingApprovalRegistry,
 	getOrCreateSwarmBoardsRegistry,
 	getStructuredUiRequest,
+	getSubagentsHostStop,
 	hasActiveStandingGrants,
 	hasAnySessionMode,
 	hasSessionMode,
+	notifyActiveDescendantsChanged,
 	RUNTIME_REGISTRY_KEYS,
+	readActiveDescendants,
+	readActiveDescendantsBySource,
 	readSessionModes,
+	registerActiveDescendantsContributor,
+	registerCouncilHostStop,
+	registerHerderHostStop,
+	registerSubagentsHostStop,
 	resolveHostAgentDir,
 	resolveHostNodeHome,
+	setCouncilHostStop,
+	setHerderHostStop,
 	setHostConfig,
 	setSessionMode,
 	setStructuredUiBridge,
+	setSubagentsHostStop,
+	subscribeActiveDescendants,
 	syncNamedChildSessionHook,
-	type ChildSessionHook,
-	type GlobalSlotStore,
 } from "../packages/agent-modules/runtime-registry.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -287,9 +305,13 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 		).toEqual([]);
 	});
 
-	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES", () => {
+	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES or AGENT_CONVERSATION_MODULES", () => {
 		expect(AGENT_RUNTIME_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
+		expect(AGENT_CONVERSATION_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
+		expect(AGENT_CONVERSATION_MODULES.at(-1)).toBe("./pika/index.ts");
+		expect(resolveConversationManifest().runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(resolveConversationManifest({ browser: true }).runtimeModules.at(-1)).toBe("./pika/index.ts");
 	});
 
 	it("hard-fails on any process.env write or process.chdir() call in production sources", () => {
@@ -331,10 +353,23 @@ describe("runtime-registry contract", () => {
 		expect(resolveHostAgentDir(store)).toBeUndefined();
 
 		setHostConfig(
-			{ nodeHome: "  /tmp/pika-node  ", agentDir: "/tmp/pika-node/agent", optionalModules: ["council"] },
+			{
+				nodeHome: "  /tmp/pika-node  ",
+				agentDir: "/tmp/pika-node/agent",
+				optionalModules: ["council"],
+				sessionKind: "conversation",
+				conversationTools: { browser: true, mcp: false, memory: true, web: false },
+			},
 			store,
 		);
 		expect(getHostConfig(store)?.optionalModules).toEqual(["council"]);
+		expect(getHostConfig(store)?.sessionKind).toBe("conversation");
+		expect(getHostConfig(store)?.conversationTools).toEqual({
+			browser: true,
+			mcp: false,
+			memory: true,
+			web: false,
+		});
 		expect(resolveHostNodeHome(store)).toBe("/tmp/pika-node");
 		expect(resolveHostAgentDir(store)).toBe("/tmp/pika-node/agent");
 
@@ -405,10 +440,10 @@ describe("runtime-registry contract", () => {
 		const store: GlobalSlotStore = {};
 		const hookA: ChildSessionHook = { name: "fff", extensionFactory: () => {} };
 		const hookB: ChildSessionHook = { name: "fff", extensionFactory: () => {} };
-		const hookC: ChildSessionHook = { name: "workspace", extensionFactory: () => {} };
+		const hookC: ChildSessionHook = { name: "scratch", extensionFactory: () => {} };
 
 		syncNamedChildSessionHook("fff", hookA, true, store);
-		syncNamedChildSessionHook("workspace", hookC, true, store);
+		syncNamedChildSessionHook("scratch", hookC, true, store);
 		expect(getChildSessionHooks(store)).toEqual([hookA, hookC]);
 
 		// Replacing stale hook with same name leaves unrelated hooks intact
@@ -471,5 +506,86 @@ describe("runtime-registry contract", () => {
 		const b = getOrCreateProcessSingleton(key, () => ({ id: ++calls }), store);
 		expect(a).toBe(b);
 		expect(calls).toBe(1);
+	});
+
+	it("registers trusted host stop hooks with non-clobbering disposers", async () => {
+		const store: GlobalSlotStore = {};
+		expect(getSubagentsHostStop(store)).toBeUndefined();
+		expect(getHerderHostStop(store)).toBeUndefined();
+		expect(getCouncilHostStop(store)).toBeUndefined();
+
+		const subA = (id: string) => [id, `${id}-child`];
+		const subB = (id: string) => [id];
+		const disposeSubA = registerSubagentsHostStop(subA, store);
+		expect(getSubagentsHostStop(store)?.("s1")).toEqual(["s1", "s1-child"]);
+		setSubagentsHostStop(subB, store);
+		disposeSubA(); // stale disposer must not clear newer registration
+		expect(getSubagentsHostStop(store)).toBe(subB);
+		setSubagentsHostStop(undefined, store);
+		expect(getSubagentsHostStop(store)).toBeUndefined();
+
+		const disposeHerder = registerHerderHostStop(async (target) => target.runId === "run-1", store);
+		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-1" })).toBe(true);
+		expect(await getHerderHostStop(store)?.({ kind: "herder_launch", runId: "run-2" })).toBe(false);
+		disposeHerder();
+		expect(getHerderHostStop(store)).toBeUndefined();
+		setHerderHostStop(() => true, store);
+		setHerderHostStop(undefined, store);
+		expect(getHerderHostStop(store)).toBeUndefined();
+
+		const disposeCouncil = registerCouncilHostStop((id) => id === "c1", store);
+		expect(getCouncilHostStop(store)?.("c1")).toBe(true);
+		disposeCouncil();
+		expect(getCouncilHostStop(store)).toBeUndefined();
+		setCouncilHostStop(() => false, store);
+		setCouncilHostStop(undefined, store);
+		expect(getCouncilHostStop(store)).toBeUndefined();
+	});
+
+	it("aggregates activeDescendants across sources, clamps invalid/throwing contributors, and notifies listeners", () => {
+		const store: GlobalSlotStore = {};
+		expect(readActiveDescendants(store)).toBe(0);
+		expect(readActiveDescendantsBySource(store)).toEqual({});
+
+		const totals: number[] = [];
+		const unsub = subscribeActiveDescendants((total) => {
+			totals.push(total);
+		}, store);
+		subscribeActiveDescendants(() => {
+			throw new Error("sync boom");
+		}, store);
+		subscribeActiveDescendants(() => Promise.reject(new Error("async boom")), store);
+
+		let subCount = 2;
+		const disposeSub = registerActiveDescendantsContributor("subagents", () => subCount, store);
+		const disposeHerder = registerActiveDescendantsContributor("herder", () => 1.9, store);
+		const disposeBad = registerActiveDescendantsContributor(
+			"broken",
+			() => {
+				throw new Error("broken contributor");
+			},
+			store,
+		);
+		const disposeNeg = registerActiveDescendantsContributor("negative", () => -5, store);
+
+		expect(readActiveDescendantsBySource(store)).toEqual({
+			subagents: 2,
+			herder: 1,
+			broken: 0,
+			negative: 0,
+		});
+		expect(readActiveDescendants(store)).toBe(3);
+
+		subCount = 0;
+		expect(notifyActiveDescendantsChanged(store)).toBe(1);
+		expect(totals).toEqual([2, 3, 3, 3, 1]);
+
+		disposeSub();
+		disposeHerder();
+		disposeBad();
+		disposeNeg();
+		unsub();
+		expect(readActiveDescendants(store)).toBe(0);
+		expect(readActiveDescendantsBySource(store)).toEqual({});
 	});
 });

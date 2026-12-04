@@ -2,8 +2,12 @@
  * Canonical standalone Pika agent-module manifest.
  *
  * - `AGENT_RUNTIME_MODULES` lists the 17 always-on runtime modules loaded by
- *   Pi/agent-host in order, with `./pika/index.ts` strictly last so payload
- *   capture runs last.
+ *   Pi/agent-host for coding Agents in order, with `./pika/index.ts` strictly
+ *   last so payload capture runs last.
+ * - `AGENT_CONVERSATION_MODULES` lists the 6 base runtime modules loaded for
+ *   repo-less Conversations (`kind: "conversation"`), with `./pika/index.ts`
+ *   strictly last. `resolveConversationManifest()` inserts `./agent-browser/index.ts`
+ *   strictly before `./pika/index.ts` iff `tools?.browser === true`.
  * - `AGENT_OPTIONAL_MODULES` lists opt-in runtime modules (currently `council`)
  *   loaded only when explicitly enabled via `$PIKA_NODE_HOME/config.json`
  *   (`optionalModules`) or `PIKA_OPTIONAL_MODULES`, always inserted before
@@ -26,10 +30,26 @@ export const AGENT_RUNTIME_MODULES = [
 	"./agent-desktop/index.ts",
 	"./agents-md/index.ts",
 	"./fff/index.ts",
-	"./workspace/index.ts",
+	"./scratch/index.ts",
 	"./processes/index.ts",
 	"./pika/index.ts",
 ] as const;
+
+export const AGENT_CONVERSATION_MODULES = [
+	"./magpie-provider/index.ts",
+	"./molt/index.ts",
+	"./language/index.ts",
+	"./spokesman/index.ts",
+	"./session-name/index.ts",
+	"./pika/index.ts",
+] as const;
+
+export interface ConversationManifestTools {
+	browser?: boolean;
+	mcp?: boolean;
+	memory?: boolean;
+	web?: boolean;
+}
 
 export interface OptionalAgentModule {
 	readonly entry: string;
@@ -114,5 +134,27 @@ export function resolveRuntimeManifest(enabledOptional: readonly string[] = []):
 		skills: [...AGENT_SKILLS, ...extraSkills],
 		prompts: [...AGENT_PROMPTS, ...extraPrompts],
 		enabledOptional: resolvedOptional,
+	};
+}
+
+/**
+ * Resolves the effective runtime module, skill, and prompt entries for a
+ * repo-less Conversation (`kind: "conversation"`), inserting `./agent-browser/index.ts`
+ * strictly before `./pika/index.ts` iff `tools?.browser === true`.
+ */
+export function resolveConversationManifest(tools?: ConversationManifestTools): {
+	runtimeModules: string[];
+	skills: string[];
+	prompts: string[];
+} {
+	const coreWithoutPika = AGENT_CONVERSATION_MODULES.slice(0, -1);
+	const pikaEntry = AGENT_CONVERSATION_MODULES.at(-1)!;
+	const includeBrowser = tools?.browser === true;
+	return {
+		runtimeModules: includeBrowser
+			? [...coreWithoutPika, "./agent-browser/index.ts", pikaEntry]
+			: [...coreWithoutPika, pikaEntry],
+		skills: includeBrowser ? ["./agent-browser/skills"] : [],
+		prompts: [],
 	};
 }

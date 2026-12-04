@@ -18,7 +18,7 @@ const BLOCKED = "Blocked by self-driving mode:";
 export const reasons = {
 	deliver: `${BLOCKED} delivery waits for your user; record the run as proposed (selfdrive_task with its Herder run id).`,
 	checkout: (what: string) =>
-		`${BLOCKED} ${what} would change your user's checkout. Make the change through a Herder run or in a worktree under .pi/workspaces/.`,
+		`${BLOCKED} ${what} would change your user's checkout. Make the change through a Herder run or in a worktree under .pi/scratch/.`,
 	remote: (what: string) =>
 		`${BLOCKED} ${what} leaves this machine, and that waits for your user. Leave the work in a verified Herder run and record it as proposed.`,
 	system: (what: string) =>
@@ -140,14 +140,14 @@ function inWorktreeCheckout(path: string, toplevels: string[]): boolean {
 		if (rel === undefined) return false;
 		const [first, second] = rel.split(sep);
 		if (first === ".git") return false;
-		if (first === ".pi" && second === "workspaces") return false;
+		if (first === ".pi" && (second === "scratch" || second === "workspaces")) return false;
 		return !inLinkedWorktree(toplevel, path);
 	});
 }
 
 /**
  * True when the canonical `path` is in a grant's checkout or its protected `.git/` internals: inside its top level
- * (outside `.pi/workspaces/` and linked worktrees) or inside a protected git dir (outside `.git/herder/{worktrees,runs}`
+ * (outside `.pi/scratch/`, legacy `.pi/workspaces/`, and linked worktrees) or inside a protected git dir (outside `.git/herder/{worktrees,runs}`
  * and `.git/worktrees`).
  */
 export function insideCheckout(path: string, toplevels: string[], commonDirs: string[] = []): boolean {

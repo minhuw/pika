@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { getHostConfig } from "../runtime-registry.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { credentialsRegistry } from "./credentials.ts";
 import { inspectRepository, PROJECT_CONFIG, type ProjectConfig, type RepositoryState, validProjectName } from "./repository.ts";
@@ -101,6 +102,10 @@ async function save(ctx: ExtensionContext, cwd: string, checkout: string, config
 
 /** `/pika project`: shows how pika files this repository and, with a UI, asks again. */
 export async function projectCommand(ctx: ExtensionCommandContext, changed: IdentityChanged): Promise<void> {
+	if (getHostConfig()?.sessionKind === "conversation") {
+		ctx.ui.notify("pika: conversation sessions are not associated with a project.", "info");
+		return;
+	}
 	const cwd = ctx.sessionManager.getCwd() || ctx.cwd;
 	const state = await inspectRepository(cwd);
 	const current = describeIdentity(state);
@@ -148,6 +153,7 @@ export function projectExtension(pi: ExtensionAPI, changed: IdentityChanged): vo
 
 	pi.on("session_start", (_event, ctx) => {
 		ended = false;
+		if (getHostConfig()?.sessionKind === "conversation") return;
 		if (ctx.mode !== "tui") return;
 		if (ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE)) return;
 		const cwd = ctx.sessionManager.getCwd() || ctx.cwd;

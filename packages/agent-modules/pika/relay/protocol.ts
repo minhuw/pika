@@ -121,6 +121,7 @@ export interface RoomMember {
 	name?: string;
 	title?: string;
 	project?: string;
+	cwd?: string;
 	model?: string;
 	state: "idle" | "busy" | "offline";
 	online: boolean;
@@ -155,6 +156,23 @@ export interface RelayRoom {
 
 /** Pushed to every online member when a room's representative changes; servers before representatives send none. */
 export interface RoomFrame { type: "room"; room: string; representative?: string; at: string | number }
+
+export interface PeerMember {
+	sessionId: string;
+	device: string;
+	deviceName?: string;
+	name?: string;
+	title?: string;
+	project?: string;
+	cwd: string;
+	state?: SessionState;
+}
+
+/** Pushed when a peer session joins or leaves an active directory/room. */
+export interface PeerFrame { type: "peer"; action: "joined" | "left"; peer: PeerMember; at?: string | number }
+
+/** Snapshot of active peer sessions pushed over Relay IPC/WS. */
+export interface PeersFrame { type: "peers"; items: PeerMember[]; at?: string | number }
 
 export interface RelayRoomDetail {
 	room: RelayRoom;

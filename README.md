@@ -18,7 +18,7 @@ Standalone control plane, trajectory store, relay, local node daemon, headless a
 | [`workers/pika-tail`](workers/pika-tail/) | Dedicated non-recursive Cloudflare Tail Worker aggregating true V8 `cpuTime` and `exceededMemory` / `exceededCpu` / fatal exception anomalies into `POST /__internal/tail-ingest`. |
 | [`packages/protocol`](packages/protocol/) | Zero-dependency TypeScript wire protocol and WebCrypto E2E layer (`@pika/protocol`), implementing `docs/specs/NODE.md` for `apps/web`, `packages/pika-node`, and `e2e`. |
 | [`packages/pika-node`](packages/pika-node/) | Per-machine daemon (`@pika/node`) supervised as a user-level OS service: per-root-session headless `agent-host` SDK workers (`MAX_HOST_WORKERS = 32`), shared `fff` sidecar, multiplexed Relay v2 + `dream` scheduler, `models.*`, CDP `browser.*`, `rtc.*` (`pika-rtc-helper`), `node.upgrade`/`node.diagnostics`, files, git checkouts, and auxiliary PTY terminals (`term.*`). See [`packages/pika-node/README.md`](packages/pika-node/README.md). |
-| [`packages/agent-modules`](packages/agent-modules/) | 23 headless agent runtime modules, skills, and prompt templates (`@pika/agent-modules`) loaded by `manifest.ts` (17 always-on runtime modules with `pika/index.ts` strictly last, 1 opt-in `council` module, and 5 prompt directories). |
+| [`packages/agent-modules`](packages/agent-modules/) | 23 headless agent runtime modules, skills, and prompt templates (`@pika/agent-modules`) loaded by `manifest.ts` (17 always-on runtime modules and 6 base Conversation modules with `pika/index.ts` strictly last, 1 opt-in `council` module, and 5 prompt directories). |
 | [`apps/web`](apps/web/) | Unified React 19 + React Compiler + Vite 8 + Tailwind v4 web application (`@pika/web`) combining the trajectory Dashboard, Statistics (`Model Usage` & `System & Cost`), Relay, Docs, and agent-first end-to-end encrypted Workspace (`AgentRail`, `ShellTab`, `BrowserTab`, `DesktopTab`). |
 | [`apps/desktop`](apps/desktop/) | Hardened Electron desktop shell (`@pika/desktop`) bundling `apps/web`, async `app://pika` protocol + `@electron/fuses`, Loopback + PKCE `pko_` / `localJoinTicket` bootstrap, `⌘Q`-safe independent local `pika-node` OS service supervision, and codesigned `PikaRtcHelper` packaging. |
 | [`e2e`](e2e/) & [`scripts`](scripts/) | Real-stack end-to-end test suite (`scripts/e2e.sh`) and 1-year HTTP latency benchmark (`scripts/perf.sh`). |
@@ -101,7 +101,7 @@ The `pika` server serves repository documentation publicly at `/docs` under its 
 | [Session Name](packages/agent-modules/session-name/README.md) | Automatic background session naming and title refreshes. |
 | [Delegation](packages/agent-modules/delegation/README.md) | Background-agent swarm coordination and stall coach (`/swarm`). |
 | [Selfdrive](packages/agent-modules/selfdrive/README.md) | Unattended proposal-based self-driving mode (`/selfdrive`). |
-| [Workspace](packages/agent-modules/workspace/README.md) | Project-bounded writes and `.pi/workspaces/<name>` isolation (`/workspace`). |
+| [Scratch](packages/agent-modules/scratch/README.md) | Project-bounded writes and `.pi/scratch/<name>` isolation (`/scratch`). |
 | [Processes](packages/agent-modules/processes/README.md) | Background service/job manager with readiness notifications and `/ps`. |
 | [FFF](packages/agent-modules/fff/README.md) | Out-of-process fuzzy file search (`fffind`), content search (`ffgrep`), and `@` mentions. |
 | [AGENTS.md](packages/agent-modules/agents-md/README.md) | Context-file linter (`agents_md_lint`), edit gate, and `/agents-md` audit. |

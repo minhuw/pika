@@ -485,6 +485,24 @@ export class AgentManager {
   private runningBackground = 0;
   /** Number of currently running foreground (blocking) agents. */
   private runningForeground = 0;
+  private activeCountListeners = new Set<() => void>();
+
+  onActiveCountChange(listener: () => void): () => void {
+    this.activeCountListeners.add(listener);
+    return () => {
+      this.activeCountListeners.delete(listener);
+    };
+  }
+
+  private notifyActiveCountChange(): void {
+    for (const listener of [...this.activeCountListeners]) {
+      try {
+        listener();
+      } catch {
+        // Listener failures must never break subagent lifecycle transitions.
+      }
+    }
+  }
 
   constructor(
     onComplete?: OnAgentComplete,
@@ -730,11 +748,13 @@ export class AgentManager {
         start: () => this.launch(id, record, args, pool),
         release: () => release(),
       });
+      this.notifyActiveCountChange();
       options.onQueued?.(id, this.queue.filter(e => e.pool === pool).length - 1);
       return id;
     }
 
     this.launch(id, record, args, undefined);
+    this.notifyActiveCountChange();
     return id;
   }
 
@@ -827,6 +847,7 @@ export class AgentManager {
           this.agents.delete(id);
           this.reopenContexts.delete(id);
         }
+        this.notifyActiveCountChange();
         // The agent never kept its slot (startAgent gives it back on failure),
         // so anything queued behind it can go now.
         this.drainQueue();
@@ -1140,6 +1161,7 @@ export class AgentManager {
     record.blocking = false;
     const pool = record.chargedPool;
     this.chargePool(pool, -1);
+    this.notifyActiveCountChange();
 
     if (guardCallback) {
       try { this.onComplete?.(record); } catch { /* ignore completion side-effect errors */ }
@@ -1385,11 +1407,13 @@ export class AgentManager {
               record.status = "error";
               record.error = err instanceof Error ? err.message : String(err);
               record.completedAt = Date.now();
+              this.notifyActiveCountChange();
               this.onComplete?.(record);
             }
           },
           release: () => {},
         });
+        this.notifyActiveCountChange();
       } else {
         start();
       }
@@ -1398,6 +1422,7 @@ export class AgentManager {
 
     // Foreground resume: run inline and return the settled record.
     record.status = "running";
+    this.notifyActiveCountChange();
     record.startedAt = Date.now();
     record.completedAt = undefined;
     record.result = undefined;
@@ -1442,6 +1467,7 @@ export class AgentManager {
     this.abortOwnedChildren(id);
     this.inFlightRuns.delete(id);
     this.releaseCompletedSession(record, this.releasedIds.delete(id));
+    this.notifyActiveCountChange();
 
     // The inline caller receives this run's result, so its settle notifies no
     // one (as `settleRun` does for a foreground spawn) — it reports lifecycle only.
@@ -1688,6 +1714,7 @@ export class AgentManager {
     record.startedAt = Date.now();
     record.runToolUses = 0;
     if (occupiesPoolSlot(record)) this.runningBackground++;
+    this.notifyActiveCountChange();
     try { this.onStart?.(record); } catch { /* ignore start side-effect errors */ }
 
     // Fresh abort controller so /agents stop and steering target THIS run rather
@@ -1717,6 +1744,7 @@ export class AgentManager {
       this.inFlightRuns.delete(id);
       this.releaseCompletedSession(record, this.releasedIds.delete(id));
       if (occupiesPoolSlot(record)) this.runningBackground--;
+      this.notifyActiveCountChange();
       try { this.onComplete?.(record); } catch { /* ignore completion side-effect errors */ }
       this.drainQueue();
     };
@@ -1876,6 +1904,83 @@ export class AgentManager {
   }
 
   /**
+   * Trusted recursive subtree stop (RFC-008 §4.4): walks ALL records whose
+   * `parentAgentId` ancestor chain reaches `id` (including `id` itself and any
+   * background grandchildren/descendants that did not inherit a parent's
+   * AbortSignal) and aborts every running/queued node in the subtree.
+   *
+   * Aborts bottom-up (deepest descendants first) so foreground children are
+   * explicitly captured before their parent's AbortSignal cascades, then
+   * returns the aborted IDs in top-down order (`id` first if aborted).
+   */
+  abortSubtree(id: string): string[] {
+    const depthCache = new Map<string, number>();
+
+    const depthUnderTarget = (recordId: string): number | undefined => {
+      if (recordId === id) return 0;
+      const cached = depthCache.get(recordId);
+      if (cached !== undefined) return cached >= 0 ? cached : undefined;
+      const visited = new Set<string>([recordId]);
+      const chain: string[] = [recordId];
+      let current = this.agents.get(recordId)?.parentAgentId;
+      let baseDepth: number | undefined;
+
+      while (current !== undefined) {
+        if (current === id) {
+          baseDepth = 0;
+          break;
+        }
+        const known = depthCache.get(current);
+        if (known !== undefined) {
+          baseDepth = known >= 0 ? known : undefined;
+          break;
+        }
+        if (visited.has(current)) {
+          baseDepth = undefined;
+          break;
+        }
+        visited.add(current);
+        chain.push(current);
+        current = this.agents.get(current)?.parentAgentId;
+      }
+
+      if (baseDepth === undefined) {
+        for (const nodeId of chain) depthCache.set(nodeId, -1);
+        return undefined;
+      }
+
+      for (let i = chain.length - 1; i >= 0; i--) {
+        depthCache.set(chain[i]!, baseDepth + (chain.length - i));
+      }
+      return depthCache.get(recordId);
+    };
+
+    const subtree: Array<{ id: string; depth: number }> = [];
+    for (const recordId of this.agents.keys()) {
+      const depth = depthUnderTarget(recordId);
+      if (depth !== undefined) {
+        subtree.push({ id: recordId, depth });
+      }
+    }
+
+    // Abort bottom-up so children linked to a parent's AbortSignal are still active when visited.
+    subtree.sort((a, b) => b.depth - a.depth);
+    const aborted = new Set<string>();
+    for (const node of subtree) {
+      if (this.abortRecord(node.id, true)) {
+        aborted.add(node.id);
+      }
+    }
+
+    if (aborted.size === 0) return [];
+    // Return top-down (`id` first, then children, then grandchildren).
+    return subtree
+      .filter((node) => aborted.has(node.id))
+      .sort((a, b) => a.depth - b.depth)
+      .map((node) => node.id);
+  }
+
+  /**
    * Clear retention on a top-level agent so its session and record can be
    * reclaimed. When the agent has already settled (not running, queued, or
    * still unwinding an abort), tears down its retained `AgentSession`
@@ -1909,6 +2014,7 @@ export class AgentManager {
       record.status = "stopped";
       record.completedAt = Date.now();
       record.resultConsumed = true;
+      this.notifyActiveCountChange();
       try { this.onComplete?.(record); } catch { /* ignore completion side-effect errors */ }
       return true;
     }
@@ -1917,6 +2023,7 @@ export class AgentManager {
     record.abortController?.abort();
     record.status = "stopped";
     record.completedAt = Date.now();
+    this.notifyActiveCountChange();
     return true;
   }
 
@@ -2007,11 +2114,18 @@ export class AgentManager {
     this.tombstones.clear();
   }
 
+  /** Number of running or queued subagents across all nesting depths (including workflow and owned children). */
+  runningCountAllDepths(): number {
+    let count = 0;
+    for (const record of this.agents.values()) {
+      if (record.status === "running" || record.status === "queued") count++;
+    }
+    return count;
+  }
+
   /** Whether any agents are still running or queued. */
   hasRunning(): boolean {
-    return [...this.agents.values()].some(
-      r => r.status === "running" || r.status === "queued",
-    );
+    return this.runningCountAllDepths() > 0;
   }
 
   /** Abort all running and queued agents immediately. */
@@ -2036,6 +2150,7 @@ export class AgentManager {
         count++;
       }
     }
+    if (count > 0) this.notifyActiveCountChange();
     return count;
   }
 

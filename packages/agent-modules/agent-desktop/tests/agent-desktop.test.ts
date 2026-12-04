@@ -1585,10 +1585,10 @@ describe("5 — Package manifest and documentation contracts", () => {
 		expect(AGENT_SKILLS).toContain("./agent-desktop/skills");
 
 		const agentDesktopIdx = AGENT_RUNTIME_MODULES.indexOf("./agent-desktop/index.ts");
-		const workspaceIdx = AGENT_RUNTIME_MODULES.indexOf("./workspace/index.ts");
+		const scratchIdx = AGENT_RUNTIME_MODULES.indexOf("./scratch/index.ts");
 
 		expect(agentDesktopIdx).toBeGreaterThanOrEqual(0);
-		expect(agentDesktopIdx).toBeLessThan(workspaceIdx);
+		expect(agentDesktopIdx).toBeLessThan(scratchIdx);
 
 		for (const expected of [
 			"AGENT_DESKTOP_BIN",

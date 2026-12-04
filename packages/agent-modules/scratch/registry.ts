@@ -7,27 +7,28 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
-	ensureWorkspacesClosure,
+	ensureScratchClosure,
 	isSubpath,
+	legacyWorkspacesDir,
 	readProjectPolicy,
 	resolveCanonicalPath,
-	workspacesDir,
+	scratchDir,
 	writeJsonAtomicSync,
 } from "./policy.ts";
 
 const execFileAsync = promisify(execFile);
 
-/** Lifecycle tunables. These are starting guesses; the `pi-extensions.workspace` telemetry entries exist to tune them. */
-export const WORKSPACE_LIMITS = {
-	/** Workspaces one session may hold (own, not released, not pinned) at once. */
+/** Lifecycle tunables. These are starting guesses; the `pi-extensions.scratch` telemetry entries exist to tune them. */
+export const SCRATCH_LIMITS = {
+	/** Scratch directories one session may hold (own, not released, not pinned) at once. */
 	maxHeldPerSession: 3,
 	/** Minimum time between automatic sweeps of one project. */
 	sweepIntervalMs: 6 * 3600_000,
-	/** REVIEW workspaces left after a sweep at which the user is told to run `/workspace gc`. */
+	/** REVIEW scratch directories left after a sweep at which the user is told to run `/scratch gc`. */
 	reviewNoticeThreshold: 10,
 } as const;
 
-export interface WorkspaceEntry {
+export interface ScratchEntry {
 	name: string;
 	path: string;
 	purpose?: string;
@@ -40,13 +41,15 @@ export interface WorkspaceEntry {
 	releasedAt?: string;
 	pinned: boolean;
 	ttlMs: number;
+	/** True when this directory lives under legacy `<cwd>/.pi/workspaces/<name>`. */
+	legacy?: boolean;
 }
 
-export type WorkspaceSafetyStatus = "PINNED" | "ACTIVE" | "SAFE" | "REVIEW";
+export type ScratchSafetyStatus = "PINNED" | "ACTIVE" | "SAFE" | "REVIEW";
 
-export interface WorkspaceSafetyReport {
-	entry: WorkspaceEntry;
-	status: WorkspaceSafetyStatus;
+export interface ScratchSafetyReport {
+	entry: ScratchEntry;
+	status: ScratchSafetyStatus;
 	reasons: string[];
 	isGitRepo: boolean;
 	isWorktree: boolean;
@@ -54,7 +57,7 @@ export interface WorkspaceSafetyReport {
 	sizeBytes: number;
 }
 
-export interface CreateOrTouchWorkspaceInput {
+export interface CreateOrTouchScratchInput {
 	name: string;
 	purpose?: string;
 	sessionId?: string;
@@ -63,53 +66,61 @@ export interface CreateOrTouchWorkspaceInput {
 	ttlMs?: number;
 	pinned?: boolean;
 	now?: Date;
-	/** Refuse with `WorkspaceQuotaError` when the session would start holding more than this many workspaces. */
+	/** Refuse with `ScratchQuotaError` when the session would start holding more than this many scratch directories. */
 	maxHeld?: number;
-	/** Open sessions of this process: a workspace another of them holds keeps its owner. */
+	/** Open sessions of this process: a scratch directory another of them holds keeps its owner. */
 	activeSessionIds?: ReadonlySet<string>;
 }
 
-export interface WorkspaceTouchResult {
-	entry: WorkspaceEntry;
+export interface ScratchTouchResult {
+	entry: ScratchEntry;
 	/** The registry entry is new, or the session did not hold it before this call. */
 	acquired: boolean;
-	/** Another live owner holds the workspace, so the call only updated `lastAccessedAt`. */
+	/** Another live owner holds the scratch directory, so the call only updated `lastAccessedAt`. */
 	ownedByOther: boolean;
 	/** Names the session holds after this call. */
 	held: string[];
 	projectTotal: number;
 }
 
-export interface InspectWorkspaceSafetyOptions {
+export interface InspectScratchSafetyOptions {
 	activeSessionIds?: ReadonlySet<string>;
 	now?: number;
 	checkPid?: boolean;
 }
 
-export interface ReleaseWorkspaceOptions {
+export interface ReleaseScratchOptions {
 	sessionId?: string;
 	activeSessionIds?: ReadonlySet<string>;
 	checkPid?: boolean;
 }
 
-export class WorkspaceOwnershipError extends Error {
-	readonly workspaceName: string;
+export class ScratchOwnershipError extends Error {
+	readonly scratchName: string;
 	readonly reason: string;
 
-	constructor(workspaceName: string, reason: string) {
-		super(`Refusing to release workspace "${workspaceName}": ${reason}.`);
-		this.name = "WorkspaceOwnershipError";
-		this.workspaceName = workspaceName;
+	constructor(scratchName: string, reason: string) {
+		super(`Refusing to release scratch directory "${scratchName}": ${reason}.`);
+		this.name = "ScratchOwnershipError";
+		this.scratchName = scratchName;
 		this.reason = reason;
 	}
 }
 
 export function registryFilePath(cwd: string): string {
-	return path.join(workspacesDir(cwd), ".registry.json");
+	return path.join(scratchDir(cwd), ".registry.json");
+}
+
+export function legacyRegistryFilePath(cwd: string): string {
+	return path.join(legacyWorkspacesDir(cwd), ".registry.json");
 }
 
 export function registryLockFilePath(cwd: string): string {
-	return path.join(workspacesDir(cwd), ".registry.lock");
+	return path.join(scratchDir(cwd), ".registry.lock");
+}
+
+export function hasAnyScratchRoot(cwd: string): boolean {
+	return fs.existsSync(scratchDir(cwd)) || fs.existsSync(legacyWorkspacesDir(cwd));
 }
 
 export interface RegistryLockOptions {
@@ -300,7 +311,7 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 		try {
 			snapshot = readLockFileSnapshot(lockPath);
 		} catch (error) {
-			throw new Error(`Workspace registry lock is unreadable: ${lockPath}`, { cause: error });
+			throw new Error(`Scratch registry lock is unreadable: ${lockPath}`, { cause: error });
 		}
 		if (!snapshot) {
 			continue;
@@ -317,7 +328,7 @@ async function acquireRegistryLockFile(lockPath: string, options?: RegistryLockO
 		const remainingMs = deadline - Date.now();
 		if (remainingMs <= 0) {
 			const ownerInfo = parsed ? `pid ${parsed.pid}` : "unknown owner";
-			throw new Error(`Timed out acquiring workspace registry lock (${ownerInfo}): ${lockPath}`);
+			throw new Error(`Timed out acquiring scratch registry lock (${ownerInfo}): ${lockPath}`);
 		}
 
 		const backoff = Math.min(MAX_REGISTRY_LOCK_RETRY_MS, baseDelayMs * Math.min(8, attempt + 1));
@@ -343,7 +354,7 @@ function releaseRegistryLock(lockPath: string, token: string): void {
 }
 
 /**
- * Serializes read-modify-write operations on `<projectDir>/.pi/workspaces/.registry.json`
+ * Serializes read-modify-write operations on `<projectDir>/.pi/scratch/.registry.json`
  * both within this process and across concurrent Pi processes via an exclusive lockfile.
  * Nested calls on the same project within the same async execution context re-enter safely.
  */
@@ -368,7 +379,7 @@ export async function withRegistryLock<T>(
 
 	await prev;
 	try {
-		await ensureWorkspacesClosure(canonicalDir);
+		await ensureScratchClosure(canonicalDir);
 		const lockPath = registryLockFilePath(canonicalDir);
 		const token = await acquireRegistryLockFile(lockPath, options);
 		try {
@@ -387,10 +398,14 @@ export async function withRegistryLock<T>(
 }
 
 export function projectsIndexFilePath(agentDir?: string): string {
+	return path.join(agentDir ?? getAgentDir(), "scratch-index.json");
+}
+
+export function legacyProjectsIndexFilePath(agentDir?: string): string {
 	return path.join(agentDir ?? getAgentDir(), "workspaces-index.json");
 }
 
-export function validateWorkspaceName(name: string): string {
+export function validateScratchName(name: string): string {
 	const trimmed = name.trim();
 	if (
 		!trimmed ||
@@ -402,14 +417,13 @@ export function validateWorkspaceName(name: string): string {
 		/[*?[\]{}]/.test(trimmed)
 	) {
 		throw new Error(
-			`Invalid workspace name "${name}": must be a single non-hidden directory name without path separators, "..", or glob characters (* ? [ ] { }).`,
+			`Invalid scratch name "${name}": must be a single non-hidden directory name without path separators, "..", or glob characters (* ? [ ] { }).`,
 		);
 	}
 	return trimmed;
 }
 
-export async function readProjectsIndex(agentDir?: string): Promise<string[]> {
-	const indexFile = projectsIndexFilePath(agentDir);
+async function readIndexFile(indexFile: string): Promise<string[]> {
 	try {
 		const raw = JSON.parse(await readFile(indexFile, "utf8")) as { projects?: unknown } | unknown[] | null;
 		const list = Array.isArray(raw) ? raw : Array.isArray(raw?.projects) ? raw.projects : [];
@@ -417,6 +431,18 @@ export async function readProjectsIndex(agentDir?: string): Promise<string[]> {
 	} catch {
 		return [];
 	}
+}
+
+export async function readProjectsIndex(agentDir?: string): Promise<string[]> {
+	const canonicalFile = projectsIndexFilePath(agentDir);
+	if (fs.existsSync(canonicalFile)) {
+		return readIndexFile(canonicalFile);
+	}
+	const legacyFile = legacyProjectsIndexFilePath(agentDir);
+	if (fs.existsSync(legacyFile)) {
+		return readIndexFile(legacyFile);
+	}
+	return [];
 }
 
 export async function registerProjectInIndex(cwd: string, agentDir?: string): Promise<string[]> {
@@ -433,8 +459,9 @@ export async function pruneProjectsIndex(agentDir?: string): Promise<{ kept: str
 	const removed: string[] = [];
 
 	for (const projectPath of current) {
-		const wsDir = path.join(projectPath, ".pi", "workspaces");
-		if (fs.existsSync(projectPath) && fs.existsSync(wsDir)) {
+		const hasScratch = fs.existsSync(path.join(projectPath, ".pi", "scratch"));
+		const hasLegacy = fs.existsSync(path.join(projectPath, ".pi", "workspaces"));
+		if (fs.existsSync(projectPath) && (hasScratch || hasLegacy)) {
 			kept.push(resolveCanonicalPath(projectPath));
 		} else {
 			removed.push(projectPath);
@@ -447,22 +474,33 @@ export async function pruneProjectsIndex(agentDir?: string): Promise<{ kept: str
 }
 
 export interface RegistryState {
-	entries: WorkspaceEntry[];
+	entries: ScratchEntry[];
 	/** When the automatic sweep last finished for this project (ISO time). */
 	lastSweepAt?: string;
 }
 
-export async function readRegistry(cwd: string): Promise<WorkspaceEntry[]> {
-	return (await readRegistryState(cwd)).entries;
-}
-
-export async function readRegistryState(cwd: string): Promise<RegistryState> {
-	const file = registryFilePath(cwd);
+async function parseRegistryFile(
+	file: string,
+	cwd: string,
+	defaultRoot: string,
+	forceLegacy = false,
+): Promise<RegistryState> {
 	try {
-		const raw = JSON.parse(await readFile(file, "utf8")) as { workspaces?: unknown; lastSweepAt?: unknown } | unknown[] | null;
-		const list = Array.isArray(raw) ? raw : Array.isArray(raw?.workspaces) ? raw.workspaces : [];
+		const raw = JSON.parse(await readFile(file, "utf8")) as {
+			scratch?: unknown;
+			workspaces?: unknown;
+			lastSweepAt?: unknown;
+		} | unknown[] | null;
+		const list = Array.isArray(raw)
+			? raw
+			: Array.isArray(raw?.scratch)
+				? raw.scratch
+				: Array.isArray(raw?.workspaces)
+					? raw.workspaces
+					: [];
 		const lastSweepAt = !Array.isArray(raw) && typeof raw?.lastSweepAt === "string" ? raw.lastSweepAt : undefined;
-		const entries: WorkspaceEntry[] = [];
+		const legacyRoot = resolveCanonicalPath(legacyWorkspacesDir(cwd));
+		const entries: ScratchEntry[] = [];
 		for (const item of list) {
 			if (!item || typeof item !== "object") continue;
 			const record = item as Record<string, unknown>;
@@ -470,9 +508,10 @@ export async function readRegistryState(cwd: string): Promise<RegistryState> {
 			const name = record.name.trim();
 			const entryPath = typeof record.path === "string" && record.path.trim()
 				? resolveCanonicalPath(record.path, cwd)
-				: path.join(workspacesDir(cwd), name);
+				: path.join(defaultRoot, name);
 			const createdAt = typeof record.createdAt === "string" ? record.createdAt : new Date(0).toISOString();
 			const lastAccessedAt = typeof record.lastAccessedAt === "string" ? record.lastAccessedAt : createdAt;
+			const isLegacy = forceLegacy || record.legacy === true || path.dirname(entryPath) === legacyRoot;
 			entries.push({
 				name,
 				path: entryPath,
@@ -486,6 +525,7 @@ export async function readRegistryState(cwd: string): Promise<RegistryState> {
 				...(typeof record.releasedAt === "string" ? { releasedAt: record.releasedAt } : {}),
 				pinned: record.pinned === true,
 				ttlMs: typeof record.ttlMs === "number" && Number.isFinite(record.ttlMs) && record.ttlMs >= 0 ? record.ttlMs : 0,
+				...(isLegacy ? { legacy: true } : {}),
 			});
 		}
 		return { entries, ...(lastSweepAt ? { lastSweepAt } : {}) };
@@ -494,41 +534,73 @@ export async function readRegistryState(cwd: string): Promise<RegistryState> {
 	}
 }
 
-async function writeRegistryUnlocked(cwd: string, entries: WorkspaceEntry[], agentDir?: string): Promise<void> {
-	await ensureWorkspacesClosure(cwd);
+export async function readRegistry(cwd: string): Promise<ScratchEntry[]> {
+	return (await readRegistryState(cwd)).entries;
+}
+
+export async function readRegistryState(cwd: string): Promise<RegistryState> {
+	const canonicalFile = registryFilePath(cwd);
+	if (fs.existsSync(canonicalFile)) {
+		return parseRegistryFile(canonicalFile, cwd, scratchDir(cwd));
+	}
+	const legacyFile = legacyRegistryFilePath(cwd);
+	if (fs.existsSync(legacyFile)) {
+		return parseRegistryFile(legacyFile, cwd, legacyWorkspacesDir(cwd), true);
+	}
+	return { entries: [] };
+}
+
+async function writeRegistryUnlocked(cwd: string, entries: ScratchEntry[], agentDir?: string): Promise<void> {
+	await ensureScratchClosure(cwd);
 	const { lastSweepAt } = await readRegistryState(cwd);
-	writeJsonAtomicSync(registryFilePath(cwd), { ...(lastSweepAt ? { lastSweepAt } : {}), workspaces: entries });
+	writeJsonAtomicSync(registryFilePath(cwd), { ...(lastSweepAt ? { lastSweepAt } : {}), scratch: entries });
 	await registerProjectInIndex(cwd, agentDir);
 }
 
-export async function writeRegistry(cwd: string, entries: WorkspaceEntry[], agentDir?: string): Promise<void> {
+export async function writeRegistry(cwd: string, entries: ScratchEntry[], agentDir?: string): Promise<void> {
 	return withRegistryLock(cwd, () => writeRegistryUnlocked(cwd, entries, agentDir));
 }
 
-/** Stamps the automatic sweep without indexing the project: a project with no workspaces stays out of the index. */
-export async function recordWorkspaceSweep(cwd: string, at: Date): Promise<void> {
+/** Removes deleted legacy entries from `<cwd>/.pi/workspaces/.registry.json` if that file still exists. */
+export async function pruneLegacyRegistryPaths(cwd: string, removedPaths: ReadonlySet<string>): Promise<void> {
+	if (removedPaths.size === 0) return;
+	const legacyFile = legacyRegistryFilePath(cwd);
+	if (!fs.existsSync(legacyFile)) return;
+	try {
+		const { entries, lastSweepAt } = await parseRegistryFile(legacyFile, cwd, legacyWorkspacesDir(cwd), true);
+		const remaining = entries.filter((entry) => !removedPaths.has(entry.path));
+		if (remaining.length !== entries.length) {
+			writeJsonAtomicSync(legacyFile, { ...(lastSweepAt ? { lastSweepAt } : {}), workspaces: remaining });
+		}
+	} catch {
+		// Best-effort cleanup of legacy metadata.
+	}
+}
+
+/** Stamps the automatic sweep without indexing the project: a project with no scratch dirs stays out of the index. */
+export async function recordScratchSweep(cwd: string, at: Date): Promise<void> {
 	return withRegistryLock(cwd, async () => {
-		await ensureWorkspacesClosure(cwd);
+		await ensureScratchClosure(cwd);
 		const { entries } = await readRegistryState(cwd);
-		writeJsonAtomicSync(registryFilePath(cwd), { lastSweepAt: at.toISOString(), workspaces: entries });
+		writeJsonAtomicSync(registryFilePath(cwd), { lastSweepAt: at.toISOString(), scratch: entries });
 	});
 }
 
-/** A session holds a workspace it owns that is neither released nor pinned; held workspaces count toward its quota. */
-export function isHeldBy(entry: WorkspaceEntry, sessionId: string): boolean {
+/** A session holds a scratch directory it owns that is neither released nor pinned; held directories count toward its quota. */
+export function isHeldBy(entry: ScratchEntry, sessionId: string): boolean {
 	return entry.sessionId === sessionId && !entry.releasedAt && !entry.pinned;
 }
 
-export function heldWorkspaceNames(entries: readonly WorkspaceEntry[], sessionId: string): string[] {
+export function heldScratchNames(entries: readonly ScratchEntry[], sessionId: string): string[] {
 	return entries.filter((entry) => isHeldBy(entry, sessionId)).map((entry) => entry.name);
 }
 
 /**
  * Whether a session other than `sessionId` holds `entry` and is still alive: open in this process, or recorded
- * with another process's pid that is still running. Such a workspace keeps its owner when `sessionId` touches it.
+ * with another process's pid that is still running. Such a scratch directory keeps its owner when `sessionId` touches it.
  */
 export function hasLiveOtherOwner(
-	entry: WorkspaceEntry,
+	entry: ScratchEntry,
 	sessionId: string,
 	activeSessionIds: ReadonlySet<string> = new Set(),
 ): boolean {
@@ -537,16 +609,16 @@ export function hasLiveOtherOwner(
 	return !entry.closedAt && entry.pid !== undefined && entry.pid !== process.pid && isPidAlive(entry.pid);
 }
 
-export class WorkspaceQuotaError extends Error {
+export class ScratchQuotaError extends Error {
 	readonly requested: string[];
 	readonly held: string[];
 	readonly limit: number;
 
 	constructor(requested: string[], held: string[], limit: number) {
 		super(
-			`Workspace quota reached: this session already holds ${held.length} of ${limit} workspaces (${held.join(", ")}), so it cannot start holding ${requested.map((name) => `"${name}"`).join(", ")}. Call workspace({action: "release", name}) for one you no longer need (release deletes it when it is clean) or workspace({action: "pin", name}) to keep it outside the quota, then retry.`,
+			`Scratch quota reached: this session already holds ${held.length} of ${limit} scratch directories (${held.join(", ")}), so it cannot start holding ${requested.map((name) => `"${name}"`).join(", ")}. Call scratch({action: "release", name}) for one you no longer need (release deletes it when it is clean) or scratch({action: "pin", name}) to keep it outside the quota, then retry.`,
 		);
-		this.name = "WorkspaceQuotaError";
+		this.name = "ScratchQuotaError";
 		this.requested = requested;
 		this.held = held;
 		this.limit = limit;
@@ -554,58 +626,58 @@ export class WorkspaceQuotaError extends Error {
 }
 
 /**
- * Throws `WorkspaceQuotaError` when holding `names` would put `sessionId` over `limit`. Re-touching a held
- * workspace never counts, and neither does touching one a live session holds (it keeps its owner).
+ * Throws `ScratchQuotaError` when holding `names` would put `sessionId` over `limit`. Re-touching a held
+ * scratch directory never counts, and neither does touching one a live session holds (it keeps its owner).
  */
-export function assertWorkspaceQuota(
-	entries: readonly WorkspaceEntry[],
+export function assertScratchQuota(
+	entries: readonly ScratchEntry[],
 	sessionId: string,
 	names: readonly string[],
 	limit: number,
 	options?: { pinned?: boolean; activeSessionIds?: ReadonlySet<string> },
 ): void {
 	if (options?.pinned) return;
-	const held = heldWorkspaceNames(entries, sessionId);
+	const held = heldScratchNames(entries, sessionId);
 	const requested = [...new Set(names)].filter((name) => {
-		const existing = entries.find((entry) => entry.name === name);
-		// Touching keeps a pinned workspace pinned, so it is never held.
+		const existing = entries.find((entry) => entry.name === name && !entry.legacy);
+		// Touching keeps a pinned scratch directory pinned, so it is never held.
 		if (held.includes(name) || existing?.pinned) return false;
 		return !(existing && hasLiveOtherOwner(existing, sessionId, options?.activeSessionIds));
 	});
 	if (requested.length > 0 && held.length + requested.length > limit) {
-		throw new WorkspaceQuotaError(requested, held, limit);
+		throw new ScratchQuotaError(requested, held, limit);
 	}
 }
 
-export async function touchWorkspace(
+export async function touchScratch(
 	cwd: string,
-	input: CreateOrTouchWorkspaceInput,
+	input: CreateOrTouchScratchInput,
 	agentDir?: string,
-): Promise<WorkspaceTouchResult> {
-	const name = validateWorkspaceName(input.name);
+): Promise<ScratchTouchResult> {
+	const name = validateScratchName(input.name);
 	return withRegistryLock(cwd, async () => {
 		const entries = await readRegistry(cwd);
 		const sessionId = input.sessionId;
 		if (sessionId !== undefined && input.maxHeld !== undefined) {
-			assertWorkspaceQuota(entries, sessionId, [name], input.maxHeld, {
+			assertScratchQuota(entries, sessionId, [name], input.maxHeld, {
 				pinned: input.pinned === true,
 				activeSessionIds: input.activeSessionIds,
 			});
 		}
-		const wasHeld = sessionId !== undefined && entries.some((entry) => entry.name === name && isHeldBy(entry, sessionId));
-		const wsRoot = await ensureWorkspacesClosure(cwd);
-		const wsPath = path.join(wsRoot, name);
-		await mkdir(wsPath, { recursive: true });
+		const wasHeld = sessionId !== undefined && entries.some((entry) => entry.name === name && !entry.legacy && isHeldBy(entry, sessionId));
+		const root = await ensureScratchClosure(cwd);
+		const dirPath = path.join(root, name);
+		await mkdir(dirPath, { recursive: true });
 
 		const policy = await readProjectPolicy(cwd);
 		const nowIso = (input.now ?? new Date()).toISOString();
 
-		const existingIndex = entries.findIndex((entry) => entry.name === name);
+		const existingIndex = entries.findIndex((entry) => entry.name === name && !entry.legacy);
 		const ownedByOther =
 			existingIndex >= 0 &&
 			sessionId !== undefined &&
 			hasLiveOtherOwner(entries[existingIndex]!, sessionId, input.activeSessionIds);
-		let updatedEntry: WorkspaceEntry;
+		let updatedEntry: ScratchEntry;
 
 		if (ownedByOther) {
 			// No transfer away from a live owner: only the access time moves.
@@ -616,7 +688,7 @@ export async function touchWorkspace(
 			updatedEntry = {
 				...prev,
 				name,
-				path: wsPath,
+				path: dirPath,
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
 				...(input.sessionTitle !== undefined ? { sessionTitle: input.sessionTitle } : {}),
@@ -627,11 +699,12 @@ export async function touchWorkspace(
 			};
 			delete updatedEntry.closedAt;
 			delete updatedEntry.releasedAt;
+			delete updatedEntry.legacy;
 			entries[existingIndex] = updatedEntry;
 		} else {
 			updatedEntry = {
 				name,
-				path: wsPath,
+				path: dirPath,
 				...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
 				...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
 				...(input.sessionTitle !== undefined ? { sessionTitle: input.sessionTitle } : {}),
@@ -649,67 +722,101 @@ export async function touchWorkspace(
 			entry: updatedEntry,
 			acquired: existingIndex < 0 || (sessionId !== undefined && !wasHeld && !ownedByOther),
 			ownedByOther,
-			held: sessionId !== undefined ? heldWorkspaceNames(entries, sessionId) : [],
+			held: sessionId !== undefined ? heldScratchNames(entries, sessionId) : [],
 			projectTotal: entries.length,
 		};
 	});
 }
 
-async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string): Promise<WorkspaceEntry[]> {
-	const wsRoot = workspacesDir(cwd);
-	if (!fs.existsSync(wsRoot)) {
+function findEntryByName(entries: readonly ScratchEntry[], name: string): ScratchEntry | undefined {
+	return entries.find((entry) => entry.name === name && !entry.legacy)
+		?? entries.find((entry) => entry.name === name);
+}
+
+async function syncScratchDirsUnlocked(cwd: string, now?: Date, agentDir?: string): Promise<ScratchEntry[]> {
+	if (!hasAnyScratchRoot(cwd)) {
 		return [];
 	}
 
+	const canonicalRoot = scratchDir(cwd);
+	const legacyRoot = legacyWorkspacesDir(cwd);
 	const existingEntries = await readRegistry(cwd);
 	const policy = await readProjectPolicy(cwd);
-	const byName = new Map<string, WorkspaceEntry>();
+	const byPath = new Map<string, ScratchEntry>();
 	for (const entry of existingEntries) {
-		byName.set(entry.name, entry);
+		byPath.set(resolveCanonicalPath(entry.path), entry);
 	}
 
-	const dirEntries = await readdir(wsRoot, { withFileTypes: true });
-	const onDiskNames = new Set<string>();
-	const nowIso = (now ?? new Date()).toISOString();
-	let changed = false;
-
-	for (const dirent of dirEntries) {
-		if (dirent.name.startsWith(".") || dirent.name === "policy.json") continue;
-		const fullPath = path.join(wsRoot, dirent.name);
-		// A symbolic link is never a workspace: garbage collection would remove what it points at.
-		if (!dirent.isDirectory()) continue;
-		onDiskNames.add(dirent.name);
-
-		if (!byName.has(dirent.name)) {
-			let createdIso = nowIso;
-			try {
-				const st = await lstat(fullPath);
-				createdIso = st.birthtime.toISOString();
-			} catch {
-				// Use nowIso fallback.
-			}
-			byName.set(dirent.name, {
-				name: dirent.name,
-				path: resolveCanonicalPath(fullPath),
-				createdAt: createdIso,
-				lastAccessedAt: nowIso,
-				pinned: false,
-				ttlMs: policy.defaultTtlMs,
-			});
-			changed = true;
-		} else {
-			const current = byName.get(dirent.name)!;
-			const canonicalFull = resolveCanonicalPath(fullPath);
-			if (current.path !== canonicalFull) {
-				current.path = canonicalFull;
-				changed = true;
+	// Seed legacy metadata from `.pi/workspaces/.registry.json` for legacy directories not yet in `.pi/scratch/.registry.json`.
+	const legacyRegFile = legacyRegistryFilePath(cwd);
+	if (fs.existsSync(legacyRegFile)) {
+		const legacyState = await parseRegistryFile(legacyRegFile, cwd, legacyRoot, true);
+		for (const entry of legacyState.entries) {
+			const key = resolveCanonicalPath(entry.path);
+			if (!byPath.has(key)) {
+				byPath.set(key, { ...entry, legacy: true });
 			}
 		}
 	}
 
-	const synced: WorkspaceEntry[] = [];
-	for (const [name, entry] of byName.entries()) {
-		if (onDiskNames.has(name) && fs.existsSync(entry.path)) {
+	const onDiskPaths = new Set<string>();
+	const nowIso = (now ?? new Date()).toISOString();
+	let changed = false;
+
+	const roots: Array<{ dir: string; legacy: boolean }> = [
+		{ dir: canonicalRoot, legacy: false },
+		{ dir: legacyRoot, legacy: true },
+	];
+
+	for (const { dir, legacy } of roots) {
+		if (!fs.existsSync(dir)) continue;
+		const dirEntries = await readdir(dir, { withFileTypes: true });
+		for (const dirent of dirEntries) {
+			if (dirent.name.startsWith(".") || dirent.name === "policy.json") continue;
+			const fullPath = path.join(dir, dirent.name);
+			// A symbolic link is never a scratch directory: garbage collection would remove what it points at.
+			if (!dirent.isDirectory()) continue;
+			const canonicalFull = resolveCanonicalPath(fullPath);
+			onDiskPaths.add(canonicalFull);
+
+			const existing = byPath.get(canonicalFull);
+			if (!existing) {
+				let createdIso = nowIso;
+				try {
+					const st = await lstat(fullPath);
+					createdIso = st.birthtime.toISOString();
+				} catch {
+					// Use nowIso fallback.
+				}
+				byPath.set(canonicalFull, {
+					name: dirent.name,
+					path: canonicalFull,
+					createdAt: createdIso,
+					lastAccessedAt: nowIso,
+					pinned: false,
+					ttlMs: policy.defaultTtlMs,
+					...(legacy ? { legacy: true } : {}),
+				});
+				changed = true;
+			} else {
+				if (existing.path !== canonicalFull) {
+					existing.path = canonicalFull;
+					changed = true;
+				}
+				if (legacy && !existing.legacy) {
+					existing.legacy = true;
+					changed = true;
+				} else if (!legacy && existing.legacy) {
+					delete existing.legacy;
+					changed = true;
+				}
+			}
+		}
+	}
+
+	const synced: ScratchEntry[] = [];
+	for (const [canonicalPath, entry] of byPath.entries()) {
+		if (onDiskPaths.has(canonicalPath) && fs.existsSync(entry.path)) {
 			synced.push(entry);
 		} else {
 			changed = true;
@@ -723,14 +830,14 @@ async function syncWorkspacesUnlocked(cwd: string, now?: Date, agentDir?: string
 	return synced;
 }
 
-export async function syncWorkspaces(cwd: string, now?: Date, agentDir?: string): Promise<WorkspaceEntry[]> {
-	if (!fs.existsSync(workspacesDir(cwd))) {
+export async function syncScratchDirs(cwd: string, now?: Date, agentDir?: string): Promise<ScratchEntry[]> {
+	if (!hasAnyScratchRoot(cwd)) {
 		return [];
 	}
-	return withRegistryLock(cwd, () => syncWorkspacesUnlocked(cwd, now, agentDir));
+	return withRegistryLock(cwd, () => syncScratchDirsUnlocked(cwd, now, agentDir));
 }
 
-function liveOtherOwnerReason(entry: WorkspaceEntry, options?: ReleaseWorkspaceOptions): string | undefined {
+function liveOtherOwnerReason(entry: ScratchEntry, options?: ReleaseScratchOptions): string | undefined {
 	const sessionId = options?.sessionId;
 	if (!sessionId || entry.releasedAt) return undefined;
 	if (entry.sessionId && entry.sessionId !== sessionId && options.activeSessionIds?.has(entry.sessionId)) {
@@ -748,24 +855,24 @@ function liveOtherOwnerReason(entry: WorkspaceEntry, options?: ReleaseWorkspaceO
 	return undefined;
 }
 
-export async function releaseWorkspace(
+export async function releaseScratch(
 	cwd: string,
 	name: string,
 	now?: Date,
 	agentDir?: string,
-	options?: ReleaseWorkspaceOptions,
-): Promise<WorkspaceEntry | undefined> {
-	if (!fs.existsSync(workspacesDir(cwd))) {
+	options?: ReleaseScratchOptions,
+): Promise<ScratchEntry | undefined> {
+	if (!hasAnyScratchRoot(cwd)) {
 		return undefined;
 	}
 	return withRegistryLock(cwd, async () => {
-		const entries = await syncWorkspacesUnlocked(cwd, now, agentDir);
-		const target = entries.find((entry) => entry.name === name);
+		const entries = await syncScratchDirsUnlocked(cwd, now, agentDir);
+		const target = findEntryByName(entries, name);
 		if (!target) return undefined;
 
 		const blocker = liveOtherOwnerReason(target, options);
 		if (blocker) {
-			throw new WorkspaceOwnershipError(target.name, blocker);
+			throw new ScratchOwnershipError(target.name, blocker);
 		}
 
 		const nowIso = (now ?? new Date()).toISOString();
@@ -778,18 +885,21 @@ export async function releaseWorkspace(
 	});
 }
 
-export async function setWorkspacePin(
+export async function setScratchPin(
 	cwd: string,
 	name: string,
 	pinned: boolean,
 	agentDir?: string,
-): Promise<WorkspaceEntry | undefined> {
-	if (!fs.existsSync(workspacesDir(cwd))) {
+	entryPath?: string,
+): Promise<ScratchEntry | undefined> {
+	if (!hasAnyScratchRoot(cwd)) {
 		return undefined;
 	}
 	return withRegistryLock(cwd, async () => {
-		const entries = await syncWorkspacesUnlocked(cwd, undefined, agentDir);
-		const target = entries.find((entry) => entry.name === name);
+		const entries = await syncScratchDirsUnlocked(cwd, undefined, agentDir);
+		const target = entryPath
+			? entries.find((entry) => entry.path === resolveCanonicalPath(entryPath))
+			: findEntryByName(entries, name);
 		if (!target) return undefined;
 
 		target.pinned = pinned;
@@ -799,13 +909,13 @@ export async function setWorkspacePin(
 	});
 }
 
-export async function markSessionWorkspacesClosed(
+export async function markSessionScratchClosed(
 	cwd: string,
 	sessionId: string,
 	now?: Date,
 	agentDir?: string,
 ): Promise<void> {
-	if (!fs.existsSync(workspacesDir(cwd))) return;
+	if (!hasAnyScratchRoot(cwd)) return;
 	await withRegistryLock(cwd, async () => {
 		if (!fs.existsSync(registryFilePath(cwd))) return;
 		const entries = await readRegistry(cwd);
@@ -975,10 +1085,10 @@ async function runGit(cwd: string, args: string[]): Promise<{ code: number; stdo
 	}
 }
 
-export async function inspectWorkspaceSafety(
-	entry: WorkspaceEntry,
-	options?: InspectWorkspaceSafetyOptions,
-): Promise<WorkspaceSafetyReport> {
+export async function inspectScratchSafety(
+	entry: ScratchEntry,
+	options?: InspectScratchSafetyOptions,
+): Promise<ScratchSafetyReport> {
 	const exists = fs.existsSync(entry.path);
 	const sizeBytes = exists ? await computeDirectorySizeBytes(entry.path) : 0;
 	const gitRoots = exists ? await findGitRoots(entry.path, 2) : [];
@@ -1042,7 +1152,7 @@ export async function inspectWorkspaceSafety(
 		return {
 			...baseReport,
 			status: "SAFE",
-			reasons: ["empty workspace directory"],
+			reasons: ["empty scratch directory"],
 		};
 	}
 
@@ -1057,7 +1167,7 @@ export async function inspectWorkspaceSafety(
 		return {
 			...baseReport,
 			status: "SAFE",
-			reasons: ["empty workspace directory"],
+			reasons: ["empty scratch directory"],
 		};
 	}
 
@@ -1160,6 +1270,6 @@ export async function inspectWorkspaceSafety(
 	return {
 		...baseReport,
 		status: "SAFE",
-		reasons: ["clean git workspace with all commits backed up"],
+		reasons: ["clean git scratch directory with all commits backed up"],
 	};
 }

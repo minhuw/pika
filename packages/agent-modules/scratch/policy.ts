@@ -118,24 +118,32 @@ export function normalizeFileToolPath(rawPath: string): string {
 	return /^file:\/\//.test(normalized) ? fileURLToPath(normalized) : normalized;
 }
 
-export function workspacesDir(cwd: string): string {
+export function scratchDir(cwd: string): string {
+	return path.join(resolveCanonicalPath(cwd), ".pi", "scratch");
+}
+
+export function legacyWorkspacesDir(cwd: string): string {
 	return path.join(resolveCanonicalPath(cwd), ".pi", "workspaces");
 }
 
 export function policyFilePath(cwd: string): string {
-	return path.join(workspacesDir(cwd), "policy.json");
+	return path.join(scratchDir(cwd), "policy.json");
 }
 
-export function workspaceGitFilePath(cwd: string): string {
+export function legacyPolicyFilePath(cwd: string): string {
+	return path.join(legacyWorkspacesDir(cwd), "policy.json");
+}
+
+export function projectGitFilePath(cwd: string): string {
 	return path.join(resolveCanonicalPath(cwd), ".git");
 }
 
 /**
- * Ensures `<cwd>/.pi/workspaces` and `<cwd>/.pi/workspaces/.gitignore` (containing `*\n`)
+ * Ensures `<cwd>/.pi/scratch` and `<cwd>/.pi/scratch/.gitignore` (containing `*\n`)
  * exist on disk without ever touching `<cwd>/.gitignore`.
  */
-export async function ensureWorkspacesClosure(cwd: string): Promise<string> {
-	const dir = workspacesDir(cwd);
+export async function ensureScratchClosure(cwd: string): Promise<string> {
+	const dir = scratchDir(cwd);
 	await mkdir(dir, { recursive: true });
 	const gitignorePath = path.join(dir, ".gitignore");
 	try {
@@ -177,35 +185,54 @@ export function writeJsonAtomicSync(filePath: string, data: unknown): void {
 	}
 }
 
+async function parsePolicyFile(file: string, cwd: string): Promise<ProjectPolicy> {
+	const raw = JSON.parse(await readFile(file, "utf8")) as {
+		allowedPaths?: unknown;
+		defaultTtlMs?: unknown;
+	} | null;
+	const allowedPaths = Array.isArray(raw?.allowedPaths)
+		? [
+				...new Set(
+					raw.allowedPaths
+						.filter((item): item is string => typeof item === "string" && item.length > 0)
+						.map((item) => resolveLiteralPath(item, cwd)),
+				),
+			]
+		: [];
+	const defaultTtlMs = typeof raw?.defaultTtlMs === "number" && Number.isFinite(raw.defaultTtlMs) && raw.defaultTtlMs >= 0
+		? raw.defaultTtlMs
+		: 0;
+	return { allowedPaths, defaultTtlMs };
+}
+
+/**
+ * Reads `<cwd>/.pi/scratch/policy.json`, falling back to legacy `<cwd>/.pi/workspaces/policy.json`
+ * when the canonical policy file does not exist yet (transition compatibility; writes migrate to `.pi/scratch/policy.json`).
+ */
 export async function readProjectPolicy(cwd: string): Promise<ProjectPolicy> {
-	const file = policyFilePath(cwd);
-	try {
-		const raw = JSON.parse(await readFile(file, "utf8")) as {
-			allowedPaths?: unknown;
-			defaultTtlMs?: unknown;
-		} | null;
-		const allowedPaths = Array.isArray(raw?.allowedPaths)
-			? [
-					...new Set(
-						raw.allowedPaths
-							.filter((item): item is string => typeof item === "string" && item.length > 0)
-							.map((item) => resolveLiteralPath(item, cwd)),
-					),
-				]
-			: [];
-		const defaultTtlMs = typeof raw?.defaultTtlMs === "number" && Number.isFinite(raw.defaultTtlMs) && raw.defaultTtlMs >= 0
-			? raw.defaultTtlMs
-			: 0;
-		return { allowedPaths, defaultTtlMs };
-	} catch {
-		return { allowedPaths: [], defaultTtlMs: 0 };
+	const canonicalFile = policyFilePath(cwd);
+	if (fs.existsSync(canonicalFile)) {
+		try {
+			return await parsePolicyFile(canonicalFile, cwd);
+		} catch {
+			return { allowedPaths: [], defaultTtlMs: 0 };
+		}
 	}
+	const legacyFile = legacyPolicyFilePath(cwd);
+	if (fs.existsSync(legacyFile)) {
+		try {
+			return await parsePolicyFile(legacyFile, cwd);
+		} catch {
+			return { allowedPaths: [], defaultTtlMs: 0 };
+		}
+	}
+	return { allowedPaths: [], defaultTtlMs: 0 };
 }
 
 export async function allowProjectPath(cwd: string, targetPath: string, literal = false): Promise<string> {
 	const canonical = literal ? resolveLiteralPath(targetPath, cwd) : resolveCanonicalPath(targetPath, cwd);
-	await ensureWorkspacesClosure(cwd);
 	const policy = await readProjectPolicy(cwd);
+	await ensureScratchClosure(cwd);
 	const allowedPaths = [...new Set([...policy.allowedPaths, canonical])];
 	writeJsonAtomicSync(policyFilePath(cwd), {
 		allowedPaths,
@@ -216,8 +243,8 @@ export async function allowProjectPath(cwd: string, targetPath: string, literal 
 
 export async function denyProjectPath(cwd: string, targetPath: string): Promise<string> {
 	const canonical = resolveCanonicalPath(targetPath, cwd);
-	await ensureWorkspacesClosure(cwd);
 	const policy = await readProjectPolicy(cwd);
+	await ensureScratchClosure(cwd);
 	const allowedPaths = policy.allowedPaths.filter((entry) => entry !== canonical);
 	writeJsonAtomicSync(policyFilePath(cwd), {
 		allowedPaths,
@@ -346,7 +373,7 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 		return { allowed: true, resolvedPath, matchedRoot: "/dev/null" };
 	}
 
-	// 1. Always allow paths inside <cwd> (including <cwd>/.pi/workspaces).
+	// 1. Always allow paths inside <cwd> (including <cwd>/.pi/scratch).
 	if (isInside(canonicalCwd)) {
 		return { allowed: true, resolvedPath, matchedRoot: canonicalCwd };
 	}
@@ -396,19 +423,19 @@ export function evaluatePathAccess(options: PathAccessOptions): PathAccessEvalua
 	return {
 		allowed: false,
 		resolvedPath,
-		reason: `Path "${resolvedPath}" is outside the project working directory "${canonicalCwd}". Use "${workspacesDir(options.cwd)}" for side workspaces or "/tmp" for temporary files.`,
+		reason: `Path "${resolvedPath}" is outside the project working directory "${canonicalCwd}". Use "${scratchDir(options.cwd)}" for scratch directories or "/tmp" for temporary files.`,
 	};
 }
 
 /**
- * If `targetPath` resolves inside `<cwd>/.pi/workspaces/<name>`, returns `<name>`
+ * If `targetPath` resolves inside `<cwd>/.pi/scratch/<name>`, returns `<name>`
  * (excluding metadata files starting with `.` or `policy.json`). `literal` takes `targetPath`
  * as written, as `resolveLiteralPath` does.
  */
-export function extractWorkspaceNameFromPath(targetPath: string, cwd: string, literal = false): string | undefined {
-	const wsRoot = workspacesDir(cwd);
+export function extractScratchNameFromPath(targetPath: string, cwd: string, literal = false): string | undefined {
+	const root = scratchDir(cwd);
 	const resolved = literal ? resolveLiteralPath(targetPath, cwd) : resolveCanonicalPath(targetPath, cwd);
-	const rel = path.relative(wsRoot, resolved);
+	const rel = path.relative(root, resolved);
 	if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${path.sep}`) || rel.startsWith("../") || path.isAbsolute(rel)) {
 		return undefined;
 	}

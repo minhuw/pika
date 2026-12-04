@@ -417,7 +417,7 @@ describe("fffFileAnnotation", () => {
 });
 
 describe("package.json manifest invariants", () => {
-	it("registers fff before workspace and pika (with pika last), declares @ff-labs/fff-node, and wires test:fff", async () => {
+	it("registers fff before scratch and pika (with pika last), declares @ff-labs/fff-node, and wires test:fff", async () => {
 		const { AGENT_RUNTIME_MODULES } = await import("../../manifest.ts");
 		const repoRoot = path.resolve(
 			path.dirname(fileURLToPath(import.meta.url)),
@@ -431,11 +431,11 @@ describe("package.json manifest invariants", () => {
 		};
 
 		const fffIdx = AGENT_RUNTIME_MODULES.indexOf("./fff/index.ts");
-		const workspaceIdx = AGENT_RUNTIME_MODULES.indexOf("./workspace/index.ts");
+		const scratchIdx = AGENT_RUNTIME_MODULES.indexOf("./scratch/index.ts");
 		const pikaIdx = AGENT_RUNTIME_MODULES.indexOf("./pika/index.ts");
 
 		expect(fffIdx).toBeGreaterThanOrEqual(0);
-		expect(workspaceIdx).toBeGreaterThan(fffIdx);
+		expect(scratchIdx).toBeGreaterThan(fffIdx);
 		expect(pikaIdx).toBeGreaterThan(fffIdx);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
 

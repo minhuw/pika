@@ -1,40 +1,42 @@
 import * as fs from "node:fs";
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { releaseAndCollectWorkspace, runScheduledSweep, runWorkspaceGc, summarizeGc, type GcResult } from "./gc.ts";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { releaseAndCollectScratch, runScheduledSweep, runScratchGc, summarizeGc, type GcResult } from "./gc.ts";
 import {
 	allowProjectPath,
 	containsPath,
 	denyProjectPath,
-	ensureWorkspacesClosure,
+	ensureScratchClosure,
 	evaluatePathAccess,
 	extractAgentBrowserWriteTargets,
 	extractAgentDesktopWriteTargets,
-	extractWorkspaceNameFromPath,
+	extractScratchNameFromPath,
 	inspectBashCommand,
+	legacyPolicyFilePath,
 	normalizeAgentDesktopCwd,
 	normalizeFileToolPath,
 	policyFilePath,
+	projectGitFilePath,
 	readProjectPolicy,
 	resolveCanonicalPath,
 	resolveLiteralPath,
-	workspaceGitFilePath,
-	workspacesDir,
+	scratchDir,
 } from "./policy.ts";
 import {
-	assertWorkspaceQuota,
-	heldWorkspaceNames,
-	inspectWorkspaceSafety,
-	markSessionWorkspacesClosed,
+	assertScratchQuota,
+	heldScratchNames,
+	inspectScratchSafety,
+	legacyRegistryFilePath,
+	markSessionScratchClosed,
 	readRegistry,
 	registryFilePath,
-	setWorkspacePin,
-	syncWorkspaces,
-	touchWorkspace,
-	validateWorkspaceName,
-	WORKSPACE_LIMITS,
-	WorkspaceQuotaError,
-	type WorkspaceTouchResult,
+	SCRATCH_LIMITS,
+	ScratchQuotaError,
+	setScratchPin,
+	syncScratchDirs,
+	touchScratch,
+	validateScratchName,
+	type ScratchTouchResult,
 } from "./registry.ts";
 
 import {
@@ -44,14 +46,14 @@ import {
 	type ChildSessionHook,
 } from "../runtime-registry.ts";
 
-export const WORKSPACE_SHARED_KEY = Symbol.for("pi-extensions.workspace");
+export const SCRATCH_SHARED_KEY = Symbol.for("pi-extensions.scratch");
 export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
-export const TELEMETRY_TYPE = "pi-extensions.workspace";
+export const TELEMETRY_TYPE = "pi-extensions.scratch";
 
 export type { ChildSessionHook };
 
-export interface WorkspaceSharedState {
+export interface ScratchSharedState {
 	activeSessionIds: Set<string>;
 	sessionAllowedPaths: Map<string, Set<string>>;
 	openInstances: Set<object>;
@@ -63,8 +65,8 @@ export interface WorkspaceSharedState {
 
 const boundApis = new WeakSet<ExtensionAPI>();
 
-function getSharedState(): WorkspaceSharedState {
-	const state = getOrCreateProcessSingleton<WorkspaceSharedState>(WORKSPACE_SHARED_KEY, () => ({
+function getSharedState(): ScratchSharedState {
+	const state = getOrCreateProcessSingleton<ScratchSharedState>(SCRATCH_SHARED_KEY, () => ({
 		activeSessionIds: new Set<string>(),
 		sessionAllowedPaths: new Map<string, Set<string>>(),
 		openInstances: new Set<object>(),
@@ -78,12 +80,12 @@ function getSharedState(): WorkspaceSharedState {
 
 function syncChildSessionHook(): void {
 	const state = getSharedState();
-	state.hook ??= { name: "workspace", extensionFactory: workspaceExtension };
-	syncNamedChildSessionHook("workspace", state.hook, state.openInstances.size > 0);
+	state.hook ??= { name: "scratch", extensionFactory: scratchExtension };
+	syncNamedChildSessionHook("scratch", state.hook, state.openInstances.size > 0);
 }
 
 /** Resolves when every automatic sweep running in this process has finished. */
-export async function settleWorkspaceSweeps(): Promise<void> {
+export async function settleScratchSweeps(): Promise<void> {
 	await Promise.all([...getSharedState().sweeps.values()]);
 }
 
@@ -158,13 +160,22 @@ function addSessionAllowedPath(ctx: ExtensionContext, allowedPath: string): void
 	set.add(allowedPath);
 }
 
-/** Files protected by the workspace guard: the project allowlist, the workspace registry, and `<cwd>/.git`. */
+/**
+ * Files protected by the scratch guard: the project allowlist, the scratch registry (both canonical
+ * `.pi/scratch/` and legacy `.pi/workspaces/` transition state files), and `<cwd>/.git`.
+ */
 function managedStateFiles(cwd: string): string[] {
-	return [policyFilePath(cwd), registryFilePath(cwd), workspaceGitFilePath(cwd)];
+	return [
+		policyFilePath(cwd),
+		registryFilePath(cwd),
+		legacyPolicyFilePath(cwd),
+		legacyRegistryFilePath(cwd),
+		projectGitFilePath(cwd),
+	];
 }
 
 /**
- * Returns `policy.json`, `.registry.json`, or `<cwd>/.git` when one of `targetPaths` resolves to it.
+ * Returns a managed state file or `<cwd>/.git` when one of `targetPaths` resolves to it.
  * Letter case is ignored: macOS resolves `POLICY.JSON` or `.GIT` to the same file. Each path is taken as written.
  */
 function findManagedStateFile(targetPaths: string[], cwd: string): string | undefined {
@@ -172,11 +183,11 @@ function findManagedStateFile(targetPaths: string[], cwd: string): string | unde
 	return managedStateFiles(cwd).find((file) => resolvedTargets.includes(resolveCanonicalPath(file).toLowerCase()));
 }
 
-export function buildWorkspaceSystemPromptSection(cwd: string): string {
-	return `Workspace rules: Keep file writes inside the current project (${cwd}). When you need a side checkout, clone, worktree, or isolated experiment, create it under ${cwd}/.pi/workspaces/<name> (which is git-ignored) or use the workspace tool. Ephemeral temporary files may use /tmp. Do not create or modify directories in ~/projects or other paths outside ${cwd} unless explicitly approved by the user.`;
+export function buildScratchSystemPromptSection(cwd: string): string {
+	return `Scratch rules: Keep file writes inside the current project (${cwd}). When you need a side checkout, clone, worktree, or isolated experiment, create it under ${cwd}/.pi/scratch/<name> (which is git-ignored) or use the scratch tool. Ephemeral temporary files may use /tmp. Do not create or modify directories in ~/projects or other paths outside ${cwd} unless explicitly approved by the user.`;
 }
 
-export const WorkspaceToolParameters = Type.Object({
+export const ScratchToolParameters = Type.Object({
 	action: Type.Union([
 		Type.Literal("create"),
 		Type.Literal("release"),
@@ -189,7 +200,7 @@ export const WorkspaceToolParameters = Type.Object({
 	ttlHours: Type.Optional(Type.Number({ minimum: 0 })),
 });
 
-export type WorkspaceTelemetry =
+export type ScratchTelemetry =
 	| { event: "create"; name: string; source: "tool" | "guard"; held: number; projectTotal: number }
 	| { event: "quota_refused"; name: string; held: string[]; limit: number }
 	| {
@@ -211,7 +222,7 @@ export type WorkspaceTelemetry =
 	  }
 	| { event: "session_end"; reason: string; held: string[] };
 
-function sweepTelemetry(trigger: "session_start" | "manual", result: GcResult, durationMs: number): WorkspaceTelemetry {
+function sweepTelemetry(trigger: "session_start" | "manual", result: GcResult, durationMs: number): ScratchTelemetry {
 	const { counts, bytesFreed } = summarizeGc(result);
 	return {
 		event: "sweep",
@@ -229,7 +240,7 @@ function formatBytes(bytes: number): string {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-export default function workspaceExtension(pi: ExtensionAPI): void {
+export default function scratchExtension(pi: ExtensionAPI): void {
 	if (boundApis.has(pi)) return;
 	boundApis.add(pi);
 
@@ -237,9 +248,9 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 	let inLoadPass = true;
 	if (pi.events && typeof pi.events.emit === "function" && typeof pi.events.on === "function") {
 		const probe = { alreadyLoaded: false };
-		pi.events.emit("pi-extensions.workspace.load-probe", probe);
+		pi.events.emit("pi-extensions.scratch.load-probe", probe);
 		if (probe.alreadyLoaded) return;
-		pi.events.on("pi-extensions.workspace.load-probe", (data) => {
+		pi.events.on("pi-extensions.scratch.load-probe", (data) => {
 			if (inLoadPass && data && typeof data === "object") {
 				(data as { alreadyLoaded: boolean }).alreadyLoaded = true;
 			}
@@ -250,17 +261,17 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 	// Whether a session is bound to this instance: telemetry and background notices need one.
 	let bound = false;
 
-	const emitTelemetry = (data: WorkspaceTelemetry) => {
+	const emitTelemetry = (data: ScratchTelemetry) => {
 		if (!bound) return;
 		try {
 			pi.appendEntry(TELEMETRY_TYPE, data);
 		} catch (error) {
 			// Telemetry never breaks the operation it records.
-			console.error(`[workspace] telemetry entry "${data.event}" failed:`, error);
+			console.error(`[scratch] telemetry entry "${data.event}" failed:`, error);
 		}
 	};
 
-	const recordTouch = (result: WorkspaceTouchResult, source: "tool" | "guard") => {
+	const recordTouch = (result: ScratchTouchResult, source: "tool" | "guard") => {
 		if (!result.acquired) return;
 		emitTelemetry({
 			event: "create",
@@ -271,7 +282,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		});
 	};
 
-	const recordQuotaRefusal = (error: WorkspaceQuotaError) => {
+	const recordQuotaRefusal = (error: ScratchQuotaError) => {
 		emitTelemetry({ event: "quota_refused", name: error.requested[0]!, held: error.held, limit: error.limit });
 	};
 
@@ -284,24 +295,24 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			try {
 				const outcome = await runScheduledSweep({
 					cwd: projectCwd,
-					intervalMs: WORKSPACE_LIMITS.sweepIntervalMs,
+					intervalMs: SCRATCH_LIMITS.sweepIntervalMs,
 					activeSessionIds: state.activeSessionIds,
 				});
 				if (!outcome) return;
 				emitTelemetry(sweepTelemetry("session_start", outcome.result, outcome.durationMs));
 				const { counts, reviewBytes } = summarizeGc(outcome.result);
-				if (counts.REVIEW >= WORKSPACE_LIMITS.reviewNoticeThreshold && bound && ctx.hasUI) {
+				if (counts.REVIEW >= SCRATCH_LIMITS.reviewNoticeThreshold && bound && ctx.hasUI) {
 					ctx.ui.notify(
-						`${counts.REVIEW} workspaces in ${workspacesDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /workspace gc to review them.`,
+						`${counts.REVIEW} scratch directories in ${scratchDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /scratch gc to review them.`,
 						"info",
 					);
 				}
 			} catch (error) {
-				const message = `Workspace sweep of ${workspacesDir(projectCwd)} failed: ${error instanceof Error ? error.message : String(error)}`;
+				const message = `Scratch sweep of ${scratchDir(projectCwd)} failed: ${error instanceof Error ? error.message : String(error)}`;
 				if (bound && ctx.hasUI) {
 					ctx.ui.notify(message, "error");
 				} else {
-					console.error(`[workspace] ${message}`);
+					console.error(`[scratch] ${message}`);
 				}
 			} finally {
 				state.sweeps.delete(projectCwd);
@@ -326,7 +337,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		syncChildSessionHook();
 		try {
 			if (ctx.cwd && fs.existsSync(ctx.cwd)) {
-				await ensureWorkspacesClosure(ctx.cwd);
+				await ensureScratchClosure(ctx.cwd);
 			}
 		} catch {
 			// Ignore read-only or missing cwd on startup.
@@ -346,15 +357,15 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			emitTelemetry({
 				event: "session_end",
 				reason: event.reason,
-				held: heldWorkspaceNames(await readRegistry(ctx.cwd), sessionId),
+				held: heldScratchNames(await readRegistry(ctx.cwd), sessionId),
 			});
 		}
 		bound = false;
-		// A reloaded session starts again with the same id and still uses its workspaces: it stays active, unclosed.
+		// A reloaded session starts again with the same id and still uses its scratch dirs: it stays active, unclosed.
 		if (sessionId && event.reason !== "reload") {
 			state.activeSessionIds.delete(sessionId);
 			try {
-				await markSessionWorkspacesClosed(ctx.cwd, sessionId);
+				await markSessionScratchClosed(ctx.cwd, sessionId);
 			} catch {
 				// Ignore errors during shutdown.
 			}
@@ -370,14 +381,14 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		}
 		try {
 			if (ctx.cwd && fs.existsSync(ctx.cwd)) {
-				await ensureWorkspacesClosure(ctx.cwd);
+				await ensureScratchClosure(ctx.cwd);
 			}
 		} catch {
 			// Ignore closure creation failure on read-only fs.
 		}
 		if (event?.systemPromptOptions) {
 			event.systemPromptOptions.sections ??= {};
-			event.systemPromptOptions.sections.workspace = buildWorkspaceSystemPromptSection(ctx.cwd);
+			event.systemPromptOptions.sections.scratch = buildScratchSystemPromptSection(ctx.cwd);
 		}
 		return undefined;
 	});
@@ -392,8 +403,8 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		let targetPaths: string[] = [];
 		// Every local write target, deletions included: the state-file block sees them all.
 		let localWritePaths: string[] = [];
-		// Targets that create or change files; a deletion (`rm`, `rmdir`) never registers a workspace.
-		let workspaceTouchPaths: string[] = [];
+		// Targets that create or change files; a deletion (`rm`, `rmdir`) never registers a scratch directory.
+		let scratchTouchPaths: string[] = [];
 		let namedStateFile: string | undefined;
 		const isFileTool = event.toolName === "write" || event.toolName === "edit";
 
@@ -414,7 +425,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			}
 			targetPaths = [filePath];
 			localWritePaths = [filePath];
-			workspaceTouchPaths = [filePath];
+			scratchTouchPaths = [filePath];
 		} else if (event.toolName === "bash") {
 			const input = event.input as { command?: unknown } | undefined;
 			const command = typeof input?.command === "string" ? input.command : undefined;
@@ -423,7 +434,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			// A command that names a state file counts whatever it is, not only the writes the extractor knows.
 			const inspected = inspectBashCommand(command, ctx.cwd, ctx.cwd, managedStateFiles(ctx.cwd));
 			localWritePaths = inspected.writeTargets.map((target) => target.path);
-			workspaceTouchPaths = inspected.writeTargets.filter((target) => !target.deletes).map((target) => target.path);
+			scratchTouchPaths = inspected.writeTargets.filter((target) => !target.deletes).map((target) => target.path);
 			namedStateFile = inspected.namedStateFile;
 			targetPaths = localWritePaths;
 		} else if (event.toolName === "process_start") {
@@ -436,7 +447,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			if (command && command.trim()) {
 				const inspected = inspectBashCommand(command, targetCwd, ctx.cwd, managedStateFiles(ctx.cwd));
 				localWritePaths = inspected.writeTargets.map((target) => target.path);
-				workspaceTouchPaths = inspected.writeTargets.filter((target) => !target.deletes).map((target) => target.path);
+				scratchTouchPaths = inspected.writeTargets.filter((target) => !target.deletes).map((target) => target.path);
 				namedStateFile = inspected.namedStateFile;
 			}
 			// Keep raw `cleanedCwd` first so `isRelativeParentTraversal` still fires in `evaluatePathAccess`.
@@ -451,7 +462,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			const targetCwd = rawCwd ? resolveLiteralPath(rawCwd, ctx.cwd) : ctx.cwd;
 			const writeTargets = extractAgentBrowserWriteTargets(argv, targetCwd);
 			localWritePaths = writeTargets;
-			workspaceTouchPaths = writeTargets;
+			scratchTouchPaths = writeTargets;
 			// Keep raw `rawCwd` first so `isRelativeParentTraversal` still fires in `evaluatePathAccess`.
 			targetPaths = [...(rawCwd ? [rawCwd] : []), ...localWritePaths];
 		} else if (event.toolName === "agent_desktop") {
@@ -466,7 +477,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			const writeTargets = extractAgentDesktopWriteTargets(argv, targetCwd);
 			if (writeTargets.length === 0) return undefined;
 			localWritePaths = writeTargets;
-			workspaceTouchPaths = writeTargets;
+			scratchTouchPaths = writeTargets;
 			targetPaths = writeTargets;
 		} else {
 			return undefined;
@@ -475,44 +486,44 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 		// The guard's own state and <cwd>/.git are never a tool's to write: no prompt, and no allow list unblocks them.
 		const managedFile = findManagedStateFile(localWritePaths, ctx.cwd) ?? namedStateFile;
 		if (managedFile) {
-			if (managedFile === workspaceGitFilePath(ctx.cwd)) {
+			if (managedFile === projectGitFilePath(ctx.cwd)) {
 				return {
 					block: true,
-					reason: `Blocked write to "${managedFile}": modifying the workspace ".git" entry directly is not allowed because it controls Git metadata path access.`,
+					reason: `Blocked write to "${managedFile}": modifying the project ".git" entry directly is not allowed because it controls Git metadata path access.`,
 				};
 			}
 			return {
 				block: true,
-				reason: `Blocked write to "${managedFile}": this file is managed by the workspace extension and tool calls cannot change it. The user changes it with "/workspace allow <path>" or "/workspace deny <path>".`,
+				reason: `Blocked write to "${managedFile}": this file is managed by the scratch extension and tool calls cannot change it. The user changes it with "/scratch allow <path>" or "/scratch deny <path>".`,
 			};
 		}
 
-		// Workspaces this call touches; a path whose first segment is no valid workspace name registers nothing.
-		const touchedWorkspaces = [
+		// Scratch directories this call touches; a path whose first segment is no valid scratch name registers nothing.
+		const touchedScratchDirs = [
 			...new Set(
-				workspaceTouchPaths.flatMap((touchPath) => {
-					const wsName = extractWorkspaceNameFromPath(touchPath, ctx.cwd, true);
-					if (!wsName) return [];
+				scratchTouchPaths.flatMap((touchPath) => {
+					const name = extractScratchNameFromPath(touchPath, ctx.cwd, true);
+					if (!name) return [];
 					try {
-						return [validateWorkspaceName(wsName)];
+						return [validateScratchName(name)];
 					} catch {
 						return [];
 					}
 				}),
 			),
 		];
-		// Refuse before any approval prompt: a call that would hold too many workspaces never runs.
-		if (sessionId && touchedWorkspaces.length > 0) {
+		// Refuse before any approval prompt: a call that would hold too many scratch directories never runs.
+		if (sessionId && touchedScratchDirs.length > 0) {
 			try {
-				assertWorkspaceQuota(
+				assertScratchQuota(
 					await readRegistry(ctx.cwd),
 					sessionId,
-					touchedWorkspaces,
-					WORKSPACE_LIMITS.maxHeldPerSession,
+					touchedScratchDirs,
+					SCRATCH_LIMITS.maxHeldPerSession,
 					{ activeSessionIds: state.activeSessionIds },
 				);
 			} catch (error) {
-				if (!(error instanceof WorkspaceQuotaError)) throw error;
+				if (!(error instanceof ScratchQuotaError)) throw error;
 				recordQuotaRefusal(error);
 				return { block: true, reason: error.message };
 			}
@@ -537,7 +548,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 
 			if (check.allowed) continue;
 
-			const blockedReason = `Blocked write outside project working directory: "${resolvedPath}". Use "${workspacesDir(ctx.cwd)}/<name>" for side workspaces or "/tmp" for temporary files, or ask the user to run "/workspace allow ${resolvedPath}".`;
+			const blockedReason = `Blocked write outside project working directory: "${resolvedPath}". Use "${scratchDir(ctx.cwd)}/<name>" for scratch directories or "/tmp" for temporary files, or ask the user to run "/scratch allow ${resolvedPath}".`;
 
 			if (!ctx.hasUI || isChildSession(ctx) || typeof ctx.ui?.select !== "function") {
 				return {
@@ -547,7 +558,7 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			}
 
 			const choice = await ctx.ui.select(
-				`Allow write outside workspace (${resolvedPath})?`,
+				`Allow write outside project (${resolvedPath})?`,
 				["Allow once", "Allow for this session", "Allow for this project", "Deny"],
 			);
 
@@ -576,10 +587,10 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 			};
 		}
 
-		// Auto-register any workspace touched under <cwd>/.pi/workspaces/<name>.
-		for (const wsName of touchedWorkspaces) {
-			const result = await touchWorkspace(ctx.cwd, {
-				name: wsName,
+		// Auto-register any scratch directory touched under <cwd>/.pi/scratch/<name>.
+		for (const name of touchedScratchDirs) {
+			const result = await touchScratch(ctx.cwd, {
+				name,
 				sessionId,
 				sessionTitle: typeof pi.getSessionName === "function" ? pi.getSessionName() : undefined,
 				pid: process.pid,
@@ -592,35 +603,35 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerTool({
-		name: "workspace",
-		label: "Workspace",
+		name: "scratch",
+		label: "Scratch",
 		description:
-			"Create, list, pin, unpin, or release isolated project workspaces under <cwd>/.pi/workspaces/<name>. Use this for side git clones, worktrees, or scratch directories that belong to this project.",
-		promptSnippet: "Manage isolated side workspaces under .pi/workspaces/<name> (create, list, pin, unpin, release).",
-		parameters: WorkspaceToolParameters,
+			"Create, list, pin, unpin, or release isolated project scratch directories under <cwd>/.pi/scratch/<name>. Use this for side git clones, worktrees, or scratch directories that belong to this project.",
+		promptSnippet: "Manage isolated scratch directories under .pi/scratch/<name> (create, list, pin, unpin, release).",
+		parameters: ScratchToolParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const sessionId = ctx.sessionManager?.getSessionId?.();
 			const sessionTitle = typeof pi.getSessionName === "function" ? pi.getSessionName() : undefined;
 
 			if (params.action === "create") {
 				if (!params.name) {
-					throw new Error('Workspace "name" is required for action "create".');
+					throw new Error('Scratch "name" is required for action "create".');
 				}
 				const ttlMs = typeof params.ttlHours === "number" ? Math.round(params.ttlHours * 3600_000) : undefined;
-				let result: WorkspaceTouchResult;
+				let result: ScratchTouchResult;
 				try {
-					result = await touchWorkspace(ctx.cwd, {
+					result = await touchScratch(ctx.cwd, {
 						name: params.name,
 						purpose: params.purpose,
 						sessionId,
 						sessionTitle,
 						pid: process.pid,
 						ttlMs,
-						maxHeld: WORKSPACE_LIMITS.maxHeldPerSession,
+						maxHeld: SCRATCH_LIMITS.maxHeldPerSession,
 						activeSessionIds: getSharedState().activeSessionIds,
 					});
 				} catch (error) {
-					if (error instanceof WorkspaceQuotaError) recordQuotaRefusal(error);
+					if (error instanceof ScratchQuotaError) recordQuotaRefusal(error);
 					throw error;
 				}
 				recordTouch(result, "tool");
@@ -629,25 +640,25 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					content: [
 						{
 							type: "text",
-							text: `Workspace "${entry.name}" ready at ${entry.path}${entry.purpose ? ` (${entry.purpose})` : ""}.${result.ownedByOther ? " Another active session owns it; it does not count toward this session's quota." : ""}`,
+							text: `Scratch "${entry.name}" ready at ${entry.path}${entry.purpose ? ` (${entry.purpose})` : ""}.${result.ownedByOther ? " Another active session owns it; it does not count toward this session's quota." : ""}`,
 						},
 					],
-					details: { action: "create", workspace: entry },
+					details: { action: "create", scratch: entry },
 				};
 			}
 
 			if (params.action === "release") {
 				if (!params.name) {
-					throw new Error('Workspace "name" is required for action "release".');
+					throw new Error('Scratch "name" is required for action "release".');
 				}
-				const outcome = await releaseAndCollectWorkspace({
+				const outcome = await releaseAndCollectScratch({
 					cwd: ctx.cwd,
 					name: params.name,
 					sessionId,
 					activeSessionIds: getSharedState().activeSessionIds,
 				});
 				if (!outcome) {
-					throw new Error(`Workspace "${params.name}" does not exist.`);
+					throw new Error(`Scratch "${params.name}" does not exist.`);
 				}
 				const { entry, report, removed } = outcome;
 				const createdAt = Date.parse(entry.createdAt);
@@ -661,196 +672,208 @@ export default function workspaceExtension(pi: ExtensionAPI): void {
 					ageMs: Number.isFinite(createdAt) ? Date.now() - createdAt : 0,
 				});
 				const text = removed
-					? `Released and removed workspace "${entry.name}" (${entry.path}).`
-					: `Released workspace "${entry.name}" but kept it (${entry.path}): ${report.status} — ${report.reasons.join(", ")}. It no longer counts toward this session's quota. To have it removed, commit and push its work or delete its scratch files, then release it again; or pin it to keep it.`;
+					? `Released and removed scratch "${entry.name}" (${entry.path}).`
+					: `Released scratch "${entry.name}" but kept it (${entry.path}): ${report.status} — ${report.reasons.join(", ")}. It no longer counts toward this session's quota. To have it removed, commit and push its work or delete its scratch files, then release it again; or pin it to keep it.`;
 				return {
 					content: [{ type: "text", text }],
-					details: { action: "release", workspace: entry, status: report.status, reasons: report.reasons, removed },
+					details: { action: "release", scratch: entry, status: report.status, reasons: report.reasons, removed },
 				};
 			}
 
 			if (params.action === "pin" || params.action === "unpin") {
 				if (!params.name) {
-					throw new Error(`Workspace "name" is required for action "${params.action}".`);
+					throw new Error(`Scratch "name" is required for action "${params.action}".`);
 				}
 				const pinned = params.action === "pin";
-				const entry = await setWorkspacePin(ctx.cwd, params.name, pinned);
+				const entry = await setScratchPin(ctx.cwd, params.name, pinned);
 				if (!entry) {
-					throw new Error(`Workspace "${params.name}" does not exist.`);
+					throw new Error(`Scratch "${params.name}" does not exist.`);
 				}
 				return {
 					content: [
 						{
 							type: "text",
-							text: `${pinned ? "Pinned" : "Unpinned"} workspace "${entry.name}" (${entry.path}).`,
+							text: `${pinned ? "Pinned" : "Unpinned"} scratch "${entry.name}" (${entry.path}).`,
 						},
 					],
-					details: { action: params.action, workspace: entry },
+					details: { action: params.action, scratch: entry },
 				};
 			}
 
 			// action === "list"
-			const entries = await syncWorkspaces(ctx.cwd);
+			const entries = await syncScratchDirs(ctx.cwd);
 			const activeIds = getSharedState().activeSessionIds;
 			const reports = await Promise.all(
-				entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds: activeIds })),
+				entries.map((entry) => inspectScratchSafety(entry, { activeSessionIds: activeIds })),
 			);
 			if (reports.length === 0) {
 				return {
-					content: [{ type: "text", text: `No workspaces in ${workspacesDir(ctx.cwd)}.` }],
-					details: { action: "list", workspaces: [] },
+					content: [{ type: "text", text: `No scratch directories in ${scratchDir(ctx.cwd)}.` }],
+					details: { action: "list", scratchDirs: [] },
 				};
 			}
 			const lines = reports.map(
 				(r) =>
-					`- ${r.entry.name} [${r.status}] (${r.reasons.join(", ")}) — ${r.entry.path}${r.entry.purpose ? ` (${r.entry.purpose})` : ""}`,
+					`- ${r.entry.name}${r.entry.legacy ? " (legacy)" : ""} [${r.status}] (${r.reasons.join(", ")}) — ${r.entry.path}${r.entry.purpose ? ` (${r.entry.purpose})` : ""}`,
 			);
 			return {
-				content: [{ type: "text", text: `Workspaces in ${workspacesDir(ctx.cwd)}:\n${lines.join("\n")}` }],
-				details: { action: "list", workspaces: reports },
+				content: [{ type: "text", text: `Scratch directories in ${scratchDir(ctx.cwd)}:\n${lines.join("\n")}` }],
+				details: { action: "list", scratchDirs: reports },
 			};
 		},
 	});
 
-	pi.registerCommand("workspace", {
-		description:
-			"Manage project workspaces and external path permissions: /workspace [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
-		handler: async (args, ctx) => {
-			pi.appendEntry("pi-extensions.command", { command: "workspace", kind: "extension", extension: "workspace" });
-			const trimmed = args.trim();
-			const tokens = trimmed ? trimmed.split(/\s+/) : [];
-			const subcommand = (tokens[0] ?? "list").toLowerCase();
-			const rest = tokens.slice(1);
+	async function handleScratchCommand(args: string, ctx: ExtensionCommandContext, commandName: "scratch" | "workspace"): Promise<void> {
+		pi.appendEntry("pi-extensions.command", { command: commandName, kind: "extension", extension: "scratch" });
+		const trimmed = args.trim();
+		const tokens = trimmed ? trimmed.split(/\s+/) : [];
+		const subcommand = (tokens[0] ?? "list").toLowerCase();
+		const rest = tokens.slice(1);
 
-			if (!trimmed || subcommand === "list") {
-				const entries = await syncWorkspaces(ctx.cwd);
-				const activeIds = getSharedState().activeSessionIds;
-				const reports = await Promise.all(
-					entries.map((entry) => inspectWorkspaceSafety(entry, { activeSessionIds: activeIds })),
-				);
-				const policy = await readProjectPolicy(ctx.cwd);
-				const sessionAllowed = [...getEffectiveSessionAllowedPaths(ctx)];
-
-				const lines: string[] = [];
-				if (reports.length === 0) {
-					lines.push(`No workspaces in ${workspacesDir(ctx.cwd)}.`);
-				} else {
-					lines.push(`Workspaces in ${workspacesDir(ctx.cwd)}:`);
-					for (const report of reports) {
-						const purposePart = report.entry.purpose ? ` — ${report.entry.purpose}` : "";
-						lines.push(
-							`  ${report.entry.name}: ${report.status} (${report.reasons.join(", ")}, ${formatBytes(report.sizeBytes)})${purposePart} [${report.entry.path}]`,
-						);
-					}
-				}
-
-				const allowedCombined = [...new Set([...policy.allowedPaths, ...sessionAllowed])];
-				if (allowedCombined.length > 0) {
-					lines.push(`Allowed external paths: ${allowedCombined.join(", ")}`);
-				}
-
-				ctx.ui.notify(lines.join("\n"), "info");
-				return;
-			}
-
-			if (subcommand === "allow") {
-				const rawPath = trimmed.slice(tokens[0]!.length).trim();
-				if (!rawPath) {
-					ctx.ui.notify("Usage: /workspace allow <path>", "warning");
-					return;
-				}
-				const canonical = await allowProjectPath(ctx.cwd, rawPath);
-				addSessionAllowedPath(ctx, canonical);
-				ctx.ui.notify(`Allowed external path: ${canonical}`, "info");
-				return;
-			}
-
-			if (subcommand === "deny") {
-				const rawPath = trimmed.slice(tokens[0]!.length).trim();
-				if (!rawPath) {
-					ctx.ui.notify("Usage: /workspace deny <path>", "warning");
-					return;
-				}
-				const canonical = await denyProjectPath(ctx.cwd, rawPath);
-				const state = getSharedState();
-				for (const set of state.sessionAllowedPaths.values()) {
-					for (const entry of [...set]) {
-						if (containsPath(canonical, resolveLiteralPath(entry, ctx.cwd))) {
-							set.delete(entry);
-						}
-					}
-				}
-				ctx.ui.notify(`Denied external path: ${canonical}`, "info");
-				return;
-			}
-
-			if (subcommand === "pin" || subcommand === "unpin") {
-				const name = rest[0];
-				if (!name) {
-					ctx.ui.notify(`Usage: /workspace ${subcommand} <name>`, "warning");
-					return;
-				}
-				const pinned = subcommand === "pin";
-				const updated = await setWorkspacePin(ctx.cwd, name, pinned);
-				if (!updated) {
-					ctx.ui.notify(`Workspace "${name}" not found.`, "warning");
-					return;
-				}
-				ctx.ui.notify(`${pinned ? "Pinned" : "Unpinned"} workspace "${name}".`, "info");
-				return;
-			}
-
-			if (subcommand === "gc") {
-				const dryRun = rest.includes("--dry-run");
-				const yes = rest.includes("--yes");
-				const allProjects = rest.includes("--all");
-				const activeIds = getSharedState().activeSessionIds;
-
-				const started = Date.now();
-				const result = await runWorkspaceGc({
-					cwd: ctx.cwd,
-					allProjects,
-					dryRun,
-					activeSessionIds: activeIds,
-					confirmReview:
-						ctx.hasUI && !yes && !dryRun && typeof ctx.ui?.select === "function"
-							? async (report) => {
-									const choice = await ctx.ui.select(
-										`Workspace "${report.entry.name}" needs review (${report.reasons.join(", ")}). Action?`,
-										["Keep for now", "Pin permanently", "Remove anyway"],
-									);
-									if (choice === "Remove anyway") return "remove";
-									if (choice === "Pin permanently") return "pin";
-									return "skip";
-								}
-							: undefined,
-				});
-
-				if (!dryRun) {
-					emitTelemetry(sweepTelemetry("manual", result, Date.now() - started));
-				}
-				const removedNames = result.removed.map((r) => r.entry.name).join(", ") || "none";
-				const keptNames = result.kept.map((r) => `${r.entry.name} (${r.status})`).join(", ") || "none";
-				const pinnedNames = result.pinned.map((r) => r.entry.name).join(", ");
-				const parts = [
-					`${dryRun ? "[Dry run] " : ""}Workspace GC complete:`,
-					`Removed (${result.removed.length}): ${removedNames}`,
-					`Kept (${result.kept.length}): ${keptNames}`,
-				];
-				if (result.pinned.length > 0) {
-					parts.push(`Newly pinned (${result.pinned.length}): ${pinnedNames}`);
-				}
-				if (result.prunedProjects.length > 0) {
-					parts.push(`Pruned missing projects (${result.prunedProjects.length}): ${result.prunedProjects.join(", ")}`);
-				}
-				ctx.ui.notify(parts.join("\n"), "info");
-				return;
-			}
-
-			ctx.ui.notify(
-				"Usage: /workspace [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
-				"warning",
+		if (!trimmed || subcommand === "list") {
+			const entries = await syncScratchDirs(ctx.cwd);
+			const activeIds = getSharedState().activeSessionIds;
+			const reports = await Promise.all(
+				entries.map((entry) => inspectScratchSafety(entry, { activeSessionIds: activeIds })),
 			);
+			const policy = await readProjectPolicy(ctx.cwd);
+			const sessionAllowed = [...getEffectiveSessionAllowedPaths(ctx)];
+
+			const lines: string[] = [];
+			if (reports.length === 0) {
+				lines.push(`No scratch directories in ${scratchDir(ctx.cwd)}.`);
+			} else {
+				lines.push(`Scratch directories in ${scratchDir(ctx.cwd)}:`);
+				for (const report of reports) {
+					const purposePart = report.entry.purpose ? ` — ${report.entry.purpose}` : "";
+					const legacyTag = report.entry.legacy ? " [legacy]" : "";
+					lines.push(
+						`  ${report.entry.name}${legacyTag}: ${report.status} (${report.reasons.join(", ")}, ${formatBytes(report.sizeBytes)})${purposePart} [${report.entry.path}]`,
+					);
+				}
+			}
+
+			const allowedCombined = [...new Set([...policy.allowedPaths, ...sessionAllowed])];
+			if (allowedCombined.length > 0) {
+				lines.push(`Allowed external paths: ${allowedCombined.join(", ")}`);
+			}
+
+			ctx.ui.notify(lines.join("\n"), "info");
+			return;
+		}
+
+		if (subcommand === "allow") {
+			const rawPath = trimmed.slice(tokens[0]!.length).trim();
+			if (!rawPath) {
+				ctx.ui.notify("Usage: /scratch allow <path>", "warning");
+				return;
+			}
+			const canonical = await allowProjectPath(ctx.cwd, rawPath);
+			addSessionAllowedPath(ctx, canonical);
+			ctx.ui.notify(`Allowed external path: ${canonical}`, "info");
+			return;
+		}
+
+		if (subcommand === "deny") {
+			const rawPath = trimmed.slice(tokens[0]!.length).trim();
+			if (!rawPath) {
+				ctx.ui.notify("Usage: /scratch deny <path>", "warning");
+				return;
+			}
+			const canonical = await denyProjectPath(ctx.cwd, rawPath);
+			const state = getSharedState();
+			for (const set of state.sessionAllowedPaths.values()) {
+				for (const entry of [...set]) {
+					if (containsPath(canonical, resolveLiteralPath(entry, ctx.cwd))) {
+						set.delete(entry);
+					}
+				}
+			}
+			ctx.ui.notify(`Denied external path: ${canonical}`, "info");
+			return;
+		}
+
+		if (subcommand === "pin" || subcommand === "unpin") {
+			const name = rest[0];
+			if (!name) {
+				ctx.ui.notify(`Usage: /scratch ${subcommand} <name>`, "warning");
+				return;
+			}
+			const pinned = subcommand === "pin";
+			const updated = await setScratchPin(ctx.cwd, name, pinned);
+			if (!updated) {
+				ctx.ui.notify(`Scratch "${name}" not found.`, "warning");
+				return;
+			}
+			ctx.ui.notify(`${pinned ? "Pinned" : "Unpinned"} scratch "${name}".`, "info");
+			return;
+		}
+
+		if (subcommand === "gc") {
+			const dryRun = rest.includes("--dry-run");
+			const yes = rest.includes("--yes");
+			const allProjects = rest.includes("--all");
+			const activeIds = getSharedState().activeSessionIds;
+
+			const started = Date.now();
+			const result = await runScratchGc({
+				cwd: ctx.cwd,
+				allProjects,
+				dryRun,
+				activeSessionIds: activeIds,
+				confirmReview:
+					ctx.hasUI && !yes && !dryRun && typeof ctx.ui?.select === "function"
+						? async (report) => {
+								const choice = await ctx.ui.select(
+									`Scratch "${report.entry.name}" needs review (${report.reasons.join(", ")}). Action?`,
+									["Keep for now", "Pin permanently", "Remove anyway"],
+								);
+								if (choice === "Remove anyway") return "remove";
+								if (choice === "Pin permanently") return "pin";
+								return "skip";
+							}
+						: undefined,
+			});
+
+			if (!dryRun) {
+				emitTelemetry(sweepTelemetry("manual", result, Date.now() - started));
+			}
+			const removedNames = result.removed.map((r) => r.entry.name).join(", ") || "none";
+			const keptNames = result.kept.map((r) => `${r.entry.name} (${r.status})`).join(", ") || "none";
+			const pinnedNames = result.pinned.map((r) => r.entry.name).join(", ");
+			const parts = [
+				`${dryRun ? "[Dry run] " : ""}Scratch GC complete:`,
+				`Removed (${result.removed.length}): ${removedNames}`,
+				`Kept (${result.kept.length}): ${keptNames}`,
+			];
+			if (result.pinned.length > 0) {
+				parts.push(`Newly pinned (${result.pinned.length}): ${pinnedNames}`);
+			}
+			if (result.prunedProjects.length > 0) {
+				parts.push(`Pruned missing projects (${result.prunedProjects.length}): ${result.prunedProjects.join(", ")}`);
+			}
+			ctx.ui.notify(parts.join("\n"), "info");
+			return;
+		}
+
+		ctx.ui.notify(
+			"Usage: /scratch [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
+			"warning",
+		);
+	}
+
+	pi.registerCommand("scratch", {
+		description:
+			"Manage project scratch directories and external path permissions: /scratch [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
+		handler: (args, ctx) => handleScratchCommand(args, ctx, "scratch"),
+	});
+
+	// Hidden transition-compatibility alias for one release cycle (RFC-008 §4.4).
+	pi.registerCommand("workspace", {
+		description: "Deprecated alias for /scratch; use /scratch instead",
+		handler: async (args, ctx) => {
+			ctx.ui.notify("Deprecated: /workspace has been renamed to /scratch. Use /scratch instead.", "warning");
+			await handleScratchCommand(args, ctx, "workspace");
 		},
 	});
 }

@@ -5,7 +5,7 @@ import { request, timing } from "./client.ts";
 import dreamExtension from "./dream/index.ts";
 import { type MemoryPin, PIN_ENTRY } from "./entries.ts";
 import { type MemoryView, sectionText } from "./format.ts";
-import { cwdOf, memoryForgetTool, memoryReadTool, memorySaveTool, where } from "./tools.ts";
+import { cwdOf, isConversationMemoryDisabled, isConversationMode, memoryForgetTool, memoryReadTool, memorySaveTool, where } from "./tools.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 
@@ -31,9 +31,11 @@ function readPin(ctx: ExtensionContext): MemoryPin | undefined {
 
 /** memory: durable notes per user and per project on the user's pika server, their index pinned in the system prompt, and dreams that consolidate them. */
 export default function memoryExtension(pi: ExtensionAPI): void {
-	pi.registerTool(memoryReadTool());
-	pi.registerTool(memorySaveTool());
-	pi.registerTool(memoryForgetTool());
+	const userOnly = isConversationMode();
+	const defaultActive = isConversationMemoryDisabled() ? false : undefined;
+	pi.registerTool(memoryReadTool({ ...(userOnly ? { userOnly: true } : {}), ...(defaultActive === false ? { defaultActive: false } : {}) }));
+	pi.registerTool(memorySaveTool({ ...(userOnly ? { userOnly: true } : {}), ...(defaultActive === false ? { defaultActive: false } : {}) }));
+	pi.registerTool(memoryForgetTool({ ...(userOnly ? { userOnly: true } : {}), ...(defaultActive === false ? { defaultActive: false } : {}) }));
 
 	/** Fetches the index for a fresh session's pin, within `timing.indexTimeoutMs` in all; every failure pins no index. */
 	async function fetchPin(cwd: string): Promise<MemoryPin> {
@@ -41,12 +43,17 @@ export default function memoryExtension(pi: ExtensionAPI): void {
 		const deadline = Date.now() + timing.indexTimeoutMs;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			const late = new Promise<never>((_resolve, reject) => {
-				timer = setTimeout(() => reject(new Error(`no repository within ${timing.indexTimeoutMs / 1000} s`)), timing.indexTimeoutMs);
-				timer.unref?.();
-			});
-			const repository = where(await Promise.race([resolveRepository(cwd), late]));
-			clearTimeout(timer);
+			const repository = isConversationMode()
+				? {}
+				: await (async () => {
+					const late = new Promise<never>((_resolve, reject) => {
+						timer = setTimeout(() => reject(new Error(`no repository within ${timing.indexTimeoutMs / 1000} s`)), timing.indexTimeoutMs);
+						timer.unref?.();
+					});
+					const info = where(await Promise.race([resolveRepository(cwd), late]));
+					clearTimeout(timer);
+					return info;
+				})();
 			const view = await request<MemoryView>(cwd, "GET", `memory?${new URLSearchParams({ view: "index", ...repository })}`, { timeoutMs: Math.max(1, deadline - Date.now()) });
 			const archivalCount = typeof view.archivalCount === "number" && view.archivalCount > 0 ? view.archivalCount : undefined;
 			return {
@@ -68,6 +75,7 @@ export default function memoryExtension(pi: ExtensionAPI): void {
 			// An existing pin applies in every mode, so a print or JSON resume keeps the section and its cache.
 			let pin = readPin(ctx);
 			if (!pin) {
+				if (isConversationMemoryDisabled()) return undefined;
 				if (!mayPin(ctx)) return undefined;
 				// A session with history may have its prompt cached already, so it never gains a section.
 				if (ctx.sessionManager.getEntries().some(isRequested)) return undefined;

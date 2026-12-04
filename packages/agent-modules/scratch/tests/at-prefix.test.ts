@@ -5,17 +5,17 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import workspaceExtension from "../index.ts";
+import scratchExtension from "../index.ts";
 import { normalizeFileToolPath, resolveCanonicalPath } from "../policy.ts";
 import { readRegistry } from "../registry.ts";
 import { bashExternalWritePaths, bashWritePaths } from "./support/policy-helpers.ts";
 import {
-	createWorkspaceSandbox,
-	startWorkspaceSession,
-	type WorkspaceSandbox,
+	createScratchSandbox,
+	startScratchSession,
+	type ScratchSandbox,
 } from "./support/session-harness.ts";
 
-let sandbox: WorkspaceSandbox;
+let sandbox: ScratchSandbox;
 let sandboxRoot: string;
 let projectCwd: string;
 let outsideDir: string;
@@ -23,7 +23,7 @@ let agentDir: string;
 let sessionDir: string;
 
 beforeEach(async () => {
-	sandbox = await createWorkspaceSandbox("pi-workspace-at-prefix-");
+	sandbox = await createScratchSandbox("pi-workspace-at-prefix-");
 	({ sandboxRoot, projectCwd, outsideDir, agentDir, sessionDir } = sandbox);
 });
 
@@ -44,7 +44,7 @@ function outsideSpellings(): { spelling: string; target: string }[] {
 
 /** A real Pi session on the faux provider, bound without UI, so unapproved external writes are blocked. */
 function startHeadlessSession() {
-	return startWorkspaceSession({
+	return startScratchSession({
 		cwd: projectCwd,
 		agentDir,
 		sessionDir,
@@ -63,7 +63,7 @@ type ToolCallHandler = (
 /** The extension's `tool_call` handler, for judging a call without running its tool. */
 function loadToolCallHandler(): ToolCallHandler {
 	let toolCall: ToolCallHandler | undefined;
-	workspaceExtension({
+	scratchExtension({
 		on: (event: string, handler: ToolCallHandler) => {
 			if (event === "tool_call") toolCall = handler;
 		},
@@ -150,7 +150,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 		const canonicalOutside = resolveCanonicalPath(outsideDir);
 
 		expect(await toolCall({ toolName: "write", input: { path: `@${outsideDir}/allowed.txt` } }, ctx)).toBeUndefined();
-		expect(titles).toEqual([`Allow write outside workspace (${path.join(canonicalOutside, "allowed.txt")})?`]);
+		expect(titles).toEqual([`Allow write outside project (${path.join(canonicalOutside, "allowed.txt")})?`]);
 
 		// The session allowlist holds the real file, so other spellings of it pass unprompted.
 		for (const spelling of [path.join(outsideDir, "allowed.txt"), `file://${outsideDir}/allowed.txt`]) {
@@ -212,7 +212,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 			h.faux.setResponses([
 				fauxAssistantMessage([
 					fauxToolCall("write", { path: "@src/at-relative.txt", content: "v1\n" }),
-					fauxToolCall("write", { path: "@.pi/workspaces/at-ws/notes.txt", content: "notes\n" }),
+					fauxToolCall("write", { path: "@.pi/scratch/at-ws/notes.txt", content: "notes\n" }),
 					fauxToolCall("write", { path: `@@${outsideDir}/double-at.txt`, content: "double\n" }),
 					fauxToolCall("write", { path: ` @${outsideDir}/spaced.txt`, content: "spaced\n" }),
 				]),
@@ -227,7 +227,7 @@ describe("workspace write guard — paths Pi's write and edit tools resolve diff
 			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
 			expect(await readFile(path.join(projectCwd, "src", "at-relative.txt"), "utf8")).toBe("v2\n");
 			// The workspace Pi wrote into is the one registered.
-			expect(await readFile(path.join(projectCwd, ".pi", "workspaces", "at-ws", "notes.txt"), "utf8")).toBe("notes\n");
+			expect(await readFile(path.join(projectCwd, ".pi", "scratch", "at-ws", "notes.txt"), "utf8")).toBe("notes\n");
 			expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["at-ws"]);
 			// `@@/abs/...` and a leading space keep the path relative: Pi writes these inside the project.
 			expect(await readFile(path.join(projectCwd, `@${outsideDir}`, "double-at.txt"), "utf8")).toBe("double\n");
@@ -324,7 +324,7 @@ describe("workspace write guard — a write or edit path is taken literally once
 					}),
 				);
 				expect(denied, spelling).toMatchObject({ block: true });
-				expect(titles, spelling).toEqual([`Allow write outside workspace (${target})?`]);
+				expect(titles, spelling).toEqual([`Allow write outside project (${target})?`]);
 			}
 		},
 	);
@@ -526,7 +526,7 @@ describe("workspace write guard — a write or edit path is taken literally once
 				}),
 			);
 			expect(denied, command).toMatchObject({ block: true });
-			expect(titles, command).toEqual([`Allow write outside workspace (${target})?`]);
+			expect(titles, command).toEqual([`Allow write outside project (${target})?`]);
 		}
 	});
 

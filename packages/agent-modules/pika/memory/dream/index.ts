@@ -8,7 +8,7 @@ import { MemoryServerError } from "../client.ts";
 import { DREAM_ENTRY, type DreamRecord } from "../entries.ts";
 import type { MemoryView, Note } from "../format.ts";
 import { memoryLogItems, showMemoryLog } from "../log.ts";
-import { cwdOf, where } from "../tools.ts";
+import { cwdOf, isConversationMode, where } from "../tools.ts";
 import { READ_TOOLS, SESSION_LINK_TYPE, spawnDreamChild } from "./child.ts";
 import { kickoffText } from "./prompt.ts";
 import { credentialsChange, type DreamChild, type DreamMode, DreamRun, dreamLimits, type Grant, type SpawnOptions } from "./run.ts";
@@ -137,6 +137,7 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 	function arm(ctx: ExtensionContext): void {
 		clearTimeout(timer);
 		timer = undefined;
+		if (isConversationMode()) { waiting = false; return; }
 		const settings = loadMemorySettings(getAgentDir());
 		if (!settings.autoDream) { waiting = false; return; }
 		waiting = true;
@@ -150,6 +151,7 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 		if (!waiting) return;
 		waiting = false;
 		try {
+			if (isConversationMode()) return;
 			if (!ctx.isIdle() || ctx.hasPendingMessages() || uiDepth > 0) return;
 			if (!isTopLevel(ctx) || !loadMemorySettings(getAgentDir()).autoDream) return;
 			// A session kept only in memory (`--no-session`) never dreams by itself.
@@ -179,6 +181,7 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 
 	/** Requests a lease and starts a dream; the text says why not when it did not start. */
 	async function begin(ctx: ExtensionContext, mode: DreamMode): Promise<{ run?: DreamRun; text: string }> {
+		if (isConversationMode()) return { text: "conversation sessions do not have project memory to dream over" };
 		const state = shared();
 		if (state.running?.ended) return { text: "the last dream is still waiting for its commit's answer" };
 		if (state.running || state.starting) return { text: "a dream is already running in this pi process; /memory stop stops it" };
@@ -263,7 +266,9 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 			`Caps: stop past ${dreamLimits.abortTurns} turns, ${dreamLimits.maxTokens} budget tokens (cache reads count a tenth), or ${Math.round(dreamLimits.maxMs / 60_000)} minutes; `
 				+ `wrap up at ${dreamLimits.wrapUpTurns} turns, ${Math.round(dreamLimits.wrapUpShare * 100)}% of the tokens or time, or a context past ${dreamLimits.wrapUpContext} tokens.`,
 		];
-		const problem = credentialsProblem(cwdOf(ctx));
+		const problem = isConversationMode()
+			? "conversation sessions do not have project memory to dream over"
+			: credentialsProblem(cwdOf(ctx));
 		if (problem) lines.push(`This session cannot dream: ${problem}.`);
 		const dream = currentDream();
 		lines.push(dream ? dream.describe() : "No dream has run in this pi process.");

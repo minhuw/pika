@@ -21,6 +21,10 @@ export const RUNTIME_REGISTRY_KEYS = {
 	standingApproval: Symbol.for("pi-extensions.standing-approval"),
 	swarmBoards: Symbol.for("pi-extensions.swarm-boards"),
 	externalAgents: Symbol.for("pi-extensions.external-agents"),
+	subagentsHostStop: Symbol.for("pi-extensions.subagents.host-stop"),
+	herderHostStop: Symbol.for("pi-extensions.herder.host-stop"),
+	councilHostStop: Symbol.for("pi-extensions.council.host-stop"),
+	activeDescendants: Symbol.for("pi-extensions.active-descendants"),
 } as const;
 
 export type GlobalSlotStore = Record<PropertyKey, unknown>;
@@ -60,6 +64,15 @@ export function getOrCreateProcessSingleton<T>(
 // ---------------------------------------------------------------------------
 // 1. Host Config (`pi-pika.host-config`)
 
+export type RuntimeSessionKind = "agent" | "conversation";
+
+export interface RuntimeConversationTools {
+	browser: boolean;
+	mcp: boolean;
+	memory: boolean;
+	web: boolean;
+}
+
 export interface RuntimeHostConfig {
 	url?: string;
 	token?: string;
@@ -70,6 +83,8 @@ export interface RuntimeHostConfig {
 	pikaNodeHome?: string;
 	agentDir?: string;
 	optionalModules?: readonly string[];
+	sessionKind?: RuntimeSessionKind;
+	conversationTools?: RuntimeConversationTools;
 }
 
 export function getHostConfig(store: GlobalSlotStore = defaultStore()): RuntimeHostConfig | undefined {
@@ -530,4 +545,216 @@ export function getOrCreateExternalAgentsRegistry(store: GlobalSlotStore = defau
 	const created: ExternalAgentRegistry = { agents: new Map(), listeners: new Set() };
 	store[RUNTIME_REGISTRY_KEYS.externalAgents] = created;
 	return created;
+}
+
+// ---------------------------------------------------------------------------
+// 12. Trusted Host Stop Hooks (`subagentsHostStop`, `herderHostStop`, `councilHostStop`)
+
+/** Host-only trusted stop for a subagent and its full `parentAgentId` subtree (bypasses `isTopLevelAgent`). */
+export type SubagentsHostStopFn = (subagentId: string) => string[];
+
+export function getSubagentsHostStop(store: GlobalSlotStore = defaultStore()): SubagentsHostStopFn | undefined {
+	const raw = store[RUNTIME_REGISTRY_KEYS.subagentsHostStop];
+	return typeof raw === "function" ? (raw as SubagentsHostStopFn) : undefined;
+}
+
+export function setSubagentsHostStop(
+	handler: SubagentsHostStopFn | undefined,
+	store: GlobalSlotStore = defaultStore(),
+): void {
+	setProcessSlot(RUNTIME_REGISTRY_KEYS.subagentsHostStop, handler, store);
+}
+
+/** Registers `handler` as the host subagent stop hook and returns an idempotent disposer that only clears its own slot. */
+export function registerSubagentsHostStop(
+	handler: SubagentsHostStopFn,
+	store: GlobalSlotStore = defaultStore(),
+): () => void {
+	setSubagentsHostStop(handler, store);
+	return () => {
+		if (store[RUNTIME_REGISTRY_KEYS.subagentsHostStop] === handler) {
+			setSubagentsHostStop(undefined, store);
+		}
+	};
+}
+
+export interface HerderHostStopTarget {
+	kind: "herder_launch" | "herder_run";
+	runId: string;
+}
+
+/** Host-only trusted stop for an active Herder launch or run. */
+export type HerderHostStopFn = (target: HerderHostStopTarget) => Promise<boolean> | boolean;
+
+export function getHerderHostStop(store: GlobalSlotStore = defaultStore()): HerderHostStopFn | undefined {
+	const raw = store[RUNTIME_REGISTRY_KEYS.herderHostStop];
+	return typeof raw === "function" ? (raw as HerderHostStopFn) : undefined;
+}
+
+export function setHerderHostStop(
+	handler: HerderHostStopFn | undefined,
+	store: GlobalSlotStore = defaultStore(),
+): void {
+	setProcessSlot(RUNTIME_REGISTRY_KEYS.herderHostStop, handler, store);
+}
+
+/** Registers `handler` as the host Herder stop hook and returns an idempotent disposer that only clears its own slot. */
+export function registerHerderHostStop(
+	handler: HerderHostStopFn,
+	store: GlobalSlotStore = defaultStore(),
+): () => void {
+	setHerderHostStop(handler, store);
+	return () => {
+		if (store[RUNTIME_REGISTRY_KEYS.herderHostStop] === handler) {
+			setHerderHostStop(undefined, store);
+		}
+	};
+}
+
+/** Host-only trusted stop for an active Council deliberation. */
+export type CouncilHostStopFn = (councilId: string) => Promise<boolean> | boolean;
+
+export function getCouncilHostStop(store: GlobalSlotStore = defaultStore()): CouncilHostStopFn | undefined {
+	const raw = store[RUNTIME_REGISTRY_KEYS.councilHostStop];
+	return typeof raw === "function" ? (raw as CouncilHostStopFn) : undefined;
+}
+
+export function setCouncilHostStop(
+	handler: CouncilHostStopFn | undefined,
+	store: GlobalSlotStore = defaultStore(),
+): void {
+	setProcessSlot(RUNTIME_REGISTRY_KEYS.councilHostStop, handler, store);
+}
+
+/** Registers `handler` as the host Council stop hook and returns an idempotent disposer that only clears its own slot. */
+export function registerCouncilHostStop(
+	handler: CouncilHostStopFn,
+	store: GlobalSlotStore = defaultStore(),
+): () => void {
+	setCouncilHostStop(handler, store);
+	return () => {
+		if (store[RUNTIME_REGISTRY_KEYS.councilHostStop] === handler) {
+			setCouncilHostStop(undefined, store);
+		}
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 13. Active Descendants (`pi-extensions.active-descendants`)
+
+export type ActiveDescendantsContributor = () => number;
+
+export interface ActiveDescendantsRegistry {
+	contributors: Map<string, ActiveDescendantsContributor>;
+	listeners: Set<(total: number) => void>;
+}
+
+export function getActiveDescendantsRegistry(
+	store: GlobalSlotStore = defaultStore(),
+): ActiveDescendantsRegistry | undefined {
+	const existing = store[RUNTIME_REGISTRY_KEYS.activeDescendants] as ActiveDescendantsRegistry | undefined;
+	if (
+		existing &&
+		typeof existing === "object" &&
+		existing.contributors instanceof Map &&
+		existing.listeners instanceof Set
+	) {
+		return existing;
+	}
+	return undefined;
+}
+
+export function getOrCreateActiveDescendantsRegistry(
+	store: GlobalSlotStore = defaultStore(),
+): ActiveDescendantsRegistry {
+	const existing = getActiveDescendantsRegistry(store);
+	if (existing) return existing;
+	const created: ActiveDescendantsRegistry = { contributors: new Map(), listeners: new Set() };
+	store[RUNTIME_REGISTRY_KEYS.activeDescendants] = created;
+	return created;
+}
+
+function normalizeDescendantCount(raw: unknown): number {
+	if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+	return Math.floor(raw);
+}
+
+/** Reads per-source active descendant counts; throwing or invalid contributors degrade to 0. */
+export function readActiveDescendantsBySource(store: GlobalSlotStore = defaultStore()): Record<string, number> {
+	const reg = getActiveDescendantsRegistry(store);
+	if (!reg) return {};
+	const counts: Record<string, number> = {};
+	for (const [source, fn] of reg.contributors.entries()) {
+		if (typeof fn !== "function") continue;
+		try {
+			counts[source] = normalizeDescendantCount(fn());
+		} catch {
+			counts[source] = 0;
+		}
+	}
+	return counts;
+}
+
+/** Reads total live active descendants across all registered contributors. */
+export function readActiveDescendants(store: GlobalSlotStore = defaultStore()): number {
+	const reg = getActiveDescendantsRegistry(store);
+	if (!reg) return 0;
+	let total = 0;
+	for (const fn of reg.contributors.values()) {
+		if (typeof fn !== "function") continue;
+		try {
+			total += normalizeDescendantCount(fn());
+		} catch {
+			// Broken contributor must never break hibernation/eviction checks.
+		}
+	}
+	return total;
+}
+
+/** Notifies all active-descendants listeners with the latest total; swallows listener errors. */
+export function notifyActiveDescendantsChanged(store: GlobalSlotStore = defaultStore()): number {
+	const reg = getActiveDescendantsRegistry(store);
+	const total = readActiveDescendants(store);
+	if (!reg) return total;
+	for (const listener of [...reg.listeners]) {
+		try {
+			const result: unknown = listener(total);
+			if (result instanceof Promise) result.catch(() => {});
+		} catch {
+			// Listener failures must never break descendant publishers.
+		}
+	}
+	return total;
+}
+
+/**
+ * Registers a named active-descendants contributor (e.g. `"subagents"`, `"herder"`, `"council"`)
+ * and returns a safe disposer that only removes its own contributor.
+ */
+export function registerActiveDescendantsContributor(
+	source: string,
+	contributor: ActiveDescendantsContributor,
+	store: GlobalSlotStore = defaultStore(),
+): () => void {
+	const reg = getOrCreateActiveDescendantsRegistry(store);
+	reg.contributors.set(source, contributor);
+	notifyActiveDescendantsChanged(store);
+	return () => {
+		if (reg.contributors.get(source) === contributor) {
+			reg.contributors.delete(source);
+			notifyActiveDescendantsChanged(store);
+		}
+	};
+}
+
+/** Subscribes to active-descendant count updates and returns an unsubscribe function. */
+export function subscribeActiveDescendants(
+	listener: (total: number) => void,
+	store: GlobalSlotStore = defaultStore(),
+): () => void {
+	const reg = getOrCreateActiveDescendantsRegistry(store);
+	reg.listeners.add(listener);
+	return () => {
+		reg.listeners.delete(listener);
+	};
 }

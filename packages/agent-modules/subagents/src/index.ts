@@ -15,7 +15,12 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { type AgentSession, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { hasSessionMode } from "../../runtime-registry.ts";
+import {
+  hasSessionMode,
+  notifyActiveDescendantsChanged,
+  registerActiveDescendantsContributor,
+  registerSubagentsHostStop,
+} from "../../runtime-registry.ts";
 import { abortable } from "./abortable.js";
 import { AgentManager, assertValidSpawnCwd, isTopLevelAgent } from "./agent-manager.js";
 import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, reopenTarget, worktreeLost } from "./agent-record-entry.js";
@@ -531,8 +536,17 @@ export default function (pi: ExtensionAPI) {
   }
 
   // Publish one entry per operation; visibility and parent settlement do not own activity.
+  function activeWorkflowCount(): number {
+    let count = 0;
+    for (const task of workflowTasks.values()) {
+      if (task.status === "running" || task.status === "paused") count++;
+    }
+    return count;
+  }
+
   function updateActivity(): void {
     if (shuttingDown || !hostRegistration || !currentCtx) return;
+    notifyActiveDescendantsChanged();
     const label = (value: string, fallback: string) => value.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim().slice(0, 240) || fallback;
     const activities = [
       ...manager.listAgents()
@@ -760,6 +774,13 @@ export default function (pi: ExtensionAPI) {
   // host even when the subagents extension was excluded from the session.
   let currentCtx: ExtensionContext | undefined;
   let hostRegistration: symbol | undefined;
+  let disposeHostStop: (() => void) | undefined;
+  let disposeActiveDescendants: (() => void) | undefined;
+  const unsubscribeActiveCount = manager.onActiveCountChange(() => {
+    if (hostRegistration && !shuttingDown) {
+      notifyActiveDescendantsChanged();
+    }
+  });
   const host: SubagentHost = {
     describeTypes: () => getAvailableTypes().map((name) => descriptorFor(name)).filter((value): value is SubagentTypeDescriptor => Boolean(value)),
     resolveType: descriptorFor,
@@ -1069,6 +1090,11 @@ export default function (pi: ExtensionAPI) {
     currentCtx = ctx;
     activeCwd = ctx.cwd;
     hostRegistration ??= registerSubagentHost(host);
+    disposeHostStop ??= registerSubagentsHostStop((subagentId) => manager.abortSubtree(subagentId));
+    disposeActiveDescendants ??= registerActiveDescendantsContributor(
+      "subagents",
+      () => manager.runningCountAllDepths() + activeWorkflowCount(),
+    );
     updateActivity();
     // Pi resolves project trust before the first session starts, so this is the
     // earliest honest answer. The activation-time load defaulted to untrusted,
@@ -1100,6 +1126,7 @@ export default function (pi: ExtensionAPI) {
           // itself off `getRecord`, and reports the refusal instead of the
           // "Agent not found" a false from here used to be read as.
           abort: (id) => manager.abort(id),
+          abortSubtree: (id) => manager.abortSubtree(id),
           consumeResult: (id) => {
             const record = resolveAgentRef(id);
             // Same guard as get_subagent_result: a running agent has no result
@@ -1381,11 +1408,13 @@ export default function (pi: ExtensionAPI) {
     shuttingDown = true;
     clearSessionModelOverrides();
     unsubscribeActivity();
+    unsubscribeActiveCount();
     if (hostRegistration) {
       pi.events.emit("pi-extensions:activity", { source: "subagents", activities: [] });
     }
     rpcHandle?.unsubSpawn();
     rpcHandle?.unsubStop();
+    rpcHandle?.unsubHostStop();
     rpcHandle?.unsubPing();
     rpcHandle?.unsubConsume();
     rpcHandle?.unsubSteer();
@@ -1393,6 +1422,10 @@ export default function (pi: ExtensionAPI) {
     rpcHandle?.unsubReopen();
     rpcHandle?.unsubRelease();
     rpcHandle = undefined;
+    disposeHostStop?.();
+    disposeHostStop = undefined;
+    disposeActiveDescendants?.();
+    disposeActiveDescendants = undefined;
     currentCtx = undefined;
     // The registration token prevents a child activation from releasing the
     // root activation's process-global host slot.

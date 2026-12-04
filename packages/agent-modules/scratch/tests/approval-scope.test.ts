@@ -4,15 +4,15 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import workspaceExtension, { WORKSPACE_SHARED_KEY } from "../index.ts";
+import scratchExtension, { SCRATCH_SHARED_KEY } from "../index.ts";
 import { evaluatePathAccess, policyFilePath, readProjectPolicy, resolveCanonicalPath } from "../policy.ts";
 import {
-	createWorkspaceSandbox,
-	startWorkspaceSession,
-	type WorkspaceSandbox,
+	createScratchSandbox,
+	startScratchSession,
+	type ScratchSandbox,
 } from "./support/session-harness.ts";
 
-let sandbox: WorkspaceSandbox;
+let sandbox: ScratchSandbox;
 let sandboxRoot: string;
 let projectCwd: string;
 let outsideDir: string;
@@ -20,7 +20,7 @@ let agentDir: string;
 let sessionDir: string;
 
 beforeEach(async () => {
-	sandbox = await createWorkspaceSandbox("pi-workspace-approval-scope-");
+	sandbox = await createScratchSandbox("pi-workspace-approval-scope-");
 	({ sandboxRoot, projectCwd, outsideDir, agentDir, sessionDir } = sandbox);
 });
 
@@ -30,7 +30,7 @@ afterEach(async () => {
 
 /** A real Pi session on the faux provider, bound with a UI whose `select` answers from `choices`, then "Deny". */
 function startUiSession(choices: string[] = []) {
-	return startWorkspaceSession({
+	return startScratchSession({
 		cwd: projectCwd,
 		agentDir,
 		sessionDir,
@@ -50,7 +50,7 @@ function rewriteCall(tool: (typeof TOOLS)[number], file: string, from: string, t
 }
 
 function promptTitle(target: string): string {
-	return `Allow write outside workspace (${resolveCanonicalPath(target)})?`;
+	return `Allow write outside project (${resolveCanonicalPath(target)})?`;
 }
 
 /** `<outside>/a.txt` and its sibling `<outside>/b.txt`, both holding `seed`. */
@@ -122,7 +122,7 @@ describe("workspace write guard — an approval covers exactly the path the prom
 			}
 
 			// A new Pi process: only policy.json carries the approval over.
-			delete (globalThis as Record<symbol, unknown>)[WORKSPACE_SHARED_KEY];
+			delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
 			const later = await startUiSession();
 			try {
 				later.faux.setResponses([
@@ -202,7 +202,7 @@ describe("workspace write guard — an approval covers exactly the path the prom
 		}
 	});
 
-	it("leaves /workspace allow <dir> as the way to allow a directory", async () => {
+	it("leaves /scratch allow <dir> as the way to allow a directory", async () => {
 		const a = path.join(outsideDir, "a.txt");
 		const b = path.join(outsideDir, "b.txt");
 		const h = await startUiSession(["Allow for this session"]);
@@ -217,7 +217,7 @@ describe("workspace write guard — an approval covers exactly the path the prom
 			expect(await readFile(a, "utf8")).toBe("a\n");
 			expect(fs.existsSync(b)).toBe(false);
 
-			await h.session.prompt(`/workspace allow ${outsideDir}`);
+			await h.session.prompt(`/scratch allow ${outsideDir}`);
 			expect(h.notes.at(-1)).toBe(`Allowed external path: ${resolveCanonicalPath(outsideDir)}`);
 			expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([resolveCanonicalPath(outsideDir)]);
 
@@ -245,7 +245,7 @@ type ToolCallHandler = (
 /** The extension's `tool_call` handler, for judging a call without running its tool. */
 function loadToolCallHandler(): ToolCallHandler {
 	let toolCall: ToolCallHandler | undefined;
-	workspaceExtension({
+	scratchExtension({
 		on: (event: string, handler: ToolCallHandler) => {
 			if (event === "tool_call") toolCall = handler;
 		},
@@ -318,8 +318,8 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				await h.session.prompt("write, edit, and touch <outside>/$HOME/a.txt, then try the expanded path");
 
 				expect(h.prompts).toEqual([
-					`Allow write outside workspace (${exact})?`,
-					`Allow write outside workspace (${expanded})?`,
+					`Allow write outside project (${exact})?`,
+					`Allow write outside project (${expanded})?`,
 				]);
 				expect(await readFile(exact, "utf8")).toBe("v3\n");
 				expect(fs.existsSync(expanded)).toBe(false);
@@ -335,7 +335,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				});
 				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([exact]);
 
-				delete (globalThis as Record<symbol, unknown>)[WORKSPACE_SHARED_KEY];
+				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
 				const later = await startUiSession();
 				try {
 					later.faux.setResponses([
@@ -348,7 +348,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 					]);
 					await later.session.prompt("reuse project approval in a new session");
 
-					expect(later.prompts).toEqual([`Allow write outside workspace (${expanded})?`]);
+					expect(later.prompts).toEqual([`Allow write outside project (${expanded})?`]);
 					expect(await readFile(exact, "utf8")).toBe("v4\n");
 					expect(fs.existsSync(expanded)).toBe(false);
 					expect(later.errors).toEqual([]);
@@ -383,9 +383,9 @@ describe("workspace write guard — lasting approvals store and match the exact 
 			});
 
 			expect(prompts).toEqual([
-				"Allow write outside workspace (/$HOME)?",
-				`Allow write outside workspace (${resolvedTildeProbe})?`,
-				`Allow write outside workspace (${absHomeProbe})?`,
+				"Allow write outside project (/$HOME)?",
+				`Allow write outside project (${resolvedTildeProbe})?`,
+				`Allow write outside project (${absHomeProbe})?`,
 			]);
 
 			if (choice === "Allow for this project") {
@@ -394,7 +394,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				});
 				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual(["/$HOME"]);
 
-				delete (globalThis as Record<symbol, unknown>)[WORKSPACE_SHARED_KEY];
+				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
 				const laterPrompts: string[] = [];
 				const laterCtx = handlerContext([], laterPrompts, "later-session");
 				expect(await toolCall({ toolName: "write", input: { path: "/$HOME" } }, laterCtx)).toBeUndefined();
@@ -405,8 +405,8 @@ describe("workspace write guard — lasting approvals store and match the exact 
 					block: true,
 				});
 				expect(laterPrompts).toEqual([
-					`Allow write outside workspace (${resolvedTildeProbe})?`,
-					`Allow write outside workspace (${absHomeProbe})?`,
+					`Allow write outside project (${resolvedTildeProbe})?`,
+					`Allow write outside project (${absHomeProbe})?`,
 				]);
 			} else {
 				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
@@ -433,8 +433,8 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				await h.session.prompt("write trailing-space file twice, then trimmed sibling");
 
 				expect(h.prompts).toEqual([
-					`Allow write outside workspace (${exactSpaced})?`,
-					`Allow write outside workspace (${canonicalTrimmed})?`,
+					`Allow write outside project (${exactSpaced})?`,
+					`Allow write outside project (${canonicalTrimmed})?`,
 				]);
 				expect(await readFile(exactSpaced, "utf8")).toBe("v2\n");
 				expect(fs.existsSync(canonicalTrimmed)).toBe(false);
@@ -450,7 +450,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				});
 				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([exactSpaced]);
 
-				delete (globalThis as Record<symbol, unknown>)[WORKSPACE_SHARED_KEY];
+				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
 				const later = await startUiSession();
 				try {
 					later.faux.setResponses([
@@ -460,7 +460,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 					]);
 					await later.session.prompt("reuse trailing-space project approval in a new session");
 
-					expect(later.prompts).toEqual([`Allow write outside workspace (${canonicalTrimmed})?`]);
+					expect(later.prompts).toEqual([`Allow write outside project (${canonicalTrimmed})?`]);
 					expect(await readFile(exactSpaced, "utf8")).toBe("v3\n");
 					expect(fs.existsSync(canonicalTrimmed)).toBe(false);
 					expect(later.errors).toEqual([]);
@@ -498,9 +498,9 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				await h.session.prompt("approve bash touch on literal $HOME path, then reuse and test expanded path");
 
 				expect(h.prompts).toEqual([
-					`Allow write outside workspace (${exact})?`,
-					`Allow write outside workspace (${expanded})?`,
-					`Allow write outside workspace (${expanded})?`,
+					`Allow write outside project (${exact})?`,
+					`Allow write outside project (${expanded})?`,
+					`Allow write outside project (${expanded})?`,
 				]);
 				expect(await readFile(exact, "utf8")).toBe("v2\n");
 				expect(fs.existsSync(expanded)).toBe(false);
@@ -516,7 +516,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				});
 				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([exact]);
 
-				delete (globalThis as Record<symbol, unknown>)[WORKSPACE_SHARED_KEY];
+				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
 				const later = await startUiSession();
 				try {
 					later.faux.setResponses([
@@ -526,7 +526,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 					]);
 					await later.session.prompt("reuse bash project approval in a new session");
 
-					expect(later.prompts).toEqual([`Allow write outside workspace (${expanded})?`]);
+					expect(later.prompts).toEqual([`Allow write outside project (${expanded})?`]);
 					expect(fs.existsSync(expanded)).toBe(false);
 					expect(later.errors).toEqual([]);
 				} finally {
@@ -538,14 +538,14 @@ describe("workspace write guard — lasting approvals store and match the exact 
 		},
 	);
 
-	it("expands ~/x and $HOME/y once in /workspace allow and /workspace deny without expanding stored session entries", async () => {
+	it("expands ~/x and $HOME/y once in /scratch allow and /scratch deny without expanding stored session entries", async () => {
 		const rawSpaced = `${path.join(outsideDir, "keep")} `;
 		const exactSpaced = `${path.join(canonicalOutside, "keep")} `;
 		const h = await startUiSession(["Allow for this session"]);
 		try {
-			await h.session.prompt("/workspace allow ~/x");
+			await h.session.prompt("/scratch allow ~/x");
 			expect(h.notes.at(-1)).toBe(`Allowed external path: ${path.join(canonicalHome, "x")}`);
-			await h.session.prompt("/workspace allow $HOME/y");
+			await h.session.prompt("/scratch allow $HOME/y");
 			expect(h.notes.at(-1)).toBe(`Allowed external path: ${path.join(canonicalHome, "y")}`);
 			expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
 				allowedPaths: [path.join(canonicalHome, "x"), path.join(canonicalHome, "y")],
@@ -561,15 +561,15 @@ describe("workspace write guard — lasting approvals store and match the exact 
 				fauxAssistantMessage("done"),
 			]);
 			await h.session.prompt("write under ~/x, $HOME/y, and trailing-space session path");
-			expect(h.prompts).toEqual([`Allow write outside workspace (${exactSpaced})?`]);
+			expect(h.prompts).toEqual([`Allow write outside project (${exactSpaced})?`]);
 
-			// `/workspace deny ~/x` removes `<home>/x`; `/workspace deny <outside>/keep` does not strip the space off `<outside>/keep `.
-			await h.session.prompt("/workspace deny ~/x");
+			// `/scratch deny ~/x` removes `<home>/x`; `/scratch deny <outside>/keep` does not strip the space off `<outside>/keep `.
+			await h.session.prompt("/scratch deny ~/x");
 			expect(h.notes.at(-1)).toBe(`Denied external path: ${path.join(canonicalHome, "x")}`);
 			expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
 				allowedPaths: [path.join(canonicalHome, "y")],
 			});
-			await h.session.prompt(`/workspace deny ${path.join(outsideDir, "keep")}`);
+			await h.session.prompt(`/scratch deny ${path.join(outsideDir, "keep")}`);
 
 			h.faux.setResponses([
 				fauxAssistantMessage([
@@ -582,8 +582,8 @@ describe("workspace write guard — lasting approvals store and match the exact 
 			await h.session.prompt("verify ~/x denied, $HOME/y kept, and trailing-space session entry kept");
 
 			expect(h.prompts).toEqual([
-				`Allow write outside workspace (${exactSpaced})?`,
-				`Allow write outside workspace (${path.join(canonicalHome, "x", "f2.txt")})?`,
+				`Allow write outside project (${exactSpaced})?`,
+				`Allow write outside project (${path.join(canonicalHome, "x", "f2.txt")})?`,
 			]);
 			expect(fs.existsSync(path.join(canonicalHome, "x", "f2.txt"))).toBe(false);
 			expect(await readFile(path.join(canonicalHome, "y", "f2.txt"), "utf8")).toBe("y2\n");
@@ -616,8 +616,8 @@ describe("workspace write guard — lasting approvals store and match the exact 
 			await h.session.prompt("try writing under <home>/x and <home>/y");
 
 			expect(h.prompts).toEqual([
-				`Allow write outside workspace (${path.join(canonicalHome, "x", "f.txt")})?`,
-				`Allow write outside workspace (${path.join(canonicalHome, "y", "f.txt")})?`,
+				`Allow write outside project (${path.join(canonicalHome, "x", "f.txt")})?`,
+				`Allow write outside project (${path.join(canonicalHome, "y", "f.txt")})?`,
 			]);
 			expect(fs.existsSync(xFile)).toBe(false);
 			expect(fs.existsSync(yFile)).toBe(false);

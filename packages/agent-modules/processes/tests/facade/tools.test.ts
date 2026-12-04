@@ -12,8 +12,8 @@ let outside: string;
 
 beforeEach(() => {
 	resetShared();
-	// Under the repository's git-ignored .pi/workspaces, not the system temp dir, so "outside" escapes both roots.
-	const root = join(process.cwd(), ".pi", "workspaces");
+	// Under the repository's git-ignored .pi/scratch, not the system temp dir, so "outside" escapes both roots.
+	const root = join(process.cwd(), ".pi", "scratch");
 	mkdirSync(root, { recursive: true });
 	project = mkdtempSync(join(root, "processes-test-"));
 	mkdirSync(join(project, "app"));

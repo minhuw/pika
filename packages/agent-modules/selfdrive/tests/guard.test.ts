@@ -83,6 +83,7 @@ describe("write and edit", () => {
 		[".pi/settings.json inside checkout", ".pi/settings.json"],
 		[".pi/agents inside checkout", ".pi/agents/foo.md"],
 		[".pi/pika inside checkout", ".pi/pika/project.json"],
+		["a sibling directory prefixed with scratch", ".pi/scratch-other/file.ts"],
 		["a sibling directory prefixed with workspaces", ".pi/workspaces-other/file.ts"],
 		[".git/config inside checkout", ".git/config"],
 		[".git/hooks/pre-commit inside checkout", ".git/hooks/pre-commit"],
@@ -99,7 +100,7 @@ describe("write and edit", () => {
 			const reason = judge(tool, path);
 			expect(reason).toContain("Blocked by self-driving mode:");
 			expect(reason).toContain("would change your user's checkout");
-			expect(reason).toContain("Make the change through a Herder run or in a worktree under .pi/workspaces/.");
+			expect(reason).toContain("Make the change through a Herder run or in a worktree under .pi/scratch/.");
 		}
 	});
 
@@ -108,8 +109,10 @@ describe("write and edit", () => {
 		["a Herder run artifact under .git/herder/runs/", ".git/herder/runs/r1/goal.md"],
 		["a Herder worktree under .git/herder/worktrees/", ".git/herder/worktrees/w1/file.ts"],
 		["a linked worktree gitdir under .git/worktrees/", ".git/worktrees/nested-wt/HEAD"],
-		["a workspace under .pi/workspaces/", ".pi/workspaces/side/notes.md"],
-		["a new workspace file under .pi/workspaces/", ".pi/workspaces/ws1/file.ts"],
+		["a scratch directory under .pi/scratch/", ".pi/scratch/side/notes.md"],
+		["a new scratch file under .pi/scratch/", ".pi/scratch/ws1/file.ts"],
+		["a legacy workspace under .pi/workspaces/", ".pi/workspaces/side/notes.md"],
+		["a new legacy workspace file under .pi/workspaces/", ".pi/workspaces/ws1/file.ts"],
 		["a linked worktree inside the checkout", "nested-wt/src/a.ts"],
 		["a symlink that leads out of the checkout", "link-out/x.txt"],
 		["another directory", "OUTSIDE/x.txt"],
@@ -530,7 +533,7 @@ describe("bash", () => {
 			"Blocked by self-driving mode: git push leaves this machine, and that waits for your user. Leave the work in a verified Herder run and record it as proposed.",
 		);
 		expect(bashBlockReason("rm -rf dist", repo, [repo])).toBe(
-			`Blocked by self-driving mode: rm ${join(repo, "dist")} would change your user's checkout. Make the change through a Herder run or in a worktree under .pi/workspaces/.`,
+			`Blocked by self-driving mode: rm ${join(repo, "dist")} would change your user's checkout. Make the change through a Herder run or in a worktree under .pi/scratch/.`,
 		);
 		expect(bashBlockReason("sudo true", outside, [repo])).toBe(
 			"Blocked by self-driving mode: sudo needs privileges or another machine, or changes system settings. Record what is needed as a question for your user (selfdrive_task with needs).",

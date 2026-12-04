@@ -99,7 +99,7 @@ describe("published documentation content", () => {
 			"commit", "recap", "continue-session", "agents-md", "quality", "writer",
 			"agent-browser", "agent-desktop",
 			"subagents", "council", "delegation", "selfdrive", "herder",
-			"goal", "molt", "language", "spokesman", "session-name", "workspace", "processes", "fff",
+			"goal", "molt", "language", "spokesman", "session-name", "scratch", "processes", "fff",
 			"pika", "magpie-provider",
 		];
 		expect(data.pages.map((page) => page.source).sort()).toEqual([
@@ -171,7 +171,7 @@ describe("published documentation content", () => {
 			"/commit", "/review", "/herder", "/goal",
 			"/handoff", "/memory", "/fast", "/magpie-auto-continue",
 			"/agent-browser", "/agent-desktop", "/council", "/swarm", "/selfdrive",
-			"/spokesman", "/ps",
+			"/spokesman", "/scratch", "/ps",
 			"/fff-health", "/fff-rescan", "/fff-mode",
 		]));
 		for (const command of data.commands) {

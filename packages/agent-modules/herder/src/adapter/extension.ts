@@ -13,6 +13,7 @@ export function registerHerder(pi: ExtensionAPI, options: HerderOptions): Herder
 	registerTools(pi, herder);
 	registerPickerTool(pi, (ctx) => (hasStandingGrants() ? herder.standing(herder.session(ctx)) : undefined));
 	registerActivation(pi);
+	pi.on("session_start", () => herder.registerHostHooks());
 	pi.on("session_shutdown", (_event, ctx) => herder.shutdown(ctx));
 	return herder;
 }

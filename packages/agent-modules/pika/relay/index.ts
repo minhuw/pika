@@ -1,12 +1,14 @@
 import { hostname } from "node:os";
 import { basename } from "node:path";
 import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getHostConfig } from "../../runtime-registry.ts";
 import { credentialsRegistry } from "../credentials.ts";
 import { registerRelayCommand } from "./commands.ts";
 import { type ConnectionState, RelayConnection } from "./connection.ts";
 import { createMessaging } from "./messaging.ts";
 import { sessionModes } from "./modes.ts";
-import { cut, type HelloSession, MESSAGE_TYPE, RECEIVED_TYPE, RELAY_VERSION, timing } from "./protocol.ts";
+import { applyPeerFrame, PEERS_TYPE, peerUpdate, sameCwdPeersFromFrame } from "./peers.ts";
+import { cut, type HelloSession, MESSAGE_TYPE, type PeerFrame, type PeersFrame, RECEIVED_TYPE, RELAY_VERSION, timing } from "./protocol.ts";
 import { ROLE_TYPE, roleUpdate } from "./roles.ts";
 import { createRoomManager } from "./rooms.ts";
 import { join, leave, shared, syncHook } from "./shared.ts";
@@ -98,8 +100,31 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		evaluate();
 	}
 
+	function onPeer(frame: PeerFrame): void {
+		if (!state.device || !state.sessionId || !state.ctx) return;
+		state.peers = applyPeerFrame(state.peers, frame, {
+			sessionId: state.sessionId,
+			device: state.device,
+			cwd: cwdOf(state.ctx),
+		});
+		state.peerSource = "frames";
+	}
+
+	function onPeers(frame: PeersFrame): void {
+		if (!state.device || !state.sessionId || !state.ctx) return;
+		state.peers = sameCwdPeersFromFrame(frame.items, {
+			sessionId: state.sessionId,
+			device: state.device,
+			cwd: cwdOf(state.ctx),
+		});
+		state.peerSource = "frames";
+	}
+
 	function onChange(connState: ConnectionState): void {
 		if (connState.kind !== "online") return;
+		if (typeof connState.welcome.device === "string" && connState.welcome.device) {
+			state.device = connState.welcome.device;
+		}
 		const limits = connState.welcome.limits;
 		if (Number.isFinite(limits?.ttlSeconds) && limits.ttlSeconds > 0) state.ttlSeconds = limits.ttlSeconds;
 		if (Number.isFinite(limits?.maxTextBytes) && limits.maxTextBytes > 0) state.maxTextBytes = limits.maxTextBytes;
@@ -143,6 +168,8 @@ export default function relayExtension(pi: ExtensionAPI): void {
 			onMessage: (frame) => guard(() => messaging.receive(frame)),
 			onStatus: (frame) => guard(() => messaging.status(frame)),
 			onRoom: (frame) => guard(() => rooms.roomChanged(frame)),
+			onPeer: (frame) => guard(() => onPeer(frame)),
+			onPeers: (frame) => guard(() => onPeers(frame)),
 			onChange: (connState) => guard(() => onChange(connState)),
 			onUnsupported: (reason) => guard(() => onUnsupported(reason)),
 		});
@@ -158,8 +185,10 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		clearTimeout(state.fallback);
 		if (shared().children.has(state.sessionId)) state.child = true;
 		// Print and JSON sessions never get the tools: every Subagents and Herder child runs in one, even
-		// when no child hook was registered to mark it.
-		if (!state.child && state.ctx && supportedMode(state.ctx)) tools.registerTools();
+		// when no child hook was registered to mark it. Conversations never get relay tools either.
+		if (!state.child && state.ctx && supportedMode(state.ctx) && getHostConfig()?.sessionKind !== "conversation") {
+			tools.registerTools();
+		}
 		evaluate();
 	}
 
@@ -179,6 +208,9 @@ export default function relayExtension(pi: ExtensionAPI): void {
 			state.sideAnswers.length = 0;
 			state.rooms = undefined;
 			state.roomsGeneration++;
+			state.device = undefined;
+			state.peers = undefined;
+			state.peerSource = undefined;
 			rooms.showRoomStatuses();
 			clearTimeout(state.unrepresentTimer);
 			state.unrepresentTimer = undefined;
@@ -222,6 +254,26 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		if (!state.title && event.prompt.trim()) state.title = cut(event.prompt.replace(/\s+/g, " ").trim(), 120);
 		return result;
 	});
+	// Prompt-cache-safe peer awareness for coding Agents (RFC-008 §4.2): attached strictly on user turns
+	// as a hidden custom message, never mutating `systemPromptOptions.sections` and never waking idle sessions.
+	pi.on("before_agent_start", (event, context) => {
+		if (event.messageType !== "user") return undefined;
+		if (state.child || getHostConfig()?.sessionKind === "conversation") return undefined;
+		if (!state.device || !state.peers) return undefined;
+		let peersNotice: ReturnType<typeof peerUpdate>;
+		try {
+			peersNotice = peerUpdate(
+				state.peers,
+				{ device: state.device, cwd: cwdOf(context) },
+				context.sessionManager.getBranch(),
+			);
+		} catch {
+			peersNotice = undefined;
+		}
+		return peersNotice
+			? { message: { customType: PEERS_TYPE, content: peersNotice.content, display: false, details: peersNotice.details } }
+			: undefined;
+	});
 	// The previous run's request lacks this run's prompt: until this run's first request, there is nothing to repeat.
 	pi.on("agent_start", () => { state.busy = true; state.turnStartedAt = Date.now(); state.transcript.clear(); guard(pushState); });
 	pi.on("agent_end", () => { state.busy = false; state.turnStartedAt = undefined; state.running.clear(); guard(pushState); });
@@ -261,6 +313,9 @@ export default function relayExtension(pi: ExtensionAPI): void {
 			sessionModes().listeners.delete(rooms.onModes);
 			state.rooms = undefined;
 			state.roomsGeneration++;
+			state.device = undefined;
+			state.peers = undefined;
+			state.peerSource = undefined;
 			rooms.showRoomStatuses();
 			state.started = false;
 			state.leaving = false;

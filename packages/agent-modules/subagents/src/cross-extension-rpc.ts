@@ -42,6 +42,11 @@ export interface SpawnCapable {
   awaitStartup(id: string): Promise<void>;
   abort(id: string): boolean;
   /**
+   * Trusted host-only recursive subtree abort (RFC-008 §4.4): aborts `id` and
+   * all descendants whose `parentAgentId` ancestor chain reaches `id`.
+   */
+  abortSubtree?(id: string): string[];
+  /**
    * The record behind an id, for the stop handler's ownership check. Narrowed
    * to the two fields `isTopLevelAgent` reads, so the RPC layer keeps its
    * deliberately shallow view of the manager.
@@ -87,6 +92,7 @@ export interface RpcHandle {
   unsubPing: () => void;
   unsubSpawn: () => void;
   unsubStop: () => void;
+  unsubHostStop: () => void;
   unsubConsume: () => void;
   unsubSteer: () => void;
   unsubSend: () => void;
@@ -230,6 +236,26 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
     },
   );
 
+  // Trusted host-only recursive subtree stop (RFC-008 §4.4): distinct from
+  // cross-extension `subagents:rpc:stop`, bypasses `isTopLevelAgent` so the
+  // host can stop any subagent at any depth along with its entire subtree.
+  const unsubHostStop = handleRpc<{ requestId: string; subagentId?: string; agentId?: string }>(
+    events,
+    "subagents:host:stop",
+    ({ subagentId, agentId }) => {
+      const targetId = subagentId ?? agentId;
+      if (typeof targetId !== "string" || !targetId) {
+        throw new Error("subagentId is required");
+      }
+      const abortedIds = manager.abortSubtree
+        ? manager.abortSubtree(targetId)
+        : manager.abort(targetId)
+          ? [targetId]
+          : [];
+      return { stopped: abortedIds.length > 0, abortedIds };
+    },
+  );
+
   // A caller that has already shown the model an agent's result — pi-tasks'
   // TaskOutput is the one in practice — says so here, so the completion
   // notification for that same result is not delivered on top of it and does
@@ -287,5 +313,5 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
     },
   );
 
-  return { unsubPing, unsubSpawn, unsubStop, unsubConsume, unsubSteer, unsubSend, unsubReopen, unsubRelease };
+  return { unsubPing, unsubSpawn, unsubStop, unsubHostStop, unsubConsume, unsubSteer, unsubSend, unsubReopen, unsubRelease };
 }

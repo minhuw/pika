@@ -11,10 +11,12 @@ import memoryExtension from "./memory/index.ts";
 import recallExtension from "./recall/index.ts";
 import relayExtension from "./relay/index.ts";
 import {
+	getHostConfig,
 	getOrCreateChildSessionHooks,
 	getOrCreateProcessSingleton,
 	RUNTIME_REGISTRY_KEYS,
 	type ChildSessionHook,
+	type RuntimeSessionKind,
 } from "../runtime-registry.ts";
 import { acquireUploader, currentUploader, releaseUploader, type Uploader, type UploaderOptions } from "./uploader.ts";
 import { usageExtension } from "./usage.ts";
@@ -22,8 +24,29 @@ import { usageExtension } from "./usage.ts";
 export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 const SHUTDOWN_FLUSH_MS = 2_000;
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
+export const SESSION_KIND_TYPE = "pi-extensions.session-kind";
 
 export type { ChildSessionHook };
+
+function isChildLink(ctx: ExtensionContext): boolean {
+	return ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
+}
+
+export function sessionKindOf(ctx?: ExtensionContext): RuntimeSessionKind {
+	const configured = getHostConfig()?.sessionKind;
+	if (configured === "conversation" || configured === "agent") return configured;
+	if (ctx) {
+		const entries = ctx.sessionManager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry?.type === "custom" && entry.customType === SESSION_KIND_TYPE) {
+				const kind = (entry.data as { kind?: unknown } | undefined)?.kind;
+				if (kind === "conversation" || kind === "agent") return kind;
+			}
+		}
+	}
+	return "agent";
+}
 
 // Module copies loaded for other cwds share this state, so it lives on globalThis.
 const SHARED = Symbol.for("pi-extensions.pika");
@@ -211,19 +234,29 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		});
 		capture.seedSnapshotHash(latestSnapshotHash(ctx));
 		captures.set(sessionId, capture);
+		const isConversation = sessionKindOf(ctx) === "conversation";
 		// The stream opens once git named the repository, so its first batch carries the name; the
 		// stream reads the session file from its start, so lines written meanwhile are not lost.
-		capture.opened = resolveRepository(cwd).then((repository) => {
+		// Conversation sessions skip repository detection and stamp explicit `kind: "conversation"`.
+		capture.opened = (isConversation ? Promise.resolve<RepositoryInfo>({}) : resolveRepository(cwd)).then((repository) => {
 			// `/pika logout` stopped the capture meanwhile; a shutting-down session waits for this.
 			if (shared().captures.get(sessionId) !== capture) return;
-			void currentUploader()?.openStream({ key, kind: "session", path: file, meta: sessionMeta(ctx, repository) });
+			void currentUploader()?.openStream({ key, kind: "session", path: file, meta: sessionMeta(ctx, repository, isConversation) });
 		}).catch((error: unknown) => { currentUploader()?.noteError(`capture: ${errorText(error)}`); });
 	}
 
 	/** A session stream's `meta`. */
-	function sessionMeta(ctx: ExtensionContext, repository: RepositoryInfo): Record<string, unknown> {
+	function sessionMeta(ctx: ExtensionContext, repository: RepositoryInfo, isConversation = sessionKindOf(ctx) === "conversation"): Record<string, unknown> {
 		const manager = ctx.sessionManager;
 		const parentSession = manager.getHeader()?.parentSession;
+		if (isConversation) {
+			return {
+				sessionId: manager.getSessionId(),
+				cwd: manager.getCwd() || ctx.cwd,
+				...(parentSession ? { parentSession } : {}),
+				kind: "conversation",
+			};
+		}
 		return { sessionId: manager.getSessionId(), cwd: manager.getCwd() || ctx.cwd, ...(parentSession ? { parentSession } : {}), ...repository };
 	}
 
@@ -231,9 +264,22 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		const capture = owned(ctx);
 		if (!capture) return;
 		await capture.opened;
-		const repository = await resolveRepository(ctx.sessionManager.getCwd() || ctx.cwd);
+		const isConversation = sessionKindOf(ctx) === "conversation";
+		const repository = isConversation ? {} : await resolveRepository(ctx.sessionManager.getCwd() || ctx.cwd);
 		if (shared().captures.get(capture.sessionId) !== capture) return;
-		await currentUploader()?.setMeta(capture.key, sessionMeta(ctx, repository));
+		await currentUploader()?.setMeta(capture.key, sessionMeta(ctx, repository, isConversation));
+	}
+
+	/** Stamps `pi-extensions.session-kind` once for conversation sessions so ingest/reindex can distinguish them. */
+	function stampSessionKind(ctx: ExtensionContext): void {
+		if (getHostConfig()?.sessionKind !== "conversation") return;
+		if (isChildLink(ctx)) return;
+		const alreadyStamped = ctx.sessionManager.getEntries().some(
+			(entry) => entry.type === "custom" && entry.customType === SESSION_KIND_TYPE && (entry.data as { kind?: unknown } | undefined)?.kind === "conversation",
+		);
+		if (!alreadyStamped) {
+			pi.appendEntry(SESSION_KIND_TYPE, { kind: "conversation" });
+		}
 	}
 
 	/** Reads the configuration and, when enabled and not excluded, captures the session from its first line. */
@@ -255,7 +301,14 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		start(ctx);
 	}
 
-	pi.on("session_start", (_event, ctx) => { ended = false; shared().open.add(self); guard(() => attach(ctx)); });
+	pi.on("session_start", (_event, ctx) => {
+		ended = false;
+		shared().open.add(self);
+		guard(() => {
+			stampSessionKind(ctx);
+			attach(ctx);
+		});
+	});
 
 	pi.on("context_with_system", (event, ctx) => {
 		guard(() => owned(ctx)?.onContext(event.messages, modelInfo(ctx)));

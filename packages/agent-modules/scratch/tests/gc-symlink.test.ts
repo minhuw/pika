@@ -4,16 +4,16 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { runWorkspaceGc } from "../gc.ts";
-import { ensureWorkspacesClosure } from "../policy.ts";
+import { runScratchGc } from "../gc.ts";
+import { ensureScratchClosure } from "../policy.ts";
 import {
-	inspectWorkspaceSafety,
+	inspectScratchSafety,
 	readRegistry,
 	registerProjectInIndex,
 	registryFilePath,
-	touchWorkspace,
-	type WorkspaceEntry,
-	type WorkspaceSafetyReport,
+	touchScratch,
+	type ScratchEntry,
+	type ScratchSafetyReport,
 } from "../registry.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -59,7 +59,7 @@ beforeEach(async () => {
 	]);
 	prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	wsRoot = await ensureWorkspacesClosure(projectCwd);
+	wsRoot = await ensureScratchClosure(projectCwd);
 });
 
 afterEach(async () => {
@@ -85,17 +85,17 @@ function cloneCleanRepo(dir: string): void {
 	git(sandboxRoot, ["clone", remote, dir]);
 }
 
-function entryAt(name: string, dir: string): WorkspaceEntry {
+function entryAt(name: string, dir: string): ScratchEntry {
 	const epoch = new Date(0).toISOString();
 	return { name, path: dir, createdAt: epoch, lastAccessedAt: epoch, pinned: false, ttlMs: 0 };
 }
 
 /** The safety state a real workspace with the contents of `dir` is in. */
 async function statusAsWorkspace(dir: string): Promise<string> {
-	return (await inspectWorkspaceSafety(entryAt(path.basename(dir), dir))).status;
+	return (await inspectScratchSafety(entryAt(path.basename(dir), dir))).status;
 }
 
-function paths(reports: WorkspaceSafetyReport[]): string[] {
+function paths(reports: ScratchSafetyReport[]): string[] {
 	return reports.map((report) => report.entry.path).sort();
 }
 
@@ -109,10 +109,10 @@ const GC_MODES = [
 /** `linkTo` is what the links point into: an absolute outside path, or `../..` (the project) as in `x -> ../../src`. */
 const LINK_TARGETS = [
 	{ where: "outside the project", linkTo: () => outsideDir },
-	{ where: "inside the project but outside .pi/workspaces", linkTo: () => path.join("..", "..") },
+	{ where: "inside the project but outside .pi/scratch", linkTo: () => path.join("..", "..") },
 ];
 
-describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () => {
+describe("gc.ts & registry.ts — symlinked .pi/scratch/<name> entries", () => {
 	for (const { where, linkTo } of LINK_TARGETS) {
 		it.each(GC_MODES)(
 			`gc $flags keeps the targets of links to directories ${where}`,
@@ -132,7 +132,7 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 
 				// `--all` reaches the project through the projects index, from another project.
 				await registerProjectInIndex(projectCwd, agentDir);
-				const result = await runWorkspaceGc({
+				const result = await runScratchGc({
 					cwd: allProjects ? otherProjectCwd : projectCwd,
 					agentDir,
 					dryRun,
@@ -163,7 +163,7 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 		await symlink(worktreeDir, path.join(wsRoot, "wt-link"));
 
 		for (const dryRun of [true, false]) {
-			const result = await runWorkspaceGc({ cwd: projectCwd, agentDir, dryRun });
+			const result = await runScratchGc({ cwd: projectCwd, agentDir, dryRun });
 			expect({
 				removed: paths(result.removed),
 				worktreeFile: fs.existsSync(path.join(worktreeDir, "main.ts")),
@@ -179,7 +179,7 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 		await symlink(outsideDir, path.join(wsRoot, "link"));
 
 		const reviewed: string[] = [];
-		const result = await runWorkspaceGc({
+		const result = await runScratchGc({
 			cwd: projectCwd,
 			agentDir,
 			confirmReview: async (report) => {
@@ -196,10 +196,10 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 	});
 
 	it("does not remove a pinned workspace through a link to it", async () => {
-		const { entry: pinned } = await touchWorkspace(projectCwd, { name: "pinned-ws", pinned: true }, agentDir);
+		const { entry: pinned } = await touchScratch(projectCwd, { name: "pinned-ws", pinned: true }, agentDir);
 		await symlink("pinned-ws", path.join(wsRoot, "alias"));
 
-		const result = await runWorkspaceGc({ cwd: projectCwd, agentDir });
+		const result = await runScratchGc({ cwd: projectCwd, agentDir });
 
 		expect({ removed: paths(result.removed), kept: paths(result.kept), pinnedDir: fs.existsSync(pinned.path) }).toEqual({
 			removed: [],
@@ -223,7 +223,7 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 				"utf8",
 			);
 
-			const result = await runWorkspaceGc({ cwd: projectCwd, agentDir, dryRun });
+			const result = await runScratchGc({ cwd: projectCwd, agentDir, dryRun });
 
 			expect({
 				removed: paths(result.removed),
@@ -236,7 +236,7 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 
 	it("refuses to remove a workspace that became a symlink while it was under review", async () => {
 		// A plain directory and a linked git worktree, both REVIEW, each swapped for a link before "Remove anyway".
-		const { entry: plain } = await touchWorkspace(projectCwd, { name: "plain" }, agentDir);
+		const { entry: plain } = await touchScratch(projectCwd, { name: "plain" }, agentDir);
 		await writeFile(path.join(plain.path, "draft.md"), "draft\n", "utf8");
 		const mainRepo = path.join(sandboxRoot, "main-repo");
 		initGitRepo(mainRepo);
@@ -252,7 +252,7 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 
 		for (const swapped of [plain.path, worktree]) {
 			await expect(
-				runWorkspaceGc({
+				runScratchGc({
 					cwd: projectCwd,
 					agentDir,
 					confirmReview: async (report) => {
@@ -270,17 +270,17 @@ describe("gc.ts & registry.ts — symlinked .pi/workspaces/<name> entries", () =
 	});
 
 	it("still removes real SAFE workspace directories next to a symlinked entry", async () => {
-		const { entry: emptyWs } = await touchWorkspace(projectCwd, { name: "real-empty" }, agentDir);
-		const { entry: cloneWs } = await touchWorkspace(projectCwd, { name: "real-clone" }, agentDir);
+		const { entry: emptyWs } = await touchScratch(projectCwd, { name: "real-empty" }, agentDir);
+		const { entry: cloneWs } = await touchScratch(projectCwd, { name: "real-clone" }, agentDir);
 		cloneCleanRepo(cloneWs.path);
 		await symlink(outsideDir, path.join(wsRoot, "link"));
 
-		const dry = await runWorkspaceGc({ cwd: projectCwd, agentDir, dryRun: true });
+		const dry = await runScratchGc({ cwd: projectCwd, agentDir, dryRun: true });
 		expect(paths(dry.removed)).toEqual([cloneWs.path, emptyWs.path]);
 		expect(fs.existsSync(emptyWs.path)).toBe(true);
 		expect(fs.existsSync(path.join(cloneWs.path, "README.md"))).toBe(true);
 
-		const real = await runWorkspaceGc({ cwd: projectCwd, agentDir });
+		const real = await runScratchGc({ cwd: projectCwd, agentDir });
 		expect(paths(real.removed)).toEqual([cloneWs.path, emptyWs.path]);
 		expect(fs.existsSync(emptyWs.path)).toBe(false);
 		expect(fs.existsSync(cloneWs.path)).toBe(false);

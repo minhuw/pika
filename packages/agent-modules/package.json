@@ -10,14 +10,14 @@
 		"./runtime-registry": "./runtime-registry.ts"
 	},
 	"scripts": {
-		"test": "vitest run magpie-provider goal/tests molt language spokesman delegation selfdrive council pika workspace agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:subagents && pnpm run test:herder",
+		"test": "vitest run magpie-provider goal/tests molt language spokesman delegation selfdrive council pika scratch agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:subagents && pnpm run test:herder",
 		"test:agent-browser": "vitest run agent-browser",
 		"test:agent-desktop": "vitest run agent-desktop",
 		"test:agents-md": "vitest run agents-md",
 		"test:fff": "vitest run fff",
 		"test:processes": "vitest run processes",
 		"test:council": "vitest run council",
-		"test:workspace": "vitest run workspace",
+		"test:scratch": "vitest run scratch",
 		"test:magpie-provider": "vitest run magpie-provider",
 		"test:commit": "vitest run commit",
 		"test:continue-session": "vitest run continue-session",

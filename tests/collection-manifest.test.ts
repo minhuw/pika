@@ -4,12 +4,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
+	AGENT_CONVERSATION_MODULES,
 	AGENT_OPTIONAL_MODULES,
 	AGENT_PROMPTS,
 	AGENT_RUNTIME_MODULES,
 	AGENT_SKILL_DIRS,
 	AGENT_SKILLS,
 	type OptionalAgentModule,
+	resolveConversationManifest,
 	resolveRuntimeManifest,
 } from "../packages/agent-modules/manifest.ts";
 
@@ -457,6 +459,7 @@ function diffCommandParity(actualCommands: Iterable<string>, documentedCommands:
 describe("agent-modules manifest contracts", () => {
 	it("points every manifest.ts entry at an existing path and keeps expected counts", () => {
 		expect(AGENT_RUNTIME_MODULES).toHaveLength(17);
+		expect(AGENT_CONVERSATION_MODULES).toHaveLength(6);
 		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["council"]);
 		expect(AGENT_SKILL_DIRS).toHaveLength(5);
 		expect(AGENT_SKILLS.length).toBeGreaterThan(0);
@@ -470,6 +473,7 @@ describe("agent-modules manifest contracts", () => {
 
 		const groups = [
 			["AGENT_RUNTIME_MODULES", AGENT_RUNTIME_MODULES],
+			["AGENT_CONVERSATION_MODULES", AGENT_CONVERSATION_MODULES],
 			["AGENT_OPTIONAL_MODULES", optionalEntries],
 			["AGENT_SKILL_DIRS", AGENT_SKILL_DIRS],
 			["AGENT_SKILLS", AGENT_SKILLS],
@@ -499,6 +503,8 @@ describe("agent-modules manifest contracts", () => {
 			normalized.at(-1),
 			`Expected pika/index.ts to be the last entry in AGENT_RUNTIME_MODULES, got ${AGENT_RUNTIME_MODULES.at(-1)}`,
 		).toBe("pika/index.ts");
+		expect(normalized).toContain("scratch/index.ts");
+		expect(normalized).not.toContain("workspace/index.ts");
 
 		const defaults = resolveRuntimeManifest();
 		expect(defaults.enabledOptional).toEqual([]);
@@ -511,6 +517,38 @@ describe("agent-modules manifest contracts", () => {
 		expect(withCouncil.runtimeModules).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
 		expect(withCouncil.runtimeModules.at(-2)).toBe("./council/index.ts");
 		expect(withCouncil.runtimeModules.at(-1)).toBe("./pika/index.ts");
+	});
+
+	it("keeps pika/index.ts strictly last in AGENT_CONVERSATION_MODULES and resolveConversationManifest()", () => {
+		expect(AGENT_CONVERSATION_MODULES).toEqual([
+			"./magpie-provider/index.ts",
+			"./molt/index.ts",
+			"./language/index.ts",
+			"./spokesman/index.ts",
+			"./session-name/index.ts",
+			"./pika/index.ts",
+		]);
+		const normalized = AGENT_CONVERSATION_MODULES.map(normalizeModuleRelative);
+		expect(normalized.filter((entry) => entry === "pika/index.ts")).toHaveLength(1);
+		expect(normalized.at(-1)).toBe("pika/index.ts");
+
+		const defaults = resolveConversationManifest();
+		expect(defaults.runtimeModules).toEqual([...AGENT_CONVERSATION_MODULES]);
+		expect(defaults.runtimeModules).not.toContain("./agent-browser/index.ts");
+		expect(defaults.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(defaults.skills).toEqual([]);
+		expect(defaults.prompts).toEqual([]);
+
+		const browserDisabled = resolveConversationManifest({ browser: false, mcp: true, memory: true, web: true });
+		expect(browserDisabled.runtimeModules).toEqual([...AGENT_CONVERSATION_MODULES]);
+		expect(browserDisabled.skills).toEqual([]);
+
+		const browserEnabled = resolveConversationManifest({ browser: true, mcp: false, memory: true, web: false });
+		expect(browserEnabled.runtimeModules).toHaveLength(AGENT_CONVERSATION_MODULES.length + 1);
+		expect(browserEnabled.runtimeModules.at(-2)).toBe("./agent-browser/index.ts");
+		expect(browserEnabled.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(browserEnabled.skills).toEqual(["./agent-browser/skills"]);
+		expect(browserEnabled.prompts).toEqual([]);
 	});
 
 	it("accounts for every module directory with a README.md and manifest entry", () => {
@@ -594,7 +632,22 @@ describe("agent-modules manifest contracts", () => {
 			`Duplicate commands in DOC_COMMANDS (apps/web/docs/sources.ts): ${docDuplicates.join(", ")}`,
 		).toEqual([]);
 
-		const discoveredNames = [...new Set(allDiscovered.map((item) => item.command))].sort();
+		// Hidden compatibility aliases intentionally excluded from public DOC_COMMANDS.
+		const hiddenCompatAliases = new Map<string, string>([["/workspace", "scratch"]]);
+		for (const [alias, expectedExtension] of hiddenCompatAliases) {
+			const matches = allDiscovered.filter((item) => item.command === alias);
+			expect(
+				matches.map((item) => item.extension),
+				`Expected hidden compatibility alias ${alias} to be registered under packages/agent-modules/${expectedExtension}`,
+			).toEqual([expectedExtension]);
+			expect(
+				seenDocCommands.has(alias),
+				`Hidden compatibility alias ${alias} must not be published in public DOC_COMMANDS`,
+			).toBe(false);
+		}
+
+		const publicDiscovered = allDiscovered.filter((item) => !hiddenCompatAliases.has(item.command));
+		const discoveredNames = [...new Set(publicDiscovered.map((item) => item.command))].sort();
 		const documentedNames = mod.DOC_COMMANDS.map((item) => item.command).sort();
 		const { missingFromDocs: missingCmds, staleInDocs } = diffCommandParity(discoveredNames, documentedNames);
 
@@ -610,7 +663,7 @@ describe("agent-modules manifest contracts", () => {
 
 		const documentedByCommand = new Map(mod.DOC_COMMANDS.map((entry) => [entry.command, entry.extension]));
 		const extensionMismatches: string[] = [];
-		for (const item of allDiscovered) {
+		for (const item of publicDiscovered) {
 			if (!item.extension) continue;
 			const docExtension = documentedByCommand.get(item.command);
 			if (docExtension !== item.extension) {

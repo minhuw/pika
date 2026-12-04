@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { getRelayIpcBridgeSlot, RUNTIME_REGISTRY_KEYS } from "../../runtime-registry.ts";
 import { errorText } from "../util.ts";
 import {
-	BASE_REJECTIONS, CLOSE_REASONS, type HelloSession, type MessageFrame, type RoomFrame, type SentFrame, type StatusFrame, TERMINAL_CLOSES, timing, type Welcome,
+	BASE_REJECTIONS, CLOSE_REASONS, type HelloSession, type MessageFrame, type PeerFrame, type PeersFrame, type RoomFrame, type SentFrame, type StatusFrame, TERMINAL_CLOSES, timing, type Welcome,
 } from "./protocol.ts";
 
 export interface Credentials { url: string; token: string }
@@ -57,6 +57,10 @@ export interface ConnectionEvents {
 	onStatus(frame: StatusFrame): void;
 	/** A room's representative changed. */
 	onRoom?(frame: RoomFrame): void;
+	/** An active peer joined or left. */
+	onPeer?(frame: PeerFrame): void;
+	/** Snapshot of active peers. */
+	onPeers?(frame: PeersFrame): void;
 	onChange(state: ConnectionState): void;
 	/** The server has no relay; called once per connection. */
 	onUnsupported?(reason: string): void;
@@ -300,6 +304,16 @@ export class RelayConnection {
 			case "room":
 				if (typeof frame.room === "string") {
 					try { this.events.onRoom?.(frame as unknown as RoomFrame); } catch { /* as above */ }
+				}
+				break;
+			case "peer":
+				if ((frame.action === "joined" || frame.action === "left") && frame.peer && typeof frame.peer === "object") {
+					try { this.events.onPeer?.(frame as unknown as PeerFrame); } catch { /* as above */ }
+				}
+				break;
+			case "peers":
+				if (Array.isArray(frame.items)) {
+					try { this.events.onPeers?.(frame as unknown as PeersFrame); } catch { /* as above */ }
 				}
 				break;
 			case "sent": {

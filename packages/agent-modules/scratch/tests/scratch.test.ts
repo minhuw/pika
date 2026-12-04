@@ -13,8 +13,8 @@ import {
 	type ExtensionFactory,
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import { runWorkspaceGc } from "../gc.ts";
-import workspaceExtension, {
+import { runScratchGc } from "../gc.ts";
+import scratchExtension, {
 	CHILD_SESSION_HOOKS,
 	SESSION_LINK_TYPE,
 	type ChildSessionHook,
@@ -26,14 +26,14 @@ import {
 	bashWritePaths,
 } from "./support/policy-helpers.ts";
 import {
-	createWorkspaceSandbox,
-	startWorkspaceSession,
-	type WorkspaceSandbox,
+	createScratchSandbox,
+	startScratchSession,
+	type ScratchSandbox,
 } from "./support/session-harness.ts";
 import {
 	allowProjectPath,
 	denyProjectPath,
-	ensureWorkspacesClosure,
+	ensureScratchClosure,
 	evaluatePathAccess,
 	extractAgentBrowserWriteTargets,
 	extractAgentDesktopWriteTargets,
@@ -42,20 +42,20 @@ import {
 	readProjectPolicy,
 	resolveCanonicalPath,
 	resolveGitCommonDirs,
-	workspacesDir,
+	scratchDir,
 } from "../policy.ts";
 import {
-	inspectWorkspaceSafety,
-	markSessionWorkspacesClosed,
+	inspectScratchSafety,
+	markSessionScratchClosed,
 	pruneProjectsIndex,
 	readProjectsIndex,
 	readRegistry,
 	registerProjectInIndex,
-	releaseWorkspace,
-	setWorkspacePin,
-	syncWorkspaces,
-	touchWorkspace,
-	WORKSPACE_LIMITS,
+	releaseScratch,
+	setScratchPin,
+	syncScratchDirs,
+	touchScratch,
+	SCRATCH_LIMITS,
 } from "../registry.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -81,7 +81,7 @@ function commitFile(dir: string, relPath: string, content: string, message = `co
 	git(dir, ["commit", "-m", message]);
 }
 
-let sandbox: WorkspaceSandbox;
+let sandbox: ScratchSandbox;
 let sandboxRoot: string;
 let projectCwd: string;
 let outsideDir: string;
@@ -89,7 +89,7 @@ let agentDir: string;
 let sessionDir: string;
 
 beforeEach(async () => {
-	sandbox = await createWorkspaceSandbox("pi-workspace-test-");
+	sandbox = await createScratchSandbox("pi-workspace-test-");
 	({ sandboxRoot, projectCwd, outsideDir, agentDir, sessionDir } = sandbox);
 });
 
@@ -98,9 +98,9 @@ afterEach(async () => {
 });
 
 describe("policy.ts — path canonicalization, access policy, and bash extraction", () => {
-	it("creates <cwd>/.pi/workspaces/.gitignore with '*' without touching <cwd>/.gitignore", async () => {
-		const wsDir = await ensureWorkspacesClosure(projectCwd);
-		expect(wsDir).toBe(workspacesDir(projectCwd));
+	it("creates <cwd>/.pi/scratch/.gitignore with '*' without touching <cwd>/.gitignore", async () => {
+		const wsDir = await ensureScratchClosure(projectCwd);
+		expect(wsDir).toBe(scratchDir(projectCwd));
 		const gitignore = await readFile(path.join(wsDir, ".gitignore"), "utf8");
 		expect(gitignore).toBe("*\n");
 		expect(fs.existsSync(path.join(projectCwd, ".gitignore"))).toBe(false);
@@ -129,10 +129,10 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 		expect(isSubpath(projectCwd, resolvedBroken)).toBe(false);
 	});
 
-	it("evaluates path access for <cwd>, .pi/workspaces, /tmp, symlinks, and allowed paths", async () => {
+	it("evaluates path access for <cwd>, .pi/scratch, /tmp, symlinks, and allowed paths", async () => {
 		expect(evaluatePathAccess({ targetPath: "src/index.ts", cwd: projectCwd }).allowed).toBe(true);
 		expect(
-			evaluatePathAccess({ targetPath: ".pi/workspaces/exp1/repo/file.ts", cwd: projectCwd }).allowed,
+			evaluatePathAccess({ targetPath: ".pi/scratch/exp1/repo/file.ts", cwd: projectCwd }).allowed,
 		).toBe(true);
 		expect(evaluatePathAccess({ targetPath: "/tmp/ephemeral-artifact.json", cwd: projectCwd }).allowed).toBe(
 			true,
@@ -314,7 +314,7 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 		// Internal and /tmp writes produce no external targets
 		expect(
 			bashExternalWritePaths(
-				"mkdir -p .pi/workspaces/exp1 && git clone https://github.com/example/repo.git .pi/workspaces/exp1/repo",
+				"mkdir -p .pi/scratch/exp1 && git clone https://github.com/example/repo.git .pi/scratch/exp1/repo",
 				projectCwd,
 			),
 		).toEqual([]);
@@ -403,11 +403,11 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 		}
 
 		// Explicit deleting verbs keep deletes: true tagging
-		expect(inspectBashCommand("/bin/rm -rf .pi/workspaces/temp-ws", projectCwd).writeTargets).toEqual([
-			{ path: path.join(canonicalProject, ".pi", "workspaces", "temp-ws"), deletes: true },
+		expect(inspectBashCommand("/bin/rm -rf .pi/scratch/temp-ws", projectCwd).writeTargets).toEqual([
+			{ path: path.join(canonicalProject, ".pi", "scratch", "temp-ws"), deletes: true },
 		]);
-		expect(inspectBashCommand("/bin/rmdir .pi/workspaces/temp-ws", projectCwd).writeTargets).toEqual([
-			{ path: path.join(canonicalProject, ".pi", "workspaces", "temp-ws"), deletes: true },
+		expect(inspectBashCommand("/bin/rmdir .pi/scratch/temp-ws", projectCwd).writeTargets).toEqual([
+			{ path: path.join(canonicalProject, ".pi", "scratch", "temp-ws"), deletes: true },
 		]);
 
 		// mv target-directory flags (all spellings)
@@ -424,9 +424,9 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 		] as const) {
 			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
 		}
-		expect(bashWritePaths("mv --target-directory=.pi/workspaces/ws1 local.txt", projectCwd)).toEqual([
+		expect(bashWritePaths("mv --target-directory=.pi/scratch/ws1 local.txt", projectCwd)).toEqual([
 			path.join(canonicalProject, "local.txt"),
-			path.join(canonicalProject, ".pi", "workspaces", "ws1"),
+			path.join(canonicalProject, ".pi", "scratch", "ws1"),
 		]);
 
 		// cp / ln / install attached -t<dir> and existing forms
@@ -490,72 +490,72 @@ describe("policy.ts — path canonicalization, access policy, and bash extractio
 describe("registry.ts & gc.ts — workspace lifecycle, safety classification, and garbage collection", () => {
 	it("tracks workspaces, classifies PINNED / ACTIVE / SAFE / REVIEW accurately, and runs GC", async () => {
 		// 1. Empty workspace -> SAFE
-		const { entry: emptyEntry } = await touchWorkspace(
+		const { entry: emptyEntry } = await touchScratch(
 			projectCwd,
 			{ name: "empty-ws", purpose: "empty scratch" },
 			agentDir,
 		);
-		const emptyReport = await inspectWorkspaceSafety(emptyEntry);
+		const emptyReport = await inspectScratchSafety(emptyEntry);
 		expect(emptyReport.status).toBe("SAFE");
-		expect(emptyReport.reasons).toEqual(["empty workspace directory"]);
+		expect(emptyReport.reasons).toEqual(["empty scratch directory"]);
 
-		// 2. Pinned workspace -> PINNED
-		const { entry: pinnedEntry } = await touchWorkspace(
+		// 2. Pinned scratch -> PINNED
+		const { entry: pinnedEntry } = await touchScratch(
 			projectCwd,
 			{ name: "pinned-ws", pinned: true },
 			agentDir,
 		);
 		await writeFile(path.join(pinnedEntry.path, "important.txt"), "keep me", "utf8");
-		const pinnedReport = await inspectWorkspaceSafety(pinnedEntry);
+		const pinnedReport = await inspectScratchSafety(pinnedEntry);
 		expect(pinnedReport.status).toBe("PINNED");
 		expect(pinnedReport.reasons).toEqual(["pinned"]);
 
 		// 3. Active workspace by sessionId, PID, and TTL -> ACTIVE
-		const { entry: activeSessionEntry } = await touchWorkspace(
+		const { entry: activeSessionEntry } = await touchScratch(
 			projectCwd,
 			{ name: "active-session-ws", sessionId: "sess-live" },
 			agentDir,
 		);
 		expect(
-			(await inspectWorkspaceSafety(activeSessionEntry, { activeSessionIds: new Set(["sess-live"]) })).status,
+			(await inspectScratchSafety(activeSessionEntry, { activeSessionIds: new Set(["sess-live"]) })).status,
 		).toBe("ACTIVE");
 
 		// Another live process (the test runner's parent) owns it.
-		const { entry: activePidEntry } = await touchWorkspace(
+		const { entry: activePidEntry } = await touchScratch(
 			projectCwd,
 			{ name: "active-pid-ws", pid: process.ppid },
 			agentDir,
 		);
-		const pidReport = await inspectWorkspaceSafety(activePidEntry);
+		const pidReport = await inspectScratchSafety(activePidEntry);
 		expect(pidReport.status).toBe("ACTIVE");
 		expect(pidReport.reasons[0]).toContain(`owning process (pid ${process.ppid}) is still running`);
 
-		const { entry: ttlEntry } = await touchWorkspace(
+		const { entry: ttlEntry } = await touchScratch(
 			projectCwd,
 			{ name: "ttl-ws", ttlMs: 3600_000, now: new Date(1000) },
 			agentDir,
 		);
-		const ttlReport = await inspectWorkspaceSafety(ttlEntry, { now: 2000 });
+		const ttlReport = await inspectScratchSafety(ttlEntry, { now: 2000 });
 		expect(ttlReport.status).toBe("ACTIVE");
 		expect(ttlReport.reasons).toEqual(["within retention TTL"]);
 
 		// Releasing an active workspace makes it eligible for content inspection
-		const released = await releaseWorkspace(projectCwd, "active-pid-ws", undefined, agentDir);
+		const released = await releaseScratch(projectCwd, "active-pid-ws", undefined, agentDir);
 		expect(released?.releasedAt).toBeDefined();
-		expect((await inspectWorkspaceSafety(released!)).status).toBe("SAFE");
+		expect((await inspectScratchSafety(released!)).status).toBe("SAFE");
 
 		// 4. Non-git files -> REVIEW
-		const { entry: nonGitEntry } = await touchWorkspace(projectCwd, { name: "non-git-ws" }, agentDir);
+		const { entry: nonGitEntry } = await touchScratch(projectCwd, { name: "non-git-ws" }, agentDir);
 		await writeFile(path.join(nonGitEntry.path, "notes.md"), "# draft\n", "utf8");
-		const nonGitReport = await inspectWorkspaceSafety(nonGitEntry);
+		const nonGitReport = await inspectScratchSafety(nonGitEntry);
 		expect(nonGitReport.status).toBe("REVIEW");
 		expect(nonGitReport.reasons).toContain("contains non-git files");
 
 		// 5. Local git repo with no remote -> REVIEW
-		const { entry: localGitEntry } = await touchWorkspace(projectCwd, { name: "local-git-ws" }, agentDir);
+		const { entry: localGitEntry } = await touchScratch(projectCwd, { name: "local-git-ws" }, agentDir);
 		initGitRepo(localGitEntry.path);
 		commitFile(localGitEntry.path, "README.md", "local only\n");
-		const localGitReport = await inspectWorkspaceSafety(localGitEntry);
+		const localGitReport = await inspectScratchSafety(localGitEntry);
 		expect(localGitReport.status).toBe("REVIEW");
 		expect(localGitReport.reasons).toContain("local git repository with no remote");
 
@@ -568,39 +568,39 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		git(seedRepo, ["remote", "add", "origin", bareRemote]);
 		git(seedRepo, ["push", "-u", "origin", "HEAD"]);
 
-		const { entry: cloneEntry } = await touchWorkspace(projectCwd, { name: "clean-clone-ws" }, agentDir);
+		const { entry: cloneEntry } = await touchScratch(projectCwd, { name: "clean-clone-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, path.join(cloneEntry.path, "repo")]);
 
-		const cleanCloneReport = await inspectWorkspaceSafety(cloneEntry);
+		const cleanCloneReport = await inspectScratchSafety(cloneEntry);
 		expect(cleanCloneReport.status).toBe("SAFE");
-		expect(cleanCloneReport.reasons).toEqual(["clean git workspace with all commits backed up"]);
+		expect(cleanCloneReport.reasons).toEqual(["clean git scratch directory with all commits backed up"]);
 
 		// Dirty clone -> REVIEW
-		const { entry: dirtyCloneEntry } = await touchWorkspace(projectCwd, { name: "dirty-clone-ws" }, agentDir);
+		const { entry: dirtyCloneEntry } = await touchScratch(projectCwd, { name: "dirty-clone-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, dirtyCloneEntry.path]);
 		await writeFile(path.join(dirtyCloneEntry.path, "untracked.txt"), "dirty\n", "utf8");
-		const dirtyCloneReport = await inspectWorkspaceSafety(dirtyCloneEntry);
+		const dirtyCloneReport = await inspectScratchSafety(dirtyCloneEntry);
 		expect(dirtyCloneReport.status).toBe("REVIEW");
 		expect(dirtyCloneReport.reasons).toContain("uncommitted or untracked changes");
 
 		// Unpushed commit -> REVIEW
-		const { entry: unpushedEntry } = await touchWorkspace(projectCwd, { name: "unpushed-clone-ws" }, agentDir);
+		const { entry: unpushedEntry } = await touchScratch(projectCwd, { name: "unpushed-clone-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, unpushedEntry.path]);
 		git(unpushedEntry.path, ["config", "user.email", "test@example.com"]);
 		git(unpushedEntry.path, ["config", "user.name", "Test User"]);
 		commitFile(unpushedEntry.path, "new-feature.ts", "export const x = 1;\n");
-		const unpushedReport = await inspectWorkspaceSafety(unpushedEntry);
+		const unpushedReport = await inspectScratchSafety(unpushedEntry);
 		expect(unpushedReport.status).toBe("REVIEW");
 		expect(unpushedReport.reasons).toContain("unpushed local commits");
 
 		// Stash present -> REVIEW
-		const { entry: stashEntry } = await touchWorkspace(projectCwd, { name: "stash-clone-ws" }, agentDir);
+		const { entry: stashEntry } = await touchScratch(projectCwd, { name: "stash-clone-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, stashEntry.path]);
 		git(stashEntry.path, ["config", "user.email", "test@example.com"]);
 		git(stashEntry.path, ["config", "user.name", "Test User"]);
 		await writeFile(path.join(stashEntry.path, "README.md"), "modified for stash\n", "utf8");
 		git(stashEntry.path, ["stash", "push", "-m", "wip"]);
-		const stashReport = await inspectWorkspaceSafety(stashEntry);
+		const stashReport = await inspectScratchSafety(stashEntry);
 		expect(stashReport.status).toBe("REVIEW");
 		expect(stashReport.reasons).toContain("git stash entries present");
 
@@ -608,30 +608,30 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		initGitRepo(projectCwd);
 		commitFile(projectCwd, "main.ts", "console.log('main');\n");
 
-		const cleanWtPath = path.join(workspacesDir(projectCwd), "clean-wt");
+		const cleanWtPath = path.join(scratchDir(projectCwd), "clean-wt");
 		git(projectCwd, ["worktree", "add", "-b", "clean-wt-branch", cleanWtPath, "HEAD"]);
-		const syncedAfterWt = await syncWorkspaces(projectCwd, undefined, agentDir);
+		const syncedAfterWt = await syncScratchDirs(projectCwd, undefined, agentDir);
 		const cleanWtEntry = syncedAfterWt.find((e) => e.name === "clean-wt")!;
 		expect(cleanWtEntry).toBeDefined();
-		const cleanWtReport = await inspectWorkspaceSafety(cleanWtEntry);
+		const cleanWtReport = await inspectScratchSafety(cleanWtEntry);
 		expect(cleanWtReport.isWorktree).toBe(true);
 		expect(cleanWtReport.worktreeMainRepo).toBe(resolveCanonicalPath(projectCwd));
 		expect(cleanWtReport.status).toBe("SAFE");
 
-		const unmergedWtPath = path.join(workspacesDir(projectCwd), "unmerged-wt");
+		const unmergedWtPath = path.join(scratchDir(projectCwd), "unmerged-wt");
 		git(projectCwd, ["worktree", "add", "-b", "unmerged-wt-branch", unmergedWtPath, "HEAD"]);
 		git(unmergedWtPath, ["config", "user.email", "test@example.com"]);
 		git(unmergedWtPath, ["config", "user.name", "Test User"]);
 		commitFile(unmergedWtPath, "wt-only.ts", "export const wt = true;\n");
-		const unmergedWtEntry = (await syncWorkspaces(projectCwd, undefined, agentDir)).find(
+		const unmergedWtEntry = (await syncScratchDirs(projectCwd, undefined, agentDir)).find(
 			(e) => e.name === "unmerged-wt",
 		)!;
-		const unmergedWtReport = await inspectWorkspaceSafety(unmergedWtEntry);
+		const unmergedWtReport = await inspectScratchSafety(unmergedWtEntry);
 		expect(unmergedWtReport.status).toBe("REVIEW");
 		expect(unmergedWtReport.reasons).toContain("unmerged or unpushed commits in worktree");
 
 		// 8. Run GC dry-run first -> nothing deleted on disk
-		const dryGc = await runWorkspaceGc({
+		const dryGc = await runScratchGc({
 			cwd: projectCwd,
 			agentDir,
 			dryRun: true,
@@ -646,7 +646,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		expect(fs.existsSync(cleanWtPath)).toBe(true);
 
 		// 9. Run real GC with confirmReview callback that pins "non-git-ws", removes "dirty-clone-ws", and skips others
-		const realGc = await runWorkspaceGc({
+		const realGc = await runScratchGc({
 			cwd: projectCwd,
 			agentDir,
 			activeSessionIds: new Set(["sess-live"]),
@@ -672,8 +672,8 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 
 	it("prunes missing project closures from <agentDir>/workspaces-index.json", async () => {
 		const ephemeralProject = path.join(sandboxRoot, "ephemeral-project");
-		await touchWorkspace(ephemeralProject, { name: "temp-ws" }, agentDir);
-		await touchWorkspace(projectCwd, { name: "keep-ws" }, agentDir);
+		await touchScratch(ephemeralProject, { name: "temp-ws" }, agentDir);
+		await touchScratch(projectCwd, { name: "keep-ws" }, agentDir);
 
 		const beforeIndex = await readProjectsIndex(agentDir);
 		expect(beforeIndex).toContain(resolveCanonicalPath(ephemeralProject));
@@ -684,29 +684,29 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		expect(pruned.removed).toEqual([resolveCanonicalPath(ephemeralProject)]);
 		expect(pruned.kept).toEqual([resolveCanonicalPath(projectCwd)]);
 
-		// Also verify markSessionWorkspacesClosed and setWorkspacePin
-		await touchWorkspace(projectCwd, { name: "sess-ws", sessionId: "s-close" }, agentDir);
-		await markSessionWorkspacesClosed(projectCwd, "s-close", new Date(5000), agentDir);
+		// Also verify markSessionScratchClosed and setScratchPin
+		await touchScratch(projectCwd, { name: "sess-ws", sessionId: "s-close" }, agentDir);
+		await markSessionScratchClosed(projectCwd, "s-close", new Date(5000), agentDir);
 		const reg = await readRegistry(projectCwd);
 		expect(reg.find((e) => e.name === "sess-ws")?.closedAt).toBe(new Date(5000).toISOString());
 
-		const pinned = await setWorkspacePin(projectCwd, "keep-ws", true, agentDir);
+		const pinned = await setScratchPin(projectCwd, "keep-ws", true, agentDir);
 		expect(pinned?.pinned).toBe(true);
 		await registerProjectInIndex(projectCwd, agentDir);
 
 		// Rejects invalid workspace names
-		await expect(touchWorkspace(projectCwd, { name: "../escape" }, agentDir)).rejects.toThrow(
-			/Invalid workspace name/,
+		await expect(touchScratch(projectCwd, { name: "../escape" }, agentDir)).rejects.toThrow(
+			/Invalid scratch name/,
 		);
-		await expect(touchWorkspace(projectCwd, { name: "nested/name" }, agentDir)).rejects.toThrow(
-			/Invalid workspace name/,
+		await expect(touchScratch(projectCwd, { name: "nested/name" }, agentDir)).rejects.toThrow(
+			/Invalid scratch name/,
 		);
-		await expect(touchWorkspace(projectCwd, { name: ".hidden" }, agentDir)).rejects.toThrow(
-			/Invalid workspace name/,
+		await expect(touchScratch(projectCwd, { name: ".hidden" }, agentDir)).rejects.toThrow(
+			/Invalid scratch name/,
 		);
 
 		// Detects non-git files outside a nested git root at depth 1
-		const { entry: mixedWs } = await touchWorkspace(projectCwd, { name: "mixed-ws" }, agentDir);
+		const { entry: mixedWs } = await touchScratch(projectCwd, { name: "mixed-ws" }, agentDir);
 		const bareOrigin = path.join(sandboxRoot, "mixed-origin.git");
 		git(sandboxRoot, ["init", "--bare", bareOrigin]);
 		const seed = path.join(sandboxRoot, "mixed-seed");
@@ -716,7 +716,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		git(seed, ["push", "-u", "origin", "HEAD"]);
 		git(projectCwd, ["clone", bareOrigin, path.join(mixedWs.path, "repo")]);
 		await writeFile(path.join(mixedWs.path, "stray.txt"), "outside git repo\n", "utf8");
-		const mixedReport = await inspectWorkspaceSafety(mixedWs);
+		const mixedReport = await inspectScratchSafety(mixedWs);
 		expect(mixedReport.status).toBe("REVIEW");
 		expect(mixedReport.reasons).toContain("contains files outside git repositories");
 	});
@@ -732,41 +732,41 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		git(seedRepo, ["push", "-u", "origin", "HEAD"]);
 
 		// 1. Clean, pushed clone with a gitignored file -> REVIEW ("gitignored files present")
-		const { entry: ignoredFileWs } = await touchWorkspace(projectCwd, { name: "ignored-file-ws" }, agentDir);
+		const { entry: ignoredFileWs } = await touchScratch(projectCwd, { name: "ignored-file-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, ignoredFileWs.path]);
 		await writeFile(path.join(ignoredFileWs.path, ".env"), "API_KEY=secret\n", "utf8");
-		const ignoredFileReport = await inspectWorkspaceSafety(ignoredFileWs);
+		const ignoredFileReport = await inspectScratchSafety(ignoredFileWs);
 		expect(ignoredFileReport.status).toBe("REVIEW");
 		expect(ignoredFileReport.reasons).toEqual(["gitignored files present"]);
 
 		// 2. Clean, pushed clone with a gitignored directory containing local output -> REVIEW
-		const { entry: ignoredDirWs } = await touchWorkspace(projectCwd, { name: "ignored-dir-ws" }, agentDir);
+		const { entry: ignoredDirWs } = await touchScratch(projectCwd, { name: "ignored-dir-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, ignoredDirWs.path]);
 		await mkdir(path.join(ignoredDirWs.path, "outputs"), { recursive: true });
 		await writeFile(path.join(ignoredDirWs.path, "outputs", "result.json"), '{"ok":true}\n', "utf8");
-		const ignoredDirReport = await inspectWorkspaceSafety(ignoredDirWs);
+		const ignoredDirReport = await inspectScratchSafety(ignoredDirWs);
 		expect(ignoredDirReport.status).toBe("REVIEW");
 		expect(ignoredDirReport.reasons).toEqual(["gitignored files present"]);
 
 		// 3. Clone with both a non-ignored untracked file and a gitignored file reports both reasons
-		const { entry: bothWs } = await touchWorkspace(projectCwd, { name: "both-dirty-and-ignored-ws" }, agentDir);
+		const { entry: bothWs } = await touchScratch(projectCwd, { name: "both-dirty-and-ignored-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, bothWs.path]);
 		await writeFile(path.join(bothWs.path, ".env"), "API_KEY=secret\n", "utf8");
 		await writeFile(path.join(bothWs.path, "scratch.txt"), "untracked\n", "utf8");
-		const bothReport = await inspectWorkspaceSafety(bothWs);
+		const bothReport = await inspectScratchSafety(bothWs);
 		expect(bothReport.status).toBe("REVIEW");
 		expect(bothReport.reasons).toContain("uncommitted or untracked changes");
 		expect(bothReport.reasons).toContain("gitignored files present");
 
 		// 4. Truly clean, pushed clone without ignored files -> SAFE
-		const { entry: cleanWs } = await touchWorkspace(projectCwd, { name: "truly-clean-ws" }, agentDir);
+		const { entry: cleanWs } = await touchScratch(projectCwd, { name: "truly-clean-ws" }, agentDir);
 		git(projectCwd, ["clone", bareRemote, cleanWs.path]);
-		const cleanReport = await inspectWorkspaceSafety(cleanWs);
+		const cleanReport = await inspectScratchSafety(cleanWs);
 		expect(cleanReport.status).toBe("SAFE");
-		expect(cleanReport.reasons).toEqual(["clean git workspace with all commits backed up"]);
+		expect(cleanReport.reasons).toEqual(["clean git scratch directory with all commits backed up"]);
 
 		// Non-interactive GC (--yes) removes only the truly clean clone and preserves ignored-file workspaces
-		const gcResult = await runWorkspaceGc({
+		const gcResult = await runScratchGc({
 			cwd: projectCwd,
 			agentDir,
 		});
@@ -791,7 +791,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		selectHandler?: (title: string, opts: string[]) => Promise<string | undefined>;
 		extraFactories?: ExtensionFactory[];
 	}) {
-		return startWorkspaceSession({
+		return startScratchSession({
 			cwd: options?.cwd ?? projectCwd,
 			agentDir,
 			sessionDir,
@@ -803,34 +803,34 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		});
 	}
 
-	it("AC-1 initializes .pi/workspaces/.gitignore, injects the workspace system prompt section, and manages child-session hooks across sessions", async () => {
+	it("AC-1 initializes .pi/scratch/.gitignore, injects the workspace system prompt section, and manages child-session hooks across sessions", async () => {
 		const h1 = await startPiSession({ mode: "rpc" });
 		const h2 = await startPiSession({ mode: "tui" });
 		try {
-			// .pi/workspaces/.gitignore exists with * and <cwd>/.gitignore is untouched
-			const gitignore = await readFile(path.join(workspacesDir(projectCwd), ".gitignore"), "utf8");
+			// .pi/scratch/.gitignore exists with * and <cwd>/.gitignore is untouched
+			const gitignore = await readFile(path.join(scratchDir(projectCwd), ".gitignore"), "utf8");
 			expect(gitignore).toBe("*\n");
 			expect(fs.existsSync(path.join(projectCwd, ".gitignore"))).toBe(false);
 
 			// Child session hook is registered (and deduplicated) while sessions are open
 			const hooks = [
 				...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
-			].filter((hook) => hook.name === "workspace");
+			].filter((hook) => hook.name === "scratch");
 			expect(hooks).toHaveLength(1);
 			expect(typeof hooks[0]!.extensionFactory).toBe("function");
 
 			await h1.session.prompt("hello rpc");
 			await h2.session.prompt("hello tui");
 			for (const sys of [h1.capturedSystems[0], h2.capturedSystems[0]]) {
-				expect(sys).toContain("<workspace>");
-				expect(sys).toContain(`${projectCwd}/.pi/workspaces/<name>`);
+				expect(sys).toContain("<scratch>");
+				expect(sys).toContain(`${projectCwd}/.pi/scratch/<name>`);
 				expect(sys).toContain("/tmp");
 			}
 			expect(h1.errors).toEqual([]);
 			expect(h2.errors).toEqual([]);
 
 			// Touch a workspace owned by h1, then shut down h1 while h2 remains active
-			await touchWorkspace(
+			await touchScratch(
 				projectCwd,
 				{ name: "s1-ws", sessionId: h1.session.sessionId },
 				agentDir,
@@ -841,7 +841,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			const hooksAfterFirstClose = [
 				...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
 			];
-			expect(hooksAfterFirstClose.some((hook) => hook.name === "workspace")).toBe(true);
+			expect(hooksAfterFirstClose.some((hook) => hook.name === "scratch")).toBe(true);
 			const regAfterFirstClose = await readRegistry(projectCwd);
 			expect(regAfterFirstClose.find((e) => e.name === "s1-ws")?.closedAt).toBeDefined();
 		} finally {
@@ -853,19 +853,19 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		const remainingHooks = [
 			...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
 		];
-		expect(remainingHooks.some((hook) => hook.name === "workspace")).toBe(false);
+		expect(remainingHooks.some((hook) => hook.name === "scratch")).toBe(false);
 	});
 
-	it("AC-1 & AC-2 allows write, edit, and bash inside <cwd>, <cwd>/.pi/workspaces/<name>, and /tmp without prompting or touching <cwd>/.gitignore", async () => {
+	it("AC-1 & AC-2 allows write, edit, and bash inside <cwd>, <cwd>/.pi/scratch/<name>, and /tmp without prompting or touching <cwd>/.gitignore", async () => {
 		const tmpScratchDir = await mkdtemp(path.join(resolveCanonicalPath("/tmp"), "pi-ws-allowed-tmp-"));
 		const h = await startPiSession();
 		try {
-			// Remove .pi/workspaces/.gitignore before tool calls to verify touching .pi/workspaces/<name> recreates it
-			await rm(path.join(workspacesDir(projectCwd), ".gitignore"), { force: true });
+			// Remove .pi/scratch/.gitignore before tool calls to verify touching .pi/scratch/<name> recreates it
+			await rm(path.join(scratchDir(projectCwd), ".gitignore"), { force: true });
 
 			const cwdFile = path.join(projectCwd, "src", "feature.ts");
-			const wsFile = path.join(workspacesDir(projectCwd), "side-exp", "notes.txt");
-			const wsBashDir = path.join(workspacesDir(projectCwd), "bash-exp");
+			const wsFile = path.join(scratchDir(projectCwd), "side-exp", "notes.txt");
+			const wsBashDir = path.join(scratchDir(projectCwd), "bash-exp");
 			const tmpFile = path.join(tmpScratchDir, "ephemeral.txt");
 
 			h.faux.setResponses([
@@ -896,7 +896,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				fauxAssistantMessage("all internal and tmp tool calls succeeded"),
 			]);
 
-			await h.session.prompt("run write, edit, and bash in cwd, .pi/workspaces, and /tmp");
+			await h.session.prompt("run write, edit, and bash in cwd, .pi/scratch, and /tmp");
 
 			expect(h.ui.prompts).toEqual([]);
 			expect(await readFile(cwdFile, "utf8")).toBe("export const v = 2;\n// bash\n");
@@ -904,24 +904,24 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			expect(await readFile(path.join(wsBashDir, "out.txt"), "utf8")).toBe("bash-ws\n");
 			expect(await readFile(tmpFile, "utf8")).toBe("tmp draft v2\ntmp-bash\n");
 
-			// .pi/workspaces/.gitignore was recreated with * and <cwd>/.gitignore was never created
-			expect(await readFile(path.join(workspacesDir(projectCwd), ".gitignore"), "utf8")).toBe("*\n");
+			// .pi/scratch/.gitignore was recreated with * and <cwd>/.gitignore was never created
+			expect(await readFile(path.join(scratchDir(projectCwd), ".gitignore"), "utf8")).toBe("*\n");
 			expect(fs.existsSync(path.join(projectCwd, ".gitignore"))).toBe(false);
 
 			// Also verify an existing <cwd>/.gitignore is never modified when touching a workspace
 			await writeFile(path.join(projectCwd, ".gitignore"), "dist/\n", "utf8");
-			await rm(path.join(workspacesDir(projectCwd), ".gitignore"), { force: true });
+			await rm(path.join(scratchDir(projectCwd), ".gitignore"), { force: true });
 			h.faux.setResponses([
 				fauxAssistantMessage([
 					fauxToolCall("write", {
-						path: path.join(workspacesDir(projectCwd), "side-exp-2", "file.txt"),
+						path: path.join(scratchDir(projectCwd), "side-exp-2", "file.txt"),
 						content: "ok\n",
 					}),
 				]),
 				fauxAssistantMessage("done"),
 			]);
 			await h.session.prompt("touch second workspace");
-			expect(await readFile(path.join(workspacesDir(projectCwd), ".gitignore"), "utf8")).toBe("*\n");
+			expect(await readFile(path.join(scratchDir(projectCwd), ".gitignore"), "utf8")).toBe("*\n");
 			expect(await readFile(path.join(projectCwd, ".gitignore"), "utf8")).toBe("dist/\n");
 
 			const reg = await readRegistry(projectCwd);
@@ -989,7 +989,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			expect(errorTexts.length).toBeGreaterThanOrEqual(4);
 			for (const text of errorTexts) {
 				expect(text).toContain("Blocked write outside project working directory");
-				expect(text).toContain(`${workspacesDir(projectCwd)}/<name>`);
+				expect(text).toContain(`${scratchDir(projectCwd)}/<name>`);
 				expect(text).toContain("/tmp");
 			}
 
@@ -1086,7 +1086,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				const child1Errors = child1.toolResults().filter((r) => r.isError);
 				expect(child1Errors).toHaveLength(3);
 				for (const err of child1Errors) {
-					expect(err.text).toContain(workspacesDir(projectCwd));
+					expect(err.text).toContain(scratchDir(projectCwd));
 				}
 			} finally {
 				await child1.dispose();
@@ -1116,7 +1116,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				await child2.session.prompt("child 2 session-link test");
 				expect(child2.ui.prompts).toEqual([]);
 				expect(fs.existsSync(linkBlockedFile)).toBe(false);
-				expect(child2.toolResults().find((r) => r.isError)?.text).toContain(workspacesDir(projectCwd));
+				expect(child2.toolResults().find((r) => r.isError)?.text).toContain(scratchDir(projectCwd));
 			} finally {
 				await child2.dispose();
 			}
@@ -1153,7 +1153,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				]);
 				await laterSession.session.prompt("write to project-allowed dir in new session");
 				expect(laterSession.ui.prompts.map((prompt) => prompt.title)).toEqual([
-					`Allow write outside workspace (${resolveCanonicalPath(laterBashFile)})?`,
+					`Allow write outside project (${resolveCanonicalPath(laterBashFile)})?`,
 				]);
 				expect(await readFile(projectAllowedFile, "utf8")).toBe("project v2\n");
 				expect(fs.existsSync(laterBashFile)).toBe(false);
@@ -1180,122 +1180,122 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 			// 1. Use the LLM `workspace` tool to exercise all 5 actions: create, pin, list, unpin, release
 			h.faux.setResponses([
 				fauxAssistantMessage([
-					fauxToolCall("workspace", {
+					fauxToolCall("scratch", {
 						action: "create",
 						name: "exp-alpha",
 						purpose: "benchmarking",
 						ttlHours: 1,
 					}),
 				]),
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "pin", name: "exp-alpha" })]),
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "list" })]),
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "unpin", name: "exp-alpha" })]),
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "release", name: "exp-alpha" })]),
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "list" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "pin", name: "exp-alpha" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "list" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "unpin", name: "exp-alpha" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "release", name: "exp-alpha" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "list" })]),
 				fauxAssistantMessage("workspace tool lifecycle complete"),
 			]);
 			await h.session.prompt("exercise workspace tool actions");
 
 			const toolOutputs = h.toolResults().map((r) => r.text);
-			expect(toolOutputs.some((t) => t.includes('Workspace "exp-alpha" ready'))).toBe(true);
-			expect(toolOutputs.some((t) => t.includes('Pinned workspace "exp-alpha"'))).toBe(true);
+			expect(toolOutputs.some((t) => t.includes('Scratch "exp-alpha" ready'))).toBe(true);
+			expect(toolOutputs.some((t) => t.includes('Pinned scratch "exp-alpha"'))).toBe(true);
 			expect(toolOutputs.some((t) => t.includes("- exp-alpha [PINNED] (pinned)"))).toBe(true);
-			expect(toolOutputs.some((t) => t.includes('Unpinned workspace "exp-alpha"'))).toBe(true);
+			expect(toolOutputs.some((t) => t.includes('Unpinned scratch "exp-alpha"'))).toBe(true);
 			// Releasing the empty, now-unpinned workspace removes it.
-			expect(toolOutputs.some((t) => t.includes('Released and removed workspace "exp-alpha"'))).toBe(true);
-			expect(toolOutputs.some((t) => t.includes("No workspaces in"))).toBe(true);
+			expect(toolOutputs.some((t) => t.includes('Released and removed scratch "exp-alpha"'))).toBe(true);
+			expect(toolOutputs.some((t) => t.includes("No scratch directories in"))).toBe(true);
 			expect((await readRegistry(projectCwd)).some((e) => e.name === "exp-alpha")).toBe(false);
-			expect(fs.existsSync(path.join(workspacesDir(projectCwd), "exp-alpha"))).toBe(false);
+			expect(fs.existsSync(path.join(scratchDir(projectCwd), "exp-alpha"))).toBe(false);
 
 			// An empty workspace no session owns: SAFE for the commands below.
-			await touchWorkspace(projectCwd, { name: "exp-alpha" }, agentDir);
+			await touchScratch(projectCwd, { name: "exp-alpha" }, agentDir);
 
 			// 2. Create two REVIEW workspaces ("exp-dirty-pin" and "exp-dirty-remove") and a linked git worktree ("exp-wt")
 			initGitRepo(projectCwd);
 			commitFile(projectCwd, "index.ts", "export const main = true;\n");
-			const wtPath = path.join(workspacesDir(projectCwd), "exp-wt");
+			const wtPath = path.join(scratchDir(projectCwd), "exp-wt");
 			git(projectCwd, ["worktree", "add", "-b", "exp-wt-branch", wtPath, "HEAD"]);
 
-			const { entry: dirtyPinEntry } = await touchWorkspace(
+			const { entry: dirtyPinEntry } = await touchScratch(
 				projectCwd,
 				{ name: "exp-dirty-pin", purpose: "keep via pin" },
 				agentDir,
 			);
 			await writeFile(path.join(dirtyPinEntry.path, "draft.txt"), "unfinished work\n", "utf8");
 
-			const { entry: dirtyRemoveEntry } = await touchWorkspace(
+			const { entry: dirtyRemoveEntry } = await touchScratch(
 				projectCwd,
 				{ name: "exp-dirty-remove", purpose: "remove on review" },
 				agentDir,
 			);
 			await writeFile(path.join(dirtyRemoveEntry.path, "scratch.txt"), "throwaway\n", "utf8");
 
-			// 3. Test /workspace list
-			await h.session.prompt("/workspace list");
+			// 3. Test /scratch list
+			await h.session.prompt("/scratch list");
 			const listMsg = h.ui.notes.at(-1)?.message ?? "";
 			expect(listMsg).toContain("exp-alpha: SAFE");
 			expect(listMsg).toContain("exp-wt: SAFE");
 			expect(listMsg).toContain("exp-dirty-pin: REVIEW");
 			expect(listMsg).toContain("exp-dirty-remove: REVIEW");
 
-			// 4. Test /workspace allow and /workspace deny
-			await h.session.prompt(`/workspace allow ${outsideDir}`);
+			// 4. Test /scratch allow and /scratch deny
+			await h.session.prompt(`/scratch allow ${outsideDir}`);
 			expect(h.ui.notes.at(-1)?.message).toContain("Allowed external path:");
 			expect((await readProjectPolicy(projectCwd)).allowedPaths).toContain(resolveCanonicalPath(outsideDir));
 
-			await h.session.prompt(`/workspace deny ${outsideDir}`);
+			await h.session.prompt(`/scratch deny ${outsideDir}`);
 			expect(h.ui.notes.at(-1)?.message).toContain("Denied external path:");
 			expect((await readProjectPolicy(projectCwd)).allowedPaths).not.toContain(resolveCanonicalPath(outsideDir));
 
-			// 5. Test /workspace pin and /workspace unpin
-			await h.session.prompt("/workspace pin exp-alpha");
-			expect(h.ui.notes.at(-1)?.message).toContain('Pinned workspace "exp-alpha"');
+			// 5. Test /scratch pin and /scratch unpin
+			await h.session.prompt("/scratch pin exp-alpha");
+			expect(h.ui.notes.at(-1)?.message).toContain('Pinned scratch "exp-alpha"');
 			expect((await readRegistry(projectCwd)).find((e) => e.name === "exp-alpha")?.pinned).toBe(true);
 
-			await h.session.prompt("/workspace unpin exp-alpha");
-			expect(h.ui.notes.at(-1)?.message).toContain('Unpinned workspace "exp-alpha"');
+			await h.session.prompt("/scratch unpin exp-alpha");
+			expect(h.ui.notes.at(-1)?.message).toContain('Unpinned scratch "exp-alpha"');
 			expect((await readRegistry(projectCwd)).find((e) => e.name === "exp-alpha")?.pinned).toBe(false);
 
-			// 6. Test /workspace gc --dry-run
-			await h.session.prompt("/workspace gc --dry-run");
-			expect(h.ui.notes.at(-1)?.message).toContain("[Dry run] Workspace GC complete");
-			expect(fs.existsSync(path.join(workspacesDir(projectCwd), "exp-alpha"))).toBe(true);
+			// 6. Test /scratch gc --dry-run
+			await h.session.prompt("/scratch gc --dry-run");
+			expect(h.ui.notes.at(-1)?.message).toContain("[Dry run] Scratch GC complete");
+			expect(fs.existsSync(path.join(scratchDir(projectCwd), "exp-alpha"))).toBe(true);
 			expect(fs.existsSync(wtPath)).toBe(true);
 
-			// 7. Test /workspace gc (interactive prompt pins exp-dirty-pin, removes exp-dirty-remove, and removes SAFE exp-alpha + exp-wt)
+			// 7. Test /scratch gc (interactive prompt pins exp-dirty-pin, removes exp-dirty-remove, and removes SAFE exp-alpha + exp-wt)
 			gcChoices.push("Pin permanently", "Remove anyway");
-			await h.session.prompt("/workspace gc");
+			await h.session.prompt("/scratch gc");
 			const gcMsg = h.ui.notes.at(-1)?.message ?? "";
 			expect(gcMsg).toContain("exp-alpha");
 			expect(gcMsg).toContain("exp-wt");
 			expect(gcMsg).toContain("exp-dirty-remove");
 			expect(gcMsg).toContain("Newly pinned (1): exp-dirty-pin");
-			expect(fs.existsSync(path.join(workspacesDir(projectCwd), "exp-alpha"))).toBe(false);
+			expect(fs.existsSync(path.join(scratchDir(projectCwd), "exp-alpha"))).toBe(false);
 			expect(fs.existsSync(wtPath)).toBe(false);
 			expect(fs.existsSync(dirtyRemoveEntry.path)).toBe(false);
 			expect(fs.existsSync(dirtyPinEntry.path)).toBe(true);
 			expect(git(projectCwd, ["worktree", "list"])).not.toContain("exp-wt");
 
-			// 8. Test /workspace gc --all across a second project closure and a deleted project closure
+			// 8. Test /scratch gc --all across a second project closure and a deleted project closure
 			const otherProject = path.join(sandboxRoot, "other-project");
-			const { entry: otherSafe } = await touchWorkspace(otherProject, { name: "other-safe" }, agentDir);
+			const { entry: otherSafe } = await touchScratch(otherProject, { name: "other-safe" }, agentDir);
 			const deletedProject = path.join(sandboxRoot, "deleted-project");
-			await touchWorkspace(deletedProject, { name: "gone-ws" }, agentDir);
+			await touchScratch(deletedProject, { name: "gone-ws" }, agentDir);
 			await rm(deletedProject, { recursive: true, force: true });
 
-			await h.session.prompt("/workspace gc --all --yes");
+			await h.session.prompt("/scratch gc --all --yes");
 			const gcAllMsg = h.ui.notes.at(-1)?.message ?? "";
 			expect(gcAllMsg).toContain("other-safe");
 			expect(gcAllMsg).toContain("Pruned missing projects (1)");
 			expect(fs.existsSync(otherSafe.path)).toBe(false);
 
-			// 9. Auto-records workspace in .registry.json when write or bash touches .pi/workspaces/<name>/...
-			const autoFile = path.join(workspacesDir(projectCwd), "auto-tracked", "hello.txt");
+			// 9. Auto-records workspace in .registry.json when write or bash touches .pi/scratch/<name>/...
+			const autoFile = path.join(scratchDir(projectCwd), "auto-tracked", "hello.txt");
 			h.faux.setResponses([
 				fauxAssistantMessage([fauxToolCall("write", { path: autoFile, content: "auto tracked!" })]),
 				fauxAssistantMessage("wrote to auto-tracked"),
 			]);
-			await h.session.prompt("write into .pi/workspaces/auto-tracked");
+			await h.session.prompt("write into .pi/scratch/auto-tracked");
 			expect(fs.existsSync(autoFile)).toBe(true);
 			const regAfterAuto = await readRegistry(projectCwd);
 			expect(regAfterAuto.some((e) => e.name === "auto-tracked")).toBe(true);
@@ -1316,10 +1316,10 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				commandCount++;
 			},
 		} as any;
-		workspaceExtension(fakePi);
-		workspaceExtension(fakePi);
+		scratchExtension(fakePi);
+		scratchExtension(fakePi);
 		expect(toolCount).toBe(1);
-		expect(commandCount).toBe(1);
+		expect(commandCount).toBe(2);
 	});
 
 	it("AC-5 is registered in manifest before pika, wired into npm test, and documented", async () => {
@@ -1327,43 +1327,43 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		const [{ AGENT_RUNTIME_MODULES }, pkgRaw, wsReadme] = await Promise.all([
 			import("../../manifest.ts"),
 			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
-			readFile(path.join(repoRoot, "packages/agent-modules/workspace/README.md"), "utf8"),
+			readFile(path.join(repoRoot, "packages/agent-modules/scratch/README.md"), "utf8"),
 		]);
 
 		const pkg = JSON.parse(pkgRaw) as {
 			scripts: Record<string, string>;
 		};
-		expect(pkg.scripts["test:workspace"]).toBe("vitest run workspace");
+		expect(pkg.scripts["test:scratch"]).toBe("vitest run scratch");
 		const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
 		expect(vitestTargets).toEqual(expect.arrayContaining([
 			"molt",
 			"language",
-			"workspace",
+			"scratch",
 		]));
-		expect(AGENT_RUNTIME_MODULES).toContain("./workspace/index.ts");
+		expect(AGENT_RUNTIME_MODULES).toContain("./scratch/index.ts");
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
-		expect(AGENT_RUNTIME_MODULES.indexOf("./workspace/index.ts")).toBe(AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts") - 1);
+		expect(AGENT_RUNTIME_MODULES.indexOf("./scratch/index.ts")).toBe(AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts") - 1);
 		expect(AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts")).toBe(AGENT_RUNTIME_MODULES.indexOf("./pika/index.ts") - 1);
 
 		for (const expected of [
-			".pi/workspaces/<name>",
-			".pi/workspaces/.gitignore",
+			".pi/scratch/<name>",
+			".pi/scratch/.gitignore",
 			"/tmp",
 			"Allow once",
 			"Allow for this session",
 			"Allow for this project",
 			"Deny",
-			"workspace",
+			"scratch",
 			"PINNED",
 			"ACTIVE",
 			"SAFE",
 			"REVIEW",
-			"/workspace list",
-			"/workspace gc",
-			"/workspace allow",
-			"/workspace deny",
-			"/workspace pin",
-			"/workspace unpin",
+			"/scratch list",
+			"/scratch gc",
+			"/scratch allow",
+			"/scratch deny",
+			"/scratch pin",
+			"/scratch unpin",
 		]) {
 			expect(wsReadme).toContain(expected);
 		}
@@ -1378,7 +1378,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 
 	function loadToolCallHandler(): ToolCallHandler {
 		let toolCall: ToolCallHandler | undefined;
-		workspaceExtension({
+		scratchExtension({
 			on: (event: string, handler: ToolCallHandler) => {
 				if (event === "tool_call") toolCall = handler;
 			},
@@ -1509,7 +1509,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
 			);
 			expect(uiRes, command).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
+			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
 		}
 	});
 
@@ -1541,7 +1541,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
 			);
 			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
+			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
 		}
 
 		// Approving for session allows a subsequent process_start write to the same external path
@@ -1552,7 +1552,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 			makeCtx({ hasUI: true, prompts: allowPrompts, choice: "Allow for this session" }),
 		);
 		expect(allowedFirst).toBeUndefined();
-		expect(allowPrompts).toEqual([`Allow write outside workspace (${resolveCanonicalPath(targetFile)})?`]);
+		expect(allowPrompts).toEqual([`Allow write outside project (${resolveCanonicalPath(targetFile)})?`]);
 
 		const secondPrompts: string[] = [];
 		const allowedSecond = await toolCall(
@@ -1646,7 +1646,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
 			);
 			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
+			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
 		}
 
 		// Safe agent_browser calls stay allowed without prompting
@@ -1733,7 +1733,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
 			);
 			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
+			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
 
 			const allowPrompts: string[] = [];
 			const allowed = await toolCall(
@@ -1741,7 +1741,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				makeCtx({ hasUI: true, prompts: allowPrompts, choice: "Allow once" }),
 			);
 			expect(allowed, JSON.stringify(input)).toBeUndefined();
-			expect(allowPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
+			expect(allowPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
 		}
 
 		// Workspace-local and /tmp record restart targets (and record stop) stay allowed without prompting
@@ -1868,7 +1868,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
 			);
 			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
+			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
 		}
 
 		// Inside workspace or /tmp stays allowed without prompting
@@ -1891,11 +1891,11 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 
 		// Workspace auto-registration & quota enforcement through --profile / --download-path
 		const browserQuotaCtx = makeCtx({ hasUI: false, prompts: [] });
-		for (let i = 0; i < WORKSPACE_LIMITS.maxHeldPerSession; i++) {
+		for (let i = 0; i < SCRATCH_LIMITS.maxHeldPerSession; i++) {
 			const res = await toolCall(
 				{
 					toolName: "agent_browser",
-					input: { argv: ["--profile", `.pi/workspaces/browser-prof-${i}/data`, "open", "https://example.com"] },
+					input: { argv: ["--profile", `.pi/scratch/browser-prof-${i}/data`, "open", "https://example.com"] },
 				},
 				browserQuotaCtx,
 			);
@@ -1907,7 +1907,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 		const overQuotaBrowser = await toolCall(
 			{
 				toolName: "agent_browser",
-				input: { argv: ["--download-path=.pi/workspaces/browser-over/dl", "open", "https://example.com"] },
+				input: { argv: ["--download-path=.pi/scratch/browser-over/dl", "open", "https://example.com"] },
 			},
 			browserQuotaCtx,
 		);
@@ -2025,7 +2025,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
 			);
 			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside workspace (${expectedPath})?`]);
+			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
 		}
 
 		// Safe file-writing calls inside workspace / /tmp AND read-only calls (even with external cwd) stay allowed without prompting
@@ -2061,11 +2061,11 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 
 		// Workspace auto-registration & per-session quota enforcement for agent_desktop
 		const quotaCtx = makeCtx({ hasUI: false, prompts: [] });
-		for (let i = 0; i < WORKSPACE_LIMITS.maxHeldPerSession; i++) {
+		for (let i = 0; i < SCRATCH_LIMITS.maxHeldPerSession; i++) {
 			const res = await toolCall(
 				{
 					toolName: "agent_desktop",
-					input: { argv: ["--trace", `.pi/workspaces/desktop-ws-${i}/trace.jsonl`, "snapshot"] },
+					input: { argv: ["--trace", `.pi/scratch/desktop-ws-${i}/trace.jsonl`, "snapshot"] },
 				},
 				quotaCtx,
 			);
@@ -2077,7 +2077,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 		const overQuota = await toolCall(
 			{
 				toolName: "agent_desktop",
-				input: { argv: ["screenshot", ".pi/workspaces/desktop-ws-over/shot.png"] },
+				input: { argv: ["screenshot", ".pi/scratch/desktop-ws-over/shot.png"] },
 			},
 			quotaCtx,
 		);
@@ -2105,7 +2105,7 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 			);
 			expect(res, `${toolName} ${JSON.stringify(input)}`).toBeUndefined();
 			expect(prompts, `${toolName} ${JSON.stringify(input)}`).toEqual([
-				`Allow write outside workspace (${expectedPath})?`,
+				`Allow write outside project (${expectedPath})?`,
 			]);
 		}
 	});

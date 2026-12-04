@@ -106,6 +106,8 @@ export class FakeRelay {
 	/** Messages `queue` accepted: pushed on every welcome of their target until acknowledged or expired. */
 	readonly mailbox = new Map<string, { sessionId: string; frame: Frame }>();
 	readonly rooms = new Map<string, { name: string; topic?: string; createdAt: string; updatedAt: string; members: Set<string>; messages: RoomMessage[]; representative?: string }>();
+	/** When true, `roomSummary` includes `cwd` on online `RoomMember`s (RFC-008 §4.2). */
+	includeMemberCwd = false;
 	/** Every `room` frame pushed, with the session it went to. */
 	readonly roomFrames: { sessionId: string; frame: Frame }[] = [];
 
@@ -342,6 +344,7 @@ export class FakeRelay {
 				...(s?.name ? { name: s.name } : {}),
 				...(s?.title ? { title: s.title } : {}),
 				...(s?.project ? { project: s.project } : {}),
+				...(this.includeMemberCwd && s?.cwd ? { cwd: s.cwd } : {}),
 				...(s?.model ? { model: s.model } : {}),
 				state: s ? s.state : "offline",
 				online: Boolean(conn),

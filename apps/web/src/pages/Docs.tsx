@@ -36,7 +36,7 @@ const commandCategories: { id: CommandCategory; label: string; match: (cmd: DocC
 	{ id: "featured", label: "Essential", match: (cmd) => featured.includes(cmd.command) },
 	{ id: "quality", label: "Quality & Git", match: (cmd) => ["commit", "quality", "agents-md"].includes(cmd.extension) },
 	{ id: "delegation", label: "Delegation", match: (cmd) => ["herder", "subagents", "delegation", "selfdrive", "council"].includes(cmd.extension) },
-	{ id: "automation", label: "Browser & System", match: (cmd) => ["agent-browser", "agent-desktop", "processes", "workspace", "fff"].includes(cmd.extension) },
+	{ id: "automation", label: "Browser & System", match: (cmd) => ["agent-browser", "agent-desktop", "processes", "scratch", "fff"].includes(cmd.extension) },
 	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "spokesman", "recap", "continue-session", "pika", "magpie-provider"].includes(cmd.extension) },
 	{ id: "writing", label: "Writing", match: (cmd) => cmd.extension === "writer" },
 ];

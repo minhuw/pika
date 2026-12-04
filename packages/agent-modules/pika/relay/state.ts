@@ -1,7 +1,9 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getHostConfig } from "../../runtime-registry.ts";
 import { loadRelaySettings } from "../config.ts";
 import { credentialsRegistry } from "../credentials.ts";
 import type { RelayConnection } from "./connection.ts";
+import type { ActivePeer } from "./peers.ts";
 import {
 	cut, headerField, type HelloSession, type MessageFrame, preview, type RelayRoom, type SentFrame, type SessionState, since, type Target, timing,
 } from "./protocol.ts";
@@ -96,6 +98,12 @@ export interface RelayState {
 	roomsShown: string | undefined;
 	/** Swarm mode is off while this session represents a room: it stops representing once this fires. */
 	unrepresentTimer: ReturnType<typeof setTimeout> | undefined;
+	/** This device's id as reported by Relay `welcome`. */
+	device: string | undefined;
+	/** Active peers on the exact same `(device, cwd)`; undefined until observed from Relay. */
+	peers: Map<string, ActivePeer> | undefined;
+	/** Which Relay signal last populated `peers`, so room-based tracking knows when the last peer leaves. */
+	peerSource: "rooms" | "sessions" | "frames" | undefined;
 }
 
 export function createRelayState(): RelayState {
@@ -138,6 +146,9 @@ export function createRelayState(): RelayState {
 		roleShown: undefined,
 		roomsShown: undefined,
 		unrepresentTimer: undefined,
+		device: undefined,
+		peers: undefined,
+		peerSource: undefined,
 	};
 }
 
@@ -205,6 +216,7 @@ export function firstPrompt(ctx: ExtensionContext): string | undefined {
  */
 export function blocked(state: RelayState, starting = false): string | undefined {
 	if (process.env.PI_RELAY_DISABLED === "1") return "PI_RELAY_DISABLED=1 is set";
+	if (getHostConfig()?.sessionKind === "conversation") return "conversations do not connect to relay";
 	if (!state.started || !state.ctx) return "the session has not started";
 	if (state.child) return "this is a child session (a subagent or Herder step); relay connects only top-level sessions";
 	if (!supportedMode(state.ctx)) return `relay connects only in the TUI and RPC modes, and this session runs in ${state.ctx.mode} mode`;

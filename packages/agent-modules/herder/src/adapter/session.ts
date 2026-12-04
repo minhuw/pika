@@ -2,6 +2,12 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	notifyActiveDescendantsChanged,
+	registerActiveDescendantsContributor,
+	registerHerderHostStop,
+	type HerderHostStopTarget,
+} from "../../../runtime-registry.ts";
 import { createPiAgentRunner, modelRuntimeOf } from "../agents/session.ts";
 import { hashGoal } from "../artifacts/goal.ts";
 import { ACTIVITY_EVENT, ACTIVITY_REQUEST_EVENT, LOCK_HEARTBEAT_MS, LOCK_STALE_MS, RUN_EVENT, RUN_EVENT_DEBOUNCE_MS, STATUS_KEY } from "../config.ts";
@@ -128,6 +134,8 @@ export class Herder {
 	readonly nonce = randomBytes(4).toString("hex");
 	readonly #sessions = new Map<string, Session>();
 	#warned = false;
+	#disposeHostStop: (() => void) | undefined;
+	#disposeActiveDescendants: (() => void) | undefined;
 
 	constructor(pi: ExtensionAPI, options: HerderOptions) {
 		this.pi = pi;
@@ -136,10 +144,74 @@ export class Herder {
 		pi.events.on(ACTIVITY_REQUEST_EVENT, () => this.board.publish(true));
 	}
 
+	/** Registers host stop and active-descendant contributors in the shared runtime registry (idempotent). */
+	registerHostHooks(): void {
+		this.#disposeHostStop ??= registerHerderHostStop((target) => this.hostStop(target));
+		this.#disposeActiveDescendants ??= registerActiveDescendantsContributor("herder", () => this.activeLaunchCount());
+	}
+
+	/** Releases host stop and active-descendant registrations when no sessions remain open. */
+	unregisterHostHooks(): void {
+		this.#disposeHostStop?.();
+		this.#disposeHostStop = undefined;
+		this.#disposeActiveDescendants?.();
+		this.#disposeActiveDescendants = undefined;
+	}
+
+	/** Number of currently active or starting background Herder workflow launches across open sessions. */
+	activeLaunchCount(): number {
+		let count = 0;
+		for (const s of this.#sessions.values()) {
+			if (!s.closed && s.held && (s.held.launch || s.held.launching)) count++;
+		}
+		return count;
+	}
+
+	/** Trusted host-only stop for an active Herder launch or run (RFC-008 §4.4). */
+	async hostStop(target: HerderHostStopTarget): Promise<boolean> {
+		const heldSession = [...this.#sessions.values()].find((s) => !s.closed && s.held?.runId === target.runId);
+		if (target.kind === "herder_launch") {
+			const held = heldSession?.held;
+			if (!heldSession || !held) return false;
+			if (held.launch) {
+				await held.launch.stop("stopped by host", this.stopWaitMs, "if-settled");
+				this.settle(heldSession, held);
+				notifyActiveDescendantsChanged();
+				return true;
+			}
+			if (held.launching && held.workflow) {
+				held.workflow.stopping = true;
+				held.workflow.accepting = false;
+				notifyActiveDescendantsChanged();
+				return true;
+			}
+			return false;
+		}
+		if (heldSession) {
+			await this.abort(heldSession, target.runId, "aborted by host");
+			notifyActiveDescendantsChanged();
+			return true;
+		}
+		for (const candidate of this.#sessions.values()) {
+			if (candidate.closed) continue;
+			try {
+				if (this.unfinished(candidate).some((entry) => entry.runId === target.runId)) {
+					await this.abort(candidate, target.runId, "aborted by host");
+					notifyActiveDescendantsChanged();
+					return true;
+				}
+			} catch {
+				// Repo may not match or git may be unavailable; continue checking other open sessions.
+			}
+		}
+		return false;
+	}
+
 	get stopWaitMs(): number { return this.options.stopWaitMs ?? 10_000; }
 	now(): Date { return this.options.lock?.now?.() ?? new Date(); }
 
 	session(ctx: ExtensionContext): Session {
+		this.registerHostHooks();
 		const id = ctx.sessionManager.getSessionId();
 		let s = this.#sessions.get(id);
 		if (!s || s.closed) this.#sessions.set(id, s = { id, ctx, closed: false });
@@ -330,6 +402,7 @@ export class Herder {
 		if (held.launch || held.launching) throw new Error(`Launch ${held.launch?.launch ?? "(starting)"} is still running. Wait for its follow-up message or stop it with herder_workflow { mode: "stop" }.`);
 		if (held.ops.size) throw new Error("A launch waits until the running Herder tool call finishes.");
 		held.launching = true;
+		notifyActiveDescendantsChanged();
 		// Allocate ownership before calling the runtime: asynchronous launch factories may emit before returning a handle.
 		const workflow = { accepting: true, stopping: false, phase: undefined as string | undefined, log: undefined as string | undefined };
 		held.workflow = workflow;
@@ -360,25 +433,28 @@ export class Herder {
 					},
 					integrate: (task) => active() ? this.live(s, held, `${task ? `${task} ` : ""}integrating`, workflow) : { update() {}, end() {} },
 				});
-				if (s.closed || held.closing || s.held !== held) {
-					try { handle.stop("the session closed"); } catch {}
+				if (s.closed || held.closing || s.held !== held || workflow.stopping) {
+					try { handle.stop(workflow.stopping ? "stopped by host" : "the session closed"); } catch {}
 					await handle.done.catch(() => {});
-					throw new Error(`Launch ${handle.launch} was stopped: the session closed or gave up run ${held.runId} while it started.`);
+					throw new Error(`Launch ${handle.launch} was stopped: ${workflow.stopping ? "stopped by host" : `the session closed or gave up run ${held.runId}`} while it started.`);
 				}
 				return handle;
 			});
 			const launch: BackgroundLaunch = new BackgroundLaunch(handle, (outcome, silenced) => {
 				if (held.launch === launch) held.launch = undefined;
 				clear();
+				notifyActiveDescendantsChanged();
 				if (silenced || s.closed || s.held !== held) return;
 				this.pi.sendMessage({ customType: FOLLOW_UP_TYPE, display: true, content: followUpText(outcome, { runId: held.runId, dir: held.run.paths.dir }), details: { runId: held.runId, ...outcome } }, { triggerTurn: true, deliverAs: "followUp" });
 			}, stop);
 			held.launch = launch;
 			started = true;
+			notifyActiveDescendantsChanged();
 			this.refresh(s);
 			return handle.launch;
 		} finally {
 			held.launching = false;
+			notifyActiveDescendantsChanged();
 			if (!started) clear();
 			else this.refresh(s);
 		}
@@ -408,6 +484,7 @@ export class Herder {
 			this.board.clearRun(held.runId);
 			s.agents?.clear();
 		}
+		notifyActiveDescendantsChanged();
 		this.refresh(s);
 		held?.unannounce?.();
 		if (held) {
@@ -442,6 +519,7 @@ export class Herder {
 		void launch?.stop("run lock lost", 0, "always");
 		this.board.clearRun(held.runId);
 		s.agents?.clear();
+		notifyActiveDescendantsChanged();
 		this.refresh(s);
 		if (s.closed) return;
 		s.ctx.ui.notify(`Herder lost run ${held.runId}: ${message(error)}`, "warning");
@@ -536,6 +614,8 @@ export class Herder {
 		this.board.clearRun(held?.runId, true);
 		s?.agents?.clear();
 		if (s) s.held = undefined;
+		notifyActiveDescendantsChanged();
+		if (this.#sessions.size === 0) this.unregisterHostHooks();
 		const release = () => {
 			held?.unannounce?.();
 			if (held) {

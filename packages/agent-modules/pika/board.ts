@@ -1,6 +1,7 @@
 import { errorText } from "./util.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	getHostConfig,
 	getOrCreateSwarmBoardsRegistry,
 	RUNTIME_REGISTRY_KEYS,
 	type SwarmBoard,
@@ -245,6 +246,7 @@ export function boardExtension(pi: ExtensionAPI, options: BoardSyncOptions & { c
 	pi.on("session_start", (_event, ctx: ExtensionContext) => {
 		untrack?.();
 		untrack = undefined;
+		if (getHostConfig()?.sessionKind === "conversation") return;
 		if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
 		if (ctx.sessionManager.getHeader()?.parentSession) return;
 		const id = sessionId = ctx.sessionManager.getSessionId();

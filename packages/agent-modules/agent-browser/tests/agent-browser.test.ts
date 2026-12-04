@@ -1043,10 +1043,10 @@ describe("AC-5 — Repository manifest and documentation contracts", () => {
 		expect(AGENT_SKILLS).toContain("./agent-browser/skills");
 
 		const agentBrowserIdx = AGENT_RUNTIME_MODULES.indexOf("./agent-browser/index.ts");
-		const workspaceIdx = AGENT_RUNTIME_MODULES.indexOf("./workspace/index.ts");
+		const scratchIdx = AGENT_RUNTIME_MODULES.indexOf("./scratch/index.ts");
 
 		expect(agentBrowserIdx).toBeGreaterThanOrEqual(0);
-		expect(agentBrowserIdx).toBeLessThan(workspaceIdx);
+		expect(agentBrowserIdx).toBeLessThan(scratchIdx);
 
 		for (const expected of [
 			"npm install -g agent-browser && agent-browser install",

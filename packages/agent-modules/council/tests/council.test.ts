@@ -4,6 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
+	getCouncilHostStop,
+	readActiveDescendantsBySource,
+	subscribeActiveDescendants,
+} from "../../runtime-registry.ts";
+import {
 	getCurrentSystemPrompt,
 	getCurrentTools,
 	InMemoryCredentialStore,
@@ -1415,6 +1420,45 @@ describe("council tool execution and RPC deliberation", () => {
 			expect(harness.sentMessages).toHaveLength(0);
 		},
 	);
+
+	it("publishes active deliberations to activeDescendants and stops a deliberation via councilHostStop", async () => {
+		const harness = bootCouncilHarness({
+			round1Handler: () => "hang",
+		});
+		const totals: number[] = [];
+		const unsub = subscribeActiveDescendants((total) => totals.push(total));
+		try {
+			await harness.emitPiEvent("session_start", { type: "session_start" });
+			expect(readActiveDescendantsBySource().council).toBe(0);
+			const hostStop = getCouncilHostStop();
+			expect(hostStop).toBeTypeOf("function");
+			expect(await hostStop!("council-missing")).toBe(false);
+
+			const receipt = await harness.tool.execute(
+				"tc-host-stop",
+				{ topic: "Stop via host hook" },
+				undefined,
+				undefined,
+				harness.ctx,
+			);
+			const councilId = receipt.details.councilId as string;
+			expect(readActiveDescendantsBySource().council).toBe(1);
+			expect(totals).toContain(1);
+
+			expect(await hostStop!(councilId)).toBe(true);
+			expect(readActiveDescendantsBySource().council).toBe(0);
+			expect(await hostStop!(councilId)).toBe(false);
+
+			const expectedIds = harness.spawns.map((s) => s.id).sort();
+			expect(harness.stops.map((s) => s.agentId).sort()).toEqual(expectedIds);
+
+			await harness.emitPiEvent("session_shutdown", { type: "session_shutdown" });
+			expect(getCouncilHostStop()).toBeUndefined();
+			expect(readActiveDescendantsBySource().council).toBeUndefined();
+		} finally {
+			unsub();
+		}
+	});
 });
 
 describe("/council command and package contracts", () => {
@@ -1508,10 +1552,10 @@ describe("/council command and package contracts", () => {
 
 		expect(AGENT_RUNTIME_MODULES).not.toContain("./council/index.ts");
 		expect(AGENT_OPTIONAL_MODULES.council.entry).toBe("./council/index.ts");
-		const workspaceIdx = AGENT_RUNTIME_MODULES.indexOf("./workspace/index.ts");
+		const scratchIdx = AGENT_RUNTIME_MODULES.indexOf("./scratch/index.ts");
 		const processesIdx = AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts");
 		const pikaIdx = AGENT_RUNTIME_MODULES.indexOf("./pika/index.ts");
-		expect(workspaceIdx).toBe(processesIdx - 1);
+		expect(scratchIdx).toBe(processesIdx - 1);
 		expect(processesIdx).toBe(pikaIdx - 1);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
 

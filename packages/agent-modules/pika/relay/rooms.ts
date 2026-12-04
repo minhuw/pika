@@ -1,10 +1,11 @@
 import { credentialsRegistry } from "../credentials.ts";
 import { relayHttpFetch } from "./connection.ts";
 import { hasMode } from "./modes.ts";
+import { roomsHaveCwd, sameCwdPeersFromRooms, sameCwdPeersFromSessions } from "./peers.ts";
 import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, type RoomFrame, timing } from "./protocol.ts";
 import { representativeLabel, roleStatus } from "./roles.ts";
 import {
-	blocked, errorText, guard, isMember, type RelayState, represented, ROLE_STATUS, roomKey, ROOMS_STATUS, SWARM,
+	blocked, cwdOf, errorText, guard, isMember, type RelayState, represented, ROLE_STATUS, roomKey, ROOMS_STATUS, SWARM,
 } from "./state.ts";
 
 export interface RoomManager {
@@ -33,7 +34,16 @@ export function createRoomManager(state: RelayState): RoomManager {
 
 	async function onlineSessions(): Promise<OnlineSession[]> {
 		const body = await relayFetch<{ items?: unknown }>("/api/relay/v1/sessions");
-		return Array.isArray(body.items) ? body.items as OnlineSession[] : [];
+		const items = Array.isArray(body.items) ? body.items as OnlineSession[] : [];
+		if (state.device && state.sessionId && state.ctx) {
+			state.peers = sameCwdPeersFromSessions(items, {
+				sessionId: state.sessionId,
+				device: state.device,
+				cwd: cwdOf(state.ctx),
+			});
+			if (state.peerSource !== "frames") state.peerSource = "sessions";
+		}
+		return items;
 	}
 
 	async function relayRooms(): Promise<RelayRoom[]> {
@@ -70,10 +80,23 @@ export function createRoomManager(state: RelayState): RoomManager {
 		}
 	}
 
+	function syncPeersFromRooms(): void {
+		if (state.peerSource === "frames") return;
+		if (!state.rooms || !state.device || !state.sessionId || !state.ctx) return;
+		if (!roomsHaveCwd(state.rooms) && state.peerSource !== "rooms") return;
+		state.peers = sameCwdPeersFromRooms(state.rooms, {
+			sessionId: state.sessionId,
+			device: state.device,
+			cwd: cwdOf(state.ctx),
+		});
+		state.peerSource = "rooms";
+	}
+
 	/** The rooms of a full list that this session is a member of. */
 	function learnRooms(items: RelayRoom[]): void {
 		state.roomsGeneration++;
 		state.rooms = new Map(items.filter((room) => isMember(state, room)).map((room) => [room.name, room]));
+		syncPeersFromRooms();
 		showRoomStatuses();
 		checkRepresentation();
 	}
@@ -84,6 +107,7 @@ export function createRoomManager(state: RelayState): RoomManager {
 		if (state.rooms) {
 			if (isMember(state, room)) state.rooms.set(room.name, room);
 			else state.rooms.delete(room.name);
+			syncPeersFromRooms();
 			showRoomStatuses();
 		}
 		refreshRooms();

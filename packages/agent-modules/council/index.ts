@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	notifyActiveDescendantsChanged,
+	registerActiveDescendantsContributor,
+	registerCouncilHostStop,
+} from "../runtime-registry.ts";
 
 const COUNCIL_MEMBER_IDS = ["caspar", "melchior", "balthasar"] as const;
 export type CouncilMemberId = (typeof COUNCIL_MEMBER_IDS)[number];
@@ -497,6 +502,25 @@ export default function councilExtension(pi: ExtensionAPI): void {
 	const activeRuns = new Map<string, ActiveCouncilRun>();
 	const globalOwnedAgentIds = new Set<string>();
 	let statusSetter: ((key: string, text: string | undefined) => void) | undefined;
+	let disposeHostStop: (() => void) | undefined;
+	let disposeActiveDescendants: (() => void) | undefined;
+
+	function ensureHostHooks(): void {
+		disposeHostStop ??= registerCouncilHostStop((councilId) => {
+			const target = activeRuns.get(councilId);
+			if (!target) return false;
+			target.cancel("Council deliberation stopped by host.");
+			return true;
+		});
+		disposeActiveDescendants ??= registerActiveDescendantsContributor("council", () => activeRuns.size);
+	}
+
+	function releaseHostHooks(): void {
+		disposeHostStop?.();
+		disposeHostStop = undefined;
+		disposeActiveDescendants?.();
+		disposeActiveDescendants = undefined;
+	}
 
 	function refreshStatus(overrideSetter?: (key: string, text: string | undefined) => void): void {
 		if (overrideSetter) {
@@ -536,17 +560,21 @@ export default function councilExtension(pi: ExtensionAPI): void {
 	if (typeof pi.on === "function") {
 		const restoreFromBranch = (
 			_event: unknown,
-			ctx: { sessionManager?: { getBranch?: () => SessionEntry[] } },
+			ctx?: { sessionManager?: { getBranch?: () => SessionEntry[] } },
 		) => {
-			if (hasCouncilBranchState(ctx.sessionManager?.getBranch?.())) {
+			if (hasCouncilBranchState(ctx?.sessionManager?.getBranch?.())) {
 				activateCouncilTool();
 			}
 		};
 
-		pi.on("session_start", restoreFromBranch);
+		pi.on("session_start", (event, ctx) => {
+			ensureHostHooks();
+			restoreFromBranch(event, ctx);
+		});
 		pi.on("session_tree", restoreFromBranch);
 		pi.on("session_shutdown", () => {
 			cancelAllActiveRuns("Council deliberation cancelled: session shutdown.");
+			releaseHostHooks();
 		});
 		pi.on("session_before_switch", () => {
 			cancelAllActiveRuns("Council deliberation cancelled: session switched.");
@@ -735,6 +763,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				if (registeredInActiveRuns) {
 					activeRuns.delete(councilId);
 					refreshStatus();
+					notifyActiveDescendantsChanged();
 				}
 			};
 
@@ -987,8 +1016,10 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				cancel,
 			};
 			registeredInActiveRuns = true;
+			ensureHostHooks();
 			activeRuns.set(councilId, activeRun);
 			refreshStatus(runStatusSetter);
+			notifyActiveDescendantsChanged();
 
 			const recordPhaseSettle = (agentId: string) => {
 				phaseSettledIds.add(agentId);

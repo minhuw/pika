@@ -22,11 +22,11 @@ import {
 	type ExtensionFactory,
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { CHILD_SESSION_HOOKS, settleWorkspaceSweeps, WORKSPACE_SHARED_KEY } from "../../index.ts";
+import { CHILD_SESSION_HOOKS, SCRATCH_SHARED_KEY, settleScratchSweeps } from "../../index.ts";
 
-export const WORKSPACE_EXTENSION_PATH = fileURLToPath(new URL("../../index.ts", import.meta.url));
+export const SCRATCH_EXTENSION_PATH = fileURLToPath(new URL("../../index.ts", import.meta.url));
 
-export interface WorkspaceSandbox {
+export interface ScratchSandbox {
 	sandboxRoot: string;
 	projectCwd: string;
 	outsideDir: string;
@@ -35,22 +35,22 @@ export interface WorkspaceSandbox {
 	cleanup: () => Promise<void>;
 }
 
-/** Clears process-global workspace state and child-session hook registrations between tests. */
-export function clearWorkspaceGlobals(): void {
-	delete (globalThis as Record<symbol, unknown>)[WORKSPACE_SHARED_KEY];
+/** Clears process-global scratch state and child-session hook registrations between tests. */
+export function clearScratchGlobals(): void {
+	delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
 	delete (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS];
 }
 
-export interface WorkspaceSandboxOptions {
+export interface ScratchSandboxOptions {
 	prefix?: string;
 	createOutsideDir?: boolean;
 }
 
-/** Creates an isolated sandbox directory, points `PI_CODING_AGENT_DIR` at it, and resets workspace globals. */
-export async function createWorkspaceSandbox(
-	prefixOrOptions: string | WorkspaceSandboxOptions = "pi-workspace-test-",
-): Promise<WorkspaceSandbox> {
-	const { prefix = "pi-workspace-test-", createOutsideDir = true } =
+/** Creates an isolated sandbox directory, points `PI_CODING_AGENT_DIR` at it, and resets scratch globals. */
+export async function createScratchSandbox(
+	prefixOrOptions: string | ScratchSandboxOptions = "pi-scratch-test-",
+): Promise<ScratchSandbox> {
+	const { prefix = "pi-scratch-test-", createOutsideDir = true } =
 		typeof prefixOrOptions === "string" ? { prefix: prefixOrOptions } : prefixOrOptions;
 	const sandboxRoot = await mkdtemp(path.join(os.tmpdir(), prefix));
 	const projectCwd = path.join(sandboxRoot, "project");
@@ -65,7 +65,7 @@ export async function createWorkspaceSandbox(
 	]);
 	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	clearWorkspaceGlobals();
+	clearScratchGlobals();
 
 	return {
 		sandboxRoot,
@@ -74,8 +74,8 @@ export async function createWorkspaceSandbox(
 		agentDir,
 		sessionDir,
 		cleanup: async () => {
-			await settleWorkspaceSweeps();
-			clearWorkspaceGlobals();
+			await settleScratchSweeps();
+			clearScratchGlobals();
 			if (prevAgentDir === undefined) {
 				delete process.env.PI_CODING_AGENT_DIR;
 			} else {
@@ -156,7 +156,7 @@ export interface ToolResultEntry {
 	text: string;
 }
 
-export interface StartWorkspaceSessionOptions {
+export interface StartScratchSessionOptions {
 	cwd: string;
 	agentDir: string;
 	sessionDir: string;
@@ -178,14 +178,14 @@ export interface StartWorkspaceSessionOptions {
 	choices?: string[];
 	/** Extra extension factories registered alongside the faux provider. */
 	extraFactories?: ExtensionFactory[];
-	/** Faux provider identifiers (defaults to `"workspace-test-api"` / `"workspace-test"`). */
+	/** Faux provider identifiers (defaults to `"scratch-test-api"` / `"scratch-test"`). */
 	api?: string;
 	provider?: string;
 	/** Wait for startup automatic sweeps to settle before returning (default `true`). */
 	settleSweeps?: boolean;
 }
 
-export interface WorkspaceSessionHarness {
+export interface ScratchSessionHarness {
 	runtime: AgentSessionRuntime;
 	session: AgentSession;
 	faux: FauxProviderHandle;
@@ -200,18 +200,18 @@ export interface WorkspaceSessionHarness {
 	dispose: () => Promise<void>;
 }
 
-/** Starts a real Pi session backed by a per-session faux provider with the workspace extension loaded. */
-export async function startWorkspaceSession(
-	options: StartWorkspaceSessionOptions,
-): Promise<WorkspaceSessionHarness> {
+/** Starts a real Pi session backed by a per-session faux provider with the scratch extension loaded. */
+export async function startScratchSession(
+	options: StartScratchSessionOptions,
+): Promise<ScratchSessionHarness> {
 	const modelRuntime = await ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(),
 		modelsPath: null,
 		refreshOnCreate: false,
 	});
 	const faux = fauxProvider({
-		api: options.api ?? "workspace-test-api",
-		provider: options.provider ?? "workspace-test",
+		api: options.api ?? "scratch-test-api",
+		provider: options.provider ?? "scratch-test",
 		models: [{ id: "test" }],
 	});
 	const settingsManager = SettingsManager.inMemory({
@@ -248,7 +248,7 @@ export async function startWorkspaceSession(
 				noPromptTemplates: true,
 				noThemes: true,
 				noContextFiles: true,
-				additionalExtensionPaths: [WORKSPACE_EXTENSION_PATH],
+				additionalExtensionPaths: [SCRATCH_EXTENSION_PATH],
 				extensionFactories: [
 					(pi) => {
 						pi.registerProvider(faux.provider);
@@ -315,7 +315,7 @@ export async function startWorkspaceSession(
 		activeRuntime.setRebindSession(bind);
 		await bind();
 		if (options.settleSweeps !== false) {
-			await settleWorkspaceSweeps();
+			await settleScratchSweeps();
 		}
 	} catch (error) {
 		try {

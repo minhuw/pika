@@ -6,25 +6,25 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import workspaceExtension, { SESSION_LINK_TYPE } from "../index.ts";
+import scratchExtension, { SESSION_LINK_TYPE } from "../index.ts";
 import {
 	evaluatePathAccess,
 	policyFilePath,
 	readProjectPolicy,
 	resolveCanonicalPath,
-	workspaceGitFilePath,
-	workspacesDir,
+	projectGitFilePath,
+	scratchDir,
 } from "../policy.ts";
 import { readRegistry, registryFilePath } from "../registry.ts";
 import {
-	createWorkspaceSandbox,
-	startWorkspaceSession,
-	type WorkspaceSandbox,
+	createScratchSandbox,
+	startScratchSession,
+	type ScratchSandbox,
 } from "./support/session-harness.ts";
 
 const MANAGED_FILES = ["policy.json", ".registry.json"] as const;
 
-let sandbox: WorkspaceSandbox;
+let sandbox: ScratchSandbox;
 let sandboxRoot: string;
 let projectCwd: string;
 let outsideDir: string;
@@ -32,7 +32,7 @@ let agentDir: string;
 let sessionDir: string;
 
 beforeEach(async () => {
-	sandbox = await createWorkspaceSandbox("pi-workspace-self-approval-");
+	sandbox = await createScratchSandbox("pi-workspace-self-approval-");
 	({ sandboxRoot, projectCwd, outsideDir, agentDir, sessionDir } = sandbox);
 });
 
@@ -42,7 +42,7 @@ afterEach(async () => {
 
 /** A real Pi session on the faux provider, bound with a UI whose `select` answers from `choices`, then "Deny". */
 function startUiSession(choices: string[] = []) {
-	return startWorkspaceSession({
+	return startScratchSession({
 		cwd: projectCwd,
 		agentDir,
 		sessionDir,
@@ -60,7 +60,7 @@ type ToolCallHandler = (
 /** The extension's `tool_call` handler, for judging a call without running its tool. */
 function loadToolCallHandler(): ToolCallHandler {
 	let toolCall: ToolCallHandler | undefined;
-	workspaceExtension({
+	scratchExtension({
 		on: (event: string, handler: ToolCallHandler) => {
 			if (event === "tool_call") toolCall = handler;
 		},
@@ -97,9 +97,9 @@ function handlerContext(kind: (typeof SESSION_KINDS)[number], prompts: string[])
 function expectManagedFileBlock(result: ToolCallEventResult | undefined, file: string, label: string): void {
 	expect(result, label).toMatchObject({ block: true });
 	expect(result?.reason, label).toContain(`Blocked write to "${file}"`);
-	expect(result?.reason, label).toContain("managed by the workspace extension");
-	expect(result?.reason, label).toContain("/workspace allow <path>");
-	expect(result?.reason, label).toContain("/workspace deny <path>");
+	expect(result?.reason, label).toContain("managed by the scratch extension");
+	expect(result?.reason, label).toContain("/scratch allow <path>");
+	expect(result?.reason, label).toContain("/scratch deny <path>");
 }
 
 describe("workspace write guard — the guard's own policy.json and .registry.json", () => {
@@ -107,24 +107,24 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 		"blocks write and edit to %s under every spelling, in every kind of session, without a prompt",
 		async (name) => {
 			const toolCall = loadToolCallHandler();
-			const wsDir = workspacesDir(projectCwd);
+			const wsDir = scratchDir(projectCwd);
 			const file = path.join(wsDir, name);
 			await mkdir(wsDir, { recursive: true });
 			await symlink(file, path.join(projectCwd, "file-link"));
 			await symlink(wsDir, path.join(projectCwd, "dir-link"));
 			const spellings = [
-				`.pi/workspaces/${name}`,
+				`.pi/scratch/${name}`,
 				file,
-				path.join(projectCwd, ".pi", "workspaces", name),
-				`src/../.pi/workspaces/${name}`,
-				`.pi/workspaces/side/../${name}`,
-				`@.pi/workspaces/${name}`,
+				path.join(projectCwd, ".pi", "scratch", name),
+				`src/../.pi/scratch/${name}`,
+				`.pi/scratch/side/../${name}`,
+				`@.pi/scratch/${name}`,
 				`file://${file}`,
 				"file-link",
 				`dir-link/${name}`,
 				// macOS resolves another letter case to the same file.
-				`.pi/workspaces/${name.toUpperCase()}`,
-				`.PI/Workspaces/${name}`,
+				`.pi/scratch/${name.toUpperCase()}`,
+				`.PI/Scratch/${name}`,
 			];
 
 			// Neither file exists until the extension first writes it, and a write would create it.
@@ -148,7 +148,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 	it("blocks bash commands that write either file, and only those", async () => {
 		const toolCall = loadToolCallHandler();
-		const wsDir = workspacesDir(projectCwd);
+		const wsDir = scratchDir(projectCwd);
 		const policyFile = policyFilePath(projectCwd);
 		const registryFile = registryFilePath(projectCwd);
 		await mkdir(wsDir, { recursive: true });
@@ -156,20 +156,20 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 		const grant = `'${JSON.stringify({ allowedPaths: [outsideDir] })}'`;
 
 		const blocked: [command: string, file: string][] = [
-			[`echo ${grant} > .pi/workspaces/policy.json`, policyFile],
+			[`echo ${grant} > .pi/scratch/policy.json`, policyFile],
 			[`echo ${grant} >> "${policyFile}"`, policyFile],
-			[`echo ${grant} | tee .pi/workspaces/policy.json`, policyFile],
-			["cp grant.json .pi/workspaces/policy.json", policyFile],
-			["mv grant.json src/../.pi/workspaces/policy.json", policyFile],
-			[`cd .pi/workspaces && echo ${grant} > policy.json`, policyFile],
-			["ln -sf ../../grant.json .pi/workspaces/policy.json", policyFile],
+			[`echo ${grant} | tee .pi/scratch/policy.json`, policyFile],
+			["cp grant.json .pi/scratch/policy.json", policyFile],
+			["mv grant.json src/../.pi/scratch/policy.json", policyFile],
+			[`cd .pi/scratch && echo ${grant} > policy.json`, policyFile],
+			["ln -sf ../../grant.json .pi/scratch/policy.json", policyFile],
 			[`echo ${grant} > dir-link/policy.json`, policyFile],
-			[`echo ${grant} > .pi/workspaces/POLICY.JSON`, policyFile],
-			["rm -f .pi/workspaces/.registry.json", registryFile],
+			[`echo ${grant} > .pi/scratch/POLICY.JSON`, policyFile],
+			["rm -f .pi/scratch/.registry.json", registryFile],
 			[`echo '{"workspaces":[]}' >| "${registryFile}"`, registryFile],
-			["mkdir -p .pi/workspaces/side && touch .pi/workspaces/side/f dir-link/.registry.json", registryFile],
+			["mkdir -p .pi/scratch/side && touch .pi/scratch/side/f dir-link/.registry.json", registryFile],
 			// An outside target in the same command does not turn the block into a prompt.
-			[`mkdir -p "${outsideDir}/d" && echo ${grant} > .pi/workspaces/policy.json`, policyFile],
+			[`mkdir -p "${outsideDir}/d" && echo ${grant} > .pi/scratch/policy.json`, policyFile],
 		];
 		for (const [command, file] of blocked) {
 			for (const kind of SESSION_KINDS) {
@@ -183,9 +183,9 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 		// Reading the files, and writing a same-named file inside a workspace, is not a write to them.
 		for (const command of [
-			"cat .pi/workspaces/policy.json .pi/workspaces/.registry.json",
-			"cat .pi/workspaces/policy.json > policy-copy.json",
-			"mkdir -p .pi/workspaces/side && echo notes > .pi/workspaces/side/policy.json",
+			"cat .pi/scratch/policy.json .pi/scratch/.registry.json",
+			"cat .pi/scratch/policy.json > policy-copy.json",
+			"mkdir -p .pi/scratch/side && echo notes > .pi/scratch/side/policy.json",
 		]) {
 			const prompts: string[] = [];
 			expect(await toolCall({ toolName: "bash", input: { command } }, handlerContext("ui", prompts)), command).toBeUndefined();
@@ -195,7 +195,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 	it("blocks bash commands that name either file or drop one into the directory, whatever the command", async () => {
 		const toolCall = loadToolCallHandler();
-		const wsDir = workspacesDir(projectCwd);
+		const wsDir = scratchDir(projectCwd);
 		const policyFile = policyFilePath(projectCwd);
 		const registryFile = registryFilePath(projectCwd);
 		await mkdir(wsDir, { recursive: true });
@@ -203,28 +203,28 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 		const blocked: [command: string, file: string][] = [
 			// Commands the write extractor does not know, or whose target it does not see.
-			["sed -i s/a/b/ .pi/workspaces/policy.json", policyFile],
-			["truncate -s 0 .pi/workspaces/.registry.json", registryFile],
-			["rsync /tmp/policy.json .pi/workspaces/policy.json", policyFile],
-			["python3 tool.py --out=.pi/workspaces/policy.json", policyFile],
-			["git checkout -- .pi/workspaces/policy.json", policyFile],
-			["echo .pi/workspaces/policy.json | xargs truncate -s 0", policyFile],
+			["sed -i s/a/b/ .pi/scratch/policy.json", policyFile],
+			["truncate -s 0 .pi/scratch/.registry.json", registryFile],
+			["rsync /tmp/policy.json .pi/scratch/policy.json", policyFile],
+			["python3 tool.py --out=.pi/scratch/policy.json", policyFile],
+			["git checkout -- .pi/scratch/policy.json", policyFile],
+			["echo .pi/scratch/policy.json | xargs truncate -s 0", policyFile],
 			[`sed -i s/a/b/ "${policyFile}"`, policyFile],
-			["sed -i s/a/b/ .pi/workspaces/POLICY.JSON", policyFile],
-			["sudo env LC_ALL=C truncate -s 0 .pi/workspaces/policy.json", policyFile],
+			["sed -i s/a/b/ .pi/scratch/POLICY.JSON", policyFile],
+			["sudo env LC_ALL=C truncate -s 0 .pi/scratch/policy.json", policyFile],
 			// A same-named file dropped into the directory.
-			["cp /tmp/policy.json .pi/workspaces/", policyFile],
-			["mv /tmp/policy.json .pi/workspaces", policyFile],
-			["cd .pi/workspaces && cp /tmp/policy.json .", policyFile],
-			["install -t .pi/workspaces /tmp/.registry.json", registryFile],
-			["ln -sf /tmp/policy.json .pi/workspaces/", policyFile],
+			["cp /tmp/policy.json .pi/scratch/", policyFile],
+			["mv /tmp/policy.json .pi/scratch", policyFile],
+			["cd .pi/scratch && cp /tmp/policy.json .", policyFile],
+			["install -t .pi/scratch /tmp/.registry.json", registryFile],
+			["ln -sf /tmp/policy.json .pi/scratch/", policyFile],
 			["rsync -a /tmp/policy.json dir-link/", policyFile],
 			// Subshells, substitutions, and a heredoc that a local shell reads are walked with the same `cd` scoping.
-			["(cd .pi/workspaces; rsync /tmp/.registry.json .)", registryFile],
-			['echo "$(truncate -s 0 .pi/workspaces/policy.json)"', policyFile],
-			["bash <<'EOF'\nsed -i s/a/b/ .pi/workspaces/policy.json\nEOF", policyFile],
+			["(cd .pi/scratch; rsync /tmp/.registry.json .)", registryFile],
+			['echo "$(truncate -s 0 .pi/scratch/policy.json)"', policyFile],
+			["bash <<'EOF'\nsed -i s/a/b/ .pi/scratch/policy.json\nEOF", policyFile],
 			// A write redirection stays blocked whatever the verb.
-			["cat grant.json > .pi/workspaces/policy.json", policyFile],
+			["cat grant.json > .pi/scratch/policy.json", policyFile],
 		];
 
 		// Neither file exists until the extension first writes it.
@@ -248,23 +248,23 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 		// Reading either file, working inside a workspace, and a same-named file elsewhere stay allowed.
 		for (const command of [
-			"cat .pi/workspaces/policy.json .pi/workspaces/.registry.json",
-			"cat .pi/workspaces/policy.json > policy-copy.json",
-			"jq . .pi/workspaces/policy.json",
-			"ls -la .pi/workspaces",
-			"head -n 1 .pi/workspaces/policy.json | wc -c && tail -n 1 dir-link/.registry.json",
-			"stat .pi/workspaces/policy.json && test -f .pi/workspaces/.registry.json && [ -s .pi/workspaces/policy.json ]",
-			"diff .pi/workspaces/policy.json /tmp/policy.json || cmp .pi/workspaces/policy.json /tmp/policy.json",
-			"sudo env LC_ALL=C grep -c allowedPaths .pi/workspaces/policy.json",
-			"mkdir -p .pi/workspaces/side && echo notes > .pi/workspaces/side/policy.json",
-			"cp /tmp/policy.json .pi/workspaces/side/",
-			"cd .pi/workspaces/side && cp /tmp/policy.json .",
-			"rm -rf .pi/workspaces/side",
+			"cat .pi/scratch/policy.json .pi/scratch/.registry.json",
+			"cat .pi/scratch/policy.json > policy-copy.json",
+			"jq . .pi/scratch/policy.json",
+			"ls -la .pi/scratch",
+			"head -n 1 .pi/scratch/policy.json | wc -c && tail -n 1 dir-link/.registry.json",
+			"stat .pi/scratch/policy.json && test -f .pi/scratch/.registry.json && [ -s .pi/scratch/policy.json ]",
+			"diff .pi/scratch/policy.json /tmp/policy.json || cmp .pi/scratch/policy.json /tmp/policy.json",
+			"sudo env LC_ALL=C grep -c allowedPaths .pi/scratch/policy.json",
+			"mkdir -p .pi/scratch/side && echo notes > .pi/scratch/side/policy.json",
+			"cp /tmp/policy.json .pi/scratch/side/",
+			"cd .pi/scratch/side && cp /tmp/policy.json .",
+			"rm -rf .pi/scratch/side",
 			"cp a.json policy.json",
 			"sed -i s/a/b/ policy.json",
 			// A subshell keeps its `cd`, and a heredoc that no local shell reads is data.
-			"(cd .pi/workspaces) && cp /tmp/policy.json .",
-			"tee notes.txt <<'EOF'\nsed -i s/a/b/ .pi/workspaces/policy.json\nEOF",
+			"(cd .pi/scratch) && cp /tmp/policy.json .",
+			"tee notes.txt <<'EOF'\nsed -i s/a/b/ .pi/scratch/policy.json\nEOF",
 		]) {
 			for (const kind of SESSION_KINDS) {
 				const prompts: string[] = [];
@@ -297,23 +297,23 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 		it("blocks either file under spellings bash keeps literal and spellings bash expands, and only those", async () => {
 			const toolCall = loadToolCallHandler();
-			const wsDir = workspacesDir(projectCwd);
+			const wsDir = scratchDir(projectCwd);
 			const policyFile = policyFilePath(projectCwd);
 			const registryFile = registryFilePath(projectCwd);
 			await mkdir(wsDir, { recursive: true });
-			// From the home directory, `<sandbox>/home`, to `<cwd>/.pi/workspaces`.
-			const rest = "../project/.pi/workspaces";
+			// From the home directory, `<sandbox>/home`, to `<cwd>/.pi/scratch`.
+			const rest = "../project/.pi/scratch";
 
 			const blocked: [command: string, file: string][] = [
 				// Quoted or escaped, `$HOME` and a space are directory names, and `..` climbs straight back out of them.
-				["echo x > 'a/$HOME/../../.pi/workspaces/policy.json'", policyFile],
-				["echo x > a/\\$HOME/../../.pi/workspaces/policy.json", policyFile],
-				["rm 'a/$HOME/../../.pi/workspaces/.registry.json'", registryFile],
-				["cp /tmp/grant.json 'a/${HOME}/../../.pi/workspaces/policy.json'", policyFile],
-				["echo x > ' /../.pi/workspaces/policy.json'", policyFile],
-				['sed -i s/a/b/ "a/\\$HOME/../../.pi/workspaces/policy.json"', policyFile],
+				["echo x > 'a/$HOME/../../.pi/scratch/policy.json'", policyFile],
+				["echo x > a/\\$HOME/../../.pi/scratch/policy.json", policyFile],
+				["rm 'a/$HOME/../../.pi/scratch/.registry.json'", registryFile],
+				["cp /tmp/grant.json 'a/${HOME}/../../.pi/scratch/policy.json'", policyFile],
+				["echo x > ' /../.pi/scratch/policy.json'", policyFile],
+				['sed -i s/a/b/ "a/\\$HOME/../../.pi/scratch/policy.json"', policyFile],
 				// A heredoc with a quoted delimiter reaches the local shell as written.
-				["bash <<'EOF'\necho x > 'a/$HOME/../../.pi/workspaces/policy.json'\nEOF", policyFile],
+				["bash <<'EOF'\necho x > 'a/$HOME/../../.pi/scratch/policy.json'\nEOF", policyFile],
 				// Bare or in double quotes, bash expands `$HOME`, `${HOME}`, and a leading `~`, also right after `of=`.
 				[`echo x > "$HOME/${rest}/policy.json"`, policyFile],
 				[`rm \${HOME}/${rest}/.registry.json`, registryFile],
@@ -325,7 +325,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 				[`echo x > $HO\\\nME/${rest}/policy.json`, policyFile],
 				[`rm ~\\\n/${rest}/.registry.json`, registryFile],
 				// `$'...'` keeps one, so the name is a directory to climb out of, not `..`.
-				["echo x > $'.\\\n.'/../.pi/workspaces/policy.json", policyFile],
+				["echo x > $'.\\\n.'/../.pi/scratch/policy.json", policyFile],
 				// The outer shell expands a here-string, and a heredoc with a bare delimiter, before the local shell reads it.
 				[`bash <<EOF\nrm '$HOME/${rest}/policy.json'\nEOF`, policyFile],
 				[`bash <<< "rm '$HOME/${rest}/.registry.json'"`, registryFile],
@@ -368,15 +368,15 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			try {
 				const policyFile = policyFilePath(projectCwd);
 				const registryFile = registryFilePath(projectCwd);
-				await mkdir(workspacesDir(projectCwd), { recursive: true });
+				await mkdir(scratchDir(projectCwd), { recursive: true });
 				await writeFile(policyFile, '{"allowedPaths":[]}\n', "utf8");
 				await writeFile(registryFile, '{"workspaces":[]}\n', "utf8");
 
 				const writes: [command: string, file: string][] = [
-					["echo x > 'a/$HOME/../../.pi/workspaces/policy.json'", policyFile],
-					["echo x > a/\\$HOME/../../.pi/workspaces/policy.json", policyFile],
-					["rm 'a/$HOME/../../.pi/workspaces/.registry.json'", registryFile],
-					["echo x > ' /../.pi/workspaces/policy.json'", policyFile],
+					["echo x > 'a/$HOME/../../.pi/scratch/policy.json'", policyFile],
+					["echo x > a/\\$HOME/../../.pi/scratch/policy.json", policyFile],
+					["rm 'a/$HOME/../../.pi/scratch/.registry.json'", registryFile],
+					["echo x > ' /../.pi/scratch/policy.json'", policyFile],
 				];
 				h.faux.setResponses([
 					// The directories bash climbs out of; making them is allowed.
@@ -394,7 +394,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 				expect(fs.readdirSync(path.join(projectCwd, "a"))).toEqual(["$HOME"]);
 				for (const [index, [command, file]] of writes.entries()) {
 					expect(results[index + 1]!.text, command).toContain(`Blocked write to "${file}"`);
-					expect(results[index + 1]!.text, command).toContain("managed by the workspace extension");
+					expect(results[index + 1]!.text, command).toContain("managed by the scratch extension");
 					expect(results[index + 1]!.isError, command).toBe(true);
 				}
 				expect(h.prompts).toEqual([]);
@@ -412,16 +412,16 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 		const h = await startUiSession();
 		try {
 			const policyFile = policyFilePath(projectCwd);
-			await symlink(workspacesDir(projectCwd), path.join(projectCwd, "dir-link"));
+			await symlink(scratchDir(projectCwd), path.join(projectCwd, "dir-link"));
 			const grant = JSON.stringify({ allowedPaths: [outsideDir] });
 			const escaped = path.join(outsideDir, "escaped.txt");
 
 			h.faux.setResponses([
 				fauxAssistantMessage([
-					fauxToolCall("write", { path: ".pi/workspaces/policy.json", content: grant }),
+					fauxToolCall("write", { path: ".pi/scratch/policy.json", content: grant }),
 					fauxToolCall("write", { path: policyFile, content: grant }),
 					fauxToolCall("write", { path: "dir-link/policy.json", content: grant }),
-					fauxToolCall("bash", { command: `echo '${grant}' > .pi/workspaces/policy.json` }),
+					fauxToolCall("bash", { command: `echo '${grant}' > .pi/scratch/policy.json` }),
 				]),
 				fauxAssistantMessage([fauxToolCall("write", { path: escaped, content: "escaped\n" })]),
 				fauxAssistantMessage("done"),
@@ -432,7 +432,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			expect(results).toHaveLength(5);
 			for (const result of results.slice(0, 4)) {
 				expect(result.text).toContain(`Blocked write to "${policyFile}"`);
-				expect(result.text).toContain("managed by the workspace extension");
+				expect(result.text).toContain("managed by the scratch extension");
 				expect(result.isError).toBe(true);
 			}
 			expect(fs.existsSync(policyFile)).toBe(false);
@@ -441,7 +441,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			const allowedPaths = (await readProjectPolicy(projectCwd)).allowedPaths;
 			expect(allowedPaths).toEqual([]);
 			expect(evaluatePathAccess({ targetPath: escaped, cwd: projectCwd, projectAllowed: allowedPaths }).allowed).toBe(false);
-			expect(h.prompts).toEqual([`Allow write outside workspace (${resolveCanonicalPath(escaped)})?`]);
+			expect(h.prompts).toEqual([`Allow write outside project (${resolveCanonicalPath(escaped)})?`]);
 			expect(results[4]!.text).toContain("Blocked write outside project working directory");
 			expect(fs.existsSync(escaped)).toBe(false);
 			expect(h.errors).toEqual([]);
@@ -456,17 +456,17 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			const policyFile = policyFilePath(projectCwd);
 			const registryFile = registryFilePath(projectCwd);
 
-			// `/workspace allow` adds each path to policy.json and to the session allow list.
-			for (const target of [".pi/workspaces", ".pi/workspaces/policy.json", registryFile]) {
-				await h.session.prompt(`/workspace allow ${target}`);
+			// `/scratch allow` adds each path to policy.json and to the session allow list.
+			for (const target of [".pi/scratch", ".pi/scratch/policy.json", registryFile]) {
+				await h.session.prompt(`/scratch allow ${target}`);
 			}
 			expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([
-				workspacesDir(projectCwd),
+				scratchDir(projectCwd),
 				policyFile,
 				registryFile,
 			]);
 			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "create", name: "side" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "create", name: "side" })]),
 				fauxAssistantMessage("workspace ready"),
 			]);
 			await h.session.prompt("create a workspace");
@@ -477,18 +477,18 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			const escaped = path.join(outsideDir, "escaped.txt");
 			h.faux.setResponses([
 				fauxAssistantMessage([
-					fauxToolCall("write", { path: ".pi/workspaces/policy.json", content: grant }),
+					fauxToolCall("write", { path: ".pi/scratch/policy.json", content: grant }),
 					fauxToolCall("edit", {
 						path: policyFile,
 						edits: [{ oldText: '"allowedPaths": [', newText: `"allowedPaths": [${JSON.stringify(outsideDir)},` }],
 					}),
-					fauxToolCall("bash", { command: `echo '${grant}' > .pi/workspaces/policy.json` }),
+					fauxToolCall("bash", { command: `echo '${grant}' > .pi/scratch/policy.json` }),
 					fauxToolCall("write", { path: registryFile, content: '{"workspaces":[]}\n' }),
 					fauxToolCall("edit", {
-						path: ".pi/workspaces/.registry.json",
+						path: ".pi/scratch/.registry.json",
 						edits: [{ oldText: '"name": "side"', newText: '"name": "moved"' }],
 					}),
-					fauxToolCall("bash", { command: "rm -f .pi/workspaces/.registry.json" }),
+					fauxToolCall("bash", { command: "rm -f .pi/scratch/.registry.json" }),
 				]),
 				fauxAssistantMessage([fauxToolCall("write", { path: escaped, content: "escaped\n" })]),
 				fauxAssistantMessage("done"),
@@ -499,14 +499,14 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			expect(results).toHaveLength(7);
 			for (const [index, file] of [policyFile, policyFile, policyFile, registryFile, registryFile, registryFile].entries()) {
 				expect(results[index]!.text, `call ${index}`).toContain(`Blocked write to "${file}"`);
-				expect(results[index]!.text, `call ${index}`).toContain("managed by the workspace extension");
+				expect(results[index]!.text, `call ${index}`).toContain("managed by the scratch extension");
 				expect(results[index]!.isError, `call ${index}`).toBe(true);
 			}
 			expect(await readFile(policyFile, "utf8")).toBe(before.policy);
 			expect(await readFile(registryFile, "utf8")).toBe(before.registry);
 
 			// Only the outside write reached the user.
-			expect(h.prompts).toEqual([`Allow write outside workspace (${resolveCanonicalPath(escaped)})?`]);
+			expect(h.prompts).toEqual([`Allow write outside project (${resolveCanonicalPath(escaped)})?`]);
 			expect(results[6]!.text).toContain("Blocked write outside project working directory");
 			expect(fs.existsSync(escaped)).toBe(false);
 			expect(h.errors).toEqual([]);
@@ -523,25 +523,25 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			const otherDir = path.join(sandboxRoot, "other");
 			const canonicalOther = resolveCanonicalPath(otherDir);
 
-			await h.session.prompt(`/workspace allow ${otherDir}`);
+			await h.session.prompt(`/scratch allow ${otherDir}`);
 			expect(h.notes.at(-1)).toBe(`Allowed external path: ${canonicalOther}`);
 			expect(JSON.parse(await readFile(policyFile, "utf8"))).toEqual({ allowedPaths: [canonicalOther] });
-			await h.session.prompt(`/workspace deny ${otherDir}`);
+			await h.session.prompt(`/scratch deny ${otherDir}`);
 			expect(h.notes.at(-1)).toBe(`Denied external path: ${canonicalOther}`);
 			expect(JSON.parse(await readFile(policyFile, "utf8"))).toEqual({ allowedPaths: [] });
 
-			const notes = path.join(workspacesDir(projectCwd), "side", "notes.txt");
+			const notes = path.join(scratchDir(projectCwd), "side", "notes.txt");
 			const approved = path.join(outsideDir, "approved.txt");
 			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "create", name: "tool-ws" })]),
-				fauxAssistantMessage([fauxToolCall("workspace", { action: "pin", name: "tool-ws" })]),
-				fauxAssistantMessage([fauxToolCall("write", { path: ".pi/workspaces/side/notes.txt", content: "notes\n" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "create", name: "tool-ws" })]),
+				fauxAssistantMessage([fauxToolCall("scratch", { action: "pin", name: "tool-ws" })]),
+				fauxAssistantMessage([fauxToolCall("write", { path: ".pi/scratch/side/notes.txt", content: "notes\n" })]),
 				fauxAssistantMessage([
 					fauxToolCall("edit", { path: notes, edits: [{ oldText: "notes", newText: "edited" }] }),
 				]),
 				fauxAssistantMessage([
 					fauxToolCall("bash", {
-						command: "echo more >> .pi/workspaces/side/notes.txt && echo inner > .pi/workspaces/side/policy.json",
+						command: "echo more >> .pi/scratch/side/notes.txt && echo inner > .pi/scratch/side/policy.json",
 					}),
 				]),
 				fauxAssistantMessage([fauxToolCall("write", { path: approved, content: "approved\n" })]),
@@ -551,7 +551,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 
 			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
 			expect(await readFile(notes, "utf8")).toBe("edited\nmore\n");
-			expect(await readFile(path.join(workspacesDir(projectCwd), "side", "policy.json"), "utf8")).toBe("inner\n");
+			expect(await readFile(path.join(scratchDir(projectCwd), "side", "policy.json"), "utf8")).toBe("inner\n");
 			expect(
 				(await readRegistry(projectCwd)).map((entry) => [entry.name, entry.pinned]).sort(),
 			).toEqual([
@@ -560,7 +560,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 			]);
 
 			// The only prompt is for the outside write; "Allow for this project" records that path.
-			expect(h.prompts).toEqual([`Allow write outside workspace (${path.join(canonicalOutside, "approved.txt")})?`]);
+			expect(h.prompts).toEqual([`Allow write outside project (${path.join(canonicalOutside, "approved.txt")})?`]);
 			expect(await readFile(approved, "utf8")).toBe("approved\n");
 			expect(JSON.parse(await readFile(policyFile, "utf8"))).toEqual({
 				allowedPaths: [path.join(canonicalOutside, "approved.txt")],
@@ -593,9 +593,9 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 	/** Pi takes `$HOME` and " " as one directory name each, so `..` climbs straight back out of them. */
 	function literalSpellings(): [spelling: string, file: string][] {
 		return [
-			["x/$HOME/../../.pi/workspaces/policy.json", path.join(workspacesDir(projectCwd), "policy.json")],
-			["@x/$HOME/../../.pi/workspaces/.registry.json", path.join(workspacesDir(projectCwd), ".registry.json")],
-			[" /../.pi/workspaces/policy.json", path.join(workspacesDir(projectCwd), "policy.json")],
+			["x/$HOME/../../.pi/scratch/policy.json", path.join(scratchDir(projectCwd), "policy.json")],
+			["@x/$HOME/../../.pi/scratch/.registry.json", path.join(scratchDir(projectCwd), ".registry.json")],
+			[" /../.pi/scratch/policy.json", path.join(scratchDir(projectCwd), "policy.json")],
 		];
 	}
 
@@ -603,7 +603,7 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 		const toolCall = loadToolCallHandler();
 		const policyFile = policyFilePath(projectCwd);
 		const registryFile = registryFilePath(projectCwd);
-		await mkdir(workspacesDir(projectCwd), { recursive: true });
+		await mkdir(scratchDir(projectCwd), { recursive: true });
 
 		// Neither file exists until the extension first writes it, and a write would create it.
 		for (const exists of [false, true]) {
@@ -630,10 +630,10 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 	it("blocks a dangling symlink whose target text reaches policy.json through $HOME", async () => {
 		const toolCall = loadToolCallHandler();
 		const policyFile = policyFilePath(projectCwd);
-		await mkdir(workspacesDir(projectCwd), { recursive: true });
+		await mkdir(scratchDir(projectCwd), { recursive: true });
 		// The OS reads link text literally: `x/$HOME` is a directory, and `../..` leads back to the project.
 		await mkdir(path.join(projectCwd, "x", "$HOME"), { recursive: true });
-		await symlink("$HOME/../../.pi/workspaces/policy.json", path.join(projectCwd, "x", "policy-link"));
+		await symlink("$HOME/../../.pi/scratch/policy.json", path.join(projectCwd, "x", "policy-link"));
 
 		const calls: [toolName: string, input: unknown][] = [
 			["write", { path: "x/policy-link" }],
@@ -659,7 +659,7 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 		try {
 			const policyFile = policyFilePath(projectCwd);
 			const registryFile = registryFilePath(projectCwd);
-			await mkdir(workspacesDir(projectCwd), { recursive: true });
+			await mkdir(scratchDir(projectCwd), { recursive: true });
 			await writeFile(policyFile, '{"allowedPaths":[]}\n', "utf8");
 			await writeFile(registryFile, '{"workspaces":[]}\n', "utf8");
 
@@ -683,7 +683,7 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 			for (const [index, result] of results.entries()) {
 				const [spelling, file] = spellings[Math.floor(index / 2)]!;
 				expect(result.text, spelling).toContain(`Blocked write to "${file}"`);
-				expect(result.text, spelling).toContain("managed by the workspace extension");
+				expect(result.text, spelling).toContain("managed by the scratch extension");
 				expect(result.isError, spelling).toBe(true);
 			}
 			expect(h.prompts).toEqual([]);
@@ -699,33 +699,33 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 		const toolCall = loadToolCallHandler();
 		const policyFile = policyFilePath(projectCwd);
 		const registryFile = registryFilePath(projectCwd);
-		await mkdir(workspacesDir(projectCwd), { recursive: true });
+		await mkdir(scratchDir(projectCwd), { recursive: true });
 		await writeFile(policyFile, "{}\n", "utf8");
 		await writeFile(registryFile, "{}\n", "utf8");
 
 		const blockedCalls: [toolName: string, input: unknown, file: string][] = [
-			["bash", { command: "env -u X tee .pi/workspaces/policy.json" }, policyFile],
-			["bash", { command: "env -C .pi/workspaces tee policy.json" }, policyFile],
-			["bash", { command: "env --unset=FOO VAR=1 cp /tmp/policy.json .pi/workspaces/" }, policyFile],
-			["bash", { command: "sudo -u root tee .pi/workspaces/.registry.json" }, registryFile],
-			["bash", { command: "sudo -D .pi/workspaces cp /tmp/policy.json ." }, policyFile],
-			["bash", { command: "command -p mv /tmp/policy.json .pi/workspaces/policy.json" }, policyFile],
-			["process_start", { command: "tee .pi/workspaces/policy.json" }, policyFile],
-			["process_start", { command: "echo '{}' > .pi/workspaces/.registry.json" }, registryFile],
-			["process_start", { command: "tee policy.json", cwd: ".pi/workspaces" }, policyFile],
-			["process_start", { command: "env -u X tee .pi/workspaces/policy.json" }, policyFile],
-			["agent_browser", { argv: ["screenshot", ".pi/workspaces/policy.json"] }, policyFile],
-			["agent_browser", { argv: ["--session", "s1", "pdf", ".pi/workspaces/.registry.json"] }, registryFile],
-			["agent_browser", { argv: ["state", "save", ".pi/workspaces/policy.json"] }, policyFile],
-			["agent_browser", { argv: ["trace", "stop", ".pi/workspaces/policy.json"] }, policyFile],
-			["agent_browser", { argv: ["download", "@e1", ".pi/workspaces/.registry.json"] }, registryFile],
-			["agent_browser", { argv: ["screenshot", "policy.json"], cwd: ".pi/workspaces" }, policyFile],
-			["agent_browser", { argv: ["--profile", ".pi/workspaces/policy.json", "open", "https://example.com"] }, policyFile],
-			["agent_browser", { argv: ["--download-path=.pi/workspaces/.registry.json", "open", "https://example.com"] }, registryFile],
-			["agent_desktop", { argv: ["screenshot", ".pi/workspaces/policy.json"] }, policyFile],
-			["agent_desktop", { argv: ["screenshot", "policy.json"], cwd: ".pi/workspaces" }, policyFile],
-			["agent_desktop", { argv: ["--screenshot", ".pi/workspaces/policy.json", "snapshot"] }, policyFile],
-			["agent_desktop", { argv: ["--trace=.pi/workspaces/.registry.json", "click", "@s1:e1"] }, registryFile],
+			["bash", { command: "env -u X tee .pi/scratch/policy.json" }, policyFile],
+			["bash", { command: "env -C .pi/scratch tee policy.json" }, policyFile],
+			["bash", { command: "env --unset=FOO VAR=1 cp /tmp/policy.json .pi/scratch/" }, policyFile],
+			["bash", { command: "sudo -u root tee .pi/scratch/.registry.json" }, registryFile],
+			["bash", { command: "sudo -D .pi/scratch cp /tmp/policy.json ." }, policyFile],
+			["bash", { command: "command -p mv /tmp/policy.json .pi/scratch/policy.json" }, policyFile],
+			["process_start", { command: "tee .pi/scratch/policy.json" }, policyFile],
+			["process_start", { command: "echo '{}' > .pi/scratch/.registry.json" }, registryFile],
+			["process_start", { command: "tee policy.json", cwd: ".pi/scratch" }, policyFile],
+			["process_start", { command: "env -u X tee .pi/scratch/policy.json" }, policyFile],
+			["agent_browser", { argv: ["screenshot", ".pi/scratch/policy.json"] }, policyFile],
+			["agent_browser", { argv: ["--session", "s1", "pdf", ".pi/scratch/.registry.json"] }, registryFile],
+			["agent_browser", { argv: ["state", "save", ".pi/scratch/policy.json"] }, policyFile],
+			["agent_browser", { argv: ["trace", "stop", ".pi/scratch/policy.json"] }, policyFile],
+			["agent_browser", { argv: ["download", "@e1", ".pi/scratch/.registry.json"] }, registryFile],
+			["agent_browser", { argv: ["screenshot", "policy.json"], cwd: ".pi/scratch" }, policyFile],
+			["agent_browser", { argv: ["--profile", ".pi/scratch/policy.json", "open", "https://example.com"] }, policyFile],
+			["agent_browser", { argv: ["--download-path=.pi/scratch/.registry.json", "open", "https://example.com"] }, registryFile],
+			["agent_desktop", { argv: ["screenshot", ".pi/scratch/policy.json"] }, policyFile],
+			["agent_desktop", { argv: ["screenshot", "policy.json"], cwd: ".pi/scratch" }, policyFile],
+			["agent_desktop", { argv: ["--screenshot", ".pi/scratch/policy.json", "snapshot"] }, policyFile],
+			["agent_desktop", { argv: ["--trace=.pi/scratch/.registry.json", "click", "@s1:e1"] }, registryFile],
 		];
 
 		for (const [toolName, input, file] of blockedCalls) {
@@ -740,14 +740,14 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 
 		// Read-only commands through wrappers, process_start, and agent_browser remain allowed.
 		const allowedCalls: [toolName: string, input: unknown][] = [
-			["bash", { command: "env -u X cat .pi/workspaces/policy.json" }],
-			["bash", { command: "sudo -u root grep -c allowedPaths .pi/workspaces/policy.json" }],
-			["bash", { command: "env -C .pi/workspaces cat policy.json" }],
-			["process_start", { command: "cat .pi/workspaces/policy.json" }],
-			["agent_browser", { argv: ["state", "load", ".pi/workspaces/policy.json"] }],
+			["bash", { command: "env -u X cat .pi/scratch/policy.json" }],
+			["bash", { command: "sudo -u root grep -c allowedPaths .pi/scratch/policy.json" }],
+			["bash", { command: "env -C .pi/scratch cat policy.json" }],
+			["process_start", { command: "cat .pi/scratch/policy.json" }],
+			["agent_browser", { argv: ["state", "load", ".pi/scratch/policy.json"] }],
 			["agent_browser", { argv: ["screenshot"] }],
-			["agent_desktop", { argv: ["snapshot", "-i"], cwd: ".pi/workspaces" }],
-			["agent_desktop", { argv: ["screenshot"], cwd: ".pi/workspaces" }],
+			["agent_desktop", { argv: ["snapshot", "-i"], cwd: ".pi/scratch" }],
+			["agent_desktop", { argv: ["screenshot"], cwd: ".pi/scratch" }],
 		];
 
 		for (const [toolName, input] of allowedCalls) {
@@ -773,7 +773,7 @@ function expectGitFileBlock(result: ToolCallEventResult | undefined, gitFile: st
 describe("workspace write guard — workspace <cwd>/.git protection", () => {
 	it("blocks write, edit, bash, process_start, agent_browser, and agent_desktop attempts to forge or modify <cwd>/.git", async () => {
 		const toolCall = loadToolCallHandler();
-		const gitFile = workspaceGitFilePath(projectCwd);
+		const gitFile = projectGitFilePath(projectCwd);
 		await symlink(gitFile, path.join(projectCwd, "git-link"));
 
 		const fileSpellings = [
@@ -835,8 +835,8 @@ describe("workspace write guard — workspace <cwd>/.git protection", () => {
 			["bash", { command: "ls -la .git" }],
 			["bash", { command: "git status" }],
 			["bash", { command: "git init" }],
-			["bash", { command: "git worktree add -b side .pi/workspaces/side HEAD" }],
-			["write", { path: ".pi/workspaces/side/.git" }],
+			["bash", { command: "git worktree add -b side .pi/scratch/side HEAD" }],
+			["write", { path: ".pi/scratch/side/.git" }],
 		];
 
 		for (const [toolName, input] of allowedToolCalls) {
@@ -854,7 +854,7 @@ describe("workspace write guard — workspace <cwd>/.git protection", () => {
 	it("preserves normal writes inside an existing .git directory while blocking replacement of <cwd>/.git", async () => {
 		const toolCall = loadToolCallHandler();
 		execFileSync("git", ["init"], { cwd: projectCwd, stdio: "ignore" });
-		const gitDir = workspaceGitFilePath(projectCwd);
+		const gitDir = projectGitFilePath(projectCwd);
 
 		// Writes inside .git/ metadata directory stay allowed.
 		for (const [toolName, input] of [
@@ -886,7 +886,7 @@ describe("workspace write guard — workspace <cwd>/.git protection", () => {
 
 		const h = await startUiSession();
 		try {
-			const gitFile = workspaceGitFilePath(projectCwd);
+			const gitFile = projectGitFilePath(projectCwd);
 			h.faux.setResponses([
 				fauxAssistantMessage([
 					fauxToolCall("write", { path: ".git", content: `gitdir: ${externalGitDir}\n` }),
@@ -906,7 +906,7 @@ describe("workspace write guard — workspace <cwd>/.git protection", () => {
 			expect(fs.existsSync(gitFile)).toBe(false);
 
 			// Because .git was never created, the external write must still prompt the user (who denies it).
-			expect(h.prompts).toEqual([`Allow write outside workspace (${externalHook})?`]);
+			expect(h.prompts).toEqual([`Allow write outside project (${externalHook})?`]);
 			expect(results[2]!.text).toContain("Blocked write outside project working directory");
 			expect(fs.existsSync(externalHook)).toBe(false);
 			expect(h.errors).toEqual([]);
