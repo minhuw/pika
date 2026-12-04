@@ -29,5 +29,5 @@ Every RFC header includes a standardized `State` field (alongside a descriptive 
 | [RFC-005](./RFC-005.md) | Core | `implemented` | WebRTC E2E-authenticated direct media & interactive plane (`BrowserTab`, low-RTT `ShellTab`, & Remote Desktop) | Phases 1–3 implemented; live TURN probe deployment-gated, optional Phase 4 `ghostty-web` deferred |
 | [RFC-006](./RFC-006.md) | Core | `implemented` | Built-in infrastructure telemetry, Cloudflare cost accounting, & `v0.0.1` debugging lifelines | Implemented; live `pika-tail` probe & Net USD reconciliation deployment/config-gated |
 | [RFC-007](./RFC-007.md) | Core | `implemented` | Bounded-memory execution & Zero-OOM architecture (`pika-core`, `pika-backend`, `workers/pika-edge`, & `pika-node`) | Implemented; live production cutover replay deployment-gated |
-| [RFC-008](./RFC-008.md) | Core | `draft` | Canonical Domain Model — `Workspace`, `Agent`, `Conversation`, `Subagent`, and `Scratch` | Proposed (rev 3 — all review rounds resolved; ready to freeze Phase 1) |
+| [RFC-008](./RFC-008.md) | Core | `implemented` | Canonical Domain Model — `Workspace`, `Agent`, `Conversation`, `Subagent`, and `Scratch` | Phases 1–3 implemented |
 | [RFC-501](./RFC-501.md) | Addon | `draft` | Seamless host & local-dev integration (WebRTC `127.0.0.1` port forwarding, `fs.readChunk` media preview, & native handoffs) | Not implemented |
