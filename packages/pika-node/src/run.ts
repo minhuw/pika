@@ -65,6 +65,9 @@ export async function runDaemon(
 			const woke = await daemon.agents.wakeSession(message.toSessionId);
 			if (!woke) throw new Error(`target session ${message.toSessionId} not found on node`);
 		},
+		onWorkspaceSync: (updates) => {
+			daemon.agents.applyWorkspaceSync(updates);
+		},
 		log,
 	});
 	daemon.agents.setRelayBridge(relay.createWorkerBridge());

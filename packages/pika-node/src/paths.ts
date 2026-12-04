@@ -21,6 +21,9 @@ export interface Paths {
 	clients: string;
 	pending: string;
 	agents: string;
+	conversations: string;
+	conversationsDir: string;
+	sessionIndex: string;
 	agentDir: string;
 	agentAuth: string;
 	agentSessions: string;
@@ -47,6 +50,9 @@ export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pik
 		clients: join(home, "clients.json"),
 		pending: join(home, "pending.json"),
 		agents: join(home, "agents.json"),
+		conversations: join(home, "conversations.json"),
+		conversationsDir: join(home, "conversations"),
+		sessionIndex: join(home, "session-index.json"),
 		agentDir,
 		agentAuth: join(agentDir, "auth.json"),
 		agentSessions: join(agentDir, "sessions"),
@@ -60,7 +66,7 @@ export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pik
 
 /** Creates the state directories with mode 0700 (and tightens them when they already exist). */
 export function ensureDirs(p: Paths): void {
-	for (const dir of [p.home, p.run, p.logs, p.leasesDir, p.agentDir, p.agentSessions, p.spoolDir]) {
+	for (const dir of [p.home, p.run, p.logs, p.leasesDir, p.agentDir, p.agentSessions, p.conversationsDir, p.spoolDir]) {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		chmodSync(dir, 0o700);
 	}

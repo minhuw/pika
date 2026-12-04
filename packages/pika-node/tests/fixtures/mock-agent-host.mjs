@@ -16,6 +16,7 @@ const disabledChdir = Object.assign(
 process.chdir = disabledChdir;
 
 let init = null;
+let currentSessionId = "";
 let sessionFile = "";
 let leafId = null;
 let entryCounter = 0;
@@ -23,6 +24,10 @@ let pendingUi = null;
 let rawDeltas = 0;
 let coalescedFrames = 0;
 let idleTimer = null;
+let activeDescendants = 0;
+let declineNextHibernate = false;
+let rotationCounter = 0;
+let currentConversationTools = null;
 
 function send(msg) {
 	if (typeof process.send === "function" && process.connected) {
@@ -92,19 +97,38 @@ function repairTrailingToolCalls() {
 
 function armIdleHibernate() {
 	if (idleTimer) clearTimeout(idleTimer);
+	if (activeDescendants > 0) return;
 	const ms = init?.idleHibernateMs;
 	if (!ms || !Number.isFinite(ms) || ms <= 0 || ms > 60_000) return;
 	idleTimer = setTimeout(() => {
+		if (activeDescendants > 0) return;
 		send({ type: "hibernating" });
 		process.exit(0);
 	}, ms);
 	idleTimer.unref();
 }
 
+function rotateSession(customId) {
+	rotationCounter += 1;
+	const nextId = customId || `${init.rootSessionId}_rot${rotationCounter}`;
+	currentSessionId = nextId;
+	sessionFile = join(init.sessionDir, `${nextId}.jsonl`);
+	writeFileSync(
+		sessionFile,
+		`${JSON.stringify({ type: "session", version: 3, id: nextId, timestamp: new Date().toISOString(), cwd: init.cwd })}\n`,
+		"utf8",
+	);
+	leafId = null;
+	entryCounter = 0;
+	return { sessionId: currentSessionId, sessionFile };
+}
+
 process.on("message", (msg) => {
 	if (!msg || typeof msg !== "object") return;
 	if (msg.type === "init") {
 		init = msg;
+		currentSessionId = msg.sessionId;
+		currentConversationTools = msg.conversationTools ?? null;
 		mkdirSync(msg.sessionDir, { recursive: true });
 		if (msg.sessionFile && existsSync(msg.sessionFile)) {
 			sessionFile = msg.sessionFile;
@@ -123,12 +147,13 @@ process.on("message", (msg) => {
 		}
 		send({
 			type: "ready",
-			sessionId: msg.sessionId,
+			sessionId: currentSessionId,
 			sessionFile,
 			leafId,
 			provider: msg.provider || "mock",
 			model: msg.model || "mock-1",
 			thinking: msg.thinking || "medium",
+			activeDescendants,
 			tools: ["read", "bash", "mcp", "codemode", "tool_search"],
 			chdirDisabled: Boolean(process.chdir.disabled),
 		});
@@ -198,8 +223,46 @@ process.on("message", (msg) => {
 				return;
 			}
 			if (text.startsWith("STAY_RUNNING")) {
-				send({ type: "status", runState: "running", leafId });
+				send({ type: "status", runState: "running", leafId, activeDescendants });
 				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
+				return;
+			}
+			if (text.startsWith("SET_DESCENDANTS ")) {
+				activeDescendants = Math.max(0, Number(text.slice("SET_DESCENDANTS ".length).trim()) || 0);
+				send({ type: "status", runState: "idle", leafId, activeDescendants });
+				send({ type: "command_reply", reqId, ok: true, data: { leafId, activeDescendants } });
+				armIdleHibernate();
+				return;
+			}
+			if (text.startsWith("DECLINE_NEXT_HIBERNATE")) {
+				declineNextHibernate = true;
+				send({ type: "status", runState: "idle", leafId, activeDescendants: 0 });
+				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
+				return;
+			}
+			if (text.startsWith("ROTATE_SESSION")) {
+				const custom = text.slice("ROTATE_SESSION".length).trim() || undefined;
+				const next = rotateSession(custom);
+				send({ type: "status", runState: "idle", sessionId: next.sessionId, sessionFile: next.sessionFile, leafId, activeDescendants });
+				send({ type: "command_reply", reqId, ok: true, data: { sessionId: next.sessionId, sessionFile: next.sessionFile, leafId } });
+				armIdleHibernate();
+				return;
+			}
+			if (text.startsWith("CHECK_CONVERSATION_STATE")) {
+				send({
+					type: "command_reply",
+					reqId,
+					ok: true,
+					data: {
+						sessionKind: init?.sessionKind ?? null,
+						conversationTools: currentConversationTools,
+						hostConfigSessionKind: init?.hostConfig?.sessionKind ?? null,
+						hostConfigConversationTools: init?.hostConfig?.conversationTools ?? null,
+						cwd: init?.cwd ?? null,
+						sessionDir: init?.sessionDir ?? null,
+						sessionId: currentSessionId,
+					},
+				});
 				return;
 			}
 			if (text.startsWith("EMIT_DELTAS")) {
@@ -247,11 +310,40 @@ process.on("message", (msg) => {
 			return;
 		}
 		if (cmd.type === "set_thinking_level") {
-			send({ type: "status", runState: "idle", leafId, thinking: cmd.level });
+			send({ type: "status", runState: "idle", leafId, thinking: cmd.level, activeDescendants });
 			send({ type: "command_reply", reqId, ok: true, data: { thinking: cmd.level } });
 			return;
 		}
+		if (cmd.type === "new_session" || cmd.type === "fork") {
+			const next = rotateSession();
+			send({ type: "status", runState: "idle", sessionId: next.sessionId, sessionFile: next.sessionFile, leafId, activeDescendants });
+			send({ type: "command_reply", reqId, ok: true, data: { cancelled: false, sessionId: next.sessionId, sessionFile: next.sessionFile, leafId } });
+			return;
+		}
 		send({ type: "command_reply", reqId, ok: true, data: { command: cmd.type, leafId } });
+		return;
+	}
+
+	if (msg.type === "conversation.update_tools") {
+		currentConversationTools = msg.conversationTools;
+		send({ type: "conversation.update_tools_reply", reqId: msg.reqId, ok: true, needsRecycle: false });
+		return;
+	}
+
+	if (msg.type === "stop_task") {
+		const target = msg.target;
+		if (target.kind === "subagent") {
+			activeDescendants = 0;
+			send({ type: "status", runState: "idle", leafId, activeDescendants });
+			send({
+				type: "stop_task_reply",
+				reqId: msg.reqId,
+				ok: true,
+				result: { stopped: true, scope: "subagent", abortedIds: [target.subagentId, `${target.subagentId}-grandchild`] },
+			});
+			return;
+		}
+		send({ type: "stop_task_reply", reqId: msg.reqId, ok: true, result: { stopped: true, scope: target.kind } });
 		return;
 	}
 
@@ -259,13 +351,31 @@ process.on("message", (msg) => {
 		if (pendingUi && pendingUi.id === msg.requestId) {
 			pendingUi = null;
 			send({ type: "event", event: { type: "turn_end", agentId: init.agentId, response: msg.response }, leafId });
-			send({ type: "status", runState: "idle", leafId });
+			send({ type: "status", runState: "idle", leafId, activeDescendants });
 			armIdleHibernate();
 		}
 		return;
 	}
 
-	if (msg.type === "hibernate" || msg.type === "shutdown") {
+	if (msg.type === "hibernate") {
+		if (msg.force !== true && (activeDescendants > 0 || declineNextHibernate)) {
+			if (declineNextHibernate) {
+				declineNextHibernate = false;
+				activeDescendants = Math.max(1, activeDescendants);
+			}
+			send({
+				type: "hibernate_declined",
+				...(msg.reqId ? { reqId: msg.reqId } : {}),
+				activeDescendants,
+				reason: "active_descendants",
+			});
+			return;
+		}
+		send({ type: "hibernating" });
+		process.exit(0);
+	}
+
+	if (msg.type === "shutdown") {
 		send({ type: "hibernating" });
 		process.exit(0);
 	}

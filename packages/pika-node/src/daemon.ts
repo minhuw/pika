@@ -129,7 +129,7 @@ export interface DaemonOptions {
 	rtcOptions?: Partial<RtcManagerOptions>;
 }
 
-const newId = (): string => randomBytes(9).toString("base64url");
+const newId = (): string => `t${randomBytes(8).toString("hex")}`;
 
 export class Daemon {
 	readonly paths: Paths;
@@ -199,6 +199,8 @@ export class Daemon {
 				this.#broadcast(message, undefined, exclude as Peer | undefined);
 			},
 			log: this.#log,
+			nodeId: () => this.#options.nodeId?.() ?? "local",
+			userHome: this.account.home,
 			onChanged: () => this.onTerminalsChanged(),
 			onSessionWake: (cwd) => {
 				this.dream.onSessionWake(cwd);
@@ -581,8 +583,14 @@ export class Daemon {
 			case "agent.stop":
 				this.agents.stop(request.agentId, request.signal);
 				return {};
+			case "agent.stopTask":
+				return await this.agents.stopTask(request.agentId, request.target);
 			case "agent.models":
 				return await this.models.catalog();
+			case "conversation.spawn":
+				return { agent: await this.agents.spawnConversation(peer, request) };
+			case "conversation.updateTools":
+				return { agent: await this.agents.updateConversationTools(request.agentId, request.conversationTools) };
 
 			// Models & provider auth (RFC-004 §3.3.3, admin-only)
 			case "models.status": {

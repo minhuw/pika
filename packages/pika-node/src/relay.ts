@@ -9,8 +9,8 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import WebSocket from "ws";
-import { LIMITS, utf8Length } from "@pika/protocol/protocol";
-import type { CatalogAgentRecord, RelayWorkerBridge } from "./agent.ts";
+import { LIMITS, utf8Length, type AgentKind } from "@pika/protocol/protocol";
+import type { CatalogAgentRecord, RelayWorkerBridge, WorkspaceAssignmentUpdate } from "./agent.ts";
 import { writeAtomic, type Paths } from "./paths.ts";
 import type { ServerConfig } from "./store.ts";
 
@@ -18,6 +18,7 @@ export const MAX_RELAY_UPSERT_BATCH_BYTES = 64 * 1024;
 export const MAX_RELAY_DEDUPE_ENTRIES = 10_000;
 const MAX_BACKOFF_MS = 60_000;
 const PING_INTERVAL_MS = 20_000;
+const MANAGED_ROOM_RE = /^#?(?:ws|proj)-/i;
 
 export interface RelayCatalogEntry {
 	sessionId: string;
@@ -27,6 +28,20 @@ export interface RelayCatalogEntry {
 	pinned: boolean;
 	subscribeRoomWakeups: boolean;
 	rooms?: string[];
+}
+
+export interface RelayAgentSyncEntry {
+	agentId: string;
+	currentSessionId: string;
+	sessionIds: string[];
+	kind: AgentKind;
+	name?: string;
+	projectKey?: string;
+	projectName?: string;
+	projectRoot?: string;
+	cwd?: string;
+	archived: boolean;
+	updatedAt: number;
 }
 
 export interface RelayIncomingMessage {
@@ -49,6 +64,10 @@ export interface RelayClientOptions {
 	 * MUST throw if durable receipt fails so `ack` is NOT sent and the hub retries later.
 	 */
 	deliverMessage: (message: RelayIncomingMessage) => Promise<void>;
+	/**
+	 * Applies authoritative `workspace.sync` / `agent.sync` Workspace assignments pushed by the hub (RFC-008 §4.2).
+	 */
+	onWorkspaceSync?: (updates: WorkspaceAssignmentUpdate[]) => void;
 	log?: (line: string) => void;
 	/** Optional override for tests (e.g. shorter ping interval). */
 	pingIntervalMs?: number;
@@ -61,16 +80,137 @@ interface WorkerRelayHandle {
 	sendClose: (code?: number, reason?: string) => void;
 }
 
-/** Converts catalog records to Relay v2 upsert entries (respecting archive/pin room wakeup rules). */
+/** Whether `room` uses a server-managed Workspace (`ws-*`) or Project (`proj-*`) prefix (RFC-008 §4.2). */
+export function isManagedRoomName(room: string): boolean {
+	return MANAGED_ROOM_RE.test(room.trim());
+}
+
+/** Filters server-managed `ws-*` and `proj-*` rooms out of a client `session.upsert.rooms` list. */
+export function filterUnmanagedRooms(rooms: readonly string[] | undefined): string[] | undefined {
+	if (!Array.isArray(rooms)) return undefined;
+	const filtered = rooms.filter((r): r is string => typeof r === "string" && r.trim().length > 0 && !isManagedRoomName(r));
+	return filtered.length > 0 ? filtered : undefined;
+}
+
+/** Strips managed `ws-*` / `proj-*` rooms from outgoing `session.upsert` frames so nodes never push managed room membership. */
+export function sanitizeSessionUpsertFrame(frame: Record<string, unknown>): Record<string, unknown> {
+	if (frame.type !== "session.upsert" || !Array.isArray(frame.sessions)) return frame;
+	const sessions = frame.sessions.map((entry) => {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+		const rec = entry as Record<string, unknown>;
+		if (!Array.isArray(rec.rooms)) return rec;
+		const rooms = filterUnmanagedRooms(rec.rooms as string[]);
+		const { rooms: _dropped, ...rest } = rec;
+		return rooms ? { ...rest, rooms } : rest;
+	});
+	return { ...frame, sessions };
+}
+
+/** Converts catalog coding-Agent records to Relay v2 `session.upsert` entries (excluding Conversations and managed rooms). */
 export function toRelayCatalogEntries(records: readonly CatalogAgentRecord[]): RelayCatalogEntry[] {
-	return records.slice(0, LIMITS.maxCatalogAgents).map((rec) => ({
-		sessionId: rec.sessionId,
-		...(rec.name ? { name: rec.name } : {}),
-		cwd: rec.cwd,
-		archived: rec.archived,
-		pinned: rec.pinned,
-		subscribeRoomWakeups: !rec.archived || rec.pinned,
-	}));
+	return records
+		.filter((rec) => rec.kind !== "conversation")
+		.slice(0, LIMITS.maxCatalogAgents)
+		.map((rec) => ({
+			sessionId: rec.sessionId,
+			...(rec.name ? { name: rec.name } : {}),
+			cwd: rec.cwd,
+			archived: rec.archived,
+			pinned: rec.pinned,
+			subscribeRoomWakeups: !rec.archived || rec.pinned,
+		}));
+}
+
+/** Converts a catalog record to a Relay v2 `agent.upsert` / `agent.sync` entry (RFC-008 §4.2). */
+export function toRelayAgentSyncEntry(record: CatalogAgentRecord): RelayAgentSyncEntry {
+	const kind: AgentKind = record.kind === "conversation" ? "conversation" : "agent";
+	const seen = new Set<string>();
+	const sessionIds: string[] = [];
+	for (const sid of [record.rootSessionId, ...(record.sessionIds ?? []), record.sessionId]) {
+		if (typeof sid === "string" && sid.length > 0 && !seen.has(sid)) {
+			seen.add(sid);
+			sessionIds.push(sid);
+		}
+	}
+	return {
+		agentId: record.agentId,
+		currentSessionId: record.sessionId,
+		sessionIds,
+		kind,
+		...(record.name ? { name: record.name } : {}),
+		...(kind === "agent" && record.projectKey ? { projectKey: record.projectKey } : {}),
+		...(kind === "agent" && record.projectName ? { projectName: record.projectName } : {}),
+		...(kind === "agent" && record.projectRoot ? { projectRoot: record.projectRoot } : {}),
+		...(kind === "agent" && record.cwd ? { cwd: record.cwd } : {}),
+		archived: record.archived,
+		updatedAt: record.updatedAt,
+	};
+}
+
+/** Splits root-agent sync entries into `agent.sync` JSON frames each strictly `<= 64 KiB` UTF-8. */
+export function batchAgentSync(
+	agents: readonly RelayAgentSyncEntry[],
+	maxBatchBytes = MAX_RELAY_UPSERT_BATCH_BYTES,
+): Array<{ type: "agent.sync"; agents: RelayAgentSyncEntry[] }> {
+	const capped = agents.slice(0, LIMITS.maxCatalogAgents);
+	if (capped.length === 0) return [{ type: "agent.sync", agents: [] }];
+	const batches: Array<{ type: "agent.sync"; agents: RelayAgentSyncEntry[] }> = [];
+	let current: RelayAgentSyncEntry[] = [];
+	const overhead = utf8Length('{"type":"agent.sync","agents":[]}');
+	let currentBytes = overhead;
+
+	for (const item of capped) {
+		const itemBytes = utf8Length(JSON.stringify(item)) + (current.length > 0 ? 1 : 0);
+		if (current.length > 0 && currentBytes + itemBytes > maxBatchBytes) {
+			batches.push({ type: "agent.sync", agents: current });
+			current = [];
+			currentBytes = overhead;
+		}
+		current.push(item);
+		currentBytes += utf8Length(JSON.stringify(item)) + (current.length > 1 ? 1 : 0);
+	}
+	if (current.length > 0) {
+		batches.push({ type: "agent.sync", agents: current });
+	}
+	return batches;
+}
+
+/** Extracts deduplicated authoritative Workspace assignment updates from server `workspace.sync` / `agent.sync` reply frames. */
+export function parseWorkspaceSyncUpdates(frame: Record<string, unknown>): WorkspaceAssignmentUpdate[] {
+	const byAgent = new Map<string, WorkspaceAssignmentUpdate>();
+	const put = (update: WorkspaceAssignmentUpdate) => {
+		byAgent.set(update.agentId, update);
+	};
+	if (typeof frame.agentId === "string" && frame.agentId.length > 0 && (typeof frame.workspaceId === "string" || frame.workspaceId === null)) {
+		const rooms = Array.isArray(frame.rooms) ? frame.rooms.filter((r): r is string => typeof r === "string") : undefined;
+		put({
+			agentId: frame.agentId,
+			workspaceId: frame.workspaceId,
+			...(rooms ? { rooms } : {}),
+		});
+	}
+	const assignments = frame.assignments;
+	if (Array.isArray(assignments)) {
+		for (const item of assignments) {
+			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			const rec = item as Record<string, unknown>;
+			if (typeof rec.agentId === "string" && rec.agentId.length > 0 && (typeof rec.workspaceId === "string" || rec.workspaceId === null)) {
+				const rooms = Array.isArray(rec.rooms) ? rec.rooms.filter((r): r is string => typeof r === "string") : undefined;
+				put({
+					agentId: rec.agentId,
+					workspaceId: rec.workspaceId,
+					...(rooms ? { rooms } : {}),
+				});
+			}
+		}
+	} else if (assignments && typeof assignments === "object") {
+		for (const [agentId, workspaceId] of Object.entries(assignments as Record<string, unknown>)) {
+			if (agentId && (typeof workspaceId === "string" || workspaceId === null)) {
+				put({ agentId, workspaceId });
+			}
+		}
+	}
+	return [...byAgent.values()];
 }
 
 /**
@@ -189,7 +329,8 @@ export class RelayV2Client {
 			onSend: (handleId, frame) => {
 				const handle = this.#handles.get(handleId);
 				if (!handle) return;
-				this.sendRaw({ ...frame, fromSessionId: frame.fromSessionId ?? handle.sessionId });
+				const safe = sanitizeSessionUpsertFrame(frame);
+				this.sendRaw({ ...safe, fromSessionId: safe.fromSessionId ?? handle.sessionId });
 			},
 			onDisconnect: (handleId) => {
 				this.#handles.delete(handleId);
@@ -208,9 +349,15 @@ export class RelayV2Client {
 				return await resp.json();
 			},
 			onCatalogChanged: () => this.syncCatalog(),
+			onAgentUpsert: (record) => {
+				this.upsertAgent(record);
+			},
+			onAgentRemoved: (agentId) => {
+				this.sendRaw({ type: "agent.remove", agentId });
+			},
 			onSessionArchived: (sessionId, archived, pinned) => {
 				const rec = this.#options.getCatalog().find((r) => r.sessionId === sessionId);
-				if (!rec) return;
+				if (!rec || rec.kind === "conversation") return;
 				const entry: RelayCatalogEntry = {
 					sessionId,
 					...(rec.name ? { name: rec.name } : {}),
@@ -247,6 +394,7 @@ export class RelayV2Client {
 			this.online = true;
 			this.#backoff = 1_000;
 			this.#startPing(ws);
+			this.syncAgents();
 			this.syncCatalog();
 			for (const h of this.#handles.values()) {
 				h.sendFrame({ type: "welcome", sessionId: h.sessionId, relayVersion: "2" });
@@ -316,7 +464,23 @@ export class RelayV2Client {
 		return true;
 	}
 
-	/** Batches all catalog sessions into `<= 64 KiB` `session.upsert` frames and sends them over `/api/relay/v2/connect`. */
+	/** Emits a single Relay v2 `agent.upsert` frame for spawn, rotation, archive/unarchive, or `projectKey` change (RFC-008 §4.2). */
+	upsertAgent(record: CatalogAgentRecord): boolean {
+		const entry = toRelayAgentSyncEntry(record);
+		return this.sendRaw({ type: "agent.upsert", ...entry });
+	}
+
+	/** Emits full root-agent catalog `agent.sync` frame(s) on Relay v2 connect/reconnect (RFC-008 §4.2). */
+	syncAgents(): void {
+		const entries = this.#options.getCatalog().slice(0, LIMITS.maxCatalogAgents).map(toRelayAgentSyncEntry);
+		const batches = batchAgentSync(entries, MAX_RELAY_UPSERT_BATCH_BYTES);
+		const pruneMissing = batches.length === 1;
+		for (const batch of batches) {
+			this.sendRaw(pruneMissing ? { ...batch, pruneMissing: true } : batch);
+		}
+	}
+
+	/** Batches all catalog coding sessions into `<= 64 KiB` `session.upsert` frames and sends them over `/api/relay/v2/connect`. */
 	syncCatalog(): void {
 		const entries = toRelayCatalogEntries(this.#options.getCatalog());
 		const batches = batchSessionUpserts(entries, MAX_RELAY_UPSERT_BATCH_BYTES);
@@ -330,6 +494,20 @@ export class RelayV2Client {
 		if (frame.type === "pong") return;
 		if (frame.type === "ping") {
 			this.sendRaw({ type: "pong" });
+			return;
+		}
+		if (
+			frame.type === "workspace.sync" ||
+			frame.type === "agent.upsert.ok" ||
+			frame.type === "agent.sync.ok" ||
+			frame.type === "agent.sync.reply" ||
+			frame.type === "agent.sync" ||
+			frame.type === "agent.remove.ok"
+		) {
+			const updates = parseWorkspaceSyncUpdates(frame);
+			if (updates.length > 0) {
+				this.#options.onWorkspaceSync?.(updates);
+			}
 			return;
 		}
 		if (frame.type !== "message") {

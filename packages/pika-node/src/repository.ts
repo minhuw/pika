@@ -4,7 +4,8 @@
  * rather than imported, so the daemon installs on its own; keep them in step with the extension. What git says is
  * gathered by `checkouts.ts`, which runs git once per scan instead of the extension's per-cwd cache.
  */
-import { join, win32 } from "node:path";
+import { createHash } from "node:crypto";
+import { basename, join, win32 } from "node:path";
 
 /** What a session's cwd says about its git repository; both fields are absent outside git. */
 export interface RepositoryInfo {
@@ -80,7 +81,7 @@ export function normalizeRemoteUrl(raw: string): string | undefined {
     }
     const [host, port] = authority.toLowerCase().split(":") as [string, string | undefined];
     if (!HOSTNAME.test(host)) return undefined;
-    path = path.replace(/\/$/, "").replace(/\.git$/, "");
+    path = path.replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "");
     // An `@` in the path may be the rest of credentials that contained a `/`.
     if (!path.split("/").some(Boolean) || path.includes("@")) return undefined;
     const url = `${scheme}://${host}${port ? `:${port}` : ""}${path}`;
@@ -183,4 +184,68 @@ export function decideRepository(facts: RepositoryFacts, config: ProjectConfig |
         else if (!config?.project) question = "unnamed";
     }
     return question ? { info, question } : { info };
+}
+
+/** Canonical project attributes derived for a coding Agent's directory (RFC-008 §4.1). */
+export interface ProjectIdentity {
+    projectKey: string;
+    projectName: string;
+    projectRoot: string;
+    repository?: string;
+}
+
+/** First 16 lowercase hex characters of SHA-256 over UTF-8 `value`. */
+export function sha256Hex16(value: string): string {
+    return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * Canonical remote project key `repo:<normalized-url>` matching `crates/pika-core/src/memory_search.rs`.
+ */
+export function repoProjectKey(rawUrl: string): string | undefined {
+    const normalized = normalizeRemoteUrl(rawUrl.trim());
+    return normalized ? `repo:${normalized}` : undefined;
+}
+
+/** Canonicalizes a project root path for stable `local:<nodeId>:<sha256_16(root)>` hashing (matching `crates/pika-core/src/util.rs`). */
+export function canonicalizeProjectRoot(path: string): string {
+    const trimmed = path.trim();
+    if (trimmed === "/" || trimmed === "\\") return trimmed;
+    if (/^[a-zA-Z]:[/\\]$/.test(trimmed)) return trimmed;
+    const stripped = trimmed.replace(/[/\\]+$/, "");
+    return stripped.length > 0 ? stripped : trimmed.slice(0, 1);
+}
+
+/**
+ * Collision-free local project key `local:<nodeId>:<sha256_16(canonicalRootPath)>` (RFC-008 §4.1).
+ */
+export function localProjectKey(nodeId: string, canonicalRootPath: string): string {
+    const safeNode = nodeId.trim().replace(/[\s:\u0000-\u001f\u007f-\u009f]+/gu, "_").slice(0, 128) || "local";
+    const normalizedRoot = canonicalizeProjectRoot(canonicalRootPath);
+    return `local:${safeNode}:${sha256Hex16(normalizedRoot)}`;
+}
+
+/**
+ * Derives a coding Agent's canonical `projectKey`, display `projectName`, and `projectRoot`.
+ */
+export function deriveProjectIdentity(options: {
+    nodeId: string;
+    canonicalRootPath: string;
+    repository?: string;
+    projectName?: string;
+}): ProjectIdentity {
+    const normalizedRoot = canonicalizeProjectRoot(options.canonicalRootPath);
+    const normalizedRepo = options.repository ? normalizeRemoteUrl(options.repository.trim()) : undefined;
+    const projectKey = normalizedRepo
+        ? `repo:${normalizedRepo}`
+        : localProjectKey(options.nodeId, normalizedRoot);
+    const fallbackName = basename(normalizedRoot) || normalizedRoot;
+    const rawName = (options.projectName ?? fallbackName).replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim();
+    const projectName = (rawName || fallbackName).slice(0, 1_024);
+    return {
+        projectKey,
+        projectName,
+        projectRoot: normalizedRoot,
+        ...(normalizedRepo ? { repository: normalizedRepo } : {}),
+    };
 }

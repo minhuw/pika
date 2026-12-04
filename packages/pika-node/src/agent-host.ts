@@ -40,9 +40,14 @@ import {
 	type ExtensionUIContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { resolveRuntimeManifest } from "@pika/agent-modules/manifest";
+import { resolveConversationManifest, resolveRuntimeManifest } from "@pika/agent-modules/manifest";
 import {
+	getCouncilHostStop,
+	getHerderHostStop,
+	getHostConfig,
 	getOrCreateSessionModesRegistry,
+	getSubagentsHostStop,
+	readActiveDescendants,
 	readSessionModes,
 	setBrowserHumanLeaseSlot,
 	setDesktopHumanLeaseSlot,
@@ -50,20 +55,26 @@ import {
 	setHostConfig,
 	setRelayIpcBridge,
 	setStructuredUiBridge,
+	subscribeActiveDescendants,
 	type RuntimeHostConfig,
 	type SessionModesRegistry,
 } from "@pika/agent-modules/runtime-registry";
 import {
+	DEFAULT_CONVERSATION_TOOLS,
 	LIMITS,
 	type AgentCommand,
 	type AgentContextUsage,
 	type AgentEventPayload,
+	type AgentKind,
 	type AgentSlashCommand,
+	type AgentStopTaskResult,
 	type AgentUIResponse,
+	type ConversationTools,
 	type DiffReviewPayload,
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
 	type PendingAgentUIRequest,
+	type StopTaskTarget,
 } from "@pika/protocol/protocol";
 
 export const IDLE_HIBERNATE_MS = 15 * 60_000;
@@ -86,6 +97,8 @@ export interface WorkerInitMessage {
 	cwd: string;
 	agentDir: string;
 	sessionDir: string;
+	sessionKind?: AgentKind;
+	conversationTools?: ConversationTools;
 	sessionFile?: string;
 	name?: string;
 	provider?: string;
@@ -104,6 +117,8 @@ export interface WorkerInitMessage {
 export type ParentToWorkerMessage =
 	| WorkerInitMessage
 	| { type: "command"; reqId: string; command: AgentCommand }
+	| { type: "conversation.update_tools"; reqId: string; conversationTools: ConversationTools }
+	| { type: "stop_task"; reqId: string; target: StopTaskTarget }
 	| { type: "ui_response"; requestId: string; response: AgentUIResponse }
 	| { type: "fff.reply"; callId: string; ok: boolean; value?: unknown; error?: string }
 	| { type: "relay.frame"; handleId: string; frame: Record<string, unknown> }
@@ -112,7 +127,7 @@ export type ParentToWorkerMessage =
 	| { type: "lease.browser"; sessionId: string; lease: unknown }
 	| { type: "lease.desktop"; lease: unknown }
 	| { type: "stats.query"; reqId: string }
-	| { type: "hibernate" }
+	| { type: "hibernate"; reqId?: string; force?: boolean }
 	| { type: "shutdown" };
 
 export type WorkerToParentMessage =
@@ -127,6 +142,7 @@ export type WorkerToParentMessage =
 			contextUsage?: AgentContextUsage | null;
 			sessionModes?: string[];
 			availableCommands?: AgentSlashCommand[];
+			activeDescendants?: number;
 			tools: string[];
 			chdirDisabled: boolean;
 	  }
@@ -144,8 +160,19 @@ export type WorkerToParentMessage =
 			contextUsage?: AgentContextUsage | null;
 			sessionModes?: string[];
 			availableCommands?: AgentSlashCommand[];
+			activeDescendants?: number;
 	  }
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
+	| {
+			type: "conversation.update_tools_reply";
+			reqId: string;
+			ok: boolean;
+			needsRecycle?: boolean;
+			tools?: string[];
+			code?: string;
+			message?: string;
+	  }
+	| { type: "stop_task_reply"; reqId: string; ok: boolean; result?: AgentStopTaskResult; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
 	| { type: "relay.connect"; handleId: string; hello: Record<string, unknown> }
@@ -161,8 +188,10 @@ export type WorkerToParentMessage =
 			coalescedWsFrames: number;
 			activeOneShotProcesses: number;
 			activeServiceProcesses: number;
+			activeDescendants?: number;
 	  }
-	| { type: "hibernating" };
+	| { type: "hibernating" }
+	| { type: "hibernate_declined"; reqId?: string; activeDescendants: number; reason: string };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Delta-only 33 ms coalescer (RFC-004 §3.2.3)
@@ -393,6 +422,20 @@ export function resolveEnabledOptionalModules(
 	return enabled;
 }
 
+function resolveModulesRootDir(): string {
+	try {
+		const req = createRequire(import.meta.url);
+		const candidate = dirname(req.resolve("@pika/agent-modules/manifest"));
+		if (existsSync(resolve(candidate, "pika", "index.ts"))) {
+			return candidate;
+		}
+	} catch {
+		// Fall back to relative monorepo / packaged sibling layout.
+	}
+	const here = dirname(fileURLToPath(import.meta.url));
+	return resolve(here, "..", "..", "agent-modules");
+}
+
 /** Resolves the `packages/agent-modules/` root directory and module paths with `./pika/index.ts` strictly last. */
 export function resolveAgentModulePaths(enabledOptional: readonly string[] = []): {
 	modulesDir: string;
@@ -400,20 +443,7 @@ export function resolveAgentModulePaths(enabledOptional: readonly string[] = [])
 	skillPaths: string[];
 	promptPaths: string[];
 } {
-	let modulesDir: string | undefined;
-	try {
-		const req = createRequire(import.meta.url);
-		const candidate = dirname(req.resolve("@pika/agent-modules/manifest"));
-		if (existsSync(resolve(candidate, "pika", "index.ts"))) {
-			modulesDir = candidate;
-		}
-	} catch {
-		// Fall back to relative monorepo / packaged sibling layout.
-	}
-	if (!modulesDir) {
-		const here = dirname(fileURLToPath(import.meta.url));
-		modulesDir = resolve(here, "..", "..", "agent-modules");
-	}
+	const modulesDir = resolveModulesRootDir();
 	const resolved = resolveRuntimeManifest(enabledOptional);
 	const extensionPaths = resolved.runtimeModules.map((rel) => resolve(modulesDir, rel));
 	const last = extensionPaths.at(-1);
@@ -423,6 +453,220 @@ export function resolveAgentModulePaths(enabledOptional: readonly string[] = [])
 	const skillPaths = resolved.skills.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
 	const promptPaths = resolved.prompts.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
 	return { modulesDir, extensionPaths, skillPaths, promptPaths };
+}
+
+/** Pi built-in coding tools excluded from Conversation sessions (RFC-008 §4.4). */
+export const CONVERSATION_EXCLUDED_BUILTIN_TOOLS = [
+	"bash",
+	"read",
+	"write",
+	"edit",
+	"grep",
+	"find",
+	"ls",
+	"powershell",
+] as const;
+
+export const MAGPIE_WEB_SEARCH_PREFIX = "mcp__magpie_web_search__";
+export const MAGPIE_WEB_SEARCH_TOOLS = new Set<string>([
+	"mcp__magpie_web_search__web_search",
+	"mcp__magpie_web_search__web_fetch",
+]);
+
+const CONVERSATION_EXCLUDED_BUILTIN_SET = new Set<string>(CONVERSATION_EXCLUDED_BUILTIN_TOOLS);
+const MCP_RESOURCE_TOOL_NAMES = new Set<string>([
+	"list_mcp_resources",
+	"list_mcp_resource_templates",
+	"read_mcp_resource",
+]);
+
+/** Normalizes a partial `ConversationTools` object against `DEFAULT_CONVERSATION_TOOLS`. */
+export function normalizeConversationTools(raw?: Partial<ConversationTools>): ConversationTools {
+	return {
+		browser: typeof raw?.browser === "boolean" ? raw.browser : DEFAULT_CONVERSATION_TOOLS.browser,
+		mcp: typeof raw?.mcp === "boolean" ? raw.mcp : DEFAULT_CONVERSATION_TOOLS.mcp,
+		memory: typeof raw?.memory === "boolean" ? raw.memory : DEFAULT_CONVERSATION_TOOLS.memory,
+		web: typeof raw?.web === "boolean" ? raw.web : DEFAULT_CONVERSATION_TOOLS.web,
+	};
+}
+
+/** Whether toggling Conversation tools changes loaded extension / MCP server membership and requires an idle recycle. */
+export function conversationToolsRequireRecycle(prev: ConversationTools, next: ConversationTools): boolean {
+	return prev.browser !== next.browser || prev.web !== next.web || prev.mcp !== next.mcp;
+}
+
+/**
+ * Resolves the `packages/agent-modules/` paths for a Conversation session (`kind: "conversation"`),
+ * enforcing `./pika/index.ts` strictly last and `./agent-browser/index.ts` iff `tools.browser === true`.
+ */
+export function resolveConversationModulePaths(tools?: Partial<ConversationTools>): {
+	modulesDir: string;
+	extensionPaths: string[];
+	skillPaths: string[];
+	promptPaths: string[];
+} {
+	const modulesDir = resolveModulesRootDir();
+	const normalized = normalizeConversationTools(tools);
+	const resolved = resolveConversationManifest(normalized);
+	const extensionPaths = resolved.runtimeModules.map((rel) => resolve(modulesDir, rel));
+	const last = extensionPaths.at(-1);
+	if (!last || !last.endsWith(join("pika", "index.ts"))) {
+		throw new Error("AGENT_CONVERSATION_MODULES invariant violated: ./pika/index.ts must be strictly last");
+	}
+	const skillPaths = resolved.skills.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
+	const promptPaths = resolved.prompts.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
+	return { modulesDir, extensionPaths, skillPaths, promptPaths };
+}
+
+/** Whether `toolName` is permitted for a Conversation under `tools` (RFC-008 §4.4). */
+export function isConversationToolAllowed(toolName: string, tools: ConversationTools): boolean {
+	if (CONVERSATION_EXCLUDED_BUILTIN_SET.has(toolName)) return false;
+	if (toolName === "codemode") return false;
+	if (toolName.startsWith("memory_") || toolName.startsWith("recall_")) {
+		return tools.memory === true;
+	}
+	if (toolName === "agent_browser") {
+		return tools.browser === true;
+	}
+	if (toolName === "tool_search") {
+		return tools.mcp === true;
+	}
+	if (toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) {
+		return tools.web === true && MAGPIE_WEB_SEARCH_TOOLS.has(toolName);
+	}
+	if (toolName.startsWith("mcp__") || MCP_RESOURCE_TOOL_NAMES.has(toolName)) {
+		return tools.mcp === true;
+	}
+	return false;
+}
+
+/**
+ * Computes the exact active tool allowlist for `session.setActiveToolsByName(allowed)` in a Conversation session,
+ * preserving deferred MCP tools loaded via `tool_search` when `tools.mcp === true`.
+ */
+export function computeConversationAllowedTools(
+	allTools: readonly { name: string; exposure?: string }[],
+	tools: ConversationTools,
+	currentActive: readonly string[] = [],
+): string[] {
+	const activeSet = new Set(currentActive);
+	const allowed: string[] = [];
+	const seen = new Set<string>();
+	let hasIndirectUserMcp = false;
+
+	for (const tool of allTools) {
+		if (!isConversationToolAllowed(tool.name, tools)) continue;
+		if (tool.exposure === "hidden") continue;
+		const isUserMcp =
+			(tool.name.startsWith("mcp__") && !tool.name.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) ||
+			MCP_RESOURCE_TOOL_NAMES.has(tool.name);
+		if (isUserMcp && (tool.exposure === "deferred" || tool.exposure === "codemode")) {
+			hasIndirectUserMcp = true;
+		}
+	}
+
+	for (const tool of allTools) {
+		const { name, exposure } = tool;
+		if (seen.has(name) || !isConversationToolAllowed(name, tools) || exposure === "hidden") continue;
+		if (name.startsWith("memory_") || name.startsWith("recall_") || name === "agent_browser") {
+			seen.add(name);
+			allowed.push(name);
+			continue;
+		}
+		if (MAGPIE_WEB_SEARCH_TOOLS.has(name)) {
+			seen.add(name);
+			allowed.push(name);
+			continue;
+		}
+		if (name === "tool_search") {
+			if (activeSet.has("tool_search") || hasIndirectUserMcp) {
+				seen.add(name);
+				allowed.push(name);
+			}
+			continue;
+		}
+		// User MCP tools & MCP resource tools (only reachable here when tools.mcp === true)
+		if (exposure === undefined || exposure === "direct" || exposure === "model-only" || activeSet.has(name)) {
+			seen.add(name);
+			allowed.push(name);
+		}
+	}
+	return allowed;
+}
+
+/**
+ * Extension factory installed strictly after `createMcpExtension()` in Conversation sessions so the exact
+ * active-tool allowlist is re-applied after async MCP discovery (`before_agent_start`, `turn_start`,
+ * `mcp_servers_change`) and enforced as a defense-in-depth `tool_call` barrier.
+ */
+export function createConversationToolGuardExtension(getTools: () => ConversationTools): ExtensionFactory {
+	return (pi) => {
+		const syncAllowlist = () => {
+			const tools = getTools();
+			const allowed = computeConversationAllowedTools(pi.getAllTools(), tools, pi.getActiveTools());
+			pi.setActiveTools(allowed);
+		};
+		pi.on("before_agent_start", (event) => {
+			syncAllowlist();
+			if (!getTools().mcp && event.systemPromptOptions?.sections) {
+				delete event.systemPromptOptions.sections.mcp_servers;
+			}
+		});
+		pi.on("turn_start", () => {
+			syncAllowlist();
+		});
+		pi.on("mcp_servers_change", () => {
+			syncAllowlist();
+		});
+		pi.on("tool_call", (event) => {
+			if (!isConversationToolAllowed(event.toolName, getTools())) {
+				return {
+					block: true,
+					reason: `Tool "${event.toolName}" is disabled in this Conversation.`,
+				};
+			}
+			return undefined;
+		});
+	};
+}
+
+/**
+ * Computes total live active descendants for an `agent-host` worker:
+ * `readActiveDescendants()` (subagents all depths + herder launches + council runs) +
+ * `activeOneShotProcesses` + active autonomous modes (`selfdrive` / `goal`).
+ */
+export function computeTotalActiveDescendants(sessionId: string | undefined, activeOneShotProcesses: number): number {
+	const registryCount = readActiveDescendants();
+	const blockingModes = readSessionModes(sessionId).filter((m) => m === "selfdrive" || m === "goal").length;
+	return registryCount + Math.max(0, Math.floor(activeOneShotProcesses)) + blockingModes;
+}
+
+/**
+ * Routes typed `agent.stopTask` targets to the trusted host stop hooks in `@pika/agent-modules/runtime-registry`.
+ */
+export async function dispatchHostStopTask(target: StopTaskTarget): Promise<AgentStopTaskResult> {
+	switch (target.kind) {
+		case "subagent": {
+			const stopFn = getSubagentsHostStop();
+			if (!stopFn) return { stopped: false, scope: "subagent" };
+			const rawIds = stopFn(target.subagentId);
+			const abortedIds = Array.isArray(rawIds) ? rawIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+			return abortedIds.length > 0
+				? { stopped: true, scope: "subagent", abortedIds }
+				: { stopped: false, scope: "subagent" };
+		}
+		case "herder_launch":
+		case "herder_run": {
+			const stopFn = getHerderHostStop();
+			const stopped = stopFn ? Boolean(await stopFn({ kind: target.kind, runId: target.runId })) : false;
+			return { stopped, scope: target.kind };
+		}
+		case "council": {
+			const stopFn = getCouncilHostStop();
+			const stopped = stopFn ? Boolean(await stopFn(target.councilId)) : false;
+			return { stopped, scope: "council" };
+		}
+	}
 }
 
 /** Projects a raw pi-coding-agent `AgentSessionEvent` to an RFC-004 wire `AgentEventPayload` (delta-only). */
@@ -635,6 +879,9 @@ async function runWorkerMain(): Promise<void> {
 	let runtime: AgentSessionRuntime | undefined;
 	let coalescer: DeltaCoalescer | undefined;
 	let agentId = "";
+	let sessionKind: AgentKind = "agent";
+	let currentConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
+	let loadedConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 	let idleHibernateMs = IDLE_HIBERNATE_MS;
 	let idleTimer: NodeJS.Timeout | undefined;
 	let activeOneShotProcesses = 0;
@@ -643,10 +890,24 @@ async function runWorkerMain(): Promise<void> {
 	let isReady = false;
 	let hibernating = false;
 	let lastRunState = "idle";
+	let unsubActiveDescendants: (() => void) | undefined;
 
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
 	const modesRegistry = getOrCreateSessionModesRegistry();
+
+	const computeActiveDescendants = (): number =>
+		computeTotalActiveDescendants(runtime?.session.sessionId, activeOneShotProcesses);
+
+	const applyConversationToolAllowlist = (session: AgentSession): void => {
+		if (sessionKind !== "conversation") return;
+		const allowed = computeConversationAllowedTools(
+			session.getAllTools(),
+			currentConversationTools,
+			session.getActiveToolNames(),
+		);
+		session.setActiveToolsByName(allowed);
+	};
 
 	const emitEvent = (event: AgentEventPayload, leafId?: string | null) => {
 		sendToParent({
@@ -661,6 +922,7 @@ async function runWorkerMain(): Promise<void> {
 		lastRunState = runState;
 		const contextUsage = extractContextUsage(session);
 		const sessionModes = readSessionModes(session?.sessionId);
+		const activeDescendants = computeTotalActiveDescendants(session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses);
 		sendToParent({
 			type: "status",
 			runState,
@@ -672,13 +934,9 @@ async function runWorkerMain(): Promise<void> {
 			...(session?.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
 			contextUsage: contextUsage ?? null,
 			sessionModes,
+			activeDescendants,
 			...(extra?.availableCommands ? { availableCommands: extra.availableCommands } : {}),
 		});
-	};
-
-	const hasBlockingSessionMode = (): boolean => {
-		const modes = readSessionModes(runtime?.session.sessionId);
-		return modes.some((m) => m === "selfdrive" || m === "goal");
 	};
 
 	const onSessionModesChanged = (changedSessionId: string) => {
@@ -688,12 +946,18 @@ async function runWorkerMain(): Promise<void> {
 		resetIdleTimer();
 	};
 
+	const onActiveDescendantsChanged = () => {
+		if (!isReady || !runtime) return;
+		const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
+		emitStatus(effectiveState, runtime.session);
+		resetIdleTimer();
+	};
+
 	const canHibernateNow = (): boolean => {
 		if (hibernating || !runtime) return false;
 		if (isBusy || runtime.session.isStreaming) return false;
 		if (pendingUi.size > 0) return false;
-		if (activeOneShotProcesses > 0) return false;
-		if (hasBlockingSessionMode()) return false;
+		if (computeActiveDescendants() > 0) return false;
 		return true;
 	};
 
@@ -701,6 +965,8 @@ async function runWorkerMain(): Promise<void> {
 		if (hibernating) return;
 		hibernating = true;
 		modesRegistry.listeners.delete(onSessionModesChanged);
+		unsubActiveDescendants?.();
+		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
 		coalescer?.flush();
 		sendToParent({ type: "hibernating" });
@@ -853,6 +1119,9 @@ async function runWorkerMain(): Promise<void> {
 
 	const initWorker = async (init: WorkerInitMessage): Promise<void> => {
 		agentId = init.agentId;
+		sessionKind = init.sessionKind ?? init.hostConfig.sessionKind ?? "agent";
+		currentConversationTools = normalizeConversationTools(init.conversationTools ?? init.hostConfig.conversationTools);
+		loadedConversationTools = { ...currentConversationTools };
 		idleHibernateMs = init.idleHibernateMs ?? IDLE_HIBERNATE_MS;
 		coalescer = new DeltaCoalescer(
 			(ev) => emitEvent(ev, runtime?.session.sessionManager.getLeafId()),
@@ -863,6 +1132,10 @@ async function runWorkerMain(): Promise<void> {
 		setHostConfig({
 			...init.hostConfig,
 			agentDir: init.hostConfig.agentDir ?? init.agentDir,
+			sessionKind,
+			...(sessionKind === "conversation"
+				? { conversationTools: { ...currentConversationTools }, optionalModules: undefined }
+				: {}),
 		});
 
 		// 2. Live human leases
@@ -987,15 +1260,20 @@ async function runWorkerMain(): Promise<void> {
 							Boolean(item && typeof item === "object"),
 						)
 					: [];
+			const prevOneShot = activeOneShotProcesses;
 			activeOneShotProcesses = list.filter((p) => p.kind !== "service" && p.running !== false && p.status !== "exited").length;
 			activeServiceProcesses = list.filter((p) => p.kind === "service" && p.running !== false && p.status !== "exited").length;
 			coalescer?.push({ type: "processes_state", agentId, processes: list });
+			if (isReady && runtime && prevOneShot !== activeOneShotProcesses) {
+				const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
+				emitStatus(effectiveState, runtime.session);
+			}
 			resetIdleTimer();
 		};
 		eventBus.on("processes", onProcessesUpdate);
 		eventBus.on("processes:state", onProcessesUpdate);
 
-		// 7. SDK ModelRuntime, ProjectTrustStore, DefaultResourceLoader (explicit built-ins + AGENT_RUNTIME_MODULES)
+		// 7. SDK ModelRuntime, ProjectTrustStore, DefaultResourceLoader (explicit built-ins + manifest modules)
 		const authPath = join(init.agentDir, "auth.json");
 		const modelRuntime = await ModelRuntime.create({
 			authPath,
@@ -1005,13 +1283,16 @@ async function runWorkerMain(): Promise<void> {
 		const trustStore = new ProjectTrustStore(init.agentDir);
 		const settingsManager = SettingsManager.create(init.cwd, init.agentDir);
 
+		const isConversation = sessionKind === "conversation";
 		const modulePaths = init.skipAgentModules
 			? { extensionPaths: [] as string[], skillPaths: [] as string[], promptPaths: [] as string[] }
-			: resolveAgentModulePaths(resolveEnabledOptionalModules(init.hostConfig.optionalModules));
+			: isConversation
+				? resolveConversationModulePaths(currentConversationTools)
+				: resolveAgentModulePaths(resolveEnabledOptionalModules(init.hostConfig.optionalModules));
 
 		const extraFactories: ExtensionFactory[] = [];
 		if (init.injectFauxProvider) {
-			const { fauxAssistantMessage, fauxProvider } = await import("@earendil-works/pi-ai/providers/faux");
+			const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai/providers/faux");
 			const faux = fauxProvider({
 				api: "pika-host-faux-api",
 				provider: "pika-host-faux",
@@ -1020,11 +1301,95 @@ async function runWorkerMain(): Promise<void> {
 					{ id: "test-small", name: "Faux Small", reasoning: false, contextWindow: 32_000 },
 				],
 			});
-			const respond = () => {
+			const declaredToolNames = (messages: readonly unknown[]): string[] => {
+				const names = new Set<string>();
+				for (const raw of messages) {
+					const m = raw as { role?: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] };
+					if (m?.role !== "system") continue;
+					for (const t of m.toolsAdded ?? []) names.add(t.name);
+					for (const t of m.toolsRemoved ?? []) names.delete(t.name);
+				}
+				return [...names].sort();
+			};
+			const extractText = (content: unknown): string => {
+				if (typeof content === "string") return content;
+				if (!Array.isArray(content)) return "";
+				return content
+					.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : ""))
+					.join("\n");
+			};
+			const sleepAbortable = (ms: number, signal?: AbortSignal): Promise<boolean> =>
+				new Promise((resolvePromise) => {
+					if (signal?.aborted) {
+						resolvePromise(true);
+						return;
+					}
+					const timer = setTimeout(() => {
+						signal?.removeEventListener("abort", onAbort);
+						resolvePromise(false);
+					}, ms);
+					const onAbort = () => {
+						clearTimeout(timer);
+						resolvePromise(true);
+					};
+					signal?.addEventListener("abort", onAbort, { once: true });
+				});
+			const respond = async (
+				context: { messages: readonly unknown[] },
+				streamOptions?: { signal?: AbortSignal },
+			) => {
 				faux.appendResponses([respond]);
+				const messages = context?.messages ?? [];
+				const tools = declaredToolNames(messages);
+				const last = messages.at(-1) as { role?: string; content?: unknown; toolName?: string; isError?: boolean } | undefined;
+				if (last?.role === "toolResult") {
+					const text = extractText(last.content);
+					const lastUser = [...messages]
+						.reverse()
+						.find((m) => (m as { role?: string })?.role === "user") as { content?: unknown } | undefined;
+					const userText = extractText(lastUser?.content).trim();
+					const tailSleep = /\s+__FAUX_THEN_SLEEP__\s+(\d+)\s*$/.exec(userText);
+					if (tailSleep) {
+						const ms = Math.min(60_000, Math.max(10, Number(tailSleep[1] ?? 10_000)));
+						const aborted = await sleepAbortable(ms, streamOptions?.signal);
+						if (aborted) return fauxAssistantMessage("aborted", { stopReason: "aborted" });
+					}
+					return fauxAssistantMessage(
+						JSON.stringify({
+							toolName: last.toolName ?? "",
+							isError: Boolean(last.isError),
+							text,
+							tools,
+						}),
+					);
+				}
+				const text = last?.role === "user" ? extractText(last.content).trim() : "";
+				if (text.startsWith("__FAUX_LIST_TOOLS__")) {
+					return fauxAssistantMessage(JSON.stringify({ tools }));
+				}
+				if (text.startsWith("__FAUX_CALL_TOOL__ ")) {
+					const rest = text.slice("__FAUX_CALL_TOOL__ ".length).replace(/\s+__FAUX_THEN_SLEEP__\s+\d+\s*$/, "").trim();
+					const sp = rest.indexOf(" ");
+					const toolName = (sp === -1 ? rest : rest.slice(0, sp)).trim();
+					const argText = sp === -1 ? "{}" : rest.slice(sp + 1).trim();
+					let args: Record<string, unknown> = {};
+					try {
+						args = JSON.parse(argText) as Record<string, unknown>;
+					} catch {
+						args = {};
+					}
+					return fauxAssistantMessage([fauxToolCall(toolName, args as never)], { stopReason: "toolUse" });
+				}
+				if (text.startsWith("__FAUX_SLEEP__")) {
+					const m = /__FAUX_SLEEP__\s+(\d+)/.exec(text);
+					const ms = Math.min(60_000, Math.max(10, Number(m?.[1] ?? 10_000)));
+					const aborted = await sleepAbortable(ms, streamOptions?.signal);
+					if (aborted) return fauxAssistantMessage("aborted", { stopReason: "aborted" });
+					return fauxAssistantMessage("slept");
+				}
 				return fauxAssistantMessage("faux reply");
 			};
-			faux.setResponses([respond]);
+			faux.setResponses(Array.from({ length: 16 }, () => respond));
 			modelRuntime.registerNativeProvider(faux.provider);
 			extraFactories.push((pi) => {
 				pi.registerProvider(faux.provider);
@@ -1037,12 +1402,37 @@ async function runWorkerMain(): Promise<void> {
 			sessionManager,
 			sessionStartEvent,
 		}) => {
-			const builtinFactories: ExtensionFactory[] = [
-				createMcpExtension(),
-				createCodemodeExtension(),
-				createToolSearchExtension(),
-				...extraFactories,
-			];
+			let builtinFactories: ExtensionFactory[];
+			if (isConversation) {
+				builtinFactories = [];
+				if (currentConversationTools.web || currentConversationTools.mcp) {
+					builtinFactories.push(
+						createMcpExtension(
+							currentConversationTools.mcp
+								? {}
+								: {
+										loadConfig: () => ({
+											servers: [],
+											errors: [],
+											autoEnableCodemode: false,
+										}),
+									},
+						),
+					);
+				}
+				if (currentConversationTools.mcp) {
+					builtinFactories.push(createToolSearchExtension());
+				}
+				builtinFactories.push(...extraFactories);
+				builtinFactories.push(createConversationToolGuardExtension(() => currentConversationTools));
+			} else {
+				builtinFactories = [
+					createMcpExtension(),
+					createCodemodeExtension(),
+					createToolSearchExtension(),
+					...extraFactories,
+				];
+			}
 			const services = await createAgentSessionServices({
 				cwd: runtimeCwd,
 				agentDir: runtimeAgentDir,
@@ -1052,6 +1442,7 @@ async function runWorkerMain(): Promise<void> {
 					eventBus,
 					noExtensions: true,
 					noThemes: true,
+					...(isConversation ? { noSkills: true, noPromptTemplates: true, noContextFiles: true } : {}),
 					additionalExtensionPaths: modulePaths.extensionPaths,
 					additionalSkillPaths: modulePaths.skillPaths,
 					additionalPromptTemplatePaths: modulePaths.promptPaths,
@@ -1059,8 +1450,8 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 
-			// Resolve ProjectTrustStore decision via confirm card if project has trust-requiring resources
-			if (hasTrustRequiringProjectResources(runtimeCwd)) {
+			// Resolve ProjectTrustStore decision via confirm card if project has trust-requiring resources (coding Agents only)
+			if (!isConversation && hasTrustRequiringProjectResources(runtimeCwd)) {
 				const existingTrust = trustStore.get(runtimeCwd);
 				if (existingTrust === null) {
 					const ans = await requestUi({
@@ -1082,6 +1473,14 @@ async function runWorkerMain(): Promise<void> {
 						? modelRuntime.getModel("pika-host-faux", "test")
 						: undefined;
 
+			// NEVER pass `tools: []` in Conversations (which strips extension tools!).
+			// Instead explicitly exclude Pi's built-in coding tools (and magpie-web-search when web === false).
+			const conversationExcludedTools = isConversation
+				? currentConversationTools.web
+					? [...CONVERSATION_EXCLUDED_BUILTIN_TOOLS]
+					: [...CONVERSATION_EXCLUDED_BUILTIN_TOOLS, `${MAGPIE_WEB_SEARCH_PREFIX}*`]
+				: undefined;
+
 			const created = await createAgentSessionFromServices({
 				services,
 				sessionManager,
@@ -1089,6 +1488,7 @@ async function runWorkerMain(): Promise<void> {
 				...(selectedModel ? { model: selectedModel } : {}),
 				...(init.thinking ? { thinkingLevel: init.thinking as never } : {}),
 				...(init.readOnlyDream ? { tools: ["read", "grep", "find", "ls"] } : {}),
+				...(conversationExcludedTools ? { excludeTools: conversationExcludedTools } : {}),
 			});
 			return { ...created, services, diagnostics: services.diagnostics };
 		};
@@ -1128,6 +1528,7 @@ async function runWorkerMain(): Promise<void> {
 					reload: () => session.reload(),
 				},
 			});
+			applyConversationToolAllowlist(session);
 			unsubSession = session.subscribe((event) => {
 				if (event.type === "agent_start") {
 					isBusy = true;
@@ -1154,9 +1555,16 @@ async function runWorkerMain(): Promise<void> {
 					coalescer?.push(projected);
 				}
 			});
+			// If this bind happened after initial startup (e.g., /molt, /new, /fork, switchSession), emit updated status immediately.
+			if (isReady) {
+				emitStatus(pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle", session, {
+					availableCommands: collectAvailableCommands(session),
+				});
+			}
 		};
 
 		modesRegistry.listeners.add(onSessionModesChanged);
+		unsubActiveDescendants = subscribeActiveDescendants(onActiveDescendantsChanged);
 		runtime.setRebindSession(bindSession);
 		await bindSession(runtime.session);
 
@@ -1164,10 +1572,13 @@ async function runWorkerMain(): Promise<void> {
 			runtime.session.sessionManager.appendSessionInfo(init.name);
 		}
 
-		const activeTools = runtime.session.getAllTools().map((t) => t.name);
+		const activeTools = isConversation
+			? runtime.session.getActiveToolNames()
+			: runtime.session.getAllTools().map((t) => t.name);
 		const availableCommands = collectAvailableCommands(runtime.session);
 		const contextUsage = extractContextUsage(runtime.session);
 		const sessionModes = readSessionModes(runtime.session.sessionId);
+		const activeDescendants = computeActiveDescendants();
 		isReady = true;
 		sendToParent({
 			type: "ready",
@@ -1180,6 +1591,7 @@ async function runWorkerMain(): Promise<void> {
 			contextUsage: contextUsage ?? null,
 			sessionModes,
 			availableCommands,
+			activeDescendants,
 			tools: activeTools,
 			chdirDisabled: Boolean((process.chdir as unknown as { disabled?: boolean }).disabled),
 		});
@@ -1463,6 +1875,56 @@ async function runWorkerMain(): Promise<void> {
 			case "command":
 				void executeCommand(msg.reqId, msg.command);
 				return;
+			case "conversation.update_tools": {
+				if (sessionKind !== "conversation" || !runtime) {
+					sendToParent({
+						type: "conversation.update_tools_reply",
+						reqId: msg.reqId,
+						ok: false,
+						code: "invalid",
+						message: "worker is not a live conversation session",
+					});
+					return;
+				}
+				currentConversationTools = normalizeConversationTools(msg.conversationTools);
+				setHostConfig({
+					...(getHostConfig() ?? {}),
+					sessionKind: "conversation",
+					conversationTools: { ...currentConversationTools },
+				});
+				applyConversationToolAllowlist(runtime.session);
+				const needsRecycle = conversationToolsRequireRecycle(loadedConversationTools, currentConversationTools);
+				sendToParent({
+					type: "conversation.update_tools_reply",
+					reqId: msg.reqId,
+					ok: true,
+					needsRecycle,
+					tools: runtime.session.getActiveToolNames(),
+				});
+				return;
+			}
+			case "stop_task": {
+				void dispatchHostStopTask(msg.target).then(
+					(result) => {
+						if (runtime) {
+							const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
+							emitStatus(effectiveState, runtime.session);
+							resetIdleTimer();
+						}
+						sendToParent({ type: "stop_task_reply", reqId: msg.reqId, ok: true, result });
+					},
+					(error) => {
+						sendToParent({
+							type: "stop_task_reply",
+							reqId: msg.reqId,
+							ok: false,
+							code: "io",
+							message: error instanceof Error ? error.message : String(error),
+						});
+					},
+				);
+				return;
+			}
 			case "ui_response": {
 				const pending = pendingUi.get(msg.requestId);
 				if (pending) pending.resolve(msg.response);
@@ -1515,10 +1977,24 @@ async function runWorkerMain(): Promise<void> {
 					coalescedWsFrames: coalescer?.coalescedWsFrames ?? 0,
 					activeOneShotProcesses,
 					activeServiceProcesses,
+					activeDescendants: computeActiveDescendants(),
 				});
 				return;
 			}
-			case "hibernate":
+			case "hibernate": {
+				if (msg.force !== true && !canHibernateNow()) {
+					const activeDescendants = computeActiveDescendants();
+					sendToParent({
+						type: "hibernate_declined",
+						...(msg.reqId ? { reqId: msg.reqId } : {}),
+						activeDescendants,
+						reason: activeDescendants > 0 ? "active_descendants" : "busy",
+					});
+					return;
+				}
+				void performHibernate();
+				return;
+			}
 			case "shutdown":
 				void performHibernate();
 				return;

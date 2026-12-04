@@ -11,7 +11,15 @@ import { access, lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import { NodeError } from "./errors.ts";
 import { isCloneUrl, LIMITS, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "@pika/protocol/protocol";
-import { decideRepository, listRemotes, parseProjectConfig, PROJECT_CONFIG, projectFromCommonDir } from "./repository.ts";
+import {
+    decideRepository,
+    deriveProjectIdentity,
+    listRemotes,
+    parseProjectConfig,
+    PROJECT_CONFIG,
+    projectFromCommonDir,
+    type ProjectIdentity,
+} from "./repository.ts";
 import { assertAllowedNodePath, resolveRealPathForPolicy, roots, type Config, type PathPolicyOptions } from "./store.ts";
 
 export interface CheckoutList { checkouts: Checkout[]; truncated: boolean }
@@ -293,6 +301,49 @@ function folderCheckout(path: string, source: Checkout["source"], config: Config
         checkout: { id, kind: "folder", path, project, name: name ?? project, ...(name ? { named: true as const } : {}), source, settings: {}, worktrees: [] },
         watch: new Map(),
     };
+}
+
+/**
+ * Resolves a coding Agent directory's canonical `ProjectIdentity` (`projectKey`, `projectName`, `projectRoot`)
+ * per RFC-008 §4.1:
+ * - Git repository with remote -> `repo:<normalized-url>` with `projectRoot` = main checkout realpath.
+ * - Git repository without remote -> `local:<nodeId>:<sha256_16(mainCheckoutRealpath)>`.
+ * - Non-git / empty directory -> `local:<nodeId>:<sha256_16(canonicalCwd)>`.
+ */
+export async function resolveDirectoryProjectIdentity(cwd: string, nodeId: string): Promise<ProjectIdentity> {
+    let realCwd = cwd;
+    try {
+        realCwd = await realpath(cwd);
+    } catch {
+        /* keep given path if realpath fails */
+    }
+    const located = await locate(realCwd);
+    if (!located || located.kind === "folder") {
+        const root = located?.path ?? realCwd;
+        return deriveProjectIdentity({
+            nodeId,
+            canonicalRootPath: root,
+            projectName: basename(root) || root,
+        });
+    }
+    const { commonDir, at } = located;
+    const checkoutDir = win32.basename(commonDir) === ".git" ? dirname(commonDir) : undefined;
+    const [remotes, projectConfig] = await Promise.all([
+        git(at, ["config", "-z", "--get-regexp", "^(remote\\..*\\.url|url\\..*\\.insteadof)$"], 5_000),
+        checkoutDir ? readProjectJson(checkoutDir) : Promise.resolve(undefined),
+    ]);
+    const { info } = decideRepository({
+        folder: projectFromCommonDir(commonDir),
+        ...(checkoutDir ? { checkout: checkoutDir } : {}),
+        remotes: remotes.code === 0 ? listRemotes(remotes.stdout) : [],
+    }, projectConfig);
+    const canonicalRootPath = checkoutDir ?? commonDir;
+    return deriveProjectIdentity({
+        nodeId,
+        canonicalRootPath,
+        ...(info.repository ? { repository: info.repository } : {}),
+        projectName: info.project ?? rawName(commonDir),
+    });
 }
 
 export interface CheckoutsOptions {
