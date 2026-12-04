@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
-    becameDone, CAPABILITIES, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentContextUsage, isAgentInfo, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isOversizedSessionEntryStub, isWorktree,
-    encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SETUP_ROLE,
+    AGENT_KINDS, becameDone, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentContextUsage, isAgentInfo, isAgentKind, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isAgentStopTaskResult, isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isConversationTools, isOversizedSessionEntryStub, isStopTaskTarget, isWorktree,
+    encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SETUP_ROLE, STOP_TASK_KINDS,
     parseBridgeMessage, parseChannelBody, parseClientMessage, parseClientToServer, parseDaemonToBridge, parseNodeMessage,
     parseNodeToServer, parseProgramStatus, parseServerToClient, parseServerToNode, toBase64Url, utf8Length, verifySdpSingleFingerprint,
-    type BridgeStatus, type ClientKey, type ProgramStatus,
-} from "../src/protocol.ts";
+    type AgentInfo, type AgentKind, type AgentStopTaskResult, type BridgeStatus, type ClientKey, type ConversationTools, type ProgramStatus, type Request, type Results, type StopTaskTarget,
+} from "../src/index.ts";
 
 const b64 = (length: number, fill = 7) => toBase64Url(new Uint8Array(length).fill(fill));
 const SPKI = b64(91);
@@ -360,7 +360,7 @@ describe("checkouts", () => {
         expect(LIMITS.maxDiagnosticsLogBytes).toBe(64 * 1024);
         expect(CAPABILITIES).toEqual([
             "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
-            "agent", "models", "browser", "rtc", "diagnostics", "upgrade",
+            "agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
         ]);
         expect(ERROR_CODES).toContain("busy");
         expect(ERROR_CODES).toContain("forbidden");
@@ -929,5 +929,450 @@ describe("checkouts", () => {
             ...attachResult,
             availableCommands: Array.from({ length: LIMITS.maxAvailableCommands + 1 }, (_, i) => ({ name: `cmd-${i}` })),
         })).toBe(false);
+    });
+});
+
+describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
+    const roundTrip = <T,>(value: T): unknown => JSON.parse(JSON.stringify(value));
+    const welcomeLimits = {
+        maxRecordBytes: LIMITS.maxRecordBytes,
+        maxSnapshotBytes: LIMITS.maxSnapshotBytes,
+        maxReadBytes: LIMITS.maxReadBytes,
+        maxUploadBytes: LIMITS.maxUploadBytes,
+        maxUploadChunkBytes: LIMITS.maxUploadChunkBytes,
+    };
+    const legacyAgent: AgentInfo = {
+        agentId: "a1",
+        sessionId: "sess-1",
+        rootSessionId: "sess-1",
+        cwd: "/work/repo",
+        runState: "idle",
+        archived: false,
+        pinned: false,
+        generation: 1,
+        leafId: "e1",
+        pendingRequests: [],
+    };
+    const defaultTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
+
+    it("validates AgentKind, ConversationTools, StopTaskTarget, and AgentStopTaskResult", () => {
+        expect(AGENT_KINDS).toEqual(["agent", "conversation"]);
+        const kindAgent: AgentKind = "agent";
+        const kindConv: AgentKind = "conversation";
+        expect(isAgentKind(kindAgent)).toBe(true);
+        expect(isAgentKind(kindConv)).toBe(true);
+        for (const bad of ["subagent", "workspace", "", null, undefined, 1]) {
+            expect(isAgentKind(bad), String(bad)).toBe(false);
+        }
+
+        expect(DEFAULT_CONVERSATION_TOOLS).toEqual({ browser: false, mcp: false, memory: true, web: false });
+        expect(isConversationTools(defaultTools)).toBe(true);
+        expect(isConversationTools({ browser: true, mcp: true, memory: false, web: true })).toBe(true);
+        for (const bad of [
+            null,
+            undefined,
+            [],
+            {},
+            { browser: false, mcp: false, memory: true },
+            { browser: false, mcp: false, memory: "yes", web: false },
+            { browser: false, mcp: false, memory: true, web: false, bash: true },
+            { browser: false, mcp: false, memory: true, web: false, extra: false },
+        ]) {
+            expect(isConversationTools(bad), JSON.stringify(bad)).toBe(false);
+        }
+        // Must never invoke accessors on ConversationTools.
+        const getterTools: Record<string, unknown> = { browser: false, mcp: false, memory: true };
+        Object.defineProperty(getterTools, "web", { get: () => { throw new Error("accessor ran"); }, enumerable: true });
+        expect(isConversationTools(getterTools)).toBe(false);
+
+        expect(STOP_TASK_KINDS).toEqual(["subagent", "herder_launch", "herder_run", "council"]);
+        const validTargets: StopTaskTarget[] = [
+            { kind: "subagent", subagentId: "subagent_1" },
+            { kind: "herder_launch", runId: "20261204-075225-ab12" },
+            { kind: "herder_run", runId: "20261204-075225-ab12" },
+            { kind: "council", councilId: "council-1234abcd" },
+        ];
+        for (const target of validTargets) {
+            expect(isStopTaskTarget(roundTrip(target)), JSON.stringify(target)).toBe(true);
+        }
+        for (const bad of [
+            null,
+            undefined,
+            {},
+            { kind: "herder_step", runId: "20261204-075225-ab12" },
+            { kind: "agent", agentId: "a1" },
+            { kind: "subagent" },
+            { kind: "subagent", runId: "r1" },
+            { kind: "subagent", subagentId: "../escape" },
+            { kind: "subagent", subagentId: "-evil" },
+            { kind: "subagent", subagentId: "bad id" },
+            { kind: "subagent", subagentId: "" },
+            { kind: "subagent", subagentId: "sa1", message: "direct prompt forbidden" },
+            { kind: "herder_launch", councilId: "c1" },
+            { kind: "herder_run", runId: "r1", stepId: "step-1" },
+            { kind: "council", runId: "r1" },
+            { kind: "council", councilId: "bad/id" },
+        ]) {
+            expect(isStopTaskTarget(bad), JSON.stringify(bad)).toBe(false);
+        }
+        // Must never invoke accessors on StopTaskTarget.
+        const getterTarget: Record<string, unknown> = {};
+        Object.defineProperty(getterTarget, "kind", { get: () => { throw new Error("accessor ran"); }, enumerable: true });
+        expect(isStopTaskTarget(getterTarget)).toBe(false);
+
+        const stopResults: AgentStopTaskResult[] = [
+            { stopped: true, scope: "subagent", abortedIds: ["sa-1", "grandchild-1"] },
+            { stopped: false, scope: "subagent", abortedIds: [] },
+            { stopped: true, scope: "herder_launch" },
+            { stopped: true, scope: "herder_run", abortedIds: ["20261204-075225-ab12"] },
+            { stopped: true, scope: "council", abortedIds: ["council-1234abcd"] },
+        ];
+        for (const result of stopResults) {
+            expect(isAgentStopTaskResult(roundTrip(result)), JSON.stringify(result)).toBe(true);
+        }
+        for (const bad of [
+            null,
+            { stopped: "yes", scope: "subagent" },
+            { stopped: true, scope: "herder_step" },
+            { stopped: true, scope: "subagent", abortedIds: ["../bad"] },
+            { stopped: true, scope: "subagent", abortedIds: [""] },
+            { stopped: true, scope: "subagent", abortedIds: Array.from({ length: 1_025 }, (_, i) => `sa-${i}`) },
+        ]) {
+            expect(isAgentStopTaskResult(bad), JSON.stringify(bad)).toBe(false);
+        }
+    });
+
+    it("validates and round-trips conversation.spawn, conversation.updateTools, and agent.stopTask", () => {
+        const minimalSpawn: Request<"conversation.spawn"> = { type: "conversation.spawn", id: "cs1" };
+        expect(parseClientMessage(roundTrip(minimalSpawn))).toEqual({ ok: true, message: minimalSpawn });
+
+        const fullSpawn: Request<"conversation.spawn"> = {
+            type: "conversation.spawn",
+            id: "cs2",
+            name: "Design brainstorming",
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+            thinking: "high",
+            conversationTools: { browser: true, mcp: false, memory: true, web: true },
+        };
+        expect(parseClientMessage(roundTrip(fullSpawn))).toEqual({ ok: true, message: fullSpawn });
+        // conversation.spawn never accepts cwd or kind; unknown fields are stripped.
+        expect(parseClientMessage({ ...fullSpawn, cwd: "/work/repo", kind: "agent" })).toEqual({ ok: true, message: fullSpawn });
+
+        // Rejects provider without model and malformed parameters on conversation.spawn.
+        expect(parseClientMessage({ type: "conversation.spawn", id: "cs3", provider: "anthropic" })).toEqual({
+            ok: false, reason: "invalid", type: "conversation.spawn", id: "cs3",
+        });
+        for (const bad of [
+            { type: "conversation.spawn" },
+            { type: "conversation.spawn", id: "cs3", name: "   " },
+            { type: "conversation.spawn", id: "cs3", name: "a\nb" },
+            { type: "conversation.spawn", id: "cs3", name: "x".repeat(LIMITS.maxAgentName + 1) },
+            { type: "conversation.spawn", id: "cs3", model: "-evil" },
+            { type: "conversation.spawn", id: "cs3", provider: "-evil", model: "m" },
+            { type: "conversation.spawn", id: "cs3", thinking: "bad space" },
+            { type: "conversation.spawn", id: "cs3", conversationTools: { memory: true } },
+            { type: "conversation.spawn", id: "cs3", conversationTools: { ...defaultTools, bash: true } },
+        ]) {
+            expect(parseClientMessage(bad).ok, JSON.stringify(bad)).toBe(false);
+        }
+
+        const updateTools: Request<"conversation.updateTools"> = {
+            type: "conversation.updateTools",
+            id: "cu1",
+            agentId: "conv1",
+            conversationTools: { browser: false, mcp: true, memory: true, web: false },
+        };
+        expect(parseClientMessage(roundTrip(updateTools))).toEqual({ ok: true, message: updateTools });
+        for (const bad of [
+            { type: "conversation.updateTools", id: "cu2", conversationTools: defaultTools },
+            { type: "conversation.updateTools", id: "cu2", agentId: "bad id", conversationTools: defaultTools },
+            { type: "conversation.updateTools", id: "cu2", agentId: "conv1" },
+            { type: "conversation.updateTools", id: "cu2", agentId: "conv1", conversationTools: { browser: false, mcp: false, memory: true } },
+            { type: "conversation.updateTools", id: "cu2", agentId: "conv1", conversationTools: { ...defaultTools, bash: true } },
+        ]) {
+            expect(parseClientMessage(bad).ok, JSON.stringify(bad)).toBe(false);
+        }
+
+        const stopRequests: Request<"agent.stopTask">[] = [
+            { type: "agent.stopTask", id: "st1", agentId: "a1", target: { kind: "subagent", subagentId: "sub-1" } },
+            { type: "agent.stopTask", id: "st2", agentId: "a1", target: { kind: "herder_launch", runId: "20261204-075225-ab12" } },
+            { type: "agent.stopTask", id: "st3", agentId: "a1", target: { kind: "herder_run", runId: "20261204-075225-ab12" } },
+            { type: "agent.stopTask", id: "st4", agentId: "a1", target: { kind: "council", councilId: "council-1234abcd" } },
+        ];
+        for (const req of stopRequests) {
+            expect(parseClientMessage(roundTrip(req))).toEqual({ ok: true, message: req });
+        }
+        for (const bad of [
+            { type: "agent.stopTask", id: "st5", target: { kind: "subagent", subagentId: "sub-1" } },
+            { type: "agent.stopTask", id: "st5", agentId: "a1" },
+            { type: "agent.stopTask", id: "st5", agentId: "bad id", target: { kind: "subagent", subagentId: "sub-1" } },
+            { type: "agent.stopTask", id: "st5", agentId: "a1", target: { kind: "herder_step", runId: "r1" } },
+            { type: "agent.stopTask", id: "st5", agentId: "a1", target: { kind: "subagent", subagentId: "../escape" } },
+            { type: "agent.stopTask", id: "st5", agentId: "a1", target: { kind: "herder_run", runId: "r1", stepId: "s1" } },
+        ]) {
+            expect(parseClientMessage(bad).ok, JSON.stringify(bad)).toBe(false);
+        }
+
+        // Replies for conversation.spawn, conversation.updateTools, and agent.stopTask round-trip cleanly.
+        const conversationAgent: AgentInfo = {
+            ...legacyAgent,
+            agentId: "conv1",
+            sessionId: "conv-sess-1",
+            rootSessionId: "conv-sess-1",
+            cwd: "/home/u/.pika-node/conversations/conv-sess-1",
+            kind: "conversation",
+            conversationTools: { browser: false, mcp: false, memory: true, web: true },
+            activeDescendants: 0,
+        };
+        const spawnResult: Results["conversation.spawn"] = { agent: conversationAgent };
+        const updateResult: Results["conversation.updateTools"] = { agent: { ...conversationAgent, conversationTools: updateTools.conversationTools } };
+        const stopResult: Results["agent.stopTask"] = { stopped: true, scope: "subagent", abortedIds: ["sub-1", "sub-1-child"] };
+
+        const spawnReply = parseNodeMessage(roundTrip({ type: "reply", id: "cs2", result: spawnResult }));
+        expect(spawnReply.ok).toBe(true);
+        if (spawnReply.ok && spawnReply.message.type === "reply" && spawnReply.message.result) {
+            expect("agent" in spawnReply.message.result && isAgentInfo(spawnReply.message.result.agent)).toBe(true);
+        }
+        const updateReply = parseNodeMessage(roundTrip({ type: "reply", id: "cu1", result: updateResult }));
+        expect(updateReply.ok).toBe(true);
+        if (updateReply.ok && updateReply.message.type === "reply" && updateReply.message.result) {
+            expect("agent" in updateReply.message.result && isAgentInfo(updateReply.message.result.agent)).toBe(true);
+        }
+        const stopReply = parseNodeMessage(roundTrip({ type: "reply", id: "st1", result: stopResult }));
+        expect(stopReply.ok).toBe(true);
+        if (stopReply.ok && stopReply.message.type === "reply" && stopReply.message.result) {
+            expect(isAgentStopTaskResult(stopReply.message.result)).toBe(true);
+        }
+
+        // By design, no direct prompt/steer/message RPC exists for subagents.
+        for (const forbiddenType of [
+            "subagent.prompt",
+            "subagent.steer",
+            "subagent.message",
+            "subagent.send",
+            "subagent.command",
+            "agent.promptSubagent",
+            "agent.commandSubagent",
+        ]) {
+            expect(parseClientMessage({ type: forbiddenType, id: "no-1", agentId: "a1", subagentId: "sub-1", message: "hi" })).toEqual({
+                ok: false, reason: "unknown", type: forbiddenType, id: "no-1",
+            });
+        }
+        // agent.command strips any subagentId field and only targets the top-level agentId.
+        expect(parseClientMessage({
+            type: "agent.command", id: "cmd-1", agentId: "a1", subagentId: "sub-1", command: { type: "prompt", message: "hello" },
+        })).toEqual({
+            ok: true,
+            message: { type: "agent.command", id: "cmd-1", agentId: "a1", command: { type: "prompt", message: "hello" } },
+        });
+    });
+
+    it("validates additive AgentInfo fields and preserves backward compatibility", () => {
+        // Legacy AgentInfo without `kind` or any RFC-008 fields still parses cleanly.
+        expect(isAgentInfo(roundTrip(legacyAgent))).toBe(true);
+        expect(parseNodeMessage(roundTrip({ type: "agent.created", agent: legacyAgent }))).toEqual({
+            ok: true, message: { type: "agent.created", agent: legacyAgent },
+        });
+        expect(parseNodeMessage(roundTrip({ type: "agent.status", agent: legacyAgent }))).toEqual({
+            ok: true, message: { type: "agent.status", agent: legacyAgent },
+        });
+
+        // Coding AgentInfo with remote and local collision-free projectKey, workspaceId, and activeDescendants.
+        const remoteCodingAgent: AgentInfo = {
+            ...legacyAgent,
+            kind: "agent",
+            workspaceId: "ws_01JABCDEF1234567890",
+            projectKey: "repo:https://github.com/org/pika",
+            projectName: "pika",
+            projectRoot: "/work/pika",
+            activeDescendants: 2,
+        };
+        const localCodingAgent: AgentInfo = {
+            ...legacyAgent,
+            agentId: "a2",
+            kind: "agent",
+            projectKey: "local:node-1:0123456789abcdef",
+            projectName: "client-a/api",
+            projectRoot: "/work/client-a/api",
+            activeDescendants: 0,
+        };
+        const conversationAgent: AgentInfo = {
+            ...legacyAgent,
+            agentId: "c1",
+            cwd: "/home/u/.pika-node/conversations/sess-1",
+            kind: "conversation",
+            conversationTools: { browser: false, mcp: false, memory: true, web: true },
+            activeDescendants: 0,
+        };
+        const minimalConversationAgent: AgentInfo = {
+            ...legacyAgent,
+            agentId: "c2",
+            cwd: "/home/u/.pika-node/conversations/sess-2",
+            kind: "conversation",
+        };
+        for (const valid of [remoteCodingAgent, localCodingAgent, conversationAgent, minimalConversationAgent]) {
+            expect(isAgentInfo(roundTrip(valid)), valid.agentId).toBe(true);
+            expect(parseNodeMessage(roundTrip({ type: "agent.status", agent: valid }))).toEqual({
+                ok: true, message: { type: "agent.status", agent: valid },
+            });
+        }
+
+        // Cross-domain boundaries & invalid field values are rejected.
+        for (const bad of [
+            { ...legacyAgent, kind: "subagent" },
+            { ...legacyAgent, kind: "agent", conversationTools: defaultTools },
+            { ...legacyAgent, conversationTools: defaultTools },
+            { ...conversationAgent, workspaceId: "ws_01JABCDEF" },
+            { ...conversationAgent, projectKey: "repo:https://github.com/org/pika" },
+            { ...conversationAgent, projectName: "pika" },
+            { ...conversationAgent, projectRoot: "/work/pika" },
+            { ...remoteCodingAgent, workspaceId: "../escape" },
+            { ...remoteCodingAgent, workspaceId: "" },
+            { ...remoteCodingAgent, projectKey: "" },
+            { ...remoteCodingAgent, projectKey: "   " },
+            { ...remoteCodingAgent, projectKey: "repo:has space" },
+            { ...remoteCodingAgent, projectKey: "repo:bad\nkey" },
+            { ...remoteCodingAgent, projectName: "   " },
+            { ...remoteCodingAgent, projectName: "bad\nname" },
+            { ...remoteCodingAgent, projectRoot: "relative/root" },
+            { ...remoteCodingAgent, activeDescendants: -1 },
+            { ...remoteCodingAgent, activeDescendants: 1.5 },
+            { ...remoteCodingAgent, activeDescendants: Number.NaN },
+            { ...conversationAgent, conversationTools: { browser: false, mcp: false, memory: true } },
+            { ...conversationAgent, conversationTools: { ...defaultTools, bash: true } },
+        ]) {
+            expect(isAgentInfo(bad), JSON.stringify(bad)).toBe(false);
+            expect(parseNodeMessage({ type: "agent.status", agent: bad }).ok, JSON.stringify(bad)).toBe(false);
+        }
+
+        // agent.spawn remains strictly for coding Agents: unchanged for old clients, drops kind/conversationTools, requires cwd.
+        expect(parseClientMessage({
+            type: "agent.spawn",
+            id: "sp-1",
+            cwd: "/work/empty-dir",
+            name: "Coder",
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+            thinking: "medium",
+        })).toEqual({
+            ok: true,
+            message: {
+                type: "agent.spawn",
+                id: "sp-1",
+                cwd: "/work/empty-dir",
+                name: "Coder",
+                provider: "anthropic",
+                model: "claude-sonnet-4-5",
+                thinking: "medium",
+            },
+        });
+        expect(parseClientMessage({
+            type: "agent.spawn",
+            id: "sp-2",
+            cwd: "/work/repo",
+            kind: "conversation",
+            conversationTools: defaultTools,
+        })).toEqual({
+            ok: true,
+            message: { type: "agent.spawn", id: "sp-2", cwd: "/work/repo" },
+        });
+        expect(parseClientMessage({
+            type: "agent.spawn",
+            id: "sp-3",
+            kind: "conversation",
+            conversationTools: defaultTools,
+        })).toEqual({
+            ok: false, reason: "invalid", type: "agent.spawn", id: "sp-3",
+        });
+    });
+
+    it("enforces the new-client -> old-node wire compatibility contract", () => {
+        // 1. welcome.capabilities advertises "conversation" on RFC-008 nodes and omits it on pre-RFC-008 nodes.
+        expect(CAPABILITIES).toContain("conversation");
+        const rfc008Welcome = parseNodeMessage({
+            type: "welcome", node: "n1", name: "mac", host: "mac.local", home: "/Users/u", version: "0.3.0",
+            protocolVersion: 1, capabilities: [...CAPABILITIES], limits: welcomeLimits,
+        });
+        expect(rfc008Welcome.ok).toBe(true);
+        if (rfc008Welcome.ok && rfc008Welcome.message.type === "welcome") {
+            expect(rfc008Welcome.message.capabilities).toContain("conversation");
+        }
+
+        const preRfc008Capabilities = CAPABILITIES.filter(cap => cap !== "conversation");
+        const oldNodeWelcome = parseNodeMessage({
+            type: "welcome", node: "n1", name: "mac", host: "mac.local", home: "/Users/u", version: "0.2.0",
+            protocolVersion: 1, capabilities: preRfc008Capabilities, limits: welcomeLimits,
+        });
+        expect(oldNodeWelcome.ok).toBe(true);
+        if (oldNodeWelcome.ok && oldNodeWelcome.message.type === "welcome") {
+            expect(oldNodeWelcome.message.capabilities).not.toContain("conversation");
+        }
+
+        // 2. Pre-RFC-008 old-node decoder contract: conversation.spawn and conversation.updateTools are
+        //    dedicated request types (never overloaded onto agent.spawn), so an old daemon whose request table
+        //    only contains pre-RFC-008 types rejects them as `unknown` (preserving `id`) and replies `unsupported`.
+        const preRfc008RequestTypes = new Set([
+            "agent.list", "agent.spawn", "agent.attach", "agent.entries", "agent.entry_read", "agent.detach",
+            "agent.command", "agent.respond", "agent.archive", "agent.resume", "agent.delete", "agent.stop",
+            "agent.models",
+        ]);
+        const oldNodeDecode = (frame: unknown) => {
+            if (!frame || typeof frame !== "object") return { ok: false as const, reason: "unknown" as const };
+            const record = frame as Record<string, unknown>;
+            const type = typeof record.type === "string" ? record.type : undefined;
+            const reqId = typeof record.id === "string" ? record.id : undefined;
+            if (!type || !preRfc008RequestTypes.has(type)) {
+                return { ok: false as const, reason: "unknown" as const, ...(type ? { type } : {}), ...(reqId ? { id: reqId } : {}) };
+            }
+            return parseClientMessage(frame);
+        };
+
+        const newClientRequests: Request<"conversation.spawn" | "conversation.updateTools" | "agent.stopTask">[] = [
+            { type: "conversation.spawn", id: "conv-req-1", name: "Chat", conversationTools: defaultTools },
+            { type: "conversation.updateTools", id: "conv-req-2", agentId: "conv1", conversationTools: { ...defaultTools, web: true } },
+            { type: "agent.stopTask", id: "stop-req-3", agentId: "a1", target: { kind: "subagent", subagentId: "sub-1" } },
+        ];
+        for (const req of newClientRequests) {
+            // Valid on an RFC-008 node...
+            expect(parseClientMessage(roundTrip(req)).ok, req.type).toBe(true);
+            // ...never shares `type: "agent.spawn"` and is cleanly rejected as `unknown` -> `unsupported` on an old node.
+            expect(req.type).not.toBe("agent.spawn");
+            const oldParsed = oldNodeDecode(roundTrip(req));
+            expect(oldParsed).toEqual({ ok: false, reason: "unknown", type: req.type, id: req.id });
+            if (!oldParsed.ok) {
+                const unsupportedReply = {
+                    type: "reply",
+                    id: oldParsed.id,
+                    error: { code: "unsupported", message: `unknown request ${oldParsed.type}` },
+                };
+                expect(parseNodeMessage(roundTrip(unsupportedReply))).toEqual({
+                    ok: true,
+                    message: unsupportedReply,
+                });
+            }
+        }
+
+        // 3. Unknown future request types also fail cleanly with reason="unknown" and preserved id on current parseClientMessage.
+        expect(parseClientMessage({ type: "conversation.futureAction", id: "fut-1", agentId: "conv1" })).toEqual({
+            ok: false, reason: "unknown", type: "conversation.futureAction", id: "fut-1",
+        });
+
+        // 4. Old-client -> new-node backward compatibility: RFC-008 AgentInfo retains every legacy required field.
+        const rfc008ConversationInfo: AgentInfo = {
+            ...legacyAgent,
+            agentId: "conv1",
+            cwd: "/home/u/.pika-node/conversations/sess-1",
+            kind: "conversation",
+            conversationTools: defaultTools,
+            activeDescendants: 0,
+        };
+        const legacyRequiredKeys = [
+            "agentId", "sessionId", "rootSessionId", "cwd", "runState",
+            "archived", "pinned", "generation", "leafId", "pendingRequests",
+        ] as const;
+        for (const key of legacyRequiredKeys) {
+            expect(rfc008ConversationInfo[key]).not.toBeUndefined();
+        }
     });
 });

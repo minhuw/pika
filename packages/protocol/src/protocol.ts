@@ -107,11 +107,12 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * or fields a client may use only when listed (an older daemon answers `unsupported`, or drops a notice): `checkouts`
  * (`checkouts.list`, `checkout.*`, `worktree.*`, `checkouts.changed`, `term.placed`, `TerminalInfo.checkoutId` and
  * `worktreePath`), `term.rename`, `pane.unread`, `term.restart` (`term.restart`, `term.removed.replacedBy`), `agent`,
- * `models`, `browser`, `rtc`, `diagnostics`, and `upgrade`.
+ * `models`, `browser`, `rtc`, `diagnostics`, `upgrade`, and `conversation` (`conversation.spawn`,
+ * `conversation.updateTools`, `AgentInfo.kind === "conversation"`, and `AgentInfo.conversationTools`).
  */
 export const CAPABILITIES = [
     "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
-    "agent", "models", "browser", "rtc", "diagnostics", "upgrade",
+    "agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -309,6 +310,31 @@ export type AgentRunState =
     | "queued";
 export type AgentSignal = "SIGTERM" | "SIGKILL";
 export type AgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const AGENT_KINDS = ["agent", "conversation"] as const;
+export type AgentKind = typeof AGENT_KINDS[number];
+export interface ConversationTools {
+    browser: boolean;
+    mcp: boolean;
+    memory: boolean;
+    web: boolean;
+}
+export const DEFAULT_CONVERSATION_TOOLS: Readonly<ConversationTools> = {
+    browser: false,
+    mcp: false,
+    memory: true,
+    web: false,
+};
+export const STOP_TASK_KINDS = ["subagent", "herder_launch", "herder_run", "council"] as const;
+export type StopTaskTarget =
+    | { kind: "subagent"; subagentId: string }
+    | { kind: "herder_launch"; runId: string }
+    | { kind: "herder_run"; runId: string }
+    | { kind: "council"; councilId: string };
+export interface AgentStopTaskResult {
+    stopped: boolean;
+    scope: StopTaskTarget["kind"];
+    abortedIds?: string[];
+}
 
 export interface DiffReviewPayload {
     path: string;
@@ -400,6 +426,13 @@ export interface AgentInfo {
     worktreePath?: string;
     contextUsage?: AgentContextUsage;
     sessionModes?: string[];
+    kind?: AgentKind;
+    workspaceId?: string;
+    projectKey?: string;
+    projectName?: string;
+    projectRoot?: string;
+    conversationTools?: ConversationTools;
+    activeDescendants?: number;
 }
 export interface OversizedSessionEntryStub {
     id: string;
@@ -631,7 +664,10 @@ export interface Requests {
     "agent.resume": { sessionId: string };
     "agent.delete": { sessionId: string };
     "agent.stop": { agentId: string; signal?: AgentSignal };
+    "agent.stopTask": { agentId: string; target: StopTaskTarget };
     "agent.models": Record<never, never>;
+    "conversation.spawn": { name?: string; provider?: string; model?: string; thinking?: string; conversationTools?: ConversationTools };
+    "conversation.updateTools": { agentId: string; conversationTools: ConversationTools };
     "models.status": Record<never, never>;
     "models.login_start": { providerId: string; authType: ModelAuthType };
     "models.login_respond": { loginId: string; promptId: string; value?: string; cancelled?: true };
@@ -708,7 +744,10 @@ export interface Results {
     "agent.resume": { agent: AgentInfo };
     "agent.delete": { sessionId: string; deleted: boolean; deletedFiles?: number };
     "agent.stop": Record<never, never>;
+    "agent.stopTask": AgentStopTaskResult;
     "agent.models": { providers: AgentModelProviderCatalog[] };
+    "conversation.spawn": { agent: AgentInfo };
+    "conversation.updateTools": { agent: AgentInfo };
     "models.status": { providers: ModelProviderStatus[] };
     "models.login_start": { loginId: string; providerId: string; authType: ModelAuthType };
     "models.login_respond": Record<never, never>;
@@ -1158,6 +1197,31 @@ const controlMode = literal("view_only", "interactive");
 const modelAuthType = literal("api_key", "oauth");
 const agentRunState = literal("idle", "running", "waiting_input", "waiting_approval", "interrupted", "hibernated", "queued");
 const agentThinkingLevel = literal("off", "minimal", "low", "medium", "high", "xhigh", "max");
+const agentKind = literal(...AGENT_KINDS);
+export const isAgentKind = (value: unknown): value is AgentKind => agentKind(value);
+const conversationTools = exactObject({
+    browser: bool,
+    mcp: bool,
+    memory: bool,
+    web: bool,
+});
+export const isConversationTools = (value: unknown): value is ConversationTools => conversationTools(value);
+const stopTaskScope = literal(...STOP_TASK_KINDS);
+const stopTaskTarget: Check = value => {
+    const kind = data(value, "kind");
+    if (kind === "subagent") return exactObject({ kind: literal("subagent"), subagentId: safeId })(value);
+    if (kind === "herder_launch" || kind === "herder_run") return exactObject({ kind: literal(kind), runId: safeId })(value);
+    if (kind === "council") return exactObject({ kind: literal("council"), councilId: safeId })(value);
+    return false;
+};
+export const isStopTaskTarget = (value: unknown): value is StopTaskTarget => stopTaskTarget(value);
+const agentStopTaskResult = object({
+    stopped: bool,
+    scope: stopTaskScope,
+    "?abortedIds": arrayOf(safeId, 1_024),
+});
+export const isAgentStopTaskResult = (value: unknown): value is AgentStopTaskResult => agentStopTaskResult(value);
+const projectKey: Check = value => label(2_048)(value) && !/\s/.test(value as string);
 const httpUrl: Check = value => typeof value === "string" && /^https?:\/\/[^/\s]+/.test(value) && str(2_048)(value) && !CONTROL.test(value);
 const safeBranch: Check = value => label(255)(value) && !(value as string).startsWith("-");
 
@@ -1351,7 +1415,17 @@ export const parseClientMessage = parser<ClientMessage>({
     "agent.resume": { id: requestId, sessionId: safeId },
     "agent.delete": { id: requestId, sessionId: safeId },
     "agent.stop": { id: requestId, agentId: id, "?signal": literal("SIGTERM", "SIGKILL") },
+    "agent.stopTask": { id: requestId, agentId: id, target: stopTaskTarget },
     "agent.models": { id: requestId },
+    "conversation.spawn": {
+        id: requestId,
+        "?name": label(LIMITS.maxAgentName),
+        "?provider": agentIdent,
+        "?model": agentIdent,
+        "?thinking": agentIdent,
+        "?conversationTools": conversationTools,
+    },
+    "conversation.updateTools": { id: requestId, agentId: id, conversationTools },
     "models.status": { id: requestId },
     "models.login_start": { id: requestId, providerId: agentIdent, authType: modelAuthType },
     "models.login_respond": { id: requestId, loginId: id, promptId: requestId, "?value": str(16 * KiB), "?cancelled": literal(true) },
@@ -1398,6 +1472,7 @@ export const parseClientMessage = parser<ClientMessage>({
     "term.input": message => (message.writerEpoch === undefined) === (message.inSeq === undefined),
     "fs.write": writeData,
     "agent.spawn": message => message.provider === undefined || message.model !== undefined,
+    "conversation.spawn": message => message.provider === undefined || message.model !== undefined,
     "models.login_respond": message => (message.value !== undefined) !== (message.cancelled === true),
 });
 
@@ -1554,7 +1629,23 @@ const agentInfo = object({
     "?worktreePath": isAbsolutePath,
     "?contextUsage": agentContextUsage,
     "?sessionModes": arrayOf(label(64), 64),
-}, info => utf8Length(JSON.stringify(info)) <= LIMITS.maxAgentEventBytes);
+    "?kind": agentKind,
+    "?workspaceId": safeId,
+    "?projectKey": projectKey,
+    "?projectName": label(1_024),
+    "?projectRoot": isAbsolutePath,
+    "?conversationTools": conversationTools,
+    "?activeDescendants": int(0),
+}, info => {
+    if (utf8Length(JSON.stringify(info)) > LIMITS.maxAgentEventBytes) return false;
+    if (info.kind === "conversation") {
+        return info.workspaceId === undefined
+            && info.projectKey === undefined
+            && info.projectName === undefined
+            && info.projectRoot === undefined;
+    }
+    return info.conversationTools === undefined;
+});
 export const isAgentInfo: Check = agentInfo;
 
 const agentAttachEntry: Check = value => isOversizedSessionEntryStub(value)
