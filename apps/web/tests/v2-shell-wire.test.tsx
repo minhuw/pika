@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { Route, Routes } from "react-router";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodesClient } from "../src/nodes/client";
@@ -228,12 +228,27 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(agentRail.textContent).not.toContain("RPC");
 
 			// Antigravity + Codex sidebar craft invariants:
-			// 1. Aligned 40 px top header (first child of sidebar, zero dead vertical gap) with inline Group-by pill + [🔍] [⋯] [◧] controls
+			// 1. Aligned 40 px top header (first child of sidebar, zero dead vertical gap) + Orca-style Search pill, Quick Nav, and Section Action Toolbar
 			const railHeader = agentRail.querySelector<HTMLElement>("[data-rail-header]")!;
 			expect(railHeader.className).toContain("h-10");
 			expect(agentRail.firstElementChild).toBe(railHeader);
-			expect(railHeader.querySelector("[data-group-by-trigger]")).not.toBeNull();
-			expect(railHeader.querySelectorAll("button")).toHaveLength(4);
+			expect(railHeader.querySelectorAll("button")).toHaveLength(2);
+			const groupBar = agentRail.querySelector<HTMLElement>("[data-group-by-bar]")!;
+			expect(groupBar.querySelector("[data-group-by-trigger]")).not.toBeNull();
+			expect(groupBar.querySelector("[data-rail-needs-filter]")).not.toBeNull();
+			expect(groupBar.querySelector("[data-rail-add-project]")).not.toBeNull();
+			expect(groupBar.querySelector("[data-rail-add-machine]")).not.toBeNull();
+			expect(groupBar.querySelector("[data-rail-quick-add]")).not.toBeNull();
+			expect(agentRail.querySelector("[data-open-active-fleet]")).not.toBeNull();
+			// Clicking Add Machine opens AddNodeModal directly in place inside Workspace
+			fireEvent.click(groupBar.querySelector("[data-rail-add-machine]")!);
+			const addNodeModal = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-add-node-modal]");
+				if (!el) throw new Error("add node modal did not open");
+				return el;
+			});
+			fireEvent.click(within(addNodeModal).getByRole("button", { name: "Cancel" }));
+			await waitFor(() => expect(document.querySelector("[data-add-node-modal]")).toBeNull());
 			// 2. Clean full-width flat "New thread" action row
 			const newThreadRow = agentRail.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!;
 			expect(newThreadRow).not.toBeNull();

@@ -29,6 +29,7 @@ import {
 	type NodesSnapshot,
 	type NodeView,
 } from "../nodes/client";
+import { AddNodeModal } from "../nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../nodes/CloneCheckoutDialog";
 import type { CodeEditorSelection } from "../nodes/CodeEditor";
 import {
@@ -962,6 +963,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [closing, setClosing] = useState<Closing | null>(null);
 	const [addingCheckout, setAddingCheckout] = useState<string | null>(null);
 	const [cloningCheckout, setCloningCheckout] = useState<string | null>(null);
+	const [addNodeOpen, setAddNodeOpen] = useState(false);
 	const [creatingWorktree, setCreatingWorktree] = useState<{ node: string; checkoutId: string } | null>(null);
 	const [removingWorktree, setRemovingWorktree] = useState<RemovingWorktree | null>(null);
 	const [editingSettings, setEditingSettings] = useState<{ node: string; checkoutId: string } | null>(null);
@@ -3363,9 +3365,18 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							else void run(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
 						}}
 						{...(ready && place && canAgent ? { onNewThread: () => openDraftThread(ready.info.id, place), canNewThread: !busy } : {})}
-						onAddNode={() => {
+						onAddNode={() => setAddNodeOpen(true)}
+						onManageNodes={() => {
 							setDomain("pika");
 							setPikaSection("devices");
+							setLayout({ domain: "pika", railOpen: true });
+							if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
+						}}
+						activeFleetCount={Math.max(inbox.layout.working.length, onlineSessions)}
+						activeFleetLabel={relayOn ? "Active fleet" : "Sessions"}
+						onOpenActiveFleet={() => {
+							setDomain("pika");
+							setPikaSection(relayOn ? "active" : "sessions");
 							setLayout({ domain: "pika", railOpen: true });
 							if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
 						}}
@@ -3709,6 +3720,15 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						void refreshWorkspaces();
 					}}
 					onCancel={() => setDeletingWorkspace(null)}
+				/>
+			)}
+			{addNodeOpen && (
+				<AddNodeModal
+					{...(client?.identitySpki() ? { adminSpki: client.identitySpki()! } : {})}
+					{...(client?.identitySpkiBytes() ? { adminSpkiBytes: client.identitySpkiBytes()! } : {})}
+					{...(client?.identityFingerprint() ? { adminFingerprint: client.identityFingerprint()! } : {})}
+					serverUrl={api.origin || (typeof window !== "undefined" ? window.location.origin : "https://pika.local")}
+					onClose={() => setAddNodeOpen(false)}
 				/>
 			)}
 			{notice && <UndoToast key={notice.id} notice={notice} onDone={() => setNotice(null)} />}

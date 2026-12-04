@@ -234,8 +234,16 @@ export interface AgentRailProps {
 	onNewThread?: () => void;
 	/** Disables the `New thread` row when no ready node is available. */
 	canNewThread?: boolean;
-	/** Navigates to Nodes/Devices management (`Add node…` item inside the `⋯` menu). */
+	/** Opens the Add Node / Machine enrollment dialog directly inside Workspace. */
 	onAddNode?: () => void;
+	/** Navigates to Nodes/Devices management inside Pika Archive. */
+	onManageNodes?: () => void;
+	/** Live count of active/working sessions surfaced beside the Active fleet quick row. */
+	activeFleetCount?: number;
+	/** Quiet label for the Active fleet / Sessions quick row (defaults to `"Active fleet"`). */
+	activeFleetLabel?: string;
+	/** Opens the live Active fleet / Agent overview view. */
+	onOpenActiveFleet?: () => void;
 	/** Collapses the left sidebar (`[◧]` button in the 40 px sidebar header). */
 	onCollapse?: () => void;
 	/** RFC-008 server-authoritative Workspaces for the `Workspace` group view & `Move to Workspace` menu. */
@@ -338,6 +346,7 @@ export function AgentRail(props: AgentRailProps) {
 	const [renaming, setRenaming] = useState<Renaming>();
 	const [filter, setFilter] = useState("");
 	const [filterOpen, setFilterOpen] = useState(false);
+	const [onlyNeeds, setOnlyNeeds] = useState(false);
 	const filterFocusRequested = useRef(false);
 	const list = useRef<HTMLDivElement>(null);
 	const filterField = useRef<HTMLInputElement>(null);
@@ -661,10 +670,57 @@ export function AgentRail(props: AgentRailProps) {
 		}
 		const items: MenuEntry[] = [...viewEntries];
 		if (actionEntries.length > 0) items.push("separator", ...actionEntries);
-		if (props.onAddNode) {
-			items.push("separator", { id: "add-node", label: "Add node…", icon: "node", run: props.onAddNode });
+		if (props.onAddNode || props.onManageNodes) {
+			items.push("separator");
+			if (props.onAddNode) {
+				items.push({ id: "add-node", label: "Add node…", icon: "node", run: props.onAddNode });
+			}
+			if (props.onManageNodes) {
+				items.push({ id: "manage-nodes", label: "Manage nodes…", icon: "settings", run: props.onManageNodes });
+			}
 		}
 		rowMenu.open({ ...menuBelow(button), items, label: "Sidebar", attrs: { "data-add-menu": "", "data-rail-options-menu": "" } });
+	};
+
+	const checkoutNodes = props.nodes.filter((view) => connected(view.info.id) && canCheckouts(view.info.id));
+
+	const onAddProjectClick = (button: HTMLElement) => {
+		if (!ops || checkoutNodes.length === 0) return;
+		if (checkoutNodes.length === 1 && !ops.cloneCheckout) {
+			ops.addCheckout(checkoutNodes[0]!.info.id);
+			return;
+		}
+		if (checkoutNodes.length === 1) {
+			const only = checkoutNodes[0]!;
+			const items: MenuEntry[] = [
+				{ id: `add-checkout:${only.info.id}`, label: "Add Local Repository…", icon: "folder", run: () => ops.addCheckout(only.info.id) },
+				{ id: `clone-checkout:${only.info.id}`, label: "Clone Repository…", icon: "branch", run: () => ops.cloneCheckout!(only.info.id) },
+			];
+			rowMenu.open({ ...menuBelow(button), items, label: "Add Project", attrs: { "data-add-project-menu": "" } });
+			return;
+		}
+		const items: MenuEntry[] = [
+			{ kind: "header", label: "Add Local Repository" },
+			...checkoutNodes.map((view) => ({
+				id: `add-checkout:${view.info.id}`,
+				label: view.info.name,
+				icon: "folder" as const,
+				run: () => ops.addCheckout(view.info.id),
+			})),
+			...(ops.cloneCheckout
+				? [
+						"separator" as const,
+						{ kind: "header" as const, label: "Clone Repository" },
+						...checkoutNodes.map((view) => ({
+							id: `clone-checkout:${view.info.id}`,
+							label: view.info.name,
+							icon: "branch" as const,
+							run: () => ops.cloneCheckout!(view.info.id),
+						})),
+					]
+				: []),
+		];
+		rowMenu.open({ ...menuBelow(button), items, label: "Add Project", attrs: { "data-add-project-menu": "" } });
 	};
 
 	/** Commits a rename typed in row `row`: an agent's label, a project's server name, or a checkout's node name. */
@@ -756,11 +812,50 @@ export function AgentRail(props: AgentRailProps) {
 		renaming,
 		setRenaming,
 		filter: filter.trim(),
+		onlyNeeds,
 	};
 	const filterShortcut = actionShortcut("rail.filter");
 	const newThreadShortcut = actionShortcut("agent.new");
+	const needsCount = props.inbox.layout.needs.length + props.inbox.layout.failed.length;
+	const liveFleetCount = props.activeFleetCount ?? props.inbox.layout.working.length;
+	const canAddProject = Boolean(ops && checkoutNodes.length > 0);
+	const sectionHeadingLabel =
+		prefs.view === "workspace"
+			? "Workspaces"
+			: prefs.view === "machine"
+				? "Machines"
+				: prefs.view === "directory"
+					? "Directories"
+					: prefs.view === "recents"
+						? "Recents"
+						: "Projects";
+	const quickAddLabel =
+		prefs.view === "workspace" && props.onCreateWorkspace
+			? "New Workspace"
+			: prefs.view === "machine" && props.onAddNode
+				? "Add Machine"
+				: props.onNewThread
+					? "New thread"
+					: "New…";
+	const onQuickAddClick = (button: HTMLElement) => {
+		if (prefs.view === "workspace" && props.onCreateWorkspace) {
+			props.onCreateWorkspace();
+			return;
+		}
+		if (prefs.view === "machine" && props.onAddNode) {
+			props.onAddNode();
+			return;
+		}
+		if (props.onNewThread && props.canNewThread !== false) {
+			props.onNewThread();
+			return;
+		}
+		onOptionsMenu(button);
+	};
+
 	return (
 		<>
+			{/* 40 px macOS titlebar header: clean title + options + hide sidebar */}
 			<div
 				className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", props.darwinDesktop ? "pl-7" : "pl-2.5")}
 				data-rail-header=""
@@ -771,83 +866,7 @@ export function AgentRail(props: AgentRailProps) {
 						Agents
 					</span>
 				)}
-				<div className="ml-0.5 flex min-w-0 shrink items-center" data-group-by-bar="">
-					<DropdownMenu modal={false}>
-						<DropdownMenuTrigger
-							type="button"
-							aria-label={`Group agents by ${groupByLabel(prefs.view)}`}
-							data-group-by-trigger=""
-							data-group-by-current={prefs.view}
-							className="inline-flex h-[24px] min-w-0 items-center gap-1 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2 text-[11.5px] font-medium text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-						>
-							<span className="truncate">{groupByLabel(prefs.view)}</span>
-							<svg
-								width="10"
-								height="10"
-								viewBox="0 0 12 12"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="1.6"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								className="shrink-0 opacity-65"
-								aria-hidden="true"
-							>
-								<path d="m3 4.5 3 3 3-3" />
-							</svg>
-						</DropdownMenuTrigger>
-						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
-							{AGENT_GROUP_BY_OPTIONS.map((option) => (
-								<DropdownMenuItem
-									key={option.id}
-									data-group-by-option={option.id}
-									onClick={() => setPrefs({ view: option.id })}
-								>
-									<DropdownMenuIcon>
-										{prefs.view === option.id ? <Icon name="check" size={12} /> : null}
-									</DropdownMenuIcon>
-									<span className={cx(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
-								</DropdownMenuItem>
-							))}
-						</DropdownMenuContent>
-					</DropdownMenu>
-				</div>
 				<div className="ml-auto flex shrink-0 items-center gap-0.5">
-					<button
-						type="button"
-						className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
-						aria-label={showFilter ? "Hide filter" : "Filter threads"}
-						aria-pressed={showFilter}
-						data-active={showFilter ? "true" : undefined}
-						data-rail-filter-toggle=""
-						onMouseDown={(event) => {
-							if (showFilter) event.preventDefault();
-						}}
-						onClick={() => {
-							if (showFilter) {
-								setFilter("");
-								setFilterOpen(false);
-							} else {
-								openFilter();
-							}
-						}}
-						{...tip("Filter threads", "rail.filter")}
-					>
-						<svg
-							width="14"
-							height="14"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.5"
-							strokeLinecap="round"
-							strokeLinejoin="round"
-							aria-hidden="true"
-						>
-							<circle cx="11" cy="11" r="7" />
-							<path d="m20 20-3.8-3.8" />
-						</svg>
-					</button>
 					<button
 						type="button"
 						className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
@@ -881,64 +900,18 @@ export function AgentRail(props: AgentRailProps) {
 					)}
 				</div>
 			</div>
-			{(props.onNewThread || (prefs.view === "workspace" && props.onCreateWorkspace)) && (
-				<div className="flex shrink-0 items-center gap-1.5 px-2 pb-2">
-					{props.onNewThread && (
-						<button
-							type="button"
-							className="group flex h-[34px] min-w-0 flex-1 items-center gap-2 rounded-[9px] px-3 text-left text-[12.5px] font-medium text-ink transition-opacity duration-[140ms] ws-pill-cta hover:opacity-95 disabled:opacity-45"
-							disabled={props.canNewThread === false}
-							onClick={props.onNewThread}
-							{...tip("New thread", "agent.new")}
-							data-new-rpc-agent=""
-						>
-							<svg
-								width="14.5"
-								height="14.5"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="1.6"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink"
-								aria-hidden="true"
-							>
-								<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-								<path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
-							</svg>
-							<span className="min-w-0 flex-1 truncate">New thread</span>
-							{newThreadShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>}
-						</button>
-					)}
-					{prefs.view === "workspace" && props.onCreateWorkspace && (
-						<button
-							type="button"
-							onClick={props.onCreateWorkspace}
-							aria-label="New Workspace"
-							data-new-workspace=""
-							{...tip("New Workspace")}
-							className={cx(
-								"inline-flex h-[34px] shrink-0 items-center justify-center gap-1 rounded-[9px] px-2.5 text-[12px] font-medium text-muted transition-colors duration-[140ms] ws-pill-cta hover:text-ink",
-								!props.onNewThread && "w-full",
-							)}
-						>
-							<PlusIcon />
-							<span>Workspace</span>
-						</button>
-					)}
-				</div>
-			)}
-			{showFilter && (
-				<div className="shrink-0 px-2 pb-2">
+
+			{/* Orca-style top Search pill: button at rest, live filter input in-place when active */}
+			<div className="shrink-0 px-2 pb-1.5">
+				{showFilter ? (
 					<div className="relative flex items-center">
 						<svg
-							width="12"
-							height="12"
+							width="13.5"
+							height="13.5"
 							viewBox="0 0 24 24"
 							fill="none"
 							stroke="currentColor"
-							strokeWidth="1.5"
+							strokeWidth="1.6"
 							strokeLinecap="round"
 							strokeLinejoin="round"
 							className="pointer-events-none absolute left-2.5 text-subtle"
@@ -950,8 +923,8 @@ export function AgentRail(props: AgentRailProps) {
 						<input
 							ref={filterField}
 							type="search"
-							className="h-8 w-full rounded-[8px] bg-[var(--ws-pill,var(--color-raised))] pr-2.5 pl-7 text-[12.5px] text-ink shadow-[0_0_0_1px_var(--ws-line,var(--color-line-strong))] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
-							placeholder={filterShortcut ? `Filter threads…  ${filterShortcut}` : "Filter threads…"}
+							className="h-[34px] w-full rounded-[9px] bg-[var(--ws-pill,var(--color-raised))] pr-2.5 pl-8 text-[12.5px] text-ink shadow-[0_0_0_1px_var(--ws-line,var(--color-line-strong))] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
+							placeholder={filterShortcut ? `Search threads, projects, machines…` : "Search…"}
 							aria-label="Filter threads"
 							value={filter}
 							spellCheck={false}
@@ -977,8 +950,192 @@ export function AgentRail(props: AgentRailProps) {
 							data-agent-filter=""
 						/>
 					</div>
+				) : (
+					<button
+						type="button"
+						aria-label="Filter threads"
+						aria-pressed={false}
+						data-rail-filter-toggle=""
+						onClick={openFilter}
+						{...tip("Search threads, projects & machines", "rail.filter")}
+						className="flex h-[34px] w-full items-center gap-2 rounded-[9px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-left text-[12.5px] text-muted transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+					>
+						<svg
+							width="13.5"
+							height="13.5"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="1.6"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							className="shrink-0 text-subtle"
+							aria-hidden="true"
+						>
+							<circle cx="11" cy="11" r="7" />
+							<path d="m20 20-3.8-3.8" />
+						</svg>
+						<span className="min-w-0 flex-1 truncate">Search</span>
+						{filterShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{filterShortcut}</span>}
+					</button>
+				)}
+			</div>
+
+			{/* Orca-style primary quick navigation rows: New thread + Active fleet */}
+			{(props.onNewThread || props.onOpenActiveFleet) && (
+				<div className="shrink-0 space-y-0.5 px-2 pb-2">
+					{props.onNewThread && (
+						<button
+							type="button"
+							className="group flex h-[32px] w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[12.5px] font-medium text-ink transition-colors duration-[140ms] ws-nav-row disabled:opacity-45"
+							disabled={props.canNewThread === false}
+							onClick={props.onNewThread}
+							{...tip("New thread", "agent.new")}
+							data-new-rpc-agent=""
+						>
+							<svg
+								width="14.5"
+								height="14.5"
+								viewBox="0 0 24 24"
+								fill="none"
+								stroke="currentColor"
+								strokeWidth="1.6"
+								strokeLinecap="round"
+								strokeLinejoin="round"
+								className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink"
+								aria-hidden="true"
+							>
+								<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+								<path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
+							</svg>
+							<span className="min-w-0 flex-1 truncate">New thread</span>
+							{newThreadShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>}
+						</button>
+					)}
+					{props.onOpenActiveFleet && (
+						<button
+							type="button"
+							className="group flex h-[32px] w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[12.5px] font-medium text-muted transition-colors duration-[140ms] ws-nav-row hover:text-ink"
+							onClick={props.onOpenActiveFleet}
+							{...tip("Open live agent overview")}
+							data-open-active-fleet=""
+						>
+							<DashboardGlyph className="text-muted transition-colors duration-[140ms] group-hover:text-ink" />
+							<span className="min-w-0 flex-1 truncate">{props.activeFleetLabel ?? "Active fleet"}</span>
+							{liveFleetCount > 0 && (
+								<span className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium text-muted tnum" data-active-fleet-count="">
+									<span className="size-[6.5px] rounded-full bg-green-glyph" aria-hidden="true" />
+									{liveFleetCount}
+								</span>
+							)}
+						</button>
+					)}
 				</div>
 			)}
+
+			{/* Orca-style Section Toolbar above group cards: [Projects ▾]  [🔔] [📁+] [🖥+] [+] */}
+			<div
+				className="flex shrink-0 items-center gap-1 border-t border-[var(--ws-line,var(--color-line))] px-2 pt-2 pb-1.5"
+				data-group-by-bar=""
+			>
+				<DropdownMenu modal={false}>
+					<DropdownMenuTrigger
+						type="button"
+						aria-label={`Group agents by ${groupByLabel(prefs.view)}`}
+						data-group-by-trigger=""
+						data-group-by-current={prefs.view}
+						className="inline-flex h-[26px] min-w-0 items-center gap-1 rounded-[6px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+					>
+						<span className="truncate">{sectionHeadingLabel}</span>
+						<svg
+							width="11"
+							height="11"
+							viewBox="0 0 12 12"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="1.6"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							className="shrink-0 opacity-65"
+							aria-hidden="true"
+						>
+							<path d="m3 4.5 3 3 3-3" />
+						</svg>
+					</DropdownMenuTrigger>
+					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
+						{AGENT_GROUP_BY_OPTIONS.map((option) => (
+							<DropdownMenuItem
+								key={option.id}
+								data-group-by-option={option.id}
+								onClick={() => setPrefs({ view: option.id })}
+							>
+								<DropdownMenuIcon>
+									{prefs.view === option.id ? <Icon name="check" size={12} /> : null}
+								</DropdownMenuIcon>
+								<span className={cx(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
+							</DropdownMenuItem>
+						))}
+					</DropdownMenuContent>
+				</DropdownMenu>
+
+				<div className="ml-auto flex shrink-0 items-center gap-0.5">
+					<button
+						type="button"
+						aria-label={onlyNeeds ? "Show all threads" : "Filter needs attention"}
+						aria-pressed={onlyNeeds}
+						data-active={onlyNeeds ? "true" : undefined}
+						data-rail-needs-filter=""
+						onClick={() => setOnlyNeeds((prev) => !prev)}
+						{...tip(onlyNeeds ? "Showing threads needing attention (click to show all)" : needsCount > 0 ? `Needs attention (${needsCount})` : "Filter threads needing attention")}
+						className="relative flex size-[26px] items-center justify-center rounded-[6px] ws-ghost"
+					>
+						<BellGlyph />
+						{needsCount > 0 && (
+							<span className="pointer-events-none absolute top-1 right-1 size-[5.5px] rounded-full bg-yellow-glyph" aria-hidden="true" />
+						)}
+					</button>
+
+					{ops && (
+						<button
+							type="button"
+							aria-label="Add project"
+							disabled={!canAddProject}
+							data-rail-add-project=""
+							onClick={(event) => onAddProjectClick(event.currentTarget)}
+							{...tip(canAddProject ? "Add project / repository…" : "Connect a machine to add a repository")}
+							className="flex size-[26px] items-center justify-center rounded-[6px] ws-ghost disabled:opacity-35"
+						>
+							<FolderPlusGlyph />
+						</button>
+					)}
+
+					{props.onAddNode && (
+						<button
+							type="button"
+							aria-label="Add machine"
+							data-rail-add-machine=""
+							onClick={props.onAddNode}
+							{...tip("Add machine / node…")}
+							className="flex size-[26px] items-center justify-center rounded-[6px] ws-ghost"
+						>
+							<ServerPlusGlyph />
+						</button>
+					)}
+
+					<button
+						type="button"
+						aria-label={quickAddLabel}
+						data-rail-quick-add=""
+						{...(prefs.view === "workspace" && props.onCreateWorkspace ? { "data-new-workspace": "" } : {})}
+						onClick={(event) => onQuickAddClick(event.currentTarget)}
+						{...tip(quickAddLabel)}
+						className="flex size-[26px] items-center justify-center rounded-[6px] ws-ghost"
+					>
+						<PlusIcon size={13.5} />
+					</button>
+				</div>
+			</div>
+
 			<div
 				ref={list}
 				className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3"
@@ -1025,6 +1182,8 @@ type ViewProps = AgentRailProps & {
 	setRenaming: (row: Renaming) => void;
 	/** The filter field's text, trimmed; empty shows everything. */
 	filter: string;
+	/** When true, only threads needing user attention or failed are shown. */
+	onlyNeeds: boolean;
 };
 
 function Chevron({ open }: { open: boolean }) {
@@ -1146,9 +1305,96 @@ function RunningCountPill({ count }: { count: number }) {
 	);
 }
 
+function DashboardGlyph({ className }: { className?: string }) {
+	return (
+		<svg
+			width="14.5"
+			height="14.5"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.6"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0", className)}
+			aria-hidden="true"
+		>
+			<rect x="3.5" y="3.5" width="7" height="7" rx="1.5" />
+			<rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
+			<rect x="3.5" y="13.5" width="7" height="7" rx="1.5" />
+			<rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
+		</svg>
+	);
+}
+
+function BellGlyph({ className }: { className?: string }) {
+	return (
+		<svg
+			width="13.5"
+			height="13.5"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.6"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0", className)}
+			aria-hidden="true"
+		>
+			<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+			<path d="M13.73 21a2 2 0 0 1-3.46 0" />
+		</svg>
+	);
+}
+
+function FolderPlusGlyph({ size = 14, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.6"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0", className)}
+			aria-hidden="true"
+		>
+			<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+			<path d="M12 11v5M9.5 13.5h5" />
+		</svg>
+	);
+}
+
+function ServerPlusGlyph({ size = 14, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.6"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0", className)}
+			aria-hidden="true"
+		>
+			<rect x="3" y="4" width="18" height="12" rx="2" />
+			<path d="M8 20h6M12 16v4" />
+			<path d="M12 7.5v5M9.5 10h5" />
+		</svg>
+	);
+}
+
 /** Whether an agent shows under the filter. */
 function shownByFilter(props: ViewProps, agent: RailAgent | undefined): boolean {
 	if (!agent) return false;
+	if (props.onlyNeeds) {
+		const section = props.inbox.placements.get(agent.key)?.section;
+		if (section !== "needs" && section !== "failed") return false;
+	}
 	if (!props.filter) return true;
 	return agentMatches(agent, props.filter);
 }
@@ -1644,10 +1890,11 @@ function MachineGroupView(props: ViewProps) {
 										{view.info.name}
 									</span>
 								</button>
-								<div className="flex shrink-0 items-center gap-1">
+								<div className="flex shrink-0 items-center gap-0.5">
 									<span
 										className={cx(
 											"rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+											ops && "group-focus-within:hidden group-hover:hidden",
 											online
 												? "bg-green-soft text-green"
 												: state === "error"
@@ -1659,7 +1906,27 @@ function MachineGroupView(props: ViewProps) {
 										{NODE_STATE_LABELS[state]}
 									</span>
 									{ops && (
-										<span className="opacity-0 transition-opacity duration-[120ms] group-focus-within:opacity-100 group-hover:opacity-100">
+										<span className="pointer-events-none flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+											{online && ops.can(nodeId, "checkouts") && (
+												<InlineHoverButton
+													label={`Add repository on ${view.info.name}`}
+													rowKey={row}
+													onClick={() => ops.addCheckout(nodeId)}
+													attrs={{ "data-machine-add-checkout": nodeId }}
+												>
+													<FolderPlusGlyph size={12} />
+												</InlineHoverButton>
+											)}
+											{online && ops.can(nodeId, "agent") && ops.newRpcAgent && (
+												<InlineHoverButton
+													label={`New thread on ${view.info.name}`}
+													rowKey={row}
+													onClick={() => ops.newRpcAgent!(nodeId, OTHER)}
+													attrs={{ "data-machine-new-thread": nodeId }}
+												>
+													<PlusIcon />
+												</InlineHoverButton>
+											)}
 											<InlineHoverButton
 												label={`${view.info.name} actions`}
 												rowKey={row}
@@ -1734,6 +2001,17 @@ function MachineGroupView(props: ViewProps) {
 					</section>
 				);
 			})}
+			{props.onAddNode && !filter && (
+				<button
+					type="button"
+					onClick={props.onAddNode}
+					data-machine-add-cta=""
+					className="flex h-[34px] w-full items-center justify-center gap-1.5 rounded-[11px] border border-dashed border-[var(--ws-line,var(--color-line-strong))] px-3 text-[12px] font-medium text-muted transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+				>
+					<ServerPlusGlyph size={13.5} />
+					<span>Add machine</span>
+				</button>
+			)}
 		</>
 	);
 }
@@ -1881,9 +2159,9 @@ function InlineHoverButton({
 	);
 }
 
-function PlusIcon() {
+function PlusIcon({ size = 12 }: { size?: number }) {
 	return (
-		<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+		<svg width={size} height={size} viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
 			<path d="M6 2.5v7M2.5 6h7" />
 		</svg>
 	);
