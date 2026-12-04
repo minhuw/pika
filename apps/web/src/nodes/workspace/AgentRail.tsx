@@ -1756,10 +1756,10 @@ function ProjectGroupView(props: ViewProps) {
 	});
 
 	const filterMatches = visibleGroups.length + otherCards.length;
+	const soleNode = nodes.length === 1 ? nodes[0] : undefined;
 
-	return (
+	const projectContent = (
 		<>
-			<NodeStrip {...props} />
 			{filter && filterMatches === 0 && (
 				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No threads match “{filter}”
@@ -1798,6 +1798,7 @@ function ProjectGroupView(props: ViewProps) {
 			{otherCards}
 			{nodes.map((view) => {
 				const nodeId = view.info.id;
+				const state = nodeLinkState(view);
 				const rail = railNodeOf(nodeId);
 				const ready = view.link.kind === "ready";
 				const byPlace = byPlaceByNode.get(nodeId) ?? new Map<string, RailAgent[]>();
@@ -1805,8 +1806,8 @@ function ProjectGroupView(props: ViewProps) {
 					? []
 					: (rail?.projects ?? []).filter((project) => !shownSingleNodeIds.has(`${nodeId}\n${project.id}`) && !groups.some((g) => g.agents.some((a) => a.node.info.id === nodeId) && g.repository && g.repository === project.repository));
 				const nodeHasAnyAgents = allAgents.some((a) => a.node.info.id === nodeId);
-				return (
-					<div key={`node-meta:${nodeId}`}>
+				const nodeMeta = (
+					<>
 						{ready && !rail && (
 							<p className="px-3 py-1.5 text-[12px] text-subtle" role="status">
 								Listing repositories…
@@ -1853,9 +1854,28 @@ function ProjectGroupView(props: ViewProps) {
 									))}
 							</>
 						)}
-					</div>
+					</>
+				);
+				if (soleNode) return <div key={`node-meta:${nodeId}`}>{nodeMeta}</div>;
+				return (
+					<section key={`node-meta:${nodeId}`} aria-label={view.info.name} data-node-projects={nodeId} data-node-state={state}>
+						{nodeMeta}
+					</section>
 				);
 			})}
+		</>
+	);
+
+	return (
+		<>
+			<NodeStrip {...props} />
+			{soleNode ? (
+				<section aria-label={soleNode.info.name} data-node-projects={soleNode.info.id} data-node-state={nodeLinkState(soleNode)}>
+					{projectContent}
+				</section>
+			) : (
+				projectContent
+			)}
 		</>
 	);
 }

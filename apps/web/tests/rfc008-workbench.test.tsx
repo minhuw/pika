@@ -9,7 +9,7 @@ import type { AgentThreadState, NodeView } from "../src/nodes/client";
 import { isConversationAgent, NodesClient, nodeSupportsConversation } from "../src/nodes/client";
 import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type ClientMessage, type ClientRole, type NodeMessage, type StopTaskTarget } from "../src/nodes/contract";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
-import { AgentRail, railAgents, useInbox } from "../src/nodes/workspace/AgentRail";
+import { AgentRail, type RailOps, railAgents, useInbox } from "../src/nodes/workspace/AgentRail";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ConversationCanvas, ConversationsSidebar, conversationKey, listConversations } from "../src/nodes/workspace/ConversationsView";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../src/nodes/workspace/WorkspaceDialogs";
@@ -73,6 +73,7 @@ function RailHarness({
 	railNodes,
 	workspaces = [],
 	overrides,
+	ops,
 	onOpenChatroom,
 	onAssignWorkspace,
 	onCreateWorkspace,
@@ -83,6 +84,7 @@ function RailHarness({
 	railNodes: ReadonlyMap<string, RailNode>;
 	workspaces?: WorkspaceSummary[];
 	overrides?: ReadonlyMap<string, string | null>;
+	ops?: RailOps;
 	onOpenChatroom?: (ws: WorkspaceSummary) => void;
 	onAssignWorkspace?: (nodeId: string, agentId: string, workspaceId: string | null) => void;
 	onCreateWorkspace?: () => void;
@@ -116,6 +118,7 @@ function RailHarness({
 				canClosePane={() => false}
 				onClosePane={() => {}}
 				onKill={() => {}}
+				{...(ops ? { ops } : {})}
 				workspaces={workspaces}
 				agentWorkspaceOverrides={overrides}
 				onOpenWorkspaceChatroom={onOpenChatroom}
@@ -310,6 +313,69 @@ describe("RFC-008 Agents Sidebar Group by (5 modes), canonical Project merge/dis
 
 		// Zero emoji/Unicode slop across the sidebar.
 		expect(FORBIDDEN_SLOP_RE.test(container.textContent ?? "")).toBe(false);
+	});
+
+	it("exposes data-node-projects and data-node-state='online' in Project view for a single online node both empty and with projects", () => {
+		const stubOps: RailOps = {
+			can: () => true,
+			connected: () => true,
+			fingerprint: () => "f".repeat(64),
+			newTerminal: () => {},
+			addCheckout: () => {},
+			newWorktree: () => {},
+			revealPlace: () => {},
+			renameProject: () => {},
+			setCollapsed: () => {},
+			renameCheckout: () => {},
+			checkoutSettings: () => {},
+			keepCheckout: () => {},
+			hideCheckout: () => {},
+			removeWorktree: () => {},
+			renameAgent: () => {},
+			markRead: () => {},
+			markUnread: () => {},
+			split: () => {},
+			restart: () => {},
+			repair: () => {},
+		};
+
+		// Single online node while repositories are still loading.
+		const loading = render(<RailHarness nodes={[makeNode("mac", [])]} railNodes={new Map()} ops={stubOps} />);
+		expect(loading.container.querySelector("[data-node-strip]")).toBeNull();
+		const loadingSection = loading.container.querySelector("[data-node-projects='mac'][data-node-state='online']");
+		expect(loadingSection).not.toBeNull();
+		expect(loadingSection!.textContent).toContain("Listing repositories");
+		expect(loading.container.querySelectorAll("[data-node-state]")).toHaveLength(1);
+		loading.unmount();
+
+		// Single online node with 0 repositories.
+		const empty = render(
+			<RailHarness nodes={[makeNode("mac", [])]} railNodes={new Map([["mac", rail("mac", [])]])} ops={stubOps} />,
+		);
+		expect(empty.container.querySelector("[data-node-strip]")).toBeNull();
+		expect(empty.container.querySelector("[data-node]")).toBeNull();
+		const emptySection = empty.container.querySelector("[data-node-projects='mac'][data-node-state='online']");
+		expect(emptySection).not.toBeNull();
+		expect(emptySection!.querySelector("[data-no-projects='mac']")).not.toBeNull();
+		expect(empty.container.querySelectorAll("[data-node-state]")).toHaveLength(1);
+		empty.unmount();
+
+		// Single online node with a configured project.
+		const repo = gitCheckout("c-mac", "/home/me/api", { repository: "https://github.com/acme/api" });
+		const populated = render(
+			<RailHarness
+				nodes={[makeNode("mac", [makeAgent("ag-1", { cwd: "/home/me/api", checkoutId: repo.id, worktreePath: "/home/me/api" })])]}
+				railNodes={new Map([["mac", rail("mac", [repo])]])}
+				ops={stubOps}
+			/>,
+		);
+		expect(populated.container.querySelector("[data-node-strip]")).toBeNull();
+		expect(populated.container.querySelector("[data-node]")).toBeNull();
+		const populatedSection = populated.container.querySelector("[data-node-projects='mac'][data-node-state='online']");
+		expect(populatedSection).not.toBeNull();
+		expect(populatedSection!.querySelector("[data-project-name]")?.textContent).toBe("api");
+		expect(populated.container.querySelectorAll("[data-node-state]")).toHaveLength(1);
+		populated.unmount();
 	});
 
 	it("normalizes canonical repo:<url> keys identically to Rust repo_project_key and disambiguates remote host collisions", () => {
