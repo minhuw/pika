@@ -1187,8 +1187,8 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 				expect(document.querySelector("[data-workspace-subview='conversations'] [data-conversation-id='conv-resumed']")).not.toBeNull(),
 			);
 			expect(document.querySelector("[data-conversation-title]")?.textContent).toBe("Resumed Chat");
-			// `?resume=` query param cleared and no coding AgentThreadView rendered.
-			expect(document.querySelector("[data-location-probe]")?.textContent).not.toContain("resume=");
+			// `?resume=` query param cleared (React Router updates via transition) and no coding AgentThreadView rendered.
+			await waitFor(() => expect(document.querySelector("[data-location-probe]")?.textContent).not.toContain("resume="));
 			expect(document.querySelector("[data-agent-thread='conv-resumed']")).toBeNull();
 		} finally {
 			view.unmount();
