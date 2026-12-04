@@ -1499,6 +1499,7 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
             exclude: None,
             device: None,
             project: None,
+            project_key: None,
             limit: Some(10),
             cursor: None,
         },

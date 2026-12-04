@@ -3288,14 +3288,8 @@ async fn group10_g2_g3_worker_parity_and_adversarial_regressions() {
         pika_core::read_pin::ReadScope::Public,
         SearchQuery {
             q: Some("anything".to_owned()),
-            prefix: None,
-            sort: None,
-            group: None,
-            exclude: None,
-            device: None,
-            project: None,
             limit: Some(10),
-            cursor: None,
+            ..Default::default()
         },
     )
     .await
@@ -4761,7 +4755,7 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(proj_del_plan.status, 200);
     assert_eq!(
         json_body(&proj_del_plan),
-        json!({ "deletedSessions": 1, "deletedHerderRuns": 0 })
+        json!({ "deletedSessions": 1, "deletedHerderRuns": 0, "crossProjectChildren": [] })
     );
     let del_proj = h
         .call("/api/v1/projects/proj-parity", "DELETE", vec![("cookie", &cookie)], vec![])

@@ -7,9 +7,14 @@
 
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::catalog;
 use crate::tokenizer::{split_search_phrases, tokenize_terms};
 use crate::traits::{MetaRead, SqlVal};
-use crate::util::{format_iso_ms, valid_project, valid_repository};
+use crate::util::{
+    basename, format_iso_ms, is_canonical_project_key, is_legacy_local_project_key,
+    local_project_key, valid_project, valid_project_key,
+};
+pub use crate::util::{normalize_repository, repository_label};
 use crate::{CoreError, CoreResult};
 
 pub const CATEGORIES: [&str; 4] = ["user", "feedback", "project", "reference"];
@@ -85,6 +90,8 @@ pub struct MemorySearchQuery<'a> {
     pub q: &'a str,
     pub project: Option<&'a str>,
     pub repository: Option<&'a str>,
+    pub project_key: Option<&'a str>,
+    pub project_root: Option<&'a str>,
     pub scope: Option<&'a str>,
     pub category: Option<&'a str>,
     pub tier: Option<&'a str>,
@@ -100,39 +107,47 @@ pub struct MemorySearchView {
     pub total: usize,
 }
 
-pub fn normalize_repository(url: &str) -> Option<String> {
-    let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "https" && scheme != "http" {
-        return None;
-    }
-    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    if authority.contains('@') {
-        return None;
-    }
-    let mut path = path.trim_end_matches('/');
-    if let Some(stripped) = path.strip_suffix(".git") {
-        path = stripped.trim_end_matches('/');
-    }
-    let url = format!("{scheme}://{}{path}", authority.to_ascii_lowercase());
-    valid_repository(&url).then_some(url)
-}
-
-fn repository_label(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
-    path.rsplit('/').find(|s| valid_project(s)).unwrap_or(path).to_owned()
-}
-
 pub fn project_scope(
     project: Option<&str>,
     repository: Option<&str>,
     device: &str,
 ) -> CoreResult<Option<MemoryScope>> {
+    project_scope_with_key(None, project, repository, None, device)
+}
+
+pub fn project_scope_with_key(
+    project_key: Option<&str>,
+    project: Option<&str>,
+    repository: Option<&str>,
+    project_root: Option<&str>,
+    device: &str,
+) -> CoreResult<Option<MemoryScope>> {
+    let project_key = project_key.map(str::trim).filter(|k| !k.is_empty());
     let project = project.filter(|p| !p.is_empty());
     let repository = repository.filter(|r| !r.is_empty());
+    let project_root = project_root.map(str::trim).filter(|r| !r.is_empty());
     if project.is_some_and(|p| !valid_project(p)) {
         return Err(CoreError::BadRequest("invalid project".to_owned()));
+    }
+    if let Some(pk) = project_key {
+        if !valid_project_key(pk) && !is_legacy_local_project_key(pk) {
+            return Err(CoreError::BadRequest("invalid projectKey".to_owned()));
+        }
+        let label = project
+            .map(str::to_owned)
+            .or_else(|| pk.strip_prefix("repo:").map(repository_label))
+            .or_else(|| project_root.map(|r| basename(r).to_owned()))
+            .or_else(|| {
+                pk.strip_prefix("local:")
+                    .and_then(|rest| rest.rsplit_once('@'))
+                    .map(|(p, _)| p.to_owned())
+            })
+            .unwrap_or_else(|| pk.to_owned());
+        return Ok(Some(MemoryScope {
+            key: pk.to_owned(),
+            kind: "project".to_owned(),
+            label,
+        }));
     }
     if let Some(repository) = repository {
         let url = normalize_repository(repository).ok_or_else(|| {
@@ -141,6 +156,16 @@ pub fn project_scope(
         let label = project.map_or_else(|| repository_label(&url), str::to_owned);
         return Ok(Some(MemoryScope {
             key: format!("repo:{url}"),
+            kind: "project".to_owned(),
+            label,
+        }));
+    }
+    if let Some(root) = project_root {
+        let label = project
+            .map(str::to_owned)
+            .unwrap_or_else(|| basename(root).to_owned());
+        return Ok(Some(MemoryScope {
+            key: local_project_key(device, root),
             kind: "project".to_owned(),
             label,
         }));
@@ -201,7 +226,13 @@ pub fn validate_memory_query<'a>(
             "limit must be 1 to {SEARCH_MAX_LIMIT}"
         )));
     }
-    let project = project_scope(query.project, query.repository, device)?;
+    let project = project_scope_with_key(
+        query.project_key,
+        query.project,
+        query.repository,
+        query.project_root,
+        device,
+    )?;
     Ok(ValidatedMemoryQuery {
         q,
         scope,
@@ -240,11 +271,46 @@ pub fn load_memory_search_inputs(
     project: Option<&str>,
     repository: Option<&str>,
 ) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
-    let proj = project_scope(project, repository, device)?;
+    load_memory_search_inputs_with_key(r, device, None, project, repository, None)
+}
+
+pub fn load_memory_search_inputs_with_key(
+    r: &dyn MetaRead,
+    device: &str,
+    project_key: Option<&str>,
+    project: Option<&str>,
+    repository: Option<&str>,
+    project_root: Option<&str>,
+) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
+    let proj = project_scope_with_key(project_key, project, repository, project_root, device)?;
     let mut scopes = Vec::with_capacity(2);
     scopes.push(stored_scope(r, MemoryScope::user())?);
-    if let Some(p) = proj {
+    if let Some(mut p) = proj {
+        let orig_label = p.label.clone();
+        if is_canonical_project_key(&p.key) || is_legacy_local_project_key(&p.key) {
+            let resolved = catalog::resolve_project_key_rebind(r, &p.key)?;
+            p.key = resolved;
+        }
+        let primary_key = p.key.clone();
+        let is_canonical_local = crate::util::is_canonical_local_project_key(&primary_key);
         scopes.push(stored_scope(r, p)?);
+        // RFC-008 §4.1.2: preserve read compat for pre-existing `local:<name>@<device>` memory scopes.
+        if is_canonical_local && !orig_label.is_empty() && !device.is_empty() {
+            let legacy_key = format!("local:{orig_label}@{device}");
+            let legacy_resolved = catalog::resolve_project_key_rebind(r, &legacy_key)?;
+            if legacy_resolved != primary_key
+                && let Some(row) = r.query_opt(
+                    "SELECT label FROM memory_scopes WHERE key = ?1",
+                    &[SqlVal::Text(legacy_resolved.clone())],
+                )?
+            {
+                scopes.push(MemoryScope {
+                    key: legacy_resolved,
+                    kind: "project".to_owned(),
+                    label: row.get_str(0)?.to_owned(),
+                });
+            }
+        }
     }
 
     let sql = format!(
@@ -478,7 +544,14 @@ pub fn search_memory(
     query: &MemorySearchQuery<'_>,
 ) -> CoreResult<MemorySearchView> {
     let _ = validate_memory_query(device, query)?;
-    let (scopes, notes) = load_memory_search_inputs(r, device, query.project, query.repository)?;
+    let (scopes, notes) = load_memory_search_inputs_with_key(
+        r,
+        device,
+        query.project_key,
+        query.project,
+        query.repository,
+        query.project_root,
+    )?;
     search_memory_in_ram(scopes, notes, device, query)
 }
 

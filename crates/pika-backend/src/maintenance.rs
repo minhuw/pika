@@ -495,7 +495,7 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            // 5. Sweep GC
+            // 5. Sweep GC (including 30-day archived empty `#proj-*` rooms)
             let due_intent = r
                 .query_opt(
                     "SELECT MIN(expires_at) FROM object_intents",
@@ -508,7 +508,17 @@ pub fn plan_alarm_jobs<M: Meta>(
                     &[],
                 )?
                 .and_then(|row| row.get_opt_i64(0).ok().flatten());
-            if due_intent.is_some_and(|t| t <= now_ms) || due_retired.is_some_and(|t| t <= now_ms) {
+            let due_archived_room = r
+                .query_opt(
+                    "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
+                    &[],
+                )?
+                .and_then(|row| row.get_opt_i64(0).ok().flatten())
+                .map(|ts| ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
+            if due_intent.is_some_and(|t| t <= now_ms)
+                || due_retired.is_some_and(|t| t <= now_ms)
+                || due_archived_room.is_some_and(|t| t <= now_ms)
+            {
                 jobs.push(JobMessage::SweepGc {
                     uid: uid.to_owned(),
                     req_id: None,
@@ -516,7 +526,10 @@ pub fn plan_alarm_jobs<M: Meta>(
             }
 
             let mut next: Option<i64> = next_hot_flush;
-            for cand in [due_intent, due_retired].into_iter().flatten() {
+            for cand in [due_intent, due_retired, due_archived_room]
+                .into_iter()
+                .flatten()
+            {
                 if cand > now_ms {
                     next = Some(next.map_or(cand, |n| n.min(cand)));
                 }
@@ -670,7 +683,8 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
         None
     };
 
-    // 5. Pending sweep_gc
+    // 5. Pending sweep_gc (including 30-day expired archived empty `#proj-*` rooms)
+    let archived_cutoff = now_ms.saturating_sub(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS);
     let has_due_gc = meta
         .read(|r| {
             let due_intent = r
@@ -689,7 +703,15 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
                 .map(|row| row.get_bool(0))
                 .transpose()?
                 .unwrap_or(false);
-            Ok(due_intent || due_retired)
+            let due_archived_room = r
+                .query_opt(
+                    "SELECT EXISTS(SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1)",
+                    &[SqlVal::Int(archived_cutoff)],
+                )?
+                .map(|row| row.get_bool(0))
+                .transpose()?
+                .unwrap_or(false);
+            Ok(due_intent || due_retired || due_archived_room)
         })
         .map_err(downcast_core_err)?;
 
@@ -773,6 +795,13 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
                 && let Some(ts) = row.get_opt_i64(0)?
             {
                 consider(ts);
+            }
+            if let Some(row) = r.query_opt(
+                "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
+                &[],
+            )? && let Some(ts) = row.get_opt_i64(0)?
+            {
+                consider(ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
             }
             if ws_pruned.active_ws_count > 0 {
                 consider(now_ms.saturating_add(ws_state::HEARTBEAT_MS));
@@ -918,27 +947,11 @@ pub async fn reindex_user<M: Meta, O: Objects>(
             }
         }
 
-        for table in [
-            "session_models",
-            "session_assistant_ids",
-            "stream_tool_calls",
-            "session_priced_calls",
-            "session_links",
-            "session_hidden",
-            "session_dream",
-            "sessions",
-            "herder_steps",
-            "herder_runs",
-            "session_day",
-            "session_activity_day",
-            "tool_day",
-            "session_commands",
-            "search_hot",
-            "index_segments",
-            "index_dead_upto",
-            "index_dead_doc",
-            "flush_leases",
-        ] {
+        // Clear strictly the derived tables listed in `catalog::REINDEX_CLEAR_TABLES`;
+        // non-derived tables (`workspaces`, `node_agents`, `agent_sessions`,
+        // `project_key_rebinds`, `published_project_conflicts`, `relay_*`, `memory_*`, etc.)
+        // are NEVER cleared by `pika reindex`.
+        for table in catalog::REINDEX_CLEAR_TABLES {
             tx.execute(&format!("DELETE FROM {table}"), &[])?;
         }
         catalog::set_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ, 0)?;

@@ -22,8 +22,9 @@ use crate::requests::{self, MAX_TIME_MS};
 use crate::search_seam::{self, DocDraft, Retraction, SearchDoc, SearchKind};
 use crate::traits::{MetaRead, MetaTx, ZstdCodec};
 use crate::util::{
-    bare_model, basename, cut_bytes, cut_chars, parse_iso_ms, parse_json_lenient, valid_project,
-    valid_repository, worktree_project, xxh3_64,
+    bare_model, basename, canonicalize_project_root, cut_bytes, cut_chars,
+    is_canonical_project_key, local_project_key, parse_iso_ms, parse_json_lenient,
+    repo_project_key, valid_project, valid_repository, worktree_project, xxh3_64,
 };
 use crate::{CoreError, CoreResult, EngineConfig};
 
@@ -40,6 +41,7 @@ pub const CONTEXT_SNAPSHOT_CUSTOM_TYPE: &str = "pi-extensions.context-snapshot";
 pub const MEMORY_DREAM_AGENT_TYPE: &str = "memory-dream";
 pub const MEMORY_CALLS_TYPE: &str = "pika-memory-calls";
 pub const LINK_CUSTOM_TYPE: &str = "pi-extensions.session-link";
+pub const SESSION_KIND_CUSTOM_TYPE: &str = "pi-extensions.session-kind";
 pub const TIMING_CUSTOM_TYPE: &str = "pi-extensions.timing";
 pub const COMMAND_CUSTOM_TYPE: &str = "pi-extensions.command";
 pub const SPOKESMAN_CUSTOM_TYPE: &str = "spokesman-rewrite";
@@ -614,6 +616,9 @@ pub enum SessionLineFact {
     },
     SessionInfo {
         name: Option<String>,
+    },
+    SessionKind {
+        kind: String,
     },
     SessionLink {
         data_json: String,
@@ -1632,6 +1637,19 @@ fn extract_line_streaming_large(
         "custom" => {
             custom_type = raw_string_field(fields, "customType", 256);
             match custom_type.as_deref() {
+                Some(SESSION_KIND_CUSTOM_TYPE) => {
+                    let k = raw_field(fields, "data").and_then(|d| {
+                        scan_raw_object(d.get())
+                            .and_then(|df| raw_string_field(&df, "kind", 64))
+                            .or_else(|| serde_json::from_str::<String>(d.get()).ok())
+                    });
+                    match k.as_deref() {
+                        Some(v @ ("agent" | "conversation")) => SessionLineFact::SessionKind {
+                            kind: v.to_owned(),
+                        },
+                        _ => SessionLineFact::Other,
+                    }
+                }
                 Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE) => {
                     let hash = raw_field(fields, "data")
                         .and_then(|d| scan_raw_object(d.get()))
@@ -2154,6 +2172,15 @@ pub fn extract_line(
             custom_type = string_field(v_ref, "customType");
             let data = v_ref.get("data").unwrap_or(&empty);
             match custom_type.as_deref() {
+                Some(SESSION_KIND_CUSTOM_TYPE) => {
+                    let k = str_field(data, "kind").or_else(|| data.as_str());
+                    match k {
+                        Some(v @ ("agent" | "conversation")) => SessionLineFact::SessionKind {
+                            kind: v.to_owned(),
+                        },
+                        _ => SessionLineFact::Other,
+                    }
+                }
                 Some(LINK_CUSTOM_TYPE) if data.is_object() => {
                     let herder = data.get("herder").filter(|h| h.is_object());
                     let h = |k: &str| herder.and_then(|h| string_field(h, k));
@@ -2600,7 +2627,11 @@ impl FoldState {
         Self::Session(SessionFoldCheckpoint {
             session_id,
             device,
+            kind: "agent".to_owned(),
             project: None,
+            project_key: None,
+            is_child_link: false,
+            entry_kind: None,
             cwd: None,
             name: None,
             title: None,
@@ -2631,6 +2662,7 @@ impl FoldState {
             run_id,
             device,
             repo: None,
+            project_key: None,
             repo_path: None,
             title: None,
             base: None,
@@ -2718,11 +2750,39 @@ impl FoldState {
     }
 }
 
+pub fn compute_session_kind(meta_json: Option<&str>, entry_kind: Option<&str>) -> &'static str {
+    if entry_kind == Some("conversation") {
+        return "conversation";
+    }
+    let meta: Value = meta_json
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or(Value::Null);
+    if str_field(&meta, "kind") == Some("conversation") {
+        return "conversation";
+    }
+    "agent"
+}
+
 pub fn compute_session_project(
     meta_json: Option<&str>,
     link_json: Option<&str>,
     cwd: Option<&str>,
 ) -> Option<String> {
+    let kind = compute_session_kind(meta_json, None);
+    compute_session_project_for_kind(kind, meta_json, link_json, cwd)
+}
+
+/// Derives `sessions.project` display name, strictly skipping `cwd.map(basename)` fallback
+/// whenever explicit `kind == "conversation"` (RFC-008 §4.1.2).
+pub fn compute_session_project_for_kind(
+    kind: &str,
+    meta_json: Option<&str>,
+    link_json: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<String> {
+    if kind == "conversation" {
+        return None;
+    }
     let meta: Value = meta_json
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or(Value::Null);
@@ -2747,6 +2807,51 @@ pub fn compute_session_repository(meta_json: Option<&str>) -> Option<String> {
     string_field(&meta, "repository").filter(|r| valid_repository(r))
 }
 
+/// Computes canonical `project_key` for a session before applying `project_key_rebinds`:
+/// - `kind == "conversation"` -> `None`
+/// - explicit canonical `meta.projectKey` / `meta.project_key`
+/// - `repo:<normalized-url>` when a valid Git remote `repository` is present
+/// - `local:<node_id>:<sha256_16(canonical_root)>` for remote-less directories (`projectRoot` or `cwd`)
+pub fn compute_session_project_key(
+    kind: &str,
+    meta_json: Option<&str>,
+    repository: Option<&str>,
+    device: &str,
+    cwd: Option<&str>,
+    project: Option<&str>,
+) -> Option<String> {
+    if kind == "conversation" {
+        return None;
+    }
+    let meta: Value = meta_json
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or(Value::Null);
+    if let Some(pk) = str_field(&meta, "projectKey")
+        .or_else(|| str_field(&meta, "project_key"))
+        .filter(|k| is_canonical_project_key(k))
+    {
+        return Some(pk.to_owned());
+    }
+    if let Some(rk) = repository.and_then(repo_project_key) {
+        return Some(rk);
+    }
+    if device.is_empty() {
+        return None;
+    }
+    let root = str_field(&meta, "projectRoot")
+        .or_else(|| str_field(&meta, "project_root"))
+        .or(cwd)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(r) = root {
+        return Some(local_project_key(device, &canonicalize_project_root(r)));
+    }
+    project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| local_project_key(device, p))
+}
+
 pub fn compute_herder_repo(meta_json: Option<&str>, repo_path: Option<&str>) -> Option<String> {
     let meta: Value = meta_json
         .and_then(|m| serde_json::from_str(m).ok())
@@ -2755,6 +2860,43 @@ pub fn compute_herder_repo(meta_json: Option<&str>, repo_path: Option<&str>) -> 
         .filter(|r| valid_project(r))
         .or_else(|| repo_path.map(basename))
         .map(str::to_owned)
+}
+
+pub fn compute_herder_project_key(
+    meta_json: Option<&str>,
+    device: &str,
+    repo_path: Option<&str>,
+    repo: Option<&str>,
+) -> Option<String> {
+    let meta: Value = meta_json
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or(Value::Null);
+    if let Some(pk) = str_field(&meta, "projectKey")
+        .or_else(|| str_field(&meta, "project_key"))
+        .filter(|k| is_canonical_project_key(k))
+    {
+        return Some(pk.to_owned());
+    }
+    if let Some(rk) = str_field(&meta, "repository")
+        .filter(|r| valid_repository(r))
+        .and_then(repo_project_key)
+    {
+        return Some(rk);
+    }
+    if device.is_empty() {
+        return None;
+    }
+    let root = str_field(&meta, "projectRoot")
+        .or_else(|| str_field(&meta, "project_root"))
+        .or(repo_path)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(r) = root {
+        return Some(local_project_key(device, &canonicalize_project_root(r)));
+    }
+    repo.map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| local_project_key(device, r))
 }
 
 fn dream_link_json(link_json: Option<&str>) -> bool {
@@ -3414,6 +3556,9 @@ pub fn fold_session_lines(
             SessionLineFact::SessionInfo { name } => {
                 fold.name = name.clone();
             }
+            SessionLineFact::SessionKind { kind } => {
+                fold.entry_kind = Some(kind.clone());
+            }
             SessionLineFact::SessionLink {
                 data_json,
                 kind,
@@ -3458,6 +3603,7 @@ pub fn fold_session_lines(
                 )?;
                 fold.herder_run_id = herder_run_id.clone();
                 fold.link = Some(data_json.clone());
+                fold.is_child_link = true;
                 fold_set_parent(tx, fold)?;
                 let now_in_dream = is_dream_or_dream_ancestor(tx, fold)?;
                 if now_in_dream {
@@ -3596,12 +3742,30 @@ pub fn fold_session_lines(
     }
 
     fold.run_in_progress = fold.run_progress.is_in_progress(fold.open_turn.is_some());
-    fold.project = compute_session_project(
+    fold.kind = compute_session_kind(meta_json, fold.entry_kind.as_deref()).to_owned();
+    fold.project = compute_session_project_for_kind(
+        &fold.kind,
         meta_json,
         fold.link.as_deref(),
         fold.cwd.as_deref(),
     );
-    fold.repository = compute_session_repository(meta_json);
+    fold.repository = if fold.kind == "conversation" {
+        None
+    } else {
+        compute_session_repository(meta_json)
+    };
+    let raw_project_key = compute_session_project_key(
+        &fold.kind,
+        meta_json,
+        fold.repository.as_deref(),
+        &fold.device,
+        fold.cwd.as_deref(),
+        fold.project.as_deref(),
+    );
+    fold.project_key = match raw_project_key {
+        Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
+        None => None,
+    };
     fold.title = fold
         .name
         .clone()
@@ -3628,7 +3792,9 @@ pub fn fold_session_lines(
             sid: stream_id,
             id: fold.session_id.clone(),
             device: fold.device.clone(),
+            kind: fold.kind.clone(),
             project: fold.project.clone(),
+            project_key: fold.project_key.clone(),
             cwd: fold.cwd.clone(),
             name: fold.name.clone(),
             title: fold.title.clone(),
@@ -3647,6 +3813,7 @@ pub fn fold_session_lines(
             cost: fold.recorded_cost,
             parent_session_id: fold.parent_session_id.clone(),
             link: fold.link.clone(),
+            is_child_link: fold.is_child_link,
             child_count: i64::from(fold.child_count),
             herder_run_id: fold.herder_run_id.clone(),
             repository: fold.repository.clone(),
@@ -3984,6 +4151,16 @@ pub fn fold_herder_lines(
             .to_owned()
         });
     fold.repo = compute_herder_repo(meta_json, fold.repo_path.as_deref());
+    let raw_herder_key = compute_herder_project_key(
+        meta_json,
+        &fold.device,
+        fold.repo_path.as_deref(),
+        fold.repo.as_deref(),
+    );
+    fold.project_key = match raw_herder_key {
+        Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
+        None => None,
+    };
 
     catalog::upsert_herder_run(
         tx,
@@ -3992,6 +4169,7 @@ pub fn fold_herder_lines(
             run_id: fold.run_id.clone(),
             device: fold.device.clone(),
             repo: fold.repo.clone(),
+            project_key: fold.project_key.clone(),
             repo_path: fold.repo_path.clone(),
             title: fold.title.clone(),
             base: fold.base.clone(),
@@ -4013,7 +4191,7 @@ pub fn fold_herder_lines(
     Ok(())
 }
 
-/// Refreshes metadata-only changes (`project`, `repository`, `repo`) when `lines.is_empty() && meta_changed`.
+/// Refreshes metadata-only changes (`kind`, `project`, `project_key`, `repository`, `repo`) when `lines.is_empty() && meta_changed`.
 pub fn refresh_stream_meta(
     tx: &mut dyn MetaTx,
     stream_id: i64,
@@ -4022,22 +4200,60 @@ pub fn refresh_stream_meta(
 ) -> CoreResult<()> {
     match fold {
         FoldState::Session(s) => {
-            s.project = compute_session_project(meta_json, s.link.as_deref(), s.cwd.as_deref());
-            s.repository = compute_session_repository(meta_json);
+            s.kind = compute_session_kind(meta_json, s.entry_kind.as_deref()).to_owned();
+            s.project = compute_session_project_for_kind(
+                &s.kind,
+                meta_json,
+                s.link.as_deref(),
+                s.cwd.as_deref(),
+            );
+            s.repository = if s.kind == "conversation" {
+                None
+            } else {
+                compute_session_repository(meta_json)
+            };
+            let raw_pk = compute_session_project_key(
+                &s.kind,
+                meta_json,
+                s.repository.as_deref(),
+                &s.device,
+                s.cwd.as_deref(),
+                s.project.as_deref(),
+            );
+            s.project_key = match raw_pk {
+                Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
+                None => None,
+            };
             tx.execute(
-                "UPDATE sessions SET project = ?2, repository = ?3 WHERE sid = ?1",
+                "UPDATE sessions SET kind = ?2, project = ?3, project_key = ?4, repository = ?5 WHERE sid = ?1",
                 &[
                     crate::traits::SqlVal::Int(stream_id),
+                    crate::traits::SqlVal::Text(s.kind.clone()),
                     s.project.clone().into(),
+                    s.project_key.clone().into(),
                     s.repository.clone().into(),
                 ],
             )?;
         }
         FoldState::Herder(h) => {
             h.repo = compute_herder_repo(meta_json, h.repo_path.as_deref());
+            let raw_pk = compute_herder_project_key(
+                meta_json,
+                &h.device,
+                h.repo_path.as_deref(),
+                h.repo.as_deref(),
+            );
+            h.project_key = match raw_pk {
+                Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
+                None => None,
+            };
             tx.execute(
-                "UPDATE herder_runs SET repo = ?2 WHERE rid = ?1",
-                &[crate::traits::SqlVal::Int(stream_id), h.repo.clone().into()],
+                "UPDATE herder_runs SET repo = ?2, project_key = ?3 WHERE rid = ?1",
+                &[
+                    crate::traits::SqlVal::Int(stream_id),
+                    h.repo.clone().into(),
+                    h.project_key.clone().into(),
+                ],
             )?;
         }
     }
@@ -4068,7 +4284,9 @@ mod tests {
                     sid: sr.id,
                     id: "s-dream".into(),
                     device: "mac".into(),
+                    kind: "agent".into(),
                     project: Some("proj".into()),
+                    project_key: None,
                     cwd: None,
                     name: None,
                     title: None,
@@ -4086,6 +4304,7 @@ mod tests {
                     cache_write: 0,
                     cost: 0.0,
                     parent_session_id: None,
+                    is_child_link: false,
                     link: Some(r#"{"agentType":"memory-dream"}"#.into()),
                     child_count: 0,
                     herder_run_id: None,

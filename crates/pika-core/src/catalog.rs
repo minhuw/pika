@@ -1,9 +1,74 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Result, bail};
 
 use crate::traits::{MAX_BIND_PARAMS, MetaRead, MetaTx, SqlVal, assert_bind_limit};
+use crate::util::{
+    canonicalize_project_root, is_canonical_project_key, local_project_key, repo_project_key,
+};
 use crate::ws_state::{NodeChannelRow, OfflineOwnerRow, RelayOnlineRow};
+
+/// Non-derived state tables that MUST NEVER be cleared by `pika reindex` (RFC-008 §4.1).
+pub const NON_DERIVED_TABLES: &[&str] = &[
+    "settings",
+    "auth_sessions",
+    "nodes",
+    "join_tickets",
+    "pending_node_deletes",
+    "deleted_streams",
+    "hidden_sessions",
+    "memory_scopes",
+    "memory_notes",
+    "memory_revisions",
+    "memory_dream_leases",
+    "memory_dream_batches",
+    "memory_checkpoints",
+    "relay_rooms",
+    "relay_room_members",
+    "relay_room_messages",
+    "relay_events",
+    "relay_mailbox",
+    "relay_boards",
+    "deck_projects",
+    "visitor_day_key",
+    "visitor_views",
+    "owner_tokens",
+    "node_channels",
+    "relay_online",
+    "relay_remembered",
+    "ws_rate_limits",
+    "telemetry_hourly",
+    "telemetry_anomalies",
+    "workspaces",
+    "node_agents",
+    "agent_sessions",
+    "project_key_rebinds",
+    "published_project_conflicts",
+];
+
+/// Derived projection, rollup, and search index tables rebuilt by `pika reindex`.
+/// Strictly disjoint from [`NON_DERIVED_TABLES`].
+pub const REINDEX_CLEAR_TABLES: &[&str] = &[
+    "session_models",
+    "session_assistant_ids",
+    "stream_tool_calls",
+    "session_priced_calls",
+    "session_links",
+    "session_hidden",
+    "session_dream",
+    "sessions",
+    "herder_steps",
+    "herder_runs",
+    "session_day",
+    "session_activity_day",
+    "tool_day",
+    "session_commands",
+    "search_hot",
+    "index_segments",
+    "index_dead_upto",
+    "index_dead_doc",
+    "flush_leases",
+];
 
 pub const MAX_ENCODED_ROW_BYTES: usize = 512 * 1024;
 pub const TAIL_CHUNK_SPLIT_THRESHOLD: usize = 384 * 1024;
@@ -171,7 +236,11 @@ CREATE TABLE IF NOT EXISTS relay_rooms (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     representative TEXT,
-    next_seq INTEGER NOT NULL
+    next_seq INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('workspace', 'project', 'custom')),
+    workspace_id TEXT,
+    project_key TEXT,
+    archived_at INTEGER
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS relay_room_members (
@@ -182,6 +251,7 @@ CREATE TABLE IF NOT EXISTS relay_room_members (
     title TEXT,
     project TEXT,
     model TEXT,
+    cwd TEXT,
     joined_at INTEGER NOT NULL,
     PRIMARY KEY (room, session_id)
 ) WITHOUT ROWID;
@@ -333,6 +403,53 @@ CREATE TABLE IF NOT EXISTS telemetry_anomalies (
     detail TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    room_name TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS node_agents (
+    node_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('agent', 'conversation')),
+    workspace_id TEXT,
+    project_key TEXT,
+    project_name TEXT,
+    project_root TEXT,
+    cwd TEXT,
+    name TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    current_session_id TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, agent_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_node_agents_workspace ON node_agents (workspace_id) WHERE workspace_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_node_agents_project_active ON node_agents (project_key) WHERE kind = 'agent' AND archived = 0 AND project_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    session_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    linked_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_agent ON agent_sessions (node_id, agent_id);
+
+CREATE TABLE IF NOT EXISTS project_key_rebinds (
+    from_key TEXT PRIMARY KEY,
+    to_key TEXT NOT NULL,
+    rebound_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS published_project_conflicts (
+    legacy_name TEXT PRIMARY KEY,
+    candidates_json TEXT NOT NULL,
+    detected_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
 -- ============================================================================
 -- B. Catalog, Derived, Rollup, Search, & GC Tables (25 tables)
 -- ============================================================================
@@ -383,7 +500,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     sid INTEGER PRIMARY KEY,
     id TEXT UNIQUE NOT NULL,
     device TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent', 'conversation')),
     project TEXT,
+    project_key TEXT,
     cwd TEXT,
     name TEXT,
     title TEXT,
@@ -402,6 +521,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     cost REAL NOT NULL DEFAULT 0,
     parent_session_id TEXT,
     link TEXT,
+    is_child_link INTEGER NOT NULL DEFAULT 0,
     child_count INTEGER NOT NULL DEFAULT 0,
     herder_run_id TEXT,
     repository TEXT,
@@ -483,6 +603,7 @@ CREATE TABLE IF NOT EXISTS herder_runs (
     run_id TEXT NOT NULL UNIQUE,
     device TEXT NOT NULL,
     repo TEXT,
+    project_key TEXT,
     repo_path TEXT,
     title TEXT,
     base TEXT,
@@ -878,8 +999,106 @@ pub fn plan_tail_chunk_splits(
     Ok(chunks)
 }
 
+pub const CATALOG_RFC008_INDEXES_SQL: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_rooms_workspace ON relay_rooms (workspace_id) WHERE workspace_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_rooms_project ON relay_rooms (project_key) WHERE project_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_relay_rooms_kind_archived ON relay_rooms (kind, archived_at);
+CREATE INDEX IF NOT EXISTS sessions_project_key ON sessions(project_key, last_at DESC, id DESC) WHERE project_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS sessions_kind_last ON sessions(kind, last_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_parent_child_link ON sessions(parent_session_id) WHERE is_child_link = 1;
+CREATE INDEX IF NOT EXISTS herder_runs_project_key ON herder_runs(project_key, last_at DESC, run_id DESC) WHERE project_key IS NOT NULL;
+"#;
+
+fn table_has_column(tx: &dyn MetaRead, table: &str, col: &str) -> Result<bool> {
+    let rows = tx.query(&format!("PRAGMA table_info(\"{table}\")"), &[])?;
+    for row in rows {
+        if row.get_str(1)? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_column(tx: &mut dyn MetaTx, table: &str, col: &str, alter_sql: &str) -> Result<()> {
+    if !table_has_column(tx, table, col)? {
+        tx.execute(alter_sql, &[])?;
+    }
+    Ok(())
+}
+
+fn sqlite_now_ms(tx: &dyn MetaRead) -> i64 {
+    tx.query_opt("SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000", &[])
+        .ok()
+        .flatten()
+        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .unwrap_or(0)
+}
+
 pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
+    init_schema_at(tx, None)
+}
+
+pub fn init_schema_at(tx: &mut dyn MetaTx, now_ms: Option<i64>) -> Result<()> {
     tx.execute_batch(CATALOG_SCHEMA_SQL)?;
+
+    // Idempotent RFC-008 column upgrades for existing pre-RFC-008 databases.
+    ensure_column(
+        tx,
+        "sessions",
+        "kind",
+        "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent', 'conversation'))",
+    )?;
+    ensure_column(
+        tx,
+        "sessions",
+        "project_key",
+        "ALTER TABLE sessions ADD COLUMN project_key TEXT",
+    )?;
+    ensure_column(
+        tx,
+        "sessions",
+        "is_child_link",
+        "ALTER TABLE sessions ADD COLUMN is_child_link INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        tx,
+        "herder_runs",
+        "project_key",
+        "ALTER TABLE herder_runs ADD COLUMN project_key TEXT",
+    )?;
+    ensure_column(
+        tx,
+        "relay_rooms",
+        "kind",
+        "ALTER TABLE relay_rooms ADD COLUMN kind TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('workspace', 'project', 'custom'))",
+    )?;
+    ensure_column(
+        tx,
+        "relay_rooms",
+        "workspace_id",
+        "ALTER TABLE relay_rooms ADD COLUMN workspace_id TEXT",
+    )?;
+    ensure_column(
+        tx,
+        "relay_rooms",
+        "project_key",
+        "ALTER TABLE relay_rooms ADD COLUMN project_key TEXT",
+    )?;
+    ensure_column(
+        tx,
+        "relay_rooms",
+        "archived_at",
+        "ALTER TABLE relay_rooms ADD COLUMN archived_at INTEGER",
+    )?;
+    ensure_column(
+        tx,
+        "relay_room_members",
+        "cwd",
+        "ALTER TABLE relay_room_members ADD COLUMN cwd TEXT",
+    )?;
+
+    tx.execute_batch(CATALOG_RFC008_INDEXES_SQL)?;
+
     for key in [
         SETTING_FLUSHED_HOT_SEQ,
         SETTING_TOMBSTONE_GEN,
@@ -898,6 +1117,87 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
             SqlVal::Blob(vec![0u8; 8]),
         ],
     )?;
+
+    let effective_now = now_ms.unwrap_or_else(|| sqlite_now_ms(tx));
+    upgrade_rfc008_data_tx(tx, effective_now)?;
+    Ok(())
+}
+
+/// Backfills `sessions.is_child_link`, `sessions.project_key`, `herder_runs.project_key`,
+/// and runs fail-closed `published_projects` migration for existing pre-RFC-008 databases.
+pub fn upgrade_rfc008_data_tx(tx: &mut dyn MetaTx, now_ms: i64) -> Result<()> {
+    // 1. Backfill `sessions.is_child_link = 1` for pre-existing session-link rows.
+    tx.execute(
+        "UPDATE sessions SET is_child_link = 1
+         WHERE is_child_link = 0 AND (
+             link IS NOT NULL
+             OR EXISTS (SELECT 1 FROM session_links l WHERE l.sid = sessions.sid AND l.source = 'entry')
+         )",
+        &[],
+    )?;
+
+    // 2. Backfill `sessions.project_key` where missing on coding sessions.
+    let session_rows = tx.query(
+        "SELECT sid, device, project, cwd, repository FROM sessions
+         WHERE project_key IS NULL AND kind != 'conversation'
+           AND (repository IS NOT NULL OR cwd IS NOT NULL OR project IS NOT NULL)",
+        &[],
+    )?;
+    for row in session_rows {
+        let sid = row.get_i64(0)?;
+        let device = row.get_str(1)?;
+        let project = row.get_opt_str(2)?;
+        let cwd = row.get_opt_str(3)?;
+        let repository = row.get_opt_str(4)?;
+        let raw_key = repository
+            .and_then(repo_project_key)
+            .or_else(|| {
+                cwd.filter(|c| !c.trim().is_empty() && !device.is_empty())
+                    .map(|c| local_project_key(device, &canonicalize_project_root(c)))
+            })
+            .or_else(|| {
+                project
+                    .filter(|p| !p.trim().is_empty() && !device.is_empty())
+                    .map(|p| local_project_key(device, p))
+            });
+        if let Some(k) = raw_key {
+            let resolved = resolve_project_key_rebind(tx, &k)?;
+            tx.execute(
+                "UPDATE sessions SET project_key = ?2 WHERE sid = ?1",
+                &[SqlVal::Int(sid), SqlVal::Text(resolved)],
+            )?;
+        }
+    }
+
+    // 3. Backfill `herder_runs.project_key` where missing.
+    let herder_rows = tx.query(
+        "SELECT rid, device, repo, repo_path FROM herder_runs
+         WHERE project_key IS NULL AND (repo_path IS NOT NULL OR repo IS NOT NULL)",
+        &[],
+    )?;
+    for row in herder_rows {
+        let rid = row.get_i64(0)?;
+        let device = row.get_str(1)?;
+        let repo = row.get_opt_str(2)?;
+        let repo_path = row.get_opt_str(3)?;
+        let raw_key = repo_path
+            .filter(|p| !p.trim().is_empty() && !device.is_empty())
+            .map(|p| local_project_key(device, &canonicalize_project_root(p)))
+            .or_else(|| {
+                repo.filter(|r| !r.trim().is_empty() && !device.is_empty())
+                    .map(|r| local_project_key(device, r))
+            });
+        if let Some(k) = raw_key {
+            let resolved = resolve_project_key_rebind(tx, &k)?;
+            tx.execute(
+                "UPDATE herder_runs SET project_key = ?2 WHERE rid = ?1",
+                &[SqlVal::Int(rid), SqlVal::Text(resolved)],
+            )?;
+        }
+    }
+
+    // 4. Fail-closed `published_projects` migration (short name -> canonical project_key).
+    let _ = migrate_published_projects_tx(tx, now_ms)?;
     Ok(())
 }
 
@@ -1760,6 +2060,300 @@ pub fn set_published_projects(tx: &mut dyn MetaTx, projects: &BTreeSet<String>) 
     set_blob_setting(tx, SETTING_PUBLISHED_PROJECTS, &bytes)
 }
 
+/// Returns `true` iff a session with `(project_key, project)` is publicly visible under `published`.
+/// Canonical `project_key` entries match ONLY `sessions.project_key`; legacy short-name entries
+/// match `sessions.project` only when non-canonical (ambiguous legacy names are removed fail-closed
+/// by [`migrate_published_projects_tx`]).
+pub fn is_session_published(
+    published: &BTreeSet<String>,
+    project_key: Option<&str>,
+    project: Option<&str>,
+) -> bool {
+    if let Some(pk) = project_key
+        && !pk.is_empty()
+        && published.contains(pk)
+    {
+        return true;
+    }
+    if let Some(p) = project
+        && !p.is_empty()
+        && !is_canonical_project_key(p)
+        && published.contains(p)
+    {
+        return true;
+    }
+    false
+}
+
+/// Resolves any explicit `project_key_rebinds` chain (`from_key -> to_key`), cycle-safe.
+pub fn resolve_project_key_rebind(r: &dyn MetaRead, key: &str) -> Result<String> {
+    let mut cur = key.to_owned();
+    let mut seen = HashSet::new();
+    for _ in 0..8 {
+        if !seen.insert(cur.clone()) {
+            break;
+        }
+        let Some(row) = r.query_opt(
+            "SELECT to_key FROM project_key_rebinds WHERE from_key = ?1",
+            &[SqlVal::Text(cur.clone())],
+        )?
+        else {
+            break;
+        };
+        cur = row.get_str(0)?.to_owned();
+    }
+    Ok(cur)
+}
+
+pub fn upsert_project_key_rebind(
+    tx: &mut dyn MetaTx,
+    from_key: &str,
+    to_key: &str,
+    rebound_at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO project_key_rebinds (from_key, to_key, rebound_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(from_key) DO UPDATE SET to_key = excluded.to_key, rebound_at = excluded.rebound_at",
+        &[
+            SqlVal::Text(from_key.to_owned()),
+            SqlVal::Text(to_key.to_owned()),
+            SqlVal::Int(rebound_at),
+        ],
+    )?;
+    // Flatten any existing chains pointing at `from_key` to point straight to `to_key`.
+    tx.execute(
+        "UPDATE project_key_rebinds SET to_key = ?2, rebound_at = ?3 WHERE to_key = ?1 AND from_key != ?2",
+        &[
+            SqlVal::Text(from_key.to_owned()),
+            SqlVal::Text(to_key.to_owned()),
+            SqlVal::Int(rebound_at),
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedProjectConflictRow {
+    pub legacy_name: String,
+    pub candidates: Vec<String>,
+    pub detected_at: i64,
+}
+
+pub fn list_published_project_conflicts(
+    r: &dyn MetaRead,
+) -> Result<Vec<PublishedProjectConflictRow>> {
+    let rows = r.query(
+        "SELECT legacy_name, candidates_json, detected_at
+         FROM published_project_conflicts ORDER BY legacy_name ASC",
+        &[],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let legacy_name = row.get_str(0)?.to_owned();
+        let candidates: Vec<String> = serde_json::from_str(row.get_str(1)?).unwrap_or_default();
+        let detected_at = row.get_i64(2)?;
+        out.push(PublishedProjectConflictRow {
+            legacy_name,
+            candidates,
+            detected_at,
+        });
+    }
+    Ok(out)
+}
+
+pub fn get_published_project_conflict(
+    r: &dyn MetaRead,
+    legacy_name: &str,
+) -> Result<Option<PublishedProjectConflictRow>> {
+    let row = r.query_opt(
+        "SELECT legacy_name, candidates_json, detected_at
+         FROM published_project_conflicts WHERE legacy_name = ?1",
+        &[SqlVal::Text(legacy_name.to_owned())],
+    )?;
+    row.map(|r| {
+        Ok(PublishedProjectConflictRow {
+            legacy_name: r.get_str(0)?.to_owned(),
+            candidates: serde_json::from_str(r.get_str(1)?).unwrap_or_default(),
+            detected_at: r.get_i64(2)?,
+        })
+    })
+    .transpose()
+}
+
+pub fn upsert_published_project_conflict(
+    tx: &mut dyn MetaTx,
+    legacy_name: &str,
+    candidates: &[String],
+    detected_at: i64,
+) -> Result<()> {
+    let json_str = serde_json::to_string(candidates)?;
+    tx.execute(
+        "INSERT INTO published_project_conflicts (legacy_name, candidates_json, detected_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(legacy_name) DO UPDATE SET
+            candidates_json = excluded.candidates_json,
+            detected_at = excluded.detected_at",
+        &[
+            SqlVal::Text(legacy_name.to_owned()),
+            SqlVal::Text(json_str),
+            SqlVal::Int(detected_at),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_published_project_conflict(tx: &mut dyn MetaTx, legacy_name: &str) -> Result<usize> {
+    tx.execute(
+        "DELETE FROM published_project_conflicts WHERE legacy_name = ?1",
+        &[SqlVal::Text(legacy_name.to_owned())],
+    )
+}
+
+/// Lists sorted distinct canonical `project_key`s matching a short display name `project_name`
+/// across `sessions`, `herder_runs`, and canonical `memory_scopes`.
+pub fn distinct_project_keys_for_name(r: &dyn MetaRead, project_name: &str) -> Result<Vec<String>> {
+    let rows = r.query(
+        "SELECT DISTINCT project_key FROM sessions WHERE project = ?1 AND project_key IS NOT NULL
+         UNION
+         SELECT DISTINCT project_key FROM herder_runs WHERE repo = ?1 AND project_key IS NOT NULL
+         UNION
+         SELECT DISTINCT key FROM memory_scopes
+          WHERE kind = 'project' AND label = ?1
+            AND (key LIKE 'repo:%' OR (key LIKE 'local:%:%' AND key NOT LIKE '%@%'))
+         ORDER BY 1 ASC",
+        &[SqlVal::Text(project_name.to_owned())],
+    )?;
+    rows.into_iter()
+        .map(|row| Ok(row.get_str(0)?.to_owned()))
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublishedMigrationReport {
+    pub auto_migrated: Vec<(String, String)>,
+    pub conflicts: Vec<(String, Vec<String>)>,
+}
+
+/// Fail-closed migration of legacy short-name entries in `published_projects` to canonical `project_key`:
+/// - Unique match (`1` distinct `project_key`) -> auto-migrated to `project_key`.
+/// - Ambiguous match (`> 1` distinct `project_key`s) -> fail closed: removed from live
+///   `published_projects` and recorded in `published_project_conflicts`.
+/// - Canonical `project_key` entries follow `project_key_rebinds`.
+pub fn migrate_published_projects_tx(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+) -> Result<PublishedMigrationReport> {
+    let mut current = get_published_projects(tx)?;
+    // Also read legacy SQL `published_projects` table if a pre-v2 DB had one.
+    let has_legacy_table = tx
+        .query_opt(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'published_projects'",
+            &[],
+        )?
+        .is_some();
+    if has_legacy_table {
+        let col = if table_has_column(tx, "published_projects", "project_key")? {
+            Some("project_key")
+        } else if table_has_column(tx, "published_projects", "project")? {
+            Some("project")
+        } else {
+            None
+        };
+        if let Some(col_name) = col {
+            for row in tx.query(&format!("SELECT \"{col_name}\" FROM published_projects"), &[])? {
+                if let Ok(s) = row.get_str(0)
+                    && !s.trim().is_empty()
+                {
+                    current.insert(s.to_owned());
+                }
+            }
+        }
+    }
+
+    if current.is_empty() {
+        return Ok(PublishedMigrationReport::default());
+    }
+
+    let mut migrated = BTreeSet::new();
+    let mut changed = false;
+    let mut report = PublishedMigrationReport::default();
+
+    for entry in &current {
+        if is_canonical_project_key(entry) {
+            let resolved = resolve_project_key_rebind(tx, entry)?;
+            if &resolved != entry {
+                changed = true;
+            }
+            migrated.insert(resolved);
+            continue;
+        }
+        let candidates = distinct_project_keys_for_name(tx, entry)?;
+        match candidates.as_slice() {
+            [single] => {
+                let resolved = resolve_project_key_rebind(tx, single)?;
+                migrated.insert(resolved.clone());
+                report.auto_migrated.push((entry.clone(), resolved));
+                changed = true;
+            }
+            many if many.len() > 1 => {
+                // Fail closed: remove from live public visibility and persist conflict.
+                let mut resolved_candidates = BTreeSet::new();
+                for c in many {
+                    resolved_candidates.insert(resolve_project_key_rebind(tx, c)?);
+                }
+                let final_cands: Vec<String> = resolved_candidates.into_iter().collect();
+                if final_cands.len() == 1 {
+                    migrated.insert(final_cands[0].clone());
+                    report
+                        .auto_migrated
+                        .push((entry.clone(), final_cands[0].clone()));
+                } else {
+                    upsert_published_project_conflict(tx, entry, &final_cands, now_ms)?;
+                    report.conflicts.push((entry.clone(), final_cands));
+                }
+                changed = true;
+            }
+            _ => {
+                // 0 matching project keys yet: keep entry without creating a conflict.
+                migrated.insert(entry.clone());
+            }
+        }
+    }
+
+    if changed || has_legacy_table {
+        set_published_projects(tx, &migrated)?;
+    }
+    Ok(report)
+}
+
+/// Sweeps `kind = 'project'` rooms whose `archived_at IS NOT NULL AND archived_at <= cutoff_ms`
+/// (30-day retention window per RFC-008 §4.2.3).
+pub fn sweep_expired_archived_project_rooms(tx: &mut dyn MetaTx, cutoff_ms: i64) -> Result<usize> {
+    let rows = tx.query(
+        "SELECT name FROM relay_rooms
+         WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1",
+        &[SqlVal::Int(cutoff_ms)],
+    )?;
+    let mut deleted = 0usize;
+    for row in rows {
+        let name = row.get_str(0)?.to_owned();
+        tx.execute(
+            "DELETE FROM relay_room_messages WHERE room = ?1",
+            &[SqlVal::Text(name.clone())],
+        )?;
+        tx.execute(
+            "DELETE FROM relay_room_members WHERE room = ?1",
+            &[SqlVal::Text(name.clone())],
+        )?;
+        deleted += tx.execute(
+            "DELETE FROM relay_rooms WHERE name = ?1",
+            &[SqlVal::Text(name)],
+        )?;
+    }
+    Ok(deleted)
+}
+
 pub fn bump_catalog_rev(tx: &mut dyn MetaTx) -> Result<u64> {
     bump_u64_setting(tx, SETTING_CATALOG_REV)
 }
@@ -1957,7 +2551,9 @@ pub struct SessionCatalogRow {
     pub sid: i64,
     pub id: String,
     pub device: String,
+    pub kind: String,
     pub project: Option<String>,
+    pub project_key: Option<String>,
     pub cwd: Option<String>,
     pub name: Option<String>,
     pub title: Option<String>,
@@ -1976,6 +2572,7 @@ pub struct SessionCatalogRow {
     pub cost: f64,
     pub parent_session_id: Option<String>,
     pub link: Option<String>,
+    pub is_child_link: bool,
     pub child_count: i64,
     pub herder_run_id: Option<String>,
     pub repository: Option<String>,
@@ -1985,16 +2582,18 @@ pub struct SessionCatalogRow {
 pub fn upsert_session(tx: &mut dyn MetaTx, s: &SessionCatalogRow) -> Result<()> {
     tx.execute(
         "INSERT INTO sessions (
-            sid, id, device, project, cwd, name, title, first_prompt, version, header_parent,
+            sid, id, device, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
             started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
-            cost, parent_session_id, link, child_count, herder_run_id, repository, price_gen
+            cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-            ?20, ?21, ?22, ?23, ?24, ?25, ?26
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+            ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
          )
          ON CONFLICT(sid) DO UPDATE SET
+            kind = excluded.kind,
             project = excluded.project,
+            project_key = excluded.project_key,
             cwd = excluded.cwd,
             name = excluded.name,
             title = excluded.title,
@@ -2013,6 +2612,7 @@ pub fn upsert_session(tx: &mut dyn MetaTx, s: &SessionCatalogRow) -> Result<()> 
             cost = excluded.cost,
             parent_session_id = excluded.parent_session_id,
             link = excluded.link,
+            is_child_link = excluded.is_child_link,
             child_count = excluded.child_count,
             herder_run_id = excluded.herder_run_id,
             repository = excluded.repository,
@@ -2021,7 +2621,13 @@ pub fn upsert_session(tx: &mut dyn MetaTx, s: &SessionCatalogRow) -> Result<()> 
             SqlVal::Int(s.sid),
             SqlVal::Text(s.id.clone()),
             SqlVal::Text(s.device.clone()),
+            SqlVal::Text(if s.kind == "conversation" {
+                "conversation".to_owned()
+            } else {
+                "agent".to_owned()
+            }),
             s.project.clone().into(),
+            s.project_key.clone().into(),
             s.cwd.clone().into(),
             s.name.clone().into(),
             s.title.clone().into(),
@@ -2040,6 +2646,7 @@ pub fn upsert_session(tx: &mut dyn MetaTx, s: &SessionCatalogRow) -> Result<()> 
             SqlVal::Real(s.cost),
             s.parent_session_id.clone().into(),
             s.link.clone().into(),
+            SqlVal::Int(i64::from(s.is_child_link)),
             SqlVal::Int(s.child_count),
             s.herder_run_id.clone().into(),
             s.repository.clone().into(),
@@ -2058,16 +2665,18 @@ pub fn upsert_session_with_cost_delta(
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO sessions (
-            sid, id, device, project, cwd, name, title, first_prompt, version, header_parent,
+            sid, id, device, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
             started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
-            cost, parent_session_id, link, child_count, herder_run_id, repository, price_gen
+            cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-            ?20, ?21, ?22, ?23, ?24, ?25, ?26
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+            ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
          )
          ON CONFLICT(sid) DO UPDATE SET
+            kind = excluded.kind,
             project = excluded.project,
+            project_key = excluded.project_key,
             cwd = excluded.cwd,
             name = excluded.name,
             title = excluded.title,
@@ -2083,9 +2692,10 @@ pub fn upsert_session_with_cost_delta(
             output = excluded.output,
             cache_read = excluded.cache_read,
             cache_write = excluded.cache_write,
-            cost = MAX(0.0, sessions.cost + ?27),
+            cost = MAX(0.0, sessions.cost + ?30),
             parent_session_id = excluded.parent_session_id,
             link = excluded.link,
+            is_child_link = excluded.is_child_link,
             child_count = excluded.child_count,
             herder_run_id = excluded.herder_run_id,
             repository = excluded.repository,
@@ -2094,7 +2704,13 @@ pub fn upsert_session_with_cost_delta(
             SqlVal::Int(s.sid),
             SqlVal::Text(s.id.clone()),
             SqlVal::Text(s.device.clone()),
+            SqlVal::Text(if s.kind == "conversation" {
+                "conversation".to_owned()
+            } else {
+                "agent".to_owned()
+            }),
             s.project.clone().into(),
+            s.project_key.clone().into(),
             s.cwd.clone().into(),
             s.name.clone().into(),
             s.title.clone().into(),
@@ -2113,6 +2729,7 @@ pub fn upsert_session_with_cost_delta(
             SqlVal::Real(s.cost),
             s.parent_session_id.clone().into(),
             s.link.clone().into(),
+            SqlVal::Int(i64::from(s.is_child_link)),
             SqlVal::Int(s.child_count),
             s.herder_run_id.clone().into(),
             s.repository.clone().into(),
@@ -2403,6 +3020,7 @@ pub struct HerderRunCatalogRow {
     pub run_id: String,
     pub device: String,
     pub repo: Option<String>,
+    pub project_key: Option<String>,
     pub repo_path: Option<String>,
     pub title: Option<String>,
     pub base: Option<String>,
@@ -2423,16 +3041,17 @@ pub struct HerderRunCatalogRow {
 pub fn upsert_herder_run(tx: &mut dyn MetaTx, r: &HerderRunCatalogRow) -> Result<()> {
     tx.execute(
         "INSERT INTO herder_runs (
-            rid, run_id, device, repo, repo_path, title, base, session_id, status,
+            rid, run_id, device, repo, project_key, repo_path, title, base, session_id, status,
             verdict, goal_sha256, plan_sha256, goal_approved, delivered, finished_status,
             started_at, last_at, event_count, step_count
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-            ?10, ?11, ?12, ?13, ?14, ?15,
-            ?16, ?17, ?18, ?19
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15, ?16,
+            ?17, ?18, ?19, ?20
          )
          ON CONFLICT(rid) DO UPDATE SET
             repo = excluded.repo,
+            project_key = excluded.project_key,
             repo_path = excluded.repo_path,
             title = excluded.title,
             base = excluded.base,
@@ -2453,6 +3072,7 @@ pub fn upsert_herder_run(tx: &mut dyn MetaTx, r: &HerderRunCatalogRow) -> Result
             SqlVal::Text(r.run_id.clone()),
             SqlVal::Text(r.device.clone()),
             r.repo.clone().into(),
+            r.project_key.clone().into(),
             r.repo_path.clone().into(),
             r.title.clone().into(),
             r.base.clone().into(),
@@ -3457,7 +4077,7 @@ mod tests {
             .unwrap();
 
         let expected = [
-            // 20 core non-derived + join_tickets + pending_node_deletes + owner_tokens + 4 WS + 2 telemetry = 29
+            // 29 existing non-derived + 5 RFC-008 non-derived = 34
             "settings",
             "auth_sessions",
             "nodes",
@@ -3487,6 +4107,11 @@ mod tests {
             "ws_rate_limits",
             "telemetry_hourly",
             "telemetry_anomalies",
+            "workspaces",
+            "node_agents",
+            "agent_sessions",
+            "project_key_rebinds",
+            "published_project_conflicts",
             // 25 catalog/derived/rollup/search/GC tables
             "streams",
             "tail_chunks",
@@ -3514,14 +4139,31 @@ mod tests {
             "object_intents",
             "retired_objects",
         ];
-        assert_eq!(expected.len(), 54);
+        assert_eq!(expected.len(), 59);
         for name in expected {
             assert!(tables.contains(name), "missing table {name}");
         }
         for removed in ["tokens", "devices", "pairings"] {
             assert!(!tables.contains(removed), "legacy table {removed} must be removed");
         }
-        assert_eq!(tables.len(), 54);
+        assert_eq!(tables.len(), 59);
+        // Non-derived and reindex-clear manifests must be strictly disjoint.
+        let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
+        for derived in REINDEX_CLEAR_TABLES {
+            assert!(
+                !non_derived_set.contains(derived),
+                "table {derived} listed in both NON_DERIVED_TABLES and REINDEX_CLEAR_TABLES"
+            );
+        }
+        for required_non_derived in [
+            "workspaces",
+            "node_agents",
+            "agent_sessions",
+            "project_key_rebinds",
+            "published_project_conflicts",
+        ] {
+            assert!(non_derived_set.contains(required_non_derived));
+        }
 
         // Verify key indexes exist
         let indexes: BTreeSet<String> = meta
@@ -3538,6 +4180,16 @@ mod tests {
         for idx in [
             "sessions_last",
             "sessions_price_gen",
+            "sessions_project_key",
+            "sessions_kind_last",
+            "sessions_parent_child_link",
+            "herder_runs_project_key",
+            "idx_node_agents_workspace",
+            "idx_node_agents_project_active",
+            "idx_agent_sessions_agent",
+            "idx_relay_rooms_workspace",
+            "idx_relay_rooms_project",
+            "idx_relay_rooms_kind_archived",
             "search_hot_doc",
             "retired_objects_due",
             "node_channels_token",

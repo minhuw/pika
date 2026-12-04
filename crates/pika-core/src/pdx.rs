@@ -276,7 +276,11 @@ impl RunProgressState {
 pub struct SessionFoldCheckpoint {
     pub session_id: String,
     pub device: String,
+    pub kind: String,
     pub project: Option<String>,
+    pub project_key: Option<String>,
+    pub is_child_link: bool,
+    pub entry_kind: Option<String>,
     pub cwd: Option<String>,
     pub name: Option<String>,
     pub title: Option<String>,
@@ -326,6 +330,7 @@ pub struct HerderFoldCheckpoint {
     pub run_id: String,
     pub device: String,
     pub repo: Option<String>,
+    pub project_key: Option<String>,
     pub repo_path: Option<String>,
     pub title: Option<String>,
     pub base: Option<String>,
@@ -832,6 +837,10 @@ pub fn encode_section_payload(section: &PdxSection) -> CoreResult<Vec<u8>> {
                     }
                     None => w.write_u8(0),
                 }
+                w.write_str(&s.kind)?;
+                w.write_opt_str(s.project_key.as_deref())?;
+                w.write_bool(s.is_child_link);
+                w.write_opt_str(s.entry_kind.as_deref())?;
             }
             PdxFoldCheckpoint::Herder(h) => {
                 w.write_u8(1);
@@ -872,6 +881,7 @@ pub fn encode_section_payload(section: &PdxSection) -> CoreResult<Vec<u8>> {
                     w.write_opt_i64(st.ended_at);
                     w.write_u32(st.first_seq);
                 }
+                w.write_opt_str(h.project_key.as_deref())?;
             }
         },
     }
@@ -1109,10 +1119,24 @@ pub fn decode_section_payload(tag: SectionTag, raw: &[u8]) -> CoreResult<PdxSect
                             applied_rate_calls: r.read_i64()?,
                         })
                     })?;
+                    let (kind, project_key, is_child_link, entry_kind) = if r.remaining() > 0 {
+                        (
+                            r.read_str()?,
+                            r.read_opt(BinReader::read_str)?,
+                            r.read_bool()?,
+                            r.read_opt(BinReader::read_str)?,
+                        )
+                    } else {
+                        ("agent".to_owned(), None, link.is_some(), None)
+                    };
                     PdxFoldCheckpoint::Session(SessionFoldCheckpoint {
                         session_id,
                         device,
+                        kind,
                         project,
+                        project_key,
+                        is_child_link,
+                        entry_kind,
                         cwd,
                         name,
                         title,
@@ -1178,10 +1202,16 @@ pub fn decode_section_payload(tag: SectionTag, raw: &[u8]) -> CoreResult<PdxSect
                             first_seq: r.read_u32()?,
                         });
                     }
+                    let project_key = if r.remaining() > 0 {
+                        r.read_opt(BinReader::read_str)?
+                    } else {
+                        None
+                    };
                     PdxFoldCheckpoint::Herder(HerderFoldCheckpoint {
                         run_id,
                         device,
                         repo,
+                        project_key,
                         repo_path,
                         title,
                         base,
@@ -1612,7 +1642,11 @@ mod tests {
             fold_checkpoint: PdxFoldCheckpoint::Session(SessionFoldCheckpoint {
                 session_id: "s1".into(),
                 device: "dev1".into(),
+                kind: "agent".into(),
                 project: Some("pi-extensions".into()),
+                project_key: Some("repo:https://github.com/minhuw/pi-extensions".into()),
+                is_child_link: false,
+                entry_kind: None,
                 cwd: Some("/code".into()),
                 name: None,
                 title: Some("Title".into()),
@@ -1705,6 +1739,7 @@ mod tests {
                 run_id: "r1".into(),
                 device: "d1".into(),
                 repo: Some("pi-extensions".into()),
+                project_key: Some("local:d1:0123456789abcdef".into()),
                 repo_path: Some("/repo".into()),
                 title: Some("Run 1".into()),
                 base: Some("main".into()),

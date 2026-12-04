@@ -1149,6 +1149,26 @@ pub fn commit_batch(
         gc::delete_orphans_tx(tx, cfg, uid, &refs, now_ms)?;
     }
 
+    // 7b. Fail closed if any legacy short-name entry in `published_projects` now resolves to
+    // `> 1` distinct canonical `project_key`s (RFC-008 §4.1.2).
+    let published = catalog::get_published_projects(tx)?;
+    let mut updated_published = published.clone();
+    let mut published_changed = false;
+    for entry in &published {
+        if crate::util::is_canonical_project_key(entry) {
+            continue;
+        }
+        let keys = catalog::distinct_project_keys_for_name(tx, entry)?;
+        if keys.len() > 1 {
+            updated_published.remove(entry);
+            catalog::upsert_published_project_conflict(tx, entry, &keys, now_ms)?;
+            published_changed = true;
+        }
+    }
+    if published_changed {
+        catalog::set_published_projects(tx, &updated_published)?;
+    }
+
     // 8. Bump catalog_rev.
     catalog::bump_catalog_rev(tx)?;
 

@@ -15,11 +15,16 @@ use pika_backend::platform::IsolateCaps;
 use pika_backend::read::handle_session_export;
 use pika_backend::ws_hub::{http_node_create, http_node_delete, http_node_rename};
 use pika_core::catalog::get_published_projects;
-use pika_core::gc::{DeleteOutcome, delete_project_tx, delete_session_tx, plan_project, plan_session};
+use pika_core::gc::{
+    DeleteOutcome, delete_project_by_name_or_key_tx, delete_session_tx,
+    plan_project_by_name_or_key, plan_session,
+};
 use pika_core::mem_cap::IsolateRole;
 use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Clock, Meta};
-use pika_core::util::{base64_decode, format_iso_ms, sha256_hex, valid_project};
+use pika_core::util::{
+    base64_decode, format_iso_ms, sha256_hex, valid_project, valid_project_key,
+};
 use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
 
 use crate::NoPassword;
@@ -522,20 +527,51 @@ fn delete_target(store: &RusqliteMeta, uid: &str, what: DeleteAction) -> Result<
             )
         }
         DeleteAction::Project { name, yes } => {
-            if !valid_project(&name) {
-                bail!("{name:?} is not a project name");
+            if !(valid_project(&name) || valid_project_key(&name)) {
+                bail!("{name:?} is not a valid project name or project key");
             }
-            let (plan, selected) = store.read(|r| {
-                let plan = plan_project(r, &name)?;
-                let selected = get_published_projects(r)?.contains(&name);
-                Ok((plan, selected))
+            let preview = store.read(|r| {
+                match plan_project_by_name_or_key(r, &name)? {
+                    Err(candidates) => Ok(Err(candidates)),
+                    Ok((resolved_key, plan)) => {
+                        let published = get_published_projects(r)?;
+                        let selected = published.contains(&name)
+                            || resolved_key.as_ref().is_some_and(|k| published.contains(k));
+                        Ok(Ok((plan, selected)))
+                    }
+                }
             })?;
+            let (plan, selected) = match preview {
+                Ok(v) => v,
+                Err(candidates) => {
+                    eprintln!(
+                        "pika: ambiguous project {name:?} matches multiple project keys; re-run with an explicit project key:"
+                    );
+                    for c in candidates {
+                        eprintln!("  {c}");
+                    }
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
             if plan.is_empty() && !selected {
                 eprintln!("pika: no project {name:?}");
                 return Ok(ExitCode::FAILURE);
             }
+            let cross_desc = if plan.cross_project_children.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (including {} cross-project subagent {})",
+                    plan.cross_project_children.len(),
+                    if plan.cross_project_children.len() == 1 {
+                        "child"
+                    } else {
+                        "children"
+                    }
+                )
+            };
             let desc = format!(
-                "project {name:?}: {}, {}{}{}",
+                "project {name:?}: {}{cross_desc}, {}{}{}",
                 plural(plan.sessions.len(), "session"),
                 plural(plan.herder_runs.len(), "Herder run"),
                 if plan.memory_scopes.is_empty() { "" } else { ", its memory" },
@@ -544,7 +580,15 @@ fn delete_target(store: &RusqliteMeta, uid: &str, what: DeleteAction) -> Result<
             (
                 yes,
                 desc,
-                Box::new(move || store.tx(|tx| Ok(delete_project_tx(tx, &cfg, uid, &name, now)?))),
+                Box::new(move || {
+                    store.tx(|tx| match delete_project_by_name_or_key_tx(tx, &cfg, uid, &name, now)? {
+                        Ok(out) => Ok(out),
+                        Err(candidates) => bail!(
+                            "ambiguous project {name:?}: {}",
+                            candidates.join(", ")
+                        ),
+                    })
+                }),
             )
         }
     };

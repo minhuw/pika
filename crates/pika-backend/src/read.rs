@@ -5,15 +5,15 @@ use std::io::Write;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use pika_core::catalog::{
-    get_blob_setting, get_published_projects, get_u64_setting, list_session_priced_calls,
-    placeholders, set_published_projects, SETTING_CATALOG_REV,
+    self, SETTING_CATALOG_REV, get_blob_setting, get_published_projects, get_u64_setting,
+    list_session_priced_calls, placeholders, set_published_projects,
 };
 use pika_core::fold::{
     content_text, decode_priced_calls_chunk, extract_line, is_memory_tool,
     rehydrate_line_facts_for_pdx, LineFactPayload, SessionDayAgg, SessionLineFact, SUMMARY_CHARS,
     TIMING_CUSTOM_TYPE, TITLE_CHARS, USER_TEXT_CHARS,
 };
-use pika_core::gc::session_stream_key;
+use pika_core::gc::{ProjectNameResolution, resolve_project_name, session_stream_key};
 use pika_core::pdx::{
     decode_pdx, PdxEntryMeta, PdxFoldCheckpoint, PdxHerderEvent, PdxModelCall,
     PdxOwnerTraceSummaries, PdxSpokesmanRewrite, PdxStreamKind, PdxToolCall, PdxTurn,
@@ -31,7 +31,7 @@ use pika_core::search_index::pipeline::{is_search_busy, run_search, SearchReques
 use pika_core::search_index::ReadScope as SearchScope;
 use pika_core::traits::{Clock, Meta, MetaRead, Objects, SqlRow, SqlVal, ZstdCodec};
 use pika_core::util::{
-    bare_model, base64_decode, base64url_encode, cut_chars, format_iso_ms, parse_iso_ms,
+    self, bare_model, base64_decode, base64url_encode, cut_chars, format_iso_ms, parse_iso_ms,
     parse_json_lenient, sha256_hex,
 };
 use pika_core::{CoreError, EngineConfig, ObjectsError};
@@ -48,6 +48,7 @@ fn map_mem_pool_err(err: CoreError) -> ReadError {
             message: Some(msg),
             retry_after_secs: Some(1),
             busy_search: false,
+            body: None,
         },
         CoreError::ScopeLimitExceeded(msg) => ReadError::with_message(503, "scope_limit_exceeded", msg),
         CoreError::NotFound(_) => ReadError::not_found(),
@@ -82,6 +83,7 @@ pub struct ReadError {
     pub message: Option<String>,
     pub retry_after_secs: Option<u64>,
     pub busy_search: bool,
+    pub body: Option<Box<Value>>,
 }
 
 impl ReadError {
@@ -92,6 +94,7 @@ impl ReadError {
             message: None,
             retry_after_secs: None,
             busy_search: false,
+            body: None,
         }
     }
 
@@ -102,7 +105,30 @@ impl ReadError {
             message: Some(message.into()),
             retry_after_secs: None,
             busy_search: false,
+            body: None,
         }
+    }
+
+    pub fn with_body(status: u16, error: &'static str, body: Value) -> Self {
+        Self {
+            status,
+            error,
+            message: None,
+            retry_after_secs: None,
+            busy_search: false,
+            body: Some(Box::new(body)),
+        }
+    }
+
+    pub fn ambiguous_project(candidates: Vec<String>) -> Self {
+        Self::with_body(
+            409,
+            "ambiguous_project",
+            json!({
+                "error": "ambiguous_project",
+                "candidates": candidates,
+            }),
+        )
     }
 
     pub fn not_found() -> Self {
@@ -115,14 +141,26 @@ impl ReadError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishingConflict {
+    pub legacy_name: String,
+    pub candidates: Vec<String>,
+    pub detected_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Publishing {
     pub projects: Vec<PublishingProject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<PublishingConflict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishingProject {
     pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
     pub session_count: i64,
     pub hidden_count: i64,
     pub published: bool,
@@ -142,6 +180,18 @@ pub fn is_project_visible_in_scope(
     }
     let proj = project.unwrap_or("");
     !proj.is_empty() && published.contains(proj)
+}
+
+pub fn is_session_visible_in_scope(
+    published: &BTreeSet<String>,
+    project_key: Option<&str>,
+    project: Option<&str>,
+    scope: ReadScope,
+) -> bool {
+    if scope != ReadScope::Public {
+        return true;
+    }
+    catalog::is_session_published(published, project_key, project)
 }
 
 fn is_session_hidden_tx(tx: &dyn MetaRead, sid: i64, ext_id: &str) -> anyhow::Result<bool> {
@@ -166,40 +216,92 @@ fn is_session_hidden_tx(tx: &dyn MetaRead, sid: i64, ext_id: &str) -> anyhow::Re
     Ok(false)
 }
 
+fn display_name_for_project_key(key: &str) -> String {
+    if let Some(url) = key.strip_prefix("repo:") {
+        util::repository_label(url)
+    } else {
+        key.to_owned()
+    }
+}
+
 fn build_publishing_tx(tx: &dyn MetaRead) -> anyhow::Result<Publishing> {
     let selected = get_published_projects(tx)?;
-    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    // Group by canonical `project_key` when present, else fall back to legacy `project` name.
+    // Conversations (`project IS NULL AND project_key IS NULL`) are excluded.
+    let mut entries: BTreeMap<String, (String, Option<String>, i64, i64)> = BTreeMap::new();
     for r in tx.query(
-        "SELECT project, COUNT(*) FROM sessions WHERE project IS NOT NULL AND project <> '' GROUP BY project",
+        "SELECT COALESCE(NULLIF(project_key, ''), project) AS grp,
+                MAX(COALESCE(NULLIF(project, ''), project_key)) AS label,
+                MAX(NULLIF(project_key, '')) AS pkey,
+                COUNT(*) AS total_cnt,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = sessions.sid) THEN 1 ELSE 0 END) AS hidden_cnt
+         FROM sessions
+         WHERE (project_key IS NOT NULL AND project_key <> '')
+            OR (project IS NOT NULL AND project <> '')
+         GROUP BY grp",
         &[],
     )? {
-        counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+        let grp = r.get_str(0)?.to_owned();
+        let label = r
+            .get_opt_str(1)?
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| display_name_for_project_key(&grp));
+        let pkey = r.get_opt_str(2)?.map(str::to_owned);
+        let session_count = r.get_i64(3)?;
+        let hidden_count = r.get_i64(4)?;
+        entries.insert(grp, (label, pkey, session_count, hidden_count));
     }
-    for project in &selected {
-        counts.entry(project.clone()).or_default();
+    for sel in &selected {
+        if entries.contains_key(sel) {
+            continue;
+        }
+        if util::is_canonical_project_key(sel) {
+            entries.insert(
+                sel.clone(),
+                (display_name_for_project_key(sel), Some(sel.clone()), 0, 0),
+            );
+        } else {
+            entries.insert(sel.clone(), (sel.clone(), None, 0, 0));
+        }
     }
-    let mut hidden: BTreeMap<String, i64> = BTreeMap::new();
-    for r in tx.query(
-        "SELECT s.project, COUNT(*) FROM session_hidden h JOIN sessions s ON s.sid = h.sid \
-         WHERE s.project IS NOT NULL AND s.project <> '' GROUP BY s.project",
-        &[],
-    )? {
-        hidden.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
-    }
-    let projects = counts
-        .into_iter()
-        .map(|(project, session_count)| {
-            let published = selected.contains(&project);
-            let hidden_count = hidden.get(&project).copied().unwrap_or(0);
+
+    let mut projects: Vec<PublishingProject> = entries
+        .into_values()
+        .map(|(project, project_key, session_count, hidden_count)| {
+            let published = catalog::is_session_published(
+                &selected,
+                project_key.as_deref(),
+                Some(project.as_str()),
+            );
             PublishingProject {
                 project,
+                project_key,
                 session_count,
                 hidden_count,
                 published,
             }
         })
         .collect();
-    Ok(Publishing { projects })
+    projects.sort_by(|a, b| {
+        a.project
+            .cmp(&b.project)
+            .then_with(|| a.project_key.cmp(&b.project_key))
+    });
+
+    let conflicts = catalog::list_published_project_conflicts(tx)?
+        .into_iter()
+        .map(|c| PublishingConflict {
+            legacy_name: c.legacy_name,
+            candidates: c.candidates,
+            detected_at: format_iso_ms(c.detected_at),
+        })
+        .collect();
+
+    Ok(Publishing {
+        projects,
+        conflicts,
+    })
 }
 
 fn verify_session_visible_tx(
@@ -209,7 +311,7 @@ fn verify_session_visible_tx(
 ) -> Result<(i64, String, Option<String>), ReadError> {
     let row = tx
         .query_opt(
-            "SELECT sid, id, project FROM sessions WHERE id = ?1",
+            "SELECT sid, id, project, project_key FROM sessions WHERE id = ?1",
             &[SqlVal::Text(session_id.to_owned())],
         )
         .map_err(ReadError::from_err)?
@@ -217,12 +319,13 @@ fn verify_session_visible_tx(
     let sid = row.get_i64(0).map_err(ReadError::from_err)?;
     let ext_id = row.get_str(1).map_err(ReadError::from_err)?.to_owned();
     let proj = row.get_opt_str(2).map_err(ReadError::from_err)?.map(str::to_owned);
+    let pkey = row.get_opt_str(3).map_err(ReadError::from_err)?.map(str::to_owned);
     if scope != ReadScope::Owner {
         if is_session_hidden_tx(tx, sid, &ext_id).map_err(ReadError::from_err)? {
             return Err(ReadError::not_found());
         }
         let published = load_published_projects_tx(tx).map_err(ReadError::from_err)?;
-        if !is_project_visible_in_scope(&published, proj.as_deref(), scope) {
+        if !is_session_visible_in_scope(&published, pkey.as_deref(), proj.as_deref(), scope) {
             return Err(ReadError::not_found());
         }
     }
@@ -265,8 +368,12 @@ pub fn handle_get_publishing<M: Meta>(meta: &M) -> Result<Publishing, ReadError>
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PatchPublishingRequest {
-    pub project: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
     pub published: bool,
 }
 
@@ -274,27 +381,480 @@ pub fn handle_patch_publishing<M: Meta>(
     meta: &M,
     req: PatchPublishingRequest,
 ) -> Result<Publishing, ReadError> {
-    if req.project.trim().is_empty()
-        || req.project != req.project.trim()
-        || req.project.chars().any(char::is_control)
-    {
-        return Err(ReadError {
-            status: 400,
-            error: "bad_request",
-            message: Some("invalid project name".to_owned()),
-            retry_after_secs: None,
-            busy_search: false,
-        });
-    }
-    meta.tx(|tx| {
-        let mut set = get_published_projects(tx)?;
-        if req.published {
-            set.insert(req.project.clone());
-        } else {
-            set.remove(&req.project);
+    let explicit_key = req.project_key.as_deref().map(str::trim);
+    let legacy_project = req.project.as_deref();
+    if let Some(pk) = explicit_key {
+        if !util::valid_project_key(pk) {
+            return Err(ReadError::with_message(
+                400,
+                "bad_request",
+                "invalid projectKey",
+            ));
         }
-        set_published_projects(tx, &set)?;
-        build_publishing_tx(tx)
+    } else if let Some(p) = legacy_project {
+        if p.trim().is_empty() || p != p.trim() || p.chars().any(char::is_control) {
+            return Err(ReadError::with_message(
+                400,
+                "bad_request",
+                "invalid project name",
+            ));
+        }
+    } else {
+        return Err(ReadError::with_message(
+            400,
+            "bad_request",
+            "projectKey or project is required",
+        ));
+    }
+
+    let res: Result<Publishing, ReadError> = meta
+        .tx(|tx| {
+            let target_key = if let Some(pk) = explicit_key {
+                pk.to_owned()
+            } else {
+                let p = legacy_project.unwrap();
+                match resolve_project_name(tx, p)? {
+                    ProjectNameResolution::Ambiguous(candidates) => {
+                        return Ok(Err(ReadError::ambiguous_project(candidates)));
+                    }
+                    ProjectNameResolution::UniqueKey(k) => k,
+                    ProjectNameResolution::LegacyOnly => p.to_owned(),
+                }
+            };
+            let mut set = get_published_projects(tx)?;
+            if req.published {
+                set.insert(target_key);
+                if let Some(p) = legacy_project
+                    && !util::is_canonical_project_key(p)
+                    && set.iter().any(|k| util::is_canonical_project_key(k))
+                {
+                    // Clean up legacy short name when canonical key is stored for a unique match.
+                    if let ProjectNameResolution::UniqueKey(_) = resolve_project_name(tx, p)? {
+                        set.remove(p);
+                    }
+                }
+            } else {
+                set.remove(&target_key);
+                if let Some(p) = legacy_project {
+                    set.remove(p);
+                }
+            }
+            set_published_projects(tx, &set)?;
+            catalog::bump_catalog_rev(tx)?;
+            Ok(Ok(build_publishing_tx(tx)?))
+        })
+        .map_err(ReadError::from_err)?;
+    res
+}
+
+pub fn handle_get_publishing_conflicts<M: Meta>(meta: &M) -> Result<Value, ReadError> {
+    meta.read(|tx| {
+        let conflicts: Vec<PublishingConflict> = catalog::list_published_project_conflicts(tx)?
+            .into_iter()
+            .map(|c| PublishingConflict {
+                legacy_name: c.legacy_name,
+                candidates: c.candidates,
+                detected_at: format_iso_ms(c.detected_at),
+            })
+            .collect();
+        Ok(json!({ "conflicts": conflicts }))
+    })
+    .map_err(ReadError::from_err)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvePublishingConflictRequest {
+    #[serde(default)]
+    pub project_keys: Vec<String>,
+}
+
+pub fn handle_resolve_publishing_conflict<M: Meta>(
+    meta: &M,
+    legacy_name: &str,
+    req: ResolvePublishingConflictRequest,
+) -> Result<Publishing, ReadError> {
+    if legacy_name.is_empty() {
+        return Err(ReadError::with_message(
+            400,
+            "bad_request",
+            "legacyName is required",
+        ));
+    }
+    for pk in &req.project_keys {
+        if !util::valid_project_key(pk) {
+            return Err(ReadError::with_message(
+                400,
+                "bad_request",
+                format!("invalid projectKey: {pk}"),
+            ));
+        }
+    }
+    let res: Result<Publishing, ReadError> = meta
+        .tx(|tx| {
+            let deleted = catalog::delete_published_project_conflict(tx, legacy_name)?;
+            if deleted == 0 {
+                return Ok(Err(ReadError::not_found()));
+            }
+            let mut set = get_published_projects(tx)?;
+            set.remove(legacy_name);
+            for pk in &req.project_keys {
+                set.insert(pk.clone());
+            }
+            set_published_projects(tx, &set)?;
+            catalog::bump_catalog_rev(tx)?;
+            Ok(Ok(build_publishing_tx(tx)?))
+        })
+        .map_err(ReadError::from_err)?;
+    res
+}
+
+pub fn handle_dismiss_publishing_conflict<M: Meta>(
+    meta: &M,
+    legacy_name: &str,
+) -> Result<Publishing, ReadError> {
+    let res: Result<Publishing, ReadError> = meta
+        .tx(|tx| {
+            let deleted = catalog::delete_published_project_conflict(tx, legacy_name)?;
+            if deleted == 0 {
+                return Ok(Err(ReadError::not_found()));
+            }
+            catalog::bump_catalog_rev(tx)?;
+            Ok(Ok(build_publishing_tx(tx)?))
+        })
+        .map_err(ReadError::from_err)?;
+    res
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptLocalProjectRequest {
+    pub from_key: String,
+    pub to_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptLocalProjectResponse {
+    pub from_key: String,
+    pub to_key: String,
+    pub rebound_sessions: u64,
+    pub rebound_herder_runs: u64,
+    pub rebound_memory_scopes: u64,
+}
+
+/// Atomically rebinds a local project key (`local:<nodeId>:<sha256_16(root)>` or legacy
+/// `local:<name>@<device>`) to a canonical repository key (`repo:<normalized-url>`), persisting
+/// `project_key_rebinds` so future ingest and `pika reindex` remain consistent (RFC-008 §4.1.2).
+pub fn handle_adopt_local_project<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    req: AdoptLocalProjectRequest,
+) -> Result<AdoptLocalProjectResponse, ReadError> {
+    let from_key = req.from_key.trim().to_owned();
+    let to_key = req.to_key.trim().to_owned();
+    if !(util::is_canonical_local_project_key(&from_key)
+        || util::is_legacy_local_project_key(&from_key))
+    {
+        return Err(ReadError::with_message(
+            400,
+            "bad_request",
+            "fromKey must be a local project key",
+        ));
+    }
+    if !util::is_canonical_repo_project_key(&to_key) {
+        return Err(ReadError::with_message(
+            400,
+            "bad_request",
+            "toKey must be a canonical repo:<url> project key",
+        ));
+    }
+    let now_ms = clock.now_ms();
+    let repo_label = display_name_for_project_key(&to_key);
+
+    meta.tx(|tx| {
+        catalog::upsert_project_key_rebind(tx, &from_key, &to_key, now_ms)?;
+        // Collapse any existing chains pointing to `from_key`.
+        tx.execute(
+            "UPDATE project_key_rebinds SET to_key = ?2, rebound_at = ?3 WHERE to_key = ?1",
+            &[
+                SqlVal::Text(from_key.clone()),
+                SqlVal::Text(to_key.clone()),
+                SqlVal::Int(now_ms),
+            ],
+        )?;
+
+        let mut rebound_sessions = tx.execute(
+            "UPDATE sessions SET project_key = ?2 WHERE project_key = ?1",
+            &[
+                SqlVal::Text(from_key.clone()),
+                SqlVal::Text(to_key.clone()),
+            ],
+        )? as u64;
+        if let Some((legacy_proj, legacy_dev)) = from_key
+            .strip_prefix("local:")
+            .and_then(|rest| rest.rsplit_once('@'))
+        {
+            rebound_sessions += tx.execute(
+                "UPDATE sessions SET project_key = ?3
+                 WHERE device = ?1 AND project = ?2 AND (project_key IS NULL OR project_key = '')",
+                &[
+                    SqlVal::Text(legacy_dev.to_owned()),
+                    SqlVal::Text(legacy_proj.to_owned()),
+                    SqlVal::Text(to_key.clone()),
+                ],
+            )? as u64;
+        }
+
+        let rebound_herder_runs = tx.execute(
+            "UPDATE herder_runs SET project_key = ?2 WHERE project_key = ?1",
+            &[
+                SqlVal::Text(from_key.clone()),
+                SqlVal::Text(to_key.clone()),
+            ],
+        )? as u64;
+
+        tx.execute(
+            "UPDATE node_agents SET project_key = ?2, updated_at = ?3 WHERE project_key = ?1",
+            &[
+                SqlVal::Text(from_key.clone()),
+                SqlVal::Text(to_key.clone()),
+                SqlVal::Int(now_ms),
+            ],
+        )?;
+
+        // Update `published_projects` if `from_key` was published.
+        let mut published = get_published_projects(tx)?;
+        if published.remove(&from_key) {
+            published.insert(to_key.clone());
+            set_published_projects(tx, &published)?;
+        }
+
+        // Rebind or merge `memory_scopes` (preserving foreign-key integrity).
+        let mut rebound_memory_scopes = 0u64;
+        if let Some(old_scope) = tx.query_opt(
+            "SELECT kind, label, created_at FROM memory_scopes WHERE key = ?1",
+            &[SqlVal::Text(from_key.clone())],
+        )? {
+            let old_kind = old_scope.get_str(0)?.to_owned();
+            let old_label = old_scope.get_str(1)?.to_owned();
+            let old_created = old_scope.get_i64(2)?;
+            let target_label = if repo_label.is_empty() {
+                old_label
+            } else {
+                repo_label.clone()
+            };
+            let target_exists = tx
+                .query_opt(
+                    "SELECT 1 FROM memory_scopes WHERE key = ?1",
+                    &[SqlVal::Text(to_key.clone())],
+                )?
+                .is_some();
+            if target_exists {
+                tx.execute(
+                    "UPDATE memory_scopes SET updated_at = ?2 WHERE key = ?1",
+                    &[SqlVal::Text(to_key.clone()), SqlVal::Int(now_ms)],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    &[
+                        SqlVal::Text(to_key.clone()),
+                        SqlVal::Text(old_kind),
+                        SqlVal::Text(target_label),
+                        SqlVal::Int(old_created),
+                        SqlVal::Int(now_ms),
+                    ],
+                )?;
+            }
+
+            tx.execute(
+                "UPDATE memory_notes SET scope_key = ?2 WHERE scope_key = ?1",
+                &[
+                    SqlVal::Text(from_key.clone()),
+                    SqlVal::Text(to_key.clone()),
+                ],
+            )?;
+            tx.execute(
+                "UPDATE memory_dream_leases SET scope_key = ?2 WHERE scope_key = ?1",
+                &[
+                    SqlVal::Text(from_key.clone()),
+                    SqlVal::Text(to_key.clone()),
+                ],
+            )?;
+            tx.execute(
+                "UPDATE memory_dream_batches SET scope_key = ?2 WHERE scope_key = ?1",
+                &[
+                    SqlVal::Text(from_key.clone()),
+                    SqlVal::Text(to_key.clone()),
+                ],
+            )?;
+            let checkpoints = tx.query(
+                "SELECT session_id, seq FROM memory_checkpoints WHERE scope_key = ?1",
+                &[SqlVal::Text(from_key.clone())],
+            )?;
+            for cp in checkpoints {
+                let sid = cp.get_str(0)?.to_owned();
+                let seq = cp.get_i64(1)?;
+                tx.execute(
+                    "INSERT INTO memory_checkpoints (scope_key, session_id, seq)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(scope_key, session_id) DO UPDATE SET
+                         seq = MAX(memory_checkpoints.seq, excluded.seq)",
+                    &[
+                        SqlVal::Text(to_key.clone()),
+                        SqlVal::Text(sid),
+                        SqlVal::Int(seq),
+                    ],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM memory_checkpoints WHERE scope_key = ?1",
+                &[SqlVal::Text(from_key.clone())],
+            )?;
+            tx.execute(
+                "DELETE FROM memory_scopes WHERE key = ?1",
+                &[SqlVal::Text(from_key.clone())],
+            )?;
+            rebound_memory_scopes = 1;
+        }
+
+        // Update project room key if a room existed for `from_key` and none exists for `to_key`.
+        let to_room_exists = tx
+            .query_opt(
+                "SELECT 1 FROM relay_rooms WHERE project_key = ?1",
+                &[SqlVal::Text(to_key.clone())],
+            )?
+            .is_some();
+        if !to_room_exists {
+            tx.execute(
+                "UPDATE relay_rooms SET project_key = ?2 WHERE project_key = ?1",
+                &[
+                    SqlVal::Text(from_key.clone()),
+                    SqlVal::Text(to_key.clone()),
+                ],
+            )?;
+        }
+
+        catalog::bump_catalog_rev(tx)?;
+        Ok(AdoptLocalProjectResponse {
+            from_key,
+            to_key,
+            rebound_sessions,
+            rebound_herder_runs,
+            rebound_memory_scopes,
+        })
+    })
+    .map_err(ReadError::from_err)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptLocalCandidate {
+    pub from_key: String,
+    pub to_key: String,
+    pub node_id: String,
+    pub project_root: String,
+    pub project_name: Option<String>,
+    pub session_count: i64,
+    pub herder_run_count: i64,
+    pub has_memory: bool,
+}
+
+/// Returns advisory first-remote pairing hints `(local:<nodeId>:<hash> -> repo:<url>)` for
+/// local history that has not yet been explicitly adopted via `POST /api/v1/projects/adopt-local`.
+pub fn handle_list_adopt_candidates<M: Meta>(meta: &M) -> Result<Value, ReadError> {
+    meta.read(|tx| {
+        let rows = tx.query(
+            "SELECT DISTINCT node_id, project_root, project_key, project_name
+             FROM node_agents
+             WHERE kind = 'agent'
+               AND project_key LIKE 'repo:%'
+               AND project_root IS NOT NULL AND project_root <> ''
+             LIMIT 500",
+            &[],
+        )?;
+        let mut sources: Vec<(String, String, String, Option<String>)> = Vec::with_capacity(rows.len());
+        for r in rows {
+            sources.push((
+                r.get_str(0)?.to_owned(),
+                r.get_str(1)?.to_owned(),
+                r.get_str(2)?.to_owned(),
+                r.get_opt_str(3)?.map(str::to_owned),
+            ));
+        }
+        // Also inspect ingested coding sessions so pure CLI `git remote add origin ...` flows
+        // surface an Adopt Local Project hint even before `agent.upsert` arrives.
+        let session_rows = tx.query(
+            "SELECT DISTINCT device, cwd, project_key, project
+             FROM sessions
+             WHERE kind = 'agent'
+               AND project_key LIKE 'repo:%'
+               AND cwd IS NOT NULL AND cwd <> ''
+             LIMIT 500",
+            &[],
+        )?;
+        for r in session_rows {
+            let dev = r.get_str(0)?.to_owned();
+            let cwd = r.get_str(1)?;
+            let root = util::worktree_root(cwd).unwrap_or(cwd).to_owned();
+            let to_key = r.get_str(2)?.to_owned();
+            let pname = r.get_opt_str(3)?.map(str::to_owned);
+            sources.push((dev, root, to_key, pname));
+        }
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut items: Vec<AdoptLocalCandidate> = Vec::new();
+        for (node_id, project_root, to_key, project_name) in sources {
+            let from_key = util::local_project_key(&node_id, &project_root);
+            if !seen.insert((from_key.clone(), to_key.clone())) {
+                continue;
+            }
+            let already_rebound = tx
+                .query_opt(
+                    "SELECT 1 FROM project_key_rebinds WHERE from_key = ?1",
+                    &[SqlVal::Text(from_key.clone())],
+                )?
+                .is_some();
+            if already_rebound {
+                continue;
+            }
+            let session_count = tx
+                .query_opt(
+                    "SELECT COUNT(*) FROM sessions WHERE project_key = ?1",
+                    &[SqlVal::Text(from_key.clone())],
+                )?
+                .map(|row| row.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            let herder_run_count = tx
+                .query_opt(
+                    "SELECT COUNT(*) FROM herder_runs WHERE project_key = ?1",
+                    &[SqlVal::Text(from_key.clone())],
+                )?
+                .map(|row| row.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            let has_memory = tx
+                .query_opt(
+                    "SELECT 1 FROM memory_scopes WHERE kind = 'project' AND key = ?1",
+                    &[SqlVal::Text(from_key.clone())],
+                )?
+                .is_some();
+            if session_count > 0 || herder_run_count > 0 || has_memory {
+                items.push(AdoptLocalCandidate {
+                    from_key,
+                    to_key,
+                    node_id,
+                    project_root,
+                    project_name,
+                    session_count,
+                    herder_run_count,
+                    has_memory,
+                });
+            }
+        }
+        Ok(json!({ "candidates": items }))
     })
     .map_err(ReadError::from_err)
 }
@@ -320,7 +880,10 @@ pub struct SessionSummary {
     pub id: String,
     pub device: String,
     pub device_name: String,
+    pub kind: String,
     pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
     pub cwd: String,
     pub title: String,
     pub started_at: Option<String>,
@@ -332,6 +895,7 @@ pub struct SessionSummary {
     pub cost: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    pub is_child_link: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Value>,
     pub child_count: i64,
@@ -476,8 +1040,8 @@ pub fn parse_bool_param(key: &str, raw: &str) -> Result<bool, ReadError> {
 
 const SUMMARY_COLUMNS: &str = "s.id, s.device, s.project, s.cwd, s.title, s.started_at, s.last_at, s.entry_count, \
      s.models, s.input, s.output, s.cache_read, s.cache_write, s.cost, s.parent_session_id, s.link, s.child_count, \
-     s.herder_run_id, s.repository";
-const SUMMARY_AFTER_IDX: usize = 19;
+     s.herder_run_id, s.repository, s.kind, s.project_key, s.is_child_link";
+const SUMMARY_AFTER_IDX: usize = 22;
 
 fn summary_from_row(r: &SqlRow, names: &HashMap<String, String>) -> anyhow::Result<SessionSummary> {
     let id = r.get_str(0)?.to_owned();
@@ -500,7 +1064,9 @@ fn summary_from_row(r: &SqlRow, names: &HashMap<String, String>) -> anyhow::Resu
         id,
         device,
         device_name,
+        kind: r.get_opt_str(19)?.unwrap_or("agent").to_owned(),
         project: r.get_opt_str(2)?.unwrap_or("").to_owned(),
+        project_key: r.get_opt_str(20)?.map(str::to_owned),
         cwd: r.get_opt_str(3)?.unwrap_or("").to_owned(),
         title: r.get_opt_str(4)?.unwrap_or("").to_owned(),
         started_at: started.map(format_iso_ms),
@@ -516,6 +1082,7 @@ fn summary_from_row(r: &SqlRow, names: &HashMap<String, String>) -> anyhow::Resu
         },
         cost: r.get_f64(13)?,
         parent_session_id: r.get_opt_str(14)?.map(str::to_owned),
+        is_child_link: r.get_bool(21)?,
         link,
         child_count: r.get_i64(16)?,
         herder_run_id: r.get_opt_str(17)?.map(str::to_owned),
@@ -594,7 +1161,7 @@ fn visible_child_count_tx(
     scope: ReadScope,
 ) -> anyhow::Result<i64> {
     let rows = tx.query(
-        "SELECT sid, id, project FROM sessions WHERE parent_session_id = ?1",
+        "SELECT sid, id, project, project_key FROM sessions WHERE parent_session_id = ?1",
         &[SqlVal::Text(parent_id.to_owned())],
     )?;
     let mut count = 0i64;
@@ -602,11 +1169,56 @@ fn visible_child_count_tx(
         let sid = r.get_i64(0)?;
         let id = r.get_str(1)?;
         let proj = r.get_opt_str(2)?;
-        if is_row_visible_in_scope(tx, published, sid, id, proj, scope)? {
+        let pkey = r.get_opt_str(3)?;
+        if is_row_visible_in_scope(tx, published, sid, id, pkey, proj, scope)? {
             count += 1;
         }
     }
     Ok(count)
+}
+
+fn push_public_project_filter(
+    sql: &mut String,
+    params: &mut Vec<SqlVal>,
+    idx: &mut usize,
+    alias: &str,
+    published: &BTreeSet<String>,
+) {
+    let mut canonical: Vec<&String> = Vec::new();
+    let mut legacy: Vec<&String> = Vec::new();
+    for entry in published {
+        if util::is_canonical_project_key(entry) {
+            canonical.push(entry);
+        } else {
+            legacy.push(entry);
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !canonical.is_empty() {
+        parts.push(format!(
+            "{alias}.project_key IN ({})",
+            placeholders(*idx, canonical.len())
+        ));
+        for k in canonical {
+            params.push(SqlVal::Text(k.clone()));
+            *idx += 1;
+        }
+    }
+    if !legacy.is_empty() {
+        parts.push(format!(
+            "{alias}.project IN ({})",
+            placeholders(*idx, legacy.len())
+        ));
+        for p in legacy {
+            params.push(SqlVal::Text(p.clone()));
+            *idx += 1;
+        }
+    }
+    if parts.is_empty() {
+        sql.push_str(" AND 1=0");
+    } else {
+        sql.push_str(&format!(" AND ({})", parts.join(" OR ")));
+    }
 }
 
 fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) {
@@ -624,7 +1236,9 @@ fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) {
 #[derive(Debug, Clone, Default)]
 pub struct SessionListQuery {
     pub root: bool,
+    pub kind: Option<String>,
     pub project: Option<String>,
+    pub project_key: Option<String>,
     pub repository: Option<String>,
     pub model: Option<String>,
     pub device: Option<String>,
@@ -640,6 +1254,12 @@ pub fn handle_list_sessions<M: Meta>(
     scope: ReadScope,
     query: SessionListQuery,
 ) -> Result<Page<SessionSummary>, ReadError> {
+    let kind_filter = match query.kind.as_deref().filter(|s| !s.is_empty()) {
+        None | Some("all") => None,
+        Some("agent") => Some("agent"),
+        Some("conversation") => Some("conversation"),
+        Some(_) => return Err(bad_read("kind must be agent, conversation, or all")),
+    };
     let limit = query.limit.unwrap_or(LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
     let cursor_vals = query
         .cursor
@@ -673,15 +1293,7 @@ pub fn handle_list_sessions<M: Meta>(
             );
         }
         if scope == ReadScope::Public {
-            let pub_vec: Vec<&String> = published.iter().collect();
-            sql.push_str(&format!(
-                " AND s.project IN ({})",
-                placeholders(idx, pub_vec.len())
-            ));
-            for p in pub_vec {
-                params.push(SqlVal::Text(p.clone()));
-                idx += 1;
-            }
+            push_public_project_filter(&mut sql, &mut params, &mut idx, "s", &published);
         }
         if query.root {
             sql.push_str(" AND NOT EXISTS (SELECT 1 FROM sessions parent WHERE parent.id = s.parent_session_id");
@@ -691,22 +1303,30 @@ pub fn handle_list_sessions<M: Meta>(
                      AND NOT EXISTS (SELECT 1 FROM session_hidden shp WHERE shp.sid = parent.sid)",
                 );
                 if scope == ReadScope::Public {
-                    let pub_vec: Vec<&String> = published.iter().collect();
-                    sql.push_str(&format!(
-                        " AND parent.project IN ({})",
-                        placeholders(idx, pub_vec.len())
-                    ));
-                    for p in pub_vec {
-                        params.push(SqlVal::Text(p.clone()));
-                        idx += 1;
-                    }
+                    push_public_project_filter(
+                        &mut sql,
+                        &mut params,
+                        &mut idx,
+                        "parent",
+                        &published,
+                    );
                 }
             }
             sql.push(')');
         }
+        if let Some(kind) = kind_filter {
+            sql.push_str(&format!(" AND s.kind = ?{idx}"));
+            params.push(SqlVal::Text(kind.to_owned()));
+            idx += 1;
+        }
         if let Some(proj) = query.project.as_deref().filter(|s| !s.is_empty()) {
             sql.push_str(&format!(" AND s.project = ?{idx}"));
             params.push(SqlVal::Text(proj.to_owned()));
+            idx += 1;
+        }
+        if let Some(pk) = query.project_key.as_deref().filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND s.project_key = ?{idx}"));
+            params.push(SqlVal::Text(pk.to_owned()));
             idx += 1;
         }
         if let Some(repo) = query.repository.as_deref().filter(|s| !s.is_empty()) {
@@ -824,7 +1444,7 @@ fn is_session_id_visible_in_scope(
         return Ok(true);
     }
     let Some(row) = tx.query_opt(
-        "SELECT sid, project FROM sessions WHERE id = ?1",
+        "SELECT sid, project, project_key FROM sessions WHERE id = ?1",
         &[SqlVal::Text(ext_id.to_owned())],
     )?
     else {
@@ -832,7 +1452,8 @@ fn is_session_id_visible_in_scope(
     };
     let sid = row.get_i64(0)?;
     let proj = row.get_opt_str(1)?;
-    is_row_visible_in_scope(tx, published, sid, ext_id, proj, scope)
+    let pkey = row.get_opt_str(2)?;
+    is_row_visible_in_scope(tx, published, sid, ext_id, pkey, proj, scope)
 }
 
 pub fn handle_get_session<M: Meta>(
@@ -852,12 +1473,13 @@ pub fn handle_get_session<M: Meta>(
         let sid = row.get_i64(SUMMARY_AFTER_IDX)?;
         let ext_id = row.get_str(0)?.to_owned();
         let proj = row.get_opt_str(2)?.map(str::to_owned);
+        let pkey = row.get_opt_str(20)?.map(str::to_owned);
         let published = load_published_projects_tx(tx)?;
         if scope != ReadScope::Owner {
             if is_session_hidden_tx(tx, sid, &ext_id)? {
                 return Ok(None);
             }
-            if !is_project_visible_in_scope(&published, proj.as_deref(), scope) {
+            if !is_session_visible_in_scope(&published, pkey.as_deref(), proj.as_deref(), scope) {
                 return Ok(None);
             }
         }
@@ -882,6 +1504,7 @@ pub fn handle_get_session<M: Meta>(
                     &published,
                     c_sid,
                     &c_sum.id,
+                    c_sum.project_key.as_deref(),
                     Some(c_sum.project.as_str()).filter(|p| !p.is_empty()),
                     scope,
                 )?
@@ -955,17 +1578,19 @@ pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadE
         let published = load_published_projects_tx(tx)?;
         let names = load_device_names_tx(tx)?;
         let mut projects = BTreeSet::new();
+        let mut project_keys = BTreeSet::new();
         let mut models = BTreeSet::new();
         let mut device_ids = BTreeSet::new();
-        let rows = tx.query("SELECT sid, id, project, device FROM sessions", &[])?;
+        let rows = tx.query("SELECT sid, id, project, project_key, device FROM sessions", &[])?;
         let mut visible_sids = BTreeSet::new();
         for r in rows {
             let sid = r.get_i64(0)?;
             let ext_id = r.get_str(1)?;
             let proj = r.get_opt_str(2)?;
+            let pkey = r.get_opt_str(3)?;
             if scope != ReadScope::Owner
                 && (is_session_hidden_tx(tx, sid, ext_id)?
-                    || !is_project_visible_in_scope(&published, proj, scope))
+                    || !is_session_visible_in_scope(&published, pkey, proj, scope))
             {
                 continue;
             }
@@ -973,7 +1598,10 @@ pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadE
             if let Some(p) = proj.filter(|s| !s.is_empty()) {
                 projects.insert(p.to_owned());
             }
-            let dev = r.get_str(3)?;
+            if let Some(pk) = pkey.filter(|s| !s.is_empty()) {
+                project_keys.insert(pk.to_owned());
+            }
+            let dev = r.get_str(4)?;
             if !dev.is_empty() {
                 device_ids.insert(dev.to_owned());
             }
@@ -1003,6 +1631,7 @@ pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadE
         Ok(json!({
             "devices": devices_json,
             "projects": projects.into_iter().collect::<Vec<_>>(),
+            "projectKeys": project_keys.into_iter().collect::<Vec<_>>(),
             "models": models.into_iter().collect::<Vec<_>>(),
         }))
     })
@@ -1065,7 +1694,9 @@ fn tree_node_from_row(
             id: r.get_str(0)?.to_owned(),
             device,
             device_name,
+            kind: r.get_opt_str(20)?.unwrap_or("agent").to_owned(),
             project: r.get_opt_str(2)?.unwrap_or("").to_owned(),
+            project_key: r.get_opt_str(21)?.map(str::to_owned),
             cwd: r.get_opt_str(3)?.unwrap_or("").to_owned(),
             title: r.get_opt_str(4)?.unwrap_or("").to_owned(),
             started_at: if has_time {
@@ -1089,6 +1720,7 @@ fn tree_node_from_row(
             },
             cost: r.get_f64(13)?,
             parent_session_id: r.get_opt_str(14)?.map(str::to_owned),
+            is_child_link: r.get_bool(22)?,
             link: None,
             child_count: r.get_i64(15)?,
             herder_run_id: r.get_opt_str(16)?.map(str::to_owned),
@@ -1107,6 +1739,7 @@ fn is_row_visible_in_scope(
     published: &BTreeSet<String>,
     sid: i64,
     ext_id: &str,
+    project_key: Option<&str>,
     project: Option<&str>,
     scope: ReadScope,
 ) -> anyhow::Result<bool> {
@@ -1116,7 +1749,12 @@ fn is_row_visible_in_scope(
     if is_session_hidden_tx(tx, sid, ext_id)? {
         return Ok(false);
     }
-    Ok(is_project_visible_in_scope(published, project, scope))
+    Ok(is_session_visible_in_scope(
+        published,
+        project_key,
+        project,
+        scope,
+    ))
 }
 
 fn query_tree_node_by_id(
@@ -1131,7 +1769,7 @@ fn query_tree_node_by_id(
         "SELECT s.id, s.device, s.project, s.cwd, s.title, s.started_at, s.last_at, \
          s.entry_count, s.models, s.input, s.output, s.cache_read, s.cache_write, s.cost, \
          s.parent_session_id, s.child_count, s.herder_run_id, s.repository, \
-         l.parent_tool_call_id, s.sid \
+         l.parent_tool_call_id, s.sid, s.kind, s.project_key, s.is_child_link \
          FROM sessions s LEFT JOIN session_links l ON l.sid = s.sid \
          WHERE s.id = ?1",
         &[SqlVal::Text(id.to_owned())],
@@ -1142,7 +1780,8 @@ fn query_tree_node_by_id(
     let sid = r.get_i64(19)?;
     let ext_id = r.get_str(0)?;
     let proj = r.get_opt_str(2)?;
-    if !is_row_visible_in_scope(tx, published, sid, ext_id, proj, scope)? {
+    let pkey = r.get_opt_str(21)?;
+    if !is_row_visible_in_scope(tx, published, sid, ext_id, pkey, proj, scope)? {
         return Ok(None);
     }
     Ok(Some(tree_node_from_row(&r, names, depth)?))
@@ -1206,7 +1845,7 @@ pub fn handle_tree<M: Meta>(
                     "SELECT s.id, s.device, s.project, s.cwd, s.title, s.started_at, s.last_at, \
                      s.entry_count, s.models, s.input, s.output, s.cache_read, s.cache_write, s.cost, \
                      s.parent_session_id, s.child_count, s.herder_run_id, s.repository, \
-                     l.parent_tool_call_id, s.sid \
+                     l.parent_tool_call_id, s.sid, s.kind, s.project_key, s.is_child_link \
                      FROM sessions s LEFT JOIN session_links l ON l.sid = s.sid \
                      WHERE s.parent_session_id = ?1 \
                      ORDER BY s.started_at IS NULL, s.started_at, s.id",
@@ -1217,7 +1856,8 @@ pub fn handle_tree<M: Meta>(
                     let c_sid = r.get_i64(19)?;
                     let c_id = r.get_str(0)?;
                     let c_proj = r.get_opt_str(2)?;
-                    if !is_row_visible_in_scope(tx, published, c_sid, c_id, c_proj, scope)? {
+                    let c_pkey = r.get_opt_str(21)?;
+                    if !is_row_visible_in_scope(tx, published, c_sid, c_id, c_pkey, c_proj, scope)? {
                         continue;
                     }
                     visible_children.push(tree_node_from_row(&r, names, depth + 1)?);
@@ -1284,7 +1924,7 @@ pub fn handle_tree<M: Meta>(
         }
 
         let link_rows = tx.query(
-            "SELECT sl.parent_session_id, s.sid, s.id, sl.kind, s.project \
+            "SELECT sl.parent_session_id, s.sid, s.id, sl.kind, s.project, s.project_key \
              FROM session_links sl JOIN sessions s ON s.sid = sl.sid \
              WHERE sl.parent_session_id IS NOT NULL",
             &[],
@@ -1296,7 +1936,8 @@ pub fn handle_tree<M: Meta>(
             let c_id = r.get_str(2)?.to_owned();
             let kind = r.get_opt_str(3)?.map(str::to_owned);
             let c_proj = r.get_opt_str(4)?;
-            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_proj, scope)? {
+            let c_pkey = r.get_opt_str(5)?;
+            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, c_proj, scope)? {
                 continue;
             }
             children_map.entry(p).or_default().push(json!({
@@ -1305,7 +1946,7 @@ pub fn handle_tree<M: Meta>(
             }));
         }
         let rows = tx.query(
-            "SELECT sid, id, project, title, started_at FROM sessions WHERE parent_session_id IS NULL ORDER BY last_at DESC LIMIT 200",
+            "SELECT sid, id, project, project_key, title, started_at FROM sessions WHERE parent_session_id IS NULL ORDER BY last_at DESC LIMIT 200",
             &[],
         )?;
         let mut roots = Vec::new();
@@ -1313,14 +1954,16 @@ pub fn handle_tree<M: Meta>(
             let sid = r.get_i64(0)?;
             let ext_id = r.get_str(1)?.to_owned();
             let proj = r.get_opt_str(2)?;
-            if !is_row_visible_in_scope(tx, &published, sid, &ext_id, proj, scope)? {
+            let pkey = r.get_opt_str(3)?;
+            if !is_row_visible_in_scope(tx, &published, sid, &ext_id, pkey, proj, scope)? {
                 continue;
             }
             roots.push(json!({
                 "session_id": ext_id,
                 "project": proj,
-                "title": r.get_opt_str(3)?.map(|t| scrub_cut_for_scope(t, scope, 256)),
-                "started_at": r.get_opt_i64(4)?,
+                "projectKey": pkey,
+                "title": r.get_opt_str(4)?.map(|t| scrub_cut_for_scope(t, scope, 256)),
+                "started_at": r.get_opt_i64(5)?,
                 "children": children_map.get(&ext_id).cloned().unwrap_or_default(),
             }));
         }
@@ -1353,6 +1996,7 @@ fn bad_read(msg: impl Into<String>) -> ReadError {
         message: Some(msg.into()),
         retry_after_secs: None,
         busy_search: false,
+        body: None,
     }
 }
 
@@ -1406,22 +2050,23 @@ fn oldest_rollup_day(
 ) -> anyhow::Result<i64> {
     let mut min_day: Option<i64> = None;
     for sql in [
-        "SELECT MIN(d.day), NULLIF(s.project, ''), EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
+        "SELECT MIN(d.day), NULLIF(s.project, ''), NULLIF(s.project_key, ''), EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
          FROM session_day d JOIN sessions s ON s.sid = d.sid \
          WHERE d.day >= ?1 AND d.day < ?2 \
-         GROUP BY NULLIF(s.project, ''), 3",
-        "SELECT MIN(a.day), NULLIF(s.project, ''), EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
+         GROUP BY NULLIF(s.project, ''), NULLIF(s.project_key, ''), 4",
+        "SELECT MIN(a.day), NULLIF(s.project, ''), NULLIF(s.project_key, ''), EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
          FROM session_activity_day a JOIN sessions s ON s.sid = a.sid \
          WHERE a.day >= ?1 AND a.day < ?2 \
-         GROUP BY NULLIF(s.project, ''), 3",
+         GROUP BY NULLIF(s.project, ''), NULLIF(s.project_key, ''), 4",
     ] {
         for r in tx.query(sql, &[SqlVal::Int(FIRST_MS), SqlVal::Int(end)])? {
             let Some(day) = r.get_opt_i64(0)? else {
                 continue;
             };
             let proj = r.get_opt_str(1)?;
-            let hidden = r.get_bool(2)?;
-            let visible = !hidden && proj.is_some_and(|p| published.contains(p));
+            let pkey = r.get_opt_str(2)?;
+            let hidden = r.get_bool(3)?;
+            let visible = !hidden && catalog::is_session_published(published, pkey, proj);
             if exclude_unpublished && !visible {
                 continue;
             }
@@ -1607,7 +2252,7 @@ pub fn handle_statistics<M: Meta>(
         let mut day_sids: HashMap<usize, HashSet<i64>> = HashMap::new();
 
         for r in tx.query(
-            "SELECT a.day, a.sid, NULLIF(s.project, ''), \
+            "SELECT a.day, a.sid, NULLIF(s.project, ''), NULLIF(s.project_key, ''), s.kind, \
              EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
              FROM session_activity_day a \
              JOIN sessions s ON s.sid = a.sid \
@@ -1617,8 +2262,11 @@ pub fn handle_statistics<M: Meta>(
             let day_ms = r.get_i64(0)?;
             let sid = r.get_i64(1)?;
             let project = r.get_opt_str(2)?.map(str::to_owned);
-            let hidden = r.get_bool(3)?;
-            let visible = !hidden && project.as_deref().is_some_and(|p| published.contains(p));
+            let pkey = r.get_opt_str(3)?;
+            let kind = r.get_opt_str(4)?.unwrap_or("agent");
+            let hidden = r.get_bool(5)?;
+            let visible =
+                !hidden && catalog::is_session_published(&published, pkey, project.as_deref());
             if exclude_unpublished && !visible {
                 continue;
             }
@@ -1627,12 +2275,14 @@ pub fn handle_statistics<M: Meta>(
                 day_sids.entry(idx).or_default().insert(sid);
             }
             act_sids.insert(sid);
-            let p_key = if public && !exclude_unpublished && !visible {
-                ("unpublished", None)
-            } else {
-                ("project", project)
-            };
-            projects_map.entry(p_key).or_default().sids.insert(sid);
+            if kind != "conversation" || public {
+                let p_key = if public && !exclude_unpublished && !visible {
+                    ("unpublished", None)
+                } else {
+                    ("project", project)
+                };
+                projects_map.entry(p_key).or_default().sids.insert(sid);
+            }
         }
 
         for (idx, sids) in day_sids {
@@ -1646,6 +2296,7 @@ pub fn handle_statistics<M: Meta>(
 
         for r in tx.query(
             "SELECT d.day, d.sid, d.bucket_kind, d.model, d.agg, NULLIF(s.project, ''), \
+             NULLIF(s.project_key, ''), s.kind, \
              EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
              FROM session_day d \
              JOIN sessions s ON s.sid = d.sid \
@@ -1658,8 +2309,11 @@ pub fn handle_statistics<M: Meta>(
             let model = r.get_str(3)?;
             let agg_bytes = r.get_blob(4)?;
             let project = r.get_opt_str(5)?.map(str::to_owned);
-            let hidden = r.get_bool(6)?;
-            let visible = !hidden && project.as_deref().is_some_and(|p| published.contains(p));
+            let pkey = r.get_opt_str(6)?;
+            let kind = r.get_opt_str(7)?.unwrap_or("agent");
+            let hidden = r.get_bool(8)?;
+            let visible =
+                !hidden && catalog::is_session_published(&published, pkey, project.as_deref());
             if exclude_unpublished && !visible {
                 continue;
             }
@@ -1673,15 +2327,17 @@ pub fn handle_statistics<M: Meta>(
             estimated_cost += agg.estimated_cost;
             unpriced_requests += agg.unpriced_requests;
 
-            let p_key = if public && !exclude_unpublished && !visible {
-                ("unpublished", None)
-            } else {
-                ("project", project)
-            };
-            let p_entry = projects_map.entry(p_key).or_default();
-            p_entry.counts.add_agg(&agg);
-            if bucket_kind == 1 {
-                p_entry.metrics.add_agg(&agg);
+            if kind != "conversation" || public {
+                let p_key = if public && !exclude_unpublished && !visible {
+                    ("unpublished", None)
+                } else {
+                    ("project", project)
+                };
+                let p_entry = projects_map.entry(p_key).or_default();
+                p_entry.counts.add_agg(&agg);
+                if bucket_kind == 1 {
+                    p_entry.metrics.add_agg(&agg);
+                }
             }
 
             let m_key = if bucket_kind == 0 {
@@ -1873,7 +2529,7 @@ pub fn handle_usage<M: Meta>(
             (0..periods.len()).map(|_| BTreeMap::new()).collect();
 
         for r in tx.query(
-            "SELECT d.day, d.bucket_kind, d.model, d.agg, s.project, \
+            "SELECT d.day, d.bucket_kind, d.model, d.agg, s.project, s.project_key, \
              EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
              FROM session_day d \
              JOIN sessions s ON s.sid = d.sid \
@@ -1885,8 +2541,10 @@ pub fn handle_usage<M: Meta>(
             let model = r.get_str(2)?;
             let agg_bytes = r.get_blob(3)?;
             let project = r.get_opt_str(4)?.map(str::to_owned);
-            let hidden = r.get_bool(5)?;
-            let visible = !hidden && project.as_deref().is_some_and(|p| published.contains(p));
+            let pkey = r.get_opt_str(5)?;
+            let hidden = r.get_bool(6)?;
+            let visible =
+                !hidden && catalog::is_session_published(&published, pkey, project.as_deref());
             if exclude_unpublished && !visible {
                 continue;
             }
@@ -2666,19 +3324,37 @@ pub fn handle_record_visitor_view<M: Meta>(
                 if published.contains(p) {
                     Some(p.clone())
                 } else {
-                    None
+                    // Check if any canonical published project_key uses display name `p`.
+                    let mut matched = false;
+                    for row in tx.query(
+                        "SELECT DISTINCT project_key FROM sessions WHERE project = ?1 AND project_key IS NOT NULL",
+                        &[SqlVal::Text(p.clone())],
+                    )? {
+                        if published.contains(row.get_str(0)?) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched.then(|| p.clone())
                 }
             }
             VisitorViewRequest::Session { session_id } => tx
                 .query_opt(
-                    "SELECT sid, project FROM sessions WHERE id = ?1",
+                    "SELECT sid, project, project_key FROM sessions WHERE id = ?1",
                     &[SqlVal::Text(session_id.clone())],
                 )?
                 .and_then(|r| {
                     let sid = r.get_i64(0).ok()?;
-                    let proj = r.get_opt_str(1).ok().flatten()?.to_owned();
+                    let proj = r.get_opt_str(1).ok().flatten().map(str::to_owned);
+                    let pkey = r.get_opt_str(2).ok().flatten().map(str::to_owned);
                     let hidden = is_session_hidden_tx(tx, sid, session_id).ok()?;
-                    (!hidden && published.contains(&proj)).then_some(proj)
+                    (!hidden
+                        && catalog::is_session_published(
+                            &published,
+                            pkey.as_deref(),
+                            proj.as_deref(),
+                        ))
+                    .then(|| proj.or(pkey).unwrap_or_default())
                 }),
         };
         let Some(project) = project else {
@@ -3057,10 +3733,7 @@ pub fn load_session_summary_for_updates<M: Meta>(
             Err(e) => return Ok(Err(e)),
         };
         let row = tx.query_opt(
-            "SELECT s.id, s.device, s.project, s.cwd, s.title, s.started_at, s.last_at, \
-             s.entry_count, s.models, s.input, s.output, s.cache_read, s.cache_write, s.cost, \
-             s.parent_session_id, s.link, s.child_count, s.herder_run_id, s.repository \
-             FROM sessions s WHERE s.id = ?1",
+            &format!("SELECT {SUMMARY_COLUMNS} FROM sessions s WHERE s.id = ?1"),
             &[SqlVal::Text(ext_id)],
         )?;
         let Some(r) = row else {
@@ -4381,13 +5054,11 @@ async fn assemble_session_data<M: Meta, O: Objects>(
                 Ok(pin) => pin,
                 Err(CoreError::NotFound(_)) => return Ok(Err(ReadError::not_found())),
                 Err(e) => {
-                    return Ok(Err(ReadError {
-                        status: 503,
-                        error: "read_unavailable",
-                        message: Some(e.to_string()),
-                        retry_after_secs: None,
-                        busy_search: false,
-                    }));
+                    return Ok(Err(ReadError::with_message(
+                        503,
+                        "read_unavailable",
+                        e.to_string(),
+                    )));
                 }
             };
             let chunks = list_session_priced_calls(tx, pin.stream_id)?;
@@ -4460,13 +5131,11 @@ pub fn collect_trace_plan_snapshot<M: Meta>(
             Ok(pin) => pin,
             Err(CoreError::NotFound(_)) => return Ok(Err(ReadError::not_found())),
             Err(e) => {
-                return Ok(Err(ReadError {
-                    status: 503,
-                    error: "read_unavailable",
-                    message: Some(e.to_string()),
-                    retry_after_secs: None,
-                    busy_search: false,
-                }));
+                return Ok(Err(ReadError::with_message(
+                    503,
+                    "read_unavailable",
+                    e.to_string(),
+                )));
             }
         };
         let chunks = list_session_priced_calls(tx, pin.stream_id)?;
@@ -4486,7 +5155,7 @@ pub fn collect_trace_plan_snapshot<M: Meta>(
         let child_rows = tx.query(
             "SELECT s.sid, s.id, s.project, sl.parent_tool_call_id, sl.agent_type, sl.description, \
              sl.kind, s.started_at, s.last_at, s.entry_count, s.input, s.output, \
-             s.cache_read, s.cache_write, s.cost, s.title, sl.data \
+             s.cache_read, s.cache_write, s.cost, s.title, sl.data, s.project_key \
              FROM session_links sl JOIN sessions s ON s.sid = sl.sid \
              WHERE sl.parent_session_id = ?1 \
              ORDER BY s.started_at IS NULL, s.started_at, s.id \
@@ -4498,7 +5167,8 @@ pub fn collect_trace_plan_snapshot<M: Meta>(
             let c_sid = r.get_i64(0)?;
             let c_id = r.get_str(1)?.to_owned();
             let c_proj = r.get_opt_str(2)?;
-            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_proj, scope)? {
+            let c_pkey = r.get_opt_str(17)?;
+            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, c_proj, scope)? {
                 continue;
             }
             let c_ec = r.get_i64(9)?;
@@ -5263,7 +5933,7 @@ pub async fn handle_session_export<M: Meta, O: Objects>(
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub q: Option<String>,
     pub prefix: Option<String>,
@@ -5272,6 +5942,7 @@ pub struct SearchQuery {
     pub exclude: Option<String>,
     pub device: Option<String>,
     pub project: Option<String>,
+    pub project_key: Option<String>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
@@ -5302,6 +5973,7 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
         exclude: query.exclude.as_deref(),
         device: query.device.as_deref(),
         project: query.project.as_deref(),
+        project_key: query.project_key.as_deref(),
         limit: query.limit,
         cursor: query.cursor.as_deref(),
         scope: search_scope,
@@ -5317,6 +5989,7 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
                     message: Some(err.to_string()),
                     retry_after_secs: Some(1),
                     busy_search: true,
+                    body: None,
                 });
             }
             return Err(match err {
@@ -5326,6 +5999,7 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
                     message: Some(msg),
                     retry_after_secs: Some(1),
                     busy_search: false,
+                    body: None,
                 },
                 CoreError::ScopeLimitExceeded(msg) => {
                     ReadError::with_message(503, "scope_limit_exceeded", msg)

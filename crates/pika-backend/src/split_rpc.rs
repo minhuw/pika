@@ -1303,6 +1303,8 @@ pub struct SearchPlanRpcReq {
     pub exclude: Option<String>,
     pub device: Option<String>,
     pub project: Option<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
 }
@@ -1380,6 +1382,7 @@ pub fn do_search_plan<M: Meta>(
         exclude_hidden: req.scope == ReadScope::Public,
         device: req.device.as_deref(),
         project: req.project.as_deref(),
+        project_key: req.project_key.as_deref(),
         limit: req.limit.and_then(|v| i64::try_from(v).ok()),
         cursor: req.cursor.as_deref(),
     };
@@ -1938,7 +1941,12 @@ pub fn do_job_begin<M: Meta>(
                 let expired_intents = meta
                     .tx(|tx| {
                         let mut t = tx.tagged_tx(QueryTag::GcSweep);
-                        catalog::expire_intents_to_retired(&mut t, now_ms, now_ms)
+                        let expired = catalog::expire_intents_to_retired(&mut t, now_ms, now_ms)?;
+                        let _ = catalog::sweep_expired_archived_project_rooms(
+                            &mut t,
+                            now_ms.saturating_sub(gc::ARCHIVED_PROJECT_ROOM_TTL_MS),
+                        )?;
+                        Ok(expired)
                     })
                     .map_err(CoreError::Internal)?;
                 let due: Vec<RetiredObjectDto> = meta

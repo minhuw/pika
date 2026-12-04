@@ -87,6 +87,7 @@ pub struct SearchRequestParams<'a> {
     pub exclude: Option<&'a str>,
     pub device: Option<&'a str>,
     pub project: Option<&'a str>,
+    pub project_key: Option<&'a str>,
     pub limit: Option<i64>,
     pub cursor: Option<&'a str>,
     pub scope: ReadScope,
@@ -102,6 +103,7 @@ pub struct SearchRequest {
     pub exclude: Option<String>,
     pub device: Option<String>,
     pub project: Option<String>,
+    pub project_key: Option<String>,
     pub limit: usize,
     pub cursor: Option<DocKey>,
     pub scope: ReadScope,
@@ -178,6 +180,10 @@ pub fn parse_search_request(params: &SearchRequestParams<'_>) -> CoreResult<Sear
         exclude,
         device: params.device.filter(|s| !s.is_empty()).map(str::to_owned),
         project: params.project.filter(|s| !s.is_empty()).map(str::to_owned),
+        project_key: params
+            .project_key
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         limit,
         cursor,
         scope: params.scope,
@@ -401,15 +407,11 @@ pub fn begin_search(
 
     let mut allowed_sids = RoaringBitmap::new();
     let short_circuit_empty = q.is_none_or(ParsedQuery::has_unsatisfiable)
-        || published.as_ref().is_some_and(BTreeSet::is_empty)
-        || (req.scope == ReadScope::Public
-            && req
-                .project
-                .as_ref()
-                .is_some_and(|p| !published.as_ref().unwrap().contains(p)));
+        || published.as_ref().is_some_and(BTreeSet::is_empty);
 
     if !short_circuit_empty {
-        let mut sql = String::from("SELECT s.sid, s.project FROM sessions s WHERE 1=1");
+        let mut sql =
+            String::from("SELECT s.sid, s.project, s.project_key FROM sessions s WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
         let mut idx = 1;
         if let Some(dev) = &req.device {
@@ -420,6 +422,11 @@ pub fn begin_search(
         if let Some(proj) = &req.project {
             sql.push_str(&format!(" AND s.project = ?{idx}"));
             params.push(SqlVal::Text(proj.clone()));
+            idx += 1;
+        }
+        if let Some(pk) = &req.project_key {
+            sql.push_str(&format!(" AND s.project_key = ?{idx}"));
+            params.push(SqlVal::Text(pk.clone()));
         }
         if req.exclude_hidden || req.scope == ReadScope::Public {
             sql.push_str(
@@ -431,11 +438,11 @@ pub fn begin_search(
         for row in r.query(&sql, &params)? {
             let sid = row.get_u32(0)?;
             let proj = row.get_opt_str(1)?;
-            if let Some(pub_set) = &published {
-                let Some(p) = proj else { continue };
-                if !pub_set.contains(p) {
-                    continue;
-                }
+            let project_key = row.get_opt_str(2)?;
+            if let Some(pub_set) = &published
+                && !catalog::is_session_published(pub_set, project_key, proj)
+            {
+                continue;
             }
             allowed_sids.insert(sid);
         }
@@ -2062,7 +2069,7 @@ fn preload_parents(
             }
             let sql = if filter_hidden {
                 format!(
-                    "SELECT c.sid, s.sid, s.project FROM sessions c
+                    "SELECT c.sid, s.sid, s.project, s.project_key FROM sessions c
                      JOIN sessions s ON s.id = c.parent_session_id
                      WHERE c.sid IN ({})
                        AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
@@ -2071,7 +2078,7 @@ fn preload_parents(
                 )
             } else {
                 format!(
-                    "SELECT c.sid, s.sid, s.project FROM sessions c
+                    "SELECT c.sid, s.sid, s.project, s.project_key FROM sessions c
                      JOIN sessions s ON s.id = c.parent_session_id
                      WHERE c.sid IN ({})",
                     placeholders(1, chunk.len())
@@ -2083,7 +2090,11 @@ fn preload_parents(
                 let child_sid = row.get_u32(0)?;
                 let up_sid = row.get_u32(1)?;
                 let visible = match published {
-                    Some(pub_set) => row.get_opt_str(2)?.is_some_and(|p| pub_set.contains(p)),
+                    Some(pub_set) => catalog::is_session_published(
+                        pub_set,
+                        row.get_opt_str(3)?,
+                        row.get_opt_str(2)?,
+                    ),
                     None => true,
                 };
                 if visible {
@@ -2148,13 +2159,13 @@ fn root_of(
             break current;
         }
         let sql = if filter_hidden {
-            "SELECT s.sid, s.project FROM sessions c
+            "SELECT s.sid, s.project, s.project_key FROM sessions c
              JOIN sessions s ON s.id = c.parent_session_id
              WHERE c.sid = ?1
                AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
                AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)"
         } else {
-            "SELECT s.sid, s.project FROM sessions c
+            "SELECT s.sid, s.project, s.project_key FROM sessions c
              JOIN sessions s ON s.id = c.parent_session_id
              WHERE c.sid = ?1"
         };
@@ -2162,13 +2173,10 @@ fn root_of(
             break current;
         };
         let up_sid = row.get_u32(0)?;
-        if let Some(pub_set) = published {
-            let Some(proj) = row.get_opt_str(1)? else {
-                break current;
-            };
-            if !pub_set.contains(proj) {
-                break current;
-            }
+        if let Some(pub_set) = published
+            && !catalog::is_session_published(pub_set, row.get_opt_str(2)?, row.get_opt_str(1)?)
+        {
+            break current;
         }
         if let Some(&root) = roots.get(&up_sid) {
             break root;
@@ -2294,7 +2302,7 @@ pub fn resolve_groups(
     if let Some(exclude_id) = &plan.req.exclude {
         let row = if filter_hidden {
             r.query_opt(
-                "SELECT s.sid, s.project FROM sessions s
+                "SELECT s.sid, s.project, s.project_key FROM sessions s
                  WHERE s.id = ?1
                    AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
                    AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)",
@@ -2302,16 +2310,18 @@ pub fn resolve_groups(
             )?
         } else {
             r.query_opt(
-                "SELECT s.sid, s.project FROM sessions s WHERE s.id = ?1",
+                "SELECT s.sid, s.project, s.project_key FROM sessions s WHERE s.id = ?1",
                 &[SqlVal::Text(exclude_id.clone())],
             )?
         };
         if let Some(row) = row {
             let ex_sid = row.get_u32(0)?;
             let allowed_ex = match &published {
-                Some(pub_set) => row
-                    .get_opt_str(1)?
-                    .is_some_and(|p| pub_set.contains(p)),
+                Some(pub_set) => catalog::is_session_published(
+                    pub_set,
+                    row.get_opt_str(2)?,
+                    row.get_opt_str(1)?,
+                ),
                 None => true,
             };
             if allowed_ex {

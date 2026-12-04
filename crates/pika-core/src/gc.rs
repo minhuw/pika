@@ -9,7 +9,11 @@ use crate::traits::{
     Clock, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, Objects, SqlVal, assert_bind_limit,
     chunked_delete_batch,
 };
+use crate::util;
 use crate::{CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, stream_prefix};
+
+/// Archived empty `#proj-*` rooms with messages are retained read-only for 30 days before GC.
+pub const ARCHIVED_PROJECT_ROOM_TTL_MS: i64 = 30 * 86_400 * 1000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcStats {
@@ -28,11 +32,30 @@ pub struct DeleteOutcome {
     pub close_session_ids: Vec<String>,
 }
 
+/// Owned `session-link` child session whose own `project_key` differs from the project being deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossProjectChild {
+    pub session_id: String,
+    pub project_key: Option<String>,
+    pub project_name: Option<String>,
+    pub agent_type: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct DeletePlan {
     pub sessions: BTreeSet<String>,
     pub herder_runs: BTreeSet<String>,
     pub memory_scopes: Vec<String>,
+    pub cross_project_children: Vec<CrossProjectChild>,
+}
+
+/// Resolution result for a legacy short project name against canonical `project_key`s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectNameResolution {
+    UniqueKey(String),
+    Ambiguous(Vec<String>),
+    LegacyOnly,
 }
 
 impl DeletePlan {
@@ -62,7 +85,14 @@ pub async fn sweep_gc(
     batch_limit: usize,
 ) -> CoreResult<GcStats> {
     let now_ms = clock.now_ms();
-    let expired_intents = meta.tx(|tx| catalog::expire_intents_to_retired(tx, now_ms, now_ms))?;
+    let expired_intents = meta.tx(|tx| {
+        let expired = catalog::expire_intents_to_retired(tx, now_ms, now_ms)?;
+        let _ = catalog::sweep_expired_archived_project_rooms(
+            tx,
+            now_ms.saturating_sub(ARCHIVED_PROJECT_ROOM_TTL_MS),
+        )?;
+        Ok(expired)
+    })?;
 
     let due = meta.read(|r| catalog::list_due_retired(r, now_ms, batch_limit.max(1)))?;
     let retired_scanned = due.len();
@@ -195,8 +225,10 @@ fn with_descendants(
         if !found.insert(id.clone()) {
             continue;
         }
+        // RFC-008 §4.1.3: cascade strictly along `pi-extensions.session-link` edges
+        // (`is_child_link = 1`), never across plain `/fork` (`is_child_link = 0`) edges.
         let rows = r.query(
-            "SELECT id FROM sessions WHERE parent_session_id = ?1",
+            "SELECT id FROM sessions WHERE parent_session_id = ?1 AND is_child_link = 1",
             &[SqlVal::Text(id)],
         )?;
         for row in rows {
@@ -222,10 +254,166 @@ pub fn plan_session(r: &dyn MetaRead, id: &str) -> CoreResult<Option<DeletePlan>
     }))
 }
 
-pub fn plan_project(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
+/// Resolves a project identifier (either a canonical `project_key` or a legacy short name)
+/// against distinct canonical `project_key`s present in the catalog.
+pub fn resolve_project_name(r: &dyn MetaRead, name: &str) -> CoreResult<ProjectNameResolution> {
+    if util::is_canonical_project_key(name) {
+        return Ok(ProjectNameResolution::UniqueKey(name.to_owned()));
+    }
+    let mut keys: BTreeSet<String> = catalog::distinct_project_keys_for_name(r, name)?
+        .into_iter()
+        .collect();
+    for row in r.query(
+        "SELECT DISTINCT key FROM memory_scopes WHERE kind = 'project' AND label = ?1",
+        &[SqlVal::Text(name.to_owned())],
+    )? {
+        let key = row.get_str(0)?;
+        if util::is_canonical_project_key(key) {
+            keys.insert(key.to_owned());
+        }
+    }
+    match keys.len() {
+        0 => Ok(ProjectNameResolution::LegacyOnly),
+        1 => Ok(ProjectNameResolution::UniqueKey(
+            keys.into_iter().next().unwrap(),
+        )),
+        _ => Ok(ProjectNameResolution::Ambiguous(keys.into_iter().collect())),
+    }
+}
+
+fn collect_cross_project_children(
+    r: &dyn MetaRead,
+    target_project_key: &str,
+    sessions: &BTreeSet<String>,
+) -> CoreResult<Vec<CrossProjectChild>> {
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<String> = sessions.iter().cloned().collect();
+    let mut out = Vec::new();
+    for chunk in chunk_params(&ids, 0, 1) {
+        let sql = format!(
+            "SELECT s.id, s.project_key, s.project, s.is_child_link, s.link,
+                    (SELECT l.agent_type FROM session_links l
+                     WHERE l.sid = s.sid AND l.agent_type IS NOT NULL LIMIT 1)
+             FROM sessions s
+             WHERE s.id IN ({})",
+            placeholders(1, chunk.len())
+        );
+        let params: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
+        assert_bind_limit(&params)?;
+        for row in r.query(&sql, &params)? {
+            let is_child_link = row.get_bool(3)?;
+            if !is_child_link {
+                continue;
+            }
+            let session_id = row.get_str(0)?.to_owned();
+            let project_key = row.get_opt_str(1)?.map(str::to_owned);
+            let project_name = row.get_opt_str(2)?.map(str::to_owned);
+            if project_key.as_deref() == Some(target_project_key) {
+                continue;
+            }
+            if project_key.is_none() && project_name.is_none() {
+                continue;
+            }
+            let mut agent_type = row.get_opt_str(5)?.map(str::to_owned);
+            if agent_type.is_none()
+                && let Some(link_raw) = row.get_opt_str(4)?
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(link_raw)
+            {
+                agent_type = v
+                    .get("agentType")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            out.push(CrossProjectChild {
+                session_id,
+                project_key,
+                project_name,
+                agent_type,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    Ok(out)
+}
+
+/// Plans deletion of a project strictly by canonical `project_key` (RFC-008 §4.1.3):
+/// - root sessions where `project_key = ?1` (excluding owned `is_child_link = 1` children of live sessions)
+/// - Herder runs where `project_key = ?1` and their step sessions
+/// - `memory_scopes WHERE kind = 'project' AND key = ?1`
+/// - cascades strictly along `is_child_link = 1` edges, surfacing `cross_project_children`.
+pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<DeletePlan> {
     let mut roots: Vec<String> = r
         .query(
-            "SELECT id FROM sessions WHERE project = ?1",
+            "SELECT s.id FROM sessions s
+             WHERE s.project_key = ?1
+               AND (
+                   s.is_child_link = 0
+                   OR s.parent_session_id IS NULL
+                   OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id)
+               )",
+            &[SqlVal::Text(project_key.to_owned())],
+        )?
+        .into_iter()
+        .map(|row| Ok(row.get_str(0)?.to_owned()))
+        .collect::<CoreResult<Vec<_>>>()?;
+
+    let herder_runs: BTreeSet<String> = r
+        .query(
+            "SELECT run_id FROM herder_runs WHERE project_key = ?1",
+            &[SqlVal::Text(project_key.to_owned())],
+        )?
+        .into_iter()
+        .map(|row| Ok(row.get_str(0)?.to_owned()))
+        .collect::<CoreResult<BTreeSet<_>>>()?;
+
+    for run in &herder_runs {
+        let step_sessions = r.query(
+            "SELECT id FROM sessions WHERE herder_run_id = ?1
+             UNION
+             SELECT s.id FROM herder_steps t
+             JOIN herder_runs r ON r.rid = t.rid
+             JOIN sessions s ON s.id = t.session_id
+             WHERE r.run_id = ?1",
+            &[SqlVal::Text(run.clone())],
+        )?;
+        for row in step_sessions {
+            roots.push(row.get_str(0)?.to_owned());
+        }
+    }
+
+    let memory_scopes: Vec<String> = r
+        .query(
+            "SELECT key FROM memory_scopes WHERE kind = 'project' AND key = ?1",
+            &[SqlVal::Text(project_key.to_owned())],
+        )?
+        .into_iter()
+        .map(|row| Ok(row.get_str(0)?.to_owned()))
+        .collect::<CoreResult<Vec<_>>>()?;
+
+    let sessions = with_descendants(r, roots)?;
+    let cross_project_children = collect_cross_project_children(r, project_key, &sessions)?;
+
+    Ok(DeletePlan {
+        sessions,
+        herder_runs,
+        memory_scopes,
+        cross_project_children,
+    })
+}
+
+fn plan_legacy_project_only(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
+    let mut roots: Vec<String> = r
+        .query(
+            "SELECT s.id FROM sessions s
+             WHERE s.project = ?1 AND s.project_key IS NULL
+               AND (
+                   s.is_child_link = 0
+                   OR s.parent_session_id IS NULL
+                   OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id)
+               )",
             &[SqlVal::Text(project_name.to_owned())],
         )?
         .into_iter()
@@ -234,7 +422,7 @@ pub fn plan_project(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePl
 
     let herder_runs: BTreeSet<String> = r
         .query(
-            "SELECT run_id FROM herder_runs WHERE repo = ?1",
+            "SELECT run_id FROM herder_runs WHERE repo = ?1 AND project_key IS NULL",
             &[SqlVal::Text(project_name.to_owned())],
         )?
         .into_iter()
@@ -263,13 +451,55 @@ pub fn plan_project(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePl
         )?
         .into_iter()
         .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<CoreResult<Vec<_>>>()?;
+        .collect::<CoreResult<Vec<_>>>()?
+        .into_iter()
+        .filter(|k| !util::is_canonical_project_key(k))
+        .collect();
 
     Ok(DeletePlan {
         sessions: with_descendants(r, roots)?,
         herder_runs,
         memory_scopes,
+        cross_project_children: Vec::new(),
     })
+}
+
+/// Plans deletion for either a canonical `project_key` or a legacy short project name.
+/// Returns `Ok(Err(candidates))` when a legacy short name resolves to `> 1` distinct `project_key`s.
+pub fn plan_project_by_name_or_key(
+    r: &dyn MetaRead,
+    target: &str,
+) -> CoreResult<Result<(Option<String>, DeletePlan), Vec<String>>> {
+    match resolve_project_name(r, target)? {
+        ProjectNameResolution::Ambiguous(candidates) => Ok(Err(candidates)),
+        ProjectNameResolution::UniqueKey(key) => {
+            let mut plan = plan_project_by_key(r, &key)?;
+            if target != key {
+                // Legacy short-name caller that resolved uniquely: also include any unkeyed legacy
+                // rows / legacy `local:<name>@<device>` scopes with the same label.
+                let legacy = plan_legacy_project_only(r, target)?;
+                plan.sessions.extend(legacy.sessions);
+                plan.herder_runs.extend(legacy.herder_runs);
+                for scope in legacy.memory_scopes {
+                    if !plan.memory_scopes.contains(&scope) {
+                        plan.memory_scopes.push(scope);
+                    }
+                }
+            }
+            Ok(Ok((Some(key), plan)))
+        }
+        ProjectNameResolution::LegacyOnly => Ok(Ok((None, plan_legacy_project_only(r, target)?))),
+    }
+}
+
+pub fn plan_project(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
+    match plan_project_by_name_or_key(r, project_name)? {
+        Ok((_, plan)) => Ok(plan),
+        Err(candidates) => Err(CoreError::Conflict(format!(
+            "ambiguous_project: {}",
+            candidates.join(", ")
+        ))),
+    }
 }
 
 fn delete_memory_scopes(tx: &mut dyn MetaTx, scope_keys: &[String]) -> CoreResult<()> {
@@ -332,8 +562,21 @@ fn apply_delete_plan(
 ) -> CoreResult<DeleteOutcome> {
     let delete_after = now_ms + cfg.grace_delete_ms;
     let mut parents: HashSet<String> = HashSet::new();
+    let mut surviving_children: BTreeSet<String> = BTreeSet::new();
     let mut tombstones: Vec<String> = Vec::new();
     let mut close_session_ids: Vec<String> = Vec::with_capacity(plan.sessions.len());
+
+    for id in &plan.sessions {
+        for row in tx.query(
+            "SELECT id FROM sessions WHERE parent_session_id = ?1",
+            &[SqlVal::Text(id.clone())],
+        )? {
+            let cid = row.get_str(0)?.to_owned();
+            if !plan.sessions.contains(&cid) {
+                surviving_children.insert(cid);
+            }
+        }
+    }
 
     for id in &plan.sessions {
         close_session_ids.push(id.clone());
@@ -506,6 +749,10 @@ fn apply_delete_plan(
         catalog::recompute_session_child_count(tx, parent)?;
     }
 
+    for child in &surviving_children {
+        crate::fold::refresh_hidden_and_dream(tx, child, now_ms)?;
+    }
+
     catalog::bump_catalog_rev(tx)?;
 
     Ok(DeleteOutcome {
@@ -529,16 +776,16 @@ pub fn delete_session_tx(
     Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
 }
 
-pub fn delete_project_tx(
+pub fn delete_project_by_key_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
     uid: &str,
-    project_name: &str,
+    project_key: &str,
     now_ms: i64,
 ) -> CoreResult<Option<DeleteOutcome>> {
-    let plan = plan_project(tx, project_name)?;
+    let plan = plan_project_by_key(tx, project_key)?;
     let mut published = catalog::get_published_projects(tx)?;
-    let was_published = published.remove(project_name);
+    let was_published = published.remove(project_key);
     if was_published {
         catalog::set_published_projects(tx, &published)?;
     }
@@ -556,6 +803,55 @@ pub fn delete_project_tx(
     Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
 }
 
+pub fn delete_project_by_name_or_key_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    target: &str,
+    now_ms: i64,
+) -> CoreResult<Result<Option<DeleteOutcome>, Vec<String>>> {
+    let (resolved_key, plan) = match plan_project_by_name_or_key(tx, target)? {
+        Ok(v) => v,
+        Err(candidates) => return Ok(Err(candidates)),
+    };
+    let mut published = catalog::get_published_projects(tx)?;
+    let mut was_published = published.remove(target);
+    if let Some(ref k) = resolved_key {
+        was_published |= published.remove(k);
+    }
+    if was_published {
+        catalog::set_published_projects(tx, &published)?;
+    }
+    if plan.is_empty() {
+        if was_published {
+            catalog::bump_catalog_rev(tx)?;
+        }
+        return Ok(Ok(was_published.then(|| DeleteOutcome {
+            deleted_sessions: 0,
+            deleted_herder_runs: 0,
+            followup_sweep_at: now_ms + cfg.followup_sweep_ms,
+            close_session_ids: Vec::new(),
+        })));
+    }
+    Ok(Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?)))
+}
+
+pub fn delete_project_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    project_name: &str,
+    now_ms: i64,
+) -> CoreResult<Option<DeleteOutcome>> {
+    match delete_project_by_name_or_key_tx(tx, cfg, uid, project_name, now_ms)? {
+        Ok(outcome) => Ok(outcome),
+        Err(candidates) => Err(CoreError::Conflict(format!(
+            "ambiguous_project: {}",
+            candidates.join(", ")
+        ))),
+    }
+}
+
 pub fn delete_orphans_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -565,10 +861,14 @@ pub fn delete_orphans_tx(
 ) -> CoreResult<Option<DeleteOutcome>> {
     let mut roots = Vec::new();
     for &id in session_ids {
+        // RFC-008 §4.1.3: late-arriving sessions are auto-deleted iff they carry
+        // `is_child_link = 1` (`pi-extensions.session-link`) pointing to a tombstoned parent
+        // session or reference a tombstoned `herder_run_id`. Plain `/fork` (`is_child_link = 0`)
+        // sessions referencing a deleted ancestor remain intact as independent roots.
         let is_orphan = tx
             .query_opt(
                 "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND (
-                    EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'session:' || s.parent_session_id)
+                    (s.is_child_link = 1 AND EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'session:' || s.parent_session_id))
                     OR EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'herder:' || s.herder_run_id)
                 ))",
                 &[SqlVal::Text(id.to_owned())],

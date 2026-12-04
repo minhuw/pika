@@ -1053,6 +1053,7 @@ mod entrypoints {
                 exclude: qp.get("exclude").cloned(),
                 device: qp.get("device").cloned(),
                 project: qp.get("project").cloned(),
+                project_key: qp.get("projectKey").cloned(),
                 limit,
                 cursor: qp.get("cursor").cloned(),
             },

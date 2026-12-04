@@ -173,7 +173,11 @@ async fn pdx_priced_calls_and_pdc_cross_codec_parity() {
         fold_checkpoint: PdxFoldCheckpoint::Session(SessionFoldCheckpoint {
             session_id: "sess-1".into(),
             device: "dev-1".into(),
+            kind: "agent".into(),
             project: Some("proj".into()),
+            project_key: Some("local:dev-1:0123456789abcdef".into()),
+            is_child_link: false,
+            entry_kind: None,
             cwd: Some("/tmp".into()),
             name: None,
             title: Some("Title".into()),

@@ -376,3 +376,190 @@ fn cli_binary_contracts() {
     assert!(reidx.status.success(), "{}", String::from_utf8_lossy(&reidx.stderr));
     assert!(String::from_utf8_lossy(&reidx.stderr).contains("reindexed 0 streams, 0 lines"));
 }
+
+#[tokio::test]
+async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
+    use pika_core::catalog;
+    use pika_core::ingest::{Batch, PrepareOutcome, StreamBatch, commit_batch_tx, prepare_batch};
+    use pika_core::pricing::PriceTable;
+    use pika_core::traits::{Meta, SqlVal};
+    use pika_core::util;
+
+    let bin = env!("CARGO_BIN_EXE_pika");
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_str().unwrap();
+
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth = AuthMode::None;
+    cfg.prices = None;
+    let rt = ServerRuntime::open(cfg).unwrap();
+    let user = rt.users.get_or_open("default").unwrap();
+    let node = http_node_create(user.meta.as_ref(), &SystemClock, &UlidIdGen, "mac-cli", None).unwrap();
+    let node_id = node["id"].as_str().unwrap().to_owned();
+
+    let key_a = util::local_project_key(&node_id, "/work/client-a/api");
+    let key_b = util::local_project_key(&node_id, "/work/client-b/api");
+
+    let batch = Batch {
+        client: None,
+        streams: vec![
+            StreamBatch {
+                key: "session:cli-a".into(),
+                kind: "session".into(),
+                offset: 0,
+                lines: vec![
+                    json!({"type":"session","id":"cli-a","timestamp":"2026-06-01T10:00:00Z","cwd":"/work/client-a/api"}).to_string(),
+                    json!({"type":"message","id":"m1","timestamp":"2026-06-01T10:00:01Z","message":{"role":"user","content":"client a"}}).to_string(),
+                ],
+                path: None,
+                meta: None,
+            },
+            StreamBatch {
+                key: "session:cli-b".into(),
+                kind: "session".into(),
+                offset: 0,
+                lines: vec![
+                    json!({"type":"session","id":"cli-b","timestamp":"2026-06-01T10:00:00Z","cwd":"/work/client-b/api"}).to_string(),
+                    json!({"type":"message","id":"m2","timestamp":"2026-06-01T10:00:01Z","message":{"role":"user","content":"client b"}}).to_string(),
+                ],
+                path: None,
+                meta: None,
+            },
+            StreamBatch {
+                key: "session:cli-conv".into(),
+                kind: "session".into(),
+                offset: 0,
+                lines: vec![
+                    json!({"type":"session","id":"cli-conv","timestamp":"2026-06-01T10:00:00Z","cwd":"/home/u/.pika/conversations/cli-conv"}).to_string(),
+                    json!({"type":"message","id":"m3","timestamp":"2026-06-01T10:00:01Z","message":{"role":"user","content":"general chat"}}).to_string(),
+                ],
+                path: None,
+                meta: Some(json!({ "kind": "conversation" })),
+            },
+        ],
+        documents: Vec::new(),
+    };
+    let PrepareOutcome::Prepared(prep) = prepare_batch(
+        &rt.engine_config,
+        "default",
+        user.meta.as_ref(),
+        &rt.objects,
+        &pika::runtime::RealZstd,
+        &SystemClock,
+        &UlidIdGen,
+        &batch,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected Prepared");
+    };
+    commit_batch_tx(
+        user.meta.as_ref(),
+        &rt.engine_config,
+        "default",
+        &node_id,
+        1_720_000_000_000,
+        &PriceTable::default(),
+        &pika::runtime::RealZstd,
+        &prep,
+    )
+    .unwrap();
+
+    // Seed non-derived RFC-008 identity rows (`workspaces`, `node_agents`, `agent_sessions`, `project_key_rebinds`).
+    user.meta
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO workspaces (id, slug, name, room_name, created_at, updated_at) \
+                 VALUES ('ws_cli_1', 'cli-team', 'CLI Team', 'ws-cli-team', 1, 1)",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO node_agents (node_id, agent_id, kind, workspace_id, project_key, project_name, project_root, cwd, name, archived, current_session_id, updated_at) \
+                 VALUES (?1, 'ag-cli', 'agent', 'ws_cli_1', ?2, 'api', '/work/client-b/api', '/work/client-b/api', 'B Agent', 0, 'cli-b', 1)",
+                &[SqlVal::Text(node_id.clone()), SqlVal::Text(key_b.clone())],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_sessions (session_id, node_id, agent_id, linked_at) VALUES ('cli-b', ?1, 'ag-cli', 1)",
+                &[SqlVal::Text(node_id.clone())],
+            )?;
+            catalog::upsert_project_key_rebind(
+                tx,
+                &key_b,
+                "repo:https://github.com/acme/client-b-api",
+                1,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(user);
+    rt.shutdown().await;
+
+    // 1. Legacy short-name `pika delete project api --yes` MUST fail closed listing both candidate keys.
+    let ambig = Command::new(bin)
+        .args(["--data-dir", data, "delete", "project", "api", "--yes"])
+        .env("PIKA_PRICES", "off")
+        .output()
+        .unwrap();
+    assert!(!ambig.status.success(), "ambiguous delete must fail closed");
+    let ambig_err = String::from_utf8_lossy(&ambig.stderr);
+    assert!(ambig_err.contains(&key_a), "missing key_a in stderr: {ambig_err}");
+    assert!(ambig_err.contains(&key_b), "missing key_b in stderr: {ambig_err}");
+
+    // 2. Canonical `project_key` delete deletes ONLY `client-a/api`.
+    let del_a = Command::new(bin)
+        .args(["--data-dir", data, "delete", "project", &key_a, "--yes"])
+        .env("PIKA_PRICES", "off")
+        .output()
+        .unwrap();
+    assert!(del_a.status.success(), "{}", String::from_utf8_lossy(&del_a.stderr));
+
+    // 3. `pika reindex` preserves all non-derived RFC-008 tables, re-applies `project_key_rebinds`,
+    //    and keeps Conversation `cli-conv` at `project = NULL, project_key = NULL`.
+    let reidx = Command::new(bin)
+        .args(["--data-dir", data, "reindex"])
+        .env("PIKA_PRICES", "off")
+        .output()
+        .unwrap();
+    assert!(reidx.status.success(), "{}", String::from_utf8_lossy(&reidx.stderr));
+
+    let mut cfg2 = ServerConfig::new(dir.path());
+    cfg2.auth = AuthMode::None;
+    cfg2.prices = None;
+    let rt2 = ServerRuntime::open(cfg2).unwrap();
+    let user2 = rt2.users.get_or_open("default").unwrap();
+    user2
+        .meta
+        .read(|tx| {
+            assert!(tx.query_opt("SELECT 1 FROM sessions WHERE id = 'cli-a'", &[])?.is_none());
+            let b = tx
+                .query_opt("SELECT project_key FROM sessions WHERE id = 'cli-b'", &[])?
+                .unwrap();
+            assert_eq!(
+                b.get_opt_str(0)?,
+                Some("repo:https://github.com/acme/client-b-api")
+            );
+            let conv = tx
+                .query_opt("SELECT kind, project, project_key FROM sessions WHERE id = 'cli-conv'", &[])?
+                .unwrap();
+            assert_eq!(conv.get_str(0)?, "conversation");
+            assert_eq!(conv.get_opt_str(1)?, None);
+            assert_eq!(conv.get_opt_str(2)?, None);
+
+            assert!(tx.query_opt("SELECT 1 FROM workspaces WHERE id = 'ws_cli_1'", &[])?.is_some());
+            assert!(
+                tx.query_opt(
+                    "SELECT 1 FROM node_agents WHERE node_id = ?1 AND agent_id = 'ag-cli'",
+                    &[SqlVal::Text(node_id.clone())],
+                )?
+                .is_some()
+            );
+            assert!(
+                tx.query_opt("SELECT 1 FROM agent_sessions WHERE session_id = 'cli-b'", &[])?
+                    .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    drop(user2);
+    rt2.shutdown().await;
+}

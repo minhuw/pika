@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use pika_core::catalog::{ObjectIntentRow, insert_object_intents, insert_pending_node_delete};
 use pika_core::fold::refresh_hidden_and_dream;
-use pika_core::gc::{delete_project_tx, delete_session_tx, plan_project, plan_session};
+use pika_core::gc::{
+    CrossProjectChild, delete_project_by_name_or_key_tx, delete_session_tx,
+    plan_project_by_name_or_key, plan_session,
+};
 use pika_core::ingest::{
     Batch, CommitOutcome, DocumentBatch, PrepareOutcome, StreamBatch, commit_batch_tx,
     prepare_batch,
@@ -12,7 +15,7 @@ use pika_core::object_writer::BufferedObjectWriter;
 use pika_core::pricing::PriceTable;
 use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Clock, IdGen, Meta, Objects, QueryTagCounters, SqlVal, ZstdCodec};
-use pika_core::util::{encode_path_segment, sha256_hex, valid_project};
+use pika_core::util::{encode_path_segment, sha256_hex, valid_project, valid_project_key};
 use pika_core::{CoreError, EngineConfig, staging_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,21 +45,23 @@ use crate::memory::{
     handle_commit_dream_lease, handle_forget_note, handle_list_batches, handle_list_revisions,
     handle_owner_delete_note, handle_owner_scope_notes, handle_owner_scopes,
     handle_release_dream_lease, handle_renew_dream_lease, handle_revert_batch, handle_save_note,
-    handle_search_memory, handle_used_notes, handle_view_memory,
+    handle_search_memory_with_key, handle_used_notes, handle_view_memory_with_key,
 };
 use crate::platform::{
     BodyDecodeError, IsolateCaps, MAX_BATCH_RAW_BYTES, MAX_STAGE_LINE_RAW_BYTES, MemOpClass,
     decode_gzip_body,
 };
 use crate::read::{
-    EntriesQuery, HerderListQuery, PatchPublishingRequest, ReadError, SearchQuery,
-    SessionListQuery, StatisticsQuery, TurnsQuery, UsageQuery, VisitorViewRequest,
-    handle_extension_usage, handle_facets, handle_get_publishing, handle_get_session,
-    handle_herder_run_detail, handle_herder_runs, handle_list_sessions, handle_patch_publishing,
-    handle_record_visitor_view, handle_search, handle_session_entries, handle_session_export,
-    handle_session_image, handle_session_raw, handle_session_trace, handle_session_turns,
-    handle_session_updates, handle_statistics, handle_tree, handle_usage, handle_visitor_origins,
-    parse_bool_param, parse_time_str,
+    AdoptLocalProjectRequest, EntriesQuery, HerderListQuery, PatchPublishingRequest, ReadError,
+    ResolvePublishingConflictRequest, SearchQuery, SessionListQuery, StatisticsQuery, TurnsQuery,
+    UsageQuery, VisitorViewRequest, handle_adopt_local_project, handle_dismiss_publishing_conflict,
+    handle_extension_usage, handle_facets, handle_get_publishing, handle_get_publishing_conflicts,
+    handle_get_session, handle_herder_run_detail, handle_herder_runs, handle_list_adopt_candidates,
+    handle_list_sessions, handle_patch_publishing, handle_record_visitor_view,
+    handle_resolve_publishing_conflict, handle_search, handle_session_entries,
+    handle_session_export, handle_session_image, handle_session_raw, handle_session_trace,
+    handle_session_turns, handle_session_updates, handle_statistics, handle_tree, handle_usage,
+    handle_visitor_origins, parse_bool_param, parse_time_str,
 };
 use crate::telemetry_api::{
     HEADER_PIKA_REQ_ID, HEADER_PIKA_TAIL_SECRET, ServerTimingMetrics, TailIngestPayload,
@@ -65,16 +70,19 @@ use crate::telemetry_api::{
 };
 use crate::ui::{UiAssetStore, serve_ui, user_mount_base};
 use crate::ws_hub::{
-    CreateRelayRoomInput, DeckProjectInput, HubHttpError, PostRelayMessageInput,
-    RoomMemberActionInput, WS_CLOSE_GOING_AWAY, WS_CLOSE_UNAUTHORIZED, WS_HEARTBEAT_INTERVAL_MS,
-    WS_HELLO_TIMEOUT_MS, WsAttachment, WsKind, WsTransport, broadcast_nodes_to_browsers,
+    AssignAgentWorkspaceInput, CreateRelayRoomInput, DeckProjectInput, HubHttpError,
+    PostRelayMessageInput, RoomMemberActionInput, WS_CLOSE_GOING_AWAY, WS_CLOSE_UNAUTHORIZED,
+    WS_HEARTBEAT_INTERVAL_MS, WS_HELLO_TIMEOUT_MS, WorkspaceCreateInput, WorkspacePatchInput,
+    WsAttachment, WsKind, WsTransport, broadcast_nodes_to_browsers,
     build_node_browser_initial_frames_with_version, build_relay_node_welcome, close_conns_by_tag,
-    http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
-    http_deck_project_patch, http_deck_projects_list, http_node_create, http_node_delete,
+    http_agents_list, http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
+    http_deck_project_patch, http_deck_projects_list, http_node_create, http_node_delete_at,
     http_nodes_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
     http_relay_remembered, http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
     http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
-    http_relay_rooms_list, http_relay_sessions, push_pending_node_deletes,
+    http_relay_rooms_list_with_options, http_relay_sessions, http_workspace_assign_agent,
+    http_workspace_create, http_workspace_delete, http_workspace_patch, http_workspaces_list,
+    push_pending_node_deletes,
 };
 
 pub const MAX_REPREPARE_ATTEMPTS: usize = 8;
@@ -242,6 +250,9 @@ pub fn mem_pool_busy_response(message: Option<&str>) -> HttpResponse {
 fn map_read_err(e: ReadError) -> HttpResponse {
     if e.error == "mem_pool_busy" {
         return mem_pool_busy_response(e.message.as_deref());
+    }
+    if let Some(body) = e.body {
+        return HttpResponse::json(e.status, &body);
     }
     error_json_response(
         e.status,
@@ -1802,7 +1813,12 @@ fn parse_session_list_query(req: &HttpRequest) -> Result<SessionListQuery, HttpR
     let limit = parse_opt(&q, "limit")?;
     Ok(SessionListQuery {
         root: root.unwrap_or(false),
+        kind: q.get("kind").cloned(),
         project: q.get("project").cloned(),
+        project_key: q
+            .get("projectKey")
+            .or_else(|| q.get("project_key"))
+            .cloned(),
         repository: q.get("repository").cloned(),
         model: q.get("model").cloned(),
         device: q.get("device").cloned(),
@@ -1962,6 +1978,10 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             exclude: qp.get("exclude").cloned(),
             device: qp.get("device").cloned(),
             project: qp.get("project").cloned(),
+            project_key: qp
+                .get("projectKey")
+                .or_else(|| qp.get("project_key"))
+                .cloned(),
             limit,
             cursor: qp.get("cursor").cloned(),
         };
@@ -2496,11 +2516,17 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     );
                 }
             };
-            match handle_view_memory(
+            match handle_view_memory_with_key(
                 meta,
                 &node.node_id,
+                qp.get("projectKey")
+                    .or_else(|| qp.get("project_key"))
+                    .map(String::as_str),
                 qp.get("project").map(String::as_str),
                 qp.get("repository").map(String::as_str),
+                qp.get("projectRoot")
+                    .or_else(|| qp.get("project_root"))
+                    .map(String::as_str),
                 mode,
             ) {
                 Ok(v) => HttpResponse::json(200, &v),
@@ -2522,15 +2548,21 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     }
                 },
             };
-            match handle_search_memory(
+            match handle_search_memory_with_key(
                 meta,
                 &node.node_id,
                 q,
                 qp.get("scope").map(String::as_str),
                 qp.get("category").map(String::as_str),
                 qp.get("tier").map(String::as_str),
+                qp.get("projectKey")
+                    .or_else(|| qp.get("project_key"))
+                    .map(String::as_str),
                 qp.get("repository").map(String::as_str),
                 qp.get("project").map(String::as_str),
+                qp.get("projectRoot")
+                    .or_else(|| qp.get("project_root"))
+                    .map(String::as_str),
                 limit,
             ) {
                 Ok(v) => HttpResponse::json(200, &v),
@@ -2943,7 +2975,7 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
     }
     if req.method == "DELETE" && subpath.starts_with("/nodes/") {
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
-        return match http_node_delete(meta, &nid) {
+        return match http_node_delete_at(meta, &nid, clock.now_ms()) {
             Ok(Some(hash)) => {
                 // Atomically close BOTH `NodeSocket` (`node:<id>`) and `/api/relay/v2/connect`
                 // (`node:<id>` + `tok:<hash>`) with 4401.
@@ -3017,6 +3049,34 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             Ok(v) => HttpResponse::json(200, &json!(v)),
             Err(e) => map_read_err(e),
         };
+    }
+    if req.method == "GET" && subpath == "/settings/publishing/conflicts" {
+        return match handle_get_publishing_conflicts(meta) {
+            Ok(v) => HttpResponse::json(200, &v),
+            Err(e) => map_read_err(e),
+        };
+    }
+    if let Some(rest) = subpath.strip_prefix("/settings/publishing/conflicts/") {
+        if let Some(name_raw) = rest.strip_suffix("/resolve")
+            && req.method == "POST"
+        {
+            let legacy_name = pct_decode(name_raw);
+            let body: ResolvePublishingConflictRequest = match parse_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            return match handle_resolve_publishing_conflict(meta, &legacy_name, body) {
+                Ok(v) => HttpResponse::json(200, &json!(v)),
+                Err(e) => map_read_err(e),
+            };
+        }
+        if !rest.contains('/') && !rest.is_empty() && req.method == "DELETE" {
+            let legacy_name = pct_decode(rest);
+            return match handle_dismiss_publishing_conflict(meta, &legacy_name) {
+                Ok(v) => HttpResponse::json(200, &json!(v)),
+                Err(e) => map_read_err(e),
+            };
+        }
     }
 
     if let Some(rest) = subpath.strip_prefix("/sessions/") {
@@ -3193,71 +3253,128 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         }
     }
 
+    if req.method == "GET" && subpath == "/projects/adopt-candidates" {
+        return match handle_list_adopt_candidates(meta) {
+            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+            Err(e) => map_read_err(e),
+        };
+    }
+    if req.method == "POST" && subpath == "/projects/adopt-local" {
+        let body: AdoptLocalProjectRequest = match parse_json_body(req) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        return match handle_adopt_local_project(meta, clock, body) {
+            Ok(v) => HttpResponse::json(200, &json!(v)).with_no_store(),
+            Err(e) => map_read_err(e),
+        };
+    }
+    if req.method == "GET" && subpath == "/projects/deletion" {
+        let qp = req.query_params();
+        let target = qp
+            .get("projectKey")
+            .or_else(|| qp.get("project_key"))
+            .or_else(|| qp.get("project"))
+            .map(String::as_str)
+            .unwrap_or("");
+        if !(valid_project(target) || valid_project_key(target)) {
+            return HttpResponse::err(400, "invalid_project");
+        }
+        return match meta.read(|tx| plan_project_counts_read(tx, target)) {
+            Ok(Ok(Some((deleted_sessions, deleted_herder_runs, cross_project_children)))) => {
+                HttpResponse::json(
+                    200,
+                    &json!({
+                        "deletedSessions": deleted_sessions,
+                        "deletedHerderRuns": deleted_herder_runs,
+                        "crossProjectChildren": cross_project_children,
+                    }),
+                )
+            }
+            Ok(Ok(None)) => HttpResponse::err(404, "not_found"),
+            Ok(Err(candidates)) => HttpResponse::json(
+                409,
+                &json!({
+                    "error": "ambiguous_project",
+                    "candidates": candidates,
+                }),
+            ),
+            Err(_) => HttpResponse::err(500, "internal_error"),
+        };
+    }
+    if req.method == "DELETE" && subpath == "/projects" {
+        let qp = req.query_params();
+        let target = qp
+            .get("projectKey")
+            .or_else(|| qp.get("project_key"))
+            .or_else(|| qp.get("project"))
+            .map(String::as_str)
+            .unwrap_or("");
+        if !(valid_project(target) || valid_project_key(target)) {
+            return HttpResponse::err(400, "invalid_project");
+        }
+        return execute_project_delete(
+            engine_cfg,
+            meta,
+            ws_transport,
+            clock,
+            uid,
+            target,
+            effects,
+        );
+    }
+
     if let Some(rest) = subpath.strip_prefix("/projects/") {
         if let Some(proj_raw) = rest.strip_suffix("/deletion") {
             let proj = pct_decode(proj_raw);
             if req.method == "GET" {
-                if !valid_project(&proj) {
+                if !(valid_project(&proj) || valid_project_key(&proj)) {
                     return HttpResponse::err(400, "invalid_project");
                 }
                 return match meta.read(|tx| plan_project_counts_read(tx, &proj)) {
-                    Ok(Some((deleted_sessions, deleted_herder_runs))) => HttpResponse::json(
+                    Ok(Ok(Some((
+                        deleted_sessions,
+                        deleted_herder_runs,
+                        cross_project_children,
+                    )))) => HttpResponse::json(
                         200,
                         &json!({
                             "deletedSessions": deleted_sessions,
                             "deletedHerderRuns": deleted_herder_runs,
+                            "crossProjectChildren": cross_project_children,
                         }),
                     ),
-                    Ok(None) => HttpResponse::err(404, "not_found"),
+                    Ok(Ok(None)) => HttpResponse::err(404, "not_found"),
+                    Ok(Err(candidates)) => HttpResponse::json(
+                        409,
+                        &json!({
+                            "error": "ambiguous_project",
+                            "candidates": candidates,
+                        }),
+                    ),
                     Err(_) => HttpResponse::err(500, "internal_error"),
                 };
             }
         }
-        if !rest.contains('/') && !rest.is_empty() && req.method == "DELETE" {
+        let allow_slash = rest.starts_with("repo:") || rest.starts_with("local:");
+        if (!rest.contains('/') || allow_slash)
+            && !rest.is_empty()
+            && !rest.ends_with("/deletion")
+            && req.method == "DELETE"
+        {
             let proj = pct_decode(rest);
-            if !valid_project(&proj) {
+            if !(valid_project(&proj) || valid_project_key(&proj)) {
                 return HttpResponse::err(400, "invalid_project");
             }
-            let now = clock.now_ms();
-            let del_res =
-                meta.tx(|tx| Ok(delete_project_tx(tx, engine_cfg, uid, &proj, now)?));
-            match del_res {
-                Ok(Some(outcome)) => {
-                    for s in &outcome.close_session_ids {
-                        close_conns_by_tag(
-                            meta,
-                            ws_transport,
-                            &format!("sess:{s}"),
-                            WS_CLOSE_GOING_AWAY,
-                            "project_deleted",
-                        );
-                    }
-                    effects.queued_jobs.push((
-                        JobMessage::SweepGc {
-                            uid: uid.to_owned(),
-                            req_id: None,
-                        },
-                        Some(1800),
-                    ));
-                    effects.queued_jobs.push((
-                        JobMessage::CompactSplits {
-                            uid: uid.to_owned(),
-                            req_id: None,
-                        },
-                        None,
-                    ));
-                    effects.push_alarm(outcome.followup_sweep_at);
-                    return HttpResponse::json(
-                        200,
-                        &json!({
-                            "deletedSessions": outcome.deleted_sessions,
-                            "deletedHerderRuns": outcome.deleted_herder_runs,
-                        }),
-                    );
-                }
-                Ok(None) => return HttpResponse::err(404, "not_found"),
-                Err(_) => return HttpResponse::err(500, "internal_error"),
-            }
+            return execute_project_delete(
+                engine_cfg,
+                meta,
+                ws_transport,
+                clock,
+                uid,
+                &proj,
+                effects,
+            );
         }
     }
 
@@ -3462,7 +3579,19 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             };
         }
         ("GET", "/relay/rooms") => {
-            return match http_relay_rooms_list(meta) {
+            let qp = req.query_params();
+            let include_archived = match qp
+                .get("includeArchived")
+                .or_else(|| qp.get("include_archived"))
+                .map(String::as_str)
+            {
+                None | Some("") => false,
+                Some(raw) => match parse_bool_param("includeArchived", raw) {
+                    Ok(v) => v,
+                    Err(e) => return map_read_err(e),
+                },
+            };
+            return match http_relay_rooms_list_with_options(meta, include_archived) {
                 Ok(v) => HttpResponse::json(200, &v).with_no_store(),
                 Err(e) => map_hub_err(e),
             };
@@ -3473,6 +3602,88 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                 Err(r) => return r,
             };
             return match http_relay_room_create(meta, clock, body) {
+                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+                Err(e) => map_hub_err(e),
+            };
+        }
+        ("GET", "/workspaces") => {
+            return match http_workspaces_list(meta) {
+                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+                Err(e) => map_hub_err(e),
+            };
+        }
+        ("POST", "/workspaces") => {
+            let body: WorkspaceCreateInput = match parse_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            return match http_workspace_create(meta, clock, id_gen, body) {
+                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+                Err(e) => map_hub_err(e),
+            };
+        }
+        ("PUT", s) if s.starts_with("/workspaces/agents/") => {
+            let rest = s.strip_prefix("/workspaces/agents/").unwrap_or("");
+            let mut segs = rest.splitn(3, '/');
+            let node_raw = segs.next().unwrap_or("");
+            let agent_raw = segs.next().unwrap_or("");
+            if node_raw.is_empty() || agent_raw.is_empty() || segs.next().is_some() {
+                return HttpResponse::err(400, "invalid");
+            }
+            let node_id = pct_decode(node_raw);
+            let agent_id = pct_decode(agent_raw);
+            let body: AssignAgentWorkspaceInput = match parse_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            return match http_workspace_assign_agent(
+                meta,
+                ws_transport,
+                clock,
+                &node_id,
+                &agent_id,
+                body,
+            ) {
+                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+                Err(e) => map_hub_err(e),
+            };
+        }
+        ("PATCH", s) if s.starts_with("/workspaces/") => {
+            let id_raw = s.strip_prefix("/workspaces/").unwrap_or("");
+            if id_raw.is_empty() || id_raw.contains('/') {
+                return HttpResponse::err(404, "not_found");
+            }
+            let id = pct_decode(id_raw);
+            let body: WorkspacePatchInput = match parse_json_body(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            return match http_workspace_patch(meta, clock, &id, body) {
+                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+                Err(e) => map_hub_err(e),
+            };
+        }
+        ("DELETE", s) if s.starts_with("/workspaces/") => {
+            let id_raw = s.strip_prefix("/workspaces/").unwrap_or("");
+            if id_raw.is_empty() || id_raw.contains('/') {
+                return HttpResponse::err(404, "not_found");
+            }
+            let id = pct_decode(id_raw);
+            return match http_workspace_delete(meta, ws_transport, clock, &id) {
+                Ok(true) => HttpResponse::empty(204).with_no_store(),
+                Ok(false) => HttpResponse::err(404, "not_found"),
+                Err(e) => map_hub_err(e),
+            };
+        }
+        ("GET", "/agents") => {
+            let qp = req.query_params();
+            return match http_agents_list(
+                meta,
+                qp.get("kind").map(String::as_str),
+                qp.get("workspaceId")
+                    .or_else(|| qp.get("workspace_id"))
+                    .map(String::as_str),
+            ) {
                 Ok(v) => HttpResponse::json(200, &v).with_no_store(),
                 Err(e) => map_hub_err(e),
             };
@@ -3541,6 +3752,64 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
     HttpResponse::err(404, "not_found")
 }
 
+fn execute_project_delete<M: Meta>(
+    engine_cfg: &EngineConfig,
+    meta: &M,
+    ws_transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    uid: &str,
+    target: &str,
+    effects: &mut DispatchEffects,
+) -> HttpResponse {
+    let now = clock.now_ms();
+    let del_res =
+        meta.tx(|tx| Ok(delete_project_by_name_or_key_tx(tx, engine_cfg, uid, target, now)?));
+    match del_res {
+        Ok(Ok(Some(outcome))) => {
+            for s in &outcome.close_session_ids {
+                close_conns_by_tag(
+                    meta,
+                    ws_transport,
+                    &format!("sess:{s}"),
+                    WS_CLOSE_GOING_AWAY,
+                    "project_deleted",
+                );
+            }
+            effects.queued_jobs.push((
+                JobMessage::SweepGc {
+                    uid: uid.to_owned(),
+                    req_id: None,
+                },
+                Some(1800),
+            ));
+            effects.queued_jobs.push((
+                JobMessage::CompactSplits {
+                    uid: uid.to_owned(),
+                    req_id: None,
+                },
+                None,
+            ));
+            effects.push_alarm(outcome.followup_sweep_at);
+            HttpResponse::json(
+                200,
+                &json!({
+                    "deletedSessions": outcome.deleted_sessions,
+                    "deletedHerderRuns": outcome.deleted_herder_runs,
+                }),
+            )
+        }
+        Ok(Ok(None)) => HttpResponse::err(404, "not_found"),
+        Ok(Err(candidates)) => HttpResponse::json(
+            409,
+            &json!({
+                "error": "ambiguous_project",
+                "candidates": candidates,
+            }),
+        ),
+        Err(_) => HttpResponse::err(500, "internal_error"),
+    }
+}
+
 fn plan_session_counts_read(
     r: &dyn pika_core::traits::MetaRead,
     id: &str,
@@ -3548,14 +3817,25 @@ fn plan_session_counts_read(
     Ok(plan_session(r, id)?.map(|p| (p.sessions.len() as u64, 0)))
 }
 
+type ProjectDeletePreview = Result<Option<(u64, u64, Vec<CrossProjectChild>)>, Vec<String>>;
+
 fn plan_project_counts_read(
     r: &dyn pika_core::traits::MetaRead,
-    project_name: &str,
-) -> anyhow::Result<Option<(u64, u64)>> {
-    let plan = plan_project(r, project_name)?;
-    let selected = pika_core::catalog::get_published_projects(r)?.contains(project_name);
+    project_name_or_key: &str,
+) -> anyhow::Result<ProjectDeletePreview> {
+    let (resolved_key, plan) = match plan_project_by_name_or_key(r, project_name_or_key)? {
+        Ok(v) => v,
+        Err(candidates) => return Ok(Err(candidates)),
+    };
+    let published = pika_core::catalog::get_published_projects(r)?;
+    let selected = published.contains(project_name_or_key)
+        || resolved_key.as_ref().is_some_and(|k| published.contains(k));
     if !selected && plan.is_empty() {
-        return Ok(None);
+        return Ok(Ok(None));
     }
-    Ok(Some((plan.sessions.len() as u64, plan.herder_runs.len() as u64)))
+    Ok(Ok(Some((
+        plan.sessions.len() as u64,
+        plan.herder_runs.len() as u64,
+        plan.cross_project_children,
+    ))))
 }

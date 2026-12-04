@@ -133,15 +133,21 @@ pub fn acquire_read_pin(
     if scope == ReadScope::Public && sr.kind == "session" {
         let published = catalog::get_published_projects(r)?;
         let row = r.query_opt(
-            "SELECT project, EXISTS(SELECT 1 FROM session_hidden WHERE sid = ?1)
+            "SELECT project, project_key, EXISTS(SELECT 1 FROM session_hidden WHERE sid = ?1)
              FROM sessions WHERE sid = ?1",
             &[SqlVal::Int(sr.id)],
         )?;
         let visible = match row {
             Some(r) => {
                 let project = r.get_opt_str(0)?.map(str::to_owned);
-                let hidden = r.get_bool(1)?;
-                !hidden && project.is_some_and(|p| published.contains(&p))
+                let project_key = r.get_opt_str(1)?.map(str::to_owned);
+                let hidden = r.get_bool(2)?;
+                !hidden
+                    && catalog::is_session_published(
+                        &published,
+                        project_key.as_deref(),
+                        project.as_deref(),
+                    )
             }
             None => false,
         };

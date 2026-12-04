@@ -5,6 +5,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+/// First 16 lowercase hex characters of SHA-256 (64-bit collision-free digest for local `project_key`).
+pub fn sha256_16(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    hex::encode(&digest[..8])
+}
+
 pub fn sha256_128(data: &[u8]) -> [u8; 16] {
     let digest = Sha256::digest(data);
     let mut out = [0u8; 16];
@@ -205,6 +211,121 @@ pub fn worktree_project(path: &str) -> Option<&str> {
             && valid_project(parts[0]))
         .then_some(parts[0])
     })
+}
+
+/// If `path` is inside a managed `.git/(superagent|herder)/worktrees/<name>` worktree,
+/// returns the main checkout root path prefix before `/.git/...`.
+pub fn worktree_root(path: &str) -> Option<&str> {
+    if worktree_project(path).is_none() {
+        return None;
+    }
+    // Locate the rightmost `/.git/(superagent|herder)/worktrees/` (or Windows backslash equivalent).
+    for marker in [
+        "/.git/superagent/worktrees/",
+        "/.git/herder/worktrees/",
+        "\\.git\\superagent\\worktrees\\",
+        "\\.git\\herder\\worktrees\\",
+    ] {
+        if let Some(pos) = path.rfind(marker)
+            && pos > 0
+        {
+            return Some(&path[..pos]);
+        }
+    }
+    None
+}
+
+/// Canonicalizes a project root path for stable `local:<node_id>:<sha256_16(root)>` hashing.
+/// Strips managed worktree suffixes and redundant trailing separators (preserving `/` and `C:\`).
+pub fn canonicalize_project_root(path: &str) -> String {
+    let trimmed = path.trim();
+    let root = worktree_root(trimmed).unwrap_or(trimmed);
+    if root == "/" || root == "\\" {
+        return root.to_owned();
+    }
+    // Preserve Windows drive root like `C:\` or `C:/`.
+    let bytes = root.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
+        return root.to_owned();
+    }
+    let stripped = root.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        root.chars().next().map_or_else(String::new, |c| c.to_string())
+    } else {
+        stripped.to_owned()
+    }
+}
+
+pub fn normalize_repository(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if authority.contains('@') {
+        return None;
+    }
+    let mut path = path.trim_end_matches('/');
+    if let Some(stripped) = path.strip_suffix(".git") {
+        path = stripped.trim_end_matches('/');
+    }
+    let url = format!("{scheme}://{}{path}", authority.to_ascii_lowercase());
+    valid_repository(&url).then_some(url)
+}
+
+pub fn repository_label(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    path.rsplit('/').find(|s| valid_project(s)).unwrap_or(path).to_owned()
+}
+
+/// Canonical remote `project_key`: `repo:<normalized-url>` (matching `memory.rs`).
+pub fn repo_project_key(repository: &str) -> Option<String> {
+    normalize_repository(repository).map(|url| format!("repo:{url}"))
+}
+
+/// Canonical local-only `project_key`: `local:<node_id>:<sha256_16(canonical_root)>`.
+pub fn local_project_key(node_id: &str, canonical_root: &str) -> String {
+    let root = canonicalize_project_root(canonical_root);
+    format!("local:{node_id}:{}", sha256_16(root.as_bytes()))
+}
+
+pub fn is_canonical_repo_project_key(key: &str) -> bool {
+    key.strip_prefix("repo:")
+        .is_some_and(|url| normalize_repository(url).as_deref() == Some(url))
+}
+
+pub fn is_canonical_local_project_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("local:") else {
+        return false;
+    };
+    let Some((node_id, hash)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    !node_id.is_empty()
+        && node_id.len() <= 128
+        && !node_id.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':')
+        && hash.len() == 16
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_legacy_local_project_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("local:") else {
+        return false;
+    };
+    let Some((proj, dev)) = rest.rsplit_once('@') else {
+        return false;
+    };
+    valid_project(proj) && !dev.is_empty() && dev.len() <= 128 && !dev.chars().any(char::is_control)
+}
+
+pub fn is_canonical_project_key(key: &str) -> bool {
+    is_canonical_repo_project_key(key) || is_canonical_local_project_key(key)
+}
+
+pub fn valid_project_key(key: &str) -> bool {
+    is_canonical_project_key(key)
 }
 
 pub fn valid_project(name: &str) -> bool {

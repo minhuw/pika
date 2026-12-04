@@ -1447,6 +1447,7 @@ struct OracleStream {
     name: String,
     project: String,
     parent_session_id: Option<String>,
+    is_child_link: bool,
     herder_run_id: Option<String>,
     lines: Vec<String>,
     bytes: Vec<u8>,
@@ -1473,6 +1474,7 @@ impl OracleStream {
             name,
             project,
             parent_session_id,
+            is_child_link: false,
             herder_run_id,
             lines: Vec::new(),
             bytes: Vec::new(),
@@ -1564,6 +1566,7 @@ impl StorageOracle {
             for s in self.streams.values() {
                 if !s.deleted
                     && s.kind == "session"
+                    && s.is_child_link
                     && s.parent_session_id.as_deref() == Some(id.as_str())
                 {
                     stack.push(s.name.clone());
@@ -1694,6 +1697,7 @@ impl StorageOracle {
                                 if v.get("customType").and_then(JsonVal::as_str)
                                     == Some("pi-extensions.session-link") =>
                             {
+                                entry.is_child_link = true;
                                 if let Some(data) = v.get("data").and_then(JsonVal::as_object) {
                                     if let Some(pid) =
                                         data.get("parentSessionId").and_then(JsonVal::as_str)
@@ -1754,10 +1758,10 @@ impl StorageOracle {
             if let Some(s) = self.streams.get(&skey)
                 && !s.deleted
             {
-                let parent_dead = s
-                    .parent_session_id
-                    .as_deref()
-                    .is_some_and(|p| self.deleted_keys.contains(&format!("session:{p}")));
+                let parent_dead = s.is_child_link
+                    && s.parent_session_id
+                        .as_deref()
+                        .is_some_and(|p| self.deleted_keys.contains(&format!("session:{p}")));
                 let herder_dead = s
                     .herder_run_id
                     .as_deref()
@@ -3560,6 +3564,7 @@ struct OracleSearchSession {
     project: String,
     header_parent: Option<String>,
     parent_session_id: Option<String>,
+    is_child_link: bool,
     has_dream_link: bool,
     hidden_flagged: bool,
     in_dream: bool,
@@ -3718,7 +3723,11 @@ impl SearchOracle {
             let children: Vec<String> = self
                 .sessions
                 .values()
-                .filter(|c| !c.deleted && c.parent_session_id.as_deref() == Some(cur.as_str()))
+                .filter(|c| {
+                    !c.deleted
+                        && c.is_child_link
+                        && c.parent_session_id.as_deref() == Some(cur.as_str())
+                })
                 .map(|c| c.id.clone())
                 .collect();
             if let Some(s) = self.sessions.get_mut(&cur)
@@ -3736,6 +3745,20 @@ impl SearchOracle {
                 stack.push(ch);
             }
         }
+        let surviving_forks: Vec<String> = self
+            .sessions
+            .values()
+            .filter(|c| {
+                !c.deleted
+                    && c.parent_session_id
+                        .as_deref()
+                        .is_some_and(|p| seen.contains(p))
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for fk in surviving_forks {
+            self.refresh_hidden_and_dream(&fk);
+        }
     }
 
     fn delete_project(&mut self, project: &str) {
@@ -3743,7 +3766,14 @@ impl SearchOracle {
         let roots: Vec<String> = self
             .sessions
             .values()
-            .filter(|s| !s.deleted && s.project == project)
+            .filter(|s| {
+                !s.deleted
+                    && s.project == project
+                    && (!s.is_child_link
+                        || s.parent_session_id
+                            .as_deref()
+                            .is_none_or(|p| self.sessions.get(p).is_none_or(|ps| ps.deleted)))
+            })
             .map(|s| s.id.clone())
             .collect();
         for id in roots {
@@ -4079,14 +4109,20 @@ impl SearchSim {
             "expected Committed in SearchSim ingest, got {outcome:?}"
         );
 
-        let sid_u32 = self
+        let sid_opt = self
             .meta
             .read(|r| {
-                let row = catalog::get_stream_by_key(r, &format!("session:{session_id}"))?
-                    .expect("stream exists after commit");
-                Ok(u32::try_from(row.id).unwrap())
+                Ok(catalog::get_stream_by_key(r, &format!("session:{session_id}"))?
+                    .map(|row| u32::try_from(row.id).unwrap()))
             })
             .unwrap();
+        let Some(sid_u32) = sid_opt else {
+            // `commit_batch` auto-deleted this session as an orphan because a newly-ingested
+            // `pi-extensions.session-link` linked it to an already-tombstoned parent.
+            self.oracle.delete_session(session_id);
+            self.cov.batches_ingested += 1;
+            return;
+        };
 
         // Mirror exact `fold_session_lines` visibility & retraction semantics in `SearchOracle`.
         let mut cur_seq = s.next_seq;
@@ -4262,6 +4298,7 @@ impl SearchSim {
                         let sess = self.oracle.sessions.get_mut(session_id).unwrap();
                         let prev_dream_link = sess.has_dream_link;
                         let prev_parent = sess.parent_session_id.clone();
+                        sess.is_child_link = true;
                         sess.has_dream_link = new_agent_type == Some("memory-dream");
                         sess.parent_session_id = new_parent.or_else(|| sess.header_parent.clone());
                         if sess.has_dream_link != prev_dream_link
@@ -4330,6 +4367,7 @@ impl SearchSim {
                 project: project.clone(),
                 header_parent: parent_id.clone(),
                 parent_session_id: parent_id.clone(),
+                is_child_link: false,
                 has_dream_link: false,
                 hidden_flagged: false,
                 in_dream: false,
@@ -5921,8 +5959,10 @@ fn dst_storage_targeted_races_and_late_puts() {
     sim.step_task(step, 0);
     assert!(sim.cov.pins_pass2_ok + sim.cov.pins_pass2_deleted_404 >= 3);
 
-    // 6. Test `delete_orphans_tx` automatic cascade: ingest a new session `s_orphan` whose parent is deleted `s0`!
+    // 6. Test `delete_orphans_tx` automatic cascade: ingest a new owned child session `s_orphan`
+    // carrying `pi-extensions.session-link` whose parent is deleted `s0`!
     step += 1;
+    let orphan_link_ts = format_iso_ms(sim.next_ts());
     let b_orphan = Batch {
         client: None,
         streams: vec![StreamBatch {
@@ -5931,6 +5971,14 @@ fn dst_storage_targeted_races_and_late_puts() {
             offset: 0,
             lines: vec![
                 make_session_header("s_orphan", "proj-a", Some("s0"), sim.next_ts()),
+                json!({
+                    "type": "custom",
+                    "customType": "pi-extensions.session-link",
+                    "id": "lnk-o",
+                    "timestamp": orphan_link_ts,
+                    "data": { "kind": "subagent", "parentSessionId": "s0", "agentType": "worker" }
+                })
+                .to_string(),
                 make_user_line("uo", &"O".repeat(260), sim.next_ts()),
             ],
             path: None,

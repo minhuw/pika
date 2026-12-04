@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
+use pika_core::catalog;
 use pika_core::memory_search::{
     ARCHIVAL, CATEGORIES, MemoryNote, MemoryScope, MemorySearchQuery, MemorySource, PINNED,
-    TIERS, USER_SCOPE_KEY, normalize_repository, project_scope, search_memory,
+    TIERS, USER_SCOPE_KEY, normalize_repository, project_scope_with_key, search_memory,
 };
 use pika_core::redact::{scrub_cut_text, scrub_text};
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaTx, SqlRow, SqlVal};
-use pika_core::util::format_iso_ms;
+use pika_core::util::{self, format_iso_ms};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
@@ -267,6 +268,10 @@ pub struct SaveNoteRequest {
     pub expected_revision: i64,
     pub scope: String,
     pub project: Option<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub project_root: Option<String>,
     pub repository: Option<String>,
     pub session_id: Option<String>,
     pub category: String,
@@ -284,6 +289,10 @@ pub struct SaveNoteRequest {
 pub struct ForgetNoteRequest {
     pub expected_revision: i64,
     pub project: Option<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub project_root: Option<String>,
     pub repository: Option<String>,
     pub session_id: Option<String>,
     pub reason: Option<String>,
@@ -294,6 +303,10 @@ pub struct ForgetNoteRequest {
 pub struct UsedNotesRequest {
     pub ids: Vec<String>,
     pub project: Option<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub project_root: Option<String>,
     pub repository: Option<String>,
     pub session_id: Option<String>,
 }
@@ -390,6 +403,10 @@ pub struct Committed {
 #[serde(rename_all = "camelCase")]
 pub struct DreamLeaseRequest {
     pub project: Option<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub project_root: Option<String>,
     pub repository: Option<String>,
     pub session_id: Option<String>,
     pub mode: String,
@@ -502,16 +519,25 @@ pub fn render_index(groups: &[(MemoryScope, Vec<MemoryNote>)]) -> String {
 }
 
 fn stored_scope(r: &dyn MetaRead, scope: MemoryScope) -> anyhow::Result<MemoryScope> {
+    let resolved_key = if scope.kind == "project" {
+        catalog::resolve_project_key_rebind(r, &scope.key)?
+    } else {
+        scope.key.clone()
+    };
     let row = r.query_opt(
         "SELECT label FROM memory_scopes WHERE key = ?1",
-        &[SqlVal::Text(scope.key.clone())],
+        &[SqlVal::Text(resolved_key.clone())],
     )?;
     Ok(match row {
         Some(row) => MemoryScope {
+            key: resolved_key,
             label: row.get_str(0)?.to_owned(),
             ..scope
         },
-        None => scope,
+        None => MemoryScope {
+            key: resolved_key,
+            ..scope
+        },
     })
 }
 
@@ -519,10 +545,40 @@ fn request_scopes(
     r: &dyn MetaRead,
     project: Option<MemoryScope>,
 ) -> anyhow::Result<Vec<MemoryScope>> {
-    std::iter::once(MemoryScope::user())
-        .chain(project)
-        .map(|s| stored_scope(r, s))
-        .collect()
+    let mut out = vec![stored_scope(r, MemoryScope::user())?];
+    if let Some(p) = project {
+        let orig_label = p.label.clone();
+        let stored = stored_scope(r, p)?;
+        let primary_key = stored.key.clone();
+        // RFC-008 §4.1.2: preserve read compat for pre-existing `local:<name>@<device>` scopes
+        // when querying via canonical `local:<node_id>:<sha256_16(root)>`.
+        let legacy_device = primary_key
+            .strip_prefix("local:")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .filter(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|(dev, _)| dev.to_owned());
+        out.push(stored);
+        if let Some(dev) = legacy_device
+            && !orig_label.is_empty()
+            && !dev.is_empty()
+        {
+            let legacy_key = format!("local:{orig_label}@{dev}");
+            let legacy_resolved = catalog::resolve_project_key_rebind(r, &legacy_key)?;
+            if legacy_resolved != primary_key
+                && let Some(row) = r.query_opt(
+                    "SELECT label FROM memory_scopes WHERE key = ?1",
+                    &[SqlVal::Text(legacy_resolved.clone())],
+                )?
+            {
+                out.push(MemoryScope {
+                    key: legacy_resolved,
+                    kind: "project".to_owned(),
+                    label: row.get_str(0)?.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 const NOTE_SELECT: &str = "SELECT n.id, n.category, n.title, n.hook, n.body, n.provenance, n.revision,
@@ -1053,7 +1109,27 @@ pub fn handle_view_memory<M: Meta>(
     repository: Option<&str>,
     mode: ViewMode,
 ) -> Result<Value, MemoryError> {
-    let project_opt = project_scope(project, repository, device_id).map_err(map_core_err)?;
+    handle_view_memory_with_key(meta, device_id, None, project, repository, None, mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn handle_view_memory_with_key<M: Meta>(
+    meta: &M,
+    device_id: &str,
+    project_key: Option<&str>,
+    project: Option<&str>,
+    repository: Option<&str>,
+    project_root: Option<&str>,
+    mode: ViewMode,
+) -> Result<Value, MemoryError> {
+    let project_opt = project_scope_with_key(
+        project_key,
+        project,
+        repository,
+        project_root,
+        device_id,
+    )
+    .map_err(map_core_err)?;
     let view = meta
         .read(|r| {
             let scopes = request_scopes(r, project_opt)?;
@@ -1117,12 +1193,43 @@ pub fn handle_search_memory<M: Meta>(
     project: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Value, MemoryError> {
+    handle_search_memory_with_key(
+        meta,
+        device_id,
+        query_str,
+        scope,
+        category,
+        tier,
+        None,
+        repository,
+        project,
+        None,
+        limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn handle_search_memory_with_key<M: Meta>(
+    meta: &M,
+    device_id: &str,
+    query_str: &str,
+    scope: Option<&str>,
+    category: Option<&str>,
+    tier: Option<&str>,
+    project_key: Option<&str>,
+    repository: Option<&str>,
+    project: Option<&str>,
+    project_root: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Value, MemoryError> {
     let q = MemorySearchQuery {
         q: query_str,
         scope,
         category,
         tier,
         project,
+        project_key,
+        project_root,
         repository,
         limit,
     };
@@ -1151,9 +1258,14 @@ pub fn handle_save_note<M: Meta>(
     )?;
     let reason = validate_reason(req.reason.as_deref())?;
     let session_id = validate_session_id(req.session_id.as_deref())?;
-    let project_opt =
-        project_scope(req.project.as_deref(), req.repository.as_deref(), device_id)
-            .map_err(map_core_err)?;
+    let project_opt = project_scope_with_key(
+        req.project_key.as_deref(),
+        req.project.as_deref(),
+        req.repository.as_deref(),
+        req.project_root.as_deref(),
+        device_id,
+    )
+    .map_err(map_core_err)?;
     let target_raw = match req.scope.as_str() {
         "user" => MemoryScope::user(),
         "project" => project_opt
@@ -1203,13 +1315,19 @@ pub fn handle_forget_note<M: Meta>(
     check_revision(req.expected_revision)?;
     let reason = validate_reason(req.reason.as_deref())?;
     let session_id = validate_session_id(req.session_id.as_deref())?;
-    let project =
-        project_scope(req.project.as_deref(), req.repository.as_deref(), device_id)
-            .map_err(map_core_err)?;
+    let project_opt = project_scope_with_key(
+        req.project_key.as_deref(),
+        req.project.as_deref(),
+        req.repository.as_deref(),
+        req.project_root.as_deref(),
+        device_id,
+    )
+    .map_err(map_core_err)?;
 
     let now = clock.now_ms();
     let written = meta
         .tx(|tx| {
+            let project = project_opt.map(|p| stored_scope(tx, p)).transpose()?;
             let author = Author {
                 device: Some(device_id),
                 session_id,
@@ -1280,15 +1398,21 @@ pub fn handle_used_notes<M: Meta>(
         )));
     }
     validate_session_id(req.session_id.as_deref())?;
-    let project =
-        project_scope(req.project.as_deref(), req.repository.as_deref(), device_id)
-            .map_err(map_core_err)?;
-    let project_key: SqlVal = project.as_ref().map(|p| p.key.clone()).into();
+    let project_opt = project_scope_with_key(
+        req.project_key.as_deref(),
+        req.project.as_deref(),
+        req.repository.as_deref(),
+        req.project_root.as_deref(),
+        device_id,
+    )
+    .map_err(map_core_err)?;
     let now = clock.now_ms();
     let distinct: BTreeSet<String> = req.ids.into_iter().collect();
 
     let used = meta
         .tx(|tx| {
+            let project = project_opt.map(|p| stored_scope(tx, p)).transpose()?;
+            let project_key: SqlVal = project.as_ref().map(|p| p.key.clone()).into();
             let mut count = 0usize;
             for id in distinct {
                 count += tx.execute(
@@ -1379,6 +1503,7 @@ macro_rules! scope_sessions_sql {
     };
 }
 
+const SCOPE_PROJECT_KEY_SESSIONS_SQL: &str = scope_sessions_sql!("s.project_key = ?1", "?2");
 const SCOPE_LOCAL_SESSIONS_SQL: &str =
     scope_sessions_sql!("s.device = ?2 AND s.project = ?3", "?4");
 const SCOPE_REPO_ONE_SESSIONS_SQL: &str =
@@ -1404,6 +1529,15 @@ fn dream_session_from_row(r: &SqlRow) -> anyhow::Result<DreamSession> {
 fn scope_sessions(r: &dyn MetaRead, key: &str) -> anyhow::Result<Vec<DreamSession>> {
     let limit = DREAM_SESSION_LIMIT as i64;
     if let Some(url) = key.strip_prefix("repo:") {
+        let mut by_id: std::collections::BTreeMap<String, DreamSession> =
+            std::collections::BTreeMap::new();
+        for row in r.query(
+            SCOPE_PROJECT_KEY_SESSIONS_SQL,
+            &[SqlVal::Text(key.to_owned()), SqlVal::Int(limit)],
+        )? {
+            let ds = dream_session_from_row(&row)?;
+            by_id.insert(ds.id.clone(), ds);
+        }
         let raw_repos = r.query(SCOPE_REPOSITORIES_SQL, &[])?;
         let mut matched = Vec::new();
         for row in raw_repos {
@@ -1412,20 +1546,16 @@ fn scope_sessions(r: &dyn MetaRead, key: &str) -> anyhow::Result<Vec<DreamSessio
                 matched.push(raw);
             }
         }
-        return match matched.as_slice() {
-            [] => Ok(Vec::new()),
-            [single] => r
-                .query(
-                    SCOPE_REPO_ONE_SESSIONS_SQL,
-                    &[
-                        SqlVal::Text(key.to_owned()),
-                        SqlVal::Text(single.clone()),
-                        SqlVal::Int(limit),
-                    ],
-                )?
-                .iter()
-                .map(dream_session_from_row)
-                .collect(),
+        let legacy_rows = match matched.as_slice() {
+            [] => Vec::new(),
+            [single] => r.query(
+                SCOPE_REPO_ONE_SESSIONS_SQL,
+                &[
+                    SqlVal::Text(key.to_owned()),
+                    SqlVal::Text(single.clone()),
+                    SqlVal::Int(limit),
+                ],
+            )?,
             many => {
                 let json = serde_json::to_string(many)?;
                 r.query(
@@ -1436,11 +1566,26 @@ fn scope_sessions(r: &dyn MetaRead, key: &str) -> anyhow::Result<Vec<DreamSessio
                         SqlVal::Int(limit),
                     ],
                 )?
-                .iter()
-                .map(dream_session_from_row)
-                .collect()
             }
         };
+        for row in legacy_rows {
+            let ds = dream_session_from_row(&row)?;
+            by_id.entry(ds.id.clone()).or_insert(ds);
+        }
+        let mut out: Vec<DreamSession> = by_id.into_values().collect();
+        out.sort_by(|a, b| a.last_at.cmp(&b.last_at).then_with(|| a.id.cmp(&b.id)));
+        out.truncate(DREAM_SESSION_LIMIT);
+        return Ok(out);
+    }
+    if util::is_canonical_local_project_key(key) {
+        return r
+            .query(
+                SCOPE_PROJECT_KEY_SESSIONS_SQL,
+                &[SqlVal::Text(key.to_owned()), SqlVal::Int(limit)],
+            )?
+            .iter()
+            .map(dream_session_from_row)
+            .collect();
     }
     if let Some((project, device)) = key
         .strip_prefix("local:")
@@ -1476,9 +1621,15 @@ pub fn handle_acquire_dream_lease<M: Meta>(
         _ => return Err(MemoryError::bad_request("mode must be auto or manual")),
     };
     let session_id = validate_session_id(req.session_id.as_deref())?;
-    let scope_raw = project_scope(req.project.as_deref(), req.repository.as_deref(), device_id)
-        .map_err(map_core_err)?
-        .ok_or_else(|| MemoryError::bad_request("project or repository is required"))?;
+    let scope_raw = project_scope_with_key(
+        req.project_key.as_deref(),
+        req.project.as_deref(),
+        req.repository.as_deref(),
+        req.project_root.as_deref(),
+        device_id,
+    )
+    .map_err(map_core_err)?
+    .ok_or_else(|| MemoryError::bad_request("project or repository is required"))?;
 
     let now = clock.now_ms();
     let granted = meta

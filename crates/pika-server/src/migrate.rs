@@ -177,6 +177,27 @@ pub fn migrate_v2_db(source_path: &Path, target: &RusqliteMeta) -> Result<Migrat
         let _ = copy_table_intersection(&src, tx, "hidden_sessions")?;
         let _ = copy_table_intersection(&src, tx, "session_hidden")?;
         let _ = copy_table_intersection(&src, tx, "published_projects")?;
+        // Read legacy SQL `published_projects` rows (if any) into `settings["published_projects"]`.
+        if source_table_exists(&src, "published_projects")? {
+            let cols = source_table_columns(&src, "published_projects")?;
+            let col_opt = cols
+                .iter()
+                .find(|c| c.as_str() == "project_key")
+                .or_else(|| cols.iter().find(|c| c.as_str() == "project"));
+            if let Some(col) = col_opt {
+                let mut set = pika_core::catalog::get_published_projects(tx)?;
+                let mut stmt = src.prepare(&format!("SELECT \"{col}\" FROM published_projects"))?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if let Ok(v) = row.get::<_, String>(0)
+                        && !v.trim().is_empty()
+                    {
+                        set.insert(v);
+                    }
+                }
+                pika_core::catalog::set_published_projects(tx, &set)?;
+            }
+        }
         let _ = copy_table_intersection(&src, tx, "herder_runs")?;
         let _ = copy_table_intersection(&src, tx, "herder_run_sessions")?;
         stats.memory_scopes = copy_table_intersection(&src, tx, "memory_scopes")?;
@@ -196,6 +217,11 @@ pub fn migrate_v2_db(source_path: &Path, target: &RusqliteMeta) -> Result<Migrat
             set_blob_setting(tx, "legacy_device_names", &serde_json::to_vec(&merged)?)?;
             stats.legacy_devices = legacy_names.len();
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        pika_core::catalog::upgrade_rfc008_data_tx(tx, now_ms)?;
         Ok(())
     })?;
 
