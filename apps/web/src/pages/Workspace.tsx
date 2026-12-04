@@ -14,10 +14,21 @@ import { whenIdle } from "../lib/onDemand";
 import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
 import { storageKey } from "../lib/storage";
 import { useAppliedTheme, useTheme } from "../lib/theme";
+import type { WorkspaceSummary } from "../lib/types";
 import { countedTitle, paneCounts, PaneAlerts } from "../nodes/alerts";
 import { changeMode, ChangesStore, type Change } from "../nodes/changes";
 import { NodeRequestError } from "../nodes/channel";
-import { agentLabel, homePath, liveBridge, NodesClient, paneLabel, paneSession, type NodesSnapshot, type NodeView } from "../nodes/client";
+import {
+	agentLabel,
+	homePath,
+	isConversationAgent,
+	liveBridge,
+	NodesClient,
+	paneLabel,
+	paneSession,
+	type NodesSnapshot,
+	type NodeView,
+} from "../nodes/client";
 import { CloneCheckoutDialog } from "../nodes/CloneCheckoutDialog";
 import type { CodeEditorSelection } from "../nodes/CodeEditor";
 import {
@@ -87,6 +98,8 @@ import {
 	type BrowserPinnedElement,
 } from "../nodes/workspace/BrowserModeSidebar";
 import { CompanionAgentPane, DEFAULT_COMPANION_WIDTH, type CompanionSessionOption } from "../nodes/workspace/CompanionAgentPane";
+import { ConversationCanvas, ConversationsSidebar, conversationKey, listConversations } from "../nodes/workspace/ConversationsView";
+import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../nodes/workspace/WorkspaceDialogs";
 import {
 	DesktopModeSidebar,
 	type DesktopSidebarDisplay,
@@ -201,7 +214,7 @@ function WorkspacePageInner() {
 	const { theme, toggle } = useTheme();
 	const { pathname } = useLocation();
 	const [help, setHelp] = useState(false);
-	const [fallbackDomain, setFallbackDomain] = useState<ShellDomain>("workspaces");
+	const [fallbackDomain, setFallbackDomain] = useState<ShellDomain>("agents");
 	const [fallbackPikaSection, setFallbackPikaSection] = useState<PikaArchiveSection>("sessions");
 	const [fallbackSidebarOpen, setFallbackSidebarOpen] = useState(true);
 	const darwinDesktop = desktop.bridge?.platform === "darwin";
@@ -270,7 +283,9 @@ function WorkspacePageInner() {
 								? getPikaArchiveSectionLabel(fallbackPikaSection)
 								: fallbackDomain === "chatrooms"
 									? "Chatrooms"
-									: "Workspace"
+									: fallbackDomain === "conversations"
+										? "Conversations"
+										: "Agents"
 						}
 					/>
 				}
@@ -786,7 +801,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			: routeView === "active"
 				? "pika"
 				: nodeId || routeTerminal || resumeSessionId
-					? "workspaces"
+					? "agents"
 					: layout.domain,
 	);
 	const [pikaSection, setPikaSection] = useState<PikaArchiveSection>(() => (routeView === "active" ? "active" : "sessions"));
@@ -800,14 +815,14 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			setDomain("pika");
 			setPikaSection("active");
 		} else if (prev !== "workspace") {
-			setDomain("workspaces");
+			setDomain("agents");
 		}
 	}, [routeView]);
 	useEffect(() => {
-		if (resumeSessionId) setDomain("workspaces");
+		if (resumeSessionId) setDomain("agents");
 	}, [resumeSessionId]);
 	const placeMenu = useMenu();
-	const onlineRelaySessions = useOnlineSessions(relayOn && (domain === "workspaces" || domain === "pika") ? RELAY_BADGE_POLL_MS : false);
+	const onlineRelaySessions = useOnlineSessions(relayOn && (domain === "agents" || domain === "pika") ? RELAY_BADGE_POLL_MS : false);
 	const onlineSessions = onlineRelaySessions.sessions.data?.items.length ?? 0;
 	const { editorFor, hasDirty } = useEditors(client, snapshot);
 	const hubVersion = useSyncExternalStore(hub.subscribe, hub.getVersion);
@@ -815,6 +830,47 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const rendererFallback = useSyncExternalStore(registry.subscribeRenderers, registry.fallback);
 	const api = useApi();
 	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
+	// RFC-008 server-authoritative Workspaces + agent workspace assignments.
+	const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+	const [agentWorkspaceOverrides, setAgentWorkspaceOverrides] = useState<Map<string, string | null>>(() => new Map());
+	const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+	const [renamingWorkspace, setRenamingWorkspace] = useState<WorkspaceSummary | null>(null);
+	const [deletingWorkspace, setDeletingWorkspace] = useState<WorkspaceSummary | null>(null);
+	const refreshWorkspaces = useCallback(async () => {
+		try {
+			const [wsRes, agentsRes] = await Promise.all([
+				api.workspaces().catch(() => null),
+				api.agents({ kind: "agent" }).catch(() => null),
+			]);
+			if (wsRes?.items) setWorkspaces(wsRes.items);
+			if (agentsRes?.items) {
+				setAgentWorkspaceOverrides(() => {
+					const next = new Map<string, string | null>();
+					for (const item of agentsRes.items) {
+						next.set(`${item.nodeId}\n${item.agentId}`, item.workspaceId ?? null);
+					}
+					return next;
+				});
+			}
+		} catch {
+			// Older server without `/api/v1/workspaces`: stay empty quietly.
+		}
+	}, [api]);
+	useEffect(() => {
+		void refreshWorkspaces();
+	}, [refreshWorkspaces]);
+	// RFC-008 repo-less Conversations domain state.
+	const conversations = useMemo(() => listConversations(snapshot.nodes), [snapshot.nodes]);
+	const [selectedConversationKey, setSelectedConversationKey] = useState<string | undefined>();
+	const [conversationDraft, setConversationDraft] = useState(false);
+	const activeConversation = useMemo(() => {
+		if (conversationDraft) return undefined;
+		if (selectedConversationKey) {
+			const matched = conversations.find((item) => item.key === selectedConversationKey);
+			if (matched) return matched;
+		}
+		return conversations[0];
+	}, [conversationDraft, conversations, selectedConversationKey]);
 	// Each node's checkouts as projects, worktrees, and places, once it has listed them.
 	const railNodes = useMemo(() => {
 		const out = new Map<string, RailNode>();
@@ -1464,7 +1520,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const visible = usePageVisible();
 	const diffOpen = editorSnapshot.tabs.some((tab) => tab.kind === "diff");
 	const codeSidebarChanges =
-		domain === "workspaces" &&
+		domain === "agents" &&
 		(layout.majorMode === "code" || layout.majorMode === "writing") &&
 		layout.railOpen &&
 		layout.sidebar === "changes";
@@ -1801,8 +1857,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		if (focusFirst(...FOCUS_FILES)) return;
 		// The mode-native Explorer is not showing: switch to Code mode with the Left Sidebar open, then focus.
 		if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
-		setDomain("workspaces");
-		setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "files" });
+		setDomain("agents");
+		setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "files" });
 		let tries = 0;
 		const retry = () => {
 			if (!focusFirst(...FOCUS_FILES.slice(0, -1)) && ++tries < 20) setTimeout(retry, 50);
@@ -1887,8 +1943,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			setCompanionDraft(false);
 			setBoundAgentByNode((current) => ({ ...current, [node]: agentId }));
 			saveSessionMajorMode(`${node}:${agentId}`, "browser");
-			setDomain("workspaces");
-			setLayout({ domain: "workspaces", majorMode: "browser", railOpen: true });
+			setDomain("agents");
+			setLayout({ domain: "agents", majorMode: "browser", railOpen: true });
 			if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
 		},
 		[navigate, setLayout],
@@ -1898,8 +1954,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		(node: string) => {
 			setDesktopNodeId(node);
 			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "desktop");
-			setDomain("workspaces");
-			setLayout({ domain: "workspaces", majorMode: "desktop", railOpen: true });
+			setDomain("agents");
+			setLayout({ domain: "agents", majorMode: "desktop", railOpen: true });
 			if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
 		},
 		[activeSessionKey, navigate, setLayout],
@@ -1941,8 +1997,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		revealPlace: (node, where) => {
 			openPlace(node, where);
 			setPicked(undefined);
-			setDomain("workspaces");
-			setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "files" });
+			setDomain("agents");
+			setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "files" });
 		},
 		renameProject: (project: RailProject, name) => {
 			if (project.serverKey) report(presentation.rename(project.serverKey, name));
@@ -2067,6 +2123,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						stop: async (agentId, signal) => {
 							await client.stopAgent(readyNodeId, agentId, signal);
 						},
+						stopTask: async (agentId, target) => client.stopAgentTask(readyNodeId, agentId, target),
 						archive: async (agentId, archived) => {
 							await archiveAgent(readyNodeId, agentId, archived);
 						},
@@ -2087,12 +2144,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const selectMajorMode = useCallback(
 		(next: MajorMode) => {
 			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, next);
-			if (domain !== "workspaces") {
-				setDomain("workspaces");
+			if (domain !== "agents") {
+				setDomain("agents");
 				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
 			}
 			if (next === "code") {
-				setLayout({ domain: "workspaces", majorMode: "code", railOpen: true });
+				setLayout({ domain: "agents", majorMode: "code", railOpen: true });
 				if (ready && ws && place) {
 					const current = ws.layout(place);
 					const currentTab = activeTab(current);
@@ -2103,13 +2160,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				}
 			} else if (next === "browser") {
 				setBrowserPinMode(false);
-				setLayout({ domain: "workspaces", majorMode: "browser", railOpen: true });
+				setLayout({ domain: "agents", majorMode: "browser", railOpen: true });
 			} else if (next === "desktop") {
 				setDesktopSnapshotMode(false);
 				if (ready && !desktopNodeId) setDesktopNodeId(ready.info.id);
-				setLayout({ domain: "workspaces", majorMode: "desktop", railOpen: true });
+				setLayout({ domain: "agents", majorMode: "desktop", railOpen: true });
 			} else {
-				setLayout({ domain: "workspaces", majorMode: next });
+				setLayout({ domain: "agents", majorMode: next });
 				if (next === "agent" && ready && ws && place) {
 					const current = ws.layout(place);
 					const currentTab = activeTab(current);
@@ -2164,7 +2221,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 
 	const handleSelectDomain = useCallback(
 		(next: ShellDomain) => {
-			if (next === "workspaces" && domain === "workspaces" && layout.majorMode !== "agent") {
+			if (next === "agents" && domain === "agents" && layout.majorMode !== "agent") {
 				selectMajorMode("agent");
 				return;
 			}
@@ -2175,12 +2232,105 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			} else if (next === "chatrooms") {
 				setLayout({ domain: "chatrooms" });
 				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
+			} else if (next === "conversations") {
+				setLayout({ domain: "conversations", railOpen: true });
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
 			} else {
-				setLayout({ domain: "workspaces" });
+				setLayout({ domain: "agents" });
 				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
 			}
 		},
 		[domain, layout.majorMode, navigate, routeView, selectMajorMode, setLayout],
+	);
+
+	const handleOpenWorkspaceChatroom = useCallback(
+		(workspace: WorkspaceSummary) => {
+			setDomain("chatrooms");
+			setLayout({ domain: "chatrooms" });
+			navigate(`/workspace/chatrooms/${encodeURIComponent(workspace.roomName.replace(/^#/, ""))}`);
+		},
+		[navigate, setLayout],
+	);
+
+	const handleAssignAgentWorkspace = useCallback(
+		async (targetNodeId: string, agentId: string, workspaceId: string | null) => {
+			try {
+				await api.assignAgentWorkspace(targetNodeId, agentId, workspaceId);
+				client?.setAgentWorkspaceLocal(targetNodeId, agentId, workspaceId);
+				setAgentWorkspaceOverrides((current) => {
+					const next = new Map(current);
+					next.set(`${targetNodeId}\n${agentId}`, workspaceId);
+					return next;
+				});
+				void refreshWorkspaces();
+			} catch (error) {
+				reportActionError(error);
+			}
+		},
+		[api, client, refreshWorkspaces, reportActionError],
+	);
+
+	const handleSpawnConversation = useCallback(
+		async (
+			targetNodeId: string,
+			input: {
+				message: string;
+				provider?: string;
+				model?: string;
+				thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+				conversationTools: { browser: boolean; mcp: boolean; memory: boolean; web: boolean };
+			},
+		) => {
+			if (!client) throw new Error("Workspace is not connected.");
+			const created = await client.spawnConversation(targetNodeId, {
+				...(input.provider ? { provider: input.provider } : {}),
+				...(input.model ? { model: input.model } : {}),
+				...(input.thinking ? { thinking: input.thinking } : {}),
+				conversationTools: input.conversationTools,
+			});
+			setConversationDraft(false);
+			setSelectedConversationKey(conversationKey(targetNodeId, created.agentId));
+			await client.commandAgent(targetNodeId, created.agentId, { type: "prompt", message: input.message });
+		},
+		[client],
+	);
+
+	const handleUpdateConversationTools = useCallback(
+		async (targetNodeId: string, agentId: string, tools: { browser: boolean; mcp: boolean; memory: boolean; web: boolean }) => {
+			if (!client) throw new Error("Workspace is not connected.");
+			await client.updateConversationTools(targetNodeId, agentId, tools);
+		},
+		[client],
+	);
+
+	const handleAttachConversation = useCallback(
+		(targetNodeId: string, agentId: string) => {
+			if (!client) return;
+			const refKey = `${targetNodeId}\0${agentId}`;
+			const prevCount = attachCountsRef.current.get(refKey) ?? 0;
+			attachCountsRef.current.set(refKey, prevCount + 1);
+			if (prevCount > 0) return;
+			const view = snapshot.nodes.find((item) => item.info.id === targetNodeId);
+			const thread = view?.agentThreads?.get(agentId);
+			const afterEntryId = thread?.entries.at(-1)?.id;
+			void client.attachAgent(targetNodeId, agentId, { ...(afterEntryId ? { afterEntryId } : {}) }).catch(reportActionError);
+		},
+		[client, reportActionError, snapshot.nodes],
+	);
+
+	const handleDetachConversation = useCallback(
+		(targetNodeId: string, agentId: string) => {
+			if (!client) return;
+			const refKey = `${targetNodeId}\0${agentId}`;
+			const nextCount = Math.max(0, (attachCountsRef.current.get(refKey) ?? 1) - 1);
+			if (nextCount > 0) {
+				attachCountsRef.current.set(refKey, nextCount);
+				return;
+			}
+			attachCountsRef.current.delete(refKey);
+			void client.detachAgent(targetNodeId, agentId).catch(() => {});
+		},
+		[client],
 	);
 
 	const handleSelectPikaSection = useCallback(
@@ -2200,8 +2350,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			if (match) openChange(ready.info.id, match);
 			else openEditor(ready.info.id, diffTab(filePath, "worktree"), { focus: true });
 			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
-			setDomain("workspaces");
-			setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "changes" });
+			setDomain("agents");
+			setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "changes" });
 		},
 		[activeSessionKey, allChanges, openChange, openEditor, ready, setLayout],
 	);
@@ -2623,7 +2773,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	// Workspace v2 Major Mode & surface shortcuts (`keys.ts`).
 	page["files.toggle"] = () => {
 		if (!ready) return false;
-		if (domain === "workspaces" && layout.majorMode === "code" && layout.railOpen) {
+		if (domain === "agents" && layout.majorMode === "code" && layout.railOpen) {
 			selectMajorMode("agent");
 		} else {
 			selectMajorMode("code");
@@ -2687,17 +2837,17 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		/>
 	);
 
-	if (domain === "workspaces" && (snapshot.status === "insecure" || snapshot.status === "failed")) {
+	if ((domain === "agents" || domain === "conversations") && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
 			<WorkspaceFrame
 				activityRail={activityRail}
 				topStrip={
 					<WorkspaceTopStrip
-						domain="workspaces"
+						domain={domain}
 						majorMode={layout.majorMode}
 						sidebarOpen={false}
 						darwinDesktop={darwinDesktop}
-						title="Workspace"
+						title={domain === "conversations" ? "Conversations" : "Agents"}
 					/>
 				}
 				overlays={help ? <KeysHelp onClose={() => setHelp(false)} /> : undefined}
@@ -2724,10 +2874,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		activeAgentRunState === "running" || activeAgentRunState === "waiting_approval" || activeAgentRunState === "queued";
 	const canAgent = Boolean(ready && client?.capabilities(ready.info.id).has("agent"));
 	const canRtc = Boolean(ready && client?.capabilities(ready.info.id).has("rtc"));
-	const isCodeSidebar = domain === "workspaces" && (layout.majorMode === "code" || layout.majorMode === "writing");
-	const isBrowserSidebar = domain === "workspaces" && layout.majorMode === "browser";
-	const isDesktopSidebar = domain === "workspaces" && layout.majorMode === "desktop";
-	const isAgentSidebar = domain === "workspaces" && layout.majorMode === "agent";
+	const isCodeSidebar = domain === "agents" && (layout.majorMode === "code" || layout.majorMode === "writing");
+	const isBrowserSidebar = domain === "agents" && layout.majorMode === "browser";
+	const isDesktopSidebar = domain === "agents" && layout.majorMode === "desktop";
+	const isAgentSidebar = domain === "agents" && layout.majorMode === "agent";
 	const sidebarShown = domain !== "chatrooms" && layout.railOpen;
 
 	const singleGroupTabs: readonly WorkspaceTab[] = (() => {
@@ -2739,11 +2889,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		return onlyGroup.tabOrder.map((id) => workspace.tabs[id]).filter((tab): tab is WorkspaceTab => tab !== undefined);
 	})();
 	const isSingleGroupCode =
-		domain === "workspaces" && layout.majorMode === "code" && Boolean(workspace) && Object.keys(workspace!.groups).length === 1;
+		domain === "agents" && layout.majorMode === "code" && Boolean(workspace) && Object.keys(workspace!.groups).length === 1;
 
 	const companionSessions: CompanionSessionOption[] = (() => {
 		if (!ready) return [];
-		const live = (ready.agents ?? []).filter((agent) => !agent.archived);
+		const live = (ready.agents ?? []).filter((agent) => !agent.archived && !isConversationAgent(agent));
 		const ordered = [...live].sort((a, b) => {
 			const aHere = place && placeFor(ready.info.id, a) === place ? 0 : 1;
 			const bHere = place && placeFor(ready.info.id, b) === place ? 0 : 1;
@@ -2818,24 +2968,28 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			? getPikaArchiveSectionLabel(pikaSection)
 			: domain === "chatrooms"
 				? "Chatrooms"
-				: activeAgentInfo
-					? agentLabel(activeAgentInfo)
-					: activeWorkspaceTab?.kind === "draft"
-						? "New thread"
-						: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff"
-							? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
-							: activeWorkspaceTab?.kind === "browser"
-								? "Browser"
-								: activeWorkspaceTab?.kind === "desktop"
-									? "Desktop"
-									: onScreenInfo
-										? paneLabel(onScreenInfo)
-										: ready
-											? ready.info.name
-											: "Workspace";
+				: domain === "conversations"
+					? activeConversation
+						? agentLabel(activeConversation.agent)
+						: "Conversations"
+					: activeAgentInfo
+						? agentLabel(activeAgentInfo)
+						: activeWorkspaceTab?.kind === "draft"
+							? "New thread"
+							: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff"
+								? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
+								: activeWorkspaceTab?.kind === "browser"
+									? "Browser"
+									: activeWorkspaceTab?.kind === "desktop"
+										? "Desktop"
+										: onScreenInfo
+											? paneLabel(onScreenInfo)
+											: ready
+												? ready.info.name
+												: "Agents";
 
 	const stripStatusBadge =
-		domain === "workspaces" ? (
+		domain === "agents" ? (
 			activeAgentInfo && activeAgentRunState ? (
 				<AgentBadge agent={activeAgentInfo} runState={activeAgentRunState} />
 			) : onScreenInfo ? (
@@ -2844,7 +2998,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		) : undefined;
 
 	const stripOverflow =
-		domain === "workspaces" && layout.majorMode === "agent" && ready && place ? (
+		domain === "agents" && layout.majorMode === "agent" && ready && place ? (
 			activeAgentInfo && agentActions ? (
 				<AgentOverflowMenu
 					agent={activeAgentInfo}
@@ -2871,7 +3025,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		) : undefined;
 
 	const studioLeft: ReactNode =
-		domain !== "workspaces" ? undefined : isSingleGroupCode && actions ? (
+		domain !== "agents" ? undefined : isSingleGroupCode && actions ? (
 			<CodeTopTabs
 				tabs={singleGroupTabs}
 				{...(activeId ? { activeTabId: activeId } : {})}
@@ -2905,7 +3059,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		) : undefined;
 
 	const studioActions: ReactNode =
-		domain !== "workspaces" ? undefined : layout.majorMode === "browser" ? (
+		domain !== "agents" ? undefined : layout.majorMode === "browser" ? (
 			<BrowserTopActions
 				interactive={browserLiveState.mode === "interactive"}
 				busy={browserLiveState.busy}
@@ -2941,13 +3095,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			{...(domain !== "chatrooms"
 				? {
 						onToggleSidebar: () => setLayout({ railOpen: !layout.railOpen }),
-						sidebarBadge: <InboxBadge badge={badge} />,
+						sidebarBadge: domain === "agents" ? <InboxBadge badge={badge} /> : undefined,
 					}
 				: {})}
 			darwinDesktop={darwinDesktop}
 			title={stripTitle}
 			statusBadge={stripStatusBadge}
-			{...(domain === "workspaces" && ready && place
+			{...(domain === "agents" && ready && place
 				? {
 						place: {
 							label: currentPlaceLabel,
@@ -2959,9 +3113,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				: {})}
 			{...(studioLeft ? { studioLeft } : {})}
 			{...(studioActions ? { studioActions } : {})}
-			{...(domain === "workspaces" && onScreenInfo && !activeAgentInfo ? { meta: <PaneDetail terminal={onScreenInfo} /> } : {})}
-			{...(domain === "workspaces" && readyFiles ? { onQuickOpen: () => setQuickOpen(true) } : {})}
-			{...(domain === "workspaces" && layout.majorMode === "code" && ready && place
+			{...(domain === "agents" && onScreenInfo && !activeAgentInfo ? { meta: <PaneDetail terminal={onScreenInfo} /> } : {})}
+			{...(domain === "agents" && readyFiles ? { onQuickOpen: () => setQuickOpen(true) } : {})}
+			{...(domain === "agents" && layout.majorMode === "code" && ready && place
 				? {
 						codeTerminal: {
 							open: codeTermOpen,
@@ -2969,7 +3123,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						},
 					}
 				: {})}
-			{...(domain === "workspaces" && layout.majorMode !== "agent" && ready
+			{...(domain === "agents" && layout.majorMode !== "agent" && ready
 				? {
 						companion: {
 							open: layout.companionOpen,
@@ -2977,7 +3131,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						},
 					}
 				: {})}
-			{...(domain === "workspaces" && layout.majorMode === "agent" && activeAgentInfo
+			{...(domain === "agents" && layout.majorMode === "agent" && activeAgentInfo
 				? {
 						highlights: {
 							open: layout.highlightsOpen,
@@ -2997,13 +3151,15 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				aria-label={
 					domain === "pika"
 						? "Pika Archive"
-						: isCodeSidebar
-							? "Files"
-							: isBrowserSidebar
-								? "Browser"
-								: isDesktopSidebar
-									? "Displays"
-									: "Agents"
+						: domain === "conversations"
+							? "Conversations"
+							: isCodeSidebar
+								? "Files"
+								: isBrowserSidebar
+									? "Browser"
+									: isDesktopSidebar
+										? "Displays"
+										: "Agents"
 				}
 				data-agent-list={isAgentSidebar ? "" : undefined}
 				data-file-panel={isCodeSidebar ? "" : undefined}
@@ -3015,6 +3171,26 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						onSelectSection={handleSelectPikaSection}
 						onlineSessions={onlineSessions}
 						showActive={relayOn}
+						onCollapse={() => setLayout({ railOpen: false })}
+					/>
+				) : domain === "conversations" ? (
+					<ConversationsSidebar
+						nodes={snapshot.nodes}
+						{...(activeConversation ? { selectedKey: activeConversation.key } : {})}
+						isDraft={conversationDraft}
+						darwinDesktop={darwinDesktop}
+						onSelect={(key) => {
+							setConversationDraft(false);
+							setSelectedConversationKey(key);
+						}}
+						onNewConversation={() => setConversationDraft(true)}
+						onTogglePin={(targetNodeId, agent) => {
+							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, agent.archived, !agent.pinned));
+						}}
+						onArchive={(targetNodeId, agent) => {
+							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, true));
+						}}
+						onDelete={(targetNodeId, agent) => setDeletingAgent({ node: targetNodeId, agent })}
 						onCollapse={() => setLayout({ railOpen: false })}
 					/>
 				) : isCodeSidebar ? (
@@ -3127,6 +3303,15 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
 						}}
 						onCollapse={() => setLayout({ railOpen: false })}
+						workspaces={workspaces}
+						agentWorkspaceOverrides={agentWorkspaceOverrides}
+						onCreateWorkspace={() => setCreatingWorkspace(true)}
+						onRenameWorkspace={(ws) => setRenamingWorkspace(ws)}
+						onDeleteWorkspace={(ws) => setDeletingWorkspace(ws)}
+						onOpenWorkspaceChatroom={handleOpenWorkspaceChatroom}
+						onAssignAgentWorkspace={(targetNodeId, agentId, wid) => {
+							void handleAssignAgentWorkspace(targetNodeId, agentId, wid);
+						}}
 						ops={ops}
 						commands={commands}
 					/>
@@ -3419,12 +3604,56 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					terminals keep running.
 				</ConfirmDialog>
 			)}
+			{creatingWorkspace && (
+				<CreateWorkspaceDialog
+					onCreate={async (name) => {
+						await api.createWorkspace(name);
+						setCreatingWorkspace(false);
+						void refreshWorkspaces();
+					}}
+					onCancel={() => setCreatingWorkspace(false)}
+				/>
+			)}
+			{renamingWorkspace && (
+				<RenameWorkspaceDialog
+					workspace={renamingWorkspace}
+					onRename={async (id, name) => {
+						await api.renameWorkspace(id, { name });
+						setRenamingWorkspace(null);
+						void refreshWorkspaces();
+					}}
+					onCancel={() => setRenamingWorkspace(null)}
+				/>
+			)}
+			{deletingWorkspace && (
+				<DeleteWorkspaceDialog
+					workspace={deletingWorkspace}
+					onDelete={async (removedId) => {
+						await api.deleteWorkspace(removedId);
+						setDeletingWorkspace(null);
+						setAgentWorkspaceOverrides((current) => {
+							const next = new Map(current);
+							for (const [key, val] of next) {
+								if (val === removedId) next.set(key, null);
+							}
+							return next;
+						});
+						void refreshWorkspaces();
+					}}
+					onCancel={() => setDeletingWorkspace(null)}
+				/>
+			)}
 			{notice && <UndoToast key={notice.id} notice={notice} onDone={() => setNotice(null)} />}
 		</>
 	);
 
 	return (
-		<WorkspaceFrame activityRail={activityRail} sidebar={sidebar} topStrip={topStrip} overlays={overlays}>
+		<WorkspaceFrame
+			activityRail={activityRail}
+			sidebar={sidebar}
+			topStrip={domain === "conversations" && sidebarShown ? undefined : topStrip}
+			overlays={overlays}
+		>
 			{domain === "pika" ? (
 				<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview={pikaSection === "active" ? "active" : undefined}>
 					<PikaArchiveCanvas section={pikaSection} chatroomsPath="/workspace/chatrooms" />
@@ -3432,6 +3661,61 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			) : domain === "chatrooms" ? (
 				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
 					<ChatroomsPage baseRoute="/workspace/chatrooms" />
+				</div>
+			) : domain === "conversations" ? (
+				<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="conversations">
+					<ConversationCanvas
+						nodes={snapshot.nodes}
+						{...(activeConversation ? { active: activeConversation } : {})}
+						{...(activeConversation
+							? { thread: activeConversation.node.agentThreads?.get(activeConversation.agent.agentId) }
+							: {})}
+						providers={
+							modelCatalogs.get(
+								activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id ?? "",
+							) ?? EMPTY_MODEL_PROVIDERS
+						}
+						{...(client?.clientRole(
+							activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id ?? "",
+						)
+							? {
+									clientRole: client.clientRole(
+										activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id ?? "",
+									),
+								}
+							: {})}
+						onConnectProvider={(providerId) => {
+							const targetNode = activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;
+							if (targetNode) setManagingModels({ node: targetNode, ...(providerId ? { providerId } : {}) });
+						}}
+						onSpawnConversation={handleSpawnConversation}
+						onUpdateTools={handleUpdateConversationTools}
+						onAttach={handleAttachConversation}
+						onDetach={handleDetachConversation}
+						onLoadMore={async (targetNodeId, agentId, beforeEntryId) => {
+							await client?.loadAgentEntries(targetNodeId, agentId, beforeEntryId, 100);
+						}}
+						onReadEntry={async (targetNodeId, agentId, entryId) => {
+							if (!client) return "";
+							return client.readAgentEntry(targetNodeId, agentId, entryId);
+						}}
+						onCommand={async (targetNodeId, agentId, command) => {
+							await client?.commandAgent(targetNodeId, agentId, command);
+						}}
+						onRespond={async (targetNodeId, agentId, requestId, response) => {
+							await client?.respondAgent(targetNodeId, agentId, requestId, response);
+						}}
+						onStop={async (targetNodeId, agentId, signal) => {
+							await client?.stopAgent(targetNodeId, agentId, signal);
+						}}
+						onTogglePin={(targetNodeId, agent) => {
+							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, agent.archived, !agent.pinned));
+						}}
+						onArchive={(targetNodeId, agent) => {
+							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, true));
+						}}
+						onDelete={(targetNodeId, agent) => setDeletingAgent({ node: targetNodeId, agent })}
+					/>
 				</div>
 			) : (
 				<section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Workspace">
@@ -3533,8 +3817,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										onSelectChangedFile={onSelectChangedFile}
 										onReviewChanges={() => {
 											if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
-											setDomain("workspaces");
-											setLayout({ domain: "workspaces", majorMode: "code", railOpen: true, sidebar: "changes" });
+											setDomain("agents");
+											setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "changes" });
 										}}
 										onConnectProvider={(providerId) => setManagingModels({ node: ready.info.id, ...(providerId ? { providerId } : {}) })}
 										onSubmitDraft={(tabId, params) => submitDraftThread(ready.info.id, place!, tabId, params)}
@@ -3666,6 +3950,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										onCommand={agentActions.command}
 										onRespond={agentActions.respond}
 										onStop={agentActions.stop}
+										{...(agentActions.stopTask ? { onStopTask: agentActions.stopTask } : {})}
 										{...(agentActions.archive ? { onArchive: agentActions.archive } : {})}
 										{...(agentActions.deleteSession ? { onDelete: agentActions.deleteSession } : {})}
 										compact

@@ -728,7 +728,7 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			});
 			fireEvent.click(codeArcAgain.querySelector('[data-major-mode="code"]')!);
 			await waitFor(() => expect(document.querySelector("[data-mode-switcher-trigger]")?.getAttribute("data-current-mode")).toBe("code"));
-			fireEvent.click(document.querySelector('[data-rail-domain="workspaces"]')!);
+			fireEvent.click(document.querySelector('[data-rail-domain="agents"]')!);
 			await waitFor(() => expect(document.querySelector("[data-mode-switcher-trigger]")?.getAttribute("data-current-mode")).toBe("agent"));
 
 			// Switch to Code view once more and return via CompanionAgentPane's expand-to-agent button.
@@ -815,7 +815,7 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 			// Take Control -> Hand Back & Continue releases browser.control AND sends resume prompt to Companion Agent
 			fireEvent.click(topBar.querySelector("[data-browser-lease-toggle]")!);
 			await waitFor(() => expect(document.querySelector('[data-browser-tab="ag-1"][data-control-mode="interactive"]')).not.toBeNull());
-			expect(topBar.querySelector("[data-browser-lease-toggle]")?.textContent).toContain("Hand Back & Continue");
+			await waitFor(() => expect(topBar.querySelector("[data-browser-lease-toggle]")?.textContent).toContain("Hand Back & Continue"));
 
 			fireEvent.click(topBar.querySelector("[data-browser-lease-toggle]")!);
 			await waitFor(() => expect(document.querySelector('[data-browser-tab="ag-1"][data-control-mode="view_only"]')).not.toBeNull());

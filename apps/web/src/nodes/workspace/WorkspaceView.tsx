@@ -28,7 +28,7 @@ import { agentLabel, paneLabel, type AgentThreadState } from "../client";
 import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
-import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentUIResponse, type Checkout, type ClientRole, type TerminalInfo } from "../contract";
+import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentStopTaskResult, type AgentUIResponse, type Checkout, type ClientRole, type StopTaskTarget, type TerminalInfo } from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
 import type { CodeEditorSelection } from "../CodeEditor";
 import { EditorTabBody, diffKind } from "../FilePanel";
@@ -83,6 +83,7 @@ export interface AgentThreadActions {
 	command(agentId: string, command: AgentCommand): Promise<void>;
 	respond(agentId: string, requestId: string, response: AgentUIResponse): Promise<void>;
 	stop(agentId: string, signal?: AgentSignal): Promise<void>;
+	stopTask?(agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult>;
 	archive?(agentId: string, archived: boolean): Promise<void>;
 	deleteSession?(agent: AgentInfo): void;
 	openBrowser?(agentId: string): void;
@@ -546,6 +547,7 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					onCommand={(id, cmd) => view.agentActions?.command(id, cmd) ?? Promise.resolve()}
 					onRespond={(id, reqId, resp) => view.agentActions?.respond(id, reqId, resp) ?? Promise.resolve()}
 					onStop={(id, signal) => view.agentActions?.stop(id, signal) ?? Promise.resolve()}
+					{...(view.agentActions?.stopTask ? { onStopTask: view.agentActions.stopTask } : {})}
 					{...(view.agentActions?.archive ? { onArchive: view.agentActions.archive } : {})}
 					{...(view.agentActions?.deleteSession ? { onDelete: view.agentActions.deleteSession } : {})}
 					{...(view.agentActions?.openBrowser ? { onOpenBrowser: view.agentActions.openBrowser } : {})}

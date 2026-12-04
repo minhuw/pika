@@ -1,7 +1,7 @@
 /**
- * Far-left 44 px Codex-style Activity Rail for Workspace v2 (`docs/specs/DESIGN.workspace.v2.md` §2.1).
+ * Far-left 44 px Codex-style Activity Rail for Pika Workbench (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1).
  *
- * Holds the three primary shell domains at the top (`workspaces`, `chatrooms`, `pika` Archive) and the
+ * Holds the four pure top-level domains at the top (`agents`, `conversations`, `chatrooms`, `pika` Archive) and the
  * compact utility cluster at the bottom (connection & node health popover, light/dark toggle, and the
  * application menu), replacing both top-right chrome clutter and the legacy 24 px bottom status bar.
  */
@@ -102,7 +102,7 @@ function RailSvg({ size = 16, children }: { size?: number; children: ReactNode }
 	);
 }
 
-function WorkspacesGlyph() {
+function AgentsGlyph() {
 	return (
 		<RailSvg size={16}>
 			<path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z" />
@@ -111,10 +111,19 @@ function WorkspacesGlyph() {
 	);
 }
 
-function ChatroomsGlyph() {
+function ConversationsGlyph() {
 	return (
 		<RailSvg size={16}>
 			<path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z" />
+			<path d="M8.5 8.5h7M8.5 12h4.5" />
+		</RailSvg>
+	);
+}
+
+function ChatroomsGlyph() {
+	return (
+		<RailSvg size={16}>
+			<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18" />
 		</RailSvg>
 	);
 }
@@ -299,18 +308,31 @@ export function ActivityRail({
 					darwinDesktop && "border-r border-line pt-0.5 pb-2.5",
 				)}
 			>
-				<nav className="flex flex-col items-center gap-1" aria-label="Workspace domains">
+				<nav className="flex flex-col items-center gap-1" aria-label="Workbench domains">
 					<button
 						type="button"
-						aria-label="Workspaces"
-						aria-pressed={domain === "workspaces"}
-						data-rail-domain="workspaces"
-						data-active={domain === "workspaces" ? "true" : undefined}
-						onClick={() => onSelectDomain("workspaces")}
-						{...tip("Workspaces")}
-						className={cx(RAIL_BUTTON, domain === "workspaces" && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+						aria-label="Agents"
+						aria-pressed={domain === "agents"}
+						data-rail-domain="agents"
+						data-active={domain === "agents" ? "true" : undefined}
+						onClick={() => onSelectDomain("agents")}
+						{...tip("Agents")}
+						className={cx(RAIL_BUTTON, domain === "agents" && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
 					>
-						<WorkspacesGlyph />
+						<AgentsGlyph />
+					</button>
+
+					<button
+						type="button"
+						aria-label="Conversations"
+						aria-pressed={domain === "conversations"}
+						data-rail-domain="conversations"
+						data-active={domain === "conversations" ? "true" : undefined}
+						onClick={() => onSelectDomain("conversations")}
+						{...tip("Conversations")}
+						className={cx(RAIL_BUTTON, domain === "conversations" && "bg-[var(--ws-active,var(--color-hover))] text-ink")}
+					>
+						<ConversationsGlyph />
 					</button>
 
 					{showChatrooms && (

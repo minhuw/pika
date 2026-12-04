@@ -82,6 +82,10 @@ const REASONS: Record<string, { short: string; long: string }> = {
 	not_member: { short: "not a member", long: "The sender is not a member of the room." },
 	mailbox_full: { short: "mailbox full", long: "Too many messages are waiting to be delivered. Try again later." },
 	relay_disabled: { short: "relay off", long: "Relay is turned off on this server." },
+	managed_room: { short: "managed room", long: "This room is managed automatically by Pika and cannot be edited or deleted directly." },
+	reserved_room_prefix: { short: "reserved prefix", long: "Room names starting with ws- or proj- are reserved for managed Workspace and Project rooms." },
+	room_archived: { short: "archived room", long: "This project room is archived and read-only until peer agents become active again." },
+	workspace_limit_reached: { short: "limit reached", long: "Workspace limit reached (200 maximum). Delete an unused Workspace before creating another." },
 };
 
 /** A rejection reason as a few words, for a status badge. */

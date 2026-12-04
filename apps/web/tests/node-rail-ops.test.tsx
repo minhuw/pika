@@ -387,7 +387,7 @@ describe("the rail's operations", () => {
 		vi.useRealTimers();
 	});
 
-	const switchView = (container: HTMLElement, view: "projects" | "status") => {
+	const switchView = (container: HTMLElement, view: "workspace" | "project" | "machine" | "directory" | "recents") => {
 		fireEvent.click(container.querySelector<HTMLElement>("[data-rail-menu]")!);
 		const menu = document.querySelector<HTMLElement>("[data-rail-options-menu]")!;
 		fireEvent.click(menu.querySelector<HTMLElement>(`[data-menu-item='view-${view}']`)!);
@@ -412,7 +412,7 @@ describe("the rail's operations", () => {
 		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: /Kill|Stop/ }));
 		expect(calls.kill).toEqual([["mac\nagent:busy", true]]);
 
-		switchView(container, "status");
+		switchView(container, "recents");
 		openMenu(container.querySelector("[data-agent-row='agent:gone']")!);
 		const exited = menuFor("data-agent-menu", "mac\nagent:gone")!;
 		expect(items(exited)).toContain("focus");
@@ -599,7 +599,17 @@ describe("the rail's operations", () => {
 		const { container, unmount } = render(<Harness nodes={[node("mac", [])]} calls={calls} />);
 		fireEvent.click(container.querySelector<HTMLElement>("[data-rail-add]")!);
 		const menu = document.querySelector("[data-add-menu]")!;
-		expect(items(menu)).toEqual(["view-projects", "view-status", "new-rpc-agent", "new-terminal", "new-worktree", "add-checkout"]);
+		expect(items(menu)).toEqual([
+			"view-workspace",
+			"view-project",
+			"view-machine",
+			"view-directory",
+			"view-recents",
+			"new-rpc-agent",
+			"new-terminal",
+			"new-worktree",
+			"add-checkout",
+		]);
 		const headers = [...menu.querySelectorAll("[data-menu-header]")].map((h) => h.textContent);
 		expect(headers).toEqual(["Group by", "repo · main · mac"]);
 		fireEvent.click(within(menu as HTMLElement).getByRole("menuitem", { name: /New Worktree/ }));
@@ -612,15 +622,25 @@ describe("the rail's operations", () => {
 		expect(empty.container.querySelector("[data-node]")).toBeNull();
 		fireEvent.click(empty.container.querySelector<HTMLElement>("[data-rail-add]")!);
 		const plain = document.querySelector("[data-add-menu]")!;
-		expect(items(plain)).toEqual(["view-projects", "view-status", "new-rpc-agent", "new-terminal", "add-checkout"]);
+		expect(items(plain)).toEqual([
+			"view-workspace",
+			"view-project",
+			"view-machine",
+			"view-directory",
+			"view-recents",
+			"new-rpc-agent",
+			"new-terminal",
+			"add-checkout",
+		]);
 		fireEvent.click(within(plain as HTMLElement).getByRole("menuitem", { name: /Add Repository/ }));
 		expect(calls.addCheckout).toEqual([["mac"]]);
 		fireEvent.click(empty.container.querySelector<HTMLElement>("[data-empty-add-checkout]")!);
 		expect(calls.addCheckout).toHaveLength(2);
 		empty.unmount();
 
-		// With 2+ nodes, node headers appear and expose nodeMenu.
+		// In Machine view with 2+ nodes, node headers appear and expose nodeMenu.
 		const multi = render(<Harness nodes={[node("mac", []), node("linux", [])]} calls={calls} railNode={rail("mac", [])} place={OTHER} />);
+		switchView(multi.container, "machine");
 		openMenu(multi.container.querySelector("[data-node-projects='mac'] [data-node]")!);
 		expect(items(document.querySelector("[data-node-menu]")!)).toEqual(["new-terminal", "add-checkout", "copy-fingerprint", "repair", "fold"]);
 	});

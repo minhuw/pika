@@ -62,7 +62,7 @@ describe("Workspace v2 layout persistence & migration", () => {
 			highlightsOpen: true,
 			companionOpen: true,
 			majorMode: "agent",
-			domain: "workspaces",
+			domain: "agents",
 		});
 		expect(LAYOUT_BOUNDS).toEqual({
 			rail: [220, 500],
@@ -88,8 +88,12 @@ describe("Workspace v2 layout persistence & migration", () => {
 			highlightsOpen: true,
 			companionOpen: true,
 			majorMode: "agent",
-			domain: "workspaces",
+			domain: "agents",
 		});
+
+		// Legacy `"workspaces"` domain migrates transparently to `"agents"`.
+		storage.store.set(LAYOUT_KEY, JSON.stringify({ domain: "workspaces" }));
+		expect(loadLayout(storage).domain).toBe("agents");
 	});
 
 	it("accepts v1-shaped inputs in saveLayout and fills v2 defaults on load", () => {
@@ -118,7 +122,7 @@ describe("Workspace v2 layout persistence & migration", () => {
 			highlightsOpen: true,
 			companionOpen: true,
 			majorMode: "agent",
-			domain: "workspaces",
+			domain: "agents",
 		});
 	});
 
@@ -129,7 +133,7 @@ describe("Workspace v2 layout persistence & migration", () => {
 				const layout: NodesLayout = {
 					...LAYOUT_DEFAULTS,
 					highlightsOpen: majorMode !== "agent",
-					companionOpen: domain === "workspaces",
+					companionOpen: domain === "agents",
 					majorMode,
 					domain,
 				};
@@ -160,7 +164,7 @@ describe("Workspace v2 layout persistence & migration", () => {
 			highlightsOpen: true,
 			companionOpen: true,
 			majorMode: "agent",
-			domain: "workspaces",
+			domain: "agents",
 		});
 
 		// Case-sensitive enum checks and null/object payloads must also fall back.
@@ -199,7 +203,7 @@ describe("Workspace v2 layout persistence & migration", () => {
 		const modes: readonly MajorMode[] = MAJOR_MODE_VALUES;
 		const domains: readonly ShellDomain[] = SHELL_DOMAIN_VALUES;
 		expect(modes).toEqual(["agent", "code", "writing", "browser", "desktop"]);
-		expect(domains).toEqual(["workspaces", "chatrooms", "pika"]);
+		expect(domains).toEqual(["agents", "conversations", "chatrooms", "pika"]);
 	});
 });
 

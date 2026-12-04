@@ -218,7 +218,7 @@ test("3. Dashboard <-> Workspace switching (<PikaLogo /> & Meta+Shift+D) and mac
 	await desktop.page.click('[data-rail-domain="pika"]');
 	await desktop.page.waitForSelector("[data-pika-archive-sidebar]", { timeout: 10_000 });
 	await desktop.page.waitForSelector("[data-pika-archive-canvas]", { timeout: 10_000 });
-	await desktop.page.click('[data-rail-domain="workspaces"]');
+	await desktop.page.click('[data-rail-domain="agents"]');
 	await desktop.page.waitForSelector("[data-workspace-bar][data-borderless='true']", { timeout: 10_000 });
 
 	// Toggle Workspace -> Dashboard via Meta+Shift+D (or Control+Shift+D on Linux/Win)

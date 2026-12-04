@@ -38,7 +38,7 @@ afterEach(() => {
 describe("majorMode", () => {
 	it("defines all five Emacs-inspired Major Modes with complete metadata and type guards", () => {
 		expect(DEFAULT_MAJOR_MODE).toBe("agent");
-		expect(DEFAULT_SHELL_DOMAIN).toBe("workspaces");
+		expect(DEFAULT_SHELL_DOMAIN).toBe("agents");
 		expect(MAJOR_MODES.map((m) => m.id)).toEqual(["agent", "code", "writing", "browser", "desktop"]);
 
 		for (const mode of MAJOR_MODES) {
@@ -54,7 +54,8 @@ describe("majorMode", () => {
 		expect(isMajorMode(null)).toBe(false);
 		expect(isMajorMode(123)).toBe(false);
 
-		expect(isShellDomain("workspaces")).toBe(true);
+		expect(isShellDomain("agents")).toBe(true);
+		expect(isShellDomain("conversations")).toBe(true);
 		expect(isShellDomain("chatrooms")).toBe(true);
 		expect(isShellDomain("pika")).toBe(true);
 		expect(isShellDomain("dashboard")).toBe(false);
@@ -120,7 +121,7 @@ describe("majorMode", () => {
 
 function railProps(overrides: Partial<ActivityRailProps> = {}): ActivityRailProps {
 	return {
-		domain: "workspaces",
+		domain: "agents",
 		onSelectDomain: vi.fn(),
 		socket: "open",
 		online: 2,
@@ -133,12 +134,12 @@ function railProps(overrides: Partial<ActivityRailProps> = {}): ActivityRailProp
 }
 
 describe("ActivityRail", () => {
-	it("renders 44px rail with macOS drag clearance, three domain buttons, and subtle activity dots without pill badges", () => {
+	it("renders 44px rail with macOS drag clearance, four domain buttons, and subtle activity dots without pill badges", () => {
 		const onSelectDomain = vi.fn();
 		const { container, rerender } = render(
 			<ActivityRail
 				{...railProps({
-					domain: "workspaces",
+					domain: "agents",
 					onSelectDomain,
 					darwinDesktop: true,
 					onlineSessions: 3,
@@ -152,11 +153,13 @@ describe("ActivityRail", () => {
 		expect(rail!.className).toContain("w-[44px]");
 		expect(rail!.querySelector("[data-electron-drag]")).not.toBeNull();
 
-		const wsBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="workspaces"]')!;
+		const agentsBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="agents"]')!;
+		const convBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="conversations"]')!;
 		const chatBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="chatrooms"]')!;
 		const pikaBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="pika"]')!;
 
-		expect(wsBtn.getAttribute("aria-pressed")).toBe("true");
+		expect(agentsBtn.getAttribute("aria-pressed")).toBe("true");
+		expect(convBtn.getAttribute("aria-pressed")).toBe("false");
 		expect(chatBtn.getAttribute("aria-pressed")).toBe("false");
 		expect(pikaBtn.getAttribute("aria-pressed")).toBe("false");
 
@@ -166,6 +169,8 @@ describe("ActivityRail", () => {
 		expect(pikaBtn.textContent?.trim()).toBe("");
 		expect(chatBtn.textContent?.trim()).toBe("");
 
+		fireEvent.click(convBtn);
+		expect(onSelectDomain).toHaveBeenCalledWith("conversations");
 		fireEvent.click(chatBtn);
 		expect(onSelectDomain).toHaveBeenCalledWith("chatrooms");
 		fireEvent.click(pikaBtn);

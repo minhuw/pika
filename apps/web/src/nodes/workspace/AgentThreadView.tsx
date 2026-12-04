@@ -19,15 +19,19 @@ import {
 	type AgentImage,
 	type AgentInfo,
 	type AgentSignal,
+	type AgentStopTaskResult,
 	type AgentThinkingLevel,
 	type AgentUIResponse,
 	type ClientRole,
 	type OversizedSessionEntryStub,
 	type PendingAgentUIRequest,
 	type SessionEntryRecord,
+	type StopTaskTarget,
 } from "../contract";
 import type { NodeFiles } from "../files";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessChangedFileSummary } from "./ComposerDock";
+import { DescendantInspector } from "./DescendantInspector";
+import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
 import { FloatingHighlightsCard, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { agentMark, StatusGlyph } from "./status";
@@ -59,6 +63,8 @@ export interface AgentThreadViewProps {
 	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
 	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
+	/** RFC-008 typed Stop control (`agent.stopTask`) for subagents, Herder launch/run, and Council deliberations. */
+	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onArchive?: (agentId: string, archived: boolean) => Promise<void>;
 	onDelete?: (agent: AgentInfo) => void;
 	onOpenBrowser?: (agentId: string) => void;
@@ -587,7 +593,7 @@ function EntryActionBar({
 	);
 }
 
-function AssistantProseView({
+export function AssistantProseView({
 	item,
 	connected,
 	onFork,
@@ -628,7 +634,7 @@ function AssistantProseView({
 	);
 }
 
-function SessionEntryView({
+export function SessionEntryView({
 	entry,
 	loadedContent,
 	loadingEntry,
@@ -896,6 +902,7 @@ export function AgentThreadView({
 	onCommand,
 	onRespond,
 	onStop,
+	onStopTask,
 	onArchive,
 	onDelete,
 	onOpenBrowser,
@@ -924,6 +931,7 @@ export function AgentThreadView({
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: string[] } | null>(null);
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(true);
+	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
 
@@ -932,9 +940,47 @@ export function AgentThreadView({
 			prevAgentIdRef.current = agentId;
 			setSending(false);
 			setCommandError(undefined);
+			setInspectedDescendant(null);
 			setModelPrefs(loadModelPreferences());
 		}
 	}, [agentId]);
+
+	// Keep the read-only DescendantInspector synchronized with fresh live telemetry while open.
+	const liveInspectedDescendant = useMemo<DescendantSelection | null>(() => {
+		if (!inspectedDescendant) return null;
+		switch (inspectedDescendant.kind) {
+			case "subagent": {
+				const found = parseSubagentTree(thread?.subagentsTelemetry).nodes.find(
+					(n) => n.subagentId === inspectedDescendant.node.subagentId,
+				);
+				return found ? { kind: "subagent", node: found } : inspectedDescendant;
+			}
+			case "herder_run": {
+				const found = parseHerderRuns(thread?.herderRuns).find((r) => r.runId === inspectedDescendant.run.runId);
+				return found ? { kind: "herder_run", run: found } : inspectedDescendant;
+			}
+			case "herder_step": {
+				const foundRun = parseHerderRuns(thread?.herderRuns).find((r) => r.runId === inspectedDescendant.run.runId);
+				const foundStep = foundRun?.steps.find((s) => s.stepId === inspectedDescendant.step.stepId);
+				return foundRun && foundStep ? { kind: "herder_step", run: foundRun, step: foundStep } : inspectedDescendant;
+			}
+			case "council": {
+				const found = parseCouncils(thread?.councils).find((c) => c.councilId === inspectedDescendant.council.councilId);
+				return found ? { kind: "council", council: found } : inspectedDescendant;
+			}
+			case "council_advisor": {
+				const foundCouncil = parseCouncils(thread?.councils).find(
+					(c) => c.councilId === inspectedDescendant.council.councilId,
+				);
+				const foundAdvisor = foundCouncil?.advisors.find(
+					(a) => a.advisorId === inspectedDescendant.advisor.advisorId,
+				);
+				return foundCouncil && foundAdvisor
+					? { kind: "council_advisor", council: foundCouncil, advisor: foundAdvisor }
+					: inspectedDescendant;
+			}
+		}
+	}, [inspectedDescendant, thread?.subagentsTelemetry, thread?.herderRuns, thread?.councils]);
 
 	const modeLabel = useMemo(() => {
 		const modes = (agent?.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
@@ -1180,30 +1226,35 @@ export function AgentThreadView({
 				</div>
 			)}
 
-			<div className="relative flex min-h-0 flex-1 flex-col">
-				<FloatingHighlightsCard
-					open={effectiveHighlightsOpen}
-					onClose={handleCloseHighlights}
-					modeLabel={modeLabel}
-					runState={runState}
-					contextUsage={agent.contextUsage}
-					subagentsTelemetry={thread?.subagentsTelemetry}
-					herderRuns={thread?.herderRuns}
-					processes={thread?.processes}
-					changedFiles={changedFileItems}
-					onSelectChangedFile={onSelectChangedFile}
-					className="absolute top-3 right-5 z-20 max-h-[calc(100%-24px)] overflow-y-auto max-lg:hidden"
-				/>
+			<div className="relative flex min-h-0 flex-1">
+				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+					<FloatingHighlightsCard
+						open={effectiveHighlightsOpen}
+						onClose={handleCloseHighlights}
+						modeLabel={modeLabel}
+						runState={runState}
+						contextUsage={agent.contextUsage}
+						subagentsTelemetry={thread?.subagentsTelemetry}
+						herderRuns={thread?.herderRuns}
+						councils={thread?.councils}
+						processes={thread?.processes}
+						changedFiles={changedFileItems}
+						onSelectChangedFile={onSelectChangedFile}
+						onSelectDescendant={setInspectedDescendant}
+						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+						connected={connected}
+						className="absolute top-3 right-5 z-20 max-h-[calc(100%-24px)] overflow-y-auto max-lg:hidden"
+					/>
 
-				<div
-					ref={scrollRef}
-					className={cx(
-						"min-h-0 flex-1 overflow-y-auto select-text",
-						compact ? "px-3 py-3" : "px-5 py-5",
-						!compact && effectiveHighlightsOpen && "lg:pr-[252px] 2xl:pr-5",
-					)}
-					data-agent-stream=""
-				>
+					<div
+						ref={scrollRef}
+						className={cx(
+							"min-h-0 flex-1 overflow-y-auto select-text",
+							compact ? "px-3 py-3" : "px-5 py-5",
+							!compact && effectiveHighlightsOpen && !liveInspectedDescendant && "lg:pr-[252px] 2xl:pr-5",
+						)}
+						data-agent-stream=""
+					>
 					<div className={cx("mx-auto flex w-full flex-col", compact ? "gap-3" : "max-w-[680px] gap-4")}>
 					{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 						<div className="flex justify-center">
@@ -1313,6 +1364,15 @@ export function AgentThreadView({
 					)}
 					</div>
 				</div>
+				</div>
+				{liveInspectedDescendant && (
+					<DescendantInspector
+						selection={liveInspectedDescendant}
+						connected={connected}
+						onClose={() => setInspectedDescendant(null)}
+						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+					/>
+				)}
 			</div>
 
 			<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>

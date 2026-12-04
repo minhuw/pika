@@ -63,9 +63,14 @@ function dayEnd(value: string | null): string | undefined {
 }
 
 export function filtersFromParams(params: URLSearchParams): SessionFilters {
+	const rawKind = params.get("kind");
+	const kind: SessionFilters["kind"] =
+		rawKind === "agent" || rawKind === "conversation" || rawKind === "all" ? rawKind : undefined;
 	return {
 		device: params.get("device") ?? undefined,
 		project: params.get("project") ?? undefined,
+		projectKey: params.get("projectKey") ?? undefined,
+		...(kind ? { kind } : {}),
 		// Models go by their bare name; an older link may name a route.
 		model: bareModelOf(params.get("model")),
 		from: dayStart(params.get("from")),
@@ -200,17 +205,25 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 				</span>
 				<span className={cx("flex min-w-0 items-center gap-x-2.5 text-[12px] text-muted", tree && "pl-6")}>
 					{/* Below the top, a row leaves out where it ran when that is where its parent ran. */}
-					{/* The project sits on a soft borderless chip with the Project filter's folder icon; phones prioritize project + primary model. */}
-					{showProject && (
+					{/* Conversations show a dedicated Conversation chip rather than a folder project chip. */}
+					{session.kind === "conversation" ? (
 						<span
 							className="flex h-[18px] max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
-							title={session.cwd}
+							data-session-kind="conversation"
+						>
+							<Icon name="message" size={11} className="shrink-0 text-muted max-sm:hidden" />
+							<span className="min-w-0 truncate">Conversation</span>
+						</span>
+					) : showProject ? (
+						<span
+							className="flex h-[18px] max-w-[140px] min-w-0 shrink-0 items-center gap-1 rounded-sm bg-soft px-1.5 text-ink/85 sm:max-w-[180px]"
+							title={session.projectKey ? `${session.project || "—"} (${session.projectKey})` : session.cwd}
 							data-project-label={session.project}
 						>
 							<Icon name="folder" size={11} className="shrink-0 text-muted max-sm:hidden" />
 							<span className="min-w-0 truncate">{session.project || "—"}</span>
 						</span>
-					)}
+					) : null}
 					{showDevice && (
 						<Context title={session.device} className="max-sm:max-w-[88px]">
 							<span data-device-label={session.device}>{deviceLabel(session)}</span>
@@ -473,12 +486,59 @@ function Filters() {
 	const to = params.get("to") ?? "";
 	const dateValue = from || to ? `${from || "…"} → ${to || "…"}` : undefined;
 	const includeChildren = params.get("children") === "1";
-	const active = ["device", "project", "model", "from", "to"].some((key) => params.get(key));
+	const rawKind = params.get("kind");
+	const kindValue: "all" | "agent" | "conversation" =
+		rawKind === "agent" || rawKind === "conversation" ? rawKind : "all";
+	const active = ["device", "project", "projectKey", "model", "from", "to", "kind"].some((key) => params.get(key));
+
+	const setKind = (nextKind: "all" | "agent" | "conversation") => {
+		const next = new URLSearchParams(params);
+		if (nextKind === "all") next.delete("kind");
+		else next.set("kind", nextKind);
+		if (nextKind === "conversation") {
+			next.delete("project");
+			next.delete("projectKey");
+		}
+		setParams(next, { replace: true });
+	};
 
 	return (
 		<div className="flex flex-wrap items-center gap-2" aria-label="Filters">
+			{!api.publicView && (
+				<div
+					role="group"
+					aria-label="Session kind"
+					data-session-kind-filter=""
+					className="inline-flex h-7 items-center rounded-sm border border-line bg-sidebar p-0.5 text-[12.5px]"
+				>
+					{(
+						[
+							{ id: "all", label: "All" },
+							{ id: "agent", label: "Coding" },
+							{ id: "conversation", label: "Conversations" },
+						] as const
+					).map((option) => {
+						const selected = kindValue === option.id;
+						return (
+							<button
+								key={option.id}
+								type="button"
+								aria-pressed={selected}
+								data-session-kind-option={option.id}
+								onClick={() => setKind(option.id)}
+								className={cx(
+									"h-6 rounded-[4px] px-2 transition-colors duration-100",
+									selected ? "bg-page font-medium text-ink shadow-xs" : "text-muted hover:text-ink",
+								)}
+							>
+								{option.label}
+							</button>
+						);
+					})}
+				</div>
+			)}
 			{facet("device", "Device", "device", deviceOptions(facets.data?.devices ?? []))}
-			{facet("project", "Project", "folder", plainOptions(facets.data?.projects ?? []))}
+			{kindValue !== "conversation" && facet("project", "Project", "folder", plainOptions(facets.data?.projects ?? []))}
 			{facet("model", "Model", "model", plainOptions(facets.data?.models ?? []))}
 			<FilterChip icon="calendar" label="Date" value={dateValue}>
 				{() => (

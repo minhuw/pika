@@ -60,6 +60,40 @@ export function names(targets: readonly RelayTarget[]): string {
 	return targets.map((target) => sessionLabel(target)).join(", ");
 }
 
+export function isManagedRoom(room: Pick<RelayRoom, "kind"> | undefined): boolean {
+	return room?.kind === "workspace" || room?.kind === "project";
+}
+
+export function roomKindOf(room: Pick<RelayRoom, "kind">): "workspace" | "project" | "custom" {
+	if (room.kind === "workspace" || room.kind === "project") return room.kind;
+	return "custom";
+}
+
+/**
+ * RFC-008 §4.5: `#proj-*` Project Peer Rooms show in the sidebar when `>= 2` peers are active
+ * or the room has messages/unread activity (or is explicitly selected via URL).
+ */
+export function isProjectRoomVisible(room: RelayRoom, selectedRoomName?: string): boolean {
+	if (room.kind !== "project") return true;
+	if (selectedRoomName && room.name === selectedRoomName) return true;
+	if (room.archivedAt) return false;
+	const activeCount = room.members.filter((m) => m.online || m.state !== "offline").length;
+	return activeCount >= 2 || room.messageCount > 0 || Boolean(room.lastMessage);
+}
+
+function shortMemberCwd(cwd: string | undefined): string {
+	if (!cwd) return "";
+	const clean = cwd.trim().replace(/\/+$/, "");
+	if (!clean) return "";
+	const parts = clean.split("/").filter(Boolean);
+	if (parts.length <= 2) return clean;
+	return `…/${parts.slice(-2).join("/")}`;
+}
+
+export function memberLocation(member: Pick<RelayRoomMember, "project" | "device" | "deviceName" | "cwd">): string {
+	return [member.project, memberDevice(member), shortMemberCwd(member.cwd)].filter(Boolean).join(" · ");
+}
+
 export function mentionTokenOf(member: RelayRoomMember): string {
 	if (member.name && /^[A-Za-z0-9._-]+$/.test(member.name)) return member.name;
 	return member.sessionId;
@@ -253,7 +287,7 @@ export function buildMentionCandidates(room: RelayRoom, query: string): MentionC
 		...room.members.map((m) => ({
 			token: mentionTokenOf(m),
 			label: sessionLabel(m),
-			detail: [m.project, memberDevice(m)].filter(Boolean).join(" · "),
+			detail: memberLocation(m),
 			representative: m.sessionId === room.representative,
 		})),
 	];

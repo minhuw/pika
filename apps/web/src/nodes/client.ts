@@ -1,5 +1,7 @@
 import { ChannelClosed, NodeChannel, NodeRequestError, type ChannelState } from "./channel";
 import {
+	isAgentKind,
+	isConversationTools,
 	LIMITS,
 	sanitize,
 	toBase64Url,
@@ -9,16 +11,19 @@ import {
 	type AgentContextUsage,
 	type AgentEventPayload,
 	type AgentInfo,
+	type AgentKind,
 	type AgentModelProviderCatalog,
 	type AgentRunState,
 	type AgentSignal,
 	type AgentSlashCommand,
+	type AgentStopTaskResult,
 	type AgentUIResponse,
 	type BridgeStatus,
 	type BrowserInputEvent,
 	type Checkout,
 	type CheckoutSettings,
 	type ClientRole,
+	type ConversationTools,
 	type DiffReviewPayload,
 	type FindingsPickerItem,
 	type FindingsPickerPayload,
@@ -35,6 +40,7 @@ import {
 	type Requests,
 	type Results,
 	type SessionEntryRecord,
+	type StopTaskTarget,
 	type TerminalInfo,
 } from "./contract";
 import { NodeFiles } from "./files";
@@ -103,6 +109,7 @@ export interface AgentThreadState {
 	hostExit?: AgentHostExitState;
 	subagentsTelemetry?: Record<string, unknown>;
 	herderRuns: Record<string, Record<string, unknown>>;
+	councils?: Record<string, Record<string, unknown>>;
 	processes: Record<string, unknown>[];
 	loadedEntries: Record<string, string>;
 	notices: AgentNoticeItem[];
@@ -443,7 +450,7 @@ function parseSlashCommands(raw: unknown): AgentSlashCommand[] | undefined {
 	return out;
 }
 
-/** Untrusted metadata from a managed `AgentSession`, cleaned for display. */
+/** Untrusted metadata from a managed `AgentSession` or `Conversation`, cleaned for display. */
 export function cleanAgent(info: AgentInfo): AgentInfo {
 	const name = typeof info.name === "string" ? sanitize(info.name).trim() : "";
 	const {
@@ -457,6 +464,13 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		worktreePath,
 		contextUsage,
 		sessionModes,
+		kind,
+		workspaceId,
+		projectKey,
+		projectName,
+		projectRoot,
+		conversationTools,
+		activeDescendants,
 		...rest
 	} = info;
 	const pendingRequests = Array.isArray(info.pendingRequests)
@@ -466,6 +480,18 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 	const cleanRootSessionId = typeof rootSessionId === "string" ? sanitize(rootSessionId) : cleanSessionId;
 	const cleanContextUsage = parseAgentContextUsage(contextUsage);
 	const cleanSessionModes = parseSessionModes(sessionModes);
+	const cleanKind: AgentKind | undefined = isAgentKind(kind) ? kind : undefined;
+	const isConv = cleanKind === "conversation";
+	const cleanWorkspaceId = !isConv && typeof workspaceId === "string" && sanitize(workspaceId).trim() ? sanitize(workspaceId).trim() : undefined;
+	const cleanProjectKey = !isConv && typeof projectKey === "string" && sanitize(projectKey).trim() ? sanitize(projectKey).trim() : undefined;
+	const cleanProjectName = !isConv && typeof projectName === "string" && sanitize(projectName).trim() ? sanitize(projectName).trim() : undefined;
+	const cleanProjectRoot = !isConv && typeof projectRoot === "string" && sanitize(projectRoot).trim() ? sanitize(projectRoot).trim() : undefined;
+	const cleanConversationTools: ConversationTools | undefined =
+		isConv && isConversationTools(conversationTools) ? { ...conversationTools } : undefined;
+	const cleanActiveDescendants =
+		typeof activeDescendants === "number" && Number.isFinite(activeDescendants) && activeDescendants >= 0
+			? Math.floor(activeDescendants)
+			: undefined;
 	return {
 		...rest,
 		sessionId: cleanSessionId,
@@ -484,8 +510,25 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		...(typeof worktreePath === "string" ? { worktreePath: sanitize(worktreePath) } : {}),
 		...(cleanContextUsage ? { contextUsage: cleanContextUsage } : {}),
 		...(cleanSessionModes !== undefined ? { sessionModes: cleanSessionModes } : {}),
+		...(cleanKind ? { kind: cleanKind } : {}),
+		...(cleanWorkspaceId ? { workspaceId: cleanWorkspaceId } : {}),
+		...(cleanProjectKey ? { projectKey: cleanProjectKey } : {}),
+		...(cleanProjectName ? { projectName: cleanProjectName } : {}),
+		...(cleanProjectRoot ? { projectRoot: cleanProjectRoot } : {}),
+		...(cleanConversationTools ? { conversationTools: cleanConversationTools } : {}),
+		...(cleanActiveDescendants !== undefined ? { activeDescendants: cleanActiveDescendants } : {}),
 		pendingRequests,
 	};
+}
+
+/** True iff `agent` belongs to the repo-less `Conversation` domain (`RFC-008`). */
+export function isConversationAgent(agent: Pick<AgentInfo, "kind"> | undefined): boolean {
+	return agent?.kind === "conversation";
+}
+
+/** True iff `view` is connected and advertises `"conversation"` in `welcome.capabilities` (`RFC-008`). */
+export function nodeSupportsConversation(view: Pick<NodeView, "link"> | undefined): boolean {
+	return view?.link.kind === "ready" && view.link.welcome.capabilities.includes("conversation");
 }
 
 /**
@@ -712,6 +755,12 @@ export class NodesClient {
 	capabilities(node: string): ReadonlySet<string> {
 		const link = this.#entries.get(node)?.link;
 		return new Set(link?.kind === "ready" ? link.welcome.capabilities : []);
+	}
+
+	/** RFC-008: true iff `node` is connected and advertises `"conversation"` in `welcome.capabilities`. */
+	supportsConversation(node: string): boolean {
+		const link = this.#entries.get(node)?.link;
+		return link?.kind === "ready" && link.welcome.capabilities.includes("conversation");
 	}
 
 	/** The one `term.list` per channel; events keep the list current after it. */
@@ -1020,6 +1069,41 @@ export class NodesClient {
 	/** `agent.stop`: stops a running agent worker (`SIGTERM` -> `SIGKILL` escalation on daemon). */
 	async stopAgent(node: string, agentId: string, signal?: AgentSignal): Promise<void> {
 		await this.#ask(node, "agent.stop", { agentId, ...(signal ? { signal } : {}) });
+	}
+
+	/** RFC-008 `agent.stopTask`: stops a descendant task (`subagent` subtree, `herder_launch`, `herder_run`, or `council`). */
+	async stopAgentTask(node: string, agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> {
+		return this.#ask(node, "agent.stopTask", { agentId, target });
+	}
+
+	/** RFC-008 `conversation.spawn`: starts an isolated repo-less Conversation on a capable node. */
+	async spawnConversation(node: string, params: Requests["conversation.spawn"] = {}): Promise<AgentInfo> {
+		const { agent } = await this.#ask(node, "conversation.spawn", params);
+		const cleaned = cleanAgent(agent);
+		this.#upsertAgent(node, cleaned);
+		return cleaned;
+	}
+
+	/** RFC-008 `conversation.updateTools`: updates active `conversationTools` on an existing Conversation. */
+	async updateConversationTools(node: string, agentId: string, conversationTools: ConversationTools): Promise<AgentInfo> {
+		const { agent } = await this.#ask(node, "conversation.updateTools", { agentId, conversationTools });
+		const cleaned = cleanAgent(agent);
+		this.#upsertAgent(node, cleaned);
+		return cleaned;
+	}
+
+	/** Updates the local cached `workspaceId` on a coding Agent right after server-authoritative `PUT /api/v1/workspaces/agents/...`. */
+	setAgentWorkspaceLocal(node: string, agentId: string, workspaceId: string | null): void {
+		const entry = this.#entries.get(node);
+		if (!entry) return;
+		const index = entry.agents.findIndex((item) => item.agentId === agentId);
+		if (index < 0) return;
+		entry.agents = entry.agents.map((item, i) => {
+			if (i !== index || item.kind === "conversation") return item;
+			const { workspaceId: _old, ...rest } = item;
+			return workspaceId ? { ...rest, workspaceId } : rest;
+		});
+		this.#emit();
 	}
 
 	/** `agent.models`: read-only catalog of model providers and options (safe for member and admin roles). */
@@ -1710,7 +1794,46 @@ export class NodesClient {
 			}
 			case "subagents_telemetry": {
 				const payload = asRecord(event.payload);
-				if (payload) nextThread = { ...existing, subagentsTelemetry: payload };
+				if (payload) {
+					const hasCollection =
+						Array.isArray(payload.agents) ||
+						Array.isArray(payload.nodes) ||
+						Array.isArray(payload.children) ||
+						Array.isArray(payload.items);
+					const singleId =
+						!hasCollection && typeof payload.id === "string"
+							? payload.id
+							: !hasCollection && typeof payload.agentId === "string"
+								? payload.agentId
+								: undefined;
+					if (singleId) {
+						const prevList = Array.isArray(existing.subagentsTelemetry?.agents)
+							? existing.subagentsTelemetry.agents.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined)
+							: [];
+						const idx = prevList.findIndex((item) => item.id === singleId || item.agentId === singleId);
+						const nextList = idx >= 0 ? prevList.map((item, i) => (i === idx ? { ...item, ...payload } : item)) : [...prevList, payload];
+						nextThread = { ...existing, subagentsTelemetry: { ...existing.subagentsTelemetry, agents: nextList } };
+					} else {
+						nextThread = { ...existing, subagentsTelemetry: payload };
+					}
+				}
+				break;
+			}
+			case "council_state":
+			case "council_run": {
+				const payload = asRecord(event.payload) ?? asRecord(event);
+				const councilId =
+					typeof event.councilId === "string"
+						? sanitize(event.councilId)
+						: typeof payload?.councilId === "string"
+							? sanitize(payload.councilId)
+							: "";
+				if (councilId && payload) {
+					nextThread = {
+						...existing,
+						councils: { ...(existing.councils ?? {}), [councilId]: payload },
+					};
+				}
 				break;
 			}
 			case "herder_run": {

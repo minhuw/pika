@@ -118,7 +118,7 @@ const sectionKeys = (container: HTMLElement, section: string) =>
 	[...container.querySelectorAll(`[data-rail-section='${section}'] [data-agent-row]`)].map((row) => row.getAttribute("data-agent-row"));
 
 /** Switches the rail grouping view via the header `⋯` menu. */
-function switchView(container: HTMLElement, view: "projects" | "status") {
+function switchView(container: HTMLElement, view: "workspace" | "project" | "machine" | "directory" | "recents") {
 	fireEvent.click(container.querySelector<HTMLElement>("[data-rail-menu]")!);
 	const menu = document.querySelector<HTMLElement>("[data-rail-options-menu]")!;
 	fireEvent.click(menu.querySelector<HTMLElement>(`[data-menu-item='view-${view}']`)!);
@@ -136,8 +136,8 @@ describe("the agent rail", () => {
 		vi.useRealTimers();
 	});
 
-	it("defaults to Projects view, flattens single-worktree projects cleanly, and shows 2+ worktree sub-rows", () => {
-		expect(loadRailPrefs().view).toBe("projects");
+	it("defaults to Project view, flattens single-worktree projects cleanly, and shows 2+ worktree sub-rows", () => {
+		expect(loadRailPrefs().view).toBe("project");
 		const nodes = [node("mac", [makeAgent("a", { runState: "waiting_approval" }), makeAgent("b", { runState: "running" })])];
 		const { container, unmount } = render(<Harness nodes={nodes} calls={calls} darwinDesktop />);
 
@@ -220,8 +220,8 @@ describe("the agent rail", () => {
 			]),
 		];
 		const { container } = render(<Harness nodes={nodes} calls={calls} unreadKeys={new Set(["node01\nagent:fin"])} />);
-		switchView(container, "status");
-		expect(loadRailPrefs().view).toBe("status");
+		switchView(container, "recents");
+		expect(loadRailPrefs().view).toBe("recents");
 		expect([...container.querySelectorAll("[data-rail-section]")].map((item) => item.getAttribute("data-rail-section"))).toEqual(["needs", "failed", "done", "working", "quiet"]);
 		expect(sectionKeys(container, "needs")).toEqual(["agent:ask"]);
 		expect(sectionKeys(container, "failed")).toEqual(["agent:crash"]);
@@ -255,7 +255,7 @@ describe("the agent rail", () => {
 
 	it("hides empty Needs you completely and hides the node strip when only 1 online node is connected", () => {
 		const { container } = render(<Harness nodes={[node("mac", [makeAgent("busy", { runState: "running" })])]} calls={calls} />);
-		switchView(container, "status");
+		switchView(container, "recents");
 		expect(container.querySelector("[data-rail-section='needs']")).toBeNull();
 		expect(container.querySelector("[data-nothing-needs-you]")).toBeNull();
 		expect(container.textContent).not.toContain("Nothing needs you");
@@ -270,7 +270,7 @@ describe("the agent rail", () => {
 		const unread = new Set(["mac\nagent:b"]);
 		const first = [node("mac", [makeAgent("a", { runState: "running" }), makeAgent("b", { runState: "idle" })])];
 		const { container, rerender } = render(<Harness nodes={first} calls={calls} unreadKeys={unread} />);
-		switchView(container, "status");
+		switchView(container, "recents");
 		const list = container.querySelector<HTMLElement>("[data-rail-list]")!;
 		fireEvent.pointerEnter(list);
 		rerender(
@@ -289,7 +289,7 @@ describe("the agent rail", () => {
 	it("keeps an agent that stopped working in Working for two seconds", () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
 		const { container, rerender } = render(<Harness nodes={[node("mac", [makeAgent("a", { runState: "running" })])]} calls={calls} />);
-		switchView(container, "status");
+		switchView(container, "recents");
 		rerender(<Harness nodes={[node("mac", [makeAgent("a", { runState: "idle" })])]} calls={calls} unreadKeys={new Set(["mac\nagent:a"])} />);
 		expect(sectionKeys(container, "working")).toEqual(["agent:a"]);
 		act(() => vi.advanceTimersByTime(2_100));
@@ -343,7 +343,7 @@ describe("the agent rail", () => {
 		expect(row.getAttribute("data-tip")).toContain("Offline");
 
 		// Recents view: sole offline node also shows in the compact node strip.
-		switchView(container, "status");
+		switchView(container, "recents");
 		expect(container.querySelector("[data-node-strip] [data-node='node01']")!.getAttribute("data-node-state")).toBe("offline");
 	});
 
@@ -351,7 +351,7 @@ describe("the agent rail", () => {
 		const { container } = render(
 			<Harness nodes={[node("mac", [makeAgent("a", { runState: "waiting_approval" }), makeAgent("b", { runState: "running" })])]} calls={calls} />,
 		);
-		switchView(container, "status");
+		switchView(container, "recents");
 		const a = container.querySelector<HTMLElement>("[data-agent-row='agent:a']")!;
 		a.focus();
 		fireEvent.keyDown(a, { key: "ArrowDown" });

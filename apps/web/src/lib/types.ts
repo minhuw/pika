@@ -153,13 +153,19 @@ export interface TraceTurnReport {
 	title: string;
 }
 
+export type SessionKind = "agent" | "conversation";
+
 export interface SessionSummary {
 	id: string;
 	/** The device id. */
 	device: string;
 	/** The device's display name; missing from servers older than 0.4, so show the id instead. */
 	deviceName?: string;
+	/** RFC-008 session domain (`"agent"` or `"conversation"`); absent on older servers (defaults to `"agent"`). */
+	kind?: SessionKind;
 	project: string;
+	/** RFC-008 canonical project key (`repo:<url>` or `local:<nodeId>:<hash>`); absent for Conversations and legacy rows. */
+	projectKey?: string;
 	cwd: string;
 	title: string;
 	startedAt: string;
@@ -170,6 +176,8 @@ export interface SessionSummary {
 	tokens: Tokens;
 	cost: number;
 	parentSessionId?: string;
+	/** RFC-008: true iff linked via `pi-extensions.session-link` (owned descendant, not a plain `/fork`). */
+	isChildLink?: boolean;
 	link?: SessionLink;
 	childCount: number;
 	herderRunId?: string;
@@ -218,6 +226,8 @@ export interface DeviceRef {
 export interface Facets {
 	devices: DeviceRef[];
 	projects: string[];
+	/** RFC-008 canonical project keys (`repo:<url>` or `local:<nodeId>:<hash>`). */
+	projectKeys?: string[];
 	models: string[];
 }
 
@@ -710,6 +720,8 @@ export interface RelaySendResult {
 	unmatched?: string[];
 }
 
+export type RelayRoomKind = "workspace" | "project" | "custom";
+
 export interface RelayRoomMember {
 	sessionId: string;
 	device?: string;
@@ -717,6 +729,8 @@ export interface RelayRoomMember {
 	name?: string;
 	title?: string;
 	project?: string;
+	/** RFC-008: canonical working directory of the member session. */
+	cwd?: string;
 	model?: string;
 	state: "idle" | "busy" | "offline";
 	online: boolean;
@@ -739,6 +753,14 @@ export interface RelayRoomMessage {
 
 export interface RelayRoom {
 	name: string;
+	/** RFC-008 room kind (`"workspace"` | `"project"` | `"custom"`); absent on older servers (treated as `"custom"`). */
+	kind?: RelayRoomKind;
+	/** Set when `kind === "workspace"`. */
+	workspaceId?: string;
+	/** Set when `kind === "project"`. */
+	projectKey?: string;
+	/** Set when an empty `#proj-*` room with history is archive-hidden. */
+	archivedAt?: string;
 	topic?: string;
 	createdAt: string;
 	updatedAt: string;
@@ -1128,4 +1150,71 @@ export interface TelemetryReport {
 		provenance: TelemetryProvenance;
 	};
 	series: TelemetrySeriesPoint[];
+}
+
+// RFC-008 Workspaces, Agents, Project Adoption, Publishing Conflicts, & Deletion Preview.
+
+export interface WorkspaceSummary {
+	id: string;
+	slug: string;
+	name: string;
+	roomName: string;
+	memberCount: number;
+	unreadCount: number;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface AssignAgentWorkspaceResult {
+	nodeId: string;
+	agentId: string;
+	workspaceId: string | null;
+	rooms: string[];
+}
+
+export interface NodeAgentSummary {
+	nodeId: string;
+	agentId: string;
+	kind: SessionKind;
+	workspaceId: string | null;
+	projectKey: string | null;
+	projectName: string | null;
+	projectRoot: string | null;
+	cwd: string | null;
+	name: string | null;
+	archived: boolean;
+	currentSessionId: string | null;
+	updatedAt: string;
+}
+
+export interface CrossProjectChild {
+	sessionId: string;
+	projectKey?: string | null;
+	projectName?: string | null;
+	agentType?: string | null;
+}
+
+export interface AdoptLocalCandidate {
+	fromKey: string;
+	toKey: string;
+	nodeId: string;
+	projectRoot: string;
+	projectName?: string | null;
+	sessionCount: number;
+	herderRunCount: number;
+	hasMemory: boolean;
+}
+
+export interface AdoptLocalResult {
+	fromKey: string;
+	toKey: string;
+	reboundSessions: number;
+	reboundHerderRuns: number;
+	reboundMemoryScopes: number;
+}
+
+export interface PublishingConflict {
+	legacyName: string;
+	candidates: string[];
+	detectedAt: string;
 }

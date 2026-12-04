@@ -248,8 +248,8 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			// 4. Single online node hides lonely node chip / header
 			expect(agentRail.querySelector("[data-node-strip]")).toBeNull();
 			expect(agentRail.querySelector("[data-node]")).toBeNull();
-			// 5. Projects view is default; 1-worktree project flattens cleanly to single-line 30 px thread rows
-			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("projects");
+			// 5. Project view is default; 1-worktree project flattens cleanly to single-line 30 px thread rows
+			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("project");
 			expect(agentRail.querySelector("[data-project-name]")?.textContent).toBe("repo");
 			expect(agentRail.querySelector("[data-worktree-card]")).toBeNull();
 			const threadRow = agentRail.querySelector<HTMLElement>("[data-agent-row='agent:ag-v2']")!;
@@ -268,20 +268,20 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 				return el;
 			});
 			expect(optionsMenu.querySelector("[data-menu-item='add-node']")).not.toBeNull();
-			fireEvent.click(optionsMenu.querySelector("[data-menu-item='view-status']")!);
-			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("status");
+			fireEvent.click(optionsMenu.querySelector("[data-menu-item='view-recents']")!);
+			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("recents");
 			expect(agentRail.querySelector("[data-rail-section='needs']")).toBeNull();
 			expect(agentRail.querySelector("[data-nothing-needs-you]")).toBeNull();
 			expect(agentRail.querySelector("[data-node-strip]")).toBeNull();
-			// Switch back to Projects view cleanly
+			// Switch back to Project view cleanly
 			fireEvent.click(agentRail.querySelector("[data-rail-menu]")!);
 			const backMenu = await waitFor(() => {
 				const el = document.querySelector<HTMLElement>("[data-rail-options-menu]");
 				if (!el) throw new Error("rail options menu not open");
 				return el;
 			});
-			fireEvent.click(backMenu.querySelector("[data-menu-item='view-projects']")!);
-			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("projects");
+			fireEvent.click(backMenu.querySelector("[data-menu-item='view-project']")!);
+			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("project");
 
 			// Health Dot popover in Activity Rail replaces WorkspaceStatusBar
 			fireEvent.click(document.querySelector("[data-health-trigger]")!);
@@ -321,8 +321,8 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(document.querySelector("[data-agent-list]")).toBeNull();
 			expect(document.querySelector("[data-pika-archive-sidebar]")).toBeNull();
 
-			// Switch back to Workspaces: live agent thread and borderless strip are intact
-			fireEvent.click(document.querySelector("[data-rail-domain='workspaces']")!);
+			// Switch back to Agents: live agent thread and borderless strip are intact
+			fireEvent.click(document.querySelector("[data-rail-domain='agents']")!);
 			await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-v2']")).not.toBeNull());
 			expect(document.querySelector("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("true");
 		} finally {

@@ -3,8 +3,8 @@ import { storageKey } from "../../lib/storage";
 /** Emacs-inspired mutually exclusive Workspace v2 Major Modes (`docs/specs/DESIGN.workspace.v2.md` §3). */
 export type MajorMode = "agent" | "code" | "writing" | "browser" | "desktop";
 
-/** Top-level domains on the far-left Activity Rail (`docs/specs/DESIGN.workspace.v2.md` §2.1). */
-export type ShellDomain = "workspaces" | "chatrooms" | "pika";
+/** Top-level domains on the far-left Activity Rail (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1). */
+export type ShellDomain = "agents" | "conversations" | "chatrooms" | "pika";
 
 export interface MajorModeMeta {
 	id: MajorMode;
@@ -15,12 +15,12 @@ export interface MajorModeMeta {
 }
 
 export const DEFAULT_MAJOR_MODE: MajorMode = "agent";
-export const DEFAULT_SHELL_DOMAIN: ShellDomain = "workspaces";
+export const DEFAULT_SHELL_DOMAIN: ShellDomain = "agents";
 export const SESSION_MAJOR_MODES_KEY = "pika.workspace.sessionMajorModes.v1";
 export const MAX_SESSION_MAJOR_MODES = 200;
 
 export const MAJOR_MODES: readonly MajorModeMeta[] = [
-	{ id: "agent", label: "Agent", shortLabel: "Agent", sidebarHeading: "Threads", shortcutHint: "⌘1" },
+	{ id: "agent", label: "Agent", shortLabel: "Agent", sidebarHeading: "Agents", shortcutHint: "⌘1" },
 	{ id: "code", label: "Code", shortLabel: "Code", sidebarHeading: "Explorer", shortcutHint: "⌘2" },
 	{ id: "writing", label: "Writing", shortLabel: "Write", sidebarHeading: "Document", shortcutHint: "⌘3" },
 	{ id: "browser", label: "Browser", shortLabel: "Browser", sidebarHeading: "Browser", shortcutHint: "⌘4" },
@@ -28,7 +28,7 @@ export const MAJOR_MODES: readonly MajorModeMeta[] = [
 ] as const;
 
 const MAJOR_MODE_SET: ReadonlySet<string> = new Set<MajorMode>(["agent", "code", "writing", "browser", "desktop"]);
-const SHELL_DOMAIN_SET: ReadonlySet<string> = new Set<ShellDomain>(["workspaces", "chatrooms", "pika"]);
+const SHELL_DOMAIN_SET: ReadonlySet<string> = new Set<ShellDomain>(["agents", "conversations", "chatrooms", "pika"]);
 const MAJOR_MODE_BY_ID: Readonly<Record<MajorMode, MajorModeMeta>> = {
 	agent: MAJOR_MODES[0],
 	code: MAJOR_MODES[1],

@@ -9,7 +9,7 @@ import type { RelayRoom } from "../../lib/types";
 import { Icon } from "../icons";
 import { ModelMark } from "../ModelName";
 import { BUTTON, cx, Segmented } from "../ui";
-import { formatError, STATE_WORD } from "./helpers";
+import { formatError, isManagedRoom, STATE_WORD } from "./helpers";
 import { RepBadge, StateDot } from "./primitives";
 import type { DmThread } from "./types";
 
@@ -115,6 +115,7 @@ export function RoomHeader({
 	const repMember = room.representative
 		? room.members.find((m) => m.sessionId === room.representative)
 		: undefined;
+	const managed = isManagedRoom(room);
 
 	return (
 		<div data-imessage-header="" className="shrink-0">
@@ -159,16 +160,18 @@ export function RoomHeader({
 						<span className="max-sm:sr-only">Members</span>
 						<span className="tnum opacity-80">{room.members.length}</span>
 					</button>
-					<button
-						type="button"
-						onClick={onAskDelete}
-						data-imessage-delete-room-ask=""
-						aria-label={`Delete room #${room.name}`}
-						className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line bg-raised px-2.5 text-[12.5px] font-medium whitespace-nowrap text-muted transition-colors duration-150 hover:border-red/40 hover:bg-red-soft hover:text-red"
-					>
-						<Icon name="trash" size={13} />
-						<span className="max-sm:sr-only">Delete</span>
-					</button>
+					{!managed && (
+						<button
+							type="button"
+							onClick={onAskDelete}
+							data-imessage-delete-room-ask=""
+							aria-label={`Delete room #${room.name}`}
+							className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line bg-raised px-2.5 text-[12.5px] font-medium whitespace-nowrap text-muted transition-colors duration-150 hover:border-red/40 hover:bg-red-soft hover:text-red"
+						>
+							<Icon name="trash" size={13} />
+							<span className="max-sm:sr-only">Delete</span>
+						</button>
+					)}
 				</div>
 				<div className="order-4 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[12.5px] text-muted max-sm:basis-full">
 					<span className="tnum">
@@ -185,7 +188,7 @@ export function RoomHeader({
 			</div>
 
 			<div className="border-b border-line bg-sidebar/75 px-5 py-2 max-sm:px-4">
-				{topicEditor.editing ? (
+				{!managed && topicEditor.editing ? (
 					<form
 						data-imessage-topic-form=""
 						className="flex flex-wrap items-center gap-2"
@@ -229,29 +232,45 @@ export function RoomHeader({
 					</form>
 				) : (
 					<div className="flex min-w-0 items-center gap-2.5 text-[13px]">
-						<span className="shrink-0 text-[12px] font-semibold text-muted">Topic</span>
+						<span className="shrink-0 text-[12px] font-semibold text-muted">
+							{room.kind === "workspace" ? "Workspace" : room.kind === "project" ? "Project room" : "Topic"}
+						</span>
 						{room.topic ? (
-							<span
-								onClick={() => topicEditor.startEdit(room.topic)}
-								data-imessage-topic=""
-								title="Click to edit topic"
-								className="min-w-0 flex-1 cursor-pointer truncate text-[13px] text-ink"
-							>
-								{room.topic}
-							</span>
+							managed ? (
+								<span data-imessage-topic="" className="min-w-0 flex-1 truncate text-[13px] text-ink">
+									{room.topic}
+								</span>
+							) : (
+								<span
+									onClick={() => topicEditor.startEdit(room.topic)}
+									data-imessage-topic=""
+									title="Click to edit topic"
+									className="min-w-0 flex-1 cursor-pointer truncate text-[13px] text-ink"
+								>
+									{room.topic}
+								</span>
+							)
 						) : (
-							<span className="min-w-0 flex-1 truncate text-[13px] text-subtle">No topic set</span>
+							<span className="min-w-0 flex-1 truncate text-[13px] text-subtle">
+								{room.kind === "workspace"
+									? "Managed automatically by Workspace membership"
+									: room.kind === "project"
+										? "Peer coding agents on this project join automatically"
+										: "No topic set"}
+							</span>
 						)}
-						<button
-							type="button"
-							onClick={() => topicEditor.startEdit(room.topic)}
-							data-imessage-edit-topic=""
-							aria-label={room.topic ? "Edit topic" : "Add topic"}
-							className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-sm border border-line bg-raised px-2 py-0.5 text-[12px] font-medium text-ink hover:border-line-strong hover:bg-hover"
-						>
-							<Icon name={room.topic ? "edit" : "plus"} size={11} />
-							<span>{room.topic ? "Edit topic" : "Add topic"}</span>
-						</button>
+						{!managed && (
+							<button
+								type="button"
+								onClick={() => topicEditor.startEdit(room.topic)}
+								data-imessage-edit-topic=""
+								aria-label={room.topic ? "Edit topic" : "Add topic"}
+								className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-sm border border-line bg-raised px-2 py-0.5 text-[12px] font-medium text-ink hover:border-line-strong hover:bg-hover"
+							>
+								<Icon name={room.topic ? "edit" : "plus"} size={11} />
+								<span>{room.topic ? "Edit topic" : "Add topic"}</span>
+							</button>
+						)}
 					</div>
 				)}
 			</div>

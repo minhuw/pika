@@ -15,6 +15,7 @@
  * T3-LICENSE): Orca's "Mark Read" / "Mark Unread", "Copy Path", "Copy Branch Name", removing a repository from the app
  * rather than from disk, and removing a worktree with git; T3's "Rename", "Mark unread", and "Copy path" / "Copy thread id". Destructive items are last and red.
  */
+import type { WorkspaceSummary } from "../../lib/types";
 import type { Checkout } from "../contract";
 import type { MenuEntry, MenuItem } from "../chrome/Menu";
 import { actionShortcut } from "../keys";
@@ -69,6 +70,10 @@ export interface AgentMenuState {
 	canUnread: boolean;
 	/** Managed headless `AgentSession` thread. */
 	isRpc?: boolean;
+	/** Current server-authoritative Workspace ID (null/undefined if ungrouped). */
+	workspaceId?: string | null;
+	/** Available Workspaces for the `Move to Workspace` submenu. */
+	workspaces?: readonly WorkspaceSummary[];
 }
 
 export interface AgentMenuActions {
@@ -86,6 +91,8 @@ export interface AgentMenuActions {
 	archive?: () => void;
 	deleteAgent?: () => void;
 	openBrowser?: () => void;
+	assignWorkspace?: (workspaceId: string | null) => void;
+	createWorkspace?: () => void;
 }
 
 /** Kill asks first only while the agent is working or waiting for the user: then something would be lost. */
@@ -96,10 +103,32 @@ export function agentMenu(state: AgentMenuState, run: AgentMenuActions): MenuEnt
 	const live = !state.exited;
 	const update = updateNode(state.nodeName);
 	if (state.isRpc) {
+		const workspaceSubmenu: MenuEntry[] = [];
+		if (run.assignWorkspace) {
+			for (const ws of state.workspaces ?? []) {
+				workspaceSubmenu.push({
+					id: `move-workspace:${ws.id}`,
+					label: ws.name,
+					checked: state.workspaceId === ws.id,
+					run: () => run.assignWorkspace!(ws.id),
+				});
+			}
+			if (state.workspaceId) {
+				if (workspaceSubmenu.length > 0) workspaceSubmenu.push("separator");
+				workspaceSubmenu.push(item("ungroup-workspace", "Ungroup", () => run.assignWorkspace!(null), { icon: "close" }));
+			}
+			if (run.createWorkspace) {
+				if (workspaceSubmenu.length > 0) workspaceSubmenu.push("separator");
+				workspaceSubmenu.push(item("create-workspace", "New Workspace…", run.createWorkspace, { icon: "folder" }));
+			}
+		}
 		return groups(
 			[
 				item("focus", "Focus", run.focus, { icon: "sparkle" }),
 				on && run.openBrowser && item("open-browser", "Open BrowserTab", run.openBrowser, { icon: "folder" }),
+				run.assignWorkspace &&
+					workspaceSubmenu.length > 0 &&
+					item("move-workspace", "Move to Workspace", () => {}, { icon: "folder", submenu: workspaceSubmenu }),
 			],
 			[
 				item("copy-cwd", "Copy Working Directory", run.copyCwd, { icon: "copy" }),
@@ -433,4 +462,18 @@ export function addMenu(state: AddMenuState, run: AddMenuActions): MenuEntry[] {
 		return groups(...nodes.map((node) => [header(node.name), ...create(node, true), addCheckout(node, true)]));
 	}
 	return groups(nodes.map(asSubmenu));
+}
+
+export function workspaceGroupMenu(
+	state: { workspace: WorkspaceSummary; folded: boolean },
+	run: { openChatroom: () => void; rename: () => void; deleteWorkspace: () => void; fold: () => void },
+): MenuEntry[] {
+	return groups(
+		[item("open-chatroom", `Open #${state.workspace.roomName}`, run.openChatroom, { icon: "sparkle" })],
+		[
+			item("rename-workspace", "Rename Workspace…", run.rename, { icon: "pencil" }),
+			item("fold-workspace", state.folded ? "Expand" : "Collapse", run.fold, { icon: "fold" }),
+		],
+		[item("delete-workspace", "Delete Workspace…", run.deleteWorkspace, { danger: true, icon: "trash" })],
+	);
 }

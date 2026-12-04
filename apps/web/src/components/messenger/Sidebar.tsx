@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { formatRelative } from "../../lib/format";
 import { Icon } from "../icons";
 import { cx, Segmented } from "../ui";
-import { formatError, STATE_WORD } from "./helpers";
+import { formatError, isProjectRoomVisible, roomKindOf, STATE_WORD } from "./helpers";
 import { RepBadge, StateDot } from "./primitives";
 import type { DmThread, RoomThread, ThreadFilter, ThreadItem, ThreadSelection } from "./types";
 
@@ -88,9 +88,19 @@ function ThreadRow({
 	);
 }
 
-function ThreadGroup({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+function ThreadGroup({
+	title,
+	count,
+	groupKind,
+	children,
+}: {
+	title: string;
+	count: number;
+	groupKind?: "workspace" | "project" | "custom" | "direct";
+	children: ReactNode;
+}) {
 	return (
-		<section aria-label={title} className="border-t border-line first:border-t-0">
+		<section aria-label={title} data-room-group={groupKind} className="border-t border-line first:border-t-0">
 			<div className="flex items-baseline justify-between border-b border-line bg-soft/75 px-3.5 py-1.5 text-[11px] font-semibold tracking-[0.05em] text-muted uppercase">
 				<span>{title}</span>
 				<span className="tnum font-medium text-subtle">{count}</span>
@@ -137,6 +147,18 @@ export function Sidebar({
 	onNewRoom: () => void;
 	onSelectThread: (next: ThreadSelection) => void;
 }) {
+	const selectedRoomName = resolvedKey.startsWith("room:") ? resolvedKey.slice("room:".length) : undefined;
+	const visibleRoomMatches = roomMatches.filter((item) => isProjectRoomVisible(item.room, selectedRoomName));
+	const workspaceRooms = visibleRoomMatches.filter((item) => roomKindOf(item.room) === "workspace");
+	const projectRooms = visibleRoomMatches.filter((item) => roomKindOf(item.room) === "project");
+	const customRooms = visibleRoomMatches.filter((item) => roomKindOf(item.room) === "custom");
+	const hasCategorizedRooms = workspaceRooms.length > 0 || projectRooms.length > 0;
+	const filteredVisibleThreads = filter === "rooms"
+		? visibleRoomMatches
+		: filter === "all"
+			? [...visibleRoomMatches, ...dmMatches]
+			: visibleThreads;
+
 	const renderThreadRow = (item: ThreadItem) => (
 		<ThreadRow
 			key={item.key}
@@ -148,6 +170,38 @@ export function Sidebar({
 			}
 		/>
 	);
+
+	const renderRoomGroups = () => {
+		if (visibleRoomMatches.length === 0) return null;
+		if (!hasCategorizedRooms) {
+			return filter === "all" ? (
+				<ThreadGroup title="Rooms" count={customRooms.length} groupKind="custom">
+					{customRooms.map(renderThreadRow)}
+				</ThreadGroup>
+			) : (
+				<ul>{customRooms.map(renderThreadRow)}</ul>
+			);
+		}
+		return (
+			<>
+				{workspaceRooms.length > 0 && (
+					<ThreadGroup title="Workspace Rooms" count={workspaceRooms.length} groupKind="workspace">
+						{workspaceRooms.map(renderThreadRow)}
+					</ThreadGroup>
+				)}
+				{projectRooms.length > 0 && (
+					<ThreadGroup title="Project Peer Rooms" count={projectRooms.length} groupKind="project">
+						{projectRooms.map(renderThreadRow)}
+					</ThreadGroup>
+				)}
+				{customRooms.length > 0 && (
+					<ThreadGroup title="Custom Rooms" count={customRooms.length} groupKind="custom">
+						{customRooms.map(renderThreadRow)}
+					</ThreadGroup>
+				)}
+			</>
+		);
+	};
 
 	return (
 		<aside
@@ -177,8 +231,8 @@ export function Sidebar({
 					label="Filter conversations"
 					value={filter}
 					options={[
-						["all", `All ${searchMatchedCount}`],
-						["rooms", `Rooms ${roomMatches.length}`],
+						["all", `All ${searchMatchedCount === roomMatches.length + dmMatches.length ? visibleRoomMatches.length + dmMatches.length : searchMatchedCount}`],
+						["rooms", `Rooms ${visibleRoomMatches.length}`],
 						["direct", `Direct ${dmMatches.length}`],
 					]}
 					onChange={onFilterChange}
@@ -216,7 +270,7 @@ export function Sidebar({
 			)}
 
 			<nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto" data-imessage-threads="">
-				{visibleThreads.length === 0 ? (
+				{filteredVisibleThreads.length === 0 ? (
 					<p className="px-4 py-10 text-center text-[12.5px] text-muted">
 						{totalThreads === 0
 							? "No conversations yet. Sessions appear here while online; create a room to bring several together."
@@ -228,19 +282,17 @@ export function Sidebar({
 					</p>
 				) : filter === "all" ? (
 					<>
-						{roomMatches.length > 0 && (
-							<ThreadGroup title="Rooms" count={roomMatches.length}>
-								{roomMatches.map(renderThreadRow)}
-							</ThreadGroup>
-						)}
+						{renderRoomGroups()}
 						{dmMatches.length > 0 && (
-							<ThreadGroup title="Direct" count={dmMatches.length}>
+							<ThreadGroup title="Direct" count={dmMatches.length} groupKind="direct">
 								{dmMatches.map(renderThreadRow)}
 							</ThreadGroup>
 						)}
 					</>
+				) : filter === "rooms" ? (
+					renderRoomGroups()
 				) : (
-					<ul>{visibleThreads.map(renderThreadRow)}</ul>
+					<ul>{filteredVisibleThreads.map(renderThreadRow)}</ul>
 				)}
 			</nav>
 		</aside>

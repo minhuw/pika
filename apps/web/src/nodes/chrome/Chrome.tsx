@@ -130,7 +130,7 @@ export interface WorkspacePlaceControl {
 export interface WorkspaceTopStripProps {
 	/** Active far-left Activity Rail domain. */
 	domain: ShellDomain;
-	/** Active Major Mode when `domain === "workspaces"`. */
+	/** Active Major Mode when `domain === "agents"`. */
 	majorMode: MajorMode;
 	onSelectMajorMode?: (mode: MajorMode) => void;
 	/** Live activity dots surfaced on `ModeArcSwitcher` resting pill & arc cards. */
@@ -204,12 +204,12 @@ export function WorkspaceTopStrip({
 	overflowMenu,
 	meta,
 }: WorkspaceTopStripProps) {
-	const borderless = domain === "workspaces" && majorMode === "agent";
+	const borderless = (domain === "agents" && majorMode === "agent") || domain === "conversations";
 	const quickKeys = actionShortcut("quickOpen");
 	const highlightsKeys = actionShortcut("highlights.toggle");
 	const companionKeys = actionShortcut("companion.toggle");
 	const renderQuickOpen =
-		showQuickOpen ?? (domain === "workspaces" && (majorMode === "agent" || majorMode === "code" || majorMode === "writing"));
+		showQuickOpen ?? (domain === "agents" && (majorMode === "agent" || majorMode === "code" || majorMode === "writing"));
 
 	return (
 		<header
@@ -221,7 +221,7 @@ export function WorkspaceTopStrip({
 			data-workspace-bar=""
 			data-borderless={borderless ? "true" : "false"}
 			data-domain={domain}
-			data-major-mode-strip={domain === "workspaces" ? majorMode : undefined}
+			data-major-mode-strip={domain === "agents" ? majorMode : undefined}
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 		>
 			<div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -302,7 +302,7 @@ export function WorkspaceTopStrip({
 					</button>
 				)}
 
-				{domain === "workspaces" && codeTerminal && (
+				{domain === "agents" && codeTerminal && (
 					<button
 						type="button"
 						className={BAR_BUTTON}
@@ -317,7 +317,7 @@ export function WorkspaceTopStrip({
 					</button>
 				)}
 
-				{domain === "workspaces" && onSelectMajorMode && (
+				{domain === "agents" && onSelectMajorMode && (
 					<ModeArcSwitcher
 						mode={majorMode}
 						onSelectMode={onSelectMajorMode}
@@ -327,7 +327,7 @@ export function WorkspaceTopStrip({
 					/>
 				)}
 
-				{domain === "workspaces" && majorMode !== "agent" && companion && (
+				{domain === "agents" && majorMode !== "agent" && companion && (
 					<button
 						type="button"
 						className={BAR_BUTTON}
@@ -346,7 +346,7 @@ export function WorkspaceTopStrip({
 					</button>
 				)}
 
-				{domain === "workspaces" && majorMode === "agent" && highlights && (
+				{domain === "agents" && majorMode === "agent" && highlights && (
 					<button
 						type="button"
 						className={BAR_BUTTON}

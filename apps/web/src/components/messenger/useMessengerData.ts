@@ -8,6 +8,7 @@ import {
 	buildChatMessages,
 	buildThreads,
 	filterThreads,
+	isProjectRoomVisible,
 	MAX_ROOM_MESSAGES,
 	threadSelectionKey,
 } from "./helpers";
@@ -66,9 +67,15 @@ export function useMessengerData({
 		retry: false,
 	});
 
+	const selectedRoomHint = activeThread?.kind === "room" ? activeThread.room : undefined;
+	const visibleRooms = useMemo(
+		() => rooms.filter((r) => isProjectRoomVisible(r, selectedRoomHint)),
+		[rooms, selectedRoomHint],
+	);
+
 	const threads = useMemo(
-		() => buildThreads({ sessions, events, rooms, requestedDmId, dmSession: dmSessionQuery.data }),
-		[sessions, events, rooms, requestedDmId, dmSessionQuery.data],
+		() => buildThreads({ sessions, events, rooms: visibleRooms, requestedDmId, dmSession: dmSessionQuery.data }),
+		[sessions, events, visibleRooms, requestedDmId, dmSessionQuery.data],
 	);
 
 	const searchMatchedThreads = useMemo(() => filterThreads(threads, search), [threads, search]);

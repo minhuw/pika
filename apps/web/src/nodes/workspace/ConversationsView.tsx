@@ -1,0 +1,1020 @@
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { Markdown } from "../../components/Markdown";
+import { BUTTON, Callout, cx } from "../../components/ui";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "../../components/ui-shadcn/dropdown-menu";
+import { SidebarGlyph } from "../chrome/Chrome";
+import { tip } from "../chrome/Tooltips";
+import { agentLabel, isConversationAgent, nodeSupportsConversation, type AgentThreadState, type NodeView } from "../client";
+import {
+	DEFAULT_CONVERSATION_TOOLS,
+	type AgentCommand,
+	type AgentInfo,
+	type AgentSignal,
+	type AgentThinkingLevel,
+	type AgentUIResponse,
+	type ClientRole,
+	type ConversationTools,
+} from "../contract";
+import { ApprovalCard, AssistantProseView, SessionEntryView } from "./AgentThreadView";
+import { shortAgo } from "./inbox";
+import {
+	findModelMetadata,
+	isThinkingLevel,
+	loadModelPreferences,
+	saveLastSelection,
+	type HarnessModelProvider,
+	type ModelPreferences,
+} from "./modelPreferences";
+import { ModelPickerPopover } from "./ModelPickerPopover";
+import { agentMark, StatusGlyph } from "./status";
+import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
+import { groupTranscriptEntries, WorklogGroupView } from "./WorklogGroup";
+
+export interface ConversationEntry {
+	key: string;
+	node: NodeView;
+	agent: AgentInfo;
+}
+
+export function conversationKey(nodeId: string, agentId: string): string {
+	return `${nodeId}\n${agentId}`;
+}
+
+export function listConversations(nodes: readonly NodeView[]): ConversationEntry[] {
+	const items: ConversationEntry[] = [];
+	for (const node of nodes) {
+		for (const agent of node.agents ?? []) {
+			if (agent.archived || !isConversationAgent(agent)) continue;
+			items.push({ key: conversationKey(node.info.id, agent.agentId), node, agent });
+		}
+	}
+	return items.sort((a, b) => {
+		if (a.agent.pinned !== b.agent.pinned) return a.agent.pinned ? -1 : 1;
+		const aTime = a.agent.updatedAt ?? a.agent.createdAt ?? 0;
+		const bTime = b.agent.updatedAt ?? b.agent.createdAt ?? 0;
+		return bTime - aTime || a.agent.agentId.localeCompare(b.agent.agentId);
+	});
+}
+
+// =========================================================================
+// Crisp 1.5 px stroke vector glyphs (DESIGN.workspace.v2.md §1.4: zero emoji)
+// =========================================================================
+
+function SearchGlyph({ className }: { className?: string }) {
+	return (
+		<svg
+			width="12"
+			height="12"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.5"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={className}
+			aria-hidden="true"
+		>
+			<circle cx="11" cy="11" r="7" />
+			<path d="m20 20-3.8-3.8" />
+		</svg>
+	);
+}
+
+function ComposeGlyph({ className }: { className?: string }) {
+	return (
+		<svg
+			width="14"
+			height="14"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.5"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={className}
+			aria-hidden="true"
+		>
+			<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+			<path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
+		</svg>
+	);
+}
+
+function PinGlyph({ filled = false }: { filled?: boolean }) {
+	return (
+		<svg
+			width="12"
+			height="12"
+			viewBox="0 0 24 24"
+			fill={filled ? "currentColor" : "none"}
+			stroke="currentColor"
+			strokeWidth="1.5"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+		>
+			<path d="M12 17v5" />
+			<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+		</svg>
+	);
+}
+
+function MoreDotsGlyph() {
+	return (
+		<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+			<circle cx="3.5" cy="8" r="1.2" />
+			<circle cx="8" cy="8" r="1.2" />
+			<circle cx="12.5" cy="8" r="1.2" />
+		</svg>
+	);
+}
+
+function ToolGlyph({ tool }: { tool: keyof ConversationTools }) {
+	switch (tool) {
+		case "memory":
+			return (
+				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+					<path d="M5 4h14v16l-7-4.5L5 20V4Z" />
+				</svg>
+			);
+		case "web":
+			return (
+				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+					<circle cx="12" cy="12" r="9" />
+					<path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18" />
+				</svg>
+			);
+		case "browser":
+			return (
+				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+					<rect x="3" y="4" width="18" height="16" rx="2" />
+					<path d="M3 9h18" />
+				</svg>
+			);
+		case "mcp":
+			return (
+				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+					<path d="M12 22v-5" />
+					<path d="M9 8V2" />
+					<path d="M15 8V2" />
+					<path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+				</svg>
+			);
+	}
+}
+
+function SendArrowGlyph() {
+	return (
+		<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+			<path d="M12 19V5" />
+			<path d="m6 11 6-6 6 6" />
+		</svg>
+	);
+}
+
+function StopSquareGlyph() {
+	return (
+		<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+			<rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
+		</svg>
+	);
+}
+
+const CONVERSATION_TOOL_ITEMS: readonly {
+	key: keyof ConversationTools;
+	label: string;
+	description: string;
+}[] = [
+	{ key: "memory", label: "Memory", description: "Remember facts and recall across conversations" },
+	{ key: "web", label: "Web", description: "Search and fetch web pages" },
+	{ key: "browser", label: "Browser", description: "Interact with live web pages in a browser" },
+	{ key: "mcp", label: "MCP", description: "Enable configured MCP server tools" },
+];
+
+// =========================================================================
+// Conversations Sidebar (Alma / Cherry Studio style)
+// =========================================================================
+
+export interface ConversationsSidebarProps {
+	nodes: readonly NodeView[];
+	selectedKey?: string;
+	isDraft?: boolean;
+	darwinDesktop?: boolean;
+	onSelect: (key: string) => void;
+	onNewConversation: () => void;
+	onTogglePin?: (nodeId: string, agent: AgentInfo) => void;
+	onArchive?: (nodeId: string, agent: AgentInfo) => void;
+	onDelete?: (nodeId: string, agent: AgentInfo) => void;
+	onCollapse?: () => void;
+}
+
+export function ConversationsSidebar({
+	nodes,
+	selectedKey,
+	isDraft = false,
+	darwinDesktop = false,
+	onSelect,
+	onNewConversation,
+	onTogglePin,
+	onArchive,
+	onDelete,
+	onCollapse,
+}: ConversationsSidebarProps) {
+	const [query, setQuery] = useState("");
+	const now = Date.now();
+	const conversations = useMemo(() => listConversations(nodes), [nodes]);
+	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
+	const capableNodes = useMemo(() => connectedNodes.filter(nodeSupportsConversation), [connectedNodes]);
+	const legacyOnly = connectedNodes.length > 0 && capableNodes.length === 0;
+	const canSpawn = capableNodes.length > 0;
+	const multiNode = nodes.length > 1;
+
+	const needle = query.trim().toLowerCase();
+	const filtered = useMemo(() => {
+		if (!needle) return conversations;
+		return conversations.filter((item) => {
+			const title = agentLabel(item.agent).toLowerCase();
+			return title.includes(needle) || item.node.info.name.toLowerCase().includes(needle);
+		});
+	}, [conversations, needle]);
+
+	const pinned = useMemo(() => filtered.filter((item) => item.agent.pinned), [filtered]);
+	const recents = useMemo(() => filtered.filter((item) => !item.agent.pinned), [filtered]);
+
+	const renderRow = (item: ConversationEntry) => {
+		const active = !isDraft && item.key === selectedKey;
+		const title = agentLabel(item.agent);
+		const mark = agentMark(item.agent);
+		const ts = item.agent.updatedAt ?? item.agent.createdAt;
+		return (
+			<li key={item.key} className="group relative" data-conversation-item={item.agent.agentId}>
+				<button
+					type="button"
+					aria-current={active ? "true" : undefined}
+					data-active={active ? "true" : undefined}
+					data-conversation-row={item.agent.agentId}
+					onClick={() => onSelect(item.key)}
+					className="flex h-[32px] w-full items-center gap-2 rounded-[7px] px-2 pr-8 text-left ws-nav-row"
+				>
+					<StatusGlyph mark={mark} size={11} />
+					<span className={cx("min-w-0 flex-1 truncate text-[12.5px]", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
+						{title}
+					</span>
+					{multiNode && (
+						<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle group-focus-within:hidden group-hover:hidden">
+							{item.node.info.name}
+						</span>
+					)}
+					{ts !== undefined && (
+						<span className="shrink-0 text-[11px] text-subtle tnum group-focus-within:hidden group-hover:hidden">
+							{shortAgo(ts, now)}
+						</span>
+					)}
+				</button>
+				{(onTogglePin || onArchive || onDelete) && (
+					<div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+						<DropdownMenu modal={false}>
+							<DropdownMenuTrigger
+								type="button"
+								aria-label={`Actions for ${title}`}
+								data-conversation-row-menu={item.agent.agentId}
+								className="flex size-[22px] items-center justify-center rounded-[5px] ws-ghost"
+							>
+								<MoreDotsGlyph />
+							</DropdownMenuTrigger>
+							<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[152px]">
+								{onTogglePin && (
+									<DropdownMenuItem onClick={() => onTogglePin(item.node.info.id, item.agent)}>
+										{item.agent.pinned ? "Unpin" : "Pin"}
+									</DropdownMenuItem>
+								)}
+								{onArchive && (
+									<DropdownMenuItem onClick={() => onArchive(item.node.info.id, item.agent)}>
+										Archive
+									</DropdownMenuItem>
+								)}
+								{onDelete && (
+									<>
+										<DropdownMenuSeparator />
+										<DropdownMenuItem variant="destructive" onClick={() => onDelete(item.node.info.id, item.agent)}>
+											Delete
+										</DropdownMenuItem>
+									</>
+								)}
+							</DropdownMenuContent>
+						</DropdownMenu>
+					</div>
+				)}
+			</li>
+		);
+	};
+
+	return (
+		<div className="flex min-h-0 flex-1 flex-col" data-conversations-sidebar="">
+			<div
+				className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2.5")}
+				data-conversations-header=""
+				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+			>
+				<h2 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-ink">Conversations</h2>
+				{onCollapse && (
+					<button
+						type="button"
+						className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+						aria-label="Hide sidebar"
+						aria-pressed={true}
+						onClick={onCollapse}
+						{...tip("Hide sidebar", "sidebar.left")}
+						data-toggle-rail=""
+					>
+						<SidebarGlyph open />
+					</button>
+				)}
+			</div>
+
+			<div className="shrink-0 space-y-1.5 px-2 pb-2">
+				<button
+					type="button"
+					disabled={!canSpawn}
+					onClick={onNewConversation}
+					data-new-conversation=""
+					className="group flex h-8 w-full items-center gap-2 rounded-[7px] px-2.5 text-left text-[12.5px] font-medium text-ink ws-nav-row disabled:cursor-not-allowed disabled:opacity-45"
+				>
+					<ComposeGlyph className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
+					<span className="min-w-0 flex-1 truncate">New Conversation</span>
+				</button>
+
+				{legacyOnly && (
+					<p
+						role="status"
+						data-conversation-capability-notice=""
+						className="rounded-[7px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-2 text-[11.5px] leading-[1.45] text-muted"
+					>
+						Update <code className="font-mono text-[11px] text-ink">pika-node</code> on{" "}
+						{connectedNodes.map((n) => n.info.name).join(", ")} to start repo-less Conversations.
+					</p>
+				)}
+
+				{connectedNodes.length === 0 && (
+					<p
+						role="status"
+						data-conversation-no-nodes=""
+						className="px-1.5 py-1 text-[11.5px] text-subtle"
+					>
+						Connect a node to start a conversation.
+					</p>
+				)}
+
+				<div className="relative flex items-center">
+					<SearchGlyph className="pointer-events-none absolute left-2.5 text-subtle" />
+					<input
+						type="search"
+						value={query}
+						onChange={(event) => setQuery(event.target.value)}
+						placeholder="Search conversations…"
+						aria-label="Search conversations"
+						spellCheck={false}
+						data-conversations-search=""
+						className="h-7 w-full rounded-[7px] bg-[var(--ws-subtle,var(--color-soft))] pr-2.5 pl-7 text-[12.5px] text-ink outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-[var(--ws-line,var(--color-line-strong))]"
+					/>
+				</div>
+			</div>
+
+			<div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3" data-conversations-list="">
+				{filtered.length === 0 && (
+					<p className="px-2 py-2 text-[12px] text-subtle" data-conversations-empty="">
+						{needle ? `No conversations match “${query.trim()}”` : "No conversations yet"}
+					</p>
+				)}
+
+				{pinned.length > 0 && (
+					<section aria-label="Pinned conversations" data-conversations-section="pinned" className="mb-2">
+						<div className="flex h-6 items-center gap-1.5 px-2 text-[11px] font-medium text-subtle">
+							<PinGlyph filled />
+							<span>Pinned</span>
+							<span className="tnum">{pinned.length}</span>
+						</div>
+						<ul className="space-y-0.5">{pinned.map(renderRow)}</ul>
+					</section>
+				)}
+
+				{recents.length > 0 && (
+					<section aria-label="Recent conversations" data-conversations-section="recents">
+						<div className="flex h-6 items-center gap-1.5 px-2 text-[11px] font-medium text-subtle">
+							<span>Recents</span>
+							<span className="tnum">{recents.length}</span>
+						</div>
+						<ul className="space-y-0.5">{recents.map(renderRow)}</ul>
+					</section>
+				)}
+			</div>
+		</div>
+	);
+}
+
+// =========================================================================
+// Conversation Canvas (Alma / Cherry Studio style — zero code/git/mode chrome)
+// =========================================================================
+
+export interface ConversationCanvasProps {
+	nodes: readonly NodeView[];
+	/** Currently active Conversation (undefined when composing a fresh Draft Conversation). */
+	active?: ConversationEntry;
+	thread?: AgentThreadState;
+	providers?: readonly HarnessModelProvider[];
+	clientRole?: ClientRole;
+	onConnectProvider?: (providerId?: string) => void;
+	/** Called when the user sends the first prompt from a Draft Conversation. */
+	onSpawnConversation: (
+		nodeId: string,
+		input: {
+			message: string;
+			provider?: string;
+			model?: string;
+			thinking?: AgentThinkingLevel;
+			conversationTools: ConversationTools;
+		},
+	) => Promise<void>;
+	/** Called when the user toggles a live `conversationTools` switch on an active Conversation. */
+	onUpdateTools: (nodeId: string, agentId: string, tools: ConversationTools) => Promise<void>;
+	onAttach: (nodeId: string, agentId: string) => void;
+	onDetach: (nodeId: string, agentId: string) => void;
+	onLoadMore?: (nodeId: string, agentId: string, beforeEntryId: string) => Promise<void>;
+	onReadEntry?: (nodeId: string, agentId: string, entryId: string) => Promise<string>;
+	onCommand: (nodeId: string, agentId: string, command: AgentCommand) => Promise<void>;
+	onRespond: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
+	onStop: (nodeId: string, agentId: string, signal?: AgentSignal) => Promise<void>;
+	onTogglePin?: (nodeId: string, agent: AgentInfo) => void;
+	onArchive?: (nodeId: string, agent: AgentInfo) => void;
+	onDelete?: (nodeId: string, agent: AgentInfo) => void;
+}
+
+export function ConversationCanvas({
+	nodes,
+	active,
+	thread,
+	providers = [],
+	clientRole,
+	onConnectProvider,
+	onSpawnConversation,
+	onUpdateTools,
+	onAttach,
+	onDetach,
+	onLoadMore,
+	onReadEntry,
+	onCommand,
+	onRespond,
+	onStop,
+	onTogglePin,
+	onArchive,
+	onDelete,
+}: ConversationCanvasProps) {
+	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
+	const capableNodes = useMemo(() => connectedNodes.filter(nodeSupportsConversation), [connectedNodes]);
+	const legacyOnly = connectedNodes.length > 0 && capableNodes.length === 0;
+
+	const [draftNodeId, setDraftNodeId] = useState<string>(() => capableNodes[0]?.info.id ?? "");
+	const [draftTools, setDraftTools] = useState<ConversationTools>(() => ({ ...DEFAULT_CONVERSATION_TOOLS }));
+	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
+	const [draftProvider, setDraftProvider] = useState<string | undefined>(() => modelPrefs.lastModel?.provider);
+	const [draftModelId, setDraftModelId] = useState<string | undefined>(() => modelPrefs.lastModel?.modelId);
+	const [draftThinking, setDraftThinking] = useState<AgentThinkingLevel | undefined>(() =>
+		isThinkingLevel(modelPrefs.lastThinking) ? modelPrefs.lastThinking : "medium",
+	);
+	const [message, setMessage] = useState("");
+	const [sending, setSending] = useState(false);
+	const [updatingTool, setUpdatingTool] = useState<keyof ConversationTools | null>(null);
+	const [loadingMore, setLoadingMore] = useState(false);
+	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
+	const [error, setError] = useState<string>();
+	const scrollRef = useRef<HTMLDivElement>(null);
+
+	// Keep draft target node synced to an available capable node.
+	useEffect(() => {
+		if (capableNodes.length === 0) {
+			setDraftNodeId("");
+			return;
+		}
+		if (!capableNodes.some((n) => n.info.id === draftNodeId)) {
+			setDraftNodeId(capableNodes[0]!.info.id);
+		}
+	}, [capableNodes, draftNodeId]);
+
+	const activeNodeId = active?.node.info.id;
+	const activeAgentId = active?.agent.agentId;
+	const activeConnected = active ? active.node.link.kind === "ready" : capableNodes.length > 0;
+
+	const onAttachRef = useRef(onAttach);
+	onAttachRef.current = onAttach;
+	const onDetachRef = useRef(onDetach);
+	onDetachRef.current = onDetach;
+	useEffect(() => {
+		if (!activeNodeId || !activeAgentId || !activeConnected) return;
+		onAttachRef.current(activeNodeId, activeAgentId);
+		return () => onDetachRef.current(activeNodeId, activeAgentId);
+	}, [activeNodeId, activeAgentId, activeConnected]);
+
+	useEffect(() => {
+		setError(undefined);
+	}, [activeNodeId, activeAgentId]);
+
+	const entries = thread?.entries ?? [];
+	const streamingMessages = thread?.streamingMessages ?? [];
+	const notices = thread?.notices ?? [];
+	const pendingRequests = useMemo(() => active?.agent.pendingRequests ?? [], [active?.agent.pendingRequests]);
+	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
+
+	useEffect(() => {
+		const el = scrollRef.current;
+		if (el) el.scrollTop = el.scrollHeight;
+	}, [grouped.length, streamingMessages.length, pendingRequests.length]);
+
+	const runState = thread?.runState ?? active?.agent.runState ?? "idle";
+	const running = active !== undefined && (runState === "running" || runState === "waiting_approval" || runState === "queued");
+	const interrupted = active !== undefined && (runState === "interrupted" || Boolean(thread?.hostExit));
+
+	const currentProvider = active ? active.agent.provider : draftProvider;
+	const currentModelId = active ? active.agent.model : draftModelId;
+	const currentThinking: AgentThinkingLevel | undefined = active
+		? isThinkingLevel(active.agent.thinking)
+			? active.agent.thinking
+			: undefined
+		: draftThinking;
+	const currentModelMeta = useMemo(
+		() => (currentProvider && currentModelId ? findModelMetadata(providers, currentProvider, currentModelId) : undefined),
+		[providers, currentProvider, currentModelId],
+	);
+
+	// Read back authoritative `AgentInfo.conversationTools` when attached to an active Conversation.
+	const currentTools: ConversationTools = active
+		? (active.agent.conversationTools ?? DEFAULT_CONVERSATION_TOOLS)
+		: draftTools;
+
+	const runActiveCmd = async (command: AgentCommand) => {
+		if (!active) return;
+		setError(undefined);
+		try {
+			await onCommand(active.node.info.id, active.agent.agentId, command);
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+		}
+	};
+
+	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
+		setModelPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
+		if (active) {
+			void runActiveCmd({ type: "set_model", provider: nextProvider, modelId: nextModelId });
+		} else {
+			setDraftProvider(nextProvider);
+			setDraftModelId(nextModelId);
+		}
+	};
+
+	const handleSelectThinking = (level: AgentThinkingLevel) => {
+		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
+		if (active) {
+			void runActiveCmd({ type: "set_thinking_level", level });
+		} else {
+			setDraftThinking(level);
+		}
+	};
+
+	const handleToggleTool = async (key: keyof ConversationTools) => {
+		const nextTools: ConversationTools = { ...currentTools, [key]: !currentTools[key] };
+		setError(undefined);
+		if (!active) {
+			setDraftTools(nextTools);
+			return;
+		}
+		if (!activeConnected) return;
+		setUpdatingTool(key);
+		try {
+			await onUpdateTools(active.node.info.id, active.agent.agentId, nextTools);
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			setUpdatingTool(null);
+		}
+	};
+
+	const handleSubmit = async () => {
+		const trimmed = message.trim();
+		if (!trimmed || sending) return;
+		setError(undefined);
+		if (!active) {
+			const targetNode = draftNodeId || capableNodes[0]?.info.id;
+			if (!targetNode) return;
+			setSending(true);
+			try {
+				await onSpawnConversation(targetNode, {
+					message: trimmed,
+					...(draftProvider ? { provider: draftProvider } : {}),
+					...(draftModelId ? { model: draftModelId } : {}),
+					...(draftThinking ? { thinking: draftThinking } : {}),
+					conversationTools: draftTools,
+				});
+				setMessage("");
+			} catch (failure) {
+				setError(failure instanceof Error ? failure.message : String(failure));
+			} finally {
+				setSending(false);
+			}
+			return;
+		}
+
+		if (!activeConnected) return;
+		setSending(true);
+		try {
+			await onCommand(active.node.info.id, active.agent.agentId, {
+				type: running ? "steer" : "prompt",
+				message: trimmed,
+			});
+			setMessage("");
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			setSending(false);
+		}
+	};
+
+	const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+		if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+			event.preventDefault();
+			void handleSubmit();
+		}
+	};
+
+	const handleLoadMore = async () => {
+		if (!active || !onLoadMore || !entries[0] || loadingMore) return;
+		setLoadingMore(true);
+		setError(undefined);
+		try {
+			await onLoadMore(active.node.info.id, active.agent.agentId, entries[0].id);
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			setLoadingMore(false);
+		}
+	};
+
+	const handleReadEntry = async (entryId: string) => {
+		if (!active || !onReadEntry || loadingEntries.has(entryId)) return;
+		setLoadingEntries((prev) => new Set(prev).add(entryId));
+		try {
+			await onReadEntry(active.node.info.id, active.agent.agentId, entryId);
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			setLoadingEntries((prev) => {
+				const next = new Set(prev);
+				next.delete(entryId);
+				return next;
+			});
+		}
+	};
+
+	const canSend = Boolean(message.trim()) && !sending && (active ? activeConnected : capableNodes.length > 0);
+	const title = active ? agentLabel(active.agent) : "New Conversation";
+
+	return (
+		<div
+			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
+			data-conversation-canvas=""
+			data-conversation-id={active?.agent.agentId ?? "draft"}
+		>
+			<header className="flex h-10 shrink-0 items-center justify-between gap-2 px-5">
+				<div className="flex min-w-0 items-center gap-2">
+					{active && <StatusGlyph mark={agentMark({ ...active.agent, runState })} size={11} />}
+					<h1 className="truncate text-[13px] font-medium text-ink" data-conversation-title="">
+						{title}
+					</h1>
+					{active && nodes.length > 1 && (
+						<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10.5px] text-subtle">
+							{active.node.info.name}
+						</span>
+					)}
+				</div>
+
+				<div className="flex shrink-0 items-center gap-1.5">
+					{!active && capableNodes.length > 1 && (
+						<label className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
+							<span>Node</span>
+							<select
+								value={draftNodeId}
+								onChange={(event) => setDraftNodeId(event.target.value)}
+								aria-label="Conversation node"
+								data-conversation-node-select=""
+								className="h-6 rounded-[6px] border border-line bg-page px-2 text-[11.5px] text-ink outline-none focus-visible:border-accent"
+							>
+								{capableNodes.map((n) => (
+									<option key={n.info.id} value={n.info.id}>
+										{n.info.name}
+									</option>
+								))}
+							</select>
+						</label>
+					)}
+
+					{active && (
+						<DropdownMenu modal={false}>
+							<DropdownMenuTrigger
+								type="button"
+								aria-label="Conversation actions"
+								data-conversation-overflow=""
+								className="inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost"
+							>
+								<MoreDotsGlyph />
+							</DropdownMenuTrigger>
+							<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[168px]">
+								{onTogglePin && (
+									<DropdownMenuItem onClick={() => onTogglePin(active.node.info.id, active.agent)}>
+										{active.agent.pinned ? "Unpin" : "Pin"}
+									</DropdownMenuItem>
+								)}
+								<DropdownMenuItem disabled={!activeConnected} onClick={() => void runActiveCmd({ type: "compact" })}>
+									Compact
+								</DropdownMenuItem>
+								{onArchive && (
+									<DropdownMenuItem onClick={() => onArchive(active.node.info.id, active.agent)}>
+										Archive
+									</DropdownMenuItem>
+								)}
+								{(running || onDelete) && <DropdownMenuSeparator />}
+								{running && (
+									<DropdownMenuItem
+										variant="destructive"
+										disabled={!activeConnected}
+										onClick={() => void onStop(active.node.info.id, active.agent.agentId, "SIGTERM")}
+									>
+										Stop process
+									</DropdownMenuItem>
+								)}
+								{onDelete && (
+									<DropdownMenuItem variant="destructive" onClick={() => onDelete(active.node.info.id, active.agent)}>
+										Delete
+									</DropdownMenuItem>
+								)}
+							</DropdownMenuContent>
+						</DropdownMenu>
+					)}
+				</div>
+			</header>
+
+			{interrupted && (
+				<div className="shrink-0 px-5 pb-2" data-conversation-interrupted="">
+					<div className="mx-auto w-full max-w-[680px]">
+						<Callout tone="red" title="Conversation worker exited unexpectedly">
+							<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+								<span>Send a message or click Continue to resume.</span>
+								<button
+									type="button"
+									disabled={!activeConnected || sending}
+									onClick={() => void runActiveCmd({ type: "prompt", message: "Continue" })}
+									className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}
+								>
+									Continue
+								</button>
+							</div>
+						</Callout>
+					</div>
+				</div>
+			)}
+
+			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text" data-conversation-stream="">
+				<div className="mx-auto flex w-full max-w-[680px] flex-col gap-4">
+					{!active ? (
+						<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
+							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
+							<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
+								General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
+							</p>
+							{legacyOnly && (
+								<div className="mt-5 w-full max-w-[460px] text-left" data-conversation-capability-callout="">
+									<Callout title="Update pika-node to enable Conversations">
+										<p className="text-[12.5px] leading-[1.5]">
+											Connected node{connectedNodes.length === 1 ? "" : "s"} ({connectedNodes.map((n) => n.info.name).join(", ")}) do not advertise the{" "}
+											<code className="font-mono text-[11.5px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[11.5px]">pika-node</code> to create repo-less Conversations.
+										</p>
+									</Callout>
+								</div>
+							)}
+						</div>
+					) : (
+						<>
+							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
+								<div className="flex justify-center">
+									<button
+										type="button"
+										disabled={!activeConnected || loadingMore}
+										onClick={() => void handleLoadMore()}
+										className={cx(BUTTON.secondary, "h-7 px-3 text-[12px]")}
+									>
+										{loadingMore ? "Loading earlier entries…" : "Load earlier entries"}
+									</button>
+								</div>
+							)}
+
+							{entries.length === 0 && streamingMessages.length === 0 && (
+								<p className="py-10 text-center text-[13px] text-subtle" data-conversation-empty="">
+									{runState === "hibernated"
+										? "This conversation is hibernated. Send a message below to wake it."
+										: "Send a message below to begin."}
+								</p>
+							)}
+
+							{grouped.map((item, index) => {
+								const isLastGroup = index === grouped.length - 1;
+								if (item.kind === "worklog") {
+									return (
+										<WorklogGroupView
+											key={item.id}
+											block={item}
+											isLive={running && isLastGroup}
+											{...(activeConnected
+												? {
+														onFork: (entryId) => void runActiveCmd({ type: "fork", entryId }),
+														onNavigateTree: (targetId) => void runActiveCmd({ type: "navigate_tree", targetId }),
+													}
+												: {})}
+										/>
+									);
+								}
+								if (item.kind === "assistant") {
+									return (
+										<AssistantProseView
+											key={item.id}
+											item={item}
+											connected={activeConnected}
+											onFork={(entryId) => void runActiveCmd({ type: "fork", entryId })}
+											onNavigateTree={(targetId) => void runActiveCmd({ type: "navigate_tree", targetId })}
+										/>
+									);
+								}
+								return (
+									<SessionEntryView
+										key={item.entry.id}
+										entry={item.entry}
+										loadedContent={thread?.loadedEntries[item.entry.id]}
+										loadingEntry={loadingEntries.has(item.entry.id)}
+										connected={activeConnected}
+										{...(onReadEntry ? { onReadEntry: (id) => void handleReadEntry(id) } : {})}
+										onFork={(entryId) => void runActiveCmd({ type: "fork", entryId })}
+										onNavigateTree={(targetId) => void runActiveCmd({ type: "navigate_tree", targetId })}
+									/>
+								);
+							})}
+
+							{streamingMessages.map((msg) => (
+								<div key={msg.messageId} className="space-y-2 py-1 text-[13.5px] leading-[1.55] text-ink" data-conversation-streaming={msg.messageId}>
+									{msg.thinking && (
+										<details open className="rounded-[6px] border border-line bg-sidebar/50 px-2.5 py-1.5 text-[12px] text-muted">
+											<summary className="cursor-pointer font-medium">Thinking…</summary>
+											<pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]">{msg.thinking}</pre>
+										</details>
+									)}
+									{msg.text && <Markdown text={msg.text} />}
+									<span className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
+										<StatusGlyph mark="working" size={11} />
+										Streaming…
+									</span>
+								</div>
+							))}
+
+							{notices.map((n) => (
+								<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
+									{n.message}
+								</Callout>
+							))}
+
+							{pendingRequests.length > 0 && (
+								<div className="space-y-2">
+									{pendingRequests.map((request) => (
+										<ApprovalCard
+											key={`${active.agent.agentId}:${request.id}`}
+											agentId={active.agent.agentId}
+											request={request}
+											onRespond={(requestId, response) =>
+												onRespond(active.node.info.id, active.agent.agentId, requestId, response)
+											}
+										/>
+									))}
+								</div>
+							)}
+						</>
+					)}
+				</div>
+			</div>
+
+			<div className="shrink-0 px-5 pt-2 pb-4">
+				{error && (
+					<div className="mx-auto mb-1.5 w-full max-w-[680px] px-1">
+						<p role="alert" className="text-[12px] text-red" data-conversation-error="">
+							{error}
+						</p>
+					</div>
+				)}
+				<div
+					className="mx-auto w-full max-w-[680px] rounded-[12px] border border-[var(--ws-line,var(--color-line-strong))] bg-page px-3 pt-2.5 pb-2 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors focus-within:border-[var(--ws-line-strong,var(--color-line-strong))]"
+					data-conversation-composer=""
+				>
+					<textarea
+						rows={2}
+						value={message}
+						disabled={!active && capableNodes.length === 0}
+						onChange={(event) => setMessage(event.target.value)}
+						onKeyDown={handleKeyDown}
+						placeholder={
+							!active && capableNodes.length === 0
+								? "Connect an updated pika-node to start a conversation…"
+								: running
+									? "Send a steering message…"
+									: "Ask anything…"
+						}
+						aria-label="Conversation message"
+						data-conversation-input=""
+						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent text-[13.5px] leading-[1.5] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
+					/>
+
+					<div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ws-line,var(--color-line))] pt-2">
+						<div className="flex flex-wrap items-center gap-1">
+							<ModelPickerPopover
+								providers={providers}
+								provider={currentProvider}
+								modelId={currentModelId}
+								disabled={active ? !activeConnected : capableNodes.length === 0}
+								onSelect={handleSelectModel}
+								canManageProviders={clientRole === "admin"}
+								onConnectProvider={onConnectProvider}
+								preferences={modelPrefs}
+								onPreferencesChange={setModelPrefs}
+							/>
+							<ThinkingEffortPicker
+								value={currentThinking}
+								onChange={handleSelectThinking}
+								reasoningSupported={currentModelMeta?.reasoning}
+								disabled={active ? !activeConnected : capableNodes.length === 0}
+							/>
+						</div>
+
+						<div className="flex flex-wrap items-center gap-1" role="group" aria-label="Conversation tools" data-conversation-tools="">
+							{CONVERSATION_TOOL_ITEMS.map((item) => {
+								const enabled = Boolean(currentTools[item.key]);
+								const busy = updatingTool === item.key;
+								return (
+									<button
+										key={item.key}
+										type="button"
+										aria-pressed={enabled}
+										data-conversation-tool={item.key}
+										data-active={enabled ? "true" : undefined}
+										disabled={busy || (active ? !activeConnected : capableNodes.length === 0)}
+										onClick={() => void handleToggleTool(item.key)}
+										{...tip(item.description)}
+										className={cx(
+											"inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2 text-[11.5px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
+											enabled
+												? "bg-[var(--ws-active,var(--color-soft))] font-medium text-ink ring-1 ring-inset ring-[var(--ws-line,var(--color-line-strong))]"
+												: "text-subtle hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+										)}
+									>
+										<ToolGlyph tool={item.key} />
+										<span>{item.label}</span>
+									</button>
+								);
+							})}
+
+							{running ? (
+								<button
+									type="button"
+									onClick={() => void runActiveCmd({ type: "abort" })}
+									aria-label="Stop response"
+									data-conversation-abort=""
+									className="ml-1 inline-flex size-7 items-center justify-center rounded-[7px] bg-ink text-page transition-opacity hover:opacity-85"
+								>
+									<StopSquareGlyph />
+								</button>
+							) : (
+								<button
+									type="button"
+									disabled={!canSend}
+									onClick={() => void handleSubmit()}
+									aria-label="Send message"
+									data-conversation-send=""
+									className="ml-1 inline-flex size-7 items-center justify-center rounded-[7px] bg-ink text-page transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+								>
+									<SendArrowGlyph />
+								</button>
+							)}
+						</div>
+					</div>
+				</div>
+			</div>
+		</div>
+	);
+}

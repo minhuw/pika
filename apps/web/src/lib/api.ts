@@ -2,9 +2,13 @@ import { createContext, useContext } from "react";
 import { withBase } from "./base";
 import type {
 	AdoptDeviceResult,
+	AdoptLocalCandidate,
+	AdoptLocalResult,
+	AssignAgentWorkspaceResult,
 	AuthMode,
 	BrowserSession,
 	CreateJoinTicketRequest,
+	CrossProjectChild,
 	Device,
 	Entry,
 	ExtensionUsage,
@@ -18,12 +22,14 @@ import type {
 	MemoryRevision,
 	MemoryScopeSummary,
 	ModelRequest,
+	NodeAgentSummary,
 	NodePatchResult,
 	NodeSummary,
 	Page,
 	OnlineSession,
 	Pairing,
 	PairingApproval,
+	PublishingConflict,
 	RelayEvent,
 	RelayRoom,
 	RelayRoomBoards,
@@ -33,6 +39,7 @@ import type {
 	RunSummary,
 	SearchHit,
 	SessionDetail,
+	SessionKind,
 	SessionMatches,
 	SessionSummary,
 	SessionTrace,
@@ -42,6 +49,7 @@ import type {
 	Turn,
 	UsageReport,
 	UsageStatistics,
+	WorkspaceSummary,
 } from "./types";
 
 const REQ_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
@@ -82,6 +90,15 @@ export function apiErrorCode(cause: unknown): string | undefined {
 	return typeof error === "string" ? error : undefined;
 }
 
+/** Candidate canonical `projectKey`s from a `409 ambiguous_project` error, if any. */
+export function ambiguousProjectCandidates(cause: unknown): string[] | undefined {
+	if (!(cause instanceof ApiError) || cause.status !== 409 || apiErrorCode(cause) !== "ambiguous_project") return undefined;
+	const raw = (cause.body as { candidates?: unknown }).candidates;
+	if (!Array.isArray(raw)) return undefined;
+	const list = raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+	return list.length > 0 ? list : undefined;
+}
+
 /** The server's auth mode; servers older than 0.2 report only whether a password is required. */
 export function authModeOf(me: Me | undefined): AuthMode | undefined {
 	if (!me) return undefined;
@@ -114,15 +131,28 @@ export interface VisitorOrigins {
 	projects: { project: string; views: number; dailyVisitors: number }[];
 }
 
+export interface PublishingProjectEntry {
+	project: string;
+	/** RFC-008 canonical project key (`repo:<url>` or `local:<nodeId>:<hash>`). */
+	projectKey?: string;
+	sessionCount: number;
+	hiddenCount?: number;
+	published: boolean;
+}
+
 export interface PublishingSettings {
 	/** `hiddenCount` counts the sessions hidden from the public view; missing from servers before deletion and hiding. */
-	projects: { project: string; sessionCount: number; hiddenCount?: number; published: boolean }[];
+	projects: PublishingProjectEntry[];
+	/** RFC-008: legacy short-name publishing entries paused fail-closed on ambiguous migration. */
+	conflicts?: PublishingConflict[];
 }
 
 /** What a deletion removed, or would remove. */
 export interface Deletion {
 	deletedSessions: number;
 	deletedHerderRuns: number;
+	/** RFC-008: owned `session-link` child sessions whose own project differs from the project being deleted. */
+	crossProjectChildren?: CrossProjectChild[];
 }
 
 /** What Workspace asks a project key for: one checkout's repository and project name on a node. */
@@ -143,8 +173,10 @@ export interface WorkspaceProjectRow {
 export type SearchSort = "newest" | "relevance";
 
 export interface SessionFilters {
+	kind?: SessionKind | "all";
 	device?: string;
 	project?: string;
+	projectKey?: string;
 	model?: string;
 	from?: string;
 	to?: string;
@@ -240,10 +272,10 @@ export class PikaApi {
 		return (text ? JSON.parse(text) : undefined) as T;
 	}
 
-	/** A state-changing call: DELETE, or POST or PATCH with a JSON body (the server rejects form posts). */
-	private send<T>(path: string, method: "POST" | "PATCH" | "DELETE", body?: unknown): Promise<T> {
-		if (method === "DELETE") return this.request(path, {}, { method });
-		return this.request(path, {}, {
+	/** A state-changing call: DELETE, or POST, PUT, or PATCH with a JSON body (the server rejects form posts). */
+	private send<T>(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown, params: Params = {}): Promise<T> {
+		if (method === "DELETE") return this.request(path, params, { method });
+		return this.request(path, params, {
 			method,
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(body ?? {}),
@@ -322,8 +354,23 @@ export class PikaApi {
 		return this.request("settings/publishing");
 	}
 
-	setPublished(project: string, published: boolean): Promise<PublishingSettings> {
-		return this.send("settings/publishing", "PATCH", { project, published });
+	setPublished(project: string, published: boolean, projectKey?: string): Promise<PublishingSettings> {
+		return this.send("settings/publishing", "PATCH", projectKey ? { projectKey, published } : { project, published });
+	}
+
+	/** RFC-008: lists paused ambiguous legacy published project conflicts (`GET /api/v1/settings/publishing/conflicts`). */
+	publishingConflicts(): Promise<{ conflicts: PublishingConflict[] }> {
+		return this.request("settings/publishing/conflicts");
+	}
+
+	/** RFC-008: resolves a legacy publishing conflict by selecting canonical `projectKeys` (`POST /api/v1/settings/publishing/conflicts/:legacyName/resolve`). */
+	resolvePublishingConflict(legacyName: string, projectKeys: string[]): Promise<PublishingSettings> {
+		return this.send(`settings/publishing/conflicts/${encodeURIComponent(legacyName)}/resolve`, "POST", { projectKeys });
+	}
+
+	/** RFC-008: dismisses a legacy publishing conflict while keeping all candidates private (`DELETE /api/v1/settings/publishing/conflicts/:legacyName`). */
+	dismissPublishingConflict(legacyName: string): Promise<PublishingSettings> {
+		return this.send(`settings/publishing/conflicts/${encodeURIComponent(legacyName)}`, "DELETE");
 	}
 
 	/** Counts what deleting the session (with its recorded descendants) would delete. */
@@ -341,14 +388,34 @@ export class PikaApi {
 		return this.send(`sessions/${encodeURIComponent(id)}`, "PATCH", { hidden });
 	}
 
-	/** Counts what deleting the project would delete. */
+	/** Counts what deleting the project would delete (by legacy name). */
 	projectDeletion(project: string): Promise<Deletion> {
 		return this.request(`projects/${encodeURIComponent(project)}/deletion`);
 	}
 
-	/** Deletes the project's sessions, their descendants, and its Herder runs, and unpublishes it. */
+	/** RFC-008: counts what deleting a canonical `projectKey` would delete, including `crossProjectChildren` (`GET /api/v1/projects/deletion?projectKey=...`). */
+	projectDeletionByKey(projectKey: string): Promise<Deletion> {
+		return this.request("projects/deletion", { projectKey });
+	}
+
+	/** Deletes the project's sessions, their descendants, and its Herder runs, and unpublishes it (by legacy name). */
 	deleteProject(project: string): Promise<Deletion> {
 		return this.send(`projects/${encodeURIComponent(project)}`, "DELETE");
+	}
+
+	/** RFC-008: deletes a project strictly by canonical `projectKey` (`DELETE /api/v1/projects?projectKey=...`). */
+	deleteProjectByKey(projectKey: string): Promise<Deletion> {
+		return this.send("projects", "DELETE", undefined, { projectKey });
+	}
+
+	/** RFC-008: lists local projects eligible for first-remote adoption (`GET /api/v1/projects/adopt-candidates`). */
+	projectAdoptCandidates(): Promise<{ candidates: AdoptLocalCandidate[] }> {
+		return this.request("projects/adopt-candidates");
+	}
+
+	/** RFC-008: atomically rebinds a local project key into a canonical repo key (`POST /api/v1/projects/adopt-local`). */
+	adoptLocalProject(body: { fromKey: string; toKey: string }): Promise<AdoptLocalResult> {
+		return this.send("projects/adopt-local", "POST", body);
 	}
 
 	facets(): Promise<Facets> {
@@ -438,12 +505,13 @@ export class PikaApi {
 		q: string;
 		device?: string;
 		project?: string;
+		projectKey?: string;
 		sort?: SearchSort;
 		cursor?: string;
 		limit?: number;
 	}): Promise<Page<SessionMatches>> {
-		const { q, device, project, sort, cursor, limit } = params;
-		return this.request("search", { q, device, project, group: "session", prefix: true, sort, cursor, limit });
+		const { q, device, project, projectKey, sort, cursor, limit } = params;
+		return this.request("search", { q, device, project, projectKey, group: "session", prefix: true, sort, cursor, limit });
 	}
 
 	/** Flat search hits matching `q`; the word being typed also matches as a prefix. */
@@ -451,12 +519,13 @@ export class PikaApi {
 		q: string;
 		device?: string;
 		project?: string;
+		projectKey?: string;
 		sort?: SearchSort;
 		cursor?: string;
 		limit?: number;
 	}): Promise<Page<SearchHit>> {
-		const { q, device, project, sort, cursor, limit } = params;
-		return this.request("search", { q, device, project, group: "entry", prefix: true, sort, cursor, limit });
+		const { q, device, project, projectKey, sort, cursor, limit } = params;
+		return this.request("search", { q, device, project, projectKey, group: "entry", prefix: true, sort, cursor, limit });
 	}
 
 	me(): Promise<Me> {
@@ -532,8 +601,45 @@ export class PikaApi {
 		return this.send("relay/messages", "POST", body);
 	}
 
-	relayRooms(): Promise<{ items: RelayRoom[] }> {
-		return this.request("relay/rooms");
+	relayRooms(options?: { includeArchived?: boolean }): Promise<{ items: RelayRoom[] }> {
+		return this.request("relay/rooms", options?.includeArchived ? { includeArchived: true } : {});
+	}
+
+	// --- RFC-008 Server-Authoritative Workspaces & Agents ----------------------------------------------------
+
+	/** Lists all Workspaces (`GET /api/v1/workspaces`). */
+	workspaces(): Promise<{ items: WorkspaceSummary[] }> {
+		return this.request("workspaces");
+	}
+
+	/** Creates a Workspace and its 1:1 `#ws-*` managed Chatroom (`POST /api/v1/workspaces`). */
+	createWorkspace(body: { name: string; slug?: string }): Promise<WorkspaceSummary> {
+		return this.send("workspaces", "POST", body);
+	}
+
+	/** Renames a Workspace while keeping `slug` and `roomName` immutable (`PATCH /api/v1/workspaces/:id`). */
+	renameWorkspace(id: string, body: { name: string }): Promise<WorkspaceSummary> {
+		return this.send(`workspaces/${encodeURIComponent(id)}`, "PATCH", body);
+	}
+
+	/** Deletes a Workspace, ungrouping its Agents and deleting its `#ws-*` room (`DELETE /api/v1/workspaces/:id`). */
+	deleteWorkspace(id: string): Promise<void> {
+		return this.send(`workspaces/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** Atomically moves a coding Agent to a Workspace or ungroups it (`PUT /api/v1/workspaces/agents/:nodeId/:agentId`). */
+	assignAgentWorkspace(nodeId: string, agentId: string, workspaceId: string | null): Promise<AssignAgentWorkspaceResult> {
+		return this.send(`workspaces/agents/${encodeURIComponent(nodeId)}/${encodeURIComponent(agentId)}`, "PUT", { workspaceId });
+	}
+
+	/** Lists server-tracked root Agents and/or Conversations (`GET /api/v1/agents`). */
+	agents(params?: { kind?: SessionKind | "all"; workspaceId?: string; nodeId?: string; includeArchived?: boolean }): Promise<{ items: NodeAgentSummary[] }> {
+		return this.request("agents", {
+			...(params?.kind ? { kind: params.kind } : {}),
+			...(params?.workspaceId ? { workspaceId: params.workspaceId } : {}),
+			...(params?.nodeId ? { nodeId: params.nodeId } : {}),
+			...(params?.includeArchived ? { includeArchived: true } : {}),
+		});
 	}
 
 	relayRoom(name: string, limit?: number, after?: number): Promise<RelayRoomDetail> {

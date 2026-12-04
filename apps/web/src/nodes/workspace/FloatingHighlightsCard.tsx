@@ -6,9 +6,10 @@
  */
 
 import { cx } from "../../components/ui";
-import { sanitize, type AgentRunState } from "../contract";
+import { sanitize, type AgentRunState, type AgentStopTaskResult, type StopTaskTarget } from "../contract";
 import { tip } from "../chrome/Tooltips";
 import type { HarnessContextUsage } from "./ComposerDock";
+import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
 import { formatContextWindow } from "./modelPreferences";
 
 export interface FloatingHighlightsChangedFile {
@@ -25,19 +26,16 @@ export interface FloatingHighlightsCardProps {
 	contextUsage?: HarnessContextUsage;
 	subagentsTelemetry?: Record<string, unknown>;
 	herderRuns?: Readonly<Record<string, Record<string, unknown>>>;
+	councils?: Readonly<Record<string, Record<string, unknown>>>;
 	processes?: readonly Record<string, unknown>[];
 	changedFiles?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
+	/** Opens the read-only DescendantInspector for any clicked Subagent, Herder run/step, or Council/advisor. */
+	onSelectDescendant?: (selection: DescendantSelection) => void;
+	/** Typed Stop control dispatched from run/deliberation headers. */
+	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	connected?: boolean;
 	className?: string;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-function asArray(value: unknown): Record<string, unknown>[] {
-	if (!Array.isArray(value)) return [];
-	return value.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined);
 }
 
 function strOf(obj: Record<string, unknown>, ...keys: string[]): string {
@@ -46,14 +44,6 @@ function strOf(obj: Record<string, unknown>, ...keys: string[]): string {
 		if (typeof value === "string" && value.trim()) return sanitize(value.trim());
 	}
 	return "";
-}
-
-function numOf(obj: Record<string, unknown>, ...keys: string[]): number | undefined {
-	for (const key of keys) {
-		const value = obj[key];
-		if (typeof value === "number" && Number.isFinite(value)) return value;
-	}
-	return undefined;
 }
 
 function basenameOf(path: string): string {
@@ -161,20 +151,12 @@ function ContextRing({ percent }: { percent: number }) {
 	);
 }
 
-function parseSubagents(telemetry: Record<string, unknown> | undefined): {
-	nodes: Record<string, unknown>[];
-	summaryCount?: number;
-} {
-	if (!telemetry) return { nodes: [] };
-	const listCandidate = telemetry.agents ?? telemetry.nodes ?? telemetry.children ?? telemetry.items;
-	if (Array.isArray(listCandidate)) {
-		return { nodes: asArray(listCandidate) };
-	}
-	const count = numOf(telemetry, "active", "running", "count", "total");
-	if (count !== undefined && count > 0) {
-		return { nodes: [], summaryCount: count };
-	}
-	return { nodes: [] };
+function StopMiniGlyph() {
+	return (
+		<svg width={9} height={9} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+			<rect x="2.5" y="2.5" width="7" height="7" rx="1.2" />
+		</svg>
+	);
 }
 
 function formatDiffStat(insertions: number | undefined, deletions: number | undefined): string {
@@ -196,9 +178,13 @@ export function FloatingHighlightsCard({
 	contextUsage,
 	subagentsTelemetry,
 	herderRuns,
+	councils,
 	processes,
 	changedFiles,
 	onSelectChangedFile,
+	onSelectDescendant,
+	onStopTask,
+	connected = true,
 	className,
 }: FloatingHighlightsCardProps) {
 	if (!open) return null;
@@ -207,21 +193,24 @@ export function FloatingHighlightsCard({
 	const cleanRunState = runState?.trim() ? sanitize(runState.trim()) : "";
 	const hasOverview = Boolean(cleanModeLabel || cleanRunState || contextUsage);
 
-	const parsedSubagents = parseSubagents(subagentsTelemetry);
+	const parsedSubagents = parseSubagentTree(subagentsTelemetry);
 	const hasSubagents = parsedSubagents.nodes.length > 0 || (parsedSubagents.summaryCount ?? 0) > 0;
 	const subagentCount = parsedSubagents.nodes.length > 0 ? parsedSubagents.nodes.length : (parsedSubagents.summaryCount ?? 0);
 
-	const herderEntries = herderRuns ? Object.entries(herderRuns) : [];
+	const parsedHerderRuns = parseHerderRuns(herderRuns);
+	const parsedCouncils = parseCouncils(councils);
+	const hasCouncils = parsedCouncils.length > 0;
+
 	const processList = processes ?? [];
-	const taskCount = herderEntries.length + processList.length;
+	const taskCount = parsedHerderRuns.length + processList.length;
 	const hasTasks = taskCount > 0;
 
 	const filesList = changedFiles ?? [];
 	const hasChanges = filesList.length > 0;
 
-	if (!hasOverview && !hasSubagents && !hasTasks && !hasChanges) return null;
+	if (!hasOverview && !hasSubagents && !hasCouncils && !hasTasks && !hasChanges) return null;
 
-	const firstSection = hasOverview ? "overview" : hasSubagents ? "subagents" : hasTasks ? "tasks" : "changes";
+	const firstSection = hasOverview ? "overview" : hasSubagents ? "subagents" : hasCouncils ? "councils" : hasTasks ? "tasks" : "changes";
 
 	const closeButton = (
 		<button
@@ -296,21 +285,23 @@ export function FloatingHighlightsCard({
 						</div>
 					</div>
 					{parsedSubagents.nodes.length > 0 ? (
-						<ul className="space-y-1">
-							{parsedSubagents.nodes.map((node, index) => {
-								const id = strOf(node, "agentId", "id", "sessionId") || `sub-${index}`;
-								const label = strOf(node, "name", "description", "agentType", "role") || id;
-								const state = strOf(node, "state", "status", "runState") || "running";
-								return (
-									<li key={id} className="flex items-center justify-between gap-2 py-0.5 text-[12px]" data-highlights-subagent={id}>
+						<ul className="-mx-2 space-y-0.5">
+							{parsedSubagents.nodes.map((node) => (
+								<li key={node.subagentId} data-highlights-subagent={node.subagentId} data-subagent-depth={node.depth}>
+									<button
+										type="button"
+										onClick={() => onSelectDescendant?.({ kind: "subagent", node })}
+										style={node.depth > 0 ? { paddingLeft: 8 + Math.min(node.depth, 4) * 10 } : undefined}
+										className="flex w-full items-center justify-between gap-2 rounded-[6px] px-2 py-1 text-left text-[12px] transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+									>
 										<span className="inline-flex min-w-0 items-center gap-1.5 text-ink">
-											<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(state))} aria-hidden="true" />
-											<span className="truncate">{label}</span>
+											<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(node.status))} aria-hidden="true" />
+											<span className="truncate">{node.label}</span>
 										</span>
-										<span className={cx("shrink-0 text-[11px]", statusTextTone(state))}>{state}</span>
-									</li>
-								);
-							})}
+										<span className={cx("shrink-0 text-[11px]", statusTextTone(node.status))}>{node.status}</span>
+									</button>
+								</li>
+							))}
 						</ul>
 					) : (
 						<div className="flex items-center justify-between gap-2 text-[12px]">
@@ -318,6 +309,70 @@ export function FloatingHighlightsCard({
 							<span className="text-ink tnum">{subagentCount}</span>
 						</div>
 					)}
+				</section>
+			)}
+
+			{hasCouncils && (
+				<section className="space-y-1.5" data-highlights-section="councils">
+					<div className="flex items-center justify-between gap-2 pb-0.5">
+						<h3 className="text-[12px] font-medium text-subtle">Council</h3>
+						<div className="flex items-center gap-1.5">
+							<span className="text-[11px] text-subtle tnum">{parsedCouncils.length}</span>
+							{firstSection === "councils" && closeButton}
+						</div>
+					</div>
+					<ul className="-mx-2 space-y-1.5">
+						{parsedCouncils.map((council) => (
+							<li key={council.councilId} className="space-y-0.5" data-highlights-council={council.councilId}>
+								<div className="flex items-center gap-1">
+									<button
+										type="button"
+										onClick={() => onSelectDescendant?.({ kind: "council", council })}
+										className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[6px] px-2 py-1 text-left text-[12px] transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+									>
+										<span className="inline-flex min-w-0 items-center gap-1.5 text-ink">
+											<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(council.status))} aria-hidden="true" />
+											<span className="truncate font-medium">{council.title}</span>
+										</span>
+										<span className={cx("shrink-0 text-[11px]", statusTextTone(council.status))}>{council.status}</span>
+									</button>
+									{council.running && onStopTask && (
+										<button
+											type="button"
+											disabled={!connected}
+											onClick={() => void onStopTask({ kind: "council", councilId: council.councilId })}
+											aria-label={`Stop council ${council.title}`}
+											data-highlights-stop-council={council.councilId}
+											data-stop-task="council"
+											{...tip("Stop Council deliberation")}
+											className="flex size-5 shrink-0 items-center justify-center rounded-[5px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+										>
+											<StopMiniGlyph />
+										</button>
+									)}
+								</div>
+								{council.advisors.length > 0 && (
+									<ul className="space-y-0.5 pl-3">
+										{council.advisors.map((advisor) => (
+											<li key={advisor.advisorId} data-highlights-council-advisor={advisor.advisorId}>
+												<button
+													type="button"
+													onClick={() => onSelectDescendant?.({ kind: "council_advisor", council, advisor })}
+													className="flex w-full items-center justify-between gap-2 rounded-[6px] px-2 py-0.5 text-left text-[11.5px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+												>
+													<span className="inline-flex min-w-0 items-center gap-1.5">
+														<span className={cx("size-[4px] shrink-0 rounded-full", statusDotTone(advisor.status))} aria-hidden="true" />
+														<span className="truncate">{advisor.label}</span>
+													</span>
+													<span className={cx("shrink-0 text-[10.5px]", statusTextTone(advisor.status))}>{advisor.status}</span>
+												</button>
+											</li>
+										))}
+									</ul>
+								)}
+							</li>
+						))}
+					</ul>
 				</section>
 			)}
 
@@ -330,21 +385,66 @@ export function FloatingHighlightsCard({
 							{firstSection === "tasks" && closeButton}
 						</div>
 					</div>
-					<ul className="space-y-1">
-						{herderEntries.map(([runId, payload]) => {
-							const cleanRunId = sanitize(runId);
-							const title = strOf(payload, "title", "goal", "phase") || cleanRunId;
-							const status = strOf(payload, "status", "state") || "running";
-							const completed = numOf(payload, "completedSteps", "completed");
-							const total = numOf(payload, "totalSteps", "total");
-							const trailing = completed !== undefined && total !== undefined ? `${completed}/${total}` : status;
+					<ul className="-mx-2 space-y-1">
+						{parsedHerderRuns.map((run) => {
+							const trailing =
+								run.completedSteps !== undefined && run.totalSteps !== undefined
+									? `${run.completedSteps}/${run.totalSteps}`
+									: run.status;
 							return (
-								<li key={cleanRunId} className="flex items-center justify-between gap-2 py-0.5 text-[12px]" data-highlights-herder={cleanRunId}>
-									<span className="inline-flex min-w-0 items-center gap-1.5 text-ink">
-										<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(status))} aria-hidden="true" />
-										<span className="truncate">{title}</span>
-									</span>
-									<span className={cx("shrink-0 font-mono text-[11px] tnum", statusTextTone(status))}>{trailing}</span>
+								<li key={run.runId} className="space-y-0.5" data-highlights-herder={run.runId}>
+									<div className="flex items-center gap-1">
+										<button
+											type="button"
+											onClick={() => onSelectDescendant?.({ kind: "herder_run", run })}
+											className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[6px] px-2 py-1 text-left text-[12px] transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+										>
+											<span className="inline-flex min-w-0 items-center gap-1.5 text-ink">
+												<span className={cx("size-[5px] shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
+												<span className="truncate">{run.title}</span>
+											</span>
+											<span className={cx("shrink-0 font-mono text-[11px] tnum", statusTextTone(run.status))}>{trailing}</span>
+										</button>
+										{run.running && onStopTask && (
+											<button
+												type="button"
+												disabled={!connected}
+												onClick={() =>
+													void onStopTask(
+														run.launchActive
+															? { kind: "herder_launch", runId: run.runId }
+															: { kind: "herder_run", runId: run.runId },
+													)
+												}
+												aria-label={run.launchActive ? `Stop Herder launch ${run.title}` : `Abort Herder run ${run.title}`}
+												data-highlights-stop-herder={run.runId}
+												data-stop-task={run.launchActive ? "herder_launch" : "herder_run"}
+												{...tip(run.launchActive ? "Stop Herder Launch" : "Abort Herder Run")}
+												className="flex size-5 shrink-0 items-center justify-center rounded-[5px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+											>
+												<StopMiniGlyph />
+											</button>
+										)}
+									</div>
+									{run.steps.length > 0 && (
+										<ul className="space-y-0.5 pl-3">
+											{run.steps.map((step) => (
+												<li key={step.stepId} data-highlights-herder-step={step.stepId}>
+													<button
+														type="button"
+														onClick={() => onSelectDescendant?.({ kind: "herder_step", run, step })}
+														className="flex w-full items-center justify-between gap-2 rounded-[6px] px-2 py-0.5 text-left text-[11.5px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+													>
+														<span className="inline-flex min-w-0 items-center gap-1.5">
+															<span className={cx("size-[4px] shrink-0 rounded-full", statusDotTone(step.status))} aria-hidden="true" />
+															<span className="truncate">{step.label}</span>
+														</span>
+														<span className={cx("shrink-0 text-[10.5px]", statusTextTone(step.status))}>{step.status}</span>
+													</button>
+												</li>
+											))}
+										</ul>
+									)}
 								</li>
 							);
 						})}
@@ -353,7 +453,7 @@ export function FloatingHighlightsCard({
 							const label = strOf(proc, "name", "command", "label") || id;
 							const status = strOf(proc, "status", "state") || "running";
 							return (
-								<li key={id} className="flex items-center justify-between gap-2 py-0.5 text-[12px]" data-highlights-process={id}>
+								<li key={id} className="flex items-center justify-between gap-2 px-2 py-0.5 text-[12px]" data-highlights-process={id}>
 									<span className="min-w-0 truncate font-mono text-[11.5px] text-ink">{label}</span>
 									<span className={cx("shrink-0 font-mono text-[11px]", statusTextTone(status))}>{status}</span>
 								</li>

@@ -3,7 +3,7 @@ import { storageKey } from "../lib/storage";
 export const MAJOR_MODE_VALUES = ["agent", "code", "writing", "browser", "desktop"] as const;
 export type MajorMode = (typeof MAJOR_MODE_VALUES)[number];
 
-export const SHELL_DOMAIN_VALUES = ["workspaces", "chatrooms", "pika"] as const;
+export const SHELL_DOMAIN_VALUES = ["agents", "conversations", "chatrooms", "pika"] as const;
 export type ShellDomain = (typeof SHELL_DOMAIN_VALUES)[number];
 
 /** Workspace's pane sizes and v2 shell state, kept per browser. */
@@ -47,7 +47,7 @@ export const LAYOUT_DEFAULTS: NodesLayout = {
 	highlightsOpen: true,
 	companionOpen: true,
 	majorMode: "agent",
-	domain: "workspaces",
+	domain: "agents",
 };
 
 /** Least and most width of each pane, in CSS pixels. */
@@ -86,7 +86,7 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 	};
 	const sidebar = stored.sidebar === "changes" || stored.sidebar === "files" ? stored.sidebar : LAYOUT_DEFAULTS.sidebar;
 	const majorMode = isMajorMode(stored.majorMode) ? stored.majorMode : LAYOUT_DEFAULTS.majorMode;
-	const domain = isShellDomain(stored.domain) ? stored.domain : LAYOUT_DEFAULTS.domain;
+	const domain = stored.domain === "workspaces" ? "agents" : isShellDomain(stored.domain) ? stored.domain : LAYOUT_DEFAULTS.domain;
 	return {
 		rail: width("rail"),
 		railOpen: flag("railOpen"),

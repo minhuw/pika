@@ -4,7 +4,7 @@ import { plainLine } from "../lib/relay";
 import type { OnlineSession, RelayEvent } from "../lib/types";
 import { Icon } from "./icons";
 import { Composer } from "./messenger/Composer";
-import { formatError, READER_QUERY, ROOM_NAME_RE, senderName } from "./messenger/helpers";
+import { formatError, isManagedRoom, READER_QUERY, ROOM_NAME_RE, senderName } from "./messenger/helpers";
 import { MessageList } from "./messenger/MessageList";
 import { MessageReader } from "./messenger/MessageReader";
 import { DeleteRoomDialog, NewRoomDialog } from "./messenger/RoomDialogs";
@@ -412,7 +412,7 @@ export function Messenger({
 				/>
 			)}
 
-			{confirmingDelete && activeRoom && (
+			{confirmingDelete && activeRoom && !isManagedRoom(activeRoom) && (
 				<DeleteRoomDialog
 					room={activeRoom}
 					onCancel={() => setConfirmingDelete(false)}

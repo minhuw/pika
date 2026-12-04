@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type ReactNode } from "react";
 import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuTrigger,
+} from "../../components/ui-shadcn/dropdown-menu";
 import { copyText } from "../../lib/clipboard";
 import { storageKey } from "../../lib/storage";
+import type { WorkspaceSummary } from "../../lib/types";
 import { SidebarGlyph } from "../chrome/Chrome";
 import { InlineRename } from "../chrome/InlineRename";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
@@ -10,6 +18,18 @@ import { tip } from "../chrome/Tooltips";
 import { agentLabel, homePath, paneLabel, paneSession, type NodeView } from "../client";
 import { sanitize, type Activity, type AgentInfo, type Checkout, type TerminalInfo } from "../contract";
 import { actionShortcut, type PageCommands } from "../keys";
+import {
+	AGENT_GROUP_BY_OPTIONS,
+	effectiveWorkspaceId,
+	groupAgentsByDirectory,
+	groupAgentsByMachine,
+	groupAgentsByProject,
+	groupAgentsByWorkspace,
+	groupByLabel,
+	isAgentGroupBy,
+	type AgentGroupBy,
+	type ProjectGroupItem,
+} from "./agent-grouping";
 import {
 	agentInboxKey,
 	attentionText,
@@ -35,10 +55,12 @@ import {
 	type Section,
 } from "./inbox";
 import { placeKey, type RailNode, type RailProject, type RailWorktree } from "./places";
-import { addMenu, agentMenu, checkoutMenu, killNeedsConfirm, nodeMenu, otherMenu, projectMenu, worktreeMenu, type CheckoutMenuActions, type CheckoutMenuState } from "./rail-menus";
+import { addMenu, agentMenu, checkoutMenu, killNeedsConfirm, nodeMenu, otherMenu, projectMenu, workspaceGroupMenu, worktreeMenu, type CheckoutMenuActions, type CheckoutMenuState } from "./rail-menus";
 import { installRailTree } from "./rail-tree";
 import { markLabel, sectionMark, StatusGlyph, type PaneMark } from "./status";
 import { OTHER } from "./store";
+
+export type { AgentGroupBy } from "./agent-grouping";
 
 /** One agent as the rail lists it: a terminal or managed RPC agent on some node, in some place (a worktree of a checkout, or "Other"). */
 export interface RailAgent {
@@ -117,21 +139,28 @@ export function useInbox(agents: readonly RailAgent[], selected: string | undefi
 
 // --- What the rail remembers ----------------------------------------------------------------------------------------
 
-export type RailView = "status" | "projects";
+export type RailView = AgentGroupBy;
 
 export interface RailPrefs {
 	view: RailView;
 	/** Status sections the user folded. */
 	collapsed: Section[];
 	/**
-	 * What the Projects view folds in this browser: nodes (by id), `node\n<project id>` for projects the server keeps
-	 * nothing for (no key), and `node\nother:` for the "Other" group. The server keeps the rest's folding.
+	 * What grouped views fold in this browser: workspaces (`ws:<id>`), canonical projects (`proj:<key>`),
+	 * machines (`node:<id>`), directories (`dir:<key>`), legacy nodes (by id), `node\n<project id>`, and `node\nother:`.
 	 */
 	folded: string[];
 }
 
 export const RAIL_KEY = "pika.nodes.rail";
-const RAIL_DEFAULTS: RailPrefs = { view: "projects", collapsed: [], folded: [] };
+const RAIL_DEFAULTS: RailPrefs = { view: "project", collapsed: [], folded: [] };
+
+function normalizeRailView(raw: unknown): RailView {
+	if (isAgentGroupBy(raw)) return raw;
+	if (raw === "projects") return "project";
+	if (raw === "status") return "recents";
+	return RAIL_DEFAULTS.view;
+}
 
 export function loadRailPrefs(storage: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): RailPrefs {
 	try {
@@ -140,7 +169,7 @@ export function loadRailPrefs(storage: Pick<Storage, "getItem"> | undefined = gl
 		const stored = parsed as Partial<Record<keyof RailPrefs, unknown>>;
 		const strings = (value: unknown) => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined);
 		return {
-			view: stored.view === "status" ? "status" : "projects",
+			view: normalizeRailView(stored.view),
 			collapsed: (strings(stored.collapsed)?.filter((item): item is Section => (SECTIONS as readonly string[]).includes(item)) ?? RAIL_DEFAULTS.collapsed),
 			folded: strings(stored.folded) ?? [],
 		};
@@ -209,6 +238,20 @@ export interface AgentRailProps {
 	onAddNode?: () => void;
 	/** Collapses the left sidebar (`[◧]` button in the 40 px sidebar header). */
 	onCollapse?: () => void;
+	/** RFC-008 server-authoritative Workspaces for the `Workspace` group view & `Move to Workspace` menu. */
+	workspaces?: readonly WorkspaceSummary[];
+	/** Server-authoritative `workspaceId` overrides keyed by `${nodeId}\n${agentId}`. */
+	agentWorkspaceOverrides?: ReadonlyMap<string, string | null>;
+	/** Opens the Create Workspace dialog. */
+	onCreateWorkspace?: () => void;
+	/** Opens the Rename Workspace dialog. */
+	onRenameWorkspace?: (workspace: WorkspaceSummary) => void;
+	/** Opens the Delete Workspace confirmation dialog. */
+	onDeleteWorkspace?: (workspace: WorkspaceSummary) => void;
+	/** Opens the Workspace's 1:1 `#ws-*` Chatroom directly in the Chatrooms domain. */
+	onOpenWorkspaceChatroom?: (workspace: WorkspaceSummary) => void;
+	/** Moves a coding Agent to `workspaceId` (or `null` to ungroup) via server-authoritative `PUT /api/v1/workspaces/agents/:nodeId/:agentId`. */
+	onAssignAgentWorkspace?: (nodeId: string, agentId: string, workspaceId: string | null) => void;
 	/** What the rail's menus do; without it, rows offer only opening, closing, copying, and killing. */
 	ops?: RailOps;
 	/** The page's shortcut handlers, where the rail puts its own (`rail.*`) while it shows. */
@@ -342,6 +385,7 @@ export function AgentRail(props: AgentRailProps) {
 		const sessionId = item.agent ? item.agent.sessionId : item.terminal?.status?.bridge?.session?.id;
 		const hasPane = props.canClosePane(key);
 		const kill = () => props.onKill(key, killNeedsConfirm(section));
+		const currentWorkspaceId = item.agent ? effectiveWorkspaceId(item, props.agentWorkspaceOverrides) : null;
 		const items: MenuEntry[] = ops
 			? agentMenu(
 					{
@@ -355,7 +399,7 @@ export function AgentRail(props: AgentRailProps) {
 						connected: connected(node),
 						canRename: !item.agent && can(node, "term.rename"),
 						canUnread: !item.agent && can(node, "pane.unread"),
-						...(item.agent ? { isRpc: true } : {}),
+						...(item.agent ? { isRpc: true, workspaceId: currentWorkspaceId, workspaces: props.workspaces ?? [] } : {}),
 					},
 					{
 						focus: () => props.onAgent(key),
@@ -374,10 +418,43 @@ export function AgentRail(props: AgentRailProps) {
 							: {}),
 						...(item.agent && ops.deleteAgent ? { deleteAgent: () => ops.deleteAgent!(node, item.agent!) } : {}),
 						...(item.agent && ops.openBrowser ? { openBrowser: () => ops.openBrowser!(node, item.agent!.agentId) } : {}),
+						...(item.agent && props.onAssignAgentWorkspace
+							? { assignWorkspace: (wid) => props.onAssignAgentWorkspace!(node, item.agent!.agentId, wid) }
+							: {}),
+						...(item.agent && props.onCreateWorkspace ? { createWorkspace: props.onCreateWorkspace } : {}),
 					},
 				)
 			: [
 					{ id: "open", label: "Open", icon: "terminal", run: () => props.onAgent(key) },
+					...(item.agent && props.onAssignAgentWorkspace
+						? [
+								{
+									id: "move-workspace",
+									label: "Move to Workspace",
+									icon: "folder" as const,
+									run: () => {},
+									submenu: [
+										...(props.workspaces ?? []).map((ws) => ({
+											id: `move-workspace:${ws.id}`,
+											label: ws.name,
+											checked: currentWorkspaceId === ws.id,
+											run: () => props.onAssignAgentWorkspace!(node, item.agent!.agentId, ws.id),
+										})),
+										...(currentWorkspaceId
+											? [
+													"separator" as const,
+													{
+														id: "ungroup-workspace",
+														label: "Ungroup",
+														icon: "close" as const,
+														run: () => props.onAssignAgentWorkspace!(node, item.agent!.agentId, null),
+													},
+												]
+											: []),
+									],
+								},
+							]
+						: []),
 					...(hasPane ? [{ id: "close-pane", label: "Close Pane", icon: "close" as const, run: () => props.onClosePane(key) }] : []),
 					"separator",
 					{ id: "copy-cwd", label: "Copy Working Directory", icon: "copy", run: () => void copyText(cwd) },
@@ -519,12 +596,30 @@ export function AgentRail(props: AgentRailProps) {
 		rowMenu.open({ ...at, items, label: nodeName(node), attrs: { "data-node-menu": node } });
 	};
 
-	/** Unified header `⋯` menu: Projects / Recents grouping + repository / worktree / agent / node actions. */
+	const onWorkspaceMenu = (workspace: WorkspaceSummary, at: MenuAt) => {
+		const foldKey = `ws:${workspace.id}`;
+		const items = workspaceGroupMenu(
+			{ workspace, folded: prefs.folded.includes(foldKey) },
+			{
+				openChatroom: () => props.onOpenWorkspaceChatroom?.(workspace),
+				rename: () => props.onRenameWorkspace?.(workspace),
+				deleteWorkspace: () => props.onDeleteWorkspace?.(workspace),
+				fold: () => fold(foldKey),
+			},
+		);
+		rowMenu.open({ ...at, items, label: workspace.name, attrs: { "data-workspace-menu": workspace.id } });
+	};
+
+	/** Unified header `⋯` menu: 5-mode Group by + repository / worktree / agent / node actions. */
 	const onOptionsMenu = (button: HTMLElement) => {
 		const viewEntries: MenuEntry[] = [
 			{ kind: "header", label: "Group by" },
-			{ id: "view-projects", label: "Projects", checked: prefs.view === "projects", run: () => setPrefs({ view: "projects" }) },
-			{ id: "view-status", label: "Recents", checked: prefs.view === "status", run: () => setPrefs({ view: "status" }) },
+			...AGENT_GROUP_BY_OPTIONS.map((opt) => ({
+				id: `view-${opt.id}`,
+				label: opt.label,
+				checked: prefs.view === opt.id,
+				run: () => setPrefs({ view: opt.id }),
+			})),
 		];
 		const actionEntries: MenuEntry[] = [];
 		if (ops) {
@@ -653,6 +748,7 @@ export function AgentRail(props: AgentRailProps) {
 		onWorktreeMenu,
 		onOtherMenu,
 		onNodeMenu,
+		onWorkspaceMenu,
 		isCollapsed,
 		toggleProject,
 		fold,
@@ -768,6 +864,61 @@ export function AgentRail(props: AgentRailProps) {
 					</button>
 				</div>
 			)}
+			<div className="flex shrink-0 items-center justify-between gap-1 px-2 pb-1.5" data-group-by-bar="">
+				<DropdownMenu modal={false}>
+					<DropdownMenuTrigger
+						type="button"
+						aria-label={`Group agents by ${groupByLabel(prefs.view)}`}
+						data-group-by-trigger=""
+						data-group-by-current={prefs.view}
+						className="inline-flex h-6 min-w-0 items-center gap-1.5 rounded-[6px] px-2 text-[11.5px] text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+					>
+						<span className="text-subtle">Group by</span>
+						<span className="font-medium text-ink">{groupByLabel(prefs.view)}</span>
+						<svg
+							width="10"
+							height="10"
+							viewBox="0 0 12 12"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="1.5"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							className="shrink-0 opacity-65"
+							aria-hidden="true"
+						>
+							<path d="m3 4.5 3 3 3-3" />
+						</svg>
+					</DropdownMenuTrigger>
+					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
+						{AGENT_GROUP_BY_OPTIONS.map((option) => (
+							<DropdownMenuItem
+								key={option.id}
+								data-group-by-option={option.id}
+								onClick={() => setPrefs({ view: option.id })}
+							>
+								<DropdownMenuIcon>
+									{prefs.view === option.id ? <Icon name="check" size={12} /> : null}
+								</DropdownMenuIcon>
+								<span className={cx(prefs.view === option.id && "font-medium text-ink")}>{option.label}</span>
+							</DropdownMenuItem>
+						))}
+					</DropdownMenuContent>
+				</DropdownMenu>
+				{prefs.view === "workspace" && props.onCreateWorkspace && (
+					<button
+						type="button"
+						onClick={props.onCreateWorkspace}
+						aria-label="New Workspace"
+						data-new-workspace=""
+						{...tip("New Workspace")}
+						className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] font-medium text-muted transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+					>
+						<PlusIcon />
+						<span>Workspace</span>
+					</button>
+				)}
+			</div>
 			{showFilter && (
 				<div className="shrink-0 px-2 pb-1.5">
 					<div className="relative flex items-center">
@@ -825,7 +976,18 @@ export function AgentRail(props: AgentRailProps) {
 				onPointerLeave={() => props.onHover(false)}
 				data-rail-list={prefs.view}
 			>
-				{prefs.view === "status" ? <StatusView {...viewProps} /> : <ProjectsView {...viewProps} />}
+				{prefs.view !== "recents" && <PinnedNeedsYou {...viewProps} />}
+				{prefs.view === "workspace" ? (
+					<WorkspaceGroupView {...viewProps} />
+				) : prefs.view === "machine" ? (
+					<MachineGroupView {...viewProps} />
+				) : prefs.view === "directory" ? (
+					<DirectoryGroupView {...viewProps} />
+				) : prefs.view === "recents" ? (
+					<StatusView {...viewProps} />
+				) : (
+					<ProjectGroupView {...viewProps} />
+				)}
 			</div>
 			{rowMenu.menu}
 		</>
@@ -843,6 +1005,7 @@ type ViewProps = AgentRailProps & {
 	onWorktreeMenu: (node: string, checkout: Checkout, worktree: RailWorktree, at: MenuAt) => void;
 	onOtherMenu: (node: string, at: MenuAt) => void;
 	onNodeMenu: (node: string, at: MenuAt, foldable: boolean) => void;
+	onWorkspaceMenu: (workspace: WorkspaceSummary, at: MenuAt) => void;
 	isCollapsed: (node: string, project: RailProject) => boolean;
 	toggleProject: (node: string, project: RailProject) => void;
 	/** Folds or unfolds a key of `RailPrefs.folded`. */
@@ -946,9 +1109,10 @@ function StatusView(props: ViewProps) {
 	);
 }
 
-/** Compact node strip: auto-hidden when 0 or 1 online node; shown when 2+ nodes exist or the sole node is offline/unpaired. */
-function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
-	if (!shouldShowNodes(nodes)) return null;
+/** Compact node strip: auto-hidden when 0 or 1 online node; when `onlyAttention` is set, only shown if any node is offline/unpaired/connecting/error. */
+function NodeStrip({ nodes, currentNode, onNode, onNodeMenu, onlyAttention = false }: ViewProps & { onlyAttention?: boolean }) {
+	const visible = onlyAttention ? nodes.some((view) => nodeLinkState(view) !== "online") : shouldShowNodes(nodes);
+	if (!visible) return null;
 	return (
 		<nav className="flex flex-wrap gap-x-1 gap-y-0.5 px-2 pb-1.5" aria-label="Nodes" data-node-strip="">
 			{nodes.map((view) => {
@@ -974,6 +1138,427 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu }: ViewProps) {
 				);
 			})}
 		</nav>
+	);
+}
+
+/** Crisp 1.5 px stroke Workspace icon (RFC-008: zero emoji/Unicode glyphs). */
+function WorkspaceGlyph({ className }: { className?: string }) {
+	return (
+		<svg
+			width="13"
+			height="13"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.5"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className={cx("shrink-0 text-subtle", className)}
+			aria-hidden="true"
+		>
+			<path d="M12 3 3 7.5 12 12l9-4.5L12 3Z" />
+			<path d="m3 12 9 4.5 9-4.5" />
+			<path d="m3 16.5 9 4.5 9-4.5" />
+		</svg>
+	);
+}
+
+/** Crisp 1.5 px stroke Chatroom glyph for inline Workspace -> `#ws-*` action. */
+function ChatroomGlyph() {
+	return (
+		<svg
+			width="12"
+			height="12"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.6"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+		>
+			<path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z" />
+		</svg>
+	);
+}
+
+/** Pinned "Needs you" section rendered cleanly at the top of grouped views when any Agent requires user attention. */
+function PinnedNeedsYou(props: ViewProps) {
+	const { inbox, agents, selected, onAgent, onRowMenu, nodes } = props;
+	const keys = inbox.layout.needs.filter((key) => shownByFilter(props, agents.get(key)));
+	if (keys.length === 0) return null;
+	const multiNode = nodes.length > 1;
+	return (
+		<section aria-label="Needs you" data-pinned-needs-you="" className="mb-1.5 border-b border-[var(--ws-line,var(--color-line))] pb-1.5">
+			<div className="flex h-6 items-center gap-1.5 px-3 text-[11px] font-medium text-yellow">
+				<span>Needs you</span>
+				<span className="font-normal text-subtle tnum">{keys.length}</span>
+			</div>
+			<ul className="space-y-0.5 px-1.5">
+				{keys.map((key) => {
+					const agent = agents.get(key);
+					const placement = inbox.placements.get(key);
+					if (!agent || !placement) return null;
+					const target = railItemTarget(agent);
+					const rowId = railItemId(agent);
+					const label = railItemLabel(agent);
+					const current = key === selected;
+					const mark = sectionMark(placement.section, target, placement.stale);
+					const attention = attentionText(target, placement, inbox.now) ?? NEED_LABELS[needKind(target)];
+					return (
+						<li key={key} className="ws-row group relative">
+							<button
+								type="button"
+								aria-current={current ? "true" : undefined}
+								data-active={current ? "true" : undefined}
+								className="flex h-[28px] w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row"
+								{...tip([attention, agent.where, agent.node.info.name].filter(Boolean).join(" · "))}
+								onClick={() => onAgent(key)}
+								{...menuEvents((at) => onRowMenu(key, at))}
+								data-sidebar-row={`needs:${key}`}
+								data-pinned-needs-row={rowId}
+							>
+								<ThreadGlyph mark={mark} />
+								<span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{label}</span>
+								{multiNode && (
+									<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle">
+										{agent.node.info.name}
+									</span>
+								)}
+								<span className="shrink-0 text-[11px] text-subtle tnum">
+									<StatusSlot placement={placement} now={inbox.now} />
+								</span>
+							</button>
+						</li>
+					);
+				})}
+			</ul>
+		</section>
+	);
+}
+
+/** RFC-008 Workspace group view: collapsible Workspace groups with inline Open Chatroom, member counts, and Ungrouped bucket. */
+function WorkspaceGroupView(props: ViewProps) {
+	const {
+		nodes,
+		agents,
+		inbox,
+		prefs,
+		fold,
+		filter,
+		workspaces = [],
+		agentWorkspaceOverrides,
+		onCreateWorkspace,
+		onOpenWorkspaceChatroom,
+		onWorkspaceMenu,
+	} = props;
+	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
+	const matchingAgents = [...agents.values()].filter((agent) => shownByFilter(props, agent));
+	const { groups, ungrouped } = useMemo(
+		() => groupAgentsByWorkspace(matchingAgents, workspaces, order, agentWorkspaceOverrides),
+		[matchingAgents, workspaces, order, agentWorkspaceOverrides],
+	);
+	const visibleGroups = filter
+		? groups.filter(
+				(g) =>
+					g.agents.length > 0 ||
+					g.workspace.name.toLowerCase().includes(filter.toLowerCase()) ||
+					g.workspace.roomName.toLowerCase().includes(filter.toLowerCase()),
+			)
+		: groups;
+	const multiNode = nodes.length > 1;
+	const ungroupedFoldKey = "ws:ungrouped";
+	const ungroupedOpen = Boolean(filter) || !prefs.folded.includes(ungroupedFoldKey);
+
+	return (
+		<>
+			<NodeStrip {...props} onlyAttention />
+			{filter && visibleGroups.length === 0 && ungrouped.length === 0 && (
+				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+					No threads match “{filter}”
+				</p>
+			)}
+			{!filter && workspaces.length === 0 && (
+				<div className="px-3 py-2 text-[12px] text-subtle" data-no-workspaces="">
+					<p className="mb-1.5">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
+					{onCreateWorkspace && (
+						<button
+							type="button"
+							onClick={onCreateWorkspace}
+							data-empty-create-workspace=""
+							className="font-medium text-accent hover:underline"
+						>
+							Create Workspace…
+						</button>
+					)}
+				</div>
+			)}
+			{visibleGroups.map(({ workspace, agents: members, activeMemberCount }) => {
+				const foldKey = `ws:${workspace.id}`;
+				const open = Boolean(filter) || !prefs.folded.includes(foldKey);
+				const row = `workspace:${workspace.id}`;
+				return (
+					<section
+						key={workspace.id}
+						aria-label={workspace.name}
+						data-workspace-group={workspace.id}
+						data-workspace-slug={workspace.slug}
+						className="mb-0.5"
+					>
+						<div className="group relative flex items-center">
+							<button
+								type="button"
+								aria-expanded={open}
+								className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 pr-14 text-left text-[12.5px] ws-nav-row"
+								{...tip(`${workspace.name} (${workspace.roomName})`)}
+								onClick={() => fold(foldKey)}
+								{...menuEvents((at) => onWorkspaceMenu(workspace, at))}
+								data-sidebar-row={row}
+								data-workspace-heading={workspace.id}
+							>
+								<Chevron open={open} />
+								<WorkspaceGlyph />
+								<span className="min-w-0 flex-1 truncate font-medium text-ink" data-workspace-name="">
+									{workspace.name}
+								</span>
+								{workspace.unreadCount > 0 && (
+									<span
+										className="size-[6px] shrink-0 rounded-full bg-accent"
+										aria-label={`${workspace.unreadCount} unread in ${workspace.roomName}`}
+										data-workspace-unread=""
+									/>
+								)}
+								<span className="shrink-0 text-[11px] text-subtle tnum" data-workspace-count="">
+									{activeMemberCount}
+								</span>
+							</button>
+							<span className="absolute inset-y-0 right-2 flex items-center gap-0.5">
+								{onOpenWorkspaceChatroom && (
+									<InlineHoverButton
+										label={`Open ${workspace.name} chatroom`}
+										rowKey={row}
+										onClick={() => onOpenWorkspaceChatroom(workspace)}
+										attrs={{ "data-workspace-open-chatroom": workspace.id }}
+									>
+										<ChatroomGlyph />
+									</InlineHoverButton>
+								)}
+								<InlineHoverButton
+									label={`${workspace.name} actions`}
+									rowKey={row}
+									onClick={(button) => onWorkspaceMenu(workspace, menuBelow(button))}
+									attrs={{ "data-workspace-more": workspace.id, "aria-haspopup": "menu" }}
+								>
+									<DotsIcon />
+								</InlineHoverButton>
+							</span>
+						</div>
+						{open &&
+							(members.length > 0 ? (
+								<ul className="space-y-0.5 px-1.5" aria-label={`Agents in ${workspace.name}`}>
+									{members.map((agent) => {
+										const placement = inbox.placements.get(agent.key);
+										return placement ? (
+											<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={multiNode} />
+										) : null;
+									})}
+								</ul>
+							) : (
+								<p className="py-1 pr-3 pl-7 text-[11.5px] text-subtle" data-workspace-empty={workspace.id}>
+									No agents assigned
+								</p>
+							))}
+					</section>
+				);
+			})}
+			{ungrouped.length > 0 && (
+				<section aria-label="Ungrouped" data-workspace-group="ungrouped" className="mb-0.5">
+					<button
+						type="button"
+						aria-expanded={ungroupedOpen}
+						className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row"
+						onClick={() => fold(ungroupedFoldKey)}
+						data-sidebar-row="workspace:ungrouped"
+					>
+						<Chevron open={ungroupedOpen} />
+						<span className="min-w-0 flex-1 truncate font-medium text-muted">Ungrouped</span>
+						<span className="shrink-0 text-[11px] text-subtle tnum">{ungrouped.length}</span>
+					</button>
+					{ungroupedOpen && (
+						<ul className="space-y-0.5 px-1.5" aria-label="Ungrouped agents">
+							{ungrouped.map((agent) => {
+								const placement = inbox.placements.get(agent.key);
+								return placement ? (
+									<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent="workspace:ungrouped" indent="project" showNodeBadge={multiNode} />
+								) : null;
+							})}
+						</ul>
+					)}
+				</section>
+			)}
+		</>
+	);
+}
+
+/** RFC-008 Machine group view: groups coding Agents strictly by `nodeId`. */
+function MachineGroupView(props: ViewProps) {
+	const { nodes, agents, inbox, prefs, fold, filter, currentNode, onNode, onNodeMenu, ops } = props;
+	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
+	const matchingAgents = [...agents.values()].filter((agent) => shownByFilter(props, agent));
+	const groups = useMemo(() => groupAgentsByMachine(nodes, matchingAgents, order), [nodes, matchingAgents, order]);
+	const visibleGroups = filter
+		? groups.filter((g) => g.agents.length > 0 || g.node.info.name.toLowerCase().includes(filter.toLowerCase()))
+		: groups;
+
+	return (
+		<>
+			{filter && visibleGroups.length === 0 && (
+				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+					No threads match “{filter}”
+				</p>
+			)}
+			{visibleGroups.map(({ node: view, agents: list }) => {
+				const nodeId = view.info.id;
+				const state = nodeLinkState(view);
+				const foldKey = `machine:${nodeId}`;
+				const open = Boolean(filter) || !prefs.folded.includes(foldKey);
+				const row = `node:${nodeId}`;
+				return (
+					<section
+						key={nodeId}
+						aria-label={view.info.name}
+						data-machine-group={nodeId}
+						data-node-projects={nodeId}
+						data-node-state={state}
+						className="mb-1"
+					>
+						<div className="group relative flex items-center">
+							<button
+								type="button"
+								aria-current={nodeId === currentNode ? "page" : undefined}
+								aria-expanded={open}
+								className={cx(
+									"mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row",
+									ops && "group-hover:pr-8 group-focus-within:pr-8",
+									state !== "online" && "text-muted",
+								)}
+								onClick={() => {
+									fold(foldKey);
+									onNode(nodeId);
+								}}
+								{...(ops ? menuEvents((at) => onNodeMenu(nodeId, at, true)) : {})}
+								data-sidebar-row={row}
+								data-node={nodeId}
+								data-node-state={state}
+							>
+								<Chevron open={open} />
+								<NodeGlyph state={state} labelled={state !== "online"} />
+								<span className="min-w-0 flex-1 truncate">
+									<span className="font-medium text-ink">{view.info.name}</span>
+									{view.info.host && <span className="ml-1.5 text-[11px] text-subtle">{view.info.host}</span>}
+								</span>
+								{state !== "online" ? (
+									<span className="shrink-0 text-[11px] text-subtle">{NODE_STATE_LABELS[state]}</span>
+								) : (
+									<span className="shrink-0 text-[11px] text-subtle tnum">{list.length}</span>
+								)}
+							</button>
+							{ops && (
+								<span className="pointer-events-none absolute inset-y-0 right-2 flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+									<InlineHoverButton
+										label={`${view.info.name} actions`}
+										rowKey={row}
+										onClick={(button) => onNodeMenu(nodeId, menuBelow(button), true)}
+										attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
+									>
+										<DotsIcon />
+									</InlineHoverButton>
+								</span>
+							)}
+						</div>
+						{open &&
+							(list.length > 0 ? (
+								<ul className="space-y-0.5 px-1.5" aria-label={`Agents on ${view.info.name}`}>
+									{list.map((agent) => {
+										const placement = inbox.placements.get(agent.key);
+										return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" /> : null;
+									})}
+								</ul>
+							) : (
+								<p className="py-1 pr-3 pl-7 text-[11.5px] text-subtle">No active agents</p>
+							))}
+					</section>
+				);
+			})}
+		</>
+	);
+}
+
+/** RFC-008 Directory group view: groups coding Agents strictly by `(nodeId, cwd)`. */
+function DirectoryGroupView(props: ViewProps) {
+	const { nodes, agents, inbox, prefs, fold, filter, homeOf } = props;
+	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
+	const matchingAgents = [...agents.values()].filter((agent) => shownByFilter(props, agent));
+	const groups = useMemo(() => groupAgentsByDirectory(matchingAgents, homeOf, order), [matchingAgents, homeOf, order]);
+	const multiNode = nodes.length > 1;
+
+	return (
+		<>
+			<NodeStrip {...props} onlyAttention />
+			{filter && groups.length === 0 && (
+				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
+					No threads match “{filter}”
+				</p>
+			)}
+			{!filter && groups.length === 0 && (
+				<p className="px-3 py-2 text-[12px] text-subtle" data-empty-threads="">
+					No threads yet
+				</p>
+			)}
+			{groups.map((group) => {
+				const foldKey = `dir:${group.key}`;
+				const open = Boolean(filter) || !prefs.folded.includes(foldKey);
+				const row = `dir:${group.key}`;
+				return (
+					<section
+						key={group.key}
+						aria-label={group.label}
+						data-directory-group={group.key}
+						data-directory-cwd={group.cwd}
+						className="mb-0.5"
+					>
+						<button
+							type="button"
+							aria-expanded={open}
+							className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12px] ws-nav-row"
+							{...tip(`${group.cwd} · ${group.nodeName}`)}
+							onClick={() => fold(foldKey)}
+							data-sidebar-row={row}
+						>
+							<Chevron open={open} />
+							<FolderGlyph />
+							<span className="min-w-0 flex-1 truncate font-mono text-[11.5px] font-medium text-ink" data-directory-label="">
+								{group.label}
+							</span>
+							{multiNode && (
+								<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle">
+									{group.nodeName}
+								</span>
+							)}
+							<FoldedSummary list={group.agents} inbox={inbox} open={open} />
+						</button>
+						{open && (
+							<ul className="space-y-0.5 px-1.5" aria-label={`Agents in ${group.label}`}>
+								{group.agents.map((agent) => {
+									const placement = inbox.placements.get(agent.key);
+									return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" /> : null;
+								})}
+							</ul>
+						)}
+					</section>
+				);
+			})}
+		</>
 	);
 }
 
@@ -1091,135 +1676,277 @@ const MARK_TIPS: Record<string, string> = {
 };
 
 /**
- * The default Projects view: collapsible projects with single-line 30 px thread rows directly underneath
- * when a project has 1 worktree, or crisp worktree sub-rows (`main`, `feat/x`) when it has 2+ worktrees.
- * Auto-hides node headers when a single online node is connected.
+ * RFC-008 Project group view: groups coding Agents strictly by canonical `projectKey` (`repo:<url>` merges
+ * checkouts across machines with subtle Node badges; duplicate basenames disambiguate via trailing parent or org/host).
+ * Preserves full single-node worktree/checkout interactions via `ProjectBlock`.
  */
-function ProjectsView(props: ViewProps) {
-	const { nodes, agents, inbox, prefs, currentNode, currentPlace, onNode, railNodeOf, homeOf, ops, filter, onNodeMenu } = props;
+function ProjectGroupView(props: ViewProps) {
+	const { nodes, agents, inbox, currentNode, currentPlace, railNodeOf, homeOf, ops, filter } = props;
 	const [more, setMore] = useState<string | undefined>();
 	const order = useMemo(() => new Map(flatLayout(inbox.layout).map((key, index) => [key, index])), [inbox.layout]);
-	const showNodeHeaders = shouldShowNodes(nodes);
+	const allAgents = useMemo(() => [...agents.values()], [agents]);
+	const multiNode = nodes.length > 1;
 
-	let filterMatches = 0;
-	const renderedNodes = nodes.map((view) => {
-		const node = view.info.id;
-		const state = nodeLinkState(view);
-		const rail = railNodeOf(node);
-		const home = homeOf(node);
-		const mine = [...agents.values()].filter((agent) => agent.node.info.id === node).sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0));
-		const byPlace = new Map<string, RailAgent[]>();
-		for (const agent of mine) byPlace.set(agent.place, [...(byPlace.get(agent.place) ?? []), agent]);
-		const active = node === currentNode ? currentPlace : undefined;
-		const agentsOf = (project: RailProject) => project.checkouts.flatMap(({ worktrees }) => worktrees.flatMap((worktree) => byPlace.get(worktree.place) ?? []));
-		const holds = (project: RailProject, place: string | undefined) => place !== undefined && project.checkouts.some(({ worktrees }) => worktrees.some((worktree) => worktree.place === place));
-		const projects = rail?.projects ?? [];
-		const shown = projects.filter((project) =>
-			filter
-				? projectMatches(project, filter) || agentsOf(project).some((agent) => shownByFilter(props, agent))
-				: agentsOf(project).length > 0 || holds(project, active) || project.checkouts.some(({ checkout }) => checkout.source === "configured"),
-		);
-		const rest = filter ? [] : projects.filter((project) => !shown.includes(project));
-		const others = (byPlace.get(OTHER) ?? []).filter((agent) => shownByFilter(props, agent));
-		filterMatches += shown.length + others.length;
-		const nodeRow = `node:${node}`;
-		const nodeFolded = showNodeHeaders && !filter && prefs.folded.includes(node);
-		const ready = view.link.kind === "ready";
-		const block = (project: RailProject) => (
-			<ProjectBlock
-				key={project.id}
+	const byPlaceByNode = useMemo(() => {
+		const map = new Map<string, Map<string, RailAgent[]>>();
+		const sorted = [...allAgents].sort((a, b) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0));
+		for (const agent of sorted) {
+			const nodeId = agent.node.info.id;
+			let byPlace = map.get(nodeId);
+			if (!byPlace) {
+				byPlace = new Map();
+				map.set(nodeId, byPlace);
+			}
+			const list = byPlace.get(agent.place);
+			if (list) list.push(agent);
+			else byPlace.set(agent.place, [agent]);
+		}
+		return map;
+	}, [allAgents, order]);
+
+	const groups = useMemo(
+		() =>
+			groupAgentsByProject(nodes, allAgents, railNodeOf, order, {
+				...(currentNode ? { nodeId: currentNode } : {}),
+				...(currentPlace ? { place: currentPlace } : {}),
+			}),
+		[nodes, allAgents, railNodeOf, order, currentNode, currentPlace],
+	);
+
+	const lowerFilter = filter.toLowerCase();
+	const visibleGroups = useMemo(() => {
+		if (!filter) return groups;
+		return groups.filter((group) => {
+			if (group.displayName.toLowerCase().includes(lowerFilter)) return true;
+			if (group.projectKey.toLowerCase().includes(lowerFilter)) return true;
+			if (group.repository?.toLowerCase().includes(lowerFilter)) return true;
+			if (group.singleNodeProject && projectMatches(group.singleNodeProject.project, filter)) return true;
+			if (group.railProjects?.some(({ project }) => projectMatches(project, filter))) return true;
+			return group.agents.some((agent) => shownByFilter(props, agent));
+		});
+	}, [groups, filter, lowerFilter, props]);
+
+	const shownSingleNodeIds = useMemo(() => {
+		const set = new Set<string>();
+		for (const group of groups) {
+			if (group.singleNodeProject) {
+				set.add(`${group.singleNodeProject.nodeId}\n${group.singleNodeProject.project.id}`);
+			}
+		}
+		return set;
+	}, [groups]);
+
+	const otherCards = nodes.flatMap((view) => {
+		const nodeId = view.info.id;
+		const byPlace = byPlaceByNode.get(nodeId) ?? new Map<string, RailAgent[]>();
+		const list = (byPlace.get(OTHER) ?? []).filter((agent) => !agent.agent?.projectKey && shownByFilter(props, agent));
+		if (list.length === 0) return [];
+		return [
+			<OtherCard
+				key={`other:${nodeId}`}
 				{...props}
-				node={node}
-				home={home}
-				project={project}
+				node={nodeId}
+				home={homeOf(nodeId)}
+				list={list}
 				byPlace={byPlace}
-				active={active}
-				parent={showNodeHeaders ? nodeRow : undefined}
-			/>
-		);
-		return (
-			<section key={node} aria-label={view.info.name} data-node-projects={node} data-node-state={state} className={cx(showNodeHeaders && "pb-1")}>
-				{showNodeHeaders && (
-					<button
-						type="button"
-						aria-current={node === currentNode ? "page" : undefined}
-						aria-expanded={ops ? !nodeFolded : undefined}
-						className={cx("mx-1.5 flex h-7 w-[calc(100%-12px)] items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row", state !== "online" && "text-muted")}
-						onClick={() => onNode(node)}
-						{...(ops ? menuEvents((at) => onNodeMenu(node, at, true)) : {})}
-						data-sidebar-row={nodeRow}
-						data-node={node}
-						data-node-state={state}
-					>
-						<NodeGlyph state={state} labelled={state !== "online"} />
-						<span className="min-w-0 flex-1 truncate">
-							<span className="text-[12px] font-medium text-ink">{view.info.name}</span>
-							{view.info.host && <span className="ml-1.5 text-[11px] text-subtle">{view.info.host}</span>}
-						</span>
-						{nodeFolded && <span className="shrink-0 text-[11px] text-subtle">Collapsed</span>}
-						{state !== "online" && <span className="shrink-0 text-[11px] text-subtle">{NODE_STATE_LABELS[state]}</span>}
-					</button>
-				)}
-				{!nodeFolded && ready && !rail && (
-					<p className="px-3 py-1.5 text-[12px] text-subtle" role="status">
-						Listing repositories…
-					</p>
-				)}
-				{!nodeFolded && ready && rail && projects.length === 0 && others.length === 0 && !filter && ops && (
-					<div className="px-3 py-1.5 text-[12px] text-subtle" data-no-projects={node}>
-						{ops.can(node, "checkouts") ? (
-							<>
-								No repositories yet.{" "}
-								<button type="button" className="font-medium text-accent hover:underline" onClick={() => ops.addCheckout(node)} data-empty-add-checkout="">
-									Add Repository…
-								</button>
-							</>
-						) : (
-							<span data-update-node="">Update pika-node on {view.info.name} to see its repositories and worktrees.</span>
-						)}
-					</div>
-				)}
-				{!nodeFolded && shown.map(block)}
-				{!nodeFolded && others.length > 0 && (
-					<OtherCard
-						{...props}
-						node={node}
-						home={home}
-						list={others}
-						byPlace={byPlace}
-						active={active}
-						parent={showNodeHeaders ? nodeRow : undefined}
-					/>
-				)}
-				{!nodeFolded && rest.length > 0 && (
-					<>
-						<button
-							type="button"
-							className="mx-1.5 flex h-7 w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2.5 text-left text-[11.5px] text-subtle ws-nav-row"
-							aria-expanded={more === node}
-							onClick={() => setMore(more === node ? undefined : node)}
-							data-sidebar-row={`more:${node}`}
-							data-sidebar-parent={showNodeHeaders ? nodeRow : undefined}
-							data-more-projects=""
-						>
-							{more === node ? "Fewer projects" : `${rest.length} more ${rest.length === 1 ? "project" : "projects"}`}
-						</button>
-						{more === node && rest.map(block)}
-					</>
-				)}
-			</section>
-		);
+				active={nodeId === currentNode ? currentPlace : undefined}
+				showNodeBadge={multiNode}
+			/>,
+		];
 	});
+
+	const filterMatches = visibleGroups.length + otherCards.length;
 
 	return (
 		<>
+			<NodeStrip {...props} />
 			{filter && filterMatches === 0 && (
 				<p className="px-3 py-2 text-[12px] text-subtle" role="status" data-no-matches="">
 					No threads match “{filter}”
 				</p>
 			)}
-			{renderedNodes}
+			{visibleGroups.map((group) => {
+				if (group.singleNodeProject) {
+					const { nodeId, project } = group.singleNodeProject;
+					const byPlace = byPlaceByNode.get(nodeId) ?? new Map<string, RailAgent[]>();
+					return (
+						<ProjectBlock
+							key={`${nodeId}\n${project.id}`}
+							{...props}
+							node={nodeId}
+							home={homeOf(nodeId)}
+							project={project}
+							displayName={group.displayName}
+							{...(group.qualifier ? { qualifier: group.qualifier } : {})}
+							projectKey={group.projectKey}
+							showNodeBadge={multiNode}
+							byPlace={byPlace}
+							active={nodeId === currentNode ? currentPlace : undefined}
+						/>
+					);
+				}
+				return (
+					<CanonicalProjectBlock
+						key={group.projectKey}
+						{...props}
+						group={group}
+						byPlaceByNode={byPlaceByNode}
+						showNodeBadge={group.nodeIds.length > 1 || multiNode}
+					/>
+				);
+			})}
+			{otherCards}
+			{nodes.map((view) => {
+				const nodeId = view.info.id;
+				const rail = railNodeOf(nodeId);
+				const ready = view.link.kind === "ready";
+				const byPlace = byPlaceByNode.get(nodeId) ?? new Map<string, RailAgent[]>();
+				const rest = filter
+					? []
+					: (rail?.projects ?? []).filter((project) => !shownSingleNodeIds.has(`${nodeId}\n${project.id}`) && !groups.some((g) => g.agents.some((a) => a.node.info.id === nodeId) && g.repository && g.repository === project.repository));
+				const nodeHasAnyAgents = allAgents.some((a) => a.node.info.id === nodeId);
+				return (
+					<div key={`node-meta:${nodeId}`}>
+						{ready && !rail && (
+							<p className="px-3 py-1.5 text-[12px] text-subtle" role="status">
+								Listing repositories…
+							</p>
+						)}
+						{ready && rail && rail.projects.length === 0 && !nodeHasAnyAgents && !filter && ops && (
+							<div className="px-3 py-1.5 text-[12px] text-subtle" data-no-projects={nodeId}>
+								{ops.can(nodeId, "checkouts") ? (
+									<>
+										No repositories yet.{" "}
+										<button type="button" className="font-medium text-accent hover:underline" onClick={() => ops.addCheckout(nodeId)} data-empty-add-checkout="">
+											Add Repository…
+										</button>
+									</>
+								) : (
+									<span data-update-node="">Update pika-node on {view.info.name} to see its repositories and worktrees.</span>
+								)}
+							</div>
+						)}
+						{rest.length > 0 && (
+							<>
+								<button
+									type="button"
+									className="mx-1.5 flex h-7 w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2.5 text-left text-[11.5px] text-subtle ws-nav-row"
+									aria-expanded={more === nodeId}
+									onClick={() => setMore(more === nodeId ? undefined : nodeId)}
+									data-sidebar-row={`more:${nodeId}`}
+									data-more-projects=""
+								>
+									{more === nodeId ? "Fewer projects" : `${rest.length} more ${rest.length === 1 ? "project" : "projects"}`}
+								</button>
+								{more === nodeId &&
+									rest.map((project) => (
+										<ProjectBlock
+											key={`${nodeId}\n${project.id}`}
+											{...props}
+											node={nodeId}
+											home={homeOf(nodeId)}
+											project={project}
+											showNodeBadge={multiNode}
+											byPlace={byPlace}
+											active={nodeId === currentNode ? currentPlace : undefined}
+										/>
+									))}
+							</>
+						)}
+					</div>
+				);
+			})}
 		</>
+	);
+}
+
+/** Multi-node merged `repo:<url>` or canonical `local:<nodeId>:<hash>` project block. */
+function CanonicalProjectBlock(
+	props: ViewProps & {
+		group: ProjectGroupItem;
+		byPlaceByNode: ReadonlyMap<string, Map<string, RailAgent[]>>;
+		showNodeBadge: boolean;
+	},
+) {
+	const { group, byPlaceByNode, inbox, filter, prefs, fold, homeOf, currentNode, currentPlace, showNodeBadge } = props;
+	const foldKey = `proj:${group.projectKey}`;
+	const row = `proj:${group.projectKey}`;
+	const open = Boolean(filter) || !prefs.folded.includes(foldKey);
+	const lowerFilter = filter.toLowerCase();
+	const projectHit =
+		Boolean(filter) &&
+		(group.displayName.toLowerCase().includes(lowerFilter) ||
+			group.projectKey.toLowerCase().includes(lowerFilter) ||
+			Boolean(group.repository?.toLowerCase().includes(lowerFilter)));
+	const list = group.agents.filter((agent) => !filter || projectHit || shownByFilter(props, agent));
+	const hint = group.repository ? `${group.displayName} (${group.repository})` : group.projectRoot ?? group.projectKey;
+	const matchingWorktreeCards =
+		filter && group.railProjects
+			? group.railProjects.flatMap(({ nodeId, project }) =>
+					project.checkouts.flatMap(({ checkout, worktrees }) =>
+						worktrees.length > 1
+							? worktrees
+									.filter((wt) =>
+										[wt.title, wt.meta ?? ""].some((text) => text.toLowerCase().includes(lowerFilter)),
+									)
+									.map((worktree) => ({ nodeId, checkout, worktree }))
+							: [],
+					),
+				)
+			: [];
+	const worktreePlaces = new Set(matchingWorktreeCards.map(({ nodeId, worktree }) => `${nodeId}\n${worktree.place}`));
+	const flatAgents = list.filter((agent) => !worktreePlaces.has(`${agent.node.info.id}\n${agent.place}`));
+
+	return (
+		<section aria-label={group.displayName} data-project={group.projectKey} data-project-key={group.projectKey} className="mb-0.5">
+			<button
+				type="button"
+				aria-expanded={open}
+				className="mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row"
+				{...tip(hint)}
+				onClick={() => fold(foldKey)}
+				data-sidebar-row={row}
+				data-project-heading=""
+			>
+				<Chevron open={open} />
+				<FolderGlyph />
+				<span className="min-w-0 flex-1 truncate font-medium text-ink" data-project-name="">
+					{group.displayName}
+				</span>
+				{group.qualifier && (
+					<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
+						{group.qualifier}
+					</span>
+				)}
+				<FoldedSummary list={list} inbox={inbox} open={open} />
+			</button>
+			{open && flatAgents.length > 0 && (
+				<ul className="space-y-0.5 px-1.5" aria-label={`Threads in ${group.displayName}`}>
+					{flatAgents.map((agent) => {
+						const placement = inbox.placements.get(agent.key);
+						return placement ? (
+							<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={showNodeBadge} />
+						) : null;
+					})}
+				</ul>
+			)}
+			{open &&
+				matchingWorktreeCards.map(({ nodeId, checkout, worktree }) => (
+					<WorktreeCard
+						key={`${nodeId}\n${worktree.place}`}
+						{...props}
+						node={nodeId}
+						home={homeOf(nodeId)}
+						checkout={checkout}
+						worktree={worktree}
+						byPlace={byPlaceByNode.get(nodeId) ?? new Map<string, RailAgent[]>()}
+						active={nodeId === currentNode ? currentPlace : undefined}
+						parent={row}
+						projectHit={false}
+						showNodeBadge={showNodeBadge}
+					/>
+				))}
+		</section>
 	);
 }
 
@@ -1231,6 +1958,8 @@ type BlockProps = ViewProps & {
 	parent?: string;
 	/** The filter names the project itself: all its agents show. */
 	projectHit?: boolean;
+	/** Render a subtle neutral Node badge on nested Agent rows when multiple nodes are connected. */
+	showNodeBadge?: boolean;
 };
 
 /** The strongest state and count of a folded group's threads. */
@@ -1246,9 +1975,17 @@ function FoldedSummary({ list, inbox, open }: { list: readonly RailAgent[]; inbo
 }
 
 /** One project: collapsible heading with hover `+` and `⋯`; flattens directly to threads when there is 1 worktree, or nests crisp worktree sub-rows when 2+. */
-function ProjectBlock(props: BlockProps & { project: RailProject }) {
-	const { node, home, project, byPlace, inbox, filter, ops, renaming, setRenaming, commitRename, isCollapsed, toggleProject, onProjectMenu, parent } = props;
+function ProjectBlock(
+	props: BlockProps & {
+		project: RailProject;
+		displayName?: string;
+		qualifier?: string;
+		projectKey?: string;
+	},
+) {
+	const { node, home, project, displayName, qualifier, projectKey, showNodeBadge, byPlace, inbox, filter, ops, renaming, setRenaming, commitRename, isCollapsed, toggleProject, onProjectMenu, parent } = props;
 	const row = projectRow(node, project);
+	const headingLabel = displayName ?? project.name;
 	const open = Boolean(filter) || !isCollapsed(node, project);
 	const list = project.checkouts.flatMap(({ worktrees }) => worktrees.flatMap((worktree) => byPlace.get(worktree.place) ?? []));
 	const onlyEntry = !project.showPaths && project.checkouts.length === 1 ? project.checkouts[0] : undefined;
@@ -1258,20 +1995,25 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent && primaryWorktree && !primaryWorktree.prunable);
 	const editing = renaming === row || renaming === `${row}\ncheckout`;
 	const hint = only ? homePath(sanitize(only.path), home) : project.repository;
-	const projectHit = Boolean(filter) && projectMatches(project, filter);
+	const projectHit = Boolean(filter) && (projectMatches(project, filter) || headingLabel.toLowerCase().includes(filter.toLowerCase()));
 	const singleWorktreeAgents = singleWorktree
 		? (byPlace.get(singleWorktree.place) ?? []).filter((agent) => !filter || projectHit || shownByFilter(props, agent))
 		: [];
 	const hoverRightPad = ops ? (canStartThread ? "group-hover:pr-13 group-focus-within:pr-13" : "group-hover:pr-8 group-focus-within:pr-8") : undefined;
 
 	return (
-		<section aria-label={project.name} data-project={project.id} className="mb-0.5">
+		<section
+			aria-label={headingLabel}
+			data-project={project.id}
+			{...(projectKey ? { "data-project-key": projectKey } : {})}
+			className="mb-0.5"
+		>
 			<div className="group relative flex items-center">
 				{editing && ops ? (
 					<div className="flex h-[30px] w-full items-center pr-3 pl-6">
 						<InlineRename
 							initial={renaming === row && project.serverKey ? project.name : sanitize(only?.name ?? project.name)}
-							label={`Rename ${project.name}`}
+							label={`Rename ${headingLabel}`}
 							onCommit={(next) => commitRename(renaming, next)}
 							onCancel={() => setRenaming(undefined)}
 						/>
@@ -1284,7 +2026,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 							"mx-1.5 flex h-[30px] w-[calc(100%-12px)] items-center gap-1.5 rounded-[7px] px-2 text-left text-[12.5px] ws-nav-row",
 							hoverRightPad,
 						)}
-						{...tip(project.repository ? `${project.name} (${project.repository})` : hint)}
+						{...tip(project.repository ? `${headingLabel} (${project.repository})` : hint)}
 						onClick={() => toggleProject(node, project)}
 						{...(ops ? menuEvents((at) => onProjectMenu(node, project, at)) : {})}
 						data-sidebar-row={row}
@@ -1294,8 +2036,13 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 						<Chevron open={open} />
 						<FolderGlyph />
 						<span className="min-w-0 flex-1 truncate font-medium text-ink" data-project-name="">
-							{project.name}
+							{headingLabel}
 						</span>
+						{qualifier && (
+							<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
+								{qualifier}
+							</span>
+						)}
 						<FoldedSummary list={list} inbox={inbox} open={open} />
 					</button>
 				)}
@@ -1303,7 +2050,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 					<span className="pointer-events-none absolute inset-y-0 right-2 flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
 						{canStartThread && primaryWorktree && (
 							<InlineHoverButton
-								label={`New thread in ${project.name}`}
+								label={`New thread in ${headingLabel}`}
 								rowKey={row}
 								onClick={() => ops.newRpcAgent!(node, primaryWorktree.place)}
 								attrs={{ "data-project-new-thread": project.id }}
@@ -1312,7 +2059,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 							</InlineHoverButton>
 						)}
 						<InlineHoverButton
-							label={`${project.name} actions`}
+							label={`${headingLabel} actions`}
 							rowKey={row}
 							onClick={(button) => onProjectMenu(node, project, menuBelow(button))}
 							attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
@@ -1325,10 +2072,12 @@ function ProjectBlock(props: BlockProps & { project: RailProject }) {
 			{open && singleWorktree ? (
 				<>
 					{singleWorktreeAgents.length > 0 && (
-						<ul className="space-y-0.5 px-1.5" aria-label={`Threads in ${project.name}`}>
+						<ul className="space-y-0.5 px-1.5" aria-label={`Threads in ${headingLabel}`}>
 							{singleWorktreeAgents.map((agent) => {
 								const placement = inbox.placements.get(agent.key);
-								return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" /> : null;
+								return placement ? (
+									<AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={showNodeBadge} />
+								) : null;
 							})}
 						</ul>
 					)}
@@ -1467,7 +2216,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 				<ul className="space-y-0.5 px-1.5" aria-label={`Threads in ${worktree.label}`}>
 					{list.map((agent) => {
 						const placement = inbox.placements.get(agent.key);
-						return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="worktree" /> : null;
+						return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="worktree" showNodeBadge={props.showNodeBadge} /> : null;
 					})}
 				</ul>
 			)}
@@ -1534,7 +2283,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 				<ul className="space-y-0.5 px-1.5" aria-label="Threads in Other">
 					{list.map((agent) => {
 						const placement = inbox.placements.get(agent.key);
-						return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" /> : null;
+						return placement ? <AgentRow key={agent.key} {...props} agent={agent} placement={placement} parent={row} indent="project" showNodeBadge={props.showNodeBadge} /> : null;
 					})}
 				</ul>
 			)}
@@ -1616,6 +2365,7 @@ function AgentRow({
 	placement,
 	parent,
 	indent,
+	showNodeBadge = false,
 	inbox,
 	selected,
 	homeOf,
@@ -1627,7 +2377,7 @@ function AgentRow({
 	ops,
 	renaming,
 	setRenaming,
-}: ViewProps & { agent: RailAgent; placement: Placement; parent: string; indent: RowIndent }) {
+}: ViewProps & { agent: RailAgent; placement: Placement; parent: string; indent: RowIndent; showNodeBadge?: boolean }) {
 	const { node, key } = agent;
 	const target = railItemTarget(agent);
 	const rowId = railItemId(agent);
@@ -1679,6 +2429,14 @@ function AgentRow({
 				>
 					{label}
 				</span>
+				{showNodeBadge && (
+					<span
+						className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle group-focus-within:hidden group-hover:hidden"
+						data-agent-node-badge={node.info.id}
+					>
+						{node.info.name}
+					</span>
+				)}
 				<span className="shrink-0 text-[11px] text-subtle tnum group-focus-within:hidden group-hover:hidden" data-status-slot="">
 					<StatusSlot placement={placement} now={inbox.now} />
 				</span>
@@ -1815,8 +2573,8 @@ function ActivityRows({ activities, parentKey, parentLabel, now, indent, onOpen 
 }
 
 /**
- * RFC-004 agent-first rail: tracks managed `AgentSession` threads exclusively (excluding archived threads);
- * auxiliary `term.*` shells open in `ShellTab` without polluting `AgentRail` or `Inbox`.
+ * RFC-008 coding Agents rail: tracks managed coding `AgentSession` threads exclusively
+ * (excluding archived threads AND repo-less `kind === "conversation"` threads, which live in the Conversations domain).
  */
 export function railAgents(
 	nodes: readonly NodeView[],
@@ -1825,7 +2583,7 @@ export function railAgents(
 ): RailAgent[] {
 	return nodes.flatMap((view) =>
 		(view.agents ?? [])
-			.filter((agent) => !agent.archived)
+			.filter((agent) => !agent.archived && agent.kind !== "conversation")
 			.map((agent) => {
 				const place = placeOf(view.info.id, agent);
 				const where = place === OTHER ? undefined : whereOf(view.info.id, place);
