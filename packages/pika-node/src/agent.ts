@@ -186,6 +186,7 @@ interface LiveWorker {
 	evicting: boolean;
 	stopping: boolean;
 	deleting: boolean;
+	pendingRecycle: boolean;
 	lastIdleAt: number;
 	rssBytes: number;
 	heapUsedBytes: number;
@@ -224,6 +225,7 @@ interface ManagedSession {
 	availableCommands?: AgentSlashCommand[];
 	worker?: LiveWorker;
 	hydrating?: Promise<void>;
+	recyclePromise?: Promise<void>;
 	servicePids: Set<number>;
 }
 
@@ -885,6 +887,26 @@ export class AgentManager {
 		}
 	}
 
+	#effectiveProjectKey(
+		existing: { projectKey?: string; projectRoot?: string },
+		next: { projectKey: string; projectRoot: string },
+		nodeId: string,
+	): string {
+		// If currently offline (`nodeId === "local"`) and directory still has no remote,
+		// preserve any previously persisted real nodeId key for the same canonical root.
+		if (
+			nodeId === "local" &&
+			next.projectKey.startsWith("local:local:") &&
+			typeof existing.projectKey === "string" &&
+			existing.projectKey.startsWith("local:") &&
+			!existing.projectKey.startsWith("local:local:") &&
+			existing.projectRoot === next.projectRoot
+		) {
+			return existing.projectKey;
+		}
+		return next.projectKey;
+	}
+
 	/**
 	 * Re-derives canonical `projectKey` / `projectName` / `projectRoot` for one or all coding Agents
 	 * (detecting newly initialized Git repos or newly added remotes without mutating historical records).
@@ -902,16 +924,7 @@ export class AgentManager {
 			if (session.record.kind === "conversation") continue;
 			if (!existsSync(session.record.realCwd)) continue;
 			const next = await resolveDirectoryProjectIdentity(session.record.realCwd, nodeId);
-			// If currently offline (`nodeId === "local"`) and directory still has no remote, preserve any previously persisted real nodeId key for the same root.
-			const effectiveNextKey =
-				nodeId === "local" &&
-				next.projectKey.startsWith("local:local:") &&
-				typeof session.record.projectKey === "string" &&
-				session.record.projectKey.startsWith("local:") &&
-				!session.record.projectKey.startsWith("local:local:") &&
-				session.record.projectRoot === next.projectRoot
-					? session.record.projectKey
-					: next.projectKey;
+			const effectiveNextKey = this.#effectiveProjectKey(session.record, next, nodeId);
 			if (
 				effectiveNextKey === session.record.projectKey &&
 				next.projectName === session.record.projectName &&
@@ -1164,6 +1177,7 @@ export class AgentManager {
 			evicting: false,
 			stopping: false,
 			deleting: false,
+			pendingRecycle: false,
 			lastIdleAt: Date.now(),
 			rssBytes: 0,
 			heapUsedBytes: 0,
@@ -1373,6 +1387,13 @@ export class AgentManager {
 					}
 				}
 				this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
+				if (
+					session.record.kind === "conversation" &&
+					worker.pendingRecycle &&
+					this.#canRecycleWorkerNow(session, worker)
+				) {
+					void this.#recycleConversationWorker(session, true).catch(() => {});
+				}
 				return;
 			}
 			case "ui_request": {
@@ -1549,7 +1570,7 @@ export class AgentManager {
 			return;
 		}
 
-		if (worker.hibernating) {
+		if (worker.hibernating || (worker.evicting && code === 0 && signal === null)) {
 			session.record.runState = "hibernated";
 			session.record.updatedAt = Date.now();
 			session.pendingRequests.clear();
@@ -1790,6 +1811,49 @@ export class AgentManager {
 		return info;
 	}
 
+	#canRecycleWorkerNow(session: ManagedSession, worker: LiveWorker): boolean {
+		return (
+			!worker.hibernating &&
+			!worker.evicting &&
+			!worker.stopping &&
+			!worker.deleting &&
+			session.record.runState === "idle" &&
+			session.pendingRequests.size === 0 &&
+			worker.activeDescendants === 0 &&
+			worker.activeOneShotProcesses === 0
+		);
+	}
+
+	async #recycleConversationWorker(session: ManagedSession, rehydrate: boolean): Promise<void> {
+		if (session.recyclePromise) {
+			await session.recyclePromise;
+			return;
+		}
+		const worker = session.worker;
+		if (!worker || !worker.pendingRecycle || !this.#canRecycleWorkerNow(session, worker)) {
+			return;
+		}
+		const run = (async () => {
+			worker.pendingRecycle = false;
+			const evicted = await this.#evictWorker(session);
+			if (!evicted) {
+				if (session.worker === worker) worker.pendingRecycle = true;
+				return;
+			}
+			if (rehydrate && !this.#disposed && this.#sessions.has(session.record.agentId)) {
+				await this.#ensureHydrated(session);
+			}
+		})();
+		session.recyclePromise = run;
+		try {
+			await run;
+		} finally {
+			if (session.recyclePromise === run) {
+				session.recyclePromise = undefined;
+			}
+		}
+	}
+
 	async updateConversationTools(agentId: string, tools: ConversationTools): Promise<AgentInfo> {
 		const session = this.#requireAgent(agentId);
 		if (session.record.kind !== "conversation") {
@@ -1800,35 +1864,30 @@ export class AgentManager {
 		session.record.updatedAt = Date.now();
 		this.#saveCatalog();
 
-		const worker = session.worker;
-		if (worker && !worker.hibernating && !worker.stopping && !worker.deleting) {
-			const reqId = `ctools-${randomBytes(6).toString("hex")}`;
-			const reply = await new Promise<{ needsRecycle: boolean; tools?: string[] }>((resolvePromise, rejectPromise) => {
-				const timer = setTimeout(() => {
-					worker.pendingUpdateTools.delete(reqId);
-					rejectPromise(new NodeError("io", "conversation.updateTools timed out"));
-				}, timing.agentCommandTimeoutMs);
-				timer.unref();
-				worker.pendingUpdateTools.set(reqId, { reqId, resolve: resolvePromise, reject: rejectPromise, timer });
-				this.#sendToWorker(worker, { type: "conversation.update_tools", reqId, conversationTools: nextTools });
-			});
-			if (
-				reply.needsRecycle &&
-				session.record.runState === "idle" &&
-				session.pendingRequests.size === 0 &&
-				worker.activeDescendants === 0 &&
-				worker.activeOneShotProcesses === 0
-			) {
-				const evicted = await this.#evictWorker(session);
-				if (evicted) {
-					await this.#ensureHydrated(session);
+		try {
+			const worker = session.worker;
+			if (worker && !worker.hibernating && !worker.stopping && !worker.deleting) {
+				const reqId = `ctools-${randomBytes(6).toString("hex")}`;
+				const reply = await new Promise<{ needsRecycle: boolean; tools?: string[] }>((resolvePromise, rejectPromise) => {
+					const timer = setTimeout(() => {
+						worker.pendingUpdateTools.delete(reqId);
+						rejectPromise(new NodeError("io", "conversation.updateTools timed out"));
+					}, timing.agentCommandTimeoutMs);
+					timer.unref();
+					worker.pendingUpdateTools.set(reqId, { reqId, resolve: resolvePromise, reject: rejectPromise, timer });
+					this.#sendToWorker(worker, { type: "conversation.update_tools", reqId, conversationTools: nextTools });
+				});
+				if (session.worker === worker) {
+					worker.pendingRecycle = reply.needsRecycle;
+				}
+				if (reply.needsRecycle && this.#canRecycleWorkerNow(session, worker)) {
+					await this.#recycleConversationWorker(session, true);
 				}
 			}
+			return this.#info(session);
+		} finally {
+			this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
 		}
-
-		const info = this.#info(session);
-		this.#options.broadcast({ type: "agent.status", agent: info });
-		return info;
 	}
 
 	async stopTask(agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> {
@@ -1981,6 +2040,16 @@ export class AgentManager {
 		if (session.record.kind !== "conversation") {
 			this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
 		}
+		if (session.recyclePromise) {
+			await session.recyclePromise;
+		}
+		if (
+			session.record.kind === "conversation" &&
+			session.worker?.pendingRecycle &&
+			this.#canRecycleWorkerNow(session, session.worker)
+		) {
+			await this.#recycleConversationWorker(session, true);
+		}
 		await this.#ensureHydrated(session);
 		const worker = session.worker;
 		if (!worker) throw new NodeError("exited", `agent ${agentId} worker is not running`);
@@ -2007,6 +2076,13 @@ export class AgentManager {
 		this.#sendToWorker(session.worker, { type: "ui_response", requestId, response });
 		const info = this.#info(session);
 		this.#options.broadcast({ type: "agent.status", agent: info });
+		if (
+			session.record.kind === "conversation" &&
+			session.worker?.pendingRecycle &&
+			this.#canRecycleWorkerNow(session, session.worker)
+		) {
+			void this.#recycleConversationWorker(session, true).catch(() => {});
+		}
 		return info;
 	}
 
@@ -2120,8 +2196,9 @@ export class AgentManager {
 			session.record.archived = false;
 			session.record.updatedAt = Date.now();
 			if (session.record.kind !== "conversation" && existsSync(session.record.realCwd)) {
-				const project = await resolveDirectoryProjectIdentity(session.record.realCwd, this.#nodeId());
-				session.record.projectKey = project.projectKey;
+				const nodeId = this.#nodeId();
+				const project = await resolveDirectoryProjectIdentity(session.record.realCwd, nodeId);
+				session.record.projectKey = this.#effectiveProjectKey(session.record, project, nodeId);
 				session.record.projectName = project.projectName;
 				session.record.projectRoot = project.projectRoot;
 			}

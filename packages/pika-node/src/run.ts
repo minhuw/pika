@@ -94,7 +94,27 @@ export async function runDaemon(
 				2,
 			)}\n`,
 		);
-	link.onState = writeState;
+	let wasOnline = false;
+	let lastLinkNode: string | undefined;
+	let standaloneRefreshed = false;
+	link.onState = (state) => {
+		writeState();
+		if (state.state === "online" && (!wasOnline || (state.node && state.node !== lastLinkNode))) {
+			wasOnline = true;
+			lastLinkNode = state.node;
+			void daemon.agents.refreshProjectIdentity().catch((err) => {
+				log(`project identity refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+			});
+		} else {
+			wasOnline = false;
+			if (state.state === "disabled" && !standaloneRefreshed) {
+				standaloneRefreshed = true;
+				void daemon.agents.refreshProjectIdentity().catch((err) => {
+					log(`project identity refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+				});
+			}
+		}
+	};
 	daemon.onTerminalsChanged = writeState;
 	writeState();
 	link.start();

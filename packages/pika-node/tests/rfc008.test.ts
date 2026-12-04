@@ -1629,3 +1629,313 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		);
 	}, 30_000);
 });
+
+describe("RFC-008: Review regressions (offline/online projectKey, deferred busy updateTools recycle, clean-eviction exit race)", () => {
+	it("upgrades legacy/offline local:local: projectKeys when nodeId comes online and preserves real local:<nodeId> across offline resume", async () => {
+		const home = tempHome();
+		const workspace = tempWorkspace();
+		ensureDirs(home);
+		saveConfig(home, { version: 1, roots: [workspace.dir] });
+
+		const localOnlyDir = join(workspace.dir, "offline-folder");
+		const gitRepoDir = join(workspace.dir, "legacy-git-repo");
+		mkdirSync(localOnlyDir, { recursive: true });
+		mkdirSync(gitRepoDir, { recursive: true });
+		runGit(gitRepoDir, ["init"]);
+		runGit(gitRepoDir, ["remote", "add", "origin", "https://github.com/acme/legacy-repo.git"]);
+
+		const localSid = "legacy-local-s1";
+		const gitSid = "legacy-git-s1";
+		const localFile = join(home.agentSessions, `${localSid}.jsonl`);
+		const gitFile = join(home.agentSessions, `${gitSid}.jsonl`);
+		const realLocalDir = realpathSync(localOnlyDir);
+		const realGitDir = realpathSync(gitRepoDir);
+		writeFileSync(
+			localFile,
+			`${JSON.stringify({ type: "session", version: 3, id: localSid, timestamp: new Date().toISOString(), cwd: realLocalDir })}\n`,
+		);
+		writeFileSync(
+			gitFile,
+			`${JSON.stringify({ type: "session", version: 3, id: gitSid, timestamp: new Date().toISOString(), cwd: realGitDir })}\n`,
+		);
+
+		// Pre-RFC-008 agents.json with no projectKey/projectName/projectRoot fields
+		writeFileSync(
+			home.agents,
+			JSON.stringify({
+				version: 1,
+				agents: [
+					{
+						agentId: "alegacy000000001",
+						sessionId: localSid,
+						rootSessionId: localSid,
+						cwd: realLocalDir,
+						realCwd: realLocalDir,
+						archived: false,
+						pinned: false,
+						generation: 1,
+						leafId: null,
+						sessionFile: localFile,
+						createdAt: 1,
+						updatedAt: 1,
+						runState: "hibernated",
+					},
+					{
+						agentId: "alegacy000000002",
+						sessionId: gitSid,
+						rootSessionId: gitSid,
+						cwd: realGitDir,
+						realCwd: realGitDir,
+						archived: false,
+						pinned: false,
+						generation: 1,
+						leafId: null,
+						sessionFile: gitFile,
+						createdAt: 1,
+						updatedAt: 1,
+						runState: "hibernated",
+					},
+				],
+			}),
+		);
+
+		let currentNodeId = "local";
+		const upserts: Array<{ agentId: string; projectKey?: string }> = [];
+		const daemon = new Daemon({
+			paths: home,
+			account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
+			nodeId: () => currentNodeId,
+			agentOptions: {
+				workerPath: MOCK_WORKER,
+				relayBridge: {
+					onConnect() {},
+					onSend() {},
+					onDisconnect() {},
+					onHttp: async () => ({}),
+					onCatalogChanged() {},
+					onAgentUpsert(rec) {
+						upserts.push({ agentId: rec.agentId, projectKey: rec.projectKey });
+					},
+					onSessionArchived() {},
+					onSessionDeleted() {},
+				},
+			},
+		});
+		activeServers.push({
+			close: async () => {
+				await daemon.shutdown();
+				home.cleanup();
+				workspace.cleanup();
+			},
+		});
+
+		const inbox = new Inbox();
+		let closed = false;
+		const peer: Peer = {
+			name: "p1",
+			channelId: "ch-1",
+			clientFingerprint: "a".repeat(64),
+			role: "admin",
+			get closed() {
+				return closed;
+			},
+			send(msg: NodeMessage) {
+				if (!closed) inbox.push(msg as NodeMessage & Record<string, unknown>);
+			},
+			buffered: () => 0,
+		};
+		daemon.addPeer(peer);
+		const client = innerClient(
+			inbox,
+			(frame) => daemon.handle(peer, frame),
+			() => {
+				closed = true;
+				daemon.removePeer(peer);
+			},
+		);
+
+		// Initially loaded offline: fallback local:local:<hash>
+		const initialList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(initialList.agents.find((a) => a.agentId === "alegacy000000001")?.projectKey).toMatch(/^local:local:[0-9a-f]{16}$/);
+		expect(initialList.agents.find((a) => a.agentId === "alegacy000000002")?.projectKey).toMatch(/^local:local:[0-9a-f]{16}$/);
+
+		// Link comes online with real nodeId -> refreshProjectIdentity upgrades BOTH agents
+		currentNodeId = "node-real-99";
+		const changed = await daemon.agents.refreshProjectIdentity();
+		expect(changed).toBe(true);
+
+		const expectedRealLocalKey = localProjectKey("node-real-99", realLocalDir);
+		const expectedGitKey = "repo:https://github.com/acme/legacy-repo";
+		const onlineList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(onlineList.agents.find((a) => a.agentId === "alegacy000000001")?.projectKey).toBe(expectedRealLocalKey);
+		expect(onlineList.agents.find((a) => a.agentId === "alegacy000000002")?.projectKey).toBe(expectedGitKey);
+		expect(upserts).toContainEqual({ agentId: "alegacy000000001", projectKey: expectedRealLocalKey });
+		expect(upserts).toContainEqual({ agentId: "alegacy000000002", projectKey: expectedGitKey });
+
+		// Go back offline (`nodeId === "local"`) and call agent.resume on the remote-less agent -> MUST preserve real nodeId key!
+		currentNodeId = "local";
+		const resumed = await client.request<{ agent: AgentInfo }>("agent.resume", { sessionId: localSid });
+		expect(resumed.agent.agentId).toBe("alegacy000000001");
+		expect(resumed.agent.projectKey).toBe(expectedRealLocalKey);
+		const persisted = JSON.parse(readFileSync(home.agents, "utf8")) as {
+			agents: Array<{ agentId: string; projectKey: string }>;
+		};
+		expect(persisted.agents.find((a) => a.agentId === "alegacy000000001")?.projectKey).toBe(expectedRealLocalKey);
+	});
+
+	it("defers conversation.updateTools recycle while worker is busy, cancels if toggled back, and broadcasts agent.status on busy_queued", async () => {
+		let lowRam = false;
+		const env = createEnv({
+			maxHostWorkers: 4,
+			memoryProvider: () => ({
+				free: lowRam ? 50 * 1024 * 1024 : 4 * 1024 * 1024 * 1024,
+				total: 16 * 1024 * 1024 * 1024,
+			}),
+		});
+		const { client } = env.connect("admin");
+
+		const { agent: conv } = await client.request<{ agent: AgentInfo }>("conversation.spawn", {
+			name: "Deferred Recycle Conv",
+		});
+		const initialPid = conv.pid;
+		expect(initialPid).toBeTypeOf("number");
+
+		// 1. Put worker in busy `running` state and toggle `web: true` -> MUST NOT recycle mid-turn
+		await client.request("agent.command", {
+			agentId: conv.agentId,
+			command: { type: "prompt", message: "STAY_RUNNING" },
+		});
+		await until(
+			async () => {
+				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+				return agents.find((a) => a.agentId === conv.agentId)?.runState === "running";
+			},
+			5_000,
+			"conv running",
+		);
+
+		const busyUpdate = await client.request<{ agent: AgentInfo }>("conversation.updateTools", {
+			agentId: conv.agentId,
+			conversationTools: { browser: false, mcp: false, memory: true, web: true },
+		});
+		expect(busyUpdate.agent.conversationTools?.web).toBe(true);
+		expect(busyUpdate.agent.pid).toBe(initialPid);
+
+		// 2. Abort busy turn -> returns to idle -> deferred recycle AUTOMATICALLY recycles worker to a new PID with `web: true`
+		await client.request("agent.command", {
+			agentId: conv.agentId,
+			command: { type: "abort" },
+		});
+		await until(
+			async () => {
+				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+				const info = agents.find((a) => a.agentId === conv.agentId);
+				return info?.runState === "idle" && typeof info.pid === "number" && info.pid !== initialPid;
+			},
+			5_000,
+			"deferred recycle to new PID after settle",
+		);
+		const afterRecycleList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		const recycledPid = afterRecycleList.agents.find((a) => a.agentId === conv.agentId)!.pid!;
+		expect(recycledPid).not.toBe(initialPid);
+
+		const stateReply = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: conv.agentId,
+			command: { type: "prompt", message: "CHECK_CONVERSATION_STATE" },
+		});
+		expect(stateReply.response.data?.hostConfigConversationTools).toEqual({
+			browser: false,
+			mcp: false,
+			memory: true,
+			web: true,
+		});
+
+		// 3. Toggle `mcp: true` then back to `mcp: false` while busy -> clears pendingRecycle so settle does NOT recycle
+		await client.request("agent.command", {
+			agentId: conv.agentId,
+			command: { type: "prompt", message: "STAY_RUNNING" },
+		});
+		await until(
+			async () => {
+				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+				return agents.find((a) => a.agentId === conv.agentId)?.runState === "running";
+			},
+			5_000,
+			"conv running again",
+		);
+		await client.request("conversation.updateTools", {
+			agentId: conv.agentId,
+			conversationTools: { browser: false, mcp: true, memory: true, web: true },
+		});
+		await client.request("conversation.updateTools", {
+			agentId: conv.agentId,
+			conversationTools: { browser: false, mcp: false, memory: true, web: true },
+		});
+		await client.request("agent.command", {
+			agentId: conv.agentId,
+			command: { type: "abort" },
+		});
+		await until(
+			async () => {
+				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+				return agents.find((a) => a.agentId === conv.agentId)?.runState === "idle";
+			},
+			5_000,
+			"conv idle without recycle",
+		);
+		await new Promise((r) => setTimeout(r, 150));
+		const noRecycleList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(noRecycleList.agents.find((a) => a.agentId === conv.agentId)?.pid).toBe(recycledPid);
+
+		// 4. Low-RAM pressure during idle recycle throws busy_queued yet STILL broadcasts updated agent.status
+		lowRam = true;
+		const beforeIdx = client.inbox.messages.length;
+		const err = await client.requestError("conversation.updateTools", {
+			agentId: conv.agentId,
+			conversationTools: { browser: true, mcp: false, memory: true, web: true },
+		});
+		expect(err.code).toBe("busy_queued");
+		const statusBroadcasts = client.inbox.messages
+			.slice(beforeIdx)
+			.filter((m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === conv.agentId);
+		const lastBroadcast = statusBroadcasts.at(-1)?.agent as AgentInfo | undefined;
+		expect(lastBroadcast?.conversationTools?.browser).toBe(true);
+		expect(lastBroadcast?.runState).toBe("queued");
+	});
+
+	it("treats clean exit (code=0, signal=null) during non-forced eviction as clean hibernation even before IPC hibernating frame", async () => {
+		const env = createEnv({ maxHostWorkers: 1 });
+		const { client } = env.connect("admin");
+
+		const { agent: a1 } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			cwd: env.workspace.dir,
+			name: "Fast Exit Victim",
+		});
+		await client.request("agent.attach", { agentId: a1.agentId });
+		await client.request("agent.command", {
+			agentId: a1.agentId,
+			command: { type: "prompt", message: "FAST_EXIT_ON_HIBERNATE" },
+		});
+
+		const beforeIdx = client.inbox.messages.length;
+		// Spawning a 2nd agent forces non-forced eviction of a1, which exits code=0 without sending `{ type: "hibernating" }`
+		const { agent: a2 } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			cwd: env.workspace.dir,
+			name: "Evictor",
+		});
+		expect(a2.runState).toBe("idle");
+
+		const listed = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(listed.agents.find((a) => a.agentId === a1.agentId)?.runState).toBe("hibernated");
+
+		const hostExits = client.inbox.messages
+			.slice(beforeIdx)
+			.filter(
+				(m) =>
+					m.type === "agent.event" &&
+					m.agentId === a1.agentId &&
+					(m.event as Record<string, unknown>).type === "host_exit",
+			);
+		expect(hostExits).toHaveLength(0);
+	});
+});

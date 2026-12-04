@@ -599,8 +599,12 @@ export function computeConversationAllowedTools(
  * active-tool allowlist is re-applied after async MCP discovery (`before_agent_start`, `turn_start`,
  * `mcp_servers_change`) and enforced as a defense-in-depth `tool_call` barrier.
  */
-export function createConversationToolGuardExtension(getTools: () => ConversationTools): ExtensionFactory {
+export function createConversationToolGuardExtension(
+	getTools: () => ConversationTools,
+	initialMcpEnabled?: boolean,
+): ExtensionFactory {
 	return (pi) => {
+		const mcpSectionEnabled = initialMcpEnabled ?? getTools().mcp;
 		const syncAllowlist = () => {
 			const tools = getTools();
 			const allowed = computeConversationAllowedTools(pi.getAllTools(), tools, pi.getActiveTools());
@@ -608,7 +612,7 @@ export function createConversationToolGuardExtension(getTools: () => Conversatio
 		};
 		pi.on("before_agent_start", (event) => {
 			syncAllowlist();
-			if (!getTools().mcp && event.systemPromptOptions?.sections) {
+			if (!mcpSectionEnabled && event.systemPromptOptions?.sections) {
 				delete event.systemPromptOptions.sections.mcp_servers;
 			}
 		});
@@ -1424,7 +1428,9 @@ async function runWorkerMain(): Promise<void> {
 					builtinFactories.push(createToolSearchExtension());
 				}
 				builtinFactories.push(...extraFactories);
-				builtinFactories.push(createConversationToolGuardExtension(() => currentConversationTools));
+				builtinFactories.push(
+					createConversationToolGuardExtension(() => currentConversationTools, loadedConversationTools.mcp),
+				);
 			} else {
 				builtinFactories = [
 					createMcpExtension(),

@@ -26,8 +26,10 @@ let coalescedFrames = 0;
 let idleTimer = null;
 let activeDescendants = 0;
 let declineNextHibernate = false;
+let skipHibernatingFrame = false;
 let rotationCounter = 0;
 let currentConversationTools = null;
+let loadedConversationTools = null;
 
 function send(msg) {
 	if (typeof process.send === "function" && process.connected) {
@@ -102,7 +104,9 @@ function armIdleHibernate() {
 	if (!ms || !Number.isFinite(ms) || ms <= 0 || ms > 60_000) return;
 	idleTimer = setTimeout(() => {
 		if (activeDescendants > 0) return;
-		send({ type: "hibernating" });
+		if (!skipHibernatingFrame) {
+			send({ type: "hibernating" });
+		}
 		process.exit(0);
 	}, ms);
 	idleTimer.unref();
@@ -129,6 +133,7 @@ process.on("message", (msg) => {
 		init = msg;
 		currentSessionId = msg.sessionId;
 		currentConversationTools = msg.conversationTools ?? null;
+		loadedConversationTools = msg.conversationTools ? { ...msg.conversationTools } : null;
 		mkdirSync(msg.sessionDir, { recursive: true });
 		if (msg.sessionFile && existsSync(msg.sessionFile)) {
 			sessionFile = msg.sessionFile;
@@ -240,6 +245,12 @@ process.on("message", (msg) => {
 				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
 				return;
 			}
+			if (text.startsWith("FAST_EXIT_ON_HIBERNATE")) {
+				skipHibernatingFrame = true;
+				send({ type: "status", runState: "idle", leafId, activeDescendants: 0 });
+				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
+				return;
+			}
 			if (text.startsWith("ROTATE_SESSION")) {
 				const custom = text.slice("ROTATE_SESSION".length).trim() || undefined;
 				const next = rotateSession(custom);
@@ -326,7 +337,12 @@ process.on("message", (msg) => {
 
 	if (msg.type === "conversation.update_tools") {
 		currentConversationTools = msg.conversationTools;
-		send({ type: "conversation.update_tools_reply", reqId: msg.reqId, ok: true, needsRecycle: false });
+		const needsRecycle =
+			Boolean(loadedConversationTools) &&
+			(Boolean(loadedConversationTools.browser) !== Boolean(msg.conversationTools?.browser) ||
+				Boolean(loadedConversationTools.mcp) !== Boolean(msg.conversationTools?.mcp) ||
+				Boolean(loadedConversationTools.web) !== Boolean(msg.conversationTools?.web));
+		send({ type: "conversation.update_tools_reply", reqId: msg.reqId, ok: true, needsRecycle });
 		return;
 	}
 
@@ -371,12 +387,16 @@ process.on("message", (msg) => {
 			});
 			return;
 		}
-		send({ type: "hibernating" });
+		if (!skipHibernatingFrame) {
+			send({ type: "hibernating" });
+		}
 		process.exit(0);
 	}
 
 	if (msg.type === "shutdown") {
-		send({ type: "hibernating" });
+		if (!skipHibernatingFrame) {
+			send({ type: "hibernating" });
+		}
 		process.exit(0);
 	}
 });
