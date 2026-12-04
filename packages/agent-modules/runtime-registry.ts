@@ -550,6 +550,83 @@ export function getOrCreateExternalAgentsRegistry(store: GlobalSlotStore = defau
 // ---------------------------------------------------------------------------
 // 12. Trusted Host Stop Hooks (`subagentsHostStop`, `herderHostStop`, `councilHostStop`)
 
+const CHAINED_STOP_HANDLERS = Symbol.for("pi-extensions.runtime-registry.chained-stop-handlers");
+
+interface ChainedStopMeta<TFn> {
+	handlers: Map<symbol, TFn>;
+	directFallback?: TFn;
+}
+
+type ChainedStopFn<TFn> = TFn & {
+	[CHAINED_STOP_HANDLERS]?: ChainedStopMeta<TFn>;
+};
+
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
+	return (
+		value instanceof Promise ||
+		(value !== null && typeof value === "object" && typeof (value as PromiseLike<T>).then === "function")
+	);
+}
+
+function invokeBooleanStopChain<TArg>(
+	meta: ChainedStopMeta<(arg: TArg) => Promise<boolean> | boolean>,
+	arg: TArg,
+): Promise<boolean> | boolean {
+	const handlers: Array<(arg: TArg) => Promise<boolean> | boolean> = [
+		...(meta.directFallback ? [meta.directFallback] : []),
+		...meta.handlers.values(),
+	];
+	const step = (index: number): Promise<boolean> | boolean => {
+		for (let i = index; i < handlers.length; i++) {
+			const result = handlers[i]!(arg);
+			if (isPromiseLike<boolean>(result)) {
+				return Promise.resolve(result).then((matched) => (matched ? true : step(i + 1)));
+			}
+			if (result === true) return true;
+		}
+		return false;
+	};
+	return step(0);
+}
+
+function registerChainedBooleanStop<TArg>(
+	key: symbol,
+	handler: (arg: TArg) => Promise<boolean> | boolean,
+	store: GlobalSlotStore,
+): () => void {
+	type StopFn = (arg: TArg) => Promise<boolean> | boolean;
+	const existing = store[key] as ChainedStopFn<StopFn> | undefined;
+	let dispatch: ChainedStopFn<StopFn>;
+	let meta: ChainedStopMeta<StopFn>;
+	if (typeof existing === "function" && existing[CHAINED_STOP_HANDLERS]) {
+		dispatch = existing;
+		meta = existing[CHAINED_STOP_HANDLERS];
+	} else {
+		meta = {
+			handlers: new Map<symbol, StopFn>(),
+			...(typeof existing === "function" ? { directFallback: existing } : {}),
+		};
+		dispatch = ((arg: TArg) => invokeBooleanStopChain(meta, arg)) as ChainedStopFn<StopFn>;
+		dispatch[CHAINED_STOP_HANDLERS] = meta;
+		store[key] = dispatch;
+	}
+	const token = Symbol("stop");
+	meta.handlers.set(token, handler);
+	let disposed = false;
+	return () => {
+		if (disposed) return;
+		disposed = true;
+		meta.handlers.delete(token);
+		if (meta.handlers.size === 0 && store[key] === dispatch) {
+			if (meta.directFallback) {
+				store[key] = meta.directFallback;
+			} else {
+				delete store[key];
+			}
+		}
+	};
+}
+
 /** Host-only trusted stop for a subagent and its full `parentAgentId` subtree (bypasses `isTopLevelAgent`). */
 export type SubagentsHostStopFn = (subagentId: string) => string[];
 
@@ -565,15 +642,59 @@ export function setSubagentsHostStop(
 	setProcessSlot(RUNTIME_REGISTRY_KEYS.subagentsHostStop, handler, store);
 }
 
-/** Registers `handler` as the host subagent stop hook and returns an idempotent disposer that only clears its own slot. */
+/**
+ * Registers `handler` as a host subagent stop hook without clobbering concurrent activations,
+ * returning an idempotent disposer that removes only its own registration.
+ */
 export function registerSubagentsHostStop(
 	handler: SubagentsHostStopFn,
 	store: GlobalSlotStore = defaultStore(),
 ): () => void {
-	setSubagentsHostStop(handler, store);
+	const key = RUNTIME_REGISTRY_KEYS.subagentsHostStop;
+	const existing = store[key] as ChainedStopFn<SubagentsHostStopFn> | undefined;
+	let dispatch: ChainedStopFn<SubagentsHostStopFn>;
+	let meta: ChainedStopMeta<SubagentsHostStopFn>;
+	if (typeof existing === "function" && existing[CHAINED_STOP_HANDLERS]) {
+		dispatch = existing;
+		meta = existing[CHAINED_STOP_HANDLERS];
+	} else {
+		meta = {
+			handlers: new Map<symbol, SubagentsHostStopFn>(),
+			...(typeof existing === "function" ? { directFallback: existing } : {}),
+		};
+		dispatch = ((subagentId: string) => {
+			const aborted: string[] = [];
+			const seen = new Set<string>();
+			const list: SubagentsHostStopFn[] = [
+				...(meta.directFallback ? [meta.directFallback] : []),
+				...meta.handlers.values(),
+			];
+			for (const fn of list) {
+				for (const id of fn(subagentId)) {
+					if (!seen.has(id)) {
+						seen.add(id);
+						aborted.push(id);
+					}
+				}
+			}
+			return aborted;
+		}) as ChainedStopFn<SubagentsHostStopFn>;
+		dispatch[CHAINED_STOP_HANDLERS] = meta;
+		store[key] = dispatch;
+	}
+	const token = Symbol("subagents-stop");
+	meta.handlers.set(token, handler);
+	let disposed = false;
 	return () => {
-		if (store[RUNTIME_REGISTRY_KEYS.subagentsHostStop] === handler) {
-			setSubagentsHostStop(undefined, store);
+		if (disposed) return;
+		disposed = true;
+		meta.handlers.delete(token);
+		if (meta.handlers.size === 0 && store[key] === dispatch) {
+			if (meta.directFallback) {
+				store[key] = meta.directFallback;
+			} else {
+				delete store[key];
+			}
 		}
 	};
 }
@@ -598,17 +719,15 @@ export function setHerderHostStop(
 	setProcessSlot(RUNTIME_REGISTRY_KEYS.herderHostStop, handler, store);
 }
 
-/** Registers `handler` as the host Herder stop hook and returns an idempotent disposer that only clears its own slot. */
+/**
+ * Registers `handler` as a chained host Herder stop hook without clobbering concurrent activations,
+ * returning an idempotent disposer that removes only its own registration.
+ */
 export function registerHerderHostStop(
 	handler: HerderHostStopFn,
 	store: GlobalSlotStore = defaultStore(),
 ): () => void {
-	setHerderHostStop(handler, store);
-	return () => {
-		if (store[RUNTIME_REGISTRY_KEYS.herderHostStop] === handler) {
-			setHerderHostStop(undefined, store);
-		}
-	};
+	return registerChainedBooleanStop(RUNTIME_REGISTRY_KEYS.herderHostStop, handler, store);
 }
 
 /** Host-only trusted stop for an active Council deliberation. */
@@ -626,17 +745,15 @@ export function setCouncilHostStop(
 	setProcessSlot(RUNTIME_REGISTRY_KEYS.councilHostStop, handler, store);
 }
 
-/** Registers `handler` as the host Council stop hook and returns an idempotent disposer that only clears its own slot. */
+/**
+ * Registers `handler` as a chained host Council stop hook without clobbering concurrent activations,
+ * returning an idempotent disposer that removes only its own registration.
+ */
 export function registerCouncilHostStop(
 	handler: CouncilHostStopFn,
 	store: GlobalSlotStore = defaultStore(),
 ): () => void {
-	setCouncilHostStop(handler, store);
-	return () => {
-		if (store[RUNTIME_REGISTRY_KEYS.councilHostStop] === handler) {
-			setCouncilHostStop(undefined, store);
-		}
-	};
+	return registerChainedBooleanStop(RUNTIME_REGISTRY_KEYS.councilHostStop, handler, store);
 }
 
 // ---------------------------------------------------------------------------
@@ -644,8 +761,12 @@ export function registerCouncilHostStop(
 
 export type ActiveDescendantsContributor = () => number;
 
+export type ActiveDescendantsSourceEntry =
+	| Map<symbol, ActiveDescendantsContributor>
+	| ActiveDescendantsContributor;
+
 export interface ActiveDescendantsRegistry {
-	contributors: Map<string, ActiveDescendantsContributor>;
+	contributors: Map<string, ActiveDescendantsSourceEntry>;
 	listeners: Set<(total: number) => void>;
 }
 
@@ -679,18 +800,38 @@ function normalizeDescendantCount(raw: unknown): number {
 	return Math.floor(raw);
 }
 
-/** Reads per-source active descendant counts; throwing or invalid contributors degrade to 0. */
+function evaluateDescendantEntry(entry: ActiveDescendantsSourceEntry): number | undefined {
+	if (entry instanceof Map) {
+		if (entry.size === 0) return undefined;
+		let sum = 0;
+		for (const fn of entry.values()) {
+			if (typeof fn !== "function") continue;
+			try {
+				sum += normalizeDescendantCount(fn());
+			} catch {
+				// Broken contributor degrades to 0 without affecting sibling registrations.
+			}
+		}
+		return sum;
+	}
+	if (typeof entry === "function") {
+		try {
+			return normalizeDescendantCount(entry());
+		} catch {
+			return 0;
+		}
+	}
+	return undefined;
+}
+
+/** Reads per-source active descendant counts (summing concurrent activations per source); throwing or invalid contributors degrade to 0. */
 export function readActiveDescendantsBySource(store: GlobalSlotStore = defaultStore()): Record<string, number> {
 	const reg = getActiveDescendantsRegistry(store);
 	if (!reg) return {};
 	const counts: Record<string, number> = {};
-	for (const [source, fn] of reg.contributors.entries()) {
-		if (typeof fn !== "function") continue;
-		try {
-			counts[source] = normalizeDescendantCount(fn());
-		} catch {
-			counts[source] = 0;
-		}
+	for (const [source, entry] of reg.contributors.entries()) {
+		const value = evaluateDescendantEntry(entry);
+		if (value !== undefined) counts[source] = value;
 	}
 	return counts;
 }
@@ -700,13 +841,9 @@ export function readActiveDescendants(store: GlobalSlotStore = defaultStore()): 
 	const reg = getActiveDescendantsRegistry(store);
 	if (!reg) return 0;
 	let total = 0;
-	for (const fn of reg.contributors.values()) {
-		if (typeof fn !== "function") continue;
-		try {
-			total += normalizeDescendantCount(fn());
-		} catch {
-			// Broken contributor must never break hibernation/eviction checks.
-		}
+	for (const entry of reg.contributors.values()) {
+		const value = evaluateDescendantEntry(entry);
+		if (value !== undefined) total += value;
 	}
 	return total;
 }
@@ -728,8 +865,8 @@ export function notifyActiveDescendantsChanged(store: GlobalSlotStore = defaultS
 }
 
 /**
- * Registers a named active-descendants contributor (e.g. `"subagents"`, `"herder"`, `"council"`)
- * and returns a safe disposer that only removes its own contributor.
+ * Registers an active-descendants contributor under `source` (e.g. `"subagents"`, `"herder"`, `"council"`)
+ * without clobbering concurrent activations, and returns an idempotent disposer removing only its own token.
  */
 export function registerActiveDescendantsContributor(
 	source: string,
@@ -737,13 +874,29 @@ export function registerActiveDescendantsContributor(
 	store: GlobalSlotStore = defaultStore(),
 ): () => void {
 	const reg = getOrCreateActiveDescendantsRegistry(store);
-	reg.contributors.set(source, contributor);
-	notifyActiveDescendantsChanged(store);
-	return () => {
-		if (reg.contributors.get(source) === contributor) {
-			reg.contributors.delete(source);
-			notifyActiveDescendantsChanged(store);
+	const existing = reg.contributors.get(source);
+	let bucket: Map<symbol, ActiveDescendantsContributor>;
+	if (existing instanceof Map) {
+		bucket = existing;
+	} else {
+		bucket = new Map<symbol, ActiveDescendantsContributor>();
+		if (typeof existing === "function") {
+			bucket.set(Symbol("legacy"), existing);
 		}
+		reg.contributors.set(source, bucket);
+	}
+	const token = Symbol(source);
+	bucket.set(token, contributor);
+	notifyActiveDescendantsChanged(store);
+	let disposed = false;
+	return () => {
+		if (disposed) return;
+		disposed = true;
+		bucket.delete(token);
+		if (bucket.size === 0 && reg.contributors.get(source) === bucket) {
+			reg.contributors.delete(source);
+		}
+		notifyActiveDescendantsChanged(store);
 	};
 }
 

@@ -10,18 +10,16 @@ import { createGitFixture } from "../support/git-fixture.ts";
 import { harness, VALID_GOAL } from "./harness.ts";
 
 describe("Herder runtime-registry host hooks (RFC-008)", () => {
-	const cleanups: Array<() => void> = [];
-	afterEach(() => {
-		while (cleanups.length) cleanups.pop()!();
+	const cleanups: Array<() => Promise<void> | void> = [];
+	afterEach(async () => {
+		while (cleanups.length) await cleanups.pop()!();
 	});
 
 	async function startApprovedRun() {
 		const repo = createGitFixture();
 		cleanups.push(repo.cleanup);
 		const h = harness({ cwd: repo.dir, options: { stopWaitMs: 2_000 } });
-		cleanups.push(() => {
-			void h.shutdown();
-		});
+		cleanups.push(() => h.shutdown());
 		const started = await h.tool("herder_run", { action: "start", goal: "Host hook test" });
 		const runId = started.details.runId as string;
 		const run = openRun(repo.commonDir, runId);
@@ -73,5 +71,29 @@ describe("Herder runtime-registry host hooks (RFC-008)", () => {
 		await h.shutdown();
 		expect(getHerderHostStop()).toBeUndefined();
 		expect(readActiveDescendantsBySource().herder).toBeUndefined();
+	});
+
+	it("preserves root activeDescendants and herderHostStop when an in-process child Herder activates and shuts down", async () => {
+		const { repo, h, runId } = await startApprovedRun();
+		await h.tool("herder_workflow", { mode: "run", script: "await agent('work');" });
+		expect(readActiveDescendantsBySource().herder).toBe(1);
+
+		// Simulate an in-process child subagent with `extensions: true` activating Herder.
+		const child = harness({ cwd: repo.dir, sessionId: "child-session", options: { stopWaitMs: 2_000 } });
+		for (const handler of child.handlers.get("session_start") ?? []) {
+			await handler({ type: "session_start" }, child.ctx);
+		}
+		expect(readActiveDescendantsBySource().herder).toBe(1);
+		expect(getHerderHostStop()).toBeTypeOf("function");
+
+		// Child shuts down without touching Herder: root's count and stop hook must survive intact.
+		await child.shutdown();
+		expect(readActiveDescendantsBySource().herder).toBe(1);
+		const hostStop = getHerderHostStop();
+		expect(hostStop).toBeTypeOf("function");
+
+		expect(await hostStop!({ kind: "herder_launch", runId })).toBe(true);
+		expect(h.runtime().launches[0]?.stopped).toBe("stopped by host");
+		expect(readActiveDescendantsBySource().herder).toBe(0);
 	});
 });

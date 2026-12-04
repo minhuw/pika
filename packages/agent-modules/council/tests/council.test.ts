@@ -2,10 +2,12 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	getActiveDescendantsRegistry,
 	getCouncilHostStop,
 	readActiveDescendantsBySource,
+	setCouncilHostStop,
 	subscribeActiveDescendants,
 } from "../../runtime-registry.ts";
 import {
@@ -1420,6 +1422,17 @@ describe("council tool execution and RPC deliberation", () => {
 			expect(harness.sentMessages).toHaveLength(0);
 		},
 	);
+});
+
+describe("council runtime-registry host hooks (RFC-008)", () => {
+	beforeEach(() => {
+		setCouncilHostStop(undefined);
+		getActiveDescendantsRegistry()?.contributors.delete("council");
+	});
+	afterEach(() => {
+		setCouncilHostStop(undefined);
+		getActiveDescendantsRegistry()?.contributors.delete("council");
+	});
 
 	it("publishes active deliberations to activeDescendants and stops a deliberation via councilHostStop", async () => {
 		const harness = bootCouncilHarness({
@@ -1458,6 +1471,40 @@ describe("council tool execution and RPC deliberation", () => {
 		} finally {
 			unsub();
 		}
+	});
+
+	it("preserves root activeDescendants and councilHostStop when an in-process child Council activates and shuts down", async () => {
+		const rootHarness = bootCouncilHarness({ round1Handler: () => "hang" });
+		const childHarness = bootCouncilHarness({ round1Handler: () => "hang" });
+		try {
+			await rootHarness.emitPiEvent("session_start", { type: "session_start" });
+			const receipt = await rootHarness.tool.execute(
+				"tc-root-child-isolation",
+				{ topic: "Survive child activation" },
+				undefined,
+				undefined,
+				rootHarness.ctx,
+			);
+			const councilId = receipt.details.councilId as string;
+			expect(readActiveDescendantsBySource().council).toBe(1);
+
+			// Child subagent activates Council in-process and shuts down.
+			await childHarness.emitPiEvent("session_start", { type: "session_start" });
+			expect(readActiveDescendantsBySource().council).toBe(1);
+			expect(getCouncilHostStop()).toBeTypeOf("function");
+
+			await childHarness.emitPiEvent("session_shutdown", { type: "session_shutdown" });
+			expect(readActiveDescendantsBySource().council).toBe(1);
+
+			const hostStop = getCouncilHostStop();
+			expect(hostStop).toBeTypeOf("function");
+			expect(await hostStop!(councilId)).toBe(true);
+			expect(readActiveDescendantsBySource().council).toBe(0);
+		} finally {
+			await rootHarness.emitPiEvent("session_shutdown", { type: "session_shutdown" });
+		}
+		expect(getCouncilHostStop()).toBeUndefined();
+		expect(readActiveDescendantsBySource().council).toBeUndefined();
 	});
 });
 

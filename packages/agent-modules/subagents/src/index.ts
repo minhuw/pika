@@ -1090,11 +1090,13 @@ export default function (pi: ExtensionAPI) {
     currentCtx = ctx;
     activeCwd = ctx.cwd;
     hostRegistration ??= registerSubagentHost(host);
-    disposeHostStop ??= registerSubagentsHostStop((subagentId) => manager.abortSubtree(subagentId));
-    disposeActiveDescendants ??= registerActiveDescendantsContributor(
-      "subagents",
-      () => manager.runningCountAllDepths() + activeWorkflowCount(),
-    );
+    if (hostRegistration) {
+      disposeHostStop ??= registerSubagentsHostStop((subagentId) => manager.abortSubtree(subagentId));
+      disposeActiveDescendants ??= registerActiveDescendantsContributor(
+        "subagents",
+        () => manager.runningCountAllDepths() + activeWorkflowCount(),
+      );
+    }
     updateActivity();
     // Pi resolves project trust before the first session starts, so this is the
     // earliest honest answer. The activation-time load defaulted to untrusted,

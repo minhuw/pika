@@ -262,4 +262,37 @@ describe("RFC-008 subagents host stop & activeDescendants", () => {
 		expect(getSubagentsHostStop()).toBeUndefined();
 		expect(readActiveDescendantsBySource().subagents).toBeUndefined();
 	});
+
+	it("does not clobber root subagentsHostStop or activeDescendants when an in-process child activates and shuts down", async () => {
+		const { pi, parentCtx } = await boot();
+		const { signals } = scriptAbortableRuns();
+		const mgr = rootManager()!;
+
+		const childId = mgr.spawn(pi, parentCtx, "worker", "live root child", {
+			description: "root-child",
+			isBackground: true,
+		});
+		await flush();
+		expect(readActiveDescendantsBySource().subagents).toBe(1);
+
+		// Second in-process activation (simulating a child subagent spawned with `extensions: true`).
+		const childBoot = makePi();
+		childBoot.pi.events = dispatchingBus();
+		subagentsExtension(childBoot.pi);
+		await childBoot.lifecycle.get("session_start")({}, ctx({ isProjectTrusted: () => true }));
+
+		// Root's live count and stop hook must survive child session_start unchanged.
+		expect(readActiveDescendantsBySource().subagents).toBe(1);
+		expect(getSubagentsHostStop()).toBeTypeOf("function");
+
+		// Child shuts down: root's count and stop hook must still survive intact.
+		await childBoot.lifecycle.get("session_shutdown")?.();
+		expect(readActiveDescendantsBySource().subagents).toBe(1);
+		const hostStop = getSubagentsHostStop();
+		expect(hostStop).toBeTypeOf("function");
+
+		expect(hostStop!(childId)).toEqual([childId]);
+		expect(signals.get(childId)?.aborted).toBe(true);
+		expect(readActiveDescendantsBySource().subagents).toBe(0);
+	});
 });

@@ -508,41 +508,58 @@ describe("runtime-registry contract", () => {
 		expect(calls).toBe(1);
 	});
 
-	it("registers trusted host stop hooks with non-clobbering disposers", async () => {
+	it("registers trusted host stop hooks with concurrent chaining and non-clobbering disposers", async () => {
 		const store: GlobalSlotStore = {};
 		expect(getSubagentsHostStop(store)).toBeUndefined();
 		expect(getHerderHostStop(store)).toBeUndefined();
 		expect(getCouncilHostStop(store)).toBeUndefined();
 
-		const subA = (id: string) => [id, `${id}-child`];
+		const subA = (id: string) => (id === "s1" ? [id, `${id}-child`] : []);
+		const subChild = (id: string) => (id === "s2" ? [id] : []);
 		const subB = (id: string) => [id];
 		const disposeSubA = registerSubagentsHostStop(subA, store);
+		const disposeSubChild = registerSubagentsHostStop(subChild, store);
+		expect(getSubagentsHostStop(store)?.("s1")).toEqual(["s1", "s1-child"]);
+		expect(getSubagentsHostStop(store)?.("s2")).toEqual(["s2"]);
+		disposeSubChild();
+		disposeSubChild(); // idempotent
 		expect(getSubagentsHostStop(store)?.("s1")).toEqual(["s1", "s1-child"]);
 		setSubagentsHostStop(subB, store);
-		disposeSubA(); // stale disposer must not clear newer registration
+		disposeSubA(); // stale disposer must not clear newer direct set
 		expect(getSubagentsHostStop(store)).toBe(subB);
 		setSubagentsHostStop(undefined, store);
 		expect(getSubagentsHostStop(store)).toBeUndefined();
 
-		const disposeHerder = registerHerderHostStop(async (target) => target.runId === "run-1", store);
+		const disposeHerderRoot = registerHerderHostStop(async (target) => target.runId === "run-1", store);
+		const disposeHerderChild = registerHerderHostStop(async (target) => target.runId === "run-child", store);
 		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-1" })).toBe(true);
+		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-child" })).toBe(true);
 		expect(await getHerderHostStop(store)?.({ kind: "herder_launch", runId: "run-2" })).toBe(false);
-		disposeHerder();
+		disposeHerderChild();
+		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-1" })).toBe(true);
+		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-child" })).toBe(false);
+		disposeHerderRoot();
 		expect(getHerderHostStop(store)).toBeUndefined();
 		setHerderHostStop(() => true, store);
 		setHerderHostStop(undefined, store);
 		expect(getHerderHostStop(store)).toBeUndefined();
 
-		const disposeCouncil = registerCouncilHostStop((id) => id === "c1", store);
+		const disposeCouncilRoot = registerCouncilHostStop((id) => id === "c1", store);
+		const disposeCouncilChild = registerCouncilHostStop((id) => id === "c2", store);
 		expect(getCouncilHostStop(store)?.("c1")).toBe(true);
-		disposeCouncil();
+		expect(getCouncilHostStop(store)?.("c2")).toBe(true);
+		expect(getCouncilHostStop(store)?.("c3")).toBe(false);
+		disposeCouncilChild();
+		expect(getCouncilHostStop(store)?.("c1")).toBe(true);
+		expect(getCouncilHostStop(store)?.("c2")).toBe(false);
+		disposeCouncilRoot();
 		expect(getCouncilHostStop(store)).toBeUndefined();
 		setCouncilHostStop(() => false, store);
 		setCouncilHostStop(undefined, store);
 		expect(getCouncilHostStop(store)).toBeUndefined();
 	});
 
-	it("aggregates activeDescendants across sources, clamps invalid/throwing contributors, and notifies listeners", () => {
+	it("aggregates activeDescendants across sources and concurrent activations, clamping invalid/throwing contributors", () => {
 		const store: GlobalSlotStore = {};
 		expect(readActiveDescendants(store)).toBe(0);
 		expect(readActiveDescendantsBySource(store)).toEqual({});
@@ -558,7 +575,8 @@ describe("runtime-registry contract", () => {
 
 		let subCount = 2;
 		const disposeSub = registerActiveDescendantsContributor("subagents", () => subCount, store);
-		const disposeHerder = registerActiveDescendantsContributor("herder", () => 1.9, store);
+		const disposeHerderRoot = registerActiveDescendantsContributor("herder", () => 1.9, store);
+		const disposeHerderChild = registerActiveDescendantsContributor("herder", () => 0, store);
 		const disposeBad = registerActiveDescendantsContributor(
 			"broken",
 			() => {
@@ -576,12 +594,18 @@ describe("runtime-registry contract", () => {
 		});
 		expect(readActiveDescendants(store)).toBe(3);
 
+		// Child activation disposing its empty contributor must not drop or remove root's "herder" count.
+		disposeHerderChild();
+		disposeHerderChild(); // idempotent
+		expect(readActiveDescendantsBySource(store).herder).toBe(1);
+		expect(readActiveDescendants(store)).toBe(3);
+
 		subCount = 0;
 		expect(notifyActiveDescendantsChanged(store)).toBe(1);
-		expect(totals).toEqual([2, 3, 3, 3, 1]);
+		expect(totals).toEqual([2, 3, 3, 3, 3, 3, 1]);
 
 		disposeSub();
-		disposeHerder();
+		disposeHerderRoot();
 		disposeBad();
 		disposeNeg();
 		unsub();
