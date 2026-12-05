@@ -1,7 +1,11 @@
-import { ipcMain, shell, type BrowserWindow } from "electron";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, parse, resolve } from "node:path";
+import { dialog, ipcMain, shell, type BrowserWindow, type OpenDialogOptions, type OpenDialogReturnValue } from "electron";
 import {
 	IPC_CHANNELS,
 	sanitizeClientLabel,
+	sanitizePickDirectoryOptions,
 	type DesktopConfig,
 	type DesktopConfigResult,
 	type DesktopNotificationPayload,
@@ -14,6 +18,8 @@ import {
 	type LocalNodeClientTrustResult,
 	type LocalNodeLingerInfo,
 	type LocalNodeStatus,
+	type PickDirectoryOptions,
+	type PickDirectoryResult,
 	type RtcHelperInstallResult,
 	type RtcHelperStatus,
 } from "../shared/ipc";
@@ -28,8 +34,62 @@ export interface StartPairingOptions {
 	requestLocalJoinTicket?: boolean;
 }
 
+export interface OpenDialogAdapter {
+	showOpenDialog(window: BrowserWindow, options: OpenDialogOptions): Promise<OpenDialogReturnValue>;
+	showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogReturnValue>;
+}
+
 export interface DesktopStateControllerOptions {
 	autoStartLocalNode?: boolean;
+	dialog?: OpenDialogAdapter;
+	homeDir?: () => string;
+}
+
+function isExistingDirectory(candidate: string): boolean {
+	try {
+		return statSync(candidate).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+export function resolveSafeDefaultDirectory(rawPath: unknown, homeDir: string = homedir()): string | undefined {
+	if (typeof rawPath !== "string") return undefined;
+	const trimmed = rawPath.trim();
+	if (!trimmed || trimmed.length > 4096 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+		return undefined;
+	}
+	let expanded = trimmed;
+	if (trimmed === "~") {
+		if (!homeDir) return undefined;
+		expanded = homeDir;
+	} else if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+		if (!homeDir) return undefined;
+		expanded = join(homeDir, trimmed.slice(2));
+	}
+	let resolved: string;
+	try {
+		resolved = resolve(expanded);
+	} catch {
+		return undefined;
+	}
+	if (isExistingDirectory(resolved)) {
+		return resolved;
+	}
+	const parent = dirname(resolved);
+	if (parent !== resolved && isExistingDirectory(parent)) {
+		let targetExists = false;
+		try {
+			statSync(resolved);
+			targetExists = true;
+		} catch {
+			targetExists = false;
+		}
+		if (targetExists || parent !== parse(resolved).root) {
+			return parent;
+		}
+	}
+	return undefined;
 }
 
 export class DesktopStateController {
@@ -40,6 +100,8 @@ export class DesktopStateController {
 	private startPairingSeq = 0;
 	private pendingProbe: { gen: number; promise: Promise<void> } | null = null;
 	private readonly autoStartLocalNode: boolean;
+	private readonly dialogAdapter: OpenDialogAdapter;
+	private readonly getHomeDir: () => string;
 
 	constructor(
 		private readonly tokenStore: TokenStore,
@@ -51,6 +113,8 @@ export class DesktopStateController {
 		options?: DesktopStateControllerOptions,
 	) {
 		this.autoStartLocalNode = options?.autoStartLocalNode === true;
+		this.dialogAdapter = options?.dialog ?? dialog;
+		this.getHomeDir = options?.homeDir ?? homedir;
 	}
 
 	private async probeAuthMode(origin: string, basePath: string, gen: number): Promise<boolean> {
@@ -408,6 +472,29 @@ export class DesktopStateController {
 		return this.requireLocalNode().installRtcHelper();
 	}
 
+	async pickDirectory(options?: PickDirectoryOptions): Promise<PickDirectoryResult> {
+		const sanitized = sanitizePickDirectoryOptions(options);
+		const defaultPath = sanitized.defaultPath
+			? resolveSafeDefaultDirectory(sanitized.defaultPath, this.getHomeDir())
+			: undefined;
+		const dialogOptions: OpenDialogOptions = {
+			properties: ["openDirectory", "createDirectory"],
+			...(defaultPath ? { defaultPath } : {}),
+			...(sanitized.title ? { title: sanitized.title } : {}),
+			...(sanitized.buttonLabel ? { buttonLabel: sanitized.buttonLabel } : {}),
+		};
+		const win = this.getMainWindow();
+		const result =
+			win && !win.isDestroyed()
+				? await this.dialogAdapter.showOpenDialog(win, dialogOptions)
+				: await this.dialogAdapter.showOpenDialog(dialogOptions);
+		const selected = !result.canceled && Array.isArray(result.filePaths) ? result.filePaths[0] : undefined;
+		if (!selected || typeof selected !== "string") {
+			return { canceled: true };
+		}
+		return { canceled: false, path: selected };
+	}
+
 	registerIpcHandlers(): void {
 		ipcMain.handle(IPC_CHANNELS.getConfig, () => this.getConfig());
 		ipcMain.handle(IPC_CHANNELS.setServerUrl, (_event, url: string) => this.setServerUrl(url));
@@ -423,6 +510,9 @@ export class DesktopStateController {
 		ipcMain.handle(IPC_CHANNELS.openExternal, async (_event, url: string) => {
 			await openExternalWithEnv(url, (target) => shell.openExternal(target));
 		});
+		ipcMain.handle(IPC_CHANNELS.pickDirectory, (_event, options?: PickDirectoryOptions) =>
+			this.pickDirectory(options),
+		);
 
 		ipcMain.handle(IPC_CHANNELS.localNodeGetStatus, () => this.getLocalNodeStatus());
 		ipcMain.handle(IPC_CHANNELS.localNodeInstallService, (_event, options?: { dryRun?: boolean }) =>

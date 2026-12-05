@@ -11,6 +11,7 @@ const { openExternalMock, ipcHandleMock, ipcOnMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("electron", () => ({
+	dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
 	ipcMain: { handle: ipcHandleMock, on: ipcOnMock },
 	shell: { openExternal: openExternalMock },
 }));

@@ -10,6 +10,45 @@ export function isValidDesktopPolicy(value: unknown): value is DesktopPolicy {
 	return value === "off" || value === "view" || value === "control";
 }
 
+const MAX_DIALOG_LABEL_LENGTH = 120;
+const MAX_DIALOG_PATH_LENGTH = 4096;
+const DIALOG_CONTROL_CHAR_TEST_RE = /[\u0000-\u001f\u007f]/;
+const DIALOG_CONTROL_CHAR_STRIP_RE = /[\u0000-\u001f\u007f]/g;
+
+export interface PickDirectoryOptions {
+	defaultPath?: string;
+	title?: string;
+	buttonLabel?: string;
+}
+
+export interface PickDirectoryResult {
+	canceled: boolean;
+	path?: string;
+}
+
+export function sanitizeDialogLabel(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const cleaned = value.replace(DIALOG_CONTROL_CHAR_STRIP_RE, "").trim().slice(0, MAX_DIALOG_LABEL_LENGTH).trim();
+	return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export function sanitizePickDirectoryOptions(value: unknown): PickDirectoryOptions {
+	if (!value || typeof value !== "object") return {};
+	const raw = value as Record<string, unknown>;
+	const result: PickDirectoryOptions = {};
+	if (typeof raw.defaultPath === "string") {
+		const trimmed = raw.defaultPath.trim();
+		if (trimmed.length > 0 && trimmed.length <= MAX_DIALOG_PATH_LENGTH && !DIALOG_CONTROL_CHAR_TEST_RE.test(trimmed)) {
+			result.defaultPath = trimmed;
+		}
+	}
+	const title = sanitizeDialogLabel(raw.title);
+	if (title) result.title = title;
+	const buttonLabel = sanitizeDialogLabel(raw.buttonLabel);
+	if (buttonLabel) result.buttonLabel = buttonLabel;
+	return result;
+}
+
 export function sanitizeClientLabel(value: unknown, fallback = "pika Desktop"): string {
 	if (typeof value !== "string") return fallback;
 	const trimmed = value.trim().slice(0, 64);
@@ -168,6 +207,7 @@ export const IPC_CHANNELS = {
 	notify: "pika:desktop:notify",
 	closeNotification: "pika:desktop:close-notification",
 	openExternal: "pika:desktop:open-external",
+	pickDirectory: "pika:dialog:pickDirectory",
 	navigate: "pika:desktop:navigate",
 	toggleWorkspace: "pika:desktop:toggle-workspace",
 	wsOpen: "pika:desktop:ws-open",

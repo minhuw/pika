@@ -11,6 +11,7 @@ import { WebSocketServer } from "ws";
 const openExternalMock = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("electron", () => ({
+	dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
 	ipcMain: { handle: vi.fn(), on: vi.fn() },
 	shell: { openExternal: openExternalMock },
 }));

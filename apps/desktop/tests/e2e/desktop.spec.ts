@@ -574,6 +574,7 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 		"onNavigate",
 		"onToggleWorkspace",
 		"openExternal",
+		"pickDirectory",
 		"platform",
 		"setBadgeCount",
 		"setServerUrl",

@@ -3,6 +3,7 @@ import {
 	IPC_CHANNELS,
 	isValidDesktopPolicy,
 	sanitizeClientLabel,
+	sanitizePickDirectoryOptions,
 	type DesktopNotificationPayload,
 	type DesktopPlatform,
 	type WsBridgeEvent,
@@ -35,6 +36,8 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 		cancelPairing: () => ipcRenderer.invoke(IPC_CHANNELS.cancelPairing),
 		signOut: () => ipcRenderer.invoke(IPC_CHANNELS.signOut),
 		openExternal: (url: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openExternal, String(url ?? "")),
+		pickDirectory: (options?: unknown) =>
+			ipcRenderer.invoke(IPC_CHANNELS.pickDirectory, sanitizePickDirectoryOptions(options)),
 		"localNode.getStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetStatus),
 		"localNode.installService": (options?: unknown) => {
 			const rawOpts = options && typeof options === "object" ? (options as { dryRun?: unknown }) : null;
@@ -433,6 +436,15 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
     },
     closeNotification: (id) => sendOrQueue({ type: "send", method: "closeNotification", args: [String(id ?? "")] }),
     openExternal: (url) => invoke("openExternal", String(url)),
+    pickDirectory: (options) => {
+      const clean = {};
+      if (options && typeof options === "object") {
+        if (typeof options.defaultPath === "string") clean.defaultPath = options.defaultPath;
+        if (typeof options.title === "string") clean.title = options.title;
+        if (typeof options.buttonLabel === "string") clean.buttonLabel = options.buttonLabel;
+      }
+      return invoke("pickDirectory", clean);
+    },
     onNavigate: (listener) => subscribe(eventListeners.navigate, listener),
     onToggleWorkspace: (listener) => subscribe(eventListeners.toggleWorkspace, listener),
     localNode
