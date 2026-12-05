@@ -498,3 +498,31 @@ export function GreenCheckIcon({ size = 11, className }: { size?: number; classN
 		</svg>
 	);
 }
+
+/** Mechanical compress glyph for context compaction (top & bottom chevrons converge inward on button hover). */
+export function CompactCompressIcon({ size = 12, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.5}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0 overflow-visible", className)}
+		>
+			<path
+				d="M5.25 2.5 8 5.25 10.75 2.5"
+				className="transition-transform duration-150 ease-out group-hover/compact:translate-y-[1.25px]"
+			/>
+			<line x1="2.75" y1="8" x2="13.25" y2="8" strokeDasharray="1.6 1.8" className="opacity-75" />
+			<path
+				d="M5.25 13.5 8 10.75 10.75 13.5"
+				className="transition-transform duration-150 ease-out group-hover/compact:-translate-y-[1.25px]"
+			/>
+		</svg>
+	);
+}

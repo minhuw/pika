@@ -157,6 +157,146 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		expect(await screen.findByText("Full reassembled 300 KiB entry payload")).toBeTruthy();
 	});
 
+	it("shows user prompt immediately at 0ms with waking/thinking status, deduplicates on persisted echo, rolls back on error, and skips slash commands", async () => {
+		let resolveFirst: (() => void) | undefined;
+		let rejectSecond: ((err: Error) => void) | undefined;
+		let callCount = 0;
+		const onCommand = vi.fn((_agentId: string, _cmd: AgentCommand) => {
+			callCount += 1;
+			if (callCount === 1) {
+				return new Promise<void>((resolve) => {
+					resolveFirst = resolve;
+				});
+			}
+			if (callCount === 2) {
+				return new Promise<void>((_resolve, reject) => {
+					rejectSecond = reject;
+				});
+			}
+			return Promise.resolve();
+		});
+
+		const renderThread = (agentOverrides: Partial<AgentInfo>, threadOverrides: Partial<AgentThreadState>) => (
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent(agentOverrides)}
+				thread={makeThread(threadOverrides)}
+				connected
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={onCommand}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>
+		);
+
+		const { rerender } = render(renderThread({ runState: "hibernated" }, { runState: "hibernated", entries: [] }));
+		expect(document.querySelector("[data-agent-empty]")).not.toBeNull();
+
+		// 1. Submitting a prompt on a hibernated session renders immediately at 0ms before onCommand resolves.
+		const textarea = document.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!;
+		fireEvent.change(textarea, { target: { value: "Explain this codebase" } });
+		fireEvent.keyDown(textarea, { key: "Enter" });
+
+		const optimistic = document.querySelector("[data-agent-optimistic-prompt]");
+		expect(optimistic).not.toBeNull();
+		expect(optimistic?.textContent).toContain("Explain this codebase");
+		expect(document.querySelector("[data-agent-empty]")).toBeNull();
+		expect(document.querySelector("[data-agent-pending-status]")?.textContent).toContain("Waking agent…");
+		expect(onCommand).toHaveBeenCalledWith("ag-1", { type: "prompt", message: "Explain this codebase" });
+
+		// 2. When the persisted user entry arrives, the optimistic bubble deduplicates seamlessly (single bubble in DOM).
+		await act(async () => {
+			resolveFirst?.();
+		});
+		rerender(
+			renderThread(
+				{ runState: "running" },
+				{ runState: "running", entries: [makeEntry("u-1", "user", "Explain this codebase")] },
+			),
+		);
+		expect(document.querySelectorAll("[data-agent-user-prompt]")).toHaveLength(1);
+		expect(document.querySelector("[data-agent-optimistic-prompt]")).toBeNull();
+		expect(document.querySelector("[data-agent-pending-status]")).toBeNull();
+
+		// 3. On idle session, failure rolls back the optimistic prompt and surfaces commandError.
+		rerender(
+			renderThread(
+				{ runState: "idle" },
+				{ runState: "idle", entries: [makeEntry("u-1", "user", "Explain this codebase")] },
+			),
+		);
+		fireEvent.change(textarea, { target: { value: "Will fail" } });
+		fireEvent.keyDown(textarea, { key: "Enter" });
+		expect(document.querySelector("[data-agent-optimistic-prompt]")?.textContent).toContain("Will fail");
+		expect(document.querySelector("[data-agent-pending-status]")?.textContent).toContain("Thinking…");
+
+		await act(async () => {
+			rejectSecond?.(new Error("RPC offline"));
+		});
+		await waitFor(() => {
+			expect(document.querySelector("[data-agent-optimistic-prompt]")).toBeNull();
+			expect(document.querySelector("[data-agent-command-error]")?.textContent).toContain("RPC offline");
+		});
+
+		// 4. Slash commands do NOT render a fake user chat bubble.
+		fireEvent.change(textarea, { target: { value: "/compact" } });
+		fireEvent.keyDown(textarea, { key: "Enter" });
+		expect(document.querySelector("[data-agent-optimistic-prompt]")).toBeNull();
+		expect(onCommand).toHaveBeenLastCalledWith("ag-1", { type: "prompt", message: "/compact" });
+	});
+
+	it("renders full-width 15px reading prose aligned to 780px while preserving compact 13.5px sidebar density", () => {
+		const entries: AgentAttachEntry[] = [
+			makeEntry("e-u1", "user", "Compare typography"),
+			makeEntry("e-a1", "assistant", "Pika uses clean reading typography."),
+		];
+		const { rerender } = render(
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState: "idle" })}
+				thread={makeThread({ runState: "idle", entries })}
+				connected
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={async () => {}}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
+
+		const fullColumn = document.querySelector<HTMLElement>("[data-agent-stream] > div")!;
+		expect(fullColumn.className).toContain("max-w-[780px]");
+		const fullAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
+		expect(fullAssistant.className).toContain("text-[15px]");
+		expect(fullAssistant.className).toContain("leading-[1.68]");
+
+		rerender(
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState: "idle" })}
+				thread={makeThread({ runState: "idle", entries })}
+				connected
+				compact
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={async () => {}}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
+
+		const compactAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
+		expect(compactAssistant.className).toContain("text-[13.5px]");
+		expect(compactAssistant.className).toContain("leading-[1.58]");
+	});
+
 	it("shows host_exit interrupted recovery banner with explicit Continue (never auto-replaying)", async () => {
 		const onCommand = vi.fn(async () => {});
 		render(

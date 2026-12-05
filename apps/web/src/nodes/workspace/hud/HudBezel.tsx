@@ -1,9 +1,9 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../../components/ui";
 import type { HarnessContextUsage } from "../ComposerDock";
 import { formatContextWindow } from "../modelPreferences";
 import { modelMetrics, type ModelCatalogEntry } from "./modelCatalogClient";
-import { CubeTokensIcon, ReceiptCostIcon, ServiceTierIcon, WaterfallIcon, WrenchToolIcon } from "./modelIcons";
+import { CompactCompressIcon, CubeTokensIcon, ReceiptCostIcon, ServiceTierIcon, WaterfallIcon, WrenchToolIcon } from "./modelIcons";
 import {
 	fmtCost,
 	fmtDurationMs,
@@ -67,6 +67,27 @@ export function HudBezel({
 	toolStatsOpen,
 	onToggleToolStats,
 }: HudBezelProps) {
+	const [contextPinned, setContextPinned] = useState(false);
+	const contextWrapRef = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		if (!contextPinned) return;
+		const onPointerDown = (event: MouseEvent) => {
+			if (!contextWrapRef.current?.contains(event.target as Node)) {
+				setContextPinned(false);
+			}
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === "Escape") setContextPinned(false);
+		};
+		document.addEventListener("mousedown", onPointerDown);
+		document.addEventListener("keydown", onKeyDown);
+		return () => {
+			document.removeEventListener("mousedown", onPointerDown);
+			document.removeEventListener("keydown", onKeyDown);
+		};
+	}, [contextPinned]);
+
 	const spark = useMemo(() => buildSparklinePoints(telemetry?.sparkline), [telemetry?.sparkline]);
 	const liveTps =
 		typeof telemetry?.tokensPerSec === "number" && Number.isFinite(telemetry.tokensPerSec)
@@ -81,41 +102,54 @@ export function HudBezel({
 		if (cb && cb.window > 0) {
 			const used = cb.system + cb.cacheRead + cb.input + cb.thinking + cb.output;
 			const denom = Math.max(cb.window, used);
+			const remaining = Math.max(0, cb.window - used);
 			const pct = Math.max(0, Math.min(100, Math.round((used / cb.window) * 100)));
 			const seg = (val: number) => (val > 0 ? Math.max(1.5, (val / denom) * 100) : 0);
-			const tip = `Context Memory Map — System ${fmtTok(cb.system)}, Cached Read ${fmtTok(cb.cacheRead)}, Input ${fmtTok(cb.input)}, Thinking ${fmtTok(cb.thinking)}, Output ${fmtTok(cb.output)} (${pct}%)${onCompact ? " (Click to compact)" : ""}`;
+			const rows = [
+				{ key: "system", label: "System", val: cb.system, color: "var(--color-subtle)", opacity: 0.65 },
+				{ key: "cacheRead", label: "Cached Read", val: cb.cacheRead, color: "var(--color-green)", opacity: 0.9 },
+				{ key: "input", label: "Input", val: cb.input, color: "var(--color-blue)", opacity: 1 },
+				{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
+				{ key: "output", label: "Output", val: cb.output, color: "var(--color-ink)", opacity: 1 },
+			];
 			return {
 				hasData: true,
 				pct,
-				tip,
-				segments: [
-					{ key: "system", width: seg(cb.system), color: "var(--color-subtle)", opacity: 0.55 },
-					{ key: "cacheRead", width: seg(cb.cacheRead), color: "var(--color-green)", opacity: 0.85 },
-					{ key: "input", width: seg(cb.input), color: "var(--color-blue)", opacity: 1 },
-					{ key: "thinking", width: seg(cb.thinking), color: "var(--color-hud-think)", opacity: 1 },
-					{ key: "output", width: seg(cb.output), color: "var(--color-ink)", opacity: 1 },
-				].filter((s) => s.width > 0),
+				used,
+				window: cb.window,
+				remaining,
+				rows,
+				segments: rows
+					.map((r) => ({ key: r.key, width: seg(r.val), color: r.color, opacity: r.opacity }))
+					.filter((s) => s.width > 0),
 			};
 		}
 		if (contextUsage) {
 			const pct = Math.max(0, Math.min(100, Math.round(contextUsage.percent)));
-			const tokensLabel = formatContextWindow(contextUsage.tokens) ?? String(contextUsage.tokens);
-			const windowLabel = formatContextWindow(contextUsage.contextWindow) ?? String(contextUsage.contextWindow);
-			const tip = `Context ${tokensLabel} / ${windowLabel} (${pct}%)${onCompact ? " — Click to compact" : ""}`;
+			const used = Math.max(0, contextUsage.tokens);
+			const window = Math.max(1, contextUsage.contextWindow);
+			const remaining = Math.max(0, window - used);
+			const rows = [{ key: "legacy", label: "Active Context", val: used, color: "var(--color-blue)", opacity: 0.85 }];
 			return {
 				hasData: true,
 				pct,
-				tip,
-				segments: pct > 0 ? [{ key: "legacy", width: pct, color: "var(--color-blue)", opacity: 0.8 }] : [],
+				used,
+				window,
+				remaining,
+				rows,
+				segments: pct > 0 ? [{ key: "legacy", width: pct, color: "var(--color-blue)", opacity: 0.85 }] : [],
 			};
 		}
 		return {
 			hasData: false,
 			pct: 0,
-			tip: "Context Memory Map",
+			used: 0,
+			window: 0,
+			remaining: 0,
+			rows: [] as Array<{ key: string; label: string; val: number; color: string; opacity: number }>,
 			segments: [] as Array<{ key: string; width: number; color: string; opacity: number }>,
 		};
-	}, [contextUsage, onCompact, telemetry?.contextBreakdown]);
+	}, [contextUsage, telemetry?.contextBreakdown]);
 
 	// Usage & Cost Breakdown computations
 	const usageStats = useMemo(() => {
@@ -255,20 +289,24 @@ export function HudBezel({
 				</button>
 			</div>
 
-			{/* 2. Center: Context Memory Map (Proportional Live Bar + %; clicks to compact) */}
-			{contextMap.hasData ? (
+			{/* 2. Center: Context Memory Map (Proportional Live Bar + Hover Context Breakdown Card with Compact Action) */}
+			<div
+				ref={contextWrapRef}
+				className="group/ctx relative flex h-[22px] min-w-[96px] max-w-[164px] flex-1 items-center"
+				data-hud-context-wrap=""
+			>
 				<button
 					type="button"
-					disabled={disabled || !onCompact}
-					onClick={() => onCompact?.()}
-					aria-label={onCompact ? `Context usage ${contextMap.pct}%, click to compact` : `Context usage ${contextMap.pct}%`}
-					data-context-usage-meter=""
+					onClick={() => {
+						if (contextMap.hasData) setContextPinned((cur) => !cur);
+					}}
+					aria-expanded={contextPinned}
+					aria-label={contextMap.hasData ? `Context window ${contextMap.pct}% used — hover or click for breakdown` : "Context Memory Map"}
 					data-hud-context-map=""
-					data-tip={contextMap.tip}
-					title={contextMap.tip}
 					className={cx(
-						"group relative flex h-[22px] min-w-[96px] max-w-[164px] flex-1 items-center gap-2 rounded-[4px] px-1 transition-colors outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-						onCompact && !disabled ? "hover:bg-hover" : "opacity-85",
+						"flex h-[22px] w-full items-center gap-2 rounded-[4px] px-1 transition-colors outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+						contextMap.hasData ? "hover:bg-hover" : "cursor-default opacity-80",
+						contextPinned && "bg-hover",
 					)}
 				>
 					<div className="flex h-[9px] flex-1 gap-[1.5px] overflow-hidden rounded-[3px] border border-line-strong bg-page p-[1px]">
@@ -280,20 +318,132 @@ export function HudBezel({
 							/>
 						))}
 					</div>
-					<span className="shrink-0 text-[11px] text-muted" data-hud-ctx-pct="">
-						{contextMap.pct}%
+					<span
+						className={cx(
+							"shrink-0 text-[11px]",
+							contextMap.hasData
+								? contextMap.pct >= 90
+									? "font-medium text-red"
+									: contextMap.pct >= 75
+										? "font-medium text-yellow"
+										: "text-muted"
+								: "text-subtle",
+						)}
+						data-hud-ctx-pct=""
+					>
+						{contextMap.hasData ? `${contextMap.pct}%` : "—"}
 					</span>
 				</button>
-			) : (
+
+				{/* Hover / Pinned Context Breakdown Floating Card (with dedicated Compact button on header right) */}
 				<div
-					className="flex h-[22px] min-w-[96px] max-w-[164px] flex-1 items-center gap-2 px-1"
-					data-hud-context-map=""
-					title="Context Memory Map"
+					className={cx(
+						"absolute bottom-full left-1/2 z-40 -translate-x-1/2 pb-2 font-sans transition-all duration-150",
+						contextPinned
+							? "pointer-events-auto translate-y-0 opacity-100"
+							: "pointer-events-none translate-y-1 opacity-0 group-focus-within/ctx:pointer-events-auto group-focus-within/ctx:translate-y-0 group-focus-within/ctx:opacity-100 group-hover/ctx:pointer-events-auto group-hover/ctx:translate-y-0 group-hover/ctx:opacity-100",
+					)}
 				>
-					<div className="flex h-[9px] flex-1 overflow-hidden rounded-[3px] border border-line-strong bg-page p-[1px]" />
-					<span className="shrink-0 text-[11px] text-subtle">—</span>
+					<div
+						data-hud-context-breakdown=""
+						className="w-[288px] max-w-[calc(100vw-24px)] rounded-[6px] border border-menu-line bg-float p-3 text-[11.5px] leading-[1.45] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+					>
+						{contextMap.hasData ? (
+							<>
+								<div className="flex items-center justify-between gap-2 border-b border-line pb-2">
+									<div className="flex min-w-0 items-center gap-1.5">
+										<span className="text-[12px] font-semibold text-ink">Context Breakdown</span>
+										<span
+											className={cx(
+												"rounded-[3px] px-1 py-px font-mono text-[10.5px] font-medium tnum",
+												contextMap.pct >= 90
+													? "bg-red-soft text-red"
+													: contextMap.pct >= 75
+														? "bg-yellow-soft text-yellow"
+														: "bg-soft text-subtle",
+											)}
+										>
+											{contextMap.pct}%
+										</span>
+									</div>
+									{onCompact && (
+										<button
+											type="button"
+											disabled={disabled}
+											onClick={() => {
+												setContextPinned(false);
+												onCompact();
+											}}
+											aria-label={`Compact context (${contextMap.pct}% used)`}
+											data-hud-compact-btn=""
+											data-context-usage-meter=""
+											className={cx(
+												"group/compact inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-[4px] border px-2 text-[11px] font-medium transition-all duration-150 outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45",
+												contextMap.pct >= 75
+													? "border-yellow/45 bg-yellow-soft text-yellow hover:border-yellow hover:bg-yellow hover:text-page"
+													: "border-line-strong bg-soft text-ink hover:border-accent hover:bg-accent hover:text-on-accent",
+											)}
+										>
+											<CompactCompressIcon size={11} />
+											<span>Compact</span>
+											<span className="sr-only"> ({contextMap.pct}%)</span>
+										</button>
+									)}
+								</div>
+
+								{/* Proportional Memory Map Bar against Full Context Window */}
+								<div className="mt-2.5 mb-2.5 flex h-[8px] w-full gap-[1.5px] overflow-hidden rounded-[3px] border border-line bg-page p-[1px]">
+									{contextMap.segments.map((seg) => (
+										<div
+											key={seg.key}
+											className="h-full rounded-[1px] transition-all duration-300"
+											style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
+										/>
+									))}
+								</div>
+
+								{/* Per-category Context Usage Rows */}
+								<div className="space-y-0.5 tnum">
+									{contextMap.rows.map((row) => {
+										const sharePct = contextMap.window > 0 ? Math.round((row.val / contextMap.window) * 100) : 0;
+										return (
+											<div key={row.key} className="flex items-center justify-between py-0.5">
+												<span className="inline-flex items-center gap-2 text-muted">
+													<span
+														className="inline-block h-2.5 w-[2.5px] rounded-[1px]"
+														style={{ background: row.color, opacity: row.opacity }}
+													/>
+													<span>{row.label}</span>
+												</span>
+												<span className="inline-flex items-baseline gap-2.5">
+													<span className="font-medium text-ink">{fmtTok(row.val)}</span>
+													<span className="w-7 text-right text-[10.5px] text-subtle">{sharePct}%</span>
+												</span>
+											</div>
+										);
+									})}
+								</div>
+
+								<div className="mt-2 flex items-center justify-between border-t border-line pt-2 tnum">
+									<span className="text-subtle">
+										{fmtTok(contextMap.used)} / {formatContextWindow(contextMap.window) ?? fmtTok(contextMap.window)}
+									</span>
+									<span
+										className={cx(
+											"font-medium",
+											contextMap.pct >= 90 ? "text-red" : contextMap.pct >= 75 ? "text-yellow" : "text-muted",
+										)}
+									>
+										{fmtTok(contextMap.remaining)} free
+									</span>
+								</div>
+							</>
+						) : (
+							<div className="text-center text-[11.5px] text-subtle">No context window usage recorded yet.</div>
+						)}
+					</div>
 				</div>
-			)}
+			</div>
 
 			{/* 3. Top-Right: Tool Stats | Cube + Total Tokens | Receipt + Total Session Cost */}
 			<div className="flex shrink-0 items-center gap-1.5">

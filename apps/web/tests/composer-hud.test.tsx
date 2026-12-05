@@ -181,9 +181,32 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 		expect(costCard.textContent).toContain("-$0.42");
 		expect(costCard.textContent).toContain("Session Total");
 
-		// Context Memory Map click compacts.
-		fireEvent.click(container.querySelector("[data-context-usage-meter]")!);
+		// Context Breakdown hover/pinned card shows category rows, headroom, and dedicated Compact button.
+		const ctxBar = container.querySelector<HTMLButtonElement>("[data-hud-context-map]")!;
+		const ctxCard = container.querySelector<HTMLElement>("[data-hud-context-breakdown]")!;
+		expect(ctxCard.textContent).toContain("Context Breakdown");
+		expect(ctxCard.textContent).toContain("System");
+		expect(ctxCard.textContent).toContain("Cached Read");
+		expect(ctxCard.textContent).toContain("Input");
+		expect(ctxCard.textContent).toContain("Thinking");
+		expect(ctxCard.textContent).toContain("Output");
+		expect(ctxCard.textContent).toContain("96.3k / 250k");
+		expect(ctxCard.textContent).toContain("153.7k free");
+
+		// Clicking the context bar pins/unpins the breakdown without accidentally firing Compact.
+		expect(ctxBar.getAttribute("aria-expanded")).toBe("false");
+		fireEvent.click(ctxBar);
+		expect(ctxBar.getAttribute("aria-expanded")).toBe("true");
+		expect(onCompact).not.toHaveBeenCalled();
+
+		// Clicking the dedicated Compact button inside Context Breakdown fires onCompact and unpins.
+		const compactBtn = container.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
+		expect(compactBtn).not.toBeNull();
+		expect(compactBtn.textContent).toContain("Compact");
+		expect(compactBtn.getAttribute("data-context-usage-meter")).toBe("");
+		fireEvent.click(compactBtn);
 		expect(onCompact).toHaveBeenCalledTimes(1);
+		expect(ctxBar.getAttribute("aria-expanded")).toBe("false");
 
 		// Unified bottom Loadout capsule shows Model, 5-bar Effort, and Full Tier Name ("Fast").
 		const capsule = container.querySelector("[data-hud-loadout-capsule]")!;

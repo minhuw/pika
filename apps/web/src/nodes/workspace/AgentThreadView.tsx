@@ -620,16 +620,25 @@ function EntryActionBar({
 export function AssistantProseView({
 	item,
 	connected,
+	compact = false,
 	onFork,
 	onNavigateTree,
 }: {
 	item: AssistantProseItem;
 	connected: boolean;
+	compact?: boolean;
 	onFork: (entryId: string) => void;
 	onNavigateTree: (targetId: string) => void;
 }) {
 	return (
-		<div className="group/entry space-y-2 py-1 text-[13.5px] leading-[1.55] text-ink" data-agent-assistant="" data-entry-id={item.id}>
+		<div
+			className={cx(
+				"group/entry space-y-2 py-1 text-ink",
+				compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]",
+			)}
+			data-agent-assistant=""
+			data-entry-id={item.id}
+		>
 			{item.text && <Markdown text={item.text} />}
 			{item.images.length > 0 && (
 				<div className="flex flex-wrap gap-2">
@@ -663,6 +672,7 @@ export function SessionEntryView({
 	loadedContent,
 	loadingEntry,
 	connected,
+	compact = false,
 	onReadEntry,
 	onFork,
 	onNavigateTree,
@@ -671,6 +681,7 @@ export function SessionEntryView({
 	loadedContent?: string;
 	loadingEntry: boolean;
 	connected: boolean;
+	compact?: boolean;
 	onReadEntry?: (entryId: string) => void;
 	onFork: (entryId: string) => void;
 	onNavigateTree: (targetId: string) => void;
@@ -718,7 +729,10 @@ export function SessionEntryView({
 		const { text, images } = extractTextFromContent(msg?.content);
 		return (
 			<div
-				className="group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-[13.5px] leading-[1.5] text-ink"
+				className={cx(
+					"group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-ink",
+					compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
+				)}
 				data-agent-user-prompt=""
 				data-entry-id={rec.id}
 			>
@@ -901,6 +915,75 @@ export function AgentOverflowMenu({
 // Main `AgentThreadView`
 // =========================================================================
 
+export interface OptimisticUserPrompt {
+	id: string;
+	agentId: string;
+	text: string;
+	imageCount: number;
+	baselineEntryCount: number;
+	waking: boolean;
+	settled: boolean;
+}
+
+/**
+ * Reconciles pending optimistic user prompt bubbles against newly arrived `SessionEntry` records so
+ * submitted prompts appear at 0 ms and seamlessly hand off to persisted entries with zero duplication.
+ */
+export function filterUnmatchedOptimisticPrompts(
+	prompts: readonly OptimisticUserPrompt[],
+	agentId: string | undefined,
+	entries: readonly AgentAttachEntry[],
+): OptimisticUserPrompt[] {
+	if (!agentId || prompts.length === 0) return [];
+	const forAgent = prompts.filter((p) => p.agentId === agentId);
+	if (forAgent.length === 0) return [];
+
+	const minBaseline = Math.min(...forAgent.map((p) => p.baselineEntryCount));
+	const start = entries.length >= minBaseline ? minBaseline : 0;
+	const newUserEntries: Array<{ idx: number; text: string }> = [];
+	const newAssistantIndices: number[] = [];
+
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i];
+		if (!entry || isOversizedStub(entry)) continue;
+		const rec = entry as SessionEntryRecord;
+		const msg = asRecord(rec.message);
+		if (msg?.role === "user") {
+			const { text } = extractTextFromContent(msg.content);
+			newUserEntries.push({ idx: i, text: text.trim() });
+		} else if (msg?.role === "assistant") {
+			newAssistantIndices.push(i);
+		}
+	}
+
+	const consumed = new Array<boolean>(newUserEntries.length).fill(false);
+	const remaining: OptimisticUserPrompt[] = [];
+
+	for (const p of forAgent) {
+		const target = p.text.trim();
+		const exactIdx = newUserEntries.findIndex(
+			(item, pos) => !consumed[pos] && item.idx >= p.baselineEntryCount && item.text === target,
+		);
+		if (exactIdx >= 0) {
+			consumed[exactIdx] = true;
+			continue;
+		}
+		if (p.settled) {
+			const fallbackUserIdx = newUserEntries.findIndex((item, pos) => !consumed[pos] && item.idx >= p.baselineEntryCount);
+			if (fallbackUserIdx >= 0) {
+				consumed[fallbackUserIdx] = true;
+				continue;
+			}
+			if (newAssistantIndices.some((idx) => idx >= p.baselineEntryCount)) {
+				continue;
+			}
+		}
+		remaining.push(p);
+	}
+
+	return remaining;
+}
+
 export function AgentThreadView({
 	node,
 	nodeName,
@@ -961,6 +1044,7 @@ export function AgentThreadView({
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [pendingModel, setPendingModel] = useState<{ agentId: string; provider: string; modelId: string; seq: number } | null>(null);
 	const [pendingThinking, setPendingThinking] = useState<{ agentId: string; level: AgentThinkingLevel; seq: number } | null>(null);
+	const [optimisticPrompts, setOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
 	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: string[] } | null>(null);
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(true);
 	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
@@ -975,6 +1059,7 @@ export function AgentThreadView({
 			setCommandError(undefined);
 			setPendingModel(null);
 			setPendingThinking(null);
+			setOptimisticPrompts([]);
 			setInspectedDescendant(null);
 			setModelPrefs(loadModelPreferences());
 		}
@@ -1047,11 +1132,22 @@ export function AgentThreadView({
 	const pendingRequests = useMemo(() => agent?.pendingRequests ?? [], [agent?.pendingRequests]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
+	const visibleOptimisticPrompts = useMemo(
+		() => filterUnmatchedOptimisticPrompts(optimisticPrompts, agentId, entries),
+		[optimisticPrompts, agentId, entries],
+	);
+
+	useEffect(() => {
+		if (optimisticPrompts.length === 0) return;
+		if (visibleOptimisticPrompts.length < optimisticPrompts.length) {
+			setOptimisticPrompts(visibleOptimisticPrompts);
+		}
+	}, [optimisticPrompts.length, visibleOptimisticPrompts]);
 
 	useEffect(() => {
 		const el = scrollRef.current;
 		if (el) el.scrollTop = el.scrollHeight;
-	}, [grouped.length, streamingMessages.length, bashExecutions.length, pendingRequests.length]);
+	}, [grouped.length, visibleOptimisticPrompts.length, streamingMessages.length, bashExecutions.length, pendingRequests.length]);
 
 	if (!agent) {
 		return (
@@ -1113,11 +1209,33 @@ export function AgentThreadView({
 		const command: AgentCommand = running
 			? { type: payload.delivery, message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) }
 			: { type: "prompt", message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) };
+		const isSlashCommand = payload.message.trim().startsWith("/");
+		const optId = isSlashCommand ? undefined : `opt-${Date.now()}-${++configSeqRef.current}`;
+		if (optId) {
+			setOptimisticPrompts((prev) => [
+				...prev,
+				{
+					id: optId,
+					agentId: agent.agentId,
+					text: payload.message,
+					imageCount: payload.images.length,
+					baselineEntryCount: entries.length,
+					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued",
+					settled: false,
+				},
+			]);
+		}
 		setSending(true);
 		setCommandError(undefined);
 		try {
 			await onCommand(agent.agentId, command);
+			if (optId) {
+				setOptimisticPrompts((prev) => prev.map((item) => (item.id === optId ? { ...item, settled: true } : item)));
+			}
 		} catch (failure) {
+			if (optId) {
+				setOptimisticPrompts((prev) => prev.filter((item) => item.id !== optId));
+			}
 			setCommandError(failure instanceof Error ? failure.message : String(failure));
 			throw failure;
 		} finally {
@@ -1289,7 +1407,7 @@ export function AgentThreadView({
 
 			{interrupted && (
 				<div className="shrink-0 border-b border-line bg-red/5 px-5 py-2.5" data-agent-interrupted="">
-					<div className="mx-auto w-full max-w-[680px]">
+					<div className="mx-auto w-full max-w-[780px]">
 						<Callout tone="red" title="Agent worker exited unexpectedly (interrupted)">
 							<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
 								<span>
@@ -1343,7 +1461,7 @@ export function AgentThreadView({
 						)}
 						data-agent-stream=""
 					>
-					<div className={cx("mx-auto flex w-full flex-col", compact ? "gap-3" : "max-w-[680px] gap-4")}>
+					<div className={cx("mx-auto flex w-full flex-col", compact ? "gap-3" : "max-w-[780px] gap-5")}>
 					{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 						<div className="flex justify-center">
 							<button
@@ -1358,7 +1476,7 @@ export function AgentThreadView({
 						</div>
 					)}
 
-					{!hasVisibleEntries && streamingMessages.length === 0 && bashExecutions.length === 0 && (
+					{!hasVisibleEntries && visibleOptimisticPrompts.length === 0 && streamingMessages.length === 0 && bashExecutions.length === 0 && (
 						<p className="py-6 text-center text-[13px] text-subtle" data-agent-empty="">
 							{runState === "hibernated"
 								? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
@@ -1389,6 +1507,7 @@ export function AgentThreadView({
 									key={item.id}
 									item={item}
 									connected={connected}
+									compact={compact}
 									onFork={(entryId) => void runCmd({ type: "fork", entryId })}
 									onNavigateTree={(targetId) => void runCmd({ type: "navigate_tree", targetId })}
 								/>
@@ -1401,6 +1520,7 @@ export function AgentThreadView({
 								loadedContent={thread?.loadedEntries[item.entry.id]}
 								loadingEntry={loadingEntries.has(item.entry.id)}
 								connected={connected}
+								compact={compact}
 								{...(onReadEntry ? { onReadEntry: (id) => void handleReadEntry(id) } : {})}
 								onFork={(entryId) => void runCmd({ type: "fork", entryId })}
 								onNavigateTree={(targetId) => void runCmd({ type: "navigate_tree", targetId })}
@@ -1408,8 +1528,37 @@ export function AgentThreadView({
 						);
 					})}
 
+					{visibleOptimisticPrompts.map((prompt) => (
+						<div
+							key={prompt.id}
+							className={cx(
+								"row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-ink",
+								compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
+							)}
+							data-agent-user-prompt=""
+							data-agent-optimistic-prompt={prompt.id}
+						>
+							<p className="whitespace-pre-wrap">{prompt.text}</p>
+							{prompt.imageCount > 0 && <p className="mt-1 text-[12px] text-muted">{prompt.imageCount} attached image(s)</p>}
+						</div>
+					))}
+
+					{visibleOptimisticPrompts.length > 0 && streamingMessages.length === 0 && bashExecutions.length === 0 && (
+						<div
+							className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle"
+							data-agent-pending-status=""
+						>
+							<StatusGlyph mark="working" size={11} />
+							<span>{visibleOptimisticPrompts.some((p) => p.waking) ? "Waking agent…" : "Thinking…"}</span>
+						</div>
+					)}
+
 					{streamingMessages.map((msg) => (
-						<div key={msg.messageId} className="space-y-2 py-1 text-[13px] leading-[1.55] text-ink" data-agent-streaming={msg.messageId}>
+						<div
+							key={msg.messageId}
+							className={cx("space-y-2 py-1 text-ink", compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]")}
+							data-agent-streaming={msg.messageId}
+						>
 							{msg.thinking && <StreamingThinkingBlock thinking={msg.thinking} />}
 							{msg.text && <Markdown text={msg.text} />}
 							<span className="inline-flex items-center gap-1.5 text-[11px] text-subtle">
@@ -1456,7 +1605,7 @@ export function AgentThreadView({
 
 			<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
 				{commandError && (
-					<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[680px]")}>
+					<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[780px]")}>
 						<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
 							{commandError}
 						</p>

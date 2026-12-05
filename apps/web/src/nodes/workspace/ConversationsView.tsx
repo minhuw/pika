@@ -24,7 +24,13 @@ import {
 	type ConversationTools,
 	type ServiceTier,
 } from "../contract";
-import { ApprovalCard, AssistantProseView, SessionEntryView } from "./AgentThreadView";
+import {
+	ApprovalCard,
+	AssistantProseView,
+	filterUnmatchedOptimisticPrompts,
+	SessionEntryView,
+	type OptimisticUserPrompt,
+} from "./AgentThreadView";
 import { shortAgo } from "./inbox";
 import {
 	findModelMetadata,
@@ -559,6 +565,7 @@ export function ConversationCanvas({
 	const [pendingModel, setPendingModel] = useState<{ agentId: string; provider: string; modelId: string; seq: number } | null>(null);
 	const [pendingThinking, setPendingThinking] = useState<{ agentId: string; level: AgentThinkingLevel; seq: number } | null>(null);
 	const [pendingTier, setPendingTier] = useState<{ agentId: string; tier: ServiceTier; seq: number } | null>(null);
+	const [optimisticPrompts, setOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
 	const [error, setError] = useState<string>();
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const configSeqRef = useRef(0);
@@ -610,6 +617,7 @@ export function ConversationCanvas({
 		setPendingModel(null);
 		setPendingThinking(null);
 		setPendingTier(null);
+		setOptimisticPrompts([]);
 	}, [activeNodeId, activeAgentId]);
 
 	const entries = thread?.entries ?? [];
@@ -618,11 +626,22 @@ export function ConversationCanvas({
 	const pendingRequests = useMemo(() => active?.agent.pendingRequests ?? [], [active?.agent.pendingRequests]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
+	const visibleOptimisticPrompts = useMemo(
+		() => filterUnmatchedOptimisticPrompts(optimisticPrompts, activeAgentId, entries),
+		[optimisticPrompts, activeAgentId, entries],
+	);
+
+	useEffect(() => {
+		if (optimisticPrompts.length === 0) return;
+		if (visibleOptimisticPrompts.length < optimisticPrompts.length) {
+			setOptimisticPrompts(visibleOptimisticPrompts);
+		}
+	}, [optimisticPrompts.length, visibleOptimisticPrompts]);
 
 	useEffect(() => {
 		const el = scrollRef.current;
 		if (el) el.scrollTop = el.scrollHeight;
-	}, [grouped.length, streamingMessages.length, pendingRequests.length]);
+	}, [grouped.length, visibleOptimisticPrompts.length, streamingMessages.length, pendingRequests.length]);
 
 	const runState = thread?.runState ?? active?.agent.runState ?? "idle";
 	const running = active !== undefined && (runState === "running" || runState === "waiting_approval" || runState === "queued");
@@ -757,14 +776,37 @@ export function ConversationCanvas({
 		}
 
 		if (!activeConnected) return;
+		const isSlashCommand = trimmed.startsWith("/");
+		const optId = isSlashCommand ? undefined : `copt-${Date.now()}-${++configSeqRef.current}`;
+		if (optId) {
+			setOptimisticPrompts((prev) => [
+				...prev,
+				{
+					id: optId,
+					agentId: active.agent.agentId,
+					text: trimmed,
+					imageCount: 0,
+					baselineEntryCount: entries.length,
+					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued",
+					settled: false,
+				},
+			]);
+		}
+		setMessage("");
 		setSending(true);
 		try {
 			await onCommand(active.node.info.id, active.agent.agentId, {
 				type: running ? "steer" : "prompt",
 				message: trimmed,
 			});
-			setMessage("");
+			if (optId) {
+				setOptimisticPrompts((prev) => prev.map((item) => (item.id === optId ? { ...item, settled: true } : item)));
+			}
 		} catch (failure) {
+			if (optId) {
+				setOptimisticPrompts((prev) => prev.filter((item) => item.id !== optId));
+			}
+			setMessage((cur) => (cur === "" ? trimmed : cur));
 			setError(failure instanceof Error ? failure.message : String(failure));
 		} finally {
 			setSending(false);
@@ -897,7 +939,7 @@ export function ConversationCanvas({
 
 			{interrupted && (
 				<div className="shrink-0 px-5 pb-2" data-conversation-interrupted="">
-					<div className="mx-auto w-full max-w-[680px]">
+					<div className="mx-auto w-full max-w-[760px]">
 						<Callout tone="red" title="Conversation worker exited unexpectedly">
 							<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
 								<span>Send a message or click Continue to resume.</span>
@@ -916,7 +958,7 @@ export function ConversationCanvas({
 			)}
 
 			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text" data-conversation-stream="">
-				<div className="mx-auto flex w-full max-w-[680px] flex-col gap-4">
+				<div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
 					{!active ? (
 						<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
 							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
@@ -949,7 +991,7 @@ export function ConversationCanvas({
 								</div>
 							)}
 
-							{!hasVisibleEntries && streamingMessages.length === 0 && (
+							{!hasVisibleEntries && visibleOptimisticPrompts.length === 0 && streamingMessages.length === 0 && (
 								<p className="py-10 text-center text-[13px] text-subtle" data-conversation-empty="">
 									{runState === "hibernated"
 										? "This conversation is hibernated. Send a message below to wake it."
@@ -999,8 +1041,29 @@ export function ConversationCanvas({
 								);
 							})}
 
+							{visibleOptimisticPrompts.map((prompt) => (
+								<div
+									key={prompt.id}
+									className="row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-[15px] leading-[1.6] text-ink"
+									data-agent-user-prompt=""
+									data-conversation-optimistic-prompt={prompt.id}
+								>
+									<p className="whitespace-pre-wrap">{prompt.text}</p>
+								</div>
+							))}
+
+							{visibleOptimisticPrompts.length > 0 && streamingMessages.length === 0 && (
+								<div
+									className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle"
+									data-conversation-pending-status=""
+								>
+									<StatusGlyph mark="working" size={11} />
+									<span>{visibleOptimisticPrompts.some((p) => p.waking) ? "Waking conversation…" : "Thinking…"}</span>
+								</div>
+							)}
+
 							{streamingMessages.map((msg) => (
-								<div key={msg.messageId} className="space-y-2 py-1 text-[13.5px] leading-[1.55] text-ink" data-conversation-streaming={msg.messageId}>
+								<div key={msg.messageId} className="space-y-2 py-1 text-[15px] leading-[1.68] text-ink" data-conversation-streaming={msg.messageId}>
 									{msg.thinking && (
 										<details open className="rounded-[6px] border border-line bg-sidebar/50 px-2.5 py-1.5 text-[12px] text-muted">
 											<summary className="cursor-pointer font-medium">Thinking…</summary>
@@ -1042,14 +1105,14 @@ export function ConversationCanvas({
 
 			<div className="shrink-0 px-5 pt-2 pb-4">
 				{error && (
-					<div className="mx-auto mb-1.5 w-full max-w-[680px] px-1">
+					<div className="mx-auto mb-1.5 w-full max-w-[760px] px-1">
 						<p role="alert" className="text-[12px] text-red" data-conversation-error="">
 							{error}
 						</p>
 					</div>
 				)}
 				<div
-					className="mx-auto w-full max-w-[680px] rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] px-3 pt-2.5 pb-2 transition-colors duration-[120ms] focus-within:border-accent"
+					className="mx-auto w-full max-w-[760px] rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] px-3 pt-2.5 pb-2 transition-colors duration-[120ms] focus-within:border-accent"
 					data-conversation-composer=""
 				>
 					<textarea
@@ -1067,7 +1130,7 @@ export function ConversationCanvas({
 						}
 						aria-label="Conversation message"
 						data-conversation-input=""
-						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent text-[13px] leading-[1.45] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
+						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
 					/>
 
 					<div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ws-line,var(--color-line))] pt-2">

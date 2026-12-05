@@ -1286,8 +1286,8 @@ export function ComposerDock({
 					data-composer-textarea=""
 					data-agent-composer=""
 					className={cx(
-						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3.5 leading-[1.45] text-ink outline-none placeholder:text-subtle",
-						compact ? "min-h-[38px] pt-2 pb-1 text-[13px]" : "min-h-[44px] pt-2.5 pb-1 text-[13.5px]",
+						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3.5 text-ink outline-none placeholder:text-subtle",
+						compact ? "min-h-[38px] pt-2 pb-1 text-[13px] leading-[1.5]" : "min-h-[44px] pt-2.5 pb-1 text-[14px] leading-[1.55]",
 					)}
 				/>
 
