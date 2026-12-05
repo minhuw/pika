@@ -372,15 +372,15 @@ pika reindex
 
 ### Prebuilt image
 
-The [`pika image`](../../.github/workflows/pika-image.yml) workflow publishes a multi-arch image (`linux/amd64` and `linux/arm64`, each built natively and smoke-tested) to `ghcr.io/minhuw/pika`:
+The [`pika image`](../../.github/workflows/pika-image.yml) workflow publishes a multi-arch image (`linux/amd64` and `linux/arm64`, each built natively and smoke-tested) to `ghcr.io/minhuw/pika-server`:
 
 | Tag | Source |
 | --- | --- |
 | `latest`, `0.1.0`, `0.1` | a `v0.1.0` release tag |
-| `edge` | the newest `master` commit matching the image workflow's paths: pika, published documentation sources, or the workflow itself |
+| `edge` | the newest `main` commit matching the image workflow's paths: pika, published documentation sources, or the workflow itself |
 | `sha-<commit>` | that commit |
 
-Prefer a version tag in production and `edge` to follow `master`.
+Prefer a version tag in production and `edge` to follow `main`.
 
 To release, set `version` in `Cargo.toml`, commit, then push a matching tag; the workflow refuses a tag that disagrees with `Cargo.toml`:
 
@@ -395,14 +395,14 @@ Published from this public repository, the package is public, so servers pull it
 Set the password once in the volume, then start the server behind your proxy:
 
 ```bash
-docker run --rm -it -v pika-data:/data ghcr.io/minhuw/pika:latest password set
+docker run --rm -it -v pika-data:/data ghcr.io/minhuw/pika-server:latest password set
 
 docker run -d --name pika --restart unless-stopped \
   -p 127.0.0.1:7171:7171 \
   -v pika-data:/data \
   -e PIKA_BASE_PATH=/pika \
   -e PIKA_TRUST_PROXY=1 \
-  ghcr.io/minhuw/pika:latest
+  ghcr.io/minhuw/pika-server:latest
 
 docker exec pika pika node list
 ```
@@ -423,11 +423,11 @@ docker build -t pika .
 
 [`Dockerfile.dockerignore`](../../Dockerfile.dockerignore) excludes dependency directories, build output, local data, credentials, and non-server workspace packages (filtering `packages/agent-modules/` down to `package.json` and `*/README.md`) from this context. Workspace `pnpm` dependencies are installed before source and Markdown are copied, so content changes reuse the dependency layer. To record a revision in `/api/health` and `--version`, pass `--build-arg PIKA_REVISION="$(git rev-parse HEAD)"` to the build command.
 
-Then use `pika` in place of `ghcr.io/minhuw/pika:latest` in the commands here.
+Then use `pika` in place of `ghcr.io/minhuw/pika-server:latest` in the commands here.
 
 ### Configuration
 
-The image sets `PIKA_BIND=0.0.0.0:7171`, `PIKA_DATA_DIR=/data`, and `PIKA_BASE_PATH=/`, declares `/data` as a volume, and exposes 7171. Its entrypoint is `pika` and its default command is `serve`, so `docker run … ghcr.io/minhuw/pika:latest node list` runs any other command against the same volume. Pass `PIKA_AUTH`, `PIKA_PASSWORD_FILE`, `PIKA_TRUST_PROXY`, `PIKA_COOKIE_SECURE`, `PIKA_MAX_BODY`, `PIKA_RELAY`, `PIKA_NODES`, `PIKA_PUBLIC_URL`, `PIKA_PRICES`, `PIKA_VISITOR_ANALYTICS`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TURN_URLS`, `PIKA_TURN_SECRET`, `PIKA_TAIL_INGEST_SECRET`, `PIKA_TELEMETRY_NET_USD`, or `PIKA_BASE_PATH` with `-e`. The image keeps the default `PIKA_TRUST_PROXY` (off); turn it on when the published port is reachable only by your proxy, as with `-p 127.0.0.1:7171:7171`.
+The image sets `PIKA_BIND=0.0.0.0:7171`, `PIKA_DATA_DIR=/data`, and `PIKA_BASE_PATH=/`, declares `/data` as a volume, and exposes 7171. Its entrypoint is `pika` and its default command is `serve`, so `docker run … ghcr.io/minhuw/pika-server:latest node list` runs any other command against the same volume. Pass `PIKA_AUTH`, `PIKA_PASSWORD_FILE`, `PIKA_TRUST_PROXY`, `PIKA_COOKIE_SECURE`, `PIKA_MAX_BODY`, `PIKA_RELAY`, `PIKA_NODES`, `PIKA_PUBLIC_URL`, `PIKA_PRICES`, `PIKA_VISITOR_ANALYTICS`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TURN_URLS`, `PIKA_TURN_SECRET`, `PIKA_TAIL_INGEST_SECRET`, `PIKA_TELEMETRY_NET_USD`, or `PIKA_BASE_PATH` with `-e`. The image keeps the default `PIKA_TRUST_PROXY` (off); turn it on when the published port is reachable only by your proxy, as with `-p 127.0.0.1:7171:7171`.
 
 The `HEALTHCHECK` requests `http://127.0.0.1:<port from PIKA_BIND><PIKA_BASE_PATH>/api/health` with `curl` every 30 s, normalizing the base path as the server does (`pika`, `pika/`, and `/pika/` all mean `/pika`). It reads only the environment, so set the base path and bind address with `-e PIKA_BASE_PATH` and `-e PIKA_BIND`, not as `serve --base-path` or `--bind` arguments: with a flag the server moves but the health check does not, and the container stays unhealthy. `docker ps` shows the result, and you can check it by hand:
 
@@ -439,9 +439,9 @@ To keep the data in a host directory instead of a named volume, make it writable
 
 ```bash
 sudo install -d -o 10001 -g 10001 /srv/pika
-docker run --rm -it -v /srv/pika:/data ghcr.io/minhuw/pika:latest password set
+docker run --rm -it -v /srv/pika:/data ghcr.io/minhuw/pika-server:latest password set
 docker run -d --name pika -p 127.0.0.1:7171:7171 -v /srv/pika:/data -e PIKA_BASE_PATH=/pika -e PIKA_TRUST_PROXY=1 \
-  ghcr.io/minhuw/pika:latest
+  ghcr.io/minhuw/pika-server:latest
 ```
 
 [`deploy/compose.yaml`](../../deploy/compose.yaml) is the same setup for Docker Compose.

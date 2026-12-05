@@ -503,12 +503,12 @@ It reads the session's entries, so it works offline and after `/resume`, and onl
 
 ## Deployment
 
-The server is one Rust binary with the web UI embedded, published as the multi-arch image `ghcr.io/minhuw/pika` (amd64 and arm64). Its [README](../../../crates/pika-server/README.md) is the reference for image tags, building, the CLI, backups, and the [deployment examples](../../../deploy/). The short version:
+The server is one Rust binary with the web UI embedded, published as the multi-arch image `ghcr.io/minhuw/pika-server` (amd64 and arm64). Its [README](../../../crates/pika-server/README.md) is the reference for image tags, building, the CLI, backups, and the [deployment examples](../../../deploy/). The short version:
 
 ```bash
-docker run --rm -it -v pika-data:/data ghcr.io/minhuw/pika:latest password set
+docker run --rm -it -v pika-data:/data ghcr.io/minhuw/pika-server:latest password set
 docker run -d --name pika --restart unless-stopped -p 127.0.0.1:7171:7171 -v pika-data:/data \
-  -e PIKA_BASE_PATH=/pika -e PIKA_TRUST_PROXY=1 ghcr.io/minhuw/pika:latest
+  -e PIKA_BASE_PATH=/pika -e PIKA_TRUST_PROXY=1 ghcr.io/minhuw/pika-server:latest
 ```
 
 The first command stores the web UI's password (at least 12 characters) in the volume. Since 0.2, the default password mode refuses to start without one. Use `PIKA_AUTH=proxy` when the reverse proxy authenticates viewers; `PIKA_AUTH=none` disables viewer authentication and is intended for local development. The image runs as a non-root user with `/data` as its volume and a health check on `/api/health`. To build it yourself, run `docker build -t pika .` from the repository root and use `pika` as the image.

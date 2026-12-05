@@ -9,7 +9,7 @@
 services:
   pika:
     # The published multi-arch image; see the server README's Docker section for its tags.
-    image: ghcr.io/minhuw/pika:latest
+    image: ghcr.io/minhuw/pika-server:latest
     # To build from this checkout instead, replace `image` with:
     # build:
     #   context: ..
