@@ -1115,7 +1115,7 @@ export function AgentRail(props: AgentRailProps) {
 						<input
 							ref={filterField}
 							type="search"
-							className="h-[30px] w-full rounded-[6px] bg-[var(--ws-pill,var(--color-raised))] pr-2.5 pl-8 text-[12px] text-ink shadow-[var(--ws-pill-shadow)] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
+							className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-8 text-[12px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
 							placeholder={filterShortcut ? `Search threads, projects, machines…` : "Search…"}
 							aria-label="Filter threads"
 							value={filter}
@@ -1150,7 +1150,7 @@ export function AgentRail(props: AgentRailProps) {
 						data-rail-filter-toggle=""
 						onClick={openFilter}
 						{...tip("Search threads, projects & machines", "rail.filter")}
-						className="flex h-[30px] w-full items-center gap-2 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-left text-[12px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+						className="flex h-[28px] w-full items-center gap-2 rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-left text-[12px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
 					>
 						<svg
 							width="13.5"
@@ -1179,7 +1179,7 @@ export function AgentRail(props: AgentRailProps) {
 					{props.onNewThread && (
 						<button
 							type="button"
-							className="group flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:opacity-45"
+							className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:opacity-45"
 							disabled={props.canNewThread === false}
 							onClick={props.onNewThread}
 							{...tip("New thread", "agent.new")}
@@ -1207,7 +1207,7 @@ export function AgentRail(props: AgentRailProps) {
 					{props.onOpenActiveFleet && (
 						<button
 							type="button"
-							className="group flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] font-medium text-muted transition-colors duration-[120ms] ws-nav-row hover:text-ink"
+							className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-muted transition-colors duration-[120ms] ws-nav-row hover:text-ink"
 							onClick={props.onOpenActiveFleet}
 							{...tip("Open live agent overview")}
 							data-open-active-fleet=""
@@ -1236,7 +1236,7 @@ export function AgentRail(props: AgentRailProps) {
 						aria-label={`Group agents by ${groupByLabel(prefs.view)}`}
 						data-group-by-trigger=""
 						data-group-by-current={prefs.view}
-						className="inline-flex h-[26px] min-w-0 items-center gap-1 rounded-[6px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+						className="inline-flex h-[26px] min-w-0 items-center gap-1 rounded-[4px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
 					>
 						<span className="truncate">{sectionHeadingLabel}</span>
 						<svg
@@ -1279,7 +1279,7 @@ export function AgentRail(props: AgentRailProps) {
 						data-rail-needs-filter=""
 						onClick={() => setOnlyNeeds((prev) => !prev)}
 						{...tip(onlyNeeds ? "Showing threads needing attention (click to show all)" : needsCount > 0 ? `Needs attention (${needsCount})` : "Filter threads needing attention")}
-						className="relative flex size-[26px] items-center justify-center rounded-[6px] ws-ghost"
+						className="relative flex size-[26px] items-center justify-center rounded-[4px] ws-ghost"
 					>
 						<BellGlyph />
 						{needsCount > 0 && (
@@ -1295,7 +1295,7 @@ export function AgentRail(props: AgentRailProps) {
 							data-rail-add-project=""
 							onClick={(event) => onAddProjectClick(event.currentTarget)}
 							{...tip(canAddProject ? "Add project / repository…" : "Connect a machine to add a repository")}
-							className="flex size-[26px] items-center justify-center rounded-[6px] ws-ghost disabled:opacity-35"
+							className="flex size-[26px] items-center justify-center rounded-[4px] ws-ghost disabled:opacity-35"
 						>
 							<FolderPlusGlyph />
 						</button>
@@ -1308,7 +1308,7 @@ export function AgentRail(props: AgentRailProps) {
 							data-rail-add-machine=""
 							onClick={props.onAddNode}
 							{...tip("Add machine / node…")}
-							className="flex size-[26px] items-center justify-center rounded-[6px] ws-ghost"
+							className="flex size-[26px] items-center justify-center rounded-[4px] ws-ghost"
 						>
 							<ServerPlusGlyph />
 						</button>
@@ -1321,7 +1321,7 @@ export function AgentRail(props: AgentRailProps) {
 						{...(prefs.view === "workspace" && props.onCreateWorkspace ? { "data-new-workspace": "" } : {})}
 						onClick={(event) => onQuickAddClick(event.currentTarget)}
 						{...tip(quickAddLabel)}
-						className="flex size-[26px] items-center justify-center rounded-[6px] ws-ghost"
+						className="flex size-[26px] items-center justify-center rounded-[4px] ws-ghost"
 					>
 						<PlusIcon size={13.5} />
 					</button>
@@ -1627,15 +1627,15 @@ function StatusView(props: ViewProps) {
 						aria-label={SECTION_LABELS[section]}
 						data-rail-section={section}
 						className={cx(
-							"overflow-hidden rounded-[9px]",
-							isNeeds ? "border border-yellow-glyph/25 bg-yellow-soft" : "ws-card",
+							"overflow-hidden",
+							isNeeds ? "rounded-[4px] border border-yellow-glyph/25 bg-yellow-soft" : "ws-card",
 						)}
 					>
 						<button
 							type="button"
 							className={cx(
-								"flex h-8 w-full items-center gap-1.5 px-2.5 text-left text-[11.5px] font-medium text-subtle transition-colors duration-[140ms] hover:text-ink",
-								open && (isNeeds ? "border-b border-yellow-glyph/15" : "border-b border-[var(--ws-line,var(--color-line))]"),
+								"flex h-7 w-full items-center gap-1.5 px-2 text-left text-[11px] font-medium text-subtle transition-colors duration-[120ms] hover:text-ink",
+								open && isNeeds && "border-b border-yellow-glyph/15",
 							)}
 							aria-expanded={open}
 							onClick={() => setPrefs({ collapsed: toggled(prefs.collapsed, section) })}
@@ -1679,7 +1679,7 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu, onlyAttention = fal
 						type="button"
 						aria-current={current ? "page" : undefined}
 						data-active={current ? "true" : undefined}
-						className="flex h-6 max-w-full items-center gap-1.5 rounded-[6px] bg-[var(--ws-card,var(--color-soft))] px-2 text-[11px] shadow-[var(--ws-card-shadow)] ws-nav-row"
+						className="flex h-6 max-w-full items-center gap-1.5 rounded-[4px] border border-[var(--ws-line,var(--color-line))] px-2 text-[11px] ws-nav-row"
 						{...tip(`${view.info.name}: ${NODE_STATE_LABELS[state]}${view.info.host ? ` (${view.info.host})` : ""}`)}
 						onClick={() => onNode(view.info.id)}
 						{...menuEvents((at) => onNodeMenu(view.info.id, at, false))}
@@ -1747,7 +1747,7 @@ function PinnedNeedsYou(props: ViewProps) {
 		<section
 			aria-label="Needs you"
 			data-pinned-needs-you=""
-			className="rounded-[9px] border border-yellow-glyph/25 bg-yellow-soft p-1"
+			className="rounded-[4px] border border-yellow-glyph/25 bg-yellow-soft p-1"
 		>
 			<div className="flex items-center justify-between gap-2 px-2 pt-0.5 pb-1">
 				<span className="text-[11px] font-semibold tracking-tight text-yellow">Needs you</span>
@@ -1774,7 +1774,7 @@ function PinnedNeedsYou(props: ViewProps) {
 								aria-current={current ? "true" : undefined}
 								data-active={current ? "true" : undefined}
 								className={cx(
-									"flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left ws-nav-row",
+									"flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row",
 									current && "bg-[var(--ws-pill,var(--color-raised))] shadow-[var(--ws-pill-shadow)]",
 								)}
 								{...tip([attention, agent.where, agent.node.info.name].filter(Boolean).join(" · "))}
@@ -1844,7 +1844,7 @@ function WorkspaceGroupView(props: ViewProps) {
 				</p>
 			)}
 			{!filter && workspaces.length === 0 && (
-				<div className="rounded-[9px] p-3 text-[12px] text-subtle ws-card" data-no-workspaces="">
+				<div className="rounded-[4px] border border-[var(--ws-line,var(--color-line))] p-3 text-[12px] text-subtle" data-no-workspaces="">
 					<p className="mb-1.5 leading-relaxed">Organize coding agents across repositories into Workspaces with dedicated chatrooms.</p>
 					{onCreateWorkspace && (
 						<button
@@ -1873,17 +1873,12 @@ function WorkspaceGroupView(props: ViewProps) {
 						className="overflow-hidden ws-card"
 						{...contextMenuOnly((at) => onWorkspaceMenu(workspace, at))}
 					>
-						<div
-							className={cx(
-								"group px-2.5 py-1.5",
-								open && "border-b border-[var(--ws-line,var(--color-line))]",
-							)}
-						>
+						<div className="group px-1.5 py-1">
 							<div className="flex items-center gap-1.5">
 								<button
 									type="button"
 									aria-expanded={open}
-									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
 									{...tip(`${workspace.name} (${workspace.roomName})`)}
 									onClick={() => fold(foldKey)}
 									{...menuEvents((at) => onWorkspaceMenu(workspace, at))}
@@ -1991,10 +1986,7 @@ function WorkspaceGroupView(props: ViewProps) {
 					<button
 						type="button"
 						aria-expanded={ungroupedOpen}
-						className={cx(
-							"flex h-8 w-full items-center gap-1.5 px-2.5 text-left text-[12px] transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]",
-							ungroupedOpen && "border-b border-[var(--ws-line,var(--color-line))]",
-						)}
+						className="flex h-7 w-full items-center gap-1.5 rounded-[4px] px-1.5 text-left text-[12px] transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
 						onClick={() => fold(ungroupedFoldKey)}
 						{...menuEvents((at) => props.onUngroupedWorkspaceMenu(at))}
 						data-sidebar-row="workspace:ungrouped"
@@ -2069,18 +2061,13 @@ function MachineGroupView(props: ViewProps) {
 						className={cx("overflow-hidden ws-card", !online && "opacity-75")}
 						{...(ops ? contextMenuOnly((at) => onNodeMenu(nodeId, at, true, foldKey)) : {})}
 					>
-						<div
-							className={cx(
-								"group px-2.5 py-1.5",
-								open && "border-b border-[var(--ws-line,var(--color-line))]",
-							)}
-						>
+						<div className="group px-1.5 py-1">
 							<div className="flex items-center gap-1.5">
 								<button
 									type="button"
 									aria-current={nodeId === currentNode ? "page" : undefined}
 									aria-expanded={open}
-									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
 									{...tip([view.info.name, view.info.host, version ? `v${version}` : undefined, NODE_STATE_LABELS[state]].filter(Boolean).join(" · "))}
 									onClick={() => {
 										fold(foldKey);
@@ -2213,7 +2200,7 @@ function MachineGroupView(props: ViewProps) {
 					type="button"
 					onClick={props.onAddNode}
 					data-machine-add-cta=""
-					className="flex h-[30px] w-full items-center justify-center gap-1.5 rounded-[9px] border border-dashed border-[var(--ws-line,var(--color-line-strong))] px-3 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+					className="flex h-[28px] w-full items-center justify-center gap-1.5 rounded-[4px] border border-dashed border-[var(--ws-line-strong,var(--color-line-strong))] px-3 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
 				>
 					<ServerPlusGlyph size={13.5} />
 					<span>Add machine</span>
@@ -2260,12 +2247,12 @@ function DirectoryGroupView(props: ViewProps) {
 						className="overflow-hidden ws-card"
 						{...contextMenuOnly((at) => props.onDirectoryMenu(group, at))}
 					>
-						<div className={cx("group px-2.5 py-1.5", open && "border-b border-[var(--ws-line,var(--color-line))]")}>
+						<div className="group px-1.5 py-1">
 							<div className="flex items-center gap-1.5">
 								<button
 									type="button"
 									aria-expanded={open}
-									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
 									{...tip(`${group.cwd} · ${group.nodeName}`)}
 									onClick={() => fold(foldKey)}
 									{...menuEvents((at) => props.onDirectoryMenu(group, at))}
@@ -2588,7 +2575,7 @@ function ProjectGroupView(props: ViewProps) {
 							</p>
 						)}
 						{ready && rail && rail.projects.length === 0 && !nodeHasAnyAgents && !filter && ops && (
-							<div className="rounded-[9px] p-3 text-[12px] text-subtle ws-card" data-no-projects={nodeId}>
+							<div className="rounded-[4px] border border-[var(--ws-line,var(--color-line))] p-3 text-[12px] text-subtle" data-no-projects={nodeId}>
 								{ops.can(nodeId, "checkouts") ? (
 									<>
 										No repositories yet.{" "}
@@ -2605,7 +2592,7 @@ function ProjectGroupView(props: ViewProps) {
 							<div className="space-y-2">
 								<button
 									type="button"
-									className="flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2.5 text-left text-[11px] text-subtle ws-nav-row"
+									className="flex h-7 w-full items-center gap-1.5 rounded-[4px] px-2 text-left text-[11px] text-subtle ws-nav-row"
 									aria-expanded={more === nodeId}
 									onClick={() => setMore(more === nodeId ? undefined : nodeId)}
 									data-sidebar-row={`more:${nodeId}`}
@@ -2706,12 +2693,12 @@ function CanonicalProjectBlock(
 			className="overflow-hidden ws-card"
 			{...contextMenuOnly((at) => props.onCanonicalProjectMenu(group, at))}
 		>
-			<div className={cx("group px-2.5 py-1.5", open && hasBody && "border-b border-[var(--ws-line,var(--color-line))]")}>
+			<div className="group px-1.5 py-1">
 				<div className="flex items-center gap-1.5">
 					<button
 						type="button"
 						aria-expanded={open}
-						className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+						className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
 						{...tip(hint)}
 						onClick={() => fold(foldKey)}
 						{...menuEvents((at) => props.onCanonicalProjectMenu(group, at))}
@@ -2866,7 +2853,7 @@ function ProjectBlock(
 			className="overflow-hidden ws-card"
 			{...(ops && !editing ? contextMenuOnly((at) => onProjectMenu(node, project, at)) : {})}
 		>
-			<div className={cx("group relative px-2.5 py-1.5", open && hasBody && "border-b border-[var(--ws-line,var(--color-line))]")}>
+			<div className="group relative px-1.5 py-1">
 				<div className="flex items-center gap-1.5">
 					{editing && ops ? (
 						<div className="flex h-[24px] min-w-0 flex-1 items-center pl-4">
@@ -2881,7 +2868,7 @@ function ProjectBlock(
 						<button
 							type="button"
 							aria-expanded={open}
-							className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+							className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
 							{...tip(project.repository ? `${headingLabel} (${project.repository})` : hint)}
 							onClick={() => toggleProject(node, project)}
 							{...(ops ? menuEvents((at) => onProjectMenu(node, project, at)) : {})}
@@ -3071,7 +3058,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 					aria-current={current ? "true" : undefined}
 					data-active={current ? "true" : undefined}
 					className={cx(
-						"flex h-[28px] w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] ws-nav-row",
+						"flex h-[28px] w-full items-center gap-1.5 rounded-[4px] px-2 text-left text-[12px] ws-nav-row",
 						hoverRightPad,
 						worktree.prunable && "text-subtle",
 					)}
@@ -3140,7 +3127,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 			className="overflow-hidden ws-card"
 			{...(ops ? contextMenuOnly((at) => onOtherMenu(node, at)) : {})}
 		>
-			<div className={cx("group relative flex items-center px-2.5 py-1.5", open && list.length > 0 && "border-b border-[var(--ws-line,var(--color-line))]")}>
+			<div className="group relative flex items-center px-1.5 py-1">
 				<button
 					type="button"
 					aria-current={active ? "true" : undefined}
@@ -3309,7 +3296,7 @@ function AgentRow({
 				aria-current={current ? "true" : undefined}
 				data-active={current ? "true" : undefined}
 				className={cx(
-					"flex h-[28px] w-full items-center gap-2 rounded-[6px] text-left ws-nav-row",
+					"flex h-[28px] w-full items-center gap-2 rounded-[4px] text-left ws-nav-row",
 					ROW_INDENT_CLASS[indent],
 					closable || showKillAction ? "group-focus-within:pr-[54px] group-hover:pr-[54px]" : "group-focus-within:pr-8 group-hover:pr-8",
 					state !== "online" && "opacity-60",

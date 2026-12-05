@@ -236,7 +236,7 @@ export function FloatingHighlightsCard({
 			aria-label="Highlights"
 			data-floating-highlights=""
 			className={cx(
-				"w-[224px] space-y-4 rounded-[9px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] select-none",
+				"w-[224px] space-y-4 rounded-[6px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] select-none",
 				className,
 			)}
 		>

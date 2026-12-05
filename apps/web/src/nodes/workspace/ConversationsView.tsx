@@ -296,7 +296,7 @@ export function ConversationsSidebar({
 						event.stopPropagation();
 						openConversationMenu(item, menuBelow(event.currentTarget).anchor);
 					}}
-					className="flex h-[32px] w-full items-center gap-2 rounded-[7px] px-2 pr-8 text-left ws-nav-row"
+					className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 pr-8 text-left ws-nav-row"
 				>
 					<StatusGlyph mark={mark} size={11} />
 					<span className={cx("min-w-0 flex-1 truncate text-[12.5px]", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
@@ -320,7 +320,7 @@ export function ConversationsSidebar({
 								type="button"
 								aria-label={`Actions for ${title}`}
 								data-conversation-row-menu={item.agent.agentId}
-								className="flex size-[22px] items-center justify-center rounded-[5px] ws-ghost"
+								className="flex size-[22px] items-center justify-center rounded-[4px] ws-ghost"
 							>
 								<MoreDotsGlyph />
 							</DropdownMenuTrigger>
@@ -380,7 +380,7 @@ export function ConversationsSidebar({
 					disabled={!canSpawn}
 					onClick={onNewConversation}
 					data-new-conversation=""
-					className="group flex h-[34px] w-full items-center gap-2 rounded-[9px] px-3 text-left text-[12.5px] font-medium text-ink transition-opacity duration-[140ms] ws-pill-cta hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-45"
+					className="group flex h-[30px] w-full items-center gap-2 rounded-[4px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] px-2.5 text-left text-[12px] font-medium text-ink transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] disabled:cursor-not-allowed disabled:opacity-45"
 				>
 					<ComposeGlyph className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New Conversation</span>
@@ -390,7 +390,7 @@ export function ConversationsSidebar({
 					<p
 						role="status"
 						data-conversation-capability-notice=""
-						className="rounded-[9px] p-2.5 text-[11.5px] leading-[1.45] text-muted ws-card"
+						className="rounded-[4px] border border-[var(--ws-line,var(--color-line))] p-2.5 text-[11px] leading-[1.45] text-muted"
 					>
 						Update <code className="font-mono text-[11px] text-ink">pika-node</code> on{" "}
 						{connectedNodes.map((n) => n.info.name).join(", ")} to start repo-less Conversations.
@@ -417,7 +417,7 @@ export function ConversationsSidebar({
 						aria-label="Search conversations"
 						spellCheck={false}
 						data-conversations-search=""
-						className="h-[30px] w-full rounded-[6px] bg-[var(--ws-pill,var(--color-raised))] pr-2.5 pl-7 text-[12px] text-ink shadow-[var(--ws-pill-shadow)] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
+						className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-7 text-[12px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
 					/>
 				</div>
 			</div>
@@ -444,7 +444,7 @@ export function ConversationsSidebar({
 
 				{pinned.length > 0 && (
 					<section aria-label="Pinned conversations" data-conversations-section="pinned" className="overflow-hidden ws-card">
-						<div className="flex h-8 items-center gap-1.5 border-b border-[var(--ws-line,var(--color-line))] px-2.5 text-[11px] font-medium text-subtle">
+						<div className="flex h-7 items-center gap-1.5 px-2 text-[11px] font-medium text-subtle">
 							<PinGlyph filled />
 							<span className="flex-1">Pinned</span>
 							<span className="tnum">{pinned.length}</span>
@@ -455,7 +455,7 @@ export function ConversationsSidebar({
 
 				{recents.length > 0 && (
 					<section aria-label="Recent conversations" data-conversations-section="recents" className="overflow-hidden ws-card">
-						<div className="flex h-8 items-center gap-1.5 border-b border-[var(--ws-line,var(--color-line))] px-2.5 text-[11px] font-medium text-subtle">
+						<div className="flex h-7 items-center gap-1.5 px-2 text-[11px] font-medium text-subtle">
 							<span className="flex-1">Recents</span>
 							<span className="tnum">{recents.length}</span>
 						</div>
@@ -996,7 +996,7 @@ export function ConversationCanvas({
 					</div>
 				)}
 				<div
-					className="mx-auto w-full max-w-[680px] rounded-[12px] bg-[var(--ws-inset,var(--color-page))] px-3 pt-2.5 pb-2 shadow-[var(--ws-composer-shadow)] transition-shadow duration-[120ms]"
+					className="mx-auto w-full max-w-[680px] rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] px-3 pt-2.5 pb-2 transition-colors duration-[120ms] focus-within:border-accent"
 					data-conversation-composer=""
 				>
 					<textarea
@@ -1071,7 +1071,7 @@ export function ConversationCanvas({
 									onClick={() => void runActiveCmd({ type: "abort" })}
 									aria-label="Stop response"
 									data-conversation-abort=""
-									className="ml-1 inline-flex size-7 items-center justify-center rounded-[7px] bg-ink text-page transition-opacity hover:opacity-85"
+									className="ml-1 inline-flex size-7 items-center justify-center rounded-[4px] bg-ink text-page transition-opacity hover:opacity-85"
 								>
 									<StopSquareGlyph />
 								</button>
@@ -1082,7 +1082,7 @@ export function ConversationCanvas({
 									onClick={() => void handleSubmit()}
 									aria-label="Send message"
 									data-conversation-send=""
-									className="ml-1 inline-flex size-7 items-center justify-center rounded-[7px] bg-ink text-page transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+									className="ml-1 inline-flex size-7 items-center justify-center rounded-[4px] bg-ink text-page transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
 								>
 									<SendArrowGlyph />
 								</button>

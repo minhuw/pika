@@ -23,7 +23,7 @@ function Toast({ className, ...props }: ToastPrimitive.Root.Props) {
 	return (
 		<ToastPrimitive.Root
 			data-slot="toast"
-			className={cn("flex items-center gap-3 rounded-[9px] border border-menu-line bg-float px-3 py-2 text-[13px] text-ink shadow-float outline-none focus-visible:outline-2 focus-visible:outline-accent", className)}
+			className={cn("flex items-center gap-3 rounded-[6px] border border-menu-line bg-float px-3 py-2 text-[13px] text-ink shadow-float outline-none focus-visible:outline-2 focus-visible:outline-accent", className)}
 			{...props}
 		/>
 	);
@@ -37,7 +37,7 @@ function ToastAction({ className, ...props }: ToastPrimitive.Action.Props) {
 	return (
 		<ToastPrimitive.Action
 			data-slot="toast-action"
-			className={cn("h-6 shrink-0 cursor-default rounded-[6px] px-2 font-medium text-accent outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent", className)}
+			className={cn("h-6 shrink-0 cursor-default rounded-[4px] px-2 font-medium text-accent outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent", className)}
 			{...props}
 		/>
 	);

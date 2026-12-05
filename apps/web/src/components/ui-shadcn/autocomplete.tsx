@@ -17,7 +17,7 @@ function AutocompleteList({ className, ...props }: AutocompletePrimitive.List.Pr
 	return (
 		<AutocompletePrimitive.List
 			data-slot="autocomplete-list"
-			className={cn("max-h-[180px] overflow-y-auto rounded-[6px] border border-line p-1 font-mono text-[12px] empty:hidden", className)}
+			className={cn("max-h-[180px] overflow-y-auto rounded-[4px] border border-line p-1 font-mono text-[12px] empty:hidden", className)}
 			{...props}
 		/>
 	);
@@ -27,7 +27,7 @@ function AutocompleteItem({ className, ...props }: AutocompletePrimitive.Item.Pr
 	return (
 		<AutocompletePrimitive.Item
 			data-slot="autocomplete-item"
-			className={cn("cursor-default truncate rounded-[4px] px-2 py-1 outline-none select-none data-highlighted:bg-menu-hi", className)}
+			className={cn("cursor-default truncate rounded-[3px] px-2 py-1 outline-none select-none data-highlighted:bg-menu-hi", className)}
 			{...props}
 		/>
 	);

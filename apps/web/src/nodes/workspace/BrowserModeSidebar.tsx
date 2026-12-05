@@ -178,7 +178,7 @@ function CloseGlyph() {
 
 function SectionHeading({ title, count }: { title: string; count?: number }) {
 	return (
-		<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
+		<div className="flex h-7 items-center justify-between gap-2 px-2">
 			<h3 className="text-[11.5px] font-medium text-subtle">{title}</h3>
 			{typeof count === "number" && count > 0 && <span className="text-[11px] font-normal text-subtle tnum">{count}</span>}
 		</div>
@@ -215,7 +215,7 @@ export function BrowserModeSidebar({
 				{onCollapse && (
 					<button
 						type="button"
-						className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+						className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
 						aria-label="Hide sidebar"
 						aria-pressed={true}
 						onClick={onCollapse}
@@ -249,7 +249,7 @@ export function BrowserModeSidebar({
 											onClick={() => onNavigate?.(page.url)}
 											{...tip(page.title ? `${page.title} · ${page.url}` : page.url)}
 											className={cx(
-												"group flex w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row",
+												"group flex w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row",
 												hasTitle ? "py-1.5" : "h-[30px]",
 											)}
 										>
@@ -297,7 +297,7 @@ export function BrowserModeSidebar({
 											onClick={() => onSelectPin?.(pin)}
 											{...tip(excerpt ? `${selector} · ${excerpt}` : selector)}
 											className={cx(
-												"flex w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row",
+												"flex w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row",
 												excerpt ? "py-1.5" : "h-[30px]",
 												onRemovePin && "pr-7",
 											)}
@@ -318,7 +318,7 @@ export function BrowserModeSidebar({
 													onRemovePin(pin.id);
 												}}
 												{...tip("Remove pin")}
-												className="absolute top-1/2 right-1.5 flex size-[22px] -translate-y-1/2 items-center justify-center rounded-[5px] opacity-0 transition-opacity duration-[120ms] ws-ghost group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+												className="absolute top-1/2 right-1.5 flex size-[22px] -translate-y-1/2 items-center justify-center rounded-[4px] opacity-0 transition-opacity duration-[120ms] ws-ghost group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
 											>
 												<CloseGlyph />
 											</button>
@@ -349,7 +349,7 @@ export function BrowserModeSidebar({
 											data-browser-console-row={rowId}
 											onClick={() => onAskError?.(err)}
 											{...tip(sourceLabel ? `Ask Agent about ${cleanMessage} (${sourceLabel})` : `Ask Agent about ${cleanMessage}`)}
-											className="group flex w-full items-start gap-2 rounded-[7px] px-2 py-1.5 text-left ws-nav-row"
+											className="group flex w-full items-start gap-2 rounded-[4px] px-2 py-1.5 text-left ws-nav-row"
 										>
 											<span className="mt-[6px] size-[6px] shrink-0 rounded-full bg-red-glyph" aria-hidden="true" />
 											<span className="min-w-0 flex-1">

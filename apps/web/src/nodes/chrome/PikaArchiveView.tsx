@@ -125,7 +125,7 @@ export function PikaArchiveSidebar({
 				data-active={active ? "true" : undefined}
 				onClick={() => onSelectSection(item.id)}
 				className={cx(
-					"flex h-[30px] w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+					"flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
 					active && "font-medium text-ink",
 				)}
 			>
@@ -154,7 +154,7 @@ export function PikaArchiveSidebar({
 						aria-label="Hide sidebar"
 						onClick={onCollapse}
 						{...tip("Hide sidebar", "sidebar.left")}
-						className="flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+						className="flex size-7 shrink-0 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
 					>
 						<SidebarCollapseGlyph />
 					</button>
@@ -162,9 +162,9 @@ export function PikaArchiveSidebar({
 			</div>
 
 			<nav className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3" aria-label="Pika Archive sections">
-				<div className="space-y-0.5 p-1.5 ws-card">{archiveItems.map(renderRow)}</div>
+				<div className="space-y-0.5 py-1 ws-card">{archiveItems.map(renderRow)}</div>
 				{systemItems.length > 0 && (
-					<div className="space-y-0.5 p-1.5 ws-card" role="group" aria-label="System">
+					<div className="space-y-0.5 py-1 ws-card" role="group" aria-label="System">
 						{systemItems.map(renderRow)}
 					</div>
 				)}

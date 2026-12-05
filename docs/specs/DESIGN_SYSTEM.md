@@ -1,4 +1,4 @@
-# Pika Design System — Graphite Compact
+# Pika Design System — Graphite Flat Compact
 
 Single canonical visual language for Pika across Workspace (`Agent`, `Code`, `Writing`, `Browser`, `Desktop`, `Conversations`, `Chatrooms`), Archive/Trace, Settings, Dialogs, and Desktop chrome.
 
@@ -9,10 +9,11 @@ Architecture and interaction workflows live in [DESIGN.workspace.v2.md](DESIGN.w
 ## 1. Visual Identity
 
 - **Palette Temperature — Subtle Warm Graphite:** Eliminates cold blue-slate sterility while staying strictly neutral enough for Monaco syntax highlighting, ANSI terminals, Diff greens/reds, and macOS native chrome.
+- **Flat Tiled Architecture (Zero Boxed Cards):** Full-bleed edge-to-edge split panes (`0px` outer panes separated by crisp 1px hairlines) and flat tiled sidebar sections (separated by hairlines and whitespace, never wrapped in nested rounded-rectangle card boxes or raised pill shadows).
 - **95% Monochrome Accent:** Primary CTAs, active selections, and focus rings use high-contrast Graphite Ink (`#1c1b1a` light / `#f5f4ef` dark). Decorative brand purple/blue fills are retired.
 - **Color Means State:** Saturated hue is reserved exclusively for real semantic state (`blue` running, `green` online/done, `amber` needs approval/attention, `red` error/destructive) and Trace record-kind / model badges.
 - **Compact High-Density Layout:** `28px` standard control and nav-row height, tight vertical rhythm, crisp scannable metadata with tabular numbers.
-- **Soft Native Elevation:** Translucent hairlines (`rgb(... / 0.08)`) paired with light environmental shadows (and dark-mode `inset 0 1px 0` micro-bevel) rather than heavy hard borders.
+- **Restrained Elevation:** Main panes, sidebar sections, buttons, and inputs are flat with crisp 1px hairlines. Soft drop shadow is reserved strictly for floating overlays (Context Menus, Popovers, Dialogs, Toasts).
 
 ---
 
@@ -79,17 +80,17 @@ One unified token set in `apps/web/src/styles.css` (`@theme` and `[data-theme="d
 
 ## 4. Geometry, Density & Elevation
 
-### Strict Radii (4 tiers + pill)
+### Strict Radii (Flat Tiled — 3 micro tiers)
 
 | Tier | Token | Value | Usage |
 | --- | --- | --- | --- |
-| `xs` | `--radius-xs` | `4px` | Status badges, `kbd` keys, inline code chips |
-| `sm` | `--radius-sm` | `6px` | Buttons, inputs, search bars, sidebar nav rows, menu items |
-| `md` | `--radius-md` | `9px` | Adaptive cards, context menus, popovers, dialogs, floating cards |
-| `lg` | `--radius-lg` | `12px` | Composers, inset canvas sheets |
-| `pill` | `9999px` | `9999px` | Circular icon sends, live status dots |
+| `pane` | — | `0px` | Split panes, main canvas sheet, tiled sidebar sections |
+| `xs` | `--radius-xs` | `3px` | Status badges, `kbd` keys, inline code chips, checkboxes |
+| `sm` | `--radius-sm` | `4px` | Buttons, inputs, search bars, sidebar nav rows, menu items, Activity Rail icons |
+| `md` | `--radius-md` / `--radius-lg` | `6px` | Floating overlays (context menus, popovers, dialogs, toasts) and composers |
+| `pill` | `9999px` | `9999px` | Live status dots and circular send icon buttons |
 
-Do not introduce off-scale radii (`3px`, `5px`, `7px`, `8px`, `10px`, `11px`, `14px`) in new code.
+Do not introduce boxy rounded cards (`9px`, `10px`, `11px`, `12px`, `14px`) in new code.
 
 ### Control Heights
 
@@ -116,10 +117,10 @@ Do not introduce off-scale radii (`3px`, `5px`, `7px`, `8px`, `10px`, `11px`, `1
 
 All new and updated UI surfaces must use these primitives or match their exact token contract:
 
-- **`Button`**: `rounded-[6px]`, `h-7` default (`h-6` sm / `h-8` md). `default` = monochrome Graphite Ink (`bg-accent text-on-accent`), `outline` = raised surface with soft hairline + subtle pill shadow, `ghost` = neutral hover, `destructive` = error tone.
-- **`Input`**: `rounded-[6px]`, `h-7`, soft hairline + pill shadow, `bg-raised`, clean sans text (`font-mono` opt-in for code/paths).
-- **`Dialog` / `AlertDialog`**: `rounded-[9px]`, `bg-[var(--color-float)]`, soft hairline border + `--shadow-float`.
-- **`DropdownMenu` / Context Menu**: `rounded-[9px]`, `p-1`, `h-[26px]` items with `rounded-[6px]` neutral hover highlight (`--color-menu-hi`), soft red hover on destructive items.
-- **`Popover`**: `rounded-[9px]`, `bg-[var(--color-float)]`, soft hairline + `--shadow-float`.
-- **`Badge`**: `rounded-[4px]`, `text-[11px]`/`text-[12px]`, tabular numbers.
-- **`Composer` (Agent & Conversations)**: `rounded-[12px]`, `bg-[var(--ws-inset)]`, `--ws-composer-shadow`.
+- **`Button`**: `rounded-[4px]`, `h-7` default (`h-6` sm / `h-8` md). Flat hairline `outline` (zero drop shadow), monochrome Graphite Ink `default` (`bg-accent text-on-accent`), neutral `ghost`, error `destructive`.
+- **`Input`**: `rounded-[4px]`, `h-7`, crisp 1px hairline border (`border-line-strong`), flat `bg-raised`.
+- **`Dialog` / `AlertDialog`**: `rounded-[6px]`, `bg-float`, crisp hairline border + `--shadow-float`.
+- **`DropdownMenu` / Context Menu**: `rounded-[6px]`, `p-1`, `h-[26px]` items with `rounded-[4px]` neutral hover highlight (`--color-menu-hi`), soft red hover on destructive items.
+- **`Popover`**: `rounded-[6px]`, `bg-float`, hairline border + `--shadow-float`.
+- **`Badge`**: `rounded-[3px]`, `text-[11px]`, tabular numbers.
+- **`Composer` (Agent & Conversations)**: `rounded-[6px]`, crisp 1px border (`border-[var(--ws-line-strong)]`), flat `bg-[var(--ws-inset)]`.

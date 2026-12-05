@@ -215,11 +215,11 @@
 	--color-model-mistral: #f32e02;
 	--color-model-zai: #0e9aa7;
 
-	--radius-xs: 4px;
-	--radius-sm: 6px;
-	--radius-md: 9px;
-	--radius-lg: 12px;
-	--shadow-float: 0 12px 30px -6px rgb(28 27 25 / 0.14), 0 2px 8px -2px rgb(28 27 25 / 0.07), 0 0 0 1px rgb(28 27 25 / 0.085);
+	--radius-xs: 3px;
+	--radius-sm: 4px;
+	--radius-md: 6px;
+	--radius-lg: 6px;
+	--shadow-float: 0 10px 26px -6px rgb(28 27 25 / 0.14), 0 2px 6px -2px rgb(28 27 25 / 0.06), 0 0 0 1px rgb(28 27 25 / 0.1);
 }
 
 [data-theme="dark"] {

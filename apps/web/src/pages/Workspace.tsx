@@ -361,18 +361,14 @@ function WorkspaceFrame({
 				{liftTopStripToTitlebar ? (
 					<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 						{topStrip ?? <div className="h-10 shrink-0" data-electron-drag="" aria-hidden="true" />}
-						<div className="flex min-h-0 min-w-0 flex-1 flex-col px-1.5 pb-1.5">
-							<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
-							</div>
+						<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))]">
+							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
 						</div>
 					</div>
 				) : (
-					<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col p-1.5", hasSidebar && "pl-0")}>
-						<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-							{topStrip}
-							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
-						</div>
+					<div className={cx("ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden", hasSidebar && "border-l border-[var(--ws-line,var(--color-line))]")}>
+						{topStrip}
+						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
 					</div>
 				)}
 				{overlays}
@@ -4137,7 +4133,7 @@ function CodeSidebar({
 				</button>
 			</div>
 			<div className="shrink-0 px-2 pb-2" role="toolbar" aria-label="Explorer views">
-				<div className="grid grid-cols-2 rounded-[9px] bg-[var(--ws-subtle,var(--color-soft))] p-0.5 text-[12px]">
+				<div className="grid grid-cols-2 rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] p-0.5 text-[12px]">
 					<button
 						type="button"
 						aria-pressed={sidebar === "files"}
@@ -4145,8 +4141,8 @@ function CodeSidebar({
 						data-activity="files"
 						onClick={() => onSidebar("files")}
 						className={cx(
-							"flex h-[28px] items-center justify-center rounded-[7px] transition-[background-color,color,box-shadow] duration-[140ms]",
-							sidebar === "files" ? "font-medium text-ink ws-pill-cta" : "text-muted hover:text-ink",
+							"flex h-[26px] items-center justify-center rounded-[3px] transition-colors duration-[120ms]",
+							sidebar === "files" ? "bg-[var(--ws-pill,var(--color-raised))] font-medium text-ink" : "text-muted hover:text-ink",
 						)}
 					>
 						Files
@@ -4158,20 +4154,20 @@ function CodeSidebar({
 						data-activity="changes"
 						onClick={() => onSidebar("changes")}
 						className={cx(
-							"flex h-[28px] items-center justify-center gap-1.5 rounded-[7px] transition-[background-color,color,box-shadow] duration-[140ms]",
-							sidebar === "changes" ? "font-medium text-ink ws-pill-cta" : "text-muted hover:text-ink",
+							"flex h-[26px] items-center justify-center gap-1.5 rounded-[3px] transition-colors duration-[120ms]",
+							sidebar === "changes" ? "bg-[var(--ws-pill,var(--color-raised))] font-medium text-ink" : "text-muted hover:text-ink",
 						)}
 					>
 						<span>Changes</span>
 						{changesView.status === "ready" && changesView.count > 0 && (
-							<span className="rounded-full bg-accent-soft px-1.5 text-[10.5px] font-medium text-accent tnum">
+							<span className="rounded-[3px] bg-accent-soft px-1.5 text-[11px] font-medium text-accent tnum">
 								{changesView.count.toLocaleString("en")}
 							</span>
 						)}
 					</button>
 				</div>
 			</div>
-			<div className="mx-2 mb-2 flex min-h-0 flex-1 flex-col overflow-hidden ws-card">
+			<div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))] ws-card">
 				{ready && editors ? (
 					sidebar === "changes" ? (
 						<ChangesPanel

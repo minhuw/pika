@@ -8,12 +8,12 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "./utils";
 
 const buttonVariants = cva(
-	"inline-flex shrink-0 items-center justify-center gap-1.5 rounded-[6px] font-medium whitespace-nowrap transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:cursor-default disabled:opacity-50 data-disabled:opacity-50",
+	"inline-flex shrink-0 items-center justify-center gap-1.5 rounded-[4px] font-medium whitespace-nowrap transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:cursor-default disabled:opacity-50 data-disabled:opacity-50",
 	{
 		variants: {
 			variant: {
 				default: "bg-accent text-on-accent not-disabled:hover:opacity-90",
-				outline: "border border-line bg-raised text-ink shadow-[0_1px_2px_rgb(28_27_25/0.05)] not-disabled:hover:bg-hover",
+				outline: "border border-line-strong bg-raised text-ink not-disabled:hover:bg-hover",
 				ghost: "text-muted not-disabled:hover:bg-hover not-disabled:hover:text-ink",
 				destructive: "bg-red-glyph text-on-red not-disabled:hover:opacity-90",
 			},

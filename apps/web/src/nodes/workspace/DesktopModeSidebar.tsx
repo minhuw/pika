@@ -189,7 +189,7 @@ export function DesktopModeSidebar({
 				{onCollapse && (
 					<button
 						type="button"
-						className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+						className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
 						aria-label="Hide sidebar"
 						aria-pressed={true}
 						onClick={onCollapse}
@@ -203,7 +203,7 @@ export function DesktopModeSidebar({
 
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3">
 				<section aria-label="Nodes" data-desktop-nodes-section="" className="overflow-hidden ws-card">
-					<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
+					<div className="flex h-7 items-center justify-between gap-2 px-2">
 						<h3 className="text-[11.5px] font-medium text-subtle">Nodes</h3>
 						{nodes.length > 0 && <span className="text-[11px] font-normal text-subtle tnum">{nodes.length}</span>}
 					</div>
@@ -234,7 +234,7 @@ export function DesktopModeSidebar({
 											onClick={() => onSelectNode?.(node.id)}
 											{...tip(tooltip)}
 											className={cx(
-												"group flex h-[30px] w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row",
+												"group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row",
 												!node.online && "opacity-65",
 											)}
 										>
@@ -261,7 +261,7 @@ export function DesktopModeSidebar({
 				</section>
 
 				<section aria-label="Displays" data-desktop-displays-section="" className="overflow-hidden ws-card">
-					<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
+					<div className="flex h-7 items-center justify-between gap-2 px-2">
 						<h3 className="text-[11.5px] font-medium text-subtle">Displays</h3>
 						<span
 							className={cx("inline-flex shrink-0 items-center gap-1.5 text-[11px]", interactive ? "font-medium text-ink" : "text-subtle")}
@@ -294,7 +294,7 @@ export function DesktopModeSidebar({
 											data-desktop-display-row={display.id}
 											onClick={() => onSelectDisplay?.(display.id)}
 											{...tip(cleanResolution ? `${cleanLabel} (${cleanResolution})` : cleanLabel)}
-											className="group flex h-[30px] w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row"
+											className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row"
 										>
 											<DisplayGlyph
 												className={cx(
@@ -320,7 +320,7 @@ export function DesktopModeSidebar({
 				</section>
 
 				<section aria-label="Snapshots" data-desktop-snapshots-section="" className="overflow-hidden ws-card">
-					<div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--ws-line,var(--color-line))] px-2.5">
+					<div className="flex h-7 items-center justify-between gap-2 px-2">
 						<h3 className="text-[11.5px] font-medium text-subtle">Snapshots</h3>
 						{snapshots.length > 0 && <span className="text-[11px] font-normal text-subtle tnum">{snapshots.length}</span>}
 					</div>
@@ -341,7 +341,7 @@ export function DesktopModeSidebar({
 											onClick={() => onSelectSnapshot?.(snapshot)}
 											{...tip(`Attach ${cleanLabel} to Agent`)}
 											className={cx(
-												"flex h-[30px] w-full items-center gap-2 rounded-[7px] px-2 text-left ws-nav-row",
+												"flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row",
 												onRemoveSnapshot && "group-focus-within:pr-7 group-hover:pr-7",
 											)}
 										>
@@ -369,7 +369,7 @@ export function DesktopModeSidebar({
 													onRemoveSnapshot(snapshot.id);
 												}}
 												{...tip("Remove snapshot")}
-												className="absolute top-1/2 right-1.5 flex size-[22px] -translate-y-1/2 items-center justify-center rounded-[5px] opacity-0 transition-opacity duration-[120ms] ws-ghost group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+												className="absolute top-1/2 right-1.5 flex size-[22px] -translate-y-1/2 items-center justify-center rounded-[4px] opacity-0 transition-opacity duration-[120ms] ws-ghost group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
 											>
 												<CloseGlyph />
 											</button>

@@ -18,7 +18,7 @@ function DialogClose(props: DialogPrimitive.Close.Props) {
 }
 
 export const DIALOG_SHEET =
-	"fixed top-1/2 left-1/2 z-50 w-[calc(100%-48px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-[9px] border border-menu-line bg-float px-5 py-4 text-ink shadow-float outline-none";
+	"fixed top-1/2 left-1/2 z-50 w-[calc(100%-48px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-[6px] border border-menu-line bg-float px-5 py-4 text-ink shadow-float outline-none";
 
 function DialogContent({
 	className,

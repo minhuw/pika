@@ -9,21 +9,21 @@
  */
 
 [data-workspace] {
-	/* Workspace v2 recessed shell, rounded inset canvas sheet, adaptive sidebar cards, and soft hairline elevation. */
+	/* Workspace v2 flat tiled shell, full-bleed canvas pane, hairline-divided sections, and restrained overlay elevation. */
 	--ws-shell: var(--color-sidebar);
-	--ws-card: var(--color-soft);
-	--ws-card-shadow: 0 1px 2px rgb(28 27 25 / 0.04), 0 0 0 1px rgb(28 27 25 / 0.075);
+	--ws-card: transparent;
+	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
-	--ws-pill-shadow: 0 1px 2px rgb(28 27 25 / 0.06), 0 0 0 1px rgb(28 27 25 / 0.085);
+	--ws-pill-shadow: 0 0 0 1px rgb(28 27 25 / 0.1);
 	--ws-inset: var(--color-page);
-	--ws-inset-shadow: 0 0 0 1px rgb(28 27 25 / 0.07), 0 1px 2px rgb(28 27 25 / 0.025);
+	--ws-inset-shadow: none;
 	--ws-subtle: rgb(28 27 25 / 0.045);
 	--ws-hover: var(--color-hover);
 	--ws-active: rgb(28 27 25 / 0.085);
 	--ws-line: rgb(28 27 25 / 0.085);
-	--ws-line-strong: rgb(28 27 25 / 0.15);
+	--ws-line-strong: rgb(28 27 25 / 0.16);
 	--ws-float-shadow: var(--shadow-float);
-	--ws-composer-shadow: 0 2px 10px rgb(28 27 25 / 0.04), 0 0 0 1px rgb(28 27 25 / 0.1);
+	--ws-composer-shadow: 0 0 0 1px rgb(28 27 25 / 0.15);
 
 	font-size: 13px;
 	line-height: 1.45;
@@ -37,19 +37,19 @@
 [data-theme="dark"] [data-workspace],
 [data-theme="dark"][data-workspace] {
 	--ws-shell: var(--color-sidebar);
-	--ws-card: var(--color-soft);
-	--ws-card-shadow: 0 1px 2px rgb(0 0 0 / 0.28), inset 0 1px 0 rgb(255 253 245 / 0.04), 0 0 0 1px rgb(248 246 240 / 0.075);
+	--ws-card: transparent;
+	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
-	--ws-pill-shadow: 0 1px 2.5px rgb(0 0 0 / 0.34), inset 0 1px 0 rgb(255 253 245 / 0.06), 0 0 0 1px rgb(248 246 240 / 0.095);
+	--ws-pill-shadow: 0 0 0 1px rgb(248 246 240 / 0.11);
 	--ws-inset: var(--color-page);
-	--ws-inset-shadow: 0 0 0 1px rgb(248 246 240 / 0.075);
+	--ws-inset-shadow: none;
 	--ws-subtle: rgb(248 246 240 / 0.05);
 	--ws-hover: var(--color-hover);
 	--ws-active: rgb(248 246 240 / 0.105);
 	--ws-line: rgb(248 246 240 / 0.085);
-	--ws-line-strong: rgb(248 246 240 / 0.15);
+	--ws-line-strong: rgb(248 246 240 / 0.16);
 	--ws-float-shadow: var(--shadow-float);
-	--ws-composer-shadow: 0 4px 16px rgb(0 0 0 / 0.28), 0 0 0 1px rgb(248 246 240 / 0.11);
+	--ws-composer-shadow: 0 0 0 1px rgb(248 246 240 / 0.15);
 }
 
 @layer base {
@@ -113,14 +113,19 @@
 
 	[data-workspace] .ws-inset-sheet {
 		background: var(--ws-inset);
-		border-radius: var(--radius-lg);
-		box-shadow: var(--ws-inset-shadow);
+		border-radius: 0;
+		box-shadow: none;
 	}
 
 	[data-workspace] .ws-card {
-		background: var(--ws-card);
-		border-radius: var(--radius-md);
-		box-shadow: var(--ws-card-shadow);
+		background: transparent;
+		border-radius: 0;
+		box-shadow: none;
+	}
+
+	[data-workspace] .ws-card + .ws-card {
+		border-top: 1px solid var(--ws-line);
+		padding-top: 6px;
 	}
 
 	[data-workspace] .ws-pill-cta {
@@ -167,14 +172,6 @@
 	[data-workspace] .ws-nav-row[aria-current="true"],
 	[data-workspace] .ws-nav-row[aria-selected="true"] {
 		background: var(--ws-active);
-		color: var(--color-ink);
-	}
-	[data-workspace] .ws-card .ws-nav-row[data-active="true"],
-	[data-workspace] .ws-card .ws-nav-row[aria-current="page"],
-	[data-workspace] .ws-card .ws-nav-row[aria-current="true"],
-	[data-workspace] .ws-card .ws-nav-row[aria-selected="true"] {
-		background: var(--ws-pill);
-		box-shadow: var(--ws-pill-shadow);
 		color: var(--color-ink);
 	}
 
