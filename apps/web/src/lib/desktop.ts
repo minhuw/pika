@@ -94,6 +94,17 @@ export interface DesktopLocalNodeTrustResult {
 	error?: string;
 }
 
+export interface PickDirectoryOptions {
+	defaultPath?: string;
+	title?: string;
+	buttonLabel?: string;
+}
+
+export interface PickDirectoryResult {
+	canceled: boolean;
+	path?: string;
+}
+
 export interface PikaDesktopBridge {
 	readonly platform: "darwin" | "linux" | "win32";
 	getConfig(): Promise<DesktopConfig>;
@@ -107,6 +118,7 @@ export interface PikaDesktopBridge {
 	notify(payload: DesktopNotificationPayload): void;
 	closeNotification(id: string): void;
 	openExternal(url: string): Promise<void>;
+	pickDirectory?(options?: PickDirectoryOptions): Promise<PickDirectoryResult>;
 	onNavigate(listener: (route: string) => void): () => void;
 	onToggleWorkspace(listener: () => void): () => void;
 	localNode?: {
@@ -133,6 +145,19 @@ declare global {
 
 export function getDesktopBridge(): PikaDesktopBridge | undefined {
 	return typeof window !== "undefined" ? window.electronAPI : undefined;
+}
+
+/**
+ * Open the native OS directory picker via the Electron desktop bridge.
+ * Returns the selected absolute path, or `null` when unavailable or canceled.
+ */
+export async function pickDesktopDirectory(options?: PickDirectoryOptions): Promise<string | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge?.pickDirectory) return null;
+	const result = await bridge.pickDirectory(options);
+	if (!result || result.canceled) return null;
+	const picked = typeof result.path === "string" ? result.path.trim() : "";
+	return picked || null;
 }
 
 export function parseApiBaseMeta(doc: Document | undefined = typeof document !== "undefined" ? document : undefined): { origin: string; basePath: string } | undefined {
