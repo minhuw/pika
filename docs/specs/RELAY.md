@@ -95,7 +95,7 @@ The server reads TTL and heartbeat from internal configuration so tests can shor
 
 - **Auth:** `Authorization: Bearer <device token>`, checked before the upgrade: 401 `{ error: "unauthorized" }` for a missing, unknown, or revoked token. Any device token may connect (open by default). The connection belongs to that device.
 - Proxies that authenticate must leave `/api/relay/` open, like `/api/ingest/` and `/api/pair/`.
-- **Frames:** JSON text frames, one object each, with a string `type`. A frame that is not valid JSON, has an unknown `type`, or exceeds 64 KiB closes the connection with code 4400. Binary frames close with 4400.
+- **Frames:** JSON text frames, one object each, with a string `type`. A frame that is not valid JSON or is binary closes the connection with code 4400; frames exceeding 64 KiB close the connection (`1008` / `4400`); unknown notification `type`s are ignored without disconnecting so newer peers remain forward-compatible (see `COMPATIBILITY.md` §1.2).
 - **Close codes:** 1001 server shutting down or connection silent too long, 1008 outgoing buffer full (slow reader), 4400 bad frame, 4401 token revoked, 4403 session belongs to another device, 4408 no `hello` in time, 4409 session already online from another device, 4410 replaced by a newer connection for the same session, 4429 too many connections or online sessions, 4503 relay turned off (reserved; v1 has no runtime toggle).
 - **Writes never block the connection:** each connection has a writer separate from its reader, so the silence timeout, heartbeat, token check, and close still run while a write waits. A write that does not finish within 45 s, or a queue over 8 MiB, closes the connection. Unacknowledged messages stay queued and are pushed again on reconnect.
 

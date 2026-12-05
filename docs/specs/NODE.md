@@ -493,7 +493,7 @@ The socket admits only the owning user (the directory's mode). Any process of th
 | --- | --- |
 | 1001 | server shutting down, or silent for 45 s |
 | 1008 | outgoing buffer full (slow reader) |
-| 4400 | bad frame (invalid JSON, unknown routing `type`, binary, or over 2 MiB) |
+| 4400 | bad frame (invalid JSON, missing `hello`, malformed payload on a known routing frame, or binary); unknown notification `type`s are ignored without closing the socket, and frames over 2 MiB close with `1008` |
 | 4401 | credential or session revoked |
 | 4408 | no `hello` within 10 s (node) |
 | 4410 | replaced by a newer socket for the same node |
