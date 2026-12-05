@@ -428,15 +428,28 @@ describe("checkouts", () => {
             model: "claude-sonnet-4-5",
             thinking: "high",
         }).ok).toBe(true);
+        for (const [provider, model] of [
+            ["magpie", "~claude-opus-latest"],
+            ["openrouter", "~anthropic/claude-opus-latest"],
+            ["magpie", "claude-opus-5@us"],
+            ["google-vertex", "claude-sonnet-4@20250514"],
+            ["cloudflare-workers-ai", "@cf/cloudflare/clef"],
+            ["cloudflare-ai-gateway", "workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
+            ["custom", "model+fast"],
+            ["custom", "m".repeat(256)],
+        ] as const) {
+            expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", provider, model }).ok, `${provider}/${model}`).toBe(true);
+        }
         // provider without model is rejected.
         expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", provider: "anthropic" })).toEqual({
             ok: false, reason: "invalid", type: "agent.spawn", id: "2",
         });
-        for (const bad of ["-evil", "--model", "bad space", "a;rm", "a\0b", ""]) {
+        for (const bad of ["-evil", "--model", "../escape", "bad space", "a;rm", "a\0b", "", "m".repeat(257)]) {
             expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", model: bad }).ok, bad).toBe(false);
             expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", provider: bad, model: "m" }).ok, bad).toBe(false);
             expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", thinking: bad }).ok, bad).toBe(false);
         }
+        expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", model: "foo..bar" }).ok).toBe(false);
         expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "relative/dir" }).ok).toBe(false);
         expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", name: "   " }).ok).toBe(false);
         expect(parseClientMessage({ type: "agent.spawn", id: "2", cwd: "/w/repo", name: "a\nb" }).ok).toBe(false);
@@ -477,6 +490,13 @@ describe("checkouts", () => {
             { type: "follow_up", message: "next" },
             { type: "abort" },
             { type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-5" },
+            { type: "set_model", provider: "magpie", modelId: "~claude-opus-latest" },
+            { type: "set_model", provider: "openrouter", modelId: "~anthropic/claude-opus-latest" },
+            { type: "set_model", provider: "magpie", modelId: "claude-opus-5@us" },
+            { type: "set_model", provider: "google-vertex", modelId: "claude-sonnet-4@20250514" },
+            { type: "set_model", provider: "cloudflare-workers-ai", modelId: "@cf/cloudflare/clef" },
+            { type: "set_model", provider: "cloudflare-ai-gateway", modelId: "workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
+            { type: "set_model", provider: "custom", modelId: "m".repeat(256) },
             { type: "set_thinking_level", level: "high" },
             { type: "set_thinking_level", level: "max" },
             { type: "compact" },
@@ -495,6 +515,13 @@ describe("checkouts", () => {
             { type: "export_html" },
             { type: "prompt", message: "" },
             { type: "set_model", provider: "-evil", modelId: "m1" },
+            { type: "set_model", provider: "~magpie", modelId: "m1" },
+            { type: "set_model", provider: "magpie", modelId: "-evil" },
+            { type: "set_model", provider: "magpie", modelId: "../escape" },
+            { type: "set_model", provider: "magpie", modelId: "foo..bar" },
+            { type: "set_model", provider: "magpie", modelId: "bad space" },
+            { type: "set_model", provider: "magpie", modelId: "a\0b" },
+            { type: "set_model", provider: "magpie", modelId: "m".repeat(257) },
             { type: "set_thinking_level", level: "extreme" },
             { type: "fork", entryId: "../escape" },
             { type: "navigate_tree" },
@@ -1060,6 +1087,18 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
         // conversation.spawn never accepts cwd or kind; unknown fields are stripped.
         expect(parseClientMessage({ ...fullSpawn, cwd: "/work/repo", kind: "agent" })).toEqual({ ok: true, message: fullSpawn });
 
+        expect(parseClientMessage({
+            type: "conversation.spawn",
+            id: "cs2b",
+            provider: "magpie",
+            model: "~claude-opus-latest",
+        }).ok).toBe(true);
+        expect(parseClientMessage({
+            type: "conversation.spawn",
+            id: "cs2c",
+            provider: "magpie",
+            model: "claude-opus-5@us",
+        }).ok).toBe(true);
         // Rejects provider without model and malformed parameters on conversation.spawn.
         expect(parseClientMessage({ type: "conversation.spawn", id: "cs3", provider: "anthropic" })).toEqual({
             ok: false, reason: "invalid", type: "conversation.spawn", id: "cs3",
@@ -1070,6 +1109,9 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
             { type: "conversation.spawn", id: "cs3", name: "a\nb" },
             { type: "conversation.spawn", id: "cs3", name: "x".repeat(LIMITS.maxAgentName + 1) },
             { type: "conversation.spawn", id: "cs3", model: "-evil" },
+            { type: "conversation.spawn", id: "cs3", model: "../escape" },
+            { type: "conversation.spawn", id: "cs3", model: "foo..bar" },
+            { type: "conversation.spawn", id: "cs3", model: "m".repeat(257) },
             { type: "conversation.spawn", id: "cs3", provider: "-evil", model: "m" },
             { type: "conversation.spawn", id: "cs3", thinking: "bad space" },
             { type: "conversation.spawn", id: "cs3", conversationTools: { memory: true } },

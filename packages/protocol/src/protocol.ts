@@ -1274,6 +1274,8 @@ const writeData = (message: Record<string, unknown>): boolean => message.encodin
     : b64url(0, LIMITS.maxReadBytes)(message.data);
 const AGENT_IDENT = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const agentIdent: Check = value => typeof value === "string" && AGENT_IDENT.test(value);
+const AGENT_MODEL_ID = /^[A-Za-z0-9~@][A-Za-z0-9._:/@~+-]{0,255}$/;
+const agentModelId: Check = value => typeof value === "string" && AGENT_MODEL_ID.test(value) && !value.includes("..");
 const nonEmptyBounded = (maxBytes: number): Check => value => typeof value === "string" && value.length > 0 && str(maxBytes)(value);
 const nonBlankString = (maxBytes: number): Check => value => typeof value === "string" && value.trim().length > 0 && str(maxBytes)(value);
 const clientRole = literal("admin", "member");
@@ -1378,7 +1380,7 @@ const agentCommand: Check = value => {
     }
     if (type === "abort") return fields({ type: literal("abort") }, value) !== undefined;
     if (type === "set_model") {
-        return fields({ type: literal("set_model"), provider: agentIdent, modelId: agentIdent, "?serviceTier": serviceTier }, value) !== undefined;
+        return fields({ type: literal("set_model"), provider: agentIdent, modelId: agentModelId, "?serviceTier": serviceTier }, value) !== undefined;
     }
     if (type === "set_thinking_level") {
         return fields({ type: literal("set_thinking_level"), level: agentThinkingLevel }, value) !== undefined;
@@ -1493,7 +1495,7 @@ export const parseClientMessage = parser<ClientMessage>({
     "clients.allow": { id: requestId, fingerprint: hex64, "?role": clientRole, "?label": label(64) },
     "clients.remove": { id: requestId, fingerprint: hex64 },
     "agent.list": { id: requestId, "?includeArchived": bool },
-    "agent.spawn": { id: requestId, cwd: isAbsolutePath, "?name": label(LIMITS.maxAgentName), "?provider": agentIdent, "?model": agentIdent, "?thinking": agentIdent, "?serviceTier": serviceTier },
+    "agent.spawn": { id: requestId, cwd: isAbsolutePath, "?name": label(LIMITS.maxAgentName), "?provider": agentIdent, "?model": agentModelId, "?thinking": agentIdent, "?serviceTier": serviceTier },
     "agent.attach": { id: requestId, agentId: id, "?afterEntryId": safeId, "?limit": int(1, LIMITS.maxAgentPageLimit) },
     "agent.entries": { id: requestId, agentId: id, beforeEntryId: safeId, limit: int(1, LIMITS.maxAgentPageLimit) },
     "agent.entry_read": { id: requestId, agentId: id, entryId: safeId, offset: int(0), length: int(1, LIMITS.maxEntryReadBytes) },
@@ -1511,7 +1513,7 @@ export const parseClientMessage = parser<ClientMessage>({
         id: requestId,
         "?name": label(LIMITS.maxAgentName),
         "?provider": agentIdent,
-        "?model": agentIdent,
+        "?model": agentModelId,
         "?thinking": agentIdent,
         "?serviceTier": serviceTier,
         "?conversationTools": conversationTools,
