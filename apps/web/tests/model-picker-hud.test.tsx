@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -22,9 +23,9 @@ import {
 	SEED_MODEL_CATALOG,
 } from "../src/nodes/workspace/hud/modelCatalogClient";
 import { isPointerAimingAtRightPane, pushPointerSample, type PointerSample } from "../src/nodes/workspace/hud/safeTriangle";
-import { CHART_EFFORTS } from "../src/nodes/workspace/hud/types";
+import { CHART_EFFORTS, type ServiceTier } from "../src/nodes/workspace/hud/types";
 import { ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
-import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
+import type { HarnessModelProvider, ModelPreferences } from "../src/nodes/workspace/modelPreferences";
 
 beforeAll(() => {
 	Element.prototype.scrollIntoView = () => {};
@@ -399,5 +400,57 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		expect(unavailableDot).not.toBeNull();
 		fireEvent.click(unavailableDot);
 		expect(onSelect).not.toHaveBeenCalled();
+	});
+
+	it("preserves active search query and previewed model while open when starring favorites or toggling Service Tier", () => {
+		function ControlledPickerHarness() {
+			const [prefs, setPrefs] = useState<ModelPreferences>({ favorites: [], recents: [] });
+			const [tier, setTier] = useState<ServiceTier>("standard");
+			return (
+				<ModelPickerPopover
+					providers={FRONTIER_PROVIDERS}
+					provider="anthropic"
+					modelId="claude-fable-5-2"
+					thinking="high"
+					serviceTier={tier}
+					onChangeServiceTier={setTier}
+					preferences={prefs}
+					onPreferencesChange={setPrefs}
+					onSelect={() => {}}
+				/>
+			);
+		}
+
+		render(<ControlledPickerHarness />);
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		const popover = document.querySelector("[data-model-picker-popover]")!;
+		const search = popover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+
+		// Type a search query so GPT-6.2 Astra is previewed in the right pane.
+		fireEvent.change(search, { target: { value: "astra" } });
+		expect(search.value).toBe("astra");
+		expect(popover.querySelector("[data-mc-name]")?.textContent).toBe("GPT-6.2 Astra");
+
+		// Starring a favorite updates controlled `preferences` prop — must NOT reset query or previewKey!
+		const favBtn = popover.querySelector<HTMLButtonElement>("[data-model-favorite-toggle='openai/gpt-6.2-astra']")!;
+		expect(favBtn).not.toBeNull();
+		fireEvent.click(favBtn);
+		expect(search.value).toBe("astra");
+		expect(popover.querySelector("[data-mc-name]")?.textContent).toBe("GPT-6.2 Astra");
+
+		// Switching query to the equipped Claude Fable model and toggling Service Tier must also preserve query!
+		fireEvent.change(search, { target: { value: "fable" } });
+		expect(popover.querySelector("[data-mc-name]")?.textContent).toBe("Claude Fable 5.2");
+		fireEvent.click(popover.querySelector("[data-switch-tier='fast']")!);
+		expect(search.value).toBe("fable");
+		expect(popover.querySelector("[data-mc-name]")?.textContent).toBe("Claude Fable 5.2");
+		expect(popover.querySelector("[data-mc-tier-mult]")?.textContent).toBe("2×");
+
+		// Closing and re-opening cleanly resets the search query back to empty.
+		fireEvent.keyDown(popover, { key: "Escape" });
+		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		const reopenedSearch = document.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+		expect(reopenedSearch.value).toBe("");
 	});
 });

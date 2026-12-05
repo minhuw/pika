@@ -93,6 +93,8 @@ export interface ModelPickerPopoverProps {
 	renderTrigger?: boolean;
 	/** Render inline above a HUD composer dock (`inline-hud`) or portaled via Base UI Popover (`portal`, default). */
 	position?: "portal" | "inline-hud";
+	/** Optional external anchor element used when `renderTrigger={false}` and `position="portal"` (e.g. compact HUD capsule). */
+	anchor?: HTMLElement | null;
 	/** Whether the popover was opened via hover (avoids stealing textarea focus when hovering). */
 	openedByHover?: boolean;
 	/** Optional mouse enter/leave hooks for parent hover-to-open & auto-close timers. */
@@ -223,6 +225,7 @@ export function ModelPickerPopover({
 	onChangeServiceTier,
 	renderTrigger = true,
 	position = "portal",
+	anchor = null,
 	openedByHover = false,
 	onPopoverMouseEnter,
 	onPopoverMouseLeave,
@@ -263,6 +266,7 @@ export function ModelPickerPopover({
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLDivElement>(null);
 	const rightPaneRef = useRef<HTMLDivElement>(null);
+	const wasOpenRef = useRef(false);
 	const mouseLocsRef = useRef<PointerSample[]>([]);
 	const hoverIntentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingHoverKeyRef = useRef<string | null>(null);
@@ -301,9 +305,12 @@ export function ModelPickerPopover({
 	const activeEquippedKey = provider && modelId ? formatModelKey(provider, modelId) : "";
 	const activeEffort: ChartEffort = thinkingToChartEffort(thinking);
 
-	// Reset transient search, menus & preview state each time the popover opens.
+	// Reset transient search, menus & preview state ONLY on the closed -> open transition
+	// so starring favorites or toggling Service Tier while open never wipes query or previewKey.
 	useEffect(() => {
-		if (!isOpen) return;
+		const justOpened = isOpen && !wasOpenRef.current;
+		wasOpenRef.current = isOpen;
+		if (!justOpened) return;
 		if (controlledPreferences === undefined) {
 			setLocalPrefs(loadModelPreferences());
 		}
@@ -1463,12 +1470,13 @@ export function ModelPickerPopover({
 					modal={false}
 					onOpenChange={(next, details) => {
 						if (next) return;
-						if (details.reason === "outside-press" && triggerRef.current?.contains(details.event.target as Node)) return;
+						const anchorEl = anchor ?? triggerRef.current;
+						if (details.reason === "outside-press" && anchorEl?.contains(details.event.target as Node)) return;
 						setOpen(false);
 					}}
 				>
 					<PopoverContent
-						anchor={triggerRef.current}
+						anchor={anchor ?? triggerRef.current}
 						side={side}
 						align={align}
 						sideOffset={6}

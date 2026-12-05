@@ -17,7 +17,7 @@
  */
 
 import { DndContext, DragOverlay, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core";
-import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "../../components/icons";
 import { BUTTON, cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
@@ -520,7 +520,11 @@ function AgentTabBody({
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
 }) {
-	const [optimisticTier, setOptimisticTier] = useState<{ agentId: string; tier: ServiceTier } | null>(null);
+	const [optimisticTier, setOptimisticTier] = useState<{
+		agentId: string;
+		base: ServiceTier | undefined;
+		tier: ServiceTier;
+	} | null>(null);
 
 	const agentCarrier = agent as (AgentInfo & TolerantHudCarrier) | undefined;
 	const threadCarrier = thread as (AgentThreadState & TolerantHudCarrier) | undefined;
@@ -531,19 +535,28 @@ function AgentTabBody({
 		: isServiceTier(agentCarrier?.serviceTier)
 			? agentCarrier.serviceTier
 			: undefined;
+	useEffect(() => {
+		if (optimisticTier && (optimisticTier.agentId !== tab.agentId || optimisticTier.base !== remoteTier)) {
+			setOptimisticTier(null);
+		}
+	}, [optimisticTier, remoteTier, tab.agentId]);
 	const serviceTier =
-		optimisticTier?.agentId === tab.agentId ? optimisticTier.tier : (remoteTier ?? undefined);
+		optimisticTier && optimisticTier.agentId === tab.agentId && optimisticTier.base === remoteTier
+			? optimisticTier.tier
+			: (remoteTier ?? undefined);
 	const chatrooms = view.chatrooms ?? telemetry?.chatrooms;
 
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
-			setOptimisticTier({ agentId: tab.agentId, tier });
+			setOptimisticTier({ agentId: tab.agentId, base: remoteTier, tier });
 			if (view.onChangeServiceTier) {
 				try {
 					void Promise.resolve(view.onChangeServiceTier(tab.agentId, tier)).catch((err) => {
+						setOptimisticTier((prev) => (prev && prev.agentId === tab.agentId && prev.tier === tier ? null : prev));
 						view.agentActions?.onError?.(err);
 					});
 				} catch (err) {
+					setOptimisticTier((prev) => (prev && prev.agentId === tab.agentId && prev.tier === tier ? null : prev));
 					view.agentActions?.onError?.(err);
 				}
 				return;
@@ -562,7 +575,7 @@ function AgentTabBody({
 				}
 			}
 		},
-		[tab.agentId, view.agentActions, view.channel, view.onChangeServiceTier],
+		[remoteTier, tab.agentId, view.agentActions, view.channel, view.onChangeServiceTier],
 	);
 
 	const hudContextValue = useMemo(

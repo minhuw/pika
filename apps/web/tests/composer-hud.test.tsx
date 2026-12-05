@@ -34,6 +34,12 @@ const PROVIDERS: HarnessModelProvider[] = [
 		models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }],
 	},
 	{
+		providerId: "openai",
+		name: "OpenAI",
+		configured: true,
+		models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
+	},
+	{
 		providerId: "google",
 		name: "Google",
 		configured: true,
@@ -306,6 +312,44 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 		fireEvent.click(trigger);
 		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
 	});
+
+	it("anchors the portaled ModelPickerPopover cleanly in compact mode and accepts clicks inside the portal without outside-mousedown dismissal", () => {
+		const onSelectModel = vi.fn();
+
+		const { container } = render(
+			<ComposerDock
+				compact
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				onSelectModel={onSelectModel}
+				onSubmit={() => {}}
+			/>,
+		);
+
+		const capsule = container.querySelector<HTMLElement>("[data-hud-loadout-capsule]")!;
+		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		expect(capsule).not.toBeNull();
+
+		// Open in compact mode -> renders portaled popover outside the composer dock.
+		fireEvent.click(trigger);
+		const portalPopover = document.querySelector<HTMLElement>("[data-model-picker-popover]")!;
+		expect(portalPopover).not.toBeNull();
+		expect(container.contains(portalPopover)).toBe(false);
+
+		// Firing mousedown + click inside the portaled popover must NOT close it prematurely!
+		const search = portalPopover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+		fireEvent.mouseDown(search);
+		fireEvent.click(search);
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
+
+		// Clicking a model row inside the portaled popover selects it cleanly and closes.
+		const geminiRow = portalPopover.querySelector<HTMLElement>("[data-model-row='google/gemini-4-neon']")!;
+		fireEvent.mouseDown(geminiRow);
+		fireEvent.click(geminiRow);
+		expect(onSelectModel).toHaveBeenCalledWith("google", "gemini-4-neon");
+		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+	});
 });
 
 describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pass-through", () => {
@@ -443,5 +487,109 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(roomBtn).not.toBeNull();
 		fireEvent.click(roomBtn);
 		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
+	});
+
+	it("does not let local optimistic serviceTier shadow subsequent remote/daemon agent.serviceTier updates", () => {
+		const onChangeServiceTier = vi.fn();
+
+		let ws = createWorkspace("g1");
+		ws = addTab(ws, agentTab("ag-tier-1"));
+
+		const makeAgent = (serviceTier: "standard" | "fast" | "flex") =>
+			({
+				agentId: "ag-tier-1",
+				sessionId: "sess-tier-1",
+				rootSessionId: "sess-tier-1",
+				name: "Tier Agent",
+				cwd: "/home/me/pika",
+				runState: "idle",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				pendingRequests: [],
+				provider: "openai",
+				model: "gpt-6.2-astra",
+				thinking: "high",
+				createdAt: 1_700_000_000_000,
+				serviceTier,
+			}) as unknown as AgentInfo;
+
+		const slots: TerminalSlots = {
+			attach: () => {},
+			resizeEnd: () => {},
+			command: () => false,
+			offersFit: () => false,
+		};
+		const actions: WorkspaceActions = {
+			activate: vi.fn(),
+			focusGroup: vi.fn(),
+			close: vi.fn(),
+			closeOthers: vi.fn(),
+			setPinned: vi.fn(),
+			move: vi.fn(),
+			split: vi.fn(),
+			setRatio: vi.fn(),
+			setPanes: vi.fn(),
+			focusPane: vi.fn(),
+			splitPane: vi.fn(),
+			closePane: vi.fn(),
+			newTerminal: vi.fn(),
+			promote: vi.fn(),
+			resizeEnd: vi.fn(),
+		};
+		const agentActions: AgentThreadActions = {
+			attach: vi.fn(),
+			detach: vi.fn(),
+			command: vi.fn(async () => {}),
+			respond: vi.fn(async () => {}),
+			stop: vi.fn(async () => {}),
+		};
+
+		const renderView = (serviceTier: "standard" | "fast" | "flex") => (
+			<WorkspaceView
+				node="n1"
+				nodeName="mac"
+				home="/home/me"
+				ws={ws}
+				modelProviders={PROVIDERS}
+				onChangeServiceTier={onChangeServiceTier}
+				terminals={new Map()}
+				agents={new Map([["ag-tier-1", makeAgent(serviceTier)]])}
+				agentThreads={new Map()}
+				agentConnected
+				agentActions={agentActions}
+				editors={new EditorStore()}
+				editorSnapshot={{ tabs: [] }}
+				editorKeys={[]}
+				slots={slots}
+				theme="dark"
+				diffInline={false}
+				onDiffInline={() => {}}
+				actions={actions}
+				onLayout={() => {}}
+			/>
+		);
+
+		const { container, rerender } = render(renderView("standard"));
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+
+		// Open Model Picker and switch locally from Standard -> Fast (optimistic UI).
+		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
+		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
+		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-tier-1", "fast");
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+
+		// Remote daemon pushes "flex" -> must override optimistic "fast" cleanly!
+		rerender(renderView("flex"));
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Flex");
+
+		// Switch locally from Flex -> Fast, daemon confirms "fast", then daemon remotely reverts to "standard".
+		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		rerender(renderView("fast"));
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		rerender(renderView("standard"));
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
 	});
 });

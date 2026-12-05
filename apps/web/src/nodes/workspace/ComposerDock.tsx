@@ -540,6 +540,11 @@ export function ComposerDock({
 		optimisticTier && optimisticTier.base === upstreamServiceTier
 			? optimisticTier.value
 			: (upstreamServiceTier ?? "standard");
+	useEffect(() => {
+		if (optimisticTier && optimisticTier.base !== upstreamServiceTier) {
+			setOptimisticTier(null);
+		}
+	}, [optimisticTier, upstreamServiceTier]);
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
 			setOptimisticTier({ base: upstreamServiceTier, value: tier });
@@ -568,6 +573,7 @@ export function ComposerDock({
 	const [autocompleteIndex, setAutocompleteIndex] = useState(0);
 	const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
 
+	const [capsuleEl, setCapsuleEl] = useState<HTMLDivElement | null>(null);
 	const composingRef = useRef(false);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -639,9 +645,9 @@ export function ComposerDock({
 		[cancelModelCloseTimer, closeModelPicker],
 	);
 
-	// Close inline HUD popovers on outside click.
+	// Close inline HUD popovers on outside click (Base UI portal Popover handles outside-press in compact mode).
 	useEffect(() => {
-		if (activePopover === null) return;
+		if (activePopover === null || (compact && activePopover === "model")) return;
 		const onPointerDown = (event: MouseEvent) => {
 			if (!dockWrapRef.current?.contains(event.target as Node)) {
 				cancelModelOpenTimer();
@@ -651,7 +657,7 @@ export function ComposerDock({
 		};
 		document.addEventListener("mousedown", onPointerDown);
 		return () => document.removeEventListener("mousedown", onPointerDown);
-	}, [activePopover, cancelModelCloseTimer, cancelModelOpenTimer]);
+	}, [activePopover, cancelModelCloseTimer, cancelModelOpenTimer, compact]);
 
 	const setDraft = (next: string) => {
 		if (controlledValue === undefined) setLocalDraft(next);
@@ -1011,6 +1017,7 @@ export function ComposerDock({
 				onChangeServiceTier={handleChangeServiceTier}
 				renderTrigger={false}
 				position={compact ? "portal" : "inline-hud"}
+				anchor={compact ? capsuleEl : null}
 				openedByHover={modelOpenedByHover}
 				onPopoverMouseEnter={cancelModelCloseTimer}
 				onPopoverMouseLeave={() => {
@@ -1288,6 +1295,7 @@ export function ComposerDock({
 
 						{/* Tactile Unified [Model Logo + Name | 5-Bar Effort | Uniform SVG Tier Icon + Full Name] Capsule */}
 						<div
+							ref={setCapsuleEl}
 							role="group"
 							aria-label="Model loadout"
 							data-hud-loadout-capsule=""
