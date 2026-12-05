@@ -239,6 +239,7 @@ impl AdvHarness {
             db_size_bytes: self.db_size_bytes,
             query_counters: Some(&counters),
             sql_dur_ms: if self.is_wasm { None } else { Some(1.25) },
+            model_catalog: None,
         };
         let (resp, _effects): (HttpResponse, DispatchEffects) = handle_http_request_with_ctx(
             &self.worker_cfg,

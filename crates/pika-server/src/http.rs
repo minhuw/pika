@@ -18,7 +18,8 @@ use pika_backend::handlers::{
     HandlerContext, HttpRequest, HttpResponse, handle_http_request_with_ctx,
 };
 use pika_backend::routing::{
-    RouteError, is_internal_route, is_tail_ingest_route, resolve_worker_request,
+    RouteError, is_internal_route, is_model_catalog_route, is_tail_ingest_route,
+    resolve_worker_request,
 };
 use pika_backend::ui::{UiAsset, UiAssetStore, content_type_for_path};
 use pika_backend::ws_hub::NODE_MAX_FRAME_BYTES;
@@ -28,6 +29,7 @@ use tokio::net::TcpListener;
 
 use crate::config::{AuthMode, ServerConfig};
 use crate::jobs::JobScheduler;
+use crate::model_catalog::ModelCatalogState;
 use crate::objects::LocalObjects;
 use crate::pricing::PriceState;
 use crate::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
@@ -67,6 +69,7 @@ pub struct AppState {
     pub users: Arc<UserRegistry>,
     pub jobs: JobScheduler,
     pub prices: Arc<PriceState>,
+    pub model_catalog: Arc<ModelCatalogState>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -154,6 +157,8 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     let engine_cfg = state.engine_config.clone();
     let objects = state.objects.clone();
     let prices = state.prices.snapshot().table;
+    let model_catalog = Arc::clone(&state.model_catalog);
+    let is_catalog_req = is_model_catalog_route(&backend_req.rel_path);
     let user_c = Arc::clone(&user);
     let uid_c = resolved.uid.clone();
 
@@ -174,6 +179,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
                 db_size_bytes: user_c.meta.db_size_bytes(),
                 query_counters: Some(counters.as_ref()),
                 sql_dur_ms: Some(0.0),
+                model_catalog: Some(model_catalog.as_ref()),
             };
             let (mut resp, effects) = handle_http_request_with_ctx(
                 worker_cfg.as_ref(),
@@ -209,6 +215,10 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
             return into_axum_response(HttpResponse::err(500, "internal_error"), is_head);
         }
     };
+
+    if is_catalog_req && matches!(resp.status, 200 | 304) {
+        state.model_catalog.maybe_spawn_background_refresh();
+    }
 
     state.jobs.enqueue_effects(effects);
 

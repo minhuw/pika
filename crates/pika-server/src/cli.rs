@@ -78,6 +78,8 @@ enum Command {
         public_url: Option<String>,
         #[arg(long, env = "PIKA_PRICES", default_value = crate::pricing::DEFAULT_SOURCE)]
         prices: String,
+        #[arg(long, env = "PIKA_CATALOG_TTL_HOURS", hide = true)]
+        catalog_ttl_hours: Option<String>,
         #[arg(long, env = "PIKA_RELAY_TTL_SECS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         relay_ttl_secs: Option<u64>,
         #[arg(long, env = "PIKA_RELAY_HEARTBEAT_SECS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
@@ -287,6 +289,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             nodes_insecure,
             public_url,
             prices,
+            catalog_ttl_hours,
             relay_ttl_secs,
             relay_heartbeat_secs,
         } => {
@@ -323,6 +326,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 relay: relay_config,
                 nodes: nodes_cfg,
                 prices: config::price_source(&prices),
+                catalog_ttl: crate::model_catalog::parse_catalog_ttl_hours(
+                    catalog_ttl_hours.as_deref(),
+                ),
                 turn_key_id: config::env_non_empty("PIKA_TURN_KEY_ID"),
                 turn_api_token: config::env_non_empty("PIKA_TURN_API_TOKEN"),
                 turn_urls: config::env_csv("PIKA_TURN_URLS"),

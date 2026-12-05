@@ -3,12 +3,15 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use flate2::write::MultiGzDecoder;
 pub use pika_core::mem_cap::{
     DEFAULT_MEM_POOL_TIMEOUT_MS, IsolateMemoryPool, IsolateRole, MemOpClass, MemPermit,
+};
+use pika_core::model_catalog::{
+    ModelCatalogResponse, canonical_json_and_etag, default_model_catalog,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use pika_core::traits::Clock;
@@ -478,6 +481,50 @@ impl IsolateCaps {
 impl Default for IsolateCaps {
     fn default() -> Self {
         Self::for_role(IsolateRole::EdgeWorker)
+    }
+}
+
+/// Pre-serialized, immutable Model Catalog snapshot ready for sub-millisecond serving without
+/// blocking on upstream network I/O.
+#[derive(Clone, Debug)]
+pub struct ModelCatalogSnapshot {
+    pub catalog: ModelCatalogResponse,
+    /// Canonical JSON bytes of `catalog`.
+    pub json_bytes: Arc<Vec<u8>>,
+    /// Strong quoted SHA-256 ETag (`"<64 hex>"`) of `json_bytes`.
+    pub etag: Arc<str>,
+}
+
+impl ModelCatalogSnapshot {
+    pub fn from_catalog(catalog: ModelCatalogResponse) -> Self {
+        let (bytes, etag) = canonical_json_and_etag(&catalog);
+        Self {
+            catalog,
+            json_bytes: Arc::new(bytes),
+            etag: Arc::from(etag),
+        }
+    }
+
+    pub fn bundled() -> Self {
+        Self::from_catalog(default_model_catalog())
+    }
+}
+
+/// Platform-neutral provider returning the latest cached Model Catalog snapshot without blocking
+/// on upstream network I/O (`wasm32`-clean).
+pub trait ModelCatalogProvider: Send + Sync {
+    fn snapshot(&self) -> ModelCatalogSnapshot;
+}
+
+/// Default provider serving the embedded Dec 2026 Artificial Analysis Index v5.0.2 + `models.dev`
+/// fallback snapshot (computed once via `OnceLock`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BundledModelCatalogProvider;
+
+impl ModelCatalogProvider for BundledModelCatalogProvider {
+    fn snapshot(&self) -> ModelCatalogSnapshot {
+        static BUNDLED: OnceLock<ModelCatalogSnapshot> = OnceLock::new();
+        BUNDLED.get_or_init(ModelCatalogSnapshot::bundled).clone()
     }
 }
 

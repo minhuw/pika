@@ -1,0 +1,508 @@
+{
+  "version": 2,
+  "fetchedAt": 1796428800000,
+  "ttlSeconds": 86400,
+  "indexVersion": "5.0.2",
+  "sources": [
+    "models.dev/api.json",
+    "artificialanalysis.ai (Index v5.0.2)"
+  ],
+  "models": [
+    {
+      "familyId": "claude-fable-5-2",
+      "name": "Claude Fable 5.2",
+      "short": "Fable 5.2",
+      "company": "Anthropic",
+      "released": "Nov 2026",
+      "provider": "anthropic",
+      "maker": "claude",
+      "contextWindow": 1000000,
+      "contextLabel": "1M",
+      "tiers": ["standard", "fast"],
+      "price": {
+        "input": 8.0,
+        "output": 40.0,
+        "cacheRead": 0.2,
+        "cacheWrite": 10.0
+      },
+      "speed": {
+        "standard": 104.0,
+        "fast": 185.0,
+        "flex": 64.0
+      },
+      "ttft": {
+        "standard": 1.45,
+        "fast": 0.72,
+        "flex": 2.6
+      },
+      "scoreByEffort": {
+        "low": 50.0,
+        "medium": 58.0,
+        "high": 62.0,
+        "xhigh": 62.0,
+        "max": 65.0
+      },
+      "taskCostByEffort": {
+        "low": 2.1,
+        "medium": 5.4,
+        "high": 9.8,
+        "xhigh": 15.2,
+        "max": 26.54
+      },
+      "taskTokByEffort": {
+        "low": 24000,
+        "medium": 62000,
+        "high": 112000,
+        "xhigh": 168000,
+        "max": 274000
+      },
+      "thinkTokByEffort": {
+        "low": "18k",
+        "medium": "52k",
+        "high": "98k",
+        "xhigh": "150k",
+        "max": "248k"
+      }
+    },
+    {
+      "familyId": "gpt-6.2-astra",
+      "name": "GPT-6.2 Astra",
+      "short": "GPT-6.2 Astra",
+      "company": "OpenAI",
+      "released": "Nov 2026",
+      "provider": "openai",
+      "maker": "openai",
+      "contextWindow": 1050000,
+      "contextLabel": "1.05M",
+      "tiers": ["standard", "fast", "flex"],
+      "price": {
+        "input": 8.0,
+        "output": 40.0,
+        "cacheRead": 0.4,
+        "cacheWrite": 10.0
+      },
+      "speed": {
+        "standard": 56.0,
+        "fast": 132.0,
+        "flex": 36.0
+      },
+      "ttft": {
+        "standard": 0.92,
+        "fast": 0.44,
+        "flex": 1.85
+      },
+      "scoreByEffort": {
+        "low": 46.0,
+        "medium": 57.0,
+        "high": 60.0,
+        "xhigh": 62.0,
+        "max": 62.0
+      },
+      "taskCostByEffort": {
+        "low": 0.66,
+        "medium": 1.18,
+        "high": 1.78,
+        "xhigh": 2.52,
+        "max": 4.0
+      },
+      "taskTokByEffort": {
+        "low": 6800,
+        "medium": 11500,
+        "high": 16800,
+        "xhigh": 22200,
+        "max": 41000
+      },
+      "thinkTokByEffort": {
+        "low": "4.8k",
+        "medium": "9.2k",
+        "high": "14k",
+        "xhigh": "19k",
+        "max": "36k"
+      }
+    },
+    {
+      "familyId": "gemini-4-neon",
+      "name": "Gemini 4 Neon",
+      "short": "Gemini 4 Neon",
+      "company": "Google",
+      "released": "Nov 2026",
+      "provider": "google",
+      "maker": "gemini",
+      "contextWindow": 1000000,
+      "contextLabel": "1M",
+      "tiers": ["standard", "flex"],
+      "price": {
+        "input": 3.0,
+        "output": 15.0,
+        "cacheRead": 0.15,
+        "cacheWrite": null
+      },
+      "speed": {
+        "standard": 110.0,
+        "fast": 175.0,
+        "flex": 68.0
+      },
+      "ttft": {
+        "standard": 0.68,
+        "fast": 0.38,
+        "flex": 1.4
+      },
+      "scoreByEffort": {
+        "low": 48.0,
+        "medium": 55.0,
+        "high": 59.0,
+        "xhigh": 61.0,
+        "max": 62.0
+      },
+      "taskCostByEffort": {
+        "low": 1.15,
+        "medium": 2.4,
+        "high": 4.1,
+        "xhigh": 6.44,
+        "max": 8.2
+      },
+      "taskTokByEffort": {
+        "low": 25000,
+        "medium": 54000,
+        "high": 92000,
+        "xhigh": 142000,
+        "max": 178000
+      },
+      "thinkTokByEffort": {
+        "low": "21k",
+        "medium": "48k",
+        "high": "82k",
+        "xhigh": "128k",
+        "max": "162k"
+      }
+    },
+    {
+      "familyId": "claude-opus-5-5",
+      "name": "Claude Opus 5.5",
+      "short": "Opus 5.5",
+      "company": "Anthropic",
+      "released": "Sep 2026",
+      "provider": "anthropic",
+      "maker": "claude",
+      "contextWindow": 1000000,
+      "contextLabel": "1M",
+      "tiers": ["standard", "fast"],
+      "price": {
+        "input": 4.0,
+        "output": 20.0,
+        "cacheRead": 0.2,
+        "cacheWrite": 5.0
+      },
+      "speed": {
+        "standard": 84.0,
+        "fast": 152.0,
+        "flex": 52.0
+      },
+      "ttft": {
+        "standard": 1.05,
+        "fast": 0.52,
+        "flex": 1.95
+      },
+      "scoreByEffort": {
+        "low": 44.0,
+        "medium": 51.0,
+        "high": 55.0,
+        "xhigh": 58.0,
+        "max": 59.0
+      },
+      "taskCostByEffort": {
+        "low": 1.25,
+        "medium": 2.85,
+        "high": 5.1,
+        "xhigh": 7.6,
+        "max": 10.04
+      },
+      "taskTokByEffort": {
+        "low": 22000,
+        "medium": 49000,
+        "high": 88000,
+        "xhigh": 132000,
+        "max": 173000
+      },
+      "thinkTokByEffort": {
+        "low": "17k",
+        "medium": "41k",
+        "high": "76k",
+        "xhigh": "118k",
+        "max": "156k"
+      }
+    },
+    {
+      "familyId": "claude-sonnet-5-5",
+      "name": "Claude Sonnet 5.5",
+      "short": "Sonnet 5.5",
+      "company": "Anthropic",
+      "released": "Sep 2026",
+      "provider": "anthropic",
+      "maker": "claude",
+      "contextWindow": 1000000,
+      "contextLabel": "1M",
+      "tiers": ["standard", "fast"],
+      "price": {
+        "input": 2.0,
+        "output": 10.0,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5
+      },
+      "speed": {
+        "standard": 108.0,
+        "fast": 192.0,
+        "flex": 66.0
+      },
+      "ttft": {
+        "standard": 0.76,
+        "fast": 0.42,
+        "flex": 1.55
+      },
+      "scoreByEffort": {
+        "low": 41.0,
+        "medium": 48.0,
+        "high": 52.0,
+        "xhigh": 54.0,
+        "max": 56.0
+      },
+      "taskCostByEffort": {
+        "low": 0.32,
+        "medium": 0.59,
+        "high": 1.95,
+        "xhigh": 4.35,
+        "max": 7.6
+      },
+      "taskTokByEffort": {
+        "low": 14000,
+        "medium": 32000,
+        "high": 68000,
+        "xhigh": 118000,
+        "max": 162000
+      },
+      "thinkTokByEffort": {
+        "low": "10k",
+        "medium": "25k",
+        "high": "58k",
+        "xhigh": "104k",
+        "max": "145k"
+      }
+    },
+    {
+      "familyId": "gpt-6.2-sol",
+      "name": "GPT-6.2 Sol",
+      "short": "GPT-6.2 Sol",
+      "company": "OpenAI",
+      "released": "Nov 2026",
+      "provider": "openai",
+      "maker": "openai",
+      "contextWindow": 1050000,
+      "contextLabel": "1.05M",
+      "tiers": ["standard", "fast", "flex"],
+      "price": {
+        "input": 2.0,
+        "output": 10.0,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5
+      },
+      "speed": {
+        "standard": 94.0,
+        "fast": 178.0,
+        "flex": 56.0
+      },
+      "ttft": {
+        "standard": 0.54,
+        "fast": 0.28,
+        "flex": 1.25
+      },
+      "scoreByEffort": {
+        "low": 42.0,
+        "medium": 50.0,
+        "high": 54.0,
+        "xhigh": 56.0,
+        "max": 57.0
+      },
+      "taskCostByEffort": {
+        "low": 0.19,
+        "medium": 0.34,
+        "high": 0.54,
+        "xhigh": 0.76,
+        "max": 1.01
+      },
+      "taskTokByEffort": {
+        "low": 7600,
+        "medium": 13800,
+        "high": 21500,
+        "xhigh": 30400,
+        "max": 40400
+      },
+      "thinkTokByEffort": {
+        "low": "5.4k",
+        "medium": "11k",
+        "high": "18k",
+        "xhigh": "26k",
+        "max": "35k"
+      }
+    },
+    {
+      "familyId": "glm-5.4",
+      "name": "GLM-5.4",
+      "short": "GLM-5.4",
+      "company": "Z.ai",
+      "released": "Nov 2026",
+      "provider": "zai",
+      "maker": "zai",
+      "contextWindow": 1000000,
+      "contextLabel": "1M",
+      "tiers": ["standard"],
+      "price": {
+        "input": 1.4,
+        "output": 4.4,
+        "cacheRead": 0.14,
+        "cacheWrite": null
+      },
+      "speed": {
+        "standard": 94.0
+      },
+      "ttft": {
+        "standard": 0.78
+      },
+      "scoreByEffort": {
+        "low": 29.0,
+        "medium": 34.0,
+        "high": 37.0,
+        "xhigh": 40.0,
+        "max": 42.0
+      },
+      "taskCostByEffort": {
+        "low": 0.85,
+        "medium": 1.65,
+        "high": 2.8,
+        "xhigh": 3.9,
+        "max": 5.08
+      },
+      "taskTokByEffort": {
+        "low": 14000,
+        "medium": 28000,
+        "high": 46000,
+        "xhigh": 64000,
+        "max": 80000
+      },
+      "thinkTokByEffort": {
+        "low": "10k",
+        "medium": "22k",
+        "high": "38k",
+        "xhigh": "55k",
+        "max": "70k"
+      }
+    },
+    {
+      "familyId": "grok-4.7",
+      "name": "Grok 4.7",
+      "short": "Grok 4.7",
+      "company": "xAI",
+      "released": "Sep 2026",
+      "provider": "xai",
+      "maker": "grok",
+      "contextWindow": 500000,
+      "contextLabel": "500k",
+      "tiers": ["standard", "fast"],
+      "price": {
+        "input": 2.0,
+        "output": 6.0,
+        "cacheRead": 0.5,
+        "cacheWrite": null
+      },
+      "speed": {
+        "standard": 96.0,
+        "fast": 168.0,
+        "flex": 60.0
+      },
+      "ttft": {
+        "standard": 0.62,
+        "fast": 0.34,
+        "flex": 1.35
+      },
+      "scoreByEffort": {
+        "low": 31.0,
+        "medium": 33.0,
+        "high": 35.0,
+        "xhigh": 35.0,
+        "max": 36.0
+      },
+      "taskCostByEffort": {
+        "low": 2.92,
+        "medium": 4.2,
+        "high": 5.8,
+        "xhigh": 7.77,
+        "max": 9.1
+      },
+      "taskTokByEffort": {
+        "low": 48000,
+        "medium": 69000,
+        "high": 95000,
+        "xhigh": 122000,
+        "max": 142000
+      },
+      "thinkTokByEffort": {
+        "low": "41k",
+        "medium": "60k",
+        "high": "84k",
+        "xhigh": "109k",
+        "max": "128k"
+      }
+    },
+    {
+      "familyId": "deepseek-flash",
+      "name": "DeepSeek V4.1 Flash",
+      "short": "DeepSeek V4.1",
+      "company": "DeepSeek",
+      "released": "Oct 2026",
+      "provider": "deepseek",
+      "maker": "deepseek",
+      "contextWindow": 1000000,
+      "contextLabel": "1M",
+      "tiers": ["standard"],
+      "price": {
+        "input": 0.15,
+        "output": 0.6,
+        "cacheRead": 0.003,
+        "cacheWrite": null
+      },
+      "speed": {
+        "standard": 128.0
+      },
+      "ttft": {
+        "standard": 0.58
+      },
+      "scoreByEffort": {
+        "low": 22.0,
+        "medium": 26.0,
+        "high": 29.0,
+        "xhigh": 31.0,
+        "max": 32.0
+      },
+      "taskCostByEffort": {
+        "low": 0.06,
+        "medium": 0.11,
+        "high": 0.19,
+        "xhigh": 0.28,
+        "max": 0.38
+      },
+      "taskTokByEffort": {
+        "low": 12000,
+        "medium": 22000,
+        "high": 38000,
+        "xhigh": 56000,
+        "max": 76000
+      },
+      "thinkTokByEffort": {
+        "low": "9k",
+        "medium": "18k",
+        "high": "32k",
+        "xhigh": "49k",
+        "max": "67k"
+      }
+    }
+  ]
+}

@@ -37,6 +37,14 @@ pub fn is_tail_ingest_route(rel_path: &str) -> bool {
     rel_path.trim_start_matches('/') == "__internal/tail-ingest"
 }
 
+/// Canonical relative route path for the 3-tier cached Model Catalog API.
+pub const MODEL_CATALOG_PATH: &str = "/api/v1/model-catalog";
+
+/// Returns `true` when `rel_path` targets `GET /api/v1/model-catalog` (with optional trailing `/`).
+pub fn is_model_catalog_route(rel_path: &str) -> bool {
+    rel_path.trim_end_matches('/') == MODEL_CATALOG_PATH
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteError {
     InvalidUid,

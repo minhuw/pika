@@ -5689,4 +5689,189 @@ async fn group14_tier5_iteration7_gaps_remediation() {
         assert_eq!(del_pko.status, 204);
         assert_eq!(del_pko.header("cache-control"), Some("no-store"));
     }
+
+    // 7. Model Catalog endpoint (`GET /api/v1/model-catalog`): ETag, 304, auth boundary, and
+    //    Edge R2 + isolate L1 24h caching without per-request upstream fetches.
+    {
+        let pw_gen = SeqIdGen::new();
+        let mut h = WorkerHarness::new(WorkerConfig {
+            auth_mode: AuthMode::Password,
+            password_hash: Some(hash_password_pbkdf2("pw123", &pw_gen, 100)),
+            ..Default::default()
+        });
+
+        // Unauthenticated in Password mode -> 401; node `pkn_` token -> 403.
+        let unauth = h.get("/api/v1/model-catalog").await;
+        assert_eq!(unauth.status, 401);
+        let pkn = h
+            .call(
+                "/api/v1/model-catalog",
+                "GET",
+                vec![("authorization", "Bearer pkn_node_token_denied")],
+                vec![],
+            )
+            .await;
+        assert_eq!(pkn.status, 403);
+
+        // Authenticated via owner `Bearer pko_` -> 200 with strong ETag & Cache-Control.
+        let issued = mint_owner_token(&h.meta, &h.clock, &h.id_gen, "desktop").unwrap();
+        let pko_auth = format!("Bearer {}", issued.token);
+        let ok = h
+            .call(
+                "/api/v1/model-catalog",
+                "GET",
+                vec![("authorization", &pko_auth)],
+                vec![],
+            )
+            .await;
+        assert_eq!(ok.status, 200);
+        let etag = ok.header("etag").expect("etag header").to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() == 66);
+        assert_eq!(
+            ok.header("cache-control"),
+            Some("public, max-age=3600, stale-while-revalidate=86400")
+        );
+        let expected_etag = format!("\"{}\"", pika_core::util::sha256_hex(&ok.body));
+        assert_eq!(etag, expected_etag);
+
+        let body = json_body(&ok);
+        assert_eq!(body["version"], 2);
+        assert_eq!(body["indexVersion"], "5.0.2");
+        assert_eq!(body["models"].as_array().unwrap().len(), 9);
+
+        // Matching If-None-Match -> 304 Not Modified with empty body.
+        let not_mod = h
+            .call(
+                "/api/v1/model-catalog",
+                "GET",
+                vec![("authorization", &pko_auth), ("if-none-match", &etag)],
+                vec![],
+            )
+            .await;
+        assert_eq!(not_mod.status, 304);
+        assert!(not_mod.body.is_empty());
+        assert_eq!(not_mod.header("etag"), Some(etag.as_str()));
+        assert_eq!(
+            not_mod.header("cache-control"),
+            Some("public, max-age=3600, stale-while-revalidate=86400")
+        );
+
+        // Edge R2 + L1 isolate 24h cache lifecycle (zero network).
+        let objs = MemoryTestObjects::default();
+        let clock = ManualClock::new(1_800_000_000_000);
+        let ttl_secs = 86_400;
+
+        // Cold R2 -> bundled fallback returned cleanly with needs_refresh = true.
+        let cold = pika_edge::model_catalog::load_edge_catalog_snapshot(&objs, &clock, ttl_secs).await;
+        assert!(!cold.from_r2);
+        assert!(cold.needs_refresh);
+        assert_eq!(cold.snapshot.catalog.models.len(), 9);
+
+        // Single shared refresh merges live models.dev JSON into R2 `sys/model-catalog.json`.
+        let upstream_body = serde_json::to_vec(&json!({
+            "google": {
+                "models": {
+                    "gemini-4-neon": {
+                        "id": "gemini-4-neon",
+                        "name": "Gemini 4 Neon",
+                        "release_date": "2026-12-01",
+                        "cost": {
+                            "input": 2.75,
+                            "output": 13.75,
+                            "cache_read": 0.1375,
+                            "cache_write": null
+                        },
+                        "limit": { "context": 2000000 }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let updated = pika_edge::model_catalog::apply_edge_catalog_refresh(
+            &objs,
+            &clock,
+            ttl_secs,
+            pika_edge::model_catalog::EdgeUpstreamFetch::Updated {
+                body: upstream_body.clone(),
+                etag: Some("\"edge-v1\"".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            updated,
+            pika_edge::model_catalog::EdgeRefreshOutcome::Updated(_)
+        ));
+
+        // Warm R2 within 24h -> serves merged snapshot cleanly with needs_refresh = false.
+        clock.advance(3_600_000);
+        let warm = pika_edge::model_catalog::load_edge_catalog_snapshot(&objs, &clock, ttl_secs).await;
+        assert!(warm.from_r2);
+        assert!(!warm.needs_refresh);
+        let neon = warm
+            .snapshot
+            .catalog
+            .models
+            .iter()
+            .find(|m| m.family_id == "gemini-4-neon")
+            .unwrap();
+        assert!((neon.price.input - 2.75).abs() < 1e-12);
+        assert_eq!(neon.context_window, 2_000_000);
+        assert_eq!(neon.context_label, "2M");
+        assert_eq!(neon.released, "Dec 2026");
+        assert_eq!(neon.score_by_effort.max, 62.0);
+
+        // Second isolate trying to refresh within 24h gets AlreadyFresh (no overwrite).
+        let already = pika_edge::model_catalog::apply_edge_catalog_refresh(
+            &objs,
+            &clock,
+            ttl_secs,
+            pika_edge::model_catalog::EdgeUpstreamFetch::Updated {
+                body: b"{}".to_vec(),
+                etag: Some("\"edge-v2\"".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            already,
+            pika_edge::model_catalog::EdgeRefreshOutcome::AlreadyFresh(_)
+        ));
+
+        // Isolate L1 cache serves hits within TTL and enforces single-flight refresh guard.
+        let mut l1 = pika_edge::model_catalog::EdgeIsolateCatalogCache::new();
+        l1.put(warm.snapshot.clone(), warm.fetched_at_ms, warm.upstream_etag.clone());
+        assert!(l1.get_fresh(clock.now_ms(), ttl_secs).is_some());
+
+        // Past 24h -> L1 expires, single-flight guard permits only 1 refresh, 304 revalidates TTL.
+        clock.advance(24 * 3_600_000);
+        assert!(l1.get_fresh(clock.now_ms(), ttl_secs).is_none());
+        assert!(l1.try_begin_refresh(clock.now_ms()));
+        assert!(!l1.try_begin_refresh(clock.now_ms()));
+
+        let reval = pika_edge::model_catalog::apply_edge_catalog_refresh(
+            &objs,
+            &clock,
+            ttl_secs,
+            pika_edge::model_catalog::EdgeUpstreamFetch::NotModified {
+                etag: Some("\"edge-v1\"".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reval,
+            pika_edge::model_catalog::EdgeRefreshOutcome::Revalidated(_)
+        ));
+        let after_reval =
+            pika_edge::model_catalog::load_edge_catalog_snapshot(&objs, &clock, ttl_secs).await;
+        assert!(after_reval.from_r2);
+        assert!(!after_reval.needs_refresh);
+        l1.finish_refresh_ok(
+            after_reval.snapshot.clone(),
+            after_reval.fetched_at_ms,
+            after_reval.upstream_etag.clone(),
+        );
+        assert!(l1.get_fresh(clock.now_ms(), ttl_secs).is_some());
+    }
 }

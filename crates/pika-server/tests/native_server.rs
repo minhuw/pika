@@ -473,3 +473,186 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
 
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn model_catalog_offline_etag_304_auth_and_local_merge() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(&dir); // prices = None (PIKA_PRICES=off)
+    let rt = ServerRuntime::open(cfg).unwrap();
+    let app = router(rt.app_state());
+
+    // Health advertises additive `model_catalog` capability.
+    let (st, _, hbody) = send(&app, Method::GET, "/api/health", &[], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        json_body(&hbody)["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "model_catalog")
+    );
+
+    // Offline bundled fallback returns 200, strong SHA-256 ETag, and 1h/24h SWR Cache-Control.
+    let (st, hdrs, body) = send(&app, Method::GET, "/api/v1/model-catalog", &[], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = hdrs
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("missing etag")
+        .to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() == 66);
+    assert_eq!(
+        hdrs.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("public, max-age=3600, stale-while-revalidate=86400")
+    );
+    let expected_etag = format!("\"{}\"", pika_core::util::sha256_hex(&body));
+    assert_eq!(etag, expected_etag);
+
+    let payload = json_body(&body);
+    assert_eq!(payload["version"], 2);
+    assert_eq!(payload["indexVersion"], "5.0.2");
+    assert_eq!(payload["ttlSeconds"], 86_400);
+    let models = payload["models"].as_array().unwrap();
+    assert_eq!(models.len(), 9);
+    assert_eq!(models[0]["familyId"], "claude-fable-5-2");
+    assert_eq!(models[0]["scoreByEffort"]["max"], 65.0);
+    // Offline mode does not write a remote cache snapshot on disk.
+    assert!(!pika::model_catalog::ModelCatalogState::snapshot_path(dir.path()).exists());
+
+    // Matching If-None-Match -> 304 Not Modified with empty body + ETag + Cache-Control.
+    let (st, hdrs304, body304) = send(
+        &app,
+        Method::GET,
+        "/api/v1/model-catalog",
+        &[("if-none-match", etag.as_str())],
+        vec![],
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(body304.is_empty());
+    assert_eq!(hdrs304.get("etag").and_then(|v| v.to_str().ok()), Some(etag.as_str()));
+    assert_eq!(
+        hdrs304.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("public, max-age=3600, stale-while-revalidate=86400")
+    );
+
+    // Weak ETag match also yields 304.
+    let weak_etag = format!("W/{etag}");
+    let (st, _, body_weak) = send(
+        &app,
+        Method::GET,
+        "/api/v1/model-catalog",
+        &[("if-none-match", weak_etag.as_str())],
+        vec![],
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(body_weak.is_empty());
+
+    // HEAD returns 200 with headers and empty body; POST returns 405.
+    let (st, hdrs_head, body_head) =
+        send(&app, Method::HEAD, "/api/v1/model-catalog", &[], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body_head.is_empty());
+    assert_eq!(hdrs_head.get("etag").and_then(|v| v.to_str().ok()), Some(etag.as_str()));
+
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/model-catalog",
+        &[("content-type", "application/json")],
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+
+    // Node `Bearer pkn_` token is strictly rejected with 403 on `/api/v1/model-catalog`.
+    let (st, _, _) = send(
+        &app,
+        Method::GET,
+        "/api/v1/model-catalog",
+        &[("authorization", "Bearer pkn_dummy_node_token")],
+        vec![],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    rt.shutdown().await;
+
+    // Local models.dev fixture merges live pricing/limits onto disk snapshot without network!
+    let dir2 = TempDir::new().unwrap();
+    let fixture_path = dir2.path().join("models-dev-fixture.json");
+    std::fs::write(
+        &fixture_path,
+        serde_json::to_vec(&json!({
+            "anthropic": {
+                "models": {
+                    "claude-fable-5-2": {
+                        "id": "claude-fable-5-2",
+                        "name": "Claude Fable 5.2",
+                        "release_date": "2026-12-04",
+                        "cost": {
+                            "input": 7.0,
+                            "output": 35.0,
+                            "cache_read": 0.175,
+                            "cache_write": 8.75
+                        },
+                        "limit": { "context": 2000000 }
+                    }
+                }
+            },
+            "deepseek": {
+                "models": {
+                    "deepseek-v4.1-flash": {
+                        "id": "deepseek-v4.1-flash",
+                        "name": "DeepSeek V4.1 Flash",
+                        "cost": {
+                            "input": 0.14,
+                            "output": 0.56,
+                            "cache_read": 0.0028,
+                            "cache_write": null
+                        },
+                        "limit": { "context": 1000000 }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg2 = test_config(&dir2);
+    cfg2.prices = Some(fixture_path.to_string_lossy().into_owned());
+    let rt2 = ServerRuntime::open(cfg2).unwrap();
+    let app2 = router(rt2.app_state());
+
+    assert!(pika::model_catalog::ModelCatalogState::snapshot_path(dir2.path()).exists());
+    let (st, hdrs2, body2) = send(&app2, Method::GET, "/api/v1/model-catalog", &[], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    let etag2 = hdrs2.get("etag").and_then(|v| v.to_str().ok()).unwrap();
+    assert_ne!(etag2, etag);
+    let j2 = json_body(&body2);
+    let m0 = &j2["models"][0];
+    assert_eq!(m0["familyId"], "claude-fable-5-2");
+    assert_eq!(m0["price"]["input"], 7.0);
+    assert_eq!(m0["price"]["output"], 35.0);
+    assert_eq!(m0["price"]["cacheRead"], 0.175);
+    assert_eq!(m0["price"]["cacheWrite"], 8.75);
+    assert_eq!(m0["released"], "Dec 2026");
+    assert_eq!(m0["contextWindow"], 2_000_000);
+    assert_eq!(m0["contextLabel"], "2M");
+    // AA benchmark scores preserved intact
+    assert_eq!(m0["scoreByEffort"]["max"], 65.0);
+    assert_eq!(m0["taskCostByEffort"]["max"], 26.54);
+
+    let ds = j2["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["familyId"] == "deepseek-flash")
+        .unwrap();
+    assert!((ds["price"]["cacheRead"].as_f64().unwrap() - 0.0028).abs() < 1e-12);
+    assert!(ds["price"]["cacheWrite"].is_null());
+
+    rt2.shutdown().await;
+}

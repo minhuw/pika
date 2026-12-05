@@ -94,6 +94,8 @@ pub struct ServerConfig {
     pub nodes: NodesConfig,
     /// The models.dev-format catalog URL or file, or `None` when disabled.
     pub prices: Option<String>,
+    /// Refresh TTL for `<dataDir>/model-catalog.json` (`PIKA_CATALOG_TTL_HOURS`, default 24h).
+    pub catalog_ttl: Duration,
     /// Optional Cloudflare Realtime TURN key ID (`PIKA_TURN_KEY_ID`, RFC-005).
     pub turn_key_id: Option<String>,
     /// Optional Cloudflare Realtime TURN API token (`PIKA_TURN_API_TOKEN`, RFC-005).
@@ -179,6 +181,12 @@ impl ServerConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir: PathBuf = data_dir.into();
         let vault_key = env_non_empty("PIKA_VAULT_KEY").or_else(|| ensure_local_vault_key(&data_dir));
+        let prices = match std::env::var("PIKA_PRICES") {
+            Ok(raw) => price_source(&raw),
+            Err(_) => Some(crate::pricing::DEFAULT_SOURCE.into()),
+        };
+        let catalog_ttl =
+            crate::model_catalog::parse_catalog_ttl_hours(env_non_empty("PIKA_CATALOG_TTL_HOURS").as_deref());
         Self {
             bind: DEFAULT_BIND.into(),
             base_path: "/".into(),
@@ -192,7 +200,8 @@ impl ServerConfig {
             max_body: DEFAULT_MAX_BODY,
             relay: RelayConfig::default(),
             nodes: NodesConfig::default(),
-            prices: Some(crate::pricing::DEFAULT_SOURCE.into()),
+            prices,
+            catalog_ttl,
             turn_key_id: env_non_empty("PIKA_TURN_KEY_ID"),
             turn_api_token: env_non_empty("PIKA_TURN_API_TOKEN"),
             turn_urls: env_csv("PIKA_TURN_URLS"),

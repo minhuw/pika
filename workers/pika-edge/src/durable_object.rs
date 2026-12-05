@@ -647,6 +647,7 @@ mod wasm_do {
                 db_size_bytes: Some(self.meta.database_size()),
                 query_counters: Some(counters.as_ref()),
                 sql_dur_ms: None,
+                model_catalog: None,
             };
 
             let (resp, effects) = crate::handlers::handle_http_request_with_ctx(

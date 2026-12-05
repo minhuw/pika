@@ -11,6 +11,7 @@ use pika_core::ingest::{
     prepare_batch,
 };
 use pika_core::mem_cap::{current_heap_bytes, wasm_memory_mb};
+use pika_core::model_catalog::if_none_match_matches;
 use pika_core::object_writer::BufferedObjectWriter;
 use pika_core::pricing::PriceTable;
 use pika_core::read_pin::ReadScope;
@@ -48,7 +49,8 @@ use crate::memory::{
     handle_search_memory_with_key, handle_used_notes, handle_view_memory_with_key,
 };
 use crate::platform::{
-    BodyDecodeError, IsolateCaps, MAX_BATCH_RAW_BYTES, MAX_STAGE_LINE_RAW_BYTES, MemOpClass,
+    BodyDecodeError, BundledModelCatalogProvider, IsolateCaps, MAX_BATCH_RAW_BYTES,
+    MAX_STAGE_LINE_RAW_BYTES, MemOpClass, ModelCatalogProvider, ModelCatalogSnapshot,
     decode_gzip_body,
 };
 use crate::read::{
@@ -86,6 +88,49 @@ use crate::ws_hub::{
 };
 
 pub const MAX_REPREPARE_ATTEMPTS: usize = 8;
+
+/// Cache-Control directive for `GET /api/v1/model-catalog` (1h fresh, 24h stale-while-revalidate).
+pub const MODEL_CATALOG_CACHE_CONTROL: &str = "public, max-age=3600, stale-while-revalidate=86400";
+
+/// Builds the HTTP response for `GET`/`HEAD /api/v1/model-catalog` with strong SHA-256 `ETag`,
+/// `If-None-Match` → `304 Not Modified`, and `Cache-Control: public, max-age=3600, stale-while-revalidate=86400`.
+pub fn build_model_catalog_response(
+    snapshot: &ModelCatalogSnapshot,
+    if_none_match: Option<&str>,
+    is_head: bool,
+) -> HttpResponse {
+    if if_none_match_matches(if_none_match, &snapshot.etag) {
+        return HttpResponse {
+            status: 304,
+            headers: vec![
+                ("etag".to_owned(), snapshot.etag.to_string()),
+                (
+                    "cache-control".to_owned(),
+                    MODEL_CATALOG_CACHE_CONTROL.to_owned(),
+                ),
+            ],
+            body: Vec::new(),
+            ws_accept: None,
+        };
+    }
+    HttpResponse {
+        status: 200,
+        headers: vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("etag".to_owned(), snapshot.etag.to_string()),
+            (
+                "cache-control".to_owned(),
+                MODEL_CATALOG_CACHE_CONTROL.to_owned(),
+            ),
+        ],
+        body: if is_head {
+            Vec::new()
+        } else {
+            (*snapshot.json_bytes).clone()
+        },
+        ws_accept: None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -264,7 +309,7 @@ fn map_read_err(e: ReadError) -> HttpResponse {
 }
 
 /// Optional per-request runtime hooks (`TelemetryState`, Cloudflare TURN client, `is_wasm` flag,
-/// live DO SQLite size, and per-request `QueryTagCounters`).
+/// live DO SQLite size, per-request `QueryTagCounters`, and cached `ModelCatalogProvider`).
 pub struct HandlerContext<'a, T: TurnHttpClient = NoopTurnHttpClient> {
     pub telemetry: Option<&'a TelemetryState>,
     pub turn_client: &'a T,
@@ -272,6 +317,7 @@ pub struct HandlerContext<'a, T: TurnHttpClient = NoopTurnHttpClient> {
     pub db_size_bytes: Option<u64>,
     pub query_counters: Option<&'a QueryTagCounters>,
     pub sql_dur_ms: Option<f64>,
+    pub model_catalog: Option<&'a dyn ModelCatalogProvider>,
 }
 
 impl Default for HandlerContext<'static, NoopTurnHttpClient> {
@@ -284,6 +330,7 @@ impl Default for HandlerContext<'static, NoopTurnHttpClient> {
             db_size_bytes: None,
             query_counters: None,
             sql_dur_ms: None,
+            model_catalog: None,
         }
     }
 }
@@ -605,7 +652,7 @@ async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
     }
 
     if method == "GET" && path == "/api/health" {
-        let mut features = vec!["inline_timing_v1"];
+        let mut features = vec!["inline_timing_v1", "model_catalog"];
         if worker_cfg.relay_enabled {
             features.push("relay");
         }
@@ -2714,6 +2761,22 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
 ) -> HttpResponse {
     let subpath = path.strip_prefix("/api/v1").unwrap_or("");
     let subpath = if subpath.is_empty() { "/" } else { subpath };
+
+    if subpath == "/model-catalog" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::err(405, "method_not_allowed")
+                .with_header("allow", "GET, HEAD");
+        }
+        let snapshot = ctx.model_catalog.map_or_else(
+            || BundledModelCatalogProvider.snapshot(),
+            ModelCatalogProvider::snapshot,
+        );
+        return build_model_catalog_response(
+            &snapshot,
+            req.header("if-none-match"),
+            req.method == "HEAD",
+        );
+    }
 
     if req.method == "GET" && subpath == "/auth/sessions" {
         let cur_sid = match principal {

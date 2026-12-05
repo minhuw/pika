@@ -9,6 +9,7 @@ pub mod http;
 pub mod jobs;
 pub mod meta;
 pub mod migrate;
+pub mod model_catalog;
 pub mod objects;
 pub mod pricing;
 pub mod runtime;
@@ -31,6 +32,7 @@ use crate::config::ServerConfig;
 use crate::http::AppState;
 use crate::jobs::JobScheduler;
 use crate::meta::RusqliteMeta;
+use crate::model_catalog::ModelCatalogState;
 use crate::objects::LocalObjects;
 use crate::pricing::PriceState;
 use crate::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
@@ -64,6 +66,7 @@ pub struct ServerRuntime {
     pub users: Arc<UserRegistry>,
     pub jobs: JobScheduler,
     pub prices: Arc<PriceState>,
+    pub model_catalog: Arc<ModelCatalogState>,
 }
 
 impl ServerRuntime {
@@ -95,6 +98,11 @@ impl ServerRuntime {
 
         let initial_prices = load_initial_prices(&config)?;
         let prices = Arc::new(PriceState::new(initial_prices));
+        let model_catalog = Arc::new(ModelCatalogState::open(
+            config.data_dir.clone(),
+            config.prices.clone(),
+            config.catalog_ttl,
+        ));
         let users = Arc::new(UserRegistry::new(&config.data_dir));
         let jobs = JobScheduler::start(
             Arc::clone(&config),
@@ -115,6 +123,7 @@ impl ServerRuntime {
             users,
             jobs,
             prices,
+            model_catalog,
         })
     }
 
@@ -128,6 +137,7 @@ impl ServerRuntime {
             users: Arc::clone(&self.users),
             jobs: self.jobs.clone(),
             prices: Arc::clone(&self.prices),
+            model_catalog: Arc::clone(&self.model_catalog),
         }
     }
 
@@ -141,6 +151,7 @@ impl ServerRuntime {
             .filter(|(s, _, _)| *s == source)
             .map_or(i64::MIN, |(_, at, _)| at);
         let prices = Arc::clone(&self.prices);
+        let model_catalog = Arc::clone(&self.model_catalog);
         let jobs = self.jobs.clone();
         let _ = std::thread::Builder::new()
             .name("pika-prices".into())
@@ -161,6 +172,21 @@ impl ServerRuntime {
                             );
                         }
                     }
+                }
+                match model_catalog.refresh_if_stale() {
+                    crate::model_catalog::RefreshOutcome::Updated => {
+                        tracing::info!("model-catalog: refreshed merged snapshot from {source}");
+                    }
+                    crate::model_catalog::RefreshOutcome::Revalidated => {
+                        tracing::debug!("model-catalog: upstream 304 Not Modified for {source}");
+                    }
+                    crate::model_catalog::RefreshOutcome::StaleOnError(err) => {
+                        tracing::warn!(
+                            "model-catalog: fetching {source} failed, serving stale snapshot: {err}"
+                        );
+                    }
+                    crate::model_catalog::RefreshOutcome::Disabled
+                    | crate::model_catalog::RefreshOutcome::FreshCacheHit => {}
                 }
                 std::thread::sleep(PRICE_CHECK_EVERY);
             });

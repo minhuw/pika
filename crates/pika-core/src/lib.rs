@@ -4,6 +4,7 @@ pub mod gc;
 pub mod ingest;
 pub mod mem_cap;
 pub mod memory_search;
+pub mod model_catalog;
 pub mod object_writer;
 pub mod pdx;
 pub mod pjl;
