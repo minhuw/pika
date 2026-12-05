@@ -551,12 +551,14 @@ describe("RFC-008: Canonical projectKey derivation, empty-dir spawn, and remote 
 		const jsonlBefore = readFileSync(sessionFileA, "utf8");
 
 		// Initialize git & add remote in client-a/api
+		upserts.length = 0;
 		runGit(dirA, ["init"]);
 		runGit(dirA, ["remote", "add", "origin", "https://github.com/client-a/api.git"]);
 
-		upserts.length = 0;
-		const changed = await env.daemon.agents.refreshProjectIdentity(agentA.agentId);
-		expect(changed).toBe(true);
+		// Background checkout scanning (`reconcileCheckouts`) may observe the new remote before
+		// this explicit refresh runs; calling `refreshProjectIdentity` guarantees the upgrade has
+		// settled without racing on who flipped the key first.
+		await env.daemon.agents.refreshProjectIdentity(agentA.agentId);
 
 		// Verify live AgentInfo, persisted agents.json, agent.status broadcast, and Relay agent.upsert
 		const statusEvt = await client.inbox.waitFor(
@@ -570,9 +572,10 @@ describe("RFC-008: Canonical projectKey derivation, empty-dir spawn, and remote 
 		expect((statusEvt.agent as AgentInfo).projectKey).toBe("repo:https://github.com/client-a/api");
 		expect(upserts).toContainEqual({ agentId: agentA.agentId, projectKey: "repo:https://github.com/client-a/api" });
 
-		// Historical JSONL untouched & Agent B still local
+		// Historical JSONL untouched, Agent A upgraded, & Agent B still local
 		expect(readFileSync(sessionFileA, "utf8")).toBe(jsonlBefore);
 		const listed = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(listed.agents.find((a) => a.agentId === agentA.agentId)?.projectKey).toBe("repo:https://github.com/client-a/api");
 		expect(listed.agents.find((a) => a.agentId === agentB.agentId)?.projectKey).toBe(agentB.projectKey);
 	});
 });

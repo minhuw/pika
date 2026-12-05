@@ -543,6 +543,7 @@ export class AgentManager {
 	#conversationsFileExtras: Record<string, unknown> | undefined;
 	#sessionIndexFileExtras: Record<string, unknown> | undefined;
 	#sessionIndexEntryExtras = new Map<string, Record<string, unknown>>();
+	#projectRefreshEpoch = new Map<string, number>();
 
 	constructor(options: AgentManagerOptions) {
 		this.#options = options;
@@ -1068,7 +1069,11 @@ export class AgentManager {
 		for (const session of targets) {
 			if (session.record.kind === "conversation") continue;
 			if (!existsSync(session.record.realCwd)) continue;
+			const id = session.record.agentId;
+			const epoch = (this.#projectRefreshEpoch.get(id) ?? 0) + 1;
+			this.#projectRefreshEpoch.set(id, epoch);
 			const next = await resolveDirectoryProjectIdentity(session.record.realCwd, nodeId);
+			if (this.#projectRefreshEpoch.get(id) !== epoch) continue;
 			const effectiveNextKey = this.#effectiveProjectKey(session.record, next, nodeId);
 			if (
 				effectiveNextKey === session.record.projectKey &&
