@@ -23,7 +23,6 @@ import {
 	DEFAULT_CONVERSATION_TOOLS,
 	isServiceTier,
 	LIMITS,
-	sanitize,
 	timing,
 	type AgentAttachEntry,
 	type AgentChatroomSummary,
@@ -59,6 +58,7 @@ import {
 	type WorkerInitMessage,
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
+import { normalizeChatroomName } from "./agent-telemetry.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
@@ -1103,7 +1103,7 @@ export class AgentManager {
 			const nextWorkspaceId =
 				typeof item.workspaceId === "string" && item.workspaceId.trim().length > 0 ? item.workspaceId.trim() : undefined;
 			const nextRooms = Array.isArray(item.rooms)
-				? [...new Set(item.rooms.map((r) => sanitize(r).replace(/^#+/, "").trim()).filter(Boolean))].slice(0, 32)
+				? [...new Set(item.rooms.map((r) => normalizeChatroomName(r)).filter((r): r is string => r !== undefined))].slice(0, 32)
 				: undefined;
 			const roomsChanged =
 				nextRooms !== undefined &&

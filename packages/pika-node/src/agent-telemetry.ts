@@ -4,6 +4,7 @@
  */
 import {
 	sanitize,
+	utf8Length,
 	type AgentContextBreakdown,
 	type AgentContextUsage,
 	type AgentTelemetrySnapshot,
@@ -126,11 +127,13 @@ export function forwardServiceTierToSession(
 	if (!session) return;
 	installServiceTierWrapper(session, getTier);
 	try {
-		if (typeof session.setServiceTier === "function") {
-			void session.setServiceTier(tier);
-		} else if (typeof session.agent?.setServiceTier === "function") {
-			void session.agent.setServiceTier(tier);
-		}
+		const res =
+			typeof session.setServiceTier === "function"
+				? session.setServiceTier(tier)
+				: typeof session.agent?.setServiceTier === "function"
+					? session.agent.setServiceTier(tier)
+					: undefined;
+		void Promise.resolve(res).catch(() => {});
 	} catch {
 		// Older Pi builds or providers without native setServiceTier degrade gracefully.
 	}
@@ -192,10 +195,34 @@ function roundTps(value: number): number {
 	return value >= 10 ? Math.round(value) : Math.round(value * 10) / 10;
 }
 
-function cleanText(raw: unknown, maxChars: number): string {
+function clampUtf8(text: string, maxBytes: number): string {
+	if (maxBytes <= 0 || text.length === 0) return "";
+	if (utf8Length(text) <= maxBytes) return text;
+	let out = "";
+	let bytes = 0;
+	for (const ch of text) {
+		const chBytes = utf8Length(ch);
+		if (bytes + chBytes > maxBytes) break;
+		out += ch;
+		bytes += chBytes;
+	}
+	return out;
+}
+
+function cleanText(raw: unknown, maxChars: number, maxBytes = maxChars): string {
 	const cleaned = sanitize(raw).replace(/\s+/g, " ").trim();
 	if (!cleaned) return "";
-	return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned;
+	const charClamped = cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned;
+	return clampUtf8(charClamped, maxBytes);
+}
+
+/** Normalizes a Relay / workspace chatroom name to match `AgentChatroomSummary.room` (`<= 256` UTF-8 bytes). */
+export function normalizeChatroomName(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const stripped = sanitize(raw).replace(/\s+/g, " ").trim().replace(/^#+/, "").trim();
+	if (!stripped) return undefined;
+	const clamped = clampUtf8(stripped, 256).trim();
+	return clamped.length > 0 ? clamped : undefined;
 }
 
 function fmtSeconds(ms: number): string {
@@ -1343,13 +1370,33 @@ export class AgentTelemetryTracker {
 			inflightOutput > 0;
 		if (!hasAnyTokens) return undefined;
 
-		const thinking = this.#latestRequestUsage.thinking + inflightThinking;
-		const output = this.#latestRequestUsage.output + inflightOutput;
+		const isStreamingInflight = Boolean(
+			this.#currentTurn && !this.#currentTurn.usageFinalized && (inflightThinking > 0 || inflightOutput > 0),
+		);
 		const latestPromptTokens =
 			this.#latestRequestUsage.input + this.#latestRequestUsage.cacheRead + this.#latestRequestUsage.cacheWrite;
-		const totalCtx = ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : latestPromptTokens + thinking + output;
+		const latestTotalTokens = latestPromptTokens + this.#latestRequestUsage.thinking + this.#latestRequestUsage.output;
 
-		const promptBudget = Math.max(0, totalCtx - thinking - output);
+		let thinking: number;
+		let output: number;
+		let promptBudget: number;
+		if (isStreamingInflight) {
+			// Anchor promptBudget to the settled pre-turn context so Turn 2+ streaming never shrinks
+			// cacheRead/input or double-counts prior-turn thinking/output.
+			promptBudget = ctx.contextUsage
+				? nonNegInt(ctx.contextUsage.tokens)
+				: this.#latestRequestUsage.hasData
+					? latestTotalTokens
+					: 0;
+			thinking = inflightThinking;
+			output = inflightOutput;
+		} else {
+			thinking = this.#latestRequestUsage.thinking;
+			output = this.#latestRequestUsage.output;
+			const totalCtx = ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : latestTotalTokens;
+			promptBudget = Math.max(0, totalCtx - thinking - output);
+		}
+
 		const rawCacheRead = Math.min(promptBudget, this.#latestRequestUsage.cacheRead);
 		const rawUncachedInput = Math.max(0, promptBudget - rawCacheRead);
 		const rawSystem = nonNegInt(ctx.systemTokens);
@@ -1439,9 +1486,7 @@ export class AgentTelemetryTracker {
 }
 
 function normalizeRoomName(raw: unknown): string | undefined {
-	if (typeof raw !== "string") return undefined;
-	const clean = cleanText(raw, 256).replace(/^#+/, "").trim();
-	return clean.length > 0 ? clean : undefined;
+	return normalizeChatroomName(raw);
 }
 
 function extractSenderLabel(raw: unknown): string | undefined {

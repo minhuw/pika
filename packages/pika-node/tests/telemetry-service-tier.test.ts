@@ -9,6 +9,7 @@ import {
 	isAgentInfo,
 	isAgentTelemetrySnapshot,
 	parseNodeMessage,
+	utf8Length,
 	type AgentInfo,
 	type AgentTelemetrySnapshot,
 	type NodeMessage,
@@ -311,6 +312,73 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 				{ callId: "tc-2", name: "read", summary: "packages/protocol/src/protocol.ts", durationMs: 300 },
 			],
 		});
+
+		// Turn 2 streaming in-flight (while ctxTokens is still Turn 1's settled 56_000):
+		// promptBudget stays anchored (zero cacheRead/input shrinkage) and Turn 1's thinking/output are never double-counted.
+		now = 5_000;
+		tracker.onEvent({ type: "turn_start" });
+		now = 5_300;
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "t".repeat(2_000) }, // 500 tok
+		});
+		const turn2MidA = tracker.snapshot()!.contextBreakdown!;
+		expect(turn2MidA).toEqual({
+			system: 8_000,
+			cacheRead: 32_000,
+			input: 16_000,
+			thinking: 500, // strictly Turn 2 in-flight, NOT 100 + 500
+			output: 0, // strictly Turn 2 in-flight, NOT 140 + 0
+			window: 200_000,
+		});
+
+		now = 5_800;
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "t".repeat(2_800) }, // +700 => 1200 tok
+		});
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "o".repeat(1_600) }, // 400 tok
+		});
+		const turn2MidB = tracker.snapshot()!.contextBreakdown!;
+		expect(turn2MidB).toEqual({
+			system: 8_000, // zero shrinkage
+			cacheRead: 32_000, // zero shrinkage
+			input: 16_000, // zero shrinkage
+			thinking: 1_200,
+			output: 400,
+			window: 200_000,
+		});
+
+		// Turn 2 settles with updated context usage -> breakdown reflects authoritative Turn 2 totals.
+		ctxTokens = 59_000;
+		tracker.onEvent({
+			type: "turn_end",
+			message: {
+				role: "assistant",
+				usage: {
+					input: 9_400,
+					output: 1_600,
+					reasoning: 1_200,
+					cacheRead: 48_000,
+					cacheWrite: 0,
+					totalTokens: 59_000,
+				},
+			},
+		});
+		const turn2Settled = tracker.snapshot()!.contextBreakdown!;
+		expect(turn2Settled).toEqual({
+			system: 8_000,
+			cacheRead: 40_000,
+			input: 9_400,
+			thinking: 1_200,
+			output: 400,
+			window: 200_000,
+		});
+		expect(
+			turn2Settled.system + turn2Settled.cacheRead + turn2Settled.input + turn2Settled.thinking + turn2Settled.output,
+		).toBe(59_000);
 	});
 
 	it("caps sparkline at 12 samples, turns at 16 most recent, and hotspots at top 6 slowest calls", () => {
@@ -589,13 +657,35 @@ describe("Service Tier forwarding & graceful degradation", () => {
 		expect(capturedCalls[3]!.options?.serviceTier).toBeUndefined();
 		expect(capturedCalls[3]!.payload).toEqual({ model: "claude-fable-5-2", input: [] });
 
-		// 5. Older Pi build whose setServiceTier throws or is absent -> degrades gracefully without throwing
+		// 5. Older Pi build whose setServiceTier throws synchronously or rejects asynchronously -> degrades gracefully
 		const throwingSession: ServiceTierSessionLike = {
 			setServiceTier: () => {
 				throw new Error("unsupported in older Pi build");
 			},
 		};
 		expect(() => forwardServiceTierToSession(throwingSession, "fast")).not.toThrow();
+
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const asyncRejectSession: ServiceTierSessionLike = {
+				setServiceTier: () => Promise.reject(new Error("async unsupported tier")),
+			};
+			const asyncRejectAgentSession: ServiceTierSessionLike = {
+				agent: {
+					setServiceTier: () => Promise.reject(new Error("async agent unsupported tier")),
+				},
+			};
+			expect(() => forwardServiceTierToSession(asyncRejectSession, "fast")).not.toThrow();
+			expect(() => forwardServiceTierToSession(asyncRejectAgentSession, "flex")).not.toThrow();
+			await new Promise((r) => setTimeout(r, 25));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
 	});
 });
 
@@ -641,14 +731,23 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 				command: { type: "set_service_tier", serviceTier: "fast" },
 			});
 
-			// Workspace sync with rooms populates telemetry.chatrooms best-effort
+			// Workspace sync with rooms (including >256-byte ASCII & multi-byte UTF-8 names) clamps cleanly and validates
+			const longAsciiRoom = `#${"r".repeat(400)}`;
+			const longEmojiRoom = `#${"🚀".repeat(120)}`; // 480 UTF-8 bytes
 			const changed = env1.daemon.agents.applyWorkspaceSync([
-				{ agentId: agent.agentId, workspaceId: "ws_123", rooms: ["#ws-123", "backend-team"] },
+				{ agentId: agent.agentId, workspaceId: "ws_123", rooms: ["#ws-123", "backend-team", longAsciiRoom, longEmojiRoom] },
 			]);
 			expect(changed).toBe(true);
 			const listWithRooms = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
 			const withRooms = listWithRooms.agents.find((a) => a.agentId === agent.agentId)!;
-			expect(withRooms.telemetry?.chatrooms?.map((r) => r.room)).toEqual(["ws-123", "backend-team"]);
+			expect(isAgentInfo(withRooms)).toBe(true);
+			const roomNames = withRooms.telemetry?.chatrooms?.map((r) => r.room) ?? [];
+			expect(roomNames.slice(0, 2)).toEqual(["ws-123", "backend-team"]);
+			expect(roomNames).toHaveLength(4);
+			for (const roomName of roomNames) {
+				expect(utf8Length(roomName)).toBeLessThanOrEqual(256);
+				expect(roomName.length).toBeGreaterThan(0);
+			}
 
 			// Verify agents.json stays at schema version 1 (rollback safe!)
 			const savedCatalog = JSON.parse(readFileSync(home.agents, "utf8")) as { version: number; agents: Array<{ serviceTier?: string }> };
