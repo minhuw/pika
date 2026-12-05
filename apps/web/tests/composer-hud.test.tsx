@@ -1,8 +1,10 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { AgentThreadState } from "../src/nodes/client";
 import type { AgentInfo } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
 import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
+import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import {
 	ComposerDock,
 	HUD_CLICK_AFTER_HOVER_GUARD_MS,
@@ -11,6 +13,7 @@ import {
 	HUD_UPWARD_TRAVEL_GRACE_MS,
 } from "../src/nodes/workspace/ComposerDock";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
+import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
 import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
@@ -591,5 +594,225 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
 		rerender(renderView("standard"));
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+	});
+
+	it("AgentThreadView respects HudTelemetryContext without shadowing with stale agent metadata", () => {
+		const onSelectChatroom = vi.fn();
+		const onChangeServiceTier = vi.fn();
+
+		const staleAgent: AgentInfo = {
+			agentId: "ag-ctx-1",
+			sessionId: "sess-ctx-1",
+			rootSessionId: "sess-ctx-1",
+			name: "Stale Agent",
+			cwd: "/home/me/pika",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			provider: "openai",
+			model: "gpt-6.2-astra",
+			thinking: "high",
+			createdAt: 1_700_000_000_000,
+			serviceTier: "standard",
+			telemetry: {
+				tokensPerSec: 12,
+				chatrooms: [{ room: "stale-room", unread: 0, peerCount: 1 }],
+			},
+		};
+
+		const liveTelemetry: AgentTelemetrySnapshot = {
+			...SAMPLE_TELEMETRY,
+			tokensPerSec: 118,
+		};
+		const liveChatrooms: AgentChatroomSummary[] = [{ room: "live-ctx-room", unread: 3, peerCount: 4 }];
+
+		const { container } = render(
+			<HudTelemetryContext.Provider
+				value={{
+					telemetry: liveTelemetry,
+					serviceTier: "flex",
+					onChangeServiceTier,
+					chatrooms: liveChatrooms,
+					onSelectChatroom,
+				}}
+			>
+				<AgentThreadView
+					node="n1"
+					nodeName="mac"
+					home="/home/me"
+					agent={staleAgent}
+					connected
+					providers={PROVIDERS}
+					highlightsOpen
+					onAttach={() => {}}
+					onDetach={() => {}}
+					onCommand={async () => {}}
+					onRespond={async () => {}}
+					onStop={async () => {}}
+				/>
+			</HudTelemetryContext.Provider>,
+		);
+
+		// Context telemetry, serviceTier, and chatrooms must win over stale `agent` metadata.
+		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("118");
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Flex");
+		expect(container.querySelector("[data-highlights-chatroom='stale-room']")).toBeNull();
+
+		const roomBtn = container.querySelector<HTMLButtonElement>("[data-highlights-chatroom='live-ctx-room']")!;
+		expect(roomBtn).not.toBeNull();
+		fireEvent.click(roomBtn);
+		expect(onSelectChatroom).toHaveBeenCalledWith("live-ctx-room");
+
+		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
+		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
+		expect(onChangeServiceTier).toHaveBeenCalledWith("fast");
+	});
+
+	it("WorkspaceView passes live thread telemetry, view chatrooms, callbacks, and rolls back optimistic serviceTier on RPC rejection without shadowing", async () => {
+		const onSelectChatroom = vi.fn();
+		const onError = vi.fn();
+		let rejectTierChange: ((err: Error) => void) | undefined;
+		const onChangeServiceTier = vi.fn(
+			() =>
+				new Promise<void>((_resolve, reject) => {
+					rejectTierChange = reject;
+				}),
+		);
+
+		let ws = createWorkspace("g1");
+		ws = addTab(ws, agentTab("ag-shadow-1"));
+
+		const staleAgent: AgentInfo = {
+			agentId: "ag-shadow-1",
+			sessionId: "sess-shadow-1",
+			rootSessionId: "sess-shadow-1",
+			name: "Shadow Guard Agent",
+			cwd: "/home/me/pika",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			provider: "openai",
+			model: "gpt-6.2-astra",
+			thinking: "high",
+			createdAt: 1_700_000_000_000,
+			serviceTier: "standard",
+			telemetry: {
+				tokensPerSec: 14,
+				chatrooms: [{ room: "stale-agent-room", unread: 0, peerCount: 1 }],
+			},
+		};
+
+		const liveThread = {
+			agentId: "ag-shadow-1",
+			attached: true,
+			generation: 1,
+			sessionId: "sess-shadow-1",
+			leafId: null,
+			entries: [],
+			hasMoreBefore: false,
+			resync: false,
+			runState: "idle",
+			streamingMessages: [],
+			bashExecutions: [],
+			herderRuns: {},
+			processes: [],
+			loadedEntries: {},
+			notices: [],
+			telemetry: {
+				...SAMPLE_TELEMETRY,
+				tokensPerSec: 96,
+			},
+		} as unknown as AgentThreadState;
+
+		const liveViewChatrooms: AgentChatroomSummary[] = [{ room: "live-ws-room", unread: 5, peerCount: 6 }];
+
+		const slots: TerminalSlots = {
+			attach: () => {},
+			resizeEnd: () => {},
+			command: () => false,
+			offersFit: () => false,
+		};
+		const actions: WorkspaceActions = {
+			activate: vi.fn(),
+			focusGroup: vi.fn(),
+			close: vi.fn(),
+			closeOthers: vi.fn(),
+			setPinned: vi.fn(),
+			move: vi.fn(),
+			split: vi.fn(),
+			setRatio: vi.fn(),
+			setPanes: vi.fn(),
+			focusPane: vi.fn(),
+			splitPane: vi.fn(),
+			closePane: vi.fn(),
+			newTerminal: vi.fn(),
+			promote: vi.fn(),
+			resizeEnd: vi.fn(),
+		};
+		const agentActions: AgentThreadActions = {
+			attach: vi.fn(),
+			detach: vi.fn(),
+			command: vi.fn(async () => {}),
+			respond: vi.fn(async () => {}),
+			stop: vi.fn(async () => {}),
+			onError,
+		};
+
+		const { container } = render(
+			<WorkspaceView
+				node="n1"
+				nodeName="mac"
+				home="/home/me"
+				ws={ws}
+				modelProviders={PROVIDERS}
+				highlightsOpen
+				chatrooms={liveViewChatrooms}
+				onSelectChatroom={onSelectChatroom}
+				onChangeServiceTier={onChangeServiceTier}
+				terminals={new Map()}
+				agents={new Map([["ag-shadow-1", staleAgent]])}
+				agentThreads={new Map([["ag-shadow-1", liveThread]])}
+				agentConnected
+				agentActions={agentActions}
+				editors={new EditorStore()}
+				editorSnapshot={{ tabs: [] }}
+				editorKeys={[]}
+				slots={slots}
+				theme="dark"
+				diffInline={false}
+				onDiffInline={() => {}}
+				actions={actions}
+				onLayout={() => {}}
+			/>,
+		);
+
+		// Live thread.telemetry and view.chatrooms must NOT be shadowed by stale agent.telemetry.
+		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("96");
+		expect(container.querySelector("[data-highlights-chatroom='stale-agent-room']")).toBeNull();
+		const roomBtn = container.querySelector<HTMLButtonElement>("[data-highlights-chatroom='live-ws-room']")!;
+		expect(roomBtn).not.toBeNull();
+		fireEvent.click(roomBtn);
+		expect(onSelectChatroom).toHaveBeenCalledWith("live-ws-room");
+
+		// Optimistic tier update must flow through WorkspaceView -> AgentThreadView -> ComposerDock AND roll back on rejection.
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
+		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
+		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-shadow-1", "fast");
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+
+		act(() => {
+			rejectTierChange?.(new Error("RPC rejected"));
+		});
+		await waitFor(() => {
+			expect(onError).toHaveBeenCalledTimes(1);
+			expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+		});
 	});
 });

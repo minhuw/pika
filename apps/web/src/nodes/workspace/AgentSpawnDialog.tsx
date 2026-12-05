@@ -2,7 +2,7 @@ import { useId, useMemo, useState, type FormEvent } from "react";
 import { Button } from "../../components/ui-shadcn/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
 import { Input } from "../../components/ui-shadcn/input";
-import { LIMITS, type AgentThinkingLevel, type Requests } from "../contract";
+import { LIMITS, type AgentThinkingLevel, type Requests, type ServiceTier } from "../contract";
 import { expandHome } from "../files";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
@@ -35,6 +35,7 @@ export function AgentSpawnDialog({
 	const [provider, setProvider] = useState<string | undefined>(() => prefs.lastModel?.provider);
 	const [model, setModel] = useState<string | undefined>(() => prefs.lastModel?.modelId);
 	const [thinking, setThinking] = useState<AgentThinkingLevel | undefined>(() => prefs.lastThinking);
+	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string>();
 	const cwdId = useId();
@@ -51,6 +52,11 @@ export function AgentSpawnDialog({
 	const handleSelectThinking = (nextThinking: AgentThinkingLevel) => {
 		setThinking(nextThinking);
 		setPrefs((current) => saveLastSelection({ thinking: nextThinking }, current));
+	};
+
+	const handleSelectServiceTier = (nextTier: ServiceTier) => {
+		setServiceTier(nextTier);
+		setPrefs((current) => saveLastSelection({ serviceTier: nextTier }, current));
 	};
 
 	const submit = async (event: FormEvent) => {
@@ -93,6 +99,7 @@ export function AgentSpawnDialog({
 				...(trimmedProvider ? { provider: trimmedProvider } : {}),
 				...(trimmedModel ? { model: trimmedModel } : {}),
 				...(trimmedThinking ? { thinking: trimmedThinking } : {}),
+				...(serviceTier ? { serviceTier } : {}),
 			});
 		} catch (failure) {
 			setError(failure instanceof Error ? failure.message : String(failure));
@@ -146,6 +153,8 @@ export function AgentSpawnDialog({
 								modelId={model}
 								disabled={busy}
 								onSelect={handleSelectModel}
+								{...(serviceTier ? { serviceTier } : {})}
+								onChangeServiceTier={handleSelectServiceTier}
 								canManageProviders={canManageProviders}
 								onConnectProvider={onConnectProvider}
 								preferences={prefs}
@@ -161,7 +170,7 @@ export function AgentSpawnDialog({
 								side="bottom"
 								align="start"
 							/>
-							{(provider || model || thinking) && (
+							{(provider || model || thinking || serviceTier) && (
 								<button
 									type="button"
 									disabled={busy}
@@ -169,6 +178,7 @@ export function AgentSpawnDialog({
 										setProvider(undefined);
 										setModel(undefined);
 										setThinking(undefined);
+										setServiceTier(undefined);
 									}}
 									className="ml-auto text-[11.5px] text-subtle hover:text-ink"
 									data-spawn-reset-model=""

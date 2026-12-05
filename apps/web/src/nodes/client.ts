@@ -39,6 +39,7 @@ import {
 	type RequestType,
 	type Requests,
 	type Results,
+	type ServiceTier,
 	type SessionEntryRecord,
 	type StopTaskTarget,
 	type TerminalInfo,
@@ -1015,6 +1016,31 @@ export class NodesClient {
 			}
 		}
 		return response;
+	}
+
+	/**
+	 * `agent.set_service_tier`: updates the active `ServiceTier` (`standard` | `fast` | `flex`) on a managed agent.
+	 * Degrades gracefully (returns `undefined` without raising a node error) on older daemons that reply with
+	 * `unsupported` / unknown-method errors (`COMPATIBILITY.md` §1.2).
+	 */
+	async setAgentServiceTier(node: string, agentId: string, serviceTier: ServiceTier): Promise<AgentInfo | undefined> {
+		try {
+			const { agent } = await this.#ask(node, "agent.set_service_tier", { agentId, serviceTier });
+			const cleaned = cleanAgent(agent);
+			this.#upsertAgent(node, cleaned);
+			return cleaned;
+		} catch (error) {
+			if (
+				error instanceof NodeRequestError &&
+				(error.code === "unsupported" ||
+					error.code === "unknown_method" ||
+					error.code === "not_implemented" ||
+					/unknown\s+(?:request|method)|unsupported/i.test(error.message))
+			) {
+				return undefined;
+			}
+			throw error;
+		}
 	}
 
 	/** `agent.respond`: sends an explicit user response for `(agentId, requestId)` (never auto-approved). */

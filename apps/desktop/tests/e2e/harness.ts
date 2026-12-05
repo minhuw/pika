@@ -85,7 +85,7 @@ export function walkFiles(dir: string): string[] {
 		for (const entry of readdirSync(cur, { withFileTypes: true })) {
 			const full = join(cur, entry.name);
 			if (entry.isDirectory()) visit(full);
-			else out.push(full);
+			else if (entry.isFile()) out.push(full);
 		}
 	};
 	visit(dir);

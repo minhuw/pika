@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Route, Routes } from "react-router";
+import { Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodesClient, type AgentThreadState } from "../src/nodes/client";
 import type {
@@ -864,6 +864,290 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 
 		// Clean up sticky preferences from localStorage check.
 		expect(localStorage.getItem(MODEL_PREFS_STORAGE_KEY)).toContain("openai/gpt-5");
+
+		view.unmount();
+		client?.dispose();
+		await act(() => settle(10));
+	});
+
+	it("wires live onSelectChatroom, WorkspaceView + Companion onChangeServiceTier, and draft serviceTier spawn RPCs end-to-end", async () => {
+		const fake = await FakeNode.create("n1");
+		const repo = gitCheckout("a", `${HOME}/repo`);
+		const rpcCalls: Array<{ type: string; msg: ClientMessage }> = [];
+
+		const hudCatalog: AgentModelProviderCatalog[] = [
+			{
+				providerId: "openai",
+				name: "OpenAI",
+				configured: true,
+				models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
+			},
+		];
+
+		let liveAgent: AgentInfo = makeAgent({
+			agentId: "ag-live-hud",
+			sessionId: "sess-live-hud",
+			rootSessionId: "sess-live-hud",
+			name: "HUD Live Agent",
+			cwd: `${HOME}/repo`,
+			checkoutId: repo.id,
+			worktreePath: `${HOME}/repo`,
+			provider: "openai",
+			model: "gpt-6.2-astra",
+			serviceTier: "standard",
+			telemetry: {
+				tokensPerSec: 72,
+				chatrooms: [{ room: "ws-auth", unread: 2, peerCount: 3, lastSender: "worker", lastPreview: "ready" }],
+			},
+		});
+		const agentsList: AgentInfo[] = [liveAgent];
+
+		const baseWelcome = fake.welcome.bind(fake);
+		fake.welcome = () => ({
+			...baseWelcome(),
+			home: HOME,
+			role: "admin",
+			capabilities: [...baseWelcome().capabilities, "agent", "agent.telemetry", "agent.service_tier", "checkouts"],
+		});
+
+		const baseOnMessage = fake.onMessage;
+		fake.onMessage = (message: ClientMessage, node: FakeNode) => {
+			rpcCalls.push({ type: message.type, msg: message });
+			if ("id" in message) {
+				if (message.type === "term.list") return void node.send({ type: "reply", id: message.id, result: { terminals: [] } } as NodeMessage);
+				if (message.type === "checkouts.list") return void node.send({ type: "reply", id: message.id, result: { checkouts: [repo], truncated: false } } as NodeMessage);
+				if (message.type === "agent.list") return void node.send({ type: "reply", id: message.id, result: { agents: [...agentsList] } } as NodeMessage);
+				if (message.type === "agent.models") return void node.send({ type: "reply", id: message.id, result: { providers: hudCatalog } } as NodeMessage);
+				if (message.type === "fs.list") return void node.send({ type: "reply", id: message.id, result: { paths: ["src/index.ts"], truncated: false, source: "git" } } as NodeMessage);
+				if (message.type === "git.status") return void node.send({ type: "reply", id: message.id, result: { top: `${HOME}/repo`, entries: [], truncated: false } } as NodeMessage);
+				if (message.type === "agent.attach") {
+					return void node.send({
+						type: "reply",
+						id: message.id,
+						result: {
+							entries: [],
+							hasMoreBefore: false,
+							resync: false,
+							generation: 1,
+							runState: "idle",
+							agent: agentsList.find((a) => a.agentId === message.agentId),
+						},
+					} as NodeMessage);
+				}
+				if (message.type === "agent.set_service_tier") {
+					const idx = agentsList.findIndex((item) => item.agentId === message.agentId);
+					const target = idx >= 0 ? agentsList[idx]! : liveAgent;
+					const updated: AgentInfo = { ...target, serviceTier: message.serviceTier };
+					if (idx >= 0) agentsList[idx] = updated;
+					if (updated.agentId === liveAgent.agentId) liveAgent = updated;
+					void node.send({ type: "reply", id: message.id, result: { agent: updated } } as NodeMessage);
+					void node.send({ type: "agent.status", agent: updated } as NodeMessage);
+					return;
+				}
+				if (message.type === "agent.spawn") {
+					const seq = agentsList.length;
+					const created = makeAgent({
+						agentId: `ag-spawned-${seq}`,
+						sessionId: `sess-spawned-${seq}`,
+						rootSessionId: `sess-spawned-${seq}`,
+						name: `Draft ${seq}`,
+						cwd: message.cwd,
+						checkoutId: repo.id,
+						worktreePath: message.cwd,
+						provider: message.provider ?? "openai",
+						model: message.model ?? "gpt-6.2-astra",
+						...(message.serviceTier ? { serviceTier: message.serviceTier } : {}),
+					});
+					agentsList.unshift(created);
+					void node.send({ type: "reply", id: message.id, result: { agent: created } } as NodeMessage);
+					void node.send({ type: "agent.created", agent: created } as NodeMessage);
+					return;
+				}
+				if (message.type === "agent.command") {
+					return void node.send({ type: "reply", id: message.id, result: { response: { command: message.command.type } } } as NodeMessage);
+				}
+			}
+			baseOnMessage(message, node);
+		};
+
+		const store = new MemoryKeyStore();
+		const id = await clientIdentity(store);
+		fake.allowed.add(id.fingerprint);
+		await store.pin({ node: fake.id, fingerprint: fake.identity.fingerprint, publicKey: "k", name: "mac", pinnedAt: 1 });
+
+		let client: NodesClient | undefined;
+		const factory = (options: ConstructorParameters<typeof NodesClient>[0]) => {
+			client = new NodesClient({ ...options, store, socket: { create: socketTo(fake) } });
+			return client;
+		};
+
+		const fakeFetch = (async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/api/health")) return new Response(JSON.stringify({ ok: true, version: "0.3.0", basePath: "/", features: ["nodes", "relay"] }), { status: 200 });
+			if (url.includes("/api/v1/workspace/projects")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			if (url.includes("/api/v1/workspace/project-keys")) return new Response(JSON.stringify({ keys: [] }), { status: 200 });
+			if (url.includes("/api/v1/workspaces")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			if (url.includes("/api/v1/agents")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			if (url.includes("/api/v1/relay/sessions")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			if (url.includes("/api/v1/relay/events")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			if (url.includes("/api/v1/relay/rooms/")) {
+				return new Response(JSON.stringify({ room: { name: "ws-auth", members: [] }, messages: [] }), { status: 200 });
+			}
+			if (url.includes("/api/v1/relay/rooms")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		function PathProbe() {
+			const location = useLocation();
+			return <div data-current-pathname={location.pathname} />;
+		}
+
+		const view = renderWithApi(
+			<NodesClientFactory.Provider value={factory}>
+				<PathProbe />
+				<Routes>
+					<Route path="/workspace/chatrooms/:room?" element={<WorkspacePage />} />
+					<Route path="/workspace/:node?/:terminal?" element={<WorkspacePage />} />
+				</Routes>
+			</NodesClientFactory.Provider>,
+			fakeFetch,
+			"/workspace/n1",
+		);
+
+		// 1. Main WorkspaceView renders live telemetry + chatrooms, and clicking a chatroom navigates to /workspace/chatrooms/ws-auth.
+		const threadEl = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-agent-thread='ag-live-hud']");
+			if (!el) throw new Error("live agent thread not mounted");
+			return el;
+		});
+		expect(threadEl.querySelector("[data-hud-tps]")?.textContent).toBe("72");
+
+		const highlightsRoom = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']");
+			if (!btn) throw new Error("chatroom row not visible");
+			return btn;
+		});
+		fireEvent.click(highlightsRoom);
+		await waitFor(() =>
+			expect(document.querySelector("[data-current-pathname]")?.getAttribute("data-current-pathname")).toBe(
+				"/workspace/chatrooms/ws-auth",
+			),
+		);
+
+		// Return to Agents domain.
+		fireEvent.click(document.querySelector("[data-rail-domain='agents']")!);
+		await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-live-hud']")).not.toBeNull());
+
+		// 2. Switching serviceTier in WorkspaceView sends agent.set_service_tier RPC.
+		fireEvent.click(document.querySelector("[data-agent-thread='ag-live-hud'] [data-model-picker-trigger]")!);
+		fireEvent.click(document.querySelector("[data-switch-tier='fast']")!);
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(
+				expect.objectContaining({
+					type: "agent.set_service_tier",
+					msg: expect.objectContaining({ agentId: "ag-live-hud", serviceTier: "fast" }),
+				}),
+			),
+		);
+		await waitFor(() =>
+			expect(document.querySelector("[data-agent-thread='ag-live-hud'] [data-hud-tier-pill]")?.textContent).toContain("Fast"),
+		);
+
+		// 3. Main WorkspaceView DraftThreadView (`submitDraftThread`) forwards `serviceTier` to `agent.spawn`!
+		const newAgentBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-new-rpc-agent]");
+			if (!btn) throw new Error("new agent button not ready");
+			return btn;
+		});
+		fireEvent.click(newAgentBtn);
+		const mainDraft = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-tab-body] [data-draft-thread]");
+			if (!el) throw new Error("main draft thread not open");
+			return el;
+		});
+		fireEvent.click(mainDraft.querySelector("[data-model-picker-trigger]")!);
+		const mainFlexBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-switch-tier='flex']");
+			if (!btn) throw new Error("main flex tier switch not open");
+			return btn;
+		});
+		fireEvent.click(mainFlexBtn);
+		fireEvent.click(document.querySelector("[data-model-row='openai/gpt-6.2-astra']")!);
+		const mainTextarea = mainDraft.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		fireEvent.change(mainTextarea, { target: { value: "Spawn flex main draft" } });
+		fireEvent.click(mainDraft.querySelector("[data-composer-send]")!);
+		await waitFor(() => {
+			const spawnCall = rpcCalls.find((entry) => entry.type === "agent.spawn");
+			expect(spawnCall).toBeDefined();
+			expect((spawnCall!.msg as Extract<ClientMessage, { type: "agent.spawn" }>).serviceTier).toBe("flex");
+		});
+		await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-spawned-1']")).not.toBeNull());
+
+		// 4. Switch to Code mode -> Companion AgentThreadView sends agent.set_service_tier RPC too!
+		fireEvent.click(document.querySelector("[data-mode-switcher-trigger]")!);
+		const codeModeBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-major-mode='code']");
+			if (!btn) throw new Error("code mode button not open");
+			return btn;
+		});
+		fireEvent.click(codeModeBtn);
+		const companionThread = await waitFor(() => {
+			const pane = document.querySelector<HTMLElement>("[data-companion-agent] [data-agent-thread='ag-spawned-1']");
+			if (!pane) throw new Error("companion agent thread not open");
+			return pane;
+		});
+		fireEvent.click(companionThread.querySelector("[data-model-picker-trigger]")!);
+		const companionStandardBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-switch-tier='standard']");
+			if (!btn) throw new Error("standard tier switch not open");
+			return btn;
+		});
+		fireEvent.click(companionStandardBtn);
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(
+				expect.objectContaining({
+					type: "agent.set_service_tier",
+					msg: expect.objectContaining({ agentId: "ag-spawned-1", serviceTier: "standard" }),
+				}),
+			),
+		);
+		await waitFor(() => {
+			expect(document.querySelector("[data-switch-tier='standard']")?.getAttribute("aria-pressed")).toBe("true");
+			expect(
+				client?.getSnapshot().nodes[0]?.agents?.find((item) => item.agentId === "ag-spawned-1")?.serviceTier,
+			).toBe("standard");
+		});
+
+		// 5. Open Companion DraftThreadView (`submitCompanionDraft`), choose Fast tier, submit -> agent.spawn carries serviceTier: "fast"!
+		fireEvent.click(document.querySelector("[data-companion-session-picker]")!);
+		const newCompanionBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLElement>("[data-companion-new-session]");
+			if (!btn) throw new Error("companion new session item not open");
+			return btn;
+		});
+		fireEvent.click(newCompanionBtn);
+		const companionDraft = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-companion-agent] [data-draft-thread]");
+			if (!el) throw new Error("companion draft not open");
+			return el;
+		});
+		fireEvent.click(companionDraft.querySelector("[data-model-picker-trigger]")!);
+		const fastTierBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-switch-tier='fast']");
+			if (!btn) throw new Error("fast tier switch not open");
+			return btn;
+		});
+		fireEvent.click(fastTierBtn);
+		const companionTextarea = companionDraft.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		fireEvent.change(companionTextarea, { target: { value: "Spawn fast companion" } });
+		fireEvent.click(companionDraft.querySelector("[data-composer-send]")!);
+
+		await waitFor(() => {
+			const spawnCalls = rpcCalls
+				.filter((entry) => entry.type === "agent.spawn")
+				.map((entry) => (entry.msg as Extract<ClientMessage, { type: "agent.spawn" }>).serviceTier);
+			expect(spawnCalls).toEqual(["flex", "fast"]);
+		});
 
 		view.unmount();
 		client?.dispose();

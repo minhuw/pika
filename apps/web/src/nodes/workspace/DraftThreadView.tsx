@@ -15,7 +15,7 @@ import {
 import { Input } from "../../components/ui-shadcn/input";
 import { Switch } from "../../components/ui-shadcn/switch";
 import { homePath } from "../client";
-import { sanitize, type AgentImage, type AgentThinkingLevel, type Checkout } from "../contract";
+import { sanitize, type AgentImage, type AgentThinkingLevel, type Checkout, type ServiceTier } from "../contract";
 import { baseName, expandHome, type NodeFiles } from "../files";
 import { loadFilePathsCached } from "./AgentThreadView";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
@@ -30,6 +30,7 @@ export interface DraftThreadSubmitParams {
 	provider?: string;
 	model?: string;
 	thinking?: AgentThinkingLevel;
+	serviceTier?: ServiceTier;
 	message: string;
 	images: AgentImage[];
 	selfdrive?: boolean;
@@ -190,6 +191,7 @@ export function DraftThreadView({
 	const [provider, setProvider] = useState<string | undefined>(() => prefs.lastModel?.provider);
 	const [modelId, setModelId] = useState<string | undefined>(() => prefs.lastModel?.modelId);
 	const [thinking, setThinking] = useState<AgentThinkingLevel>(() => prefs.lastThinking ?? "medium");
+	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
 	const [selfdrive, setSelfdrive] = useState(false);
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string>();
@@ -273,6 +275,11 @@ export function DraftThreadView({
 		setPrefs((current) => saveLastSelection({ thinking: nextThinking }, current));
 	};
 
+	const handleServiceTierChange = (nextTier: ServiceTier) => {
+		setServiceTier(nextTier);
+		setPrefs((current) => saveLastSelection({ serviceTier: nextTier }, current));
+	};
+
 	const handleSubmit = async (payload: ComposerSubmitPayload) => {
 		setError(undefined);
 
@@ -306,6 +313,7 @@ export function DraftThreadView({
 			{
 				...(provider && modelId ? { provider, modelId } : {}),
 				...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
+				...(serviceTier ? { serviceTier } : {}),
 			},
 			prefs,
 		);
@@ -317,6 +325,7 @@ export function DraftThreadView({
 			...(createWorktreeBranch ? { createWorktreeBranch } : {}),
 			...(provider && modelId ? { provider, model: modelId } : modelId ? { model: modelId } : {}),
 			...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
+			...(serviceTier ? { serviceTier } : {}),
 			message: payload.message,
 			images: payload.images,
 			...(selfdrive ? { selfdrive: true } : {}),
@@ -512,6 +521,8 @@ export function DraftThreadView({
 					onConnectProvider={onConnectProvider}
 					thinking={thinking}
 					onThinkingChange={handleThinkingChange}
+					{...(serviceTier ? { serviceTier } : {})}
+					onChangeServiceTier={handleServiceTierChange}
 					selfdrive={selfdrive}
 					onToggleSelfdrive={setSelfdrive}
 					filePaths={resolvedFilePaths}

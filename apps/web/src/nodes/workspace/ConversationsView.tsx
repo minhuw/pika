@@ -22,6 +22,7 @@ import {
 	type AgentUIResponse,
 	type ClientRole,
 	type ConversationTools,
+	type ServiceTier,
 } from "../contract";
 import { ApprovalCard, AssistantProseView, SessionEntryView } from "./AgentThreadView";
 import { shortAgo } from "./inbox";
@@ -494,9 +495,12 @@ export interface ConversationCanvasProps {
 			provider?: string;
 			model?: string;
 			thinking?: AgentThinkingLevel;
+			serviceTier?: ServiceTier;
 			conversationTools: ConversationTools;
 		},
 	) => Promise<void>;
+	/** Optional Service Tier update handler (`standard` | `fast` | `flex`) for active Conversations. */
+	onChangeServiceTier?: (nodeId: string, agentId: string, tier: ServiceTier) => void | Promise<void>;
 	/** Called when the user toggles a live `conversationTools` switch on an active Conversation. */
 	onUpdateTools: (nodeId: string, agentId: string, tools: ConversationTools) => Promise<void>;
 	onAttach: (nodeId: string, agentId: string) => void;
@@ -521,6 +525,7 @@ export function ConversationCanvas({
 	clientRoleOf,
 	onConnectProvider,
 	onSpawnConversation,
+	onChangeServiceTier,
 	onUpdateTools,
 	onAttach,
 	onDetach,
@@ -545,6 +550,7 @@ export function ConversationCanvas({
 	const [draftThinking, setDraftThinking] = useState<AgentThinkingLevel | undefined>(() =>
 		isThinkingLevel(modelPrefs.lastThinking) ? modelPrefs.lastThinking : "medium",
 	);
+	const [draftServiceTier, setDraftServiceTier] = useState<ServiceTier | undefined>(() => modelPrefs.lastServiceTier);
 	const [message, setMessage] = useState("");
 	const [sending, setSending] = useState(false);
 	const [updatingTool, setUpdatingTool] = useState<keyof ConversationTools | null>(null);
@@ -621,6 +627,7 @@ export function ConversationCanvas({
 			? active.agent.thinking
 			: undefined
 		: draftThinking;
+	const currentServiceTier: ServiceTier | undefined = active ? active.agent.serviceTier : draftServiceTier;
 	const currentModelMeta = useMemo(
 		() => (currentProvider && currentModelId ? findModelMetadata(resolvedProviders, currentProvider, currentModelId) : undefined),
 		[resolvedProviders, currentProvider, currentModelId],
@@ -660,6 +667,20 @@ export function ConversationCanvas({
 		}
 	};
 
+	const handleSelectServiceTier = (tier: ServiceTier) => {
+		setModelPrefs((current) => saveLastSelection({ serviceTier: tier }, current));
+		if (active) {
+			if (onChangeServiceTier) {
+				setError(undefined);
+				void Promise.resolve(onChangeServiceTier(active.node.info.id, active.agent.agentId, tier)).catch((failure) => {
+					setError(failure instanceof Error ? failure.message : String(failure));
+				});
+			}
+		} else {
+			setDraftServiceTier(tier);
+		}
+	};
+
 	const handleToggleTool = async (key: keyof ConversationTools) => {
 		const nextTools: ConversationTools = { ...currentTools, [key]: !currentTools[key] };
 		setError(undefined);
@@ -692,6 +713,7 @@ export function ConversationCanvas({
 					...(draftProvider ? { provider: draftProvider } : {}),
 					...(draftModelId ? { model: draftModelId } : {}),
 					...(draftThinking ? { thinking: draftThinking } : {}),
+					...(draftServiceTier ? { serviceTier: draftServiceTier } : {}),
 					conversationTools: draftTools,
 				});
 				setMessage("");
@@ -1025,6 +1047,8 @@ export function ConversationCanvas({
 								modelId={currentModelId}
 								disabled={active ? !activeConnected : capableNodes.length === 0}
 								onSelect={handleSelectModel}
+								{...(currentServiceTier ? { serviceTier: currentServiceTier } : {})}
+								onChangeServiceTier={handleSelectServiceTier}
 								canManageProviders={resolvedClientRole === "admin"}
 								onConnectProvider={handleConnectProvider}
 								preferences={modelPrefs}

@@ -610,6 +610,11 @@ function AgentTabBody({
 					onCloseHighlights={view.onCloseHighlights}
 					onReviewChanges={view.onReviewChanges}
 					onConnectProvider={view.onConnectProvider}
+					{...(telemetry !== undefined ? { telemetry } : {})}
+					{...(serviceTier !== undefined ? { serviceTier } : {})}
+					onChangeServiceTier={handleChangeServiceTier}
+					{...(chatrooms !== undefined ? { chatrooms } : {})}
+					{...(view.onSelectChatroom ? { onSelectChatroom: view.onSelectChatroom } : {})}
 					onAttach={(id) => view.agentActions?.attach(id)}
 					onDetach={(id) => view.agentActions?.detach(id)}
 					{...(view.agentActions?.loadMore ? { onLoadMore: view.agentActions.loadMore } : {})}

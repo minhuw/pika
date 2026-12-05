@@ -40,6 +40,7 @@ import {
 	type AgentModelProviderCatalog,
 	type Checkout,
 	type NodeEvent,
+	type ServiceTier,
 	type TerminalInfo,
 } from "../nodes/contract";
 import { ModelsPanel } from "../nodes/ModelsPanel";
@@ -1771,6 +1772,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				...(params.provider ? { provider: params.provider } : {}),
 				...(params.model ? { model: params.model } : {}),
 				...(params.thinking ? { thinking: params.thinking } : {}),
+				...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
 			});
 
 			const daemonPlace = placeFor(node, created);
@@ -2333,13 +2335,30 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		[domain, layout.majorMode, navigate, routeView, selectMajorMode, setLayout],
 	);
 
-	const handleOpenWorkspaceChatroom = useCallback(
-		(workspace: WorkspaceSummary) => {
+	const handleSelectChatroom = useCallback(
+		(room: string) => {
+			const clean = room.trim().replace(/^#/, "");
+			if (!clean) return;
 			setDomain("chatrooms");
 			setLayout({ domain: "chatrooms" });
-			navigate(`/workspace/chatrooms/${encodeURIComponent(workspace.roomName.replace(/^#/, ""))}`);
+			navigate(`/workspace/chatrooms/${encodeURIComponent(clean)}`);
 		},
 		[navigate, setLayout],
+	);
+
+	const handleOpenWorkspaceChatroom = useCallback(
+		(workspace: WorkspaceSummary) => {
+			handleSelectChatroom(workspace.roomName);
+		},
+		[handleSelectChatroom],
+	);
+
+	const handleChangeServiceTier = useCallback(
+		async (targetNodeId: string, agentId: string, tier: ServiceTier) => {
+			if (!client) return;
+			await client.setAgentServiceTier(targetNodeId, agentId, tier);
+		},
+		[client],
 	);
 
 	const handleAssignAgentWorkspace = useCallback(
@@ -2369,6 +2388,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				provider?: string;
 				model?: string;
 				thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+				serviceTier?: ServiceTier;
 				conversationTools: { browser: boolean; mcp: boolean; memory: boolean; web: boolean };
 			},
 		) => {
@@ -2377,6 +2397,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				...(input.provider ? { provider: input.provider } : {}),
 				...(input.model ? { model: input.model } : {}),
 				...(input.thinking ? { thinking: input.thinking } : {}),
+				...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
 				conversationTools: input.conversationTools,
 			});
 			setConversationDraft(false);
@@ -2522,6 +2543,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				...(params.provider ? { provider: params.provider } : {}),
 				...(params.model ? { model: params.model } : {}),
 				...(params.thinking ? { thinking: params.thinking } : {}),
+				...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
 			});
 
 			const daemonPlace = placeFor(node, created);
@@ -3812,6 +3834,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							if (targetNode) setManagingModels({ node: targetNode, ...(providerId ? { providerId } : {}) });
 						}}
 						onSpawnConversation={handleSpawnConversation}
+						onChangeServiceTier={handleChangeServiceTier}
 						onUpdateTools={handleUpdateConversationTools}
 						onAttach={handleAttachConversation}
 						onDetach={handleDetachConversation}
@@ -3938,6 +3961,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										{...(changedFiles ? { changedFiles } : {})}
 										{...(changedFileItems ? { changedFileItems } : {})}
 										onSelectChangedFile={onSelectChangedFile}
+										onSelectChatroom={handleSelectChatroom}
+										onChangeServiceTier={(agentId, tier) => handleChangeServiceTier(ready.info.id, agentId, tier)}
 										onReviewChanges={() => {
 											if (activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
 											setDomain("agents");
@@ -4076,6 +4101,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										{...(agentActions.stopTask ? { onStopTask: agentActions.stopTask } : {})}
 										{...(agentActions.archive ? { onArchive: agentActions.archive } : {})}
 										{...(agentActions.deleteSession ? { onDelete: agentActions.deleteSession } : {})}
+										onChangeServiceTier={(tier) =>
+											handleChangeServiceTier(ready.info.id, boundAgentInfo.agentId, tier).catch((err) => {
+												reportActionError(err);
+												throw err;
+											})
+										}
+										onSelectChatroom={handleSelectChatroom}
 										compact
 										hideHeader
 									/>

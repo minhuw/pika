@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { compareCheckouts, liveBridge, NodesClient } from "../src/nodes/client";
-import { toBase64Url, type Body, type Checkout, type TerminalInfo } from "../src/nodes/contract";
+import { toBase64Url, type AgentInfo, type Body, type Checkout, type TerminalInfo } from "../src/nodes/contract";
 import { gitCheckout, worktree } from "./support/checkouts";
 import { MemoryKeyStore } from "../src/nodes/identity";
 import type { WebSocketLike } from "../src/nodes/socket";
@@ -474,6 +474,88 @@ describe("Deck client", () => {
 		server2.socket!.emit({ type: "nodes", items: server2.nodeList() });
 		await settle(40);
 		expect(link(client).kind).toBe("ready");
+	});
+
+	it("setAgentServiceTier calls agent.set_service_tier, updates cached AgentInfo, and degrades gracefully on older nodes", async () => {
+		const { node, client: c } = await setup();
+		const baseWelcome = node.welcome.bind(node);
+		node.welcome = () => ({ ...baseWelcome(), capabilities: [...baseWelcome().capabilities, "agent", "agent.service_tier"] });
+
+		const initialAgent: AgentInfo = {
+			agentId: "ag-tier-1",
+			sessionId: "sess-tier-1",
+			rootSessionId: "sess-tier-1",
+			name: "Tier Worker",
+			cwd: "/home/me/pika",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			provider: "openai",
+			model: "gpt-5",
+			serviceTier: "standard",
+		};
+		let mode: "ok" | "unsupported" | "unknown_method" | "not_found" = "ok";
+
+		node.onMessage = (message, fake) => {
+			if (message.type === "term.list") void fake.send({ type: "reply", id: message.id, result: { terminals: [] } });
+			if (message.type === "agent.list") void fake.send({ type: "reply", id: message.id, result: { agents: [initialAgent] } });
+			if (message.type === "agent.set_service_tier") {
+				if (mode === "ok") {
+					const updated: AgentInfo = { ...initialAgent, serviceTier: message.serviceTier };
+					void fake.send({ type: "reply", id: message.id, result: { agent: updated } });
+				} else if (mode === "unsupported") {
+					void fake.send({
+						type: "reply",
+						id: message.id,
+						error: { code: "unsupported", message: "unknown request agent.set_service_tier" },
+					});
+				} else if (mode === "unknown_method") {
+					void fake.send({
+						type: "reply",
+						id: message.id,
+						error: { code: "invalid", message: "unknown method agent.set_service_tier" },
+					});
+				} else {
+					void fake.send({
+						type: "reply",
+						id: message.id,
+						error: { code: "not_found", message: "no agent ag-tier-1" },
+					});
+				}
+			}
+		};
+
+		node.allowed.add(c.getSnapshot().fingerprint!);
+		c.pair("node-1");
+		await settle();
+		await c.confirmPin("node-1");
+		await settle();
+
+		// Supported node updates agent in snapshot and returns cleaned AgentInfo.
+		const updated = await c.setAgentServiceTier("node-1", "ag-tier-1", "fast");
+		expect(updated?.serviceTier).toBe("fast");
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.serviceTier).toBe("fast");
+		expect(node.received).toContainEqual(
+			expect.objectContaining({ type: "agent.set_service_tier", agentId: "ag-tier-1", serviceTier: "fast" }),
+		);
+
+		// Older node replying `unsupported` degrades gracefully without throwing or setting node error.
+		mode = "unsupported";
+		await expect(c.setAgentServiceTier("node-1", "ag-tier-1", "flex")).resolves.toBeUndefined();
+		expect(c.getSnapshot().nodes[0]?.error).toBeUndefined();
+		expect(link(c).kind).toBe("ready");
+
+		// Older peer returning an unknown-method error message also degrades gracefully.
+		mode = "unknown_method";
+		await expect(c.setAgentServiceTier("node-1", "ag-tier-1", "standard")).resolves.toBeUndefined();
+		expect(c.getSnapshot().nodes[0]?.error).toBeUndefined();
+
+		// Real errors (e.g. `not_found`) still reject so callers can roll back optimistic UI.
+		mode = "not_found";
+		await expect(c.setAgentServiceTier("node-1", "ag-tier-1", "fast")).rejects.toThrow("no agent ag-tier-1");
 	});
 });
 

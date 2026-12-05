@@ -446,7 +446,7 @@ export interface ComposerDockProps {
 	onThinkingChange?: (level: AgentThinkingLevel) => void;
 	/** Optional live Service Tier (`standard` | `fast` | `flex`) & setter. */
 	serviceTier?: ServiceTier;
-	onChangeServiceTier?: (tier: ServiceTier) => void;
+	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
 	/** Optional live HUD telemetry snapshot (degrades gracefully on older nodes without telemetry). */
 	telemetry?: AgentTelemetrySnapshot;
 	sessionModes?: readonly string[];
@@ -548,10 +548,17 @@ export function ComposerDock({
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
 			setOptimisticTier({ base: upstreamServiceTier, value: tier });
-			if (propOnChangeServiceTier) {
-				propOnChangeServiceTier(tier);
-			} else {
-				hudCtx?.onChangeServiceTier?.(tier);
+			const handler = propOnChangeServiceTier ?? hudCtx?.onChangeServiceTier;
+			if (!handler) return;
+			try {
+				const result = handler(tier);
+				if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+					void Promise.resolve(result).catch(() => {
+						setOptimisticTier((prev) => (prev && prev.base === upstreamServiceTier && prev.value === tier ? null : prev));
+					});
+				}
+			} catch {
+				setOptimisticTier((prev) => (prev && prev.base === upstreamServiceTier && prev.value === tier ? null : prev));
 			}
 		},
 		[hudCtx, propOnChangeServiceTier, upstreamServiceTier],

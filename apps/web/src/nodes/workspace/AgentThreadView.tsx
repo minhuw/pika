@@ -33,6 +33,8 @@ import { ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type 
 import { DescendantInspector } from "./DescendantInspector";
 import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import { useHudTelemetry } from "./hud/HudTelemetryContext";
+import { isServiceTier } from "./hud/types";
 import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { agentMark, StatusGlyph } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
@@ -89,7 +91,7 @@ export interface AgentThreadViewProps {
 	/** Optional active service tier forwarded to `ComposerDock` (falls back to `agent.serviceTier` when present). */
 	serviceTier?: ComposerServiceTierProp;
 	/** Optional callback invoked when the user switches service tier in `ComposerDock`. */
-	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void;
+	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
 	/** Optional active chatroom summaries forwarded to `FloatingHighlightsCard`. */
 	chatrooms?: HighlightsChatroomsProp;
 	onSelectChatroom?: (room: string) => void;
@@ -938,6 +940,7 @@ export function AgentThreadView({
 	compact = false,
 	hideHeader = false,
 }: AgentThreadViewProps) {
+	const hudCtx = useHudTelemetry();
 	const agentId = agent?.agentId;
 	const agentCwd = agent?.cwd;
 	const onAttachRef = useRef(onAttach);
@@ -1152,21 +1155,34 @@ export function AgentThreadView({
 		telemetry?: ComposerTelemetryProp;
 		serviceTier?: ComposerServiceTierProp;
 	};
-	const resolvedTelemetry = telemetry ?? agentHudMeta.telemetry;
-	const resolvedServiceTier = serviceTier ?? agentHudMeta.serviceTier;
+	const threadHudMeta = thread as
+		| (AgentThreadState & {
+				telemetry?: ComposerTelemetryProp;
+				serviceTier?: ComposerServiceTierProp;
+		  })
+		| undefined;
+	const resolvedTelemetry = telemetry ?? hudCtx?.telemetry ?? threadHudMeta?.telemetry ?? agentHudMeta.telemetry;
+	const resolvedServiceTier =
+		serviceTier ??
+		hudCtx?.serviceTier ??
+		(isServiceTier(threadHudMeta?.serviceTier) ? threadHudMeta.serviceTier : undefined) ??
+		(isServiceTier(agentHudMeta.serviceTier) ? agentHudMeta.serviceTier : undefined);
+	const resolvedOnChangeServiceTier = onChangeServiceTier ?? hudCtx?.onChangeServiceTier;
 	const resolvedChatrooms =
 		chatrooms ??
+		hudCtx?.chatrooms ??
 		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
 			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
 			: undefined);
+	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
 	const composerHudProps = {
 		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
 		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
-		...(onChangeServiceTier ? { onChangeServiceTier } : {}),
+		...(resolvedOnChangeServiceTier ? { onChangeServiceTier: resolvedOnChangeServiceTier } : {}),
 	} as unknown as Partial<ComposerDockProps>;
 	const highlightsHudProps = {
 		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
-		...(onSelectChatroom ? { onSelectChatroom } : {}),
+		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
 	} as unknown as Partial<FloatingHighlightsCardProps>;
 
 	return (

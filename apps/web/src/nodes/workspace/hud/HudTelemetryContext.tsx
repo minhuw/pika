@@ -4,7 +4,7 @@ import type { AgentChatroomSummary, AgentTelemetrySnapshot, ServiceTier } from "
 export interface HudTelemetryContextValue {
 	telemetry?: AgentTelemetrySnapshot;
 	serviceTier?: ServiceTier;
-	onChangeServiceTier?: (tier: ServiceTier) => void;
+	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
 }

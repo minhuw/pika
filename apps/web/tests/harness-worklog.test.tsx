@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentAttachEntry } from "../src/nodes/contract";
 import type { NodeFiles } from "../src/nodes/files";
 import { DraftThreadView } from "../src/nodes/workspace/DraftThreadView";
-import { saveLastSelection, type HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
+import { loadModelPreferences, saveLastSelection, type HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import { groupTranscriptEntries, summarizeToolCall, WorklogGroupView, type WorklogBlock } from "../src/nodes/workspace/WorklogGroup";
 import { folderCheckout, gitCheckout, worktree } from "./support/checkouts";
 
@@ -441,5 +441,77 @@ describe("DraftThreadView", () => {
 		fireEvent.change(textarea, { target: { value: "@foo", selectionStart: 4 } });
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(request).not.toHaveBeenCalled();
+	});
+
+	it("forwards selected serviceTier in DraftThreadSubmitParams and restores sticky lastServiceTier", async () => {
+		localStorage.clear();
+		saveLastSelection({ provider: "openai", modelId: "gpt-6.2-astra", thinking: "high" });
+		const tierProviders: HarnessModelProvider[] = [
+			{
+				providerId: "openai",
+				name: "OpenAI",
+				configured: true,
+				models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
+			},
+		];
+		const repo = gitCheckout("a", `${HOME}/pika`);
+		const onSubmitDraft = vi.fn(async () => {});
+
+		const first = render(
+			<DraftThreadView
+				nodeName="macbook"
+				home={HOME}
+				checkouts={[repo]}
+				providers={tierProviders}
+				onSubmitDraft={onSubmitDraft}
+			/>,
+		);
+
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		fireEvent.click(document.querySelector("[data-switch-tier='fast']")!);
+		expect(document.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		expect(loadModelPreferences().lastServiceTier).toBe("fast");
+
+		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		fireEvent.change(textarea, { target: { value: "Ship fast tier" } });
+		fireEvent.click(document.querySelector("[data-composer-send]")!);
+
+		await waitFor(() =>
+			expect(onSubmitDraft).toHaveBeenCalledWith(
+				expect.objectContaining({
+					cwd: `${HOME}/pika`,
+					provider: "openai",
+					model: "gpt-6.2-astra",
+					serviceTier: "fast",
+					message: "Ship fast tier",
+				}),
+			),
+		);
+		first.unmount();
+
+		// A fresh DraftThreadView restores sticky `lastServiceTier` and submits it too.
+		const onSecondSubmit = vi.fn(async () => {});
+		render(
+			<DraftThreadView
+				nodeName="macbook"
+				home={HOME}
+				checkouts={[repo]}
+				providers={tierProviders}
+				onSubmitDraft={onSecondSubmit}
+			/>,
+		);
+		expect(document.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		const textarea2 = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		fireEvent.change(textarea2, { target: { value: "Second fast thread" } });
+		fireEvent.click(document.querySelector("[data-composer-send]")!);
+		await waitFor(() =>
+			expect(onSecondSubmit).toHaveBeenCalledWith(
+				expect.objectContaining({
+					serviceTier: "fast",
+					message: "Second fast thread",
+				}),
+			),
+		);
+		localStorage.clear();
 	});
 });
