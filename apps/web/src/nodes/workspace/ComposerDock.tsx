@@ -439,6 +439,7 @@ export interface ComposerDockProps {
 	providers?: readonly HarnessModelProvider[];
 	provider?: string;
 	modelId?: string;
+	switchingModel?: boolean;
 	onSelectModel?: (provider: string, modelId: string) => void;
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
@@ -500,6 +501,7 @@ export function ComposerDock({
 	providers = [],
 	provider,
 	modelId,
+	switchingModel = false,
 	onSelectModel,
 	canManageProviders = false,
 	onConnectProvider,
@@ -1330,17 +1332,22 @@ export function ComposerDock({
 								disabled={disabled || !onSelectModel}
 								aria-haspopup="dialog"
 								aria-expanded={modelPickerOpen}
+								aria-busy={switchingModel || undefined}
 								aria-label={modelId?.trim() ? `Model: ${activeModelLabel}` : "Select model"}
 								data-model-picker-trigger=""
-								data-tip="Model Intelligence Card"
+								data-model-switching={switchingModel ? "true" : undefined}
+								data-tip={switchingModel ? "Switching model…" : "Model Intelligence Card"}
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
 								className="inline-flex h-full max-w-[200px] items-center gap-1.5 px-2 transition-colors outline-none hover:bg-hover focus-visible:bg-hover disabled:opacity-45"
 							>
-								<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
+								<span className={cx("inline-flex size-3.5 shrink-0 items-center justify-center", switchingModel && "animate-pulse")}>
 									<MakerLogo maker={activeMaker} size={14} />
 								</span>
-								<span className="hud-model-title truncate text-[12.5px] font-medium" style={{ color: activeModelColor }}>
+								<span
+									className={cx("hud-model-title truncate text-[12.5px] font-medium", switchingModel && "animate-pulse opacity-80")}
+									style={{ color: activeModelColor }}
+								>
 									{activeModelLabel}
 								</span>
 							</button>

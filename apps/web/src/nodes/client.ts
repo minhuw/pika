@@ -2,6 +2,7 @@ import { ChannelClosed, NodeChannel, NodeRequestError, type ChannelState } from 
 import {
 	isAgentKind,
 	isConversationTools,
+	isServiceTier,
 	LIMITS,
 	sanitize,
 	toBase64Url,
@@ -193,6 +194,15 @@ interface NodeEntry {
 	agentThreads: Map<string, AgentThreadState>;
 	activeAgentAttachments: Set<string>;
 	attachingAgents: Map<string, { channel: NodeChannel; promise: Promise<Results["agent.attach"]> }>;
+	agentSyncAttemptedLeaf: Map<string, string>;
+	agentConfigSeq: Map<string, number>;
+	pendingAgentConfig: Map<
+		string,
+		{
+			seq: number;
+			patch: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">>;
+		}
+	>;
 	checkouts?: Checkout[];
 	checkoutsTruncated?: boolean;
 	error?: string;
@@ -240,6 +250,26 @@ function emptyThread(agentId: string, attached: boolean, agent?: AgentInfo): Age
 		loadedEntries: {},
 		notices: [],
 	};
+}
+
+function lastLoadedEntryId(thread: AgentThreadState | undefined): string | undefined {
+	const last = thread?.entries.at(-1);
+	return last && typeof last.id === "string" && last.id.length > 0 ? last.id : undefined;
+}
+
+function hasEntryId(entries: readonly AgentAttachEntry[], id: string): boolean {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		if (entries[i]?.id === id) return true;
+	}
+	return false;
+}
+
+function entryMessageRole(entry: AgentAttachEntry | Record<string, unknown> | undefined): string | undefined {
+	if (!entry || typeof entry !== "object") return undefined;
+	const rec = entry as Record<string, unknown>;
+	if (rec.type !== "message") return undefined;
+	const msg = asRecord(rec.message);
+	return typeof msg?.role === "string" ? msg.role : undefined;
 }
 
 function mergeEntriesById(
@@ -809,7 +839,7 @@ export class NodesClient {
 	async attachAgent(
 		node: string,
 		agentId: string,
-		options: { afterEntryId?: string; limit?: number } = {},
+		options: { afterEntryId?: string; limit?: number; force?: boolean } = {},
 	): Promise<Results["agent.attach"]> {
 		const entry = this.#entry(node);
 		const channel = this.channel(node);
@@ -820,7 +850,7 @@ export class NodesClient {
 			if (inFlight && inFlight.channel === channel) {
 				return inFlight.promise;
 			}
-			if (existing?.attached && options.afterEntryId === undefined && options.limit === undefined) {
+			if (!options.force && existing?.attached && options.afterEntryId === undefined && options.limit === undefined) {
 				const existingAgent = entry.agents.find((a) => a.agentId === agentId);
 				return {
 					generation: existing.generation,
@@ -837,7 +867,9 @@ export class NodesClient {
 				};
 			}
 		}
-		const afterEntryId = options.afterEntryId ?? existing?.leafId ?? undefined;
+		// Never advance the incremental sync cursor from `existing.leafId` (which `agent.status`
+		// updates without delivering entries); always anchor on the last actually-loaded entry.
+		const afterEntryId = options.afterEntryId ?? lastLoadedEntryId(existing);
 		const limit = options.limit ?? 200;
 		const promise = (async () => {
 			const result = await this.#ask(node, "agent.attach", {
@@ -877,12 +909,18 @@ export class NodesClient {
 			const stillAttached = entry.activeAgentAttachments.has(agentId) && (!channel || entry.channel === channel);
 			const nextEntries = result.resync || !afterEntryId ? [...result.entries] : mergeEntriesById(current.entries, result.entries, false);
 			const nextCommands = cleanedCommands !== undefined ? cleanedCommands : current.availableCommands;
+			const nextLeafId = result.leafId !== undefined ? result.leafId : current.leafId;
+			if (nextLeafId && hasEntryId(nextEntries, nextLeafId)) {
+				entry.agentSyncAttemptedLeaf.delete(agentId);
+			} else if (nextLeafId && result.entries.length === 0 && !result.resync) {
+				entry.agentSyncAttemptedLeaf.set(agentId, nextLeafId);
+			}
 			const nextThread: AgentThreadState = {
 				...current,
 				attached: stillAttached,
 				generation: result.generation,
 				sessionId: typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : current.sessionId,
-				leafId: result.leafId !== undefined ? result.leafId : current.leafId,
+				leafId: nextLeafId,
 				entries: nextEntries,
 				hasMoreBefore: result.resync || !afterEntryId ? result.hasMoreBefore : current.hasMoreBefore,
 				resync: result.resync,
@@ -989,6 +1027,7 @@ export class NodesClient {
 		const entry = this.#entry(node);
 		entry.activeAgentAttachments.delete(agentId);
 		entry.attachingAgents.delete(agentId);
+		entry.agentSyncAttemptedLeaf.delete(agentId);
 		const thread = entry.agentThreads.get(agentId);
 		if (thread) {
 			const nextMap = new Map(entry.agentThreads);
@@ -1002,20 +1041,111 @@ export class NodesClient {
 		}
 	}
 
+	#patchAgentFields(
+		node: string,
+		agentId: string,
+		patch: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">>,
+	): void {
+		const entry = this.#entry(node);
+		const idx = entry.agents.findIndex((a) => a.agentId === agentId);
+		if (idx < 0) return;
+		const existing = entry.agents[idx]!;
+		const next: AgentInfo = { ...existing };
+		if ("provider" in patch) {
+			if (patch.provider === undefined) delete next.provider;
+			else next.provider = sanitize(patch.provider);
+		}
+		if ("model" in patch) {
+			if (patch.model === undefined) delete next.model;
+			else next.model = sanitize(patch.model);
+		}
+		if ("thinking" in patch) {
+			if (patch.thinking === undefined) delete next.thinking;
+			else next.thinking = sanitize(patch.thinking);
+		}
+		if ("serviceTier" in patch) {
+			if (patch.serviceTier === undefined) delete next.serviceTier;
+			else next.serviceTier = patch.serviceTier;
+		}
+		entry.agents = entry.agents.map((item, i) => (i === idx ? next : item));
+		this.#emit();
+	}
+
 	/** `agent.command`: sends any of the 10 RFC-004 agent commands. */
 	async commandAgent(node: string, agentId: string, command: AgentCommand): Promise<AgentCommandResponse> {
-		const { response } = await this.#ask(node, "agent.command", { agentId, command });
-		if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
-			const entry = this.#entry(node);
-			const thread = entry.agentThreads.get(agentId);
-			if (thread?.hostExit) {
-				const nextMap = new Map(entry.agentThreads);
-				nextMap.set(agentId, { ...thread, hostExit: undefined });
-				entry.agentThreads = nextMap;
-				this.#emit();
-			}
+		const entry = this.#entry(node);
+		const currentAgent = entry.agents.find((a) => a.agentId === agentId);
+		let rollbackKey: string | undefined;
+		let rollbackSeq = 0;
+		let rollbackPatch: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">> | undefined;
+
+		if (command.type === "set_model" && currentAgent) {
+			rollbackKey = `${agentId}:model`;
+			rollbackSeq = (entry.agentConfigSeq.get(rollbackKey) ?? 0) + 1;
+			entry.agentConfigSeq.set(rollbackKey, rollbackSeq);
+			rollbackPatch = {
+				provider: currentAgent.provider,
+				model: currentAgent.model,
+				...(command.serviceTier ? { serviceTier: currentAgent.serviceTier } : {}),
+			};
+			const optimisticPatch = {
+				provider: command.provider,
+				model: command.modelId,
+				...(command.serviceTier ? { serviceTier: command.serviceTier } : {}),
+			};
+			entry.pendingAgentConfig.set(rollbackKey, { seq: rollbackSeq, patch: optimisticPatch });
+			this.#patchAgentFields(node, agentId, optimisticPatch);
+		} else if (command.type === "set_thinking_level" && currentAgent) {
+			rollbackKey = `${agentId}:thinking`;
+			rollbackSeq = (entry.agentConfigSeq.get(rollbackKey) ?? 0) + 1;
+			entry.agentConfigSeq.set(rollbackKey, rollbackSeq);
+			rollbackPatch = { thinking: currentAgent.thinking };
+			const optimisticPatch = { thinking: command.level };
+			entry.pendingAgentConfig.set(rollbackKey, { seq: rollbackSeq, patch: optimisticPatch });
+			this.#patchAgentFields(node, agentId, optimisticPatch);
+		} else if (command.type === "set_service_tier" && currentAgent) {
+			rollbackKey = `${agentId}:serviceTier`;
+			rollbackSeq = (entry.agentConfigSeq.get(rollbackKey) ?? 0) + 1;
+			entry.agentConfigSeq.set(rollbackKey, rollbackSeq);
+			rollbackPatch = { serviceTier: currentAgent.serviceTier };
+			const optimisticPatch = { serviceTier: command.serviceTier };
+			entry.pendingAgentConfig.set(rollbackKey, { seq: rollbackSeq, patch: optimisticPatch });
+			this.#patchAgentFields(node, agentId, optimisticPatch);
 		}
-		return response;
+
+		try {
+			const { response } = await this.#ask(node, "agent.command", { agentId, command });
+			if (rollbackKey && entry.agentConfigSeq.get(rollbackKey) === rollbackSeq) {
+				entry.pendingAgentConfig.delete(rollbackKey);
+				if (response.data) {
+					const data = response.data;
+					const confirmed: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">> = {};
+					if (typeof data.provider === "string") confirmed.provider = data.provider;
+					if (typeof data.model === "string") confirmed.model = data.model;
+					if (typeof data.thinking === "string") confirmed.thinking = data.thinking;
+					if (isServiceTier(data.serviceTier)) confirmed.serviceTier = data.serviceTier;
+					if (Object.keys(confirmed).length > 0) {
+						this.#patchAgentFields(node, agentId, confirmed);
+					}
+				}
+			}
+			if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
+				const thread = entry.agentThreads.get(agentId);
+				if (thread?.hostExit) {
+					const nextMap = new Map(entry.agentThreads);
+					nextMap.set(agentId, { ...thread, hostExit: undefined });
+					entry.agentThreads = nextMap;
+					this.#emit();
+				}
+			}
+			return response;
+		} catch (error) {
+			if (rollbackKey && rollbackPatch && entry.agentConfigSeq.get(rollbackKey) === rollbackSeq) {
+				entry.pendingAgentConfig.delete(rollbackKey);
+				this.#patchAgentFields(node, agentId, rollbackPatch);
+			}
+			throw error;
+		}
 	}
 
 	/**
@@ -1024,12 +1154,29 @@ export class NodesClient {
 	 * `unsupported` / unknown-method errors (`COMPATIBILITY.md` §1.2).
 	 */
 	async setAgentServiceTier(node: string, agentId: string, serviceTier: ServiceTier): Promise<AgentInfo | undefined> {
+		const entry = this.#entry(node);
+		const currentAgent = entry.agents.find((a) => a.agentId === agentId);
+		const seqKey = `${agentId}:serviceTier`;
+		const seq = (entry.agentConfigSeq.get(seqKey) ?? 0) + 1;
+		entry.agentConfigSeq.set(seqKey, seq);
+		const prevTier = currentAgent?.serviceTier;
+		if (currentAgent) {
+			entry.pendingAgentConfig.set(seqKey, { seq, patch: { serviceTier } });
+			this.#patchAgentFields(node, agentId, { serviceTier });
+		}
 		try {
 			const { agent } = await this.#ask(node, "agent.set_service_tier", { agentId, serviceTier });
 			const cleaned = cleanAgent(agent);
-			this.#upsertAgent(node, cleaned);
+			if (entry.agentConfigSeq.get(seqKey) === seq) {
+				entry.pendingAgentConfig.delete(seqKey);
+				this.#upsertAgent(node, cleaned);
+			}
 			return cleaned;
 		} catch (error) {
+			if (currentAgent && entry.agentConfigSeq.get(seqKey) === seq) {
+				entry.pendingAgentConfig.delete(seqKey);
+				this.#patchAgentFields(node, agentId, { serviceTier: prevTier });
+			}
 			if (
 				error instanceof NodeRequestError &&
 				(error.code === "unsupported" ||
@@ -1423,6 +1570,9 @@ export class NodesClient {
 				agentThreads: new Map(),
 				activeAgentAttachments: new Set(),
 				attachingAgents: new Map(),
+				agentSyncAttemptedLeaf: new Map(),
+				agentConfigSeq: new Map(),
+				pendingAgentConfig: new Map(),
 				epoch: 0,
 				handshakeRetries: 0,
 			};
@@ -1433,6 +1583,7 @@ export class NodesClient {
 
 	#markThreadsDetached(entry: NodeEntry): void {
 		entry.attachingAgents.clear();
+		entry.agentSyncAttemptedLeaf.clear();
 		if (entry.agentThreads.size === 0) return;
 		let changed = false;
 		const nextMap = new Map<string, AgentThreadState>();
@@ -1554,7 +1705,7 @@ export class NodesClient {
 			if (this.capabilities(node).has("agent")) {
 				void this.refreshAgents(node).catch(() => {});
 				for (const agentId of entry.activeAgentAttachments) {
-					const afterEntryId = entry.agentThreads.get(agentId)?.leafId ?? undefined;
+					const afterEntryId = lastLoadedEntryId(entry.agentThreads.get(agentId));
 					void this.attachAgent(node, agentId, { ...(afterEntryId ? { afterEntryId } : {}) }).catch(() => {});
 				}
 			}
@@ -1676,24 +1827,93 @@ export class NodesClient {
 		this.#emit();
 	}
 
+	#maybeCatchUpThread(node: string, agentId: string, expectedLeafId: string | null | undefined): void {
+		if (!expectedLeafId) return;
+		const entry = this.#entry(node);
+		if (!entry.activeAgentAttachments.has(agentId)) return;
+		if (!this.channel(node)) return;
+		if (entry.attachingAgents.has(agentId)) return;
+		const thread = entry.agentThreads.get(agentId);
+		if (thread && hasEntryId(thread.entries, expectedLeafId)) {
+			entry.agentSyncAttemptedLeaf.delete(agentId);
+			return;
+		}
+		if (entry.agentSyncAttemptedLeaf.get(agentId) === expectedLeafId) return;
+		entry.agentSyncAttemptedLeaf.set(agentId, expectedLeafId);
+		const afterEntryId = lastLoadedEntryId(thread);
+		void this.attachAgent(node, agentId, { ...(afterEntryId ? { afterEntryId } : {}), force: true }).catch(() => {});
+	}
+
+	#applyPendingConfig(entry: NodeEntry, agent: AgentInfo): AgentInfo {
+		let merged: AgentInfo | undefined;
+		for (const suffix of ["model", "thinking", "serviceTier"] as const) {
+			const pending = entry.pendingAgentConfig.get(`${agent.agentId}:${suffix}`);
+			if (!pending) continue;
+			merged ??= { ...agent };
+			if ("provider" in pending.patch && pending.patch.provider !== undefined) merged.provider = sanitize(pending.patch.provider);
+			if ("model" in pending.patch && pending.patch.model !== undefined) merged.model = sanitize(pending.patch.model);
+			if ("thinking" in pending.patch && pending.patch.thinking !== undefined) merged.thinking = sanitize(pending.patch.thinking);
+			if ("serviceTier" in pending.patch && pending.patch.serviceTier !== undefined) merged.serviceTier = pending.patch.serviceTier;
+		}
+		return merged ?? agent;
+	}
+
 	#upsertAgent(node: string, agent: AgentInfo): void {
 		const entry = this.#entry(node);
-		const index = entry.agents.findIndex((item) => item.agentId === agent.agentId);
-		entry.agents = index < 0 ? [agent, ...entry.agents] : entry.agents.map((item, i) => (i === index ? agent : item));
+		const effectiveAgent = this.#applyPendingConfig(entry, agent);
+		const index = entry.agents.findIndex((item) => item.agentId === effectiveAgent.agentId);
+		entry.agents =
+			index < 0 ? [effectiveAgent, ...entry.agents] : entry.agents.map((item, i) => (i === index ? effectiveAgent : item));
 		const existingThread = entry.agentThreads.get(agent.agentId);
+		let triggerResyncForRotation = false;
+		let catchUpLeafId: string | undefined;
 		if (existingThread) {
+			const rotatedSession = Boolean(agent.sessionId && existingThread.sessionId && agent.sessionId !== existingThread.sessionId);
 			const nextMap = new Map(entry.agentThreads);
-			nextMap.set(agent.agentId, {
-				...existingThread,
-				generation: agent.generation,
-				sessionId: agent.sessionId || existingThread.sessionId,
-				leafId: agent.leafId ?? existingThread.leafId,
-				runState: agent.runState,
-				...(agent.runState !== "interrupted" ? { hostExit: undefined } : {}),
-			});
+			if (rotatedSession) {
+				entry.agentSyncAttemptedLeaf.delete(agent.agentId);
+				nextMap.set(agent.agentId, {
+					...existingThread,
+					generation: agent.generation,
+					sessionId: agent.sessionId,
+					leafId: agent.leafId ?? null,
+					entries: [],
+					hasMoreBefore: false,
+					resync: false,
+					streamingMessages: [],
+					bashExecutions: [],
+					loadedEntries: {},
+					runState: agent.runState,
+					...(agent.runState !== "interrupted" ? { hostExit: undefined } : {}),
+				});
+				triggerResyncForRotation = existingThread.attached && entry.activeAgentAttachments.has(agent.agentId);
+			} else {
+				const nextLeafId = agent.leafId ?? existingThread.leafId;
+				nextMap.set(agent.agentId, {
+					...existingThread,
+					generation: agent.generation,
+					sessionId: agent.sessionId || existingThread.sessionId,
+					leafId: nextLeafId,
+					runState: agent.runState,
+					...(agent.runState !== "interrupted" ? { hostExit: undefined } : {}),
+				});
+				if (
+					agent.runState === "idle" &&
+					existingThread.attached &&
+					nextLeafId &&
+					!hasEntryId(existingThread.entries, nextLeafId)
+				) {
+					catchUpLeafId = nextLeafId;
+				}
+			}
 			entry.agentThreads = nextMap;
 		}
 		this.#emit();
+		if (triggerResyncForRotation && this.channel(node) && !entry.attachingAgents.has(agent.agentId)) {
+			void this.attachAgent(node, agent.agentId, { force: true }).catch(() => {});
+		} else if (catchUpLeafId) {
+			this.#maybeCatchUpThread(node, agent.agentId, catchUpLeafId);
+		}
 	}
 
 	#applyAgentEvent(node: string, agentId: string, event: AgentEventPayload): void {
@@ -1778,19 +1998,59 @@ export class NodesClient {
 				const rawEntry = asRecord(event.entry);
 				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
 					const record = rawEntry as SessionEntryRecord;
+					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
+					const hasGap = parentId !== null && !hasEntryId(existing.entries, parentId);
+					if (hasGap && existing.attached && entry.activeAgentAttachments.has(agentId) && this.channel(node)) {
+						// An intermediate persisted entry was missed before this record (e.g. an older daemon
+						// that skipped regular message entries). Preserve the pre-gap `entries` cursor and pull
+						// the missing range from disk instead of advancing past the gap.
+						nextThread = { ...existing, leafId: record.id };
+						entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+						queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, record.id));
+						break;
+					}
+					const role = entryMessageRole(record);
+					const clearsStreaming = role === "assistant";
+					const clearsBash = role === "assistant" || role === "toolResult" || role === "bashExecution";
 					const entries = mergeEntriesById(existing.entries, [record], false);
+					entry.agentSyncAttemptedLeaf.delete(agentId);
 					nextThread = {
 						...existing,
 						entries,
 						leafId: record.id,
-						streamingMessages: [],
-						bashExecutions: [],
+						streamingMessages: clearsStreaming ? [] : existing.streamingMessages,
+						bashExecutions: clearsBash ? [] : existing.bashExecutions,
 					};
 					entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
 				}
 				break;
 			}
-			case "message_end":
+			case "message_end": {
+				const rawEntry = asRecord(event.entry);
+				let entries = existing.entries;
+				let leafId = existing.leafId;
+				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					const record = rawEntry as SessionEntryRecord;
+					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
+					const hasGap = parentId !== null && !hasEntryId(entries, parentId);
+					if (!hasGap || !existing.attached || !this.channel(node)) {
+						entries = mergeEntriesById(entries, [record], false);
+						leafId = record.id;
+					}
+				}
+				const rawMsg = asRecord(event.message);
+				const msgRole = typeof rawMsg?.role === "string" ? rawMsg.role : undefined;
+				const clearsStreaming = !msgRole || msgRole === "assistant";
+				const clearsBash = clearsStreaming || msgRole === "toolResult" || msgRole === "bashExecution";
+				nextThread = {
+					...existing,
+					entries,
+					leafId,
+					streamingMessages: clearsStreaming ? [] : existing.streamingMessages,
+					bashExecutions: clearsBash ? [] : existing.bashExecutions,
+				};
+				break;
+			}
 			case "turn_end":
 			case "agent_end":
 			case "agent_settled": {
@@ -1798,8 +2058,13 @@ export class NodesClient {
 				let entries = existing.entries;
 				let leafId = existing.leafId;
 				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
-					entries = mergeEntriesById(entries, [rawEntry as SessionEntryRecord], false);
-					leafId = rawEntry.id;
+					const record = rawEntry as SessionEntryRecord;
+					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
+					const hasGap = parentId !== null && !hasEntryId(entries, parentId);
+					if (!hasGap || !existing.attached || !this.channel(node)) {
+						entries = mergeEntriesById(entries, [record], false);
+						leafId = record.id;
+					}
 				}
 				const notices =
 					event.aborted === true
@@ -1816,6 +2081,10 @@ export class NodesClient {
 					bashExecutions: [],
 					notices,
 				};
+				const expectedLeaf = leafId ?? agent?.leafId;
+				if (expectedLeaf && !hasEntryId(entries, expectedLeaf)) {
+					queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, expectedLeaf));
+				}
 				break;
 			}
 			case "host_exit": {

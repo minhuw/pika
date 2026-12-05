@@ -34,6 +34,8 @@ import {
 	readSessionModes,
 	resolveAgentModulePaths,
 	resolveEnabledOptionalModules,
+	SessionEntrySyncer,
+	toWireSessionEntry,
 } from "../src/agent-host.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
@@ -806,5 +808,160 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(slashNewReply.response.data?.handledCommand).toBe("new");
 		const afterSlashNew = await slashNewWait;
 		expect((afterSlashNew.agent as AgentInfo).sessionId).not.toBe(sessionIdAfterNewCmd);
+	}, 30_000);
+
+	it("SessionEntrySyncer emits new branch entries once in order and stubs oversized entries > 256 KiB", () => {
+		const e1 = { id: "e1", parentId: null, type: "model_change", timestamp: "2026-12-06T00:00:00Z" };
+		const e2 = { id: "e2", parentId: "e1", type: "message", message: { role: "user", content: "hi" } };
+		const huge = {
+			id: "e3",
+			parentId: "e2",
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: "x".repeat(LIMITS.oversizedEntryThreshold + 1024) }] },
+		};
+		const branch: unknown[] = [e1];
+		const sm = {
+			getLeafId: () => (branch.at(-1) as { id?: string } | undefined)?.id ?? null,
+			getBranch: () => [...branch] as never,
+		};
+		const syncer = new SessionEntrySyncer(sm.getBranch(), sm.getLeafId());
+		expect(syncer.flush(sm)).toEqual([]);
+
+		branch.push(e2, huge);
+		const flushed = syncer.flush(sm);
+		expect(flushed).toHaveLength(2);
+		expect(flushed[0]).toMatchObject({ id: "e2", type: "message" });
+		const stub = flushed[1] as OversizedSessionEntryStub;
+		expect(stub.id).toBe("e3");
+		expect(stub.oversized).toBe(true);
+		expect(stub.byteLength).toBeGreaterThan(LIMITS.oversizedEntryThreshold);
+		expect(syncer.flush(sm)).toEqual([]);
+		expect(toWireSessionEntry(e2 as never)).toMatchObject({ id: "e2", type: "message" });
+	});
+
+	it("real agent-host emits entry_appended for user & assistant messages before agent_end and switches hibernated model/thinking without hydrating", async () => {
+		const realWorker = join(ROOT, "src", "agent-host.ts");
+		const env = createEnv({
+			workerPath: realWorker,
+			skipAgentModules: true,
+			injectFauxProvider: true,
+			idleHibernateMs: 350,
+		});
+		const c = env.connect("admin", "live-stream-peer");
+
+		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			cwd: env.workspace.dir,
+			name: "live-stream-test",
+			provider: "pika-host-faux",
+			model: "test",
+			thinking: "low",
+		});
+
+		const initialAttach = await c.request<{ entries: AgentAttachEntry[]; leafId: string | null }>("agent.attach", {
+			agentId: agent.agentId,
+		});
+		const seenIds = new Set(initialAttach.entries.map((e: AgentAttachEntry) => e.id));
+
+		const appendedDuringTurn: Array<{ id: string; parentId: string | null; type: string; role?: string }> = [];
+		let sawAgentEndBeforeAssistant = false;
+		let sawAssistantEntry = false;
+		const turnIdle = new Promise<AgentInfo>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("timed out waiting for live turn")), 15_000);
+			const orig = c.inbox.push.bind(c.inbox);
+			c.inbox.push = (msg) => {
+				if (msg.type === "agent.event" && msg.agentId === agent.agentId) {
+					const ev = msg.event as Record<string, unknown>;
+					if (ev.type === "entry_appended" && ev.entry && typeof ev.entry === "object") {
+						const rec = ev.entry as { id?: string; parentId?: string | null; type?: string; message?: { role?: string } };
+						if (typeof rec.id === "string" && typeof rec.type === "string") {
+							const role = rec.type === "message" ? rec.message?.role : undefined;
+							appendedDuringTurn.push({
+								id: rec.id,
+								parentId: typeof rec.parentId === "string" ? rec.parentId : null,
+								type: rec.type,
+								...(role ? { role } : {}),
+							});
+							if (role === "assistant") sawAssistantEntry = true;
+						}
+					} else if (ev.type === "agent_end" && !sawAssistantEntry) {
+						sawAgentEndBeforeAssistant = true;
+					}
+				}
+				if (
+					msg.type === "agent.status" &&
+					(msg.agent as AgentInfo).agentId === agent.agentId &&
+					(msg.agent as AgentInfo).runState === "idle" &&
+					sawAssistantEntry
+				) {
+					clearTimeout(timer);
+					c.inbox.push = orig;
+					resolve(msg.agent as AgentInfo);
+				}
+				orig(msg);
+			};
+		});
+
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "hello live transcript" },
+		});
+		const settledAgent = await turnIdle;
+
+		expect(sawAgentEndBeforeAssistant).toBe(false);
+		expect(appendedDuringTurn.some((e) => e.role === "user")).toBe(true);
+		expect(appendedDuringTurn.some((e) => e.role === "assistant")).toBe(true);
+		// Every appended entry must chain strictly from an already-seen entry (no skipped parent gaps).
+		for (const item of appendedDuringTurn) {
+			if (item.parentId !== null) {
+				expect(seenIds.has(item.parentId)).toBe(true);
+			}
+			seenIds.add(item.id);
+		}
+		expect(settledAgent.leafId).toBe(appendedDuringTurn.at(-1)?.id);
+
+		// Re-attaching with the last streamed entry ID must report 0 missed entries and no resync.
+		const reattach = await c.request<{ entries: AgentAttachEntry[]; resync: boolean }>("agent.attach", {
+			agentId: agent.agentId,
+			afterEntryId: appendedDuringTurn.at(-1)!.id,
+		});
+		expect(reattach.entries).toEqual([]);
+		expect(reattach.resync).toBe(false);
+
+		// Wait for idle hibernation (0 live workers).
+		await until(() => env.daemon.agents.liveCount === 0, 10_000, "agent hibernated");
+
+		// Switching model and thinking while hibernated must complete instantly WITHOUT hydrating a worker.
+		const hibModelRes = await c.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "set_model", provider: "pika-host-faux", modelId: "test-small", serviceTier: "fast" },
+		});
+		expect(hibModelRes.response.data).toMatchObject({ provider: "pika-host-faux", model: "test-small", serviceTier: "fast" });
+		expect(env.daemon.agents.liveCount).toBe(0);
+
+		const hibThinkingRes = await c.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "set_thinking_level", level: "high" },
+		});
+		expect(hibThinkingRes.response.data).toMatchObject({ thinking: "high" });
+		expect(env.daemon.agents.liveCount).toBe(0);
+
+		// Sending a prompt wakes the hibernated worker with the updated model and thinking level applied.
+		const wakeIdle = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).runState === "idle" &&
+				(m.agent as AgentInfo).model === "test-small",
+			15_000,
+			"woken agent settled with updated model",
+		);
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "wake after hibernated model switch" },
+		});
+		const woken = (await wakeIdle).agent as AgentInfo;
+		expect(woken.model).toBe("test-small");
+		expect(woken.serviceTier).toBe("fast");
+		expect(env.daemon.agents.liveCount).toBe(1);
 	}, 30_000);
 });

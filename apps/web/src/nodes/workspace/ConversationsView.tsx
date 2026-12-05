@@ -37,7 +37,7 @@ import {
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { agentMark, StatusGlyph } from "./status";
 import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
-import { groupTranscriptEntries, WorklogGroupView } from "./WorklogGroup";
+import { groupTranscriptEntries, hasVisibleTranscriptItems, WorklogGroupView } from "./WorklogGroup";
 
 export interface ConversationEntry {
 	key: string;
@@ -556,8 +556,12 @@ export function ConversationCanvas({
 	const [updatingTool, setUpdatingTool] = useState<keyof ConversationTools | null>(null);
 	const [loadingMore, setLoadingMore] = useState(false);
 	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
+	const [pendingModel, setPendingModel] = useState<{ agentId: string; provider: string; modelId: string; seq: number } | null>(null);
+	const [pendingThinking, setPendingThinking] = useState<{ agentId: string; level: AgentThinkingLevel; seq: number } | null>(null);
+	const [pendingTier, setPendingTier] = useState<{ agentId: string; tier: ServiceTier; seq: number } | null>(null);
 	const [error, setError] = useState<string>();
 	const scrollRef = useRef<HTMLDivElement>(null);
+	const configSeqRef = useRef(0);
 
 	// Keep draft target node synced to an available capable node.
 	useEffect(() => {
@@ -603,6 +607,9 @@ export function ConversationCanvas({
 
 	useEffect(() => {
 		setError(undefined);
+		setPendingModel(null);
+		setPendingThinking(null);
+		setPendingTier(null);
 	}, [activeNodeId, activeAgentId]);
 
 	const entries = thread?.entries ?? [];
@@ -610,6 +617,7 @@ export function ConversationCanvas({
 	const notices = thread?.notices ?? [];
 	const pendingRequests = useMemo(() => active?.agent.pendingRequests ?? [], [active?.agent.pendingRequests]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
+	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
 
 	useEffect(() => {
 		const el = scrollRef.current;
@@ -620,14 +628,23 @@ export function ConversationCanvas({
 	const running = active !== undefined && (runState === "running" || runState === "waiting_approval" || runState === "queued");
 	const interrupted = active !== undefined && (runState === "interrupted" || Boolean(thread?.hostExit));
 
-	const currentProvider = active ? active.agent.provider : draftProvider;
-	const currentModelId = active ? active.agent.model : draftModelId;
+	const activePendingModel = active && pendingModel?.agentId === active.agent.agentId ? pendingModel : null;
+	const activePendingThinking = active && pendingThinking?.agentId === active.agent.agentId ? pendingThinking : null;
+	const activePendingTier = active && pendingTier?.agentId === active.agent.agentId ? pendingTier : null;
+	const currentProvider = active ? (activePendingModel ? activePendingModel.provider : active.agent.provider) : draftProvider;
+	const currentModelId = active ? (activePendingModel ? activePendingModel.modelId : active.agent.model) : draftModelId;
 	const currentThinking: AgentThinkingLevel | undefined = active
-		? isThinkingLevel(active.agent.thinking)
-			? active.agent.thinking
-			: undefined
+		? activePendingThinking
+			? activePendingThinking.level
+			: isThinkingLevel(active.agent.thinking)
+				? active.agent.thinking
+				: undefined
 		: draftThinking;
-	const currentServiceTier: ServiceTier | undefined = active ? active.agent.serviceTier : draftServiceTier;
+	const currentServiceTier: ServiceTier | undefined = active
+		? activePendingTier
+			? activePendingTier.tier
+			: active.agent.serviceTier
+		: draftServiceTier;
 	const currentModelMeta = useMemo(
 		() => (currentProvider && currentModelId ? findModelMetadata(resolvedProviders, currentProvider, currentModelId) : undefined),
 		[resolvedProviders, currentProvider, currentModelId],
@@ -651,7 +668,11 @@ export function ConversationCanvas({
 	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
 		setModelPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
 		if (active) {
-			void runActiveCmd({ type: "set_model", provider: nextProvider, modelId: nextModelId });
+			const seq = ++configSeqRef.current;
+			setPendingModel({ agentId: active.agent.agentId, provider: nextProvider, modelId: nextModelId, seq });
+			void runActiveCmd({ type: "set_model", provider: nextProvider, modelId: nextModelId }).finally(() => {
+				setPendingModel((cur) => (cur && cur.seq === seq ? null : cur));
+			});
 		} else {
 			setDraftProvider(nextProvider);
 			setDraftModelId(nextModelId);
@@ -661,7 +682,11 @@ export function ConversationCanvas({
 	const handleSelectThinking = (level: AgentThinkingLevel) => {
 		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
 		if (active) {
-			void runActiveCmd({ type: "set_thinking_level", level });
+			const seq = ++configSeqRef.current;
+			setPendingThinking({ agentId: active.agent.agentId, level, seq });
+			void runActiveCmd({ type: "set_thinking_level", level }).finally(() => {
+				setPendingThinking((cur) => (cur && cur.seq === seq ? null : cur));
+			});
 		} else {
 			setDraftThinking(level);
 		}
@@ -671,10 +696,16 @@ export function ConversationCanvas({
 		setModelPrefs((current) => saveLastSelection({ serviceTier: tier }, current));
 		if (active) {
 			if (onChangeServiceTier) {
+				const seq = ++configSeqRef.current;
 				setError(undefined);
-				void Promise.resolve(onChangeServiceTier(active.node.info.id, active.agent.agentId, tier)).catch((failure) => {
-					setError(failure instanceof Error ? failure.message : String(failure));
-				});
+				setPendingTier({ agentId: active.agent.agentId, tier, seq });
+				void Promise.resolve(onChangeServiceTier(active.node.info.id, active.agent.agentId, tier))
+					.catch((failure) => {
+						setError(failure instanceof Error ? failure.message : String(failure));
+					})
+					.finally(() => {
+						setPendingTier((cur) => (cur && cur.seq === seq ? null : cur));
+					});
 			}
 		} else {
 			setDraftServiceTier(tier);
@@ -918,7 +949,7 @@ export function ConversationCanvas({
 								</div>
 							)}
 
-							{entries.length === 0 && streamingMessages.length === 0 && (
+							{!hasVisibleEntries && streamingMessages.length === 0 && (
 								<p className="py-10 text-center text-[13px] text-subtle" data-conversation-empty="">
 									{runState === "hibernated"
 										? "This conversation is hibernated. Send a message below to wake it."

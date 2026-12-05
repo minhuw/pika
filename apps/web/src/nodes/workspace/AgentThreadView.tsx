@@ -40,6 +40,7 @@ import { agentMark, StatusGlyph } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
 import {
 	groupTranscriptEntries,
+	hasVisibleTranscriptItems,
 	StreamingBashBlock,
 	StreamingThinkingBlock,
 	WorklogGroupView,
@@ -958,17 +959,22 @@ export function AgentThreadView({
 	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
 	const [commandError, setCommandError] = useState<string>();
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
+	const [pendingModel, setPendingModel] = useState<{ agentId: string; provider: string; modelId: string; seq: number } | null>(null);
+	const [pendingThinking, setPendingThinking] = useState<{ agentId: string; level: AgentThinkingLevel; seq: number } | null>(null);
 	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: string[] } | null>(null);
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(true);
 	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
+	const configSeqRef = useRef(0);
 
 	useEffect(() => {
 		if (prevAgentIdRef.current !== agentId) {
 			prevAgentIdRef.current = agentId;
 			setSending(false);
 			setCommandError(undefined);
+			setPendingModel(null);
+			setPendingThinking(null);
 			setInspectedDescendant(null);
 			setModelPrefs(loadModelPreferences());
 		}
@@ -1040,6 +1046,7 @@ export function AgentThreadView({
 	const notices = thread?.notices ?? [];
 	const pendingRequests = useMemo(() => agent?.pendingRequests ?? [], [agent?.pendingRequests]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
+	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
 
 	useEffect(() => {
 		const el = scrollRef.current;
@@ -1057,7 +1064,15 @@ export function AgentThreadView({
 	const runState = thread?.runState ?? agent.runState;
 	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
 	const interrupted = runState === "interrupted" || Boolean(thread?.hostExit);
-	const activeThinking = isThinkingLevel(agent.thinking) ? agent.thinking : undefined;
+	const activePendingModel = pendingModel && pendingModel.agentId === agent.agentId ? pendingModel : null;
+	const activePendingThinking = pendingThinking && pendingThinking.agentId === agent.agentId ? pendingThinking : null;
+	const displayProvider = activePendingModel ? activePendingModel.provider : agent.provider;
+	const displayModelId = activePendingModel ? activePendingModel.modelId : agent.model;
+	const activeThinking = activePendingThinking
+		? activePendingThinking.level
+		: isThinkingLevel(agent.thinking)
+			? agent.thinking
+			: undefined;
 	const resolvedFilePaths = filePaths ?? (loadedFiles?.cwd === agent.cwd ? loadedFiles.paths : []);
 
 	const runCmd = async (command: AgentCommand) => {
@@ -1070,13 +1085,23 @@ export function AgentThreadView({
 	};
 
 	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
+		const targetAgentId = agent.agentId;
+		const seq = ++configSeqRef.current;
 		setModelPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
-		void runCmd({ type: "set_model", provider: nextProvider, modelId: nextModelId });
+		setPendingModel({ agentId: targetAgentId, provider: nextProvider, modelId: nextModelId, seq });
+		void runCmd({ type: "set_model", provider: nextProvider, modelId: nextModelId }).finally(() => {
+			setPendingModel((cur) => (cur && cur.seq === seq ? null : cur));
+		});
 	};
 
 	const handleSelectThinking = (level: AgentThinkingLevel) => {
+		const targetAgentId = agent.agentId;
+		const seq = ++configSeqRef.current;
 		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
-		void runCmd({ type: "set_thinking_level", level });
+		setPendingThinking({ agentId: targetAgentId, level, seq });
+		void runCmd({ type: "set_thinking_level", level }).finally(() => {
+			setPendingThinking((cur) => (cur && cur.seq === seq ? null : cur));
+		});
 	};
 
 	const handleToggleSelfdrive = () => {
@@ -1333,7 +1358,7 @@ export function AgentThreadView({
 						</div>
 					)}
 
-					{entries.length === 0 && streamingMessages.length === 0 && bashExecutions.length === 0 && (
+					{!hasVisibleEntries && streamingMessages.length === 0 && bashExecutions.length === 0 && (
 						<p className="py-6 text-center text-[13px] text-subtle" data-agent-empty="">
 							{runState === "hibernated"
 								? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
@@ -1440,8 +1465,9 @@ export function AgentThreadView({
 				<ComposerDock
 					key={agent.agentId}
 					providers={providers}
-					provider={agent.provider}
-					modelId={agent.model}
+					provider={displayProvider}
+					modelId={displayModelId}
+					switchingModel={activePendingModel !== null}
 					onSelectModel={handleSelectModel}
 					canManageProviders={clientRole === "admin"}
 					onConnectProvider={onConnectProvider}

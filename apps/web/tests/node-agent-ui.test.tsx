@@ -399,6 +399,82 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		expect(threadEl.querySelector("[data-open-shell-tab]")).toBeNull();
 		expect(threadEl.querySelector("[data-agent-overflow-menu]")).toBeNull();
 	});
+
+	it("renders empty prompt hint when entries contain only invisible metadata and updates model capsule optimistically", async () => {
+		let resolveCmd: (() => void) | undefined;
+		let rejectCmd: ((err: Error) => void) | undefined;
+		const onCommand = vi.fn(
+			() =>
+				new Promise<void>((res, rej) => {
+					resolveCmd = res;
+					rejectCmd = rej;
+				}),
+		);
+		const providers = [
+			{
+				providerId: "anthropic",
+				name: "Anthropic",
+				configured: true,
+				models: [
+					{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", reasoning: true, contextWindow: 200_000 },
+					{ id: "claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true, contextWindow: 200_000 },
+				],
+			},
+		];
+		render(
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState: "idle", provider: "anthropic", model: "claude-sonnet-5-5" })}
+				thread={makeThread({
+					runState: "idle",
+					entries: [
+						{ id: "m1", parentId: null, type: "model_change", provider: "anthropic", modelId: "claude-sonnet-5-5" },
+						{ id: "c1", parentId: "m1", type: "custom", customType: "pi-extensions.timing", data: { ms: 10 } },
+					],
+				})}
+				providers={providers}
+				connected
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={onCommand}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
+
+		// Non-visible metadata entries must not produce a blank transcript without the empty-state hint.
+		expect(document.querySelector("[data-agent-empty]")).not.toBeNull();
+
+		// Switching model updates the capsule immediately with switching feedback while RPC is in-flight.
+		const trigger = document.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		expect(trigger.textContent).toContain("Claude Sonnet 5.5");
+		fireEvent.click(trigger);
+		const opusOption = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-model-row='anthropic/claude-opus-5-5']");
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		fireEvent.click(opusOption);
+
+		expect(trigger.textContent).toContain("Claude Opus 5.5");
+		expect(trigger.getAttribute("data-model-switching")).toBe("true");
+		expect(onCommand).toHaveBeenCalledWith("ag-1", {
+			type: "set_model",
+			provider: "anthropic",
+			modelId: "claude-opus-5-5",
+		});
+
+		// Rejecting the RPC rolls back to the authoritative model and surfaces the error.
+		await act(async () => {
+			rejectCmd!(new Error("model unavailable"));
+		});
+		await waitFor(() => expect(trigger.getAttribute("data-model-switching")).toBeNull());
+		expect(trigger.textContent).toContain("Claude Sonnet 5.5");
+		expect(document.querySelector("[data-agent-command-error]")?.textContent).toContain("model unavailable");
+		void resolveCmd;
+	});
 });
 
 describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first delete", () => {

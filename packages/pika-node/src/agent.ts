@@ -2270,6 +2270,45 @@ export class AgentManager {
 
 	async command(agentId: string, command: AgentCommand): Promise<{ response: AgentCommandResponse }> {
 		const session = this.#requireAgent(agentId);
+		const isConfigCommand =
+			command.type === "set_model" || command.type === "set_thinking_level" || command.type === "set_service_tier";
+		const liveWorker =
+			session.worker &&
+			!session.worker.hibernating &&
+			!session.worker.evicting &&
+			!session.worker.stopping &&
+			!session.worker.deleting
+				? session.worker
+				: undefined;
+		// Persist model/thinking/tier switches directly on hibernated/non-hydrated sessions without
+		// cold-booting an `agent-host` worker (keeps hibernated sessions at 0 MB RAM and avoids
+		// multi-second startup stalls on dropdown selection; applied immediately on next wake).
+		if (isConfigCommand && !liveWorker && !session.hydrating && !session.recyclePromise) {
+			let data: Record<string, unknown>;
+			if (command.type === "set_model") {
+				session.record.provider = command.provider;
+				session.record.model = command.modelId;
+				if (command.serviceTier && isServiceTier(command.serviceTier)) {
+					session.record.serviceTier = command.serviceTier;
+				}
+				data = {
+					provider: session.record.provider,
+					model: session.record.model,
+					...(session.record.serviceTier ? { serviceTier: session.record.serviceTier } : {}),
+				};
+			} else if (command.type === "set_thinking_level") {
+				session.record.thinking = command.level;
+				data = { thinking: session.record.thinking };
+			} else {
+				session.record.serviceTier = command.serviceTier;
+				data = { serviceTier: session.record.serviceTier };
+			}
+			session.record.updatedAt = Date.now();
+			this.#saveCatalog();
+			this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
+			return { response: { command: command.type, data } };
+		}
+
 		if (session.record.kind !== "conversation") {
 			this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
 		}

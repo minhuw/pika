@@ -63,6 +63,7 @@ import {
 	DEFAULT_CONVERSATION_TOOLS,
 	isServiceTier,
 	LIMITS,
+	type AgentAttachEntry,
 	type AgentCommand,
 	type AgentContextUsage,
 	type AgentEventPayload,
@@ -75,8 +76,10 @@ import {
 	type DiffReviewPayload,
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
+	type OversizedSessionEntryStub,
 	type PendingAgentUIRequest,
 	type ServiceTier,
+	type SessionEntryRecord,
 	type StopTaskTarget,
 } from "@pika/protocol/protocol";
 import {
@@ -705,6 +708,82 @@ export async function dispatchHostStopTask(target: StopTaskTarget): Promise<Agen
 	}
 }
 
+const WIRE_PREVIEW_MAX_CHARS = 512;
+
+/**
+ * Converts a persisted `SessionEntry` into a wire-safe `AgentAttachEntry`, replacing entries
+ * exceeding `LIMITS.oversizedEntryThreshold` (256 KiB) with an `OversizedSessionEntryStub`
+ * matching `readSessionEntriesFromFile()`.
+ */
+export function toWireSessionEntry(entry: SessionEntry): AgentAttachEntry {
+	const raw = JSON.stringify(entry);
+	const byteLength = Buffer.byteLength(raw, "utf8");
+	if (byteLength > LIMITS.oversizedEntryThreshold) {
+		const cleaned = raw.replace(/\s+/g, " ").trim();
+		const preview = cleaned.length > WIRE_PREVIEW_MAX_CHARS ? `${cleaned.slice(0, WIRE_PREVIEW_MAX_CHARS)}…` : cleaned;
+		const stub: OversizedSessionEntryStub = {
+			id: entry.id,
+			type: entry.type,
+			parentId: typeof entry.parentId === "string" ? entry.parentId : null,
+			oversized: true,
+			byteLength,
+			preview,
+		};
+		return stub;
+	}
+	return entry as unknown as SessionEntryRecord;
+}
+
+/**
+ * Tracks persisted `SessionManager` branch entries already forwarded over the live event stream
+ * so regular LLM messages (`user`, `assistant`, `toolResult`, `bashExecution`, `compaction`, etc.)
+ * are emitted in exact branch order alongside extension `entry_appended` records without gaps or
+ * duplicates.
+ */
+export class SessionEntrySyncer {
+	#emittedIds = new Set<string>();
+	#lastLeafId: string | null = null;
+
+	constructor(initialBranch: readonly SessionEntry[] = [], initialLeafId?: string | null) {
+		this.seed(initialBranch, initialLeafId);
+	}
+
+	seed(branch: readonly SessionEntry[], leafId?: string | null): void {
+		this.#emittedIds.clear();
+		for (const entry of branch) {
+			if (typeof entry.id === "string" && entry.id.length > 0) {
+				this.#emittedIds.add(entry.id);
+			}
+		}
+		this.#lastLeafId = leafId !== undefined ? leafId : (branch.at(-1)?.id ?? null);
+	}
+
+	hasEmitted(id: string): boolean {
+		return this.#emittedIds.has(id);
+	}
+
+	markEmitted(id: string): void {
+		if (id.length > 0) {
+			this.#emittedIds.add(id);
+		}
+	}
+
+	flush(sessionManager: { getLeafId(): string | null; getBranch(): SessionEntry[] }): AgentAttachEntry[] {
+		const currentLeafId = sessionManager.getLeafId();
+		if (currentLeafId === this.#lastLeafId) return [];
+		const branch = sessionManager.getBranch();
+		const out: AgentAttachEntry[] = [];
+		for (const entry of branch) {
+			if (typeof entry.id !== "string" || entry.id.length === 0) continue;
+			if (this.#emittedIds.has(entry.id)) continue;
+			this.#emittedIds.add(entry.id);
+			out.push(toWireSessionEntry(entry));
+		}
+		this.#lastLeafId = currentLeafId;
+		return out;
+	}
+}
+
 /** Projects a raw pi-coding-agent `AgentSessionEvent` to an RFC-004 wire `AgentEventPayload` (delta-only). */
 export function projectSessionEvent(
 	agentId: string,
@@ -945,6 +1024,8 @@ async function runWorkerMain(): Promise<void> {
 	let hibernating = false;
 	let lastRunState = "idle";
 	let unsubActiveDescendants: (() => void) | undefined;
+	let flushSessionEntries: () => void = () => {};
+	let seedSessionEntries: () => void = () => {};
 
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
@@ -1027,6 +1108,7 @@ async function runWorkerMain(): Promise<void> {
 		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
 		telemetryBroadcaster?.cancel();
+		flushSessionEntries();
 		coalescer?.flush();
 		sendToParent({ type: "hibernating" });
 		try {
@@ -1602,6 +1684,7 @@ async function runWorkerMain(): Promise<void> {
 		let unsubSession: (() => void) | undefined;
 
 		const bindSession = async (session: AgentSession): Promise<void> => {
+			flushSessionEntries();
 			unsubSession?.();
 			await session.bindExtensions({
 				mode: "rpc",
@@ -1629,8 +1712,106 @@ async function runWorkerMain(): Promise<void> {
 			} catch {
 				// Best-effort telemetry seeding from existing session history.
 			}
+			const onDiskAtBind = Boolean(session.sessionFile && existsSync(session.sessionFile));
+			const entrySyncer = new SessionEntrySyncer(
+				onDiskAtBind ? session.sessionManager.getBranch() : [],
+				onDiskAtBind ? session.sessionManager.getLeafId() : null,
+			);
+			let deferredAfterPersist: AgentEventPayload[] = [];
+			let deferredScheduled = false;
+
+			const emitPersistedBranchDelta = (): AgentAttachEntry[] => {
+				const newlyPersisted = entrySyncer.flush(session.sessionManager);
+				for (const entry of newlyPersisted) {
+					coalescer?.push({ type: "entry_appended", agentId, entry });
+				}
+				return newlyPersisted;
+			};
+
+			const drainDeferred = (): void => {
+				deferredScheduled = false;
+				const newlyPersisted = emitPersistedBranchDelta();
+				if (deferredAfterPersist.length === 0) return;
+				const batch = deferredAfterPersist;
+				deferredAfterPersist = [];
+				const lastMessageEntry = [...newlyPersisted].reverse().find((entry) => entry.type === "message");
+				for (const ev of batch) {
+					if (ev.type === "message_end" && !ev.entry && lastMessageEntry) {
+						coalescer?.push({ ...ev, entry: lastMessageEntry });
+					} else {
+						coalescer?.push(ev);
+					}
+				}
+			};
+
+			flushSessionEntries = drainDeferred;
+			seedSessionEntries = () => {
+				if (session.sessionFile && existsSync(session.sessionFile)) {
+					entrySyncer.seed(session.sessionManager.getBranch(), session.sessionManager.getLeafId());
+				}
+			};
+
 			unsubSession = session.subscribe((event) => {
+				// Flush any previously deferred message_end + its now-persisted SessionEntry first
+				// so entries always arrive on the wire strictly in branch order.
+				if (deferredAfterPersist.length > 0) {
+					drainDeferred();
+				}
 				const telemetryOutcome = telemetryTracker?.onEvent(event as unknown as TelemetryEventInput);
+				const projected = projectSessionEvent(
+					agentId,
+					event,
+					telemetryOutcome?.durationMs !== undefined ? { durationMs: telemetryOutcome.durationMs } : undefined,
+				);
+
+				// Pi emits `message_end` synchronously BEFORE `sessionManager.appendMessage(event.message)`.
+				// Flush buffered streaming deltas now and defer `message_end` to the next microtask so the
+				// persisted `SessionEntry` is emitted via `entry_appended` immediately beforehand.
+				if (event.type === "message_end") {
+					coalescer?.flush();
+					if (projected) {
+						deferredAfterPersist.push(projected);
+						if (!deferredScheduled) {
+							deferredScheduled = true;
+							queueMicrotask(drainDeferred);
+						}
+					}
+					if (telemetryOutcome?.changed && isReady) {
+						telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), telemetryOutcome.isBarrier);
+					}
+					return;
+				}
+
+				if (event.type === "entry_appended") {
+					emitPersistedBranchDelta();
+					const rawEntry = (event as { entry?: SessionEntry }).entry;
+					const entryId = rawEntry && typeof rawEntry.id === "string" ? rawEntry.id : "";
+					if (!entryId || !entrySyncer.hasEmitted(entryId)) {
+						if (entryId) entrySyncer.markEmitted(entryId);
+						if (projected) {
+							coalescer?.push(
+								rawEntry && entryId
+									? { ...projected, entry: toWireSessionEntry(rawEntry) }
+									: projected,
+							);
+						}
+					}
+					if (telemetryOutcome?.changed && isReady) {
+						telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), telemetryOutcome.isBarrier);
+					}
+					return;
+				}
+
+				if (
+					event.type === "turn_end" ||
+					event.type === "compaction_end" ||
+					event.type === "thinking_level_changed" ||
+					event.type === "agent_end" ||
+					event.type === "agent_settled"
+				) {
+					emitPersistedBranchDelta();
+				}
+
 				let statusEmitted = false;
 				if (event.type === "agent_start") {
 					isBusy = true;
@@ -1656,11 +1837,6 @@ async function runWorkerMain(): Promise<void> {
 					statusEmitted = true;
 					resetIdleTimer();
 				}
-				const projected = projectSessionEvent(
-					agentId,
-					event,
-					telemetryOutcome?.durationMs !== undefined ? { durationMs: telemetryOutcome.durationMs } : undefined,
-				);
 				if (projected) {
 					coalescer?.push(projected);
 				}
@@ -1683,6 +1859,7 @@ async function runWorkerMain(): Promise<void> {
 
 		if (init.name) {
 			runtime.session.sessionManager.appendSessionInfo(init.name);
+			seedSessionEntries();
 		}
 
 		const activeTools = isConversation
@@ -1725,6 +1902,7 @@ async function runWorkerMain(): Promise<void> {
 				case "prompt": {
 					// Ensure any unmatched trailing toolCall from a prior crash is closed with a synthetic interrupted result
 					repairUnmatchedTrailingToolCalls(session.sessionManager);
+					flushSessionEntries();
 
 					// Support core headless built-in slash commands (`/compact [instructions]`, `/new`) when not overridden by an extension command.
 					const trimmed = command.message.trim();
@@ -1735,6 +1913,7 @@ async function runWorkerMain(): Promise<void> {
 						const hasExtCmd = Boolean(session.extensionRunner?.getCommand?.(cmdName));
 						if (!hasExtCmd && cmdName === "compact") {
 							const result = await session.compact(cmdArgs || undefined);
+							flushSessionEntries();
 							emitStatus(lastRunState, session);
 							sendToParent({
 								type: "command_reply",
@@ -1823,6 +2002,7 @@ async function runWorkerMain(): Promise<void> {
 							},
 						})
 						.then(() => {
+							flushSessionEntries();
 							if (!replied) {
 								if (!session.isStreaming && pendingUi.size === 0) {
 									isBusy = false;
@@ -1872,7 +2052,19 @@ async function runWorkerMain(): Promise<void> {
 					return;
 				}
 				case "set_model": {
-					const found = runtime.services.modelRuntime.getModel(command.provider, command.modelId);
+					let found = runtime.services.modelRuntime.getModel(command.provider, command.modelId);
+					if (!found) {
+						try {
+							await runtime.services.modelRuntime.refresh({
+								providers: [command.provider],
+								allowNetwork: true,
+								force: true,
+							});
+							found = runtime.services.modelRuntime.getModel(command.provider, command.modelId);
+						} catch {
+							// Best-effort refresh on model lookup miss.
+						}
+					}
 					if (!found) {
 						sendToParent({
 							type: "command_reply",
@@ -1888,6 +2080,7 @@ async function runWorkerMain(): Promise<void> {
 						currentServiceTier = command.serviceTier;
 						forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
 					}
+					flushSessionEntries();
 					emitStatus(lastRunState, session);
 					sendToParent({
 						type: "command_reply",
@@ -1903,6 +2096,7 @@ async function runWorkerMain(): Promise<void> {
 				}
 				case "set_thinking_level": {
 					session.setThinkingLevel(command.level as never);
+					flushSessionEntries();
 					emitStatus(lastRunState, session);
 					sendToParent({ type: "command_reply", reqId, ok: true, data: { thinking: session.thinkingLevel } });
 					return;
@@ -1916,6 +2110,7 @@ async function runWorkerMain(): Promise<void> {
 				}
 				case "compact": {
 					const result = await session.compact(command.customInstructions);
+					flushSessionEntries();
 					emitStatus(lastRunState, session);
 					sendToParent({
 						type: "command_reply",
@@ -1971,6 +2166,7 @@ async function runWorkerMain(): Promise<void> {
 						...(command.replaceInstructions !== undefined ? { replaceInstructions: command.replaceInstructions } : {}),
 						...(command.label !== undefined ? { label: command.label } : {}),
 					});
+					flushSessionEntries();
 					emitStatus(lastRunState, session);
 					sendToParent({
 						type: "command_reply",

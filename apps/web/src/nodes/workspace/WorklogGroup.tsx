@@ -651,6 +651,23 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 	return items;
 }
 
+/**
+ * Returns true when at least one grouped transcript item renders visible UI (`worklog`, `assistant`,
+ * `user` message, `compaction` divider, or oversized stub), excluding invisible session metadata
+ * entries such as `model_change`, `thinking_level_change`, `system`, and `custom`.
+ */
+export function hasVisibleTranscriptItems(items: readonly TranscriptGroupItem[]): boolean {
+	for (const item of items) {
+		if (item.kind === "worklog" || item.kind === "assistant") return true;
+		if (isOversizedStub(item.entry)) return true;
+		const rec = item.entry as SessionEntryRecord;
+		if (rec.type === "compaction") return true;
+		const msg = asRecord(rec.message);
+		if (msg?.role === "user") return true;
+	}
+	return false;
+}
+
 function ChevronGlyph({ open, size = 10 }: { open: boolean; size?: number }) {
 	return (
 		<svg

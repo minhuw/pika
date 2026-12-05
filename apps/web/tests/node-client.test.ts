@@ -557,6 +557,231 @@ describe("Deck client", () => {
 		mode = "not_found";
 		await expect(c.setAgentServiceTier("node-1", "ag-tier-1", "fast")).rejects.toThrow("no agent ag-tier-1");
 	});
+
+	it("anchors attachAgent on loaded entries (never agent.status leafId), preserves streaming across custom entries, and self-heals skipped entry gaps", async () => {
+		const { node, client: c } = await setup();
+		const baseWelcome = node.welcome.bind(node);
+		node.welcome = () => ({ ...baseWelcome(), capabilities: [...baseWelcome().capabilities, "agent"] });
+
+		const initialAgent: AgentInfo = {
+			agentId: "ag-stream-1",
+			sessionId: "sess-stream-1",
+			rootSessionId: "sess-stream-1",
+			name: "Stream Worker",
+			cwd: "/home/me/pika",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: "e-custom-tail",
+			pendingRequests: [],
+			provider: "magpie",
+			model: "grok/grok-4.7@500k",
+		};
+		const diskEntries = [
+			{ id: "e1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" },
+			{ id: "e2", parentId: "e1", type: "message", message: { role: "user", content: "hello" } },
+			{ id: "e3", parentId: "e2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "world" }] } },
+			{ id: "e-custom-tail", parentId: "e3", type: "custom", customType: "pi-extensions.timing", data: { ms: 42 } },
+		];
+		const attachCalls: Array<{ afterEntryId?: string }> = [];
+
+		node.onMessage = (message, fake) => {
+			if (message.type === "term.list") void fake.send({ type: "reply", id: message.id, result: { terminals: [] } });
+			if (message.type === "agent.list") void fake.send({ type: "reply", id: message.id, result: { agents: [initialAgent] } });
+			if (message.type === "agent.attach") {
+				attachCalls.push({ ...(message.afterEntryId ? { afterEntryId: message.afterEntryId } : {}) });
+				const afterIdx = message.afterEntryId ? diskEntries.findIndex((e) => e.id === message.afterEntryId) : -1;
+				const slice = message.afterEntryId ? (afterIdx >= 0 ? diskEntries.slice(afterIdx + 1) : diskEntries) : diskEntries;
+				void fake.send({
+					type: "reply",
+					id: message.id,
+					result: {
+						generation: 1,
+						sessionId: "sess-stream-1",
+						leafId: diskEntries.at(-1)!.id,
+						entries: slice,
+						hasMoreBefore: false,
+						resync: Boolean(message.afterEntryId && afterIdx < 0),
+						runState: "idle",
+						pendingRequests: [],
+						agent: { ...initialAgent, leafId: diskEntries.at(-1)!.id },
+					},
+				});
+			}
+		};
+
+		node.allowed.add(c.getSnapshot().fingerprint!);
+		c.pair("node-1");
+		await settle();
+		await c.confirmPin("node-1");
+		await settle();
+
+		// Even though `initialAgent.leafId` is already `"e-custom-tail"`, initial attach has 0 loaded entries
+		// and must NOT send `afterEntryId: "e-custom-tail"`.
+		await c.attachAgent("node-1", "ag-stream-1");
+		expect(attachCalls[0]).toEqual({});
+		expect(c.getSnapshot().nodes[0]?.agentThreads?.get("ag-stream-1")?.entries.map((e) => e.id)).toEqual([
+			"e1",
+			"e2",
+			"e3",
+			"e-custom-tail",
+		]);
+
+		// Streaming deltas must survive non-assistant `custom` entries and `user` message_end events.
+		await node.send({
+			type: "agent.event",
+			agentId: "ag-stream-1",
+			generation: 1,
+			seq: 1,
+			event: { type: "message_update", agentId: "ag-stream-1", messageId: "m1", contentIndex: 0, kind: "text_delta", delta: "draft reply" },
+		});
+		await node.send({
+			type: "agent.event",
+			agentId: "ag-stream-1",
+			generation: 1,
+			seq: 2,
+			event: {
+				type: "entry_appended",
+				agentId: "ag-stream-1",
+				entry: { id: "e5", parentId: "e-custom-tail", type: "custom", customType: "pi-extensions.pika-meta", data: {} },
+			},
+		});
+		await node.send({
+			type: "agent.event",
+			agentId: "ag-stream-1",
+			generation: 1,
+			seq: 3,
+			event: { type: "message_end", agentId: "ag-stream-1", message: { role: "user", content: "follow-up" } },
+		});
+		await settle();
+		const midThread = c.getSnapshot().nodes[0]?.agentThreads?.get("ag-stream-1");
+		expect(midThread?.streamingMessages).toHaveLength(1);
+		expect(midThread?.streamingMessages[0]?.text).toBe("draft reply");
+
+		// Simulate an older daemon that skips persisted `e6` (user) and `e7` (assistant) and emits only tail `e8` (custom).
+		diskEntries.push(
+			{ id: "e5", parentId: "e-custom-tail", type: "custom", customType: "pi-extensions.pika-meta", data: { ms: 0 } },
+			{ id: "e6", parentId: "e5", type: "message", message: { role: "user", content: "second turn" } },
+			{ id: "e7", parentId: "e6", type: "message", message: { role: "assistant", content: [{ type: "text", text: "second answer" }] } },
+			{ id: "e8", parentId: "e7", type: "custom", customType: "pi-extensions.timing", data: { ms: 99 } },
+		);
+		await node.send({
+			type: "agent.event",
+			agentId: "ag-stream-1",
+			generation: 1,
+			seq: 4,
+			event: {
+				type: "entry_appended",
+				agentId: "ag-stream-1",
+				entry: diskEntries.at(-1)!,
+			},
+		});
+		await settle(30);
+
+		// Gap detection must keep pre-gap cursor `e5` and self-heal by fetching `e6`, `e7`, `e8`!
+		expect(attachCalls.at(-1)).toEqual({ afterEntryId: "e5" });
+		expect(c.getSnapshot().nodes[0]?.agentThreads?.get("ag-stream-1")?.entries.map((e) => e.id)).toEqual([
+			"e1",
+			"e2",
+			"e3",
+			"e-custom-tail",
+			"e5",
+			"e6",
+			"e7",
+			"e8",
+		]);
+	});
+
+	it("optimistically updates AgentInfo on set_model, resists stale agent.status flicker, and rolls back on failure", async () => {
+		const { node, client: c } = await setup();
+		const baseWelcome = node.welcome.bind(node);
+		node.welcome = () => ({ ...baseWelcome(), capabilities: [...baseWelcome().capabilities, "agent"] });
+
+		const initialAgent: AgentInfo = {
+			agentId: "ag-opt-1",
+			sessionId: "sess-opt-1",
+			rootSessionId: "sess-opt-1",
+			name: "Model Worker",
+			cwd: "/home/me/pika",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			provider: "anthropic",
+			model: "claude-sonnet-5-5",
+			thinking: "medium",
+		};
+		let replyCommand: ((ok: boolean) => void) | undefined;
+
+		node.onMessage = (message, fake) => {
+			if (message.type === "term.list") void fake.send({ type: "reply", id: message.id, result: { terminals: [] } });
+			if (message.type === "agent.list") void fake.send({ type: "reply", id: message.id, result: { agents: [initialAgent] } });
+			if (message.type === "agent.command") {
+				const id = message.id;
+				const cmd = message.command;
+				replyCommand = (ok: boolean) => {
+					if (ok) {
+						void fake.send({
+							type: "reply",
+							id,
+							result: {
+								response: {
+									command: cmd.type,
+									data: cmd.type === "set_model" ? { provider: cmd.provider, model: cmd.modelId } : {},
+								},
+							},
+						});
+					} else {
+						void fake.send({
+							type: "reply",
+							id,
+							error: { code: "not_found", message: "model unavailable" },
+						});
+					}
+				};
+			}
+		};
+
+		node.allowed.add(c.getSnapshot().fingerprint!);
+		c.pair("node-1");
+		await settle();
+		await c.confirmPin("node-1");
+		await settle();
+
+		// 1. Start set_model -> cached AgentInfo switches immediately before server replies.
+		const pendingOk = c.commandAgent("node-1", "ag-opt-1", {
+			type: "set_model",
+			provider: "magpie",
+			modelId: "grok/grok-4.7@500k",
+		});
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.provider).toBe("magpie");
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.model).toBe("grok/grok-4.7@500k");
+
+		// 2. A stale telemetry agent.status carrying the old model must NOT flicker the UI back.
+		await node.send({ type: "agent.status", agent: { ...initialAgent, model: "claude-sonnet-5-5" } });
+		await settle();
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.model).toBe("grok/grok-4.7@500k");
+
+		replyCommand!(true);
+		await pendingOk;
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.model).toBe("grok/grok-4.7@500k");
+
+		// 3. Failed set_model cleanly rolls back to the previous model.
+		const pendingFail = c.commandAgent("node-1", "ag-opt-1", {
+			type: "set_model",
+			provider: "openai",
+			modelId: "bad-model",
+		});
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.model).toBe("bad-model");
+		await settle();
+		replyCommand!(false);
+		await expect(pendingFail).rejects.toThrow("model unavailable");
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.provider).toBe("magpie");
+		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.model).toBe("grok/grok-4.7@500k");
+	});
 });
 
 describe("liveBridge", () => {
