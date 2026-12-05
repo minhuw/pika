@@ -95,7 +95,7 @@ export function FolderPathField({
 	const [folders, setFolders] = useState<{ dir: string; names: string[] }>();
 	const [picked, setPicked] = useState<string>();
 	const [focused, setFocused] = useState(false);
-	const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
+	const [suggestionsDismissed, setSuggestionsDismissed] = useState(() => Boolean(autoFocus && !inlineSuggestions));
 	const [nativePicking, setNativePicking] = useState(false);
 	const [nativeError, setNativeError] = useState<string>();
 	const [pickerOpen, setPickerOpen] = useState(false);
@@ -115,7 +115,7 @@ export function FolderPathField({
 	const dir = parts ? expandHome(parts.dir.length > 1 ? parts.dir.slice(0, -1) : parts.dir, home) : undefined;
 
 	useEffect(() => {
-		if (!listFolders || !dir || disabled || (!inlineSuggestions && !focused)) return;
+		if (!listFolders || !dir || disabled || (!inlineSuggestions && (!focused || suggestionsDismissed))) return;
 		if (cacheRef.current.source !== listFolders || cacheRef.current.nodeName !== nodeName) {
 			cacheRef.current = { source: listFolders, nodeName, map: new Map() };
 		}
@@ -131,7 +131,7 @@ export function FolderPathField({
 		return () => {
 			current = false;
 		};
-	}, [dir, disabled, focused, inlineSuggestions, listFolders, nodeName]);
+	}, [dir, disabled, focused, inlineSuggestions, listFolders, nodeName, suggestionsDismissed]);
 
 	const suggestions = useMemo(
 		() =>
@@ -180,6 +180,11 @@ export function FolderPathField({
 		if (event.defaultPrevented) return;
 
 		const chosen = suggestions.find((suggestion) => suggestion.path === picked)?.path;
+
+		if (event.key === "ArrowDown" && !inlineSuggestions && suggestionsDismissed) {
+			setSuggestionsDismissed(false);
+			return;
+		}
 
 		if (event.key === "Escape" && dropdownOpen) {
 			event.preventDefault();

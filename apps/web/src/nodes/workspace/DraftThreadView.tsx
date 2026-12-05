@@ -196,7 +196,7 @@ export function DraftThreadView({
 	const recentKey = nodeId || nodeName;
 	const [selectedTargetKey, setSelectedTargetKey] = useState<string | null>(() => initialTarget?.key ?? null);
 	const [useCustomPath, setUseCustomPath] = useState<boolean>(() => !initialTarget);
-	const [customPath, setCustomPath] = useState<string>(() => activeWorktreePath || home || "/");
+	const [customPath, setCustomPath] = useState<string>(() => homePath(activeWorktreePath || home || "/", home));
 	const [recentFolders, setRecentFolders] = useState<string[]>(() => loadRecentFolders(recentKey));
 	const [createWorktree, setCreateWorktree] = useState(false);
 	const [branchName, setBranchName] = useState("");

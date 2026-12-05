@@ -599,6 +599,45 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 		await waitFor(() => expect(onSpawn).toHaveBeenCalledWith({ cwd: `${HOME}/code/service`, name: "Build Fix" }));
 	});
 
+	it("AgentSpawnDialog does not auto-open floating folder suggestions on initial autoFocus until edited or ArrowDown", async () => {
+		const listFolders = vi.fn(async (dir: string) => (dir === HOME ? ["repo", "scratch"] : dir === `${HOME}/repo` ? ["src"] : []));
+
+		render(
+			<AgentSpawnDialog
+				nodeName="mac"
+				defaultCwd={`${HOME}/repo`}
+				home={HOME}
+				listFolders={listFolders}
+				onSpawn={async () => {}}
+				onCancel={() => {}}
+			/>,
+		);
+
+		const cwdInput = document.querySelector<HTMLInputElement>("[data-spawn-cwd]")!;
+		await waitFor(() => expect(document.activeElement).toBe(cwdInput));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(listFolders).not.toHaveBeenCalled();
+		expect(document.querySelector("[data-folder-suggestions]")).toBeNull();
+
+		// Editing the path opens floating suggestions cleanly.
+		fireEvent.change(cwdInput, { target: { value: "~/r" } });
+		await waitFor(() => expect(listFolders).toHaveBeenCalledWith(HOME));
+		await waitFor(() => expect(document.querySelector("[data-folder='repo']")).not.toBeNull());
+	});
+
+	it("DraftThreadView initializes custom directory input with ~ shorthand matching the target trigger", async () => {
+		const onSubmitDraft = vi.fn(async () => {});
+		render(<DraftThreadView nodeId="node-empty" nodeName="macbook" home={HOME} checkouts={[]} onSubmitDraft={onSubmitDraft} />);
+
+		expect(document.querySelector("[data-draft-worktree-picker]")!.textContent).toContain("~");
+		const customInput = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!;
+		expect(customInput.value).toBe("~");
+
+		fireEvent.change(document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Hello home" } });
+		fireEvent.click(document.querySelector("[data-composer-send]")!);
+		await waitFor(() => expect(onSubmitDraft).toHaveBeenCalledWith(expect.objectContaining({ cwd: HOME, message: "Hello home" })));
+	});
+
 	it("rail menus use unified Clone or Create Repository labels while keeping menu IDs", () => {
 		const nMenu = nodeMenu(
 			{ nodeName: "mac", connected: true, canCheckouts: true, pinned: true, foldable: true, folded: false },
