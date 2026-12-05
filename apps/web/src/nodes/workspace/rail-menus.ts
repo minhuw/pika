@@ -223,10 +223,13 @@ export interface ProjectMenuState {
 	nodeName: string;
 	connected: boolean;
 	canCheckouts: boolean;
+	canAgent?: boolean;
 	/** The server has a key for the project, so it keeps a name and folding for it. */
 	persisted: boolean;
 	collapsed: boolean;
 	repository?: string;
+	/** Primary worktree branch name (when a single checkout has a checked-out branch). */
+	branch?: string;
 	/** The project's checkouts, each with a label (its path) for choosing; only those that can make worktrees are offered. */
 	worktreeFrom: readonly { checkout: WorktreeSource; label: string }[];
 	/** The heading stands for the project's only checkout: its items join the heading's. */
@@ -234,9 +237,12 @@ export interface ProjectMenuState {
 }
 
 export interface ProjectMenuActions {
+	newRpcAgent?: () => void;
+	newTerminal?: () => void;
 	newWorktree: (checkoutId: string) => void;
 	rename: () => void;
 	fold: () => void;
+	copyBranch?: () => void;
 	copyRepository: () => void;
 	checkout?: CheckoutMenuActions;
 }
@@ -257,9 +263,17 @@ export function projectMenu(state: ProjectMenuState, run: ProjectMenuActions): M
 				}));
 	const [edit, reach, remove] = state.checkout && run.checkout ? checkoutParts(state.checkout, run.checkout) : [[], [], []];
 	return groups(
-		[newWorktree],
+		[
+			on && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent", run.newRpcAgent, { icon: "sparkle" }),
+			on && run.newTerminal && item("new-terminal", "Open Shell", run.newTerminal, { icon: "terminal", ...shortcut("terminal.new") }),
+			newWorktree,
+		],
 		[state.persisted && item("rename", "Rename Project…", run.rename, { icon: "pencil", ...shortcut("rail.rename") }), ...edit, item("fold", state.collapsed ? "Expand" : "Collapse", run.fold, { icon: "fold" })],
-		[...reach, state.repository !== undefined && item("copy-repository", "Copy Repository URL", run.copyRepository, { icon: "copy" })],
+		[
+			...reach,
+			state.branch !== undefined && run.copyBranch && item("copy-branch", "Copy Branch Name", run.copyBranch, { icon: "copy" }),
+			state.repository !== undefined && item("copy-repository", "Copy Repository URL", run.copyRepository, { icon: "copy" }),
+		],
 		remove,
 		[!on && note(notConnected(state.nodeName))],
 	);
@@ -335,21 +349,27 @@ export interface NodeMenuState {
 	nodeName: string;
 	connected: boolean;
 	canCheckouts: boolean;
+	canAgent?: boolean;
 	canRtc?: boolean;
+	/** Hostname / IP reported by the daemon (offered via `Copy Host`). */
+	host?: string;
 	/** The pinned key's fingerprint, when this browser pinned one. */
 	fingerprint?: string;
 	pinned: boolean;
-	/** Folding applies (the Projects view). */
+	/** Folding applies (the Projects / Machine views). */
 	foldable: boolean;
 	folded: boolean;
 }
 
 export interface NodeMenuActions {
+	newRpcAgent?: () => void;
 	newTerminal: () => void;
 	addCheckout: () => void;
 	cloneCheckout?: () => void;
 	openDesktop?: () => void;
+	copyHost?: () => void;
 	copyFingerprint: () => void;
+	manageNode?: () => void;
 	repair: () => void;
 	fold: () => void;
 }
@@ -358,13 +378,16 @@ export function nodeMenu(state: NodeMenuState, run: NodeMenuActions): MenuEntry[
 	const on = state.connected;
 	return groups(
 		[
+			on && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent", run.newRpcAgent, { icon: "sparkle" }),
 			on && item("new-terminal", "Open Shell in Home", run.newTerminal, { icon: "terminal" }),
 			on && item("add-checkout", "Add Repository…", run.addCheckout, { icon: "folder", ...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)) }),
 			on && run.cloneCheckout && item("clone-checkout", "Clone / Create Repo…", run.cloneCheckout, { icon: "branch", ...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)) }),
 			on && state.canRtc && run.openDesktop && item("open-desktop", "Open DesktopTab", run.openDesktop, { icon: "node" }),
 		],
 		[
+			state.host !== undefined && run.copyHost && item("copy-host", "Copy Host", run.copyHost, { icon: "copy", hint: state.host }),
 			state.fingerprint !== undefined && item("copy-fingerprint", "Copy Node Fingerprint", run.copyFingerprint, { icon: "key" }),
+			run.manageNode && item("manage-node", "Manage Node…", run.manageNode, { icon: "settings" }),
 			state.pinned && item("repair", "Re-pair…", run.repair, { danger: true, icon: "restart" }),
 		],
 		[state.foldable && item("fold", state.folded ? "Expand" : "Collapse", run.fold, { icon: "fold" })],
@@ -475,5 +498,163 @@ export function workspaceGroupMenu(
 			item("fold-workspace", state.folded ? "Expand" : "Collapse", run.fold, { icon: "fold" }),
 		],
 		[item("delete-workspace", "Delete Workspace…", run.deleteWorkspace, { danger: true, icon: "trash" })],
+	);
+}
+
+// --- Multi-node canonical project card, Directory card, and empty sidebar background --------------------------------
+
+export interface CanonicalProjectTarget {
+	nodeId: string;
+	nodeName: string;
+	place: string;
+	canAgent: boolean;
+}
+
+export function canonicalProjectMenu(
+	state: {
+		folded: boolean;
+		repository?: string;
+		projectRoot?: string;
+		targets: readonly CanonicalProjectTarget[];
+	},
+	run: {
+		newRpcAgent?: (nodeId: string, place: string) => void;
+		newTerminal?: (nodeId: string, place: string) => void;
+		fold: () => void;
+		copyRepository?: () => void;
+		copyPath?: () => void;
+	},
+): MenuEntry[] {
+	const agentTargets = state.targets.filter((target) => target.canAgent);
+	const newAgentItem: Part =
+		run.newRpcAgent &&
+		agentTargets.length > 0 &&
+		(agentTargets.length === 1
+			? item("new-rpc-agent", "New Agent", () => run.newRpcAgent!(agentTargets[0]!.nodeId, agentTargets[0]!.place), { icon: "sparkle" })
+			: item("new-rpc-agent", "New Agent", () => {}, {
+					icon: "sparkle",
+					submenu: agentTargets.map((target) =>
+						item(`new-rpc-agent:${target.nodeId}`, target.nodeName, () => run.newRpcAgent!(target.nodeId, target.place), { icon: "node" }),
+					),
+				}));
+	const newShellItem: Part =
+		run.newTerminal &&
+		state.targets.length > 0 &&
+		(state.targets.length === 1
+			? item("new-terminal", "Open Shell", () => run.newTerminal!(state.targets[0]!.nodeId, state.targets[0]!.place), { icon: "terminal" })
+			: item("new-terminal", "Open Shell", () => {}, {
+					icon: "terminal",
+					submenu: state.targets.map((target) =>
+						item(`new-terminal:${target.nodeId}`, target.nodeName, () => run.newTerminal!(target.nodeId, target.place), { icon: "node" }),
+					),
+				}));
+	return groups(
+		[newAgentItem, newShellItem],
+		[item("fold", state.folded ? "Expand" : "Collapse", run.fold, { icon: "fold" })],
+		[
+			state.repository !== undefined && run.copyRepository && item("copy-repository", "Copy Repository URL", run.copyRepository, { icon: "copy" }),
+			state.projectRoot !== undefined && run.copyPath && item("copy-path", "Copy Path", run.copyPath, { icon: "copy" }),
+		],
+	);
+}
+
+export function directoryMenu(
+	state: {
+		nodeName: string;
+		connected: boolean;
+		canAgent: boolean;
+		canReveal: boolean;
+		folded: boolean;
+	},
+	run: {
+		newRpcAgent?: () => void;
+		newTerminal?: () => void;
+		reveal?: () => void;
+		copyPath: () => void;
+		fold: () => void;
+	},
+): MenuEntry[] {
+	const on = state.connected;
+	return groups(
+		[
+			on && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent", run.newRpcAgent, { icon: "sparkle" }),
+			on && run.newTerminal && item("new-terminal", "Open Shell", run.newTerminal, { icon: "terminal" }),
+		],
+		[
+			on && state.canReveal && run.reveal && item("reveal", "Reveal in Explorer", run.reveal, { icon: "reveal" }),
+			item("copy-path", "Copy Path", run.copyPath, { icon: "copy" }),
+		],
+		[item("fold", state.folded ? "Expand" : "Collapse", run.fold, { icon: "fold" })],
+		[!on && note(notConnected(state.nodeName))],
+	);
+}
+
+export interface SidebarBackgroundMenuState {
+	groupBy: string;
+	groupByOptions: readonly { id: string; label: string }[];
+	canNewThread: boolean;
+	checkoutNodes: readonly { id: string; name: string }[];
+	hasFoldedGroups: boolean;
+	canCollapseAll: boolean;
+}
+
+export interface SidebarBackgroundMenuActions {
+	newThread?: () => void;
+	addCheckout?: (nodeId: string) => void;
+	cloneCheckout?: (nodeId: string) => void;
+	addNode?: () => void;
+	createWorkspace?: () => void;
+	setGroupBy: (id: string) => void;
+	expandAll?: () => void;
+	collapseAll?: () => void;
+}
+
+export function sidebarBackgroundMenu(state: SidebarBackgroundMenuState, run: SidebarBackgroundMenuActions): MenuEntry[] {
+	const newThreadShortcut = actionShortcut("agent.new");
+	const addCheckoutItem: Part =
+		run.addCheckout &&
+		state.checkoutNodes.length > 0 &&
+		(state.checkoutNodes.length === 1
+			? item("add-checkout", "Add Repository…", () => run.addCheckout!(state.checkoutNodes[0]!.id), { icon: "folder" })
+			: item("add-checkout", "Add Repository", () => {}, {
+					icon: "folder",
+					submenu: state.checkoutNodes.map((node) =>
+						item(`add-checkout:${node.id}`, node.name, () => run.addCheckout!(node.id), { icon: "node" }),
+					),
+				}));
+	const cloneCheckoutItem: Part =
+		run.cloneCheckout &&
+		state.checkoutNodes.length > 0 &&
+		(state.checkoutNodes.length === 1
+			? item("clone-checkout", "Clone / Create Repo…", () => run.cloneCheckout!(state.checkoutNodes[0]!.id), { icon: "branch" })
+			: item("clone-checkout", "Clone / Create Repo", () => {}, {
+					icon: "branch",
+					submenu: state.checkoutNodes.map((node) =>
+						item(`clone-checkout:${node.id}`, node.name, () => run.cloneCheckout!(node.id), { icon: "node" }),
+					),
+				}));
+	return groups(
+		[
+			state.canNewThread &&
+				run.newThread &&
+				item("new-thread", "New Thread", run.newThread, { icon: "sparkle", ...(newThreadShortcut ? { shortcut: newThreadShortcut } : {}) }),
+			addCheckoutItem,
+			cloneCheckoutItem,
+			run.addNode && item("add-node", "Add Machine / Node…", run.addNode, { icon: "node" }),
+			run.createWorkspace && item("create-workspace", "New Workspace…", run.createWorkspace, { icon: "folder" }),
+		],
+		[
+			item("group-by", "Group by", () => {}, {
+				icon: "fold",
+				submenu: state.groupByOptions.map((opt) => ({
+					id: `group-by:${opt.id}`,
+					label: opt.label,
+					checked: state.groupBy === opt.id,
+					run: () => run.setGroupBy(opt.id),
+				})),
+			}),
+			state.hasFoldedGroups && run.expandAll && item("expand-all", "Expand All", run.expandAll, { icon: "fold" }),
+			state.canCollapseAll && run.collapseAll && item("collapse-all", "Collapse All", run.collapseAll, { icon: "fold" }),
+		],
 	);
 }

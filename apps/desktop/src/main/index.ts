@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, protocol, safeStorage, session, shell } from "electron";
+import { app, BrowserWindow, Menu, type MenuItemConstructorOptions, protocol, safeStorage, session, shell } from "electron";
 import { PkcePairingController } from "./auth";
 import { DesktopStateController } from "./ipc";
 import { LocalNodeController } from "./localNode";
@@ -105,6 +105,35 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 	win.webContents.setWindowOpenHandler(({ url }) => {
 		void openExternalWithEnv(url, (target) => shell.openExternal(target));
 		return { action: "deny" };
+	});
+
+	// Native OS Cut/Copy/Paste/Select All context menu for editable fields and text selections
+	// (custom React right-click menus call event.preventDefault() and never trigger this event).
+	win.webContents.on("context-menu", (_event, params) => {
+		const hasSelection = params.selectionText.trim().length > 0;
+		if (!params.isEditable && !hasSelection) return;
+		const template: MenuItemConstructorOptions[] = [];
+		if (params.isEditable) {
+			template.push(
+				{ role: "undo", enabled: params.editFlags.canUndo },
+				{ role: "redo", enabled: params.editFlags.canRedo },
+				{ type: "separator" },
+				{ role: "cut", enabled: params.editFlags.canCut },
+				{ role: "copy", enabled: params.editFlags.canCopy },
+				{ role: "paste", enabled: params.editFlags.canPaste },
+				{ type: "separator" },
+				{ role: "selectAll", enabled: params.editFlags.canSelectAll },
+			);
+		} else if (hasSelection) {
+			template.push(
+				{ role: "copy", enabled: params.editFlags.canCopy },
+				{ type: "separator" },
+				{ role: "selectAll", enabled: params.editFlags.canSelectAll },
+			);
+		}
+		if (template.length > 0) {
+			Menu.buildFromTemplate(template).popup({ window: win });
+		}
 	});
 
 	win.on("closed", () => {

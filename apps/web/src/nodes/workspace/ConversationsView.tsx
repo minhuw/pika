@@ -8,7 +8,9 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
+import { copyText } from "../../lib/clipboard";
 import { SidebarGlyph } from "../chrome/Chrome";
+import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { agentLabel, isConversationAgent, nodeSupportsConversation, type AgentThreadState, type NodeView } from "../client";
 import {
@@ -227,6 +229,7 @@ export function ConversationsSidebar({
 	onCollapse,
 }: ConversationsSidebarProps) {
 	const [query, setQuery] = useState("");
+	const rowMenu = useMenu();
 	const now = Date.now();
 	const conversations = useMemo(() => listConversations(nodes), [nodes]);
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
@@ -247,19 +250,52 @@ export function ConversationsSidebar({
 	const pinned = useMemo(() => filtered.filter((item) => item.agent.pinned), [filtered]);
 	const recents = useMemo(() => filtered.filter((item) => !item.agent.pinned), [filtered]);
 
+	const openConversationMenu = (item: ConversationEntry, anchor: MenuAnchor) => {
+		const title = agentLabel(item.agent);
+		const items: MenuEntry[] = [
+			{ id: "open", label: "Open", icon: "sparkle", run: () => onSelect(item.key) },
+			...(onTogglePin
+				? [{ id: "pin", label: item.agent.pinned ? "Unpin" : "Pin", icon: "pin" as const, run: () => onTogglePin(item.node.info.id, item.agent) }]
+				: []),
+			"separator",
+			{ id: "copy-session", label: "Copy Session ID", icon: "copy", run: () => void copyText(item.agent.sessionId) },
+			...(onArchive || onDelete ? ["separator" as const] : []),
+			...(onArchive ? [{ id: "archive", label: "Archive", icon: "fold" as const, run: () => onArchive(item.node.info.id, item.agent) }] : []),
+			...(onDelete
+				? [{ id: "delete", label: "Delete…", icon: "trash" as const, danger: true, run: () => onDelete(item.node.info.id, item.agent) }]
+				: []),
+		];
+		rowMenu.open({ anchor, items, label: title, attrs: { "data-conversation-context-menu": item.agent.agentId } });
+	};
+
 	const renderRow = (item: ConversationEntry) => {
 		const active = !isDraft && item.key === selectedKey;
 		const title = agentLabel(item.agent);
 		const mark = agentMark(item.agent);
 		const ts = item.agent.updatedAt ?? item.agent.createdAt;
 		return (
-			<li key={item.key} className="group relative" data-conversation-item={item.agent.agentId}>
+			<li
+				key={item.key}
+				className="group relative"
+				data-conversation-item={item.agent.agentId}
+				onContextMenu={(event) => {
+					event.preventDefault();
+					event.stopPropagation();
+					openConversationMenu(item, menuAtPointer(event).anchor);
+				}}
+			>
 				<button
 					type="button"
 					aria-current={active ? "true" : undefined}
 					data-active={active ? "true" : undefined}
 					data-conversation-row={item.agent.agentId}
 					onClick={() => onSelect(item.key)}
+					onKeyDown={(event) => {
+						if (!isMenuKey(event)) return;
+						event.preventDefault();
+						event.stopPropagation();
+						openConversationMenu(item, menuBelow(event.currentTarget).anchor);
+					}}
 					className="flex h-[32px] w-full items-center gap-2 rounded-[7px] px-2 pr-8 text-left ws-nav-row"
 				>
 					<StatusGlyph mark={mark} size={11} />
@@ -386,7 +422,20 @@ export function ConversationsSidebar({
 				</div>
 			</div>
 
-			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3" data-conversations-list="">
+			<div
+				className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3"
+				data-conversations-list=""
+				onContextMenu={(event) => {
+					if (!canSpawn) return;
+					event.preventDefault();
+					rowMenu.open({
+						...menuAtPointer(event),
+						items: [{ id: "new-conversation", label: "New Conversation", icon: "sparkle", run: onNewConversation }],
+						label: "Conversations",
+						attrs: { "data-conversations-bg-menu": "" },
+					});
+				}}
+			>
 				{filtered.length === 0 && (
 					<p className="px-2 py-2 text-[12px] text-subtle" data-conversations-empty="">
 						{needle ? `No conversations match “${query.trim()}”` : "No conversations yet"}
@@ -414,6 +463,7 @@ export function ConversationsSidebar({
 					</section>
 				)}
 			</div>
+			{rowMenu.menu}
 		</div>
 	);
 }

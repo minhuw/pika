@@ -28,6 +28,7 @@ import {
 	groupByLabel,
 	isAgentGroupBy,
 	type AgentGroupBy,
+	type DirectoryGroupItem,
 	type ProjectGroupItem,
 } from "./agent-grouping";
 import {
@@ -55,7 +56,23 @@ import {
 	type Section,
 } from "./inbox";
 import { placeKey, type RailNode, type RailProject, type RailWorktree } from "./places";
-import { addMenu, agentMenu, checkoutMenu, killNeedsConfirm, nodeMenu, otherMenu, projectMenu, workspaceGroupMenu, worktreeMenu, type CheckoutMenuActions, type CheckoutMenuState } from "./rail-menus";
+import {
+	addMenu,
+	agentMenu,
+	canonicalProjectMenu,
+	checkoutMenu,
+	directoryMenu,
+	killNeedsConfirm,
+	nodeMenu,
+	otherMenu,
+	projectMenu,
+	sidebarBackgroundMenu,
+	workspaceGroupMenu,
+	worktreeMenu,
+	type CanonicalProjectTarget,
+	type CheckoutMenuActions,
+	type CheckoutMenuState,
+} from "./rail-menus";
 import { installRailTree } from "./rail-tree";
 import { markLabel, sectionMark, StatusGlyph, type PaneMark } from "./status";
 import { OTHER } from "./store";
@@ -502,10 +519,13 @@ export function AgentRail(props: AgentRailProps) {
 			hide: () => ops.hideCheckout(node, checkout),
 		};
 
-	// A project heading's menu; with one checkout, the heading stands for it and offers its items too.
+	// A project heading's menu; with one checkout, the heading stands for it and offers New Agent / Shell / checkout actions too.
 	const onProjectMenu = (node: string, project: RailProject, at: MenuAt) => {
 		if (!ops) return;
-		const only = project.checkouts.length === 1 ? project.checkouts[0]!.checkout : undefined;
+		const onlyEntry = project.checkouts.length === 1 ? project.checkouts[0] : undefined;
+		const only = onlyEntry?.checkout;
+		const primaryWorktree = onlyEntry ? (onlyEntry.worktrees.find((wt) => wt.isMain) ?? onlyEntry.worktrees[0]) : undefined;
+		const canStartHere = Boolean(primaryWorktree && !primaryWorktree.prunable);
 		const row = projectRow(node, project);
 		const actions = only && checkoutActions(node, only, row);
 		const items = projectMenu(
@@ -513,21 +533,55 @@ export function AgentRail(props: AgentRailProps) {
 				nodeName: nodeName(node),
 				connected: connected(node),
 				canCheckouts: canCheckouts(node),
+				canAgent: can(node, "agent"),
 				persisted: project.serverKey !== null,
 				collapsed: isCollapsed(node, project),
 				...(project.repository ? { repository: project.repository } : {}),
+				...(primaryWorktree?.branch ? { branch: primaryWorktree.branch } : {}),
 				worktreeFrom: project.checkouts.map(({ checkout }) => ({ checkout, label: homePath(sanitize(checkout.path), props.homeOf(node)) })),
 				...(only ? { checkout: checkoutState(node, only) } : {}),
 			},
 			{
+				...(canStartHere && ops.newRpcAgent ? { newRpcAgent: () => ops.newRpcAgent!(node, primaryWorktree!.place) } : {}),
+				...(canStartHere ? { newTerminal: () => ops.newTerminal(node, primaryWorktree!.place, false) } : {}),
 				newWorktree: (checkoutId) => ops.newWorktree(node, checkoutId),
 				rename: () => setRenaming(row),
 				fold: () => toggleProject(node, project),
+				...(primaryWorktree?.branch ? { copyBranch: () => void copyText(primaryWorktree.branch!) } : {}),
 				copyRepository: () => void copyText(project.repository ?? ""),
 				...(actions ? { checkout: { ...actions, rename: () => setRenaming(`${row}\ncheckout`) } } : {}),
 			},
 		);
 		rowMenu.open({ ...at, items, label: project.name, attrs: { "data-project-menu": row } });
+	};
+
+	const onCanonicalProjectMenu = (group: ProjectGroupItem, at: MenuAt) => {
+		const foldKey = `proj:${group.projectKey}`;
+		const targets: CanonicalProjectTarget[] = [];
+		const seenNodes = new Set<string>();
+		for (const { nodeId, project } of group.railProjects ?? []) {
+			if (!connected(nodeId) || seenNodes.has(nodeId)) continue;
+			const wt = project.checkouts[0]?.worktrees.find((w) => w.isMain) ?? project.checkouts[0]?.worktrees[0];
+			if (!wt || wt.prunable) continue;
+			seenNodes.add(nodeId);
+			targets.push({ nodeId, nodeName: nodeName(nodeId), place: wt.place, canAgent: can(nodeId, "agent") });
+		}
+		const items = canonicalProjectMenu(
+			{
+				folded: prefs.folded.includes(foldKey),
+				...(group.repository ? { repository: group.repository } : {}),
+				...(group.projectRoot ? { projectRoot: group.projectRoot } : {}),
+				targets,
+			},
+			{
+				...(ops?.newRpcAgent ? { newRpcAgent: (targetNode, place) => ops.newRpcAgent!(targetNode, place) } : {}),
+				...(ops ? { newTerminal: (targetNode, place) => ops.newTerminal(targetNode, place, false) } : {}),
+				fold: () => fold(foldKey),
+				...(group.repository ? { copyRepository: () => void copyText(group.repository!) } : {}),
+				...(group.projectRoot ? { copyPath: () => void copyText(group.projectRoot!) } : {}),
+			},
+		);
+		rowMenu.open({ ...at, items, label: group.displayName, attrs: { "data-canonical-project-menu": group.projectKey } });
 	};
 
 	const onCheckoutMenu = (node: string, checkout: Checkout, at: MenuAt) => {
@@ -577,29 +631,35 @@ export function AgentRail(props: AgentRailProps) {
 		rowMenu.open({ ...at, items, label: "Other", attrs: { "data-worktree-menu": OTHER_ROW(node) } });
 	};
 
-	const onNodeMenu = (node: string, at: MenuAt, foldable: boolean) => {
+	const onNodeMenu = (node: string, at: MenuAt, foldable: boolean, foldKey = node) => {
 		if (!ops) return;
 		const view = props.nodes.find((item) => item.info.id === node);
 		const fingerprint = ops.fingerprint(node);
+		const host = view?.info.host?.trim() ? sanitize(view.info.host.trim()) : undefined;
 		const items = nodeMenu(
 			{
 				nodeName: nodeName(node),
 				connected: connected(node),
 				canCheckouts: canCheckouts(node),
+				canAgent: can(node, "agent"),
 				canRtc: can(node, "rtc"),
+				...(host ? { host } : {}),
 				...(fingerprint ? { fingerprint } : {}),
 				pinned: Boolean(view?.pin),
 				foldable,
-				folded: prefs.folded.includes(node),
+				folded: prefs.folded.includes(foldKey),
 			},
 			{
+				...(ops.newRpcAgent ? { newRpcAgent: () => ops.newRpcAgent!(node, OTHER) } : {}),
 				newTerminal: () => ops.newTerminal(node, OTHER, false),
 				addCheckout: () => ops.addCheckout(node),
 				...(ops.cloneCheckout ? { cloneCheckout: () => ops.cloneCheckout!(node) } : {}),
 				...(ops.openDesktop ? { openDesktop: () => ops.openDesktop!(node) } : {}),
+				...(host ? { copyHost: () => void copyText(host) } : {}),
 				copyFingerprint: () => void copyText(fingerprint ?? ""),
+				...(props.onManageNodes ? { manageNode: props.onManageNodes } : {}),
 				repair: () => ops.repair(node),
-				fold: () => fold(node),
+				fold: () => fold(foldKey),
 			},
 		);
 		rowMenu.open({ ...at, items, label: nodeName(node), attrs: { "data-node-menu": node } });
@@ -617,6 +677,40 @@ export function AgentRail(props: AgentRailProps) {
 			},
 		);
 		rowMenu.open({ ...at, items, label: workspace.name, attrs: { "data-workspace-menu": workspace.id } });
+	};
+
+	const onUngroupedWorkspaceMenu = (at: MenuAt) => {
+		const foldKey = "ws:ungrouped";
+		const folded = prefs.folded.includes(foldKey);
+		const items: MenuEntry[] = [
+			{ id: "fold-ungrouped", label: folded ? "Expand" : "Collapse", icon: "fold", run: () => fold(foldKey) },
+			...(props.onCreateWorkspace ? ["separator" as const, { id: "create-workspace", label: "New Workspace…", icon: "folder" as const, run: props.onCreateWorkspace }] : []),
+		];
+		rowMenu.open({ ...at, items, label: "Ungrouped", attrs: { "data-workspace-menu": "ungrouped" } });
+	};
+
+	const onDirectoryMenu = (group: DirectoryGroupItem, at: MenuAt) => {
+		const foldKey = `dir:${group.key}`;
+		const firstPlace = group.agents[0]?.place;
+		const resolvedPlace = firstPlace && firstPlace !== OTHER ? firstPlace : OTHER;
+		const canReveal = Boolean(ops && resolvedPlace !== OTHER && props.railNodeOf(group.nodeId)?.places.has(resolvedPlace));
+		const items = directoryMenu(
+			{
+				nodeName: group.nodeName,
+				connected: connected(group.nodeId),
+				canAgent: can(group.nodeId, "agent"),
+				canReveal,
+				folded: prefs.folded.includes(foldKey),
+			},
+			{
+				...(ops?.newRpcAgent ? { newRpcAgent: () => ops.newRpcAgent!(group.nodeId, resolvedPlace) } : {}),
+				...(ops ? { newTerminal: () => ops.newTerminal(group.nodeId, resolvedPlace, false) } : {}),
+				...(canReveal && ops ? { reveal: () => ops.revealPlace(group.nodeId, resolvedPlace) } : {}),
+				copyPath: () => void copyText(group.cwd),
+				fold: () => fold(foldKey),
+			},
+		);
+		rowMenu.open({ ...at, items, label: group.label, attrs: { "data-directory-menu": group.key } });
 	};
 
 	/** Unified header `⋯` menu: 5-mode Group by + repository / worktree / agent / node actions. */
@@ -794,17 +888,115 @@ export function AgentRail(props: AgentRailProps) {
 		};
 	}, [props.commands, openFilter]);
 
+	const onSidebarBackgroundMenu = (at: MenuAt) => {
+		const viewFoldPrefix =
+			prefs.view === "workspace"
+				? "ws:"
+				: prefs.view === "machine"
+					? "machine:"
+					: prefs.view === "directory"
+						? "dir:"
+						: prefs.view === "project"
+							? "proj:"
+							: null;
+		const expandAll = () => {
+			if (prefs.view === "recents") {
+				setPrefs({ collapsed: [] });
+				return;
+			}
+			setPrefs({ folded: [] });
+			if (ops) {
+				for (const view of props.nodes) {
+					for (const project of props.railNodeOf(view.info.id)?.projects ?? []) {
+						if (project.serverKey && project.collapsed) ops.setCollapsed(project, false);
+					}
+				}
+			}
+		};
+		const collapseAll = () => {
+			if (prefs.view === "recents") {
+				setPrefs({ collapsed: [...SECTIONS] });
+				return;
+			}
+			const nextFolded = new Set(prefs.folded);
+			if (prefs.view === "workspace") {
+				for (const ws of props.workspaces ?? []) nextFolded.add(`ws:${ws.id}`);
+				nextFolded.add("ws:ungrouped");
+			} else if (prefs.view === "machine") {
+				for (const view of props.nodes) nextFolded.add(`machine:${view.info.id}`);
+			} else if (prefs.view === "directory") {
+				for (const agent of props.agents.values()) {
+					const rawCwd = agent.agent ? sanitize(agent.agent.cwd) : sanitize(agent.terminal?.cwd ?? "");
+					const cwd = rawCwd.replace(/\/+$/, "") || "/";
+					nextFolded.add(`dir:${agent.node.info.id}\n${cwd}`);
+				}
+			} else if (prefs.view === "project") {
+				const groups = groupAgentsByProject(props.nodes, [...props.agents.values()], props.railNodeOf, new Map());
+				for (const group of groups) {
+					if (group.singleNodeProject) {
+						const { nodeId, project } = group.singleNodeProject;
+						if (project.serverKey && ops) {
+							if (!project.collapsed) ops.setCollapsed(project, true);
+						} else {
+							nextFolded.add(`${nodeId}\n${project.id}`);
+						}
+					} else {
+						nextFolded.add(`proj:${group.projectKey}`);
+					}
+				}
+				for (const view of props.nodes) {
+					nextFolded.add(`${view.info.id}\n${OTHER}`);
+				}
+			}
+			setPrefs({ folded: [...nextFolded] });
+		};
+		const hasServerCollapsed =
+			prefs.view === "project" &&
+			props.nodes.some((view) => props.railNodeOf(view.info.id)?.projects.some((p) => p.serverKey && p.collapsed));
+		const hasFoldedGroups =
+			prefs.view === "recents"
+				? prefs.collapsed.length > 0
+				: hasServerCollapsed ||
+					(viewFoldPrefix ? prefs.folded.some((k) => k.startsWith(viewFoldPrefix) || (prefs.view === "project" && k.includes("\n"))) : prefs.folded.length > 0);
+		const items = sidebarBackgroundMenu(
+			{
+				groupBy: prefs.view,
+				groupByOptions: AGENT_GROUP_BY_OPTIONS,
+				canNewThread: Boolean(props.onNewThread && props.canNewThread !== false),
+				checkoutNodes: checkoutNodes.map((v) => ({ id: v.info.id, name: v.info.name })),
+				hasFoldedGroups,
+				canCollapseAll: props.nodes.length > 0 || props.agents.size > 0,
+			},
+			{
+				...(props.onNewThread ? { newThread: props.onNewThread } : {}),
+				...(ops ? { addCheckout: (nodeId) => ops.addCheckout(nodeId) } : {}),
+				...(ops?.cloneCheckout ? { cloneCheckout: (nodeId) => ops.cloneCheckout!(nodeId) } : {}),
+				...(props.onAddNode ? { addNode: props.onAddNode } : {}),
+				...(props.onCreateWorkspace ? { createWorkspace: props.onCreateWorkspace } : {}),
+				setGroupBy: (next) => {
+					if (isAgentGroupBy(next)) setPrefs({ view: next });
+				},
+				expandAll,
+				collapseAll,
+			},
+		);
+		rowMenu.open({ ...at, items, label: "Agents sidebar", attrs: { "data-sidebar-bg-menu": "" } });
+	};
+
 	const viewProps = {
 		...props,
 		prefs,
 		setPrefs,
 		onRowMenu,
 		onProjectMenu,
+		onCanonicalProjectMenu,
 		onCheckoutMenu,
 		onWorktreeMenu,
 		onOtherMenu,
 		onNodeMenu,
 		onWorkspaceMenu,
+		onUngroupedWorkspaceMenu,
+		onDirectoryMenu,
 		isCollapsed,
 		toggleProject,
 		fold,
@@ -1141,6 +1333,10 @@ export function AgentRail(props: AgentRailProps) {
 				className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3"
 				onPointerEnter={() => props.onHover(true)}
 				onPointerLeave={() => props.onHover(false)}
+				onContextMenu={(event) => {
+					event.preventDefault();
+					onSidebarBackgroundMenu(menuAtPointer(event));
+				}}
 				data-rail-list={prefs.view}
 			>
 				{prefs.view !== "recents" && <PinnedNeedsYou {...viewProps} />}
@@ -1168,11 +1364,14 @@ type ViewProps = AgentRailProps & {
 	setPrefs: (change: Partial<RailPrefs>) => void;
 	onRowMenu: (key: string, at: MenuAt) => void;
 	onProjectMenu: (node: string, project: RailProject, at: MenuAt) => void;
+	onCanonicalProjectMenu: (group: ProjectGroupItem, at: MenuAt) => void;
 	onCheckoutMenu: (node: string, checkout: Checkout, at: MenuAt) => void;
 	onWorktreeMenu: (node: string, checkout: Checkout, worktree: RailWorktree, at: MenuAt) => void;
 	onOtherMenu: (node: string, at: MenuAt) => void;
-	onNodeMenu: (node: string, at: MenuAt, foldable: boolean) => void;
+	onNodeMenu: (node: string, at: MenuAt, foldable: boolean, foldKey?: string) => void;
 	onWorkspaceMenu: (workspace: WorkspaceSummary, at: MenuAt) => void;
+	onUngroupedWorkspaceMenu: (at: MenuAt) => void;
+	onDirectoryMenu: (group: DirectoryGroupItem, at: MenuAt) => void;
 	isCollapsed: (node: string, project: RailProject) => boolean;
 	toggleProject: (node: string, project: RailProject) => void;
 	/** Folds or unfolds a key of `RailPrefs.folded`. */
@@ -1672,6 +1871,7 @@ function WorkspaceGroupView(props: ViewProps) {
 						data-workspace-group={workspace.id}
 						data-workspace-slug={workspace.slug}
 						className="overflow-hidden ws-card"
+						{...contextMenuOnly((at) => onWorkspaceMenu(workspace, at))}
 					>
 						<div
 							className={cx(
@@ -1782,7 +1982,12 @@ function WorkspaceGroupView(props: ViewProps) {
 				);
 			})}
 			{ungrouped.length > 0 && (
-				<section aria-label="Ungrouped" data-workspace-group="ungrouped" className="overflow-hidden ws-card">
+				<section
+					aria-label="Ungrouped"
+					data-workspace-group="ungrouped"
+					className="overflow-hidden ws-card"
+					{...contextMenuOnly((at) => props.onUngroupedWorkspaceMenu(at))}
+				>
 					<button
 						type="button"
 						aria-expanded={ungroupedOpen}
@@ -1791,6 +1996,7 @@ function WorkspaceGroupView(props: ViewProps) {
 							ungroupedOpen && "border-b border-[var(--ws-line,var(--color-line))]",
 						)}
 						onClick={() => fold(ungroupedFoldKey)}
+						{...menuEvents((at) => props.onUngroupedWorkspaceMenu(at))}
 						data-sidebar-row="workspace:ungrouped"
 					>
 						<Chevron open={ungroupedOpen} />
@@ -1861,6 +2067,7 @@ function MachineGroupView(props: ViewProps) {
 						data-node-projects={nodeId}
 						data-node-state={state}
 						className={cx("overflow-hidden ws-card", !online && "opacity-75")}
+						{...(ops ? contextMenuOnly((at) => onNodeMenu(nodeId, at, true, foldKey)) : {})}
 					>
 						<div
 							className={cx(
@@ -1879,7 +2086,7 @@ function MachineGroupView(props: ViewProps) {
 										fold(foldKey);
 										onNode(nodeId);
 									}}
-									{...(ops ? menuEvents((at) => onNodeMenu(nodeId, at, true)) : {})}
+									{...(ops ? menuEvents((at) => onNodeMenu(nodeId, at, true, foldKey)) : {})}
 									data-sidebar-row={row}
 									data-node={nodeId}
 									data-node-state={state}
@@ -1930,7 +2137,7 @@ function MachineGroupView(props: ViewProps) {
 											<InlineHoverButton
 												label={`${view.info.name} actions`}
 												rowKey={row}
-												onClick={(button) => onNodeMenu(nodeId, menuBelow(button), true)}
+												onClick={(button) => onNodeMenu(nodeId, menuBelow(button), true, foldKey)}
 												attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
 											>
 												<DotsIcon />
@@ -2051,25 +2258,46 @@ function DirectoryGroupView(props: ViewProps) {
 						data-directory-group={group.key}
 						data-directory-cwd={group.cwd}
 						className="overflow-hidden ws-card"
+						{...contextMenuOnly((at) => props.onDirectoryMenu(group, at))}
 					>
-						<div className={cx("px-2.5 py-2", open && "border-b border-[var(--ws-line,var(--color-line))]")}>
-							<button
-								type="button"
-								aria-expanded={open}
-								className="flex w-full items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
-								{...tip(`${group.cwd} · ${group.nodeName}`)}
-								onClick={() => fold(foldKey)}
-								data-sidebar-row={row}
-							>
-								<Chevron open={open} />
-								<FolderGlyph />
-								<span className="min-w-0 flex-1 truncate font-mono text-[12px] font-medium text-ink" data-directory-label="">
-									{group.label}
-								</span>
-								<RunningCountPill count={open ? running : 0} />
-								<FoldedSummary list={group.agents} inbox={inbox} open={open} />
-								{open && running === 0 && <span className="shrink-0 text-[10.5px] text-subtle tnum">{group.agents.length}</span>}
-							</button>
+						<div className={cx("group px-2.5 py-2", open && "border-b border-[var(--ws-line,var(--color-line))]")}>
+							<div className="flex items-center gap-1.5">
+								<button
+									type="button"
+									aria-expanded={open}
+									className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
+									{...tip(`${group.cwd} · ${group.nodeName}`)}
+									onClick={() => fold(foldKey)}
+									{...menuEvents((at) => props.onDirectoryMenu(group, at))}
+									data-sidebar-row={row}
+								>
+									<Chevron open={open} />
+									<FolderGlyph />
+									<span className="min-w-0 flex-1 truncate font-mono text-[12px] font-medium text-ink" data-directory-label="">
+										{group.label}
+									</span>
+									<FoldedSummary list={group.agents} inbox={inbox} open={open} />
+								</button>
+								<div className="flex shrink-0 items-center gap-0.5">
+									<span className="group-focus-within:hidden group-hover:hidden">
+										{open && running > 0 ? (
+											<RunningCountPill count={running} />
+										) : (
+											open && <span className="text-[10.5px] text-subtle tnum">{group.agents.length}</span>
+										)}
+									</span>
+									<span className="pointer-events-none flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+										<InlineHoverButton
+											label={`${group.label} actions`}
+											rowKey={row}
+											onClick={(button) => props.onDirectoryMenu(group, menuBelow(button))}
+											attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
+										>
+											<DotsIcon />
+										</InlineHoverButton>
+									</span>
+								</div>
+							</div>
 							{(multiNode || branch || running > 0) && (
 								<div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-[11px] text-subtle" data-directory-properties="">
 									<span>{group.nodeName}</span>
@@ -2177,16 +2405,27 @@ function DotsIcon() {
 	);
 }
 
-/** Right-click and the menu key open a row's menu. */
+/** Right-click and the menu key open a row's or card's menu without bubbling to the empty-sidebar background menu. */
 const menuEvents = (open: (at: MenuAt) => void) => ({
 	onContextMenu: (event: ReactMouseEvent<HTMLElement>) => {
 		event.preventDefault();
+		event.stopPropagation();
 		open(menuAtPointer(event));
 	},
 	onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => {
 		if (!isMenuKey(event)) return;
 		event.preventDefault();
+		event.stopPropagation();
 		open(menuBelow(event.currentTarget));
+	},
+});
+
+/** Card-level right-click handler so clicking anywhere on a card frame (outside child rows) opens that card's menu cleanly. */
+const contextMenuOnly = (open: (at: MenuAt) => void) => ({
+	onContextMenu: (event: ReactMouseEvent<HTMLElement>) => {
+		event.preventDefault();
+		event.stopPropagation();
+		open(menuAtPointer(event));
 	},
 });
 
@@ -2460,7 +2699,13 @@ function CanonicalProjectBlock(
 	const hasBody = flatAgents.length > 0 || matchingWorktreeCards.length > 0;
 
 	return (
-		<section aria-label={group.displayName} data-project={group.projectKey} data-project-key={group.projectKey} className="overflow-hidden ws-card">
+		<section
+			aria-label={group.displayName}
+			data-project={group.projectKey}
+			data-project-key={group.projectKey}
+			className="overflow-hidden ws-card"
+			{...contextMenuOnly((at) => props.onCanonicalProjectMenu(group, at))}
+		>
 			<div className={cx("group px-2.5 py-2", open && hasBody && "border-b border-[var(--ws-line,var(--color-line))]")}>
 				<div className="flex items-center gap-1.5">
 					<button
@@ -2469,6 +2714,7 @@ function CanonicalProjectBlock(
 						className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
 						{...tip(hint)}
 						onClick={() => fold(foldKey)}
+						{...menuEvents((at) => props.onCanonicalProjectMenu(group, at))}
 						data-sidebar-row={row}
 						data-project-heading=""
 					>
@@ -2484,7 +2730,23 @@ function CanonicalProjectBlock(
 						)}
 						<FoldedSummary list={list} inbox={inbox} open={open} />
 					</button>
-					{open && <RunningCountPill count={running} />}
+					<div className="flex shrink-0 items-center gap-0.5">
+						{open && running > 0 && (
+							<span className="group-focus-within:hidden group-hover:hidden">
+								<RunningCountPill count={running} />
+							</span>
+						)}
+						<span className="pointer-events-none flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+							<InlineHoverButton
+								label={`${group.displayName} actions`}
+								rowKey={row}
+								onClick={(button) => props.onCanonicalProjectMenu(group, menuBelow(button))}
+								attrs={{ "data-card-more": "", "aria-haspopup": "menu" }}
+							>
+								<DotsIcon />
+							</InlineHoverButton>
+						</span>
+					</div>
 				</div>
 				{/* Project Property Strip */}
 				<div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-[11px] text-subtle" data-project-properties="">
@@ -2602,6 +2864,7 @@ function ProjectBlock(
 			data-project={project.id}
 			{...(projectKey ? { "data-project-key": projectKey } : {})}
 			className="overflow-hidden ws-card"
+			{...(ops && !editing ? contextMenuOnly((at) => onProjectMenu(node, project, at)) : {})}
 		>
 			<div className={cx("group relative px-2.5 py-2", open && hasBody && "border-b border-[var(--ws-line,var(--color-line))]")}>
 				<div className="flex items-center gap-1.5">
@@ -2796,7 +3059,12 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent && !worktree.prunable);
 	const hoverRightPad = ops ? (canStartThread ? "group-hover:pr-13 group-focus-within:pr-13" : "group-hover:pr-8 group-focus-within:pr-8") : undefined;
 	return (
-		<section aria-label={worktree.title} data-worktree-card={worktree.path} className="space-y-0.5">
+		<section
+			aria-label={worktree.title}
+			data-worktree-card={worktree.path}
+			className="space-y-0.5"
+			{...(ops ? contextMenuOnly((at) => onWorktreeMenu(node, checkout, worktree, at)) : {})}
+		>
 			<div className="group relative flex items-center">
 				<button
 					type="button"
@@ -2866,7 +3134,12 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 	const open = Boolean(filter) || !prefs.folded.includes(`${node}\n${OTHER}`);
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent);
 	return (
-		<section aria-label="Other" data-worktree-card={OTHER} className="overflow-hidden ws-card">
+		<section
+			aria-label="Other"
+			data-worktree-card={OTHER}
+			className="overflow-hidden ws-card"
+			{...(ops ? contextMenuOnly((at) => onOtherMenu(node, at)) : {})}
+		>
 			<div className={cx("group relative flex items-center px-2.5 py-2", open && list.length > 0 && "border-b border-[var(--ws-line,var(--color-line))]")}>
 				<button
 					type="button"

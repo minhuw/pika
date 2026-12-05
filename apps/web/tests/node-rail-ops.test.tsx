@@ -9,7 +9,19 @@ import { buildKeymap, focusOf, resolveKey, type PageCommands } from "../src/node
 import { AgentRail, agentMatches, railAgents, useInbox, type RailOps } from "../src/nodes/workspace/AgentRail";
 import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
 import { placeKey, placeOfTerminal, placeWords, type RailNode } from "../src/nodes/workspace/places";
-import { addMenu, agentMenu, checkoutMenu, nodeMenu, otherMenu, projectMenu, worktreeMenu, type AddMenuState } from "../src/nodes/workspace/rail-menus";
+import {
+	addMenu,
+	agentMenu,
+	canonicalProjectMenu,
+	checkoutMenu,
+	directoryMenu,
+	nodeMenu,
+	otherMenu,
+	projectMenu,
+	sidebarBackgroundMenu,
+	worktreeMenu,
+	type AddMenuState,
+} from "../src/nodes/workspace/rail-menus";
 import { OTHER } from "../src/nodes/workspace/store";
 import { folderCheckout, gitCheckout, rail, worktree } from "./support/checkouts";
 
@@ -44,9 +56,9 @@ const makeAgent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
 	...extra,
 });
 
-const node = (id: string, agents: AgentInfo[]): NodeView =>
+const node = (id: string, agents: AgentInfo[], extraInfo: { host?: string } = {}): NodeView =>
 	({
-		info: { id, name: id, online: true },
+		info: { id, name: id, online: true, ...extraInfo },
 		pin: { node: id, fingerprint: "f".repeat(64), publicKey: "k", name: id, pinnedAt: 0 },
 		link: { kind: "ready", welcome: { home: "/home/me" } },
 		terminals: [],
@@ -101,9 +113,40 @@ function makeOps(calls: Calls, capabilities: readonly string[]): RailOps {
 
 const ALL = ["checkouts", "term.rename", "pane.unread", "agent"];
 
-function Harness({ nodes, calls, capabilities = ALL, railNode = RAIL, place = MAIN }: { nodes: NodeView[]; calls: Calls; capabilities?: readonly string[]; railNode?: RailNode; place?: string }) {
+function Harness({
+	nodes,
+	calls,
+	capabilities = ALL,
+	railNode = RAIL,
+	railNodeOf,
+	place = MAIN,
+	onNewThread,
+	onAddNode,
+	onManageNodes,
+	onCreateWorkspace,
+}: {
+	nodes: NodeView[];
+	calls: Calls;
+	capabilities?: readonly string[];
+	railNode?: RailNode;
+	railNodeOf?: (nodeId: string) => RailNode;
+	place?: string;
+	onNewThread?: () => void;
+	onAddNode?: () => void;
+	onManageNodes?: () => void;
+	onCreateWorkspace?: () => void;
+}) {
 	const [hovering, setHovering] = useState(false);
-	const agents = useMemo(() => railAgents(nodes, (_node, terminal) => placeOfTerminal(railNode.places, terminal), (_node, at) => placeWords(railNode.places.get(at))), [nodes, railNode]);
+	const resolveRail = railNodeOf ?? (() => railNode);
+	const agents = useMemo(
+		() =>
+			railAgents(
+				nodes,
+				(nodeId, terminal) => placeOfTerminal(resolveRail(nodeId).places, terminal),
+				(nodeId, at) => placeWords(resolveRail(nodeId).places.get(at)),
+			),
+		[nodes, resolveRail],
+	);
 	const map = useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);
 	const inbox = useInbox(agents, undefined, hovering);
 	const commands = useRef<PageCommands>({});
@@ -115,7 +158,7 @@ function Harness({ nodes, calls, capabilities = ALL, railNode = RAIL, place = MA
 				inbox={inbox}
 				currentNode="mac"
 				currentPlace={place}
-				railNodeOf={() => railNode}
+				railNodeOf={resolveRail}
 				homeOf={() => "/home/me"}
 				onHover={setHovering}
 				onAgent={(key) => (calls.agent ??= []).push([key])}
@@ -124,6 +167,10 @@ function Harness({ nodes, calls, capabilities = ALL, railNode = RAIL, place = MA
 				canClosePane={(key) => !key.endsWith("gone")}
 				onClosePane={(key) => (calls.closePane ??= []).push([key])}
 				onKill={(key, confirm) => (calls.kill ??= []).push([key, confirm])}
+				{...(onNewThread ? { onNewThread } : {})}
+				{...(onAddNode ? { onAddNode } : {})}
+				{...(onManageNodes ? { onManageNodes } : {})}
+				{...(onCreateWorkspace ? { onCreateWorkspace } : {})}
 				header={<h1>Agents</h1>}
 				ops={makeOps(calls, capabilities)}
 				commands={commands}
@@ -288,6 +335,63 @@ describe("the rail's menus as data", () => {
 		expect(ids(menu)).toEqual(["new-terminal", "add-checkout", "|", "copy-fingerprint", "repair", "|", "fold"]);
 		// A node this browser never pinned has no fingerprint to copy: the item is left out, not disabled.
 		expect(ids(nodeMenu({ nodeName: "mac", connected: true, canCheckouts: true, pinned: false, foldable: false, folded: false }, nodeRun))).toEqual(["new-terminal", "add-checkout"]);
+		// Enriched node menu includes New Agent, Copy Host, and Manage Node when provided.
+		const fullNode = nodeMenu(
+			{ nodeName: "mac", connected: true, canCheckouts: true, canAgent: true, host: "mac.local", fingerprint: "ab", pinned: true, foldable: true, folded: false },
+			{ ...nodeRun, newRpcAgent: noop, copyHost: noop, manageNode: noop },
+		);
+		expect(ids(fullNode)).toEqual(["new-rpc-agent", "new-terminal", "add-checkout", "|", "copy-host", "copy-fingerprint", "manage-node", "repair", "|", "fold"]);
+		expect(find(fullNode, "copy-host")).toMatchObject({ hint: "mac.local" });
+	});
+
+	it("builds canonicalProjectMenu, directoryMenu, and sidebarBackgroundMenu cleanly", () => {
+		const multiTargets = [
+			{ nodeId: "mac", nodeName: "mac", place: "a:/home/me/repo", canAgent: true },
+			{ nodeId: "linux", nodeName: "linux", place: "b:/srv/repo", canAgent: true },
+		];
+		const picked: unknown[][] = [];
+		const canonical = canonicalProjectMenu(
+			{ folded: false, repository: "https://github.com/me/repo", projectRoot: "/home/me/repo", targets: multiTargets },
+			{
+				newRpcAgent: (n, p) => picked.push(["agent", n, p]),
+				newTerminal: (n, p) => picked.push(["shell", n, p]),
+				fold: noop,
+				copyRepository: noop,
+				copyPath: noop,
+			},
+		);
+		expect(ids(canonical)).toEqual(["new-rpc-agent", "new-terminal", "|", "fold", "|", "copy-repository", "copy-path"]);
+		expect(ids(find(canonical, "new-rpc-agent")!.submenu!)).toEqual(["new-rpc-agent:mac", "new-rpc-agent:linux"]);
+		menuItems(find(canonical, "new-rpc-agent")!.submenu!)[1]!.run!();
+		expect(picked).toEqual([["agent", "linux", "b:/srv/repo"]]);
+
+		const dir = directoryMenu(
+			{ nodeName: "mac", connected: true, canAgent: true, canReveal: true, folded: false },
+			{ newRpcAgent: noop, newTerminal: noop, reveal: noop, copyPath: noop, fold: noop },
+		);
+		expect(ids(dir)).toEqual(["new-rpc-agent", "new-terminal", "|", "reveal", "copy-path", "|", "fold"]);
+		const dirOffline = directoryMenu(
+			{ nodeName: "mac", connected: false, canAgent: true, canReveal: true, folded: true },
+			{ newRpcAgent: noop, newTerminal: noop, reveal: noop, copyPath: noop, fold: noop },
+		);
+		expect(ids(dirOffline)).toEqual(["copy-path", "|", "fold", "|", "!mac is not connected"]);
+
+		const bg = sidebarBackgroundMenu(
+			{
+				groupBy: "project",
+				groupByOptions: [
+					{ id: "project", label: "Projects" },
+					{ id: "machine", label: "Machines" },
+				],
+				canNewThread: true,
+				checkoutNodes: [{ id: "mac", name: "mac" }],
+				hasFoldedGroups: true,
+				canCollapseAll: true,
+			},
+			{ newThread: noop, addCheckout: noop, addNode: noop, createWorkspace: noop, setGroupBy: noop, expandAll: noop, collapseAll: noop },
+		);
+		expect(ids(bg)).toEqual(["new-thread", "add-checkout", "add-node", "create-workspace", "|", "group-by", "expand-all", "collapse-all"]);
+		expect(ids(find(bg, "group-by")!.submenu!)).toEqual(["group-by:project", "group-by:machine"]);
 	});
 });
 
@@ -465,7 +569,21 @@ describe("the rail's operations", () => {
 		const heading = container.querySelector<HTMLElement>("[data-project-heading]")!;
 		openMenu(heading);
 		const menu = menuFor("data-project-menu", HEADING)!;
-		expect(items(menu)).toEqual(["new-worktree", "rename", "rename-checkout", "settings", "fold", "reveal", "copy-path", "copy-repository", "keep", "hide"]);
+		expect(items(menu)).toEqual([
+			"new-rpc-agent",
+			"new-terminal",
+			"new-worktree",
+			"rename",
+			"rename-checkout",
+			"settings",
+			"fold",
+			"reveal",
+			"copy-path",
+			"copy-branch",
+			"copy-repository",
+			"keep",
+			"hide",
+		]);
 		fireEvent.click(within(menu as HTMLElement).getByRole("menuitem", { name: /New Worktree/ }));
 		expect(calls.newWorktree).toEqual([["mac", REPO.id]]);
 		fireEvent.click(container.querySelector<HTMLElement>("[data-project] [data-card-more]")!);
@@ -642,7 +760,89 @@ describe("the rail's operations", () => {
 		const multi = render(<Harness nodes={[node("mac", []), node("linux", [])]} calls={calls} railNode={rail("mac", [])} place={OTHER} />);
 		switchView(multi.container, "machine");
 		openMenu(multi.container.querySelector("[data-node-projects='mac'] [data-node]")!);
-		expect(items(document.querySelector("[data-node-menu]")!)).toEqual(["new-terminal", "add-checkout", "copy-fingerprint", "repair", "fold"]);
+		expect(items(document.querySelector("[data-node-menu]")!)).toEqual(["new-rpc-agent", "new-terminal", "add-checkout", "copy-fingerprint", "repair", "fold"]);
+	});
+
+	it("opens polished right-click menus across project cards, machine cards, directories, canonical projects, and sidebar background", () => {
+		const linuxRepo = gitCheckout("b", "/srv/repo", { repository: REPO.repository });
+		const linuxRail = rail("linux", [linuxRepo]);
+		const macNode = node("mac", [makeAgent("a", { runState: "running" })], { host: "mac-studio.local" });
+		const linuxNode = node("linux", [makeAgent("b", { runState: "running", cwd: "/srv/repo", checkoutId: linuxRepo.id, worktreePath: "/srv/repo" })], { host: "10.0.0.42" });
+
+		const onNewThread = vi.fn();
+		const onAddNode = vi.fn();
+		const onManageNodes = vi.fn();
+		const onCreateWorkspace = vi.fn();
+
+		// 1. Single-node Project view: right-clicking the card property strip opens the project menu (and does NOT bubble to sidebar background).
+		const single = render(
+			<Harness
+				nodes={[macNode]}
+				calls={calls}
+				onNewThread={onNewThread}
+				onAddNode={onAddNode}
+				onManageNodes={onManageNodes}
+				onCreateWorkspace={onCreateWorkspace}
+			/>,
+		);
+		const propStrip = single.container.querySelector<HTMLElement>("[data-project-properties]")!;
+		openMenu(propStrip);
+		const projMenu = menuFor("data-project-menu", HEADING)!;
+		expect(projMenu).not.toBeNull();
+		expect(document.querySelector("[data-sidebar-bg-menu]")).toBeNull();
+		fireEvent.click(within(projMenu as HTMLElement).getByRole("menuitem", { name: /New Agent/ }));
+		expect(calls.newRpcAgent).toEqual([["mac", MAIN]]);
+
+		// Right-clicking empty sidebar background opens the sidebar background menu.
+		const list = single.container.querySelector<HTMLElement>("[data-rail-list]")!;
+		openMenu(list);
+		const bgMenu = document.querySelector<HTMLElement>("[data-sidebar-bg-menu]")!;
+		expect(bgMenu).not.toBeNull();
+		expect(items(bgMenu)).toContain("new-thread");
+		expect(items(bgMenu)).toContain("add-checkout");
+		expect(items(bgMenu)).toContain("add-node");
+		expect(items(bgMenu)).toContain("create-workspace");
+		expect(items(bgMenu)).toContain("group-by");
+		expect(items(bgMenu)).toContain("collapse-all");
+		fireEvent.click(within(bgMenu).getByRole("menuitem", { name: /Add Machine \/ Node/ }));
+		expect(onAddNode).toHaveBeenCalledTimes(1);
+
+		// Directory view: right-clicking a directory card opens [data-directory-menu] and Collapse folds it.
+		switchView(single.container, "directory");
+		const dirCard = single.container.querySelector<HTMLElement>("[data-directory-group]")!;
+		openMenu(dirCard);
+		const dirMenu = document.querySelector<HTMLElement>("[data-directory-menu]")!;
+		expect(dirMenu).not.toBeNull();
+		expect(items(dirMenu)).toEqual(["new-rpc-agent", "new-terminal", "reveal", "copy-path", "fold"]);
+		fireEvent.click(within(dirMenu).getByRole("menuitem", { name: /^Collapse$/ }));
+		expect(single.container.querySelector("[data-agent-row='agent:a']")).toBeNull();
+
+		// Machine view: right-clicking machine property strip opens [data-node-menu] with Copy Host & Manage Node, and Collapse actually folds the machine card!
+		switchView(single.container, "machine");
+		const machineProps = single.container.querySelector<HTMLElement>("[data-machine-properties]")!;
+		openMenu(machineProps);
+		const machineMenu = document.querySelector<HTMLElement>("[data-node-menu='mac']")!;
+		expect(machineMenu).not.toBeNull();
+		expect(items(machineMenu)).toEqual(["new-rpc-agent", "new-terminal", "add-checkout", "copy-host", "copy-fingerprint", "manage-node", "repair", "fold"]);
+		fireEvent.click(within(machineMenu).getByRole("menuitem", { name: /^Collapse$/ }));
+		expect(single.container.querySelector("[data-node-projects='mac'] [data-project]")).toBeNull();
+		single.unmount();
+
+		// 2. Multi-node canonical merged project card opens [data-canonical-project-menu].
+		localStorage.clear();
+		const multi = render(
+			<Harness
+				nodes={[macNode, linuxNode]}
+				calls={calls}
+				railNodeOf={(id) => (id === "linux" ? linuxRail : RAIL)}
+			/>,
+		);
+		const canonicalCard = multi.container.querySelector<HTMLElement>("[data-project-properties]")!;
+		openMenu(canonicalCard);
+		const canonicalMenu = document.querySelector<HTMLElement>("[data-canonical-project-menu]")!;
+		expect(canonicalMenu).not.toBeNull();
+		expect(items(canonicalMenu)).toEqual(["new-rpc-agent", "new-terminal", "fold", "copy-repository", "copy-path"]);
+		multi.unmount();
 	});
 
 	it("shows an older daemon's items disabled, with the reason beside the menu while highlighted", async () => {

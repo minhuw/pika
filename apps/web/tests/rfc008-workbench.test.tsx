@@ -630,6 +630,50 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 		expect(activeView.container.querySelector("[data-selfdrive-toggle]")).toBeNull();
 		expect(FORBIDDEN_SLOP_RE.test(activeView.container.textContent ?? "")).toBe(false);
 	});
+
+	it("opens polished right-click context menus on conversation rows and empty sidebar background", () => {
+		const convAgent = makeAgent("conv-42", {
+			kind: "conversation",
+			name: "Architecture Notes",
+			pinned: true,
+		});
+		const capableNode = makeNode("mac", [convAgent], { capabilities: ["agent", "conversation"] });
+		const onSelect = vi.fn();
+		const onNewConversation = vi.fn();
+		const onTogglePin = vi.fn();
+		const onArchive = vi.fn();
+		const onDelete = vi.fn();
+
+		const { container } = render(
+			<ConversationsSidebar
+				nodes={[capableNode]}
+				onSelect={onSelect}
+				onNewConversation={onNewConversation}
+				onTogglePin={onTogglePin}
+				onArchive={onArchive}
+				onDelete={onDelete}
+			/>,
+		);
+
+		const row = container.querySelector<HTMLElement>("[data-conversation-row='conv-42']")!;
+		fireEvent.pointerDown(row, { button: 2 });
+		fireEvent.contextMenu(row, { clientX: 20, clientY: 20 });
+		const rowMenu = document.querySelector<HTMLElement>("[data-conversation-context-menu='conv-42']")!;
+		expect(rowMenu).not.toBeNull();
+		expect(document.querySelector("[data-conversations-bg-menu]")).toBeNull();
+		const rowItems = [...rowMenu.querySelectorAll("[data-menu-item]")].map((el) => el.getAttribute("data-menu-item"));
+		expect(rowItems).toEqual(["open", "pin", "copy-session", "archive", "delete"]);
+		fireEvent.click(rowMenu.querySelector<HTMLElement>("[data-menu-item='pin']")!);
+		expect(onTogglePin).toHaveBeenCalledWith("mac", convAgent);
+
+		const listBg = row.closest(".overflow-y-auto")!;
+		fireEvent.pointerDown(listBg, { button: 2 });
+		fireEvent.contextMenu(listBg, { clientX: 30, clientY: 80 });
+		const bgMenu = document.querySelector<HTMLElement>("[data-conversations-bg-menu]")!;
+		expect(bgMenu).not.toBeNull();
+		fireEvent.click(bgMenu.querySelector<HTMLElement>("[data-menu-item='new-conversation']")!);
+		expect(onNewConversation).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("RFC-008 Read-Only Descendant Inspector & Typed Stop Controls", () => {
