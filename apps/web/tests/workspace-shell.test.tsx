@@ -31,7 +31,8 @@ describe("Workspace's frame", () => {
 		const archiveSidebar = document.querySelector("[data-pika-archive-sidebar]")!;
 		expect(archiveSidebar).not.toBeNull();
 		const sectionLabels = [...archiveSidebar.querySelectorAll("[data-pika-section]")].map((el) => el.textContent);
-		expect(sectionLabels).toEqual(expect.arrayContaining(["Sessions", "Statistics", "Devices", "Settings"]));
+		expect(sectionLabels).toEqual(expect.arrayContaining(["Sessions", "Statistics", "Devices", "Publishing"]));
+		expect(sectionLabels).not.toContain("Settings");
 		expect(sectionLabels).not.toContain("Active fleet");
 
 		fireEvent.click(archiveSidebar.querySelector("[data-pika-section='statistics']")!);

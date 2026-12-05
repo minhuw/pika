@@ -139,6 +139,8 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 	toggleRef.current = toggleWorkspace;
 	const canSwitchRef = useRef(canSwitch);
 	canSwitchRef.current = canSwitch;
+	const pathnameRef = useRef(location.pathname);
+	pathnameRef.current = location.pathname;
 
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
@@ -159,7 +161,12 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 		const bridge = desktop.bridge;
 		if (!bridge) return;
 		const offNav = bridge.onNavigate((route) => {
-			if (typeof route === "string" && route.startsWith("/")) navigate(route);
+			if (typeof route !== "string" || !route.startsWith("/")) return;
+			if (route === "/settings" && isWorkspacePath(pathnameRef.current)) {
+				window.dispatchEvent(new CustomEvent("pika:open-settings"));
+				return;
+			}
+			navigate(route);
 		});
 		const offToggle = bridge.onToggleWorkspace(() => {
 			if (!canSwitchRef.current || document.querySelector("[aria-modal='true']")) return;

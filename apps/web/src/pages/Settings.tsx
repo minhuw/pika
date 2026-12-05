@@ -378,7 +378,7 @@ function AdoptLocalProjectsSection({
 	);
 }
 
-function DirectProvidersSection({ workspace }: { workspace?: SettingsWorkspaceContext }) {
+export function DirectProvidersSection({ workspace }: { workspace?: SettingsWorkspaceContext }) {
 	const readyNodes = useMemo(
 		() => (workspace?.nodes ?? []).filter((n) => n.link.kind === "ready"),
 		[workspace?.nodes],
@@ -442,7 +442,7 @@ function DirectProvidersSection({ workspace }: { workspace?: SettingsWorkspaceCo
 	);
 }
 
-function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspaceContext }) {
+export function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspaceContext }) {
 	const api = useApi();
 	const nodesQuery = useQuery({
 		queryKey: NODES_LIST_KEY,
@@ -555,7 +555,7 @@ function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspaceContext
 	);
 }
 
-function AppearanceSection() {
+export function AppearanceSection() {
 	const [pref, setPref] = useState<ThemePreference>(() => readThemePreference());
 
 	const choose = (next: ThemePreference) => {
@@ -619,31 +619,19 @@ function AppearanceSection() {
 	);
 }
 
-const TABS: readonly { id: Exclude<SettingsTab, "all">; label: string }[] = [
-	{ id: "models", label: "Models & Magpie" },
-	{ id: "nodes", label: "Nodes & Fleet" },
-	{ id: "appearance", label: "Appearance" },
-	{ id: "publishing", label: "Publishing & Data" },
-];
-
-export function SettingsPage({ initialTab = "all", workspace }: SettingsPageProps = {}) {
+/**
+ * Reusable Archive Publishing & Data management section (Published projects, conflict resolution,
+ * project deletion, Adopt local projects, and Visitor origins).
+ *
+ * Rendered both inside Pika Archive's dedicated `Publishing` view and the standalone `/settings` page.
+ */
+export function PublishingDataSection({ className }: { className?: string } = {}) {
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
-
-	useEffect(() => {
-		setActiveTab(initialTab);
-	}, [initialTab]);
-
-	const showModels = activeTab === "all" || activeTab === "models";
-	const showNodes = activeTab === "nodes";
-	const showAppearance = activeTab === "all" || activeTab === "appearance";
-	const showPublishing = activeTab === "all" || activeTab === "publishing";
 
 	const settings = useQuery({
 		queryKey: PUBLISHING_KEY,
 		queryFn: () => api.publishing(),
-		enabled: showPublishing,
 	});
 	const extraConflicts = useQuery({
 		queryKey: CONFLICTS_KEY,
@@ -655,7 +643,7 @@ export function SettingsPage({ initialTab = "all", workspace }: SettingsPageProp
 				throw cause;
 			}
 		},
-		enabled: showPublishing && settings.isSuccess && settings.data.conflicts === undefined,
+		enabled: settings.isSuccess && settings.data.conflicts === undefined,
 		retry: false,
 	});
 	const adoptCandidates = useQuery({
@@ -668,7 +656,6 @@ export function SettingsPage({ initialTab = "all", workspace }: SettingsPageProp
 				throw cause;
 			}
 		},
-		enabled: showPublishing,
 		retry: false,
 	});
 	const update = useMutation({
@@ -689,6 +676,166 @@ export function SettingsPage({ initialTab = "all", workspace }: SettingsPageProp
 	}, [settings.data?.projects]);
 
 	const rowKey = (entry: PublishingProjectEntry) => entry.projectKey ?? entry.project;
+
+	return (
+		<>
+			<section className={className} aria-labelledby="publishing-title">
+				<div className="flex flex-wrap items-center justify-between gap-3">
+					<h2 id="publishing-title" className="text-[14px] font-semibold text-ink">Published projects</h2>
+					<Link to="/public" target="_blank" rel="noreferrer" className="text-[12.5px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">Open public gallery ↗</Link>
+				</div>
+				<p className="mt-1 max-w-[72ch] text-[13px] text-muted">Choose which projects anyone can browse without signing in. Projects are private until you publish them.</p>
+				<div className="mt-3 max-w-[860px]">
+					<Callout title="Publishing includes existing and future trajectories">
+						<p className="text-[12.5px]">Visitors can read prompts, responses, thinking, tool inputs and outputs, images, raw session entries, and session metadata. Captured provider requests stay private. Unpublishing removes public access; it cannot recall copies visitors already saved.</p>
+					</Callout>
+				</div>
+				<p className="mt-2.5 max-w-[72ch] text-[12.5px] text-muted">A project is the repository or working directory name shown in pika. Matching names across machines and directories share this setting when they resolve to the same canonical project key.</p>
+				{notice && <div className="mt-3" role="status"><Callout title={notice} /></div>}
+				{conflicts.length > 0 && (
+					<div className="mt-3 max-w-[860px] space-y-2.5" data-publishing-conflicts="">
+						{conflicts.map((conflict) => (
+							<PublishingConflictCard
+								key={conflict.legacyName}
+								conflict={conflict}
+								onResolved={(message) => setNotice(message)}
+							/>
+						))}
+					</div>
+				)}
+				{update.isError && <div className="mt-3"><ErrorState error={update.error} onRetry={() => update.variables && update.mutate(update.variables)} /></div>}
+				{settings.isPending ? <div className="mt-5"><SkeletonLines /></div> : settings.isError ? (
+					<ErrorState error={settings.error} onRetry={() => void settings.refetch()} />
+				) : settings.data.projects.length === 0 ? (
+					<EmptyState title="No projects yet">Projects appear here after their first session is uploaded.</EmptyState>
+				) : (
+					<div className="mt-5">
+						<div className={cx(ROW, "hidden h-7 items-end border-b border-line-strong pb-1 text-[11.5px] font-medium text-subtle sm:grid")} aria-hidden="true">
+							<span>Project</span>
+							<span className="text-right">Trajectories</span>
+							<span>Status</span>
+							<span />
+						</div>
+						<ul>
+							{settings.data.projects.map((entry) => {
+								const { project, projectKey, sessionCount, hiddenCount = 0, published } = entry;
+								const key = rowKey(entry);
+								const duplicateName = (nameCounts.get(project) ?? 0) > 1;
+								const isSavingThis =
+									update.isPending &&
+									(projectKey ? update.variables?.projectKey === projectKey : update.variables?.project === project);
+								const publicHref = projectKey
+									? `/public?projectKey=${encodeURIComponent(projectKey)}`
+									: `/public?project=${encodeURIComponent(project)}`;
+								return (
+									<li
+										key={key}
+										className={cx(ROW, "min-h-9 gap-y-2 border-b border-line py-2 text-[13px] hover:bg-hover sm:py-1.5")}
+										data-publishing-project={project}
+										{...(projectKey ? { "data-publishing-project-key": projectKey } : {})}
+									>
+										<span className="min-w-0">
+											<span className="block font-medium break-all">{project}</span>
+											{projectKey && (duplicateName || projectKey.startsWith("repo:") || projectKey.startsWith("local:")) && (
+												<span className="block truncate font-mono text-[11px] text-subtle">{projectKey}</span>
+											)}
+										</span>
+										<span className="tnum text-right text-muted">
+											{formatCount(sessionCount)} {sessionCount === 1 ? "trajectory" : "trajectories"}
+											{hiddenCount > 0 && (
+												<span className="block text-[12px]" data-hidden-count="" title="Hidden from public, themselves or with the session that started them">
+													{formatCount(hiddenCount)} hidden
+												</span>
+											)}
+										</span>
+										<span className="flex min-w-0 items-center gap-3">
+											<Pill tone={published ? "green" : "neutral"}>{published ? "Public" : "Private"}</Pill>
+											{published && (
+												<Link to={publicHref} target="_blank" rel="noreferrer" className="truncate text-[12.5px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
+													View public project ↗
+												</Link>
+											)}
+										</span>
+										<span className="flex items-center justify-end gap-2.5">
+											<label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] text-muted select-none">
+												<Switch
+													checked={published}
+													disabled={update.isPending}
+													aria-label={duplicateName && projectKey ? `Publish ${project} (${projectKey})` : `Publish ${project}`}
+													onCheckedChange={(next) =>
+														update.mutate({ project, ...(projectKey ? { projectKey } : {}), published: next })
+													}
+												/>
+												<span className={cx("min-w-[44px]", published && "text-ink")}>
+													{isSavingThis ? "Saving…" : "Public"}
+												</span>
+											</label>
+											<button
+												type="button"
+												onClick={() => {
+													setNotice(null);
+													setDeleting({ project, ...(projectKey ? { projectKey } : {}) });
+												}}
+												aria-label={duplicateName && projectKey ? `Delete project ${project} (${projectKey})` : `Delete project ${project}`}
+												className={cx(BUTTON.quiet, "h-7 !px-2")}
+											>
+												Delete project…
+											</button>
+										</span>
+									</li>
+								);
+							})}
+						</ul>
+					</div>
+				)}
+				{deleting && (
+					<DeleteProjectDialog
+						target={deleting}
+						onCancel={() => setDeleting(null)}
+						onDone={(text) => {
+							setDeleting(null);
+							setNotice(text);
+						}}
+					/>
+				)}
+			</section>
+			<AdoptLocalProjectsSection
+				candidates={adoptCandidates.data?.candidates ?? []}
+				onAdopted={(message) => setNotice(message)}
+			/>
+			<VisitorOriginsSection />
+		</>
+	);
+}
+
+/** Dedicated Pika Archive view for Publishing & Data (public gallery visibility, conflicts, adopt local, visitor origins). */
+export function ArchivePublishingPage() {
+	return (
+		<Page className="pb-24">
+			<PageTitle>Publishing</PageTitle>
+			<PublishingDataSection className="mt-5" />
+		</Page>
+	);
+}
+
+const TABS: readonly { id: Exclude<SettingsTab, "all">; label: string }[] = [
+	{ id: "models", label: "Models & Magpie" },
+	{ id: "nodes", label: "Nodes & Fleet" },
+	{ id: "appearance", label: "Appearance" },
+	{ id: "publishing", label: "Publishing & Data" },
+];
+
+export function SettingsPage({ initialTab = "all", workspace }: SettingsPageProps = {}) {
+	const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+
+	useEffect(() => {
+		setActiveTab(initialTab);
+	}, [initialTab]);
+
+	const showModels = activeTab === "all" || activeTab === "models";
+	const showNodes = activeTab === "nodes";
+	const showAppearance = activeTab === "all" || activeTab === "appearance";
+	const showPublishing = activeTab === "all" || activeTab === "publishing";
 
 	return (
 		<Page className="pb-24">
@@ -752,133 +899,7 @@ export function SettingsPage({ initialTab = "all", workspace }: SettingsPageProp
 			)}
 
 			{showPublishing && (
-				<>
-					<section className={cx(activeTab === "all" ? "mt-8 border-t border-line pt-6" : "mt-6")} aria-labelledby="publishing-title">
-						<div className="flex flex-wrap items-center justify-between gap-3">
-							<h2 id="publishing-title" className="text-[14px] font-semibold text-ink">Published projects</h2>
-							<Link to="/public" target="_blank" rel="noreferrer" className="text-[12.5px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">Open public gallery ↗</Link>
-						</div>
-						<p className="mt-1 max-w-[72ch] text-[13px] text-muted">Choose which projects anyone can browse without signing in. Projects are private until you publish them.</p>
-						<div className="mt-3 max-w-[860px]">
-							<Callout title="Publishing includes existing and future trajectories">
-								<p className="text-[12.5px]">Visitors can read prompts, responses, thinking, tool inputs and outputs, images, raw session entries, and session metadata. Captured provider requests stay private. Unpublishing removes public access; it cannot recall copies visitors already saved.</p>
-							</Callout>
-						</div>
-						<p className="mt-2.5 max-w-[72ch] text-[12.5px] text-muted">A project is the repository or working directory name shown in pika. Matching names across machines and directories share this setting when they resolve to the same canonical project key.</p>
-						{notice && <div className="mt-3" role="status"><Callout title={notice} /></div>}
-						{conflicts.length > 0 && (
-							<div className="mt-3 max-w-[860px] space-y-2.5" data-publishing-conflicts="">
-								{conflicts.map((conflict) => (
-									<PublishingConflictCard
-										key={conflict.legacyName}
-										conflict={conflict}
-										onResolved={(message) => setNotice(message)}
-									/>
-								))}
-							</div>
-						)}
-						{update.isError && <div className="mt-3"><ErrorState error={update.error} onRetry={() => update.variables && update.mutate(update.variables)} /></div>}
-						{settings.isPending ? <div className="mt-5"><SkeletonLines /></div> : settings.isError ? (
-							<ErrorState error={settings.error} onRetry={() => void settings.refetch()} />
-						) : settings.data.projects.length === 0 ? (
-							<EmptyState title="No projects yet">Projects appear here after their first session is uploaded.</EmptyState>
-						) : (
-							<div className="mt-5">
-								<div className={cx(ROW, "hidden h-7 items-end border-b border-line-strong pb-1 text-[11.5px] font-medium text-subtle sm:grid")} aria-hidden="true">
-									<span>Project</span>
-									<span className="text-right">Trajectories</span>
-									<span>Status</span>
-									<span />
-								</div>
-								<ul>
-									{settings.data.projects.map((entry) => {
-										const { project, projectKey, sessionCount, hiddenCount = 0, published } = entry;
-										const key = rowKey(entry);
-										const duplicateName = (nameCounts.get(project) ?? 0) > 1;
-										const isSavingThis =
-											update.isPending &&
-											(projectKey ? update.variables?.projectKey === projectKey : update.variables?.project === project);
-										const publicHref = projectKey
-											? `/public?projectKey=${encodeURIComponent(projectKey)}`
-											: `/public?project=${encodeURIComponent(project)}`;
-										return (
-											<li
-												key={key}
-												className={cx(ROW, "min-h-9 gap-y-2 border-b border-line py-2 text-[13px] hover:bg-hover sm:py-1.5")}
-												data-publishing-project={project}
-												{...(projectKey ? { "data-publishing-project-key": projectKey } : {})}
-											>
-												<span className="min-w-0">
-													<span className="block font-medium break-all">{project}</span>
-													{projectKey && (duplicateName || projectKey.startsWith("repo:") || projectKey.startsWith("local:")) && (
-														<span className="block truncate font-mono text-[11px] text-subtle">{projectKey}</span>
-													)}
-												</span>
-												<span className="tnum text-right text-muted">
-													{formatCount(sessionCount)} {sessionCount === 1 ? "trajectory" : "trajectories"}
-													{hiddenCount > 0 && (
-														<span className="block text-[12px]" data-hidden-count="" title="Hidden from public, themselves or with the session that started them">
-															{formatCount(hiddenCount)} hidden
-														</span>
-													)}
-												</span>
-												<span className="flex min-w-0 items-center gap-3">
-													<Pill tone={published ? "green" : "neutral"}>{published ? "Public" : "Private"}</Pill>
-													{published && (
-														<Link to={publicHref} target="_blank" rel="noreferrer" className="truncate text-[12.5px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
-															View public project ↗
-														</Link>
-													)}
-												</span>
-												<span className="flex items-center justify-end gap-2.5">
-													<label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] text-muted select-none">
-														<Switch
-															checked={published}
-															disabled={update.isPending}
-															aria-label={duplicateName && projectKey ? `Publish ${project} (${projectKey})` : `Publish ${project}`}
-															onCheckedChange={(next) =>
-																update.mutate({ project, ...(projectKey ? { projectKey } : {}), published: next })
-															}
-														/>
-														<span className={cx("min-w-[44px]", published && "text-ink")}>
-															{isSavingThis ? "Saving…" : "Public"}
-														</span>
-													</label>
-													<button
-														type="button"
-														onClick={() => {
-															setNotice(null);
-															setDeleting({ project, ...(projectKey ? { projectKey } : {}) });
-														}}
-														aria-label={duplicateName && projectKey ? `Delete project ${project} (${projectKey})` : `Delete project ${project}`}
-														className={cx(BUTTON.quiet, "h-7 !px-2")}
-													>
-														Delete project…
-													</button>
-												</span>
-											</li>
-										);
-									})}
-								</ul>
-							</div>
-						)}
-						{deleting && (
-							<DeleteProjectDialog
-								target={deleting}
-								onCancel={() => setDeleting(null)}
-								onDone={(text) => {
-									setDeleting(null);
-									setNotice(text);
-								}}
-							/>
-						)}
-					</section>
-					<AdoptLocalProjectsSection
-						candidates={adoptCandidates.data?.candidates ?? []}
-						onAdopted={(message) => setNotice(message)}
-					/>
-					<VisitorOriginsSection />
-				</>
+				<PublishingDataSection className={cx(activeTab === "all" ? "mt-8 border-t border-line pt-6" : "mt-6")} />
 			)}
 		</Page>
 	);

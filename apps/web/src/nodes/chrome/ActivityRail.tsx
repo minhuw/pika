@@ -288,6 +288,7 @@ export function ActivityRail({
 	const statusText = connectionLabel(socket);
 	const allNodesOffline = connected && nodes > 0 && online === 0;
 	const rendererNote = renderer ? DOM_RENDERER[renderer] : undefined;
+	const settingsShortcut = actionShortcut("settings");
 	const helpShortcut = actionShortcut("help");
 
 	const nodesText =
@@ -572,6 +573,7 @@ export function ActivityRail({
 								<SettingsGlyph size={14} />
 							</DropdownMenuIcon>
 							<span className="min-w-0 shrink truncate">Settings</span>
+							{settingsShortcut && <DropdownMenuShortcut aria-hidden="true">{settingsShortcut}</DropdownMenuShortcut>}
 						</DropdownMenuItem>
 
 						{onModels && (

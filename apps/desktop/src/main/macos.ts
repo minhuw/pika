@@ -28,6 +28,18 @@ export class MacOsIntegration {
 							submenu: [
 								{ role: "about" as const },
 								{ type: "separator" as const },
+								{
+									label: "Settings…",
+									accelerator: "CmdOrCtrl+,",
+									registerAccelerator: false,
+									click: () => {
+										const win = this.getMainWindow();
+										if (win && !win.isDestroyed()) {
+											win.webContents.send(IPC_CHANNELS.navigate, "/settings");
+										}
+									},
+								},
+								{ type: "separator" as const },
 								{ role: "hide" as const },
 								{ role: "hideOthers" as const },
 								{ role: "unhide" as const },

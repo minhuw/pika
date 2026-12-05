@@ -28,6 +28,7 @@ export type ActionId =
 	| "sidebar.left"
 	| "companion.toggle"
 	| "highlights.toggle"
+	| "settings"
 	| "help"
 	| "quickOpen"
 	| "find"
@@ -69,6 +70,7 @@ export interface ActionSpec {
 }
 
 export const ACTIONS: readonly ActionSpec[] = [
+	{ id: "settings", label: "Open client settings", group: "General", mac: ["Cmd+,"], other: ["Ctrl+Shift+,"], terminal: true, text: true },
 	{ id: "help", label: "Show these shortcuts", group: "General", mac: ["?", "Cmd+/"], other: ["?", "Ctrl+/"], terminal: false, text: false },
 	{ id: "quickOpen", label: "Open a file by name", group: "General", mac: ["Cmd+P"], other: ["Ctrl+Shift+P"], terminal: true, text: true },
 	{ id: "sidebar.left", label: "Show or hide the agent list", group: "General", mac: ["Cmd+Shift+\\"], other: ["Ctrl+Shift+Alt+B"], terminal: true, text: true },

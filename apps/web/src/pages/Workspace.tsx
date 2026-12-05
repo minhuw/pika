@@ -44,7 +44,6 @@ import {
 	type TerminalInfo,
 } from "../nodes/contract";
 import { ModelsPanel } from "../nodes/ModelsPanel";
-import type { SettingsTab } from "./Settings";
 import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
 import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChanges, usePageVisible } from "../nodes/FilePanel";
@@ -69,6 +68,7 @@ import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from 
 import { Splitter } from "../nodes/Splitter";
 import { ActivityRail } from "../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, SidebarGlyph, WorkspaceTopStrip } from "../nodes/chrome/Chrome";
+import { ClientSettingsView, type ClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
 import type { ModeActivityMap } from "../nodes/chrome/ModeArcSwitcher";
 import { menuBelow, useMenu, type MenuEntry } from "../nodes/chrome/Menu";
 import {
@@ -221,6 +221,7 @@ function WorkspacePageInner() {
 	const [fallbackDomain, setFallbackDomain] = useState<ShellDomain>("agents");
 	const [fallbackPikaSection, setFallbackPikaSection] = useState<PikaArchiveSection>("sessions");
 	const [fallbackSidebarOpen, setFallbackSidebarOpen] = useState(true);
+	const [fallbackSettingsSection, setFallbackSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const darwinDesktop = desktop.bridge?.platform === "darwin";
 	const relayOn = health.data?.features?.includes("relay") ?? false;
 	const routeView: WorkspaceRouteView =
@@ -229,10 +230,29 @@ function WorkspacePageInner() {
 			: pathname === "/workspace/chatrooms" || pathname.startsWith("/workspace/chatrooms/")
 				? "chatrooms"
 				: "workspace";
+	const isFallback = routeView === "workspace" && (health.isPending || !health.data?.features?.includes("nodes"));
+	useEffect(() => {
+		if (!isFallback) return;
+		const onOpenSettings = () => setFallbackSettingsSection("general");
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || event.isComposing) return;
+			const action = resolveKey(currentKeymap(), event, focusOf(event.target));
+			if (action !== "settings") return;
+			event.preventDefault();
+			event.stopPropagation();
+			setFallbackSettingsSection((current) => (current ? null : "general"));
+		};
+		window.addEventListener("pika:open-settings", onOpenSettings);
+		window.addEventListener("keydown", onKeyDown, true);
+		return () => {
+			window.removeEventListener("pika:open-settings", onOpenSettings);
+			window.removeEventListener("keydown", onKeyDown, true);
+		};
+	}, [isFallback]);
 	if (routeView === "active" || routeView === "chatrooms") {
 		return <NodesWorkspace onTheme={toggle} routeView={routeView} />;
 	}
-	if (health.isPending || !health.data?.features?.includes("nodes")) {
+	if (isFallback) {
 		const showSidebar = fallbackDomain === "pika" && fallbackSidebarOpen;
 		return (
 			<WorkspaceFrame
@@ -253,11 +273,7 @@ function WorkspacePageInner() {
 						{...(health.data?.revision ? { revision: health.data.revision } : {})}
 						theme={theme}
 						onTheme={toggle}
-						onSettings={() => {
-							setFallbackDomain("pika");
-							setFallbackPikaSection("settings");
-							setFallbackSidebarOpen(true);
-						}}
+						onSettings={() => setFallbackSettingsSection("general")}
 						onHelp={() => setHelp(true)}
 						onDocs={() => navigate("/docs")}
 						{...(signOut ? { onSignOut: () => void signOut() } : {})}
@@ -294,7 +310,29 @@ function WorkspacePageInner() {
 						}
 					/>
 				}
-				overlays={help ? <KeysHelp onClose={() => setHelp(false)} /> : undefined}
+				overlays={
+					<>
+						{fallbackSettingsSection && (
+							<ClientSettingsView
+								section={fallbackSettingsSection}
+								onSelectSection={setFallbackSettingsSection}
+								onClose={() => setFallbackSettingsSection(null)}
+								darwinDesktop={darwinDesktop}
+								socket="loading"
+								onlineNodes={0}
+								totalNodes={0}
+								{...(health.data?.version ? { version: health.data.version } : {})}
+								{...(health.data?.revision ? { revision: health.data.revision } : {})}
+								onDocs={() => {
+									setFallbackSettingsSection(null);
+									navigate("/docs");
+								}}
+								{...(signOut ? { onSignOut: () => void signOut() } : {})}
+							/>
+						)}
+						{help && <KeysHelp onClose={() => setHelp(false)} />}
+					</>
+				}
 			>
 				{fallbackDomain === "pika" ? (
 					<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview={fallbackPikaSection === "active" ? "active" : undefined}>
@@ -356,7 +394,7 @@ function WorkspaceFrame({
 	const hasSidebar = Boolean(sidebar);
 	const liftTopStripToTitlebar = darwinDesktop && !hasSidebar;
 	return (
-		<div ref={setRoot} className="ws-shell flex h-full min-h-0 overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
+		<div ref={setRoot} className="ws-shell relative flex h-full min-h-0 overflow-hidden" data-nodes-page="" {...WORKSPACE_ROOT}>
 			<PortalContainer.Provider value={root}>
 				{activityRail}
 				{sidebar}
@@ -545,6 +583,9 @@ function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
 			const action = resolveKey(currentKeymap(), event, focusOf(event.target));
 			if (document.querySelector("[aria-modal='true']")) {
 				if (action !== "mode.switcher" || !document.querySelector("[data-mode-arc-overlay]")) return;
+			}
+			if (document.querySelector("[data-client-settings]")) {
+				if (action !== "settings") return;
 			}
 			const run = action && commands.current[action];
 			if (!run || run() === false) return;
@@ -967,7 +1008,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [editingSettings, setEditingSettings] = useState<{ node: string; checkoutId: string } | null>(null);
 	const [spawningAgent, setSpawningAgent] = useState<{ node: string; place: string } | null>(null);
 	const [managingModels, setManagingModels] = useState<{ node: string; providerId?: string } | null>(null);
-	const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("models");
+	const [clientSettingsSection, setClientSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const [deletingAgent, setDeletingAgent] = useState<{ node: string; agent: AgentInfo } | null>(null);
 	const [unreadAgents, setUnreadAgents] = useState<ReadonlySet<string>>(() => new Set());
 	const [repairing, setRepairing] = useState<string | null>(null);
@@ -978,16 +1019,14 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [lingerWarning, setLingerWarning] = useState(false);
 	const [permission, requestPermission] = useNotificationPermission();
 	const { catalogs: modelCatalogs, refreshModels } = useNodeModelCatalog(client, snapshot);
-	const openSettingsTab = useCallback(
-		(tab: SettingsTab = "models") => {
-			setSettingsInitialTab(tab);
-			setDomain("pika");
-			setPikaSection("settings");
-			setLayout({ domain: "pika", railOpen: true });
-			if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
-		},
-		[navigate, routeView, setLayout],
-	);
+	const openClientSettings = useCallback((section: ClientSettingsSection = "general") => {
+		setClientSettingsSection(section);
+	}, []);
+	useEffect(() => {
+		const onOpenSettings = () => setClientSettingsSection("general");
+		window.addEventListener("pika:open-settings", onOpenSettings);
+		return () => window.removeEventListener("pika:open-settings", onOpenSettings);
+	}, []);
 	const refreshAllModels = useCallback(() => {
 		for (const view of snapshot.nodes) {
 			if (view.link.kind === "ready") void refreshModels(view.info.id);
@@ -996,12 +1035,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const handleConnectProvider = useCallback(
 		(nodeId: string, providerId?: string) => {
 			if (providerId === "magpie") {
-				openSettingsTab("models");
+				openClientSettings("models");
 				return;
 			}
 			setManagingModels({ node: nodeId, ...(providerId ? { providerId } : {}) });
 		},
-		[openSettingsTab],
+		[openClientSettings],
 	);
 	const commands = useRef<PageCommands>({});
 	useKeyDispatch(commands);
@@ -2901,6 +2940,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	page["mode.desktop"] = () => selectMajorMode("desktop");
 	page["highlights.toggle"] = () => setLayout({ highlightsOpen: !layout.highlightsOpen });
 	page["companion.toggle"] = () => setLayout({ companionOpen: !layout.companionOpen });
+	page.settings = () => setClientSettingsSection((current) => (current ? null : "general"));
 
 	const nodeHealthItems = useMemo(
 		() =>
@@ -2933,7 +2973,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			{...(health.data?.revision ? { revision: health.data.revision } : {})}
 			theme={theme}
 			onTheme={onTheme}
-			onSettings={() => openSettingsTab("models")}
+			onSettings={() => openClientSettings("general")}
 			{...(ready || snapshot.nodes[0]
 				? {
 						onModels: () => setManagingModels({ node: (ready ?? snapshot.nodes[0]!).info.id }),
@@ -2944,6 +2984,34 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			{...(signOut ? { onSignOut: () => void signOut() } : {})}
 		/>
 	);
+
+	const clientSettingsOverlay = clientSettingsSection ? (
+		<ClientSettingsView
+			section={clientSettingsSection}
+			onSelectSection={setClientSettingsSection}
+			onClose={() => setClientSettingsSection(null)}
+			darwinDesktop={darwinDesktop}
+			workspace={{
+				client,
+				nodes: snapshot.nodes,
+				onRefreshAllModels: refreshAllModels,
+				onAddNode: () => setAddNodeOpen(true),
+			}}
+			notificationPermission={permission}
+			onEnableNotifications={requestPermission}
+			socket={snapshot.status}
+			onlineNodes={snapshot.nodes.filter((view) => view.info.online).length}
+			totalNodes={snapshot.nodes.length}
+			{...(rendererFallback ? { renderer: rendererFallback } : {})}
+			{...(health.data?.version ? { version: health.data.version } : {})}
+			{...(health.data?.revision ? { revision: health.data.revision } : {})}
+			onDocs={() => {
+				setClientSettingsSection(null);
+				navigate("/docs");
+			}}
+			{...(signOut ? { onSignOut: () => void signOut() } : {})}
+		/>
+	) : null;
 
 	if ((domain === "agents" || domain === "conversations") && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
@@ -2959,7 +3027,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						title={domain === "conversations" ? "Conversations" : "Agents"}
 					/>
 				}
-				overlays={help ? <KeysHelp onClose={() => setHelp(false)} /> : undefined}
+				overlays={
+					<>
+						{clientSettingsOverlay}
+						{help && <KeysHelp onClose={() => setHelp(false)} />}
+					</>
+				}
 			>
 				<div className="p-8">
 					{snapshot.status === "insecure" ? (
@@ -3534,7 +3607,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 								type="button"
 								onClick={() => {
 									setManagingModels(null);
-									openSettingsTab("models");
+									openClientSettings("models");
 								}}
 								data-open-magpie-settings=""
 								className="shrink-0 font-medium text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
@@ -3776,6 +3849,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					onCancel={() => setDeletingWorkspace(null)}
 				/>
 			)}
+			{clientSettingsOverlay}
 			{addNodeOpen && (
 				<AddNodeModal
 					{...(client?.identitySpki() ? { adminSpki: client.identitySpki()! } : {})}
@@ -3802,13 +3876,6 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					<PikaArchiveCanvas
 						section={pikaSection}
 						chatroomsPath="/workspace/chatrooms"
-						settingsContext={{
-							client,
-							nodes: snapshot.nodes,
-							onRefreshAllModels: refreshAllModels,
-							onAddNode: () => setAddNodeOpen(true),
-							initialTab: settingsInitialTab,
-						}}
 					/>
 				</div>
 			) : domain === "chatrooms" ? (
@@ -3827,7 +3894,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
 						onConnectProvider={(providerId, targetNodeId) => {
 							if (providerId === "magpie") {
-								openSettingsTab("models");
+								openClientSettings("models");
 								return;
 							}
 							const targetNode = targetNodeId ?? activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;

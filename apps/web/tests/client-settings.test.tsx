@@ -1,0 +1,277 @@
+import { QueryClient } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AppProviders, AppRoutes } from "../src/App";
+import { PikaApi } from "../src/lib/api";
+import type { DesktopLocalNodePolicy, DesktopLocalNodeStatus, DesktopState, PikaDesktopBridge } from "../src/lib/desktop";
+import { ClientSettingsView, type ClientSettingsSection } from "../src/nodes/chrome/ClientSettingsView";
+import { loadModelPreferences } from "../src/nodes/workspace/modelPreferences";
+import { firstRender, renderApp, renderWithApi } from "./support/render";
+import { createFakeServer } from "./support/server";
+
+function renderWithDesktop(ui: ReactNode, fetchImpl: typeof fetch, desktop: DesktopState, path = "/workspace") {
+	const api = new PikaApi("/", fetchImpl);
+	const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
+	return render(
+		<AppProviders api={api} queryClient={queryClient} desktop={desktop}>
+			<MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>
+		</AppProviders>,
+	);
+}
+
+afterEach(() => {
+	cleanup();
+	localStorage.clear();
+});
+
+function createMockDesktopState(initialStatus?: Partial<DesktopLocalNodeStatus>) {
+	let currentStatus: DesktopLocalNodeStatus = {
+		installed: true,
+		running: true,
+		pid: 4242,
+		nodeHome: "/Users/alice/.pika-node",
+		platform: "darwin",
+		stopLocalNodeOnQuit: false,
+		desktopPolicy: "off",
+		nodeFingerprint: "sha256:abcd1234",
+		rtcHelper: {
+			supported: true,
+			bundleId: "dev.minhuw.pika.rtc-helper",
+			bundleName: "Pika RTC Helper.app",
+			appPath: "/Applications/Pika RTC Helper.app",
+			binaryPath: "/Applications/Pika RTC Helper.app/Contents/MacOS/pika-rtc-helper",
+			installed: false,
+			plistValid: false,
+		},
+		...initialStatus,
+	};
+
+	const navigateListeners = new Set<(route: string) => void>();
+
+	const localNode = {
+		getStatus: vi.fn(async () => ({ ...currentStatus })),
+		start: vi.fn(async () => {
+			currentStatus = { ...currentStatus, running: true, pid: 5151 };
+			return { ok: true, status: { ...currentStatus } };
+		}),
+		stop: vi.fn(async () => {
+			currentStatus = { ...currentStatus, running: false, pid: undefined };
+			return { ok: true, status: { ...currentStatus } };
+		}),
+		installService: vi.fn(async () => {
+			currentStatus = { ...currentStatus, installed: true };
+			return { ok: true, status: { ...currentStatus } };
+		}),
+		setStopOnQuit: vi.fn(async (enabled: boolean) => {
+			currentStatus = { ...currentStatus, stopLocalNodeOnQuit: enabled };
+			return enabled;
+		}),
+		setDesktopPolicy: vi.fn(async (policy: DesktopLocalNodePolicy, options?: { confirmed?: boolean }) => {
+			if (policy === "control" && !options?.confirmed) {
+				return { ok: false, policy: currentStatus.desktopPolicy ?? "off", error: "Confirmation required" };
+			}
+			currentStatus = { ...currentStatus, desktopPolicy: policy };
+			return { ok: true, policy, rtcHelper: currentStatus.rtcHelper };
+		}),
+		installRtcHelper: vi.fn(async () => {
+			currentStatus = {
+				...currentStatus,
+				rtcHelper: {
+					...currentStatus.rtcHelper!,
+					installed: true,
+					plistValid: true,
+				},
+			};
+			return {
+				ok: true,
+				installed: true,
+				bundleId: currentStatus.rtcHelper!.bundleId,
+				appPath: currentStatus.rtcHelper!.appPath,
+				binaryPath: currentStatus.rtcHelper!.binaryPath,
+			};
+		}),
+	};
+
+	const bridge: PikaDesktopBridge = {
+		platform: "darwin",
+		getConfig: vi.fn(async () => ({ origin: "https://pika.example", basePath: "/", paired: true, clientName: "Alice MacBook" })),
+		onConfigChange: vi.fn(() => () => {}),
+		setServerUrl: vi.fn(async () => ({ ok: true })),
+		startPairing: vi.fn(async () => ({ ok: true })),
+		cancelPairing: vi.fn(async () => {}),
+		signOut: vi.fn(async () => ({ origin: "https://pika.example", basePath: "/", paired: false })),
+		createWebSocket: vi.fn() as unknown as PikaDesktopBridge["createWebSocket"],
+		setBadgeCount: vi.fn(),
+		notify: vi.fn(),
+		closeNotification: vi.fn(),
+		openExternal: vi.fn(async () => {}),
+		onNavigate: vi.fn((listener: (route: string) => void) => {
+			navigateListeners.add(listener);
+			return () => {
+				navigateListeners.delete(listener);
+			};
+		}),
+		onToggleWorkspace: vi.fn(() => () => {}),
+		localNode,
+	};
+
+	const desktop: DesktopState = {
+		bridge,
+		config: { origin: "https://pika.example", basePath: "/", paired: true, clientName: "Alice MacBook" },
+		loading: false,
+		setConfig: vi.fn(),
+		markUnpaired: vi.fn(),
+	};
+
+	return {
+		desktop,
+		localNode,
+		emitNavigate: (route: string) => {
+			for (const listener of navigateListeners) listener(route);
+		},
+	};
+}
+
+describe("ClientSettingsView", () => {
+	it("opens full-window Client Settings from Workspace ActivityRail without switching domain to Pika Archive, and closes via Back or Esc", async () => {
+		const server = createFakeServer({ features: [] });
+		renderApp("/workspace", server.fetch);
+		await screen.findByText("Nodes are off on this server", {}, firstRender);
+
+		// Confirm we start in Agents domain (not Pika Archive)
+		expect(document.querySelector("[data-rail-domain='agents']")?.getAttribute("data-active")).toBe("true");
+		expect(document.querySelector("[data-client-settings]")).toBeNull();
+
+		// Open Settings from ActivityRail app menu
+		fireEvent.click(document.querySelector("[data-app-menu-open]")!);
+		const settingsItem = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-menu-item='settings']");
+			if (!el) throw new Error("settings menu item not found");
+			return el;
+		});
+		fireEvent.click(settingsItem);
+
+		// Full-window Client Settings opens on General & Appearance, leaving Agents domain untouched underneath
+		await waitFor(() => expect(document.querySelector("[data-client-settings='general']")).not.toBeNull());
+		expect(document.querySelector("[data-rail-domain='agents']")?.getAttribute("data-active")).toBe("true");
+		expect(document.querySelector("[data-pika-archive-sidebar]")).toBeNull();
+
+		// Persist default Thinking Effort & Service Tier directly from Client Settings
+		fireEvent.click(document.querySelector("[data-default-thinking='xhigh']")!);
+		fireEvent.click(document.querySelector("[data-default-tier='fast']")!);
+		expect(loadModelPreferences().lastThinking).toBe("xhigh");
+		expect(loadModelPreferences().lastServiceTier).toBe("fast");
+
+		// Switch to Models & Providers and Keyboard Shortcuts inside Client Settings
+		fireEvent.click(document.querySelector("[data-client-settings-nav='models']")!);
+		await waitFor(() => expect(document.querySelector("[data-client-settings-panel='models']")).not.toBeNull());
+
+		fireEvent.click(document.querySelector("[data-client-settings-nav='shortcuts']")!);
+		await waitFor(() => expect(document.querySelector("[data-client-settings-panel='shortcuts']")).not.toBeNull());
+		expect(document.querySelector("[data-key-action='settings']")).not.toBeNull();
+
+		// Editing keybindings JSON in textarea should NOT close Client Settings when pressing Esc inside the textarea
+		fireEvent.click(document.querySelector("[data-keys-edit]")!);
+		const textarea = document.querySelector<HTMLTextAreaElement>("[data-keys-editor]")!;
+		textarea.focus();
+		fireEvent.keyDown(textarea, { key: "Escape" });
+		expect(document.querySelector("[data-client-settings]")).not.toBeNull();
+
+		// Pressing Back button closes Client Settings cleanly
+		fireEvent.click(document.querySelector("[data-settings-close]")!);
+		await waitFor(() => expect(document.querySelector("[data-client-settings]")).toBeNull());
+		expect(screen.getByText("Nodes are off on this server")).toBeTruthy();
+
+		// Re-open via Cmd+, (or Ctrl+Shift+,) and close via Esc
+		window.dispatchEvent(new CustomEvent("pika:open-settings"));
+		await waitFor(() => expect(document.querySelector("[data-client-settings='general']")).not.toBeNull());
+		fireEvent.keyDown(window, { key: "Escape" });
+		await waitFor(() => expect(document.querySelector("[data-client-settings]")).toBeNull());
+	});
+
+	it("opens Client Settings on top of Workspace when Desktop macOS menu sends /settings navigation", async () => {
+		const server = createFakeServer({ features: [] });
+		const { desktop, emitNavigate } = createMockDesktopState();
+		renderWithDesktop(<AppRoutes />, server.fetch, desktop, "/workspace");
+		await screen.findByText("Nodes are off on this server", {}, firstRender);
+
+		emitNavigate("/settings");
+		await waitFor(() => expect(document.querySelector("[data-client-settings='general']")).not.toBeNull());
+		// Still in Workspace (did not jump out to standalone /settings Dashboard Layout)
+		expect(document.querySelector("[data-sign-band]")).toBeNull();
+		// Desktop & Local Node section is visible only when Desktop bridge exists
+		expect(document.querySelector("[data-client-settings-nav='desktop']")).not.toBeNull();
+	});
+
+	it("renders Desktop & Local Node controls and enforces explicit confirmation before enabling full remote desktop control", async () => {
+		const server = createFakeServer({ features: ["nodes"] });
+		const { desktop, localNode } = createMockDesktopState();
+		const onClose = vi.fn();
+		let current: ClientSettingsSection = "desktop";
+
+		const api = new PikaApi("/", server.fetch);
+		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
+		const wrap = (section: ClientSettingsSection) => (
+			<AppProviders api={api} queryClient={queryClient} desktop={desktop}>
+				<MemoryRouter initialEntries={["/workspace"]}>
+					<ClientSettingsView
+						section={section}
+						onSelectSection={(next) => {
+							current = next;
+						}}
+						onClose={onClose}
+						darwinDesktop
+						version="0.9.0"
+					/>
+				</MemoryRouter>
+			</AppProviders>
+		);
+
+		const { rerender } = render(wrap(current));
+
+		expect(screen.getByText("https://pika.example")).toBeTruthy();
+		expect(screen.getByText("Alice MacBook")).toBeTruthy();
+		await waitFor(() => expect(document.querySelector("[data-local-node-pill]")?.textContent).toBe("Running"));
+
+		// Toggle Stop local node on quit
+		fireEvent.click(document.querySelector("[data-local-node-stop-on-quit]")!);
+		await waitFor(() => expect(localNode.setStopOnQuit).toHaveBeenCalledWith(true));
+
+		// Stop local node daemon
+		fireEvent.click(document.querySelector("[data-local-node-stop]")!);
+		await waitFor(() => expect(localNode.stop).toHaveBeenCalledTimes(1));
+		await waitFor(() => expect(document.querySelector("[data-local-node-pill]")?.textContent).toBe("Stopped"));
+
+		// Clicking "Full control" must show confirmation guard before calling setDesktopPolicy(control, { confirmed: true })
+		fireEvent.click(document.querySelector("[data-desktop-policy-option='control']")!);
+		expect(localNode.setDesktopPolicy).not.toHaveBeenCalled();
+		expect(document.querySelector("[data-desktop-policy-confirm]")).not.toBeNull();
+
+		fireEvent.click(document.querySelector("[data-desktop-policy-confirm-accept]")!);
+		await waitFor(() => expect(localNode.setDesktopPolicy).toHaveBeenCalledWith("control", { confirmed: true }));
+
+		// Install RTC Screen Capture Helper
+		fireEvent.click(document.querySelector("[data-local-node-install-rtc]")!);
+		await waitFor(() => expect(localNode.installRtcHelper).toHaveBeenCalledTimes(1));
+
+		rerender(wrap("about"));
+		expect(document.querySelector("[data-client-settings-panel='about']")).not.toBeNull();
+	});
+
+	it("hides Desktop & Local Node nav item on web clients without a Desktop bridge", () => {
+		const server = createFakeServer({ features: ["nodes"] });
+		renderWithApi(
+			<ClientSettingsView section="general" onSelectSection={() => {}} onClose={() => {}} />,
+			server.fetch,
+			"/workspace",
+		);
+		expect(document.querySelector("[data-client-settings-nav='general']")).not.toBeNull();
+		expect(document.querySelector("[data-client-settings-nav='models']")).not.toBeNull();
+		expect(document.querySelector("[data-client-settings-nav='nodes']")).not.toBeNull();
+		expect(document.querySelector("[data-client-settings-nav='shortcuts']")).not.toBeNull();
+		expect(document.querySelector("[data-client-settings-nav='about']")).not.toBeNull();
+		expect(document.querySelector("[data-client-settings-nav='desktop']")).toBeNull();
+	});
+});

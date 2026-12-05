@@ -18,23 +18,70 @@ export interface DesktopNotificationPayload {
 	route: string;
 }
 
+export type DesktopLocalNodePolicy = "off" | "view" | "control";
+
+export interface DesktopRtcHelperStatus {
+	platform?: string;
+	supported: boolean;
+	bundleId: string;
+	bundleName: string;
+	appPath: string;
+	binaryPath: string;
+	installed: boolean;
+	plistValid: boolean;
+}
+
+export interface DesktopRtcHelperInstallResult {
+	ok: boolean;
+	installed: boolean;
+	bundleId: string;
+	appPath: string;
+	binaryPath: string;
+	error?: string;
+}
+
 export interface DesktopLocalNodeStatus {
 	installed?: boolean;
 	running?: boolean;
 	pid?: number;
 	nodeId?: string;
+	nodeHome?: string;
+	platform?: string;
+	servicePath?: string;
 	nodeRegistered?: boolean;
 	nodePublicKey?: string;
 	nodeFingerprint?: string;
+	adminKeyFingerprint?: string;
+	binPath?: string;
+	nodePath?: string;
 	serverUrl?: string;
 	lingerStatus?: string;
+	lingerGuidance?: string;
+	stopLocalNodeOnQuit?: boolean;
+	desktopPolicy?: DesktopLocalNodePolicy;
 	startError?: string;
+	rtcHelper?: DesktopRtcHelperStatus;
 }
 
 export interface DesktopLocalNodeActionResult {
 	ok: boolean;
 	error?: string;
+	deferredRestart?: boolean;
+	deferredReason?: string;
 	status?: DesktopLocalNodeStatus;
+}
+
+export interface DesktopPolicyState {
+	policy: DesktopLocalNodePolicy;
+	configPath: string;
+	rtcHelper?: DesktopRtcHelperStatus;
+}
+
+export interface DesktopPolicyResult {
+	ok: boolean;
+	policy: DesktopLocalNodePolicy;
+	error?: string;
+	rtcHelper?: DesktopRtcHelperStatus;
 }
 
 export interface DesktopLocalNodeTrustResult {
@@ -65,7 +112,15 @@ export interface PikaDesktopBridge {
 	localNode?: {
 		getStatus(): Promise<DesktopLocalNodeStatus>;
 		start?(): Promise<DesktopLocalNodeActionResult>;
+		stop?(): Promise<DesktopLocalNodeActionResult>;
 		installService?(options?: { dryRun?: boolean }): Promise<DesktopLocalNodeActionResult>;
+		getStopOnQuit?(): Promise<boolean>;
+		setStopOnQuit?(enabled: boolean): Promise<boolean>;
+		getLingerStatus?(): Promise<{ status: string; guidance?: string }>;
+		getDesktopPolicy?(): Promise<DesktopPolicyState>;
+		setDesktopPolicy?(policy: DesktopLocalNodePolicy, options?: { confirmed?: boolean }): Promise<DesktopPolicyResult>;
+		getRtcHelperStatus?(): Promise<DesktopRtcHelperStatus>;
+		installRtcHelper?(): Promise<DesktopRtcHelperInstallResult>;
 		trustClientKey?(publicKey: string, label?: string): Promise<DesktopLocalNodeTrustResult>;
 	};
 }

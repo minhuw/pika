@@ -3,7 +3,7 @@
  * (`docs/specs/DESIGN.workspace.v2.md` §1.1, §2.1–§2.2).
  *
  * Keeps the user inside the inset desktop canvas while switching between Sessions, Active fleet,
- * Herder runs, Memory, Statistics, Extensions, Devices, Search, and Settings.
+ * Herder runs, Memory, Statistics, Extensions, Devices, Search, and Publishing.
  */
 
 import { lazy, Suspense, useState } from "react";
@@ -17,7 +17,7 @@ import { HerderRunsPage } from "../../pages/HerderRuns";
 import { MemoryPage } from "../../pages/Memory";
 import { SearchPage } from "../../pages/Search";
 import { SessionListPage } from "../../pages/SessionList";
-import { SettingsPage, type SettingsTab, type SettingsWorkspaceContext } from "../../pages/Settings";
+import { ArchivePublishingPage } from "../../pages/Settings";
 import { tip } from "./Tooltips";
 
 const StatisticsPage = lazy(() => import("../../pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
@@ -31,7 +31,7 @@ export type PikaArchiveSection =
 	| "extensions"
 	| "devices"
 	| "search"
-	| "settings";
+	| "publishing";
 
 export interface PikaArchiveSectionMeta {
 	id: PikaArchiveSection;
@@ -50,7 +50,7 @@ export const PIKA_ARCHIVE_SECTIONS: readonly PikaArchiveSectionMeta[] = [
 	{ id: "extensions", label: "Extensions", icon: "tool", group: "archive" },
 	{ id: "devices", label: "Devices", icon: "device", group: "archive" },
 	{ id: "search", label: "Search", icon: "search", group: "archive" },
-	{ id: "settings", label: "Settings", icon: "settings", group: "system" },
+	{ id: "publishing", label: "Publishing", icon: "globe", group: "system" },
 ] as const;
 
 const SECTION_SET: ReadonlySet<string> = new Set<PikaArchiveSection>(PIKA_ARCHIVE_SECTIONS.map((s) => s.id));
@@ -188,15 +188,12 @@ export interface PikaArchiveCanvasProps {
 	section: PikaArchiveSection;
 	/** Route target used by `ActiveSessionsPage` for its Chatrooms link (defaults to `"/workspace/chatrooms"`). */
 	chatroomsPath?: string;
-	/** Optional live Workspace context forwarded to `SettingsPage` (direct node auth, model refresh, add node). */
-	settingsContext?: SettingsWorkspaceContext & { initialTab?: SettingsTab };
 	className?: string;
 }
 
 export function PikaArchiveCanvas({
 	section,
 	chatroomsPath = "/workspace/chatrooms",
-	settingsContext,
 	className,
 }: PikaArchiveCanvasProps) {
 	const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
@@ -228,7 +225,7 @@ export function PikaArchiveCanvas({
 				) : section === "search" ? (
 					<SearchPage />
 				) : (
-					<SettingsPage initialTab={settingsContext?.initialTab ?? "models"} workspace={settingsContext} />
+					<ArchivePublishingPage />
 				)}
 			</ScrollRootContext.Provider>
 		</div>

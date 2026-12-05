@@ -343,11 +343,14 @@ describe("PikaArchiveView", () => {
 			"extensions",
 			"devices",
 			"search",
-			"settings",
+			"publishing",
 		]);
 		expect(isPikaArchiveSection("sessions")).toBe(true);
+		expect(isPikaArchiveSection("publishing")).toBe(true);
+		expect(isPikaArchiveSection("settings")).toBe(false);
 		expect(isPikaArchiveSection("unknown")).toBe(false);
 		expect(getPikaArchiveSectionLabel("active")).toBe("Active fleet");
+		expect(getPikaArchiveSectionLabel("publishing")).toBe("Publishing");
 
 		const onSelectSection = vi.fn();
 		const onCollapse = vi.fn();
@@ -374,9 +377,10 @@ describe("PikaArchiveView", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
 		expect(onCollapse).toHaveBeenCalledTimes(1);
 
-		rerender(<PikaArchiveSidebar section="settings" onSelectSection={onSelectSection} onlineSessions={0} showActive={false} />);
+		rerender(<PikaArchiveSidebar section="publishing" onSelectSection={onSelectSection} onlineSessions={0} showActive={false} />);
 		expect(container.querySelector('[data-pika-section="active"]')).toBeNull();
-		expect(container.querySelector('[data-pika-section="settings"]')?.getAttribute("aria-current")).toBe("page");
+		expect(container.querySelector('[data-pika-section="settings"]')).toBeNull();
+		expect(container.querySelector('[data-pika-section="publishing"]')?.getAttribute("aria-current")).toBe("page");
 	});
 
 	it("renders embedded dashboard pages cleanly inside PikaArchiveCanvas with ScrollRootContext", async () => {
@@ -391,7 +395,7 @@ describe("PikaArchiveView", () => {
 			{ section: "extensions", heading: /^Extensions$/i },
 			{ section: "devices", heading: /^Nodes$/i },
 			{ section: "search", heading: /^Search$/i },
-			{ section: "settings", heading: /^Settings$/i },
+			{ section: "publishing", heading: /^Publishing$/i },
 		];
 
 		for (const item of cases) {
