@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, parse, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { dialog, ipcMain, shell, type BrowserWindow, type OpenDialogOptions, type OpenDialogReturnValue } from "electron";
 import {
 	IPC_CHANNELS,
@@ -59,6 +59,9 @@ export function resolveSafeDefaultDirectory(rawPath: unknown, homeDir: string = 
 	if (!trimmed || trimmed.length > 4096 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
 		return undefined;
 	}
+	if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
+		return undefined;
+	}
 	let expanded = trimmed;
 	if (trimmed === "~") {
 		if (!homeDir) return undefined;
@@ -66,6 +69,9 @@ export function resolveSafeDefaultDirectory(rawPath: unknown, homeDir: string = 
 	} else if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
 		if (!homeDir) return undefined;
 		expanded = join(homeDir, trimmed.slice(2));
+	}
+	if (!isAbsolute(expanded)) {
+		return undefined;
 	}
 	let resolved: string;
 	try {
@@ -99,6 +105,7 @@ export class DesktopStateController {
 	private cancelGeneration = 0;
 	private startPairingSeq = 0;
 	private pendingProbe: { gen: number; promise: Promise<void> } | null = null;
+	private pickDirectoryInFlight = false;
 	private readonly autoStartLocalNode: boolean;
 	private readonly dialogAdapter: OpenDialogAdapter;
 	private readonly getHomeDir: () => string;
@@ -473,26 +480,34 @@ export class DesktopStateController {
 	}
 
 	async pickDirectory(options?: PickDirectoryOptions): Promise<PickDirectoryResult> {
-		const sanitized = sanitizePickDirectoryOptions(options);
-		const defaultPath = sanitized.defaultPath
-			? resolveSafeDefaultDirectory(sanitized.defaultPath, this.getHomeDir())
-			: undefined;
-		const dialogOptions: OpenDialogOptions = {
-			properties: ["openDirectory", "createDirectory"],
-			...(defaultPath ? { defaultPath } : {}),
-			...(sanitized.title ? { title: sanitized.title } : {}),
-			...(sanitized.buttonLabel ? { buttonLabel: sanitized.buttonLabel } : {}),
-		};
-		const win = this.getMainWindow();
-		const result =
-			win && !win.isDestroyed()
-				? await this.dialogAdapter.showOpenDialog(win, dialogOptions)
-				: await this.dialogAdapter.showOpenDialog(dialogOptions);
-		const selected = !result.canceled && Array.isArray(result.filePaths) ? result.filePaths[0] : undefined;
-		if (!selected || typeof selected !== "string") {
+		if (this.pickDirectoryInFlight) {
 			return { canceled: true };
 		}
-		return { canceled: false, path: selected };
+		this.pickDirectoryInFlight = true;
+		try {
+			const sanitized = sanitizePickDirectoryOptions(options);
+			const defaultPath = sanitized.defaultPath
+				? resolveSafeDefaultDirectory(sanitized.defaultPath, this.getHomeDir())
+				: undefined;
+			const dialogOptions: OpenDialogOptions = {
+				properties: ["openDirectory", "createDirectory"],
+				...(defaultPath ? { defaultPath } : {}),
+				...(sanitized.title ? { title: sanitized.title } : {}),
+				...(sanitized.buttonLabel ? { buttonLabel: sanitized.buttonLabel } : {}),
+			};
+			const win = this.getMainWindow();
+			const result =
+				win && !win.isDestroyed()
+					? await this.dialogAdapter.showOpenDialog(win, dialogOptions)
+					: await this.dialogAdapter.showOpenDialog(dialogOptions);
+			const selected = !result.canceled && Array.isArray(result.filePaths) ? result.filePaths[0] : undefined;
+			if (!selected || typeof selected !== "string") {
+				return { canceled: true };
+			}
+			return { canceled: false, path: selected };
+		} finally {
+			this.pickDirectoryInFlight = false;
+		}
 	}
 
 	registerIpcHandlers(): void {

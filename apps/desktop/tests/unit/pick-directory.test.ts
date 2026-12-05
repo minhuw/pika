@@ -171,6 +171,16 @@ describe("PickDirectory sanitization & path validation", () => {
 		expect(resolveSafeDefaultDirectory("/definitely-nonexistent-pika-dir-99999", fakeHome)).toBeUndefined();
 		expect(resolveSafeDefaultDirectory("/definitely-nonexistent-pika-dir-99999/nested", fakeHome)).toBeUndefined();
 
+		// Relative paths, ~otheruser, and UNC paths must be rejected (never resolve against process.cwd())
+		expect(resolveSafeDefaultDirectory(".", fakeHome)).toBeUndefined();
+		expect(resolveSafeDefaultDirectory("..", fakeHome)).toBeUndefined();
+		expect(resolveSafeDefaultDirectory("my-repo", fakeHome)).toBeUndefined();
+		expect(resolveSafeDefaultDirectory("src/main", fakeHome)).toBeUndefined();
+		expect(resolveSafeDefaultDirectory("~otheruser", fakeHome)).toBeUndefined();
+		expect(resolveSafeDefaultDirectory("~otheruser/projects", fakeHome)).toBeUndefined();
+		expect(resolveSafeDefaultDirectory("\\\\server\\share", fakeHome)).toBeUndefined();
+		expect(resolveSafeDefaultDirectory("//server/share", fakeHome)).toBeUndefined();
+
 		// Invalid types / empty / NUL bytes
 		expect(resolveSafeDefaultDirectory("", fakeHome)).toBeUndefined();
 		expect(resolveSafeDefaultDirectory("   ", fakeHome)).toBeUndefined();
@@ -276,6 +286,41 @@ describe("DesktopStateController pickDirectory IPC handler", () => {
 			properties: ["openDirectory", "createDirectory"],
 			defaultPath: fakeHome,
 		} satisfies OpenDialogOptions);
+	});
+
+	it("prevents concurrent overlapping dialogs via single-flight guard and resets cleanly after settle or error", async () => {
+		const fakeHome = makeTempDir("pika-ipc-inflight-");
+		let resolveFirst!: (val: OpenDialogReturnValue) => void;
+		const firstPending = new Promise<OpenDialogReturnValue>((resolve) => {
+			resolveFirst = resolve;
+		});
+
+		const showOpenDialog = vi.fn(async (..._args: unknown[]): Promise<OpenDialogReturnValue> => firstPending);
+		const controller = makeController({
+			mainWindow: null,
+			dialog: { showOpenDialog } as OpenDialogAdapter,
+			homeDir: () => fakeHome,
+		});
+
+		// Launch first dialog (remains pending)
+		const p1 = controller.pickDirectory({ defaultPath: "~" });
+		// Second overlapping call returns { canceled: true } immediately without opening another dialog
+		const res2 = await controller.pickDirectory({ defaultPath: "~" });
+		expect(res2).toEqual({ canceled: true });
+		expect(showOpenDialog).toHaveBeenCalledTimes(1);
+
+		// Resolve first dialog -> single-flight lock releases
+		resolveFirst({ canceled: false, filePaths: [fakeHome] });
+		expect(await p1).toEqual({ canceled: false, path: fakeHome });
+
+		// Error in dialog also releases the lock via finally
+		showOpenDialog.mockRejectedValueOnce(new Error("dialog failed"));
+		await expect(controller.pickDirectory({ defaultPath: "~" })).rejects.toThrow("dialog failed");
+
+		// Subsequent call works cleanly
+		showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [fakeHome] });
+		expect(await controller.pickDirectory({ defaultPath: "~" })).toEqual({ canceled: false, path: fakeHome });
+		expect(showOpenDialog).toHaveBeenCalledTimes(3);
 	});
 });
 
