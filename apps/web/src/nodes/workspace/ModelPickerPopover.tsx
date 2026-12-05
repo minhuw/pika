@@ -27,8 +27,9 @@ import {
 	CompareIcon,
 	GreenCheckIcon,
 	inferMaker,
-	MakerLogo,
 	makerColorVar,
+	makerCompanyName,
+	MakerLogo,
 	ParetoIcon,
 	ServiceTierIcon,
 } from "./hud/modelIcons";
@@ -114,6 +115,41 @@ const AXIS_LABELS: Readonly<Record<ChartMode, string>> = {
 	cost: "Score vs. Cost",
 	speed: "Score vs. Speed",
 };
+
+const CURATED_PROVIDER_THRESHOLD = 16;
+
+function isVariantSlug(id: string): boolean {
+	return id.includes("@") || id.includes(":") || /^(?:auto|group|workers-ai)\//i.test(id);
+}
+
+function modelIdCleanliness(id: string, familyId?: string): number {
+	const trimmed = id.trim();
+	const lower = trimmed.toLowerCase();
+	if (familyId && lower === familyId.toLowerCase()) return 0;
+	let penalty = 10;
+	if (trimmed.includes("@")) penalty += 40;
+	if (trimmed.includes(":")) penalty += 35;
+	if (trimmed.includes("/")) penalty += 30;
+	if (trimmed.startsWith("~")) penalty += 15;
+	if (/-fast$|-flex$|-pro$|-preview$/i.test(lower)) penalty += 12;
+	if (trimmed !== lower) penalty += 5;
+	return penalty + Math.min(20, trimmed.length * 0.2);
+}
+
+function formatModelDisplayName(model: HarnessModelOption, catalog?: ModelCatalogEntry): string {
+	const rawName = model.name?.trim() ?? "";
+	const rawId = model.id.trim();
+	const looksLikeRawSlug =
+		!rawName ||
+		rawName === rawId ||
+		rawName.startsWith("~") ||
+		rawName.includes("/") ||
+		rawName.includes("@") ||
+		(/^[a-z0-9._:-]+$/.test(rawName) && rawName.includes("-"));
+	if (!looksLikeRawSlug) return rawName;
+	if (catalog?.name) return catalog.name;
+	return rawName || rawId;
+}
 
 function matchesSearch(
 	tokens: readonly string[],
@@ -248,6 +284,7 @@ export function ModelPickerPopover({
 	const [query, setQuery] = useState("");
 	const [highlightedIndex, setHighlightedIndex] = useState(0);
 	const [unconfiguredOpen, setUnconfiguredOpen] = useState(false);
+	const [expandedProviders, setExpandedProviders] = useState<ReadonlySet<string>>(() => new Set());
 	const [showCustomForm, setShowCustomForm] = useState(false);
 	const [customProvider, setCustomProvider] = useState(provider ?? "");
 	const [customModelId, setCustomModelId] = useState(modelId ?? "");
@@ -316,6 +353,7 @@ export function ModelPickerPopover({
 		}
 		setQuery("");
 		setHighlightedIndex(0);
+		setExpandedProviders(new Set());
 		setShowCustomForm(false);
 		setCustomProvider(provider ?? "");
 		setCustomModelId(modelId ?? "");
@@ -376,6 +414,7 @@ export function ModelPickerPopover({
 						name: meta.modelName,
 						...(meta.reasoning !== undefined ? { reasoning: meta.reasoning } : {}),
 						...(meta.contextWindow !== undefined ? { contextWindow: meta.contextWindow } : {}),
+						...(meta.cost ? { cost: meta.cost } : {}),
 					},
 				};
 			}
@@ -406,7 +445,7 @@ export function ModelPickerPopover({
 			}
 		}
 
-		const configuredGroups: Array<{ provider: HarnessModelProvider; rows: FlatModelRow[] }> = [];
+		const configuredGroups: Array<{ provider: HarnessModelProvider; rows: FlatModelRow[]; overflowRows: FlatModelRow[] }> = [];
 		const unconfiguredGroups: Array<{ provider: HarnessModelProvider; rows: FlatModelRow[] }> = [];
 
 		for (const entry of providers) {
@@ -415,8 +454,9 @@ export function ModelPickerPopover({
 				return matchesSearch(tokens, entry.providerId, entry.name, model, matched);
 			});
 			if (matchingModels.length === 0) continue;
-			const rows: FlatModelRow[] = matchingModels.map((model) =>
-				makeRow(
+			const indexedRows = matchingModels.map((model, originalIndex) => ({
+				originalIndex,
+				row: makeRow(
 					entry.configured ? "configured" : "unconfigured",
 					entry.configured ? "cfg" : "uncfg",
 					entry.providerId,
@@ -424,13 +464,90 @@ export function ModelPickerPopover({
 					entry.configured,
 					model,
 				),
-			);
-			if (entry.configured) configuredGroups.push({ provider: entry, rows });
-			else unconfiguredGroups.push({ provider: entry, rows });
+			}));
+
+			if (entry.configured) {
+				// Sort catalog-matched frontier models to the top by Intelligence Score descending,
+				// preserving original provider order among equally-ranked non-catalog models.
+				indexedRows.sort((a, b) => {
+					const aScore = a.row.catalog?.scoreByEffort.max ?? -1;
+					const bScore = b.row.catalog?.scoreByEffort.max ?? -1;
+					if (aScore !== bScore) return bScore - aScore;
+					if (a.row.catalog && b.row.catalog) {
+						const aEquipped = formatModelKey(a.row.providerId, a.row.model.id) === activeEquippedKey ? 0 : 1;
+						const bEquipped = formatModelKey(b.row.providerId, b.row.model.id) === activeEquippedKey ? 0 : 1;
+						if (aEquipped !== bEquipped) return aEquipped - bEquipped;
+						const aClean = modelIdCleanliness(a.row.model.id, a.row.catalog.familyId);
+						const bClean = modelIdCleanliness(b.row.model.id, b.row.catalog.familyId);
+						if (aClean !== bClean) return aClean - bClean;
+					} else if (isSearching) {
+						const aVar = isVariantSlug(a.row.model.id) ? 1 : 0;
+						const bVar = isVariantSlug(b.row.model.id) ? 1 : 0;
+						if (aVar !== bVar) return aVar - bVar;
+					}
+					return a.originalIndex - b.originalIndex;
+				});
+
+				const allSorted = indexedRows.map((item) => item.row);
+				if (!isSearching && allSorted.length > CURATED_PROVIDER_THRESHOLD) {
+					// For large gateway catalogs (e.g. Magpie), curate the initial view to 1 canonical row per
+					// frontier family + active model so the default list matches the clean Intelligence design,
+					// folding regional/variant/long-tail models into an expandable drawer (always searched live).
+					const featured: FlatModelRow[] = [];
+					const overflow: FlatModelRow[] = [];
+					const seenFamilies = new Set<string>();
+					const seenBareUncataloged = new Set<string>();
+					let extraCleanCount = 0;
+
+					// Ensure the currently equipped model always stays visible in the primary list.
+					for (const row of allSorted) {
+						const isEq = formatModelKey(row.providerId, row.model.id) === activeEquippedKey;
+						if (row.catalog) {
+							if (!seenFamilies.has(row.catalog.familyId)) {
+								seenFamilies.add(row.catalog.familyId);
+								featured.push(row);
+							} else if (isEq) {
+								const prevIdx = featured.findIndex((r) => r.catalog?.familyId === row.catalog?.familyId);
+								if (prevIdx >= 0) {
+									overflow.push(featured[prevIdx]!);
+									featured[prevIdx] = row;
+								} else {
+									featured.push(row);
+								}
+							} else {
+								overflow.push(row);
+							}
+						} else if (isEq) {
+							featured.push(row);
+							seenBareUncataloged.add(row.model.id.toLowerCase());
+						} else {
+							const lower = row.model.id.toLowerCase();
+							const canFeatureExtra =
+								featured.length < 10 &&
+								extraCleanCount < 4 &&
+								!isVariantSlug(row.model.id) &&
+								!row.model.id.startsWith("~") &&
+								!seenBareUncataloged.has(lower);
+							if (canFeatureExtra) {
+								seenBareUncataloged.add(lower);
+								extraCleanCount++;
+								featured.push(row);
+							} else {
+								overflow.push(row);
+							}
+						}
+					}
+					configuredGroups.push({ provider: entry, rows: featured, overflowRows: overflow });
+				} else {
+					configuredGroups.push({ provider: entry, rows: allSorted, overflowRows: [] });
+				}
+			} else {
+				unconfiguredGroups.push({ provider: entry, rows: indexedRows.map((item) => item.row) });
+			}
 		}
 
 		return { favoriteRows, recentRows, configuredGroups, unconfiguredGroups };
-	}, [catalog.models, favoriteSet, isSearching, makeRow, prefs.favorites, prefs.recents, providers, tokens]);
+	}, [activeEquippedKey, catalog.models, favoriteSet, isSearching, makeRow, prefs.favorites, prefs.recents, providers, tokens]);
 
 	const effectiveUnconfiguredOpen = unconfiguredOpen || (isSearching && sections.unconfiguredGroups.length > 0);
 
@@ -438,12 +555,17 @@ export function ModelPickerPopover({
 		const flat: FlatModelRow[] = [];
 		flat.push(...sections.favoriteRows);
 		flat.push(...sections.recentRows);
-		for (const group of sections.configuredGroups) flat.push(...group.rows);
+		for (const group of sections.configuredGroups) {
+			flat.push(...group.rows);
+			if (group.overflowRows.length > 0 && expandedProviders.has(group.provider.providerId)) {
+				flat.push(...group.overflowRows);
+			}
+		}
 		if (effectiveUnconfiguredOpen) {
 			for (const group of sections.unconfiguredGroups) flat.push(...group.rows);
 		}
 		return flat;
-	}, [effectiveUnconfiguredOpen, sections]);
+	}, [effectiveUnconfiguredOpen, expandedProviders, sections]);
 
 	const rowIndexByKey = useMemo(() => {
 		const map = new Map<string, number>();
@@ -453,16 +575,20 @@ export function ModelPickerPopover({
 		return map;
 	}, [navigableRows]);
 
-	// Index all live provider models by catalog familyId so scatter point clicks resolve back to live node models.
+	// Index all live provider models by catalog familyId (preferring configured providers and cleanest canonical IDs)
+	// so scatter point clicks resolve cleanly back to canonical live node models.
 	const liveByFamilyId = useMemo(() => {
-		const map = new Map<string, { providerId: string; modelId: string; configured: boolean }>();
+		const map = new Map<string, { providerId: string; modelId: string; configured: boolean; rank: number }>();
 		for (const pass of [true, false]) {
 			for (const p of providers) {
 				if (p.configured !== pass) continue;
 				for (const m of p.models) {
 					const matched = matchCatalogEntry(catalog.models, p.providerId, m.id);
-					if (matched && !map.has(matched.familyId)) {
-						map.set(matched.familyId, { providerId: p.providerId, modelId: m.id, configured: p.configured });
+					if (!matched) continue;
+					const rank = (pass ? 0 : 1000) + modelIdCleanliness(m.id, matched.familyId);
+					const existing = map.get(matched.familyId);
+					if (!existing || rank < existing.rank) {
+						map.set(matched.familyId, { providerId: p.providerId, modelId: m.id, configured: p.configured, rank });
 					}
 				}
 			}
@@ -709,9 +835,11 @@ export function ModelPickerPopover({
 		const isSelected = provider === row.providerId && modelId === row.model.id;
 		const isFavorite = favoriteSet.has(canonicalKey);
 		const ctxLabel = formatContextWindow(row.model.contextWindow) ?? row.catalog?.contextLabel;
-		const displayName = row.model.name?.trim() || row.model.id;
+		const displayName = formatModelDisplayName(row.model, row.catalog);
 		const rowTier: ServiceTier = isPreview ? effectivePreviewTier : isSelected ? serviceTier : "standard";
 		const rowMetrics = row.catalog ? modelMetrics(row.catalog, rowTier, activeEffort) : undefined;
+		const rowPriceIn = rowMetrics?.priceIn ?? row.model.cost?.input;
+		const rowPriceOut = rowMetrics?.priceOut ?? row.model.cost?.output;
 
 		return (
 			<div
@@ -775,16 +903,16 @@ export function ModelPickerPopover({
 						)}
 						{isSelected && <GreenCheckIcon size={11} />}
 					</span>
-					<span className="mt-0.5 flex items-center gap-2 text-[11px] text-subtle tnum">
-						{rowMetrics && (
+					<span className="mt-0.5 flex items-center gap-2.5 text-[11px] text-subtle tnum">
+						{rowPriceIn !== undefined && rowPriceOut !== undefined && (
 							<span data-model-price="">
-								{fmtPrice(rowMetrics.priceIn)} / {fmtPrice(rowMetrics.priceOut)}
+								{fmtPrice(rowPriceIn)} / {fmtPrice(rowPriceOut)}
 							</span>
 						)}
 						{ctxLabel && <span data-model-context="">{ctxLabel}</span>}
 						{showProviderHint && <span className="truncate opacity-80">{row.providerName}</span>}
 						{row.model.reasoning && (
-							<span className="inline-flex items-center text-subtle" data-model-reasoning="" title="Supports extended reasoning">
+							<span className="inline-flex items-center text-subtle opacity-55" data-model-reasoning="" title="Supports extended reasoning">
 								<ReasoningGlyph />
 							</span>
 						)}
@@ -803,8 +931,10 @@ export function ModelPickerPopover({
 							handleToggleFavorite(row.providerId, row.model.id);
 						}}
 						className={cx(
-							"inline-flex size-5 items-center justify-center rounded-[3px] transition-opacity outline-none hover:bg-hover focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent",
-							isFavorite ? "text-ink opacity-100" : "text-subtle opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100",
+							"inline-flex h-5 items-center justify-center overflow-hidden rounded-[3px] transition-all outline-none hover:bg-hover focus-visible:w-5 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent",
+							isFavorite
+								? "w-5 text-ink opacity-100"
+								: "w-0 text-subtle opacity-0 group-hover/row:w-5 group-hover/row:opacity-100 group-focus-within/row:w-5 group-focus-within/row:opacity-100",
 						)}
 					>
 						<StarGlyph filled={isFavorite} />
@@ -834,12 +964,18 @@ export function ModelPickerPopover({
 		sections.configuredGroups.length > 0 ||
 		sections.unconfiguredGroups.length > 0;
 
-	const headerTitle = previewCatalog?.name ?? previewRow?.model.name?.trim() ?? previewRow?.model.id ?? "Model Intelligence";
-	const headerCompany = previewCatalog?.company ?? previewRow?.providerName ?? "";
 	const headerMaker = previewRow?.maker ?? previewCatalog?.maker ?? "other";
+	const headerTitle = previewRow ? formatModelDisplayName(previewRow.model, previewCatalog) : (previewCatalog?.name ?? "Model Intelligence");
+	const headerCompany = previewCatalog?.company ?? makerCompanyName(headerMaker) ?? previewRow?.providerName ?? "";
 	const headerContextLabel =
 		formatContextWindow(previewRow?.model.contextWindow) ?? previewCatalog?.contextLabel;
 	const headerModelId = previewRow?.model.id ?? previewCatalog?.familyId ?? "";
+	const showHeaderModelId = Boolean(headerModelId) && (headerModelId !== headerTitle || !headerContextLabel);
+	const headerViaGateway =
+		previewRow && headerCompany && previewRow.providerName.toLowerCase() !== headerCompany.toLowerCase()
+			? previewRow.providerName
+			: undefined;
+	const fallbackCost = previewMetrics ? undefined : previewRow?.model.cost;
 	const tierTag = previewMetrics ? TIER_META[previewMetrics.tier].tag : "";
 
 	const panelContent = (
@@ -851,11 +987,11 @@ export function ModelPickerPopover({
 				if (axisMenuOpen) setAxisMenuOpen(false);
 				if (compareMenuOpen) setCompareMenuOpen(false);
 			}}
-			className="grid overflow-hidden text-[12px] md:h-[492px] md:grid-cols-[264px_1fr]"
+			className="grid overflow-hidden text-[12px] @[680px]:h-[492px] @[680px]:grid-cols-[264px_1fr]"
 			data-model-intelligence-panel=""
 		>
 			{/* Left Pane: Search + 1 Row per Model + Crisp Footer */}
-			<div className="flex min-h-0 flex-col border-b border-line bg-sidebar md:border-r md:border-b-0">
+			<div className="flex min-h-0 flex-col border-b border-line bg-sidebar @[680px]:border-r @[680px]:border-b-0">
 				<div className="shrink-0 border-b border-line p-3">
 					<input
 						ref={searchInputRef}
@@ -889,7 +1025,7 @@ export function ModelPickerPopover({
 					role="listbox"
 					aria-label="Models"
 					onMouseLeave={clearHoverIntent}
-					className="no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2.5 max-md:max-h-[260px]"
+					className="no-scrollbar max-h-[260px] min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2.5 @[680px]:max-h-none"
 					data-model-picker-list=""
 				>
 					{!hasAnyCatalogMatches && (
@@ -937,11 +1073,42 @@ export function ModelPickerPopover({
 						</div>
 					)}
 
-					{sections.configuredGroups.map(({ provider: entry, rows }) => (
-						<div key={entry.providerId} className="space-y-0.5" data-model-section={`provider:${entry.providerId}`}>
-							{rows.map((row) => renderRow(row, false))}
-						</div>
-					))}
+					{sections.configuredGroups.map(({ provider: entry, rows, overflowRows }) => {
+						const moreOpen = expandedProviders.has(entry.providerId);
+						return (
+							<div key={entry.providerId} className="space-y-0.5" data-model-section={`provider:${entry.providerId}`}>
+								{rows.map((row) => renderRow(row, false))}
+								{overflowRows.length > 0 && (
+									<Collapsible
+										open={moreOpen}
+										onOpenChange={(nextOpen) => {
+											setExpandedProviders((prev) => {
+												const next = new Set(prev);
+												if (nextOpen) next.add(entry.providerId);
+												else next.delete(entry.providerId);
+												return next;
+											});
+										}}
+										className="mt-1 border-t border-line pt-1"
+										data-provider-more={entry.providerId}
+									>
+										<CollapsibleTrigger
+											type="button"
+											data-provider-more-toggle={entry.providerId}
+											className="flex h-[26px] w-full items-center gap-1.5 rounded-[4px] px-2 text-left text-[11px] font-medium text-subtle hover:bg-hover hover:text-muted"
+										>
+											<SideChevronGlyph open={moreOpen} />
+											<span className="truncate">All {entry.name} models</span>
+											<span className="ml-auto font-normal text-subtle tnum">+{overflowRows.length}</span>
+										</CollapsibleTrigger>
+										<CollapsiblePanel className="mt-0.5 space-y-0.5">
+											{overflowRows.map((row) => renderRow(row, false))}
+										</CollapsiblePanel>
+									</Collapsible>
+								)}
+							</div>
+						);
+					})}
 
 					{sections.unconfiguredGroups.length > 0 && (
 						<Collapsible
@@ -986,8 +1153,8 @@ export function ModelPickerPopover({
 					)}
 				</div>
 
-				{/* Compact Flat Hairline Footer: Connect provider & Custom model ID */}
-				<div className="shrink-0 border-t border-line bg-sidebar/80 px-2 py-1.5" data-model-picker-footer="">
+				{/* Quiet Flat Hairline Footer: Connect provider & Custom model ID */}
+				<div className="shrink-0 border-t border-line bg-sidebar px-2.5 py-1" data-model-picker-footer="">
 					<div className="flex items-center justify-between gap-2">
 						{canManageProviders && onConnectProvider ? (
 							<button
@@ -997,7 +1164,7 @@ export function ModelPickerPopover({
 									closePopover(false);
 									onConnectProvider();
 								}}
-								className="rounded-[4px] px-1.5 py-0.5 text-[11.5px] font-medium text-ink hover:bg-hover"
+								className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 							>
 								Connect provider…
 							</button>
@@ -1012,7 +1179,7 @@ export function ModelPickerPopover({
 								setShowCustomForm((prev) => !prev);
 								setCustomError(undefined);
 							}}
-							className="rounded-[4px] px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-ink"
+							className="rounded-[4px] px-1.5 py-0.5 text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 						>
 							Custom model ID…
 						</button>
@@ -1066,7 +1233,7 @@ export function ModelPickerPopover({
 			<div
 				ref={rightPaneRef}
 				onMouseEnter={clearHoverIntent}
-				className="flex min-h-0 min-w-0 flex-col bg-float p-4"
+				className="flex min-h-0 min-w-0 flex-col bg-[var(--color-hud-float,var(--color-float))] p-4"
 				data-model-right-pane=""
 			>
 				{/* Fixed 46px Header Lockup */}
@@ -1107,7 +1274,8 @@ export function ModelPickerPopover({
 							<div className="mt-1 flex items-center gap-x-3 text-[11px] whitespace-nowrap text-subtle" data-mc-meta="">
 								{previewCatalog?.released && <span>Released {previewCatalog.released}</span>}
 								{headerContextLabel && <span>{headerContextLabel} context</span>}
-								{headerModelId && <span className="truncate font-mono text-[10.5px] opacity-80">{headerModelId}</span>}
+								{headerViaGateway && <span>via {headerViaGateway}</span>}
+								{showHeaderModelId && <span className="truncate font-mono text-[10.5px] opacity-80">{headerModelId}</span>}
 							</div>
 						</div>
 					</button>
@@ -1174,6 +1342,42 @@ export function ModelPickerPopover({
 								<span>per 1M tokens</span>
 							</div>
 						</>
+					) : fallbackCost ? (
+						<>
+							<div className="flex min-w-0 flex-nowrap items-baseline gap-x-2.5">
+								<span className="inline-flex items-baseline gap-1">
+									<span className="text-[10.5px] text-subtle">Input</span>
+									<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-in="">
+										{fmtPrice(fallbackCost.input)}
+									</strong>
+								</span>
+								<span className="inline-flex items-baseline gap-1">
+									<span className="text-[10.5px] text-subtle">Output</span>
+									<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-out="">
+										{fmtPrice(fallbackCost.output)}
+									</strong>
+								</span>
+								{fallbackCost.cacheRead !== undefined && fallbackCost.cacheRead > 0 && (
+									<span className="inline-flex items-baseline gap-1">
+										<span className="text-[10.5px] text-subtle">Cached Read</span>
+										<strong className="text-[11.5px] font-semibold" style={{ color: "var(--color-green)" }} data-mc-price-cache-read="">
+											{fmtPrice(fallbackCost.cacheRead)}
+										</strong>
+									</span>
+								)}
+								{fallbackCost.cacheWrite !== undefined && fallbackCost.cacheWrite > 0 && (
+									<span className="inline-flex items-baseline gap-1" data-mc-cache-write="">
+										<span className="text-[10.5px] text-subtle">Cached Write</span>
+										<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-cache-write="">
+											{fmtPrice(fallbackCost.cacheWrite)}
+										</strong>
+									</span>
+								)}
+							</div>
+							<div className="flex shrink-0 items-center gap-1 text-[10.5px] text-subtle">
+								<span>per 1M tokens</span>
+							</div>
+						</>
 					) : (
 						<span className="text-[11px] text-subtle">Catalog pricing unavailable for this model</span>
 					)}
@@ -1203,7 +1407,7 @@ export function ModelPickerPopover({
 									<div
 										onClick={(event) => event.stopPropagation()}
 										data-axis-dropdown-menu=""
-										className="absolute top-[calc(100%+4px)] left-0 z-40 min-w-[142px] rounded-[5px] border border-menu-line bg-float p-1 text-[11.5px] shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+										className="absolute top-[calc(100%+4px)] left-0 z-40 min-w-[142px] rounded-[5px] border border-menu-line bg-[var(--color-hud-float,var(--color-float))] p-1 text-[11.5px] shadow-[var(--shadow-hud-float,var(--shadow-float))]"
 									>
 										{(["cost", "speed"] as const).map((mode) => (
 											<button
@@ -1317,7 +1521,7 @@ export function ModelPickerPopover({
 										<div
 											onClick={(event) => event.stopPropagation()}
 											data-compare-dropdown-menu=""
-											className="no-scrollbar absolute top-[calc(100%+4px)] right-0 z-40 max-h-[250px] w-[224px] overflow-y-auto rounded-[5px] border border-menu-line bg-float p-1 text-[11.5px] shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+											className="no-scrollbar absolute top-[calc(100%+4px)] right-0 z-40 max-h-[250px] w-[224px] overflow-y-auto rounded-[5px] border border-menu-line bg-[var(--color-hud-float,var(--color-float))] p-1 text-[11.5px] shadow-[var(--shadow-hud-float,var(--shadow-float))]"
 										>
 											<div className="mb-1 flex items-center justify-between border-b border-line px-2 py-1 text-[10.5px] text-subtle">
 												<span>Models</span>
@@ -1407,13 +1611,33 @@ export function ModelPickerPopover({
 					) : (
 						<div
 							data-model-chart-unavailable=""
-							className="flex min-h-[320px] flex-1 flex-col items-center justify-center rounded-[4px] border border-line bg-soft/60 px-6 text-center"
+							className="flex min-h-[320px] flex-1 flex-col items-center justify-center rounded-[6px] border border-dashed border-line bg-soft/45 px-6 text-center"
 						>
-							<div className="text-[12.5px] font-medium text-ink">
-								{previewRow ? previewRow.model.name?.trim() || previewRow.model.id : "Select a model"}
+							<div className="mb-2.5 flex size-9 items-center justify-center rounded-[8px] border border-line bg-[var(--ws-subtle,var(--color-soft))] text-ink">
+								<MakerLogo maker={headerMaker} size={18} />
 							</div>
-							<p className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed text-subtle">
-								Artificial Analysis Intelligence Index curves are shown automatically for catalog-matched frontier models.
+							<div className="hud-model-title text-[13px] font-semibold text-ink">
+								{previewRow ? formatModelDisplayName(previewRow.model, previewCatalog) : "Select a model"}
+							</div>
+							{previewRow && (
+								<div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5 text-[10.5px] text-muted">
+									{headerContextLabel && (
+										<span className="rounded-[4px] border border-line bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 tnum">
+											{headerContextLabel} context
+										</span>
+									)}
+									{previewRow.model.reasoning && (
+										<span className="rounded-[4px] border border-line bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5">
+											Reasoning
+										</span>
+									)}
+									<span className="rounded-[4px] border border-line bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5">
+										{previewRow.providerName}
+									</span>
+								</div>
+							)}
+							<p className="mt-2.5 max-w-[280px] text-[11px] leading-relaxed text-subtle">
+								Artificial Analysis Intelligence Index curves appear automatically for catalog-matched frontier models.
 							</p>
 						</div>
 					)}
@@ -1430,7 +1654,7 @@ export function ModelPickerPopover({
 				aria-label="Model Intelligence Picker"
 				data-model-picker-popover=""
 				className={cx(
-					"hud-pop absolute right-0 bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-[6px] border border-menu-line bg-float shadow-[var(--ws-float-shadow,var(--shadow-float))]",
+					"hud-pop @container absolute right-0 bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-[8px] border border-menu-line bg-[var(--color-hud-float,var(--color-float))] shadow-[var(--shadow-hud-float,var(--shadow-float))]",
 					className,
 				)}
 			>
@@ -1489,7 +1713,7 @@ export function ModelPickerPopover({
 								closePopover(true);
 							}
 						}}
-						className="menu-in w-[min(760px,calc(100vw-24px))] max-w-[calc(100vw-16px)] overflow-hidden p-0"
+						className="menu-in @container w-[min(780px,calc(100vw-24px))] max-w-[calc(100vw-16px)] overflow-hidden rounded-[8px] bg-[var(--color-hud-float,var(--color-float))] p-0 shadow-[var(--shadow-hud-float,var(--shadow-float))]"
 						data-model-picker-popover=""
 					>
 						{panelContent}

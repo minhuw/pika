@@ -581,11 +581,25 @@ export function ComposerDock({
 	const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
 
 	const [capsuleEl, setCapsuleEl] = useState<HTMLDivElement | null>(null);
+	const [dockNarrow, setDockNarrow] = useState(false);
 	const composingRef = useRef(false);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const composerBoxRef = useRef<HTMLDivElement>(null);
 	const dockWrapRef = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		const el = dockWrapRef.current;
+		if (!el || typeof ResizeObserver === "undefined") return;
+		const update = (width: number) => setDockNarrow(width > 0 && width < 720);
+		update(el.getBoundingClientRect().width);
+		const ro = new ResizeObserver((entries) => {
+			const w = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
+			update(w);
+		});
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, []);
 	const modelOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const modelCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const openedByHoverAtRef = useRef<number>(0);
@@ -1023,8 +1037,8 @@ export function ComposerDock({
 				serviceTier={effectiveTierForModel}
 				onChangeServiceTier={handleChangeServiceTier}
 				renderTrigger={false}
-				position={compact ? "portal" : "inline-hud"}
-				anchor={compact ? capsuleEl : null}
+				position={compact || dockNarrow ? "portal" : "inline-hud"}
+				anchor={compact || dockNarrow ? capsuleEl : null}
 				openedByHover={modelOpenedByHover}
 				onPopoverMouseEnter={cancelModelCloseTimer}
 				onPopoverMouseLeave={() => {

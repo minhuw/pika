@@ -1,5 +1,5 @@
 import { readLocal, writeLocal } from "../../lib/storage";
-import type { AgentThinkingLevel } from "../contract";
+import type { AgentModelCost, AgentThinkingLevel } from "../contract";
 import { isServiceTier, type ServiceTier } from "./hud/types";
 
 export const MODEL_PREFS_STORAGE_KEY = "pika.workspace.modelPrefs.v1";
@@ -11,6 +11,7 @@ export interface HarnessModelOption {
 	name?: string;
 	reasoning?: boolean;
 	contextWindow?: number;
+	cost?: AgentModelCost;
 }
 
 export interface HarnessModelProvider {
@@ -40,6 +41,7 @@ export interface ModelMetadata {
 	modelName: string;
 	reasoning?: boolean;
 	contextWindow?: number;
+	cost?: AgentModelCost;
 	configured: boolean;
 }
 
@@ -207,6 +209,7 @@ export function findModelMetadata(
 			modelName: model.name?.trim() || model.id,
 			...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
 			...(model.contextWindow !== undefined && model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
+			...(model.cost ? { cost: model.cost } : {}),
 			configured: entry.configured,
 		};
 	};

@@ -774,7 +774,7 @@ export function ModelCatalogChart({
 									cy={p.y}
 									r={layout.paretoActive ? (s.isPrimary ? 3.5 : 3.3) : s.isPrimary ? 5.6 : 4.9}
 									fill={s.color}
-									stroke="var(--color-float)"
+									stroke="var(--color-hud-float, var(--color-float))"
 									strokeWidth={s.isPrimary ? 1.65 : 1.5}
 								/>
 							</g>
@@ -841,7 +841,7 @@ export function ModelCatalogChart({
 										cy={p.y}
 										r={s.isPrimary ? 6.2 : 6.0}
 										fill={s.color}
-										stroke="var(--color-float)"
+										stroke="var(--color-hud-float, var(--color-float))"
 										strokeWidth={1.8}
 									/>
 								</g>
@@ -873,7 +873,7 @@ export function ModelCatalogChart({
 								fontSize={10}
 								fontWeight={lbl.weight}
 								paintOrder="stroke"
-								stroke="var(--color-float)"
+								stroke="var(--color-hud-float, var(--color-float))"
 								strokeWidth={3.2}
 								strokeLinejoin="round"
 							>
@@ -946,7 +946,7 @@ export function ModelCatalogChart({
 							</text>
 						</g>
 						<circle cx={hoveredPt.x} cy={hoveredPt.y} r={11.5} fill={hoveredColor} opacity={0.22} />
-						<circle cx={hoveredPt.x} cy={hoveredPt.y} r={6.2} fill={hoveredColor} stroke="var(--color-float)" strokeWidth={1.8} />
+						<circle cx={hoveredPt.x} cy={hoveredPt.y} r={6.2} fill={hoveredColor} stroke="var(--color-hud-float, var(--color-float))" strokeWidth={1.8} />
 					</g>
 				)}
 			</svg>
@@ -955,7 +955,7 @@ export function ModelCatalogChart({
 			{hoveredPt && hoveredMetrics && tooltipPos && (
 				<div
 					data-chart-tooltip=""
-					className="pointer-events-none absolute z-30 w-[212px] overflow-hidden rounded-[6px] border border-menu-line text-[11px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[left,top] duration-100 ease-out"
+					className="pointer-events-none absolute z-30 w-[212px] overflow-hidden rounded-[6px] border border-menu-line text-[11px] text-ink shadow-[var(--shadow-hud-float,var(--shadow-float))] transition-[left,top] duration-100 ease-out"
 					style={{
 						left: `${tooltipPos.left.toFixed(1)}px`,
 						top: `${tooltipPos.top.toFixed(1)}px`,

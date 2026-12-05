@@ -12,6 +12,7 @@ import type { AuthEvent, AuthInteraction, AuthPrompt, AuthType, Credential, Prov
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createMagpieProvider } from "@pika/agent-modules/magpie-provider";
 import type {
+	AgentModelCost,
 	AgentModelOption,
 	AgentModelProviderCatalog,
 	ModelAuthType,
@@ -59,14 +60,30 @@ export interface ModelsPeer {
 	send(message: NodeEvent): void;
 }
 
+interface RawModelCostLike {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	magpiePricing?: string;
+}
+
+interface RawModelLike {
+	id: string;
+	name?: string;
+	reasoning?: boolean;
+	contextWindow?: number;
+	cost?: RawModelCostLike;
+}
+
 export interface ModelsRuntimeLike {
 	getProviders(): readonly {
 		id: string;
 		name: string;
 		auth?: { apiKey?: unknown; oauth?: unknown };
-		getModels?: () => readonly { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[];
+		getModels?: () => readonly RawModelLike[];
 	}[];
-	getModels?(providerId?: string): readonly { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[];
+	getModels?(providerId?: string): readonly RawModelLike[];
 	hasConfiguredAuth?(providerId: string): boolean;
 	registerNativeProvider?(provider: Provider): void;
 	refresh?(options?: { providers?: string[]; allowNetwork?: boolean; force?: boolean; signal?: AbortSignal }): Promise<{ errors?: ReadonlyMap<string, unknown> }>;
@@ -150,11 +167,27 @@ function mapAuthPrompt(prompt: AuthPrompt): ModelLoginPromptSpec {
 	};
 }
 
-function mapModelOptions(
-	rawModels: readonly { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[],
-): AgentModelOption[] {
+function mapModelCost(raw: RawModelCostLike | undefined): AgentModelCost | undefined {
+	if (!raw || typeof raw !== "object" || raw.magpiePricing === "unavailable") return undefined;
+	const input = typeof raw.input === "number" && Number.isFinite(raw.input) && raw.input >= 0 ? raw.input : undefined;
+	const output = typeof raw.output === "number" && Number.isFinite(raw.output) && raw.output >= 0 ? raw.output : undefined;
+	if (input === undefined || output === undefined || (input === 0 && output === 0)) return undefined;
+	const cacheRead =
+		typeof raw.cacheRead === "number" && Number.isFinite(raw.cacheRead) && raw.cacheRead > 0 ? raw.cacheRead : undefined;
+	const cacheWrite =
+		typeof raw.cacheWrite === "number" && Number.isFinite(raw.cacheWrite) && raw.cacheWrite > 0 ? raw.cacheWrite : undefined;
+	return {
+		input,
+		output,
+		...(cacheRead !== undefined ? { cacheRead } : {}),
+		...(cacheWrite !== undefined ? { cacheWrite } : {}),
+	};
+}
+
+function mapModelOptions(rawModels: readonly RawModelLike[]): AgentModelOption[] {
 	return rawModels.map((m) => {
 		const name = typeof m.name === "string" ? m.name.trim() : "";
+		const cost = mapModelCost(m.cost);
 		return {
 			id: m.id,
 			...(name ? { name } : {}),
@@ -162,6 +195,7 @@ function mapModelOptions(
 			...(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
 				? { contextWindow: Math.round(m.contextWindow) }
 				: {}),
+			...(cost ? { cost } : {}),
 		};
 	});
 }

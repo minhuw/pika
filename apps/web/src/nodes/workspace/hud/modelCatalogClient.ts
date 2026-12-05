@@ -151,6 +151,25 @@ export const SEED_MODEL_CATALOG: ModelCatalogResponse = {
 			thinkTokByEffort: { low: "17k", medium: "41k", high: "76k", xhigh: "118k", max: "156k" },
 		},
 		{
+			familyId: "claude-sonnet-5-5",
+			name: "Claude Sonnet 5.5",
+			short: "Sonnet 5.5",
+			company: "Anthropic",
+			released: "Sep 2026",
+			provider: "anthropic",
+			maker: "claude",
+			contextWindow: 1_000_000,
+			contextLabel: "1M",
+			tiers: ["standard", "fast"],
+			price: { input: 2.0, output: 10.0, cacheRead: 0.1, cacheWrite: 2.5 },
+			speed: { standard: 108, fast: 192, flex: 66 },
+			ttft: { standard: 0.76, fast: 0.42, flex: 1.55 },
+			scoreByEffort: { low: 41, medium: 48, high: 52, xhigh: 54, max: 56 },
+			taskCostByEffort: { low: 0.32, medium: 0.59, high: 1.95, xhigh: 4.35, max: 7.6 },
+			taskTokByEffort: { low: 14_000, medium: 32_000, high: 68_000, xhigh: 118_000, max: 162_000 },
+			thinkTokByEffort: { low: "10k", medium: "25k", high: "58k", xhigh: "104k", max: "145k" },
+		},
+		{
 			familyId: "gpt-6.2-sol",
 			name: "GPT-6.2 Sol",
 			short: "GPT-6.2 Sol",
@@ -421,8 +440,11 @@ function normalizeId(raw: string): string {
 	return raw
 		.trim()
 		.toLowerCase()
+		.replace(/^~+/, "")
 		.replace(/^[^/]+\//, "")
+		.replace(/^~+/, "")
 		.replace(/@.+$/, "")
+		.replace(/:[^:]+$/, "")
 		.replace(/-\d{8}$/, "")
 		.replace(/-\d{4}-\d{2}-\d{2}$/, "");
 }
@@ -430,6 +452,19 @@ function normalizeId(raw: string): string {
 function compactAlnum(raw: string): string {
 	return raw.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
+
+const LATEST_ALIAS_MATCHERS: Readonly<Record<string, (entry: ModelCatalogEntry) => boolean>> = {
+	"claude-fable-latest": (e) => e.familyId.toLowerCase().startsWith("claude-fable"),
+	"claude-opus-latest": (e) => e.familyId.toLowerCase().startsWith("claude-opus"),
+	"claude-sonnet-latest": (e) => e.familyId.toLowerCase().startsWith("claude-sonnet"),
+	"gpt-astra-latest": (e) => e.familyId.toLowerCase().includes("astra"),
+	"gpt-sol-latest": (e) => e.familyId.toLowerCase().includes("sol"),
+	"gemini-pro-latest": (e) => e.maker === "gemini" && !e.familyId.toLowerCase().includes("flash") && !e.familyId.toLowerCase().includes("lite"),
+	"glm-latest": (e) => e.maker === "zai" && !e.familyId.toLowerCase().includes("flash"),
+	"grok-latest": (e) => e.maker === "grok",
+	"deepseek-flash-latest": (e) => e.maker === "deepseek" && e.familyId.toLowerCase().includes("flash"),
+	"deepseek-v4-flash-latest": (e) => e.maker === "deepseek" && e.familyId.toLowerCase().includes("flash"),
+};
 
 /**
  * Matches a live node `(providerId, modelId)` against a Model Catalog entry without false positives.
@@ -451,9 +486,24 @@ export function matchCatalogEntry(
 	}
 	for (const entry of catalogModels) {
 		const fam = entry.familyId.toLowerCase();
-		if (norm.startsWith(`${fam}-`) || norm.startsWith(`${fam}.`) || norm.startsWith(`${fam}:`)) {
+		const famCompact = compactAlnum(fam);
+		if (
+			norm.startsWith(`${fam}-`) ||
+			norm.startsWith(`${fam}.`) ||
+			norm.startsWith(`${fam}:`) ||
+			(famCompact.length >= 6 && compact.startsWith(famCompact) && /^(?:fast|flex|pro|preview|latest|thinking|tee)$/.test(compact.slice(famCompact.length)))
+		) {
 			return entry;
 		}
+	}
+	const aliasMatcher = LATEST_ALIAS_MATCHERS[norm];
+	if (aliasMatcher) {
+		let best: ModelCatalogEntry | undefined;
+		for (const entry of catalogModels) {
+			if (!aliasMatcher(entry)) continue;
+			if (!best || entry.scoreByEffort.max > best.scoreByEffort.max) best = entry;
+		}
+		if (best) return best;
 	}
 	return undefined;
 }

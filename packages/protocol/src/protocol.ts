@@ -465,11 +465,18 @@ export interface AgentSlashCommand {
     description?: string;
     source?: "builtin" | "extension" | "prompt" | "skill";
 }
+export interface AgentModelCost {
+    input: number;
+    output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+}
 export interface AgentModelOption {
     id: string;
     name?: string;
     reasoning?: boolean;
     contextWindow?: number;
+    cost?: AgentModelCost;
 }
 export interface AgentModelProviderCatalog {
     providerId: string;
@@ -1725,11 +1732,18 @@ const agentSlashCommand = object({
 });
 export const isAgentSlashCommand: Check = agentSlashCommand;
 
+const agentModelCost = object({
+    input: nonNegNum,
+    output: nonNegNum,
+    "?cacheRead": nonNegNum,
+    "?cacheWrite": nonNegNum,
+});
 const agentModelOption = object({
     id: label(256),
     "?name": label(256),
     "?reasoning": bool,
     "?contextWindow": int(1),
+    "?cost": agentModelCost,
 });
 export const isAgentModelOption: Check = agentModelOption;
 

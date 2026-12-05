@@ -446,7 +446,7 @@ export function DraftThreadView({
 			)}
 			data-draft-thread=""
 		>
-			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-[680px]")}>
+			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-[780px]")}>
 				<div className="space-y-2 px-0.5">
 					<h1 className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New thread</h1>
 

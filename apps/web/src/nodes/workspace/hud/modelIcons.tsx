@@ -5,41 +5,69 @@ export type CatalogMaker = "claude" | "gemini" | "openai" | "deepseek" | "grok" 
 
 export function inferMaker(providerId?: string, modelId?: string): CatalogMaker {
 	const raw = `${providerId ?? ""} ${modelId ?? ""}`.toLowerCase();
+	const bare = (modelId ?? "").trim().toLowerCase().replace(/^~+/, "").replace(/^[^/]+\//, "");
 	if (raw.includes("claude") || raw.includes("anthropic")) return "claude";
 	if (raw.includes("gemini") || raw.includes("google")) return "gemini";
 	if (raw.includes("gpt") || raw.includes("openai") || raw.includes("codex") || /\bo[134]\b/.test(raw)) return "openai";
 	if (raw.includes("deepseek")) return "deepseek";
 	if (raw.includes("grok") || raw.includes("xai")) return "grok";
 	if (raw.includes("glm") || raw.includes("zai") || raw.includes("z.ai") || raw.includes("zhipu")) return "zai";
-	if (raw.includes("kimi") || raw.includes("moonshot")) return "kimi";
-	if (raw.includes("qwen")) return "qwen";
-	if (raw.includes("mistral") || raw.includes("codestral")) return "mistral";
+	if (raw.includes("kimi") || raw.includes("moonshot") || /^k\d+(\.\d+)?(-|$)/.test(bare)) return "kimi";
+	if (raw.includes("qwen") || raw.includes("alibaba") || raw.includes("dashscope")) return "qwen";
+	if (raw.includes("mistral") || raw.includes("codestral") || raw.includes("pixtral") || raw.includes("devstral")) return "mistral";
 	if (raw.includes("minimax")) return "minimax";
 	return "other";
+}
+
+export function makerCompanyName(maker: string | undefined): string | undefined {
+	switch (maker) {
+		case "claude":
+			return "Anthropic";
+		case "gemini":
+			return "Google";
+		case "openai":
+			return "OpenAI";
+		case "deepseek":
+			return "DeepSeek";
+		case "grok":
+			return "xAI";
+		case "zai":
+			return "Z.ai";
+		case "kimi":
+			return "Moonshot AI";
+		case "qwen":
+			return "Alibaba";
+		case "mistral":
+			return "Mistral";
+		case "minimax":
+			return "MiniMax";
+		default:
+			return undefined;
+	}
 }
 
 export function makerColorVar(maker: string | undefined): string {
 	switch (maker) {
 		case "claude":
-			return "var(--color-model-claude)";
+			return "var(--color-chart-claude, var(--color-model-claude))";
 		case "gemini":
-			return "var(--color-model-gemini)";
+			return "var(--color-chart-gemini, var(--color-model-gemini))";
 		case "openai":
-			return "var(--color-model-openai)";
+			return "var(--color-chart-openai, var(--color-model-openai))";
 		case "deepseek":
-			return "var(--color-model-deepseek)";
+			return "var(--color-chart-deepseek, var(--color-model-deepseek))";
 		case "grok":
-			return "var(--color-model-grok)";
+			return "var(--color-chart-grok, var(--color-model-grok))";
 		case "zai":
-			return "var(--color-model-zai)";
+			return "var(--color-chart-zai, var(--color-model-zai))";
 		case "kimi":
-			return "var(--color-model-kimi)";
+			return "var(--color-chart-kimi, var(--color-model-kimi))";
 		case "qwen":
-			return "var(--color-model-qwen)";
+			return "var(--color-chart-qwen, var(--color-model-qwen))";
 		case "mistral":
-			return "var(--color-model-mistral)";
+			return "var(--color-chart-mistral, var(--color-model-mistral))";
 		case "minimax":
-			return "var(--color-model-minimax)";
+			return "var(--color-chart-minimax, var(--color-model-minimax))";
 		default:
 			return "var(--color-ink)";
 	}
@@ -117,6 +145,50 @@ export function MakerLogo({
 					<path d="M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z" />
 				</svg>
 			);
+		case "kimi":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="kimi">
+					<path fill="#1783FF" d="M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z" />
+					<path
+						fill="currentColor"
+						d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z"
+					/>
+				</svg>
+			);
+		case "qwen":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="qwen">
+					<path
+						fill="#7C5CFF"
+						d="M12 2.2 19.6 6.6v8.8L12 19.8 4.4 15.4V6.6L12 2.2Zm0 3.1L7.1 8.1v5.8L12 16.7l4.9-2.8V8.1L12 5.3Z"
+					/>
+					<path fill="#7C5CFF" d="M12 8.2 15.3 10.1v3.8L12 15.8l-3.3-1.9v-3.8L12 8.2Z" opacity="0.65" />
+				</svg>
+			);
+		case "mistral":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="mistral">
+					<rect x="2" y="3" width="4" height="3.6" fill="#FFD800" />
+					<rect x="18" y="3" width="4" height="3.6" fill="#FFD800" />
+					<rect x="2" y="6.6" width="8" height="3.6" fill="#FFAF00" />
+					<rect x="14" y="6.6" width="8" height="3.6" fill="#FFAF00" />
+					<rect x="2" y="10.2" width="20" height="3.6" fill="#FF8205" />
+					<rect x="2" y="13.8" width="4" height="3.6" fill="#FA500F" />
+					<rect x="10" y="13.8" width="4" height="3.6" fill="#FA500F" />
+					<rect x="18" y="13.8" width="4" height="3.6" fill="#FA500F" />
+					<rect x="2" y="17.4" width="8" height="3.6" fill="#E10500" />
+					<rect x="14" y="17.4" width="8" height="3.6" fill="#E10500" />
+				</svg>
+			);
+		case "minimax":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="minimax">
+					<rect x="2.5" y="8.5" width="2.8" height="7" rx="1.4" fill="#F24B78" />
+					<rect x="7.4" y="4.5" width="2.8" height="15" rx="1.4" fill="#F24B78" />
+					<rect x="12.3" y="6.8" width="2.8" height="10.4" rx="1.4" fill="#FF7350" />
+					<rect x="17.2" y="3.5" width="2.8" height="17" rx="1.4" fill="#FF7350" />
+				</svg>
+			);
 		default:
 			return (
 				<svg
@@ -188,6 +260,14 @@ export function CompanyLogo({
 			);
 		case "Z.ai":
 			return <MakerLogo maker="zai" size={size} className={className} />;
+		case "Moonshot AI":
+			return <MakerLogo maker="kimi" size={size} className={className} />;
+		case "Alibaba":
+			return <MakerLogo maker="qwen" size={size} className={className} />;
+		case "Mistral":
+			return <MakerLogo maker="mistral" size={size} className={className} />;
+		case "MiniMax":
+			return <MakerLogo maker="minimax" size={size} className={className} />;
 		default:
 			return null;
 	}

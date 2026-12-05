@@ -150,11 +150,22 @@ describe("modelCatalogClient L2 cache & matching", () => {
 		expect(offlineRes.catalog.models.length).toBeGreaterThan(0);
 	});
 
-	it("matches canonical and dated model IDs without false positives on unrelated models", () => {
+	it("matches canonical, dated, regional, and Magpie ~*-latest alias model IDs without false positives", () => {
 		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "anthropic", "claude-fable-5-2")?.familyId).toBe("claude-fable-5-2");
 		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "anthropic/claude-fable-5-2-20261115")?.familyId).toBe(
 			"claude-fable-5-2",
 		);
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~claude-fable-latest")?.familyId).toBe("claude-fable-5-2");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~claude-opus-latest")?.familyId).toBe("claude-opus-5-5");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~claude-sonnet-latest")?.familyId).toBe("claude-sonnet-5-5");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~gpt-astra-latest")?.familyId).toBe("gpt-6.2-astra");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~gpt-sol-latest")?.familyId).toBe("gpt-6.2-sol");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~gemini-pro-latest")?.familyId).toBe("gemini-4-neon");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~glm-latest")?.familyId).toBe("glm-5.4");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~grok-latest")?.familyId).toBe("grok-4.7");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "~deepseek-flash-latest")?.familyId).toBe("deepseek-flash");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "claude-opus-5-5@us")?.familyId).toBe("claude-opus-5-5");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "deepseek-flash:tee")?.familyId).toBe("deepseek-flash");
 		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "zai", "glm-5.4")?.familyId).toBe("glm-5.4");
 		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "ollama", "llama3-local")).toBeUndefined();
 		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "anthropic", "claude-haiku-3-5")).toBeUndefined();
@@ -452,5 +463,83 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
 		const reopenedSearch = document.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
 		expect(reopenedSearch.value).toBe("");
+	});
+
+	it("curates large Magpie catalogs by Intelligence Score, folds regional/variant overflow until searched, and shows live fallback pricing + maker icons", () => {
+		const largeMagpie: HarnessModelProvider[] = [
+			{
+				providerId: "magpie",
+				name: "Magpie",
+				configured: true,
+				models: [
+					{ id: "minimax-m3", contextWindow: 128_000, cost: { input: 0.4, output: 1.6 } },
+					{ id: "kimi-k3", reasoning: true, contextWindow: 256_000, cost: { input: 1.2, output: 4.8, cacheRead: 0.15 } },
+					{ id: "qwen3.8-max", contextWindow: 256_000, cost: { input: 0.8, output: 3.2 } },
+					{ id: "mistral-large-2", contextWindow: 128_000 },
+					{ id: "claude-opus-5-5@eu", contextWindow: 1_000_000 },
+					{ id: "claude-opus-5-5", contextWindow: 1_000_000 },
+					{ id: "~claude-opus-latest", contextWindow: 1_000_000 },
+					{ id: "claude-fable-5-2@us", contextWindow: 1_000_000 },
+					{ id: "claude-fable-5-2", contextWindow: 1_000_000 },
+					{ id: "gpt-6.2-astra", contextWindow: 1_050_000 },
+					{ id: "gpt-6.2-astra:free", contextWindow: 1_050_000 },
+					{ id: "gemini-4-neon", contextWindow: 1_000_000 },
+					{ id: "gpt-6.2-sol", contextWindow: 1_050_000 },
+					{ id: "glm-5.4", contextWindow: 1_000_000 },
+					{ id: "grok-4.7", contextWindow: 500_000 },
+					{ id: "deepseek-flash", contextWindow: 1_000_000 },
+					{ id: "deepseek-flash:tee", contextWindow: 1_000_000 },
+					{ id: "auto/claude-sonnet-5-5", contextWindow: 1_000_000 },
+					{ id: "claude-sonnet-5-5", contextWindow: 1_000_000 },
+					{ id: "legacy-model-1@eu", contextWindow: 64_000 },
+					{ id: "legacy-model-2@us", contextWindow: 64_000 },
+				],
+			},
+		];
+
+		render(
+			<ModelPickerPopover
+				providers={largeMagpie}
+				provider="magpie"
+				modelId="~claude-opus-latest"
+				onSelect={() => {}}
+			/>,
+		);
+
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		const popover = document.querySelector("[data-model-picker-popover]")!;
+		expect(popover).not.toBeNull();
+		expect(popover.textContent).not.toContain("·");
+
+		// Active ~claude-opus-latest matches Claude Opus 5.5 in catalog -> renders scatter chart immediately!
+		expect(popover.querySelector("[data-mc-name]")?.textContent).toBe("Claude Opus 5.5");
+		expect(popover.querySelector("[data-model-chart-svg]")).not.toBeNull();
+
+		// Top curated rows are sorted by Intelligence Score descending (Claude Fable 5.2 first, deduplicated per family).
+		const visibleRows = [...popover.querySelectorAll<HTMLElement>("[data-model-row]")].map((el) => el.dataset.modelRow);
+		expect(visibleRows[0]).toBe("magpie/claude-fable-5-2");
+		expect(visibleRows).toContain("magpie/~claude-opus-latest");
+		expect(visibleRows).not.toContain("magpie/claude-opus-5-5@eu");
+		expect(visibleRows).not.toContain("magpie/claude-fable-5-2@us");
+		expect(visibleRows).not.toContain("magpie/gpt-6.2-astra:free");
+
+		// Overflow drawer holds the folded regional/variant/long-tail models.
+		expect(popover.querySelector("[data-provider-more-toggle='magpie']")).not.toBeNull();
+
+		// Searching reveals folded uncataloged models with live node pricing, Kimi SVG, and Moonshot AI company attribution.
+		const search = popover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+		fireEvent.change(search, { target: { value: "kimi" } });
+		const kimiRow = popover.querySelector("[data-model-row='magpie/kimi-k3']")!;
+		expect(kimiRow).not.toBeNull();
+		expect(kimiRow.querySelector("[data-hud-maker='kimi']")).not.toBeNull();
+		expect(kimiRow.querySelector("[data-model-price]")?.textContent).toContain("$1.2 / $4.8");
+		expect(popover.querySelector("[data-mc-company]")?.textContent).toContain("Moonshot AI");
+		expect(popover.querySelector("[data-mc-price-in]")?.textContent).toBe("$1.2");
+		expect(popover.querySelector("[data-mc-price-out]")?.textContent).toBe("$4.8");
+		expect(popover.querySelector("[data-mc-price-cache-read]")?.textContent).toBe("$0.15");
+
+		// Searching a regional variant still finds it immediately.
+		fireEvent.change(search, { target: { value: "@eu" } });
+		expect(popover.querySelector("[data-model-row='magpie/claude-opus-5-5@eu']")).not.toBeNull();
 	});
 });

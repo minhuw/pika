@@ -1141,14 +1141,38 @@ export class NodesClient {
 					name: sanitize(entry.name),
 					configured: Boolean(entry.configured),
 					models: Array.isArray(entry.models)
-						? entry.models.map((m) => ({
-								id: sanitize(m.id),
-								...(typeof m.name === "string" ? { name: sanitize(m.name) } : {}),
-								...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
-								...(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
-									? { contextWindow: Math.round(m.contextWindow) }
-									: {}),
-							}))
+						? entry.models.map((m) => {
+								const rawCost = m.cost;
+								const cost =
+									rawCost &&
+									typeof rawCost === "object" &&
+									typeof rawCost.input === "number" &&
+									Number.isFinite(rawCost.input) &&
+									rawCost.input >= 0 &&
+									typeof rawCost.output === "number" &&
+									Number.isFinite(rawCost.output) &&
+									rawCost.output >= 0
+										? {
+												input: rawCost.input,
+												output: rawCost.output,
+												...(typeof rawCost.cacheRead === "number" && Number.isFinite(rawCost.cacheRead) && rawCost.cacheRead >= 0
+													? { cacheRead: rawCost.cacheRead }
+													: {}),
+												...(typeof rawCost.cacheWrite === "number" && Number.isFinite(rawCost.cacheWrite) && rawCost.cacheWrite >= 0
+													? { cacheWrite: rawCost.cacheWrite }
+													: {}),
+											}
+										: undefined;
+								return {
+									id: sanitize(m.id),
+									...(typeof m.name === "string" ? { name: sanitize(m.name) } : {}),
+									...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+									...(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
+										? { contextWindow: Math.round(m.contextWindow) }
+										: {}),
+									...(cost ? { cost } : {}),
+								};
+							})
 						: [],
 				}))
 			: [];

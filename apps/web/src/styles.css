@@ -179,12 +179,26 @@
 	/* Gaming HUD surfaces, thinking/agent telemetry accents, and frosted chart tooltip glass (`agent-view-hud-redesign`). */
 	--color-hud: #ffffff;
 	--color-hud-bezel: #f7f6f3;
+	--color-hud-float: #ffffff;
 	--color-hud-think: #894a99;
 	--color-hud-think-soft: rgb(137 74 153 / 0.12);
 	--color-hud-agent: #d95d1e;
 	--color-tip-glass: rgb(255 255 255 / 0.76);
 	--color-tip-head: rgb(244 243 239 / 0.64);
 	--shadow-hud: 0 8px 24px -6px rgb(28 27 25 / 0.11), 0 0 0 1px rgb(28 27 25 / 0.12);
+	--shadow-hud-float: 0 18px 42px -10px rgb(28 27 25 / 0.18), 0 2px 8px -2px rgb(28 27 25 / 0.08), 0 0 0 1px rgb(28 27 25 / 0.11);
+
+	/* Harmonized Model Intelligence scatter-chart & active-rail accents (`agent-view-hud-redesign`). */
+	--color-chart-claude: #c2542d;
+	--color-chart-gemini: #1f63d6;
+	--color-chart-openai: #0d8a5c;
+	--color-chart-deepseek: #4254db;
+	--color-chart-grok: #167c8c;
+	--color-chart-zai: #6d48d6;
+	--color-chart-kimi: #1783ff;
+	--color-chart-qwen: #7c5cff;
+	--color-chart-mistral: #e05d00;
+	--color-chart-minimax: #df3a6b;
 
 	/*
 	 * Record-kind colours: one per kind of record, harmonized with cool-slate surfaces. Write uses crisp teal so
@@ -280,12 +294,25 @@
 
 	--color-hud: #191917;
 	--color-hud-bezel: #141412;
+	--color-hud-float: #1e1e1b;
 	--color-hud-think: #c78fd4;
 	--color-hud-think-soft: rgb(199 143 212 / 0.16);
 	--color-hud-agent: #f48449;
 	--color-tip-glass: rgb(24 24 21 / 0.72);
 	--color-tip-head: rgb(16 16 14 / 0.58);
 	--shadow-hud: 0 12px 32px -8px rgb(0 0 0 / 0.55), 0 0 0 1px rgb(248 246 240 / 0.11);
+	--shadow-hud-float: 0 20px 48px -10px rgb(0 0 0 / 0.72), inset 0 1px 0 rgb(255 253 245 / 0.07), 0 0 0 1px rgb(248 246 240 / 0.12);
+
+	--color-chart-claude: #e07a55;
+	--color-chart-gemini: #4f94ff;
+	--color-chart-openai: #1ec286;
+	--color-chart-deepseek: #7e8eff;
+	--color-chart-grok: #59c3d4;
+	--color-chart-zai: #a78bfa;
+	--color-chart-kimi: #4a9dff;
+	--color-chart-qwen: #9a82ff;
+	--color-chart-mistral: #ff823a;
+	--color-chart-minimax: #f25c86;
 
 	--color-k-user: #6cb0ea;
 	--color-k-user-ink: #141413;

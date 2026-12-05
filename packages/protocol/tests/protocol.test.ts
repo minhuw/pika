@@ -869,6 +869,16 @@ describe("checkouts", () => {
 
         // AgentModelOption & AgentModelProviderCatalog (must reject credentials/tokens/authTypes)
         expect(isAgentModelOption({ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 })).toBe(true);
+        expect(isAgentModelOption({
+            id: "kimi-k3",
+            name: "Kimi K3",
+            reasoning: true,
+            contextWindow: 256_000,
+            cost: { input: 1.2, output: 4.8, cacheRead: 0.15, cacheWrite: 1.5 },
+        })).toBe(true);
+        expect(isAgentModelOption({ id: "gpt-4o", cost: { input: 2.5, output: 10 } })).toBe(true);
+        expect(isAgentModelOption({ id: "bad-cost", cost: { input: -1, output: 10 } })).toBe(false);
+        expect(isAgentModelOption({ id: "bad-cost-missing", cost: { input: 1 } })).toBe(false);
         expect(isAgentModelOption({ id: "gpt-4o" })).toBe(true);
         expect(isAgentModelOption({ id: "", contextWindow: 1000 })).toBe(false);
         expect(isAgentModelOption({ id: "bad-window", contextWindow: 0 })).toBe(false);
