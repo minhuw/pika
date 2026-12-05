@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	CAPABILITIES,
 	LIMITS,
@@ -57,7 +58,7 @@ import {
 	type Config,
 } from "./store.ts";
 import { processCwd, processCwds, Terminal, TerminalInputDeduper } from "./terminal.ts";
-import { performUpgrade } from "./upgrade.ts";
+import { performUpgrade, spawnDetachedUpgradeSupervisor } from "./upgrade.ts";
 
 /** One inner-protocol endpoint. `send` is ordered and never throws; after `closed`, messages are dropped. */
 export interface Peer {
@@ -127,6 +128,15 @@ export interface DaemonOptions {
 	modelsOptions?: Partial<ModelsManagerOptions>;
 	browserOptions?: Partial<BrowserManagerOptions>;
 	rtcOptions?: Partial<RtcManagerOptions>;
+	/** Override independent upgrade supervisor dispatch (defaults to detached `runtime/supervisor.mjs`). */
+	onUpgradeStaged?: (ctx: {
+		releaseDir: string;
+		entry: string;
+		previousDir?: string;
+		targetVersion: string;
+		targetBuildNumber: number;
+		supervisorScript: string;
+	}) => void;
 }
 
 const newId = (): string => `t${randomBytes(8).toString("hex")}`;
@@ -281,6 +291,8 @@ export class Daemon {
 			host: hostname().slice(0, 255) || "localhost",
 			home: this.account.home,
 			version: VERSION,
+			buildNumber: BUILD_NUMBER,
+			activeRuns: this.agents.activeRunCount(),
 			protocolVersion: PROTOCOL_VERSION,
 			role: normalizeClientRole(peer?.role),
 			capabilities: [...CAPABILITIES],
@@ -643,17 +655,39 @@ export class Daemon {
 			case "node.upgrade": {
 				this.#requireAdmin(peer, "node.upgrade");
 				const cfg = this.config();
+				const currentBuildNumber = Math.max(BUILD_NUMBER, cfg.buildNumber ?? 0);
+				const currentCliEntry = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
 				return await performUpgrade({
 					paths: this.paths,
 					config: cfg,
 					saveConfig: (next) => saveConfig(this.paths, next),
 					currentVersion: VERSION,
-					currentBuildNumber: Math.max(BUILD_NUMBER, cfg.buildNumber ?? 0),
+					currentBuildNumber,
 					...(request.version ? { targetVersion: request.version } : {}),
 					...(request.force !== undefined ? { force: request.force } : {}),
 					...(request.drainTimeoutSec !== undefined ? { drainTimeoutSec: request.drainTimeoutSec } : {}),
 					activeRunsCount: () => this.agents.activeRunCount(),
 					waitForDrain: (ms) => this.agents.waitForDrain(ms),
+					deferRuntimeSwitch: true,
+					onStagedForSupervisor: (ctx) => {
+						if (this.#options.onUpgradeStaged) {
+							this.#options.onUpgradeStaged(ctx);
+							return;
+						}
+						spawnDetachedUpgradeSupervisor({
+							paths: this.paths,
+							supervisorScript: ctx.supervisorScript,
+							targetDir: ctx.releaseDir,
+							targetVersion: ctx.targetVersion,
+							targetBuildNumber: ctx.targetBuildNumber,
+							...(ctx.previousDir ? { previousDir: ctx.previousDir } : {}),
+							previousEntry: currentCliEntry,
+							previousPid: process.pid,
+							previousVersion: VERSION,
+							previousBuildNumber: currentBuildNumber,
+							delayMs: 250,
+						});
+					},
 					log: this.#log,
 				});
 			}

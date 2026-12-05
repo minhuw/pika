@@ -9,9 +9,10 @@
  * (`PIKA_NODE_SIGNING_KEY_PEM`).
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,7 +42,9 @@ Options:
   --signing-key-file <path>   Path to Ed25519 PKCS#8 PEM private key (overrides PIKA_NODE_SIGNING_KEY_PEM)
   --allow-unsigned            Skip Ed25519 signing (for unsigned build stages before central release signing)
   --merge-manifests <dir>     Merge platform manifest-*.json files in <dir> into unified signed manifest.json
-  --verify <dir>              Verify manifest.json + manifest.json.sig + tarball sha256 in <dir>
+  --verify <dir>              Verify manifest.json + pika-node-manifest.json + tarball sha256 + clean-env boot in <dir>
+  --verify-embedded-key       Fail unless signing public key matches EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM in upgrade.ts
+  --skip-boot-verify          Skip live clean-environment daemon socket boot verification (cross-platform/dry-run only)
   --generate-keypair          Generate a fresh Ed25519 PKCS#8 private PEM and SPKI public PEM and exit
   -h, --help                  Show this help text
 
@@ -65,6 +68,8 @@ function parseArgs(argv) {
 		requireRtcHelper: false,
 		generateKeypair: false,
 		syncStagedBuildNumber: false,
+		verifyEmbeddedKey: false,
+		skipBootVerify: false,
 	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
@@ -123,6 +128,12 @@ function parseArgs(argv) {
 				break;
 			case "--verify":
 				opts.verifyDir = next();
+				break;
+			case "--verify-embedded-key":
+				opts.verifyEmbeddedKey = true;
+				break;
+			case "--skip-boot-verify":
+				opts.skipBootVerify = true;
 				break;
 			case "--generate-keypair":
 				opts.generateKeypair = true;
@@ -217,17 +228,366 @@ function signManifest(manifestPath, keyPair) {
 	return { sigPath, pubPath, signatureBase64: signature.toString("base64") };
 }
 
-function copyFilteredTree(srcDir, dstDir) {
-	const excludedNames = new Set(["node_modules", "tests", "test", "dist", "target", ".node-path", ".DS_Store", ".vitest", "coverage"]);
-	fs.cpSync(srcDir, dstDir, {
-		recursive: true,
-		filter: (src) => {
-			const base = path.basename(src);
-			if (excludedNames.has(base)) return false;
-			if (base.endsWith(".test.ts") || base.endsWith(".test.mjs")) return false;
-			return true;
-		},
+const PRUNE_DIR_NAMES = new Set(["test", "tests", "__tests__", ".vitest", "coverage", "docs", "example", "examples"]);
+
+function removeMatchingEntries(rootDir, predicate) {
+	if (!fs.existsSync(rootDir)) return;
+	for (const entry of fs.readdirSync(rootDir)) {
+		const full = path.join(rootDir, entry);
+		let st;
+		try {
+			st = fs.lstatSync(full);
+		} catch {
+			continue;
+		}
+		if (predicate(entry, full, st)) {
+			fs.rmSync(full, { recursive: true, force: true });
+			continue;
+		}
+		if (st.isDirectory()) {
+			removeMatchingEntries(full, predicate);
+		}
+	}
+}
+
+/**
+ * Writes symlink-free `.mjs` re-export shims under `node_modules/@pika/<pkg>` mirroring every
+ * subpath in the staged workspace package's `package.json` `exports` map so Node 22.19+ native
+ * TypeScript stripping resolves `.ts` sources placed under `packages/<dir>/` in any clean directory.
+ */
+function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, relativePackagesDir }) {
+	const rawPkg = JSON.parse(fs.readFileSync(path.join(stagedPkgDir, "package.json"), "utf8"));
+	const rawExports =
+		typeof rawPkg.exports === "string"
+			? { ".": rawPkg.exports }
+			: rawPkg.exports && typeof rawPkg.exports === "object"
+				? rawPkg.exports
+				: { ".": "./src/index.ts" };
+	const shimExports = {};
+	fs.mkdirSync(shimDir, { recursive: true });
+
+	for (const [subpath, targetSpec] of Object.entries(rawExports)) {
+		const target =
+			typeof targetSpec === "string"
+				? targetSpec
+				: targetSpec && typeof targetSpec === "object"
+					? (targetSpec.import ?? targetSpec.default)
+					: null;
+		if (typeof target !== "string" || target.length === 0) continue;
+
+		const cleanSubpath = subpath === "." ? "index" : subpath.replace(/^\.\//, "");
+		const shimRelPath = `./${cleanSubpath}.mjs`;
+		const shimAbsPath = path.join(shimDir, `${cleanSubpath}.mjs`);
+		const depth = cleanSubpath.split("/").length - 1;
+		const up = "../".repeat(3 + depth);
+		const normalizedTarget = target.replace(/^\.\//, "");
+
+		fs.mkdirSync(path.dirname(shimAbsPath), { recursive: true });
+		fs.writeFileSync(shimAbsPath, `export * from "${up}packages/${relativePackagesDir}/${normalizedTarget}";\n`, "utf8");
+		shimExports[subpath] = shimRelPath;
+	}
+
+	fs.writeFileSync(
+		path.join(shimDir, "package.json"),
+		`${JSON.stringify(
+			{
+				name: pkgName,
+				version: typeof rawPkg.version === "string" ? rawPkg.version : "0.1.0",
+				private: true,
+				type: "module",
+				exports: shimExports,
+			},
+			null,
+			2,
+		)}\n`,
+		"utf8",
+	);
+}
+
+function pruneStagedRuntime(stageDir, platform) {
+	const [targetOs = process.platform, targetArch = process.arch] = platform.split("-");
+	const targetKey = `${targetOs}-${targetArch}`;
+	const nodeModulesDir = path.join(stageDir, "node_modules");
+
+	fs.rmSync(path.join(nodeModulesDir, ".bin"), { recursive: true, force: true });
+	fs.rmSync(path.join(nodeModulesDir, "node-pty", "third_party", "conpty"), { recursive: true, force: true });
+	fs.rmSync(path.join(nodeModulesDir, "@earendil-works", "pi-coding-agent", "examples"), { recursive: true, force: true });
+
+	const ptyPrebuildsDir = path.join(nodeModulesDir, "node-pty", "prebuilds");
+	if (fs.existsSync(ptyPrebuildsDir)) {
+		for (const entry of fs.readdirSync(ptyPrebuildsDir)) {
+			const entryPath = path.join(ptyPrebuildsDir, entry);
+			if (entry !== targetKey) {
+				fs.rmSync(entryPath, { recursive: true, force: true });
+				continue;
+			}
+			const helperPath = path.join(entryPath, "spawn-helper");
+			if (fs.existsSync(helperPath)) {
+				fs.chmodSync(helperPath, 0o755);
+			}
+		}
+	}
+
+	const piTuiNativeDir = path.join(nodeModulesDir, "@earendil-works", "pi-tui", "native");
+	if (fs.existsSync(piTuiNativeDir)) {
+		for (const osEntry of fs.readdirSync(piTuiNativeDir)) {
+			if (osEntry !== targetOs) {
+				fs.rmSync(path.join(piTuiNativeDir, osEntry), { recursive: true, force: true });
+			}
+		}
+		const osPrebuilds = path.join(piTuiNativeDir, targetOs, "prebuilds");
+		if (fs.existsSync(osPrebuilds)) {
+			for (const entry of fs.readdirSync(osPrebuilds)) {
+				if (entry !== targetKey) {
+					fs.rmSync(path.join(osPrebuilds, entry), { recursive: true, force: true });
+				}
+			}
+		}
+	}
+
+	const agentDesktopBinDir = path.join(nodeModulesDir, "agent-desktop", "bin");
+	if (fs.existsSync(agentDesktopBinDir)) {
+		for (const entry of fs.readdirSync(agentDesktopBinDir)) {
+			const m = /-((?:darwin|linux|win32)-(?:arm64|x64))(?:\.exe)?(?:\.sha256)?$/.exec(entry);
+			if (m?.[1] && m[1] !== targetKey) {
+				fs.rmSync(path.join(agentDesktopBinDir, entry), { recursive: true, force: true });
+			}
+		}
+	}
+
+	removeMatchingEntries(stageDir, (entry, _full, st) => {
+		if (entry === ".DS_Store" || entry === ".node-path" || entry === ".node-path.tmp") return true;
+		if (st.isDirectory() && PRUNE_DIR_NAMES.has(entry)) return true;
+		if (st.isFile() && (entry.endsWith(".map") || entry.endsWith(".test.ts") || entry.endsWith(".test.mjs"))) return true;
+		return false;
 	});
+
+	// Eliminate leftover symlinks inside node_modules so extracted archives are 100% portable.
+	removeMatchingEntries(nodeModulesDir, (_entry, _full, st) => st.isSymbolicLink());
+}
+
+/**
+ * Stages a self-contained, symlink-free runnable `pika-node` runtime into `stageDir`
+ * with hoisted production `node_modules` and `.mjs` shims for `@pika/protocol` and `@pika/agent-modules`.
+ */
+function stageSelfContainedNodeRuntime(stageDir, platform) {
+	const deployTmp = fs.mkdtempSync(path.join(os.tmpdir(), "pika-node-deploy-"));
+	try {
+		const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+		try {
+			execFileSync(
+				pnpmBin,
+				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", "--offline", deployTmp],
+				{ cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+			);
+		} catch {
+			execFileSync(
+				pnpmBin,
+				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", deployTmp],
+				{ cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+			);
+		}
+
+		const packagesDir = path.join(stageDir, "packages");
+		const stagedNodePkgDir = path.join(packagesDir, "pika-node");
+		const stagedProtocolDir = path.join(packagesDir, "protocol");
+		const stagedAgentModulesDir = path.join(packagesDir, "agent-modules");
+		fs.mkdirSync(stagedNodePkgDir, { recursive: true });
+
+		const targetNodeModules = path.join(stageDir, "node_modules");
+		fs.cpSync(path.join(deployTmp, "node_modules"), targetNodeModules, { recursive: true });
+
+		const deployedProtocol = path.join(targetNodeModules, "@pika", "protocol");
+		const deployedAgentModules = path.join(targetNodeModules, "@pika", "agent-modules");
+		if (fs.existsSync(deployedProtocol)) {
+			fs.renameSync(deployedProtocol, stagedProtocolDir);
+		} else {
+			fs.cpSync(path.join(repoRoot, "packages", "protocol"), stagedProtocolDir, { recursive: true });
+		}
+		if (fs.existsSync(deployedAgentModules)) {
+			fs.renameSync(deployedAgentModules, stagedAgentModulesDir);
+		} else {
+			fs.cpSync(path.join(repoRoot, "packages", "agent-modules"), stagedAgentModulesDir, { recursive: true });
+		}
+
+		for (const item of ["package.json", "bin", "src", "scripts"]) {
+			const srcItem = path.join(deployTmp, item);
+			if (fs.existsSync(srcItem)) {
+				fs.cpSync(srcItem, path.join(stagedNodePkgDir, item), { recursive: true });
+			}
+		}
+		const launcherBin = path.join(stagedNodePkgDir, "bin", "pika-node");
+		if (fs.existsSync(launcherBin)) {
+			fs.chmodSync(launcherBin, 0o755);
+		}
+		const supervisorScript = path.join(stagedNodePkgDir, "src", "upgrade-supervisor.mjs");
+		if (fs.existsSync(supervisorScript)) {
+			fs.chmodSync(supervisorScript, 0o755);
+		}
+
+		writeWorkspacePackageShim({
+			pkgName: "@pika/protocol",
+			stagedPkgDir: stagedProtocolDir,
+			shimDir: path.join(targetNodeModules, "@pika", "protocol"),
+			relativePackagesDir: "protocol",
+		});
+		writeWorkspacePackageShim({
+			pkgName: "@pika/agent-modules",
+			stagedPkgDir: stagedAgentModulesDir,
+			shimDir: path.join(targetNodeModules, "@pika", "agent-modules"),
+			relativePackagesDir: "agent-modules",
+		});
+
+		pruneStagedRuntime(stageDir, platform);
+	} finally {
+		fs.rmSync(deployTmp, { recursive: true, force: true });
+	}
+}
+
+function readEmbeddedPublisherPublicKey() {
+	const upgradeSource = fs.readFileSync(path.join(repoRoot, "packages/pika-node/src/upgrade.ts"), "utf8");
+	const m = /export\s+const\s+EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM\s*=\s*`([^`]+)`/.exec(upgradeSource);
+	if (!m?.[1]) {
+		fail("could not parse EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM from packages/pika-node/src/upgrade.ts");
+	}
+	return m[1].trim();
+}
+
+function probeSocketWelcome(socketPath, timeoutMs = 1_500) {
+	return new Promise((resolve) => {
+		if (!fs.existsSync(socketPath)) {
+			resolve({ reachable: false });
+			return;
+		}
+		let settled = false;
+		let buffer = "";
+		const sock = net.connect(socketPath);
+		const finish = (res) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			sock.destroy();
+			resolve(res);
+		};
+		const timer = setTimeout(() => finish({ reachable: false }), timeoutMs);
+		timer.unref();
+		sock.setEncoding("utf8");
+		sock.once("error", () => finish({ reachable: false }));
+		sock.once("close", () => finish({ reachable: false }));
+		sock.once("connect", () => {
+			sock.write(`${JSON.stringify({ type: "hello", role: "client", version: "release-verify", protocolVersion: 1 })}\n`);
+		});
+		sock.on("data", (chunk) => {
+			buffer += chunk;
+			for (;;) {
+				const nl = buffer.indexOf("\n");
+				if (nl < 0) break;
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (!line) continue;
+				try {
+					const msg = JSON.parse(line);
+					if (msg?.type === "welcome") {
+						finish({ reachable: true, version: msg.version, buildNumber: msg.buildNumber });
+						return;
+					}
+				} catch {
+					// Ignore non-JSON lines.
+				}
+			}
+		});
+	});
+}
+
+/**
+ * Unpacks `tarballPath` into a clean temporary directory outside the repository, boots the
+ * candidate daemon (`cli.ts run`) in an isolated `PIKA_NODE_HOME`, and verifies that `daemon.sock`
+ * answers with exact `{ version, buildNumber }`.
+ */
+async function verifyCleanEnvDaemonBoot(tarballPath, expectedVersion, expectedBuildNumber) {
+	const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pika-node-boot-verify-"));
+	const unpackDir = path.join(tmpRoot, "unpacked");
+	const nodeHome = path.join(tmpRoot, "home");
+	fs.mkdirSync(unpackDir, { recursive: true });
+	fs.mkdirSync(nodeHome, { recursive: true, mode: 0o700 });
+
+	let child = null;
+	try {
+		execFileSync("tar", ["-xzf", tarballPath, "-C", unpackDir]);
+		const topEntries = fs.readdirSync(unpackDir).filter((n) => n !== "." && n !== "..");
+		const rootDir =
+			topEntries.length === 1 && fs.lstatSync(path.join(unpackDir, topEntries[0])).isDirectory()
+				? path.join(unpackDir, topEntries[0])
+				: unpackDir;
+		const cliPath = path.join(rootDir, "packages", "pika-node", "src", "cli.ts");
+		if (!fs.existsSync(cliPath)) {
+			fail(`clean-env boot verify: missing ${cliPath}`);
+		}
+
+		let stderr = "";
+		let exited = null;
+		child = spawn(process.execPath, [cliPath, "run"], {
+			cwd: os.tmpdir(),
+			env: { ...process.env, PIKA_NODE_HOME: nodeHome },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		child.stderr?.on("data", (chunk) => {
+			stderr += String(chunk);
+		});
+		child.once("exit", (code, signal) => {
+			exited = { code, signal };
+		});
+
+		const socketPath = path.join(nodeHome, "run", "daemon.sock");
+		const deadline = Date.now() + 15_000;
+		let welcome = null;
+		while (Date.now() < deadline) {
+			if (exited) {
+				fail(
+					`clean-env boot verify FAILED for ${path.basename(tarballPath)}: daemon exited early (code=${exited.code}, signal=${exited.signal}):\n${stderr.slice(-2000)}`,
+				);
+			}
+			const probe = await probeSocketWelcome(socketPath, 500);
+			if (probe.reachable) {
+				welcome = probe;
+				break;
+			}
+			await new Promise((r) => setTimeout(r, 100));
+		}
+
+		if (!welcome) {
+			fail(`clean-env boot verify FAILED for ${path.basename(tarballPath)}: daemon did not answer on ${socketPath}:\n${stderr.slice(-2000)}`);
+		}
+		if (welcome.version !== expectedVersion || welcome.buildNumber !== expectedBuildNumber) {
+			fail(
+				`clean-env boot verify FAILED for ${path.basename(tarballPath)}: socket reported v${welcome.version} build ${welcome.buildNumber}, expected exact v${expectedVersion} build ${expectedBuildNumber}`,
+			);
+		}
+	} finally {
+		if (child && child.exitCode === null) {
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				// Ignore.
+			}
+			await new Promise((resolve) => {
+				const t = setTimeout(() => {
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// Ignore.
+					}
+					resolve();
+				}, 5_000);
+				t.unref();
+				child.once("exit", () => {
+					clearTimeout(t);
+					resolve();
+				});
+			});
+		}
+		fs.rmSync(tmpRoot, { recursive: true, force: true });
+	}
 }
 
 function writeSignedEnvelope(manifestPath, signatureBase64, outPath) {
@@ -240,8 +600,8 @@ function writeSignedEnvelope(manifestPath, signatureBase64, outPath) {
 	return outPath;
 }
 
-function verifyTarballContract(tarballPath, expectedVersion, expectedBuildNumber) {
-	const listing = execFileSync("tar", ["-tzf", tarballPath], { encoding: "utf8" })
+async function verifyTarballContract(tarballPath, expectedVersion, expectedBuildNumber, { platform, verifyBoot = false } = {}) {
+	const listing = execFileSync("tar", ["-tzf", tarballPath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
 		.split(/\r?\n/)
 		.map((line) => line.trim())
 		.filter(Boolean);
@@ -254,11 +614,23 @@ function verifyTarballContract(tarballPath, expectedVersion, expectedBuildNumber
 	if (!hasCli) {
 		fail(`tarball ${tarballPath} is missing runnable entry packages/pika-node/src/cli.ts`);
 	}
+	const hasProtocolShim = listing.some(
+		(e) => e.endsWith("/node_modules/@pika/protocol/package.json") || e === "node_modules/@pika/protocol/package.json",
+	);
+	if (!hasProtocolShim) {
+		fail(`tarball ${tarballPath} is missing self-contained node_modules/@pika/protocol shim`);
+	}
+	const hasSupervisor = listing.some(
+		(e) => e.endsWith("/packages/pika-node/src/upgrade-supervisor.mjs") || e === "packages/pika-node/src/upgrade-supervisor.mjs",
+	);
+	if (!hasSupervisor) {
+		fail(`tarball ${tarballPath} is missing independent upgrade supervisor packages/pika-node/src/upgrade-supervisor.mjs`);
+	}
 	const metaEntry = listing.find((e) => e.endsWith("/release-metadata.json") || e === "release-metadata.json");
 	if (!metaEntry) {
 		fail(`tarball ${tarballPath} is missing release-metadata.json`);
 	}
-	const metaRaw = execFileSync("tar", ["-xOzf", tarballPath, metaEntry], { encoding: "utf8" });
+	const metaRaw = execFileSync("tar", ["-xOzf", tarballPath, metaEntry], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
 	const meta = JSON.parse(metaRaw);
 	if (meta.version !== expectedVersion || meta.buildNumber !== expectedBuildNumber) {
 		fail(
@@ -269,7 +641,7 @@ function verifyTarballContract(tarballPath, expectedVersion, expectedBuildNumber
 	if (!pathsEntry) {
 		fail(`tarball ${tarballPath} is missing packages/pika-node/src/paths.ts`);
 	}
-	const pathsSource = execFileSync("tar", ["-xOzf", tarballPath, pathsEntry], { encoding: "utf8" });
+	const pathsSource = execFileSync("tar", ["-xOzf", tarballPath, pathsEntry], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
 	const vMatch = pathsSource.match(/export\s+const\s+VERSION\s*=\s*"([^"]+)"/);
 	const bMatch = pathsSource.match(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/);
 	if (!vMatch || !bMatch || vMatch[1] !== expectedVersion || Number(bMatch[1]) !== expectedBuildNumber) {
@@ -277,9 +649,14 @@ function verifyTarballContract(tarballPath, expectedVersion, expectedBuildNumber
 			`staged paths.ts mismatch in ${tarballPath}: expected VERSION="${expectedVersion}" BUILD_NUMBER=${expectedBuildNumber}`,
 		);
 	}
+
+	const hostPlatform = `${process.platform}-${process.arch}`;
+	if (verifyBoot && (!platform || platform === hostPlatform)) {
+		await verifyCleanEnvDaemonBoot(tarballPath, expectedVersion, expectedBuildNumber);
+	}
 }
 
-function verifyReleaseDir(dir, opts) {
+async function verifyReleaseDir(dir, opts) {
 	const manifestPath = path.join(dir, "manifest.json");
 	const sigPath = path.join(dir, "manifest.json.sig");
 	const envelopePath = path.join(dir, "pika-node-manifest.json");
@@ -301,6 +678,15 @@ function verifyReleaseDir(dir, opts) {
 		const loaded = loadSigningKey(opts);
 		if (!loaded) fail(`missing ${pubPath} and no signing key provided for verification`);
 		publicKey = loaded.publicKey;
+	}
+
+	if (opts.verifyEmbeddedKey) {
+		const embeddedKey = crypto.createPublicKey(readEmbeddedPublisherPublicKey());
+		const actualDer = publicKey.export({ type: "spki", format: "der" });
+		const embeddedDer = embeddedKey.export({ type: "spki", format: "der" });
+		if (!actualDer.equals(embeddedDer)) {
+			fail("signing public key does NOT match EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM in packages/pika-node/src/upgrade.ts");
+		}
 	}
 
 	const sigBytes = Buffer.from(fs.readFileSync(sigPath, "utf8").trim(), "base64");
@@ -335,14 +721,17 @@ function verifyReleaseDir(dir, opts) {
 		if (actualHash !== entry.sha256) {
 			fail(`sha256 mismatch for ${entry.artifact}: expected ${entry.sha256}, got ${actualHash}`);
 		}
-		verifyTarballContract(tarballPath, manifest.version, manifest.buildNumber);
+		await verifyTarballContract(tarballPath, manifest.version, manifest.buildNumber, {
+			platform: entry.platform,
+			verifyBoot: !opts.skipBootVerify,
+		});
 	}
 	process.stdout.write(
-		`release-node: verified ${manifestPath} + ${envelopePath} (v${manifest.version}, build ${manifest.buildNumber}, ${artifactEntries.length} artifact(s), Ed25519 + tarball OK)\n`,
+		`release-node: verified ${manifestPath} + ${envelopePath} (v${manifest.version}, build ${manifest.buildNumber}, ${artifactEntries.length} artifact(s), Ed25519 + tarball${opts.skipBootVerify ? "" : " + clean-env boot"} OK)\n`,
 	);
 }
 
-function mergeManifests(dir, opts) {
+async function mergeManifests(dir, opts) {
 	const entries = fs
 		.readdirSync(dir)
 		.filter((name) => /^manifest-.+\.json$/.test(name))
@@ -430,12 +819,12 @@ function mergeManifests(dir, opts) {
 	fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${checksumLines.join("\n")}\n`, "utf8");
 
 	if (keyPair) {
-		verifyReleaseDir(dir, opts);
+		await verifyReleaseDir(dir, opts);
 	}
 	process.stdout.write(`release-node: merged ${platforms.length} platform manifest(s) into ${manifestPath}\n`);
 }
 
-function buildPlatformRelease(opts) {
+async function buildPlatformRelease(opts) {
 	const pkgVersion = readNodePackageVersion();
 	const sourceInfo = readNodeSourceVersionAndBuild();
 	const version = opts.version ?? pkgVersion;
@@ -485,9 +874,7 @@ function buildPlatformRelease(opts) {
 	fs.mkdirSync(stageDir, { recursive: true });
 
 	try {
-		copyFilteredTree(path.join(repoRoot, "packages/pika-node"), path.join(stageDir, "packages/pika-node"));
-		copyFilteredTree(path.join(repoRoot, "packages/protocol"), path.join(stageDir, "packages/protocol"));
-		copyFilteredTree(path.join(repoRoot, "packages/agent-modules"), path.join(stageDir, "packages/agent-modules"));
+		stageSelfContainedNodeRuntime(stageDir, platform);
 
 		if (opts.syncStagedBuildNumber) {
 			const stagedPathsFile = path.join(stageDir, "packages/pika-node/src/paths.ts");
@@ -578,7 +965,9 @@ function buildPlatformRelease(opts) {
 			signManifest(platformManifestPath, keyPair);
 			const signed = signManifest(manifestPath, keyPair);
 			writeSignedEnvelope(manifestPath, signed.signatureBase64, envelopePath);
-			verifyReleaseDir(outDir, opts);
+			await verifyReleaseDir(outDir, opts);
+		} else if (!opts.skipBootVerify && platform === `${process.platform}-${process.arch}`) {
+			await verifyTarballContract(tarballPath, version, buildNumber, { platform, verifyBoot: true });
 		}
 
 		const checksumPath = path.join(outDir, `SHA256SUMS-${platform}.txt`);
@@ -592,7 +981,7 @@ function buildPlatformRelease(opts) {
 	}
 }
 
-function main() {
+async function main() {
 	const opts = parseArgs(process.argv.slice(2));
 	if (opts.generateKeypair) {
 		const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
@@ -603,14 +992,14 @@ function main() {
 		return;
 	}
 	if (opts.verifyDir) {
-		verifyReleaseDir(path.resolve(opts.verifyDir), opts);
+		await verifyReleaseDir(path.resolve(opts.verifyDir), opts);
 		return;
 	}
 	if (opts.mergeManifests) {
-		mergeManifests(path.resolve(opts.mergeManifests), opts);
+		await mergeManifests(path.resolve(opts.mergeManifests), opts);
 		return;
 	}
-	buildPlatformRelease(opts);
+	await buildPlatformRelease(opts);
 }
 
-main();
+main().catch((err) => fail(err instanceof Error ? err.message : String(err)));

@@ -12,12 +12,15 @@
  *    `buildNumber` (either via `activateTarget` or on target daemon boot via `commitPendingUpgradeOnBoot`).
  *    On verification or activation failure, rolls `runtime/current` back to the previous release.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import {
+	chmodSync,
+	copyFileSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	readlinkSync,
@@ -27,12 +30,15 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fromBase64Url, type NodeUpgradeResult } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { BUILD_NUMBER, type Paths, VERSION, writeAtomic } from "./paths.ts";
 import type { Config } from "./store.ts";
 
-export const DEFAULT_RELEASE_URL = "https://github.com/pika-ai/pika/releases/latest/download/pika-node-manifest.json";
+// Component-scoped stable release channel (`COMPATIBILITY.md` §1.5 & §2.3):
+// independent of repo-wide `releases/latest` (which can point at Desktop or Server releases).
+export const DEFAULT_RELEASE_URL = "https://github.com/pika-ai/pika/releases/download/node-stable/pika-node-manifest.json";
 export const DEFAULT_DRAIN_TIMEOUT_SEC = 300;
 export const EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAbxpgVE7aZ9yJLu/C/lub9ggrn4VZaP5wMlkP97ET7k8=
@@ -202,7 +208,7 @@ function unpackTarGzSafely(archiveBytes: Buffer, targetDir: string, stagingParen
 		writeFileSync(archivePath, archiveBytes, { mode: 0o600 });
 		let listingRaw: string;
 		try {
-			listingRaw = execFileSync("tar", ["-tzf", archivePath], { encoding: "utf8" });
+			listingRaw = execFileSync("tar", ["-tzf", archivePath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 		} catch (error) {
 			throw new NodeError("invalid", `release archive is not a valid gzip tarball: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -219,7 +225,7 @@ function unpackTarGzSafely(archiveBytes: Buffer, targetDir: string, stagingParen
 			}
 		}
 
-		execFileSync("tar", ["-xzf", archivePath, "-C", extractDir]);
+		execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], { maxBuffer: 64 * 1024 * 1024 });
 
 		// Unwrap a single top-level wrapper directory (e.g. `pika-node-0.2.0-darwin-arm64/`) so
 		// `runtime/current/packages/pika-node/src/cli.ts` is directly resolvable by Desktop and service launchers.
@@ -361,8 +367,79 @@ export function readPendingUpgrade(paths: Paths): PendingUpgradeRecord | undefin
 }
 
 /**
+ * Copies the zero-dependency `upgrade-supervisor.mjs` launcher to `$PIKA_NODE_HOME/runtime/supervisor.mjs`
+ * so upgrade activation and automatic rollback run completely outside the target runtime.
+ */
+export function stageUpgradeSupervisor(paths: Paths): string {
+	const src = join(dirname(fileURLToPath(import.meta.url)), "upgrade-supervisor.mjs");
+	if (!existsSync(src)) {
+		throw new NodeError("io", `missing upgrade supervisor script at ${src}`);
+	}
+	mkdirSync(dirname(paths.supervisorScript), { recursive: true, mode: 0o700 });
+	copyFileSync(src, paths.supervisorScript);
+	try {
+		chmodSync(paths.supervisorScript, 0o755);
+	} catch {
+		// Best effort on non-POSIX filesystems.
+	}
+	return paths.supervisorScript;
+}
+
+/**
+ * Spawns the independent detached upgrade supervisor process for RPC-triggered upgrades (`node.upgrade`).
+ * The supervisor waits `delayMs` so the RPC reply flushes cleanly, then stops the old daemon, switches
+ * `runtime/current`, starts the candidate, verifies exact `{ version, buildNumber }` over `daemon.sock`,
+ * commits `config.buildNumber`, or rolls back `runtime/current` and restarts the old daemon on failure.
+ */
+export function spawnDetachedUpgradeSupervisor(options: {
+	paths: Paths;
+	supervisorScript: string;
+	targetDir: string;
+	targetVersion: string;
+	targetBuildNumber: number;
+	previousDir?: string;
+	previousEntry?: string;
+	previousPid?: number;
+	previousVersion?: string;
+	previousBuildNumber?: number;
+	delayMs?: number;
+	readyTimeoutMs?: number;
+}): number | undefined {
+	mkdirSync(dirname(options.paths.daemonLog), { recursive: true, mode: 0o700 });
+	const logFd = openSync(options.paths.daemonLog, "a", 0o600);
+	const args = [
+		options.supervisorScript,
+		"--home",
+		options.paths.home,
+		"--target-dir",
+		options.targetDir,
+		"--target-version",
+		options.targetVersion,
+		"--target-build",
+		String(options.targetBuildNumber),
+	];
+	if (options.previousDir) args.push("--previous-dir", options.previousDir);
+	if (options.previousEntry) args.push("--previous-entry", options.previousEntry);
+	if (options.previousPid !== undefined) args.push("--previous-pid", String(options.previousPid));
+	if (options.previousVersion) args.push("--previous-version", options.previousVersion);
+	if (options.previousBuildNumber !== undefined) args.push("--previous-build", String(options.previousBuildNumber));
+	if (options.delayMs !== undefined) args.push("--delay-ms", String(options.delayMs));
+	if (options.readyTimeoutMs !== undefined) args.push("--ready-timeout-ms", String(options.readyTimeoutMs));
+
+	const child = spawn(process.execPath, args, {
+		detached: true,
+		stdio: ["ignore", logFd, logFd],
+		env: { ...process.env, PIKA_NODE_HOME: options.paths.home },
+		cwd: "/",
+	});
+	child.unref();
+	return child.pid;
+}
+
+/**
  * Called by the newly started daemon (`runDaemon`) AFTER it binds its socket and reports live state.
- * Commits `config.buildNumber` ONLY when the actually running build matches or exceeds the pending target.
+ * Commits `config.buildNumber` ONLY when BOTH `runningVersion` and `runningBuildNumber` match the
+ * signed pending target EXACTLY (`COMPATIBILITY.md` §1.5).
  */
 export function commitPendingUpgradeOnBoot(
 	paths: Paths,
@@ -374,7 +451,7 @@ export function commitPendingUpgradeOnBoot(
 ): { committed: boolean; rolledBack?: boolean; targetBuildNumber?: number } {
 	const pending = readPendingUpgrade(paths);
 	if (!pending) return { committed: false };
-	if (runningBuildNumber >= pending.targetBuildNumber) {
+	if (runningVersion === pending.targetVersion && runningBuildNumber === pending.targetBuildNumber) {
 		try {
 			const cfg = loadConfigFn(paths);
 			cfg.buildNumber = runningBuildNumber;
@@ -390,6 +467,9 @@ export function commitPendingUpgradeOnBoot(
 		log?.(`upgrade committed on boot: v${runningVersion} (build ${runningBuildNumber})`);
 		return { committed: true, targetBuildNumber: pending.targetBuildNumber };
 	}
+	log?.(
+		`pending upgrade mismatch on boot: running v${runningVersion} (build ${runningBuildNumber}), expected exact v${pending.targetVersion} (build ${pending.targetBuildNumber}); leaving config.buildNumber uncommitted`,
+	);
 	return { committed: false, targetBuildNumber: pending.targetBuildNumber };
 }
 
@@ -405,16 +485,34 @@ export interface UpgradeOptions {
 	activeRunsCount?: () => number;
 	waitForDrain?: (timeoutMs: number) => Promise<boolean>;
 	/**
+	 * When `true`, leaves `runtime/current` untouched during staging so an independent external supervisor
+	 * (`upgrade-supervisor.mjs`) can stop the old daemon, switch `runtime/current`, boot the candidate,
+	 * verify exact `{ version, buildNumber }` over `daemon.sock`, and roll back + restart old daemon on failure.
+	 */
+	deferRuntimeSwitch?: boolean;
+	/**
+	 * Optional callback invoked after staging & copying `supervisor.mjs` (used by RPC `node.upgrade`
+	 * to spawn the detached independent supervisor before replying).
+	 */
+	onStagedForSupervisor?: (ctx: {
+		releaseDir: string;
+		entry: string;
+		previousDir?: string;
+		targetVersion: string;
+		targetBuildNumber: number;
+		supervisorScript: string;
+	}) => void;
+	/**
 	 * Optional activation hook that launches/restarts the target daemon and returns the
 	 * `{ version, buildNumber }` reported by the running target daemon.
 	 * When provided, `config.buildNumber` is committed ONLY if activation succeeds and reports
-	 * `buildNumber === manifest.buildNumber`; otherwise `runtime/current` is rolled back automatically.
-	 * When omitted, the release is staged + verified with `pending-upgrade.json` and `config.buildNumber`
-	 * is deferred until the target daemon boots (`commitPendingUpgradeOnBoot`).
+	 * exact `version === manifest.version && buildNumber === manifest.buildNumber`; otherwise
+	 * `runtime/current` is rolled back automatically.
 	 */
 	activateTarget?: (ctx: {
 		releaseDir: string;
 		entry: string;
+		previousDir?: string;
 		targetVersion: string;
 		targetBuildNumber: number;
 	}) => Promise<{ version: string; buildNumber: number }>;
@@ -623,21 +721,23 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 	writeFileSync(join(releaseDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
 
 	const previousTarget = readSymlinkSafe(options.paths.runtimeLink);
-	if (previousTarget && previousTarget !== releaseDir) {
-		atomicSymlink(previousTarget, options.paths.previousRuntimeLink);
+	const previousDir = previousTarget && previousTarget !== releaseDir ? previousTarget : undefined;
+	if (!options.deferRuntimeSwitch) {
+		if (previousDir) {
+			atomicSymlink(previousDir, options.paths.previousRuntimeLink);
+		}
+		const pending: PendingUpgradeRecord = {
+			targetVersion: manifest.version,
+			targetBuildNumber: manifest.buildNumber,
+			previousVersion: currentVersion,
+			previousBuildNumber: currentBuildNumber,
+			releaseDir,
+			...(previousDir ? { previousReleaseDir: previousDir } : {}),
+			stagedAt: Date.now(),
+		};
+		writeAtomic(options.paths.pendingUpgrade, `${JSON.stringify(pending, null, 2)}\n`, 0o600);
+		atomicSymlink(releaseDir, options.paths.runtimeLink);
 	}
-
-	const pending: PendingUpgradeRecord = {
-		targetVersion: manifest.version,
-		targetBuildNumber: manifest.buildNumber,
-		previousVersion: currentVersion,
-		previousBuildNumber: currentBuildNumber,
-		releaseDir,
-		...(previousTarget && previousTarget !== releaseDir ? { previousReleaseDir: previousTarget } : {}),
-		stagedAt: Date.now(),
-	};
-	writeAtomic(options.paths.pendingUpgrade, `${JSON.stringify(pending, null, 2)}\n`, 0o600);
-	atomicSymlink(releaseDir, options.paths.runtimeLink);
 
 	if (options.activateTarget) {
 		let activated: { version: string; buildNumber: number };
@@ -645,21 +745,24 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 			activated = await options.activateTarget({
 				releaseDir,
 				entry: runnable.entry,
+				...(previousDir ? { previousDir } : {}),
 				targetVersion: manifest.version,
 				targetBuildNumber: manifest.buildNumber,
 			});
 		} catch (error) {
-			rollbackRuntimeSymlink(options.paths.runtimeLink, previousTarget, options.paths.pendingUpgrade);
+			if (!options.deferRuntimeSwitch) {
+				rollbackRuntimeSymlink(options.paths.runtimeLink, previousTarget, options.paths.pendingUpgrade);
+			}
 			throw new NodeError(
 				"conflict",
 				`target daemon failed to start; rolled back runtime symlink: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
-		if (activated.buildNumber !== manifest.buildNumber) {
+		if (activated.version !== manifest.version || activated.buildNumber !== manifest.buildNumber) {
 			rollbackRuntimeSymlink(options.paths.runtimeLink, previousTarget, options.paths.pendingUpgrade);
 			throw new NodeError(
 				"conflict",
-				`target daemon reported buildNumber ${activated.buildNumber} (expected ${manifest.buildNumber}); rolled back runtime symlink`,
+				`target daemon reported v${activated.version} build ${activated.buildNumber} (expected exact v${manifest.version} build ${manifest.buildNumber}); rolled back runtime symlink`,
 			);
 		}
 		if (options.saveConfig) {
@@ -677,7 +780,27 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 			currentVersion,
 			targetVersion: manifest.version,
 			buildNumber: manifest.buildNumber,
-			message: `target daemon started and reported build ${activated.buildNumber}`,
+			message: `target daemon started and reported v${activated.version} build ${activated.buildNumber}`,
+		};
+	}
+
+	if (options.onStagedForSupervisor) {
+		const supervisorScript = stageUpgradeSupervisor(options.paths);
+		options.onStagedForSupervisor({
+			releaseDir,
+			entry: runnable.entry,
+			...(previousDir ? { previousDir } : {}),
+			targetVersion: manifest.version,
+			targetBuildNumber: manifest.buildNumber,
+			supervisorScript,
+		});
+		options.log?.(`staged release ${manifest.version} (build ${manifest.buildNumber}) and dispatched independent upgrade supervisor`);
+		return {
+			status: "upgrading",
+			currentVersion,
+			targetVersion: manifest.version,
+			buildNumber: manifest.buildNumber,
+			message: "staged and handed off to independent upgrade supervisor for activation and rollback protection",
 		};
 	}
 

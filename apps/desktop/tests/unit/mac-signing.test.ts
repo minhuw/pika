@@ -191,8 +191,9 @@ interface InstallMacModule {
 		writeFile?: (path: string, data: string, encoding: BufferEncoding) => void;
 		execFn?: (file: string, args: string[]) => string;
 		isPidAlive?: (pid: number) => boolean;
+		probeSocket?: (socketPath: string) => Promise<{ reachable: boolean; activeRuns?: number }>;
 		log?: (msg: string) => void;
-	}) => { restarted: boolean; reason?: string; serviceTarget?: string; reloaded?: boolean; activeRuns?: number; deferred?: boolean; plistUpdated?: boolean };
+	}) => Promise<{ restarted: boolean; reason?: string; serviceTarget?: string; reloaded?: boolean; activeRuns?: number; deferred?: boolean; plistUpdated?: boolean }>;
 	installMacApp: (options?: Record<string, unknown>) => Promise<{
 		sourcePath: string;
 		destPath: string;
@@ -1518,7 +1519,7 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		});
 	});
 
-	it("restarts com.pika.node LaunchAgent only when plist exists and service is loaded", () => {
+	it("restarts com.pika.node LaunchAgent only when plist exists and service is loaded", async () => {
 		const calls: Array<[string, string[]]> = [];
 		const okExec = (file: string, args: string[]) => {
 			calls.push([file, args]);
@@ -1526,7 +1527,7 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		};
 
 		expect(
-			installMac.restartLocalNodeLaunchAgent({
+			await installMac.restartLocalNodeLaunchAgent({
 				homeDir: "/Users/alice",
 				uid: 501,
 				exists: () => false,
@@ -1536,7 +1537,7 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		).toEqual({ restarted: false, reason: "not-installed" });
 
 		expect(
-			installMac.restartLocalNodeLaunchAgent({
+			await installMac.restartLocalNodeLaunchAgent({
 				homeDir: "/Users/alice",
 				uid: 501,
 				exists: () => true,
@@ -1549,11 +1550,12 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		).toEqual({ restarted: false, reason: "not-loaded" });
 
 		expect(
-			installMac.restartLocalNodeLaunchAgent({
+			await installMac.restartLocalNodeLaunchAgent({
 				homeDir: "/Users/alice",
 				uid: 501,
 				exists: () => true,
 				execFn: okExec,
+				probeSocket: async () => ({ reachable: false }),
 				log: () => {},
 			}),
 		).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node" });
@@ -1563,8 +1565,8 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		]);
 	});
 
-	it("defers com.pika.node LaunchAgent restart when active agent runs are reported unless forceRestartNode is true", () => {
-		withTempDir("pika-install-active-runs-", (dir) => {
+	it("defers com.pika.node LaunchAgent restart when active runs exist or live older node omits activeRuns unless forceRestartNode is true", async () => {
+		await withTempDirAsync("pika-install-active-runs-", async (dir) => {
 			const homeDir = join(dir, "home");
 			const nodeHome = join(homeDir, ".pika-node");
 			const plistPath = join(homeDir, "Library", "LaunchAgents", "com.pika.node.plist");
@@ -1575,11 +1577,12 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			writeFileSync(statePath, JSON.stringify({ version: "0.1.0", buildNumber: 1, pid: 42424, activeRuns: 2 }));
 
 			const calls: Array<[string, string[]]> = [];
-			const deferred = installMac.restartLocalNodeLaunchAgent({
+			const deferred = await installMac.restartLocalNodeLaunchAgent({
 				homeDir,
 				nodeHome,
 				uid: 501,
 				isPidAlive: (pid) => pid === 42424,
+				probeSocket: async () => ({ reachable: false }),
 				execFn: (file, args) => {
 					calls.push([file, args]);
 					return "";
@@ -1593,14 +1596,60 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 				deferred: true,
 				serviceTarget: "gui/501/com.pika.node",
 			});
-			expect(calls).toEqual([]);
+			expect(calls).toEqual([["launchctl", ["print", "gui/501/com.pika.node"]]]);
 
-			const forced = installMac.restartLocalNodeLaunchAgent({
+			// Legacy daemon state.json WITHOUT `activeRuns` while PID is alive MUST fail closed (`active-runs-unknown`).
+			calls.length = 0;
+			writeFileSync(statePath, JSON.stringify({ version: "0.0.9", pid: 42424 }));
+			const legacyDeferred = await installMac.restartLocalNodeLaunchAgent({
+				homeDir,
+				nodeHome,
+				uid: 501,
+				isPidAlive: (pid) => pid === 42424,
+				probeSocket: async () => ({ reachable: false }),
+				execFn: (file, args) => {
+					calls.push([file, args]);
+					return "";
+				},
+				log: () => {},
+			});
+			expect(legacyDeferred).toEqual({
+				restarted: false,
+				reason: "active-runs-unknown",
+				deferred: true,
+				serviceTarget: "gui/501/com.pika.node",
+			});
+			expect(calls).toEqual([["launchctl", ["print", "gui/501/com.pika.node"]]]);
+
+			// Live socket confirmation of 0 active runs allows restart even when state.json is legacy.
+			calls.length = 0;
+			const socketConfirmedIdle = await installMac.restartLocalNodeLaunchAgent({
+				homeDir,
+				nodeHome,
+				uid: 501,
+				isPidAlive: (pid) => pid === 42424,
+				probeSocket: async () => ({ reachable: true, activeRuns: 0 }),
+				execFn: (file, args) => {
+					calls.push([file, args]);
+					return "";
+				},
+				log: () => {},
+			});
+			expect(socketConfirmedIdle).toEqual({ restarted: true, serviceTarget: "gui/501/com.pika.node" });
+			expect(calls).toEqual([
+				["launchctl", ["print", "gui/501/com.pika.node"]],
+				["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]],
+			]);
+
+			// Explicit forceRestartNode overrides active-run deferral.
+			calls.length = 0;
+			const forced = await installMac.restartLocalNodeLaunchAgent({
 				homeDir,
 				nodeHome,
 				uid: 501,
 				forceRestartNode: true,
 				isPidAlive: (pid) => pid === 42424,
+				probeSocket: async () => ({ reachable: true, activeRuns: 2 }),
 				execFn: (file, args) => {
 					calls.push([file, args]);
 					return "";
@@ -1615,8 +1664,8 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		});
 	});
 
-	it("rewrites stale bundled .app cli.ts paths in com.pika.node.plist and reloads launchd", () => {
-		withTempDir("pika-install-plist-reconcile-", (dir) => {
+	it("rewrites stale bundled .app cli.ts paths in com.pika.node.plist and reloads launchd", async () => {
+		await withTempDirAsync("pika-install-plist-reconcile-", async (dir) => {
 			const homeDir = join(dir, "home");
 			const destPath = join(dir, "Applications", "pika.app");
 			const plistPath = join(homeDir, "Library", "LaunchAgents", "com.pika.node.plist");
@@ -1642,10 +1691,11 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			);
 
 			const calls: Array<[string, string[]]> = [];
-			const res = installMac.restartLocalNodeLaunchAgent({
+			const res = await installMac.restartLocalNodeLaunchAgent({
 				homeDir,
 				uid: 501,
 				destPath,
+				probeSocket: async () => ({ reachable: false }),
 				execFn: (file, args) => {
 					calls.push([file, args]);
 					return "";
@@ -1665,10 +1715,11 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 
 			// Second run sees the plist already points at destPath and simply kickstarts without bootout/bootstrap.
 			calls.length = 0;
-			const second = installMac.restartLocalNodeLaunchAgent({
+			const second = await installMac.restartLocalNodeLaunchAgent({
 				homeDir,
 				uid: 501,
 				destPath,
+				probeSocket: async () => ({ reachable: false }),
 				execFn: (file, args) => {
 					calls.push([file, args]);
 					return "";

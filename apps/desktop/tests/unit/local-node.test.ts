@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { openExternalMock, ipcHandleMock, ipcOnMock } = vi.hoisted(() => ({
@@ -31,6 +31,7 @@ import {
 	resolveNodeExecutable,
 	SYSTEMD_UNIT_NAME,
 	type StoredP256Identity,
+	upsertLocalClient,
 	WINDOWS_TASK_NAME,
 } from "../../src/main/localNode";
 import type { MacOsIntegration } from "../../src/main/macos";
@@ -927,5 +928,121 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 				role: "admin",
 			}),
 		);
+	});
+
+	it("defers Desktop service reload when config changes while node has active runs or unconfirmed legacy idle state", async () => {
+		const fakeHome = makeTempDir("pika-defer-home-");
+		const userDataDir = makeTempDir("pika-defer-ud-");
+		const resourcesDir = makeTempDir("pika-defer-res-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		const bundledCli = join(resourcesDir, "pika-node", "packages", "pika-node", "src", "cli.ts");
+		mkdirSync(dirname(bundledCli), { recursive: true });
+		writeFileSync(bundledCli, "// bundled cli\n", { mode: 0o644 });
+
+		mkdirSync(join(nodeHome, "run"), { recursive: true, mode: 0o700 });
+		writeFileSync(
+			join(nodeHome, "config.json"),
+			`${JSON.stringify({ version: 1, server: { url: "https://pika.example", credential: `pkn_${"a".repeat(43)}` } }, null, 2)}\n`,
+			{ mode: 0o600 },
+		);
+		const plistPath = join(fakeHome, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+		mkdirSync(dirname(plistPath), { recursive: true });
+		const stalePlist = "<plist>old-app-bundle-path</plist>\n";
+		writeFileSync(plistPath, stalePlist, { mode: 0o644 });
+
+		const runningPid = 66123;
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		let socketProbeResult: { reachable: boolean; activeRuns?: number } = { reachable: false };
+
+		const localNode = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: {},
+			pathExists: (p) => p === bundledCli || p === "/opt/homebrew/bin/node" || existsSync(p),
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			isPidAlive: (pid) => pid === runningPid,
+			probeSocket: async () => socketProbeResult,
+			execFn: (cmd, args) => {
+				calls.push({ cmd, args });
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return "v26.13.1\n";
+				if (cmd === "launchctl" && args[0] === "list") {
+					return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = ${runningPid};\n};\n`;
+				}
+				return "";
+			},
+		});
+
+		// 1. Legacy node running without `activeRuns` in state.json -> MUST fail closed and NOT unload/reload LaunchAgent.
+		writeFileSync(join(nodeHome, "run", "state.json"), JSON.stringify({ version: "0.0.9", pid: runningPid }));
+		const unconfirmed = await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(unconfirmed.ok).toBe(true);
+		expect(unconfirmed.deferredRestart).toBe(true);
+		expect(unconfirmed.deferredReason).toBe("active-runs-unknown");
+		expect(readFileSync(plistPath, "utf8")).toBe(stalePlist);
+		expect(calls.some((c) => c.cmd === "launchctl" && (c.args[0] === "unload" || c.args[0] === "bootout" || c.args[0] === "kickstart"))).toBe(false);
+
+		// 2. Socket reports activeRuns: 1 -> MUST defer reload.
+		calls.length = 0;
+		socketProbeResult = { reachable: true, activeRuns: 1 };
+		const busy = await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(busy.ok).toBe(true);
+		expect(busy.deferredRestart).toBe(true);
+		expect(busy.deferredReason).toBe("active-runs");
+		expect(calls.some((c) => c.cmd === "launchctl" && (c.args[0] === "unload" || c.args[0] === "bootout" || c.args[0] === "kickstart"))).toBe(false);
+
+		// 3. Socket confirms activeRuns: 0 -> safe to rewrite plist and reload.
+		calls.length = 0;
+		socketProbeResult = { reachable: true, activeRuns: 0 };
+		const idle = await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(idle.ok).toBe(true);
+		expect(idle.deferredRestart).toBeUndefined();
+		expect(readFileSync(plistPath, "utf8")).toContain(bundledCli);
+		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "load")).toBe(true);
+	});
+
+	it("preserves unknown v1 top-level and per-client fields in clients.json round-trip", () => {
+		const dir = makeTempDir("pika-clients-v1-compat-");
+		const clientsPath = join(dir, "clients.json");
+		writeFileSync(
+			clientsPath,
+			`${JSON.stringify(
+				{
+					version: 1,
+					futureTopField: "preserve-me",
+					clients: [
+						{
+							fingerprint: "a".repeat(64),
+							publicKey: "pubA",
+							label: "Old Label",
+							addedAt: 1000,
+							role: "member",
+							futurePerClientFlag: { tier: "v1.2" },
+						},
+					],
+				},
+				null,
+				2,
+			)}\n`,
+			{ mode: 0o600 },
+		);
+
+		upsertLocalClient(clientsPath, {
+			fingerprint: "a".repeat(64),
+			publicKey: "pubA",
+			label: "Updated Label",
+			addedAt: 2000,
+			role: "admin",
+		});
+
+		const persisted = JSON.parse(readFileSync(clientsPath, "utf8")) as Record<string, unknown> & {
+			clients: Array<Record<string, unknown>>;
+		};
+		expect(persisted.futureTopField).toBe("preserve-me");
+		expect(persisted.clients[0]?.label).toBe("Updated Label");
+		expect(persisted.clients[0]?.futurePerClientFlag).toEqual({ tier: "v1.2" });
 	});
 });

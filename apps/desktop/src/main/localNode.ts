@@ -17,6 +17,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { connect } from "node:net";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -60,7 +61,9 @@ export type ServiceExecFn = (cmd: string, args: string[]) => string | undefined;
 export interface LocalNodePaths {
 	home: string;
 	run: string;
+	socket: string;
 	pid: string;
+	state: string;
 	daemonLog: string;
 	logs: string;
 	config: string;
@@ -71,6 +74,13 @@ export interface LocalNodePaths {
 	agentDir: string;
 	agentSessions: string;
 	spoolDir: string;
+}
+
+export interface DaemonIdleProbeResult {
+	running: boolean;
+	confirmedIdle: boolean;
+	activeRuns?: number;
+	reason: "not-running" | "confirmed-idle" | "active-runs" | "active-runs-unknown";
 }
 
 export interface StoredP256Identity {
@@ -144,6 +154,7 @@ export interface LocalNodeControllerOptions {
 	execFn?: ServiceExecFn;
 	fetchFn?: typeof fetch;
 	isPidAlive?: (pid: number) => boolean;
+	probeSocket?: (socketPath: string) => Promise<{ reachable: boolean; activeRuns?: number }>;
 	pathExists?: (filePath: string) => boolean;
 	isExecutable?: (filePath: string) => boolean;
 	rtcHelperInstallDir?: string;
@@ -584,7 +595,9 @@ export function resolveLocalNodePaths(nodeHome = process.env.PIKA_NODE_HOME?.tri
 	return {
 		home: nodeHome,
 		run,
+		socket: join(run, "daemon.sock"),
 		pid: join(run, "daemon.pid"),
+		state: join(run, "state.json"),
 		daemonLog: join(nodeHome, "daemon.log"),
 		logs: join(nodeHome, "logs"),
 		config: join(nodeHome, "config.json"),
@@ -596,6 +609,82 @@ export function resolveLocalNodePaths(nodeHome = process.env.PIKA_NODE_HOME?.tri
 		agentSessions: join(agentDir, "sessions"),
 		spoolDir: join(nodeHome, "pika"),
 	};
+}
+
+const ACTIVE_AGENT_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval"]);
+
+export function probeLocalDaemonSocketIdle(socketPath: string, timeoutMs = 1_500): Promise<{ reachable: boolean; activeRuns?: number }> {
+	return new Promise((resolve) => {
+		if (!existsSync(socketPath)) {
+			resolve({ reachable: false });
+			return;
+		}
+		let settled = false;
+		let buffer = "";
+		let welcome: { activeRuns?: number } | undefined;
+		let waitingForAgents = false;
+		const reqId = `desktop_probe_${process.pid}_${Date.now()}`;
+		const socket = connect(socketPath);
+		const finish = (result: { reachable: boolean; activeRuns?: number }) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			socket.destroy();
+			resolve(result);
+		};
+		const timer = setTimeout(() => {
+			if (welcome) finish({ reachable: true, ...(welcome.activeRuns !== undefined ? { activeRuns: welcome.activeRuns } : {}) });
+			else finish({ reachable: false });
+		}, timeoutMs);
+		timer.unref();
+		socket.setEncoding("utf8");
+		socket.once("error", () => finish({ reachable: false }));
+		socket.once("close", () => {
+			if (welcome) finish({ reachable: true, ...(welcome.activeRuns !== undefined ? { activeRuns: welcome.activeRuns } : {}) });
+			else finish({ reachable: false });
+		});
+		socket.once("connect", () => {
+			socket.write(`${JSON.stringify({ type: "hello", role: "client", version: "desktop", protocolVersion: 1 })}\n`);
+		});
+		socket.on("data", (chunk: string) => {
+			buffer += chunk;
+			for (;;) {
+				const nl = buffer.indexOf("\n");
+				if (nl < 0) break;
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (!line) continue;
+				let msg: Record<string, unknown>;
+				try {
+					msg = JSON.parse(line) as Record<string, unknown>;
+				} catch {
+					continue;
+				}
+				if (msg.type === "welcome" && !welcome) {
+					const activeRuns =
+						typeof msg.activeRuns === "number" && Number.isSafeInteger(msg.activeRuns) && msg.activeRuns >= 0
+							? msg.activeRuns
+							: undefined;
+					welcome = { ...(activeRuns !== undefined ? { activeRuns } : {}) };
+					if (activeRuns !== undefined) {
+						finish({ reachable: true, activeRuns });
+						return;
+					}
+					waitingForAgents = true;
+					socket.write(`${JSON.stringify({ type: "agent.list", id: reqId })}\n`);
+					continue;
+				}
+				if (waitingForAgents && msg.type === "reply" && msg.id === reqId) {
+					const agents = (msg.result as { agents?: Array<{ runState?: unknown }> } | undefined)?.agents;
+					const activeRuns = Array.isArray(agents)
+						? agents.filter((a) => typeof a?.runState === "string" && ACTIVE_AGENT_RUN_STATES.has(a.runState)).length
+						: undefined;
+					finish({ reachable: true, ...(activeRuns !== undefined ? { activeRuns } : {}) });
+					return;
+				}
+			}
+		});
+	});
 }
 
 export function ensureLocalNodeDirs(paths: LocalNodePaths): void {
@@ -892,13 +981,15 @@ export function readLocalClientsFile(clientsPath: string): LocalClientsFile {
 	if (!existsSync(clientsPath)) {
 		return { version: 1, clients: [] };
 	}
-	const raw = JSON.parse(readFileSync(clientsPath, "utf8")) as Partial<LocalClientsFile>;
+	const raw = JSON.parse(readFileSync(clientsPath, "utf8")) as Partial<LocalClientsFile> & Record<string, unknown>;
 	if (raw?.version !== 1 || !Array.isArray(raw.clients)) {
 		throw new Error(`${clientsPath}: expected { "version": 1, "clients": [...] }`);
 	}
 	return {
+		...raw,
 		version: 1,
 		clients: raw.clients.map((entry) => ({
+			...(entry && typeof entry === "object" ? entry : {}),
 			fingerprint: String(entry.fingerprint),
 			publicKey: String(entry.publicKey),
 			label: String(entry.label),
@@ -910,11 +1001,13 @@ export function readLocalClientsFile(clientsPath: string): LocalClientsFile {
 
 /**
  * Atomically upserts a local `ClientKey` into `$PIKA_NODE_HOME/clients.json` with mode `0600`,
- * preserving all other existing allowed clients.
+ * preserving all other existing allowed clients and unknown optional fields.
  */
 export function upsertLocalClient(clientsPath: string, entry: LocalClientKey): LocalClientKey {
 	const file = readLocalClientsFile(clientsPath);
+	const existing = file.clients.find((row) => row.fingerprint === entry.fingerprint);
 	const normalized: LocalClientKey = {
+		...(existing ?? {}),
 		fingerprint: entry.fingerprint,
 		publicKey: entry.publicKey,
 		label: entry.label,
@@ -986,6 +1079,7 @@ export class LocalNodeController {
 	private readonly execFn: ServiceExecFn;
 	private readonly fetchFn: typeof fetch;
 	private readonly isPidAlive: (pid: number) => boolean;
+	private readonly probeSocket: (socketPath: string) => Promise<{ reachable: boolean; activeRuns?: number }>;
 	private readonly pathExists: (filePath: string) => boolean;
 	private readonly isExecutable: (filePath: string) => boolean;
 	private readonly rtcHelperInstallDir?: string;
@@ -1010,6 +1104,7 @@ export class LocalNodeController {
 		this.execFn = options.execFn ?? defaultExec;
 		this.fetchFn = options.fetchFn ?? globalThis.fetch;
 		this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+		this.probeSocket = options.probeSocket ?? probeLocalDaemonSocketIdle;
 		this.pathExists = options.pathExists ?? existsSync;
 		this.isExecutable = options.isExecutable ?? defaultIsExecutable;
 		this.rtcHelperInstallDir = options.rtcHelperInstallDir;
@@ -1327,7 +1422,64 @@ export class LocalNodeController {
 		};
 	}
 
-	async installService(options: { dryRun?: boolean } = {}): Promise<LocalNodeActionResult> {
+	/**
+	 * Fail-closed daemon idle confirmation shared with `install-mac.mjs` (`COMPATIBILITY.md` §1.5).
+	 * Queries `daemon.sock` (`welcome.activeRuns` or `agent.list` fallback), falls back to `run/state.json`
+	 * only when explicit numeric `activeRuns` matches the live PID, and fails closed when a live daemon's
+	 * idle status cannot be confirmed.
+	 */
+	async confirmDaemonIdle(spec: LocalNodeServiceSpec = this.getServiceSpec(), knownPid?: number): Promise<DaemonIdleProbeResult> {
+		const daemonPid = knownPid ?? this.readDaemonPid();
+		const detectedPid = this.detectRunningPid(spec, daemonPid);
+		const running = detectedPid !== undefined || this.isServiceRunning(spec, daemonPid);
+
+		const sock = await this.probeSocket(this.paths.socket);
+		if (sock.reachable) {
+			if (typeof sock.activeRuns === "number" && Number.isSafeInteger(sock.activeRuns) && sock.activeRuns >= 0) {
+				return {
+					running: true,
+					confirmedIdle: sock.activeRuns === 0,
+					activeRuns: sock.activeRuns,
+					reason: sock.activeRuns === 0 ? "confirmed-idle" : "active-runs",
+				};
+			}
+			return { running: true, confirmedIdle: false, reason: "active-runs-unknown" };
+		}
+
+		if (!running) {
+			return { running: false, confirmedIdle: true, activeRuns: 0, reason: "not-running" };
+		}
+
+		if (existsSync(this.paths.state)) {
+			try {
+				const raw = JSON.parse(readFileSync(this.paths.state, "utf8")) as Record<string, unknown>;
+				const statePid = typeof raw?.pid === "number" && Number.isSafeInteger(raw.pid) && raw.pid > 0 ? raw.pid : undefined;
+				const activeRuns =
+					typeof raw?.activeRuns === "number" && Number.isSafeInteger(raw.activeRuns) && raw.activeRuns >= 0
+						? raw.activeRuns
+						: undefined;
+				if (
+					statePid !== undefined &&
+					this.isPidAlive(statePid) &&
+					(detectedPid === undefined || statePid === detectedPid) &&
+					activeRuns !== undefined
+				) {
+					return {
+						running: true,
+						confirmedIdle: activeRuns === 0,
+						activeRuns,
+						reason: activeRuns === 0 ? "confirmed-idle" : "active-runs",
+					};
+				}
+			} catch {
+				// Fall through to fail-closed unconfirmed-idle.
+			}
+		}
+
+		return { running: true, confirmedIdle: false, reason: "active-runs-unknown" };
+	}
+
+	async installService(options: { dryRun?: boolean; forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
 		const runtime = this.resolveRuntime(true);
 		const spec = this.getServiceSpec(runtime);
 		if (options.dryRun) {
@@ -1337,6 +1489,21 @@ export class LocalNodeController {
 			const error = runtime.error ?? "Local pika-node runtime was not found.";
 			this.lastStartError = error;
 			return { ok: false, error, status: this.getStatus(), spec };
+		}
+
+		const runningPid = this.detectRunningPid(spec, this.readDaemonPid());
+		if ((runningPid !== undefined || this.isServiceRunning(spec, runningPid)) && !options.forceRestart) {
+			const idle = await this.confirmDaemonIdle(spec, runningPid);
+			if (!idle.confirmedIdle) {
+				this.lastStartError = undefined;
+				return {
+					ok: true,
+					deferredRestart: true,
+					deferredReason: idle.reason,
+					status: this.getStatus(),
+					spec,
+				};
+			}
 		}
 
 		try {
@@ -1370,7 +1537,7 @@ export class LocalNodeController {
 		}
 	}
 
-	async start(): Promise<LocalNodeActionResult> {
+	async start(options: { forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
 		const runtime = this.resolveRuntime(true);
 		const spec = this.getServiceSpec(runtime);
 		if (!runtime.runnable) {
@@ -1381,6 +1548,8 @@ export class LocalNodeController {
 
 		try {
 			ensureLocalNodeDirs(this.paths);
+			const runningPid = this.detectRunningPid(spec, this.readDaemonPid());
+			const running = runningPid !== undefined || this.isServiceRunning(spec, runningPid);
 			if (spec.platform === "darwin" && spec.targetPath) {
 				let needsRewrite = !existsSync(spec.targetPath);
 				if (!needsRewrite) {
@@ -1391,6 +1560,13 @@ export class LocalNodeController {
 					}
 				}
 				if (needsRewrite) {
+					if (running && !options.forceRestart) {
+						const idle = await this.confirmDaemonIdle(spec, runningPid);
+						if (!idle.confirmedIdle) {
+							this.lastStartError = undefined;
+							return { ok: true, deferredRestart: true, deferredReason: idle.reason, status: this.getStatus(), spec };
+						}
+					}
 					mkdirSync(dirname(spec.targetPath), { recursive: true });
 					writeFileSync(spec.targetPath, spec.content, { encoding: "utf8", mode: 0o644 });
 					this.reloadLaunchdService(spec.targetPath);
@@ -1400,7 +1576,9 @@ export class LocalNodeController {
 						const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
 						if (uid !== undefined) {
 							this.execFn("launchctl", ["bootstrap", `gui/${uid}`, spec.targetPath]);
-							this.execFn("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
+							if (!running || options.forceRestart) {
+								this.execFn("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
+							}
 						}
 					} else {
 						this.execFn("launchctl", ["start", LAUNCHD_LABEL]);
@@ -1416,6 +1594,13 @@ export class LocalNodeController {
 					}
 				}
 				if (needsRewrite) {
+					if (running && !options.forceRestart) {
+						const idle = await this.confirmDaemonIdle(spec, runningPid);
+						if (!idle.confirmedIdle) {
+							this.lastStartError = undefined;
+							return { ok: true, deferredRestart: true, deferredReason: idle.reason, status: this.getStatus(), spec };
+						}
+					}
 					mkdirSync(dirname(spec.targetPath), { recursive: true });
 					writeFileSync(spec.targetPath, spec.content, { encoding: "utf8", mode: 0o644 });
 					this.execFn("systemctl", ["--user", "daemon-reload"]);
@@ -1440,9 +1625,12 @@ export class LocalNodeController {
 
 	/**
 	 * Ensures the local `pika-node` OS service is installed with up-to-date paths and running.
-	 * Leaves an already-running, up-to-date daemon untouched so active sessions are never interrupted.
+	 * Leaves an already-running daemon untouched when config matches OR when active runs exist /
+	 * idle status cannot be confirmed (`COMPATIBILITY.md` §1.5), so active sessions are never interrupted.
 	 */
-	async ensureRunning(options: { requireRegistered?: boolean; expectedServerUrl?: string } = {}): Promise<LocalNodeActionResult> {
+	async ensureRunning(
+		options: { requireRegistered?: boolean; expectedServerUrl?: string; forceRestart?: boolean } = {},
+	): Promise<LocalNodeActionResult> {
 		const requireRegistered = options.requireRegistered ?? true;
 		const registeredUrl = this.readRegisteredServerUrl();
 		if (requireRegistered && !registeredUrl) {
@@ -1492,7 +1680,20 @@ export class LocalNodeController {
 			this.lastStartError = undefined;
 			return { ok: true, status: this.getStatus(), spec };
 		}
-		return this.installService();
+		if (running && !options.forceRestart) {
+			const idle = await this.confirmDaemonIdle(spec, pid);
+			if (!idle.confirmedIdle) {
+				this.lastStartError = undefined;
+				return {
+					ok: true,
+					deferredRestart: true,
+					deferredReason: idle.reason,
+					status: this.getStatus(),
+					spec,
+				};
+			}
+		}
+		return this.installService({ forceRestart: options.forceRestart });
 	}
 
 	stopSync(): LocalNodeActionResult {

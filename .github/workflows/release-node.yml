@@ -174,16 +174,6 @@ jobs:
           node-version: 22.19.0
           cache: pnpm
 
-      - name: Install workspace dependencies for updater verification
-        env:
-          PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
-        run: |
-          if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
-            echo "::notice::Skipping updater verification dependency install (PIKA_NODE_SIGNING_KEY_PEM not set)."
-            exit 0
-          fi
-          pnpm --filter @pika/protocol... --filter @pika/node... install --frozen-lockfile
-
       - name: Download platform artifacts
         uses: actions/download-artifact@v8
         with:
@@ -191,78 +181,192 @@ jobs:
           path: ${{ runner.temp }}/node-release
           merge-multiple: true
 
-      - name: Merge and Ed25519-sign release manifest
+      - name: Resolve previous published pika-node release for monotonicity and upgrade check
+        id: prev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_TAG: ${{ github.ref_name }}
+        run: |
+          prev_json=$(gh api "repos/${GH_REPO}/releases?per_page=100" --jq "
+            [.[] | select(.draft == false and (.tag_name | startswith(\"node-v\")) and .tag_name != \"${CURRENT_TAG}\")]
+            | sort_by(.published_at) | reverse | .[0] // empty
+          ")
+          if [[ -z "$prev_json" ]]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No previous published node-v* release found; treating this as a first release (clean-env fresh install check)."
+            exit 0
+          fi
+          prev_tag=$(jq -r '.tag_name' <<<"$prev_json")
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$prev_tag" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/prev-release"
+          manifest_asset=$(jq -r '.assets[] | select(.name == "pika-node-manifest.json" or .name == "manifest.json") | .name' <<<"$prev_json" | head -n 1)
+          if [[ -z "$manifest_asset" ]]; then
+            echo "::error::Previous release $prev_tag has neither pika-node-manifest.json nor manifest.json; cannot verify monotonic BUILD_NUMBER."
+            exit 1
+          fi
+          gh release download "$prev_tag" --pattern "$manifest_asset" --dir "$RUNNER_TEMP/prev-release"
+          prev_build=$(node -e '
+            const fs = require("node:fs");
+            const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const m = typeof raw.manifestJson === "string" ? JSON.parse(raw.manifestJson) : raw;
+            if (!Number.isSafeInteger(m.buildNumber) || m.buildNumber < 1) process.exit(1);
+            process.stdout.write(String(m.buildNumber));
+          ' "$RUNNER_TEMP/prev-release/$manifest_asset")
+          echo "build_number=$prev_build" >> "$GITHUB_OUTPUT"
+          echo "Previous published pika-node release: $prev_tag (buildNumber=$prev_build)"
+
+      - name: Merge, enforce monotonic BUILD_NUMBER, and Ed25519-sign release manifest
         env:
           PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
+          PREV_FOUND: ${{ steps.prev.outputs.found }}
+          PREV_BUILD_NUMBER: ${{ steps.prev.outputs.build_number }}
         run: |
+          merge_args=(--merge-manifests "$RUNNER_TEMP/node-release")
+          verify_args=(--verify "$RUNNER_TEMP/node-release")
+          if [[ "$PREV_FOUND" == "true" && -n "$PREV_BUILD_NUMBER" ]]; then
+            merge_args+=(--min-build-number "$PREV_BUILD_NUMBER")
+          fi
           if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
             if [[ "${GITHUB_REF}" == refs/tags/node-v* ]]; then
               echo "::error::Missing required GitHub Secret: PIKA_NODE_SIGNING_KEY_PEM"
               exit 1
             fi
             echo "::notice::PIKA_NODE_SIGNING_KEY_PEM not set on manual dispatch; generating unsigned merged manifest."
-            node scripts/release-node.mjs --merge-manifests "$RUNNER_TEMP/node-release" --allow-unsigned
+            node scripts/release-node.mjs "${merge_args[@]}" --allow-unsigned
           else
-            node scripts/release-node.mjs --merge-manifests "$RUNNER_TEMP/node-release"
-            node scripts/release-node.mjs --verify "$RUNNER_TEMP/node-release"
+            if [[ "${GITHUB_REF}" == refs/tags/node-v* ]]; then
+              verify_args+=(--verify-embedded-key)
+            fi
+            node scripts/release-node.mjs "${merge_args[@]}"
+            node scripts/release-node.mjs "${verify_args[@]}"
           fi
 
       - name: Verify SHA-256 checksums
         working-directory: ${{ runner.temp }}/node-release
         run: sha256sum -c SHA256SUMS.txt
 
-      - name: Verify default pika-node updater accepts candidate pika-node-manifest.json
+      - name: Verify previous released pika-node upgrade (or first-release clean-env daemon boot)
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
           RELEASE_DIR: ${{ runner.temp }}/node-release
+          PREV_FOUND: ${{ steps.prev.outputs.found }}
+          PREV_TAG: ${{ steps.prev.outputs.tag }}
         run: |
           if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
-            echo "::notice::Skipping signed updater acceptance check (PIKA_NODE_SIGNING_KEY_PEM not set)."
+            echo "::notice::Skipping signed upgrade acceptance check (PIKA_NODE_SIGNING_KEY_PEM not set)."
             exit 0
           fi
-          node --input-type=module -e '
-            import fs from "node:fs";
-            import os from "node:os";
-            import path from "node:path";
-            import { performUpgrade, resolveRunnableReleaseEntry } from "./packages/pika-node/src/upgrade.ts";
-            import { paths } from "./packages/pika-node/src/paths.ts";
-            const dir = process.env.RELEASE_DIR;
-            const pubPem = fs.readFileSync(path.join(dir, "manifest.pub.pem"), "utf8");
-            const rawEnv = JSON.parse(fs.readFileSync(path.join(dir, "pika-node-manifest.json"), "utf8"));
-            const manifest = JSON.parse(rawEnv.manifestJson);
-            const platformKey = `${process.platform}-${process.arch}`;
-            if (!manifest.artifacts?.[platformKey]) {
-              throw new Error(`missing artifact for runner platform ${platformKey}`);
-            }
-            const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pika-upgrade-verify-"));
-            try {
-              const p = paths(tmpHome);
-              const res = await performUpgrade({
-                paths: p,
-                config: { version: 1, buildNumber: 0 },
-                currentVersion: "0.0.0",
-                currentBuildNumber: 0,
-                releaseUrl: "https://releases.example.com/pika-node-manifest.json",
-                publisherPublicKey: pubPem,
-                platformKey,
-                fetchFn: async (u) => {
-                  const s = String(u);
-                  if (s.endsWith("/pika-node-manifest.json")) {
-                    return new Response(fs.readFileSync(path.join(dir, "pika-node-manifest.json")), { status: 200 });
-                  }
-                  const filePath = path.join(dir, path.basename(new URL(s).pathname));
-                  return new Response(fs.readFileSync(filePath), { status: 200 });
-                },
+          work_dir=$(mktemp -d "${RUNNER_TEMP}/pika-release-verify-XXXXXX")
+          cleanup() {
+            if [[ -f "$work_dir/home/run/daemon.pid" ]]; then
+              pid=$(cat "$work_dir/home/run/daemon.pid" 2>/dev/null || true)
+              if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+            fi
+            rm -rf "$work_dir"
+          }
+          trap cleanup EXIT
+
+          candidate_version=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).version')
+          candidate_build=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).buildNumber')
+          candidate_tag=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).tag')
+          candidate_tarball=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.RELEASE_DIR + "/manifest.json", "utf8")).artifacts["linux-x64"].artifact')
+          mkdir -p "$work_dir/home"
+
+          if [[ "$PREV_FOUND" == "true" ]]; then
+            echo "Running real previous-release upgrade check from $PREV_TAG -> v${candidate_version} (build ${candidate_build}) using previous release embedded public key..."
+            mkdir -p "$work_dir/prev-dl" "$work_dir/prev-unpacked"
+            gh release download "$PREV_TAG" --pattern "pika-node-*-linux-x64.tar.gz" --dir "$work_dir/prev-dl"
+            prev_tar=$(ls "$work_dir/prev-dl"/pika-node-*-linux-x64.tar.gz | head -n 1)
+            tar -xzf "$prev_tar" -C "$work_dir/prev-unpacked"
+            prev_root=$(find "$work_dir/prev-unpacked" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            prev_cli="$prev_root/packages/pika-node/src/cli.ts"
+
+            # Boot previous released daemon cleanly in isolated PIKA_NODE_HOME.
+            PIKA_NODE_HOME="$work_dir/home" node "$prev_cli" start
+
+            # Intercept ONLY HTTP transport for GitHub Release downloads so the previous release keeps its
+            # unmodified DEFAULT_RELEASE_URL and built-in EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM.
+            cat > "$work_dir/local-release-mirror.mjs" <<'EOF'
+          import fs from "node:fs";
+          import path from "node:path";
+          const releaseDir = process.env.PIKA_VERIFY_RELEASE_DIR;
+          const candidateTag = process.env.PIKA_VERIFY_CANDIDATE_TAG;
+          const repo = process.env.PIKA_VERIFY_REPO;
+          const origFetch = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.endsWith("/pika-node-manifest.json")) {
+              return new Response(fs.readFileSync(path.join(releaseDir, "pika-node-manifest.json")), {
+                status: 200,
+                headers: { "content-type": "application/json" },
               });
-              const runnable = resolveRunnableReleaseEntry(fs.readlinkSync(p.runtimeLink));
-              if (res.status !== "upgrading" || res.buildNumber !== manifest.buildNumber || !runnable) {
-                throw new Error(`unexpected upgrade verification result: ${JSON.stringify({ res, runnable })}`);
-              }
-              console.log("Verified updater acceptance:", JSON.stringify({ res, runnable }));
-            } finally {
-              fs.rmSync(tmpHome, { recursive: true, force: true });
             }
-          '
+            const prefix = `https://github.com/${repo}/releases/download/${candidateTag}/`;
+            if (url.startsWith(prefix)) {
+              const name = path.basename(new URL(url).pathname);
+              const filePath = path.join(releaseDir, name);
+              if (fs.existsSync(filePath)) {
+                return new Response(fs.readFileSync(filePath), { status: 200 });
+              }
+            }
+            return origFetch(input, init);
+          };
+          EOF
+
+            PIKA_NODE_HOME="$work_dir/home" \
+            PIKA_VERIFY_RELEASE_DIR="$RELEASE_DIR" \
+            PIKA_VERIFY_CANDIDATE_TAG="$candidate_tag" \
+            PIKA_VERIFY_REPO="$GH_REPO" \
+            NODE_OPTIONS="--import $work_dir/local-release-mirror.mjs" \
+              node "$prev_cli" upgrade
+          else
+            echo "First node-v* release — verifying clean-environment fresh install and daemon socket boot..."
+            mkdir -p "$work_dir/fresh-unpacked"
+            tar -xzf "$RELEASE_DIR/$candidate_tarball" -C "$work_dir/fresh-unpacked"
+            fresh_root=$(find "$work_dir/fresh-unpacked" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            fresh_cli="$fresh_root/packages/pika-node/src/cli.ts"
+            (cd /tmp && PIKA_NODE_HOME="$work_dir/home" node "$fresh_cli" start)
+          fi
+
+          # Connect directly to daemon.sock and assert exact version and buildNumber.
+          VERIFY_SOCK="$work_dir/home/run/daemon.sock" \
+          EXPECTED_VERSION="$candidate_version" \
+          EXPECTED_BUILD="$candidate_build" \
+            node --input-type=module -e '
+              import net from "node:net";
+              const sockPath = process.env.VERIFY_SOCK;
+              const expectedVersion = process.env.EXPECTED_VERSION;
+              const expectedBuild = Number(process.env.EXPECTED_BUILD);
+              const welcome = await new Promise((resolve, reject) => {
+                const sock = net.connect(sockPath);
+                let buf = "";
+                const timer = setTimeout(() => { sock.destroy(); reject(new Error("timed out waiting for daemon welcome")); }, 10_000);
+                sock.setEncoding("utf8");
+                sock.once("error", (err) => { clearTimeout(timer); reject(err); });
+                sock.once("connect", () => {
+                  sock.write(JSON.stringify({ type: "hello", role: "client", version: "ci-verify", protocolVersion: 1 }) + "\n");
+                });
+                sock.on("data", (chunk) => {
+                  buf += chunk;
+                  const nl = buf.indexOf("\n");
+                  if (nl < 0) return;
+                  const msg = JSON.parse(buf.slice(0, nl));
+                  if (msg.type === "welcome") {
+                    clearTimeout(timer);
+                    sock.destroy();
+                    resolve(msg);
+                  }
+                });
+              });
+              if (welcome.version !== expectedVersion || welcome.buildNumber !== expectedBuild) {
+                throw new Error(`daemon socket reported v${welcome.version} build ${welcome.buildNumber}, expected exact v${expectedVersion} build ${expectedBuild}`);
+              }
+              console.log("Verified live daemon socket welcome:", JSON.stringify({ version: welcome.version, buildNumber: welcome.buildNumber, activeRuns: welcome.activeRuns }));
+            '
 
       - name: Upload signed release bundle artifact
         uses: actions/upload-artifact@v7
@@ -272,7 +376,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish immutable GitHub Release
+      - name: Publish immutable GitHub Release and update component-scoped node-stable channel
         if: startsWith(github.ref, 'refs/tags/node-v')
         working-directory: ${{ runner.temp }}/node-release
         env:
@@ -288,11 +392,34 @@ jobs:
           fi
           version="${TAG#node-v}"
           extra_args=()
+          is_prerelease=false
           if [[ "$version" == *-* ]]; then
             extra_args+=(--prerelease)
+            is_prerelease=true
           fi
           gh release create "$TAG" \
+            --latest=false \
             --title "Pika Node ${version}" \
             --generate-notes \
             "${extra_args[@]}" \
             "${assets[@]}"
+
+          # Update component-scoped `node-stable` channel pointer ONLY on stable releases (never prereleases).
+          # Versioned `node-v*` tarballs and manifests stay 100% immutable; `node-stable` only publishes the
+          # signed manifest pointer referencing the immutable `node-vX.Y.Z` artifact URLs.
+          if [[ "$is_prerelease" == "false" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            channel_assets=(pika-node-manifest.json manifest.json manifest.json.sig manifest.pub.pem)
+            if gh release view "node-stable" >/dev/null 2>&1; then
+              gh release upload "node-stable" --clobber "${channel_assets[@]}"
+              gh release edit "node-stable" \
+                --latest=false \
+                --title "Pika Node Stable Channel (v${version})" \
+                --notes "Component-scoped stable channel pointer for \`pika-node\`. Current immutable release: \`${TAG}\`."
+            else
+              gh release create "node-stable" \
+                --latest=false \
+                --title "Pika Node Stable Channel (v${version})" \
+                --notes "Component-scoped stable channel pointer for \`pika-node\`. Current immutable release: \`${TAG}\`." \
+                "${channel_assets[@]}"
+            fi
+          fi

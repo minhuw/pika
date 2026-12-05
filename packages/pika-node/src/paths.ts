@@ -33,6 +33,8 @@ export interface Paths {
 	relayDedupe: string;
 	magpieSyncState: string;
 	pendingUpgrade: string;
+	upgradeResult: string;
+	supervisorScript: string;
 	runtimeLink: string;
 	previousRuntimeLink: string;
 }
@@ -65,6 +67,8 @@ export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pik
 		relayDedupe: join(run, "relay-dedupe.json"),
 		magpieSyncState: join(run, "magpie-sync.json"),
 		pendingUpgrade: join(run, "pending-upgrade.json"),
+		upgradeResult: join(run, "upgrade-result.json"),
+		supervisorScript: join(home, "runtime", "supervisor.mjs"),
 		runtimeLink: join(home, "runtime", "current"),
 		previousRuntimeLink: join(home, "runtime", "previous"),
 	};

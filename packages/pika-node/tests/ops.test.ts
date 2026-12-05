@@ -2,9 +2,10 @@
  * Unit and integration tests for RFC-004/006 operational modules:
  * `join`, `service`, `upgrade`, and `diagnostics`.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, createPublicKey, sign as ed25519Sign, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { generateIdentity } from "@pika/protocol/crypto";
@@ -18,6 +19,7 @@ import {
 	redactSecrets,
 	tailAndCapLog,
 } from "../src/diagnostics.ts";
+import { confirmDaemonIdle } from "../src/drain-probe.ts";
 import { NodeError } from "../src/errors.ts";
 import { buildJoinSigningPayload, joinNode, parseJoinTicket } from "../src/join.ts";
 import {
@@ -33,6 +35,7 @@ import { type Config, loadConfig, readClients, saveConfig, upsertClient } from "
 import {
 	assertIndependentReleaseOrigin,
 	commitPendingUpgradeOnBoot,
+	DEFAULT_RELEASE_URL,
 	EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM,
 	performUpgrade,
 	readPendingUpgrade,
@@ -40,6 +43,7 @@ import {
 	resolveRunnableReleaseEntry,
 	verifyManifestSignature,
 } from "../src/upgrade.ts";
+import { probeDaemonSocketWelcome, runSupervisedActivation } from "../src/upgrade-supervisor.mjs";
 import { ROOT, tempHome } from "./support.ts";
 
 const VALID_CREDENTIAL = `pkn_${"A".repeat(43)}`;
@@ -721,7 +725,19 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(secondBeforeBoot.status).toBe("upgrading");
 		expect(loadConfig(home).buildNumber).toBe(2);
 
-		// 3. Target daemon boots and reports build 7 -> commits config.buildNumber and clears pending marker.
+		// 3. Target daemon boots with wrong version or higher buildNumber -> MUST NOT commit (exact match required).
+		expect(commitPendingUpgradeOnBoot(home, "0.7.1", 7, loadConfig, saveConfig)).toEqual({
+			committed: false,
+			targetBuildNumber: 7,
+		});
+		expect(commitPendingUpgradeOnBoot(home, "0.7.0", 8, loadConfig, saveConfig)).toEqual({
+			committed: false,
+			targetBuildNumber: 7,
+		});
+		expect(loadConfig(home).buildNumber).toBe(2);
+		expect(readPendingUpgrade(home)?.targetBuildNumber).toBe(7);
+
+		// Target daemon boots and reports exact v0.7.0 build 7 -> commits config.buildNumber and clears pending marker.
 		const committed = commitPendingUpgradeOnBoot(home, "0.7.0", 7, loadConfig, saveConfig);
 		expect(committed).toEqual({ committed: true, targetBuildNumber: 7 });
 		expect(loadConfig(home).buildNumber).toBe(7);
@@ -761,7 +777,12 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(readPendingUpgrade(home)).toBeUndefined();
 	});
 
-	it("accepts real scripts/release-node.mjs pika-node-manifest.json end-to-end through the default updater contract", async () => {
+	it("uses a component-scoped node-stable channel URL independent of repo-wide releases/latest", () => {
+		expect(DEFAULT_RELEASE_URL).toContain("/releases/download/node-stable/pika-node-manifest.json");
+		expect(DEFAULT_RELEASE_URL).not.toContain("/releases/latest/");
+	});
+
+	it("accepts real scripts/release-node.mjs self-contained tarball end-to-end and boots candidate daemon on socket", async () => {
 		const home = makeTempHome();
 		const outDir = mkdtempSync(join(tmpdir(), "pika-release-e2e-"));
 		cleanups.push(() => rmSync(outDir, { recursive: true, force: true }));
@@ -801,14 +822,25 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		};
 		const tarballBytes = readFileSync(join(outDir, parsedManifest.artifacts[platformKey]!.artifact));
 
+		saveConfig(home, { version: 1, buildNumber: 1 });
 		const result = await performUpgrade({
 			paths: home,
-			config: { version: 1, buildNumber: 1 },
+			config: loadConfig(home),
+			saveConfig: (updated) => saveConfig(home, updated),
 			currentVersion: "0.1.0",
 			currentBuildNumber: 1,
 			releaseUrl: "https://releases.example.com/pika-node-manifest.json",
 			publisherPublicKey: pubPem,
 			platformKey,
+			deferRuntimeSwitch: true,
+			activateTarget: async (ctx) =>
+				runSupervisedActivation({
+					home: home.home,
+					targetDir: ctx.releaseDir,
+					targetVersion: ctx.targetVersion,
+					targetBuildNumber: ctx.targetBuildNumber,
+					stopIfPreviouslyStopped: true,
+				}),
 			fetchFn: async (url) =>
 				String(url).endsWith("/pika-node-manifest.json")
 					? new Response(envelopeText, { status: 200 })
@@ -818,9 +850,339 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(result.status).toBe("upgrading");
 		expect(result.targetVersion).toBe("0.9.9");
 		expect(result.buildNumber).toBe(99);
+		expect(loadConfig(home).buildNumber).toBe(99);
+		expect(readPendingUpgrade(home)).toBeUndefined();
 		const targetDir = readlinkSync(home.runtimeLink);
 		expect(resolveRunnableReleaseEntry(targetDir)?.entry).toBe(join(targetDir, "packages", "pika-node", "src", "cli.ts"));
+	}, 60_000);
+
+	it("independently rolls back runtime/current and restarts previous daemon when candidate crashes or reports wrong build", async () => {
+		const home = makeTempHome();
+		saveConfig(home, { version: 1, buildNumber: 1 });
+
+		const makeMockDaemonScript = (version: string, buildNumber: number, mode: "serve" | "crash") => {
+			if (mode === "crash") {
+				return 'import "nonexistent-missing-package-for-rollback-test";\n';
+			}
+			return `
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+const home = process.env.PIKA_NODE_HOME;
+const runDir = join(home, "run");
+mkdirSync(runDir, { recursive: true, mode: 0o700 });
+const sockPath = join(runDir, "daemon.sock");
+const pidPath = join(runDir, "daemon.pid");
+rmSync(sockPath, { force: true });
+const srv = createServer((s) => {
+  s.setEncoding("utf8");
+  let buf = "";
+  s.on("data", (chunk) => {
+    buf += chunk;
+    if (buf.includes("\\n")) {
+      s.write(JSON.stringify({ type: "welcome", version: ${JSON.stringify(version)}, buildNumber: ${buildNumber}, activeRuns: 0 }) + "\\n");
+    }
+  });
+});
+srv.listen(sockPath, () => {
+  writeFileSync(pidPath, String(process.pid) + "\\n");
+});
+const stop = () => {
+  srv.close(() => {
+    rmSync(sockPath, { force: true });
+    rmSync(pidPath, { force: true });
+    process.exit(0);
+  });
+};
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+`;
+		};
+
+		const relBase = join(home.home, "runtime", "releases");
+		const prevDir = join(relBase, "b1-0.1.0");
+		const crashDir = join(relBase, "b2-0.2.0");
+		const wrongBuildDir = join(relBase, "b3-0.3.0");
+		for (const d of [prevDir, crashDir, wrongBuildDir]) {
+			mkdirSync(join(d, "packages", "pika-node", "src"), { recursive: true });
+		}
+		const prevCli = join(prevDir, "packages", "pika-node", "src", "cli.ts");
+		writeFileSync(prevCli, makeMockDaemonScript("0.1.0", 1, "serve"), "utf8");
+		writeFileSync(join(crashDir, "packages", "pika-node", "src", "cli.ts"), makeMockDaemonScript("0.2.0", 2, "crash"), "utf8");
+		writeFileSync(join(wrongBuildDir, "packages", "pika-node", "src", "cli.ts"), makeMockDaemonScript("0.3.0", 99, "serve"), "utf8");
+
+		mkdirSync(join(home.home, "runtime"), { recursive: true });
+		symlinkSync(prevDir, home.runtimeLink);
+
+		// Boot the previous daemon first so rollback has a real live daemon to restore.
+		const prevProc = spawn(process.execPath, [prevCli, "run"], {
+			env: { ...process.env, PIKA_NODE_HOME: home.home },
+			stdio: "ignore",
+		});
+		cleanups.push(() => {
+			try {
+				const pid = Number(readFileSync(home.pid, "utf8").trim());
+				if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, "SIGTERM");
+			} catch {
+				// Already stopped.
+			}
+			try {
+				prevProc.kill("SIGTERM");
+			} catch {
+				// Already stopped.
+			}
+		});
+		for (let i = 0; i < 50; i += 1) {
+			const w = await probeDaemonSocketWelcome(home.socket, 200);
+			if (w.reachable) break;
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		expect(await probeDaemonSocketWelcome(home.socket)).toMatchObject({ reachable: true, version: "0.1.0", buildNumber: 1 });
+
+		// 1. Candidate crashes immediately on missing import -> rolls back symlink AND restarts old daemon!
+		await expect(
+			runSupervisedActivation({
+				home: home.home,
+				targetDir: crashDir,
+				targetVersion: "0.2.0",
+				targetBuildNumber: 2,
+				readyTimeoutMs: 5_000,
+			}),
+		).rejects.toThrow(/exited before socket readiness/i);
+		expect(readlinkSync(home.runtimeLink)).toBe(prevDir);
+		expect(loadConfig(home).buildNumber).toBe(1);
+		expect(readPendingUpgrade(home)).toBeUndefined();
+		expect(await probeDaemonSocketWelcome(home.socket)).toMatchObject({ reachable: true, version: "0.1.0", buildNumber: 1 });
+
+		// 2. Candidate boots but reports mismatched buildNumber (99 != 3) -> kills candidate, rolls back symlink, restarts old daemon!
+		await expect(
+			runSupervisedActivation({
+				home: home.home,
+				targetDir: wrongBuildDir,
+				targetVersion: "0.3.0",
+				targetBuildNumber: 3,
+				readyTimeoutMs: 5_000,
+			}),
+		).rejects.toThrow(/expected exact v0\.3\.0 build 3/i);
+		expect(readlinkSync(home.runtimeLink)).toBe(prevDir);
+		expect(loadConfig(home).buildNumber).toBe(1);
+		expect(readPendingUpgrade(home)).toBeUndefined();
+		expect(await probeDaemonSocketWelcome(home.socket)).toMatchObject({ reachable: true, version: "0.1.0", buildNumber: 1 });
 	}, 20_000);
+
+	it("preserves unknown optional fields round-trip on same-schema v1 load -> modify -> save across node state files", async () => {
+		const home = makeTempHome();
+		const wsDir = mkdtempSync(join(tmpdir(), "pika-v1-roundtrip-ws-"));
+		cleanups.push(() => rmSync(wsDir, { recursive: true, force: true }));
+
+		// Seed v1 config.json, clients.json, agents.json, conversations.json, and session-index.json with unknown future fields.
+		writeFileSync(
+			home.config,
+			`${JSON.stringify({ version: 1, desktop: "off", futureConfigChannel: { canary: true } }, null, 2)}\n`,
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			home.clients,
+			`${JSON.stringify(
+				{
+					version: 1,
+					futureClientsMeta: "keep-top",
+					clients: [
+						{
+							fingerprint: "a".repeat(64),
+							publicKey: "pubA",
+							label: "Old",
+							addedAt: 1000,
+							role: "member",
+							futureClientTag: "keep-entry",
+						},
+					],
+				},
+				null,
+				2,
+			)}\n`,
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			home.agents,
+			`${JSON.stringify(
+				{
+					version: 1,
+					futureAgentsTop: { schemaHint: "1.2" },
+					agents: [
+						{
+							agentId: "a_keep_1",
+							sessionId: "sess_keep_1",
+							rootSessionId: "sess_keep_1",
+							kind: "agent",
+							cwd: wsDir,
+							realCwd: wsDir,
+							name: "Before Rename",
+							archived: false,
+							pinned: false,
+							generation: 1,
+							leafId: null,
+							createdAt: 1000,
+							updatedAt: 1000,
+							runState: "hibernated",
+							futureAgentField: { label: "preserve-agent" },
+						},
+					],
+				},
+				null,
+				2,
+			)}\n`,
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			home.conversations,
+			`${JSON.stringify(
+				{
+					version: 1,
+					futureConvsTop: "preserve-convs-top",
+					conversations: [
+						{
+							agentId: "c_keep_1",
+							sessionId: "sess_conv_1",
+							rootSessionId: "sess_conv_1",
+							kind: "conversation",
+							cwd: wsDir,
+							realCwd: wsDir,
+							name: "Conv Before",
+							archived: false,
+							pinned: false,
+							generation: 1,
+							leafId: null,
+							createdAt: 1000,
+							updatedAt: 1000,
+							runState: "hibernated",
+							futureConvField: ["keep-conv"],
+						},
+					],
+				},
+				null,
+				2,
+			)}\n`,
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			home.sessionIndex,
+			`${JSON.stringify(
+				{
+					version: 1,
+					futureIndexTop: 42,
+					entries: {
+						sess_keep_1: { agentId: "a_keep_1", kind: "agent", futureIdxFlag: true },
+						sess_conv_1: { agentId: "c_keep_1", kind: "conversation", futureIdxFlag: "conv" },
+					},
+				},
+				null,
+				2,
+			)}\n`,
+			{ mode: 0o600 },
+		);
+
+		// 1. Modify a known field in config.json and save -> unknown field must survive.
+		const cfg = loadConfig(home);
+		cfg.desktop = "view";
+		saveConfig(home, cfg);
+		const savedCfg = JSON.parse(readFileSync(home.config, "utf8")) as Record<string, unknown>;
+		expect(savedCfg.desktop).toBe("view");
+		expect(savedCfg.futureConfigChannel).toEqual({ canary: true });
+
+		// 2. Modify clients.json via upsertClient -> unknown top-level and existing client fields must survive.
+		upsertClient(home, { fingerprint: "b".repeat(64), publicKey: "pubB", label: "New", addedAt: 2000, role: "admin" });
+		const savedClients = JSON.parse(readFileSync(home.clients, "utf8")) as Record<string, unknown> & {
+			clients: Array<Record<string, unknown>>;
+		};
+		expect(savedClients.futureClientsMeta).toBe("keep-top");
+		expect(savedClients.clients.find((c) => c.fingerprint === "a".repeat(64))?.futureClientTag).toBe("keep-entry");
+
+		// 3. Load catalogs with AgentManager, mutate known fields on agent & conversation, and save -> unknown fields must survive.
+		const manager = new AgentManager({
+			paths: home,
+			userHome: wsDir,
+			config: () => loadConfig(home),
+			place: () => undefined,
+			broadcast: () => {},
+			log: () => {},
+			workerPath: join(ROOT, "tests", "fixtures", "mock-agent-host.mjs"),
+		});
+		try {
+			await manager.archive({ agentId: "a_keep_1", archived: true, pinned: true });
+			await manager.archive({ agentId: "c_keep_1", archived: false, pinned: true });
+
+			const savedAgents = JSON.parse(readFileSync(home.agents, "utf8")) as Record<string, unknown> & {
+				agents: Array<Record<string, unknown>>;
+			};
+			expect(savedAgents.futureAgentsTop).toEqual({ schemaHint: "1.2" });
+			expect(savedAgents.agents[0]?.archived).toBe(true);
+			expect(savedAgents.agents[0]?.pinned).toBe(true);
+			expect(savedAgents.agents[0]?.futureAgentField).toEqual({ label: "preserve-agent" });
+
+			const savedConvs = JSON.parse(readFileSync(home.conversations, "utf8")) as Record<string, unknown> & {
+				conversations: Array<Record<string, unknown>>;
+			};
+			expect(savedConvs.futureConvsTop).toBe("preserve-convs-top");
+			expect(savedConvs.conversations[0]?.pinned).toBe(true);
+			expect(savedConvs.conversations[0]?.futureConvField).toEqual(["keep-conv"]);
+
+			const savedIdx = JSON.parse(readFileSync(home.sessionIndex, "utf8")) as Record<string, unknown> & {
+				entries: Record<string, Record<string, unknown>>;
+			};
+			expect(savedIdx.futureIndexTop).toBe(42);
+			expect(savedIdx.entries.sess_keep_1?.futureIdxFlag).toBe(true);
+			expect(savedIdx.entries.sess_conv_1?.futureIdxFlag).toBe("conv");
+		} finally {
+			await manager.shutdown();
+		}
+	}, 15_000);
+
+	it("confirmDaemonIdle queries welcome.activeRuns, falls back to legacy agent.list, and fails closed when unconfirmed", async () => {
+		const home = makeTempHome();
+		mkdirSync(home.run, { recursive: true });
+
+		// 1. Live legacy state.json lacking `activeRuns` and no socket -> fail closed (`unconfirmed_idle`).
+		writeFileSync(home.state, JSON.stringify({ version: "0.0.9", pid: 77777 }));
+		const legacyFailClosed = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
+		expect(legacyFailClosed).toMatchObject({ running: true, confirmedIdle: false, reason: "unconfirmed_idle" });
+
+		// 2. Legacy daemon socket omitting `welcome.activeRuns` -> falls back to `agent.list` over socket!
+		const srv = createServer((socket) => {
+			socket.setEncoding("utf8");
+			let buf = "";
+			socket.on("data", (chunk) => {
+				buf += chunk;
+				for (;;) {
+					const nl = buf.indexOf("\n");
+					if (nl < 0) break;
+					const msg = JSON.parse(buf.slice(0, nl)) as { type?: string; id?: string };
+					buf = buf.slice(nl + 1);
+					if (msg.type === "hello") {
+						socket.write(`${JSON.stringify({ type: "welcome", version: "0.0.9", protocolVersion: 1 })}\n`);
+					} else if (msg.type === "agent.list" && msg.id) {
+						socket.write(
+							`${JSON.stringify({
+								type: "reply",
+								id: msg.id,
+								result: { agents: [{ agentId: "a1", runState: "running" }, { agentId: "a2", runState: "idle" }] },
+							})}\n`,
+						);
+					}
+				}
+			});
+		});
+		await new Promise<void>((resolveListen) => srv.listen(home.socket, resolveListen));
+		cleanups.push(() => srv.close());
+
+		const legacySocketBusy = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
+		expect(legacySocketBusy).toMatchObject({
+			running: true,
+			confirmedIdle: false,
+			activeRuns: 1,
+			reason: "active_runs",
+		});
+	});
 
 	it("refuses to overwrite future-version agents.json, conversations.json, and session-index.json on real rollback write-back", async () => {
 		const home = makeTempHome();

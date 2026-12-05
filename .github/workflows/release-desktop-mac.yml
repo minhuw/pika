@@ -259,6 +259,7 @@ jobs:
             extra_args+=(--prerelease)
           fi
           gh release create "$TAG" \
+            --latest=false \
             --title "Pika Desktop ${version}" \
             --generate-notes \
             "${extra_args[@]}" \

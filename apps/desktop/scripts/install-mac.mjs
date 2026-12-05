@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -479,38 +480,204 @@ export function defaultIsPidAlive(pid) {
 	}
 }
 
-function readActiveNodeRuns({
+const ACTIVE_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval"]);
+
+function parseLaunchctlPrintPid(output) {
+	if (typeof output !== "string" || !output.trim()) return undefined;
+	const m = /\bpid\s*=\s*([1-9]\d*)/i.exec(output) ?? /"PID"\s*=\s*([1-9]\d*)\s*;/.exec(output);
+	if (!m?.[1]) return undefined;
+	const pid = Number.parseInt(m[1], 10);
+	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+export function probeDaemonSocketIdle(socketPath, { timeoutMs = 1_500 } = {}) {
+	return new Promise((resolve) => {
+		if (!existsSync(socketPath)) {
+			resolve({ reachable: false, error: "socket_not_found" });
+			return;
+		}
+		let settled = false;
+		let buffer = "";
+		let welcome;
+		let waitingForAgents = false;
+		const reqId = `install_probe_${process.pid}_${Date.now()}`;
+		const socket = connect(socketPath);
+		const finish = (result) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			socket.destroy();
+			resolve(result);
+		};
+		const timer = setTimeout(() => {
+			if (welcome) {
+				finish({ reachable: true, activeRuns: welcome.activeRuns });
+			} else {
+				finish({ reachable: false, error: "timeout" });
+			}
+		}, timeoutMs);
+		timer.unref();
+		socket.setEncoding("utf8");
+		socket.once("error", (err) => finish({ reachable: false, error: err.message }));
+		socket.once("close", () => {
+			if (welcome) finish({ reachable: true, activeRuns: welcome.activeRuns });
+			else finish({ reachable: false, error: "closed_before_welcome" });
+		});
+		socket.once("connect", () => {
+			socket.write(`${JSON.stringify({ type: "hello", role: "client", version: "install-mac", protocolVersion: 1 })}\n`);
+		});
+		socket.on("data", (chunk) => {
+			buffer += chunk;
+			for (;;) {
+				const nl = buffer.indexOf("\n");
+				if (nl < 0) break;
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (!line) continue;
+				let msg;
+				try {
+					msg = JSON.parse(line);
+				} catch {
+					continue;
+				}
+				if (msg?.type === "welcome" && !welcome) {
+					const activeRuns =
+						typeof msg.activeRuns === "number" && Number.isSafeInteger(msg.activeRuns) && msg.activeRuns >= 0
+							? msg.activeRuns
+							: undefined;
+					welcome = { activeRuns };
+					if (activeRuns !== undefined) {
+						finish({ reachable: true, activeRuns });
+						return;
+					}
+					waitingForAgents = true;
+					socket.write(`${JSON.stringify({ type: "agent.list", id: reqId })}\n`);
+					continue;
+				}
+				if (waitingForAgents && msg?.type === "reply" && msg.id === reqId) {
+					const agents = msg?.result?.agents;
+					const activeRuns = Array.isArray(agents)
+						? agents.filter((a) => typeof a?.runState === "string" && ACTIVE_RUN_STATES.has(a.runState)).length
+						: undefined;
+					finish({ reachable: true, activeRuns });
+					return;
+				}
+			}
+		});
+	});
+}
+
+/**
+ * Fail-closed daemon idle confirmation shared with Desktop `localNode.ts` (`COMPATIBILITY.md` §1.5):
+ * 1. Queries live `daemon.sock` (`welcome.activeRuns` or `agent.list` fallback for older daemons).
+ * 2. Falls back to `run/state.json` ONLY if it has a live PID AND an explicit numeric `activeRuns`.
+ * 3. If a daemon process is alive (`state.json`, `daemon.pid`, or `launchctl print` PID) and idle
+ *    cannot be confirmed (e.g. old daemon without `activeRuns` and unreachable socket), fails closed
+ *    (`confirmedIdle: false, reason: "active-runs-unknown"`).
+ */
+export async function confirmLocalNodeIdle({
 	homeDir = homedir(),
 	nodeHome = process.env.PIKA_NODE_HOME || join(homeDir, ".pika-node"),
 	exists = existsSync,
 	readFile = readFileSync,
 	isPidAlive = defaultIsPidAlive,
+	knownRunningPid,
+	probeSocket = probeDaemonSocketIdle,
 } = {}) {
-	const statePath = join(nodeHome, "run", "state.json");
-	if (!exists(statePath)) return 0;
-	try {
-		const raw = readFile(statePath, "utf8");
-		if (typeof raw !== "string" || !raw.trim()) return 0;
-		const parsed = JSON.parse(raw);
-		const pid = Number(parsed?.pid);
-		if (!isPidAlive(pid)) return 0;
-		const activeRuns = Number(parsed?.activeRuns);
-		return Number.isSafeInteger(activeRuns) && activeRuns > 0 ? activeRuns : 0;
-	} catch {
-		return 0;
+	const runDir = join(nodeHome, "run");
+	const socketPath = join(runDir, "daemon.sock");
+	const pidPath = join(runDir, "daemon.pid");
+	const statePath = join(runDir, "state.json");
+
+	let state;
+	if (exists(statePath)) {
+		try {
+			const raw = readFile(statePath, "utf8");
+			if (typeof raw === "string" && raw.trim()) {
+				const parsed = JSON.parse(raw);
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					state = parsed;
+				}
+			}
+		} catch {
+			state = undefined;
+		}
 	}
+
+	let pidFromFile;
+	if (exists(pidPath)) {
+		try {
+			const parsedPid = Number.parseInt(String(readFile(pidPath, "utf8")).trim(), 10);
+			if (Number.isSafeInteger(parsedPid) && parsedPid > 0) pidFromFile = parsedPid;
+		} catch {
+			pidFromFile = undefined;
+		}
+	}
+
+	const statePid = typeof state?.pid === "number" && Number.isSafeInteger(state.pid) && state.pid > 0 ? state.pid : undefined;
+	const livePid =
+		knownRunningPid !== undefined && isPidAlive(knownRunningPid)
+			? knownRunningPid
+			: pidFromFile !== undefined && isPidAlive(pidFromFile)
+				? pidFromFile
+				: statePid !== undefined && isPidAlive(statePid)
+					? statePid
+					: undefined;
+
+	const sock = await probeSocket(socketPath);
+	if (sock?.reachable) {
+		if (typeof sock.activeRuns === "number" && Number.isSafeInteger(sock.activeRuns) && sock.activeRuns >= 0) {
+			return {
+				running: true,
+				confirmedIdle: sock.activeRuns === 0,
+				activeRuns: sock.activeRuns,
+				reason: sock.activeRuns === 0 ? "confirmed-idle" : "active-runs",
+			};
+		}
+		return {
+			running: true,
+			confirmedIdle: false,
+			reason: "active-runs-unknown",
+		};
+	}
+
+	if (livePid === undefined) {
+		return { running: false, confirmedIdle: true, activeRuns: 0, reason: "not-running" };
+	}
+
+	const hasExplicitActiveRuns =
+		state &&
+		statePid === livePid &&
+		typeof state.activeRuns === "number" &&
+		Number.isSafeInteger(state.activeRuns) &&
+		state.activeRuns >= 0;
+	if (hasExplicitActiveRuns) {
+		return {
+			running: true,
+			confirmedIdle: state.activeRuns === 0,
+			activeRuns: state.activeRuns,
+			reason: state.activeRuns === 0 ? "confirmed-idle" : "active-runs",
+		};
+	}
+
+	// Daemon is alive, but activeRuns is missing or unconfirmed (e.g. older pika-node without `activeRuns`).
+	return {
+		running: true,
+		confirmedIdle: false,
+		reason: "active-runs-unknown",
+	};
 }
 
 /**
  * Restarts the `com.pika.node` macOS LaunchAgent if installed and loaded so the local
  * daemon picks up the newly installed `Contents/Resources/pika-node` immediately.
- * Defers restart when active agent runs are reported in `$PIKA_NODE_HOME/run/state.json`
- * unless `forceRestartNode` is true (`COMPATIBILITY.md` §1.5).
+ * Defers restart when active agent runs are reported OR when a live daemon cannot be
+ * confirmed idle unless `forceRestartNode` is true (`COMPATIBILITY.md` §1.5).
  * When `destPath` is provided and the plist still references a bundled `cli.ts` inside
  * a different `.app` bundle (e.g. `apps/desktop/dist/...`), rewrites it to `destPath`
  * and reloads launchd cleanly.
  */
-export function restartLocalNodeLaunchAgent({
+export async function restartLocalNodeLaunchAgent({
 	homeDir = homedir(),
 	nodeHome = process.env.PIKA_NODE_HOME || join(homeDir, ".pika-node"),
 	uid = typeof process.getuid === "function" ? process.getuid() : undefined,
@@ -521,6 +688,7 @@ export function restartLocalNodeLaunchAgent({
 	writeFile = writeFileSync,
 	execFn = defaultExec,
 	isPidAlive = defaultIsPidAlive,
+	probeSocket = probeDaemonSocketIdle,
 	log = console.log,
 } = {}) {
 	const plistPath = join(homeDir, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
@@ -549,12 +717,47 @@ export function restartLocalNodeLaunchAgent({
 		}
 	}
 
-	const activeRuns = readActiveNodeRuns({ homeDir, nodeHome, exists, readFile, isPidAlive });
-	if (activeRuns > 0 && !forceRestartNode) {
-		log(
-			`[install-mac] Deferred restarting ${LAUNCHD_LABEL}: ${activeRuns} active agent run(s) in progress (pass --force-restart-node to interrupt, or restart when idle).`,
-		);
-		return { restarted: false, reason: "active-runs", activeRuns, deferred: true, serviceTarget, ...(plistRewritten ? { plistUpdated: true } : {}) };
+	let serviceLoaded = true;
+	let launchdPid;
+	if (!plistRewritten) {
+		try {
+			const printOut = execFn("launchctl", ["print", serviceTarget]);
+			launchdPid = parseLaunchctlPrintPid(printOut);
+		} catch {
+			serviceLoaded = false;
+		}
+		if (!serviceLoaded) {
+			return { restarted: false, reason: "not-loaded" };
+		}
+	}
+
+	if (!forceRestartNode) {
+		const idle = await confirmLocalNodeIdle({
+			homeDir,
+			nodeHome,
+			exists,
+			readFile,
+			isPidAlive,
+			knownRunningPid: launchdPid,
+			probeSocket,
+		});
+		if (!idle.confirmedIdle) {
+			const detail =
+				idle.reason === "active-runs"
+					? `${idle.activeRuns} active agent run(s) in progress`
+					: "daemon is running but idle status could not be confirmed";
+			log(
+				`[install-mac] Deferred restarting ${LAUNCHD_LABEL}: ${detail} (pass --force-restart-node to interrupt, or restart when idle).`,
+			);
+			return {
+				restarted: false,
+				reason: idle.reason,
+				...(idle.activeRuns !== undefined ? { activeRuns: idle.activeRuns } : {}),
+				deferred: true,
+				serviceTarget,
+				...(plistRewritten ? { plistUpdated: true } : {}),
+			};
+		}
 	}
 
 	if (plistRewritten) {
@@ -573,12 +776,6 @@ export function restartLocalNodeLaunchAgent({
 			log(`[install-mac] Warning: could not reload ${LAUNCHD_LABEL} (${message}); ${APP_BUNDLE_NAME} will reconcile it on launch.`);
 			return { restarted: false, reason: "reload-failed", error: message };
 		}
-	}
-
-	try {
-		execFn("launchctl", ["print", serviceTarget]);
-	} catch {
-		return { restarted: false, reason: "not-loaded" };
 	}
 
 	try {
@@ -671,7 +868,7 @@ export async function installMacApp(options = {}) {
 	}
 
 	const nodeRestart = restartNode
-		? restartLocalNodeLaunchAgent({
+		? await restartLocalNodeLaunchAgent({
 				homeDir,
 				nodeHome: options.nodeHome,
 				uid: options.uid,
@@ -682,6 +879,7 @@ export async function installMacApp(options = {}) {
 				writeFile: options.writeFile,
 				execFn,
 				isPidAlive: options.isPidAlive,
+				probeSocket: options.probeSocket,
 				log,
 			})
 		: { restarted: false, reason: "disabled" };
@@ -720,6 +918,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
 		launch: parsed.launch,
 		verify: parsed.verify,
 		restartNode: parsed.restartNode,
+		forceRestartNode: parsed.forceRestartNode,
 		dryRun: parsed.dryRun,
 		...options,
 	});

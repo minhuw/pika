@@ -215,6 +215,8 @@ interface QueuedHydration {
 
 interface ManagedSession {
 	record: CatalogAgentRecord;
+	/** Unknown optional fields loaded from disk on a `version: 1` catalog record; preserved round-trip on save. */
+	extraFields?: Record<string, unknown>;
 	placed: Placement | undefined;
 	pendingRequests: Map<string, PendingAgentUIRequest>;
 	attachments: Set<AgentPeer>;
@@ -227,6 +229,45 @@ interface ManagedSession {
 	hydrating?: Promise<void>;
 	recyclePromise?: Promise<void>;
 	servicePids: Set<number>;
+}
+
+const KNOWN_CATALOG_RECORD_KEYS = new Set([
+	"agentId",
+	"sessionId",
+	"rootSessionId",
+	"sessionIds",
+	"kind",
+	"cwd",
+	"realCwd",
+	"name",
+	"archived",
+	"pinned",
+	"generation",
+	"leafId",
+	"provider",
+	"model",
+	"thinking",
+	"sessionFile",
+	"projectKey",
+	"projectName",
+	"projectRoot",
+	"workspaceId",
+	"conversationTools",
+	"createdAt",
+	"updatedAt",
+	"runState",
+]);
+const KNOWN_SESSION_INDEX_ENTRY_KEYS = new Set(["agentId", "kind", "sessionFile"]);
+
+function extractExtraFields(raw: unknown, knownKeys: ReadonlySet<string>): Record<string, unknown> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	let extras: Record<string, unknown> | undefined;
+	for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+		if (knownKeys.has(key) || value === undefined) continue;
+		extras ??= {};
+		extras[key] = value;
+	}
+	return extras;
 }
 
 const newId = (): string => `a${randomBytes(8).toString("hex")}`;
@@ -482,6 +523,10 @@ export class AgentManager {
 	#agentsWriteProtectedReason: string | undefined;
 	#conversationsWriteProtectedReason: string | undefined;
 	#sessionIndexWriteProtectedReason: string | undefined;
+	#agentsFileExtras: Record<string, unknown> | undefined;
+	#conversationsFileExtras: Record<string, unknown> | undefined;
+	#sessionIndexFileExtras: Record<string, unknown> | undefined;
+	#sessionIndexEntryExtras = new Map<string, Record<string, unknown>>();
 
 	constructor(options: AgentManagerOptions) {
 		this.#options = options;
@@ -544,6 +589,7 @@ export class AgentManager {
 				return;
 			}
 			if (raw?.version !== 1 || !raw.entries || typeof raw.entries !== "object" || Array.isArray(raw.entries)) return;
+			this.#sessionIndexFileExtras = extractExtraFields(raw, new Set(["version", "entries"]));
 			for (const [sid, entry] of Object.entries(raw.entries)) {
 				if (
 					!sid ||
@@ -553,6 +599,10 @@ export class AgentManager {
 					(entry.kind !== "agent" && entry.kind !== "conversation")
 				) {
 					continue;
+				}
+				const entryExtras = extractExtraFields(entry, KNOWN_SESSION_INDEX_ENTRY_KEYS);
+				if (entryExtras) {
+					this.#sessionIndexEntryExtras.set(sid, entryExtras);
 				}
 				this.#sessionIndex.set(sid, {
 					agentId: entry.agentId,
@@ -579,9 +629,11 @@ export class AgentManager {
 						`refusing to load or overwrite ${agentsPath}: ${this.#agentsWriteProtectedReason}; restore a v1 backup or upgrade pika-node`,
 					);
 				} else if (raw?.version === 1 && Array.isArray(raw.agents)) {
+					this.#agentsFileExtras = extractExtraFields(raw, new Set(["version", "agents"]));
 					for (const rec of raw.agents.slice(0, this.maxCatalogAgents)) {
 						if (!rec || typeof rec.agentId !== "string" || typeof rec.sessionId !== "string" || typeof rec.cwd !== "string") continue;
 						if (rec.kind === "conversation") continue;
+						const extraFields = extractExtraFields(rec, KNOWN_CATALOG_RECORD_KEYS);
 						const rootSessionId = rec.rootSessionId || rec.sessionId;
 						const realCwd = rec.realCwd || rec.cwd;
 						const sessionIds = normalizeSessionIds(rootSessionId, rec.sessionId, rec.sessionIds);
@@ -621,6 +673,7 @@ export class AgentManager {
 						};
 						const session: ManagedSession = {
 							record: normalized,
+							...(extraFields ? { extraFields } : {}),
 							placed: this.#options.place(normalized.realCwd),
 							pendingRequests: new Map(),
 							attachments: new Set(),
@@ -662,9 +715,11 @@ export class AgentManager {
 						`refusing to load or overwrite ${conversationsPath}: ${this.#conversationsWriteProtectedReason}; restore a v1 backup or upgrade pika-node`,
 					);
 				} else if (raw?.version === 1 && Array.isArray(raw.conversations)) {
+					this.#conversationsFileExtras = extractExtraFields(raw, new Set(["version", "conversations"]));
 					for (const rec of raw.conversations) {
 						if (this.#sessions.size >= this.maxCatalogAgents) break;
 						if (!rec || typeof rec.agentId !== "string" || typeof rec.sessionId !== "string" || typeof rec.cwd !== "string") continue;
+						const extraFields = extractExtraFields(rec, KNOWN_CATALOG_RECORD_KEYS);
 						const rootSessionId = rec.rootSessionId || rec.sessionId;
 						const realCwd = rec.realCwd || rec.cwd;
 						const sessionIds = normalizeSessionIds(rootSessionId, rec.sessionId, rec.sessionIds);
@@ -692,6 +747,7 @@ export class AgentManager {
 						};
 						const session: ManagedSession = {
 							record: normalized,
+							...(extraFields ? { extraFields } : {}),
 							placed: undefined,
 							pendingRequests: new Map(),
 							attachments: new Set(),
@@ -731,8 +787,8 @@ export class AgentManager {
 	}
 
 	#saveCatalog(): void {
-		const agents: CatalogAgentRecord[] = [];
-		const conversations: CatalogAgentRecord[] = [];
+		const agents: Record<string, unknown>[] = [];
+		const conversations: Record<string, unknown>[] = [];
 		for (const session of this.#sessions.values()) {
 			const r = session.record;
 			const sessionIds = normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds);
@@ -740,6 +796,7 @@ export class AgentManager {
 			if (r.kind === "conversation") {
 				const { workspaceId: _w, projectKey: _pk, projectName: _pn, projectRoot: _pr, ...conv } = r;
 				conversations.push({
+					...(session.extraFields ?? {}),
 					...conv,
 					kind: "conversation",
 					sessionIds,
@@ -748,6 +805,7 @@ export class AgentManager {
 			} else {
 				const { conversationTools: _ct, ...agent } = r;
 				agents.push({
+					...(session.extraFields ?? {}),
 					...agent,
 					kind: "agent",
 					sessionIds,
@@ -758,7 +816,11 @@ export class AgentManager {
 			this.#options.log(`skipped persisting ${this.#options.paths.agents}: ${this.#agentsWriteProtectedReason}`);
 		} else {
 			try {
-				writeAtomic(this.#options.paths.agents, `${JSON.stringify({ version: 1, agents }, null, 2)}\n`, 0o600);
+				writeAtomic(
+					this.#options.paths.agents,
+					`${JSON.stringify({ ...(this.#agentsFileExtras ?? {}), version: 1, agents }, null, 2)}\n`,
+					0o600,
+				);
 			} catch (error) {
 				this.#options.log(`failed to persist agents catalog: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -768,7 +830,11 @@ export class AgentManager {
 				this.#options.log(`skipped persisting ${this.#options.paths.conversations}: ${this.#conversationsWriteProtectedReason}`);
 			} else {
 				try {
-					writeAtomic(this.#options.paths.conversations, `${JSON.stringify({ version: 1, conversations }, null, 2)}\n`, 0o600);
+					writeAtomic(
+						this.#options.paths.conversations,
+						`${JSON.stringify({ ...(this.#conversationsFileExtras ?? {}), version: 1, conversations }, null, 2)}\n`,
+						0o600,
+					);
 				} catch (error) {
 					this.#options.log(`failed to persist conversations catalog: ${error instanceof Error ? error.message : String(error)}`);
 				}
@@ -779,9 +845,14 @@ export class AgentManager {
 				this.#options.log(`skipped persisting ${this.#options.paths.sessionIndex}: ${this.#sessionIndexWriteProtectedReason}`);
 			} else {
 				try {
+					const entries: Record<string, Record<string, unknown>> = {};
+					for (const [sid, entry] of this.#sessionIndex.entries()) {
+						const extras = this.#sessionIndexEntryExtras.get(sid);
+						entries[sid] = { ...(extras ?? {}), ...entry };
+					}
 					writeAtomic(
 						this.#options.paths.sessionIndex,
-						`${JSON.stringify({ version: 1, entries: Object.fromEntries(this.#sessionIndex.entries()) }, null, 2)}\n`,
+						`${JSON.stringify({ ...(this.#sessionIndexFileExtras ?? {}), version: 1, entries }, null, 2)}\n`,
 						0o600,
 					);
 				} catch (error) {
@@ -1122,6 +1193,7 @@ export class AgentManager {
 				session.record.runState = "queued";
 				session.record.updatedAt = Date.now();
 				this.#saveCatalog();
+				this.#options.onChanged?.();
 				this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
 				if (options.queueIfFull) {
 					await new Promise<void>((resolvePromise, rejectPromise) => {
@@ -1350,6 +1422,7 @@ export class AgentManager {
 					this.#saveCatalog();
 					this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
 				}
+				this.#options.onChanged?.();
 				this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
 				return;
 			}
@@ -1412,6 +1485,9 @@ export class AgentManager {
 					this.#checkDrainWaiters();
 				}
 				this.#saveCatalog();
+				if (prev !== next) {
+					this.#options.onChanged?.();
+				}
 				if (rotated) {
 					this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
 					if (session.record.kind !== "conversation") {

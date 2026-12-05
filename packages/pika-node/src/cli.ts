@@ -7,6 +7,7 @@ import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { displayFingerprint, encodeLine, PROTOCOL_VERSION, type ClientRole, type DesktopCapability } from "@pika/protocol/protocol";
+import { confirmDaemonIdle } from "./drain-probe.ts";
 import { joinNode } from "./join.ts";
 import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, VERSION, type Paths } from "./paths.ts";
 import { runDaemon } from "./run.ts";
@@ -14,6 +15,7 @@ import { installService } from "./service.ts";
 import { alive } from "./socket.ts";
 import { allowPending, CREDENTIAL, loadConfig, loadIdentity, readClients, readPending, removeClient, saveConfig } from "./store.ts";
 import { performUpgrade } from "./upgrade.ts";
+import { runSupervisedActivation } from "./upgrade-supervisor.mjs";
 
 const USAGE = `pika-node ${VERSION}
 
@@ -248,14 +250,55 @@ async function serviceCmd(p: Paths, args: string[]): Promise<void> {
 
 async function upgradeCmd(p: Paths, args: string[]): Promise<void> {
 	const force = args.includes("--force");
+	const stageOnly = args.includes("--stage-only");
 	const config = loadConfig(p);
+	const currentBuildNumber = Math.max(BUILD_NUMBER, config.buildNumber ?? 0);
+
+	// Query live daemon drain status via socket (fail closed if alive and idle cannot be confirmed).
+	let latestIdle = await confirmDaemonIdle(p);
+	const activeRunsCount = (): number => {
+		if (!latestIdle.running || latestIdle.confirmedIdle) return 0;
+		return latestIdle.activeRuns && latestIdle.activeRuns > 0 ? latestIdle.activeRuns : 1;
+	};
+	const waitForDrain = async (timeoutMs: number): Promise<boolean> => {
+		const deadline = Date.now() + Math.max(0, timeoutMs);
+		while (activeRunsCount() > 0) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return false;
+			await sleep(Math.min(250, remaining));
+			latestIdle = await confirmDaemonIdle(p);
+		}
+		return true;
+	};
+
 	const result = await performUpgrade({
 		paths: p,
 		config,
 		saveConfig: (next) => saveConfig(p, next),
 		currentVersion: VERSION,
-		currentBuildNumber: Math.max(BUILD_NUMBER, config.buildNumber ?? 0),
+		currentBuildNumber,
 		force,
+		activeRunsCount,
+		waitForDrain,
+		deferRuntimeSwitch: !stageOnly,
+		...(!stageOnly
+			? {
+					activateTarget: async (ctx) => {
+						const activated = await runSupervisedActivation({
+							home: p.home,
+							targetDir: ctx.releaseDir,
+							targetVersion: ctx.targetVersion,
+							targetBuildNumber: ctx.targetBuildNumber,
+							...(ctx.previousDir ? { previousDir: ctx.previousDir } : {}),
+							previousEntry: fileURLToPath(import.meta.url),
+							previousVersion: VERSION,
+							previousBuildNumber: currentBuildNumber,
+							stopIfPreviouslyStopped: true,
+						});
+						return { version: activated.version, buildNumber: activated.buildNumber };
+					},
+				}
+			: {}),
 	});
 	process.stdout.write(`${JSON.stringify(result)}\n`);
 }

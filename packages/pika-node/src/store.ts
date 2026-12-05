@@ -79,6 +79,28 @@ function readJson(path: string): unknown {
 	}
 }
 
+const KNOWN_CONFIG_KEYS = new Set([
+	"version",
+	"server",
+	"roots",
+	"checkouts",
+	"hiddenCheckouts",
+	"checkoutNames",
+	"checkoutSettings",
+	"piPath",
+	"desktop",
+	"hostWorkerMaxOldSpaceMb",
+	"dreamIdleMinutes",
+	"releaseUrl",
+	"publisherPublicKey",
+	"buildNumber",
+	"rtcHelperPath",
+	"optionalModules",
+]);
+
+// Explicitly retired pre-release spike keys that are intentionally dropped on load/save.
+const RETIRED_CONFIG_KEYS = new Set(["projects", "hiddenProjects", "projectNames"]);
+
 export function loadConfig(p: Paths): Config {
 	if (!existsSync(p.config)) return { version: 1 };
 	const parsed = readJson(p.config);
@@ -86,6 +108,13 @@ export function loadConfig(p: Paths): Config {
 	const raw = parsed as Record<string, unknown>;
 	if (raw.version !== 1) throw new Error(`${p.config}: expected { "version": 1, ... }`);
 	const config: Config = { version: 1 };
+	// Preserve unknown optional top-level fields added by newer builds within schema version 1 (`COMPATIBILITY.md` §1.4),
+	// while still dropping explicitly retired legacy spike keys.
+	for (const [key, value] of Object.entries(raw)) {
+		if (!KNOWN_CONFIG_KEYS.has(key) && !RETIRED_CONFIG_KEYS.has(key) && value !== undefined) {
+			(config as unknown as Record<string, unknown>)[key] = value;
+		}
+	}
 	if (raw.server !== undefined) {
 		const { url, credential } = (raw.server && typeof raw.server === "object" ? raw.server : {}) as Partial<ServerConfig>;
 		if (typeof url !== "string" || !/^https?:\/\/[^/]+/.test(url)) throw new Error(`${p.config}: server.url must be an http(s) URL`);
@@ -279,9 +308,10 @@ export function assertAllowedNodePath(targetPath: string, options: PathPolicyOpt
 
 export function readClients(p: Paths): ClientsFile {
 	if (!existsSync(p.clients)) return { version: 1, clients: [] };
-	const raw = readJson(p.clients) as ClientsFile;
+	const raw = readJson(p.clients) as ClientsFile & Record<string, unknown>;
 	if (raw?.version !== 1 || !Array.isArray(raw.clients)) throw new Error(`${p.clients}: expected { "version": 1, "clients": [...] }`);
 	return {
+		...raw,
 		version: 1,
 		clients: raw.clients.map((row) => ({ ...row, role: normalizeClientRole(row.role) })),
 	};

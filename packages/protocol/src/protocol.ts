@@ -826,6 +826,8 @@ export interface Welcome {
     host: string;
     home: string;
     version: string;
+    buildNumber?: number;
+    activeRuns?: number;
     protocolVersion: number;
     role?: ClientRole;
     capabilities: string[];
@@ -1753,6 +1755,8 @@ export const parseNodeMessage = parser<NodeMessage>({
     reply: { id: requestId, "?result": anyObject, "?error": replyError },
     welcome: {
         node: id, name: label(64), host: label(255), home: isAbsolutePath, version: label(64), protocolVersion: int(1),
+        "?buildNumber": int(1),
+        "?activeRuns": int(0),
         "?role": clientRole,
         capabilities: arrayOf(label(64), 64),
         limits: object({ maxRecordBytes: int(1), maxSnapshotBytes: int(1), maxReadBytes: int(1), maxUploadBytes: int(1), maxUploadChunkBytes: int(1) }),

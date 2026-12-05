@@ -108,6 +108,8 @@ export interface LocalNodeStatus {
 export interface LocalNodeActionResult {
 	ok: boolean;
 	error?: string;
+	deferredRestart?: boolean;
+	deferredReason?: string;
 	status: LocalNodeStatus;
 	spec?: LocalNodeServiceSpec;
 }
