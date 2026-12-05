@@ -267,9 +267,16 @@ jobs:
           cleanup() {
             if [[ -f "$work_dir/home/run/daemon.pid" ]]; then
               pid=$(cat "$work_dir/home/run/daemon.pid" 2>/dev/null || true)
-              if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+              if [[ -n "$pid" ]]; then
+                kill "$pid" 2>/dev/null || true
+                for _ in $(seq 1 30); do
+                  kill -0 "$pid" 2>/dev/null || break
+                  sleep 0.1
+                done
+                kill -9 "$pid" 2>/dev/null || true
+              fi
             fi
-            rm -rf "$work_dir"
+            rm -rf "$work_dir" 2>/dev/null || true
           }
           trap cleanup EXIT
 
