@@ -694,6 +694,40 @@ async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         return (resp, effects);
     }
 
+    if method == "GET" && path == "/api/node-sync/v1/magpie" {
+        if !worker_cfg.nodes_enabled {
+            return (HttpResponse::err(404, "nodes_disabled"), effects);
+        }
+        let node = match authenticate_node_pkn(meta, req.header("authorization")) {
+            Ok(n) => n,
+            Err(e) => return (map_auth_err(e).with_no_store(), effects),
+        };
+        let resp = match crate::vault::get_node_magpie_payload(meta, worker_cfg, uid, &node.node_id) {
+            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
+        };
+        return (resp, effects);
+    }
+
+    if method == "POST" && path == "/api/node-sync/v1/magpie/ack" {
+        if !worker_cfg.nodes_enabled {
+            return (HttpResponse::err(404, "nodes_disabled"), effects);
+        }
+        let node = match authenticate_node_pkn(meta, req.header("authorization")) {
+            Ok(n) => n,
+            Err(e) => return (map_auth_err(e).with_no_store(), effects),
+        };
+        let body: crate::vault::MagpieNodeSyncAckRequest = match parse_json_body(req) {
+            Ok(v) => v,
+            Err(r) => return (r.with_no_store(), effects),
+        };
+        let resp = match crate::vault::ack_node_magpie_sync(meta, clock, &node.node_id, body) {
+            Ok(()) => HttpResponse::json(200, &json!({ "ok": true })).with_no_store(),
+            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
+        };
+        return (resp, effects);
+    }
+
     if path == "/auth/client/authorize" {
         let resp = handle_pkce_authorize_route(worker_cfg, meta, clock, id_gen, uid, req);
         return (resp, effects);
@@ -3032,6 +3066,41 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         return match handle_visitor_origins(meta, clock) {
             Ok(v) => HttpResponse::json(200, &v),
             Err(e) => map_read_err(e),
+        };
+    }
+    if req.method == "GET" && subpath == "/settings/magpie" {
+        return match crate::vault::get_magpie_settings_view(meta, ws_transport, worker_cfg) {
+            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
+            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
+        };
+    }
+    if req.method == "PUT" && subpath == "/settings/magpie" {
+        let body: crate::vault::PutMagpieSettingsRequest = match parse_json_body(req) {
+            Ok(v) => v,
+            Err(r) => return r.with_no_store(),
+        };
+        return match crate::vault::put_magpie_settings(
+            meta,
+            clock,
+            ws_transport,
+            worker_cfg,
+            uid,
+            body,
+        ) {
+            Ok((rec, view)) => {
+                crate::ws_hub::broadcast_magpie_sync_to_nodes(ws_transport, rec.revision);
+                HttpResponse::json(200, &view).with_no_store()
+            }
+            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
+        };
+    }
+    if req.method == "DELETE" && subpath == "/settings/magpie" {
+        return match crate::vault::delete_magpie_settings(meta, clock, ws_transport, worker_cfg) {
+            Ok((rec, view)) => {
+                crate::ws_hub::broadcast_magpie_sync_to_nodes(ws_transport, rec.revision);
+                HttpResponse::json(200, &view).with_no_store()
+            }
+            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
         };
     }
     if req.method == "GET" && subpath == "/settings/publishing" {

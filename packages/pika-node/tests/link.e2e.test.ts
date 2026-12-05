@@ -4,8 +4,9 @@
  * the browser: it does the handshake with src/crypto.ts, enrols, and speaks inner messages in records.
  */
 import { randomBytes } from "node:crypto";
+import { createServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -23,18 +24,49 @@ const NODE_ID = "11111111-2222-3333-4444-555555555555";
 
 /** The routing half of the pika server, for one node. */
 class FakeServer {
+    httpServer: HttpServer;
     wss: WebSocketServer;
     node: WebSocket | undefined;
     connectUrl: string | undefined;
     hello: Record<string, unknown> | undefined;
     clientPings = 0;
     rejected = 0;
+    magpiePayload: Record<string, unknown> = { revision: 0, configured: false, cleared: false, baseUrl: null, apiKey: null };
+    magpieAcks: Record<string, unknown>[] = [];
     #channels = new Map<string, (frame: Record<string, unknown>) => void>();
     #helloWaiters: (() => void)[] = [];
+    #ready: Promise<void>;
 
     constructor() {
+        this.httpServer = createServer((req, res) => {
+            if (req.headers.authorization !== `Bearer ${CREDENTIAL}`) {
+                res.writeHead(401, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: "unauthorized" }));
+                return;
+            }
+            if (req.method === "GET" && req.url === "/api/node-sync/v1/magpie") {
+                res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+                res.end(JSON.stringify(this.magpiePayload));
+                return;
+            }
+            if (req.method === "POST" && req.url === "/api/node-sync/v1/magpie/ack") {
+                const chunks: Buffer[] = [];
+                req.on("data", (chunk: Buffer) => chunks.push(chunk));
+                req.on("end", () => {
+                    try {
+                        this.magpieAcks.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+                    } catch {}
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ ok: true }));
+                });
+                return;
+            }
+            res.writeHead(404);
+            res.end();
+        });
+        this.#ready = new Promise(resolve => this.httpServer.listen(0, "127.0.0.1", () => resolve()));
         this.wss = new WebSocketServer({
-            port: 0,
+            server: this.httpServer,
             path: "/api/node/v1/connect",
             verifyClient: (info, done) => {
                 if (info.req.headers.authorization === `Bearer ${CREDENTIAL}`) return done(true);
@@ -66,7 +98,9 @@ class FakeServer {
         });
     }
 
-    get url(): string { return `http://127.0.0.1:${(this.wss.address() as AddressInfo).port}`; }
+    ready(): Promise<void> { return this.#ready; }
+
+    get url(): string { return `http://127.0.0.1:${(this.httpServer.address() as AddressInfo).port}`; }
 
     online(): Promise<void> {
         if (this.hello) return Promise.resolve();
@@ -81,7 +115,9 @@ class FakeServer {
         return { channel, send: body => this.node!.send(JSON.stringify({ type: "frame", channel, body })) };
     }
 
-    close(): Promise<void> { return new Promise(resolve => this.wss.close(() => resolve())); }
+    close(): Promise<void> {
+        return new Promise(resolve => this.wss.close(() => this.httpServer.close(() => resolve())));
+    }
 }
 
 interface BrowserChannel {
@@ -151,6 +187,7 @@ const server = new FakeServer();
 let running: Running;
 
 beforeAll(async () => {
+    await server.ready();
     writeFileSync(home.config, JSON.stringify({
         version: 1,
         server: { url: server.url, credential: CREDENTIAL },
@@ -284,4 +321,26 @@ describe("node link through a forwarding server", () => {
         await ch.client.inbox.waitFor(m => m.type === "agent.removed" && m.agentId === agent.agentId);
         removeClient(home, browser.fingerprint);
     }, 30_000);
+
+    it("auto-pulls, writes 0600 auth.json, and acks Magpie settings on settings_sync WS push", async () => {
+        server.magpiePayload = {
+            revision: 7,
+            configured: true,
+            cleared: false,
+            baseUrl: "http://127.0.0.1:19999/v1/",
+            apiKey: "mgp_e2e_secret_1234",
+            updatedAt: Date.now(),
+        };
+        server.node!.send(JSON.stringify({ type: "settings_sync", scope: "magpie", revision: 7 }));
+        await until(() => server.magpieAcks.some(a => a.revision === 7), 10_000, "magpie sync ack");
+
+        expect(statSync(home.agentAuth).mode & 0o777).toBe(0o600);
+        const authJson = JSON.parse(readFileSync(home.agentAuth, "utf8")) as Record<string, { key?: string; env?: Record<string, string> }>;
+        expect(authJson.magpie?.key).toBe("mgp_e2e_secret_1234");
+        expect(authJson.magpie?.env?.MAGPIE_BASE_URL).toBe("http://127.0.0.1:19999");
+
+        const ack = server.magpieAcks.find(a => a.revision === 7)!;
+        expect(ack.effectiveBaseUrl).toBe("http://127.0.0.1:19999");
+        expect(JSON.stringify(ack)).not.toContain("mgp_e2e_secret_1234");
+    }, 20_000);
 });

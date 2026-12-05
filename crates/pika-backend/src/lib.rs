@@ -16,6 +16,7 @@ pub mod routing;
 pub mod split_rpc;
 pub mod telemetry_api;
 pub mod ui;
+pub mod vault;
 pub mod ws_hub;
 
 pub use serde;

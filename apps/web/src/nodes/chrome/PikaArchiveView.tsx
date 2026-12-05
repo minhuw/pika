@@ -17,7 +17,7 @@ import { HerderRunsPage } from "../../pages/HerderRuns";
 import { MemoryPage } from "../../pages/Memory";
 import { SearchPage } from "../../pages/Search";
 import { SessionListPage } from "../../pages/SessionList";
-import { SettingsPage } from "../../pages/Settings";
+import { SettingsPage, type SettingsTab, type SettingsWorkspaceContext } from "../../pages/Settings";
 import { tip } from "./Tooltips";
 
 const StatisticsPage = lazy(() => import("../../pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
@@ -188,10 +188,17 @@ export interface PikaArchiveCanvasProps {
 	section: PikaArchiveSection;
 	/** Route target used by `ActiveSessionsPage` for its Chatrooms link (defaults to `"/workspace/chatrooms"`). */
 	chatroomsPath?: string;
+	/** Optional live Workspace context forwarded to `SettingsPage` (direct node auth, model refresh, add node). */
+	settingsContext?: SettingsWorkspaceContext & { initialTab?: SettingsTab };
 	className?: string;
 }
 
-export function PikaArchiveCanvas({ section, chatroomsPath = "/workspace/chatrooms", className }: PikaArchiveCanvasProps) {
+export function PikaArchiveCanvas({
+	section,
+	chatroomsPath = "/workspace/chatrooms",
+	settingsContext,
+	className,
+}: PikaArchiveCanvasProps) {
 	const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
 
 	return (
@@ -221,7 +228,7 @@ export function PikaArchiveCanvas({ section, chatroomsPath = "/workspace/chatroo
 				) : section === "search" ? (
 					<SearchPage />
 				) : (
-					<SettingsPage />
+					<SettingsPage initialTab={settingsContext?.initialTab ?? "models"} workspace={settingsContext} />
 				)}
 			</ScrollRootContext.Provider>
 		</div>

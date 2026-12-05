@@ -55,3 +55,4 @@ PIKA_PUBLIC_ENABLED = "true"
 # Set built-in password auth secret via `wrangler secret put` (never commit secrets):
 # - PIKA_AUTH_PASSWORD_HASH (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
 # - PIKA_AUTH_PASSWORD      (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
+# - PIKA_VAULT_KEY          (32-byte hex/base64 master key for AES-256-GCM synced Magpie settings vault)

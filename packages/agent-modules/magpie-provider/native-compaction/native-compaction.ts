@@ -395,7 +395,7 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 					continue;
 				}
 				if (block.type === "toolCall" && typeof block.id === "string") {
-					const [callId, rawItemId] = block.id.split("|");
+					const [callId = "", rawItemId] = block.id.split("|");
 					pendingToolCalls.set(block.id, callId);
 					items.push({
 						type: "function_call",
@@ -759,7 +759,7 @@ async function readBoundedText(
 }
 
 async function readCompactResponse(response: Response, signal?: AbortSignal): Promise<CompactResponse> {
-	if (response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "text/event-stream") {
+	if (response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "text/event-stream") {
 		const text = await readBoundedText(response, MAX_COMPACT_RESPONSE_BYTES, signal);
 		let value: unknown;
 		try {

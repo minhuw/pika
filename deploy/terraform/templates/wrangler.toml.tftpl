@@ -57,3 +57,4 @@ PIKA_TURN_KEY_ID = ${jsonencode(cloudflare_turn_key_id)}%{ endif }
 # - PIKA_AUTH_PASSWORD      (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
 # - PIKA_TURN_API_TOKEN     (Cloudflare Realtime TURN API token for POST /api/v1/rtc/ice-servers, RFC-005 §3.2)
 # - PIKA_TAIL_INGEST_SECRET (shared secret authenticating workers/pika-tail -> /__internal/tail-ingest, RFC-006 §3.1.3)
+# - PIKA_VAULT_KEY          (32-byte hex/base64 master key for AES-256-GCM synced Magpie settings vault)

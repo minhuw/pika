@@ -43,6 +43,7 @@ import {
 	type TerminalInfo,
 } from "../nodes/contract";
 import { ModelsPanel } from "../nodes/ModelsPanel";
+import type { SettingsTab } from "./Settings";
 import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
 import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChanges, usePageVisible } from "../nodes/FilePanel";
@@ -965,6 +966,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [editingSettings, setEditingSettings] = useState<{ node: string; checkoutId: string } | null>(null);
 	const [spawningAgent, setSpawningAgent] = useState<{ node: string; place: string } | null>(null);
 	const [managingModels, setManagingModels] = useState<{ node: string; providerId?: string } | null>(null);
+	const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("models");
 	const [deletingAgent, setDeletingAgent] = useState<{ node: string; agent: AgentInfo } | null>(null);
 	const [unreadAgents, setUnreadAgents] = useState<ReadonlySet<string>>(() => new Set());
 	const [repairing, setRepairing] = useState<string | null>(null);
@@ -975,6 +977,31 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [lingerWarning, setLingerWarning] = useState(false);
 	const [permission, requestPermission] = useNotificationPermission();
 	const { catalogs: modelCatalogs, refreshModels } = useNodeModelCatalog(client, snapshot);
+	const openSettingsTab = useCallback(
+		(tab: SettingsTab = "models") => {
+			setSettingsInitialTab(tab);
+			setDomain("pika");
+			setPikaSection("settings");
+			setLayout({ domain: "pika", railOpen: true });
+			if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
+		},
+		[navigate, routeView, setLayout],
+	);
+	const refreshAllModels = useCallback(() => {
+		for (const view of snapshot.nodes) {
+			if (view.link.kind === "ready") void refreshModels(view.info.id);
+		}
+	}, [refreshModels, snapshot.nodes]);
+	const handleConnectProvider = useCallback(
+		(nodeId: string, providerId?: string) => {
+			if (providerId === "magpie") {
+				openSettingsTab("models");
+				return;
+			}
+			setManagingModels({ node: nodeId, ...(providerId ? { providerId } : {}) });
+		},
+		[openSettingsTab],
+	);
 	const commands = useRef<PageCommands>({});
 	useKeyDispatch(commands);
 	usePreloads();
@@ -2884,12 +2911,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			{...(health.data?.revision ? { revision: health.data.revision } : {})}
 			theme={theme}
 			onTheme={onTheme}
-			onSettings={() => {
-				setDomain("pika");
-				setPikaSection("settings");
-				setLayout({ domain: "pika", railOpen: true });
-				if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
-			}}
+			onSettings={() => openSettingsTab("models")}
 			{...(ready || snapshot.nodes[0]
 				? {
 						onModels: () => setManagingModels({ node: (ready ?? snapshot.nodes[0]!).info.id }),
@@ -3451,7 +3473,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					home={homeOf(spawningAgent.node)}
 					providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}
 					canManageProviders={client?.clientRole(spawningAgent.node) === "admin"}
-					onConnectProvider={(providerId) => setManagingModels({ node: spawningAgent.node, ...(providerId ? { providerId } : {}) })}
+					onConnectProvider={(providerId) => handleConnectProvider(spawningAgent.node, providerId)}
 					onSpawn={async (params) => {
 						const { node, place: targetPlace } = spawningAgent;
 						const ws = hub.get(node);
@@ -3484,6 +3506,20 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							Connect or manage model providers on {viewOf(managingModels.node)?.info.name ?? managingModels.node}. Newly authenticated
 							providers appear at the top of the model picker.
 						</DialogDescription>
+						<div className="mt-2 flex items-center justify-between gap-2 border-y border-line bg-sidebar/45 px-2.5 py-1.5 text-[12px]">
+							<span className="text-muted">Want Magpie synced to all nodes automatically?</span>
+							<button
+								type="button"
+								onClick={() => {
+									setManagingModels(null);
+									openSettingsTab("models");
+								}}
+								data-open-magpie-settings=""
+								className="shrink-0 font-medium text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
+							>
+								Configure in Settings →
+							</button>
+						</div>
 						<div className="mt-3 max-h-[65vh] overflow-y-auto pr-0.5">
 							<ModelsPanel
 								nodeId={managingModels.node}
@@ -3741,7 +3777,17 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		>
 			{domain === "pika" ? (
 				<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview={pikaSection === "active" ? "active" : undefined}>
-					<PikaArchiveCanvas section={pikaSection} chatroomsPath="/workspace/chatrooms" />
+					<PikaArchiveCanvas
+						section={pikaSection}
+						chatroomsPath="/workspace/chatrooms"
+						settingsContext={{
+							client,
+							nodes: snapshot.nodes,
+							onRefreshAllModels: refreshAllModels,
+							onAddNode: () => setAddNodeOpen(true),
+							initialTab: settingsInitialTab,
+						}}
+					/>
 				</div>
 			) : domain === "chatrooms" ? (
 				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
@@ -3758,6 +3804,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						providersByNode={modelCatalogs}
 						clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
 						onConnectProvider={(providerId, targetNodeId) => {
+							if (providerId === "magpie") {
+								openSettingsTab("models");
+								return;
+							}
 							const targetNode = targetNodeId ?? activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;
 							if (targetNode) setManagingModels({ node: targetNode, ...(providerId ? { providerId } : {}) });
 						}}
@@ -3893,7 +3943,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 											setDomain("agents");
 											setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "changes" });
 										}}
-										onConnectProvider={(providerId) => setManagingModels({ node: ready.info.id, ...(providerId ? { providerId } : {}) })}
+										onConnectProvider={(providerId) => handleConnectProvider(ready.info.id, providerId)}
 										onSubmitDraft={(tabId, params) => submitDraftThread(ready.info.id, place!, tabId, params)}
 										onOpenSpawnDialog={() => setSpawningAgent({ node: ready.info.id, place: place! })}
 										terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
@@ -4015,7 +4065,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										highlightsOpen={false}
 										surfaceChips={activeSurfaceChips}
 										onDismissSurfaceChip={dismissSurfaceChip}
-										onConnectProvider={(providerId) => setManagingModels({ node: ready.info.id, ...(providerId ? { providerId } : {}) })}
+										onConnectProvider={(providerId) => handleConnectProvider(ready.info.id, providerId)}
 										onAttach={agentActions.attach}
 										onDetach={agentActions.detach}
 										{...(agentActions.loadMore ? { onLoadMore: agentActions.loadMore } : {})}
@@ -4039,7 +4089,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										providers={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
 										{...(readyFiles ? { files: readyFiles } : {})}
 										canManageProviders={client?.clientRole(ready.info.id) === "admin"}
-										onConnectProvider={(providerId) => setManagingModels({ node: ready.info.id, ...(providerId ? { providerId } : {}) })}
+										onConnectProvider={(providerId) => handleConnectProvider(ready.info.id, providerId)}
 										{...(place ? { onOpenSpawnDialog: () => setSpawningAgent({ node: ready.info.id, place }) } : {})}
 										connected={Boolean(client?.channel(ready.info.id))}
 										surfaceChips={activeSurfaceChips}

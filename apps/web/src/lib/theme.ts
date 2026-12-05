@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { readLocal, writeLocal } from "./storage";
+import { readLocal, removeLocal, writeLocal } from "./storage";
 
 export type Theme = "light" | "dark";
+export type ThemePreference = Theme | "system";
 
 export const THEME_STORAGE_KEY = "pika-theme";
 
@@ -17,6 +18,23 @@ function systemTheme(): Theme {
 
 export function initialTheme(): Theme {
 	return storedTheme() ?? systemTheme();
+}
+
+export function readThemePreference(): ThemePreference {
+	return storedTheme() ?? "system";
+}
+
+/** Persists a Light / Dark / System theme preference and immediately updates `<html data-theme>`. */
+export function applyThemePreference(pref: ThemePreference): Theme {
+	if (pref === "system") {
+		removeLocal(THEME_STORAGE_KEY);
+		const resolved = systemTheme();
+		if (typeof document !== "undefined") document.documentElement.dataset.theme = resolved;
+		return resolved;
+	}
+	writeLocal(THEME_STORAGE_KEY, pref);
+	if (typeof document !== "undefined") document.documentElement.dataset.theme = pref;
+	return pref;
 }
 
 /** Applies the theme to `<html data-theme>`; follows the system until the user picks one. */

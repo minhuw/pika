@@ -1567,3 +1567,221 @@ async fn rfc008_independent_200_quotas_and_lazy_project_room_lifecycle_lru_and_a
         })
         .unwrap();
 }
+
+// ============================================================================
+// Test 6: Encrypted Magpie Vault + Multi-Node Sync (Auth isolation, overrides, WS push & reconnect)
+// ============================================================================
+
+#[tokio::test]
+async fn magpie_vault_encrypted_sync_isolation_overrides_and_ws_push() {
+    let mut h = Harness::new();
+    h.worker_cfg.vault_key = Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
+
+    let (node_mac_id, node_mac_tok) = h.create_node("macbook").await;
+    let (node_linux_id, node_linux_tok) = h.create_node("linux-box").await;
+
+    // 1. Connect `macbook` as an online NodeAgent WS (`linux-box` stays offline for now).
+    let mac_auth = format!("Bearer {node_mac_tok}");
+    let mac_ws = h
+        .call(
+            "/api/node/v1/connect?v=2",
+            "GET",
+            vec![("upgrade", "websocket"), ("authorization", &mac_auth)],
+            vec![],
+        )
+        .await;
+    assert_eq!(mac_ws.status, 101);
+    let mac_cid = mac_ws.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
+    let mac_hello = h.send_ws(
+        &mac_cid,
+        json!({
+            "type": "hello",
+            "host": "mbp.local",
+            "version": "0.1.0",
+            "protocolVersions": [1],
+            "publicKey": "pk_mac_01"
+        }),
+    );
+    assert!(mac_hello.iter().any(|f| f["type"] == "welcome"));
+    // Revision is still 0, so no `settings_sync` frame yet.
+    assert!(!mac_hello.iter().any(|f| f["type"] == "settings_sync"));
+
+    // 2. Owner GET before configuration.
+    let initial = h.get("/api/v1/settings/magpie").await;
+    assert_eq!(initial.status, 200);
+    let init_json = json_body(&initial);
+    assert_eq!(init_json["vaultConfigured"], true);
+    assert_eq!(init_json["configured"], false);
+    assert_eq!(init_json["revision"], 0);
+    assert_eq!(init_json["hasApiKey"], false);
+
+    // 3. Owner PUT with global URL, API key, and per-node override for `macbook`.
+    let secret_key = "mgp_super_secret_token_9876";
+    let put_resp = h
+        .put_json(
+            "/api/v1/settings/magpie",
+            json!({
+                "baseUrl": "https://magpie.example.dev/v1/",
+                "apiKey": secret_key,
+                "nodeOverrides": {
+                    &node_mac_id: { "baseUrl": "http://127.0.0.1:3425/v1" }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(put_resp.status, 200, "PUT magpie failed: {}", body_str(&put_resp));
+    // Must include `Cache-Control: no-store` and NEVER leak plaintext API key.
+    assert!(
+        put_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store")),
+        "owner magpie settings response must be no-store"
+    );
+    assert!(!body_str(&put_resp).contains(secret_key));
+    let put_json = json_body(&put_resp);
+    assert_eq!(put_json["configured"], true);
+    assert_eq!(put_json["revision"], 1);
+    assert_eq!(put_json["baseUrl"], "https://magpie.example.dev");
+    assert_eq!(put_json["hasApiKey"], true);
+    assert_eq!(put_json["keyHint"], "••••9876");
+
+    // Verify SQLite stores ciphertext, NEVER plaintext secret.
+    h.meta
+        .read(|r| {
+            let rows = r.query(
+                "SELECT value FROM settings WHERE key = 'vault:magpie'",
+                &[],
+            )?;
+            let raw = match rows.first().and_then(|row| row.0.first()) {
+                Some(SqlVal::Text(s)) => s.clone(),
+                _ => panic!("expected vault:magpie row"),
+            };
+            assert!(!raw.contains(secret_key), "plaintext API key must never exist in SQLite");
+            assert!(raw.contains("aes-256-gcm"));
+            Ok(())
+        })
+        .unwrap();
+
+    // Online `macbook` immediately received WS `settings_sync` for revision 1!
+    let mac_pushed = h.ws.take_inbox_json(&mac_cid);
+    assert!(
+        mac_pushed
+            .iter()
+            .any(|f| f["type"] == "settings_sync" && f["scope"] == "magpie" && f["revision"] == 1),
+        "online node must receive WS settings_sync on PUT: {mac_pushed:?}"
+    );
+
+    // 4. Strict auth boundary separation:
+    //    - `Bearer pkn_` MUST be rejected (403) on owner `/api/v1/settings/magpie`
+    //    - Unauthenticated/owner caller without `Bearer pkn_` MUST be rejected (401) on `/api/node-sync/v1/magpie`
+    let pkn_on_owner = h
+        .call("/api/v1/settings/magpie", "GET", vec![("authorization", &mac_auth)], vec![])
+        .await;
+    assert_eq!(pkn_on_owner.status, 403);
+    let owner_on_node_sync = h.get("/api/node-sync/v1/magpie").await;
+    assert_eq!(owner_on_node_sync.status, 401);
+
+    // 5. Node pull returns decrypted key + per-node override for `macbook`, global URL for `linux-box`.
+    let mac_pull = h
+        .call("/api/node-sync/v1/magpie", "GET", vec![("authorization", &mac_auth)], vec![])
+        .await;
+    assert_eq!(mac_pull.status, 200);
+    let mac_payload = json_body(&mac_pull);
+    assert_eq!(mac_payload["revision"], 1);
+    assert_eq!(mac_payload["configured"], true);
+    assert_eq!(mac_payload["cleared"], false);
+    assert_eq!(mac_payload["baseUrl"], "http://127.0.0.1:3425");
+    assert_eq!(mac_payload["apiKey"], secret_key);
+
+    let linux_auth = format!("Bearer {node_linux_tok}");
+    let linux_pull = h
+        .call("/api/node-sync/v1/magpie", "GET", vec![("authorization", &linux_auth)], vec![])
+        .await;
+    assert_eq!(linux_pull.status, 200);
+    let linux_payload = json_body(&linux_pull);
+    assert_eq!(linux_payload["revision"], 1);
+    assert_eq!(linux_payload["baseUrl"], "https://magpie.example.dev");
+    assert_eq!(linux_payload["apiKey"], secret_key);
+
+    // 6. Offline `linux-box` connects later -> hello automatically pushes `settings_sync` rev 1!
+    let linux_ws = h
+        .call(
+            "/api/node/v1/connect?v=2",
+            "GET",
+            vec![("upgrade", "websocket"), ("authorization", &linux_auth)],
+            vec![],
+        )
+        .await;
+    assert_eq!(linux_ws.status, 101);
+    let linux_cid = linux_ws.ws_accept.as_ref().unwrap().attachment.conn_id.clone();
+    let linux_hello = h.send_ws(
+        &linux_cid,
+        json!({
+            "type": "hello",
+            "host": "linux.local",
+            "version": "0.1.0",
+            "protocolVersions": [1],
+            "publicKey": "pk_linux_01"
+        }),
+    );
+    assert!(
+        linux_hello
+            .iter()
+            .any(|f| f["type"] == "settings_sync" && f["scope"] == "magpie" && f["revision"] == 1),
+        "reconnecting node must automatically receive settings_sync on hello: {linux_hello:?}"
+    );
+
+    // 7. `macbook` posts sync ACK -> owner GET reflects syncedRevision & modelCount.
+    let ack_resp = h
+        .post_json(
+            "/api/node-sync/v1/magpie/ack",
+            vec![("authorization", &mac_auth)],
+            json!({
+                "revision": 1,
+                "modelCount": 14,
+                "effectiveBaseUrl": "http://127.0.0.1:3425"
+            }),
+        )
+        .await;
+    assert_eq!(ack_resp.status, 200);
+    let view_after_ack = json_body(&h.get("/api/v1/settings/magpie").await);
+    let nodes = view_after_ack["nodes"].as_array().unwrap();
+    let mac_row = nodes.iter().find(|n| n["nodeId"] == node_mac_id).unwrap();
+    assert_eq!(mac_row["online"], true);
+    assert_eq!(mac_row["syncedRevision"], 1);
+    assert_eq!(mac_row["modelCount"], 14);
+    assert_eq!(mac_row["overrideBaseUrl"], "http://127.0.0.1:3425");
+    assert_eq!(mac_row["effectiveBaseUrl"], "http://127.0.0.1:3425");
+    let linux_row = nodes.iter().find(|n| n["nodeId"] == node_linux_id).unwrap();
+    assert_eq!(linux_row["online"], true);
+    assert!(linux_row["syncedRevision"].is_null());
+
+    // 8. Owner DELETE clears settings, bumps revision to 2, and pushes settings_sync rev 2 to both nodes.
+    let del_resp = h.delete("/api/v1/settings/magpie").await;
+    assert_eq!(del_resp.status, 200);
+    let del_json = json_body(&del_resp);
+    assert_eq!(del_json["configured"], false);
+    assert_eq!(del_json["revision"], 2);
+    assert_eq!(del_json["hasApiKey"], false);
+
+    assert!(
+        h.ws.take_inbox_json(&mac_cid)
+            .iter()
+            .any(|f| f["type"] == "settings_sync" && f["revision"] == 2)
+    );
+    assert!(
+        h.ws.take_inbox_json(&linux_cid)
+            .iter()
+            .any(|f| f["type"] == "settings_sync" && f["revision"] == 2)
+    );
+
+    let cleared_pull = json_body(
+        &h.call("/api/node-sync/v1/magpie", "GET", vec![("authorization", &mac_auth)], vec![])
+            .await,
+    );
+    assert_eq!(cleared_pull["revision"], 2);
+    assert_eq!(cleared_pull["cleared"], true);
+    assert!(cleared_pull["apiKey"].is_null());
+    assert!(cleared_pull["baseUrl"].is_null());
+}

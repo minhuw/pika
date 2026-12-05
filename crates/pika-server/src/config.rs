@@ -104,6 +104,8 @@ pub struct ServerConfig {
     pub turn_secret: Option<String>,
     /// Optional secret authenticating `POST /__internal/tail-ingest` (`PIKA_TAIL_INGEST_SECRET`).
     pub tail_ingest_secret: Option<String>,
+    /// Optional 256-bit master key for AES-256-GCM encrypted synced settings (`PIKA_VAULT_KEY`).
+    pub vault_key: Option<String>,
     /// Enable Net USD estimates in `GET /api/v1/telemetry` (`PIKA_TELEMETRY_NET_USD=1`).
     pub telemetry_net_usd_enabled: bool,
 }
@@ -175,10 +177,12 @@ pub fn origin_of(url: &str) -> Option<String> {
 
 impl ServerConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir: PathBuf = data_dir.into();
+        let vault_key = env_non_empty("PIKA_VAULT_KEY").or_else(|| ensure_local_vault_key(&data_dir));
         Self {
             bind: DEFAULT_BIND.into(),
             base_path: "/".into(),
-            data_dir: data_dir.into(),
+            data_dir,
             auth: AuthMode::Password,
             password_file: None,
             password: None,
@@ -194,6 +198,7 @@ impl ServerConfig {
             turn_urls: env_csv("PIKA_TURN_URLS"),
             turn_secret: env_non_empty("PIKA_TURN_SECRET"),
             tail_ingest_secret: env_non_empty("PIKA_TAIL_INGEST_SECRET"),
+            vault_key,
             telemetry_net_usd_enabled: env_flag_enabled("PIKA_TELEMETRY_NET_USD"),
         }
     }
@@ -245,6 +250,7 @@ impl ServerConfig {
             turn_urls: self.turn_urls.clone(),
             turn_secret: self.turn_secret.clone(),
             tail_ingest_secret: self.tail_ingest_secret.clone(),
+            vault_key: self.vault_key.clone(),
             telemetry_net_usd_enabled: self.telemetry_net_usd_enabled,
             ..BackendConfig::default()
         }
@@ -256,6 +262,28 @@ pub fn env_non_empty(name: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+}
+
+/// Loads or creates a `0600` 32-byte random hex vault key under `<data_dir>/vault.key`
+/// so standalone native `pika` servers encrypt synced secrets out of the box when `PIKA_VAULT_KEY` is unset.
+pub fn ensure_local_vault_key(data_dir: &std::path::Path) -> Option<String> {
+    let key_path = data_dir.join("vault.key");
+    if let Ok(existing) = std::fs::read_to_string(&key_path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let hex_key = pika_backend::vault::generate_vault_key_hex().ok()?;
+    if std::fs::write(&key_path, format!("{hex_key}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Some(hex_key)
 }
 
 pub fn env_csv(name: &str) -> Vec<String> {

@@ -94,6 +94,7 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
         .unwrap_or_default();
     cfg.turn_secret = env_opt_str(env, "PIKA_TURN_SECRET");
     cfg.tail_ingest_secret = env_opt_str(env, "PIKA_TAIL_INGEST_SECRET");
+    cfg.vault_key = env_opt_str(env, "PIKA_VAULT_KEY");
     cfg.telemetry_net_usd_enabled = env_opt_str(env, "PIKA_TELEMETRY_NET_USD").is_some_and(|v| {
         matches!(
             v.to_ascii_lowercase().as_str(),

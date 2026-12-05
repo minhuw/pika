@@ -618,7 +618,7 @@ export class Daemon {
 			}
 			case "models.sync_magpie": {
 				this.#requireAdmin(peer, "models.sync_magpie");
-				return this.models.syncMagpie(request);
+				return await this.models.syncMagpie(request);
 			}
 
 			// Node operational RPCs (RFC-004 §3.1.3 & RFC-006 §3.3)

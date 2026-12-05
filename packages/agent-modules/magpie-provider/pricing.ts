@@ -23,8 +23,10 @@ function equalCosts(left: ModelCost, right: ModelCost): boolean {
 	const leftTiers = left.tiers ?? [];
 	const rightTiers = right.tiers ?? [];
 	return equalRates(left, right) && leftTiers.length === rightTiers.length
-		&& leftTiers.every((tier, index) => tier.inputTokensAbove === rightTiers[index].inputTokensAbove
-			&& equalRates(tier, rightTiers[index]));
+		&& leftTiers.every((tier, index) => {
+			const rightTier = rightTiers[index];
+			return rightTier !== undefined && tier.inputTokensAbove === rightTier.inputTokensAbove && equalRates(tier, rightTier);
+		});
 }
 
 /** Canonical prices by exact final segment, then the base before one `@` parameter. Conflicting prices for a name stay unavailable. */

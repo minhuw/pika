@@ -147,6 +147,37 @@ export interface PublishingSettings {
 	conflicts?: PublishingConflict[];
 }
 
+export interface MagpieNodeSyncView {
+	nodeId: string;
+	name: string;
+	online: boolean;
+	overrideBaseUrl: string | null;
+	syncedRevision: number | null;
+	syncedAt: number | null;
+	modelCount: number | null;
+	effectiveBaseUrl: string | null;
+	error: string | null;
+}
+
+export interface MagpieSettingsResponse {
+	vaultConfigured: boolean;
+	configured: boolean;
+	revision: number;
+	baseUrl: string | null;
+	hasApiKey: boolean;
+	keyHint: string | null;
+	nodeOverrides: Record<string, { baseUrl: string }>;
+	updatedAt: number | null;
+	nodes: MagpieNodeSyncView[];
+}
+
+export interface PutMagpieSettingsRequest {
+	baseUrl?: string;
+	apiKey?: string;
+	clearApiKey?: boolean;
+	nodeOverrides?: Record<string, { baseUrl: string | null }>;
+}
+
 /** What a deletion removed, or would remove. */
 export interface Deletion {
 	deletedSessions: number;
@@ -352,6 +383,21 @@ export class PikaApi {
 
 	publishing(): Promise<PublishingSettings> {
 		return this.request("settings/publishing");
+	}
+
+	/** Encrypted Magpie gateway settings and per-node sync status (`GET /api/v1/settings/magpie`). */
+	magpieSettings(): Promise<MagpieSettingsResponse> {
+		return this.request("settings/magpie");
+	}
+
+	/** Encrypts and saves Magpie settings, pushing `settings_sync` to online nodes (`PUT /api/v1/settings/magpie`). */
+	saveMagpieSettings(body: PutMagpieSettingsRequest): Promise<MagpieSettingsResponse> {
+		return this.send("settings/magpie", "PUT", body);
+	}
+
+	/** Clears Magpie settings and pushes a clear revision to all nodes (`DELETE /api/v1/settings/magpie`). */
+	deleteMagpieSettings(): Promise<MagpieSettingsResponse> {
+		return this.send("settings/magpie", "DELETE");
 	}
 
 	setPublished(project: string, published: boolean, projectKey?: string): Promise<PublishingSettings> {

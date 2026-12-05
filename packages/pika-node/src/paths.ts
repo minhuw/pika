@@ -31,6 +31,7 @@ export interface Paths {
 	uploads: string;
 	leasesDir: string;
 	relayDedupe: string;
+	magpieSyncState: string;
 	runtimeLink: string;
 }
 
@@ -60,6 +61,7 @@ export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pik
 		uploads: join(home, "uploads"),
 		leasesDir: join(run, "leases"),
 		relayDedupe: join(run, "relay-dedupe.json"),
+		magpieSyncState: join(run, "magpie-sync.json"),
 		runtimeLink: join(home, "runtime", "current"),
 	};
 }

@@ -46,3 +46,12 @@ export function writeLocal(key: string, value: string): void {
 		// Private browsing or quota full; continue with in-memory state.
 	}
 }
+
+/** Removes a base-scoped `localStorage` entry, ignoring storage errors. */
+export function removeLocal(key: string): void {
+	try {
+		localStorage.removeItem(storageKey(key));
+	} catch {
+		// Ignore private browsing/storage errors.
+	}
+}

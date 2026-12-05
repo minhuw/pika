@@ -7,7 +7,7 @@ function fastEnabled(ctx: ExtensionContext): boolean {
 	const branch = ctx.sessionManager.getBranch();
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index];
-		if (entry.type !== "custom" || entry.customType !== FAST_ENTRY) continue;
+		if (!entry || entry.type !== "custom" || entry.customType !== FAST_ENTRY) continue;
 		const data = entry.data;
 		if (data && typeof data === "object" && "enabled" in data && typeof data.enabled === "boolean") return data.enabled;
 	}

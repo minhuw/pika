@@ -1,19 +1,40 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
+import { MagpieSettingsSection } from "../components/MagpieSettingsSection";
 import { BUTTON, Callout, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines, Switch } from "../components/ui";
 import { VisitorOriginsSection } from "../components/VisitorOrigins";
 import { ambiguousProjectCandidates, ApiError, useApi, type PublishingProjectEntry } from "../lib/api";
 import { formatCount, plural } from "../lib/format";
+import { applyThemePreference, readThemePreference, type ThemePreference } from "../lib/theme";
 import type { AdoptLocalCandidate, PublishingConflict } from "../lib/types";
+import type { NodesClient, NodeView } from "../nodes/client";
+import { ModelsPanel } from "../nodes/ModelsPanel";
 
 const PUBLISHING_KEY = ["settings", "publishing"] as const;
 const CONFLICTS_KEY = ["settings", "publishing", "conflicts"] as const;
 const ADOPT_CANDIDATES_KEY = ["projects", "adopt-candidates"] as const;
+const NODES_LIST_KEY = ["settings", "nodes"] as const;
 
 /** The published projects table's columns: the project, its trajectories, its status, and its switch. */
 const ROW = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-1.5 sm:grid-cols-[minmax(0,1fr)_132px_minmax(0,220px)_auto]";
-const INPUT = "mt-1 h-8 w-full rounded-[5px] border border-line-strong bg-page px-2.5 text-[13.5px] outline-none focus:border-accent";
+const INPUT = "mt-1 h-8 w-full rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] outline-none focus:border-accent";
+
+export type SettingsTab = "all" | "models" | "nodes" | "appearance" | "publishing";
+
+export interface SettingsWorkspaceContext {
+	client?: NodesClient | null;
+	nodes?: readonly NodeView[];
+	onRefreshAllModels?: () => void;
+	onAddNode?: () => void;
+}
+
+export interface SettingsPageProps {
+	/** Initial tab (`"all"` on standalone `/settings`; `"models"` when opened inside Workspace). */
+	initialTab?: SettingsTab;
+	/** Optional live Workspace node-client context for per-node direct provider auth & fleet actions. */
+	workspace?: SettingsWorkspaceContext;
+}
 
 interface DeletingTarget {
 	project: string;
@@ -79,7 +100,7 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 				)}
 
 				{candidates && candidates.length > 0 ? (
-					<div className="mt-3 space-y-2 rounded-[6px] border border-yellow-glyph/40 bg-sidebar/60 p-3" data-ambiguous-project-candidates="">
+					<div className="mt-3 space-y-2 rounded-[4px] border border-yellow-glyph/40 bg-sidebar/60 p-3" data-ambiguous-project-candidates="">
 						<p className="text-[13px] font-medium text-ink">Multiple projects match “{target.project}”.</p>
 						<p className="text-[12.5px] text-muted">Choose which canonical project to preview and delete:</p>
 						<ul className="space-y-1.5">
@@ -113,7 +134,7 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 				)}
 
 				{crossChildren.length > 0 && (
-					<div className="mt-3 rounded-[6px] border border-yellow-glyph/40 bg-sidebar/60 p-3 text-[12.5px]" data-cross-project-children="">
+					<div className="mt-3 rounded-[4px] border border-yellow-glyph/40 bg-sidebar/60 p-3 text-[12.5px]" data-cross-project-children="">
 						<p className="font-medium text-ink">
 							{plural(crossChildren.length, "child session")} in other projects will also be deleted:
 						</p>
@@ -221,7 +242,7 @@ function PublishingConflictCard({
 
 	return (
 		<div
-			className="rounded-md border border-yellow-glyph/45 bg-sidebar p-3.5 text-[13px]"
+			className="border-l-2 border-yellow-glyph bg-sidebar/55 px-3.5 py-3 text-[13px]"
 			data-publishing-conflict={conflict.legacyName}
 		>
 			<div className="font-semibold text-ink">
@@ -309,11 +330,11 @@ function AdoptLocalProjectsSection({
 	};
 
 	return (
-		<section className="mt-10" aria-labelledby="adopt-local-title" data-adopt-local-section="">
-			<h2 id="adopt-local-title" className="text-[16px] font-semibold">
+		<section className="mt-8 border-t border-line pt-6" aria-labelledby="adopt-local-title" data-adopt-local-section="">
+			<h2 id="adopt-local-title" className="text-[14px] font-semibold text-ink">
 				Adopt local projects
 			</h2>
-			<p className="mt-1 max-w-[72ch] text-[13.5px] text-muted">
+			<p className="mt-1 max-w-[72ch] text-[13px] text-muted">
 				Local directories that later gained a git remote can be adopted into their canonical repository key so older sessions, memories, and Herder runs stay together.
 			</p>
 			{error && (
@@ -321,12 +342,12 @@ function AdoptLocalProjectsSection({
 					{error}
 				</div>
 			)}
-			<ul className="mt-4 max-w-[860px] space-y-2.5">
+			<ul className="mt-3 max-w-[860px] border-t border-line">
 				{candidates.map((candidate) => (
 					<li
 						key={`${candidate.fromKey}->${candidate.toKey}`}
 						data-adopt-candidate={candidate.fromKey}
-						className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-sidebar/50 px-3.5 py-2.5 text-[13px]"
+						className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-1 py-2.5 text-[13px] hover:bg-hover/60"
 					>
 						<div className="min-w-0 space-y-0.5">
 							<div className="font-medium text-ink">
@@ -357,10 +378,273 @@ function AdoptLocalProjectsSection({
 	);
 }
 
-export function SettingsPage() {
+function DirectProvidersSection({ workspace }: { workspace?: SettingsWorkspaceContext }) {
+	const readyNodes = useMemo(
+		() => (workspace?.nodes ?? []).filter((n) => n.link.kind === "ready"),
+		[workspace?.nodes],
+	);
+	const [selectedNodeId, setSelectedNodeId] = useState<string>(() => readyNodes[0]?.info.id ?? "");
+
+	useEffect(() => {
+		if (readyNodes.length > 0 && !readyNodes.some((n) => n.info.id === selectedNodeId)) {
+			setSelectedNodeId(readyNodes[0]!.info.id);
+		}
+	}, [readyNodes, selectedNodeId]);
+
+	if (!workspace?.client) return null;
+
+	const activeNode = readyNodes.find((n) => n.info.id === selectedNodeId) ?? readyNodes[0];
+
+	return (
+		<section className="mt-7 border-t border-line pt-6" aria-labelledby="direct-providers-title" data-direct-providers-section="">
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h2 id="direct-providers-title" className="text-[14px] font-semibold text-ink">
+						Direct Providers (Per-Node)
+					</h2>
+					<p className="mt-0.5 text-[12.5px] text-muted">
+						Optional direct OAuth or API-key logins stored only on an individual node over E2E encrypted RPC.
+					</p>
+				</div>
+				{readyNodes.length > 1 && (
+					<select
+						value={activeNode?.info.id ?? ""}
+						onChange={(event) => setSelectedNodeId(event.target.value)}
+						aria-label="Select node for direct providers"
+						className="h-7 rounded-[4px] border border-line-strong bg-page px-2 text-[12px] text-ink outline-none focus:border-accent"
+					>
+						{readyNodes.map((node) => (
+							<option key={node.info.id} value={node.info.id}>
+								{node.info.name}
+							</option>
+						))}
+					</select>
+				)}
+			</div>
+
+			{!activeNode ? (
+				<p className="mt-3 text-[12.5px] text-subtle">
+					Connect at least one online node in Workspace to configure direct per-node provider logins. Global Magpie settings above work even while nodes are offline.
+				</p>
+			) : (
+				<div className="mt-3 max-w-[820px]">
+					<ModelsPanel
+						key={activeNode.info.id}
+						nodeId={activeNode.info.id}
+						nodeName={activeNode.info.name}
+						client={workspace.client}
+						embedded
+						onChanged={workspace.onRefreshAllModels}
+					/>
+				</div>
+			)}
+		</section>
+	);
+}
+
+function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspaceContext }) {
+	const api = useApi();
+	const nodesQuery = useQuery({
+		queryKey: NODES_LIST_KEY,
+		queryFn: async () => {
+			try {
+				return await api.listNodes();
+			} catch (cause) {
+				if (cause instanceof ApiError && cause.status === 404) return { items: [] };
+				throw cause;
+			}
+		},
+		retry: false,
+	});
+
+	const liveById = useMemo(() => {
+		const map = new Map<string, NodeView>();
+		for (const view of workspace?.nodes ?? []) map.set(view.info.id, view);
+		return map;
+	}, [workspace?.nodes]);
+
+	const items = nodesQuery.data?.items ?? [];
+
+	return (
+		<section aria-labelledby="nodes-fleet-title" data-nodes-fleet-section="">
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h2 id="nodes-fleet-title" className="text-[14px] font-semibold text-ink">
+						Nodes &amp; Fleet
+					</h2>
+					<p className="mt-0.5 text-[12.5px] text-muted">
+						Machines paired to your Pika account. Paired nodes automatically pull synced Magpie settings on connect.
+					</p>
+				</div>
+				{workspace?.onAddNode ? (
+					<button type="button" onClick={workspace.onAddNode} className={cx(BUTTON.primary, "h-8 px-3 text-[12.5px]")} data-settings-add-node="">
+						+ Add Machine / Node
+					</button>
+				) : (
+					<Link to="/workspace" className={cx(BUTTON.secondary, "h-8 px-3 text-[12.5px]")}>
+						Open Workspace ↗
+					</Link>
+				)}
+			</div>
+
+			{nodesQuery.isPending ? (
+				<div className="mt-4">
+					<SkeletonLines lines={3} />
+				</div>
+			) : nodesQuery.isError ? (
+				<div className="mt-4">
+					<ErrorState error={nodesQuery.error} onRetry={() => void nodesQuery.refetch()} />
+				</div>
+			) : items.length === 0 ? (
+				<EmptyState title="No nodes paired yet">
+					Add a Mac or Linux machine to run terminals, coding agents, and synced Magpie models.
+				</EmptyState>
+			) : (
+				<div className="mt-4 max-w-[820px]">
+					<div
+						className="hidden grid-cols-[minmax(0,1fr)_110px_130px_140px] items-end gap-3 border-b border-line-strong pb-1.5 text-[11px] font-medium text-subtle sm:grid"
+						aria-hidden="true"
+					>
+						<span>Node</span>
+						<span>Hub</span>
+						<span>Channel</span>
+						<span className="text-right">Host / Version</span>
+					</div>
+					<ul>
+						{items.map((node) => {
+							const live = liveById.get(node.id);
+							const linkKind = live?.link.kind;
+							return (
+								<li
+									key={node.id}
+									data-settings-node-row={node.id}
+									className="grid grid-cols-1 items-center gap-2 border-b border-line py-2 text-[12.5px] hover:bg-hover/60 sm:grid-cols-[minmax(0,1fr)_110px_130px_140px] sm:gap-3"
+								>
+									<div className="min-w-0">
+										<div className="flex items-center gap-2">
+											<span className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")} />
+											<span className="truncate font-medium text-ink">{node.name}</span>
+										</div>
+										<div className="truncate font-mono text-[11px] text-subtle">
+											{node.host ? `${node.host} · ` : ""}
+											{node.id}
+										</div>
+									</div>
+									<div>
+										<Pill tone={node.online ? "green" : "neutral"}>{node.online ? "Online" : "Offline"}</Pill>
+									</div>
+									<div className="text-[12px] text-muted">
+										{linkKind === "ready"
+											? "E2E ready"
+											: linkKind
+												? linkKind.replace(/_/g, " ")
+												: node.online
+													? "Connected"
+													: "—"}
+									</div>
+									<div className="font-mono text-[11.5px] text-subtle sm:text-right">
+										{live?.info.version || node.host || node.lastHost || "—"}
+									</div>
+								</li>
+							);
+						})}
+					</ul>
+				</div>
+			)}
+		</section>
+	);
+}
+
+function AppearanceSection() {
+	const [pref, setPref] = useState<ThemePreference>(() => readThemePreference());
+
+	const choose = (next: ThemePreference) => {
+		setPref(next);
+		applyThemePreference(next);
+	};
+
+	const options: readonly { id: ThemePreference; label: string }[] = [
+		{ id: "light", label: "Light" },
+		{ id: "dark", label: "Dark" },
+		{ id: "system", label: "System" },
+	];
+
+	return (
+		<section aria-labelledby="appearance-title" data-appearance-section="">
+			<h2 id="appearance-title" className="text-[14px] font-semibold text-ink">
+				Appearance
+			</h2>
+			<p className="mt-1 max-w-[72ch] text-[13px] text-muted">
+				Choose how Pika renders across Workspace panes, terminals, code editors, and archive views.
+			</p>
+
+			<div className="mt-4 max-w-[820px] border-t border-line">
+				<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
+					<div>
+						<div className="text-[13px] font-medium text-ink">Color Theme</div>
+						<div className="text-[12px] text-muted">Follows your OS setting when set to System.</div>
+					</div>
+					<div className="inline-flex rounded-[4px] border border-line-strong bg-sidebar p-0.5" role="radiogroup" aria-label="Color theme">
+						{options.map((opt) => {
+							const active = pref === opt.id;
+							return (
+								<button
+									key={opt.id}
+									type="button"
+									role="radio"
+									aria-checked={active}
+									data-settings-theme-option={opt.id}
+									onClick={() => choose(opt.id)}
+									className={cx(
+										"h-7 rounded-[3px] px-3 text-[12px] font-medium transition-colors",
+										active ? "bg-page text-ink shadow-xs" : "text-muted hover:text-ink",
+									)}
+								>
+									{opt.label}
+								</button>
+							);
+						})}
+					</div>
+				</div>
+
+				<div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
+					<div>
+						<div className="text-[13px] font-medium text-ink">Design System &amp; Typography</div>
+						<div className="text-[12px] text-muted">Graphite Flat Compact · full-bleed tiled panes with 1px hairlines.</div>
+					</div>
+					<div className="font-mono text-[11.5px] text-subtle">Google Sans / Google Sans Code</div>
+				</div>
+			</div>
+		</section>
+	);
+}
+
+const TABS: readonly { id: Exclude<SettingsTab, "all">; label: string }[] = [
+	{ id: "models", label: "Models & Magpie" },
+	{ id: "nodes", label: "Nodes & Fleet" },
+	{ id: "appearance", label: "Appearance" },
+	{ id: "publishing", label: "Publishing & Data" },
+];
+
+export function SettingsPage({ initialTab = "all", workspace }: SettingsPageProps = {}) {
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const settings = useQuery({ queryKey: PUBLISHING_KEY, queryFn: () => api.publishing() });
+	const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+
+	useEffect(() => {
+		setActiveTab(initialTab);
+	}, [initialTab]);
+
+	const showModels = activeTab === "all" || activeTab === "models";
+	const showNodes = activeTab === "nodes";
+	const showAppearance = activeTab === "all" || activeTab === "appearance";
+	const showPublishing = activeTab === "all" || activeTab === "publishing";
+
+	const settings = useQuery({
+		queryKey: PUBLISHING_KEY,
+		queryFn: () => api.publishing(),
+		enabled: showPublishing,
+	});
 	const extraConflicts = useQuery({
 		queryKey: CONFLICTS_KEY,
 		queryFn: async () => {
@@ -371,7 +655,7 @@ export function SettingsPage() {
 				throw cause;
 			}
 		},
-		enabled: settings.isSuccess && settings.data.conflicts === undefined,
+		enabled: showPublishing && settings.isSuccess && settings.data.conflicts === undefined,
 		retry: false,
 	});
 	const adoptCandidates = useQuery({
@@ -384,6 +668,7 @@ export function SettingsPage() {
 				throw cause;
 			}
 		},
+		enabled: showPublishing,
 		retry: false,
 	});
 	const update = useMutation({
@@ -408,131 +693,193 @@ export function SettingsPage() {
 	return (
 		<Page className="pb-24">
 			<PageTitle>Settings</PageTitle>
-			<section className="mt-9" aria-labelledby="publishing-title">
-				<div className="flex flex-wrap items-center justify-between gap-3">
-					<h2 id="publishing-title" className="text-[16px] font-semibold">Published projects</h2>
-					<Link to="/public" target="_blank" rel="noreferrer" className="text-[13px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">Open public gallery ↗</Link>
-				</div>
-				<p className="mt-1 max-w-[72ch] text-[14px] text-muted">Choose which projects anyone can browse without signing in. Projects are private until you publish them.</p>
-				<div className="mt-4 max-w-[860px]">
-					<Callout title="Publishing includes existing and future trajectories">
-						<p className="text-[13px]">Visitors can read prompts, responses, thinking, tool inputs and outputs, images, raw session entries, and session metadata. Captured provider requests stay private. Unpublishing removes public access; it cannot recall copies visitors already saved.</p>
-					</Callout>
-				</div>
-				<p className="mt-3 max-w-[72ch] text-[13px] text-muted">A project is the repository or working directory name shown in pika. Matching names across machines and directories share this setting when they resolve to the same canonical project key.</p>
-				{notice && <div className="mt-4" role="status"><Callout title={notice} /></div>}
-				{conflicts.length > 0 && (
-					<div className="mt-4 max-w-[860px] space-y-3" data-publishing-conflicts="">
-						{conflicts.map((conflict) => (
-							<PublishingConflictCard
-								key={conflict.legacyName}
-								conflict={conflict}
-								onResolved={(message) => setNotice(message)}
-							/>
-						))}
-					</div>
+
+			{/* Flat underline section navigation */}
+			<nav className="mt-5 flex flex-wrap items-center gap-1 border-b border-line" aria-label="Settings sections" data-settings-tabs="">
+				{initialTab === "all" && (
+					<button
+						type="button"
+						onClick={() => setActiveTab("all")}
+						aria-current={activeTab === "all" ? "page" : undefined}
+						data-settings-tab="all"
+						className={cx(
+							"-mb-px border-b-2 px-2.5 py-2 text-[12.5px] font-medium transition-colors",
+							activeTab === "all"
+								? "border-ink text-ink"
+								: "border-transparent text-muted hover:text-ink",
+						)}
+					>
+						All
+					</button>
 				)}
-				{update.isError && <div className="mt-4"><ErrorState error={update.error} onRetry={() => update.variables && update.mutate(update.variables)} /></div>}
-				{settings.isPending ? <div className="mt-6"><SkeletonLines /></div> : settings.isError ? (
-					<ErrorState error={settings.error} onRetry={() => void settings.refetch()} />
-				) : settings.data.projects.length === 0 ? (
-					<EmptyState title="No projects yet">Projects appear here after their first session is uploaded.</EmptyState>
-				) : (
-					<div className="mt-6">
-						<div className={cx(ROW, "hidden h-7 items-end border-b border-line-strong pb-1 text-[12px] font-medium text-subtle sm:grid")} aria-hidden="true">
-							<span>Project</span>
-							<span className="text-right">Trajectories</span>
-							<span>Status</span>
-							<span />
+				{TABS.map((tab) => {
+					const active = activeTab === tab.id;
+					return (
+						<button
+							key={tab.id}
+							type="button"
+							onClick={() => setActiveTab(tab.id)}
+							aria-current={active ? "page" : undefined}
+							data-settings-tab={tab.id}
+							className={cx(
+								"-mb-px border-b-2 px-2.5 py-2 text-[12.5px] font-medium transition-colors",
+								active ? "border-ink text-ink" : "border-transparent text-muted hover:text-ink",
+							)}
+						>
+							{tab.label}
+						</button>
+					);
+				})}
+			</nav>
+
+			{showModels && (
+				<div className="mt-6">
+					<MagpieSettingsSection onSynced={workspace?.onRefreshAllModels} />
+					<DirectProvidersSection workspace={workspace} />
+				</div>
+			)}
+
+			{showNodes && (
+				<div className="mt-6">
+					<NodesFleetSection workspace={workspace} />
+				</div>
+			)}
+
+			{showAppearance && (
+				<div className={cx(activeTab === "all" ? "mt-8 border-t border-line pt-6" : "mt-6")}>
+					<AppearanceSection />
+				</div>
+			)}
+
+			{showPublishing && (
+				<>
+					<section className={cx(activeTab === "all" ? "mt-8 border-t border-line pt-6" : "mt-6")} aria-labelledby="publishing-title">
+						<div className="flex flex-wrap items-center justify-between gap-3">
+							<h2 id="publishing-title" className="text-[14px] font-semibold text-ink">Published projects</h2>
+							<Link to="/public" target="_blank" rel="noreferrer" className="text-[12.5px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">Open public gallery ↗</Link>
 						</div>
-						<ul>
-							{settings.data.projects.map((entry) => {
-								const { project, projectKey, sessionCount, hiddenCount = 0, published } = entry;
-								const key = rowKey(entry);
-								const duplicateName = (nameCounts.get(project) ?? 0) > 1;
-								const isSavingThis =
-									update.isPending &&
-									(projectKey ? update.variables?.projectKey === projectKey : update.variables?.project === project);
-								const publicHref = projectKey
-									? `/public?projectKey=${encodeURIComponent(projectKey)}`
-									: `/public?project=${encodeURIComponent(project)}`;
-								return (
-									<li
-										key={key}
-										className={cx(ROW, "min-h-9 gap-y-2 border-b border-line py-2 text-[13px] hover:bg-hover sm:py-1.5")}
-										data-publishing-project={project}
-										{...(projectKey ? { "data-publishing-project-key": projectKey } : {})}
-									>
-										<span className="min-w-0">
-											<span className="block font-medium break-all">{project}</span>
-											{projectKey && (duplicateName || projectKey.startsWith("repo:") || projectKey.startsWith("local:")) && (
-												<span className="block truncate font-mono text-[11px] text-subtle">{projectKey}</span>
-											)}
-										</span>
-										<span className="tnum text-right text-muted">
-											{formatCount(sessionCount)} {sessionCount === 1 ? "trajectory" : "trajectories"}
-											{hiddenCount > 0 && (
-												<span className="block text-[12px]" data-hidden-count="" title="Hidden from public, themselves or with the session that started them">
-													{formatCount(hiddenCount)} hidden
-												</span>
-											)}
-										</span>
-										<span className="flex min-w-0 items-center gap-3">
-											<Pill tone={published ? "green" : "neutral"}>{published ? "Public" : "Private"}</Pill>
-											{published && (
-												<Link to={publicHref} target="_blank" rel="noreferrer" className="truncate text-[13px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
-													View public project ↗
-												</Link>
-											)}
-										</span>
-										<span className="flex items-center justify-end gap-2.5">
-											<label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] text-muted select-none">
-												<Switch
-													checked={published}
-													disabled={update.isPending}
-													aria-label={duplicateName && projectKey ? `Publish ${project} (${projectKey})` : `Publish ${project}`}
-													onCheckedChange={(next) =>
-														update.mutate({ project, ...(projectKey ? { projectKey } : {}), published: next })
-													}
-												/>
-												<span className={cx("min-w-[44px]", published && "text-ink")}>
-													{isSavingThis ? "Saving…" : "Public"}
-												</span>
-											</label>
-											<button
-												type="button"
-												onClick={() => {
-													setNotice(null);
-													setDeleting({ project, ...(projectKey ? { projectKey } : {}) });
-												}}
-												aria-label={duplicateName && projectKey ? `Delete project ${project} (${projectKey})` : `Delete project ${project}`}
-												className={cx(BUTTON.quiet, "h-7 !px-2")}
+						<p className="mt-1 max-w-[72ch] text-[13px] text-muted">Choose which projects anyone can browse without signing in. Projects are private until you publish them.</p>
+						<div className="mt-3 max-w-[860px]">
+							<Callout title="Publishing includes existing and future trajectories">
+								<p className="text-[12.5px]">Visitors can read prompts, responses, thinking, tool inputs and outputs, images, raw session entries, and session metadata. Captured provider requests stay private. Unpublishing removes public access; it cannot recall copies visitors already saved.</p>
+							</Callout>
+						</div>
+						<p className="mt-2.5 max-w-[72ch] text-[12.5px] text-muted">A project is the repository or working directory name shown in pika. Matching names across machines and directories share this setting when they resolve to the same canonical project key.</p>
+						{notice && <div className="mt-3" role="status"><Callout title={notice} /></div>}
+						{conflicts.length > 0 && (
+							<div className="mt-3 max-w-[860px] space-y-2.5" data-publishing-conflicts="">
+								{conflicts.map((conflict) => (
+									<PublishingConflictCard
+										key={conflict.legacyName}
+										conflict={conflict}
+										onResolved={(message) => setNotice(message)}
+									/>
+								))}
+							</div>
+						)}
+						{update.isError && <div className="mt-3"><ErrorState error={update.error} onRetry={() => update.variables && update.mutate(update.variables)} /></div>}
+						{settings.isPending ? <div className="mt-5"><SkeletonLines /></div> : settings.isError ? (
+							<ErrorState error={settings.error} onRetry={() => void settings.refetch()} />
+						) : settings.data.projects.length === 0 ? (
+							<EmptyState title="No projects yet">Projects appear here after their first session is uploaded.</EmptyState>
+						) : (
+							<div className="mt-5">
+								<div className={cx(ROW, "hidden h-7 items-end border-b border-line-strong pb-1 text-[11.5px] font-medium text-subtle sm:grid")} aria-hidden="true">
+									<span>Project</span>
+									<span className="text-right">Trajectories</span>
+									<span>Status</span>
+									<span />
+								</div>
+								<ul>
+									{settings.data.projects.map((entry) => {
+										const { project, projectKey, sessionCount, hiddenCount = 0, published } = entry;
+										const key = rowKey(entry);
+										const duplicateName = (nameCounts.get(project) ?? 0) > 1;
+										const isSavingThis =
+											update.isPending &&
+											(projectKey ? update.variables?.projectKey === projectKey : update.variables?.project === project);
+										const publicHref = projectKey
+											? `/public?projectKey=${encodeURIComponent(projectKey)}`
+											: `/public?project=${encodeURIComponent(project)}`;
+										return (
+											<li
+												key={key}
+												className={cx(ROW, "min-h-9 gap-y-2 border-b border-line py-2 text-[13px] hover:bg-hover sm:py-1.5")}
+												data-publishing-project={project}
+												{...(projectKey ? { "data-publishing-project-key": projectKey } : {})}
 											>
-												Delete project…
-											</button>
-										</span>
-									</li>
-								);
-							})}
-						</ul>
-					</div>
-				)}
-				{deleting && (
-					<DeleteProjectDialog
-						target={deleting}
-						onCancel={() => setDeleting(null)}
-						onDone={(text) => {
-							setDeleting(null);
-							setNotice(text);
-						}}
+												<span className="min-w-0">
+													<span className="block font-medium break-all">{project}</span>
+													{projectKey && (duplicateName || projectKey.startsWith("repo:") || projectKey.startsWith("local:")) && (
+														<span className="block truncate font-mono text-[11px] text-subtle">{projectKey}</span>
+													)}
+												</span>
+												<span className="tnum text-right text-muted">
+													{formatCount(sessionCount)} {sessionCount === 1 ? "trajectory" : "trajectories"}
+													{hiddenCount > 0 && (
+														<span className="block text-[12px]" data-hidden-count="" title="Hidden from public, themselves or with the session that started them">
+															{formatCount(hiddenCount)} hidden
+														</span>
+													)}
+												</span>
+												<span className="flex min-w-0 items-center gap-3">
+													<Pill tone={published ? "green" : "neutral"}>{published ? "Public" : "Private"}</Pill>
+													{published && (
+														<Link to={publicHref} target="_blank" rel="noreferrer" className="truncate text-[12.5px] text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
+															View public project ↗
+														</Link>
+													)}
+												</span>
+												<span className="flex items-center justify-end gap-2.5">
+													<label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] text-muted select-none">
+														<Switch
+															checked={published}
+															disabled={update.isPending}
+															aria-label={duplicateName && projectKey ? `Publish ${project} (${projectKey})` : `Publish ${project}`}
+															onCheckedChange={(next) =>
+																update.mutate({ project, ...(projectKey ? { projectKey } : {}), published: next })
+															}
+														/>
+														<span className={cx("min-w-[44px]", published && "text-ink")}>
+															{isSavingThis ? "Saving…" : "Public"}
+														</span>
+													</label>
+													<button
+														type="button"
+														onClick={() => {
+															setNotice(null);
+															setDeleting({ project, ...(projectKey ? { projectKey } : {}) });
+														}}
+														aria-label={duplicateName && projectKey ? `Delete project ${project} (${projectKey})` : `Delete project ${project}`}
+														className={cx(BUTTON.quiet, "h-7 !px-2")}
+													>
+														Delete project…
+													</button>
+												</span>
+											</li>
+										);
+									})}
+								</ul>
+							</div>
+						)}
+						{deleting && (
+							<DeleteProjectDialog
+								target={deleting}
+								onCancel={() => setDeleting(null)}
+								onDone={(text) => {
+									setDeleting(null);
+									setNotice(text);
+								}}
+							/>
+						)}
+					</section>
+					<AdoptLocalProjectsSection
+						candidates={adoptCandidates.data?.candidates ?? []}
+						onAdopted={(message) => setNotice(message)}
 					/>
-				)}
-			</section>
-			<AdoptLocalProjectsSection
-				candidates={adoptCandidates.data?.candidates ?? []}
-				onAdopted={(message) => setNotice(message)}
-			/>
-			<VisitorOriginsSection />
+					<VisitorOriginsSection />
+				</>
+			)}
 		</Page>
 	);
 }

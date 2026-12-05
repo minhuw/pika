@@ -547,6 +547,34 @@ export function ModelPickerPopover({
 								</div>
 							)}
 
+							{!isSearching &&
+								sections.configuredGroups.length === 0 &&
+								sections.favoriteRows.length === 0 &&
+								sections.recentRows.length === 0 && (
+									<div
+										className="mb-1 border-b border-line bg-sidebar/55 px-2.5 py-2.5"
+										data-model-picker-unconfigured-cta=""
+									>
+										<div className="text-[12px] font-medium text-ink">No model providers configured</div>
+										<p className="mt-0.5 text-[11.5px] leading-snug text-muted">
+											Configure your Magpie gateway once in Settings to sync models across all nodes, or sign in to a direct provider.
+										</p>
+										{canManageProviders && onConnectProvider && (
+											<button
+												type="button"
+												data-model-configure-magpie=""
+												onClick={() => {
+													closePopover(false);
+													onConnectProvider("magpie");
+												}}
+												className="mt-2 inline-flex h-7 items-center rounded-[4px] bg-ink px-2.5 text-[11.5px] font-medium text-page transition-opacity hover:opacity-90"
+											>
+												Configure Magpie &amp; Models →
+											</button>
+										)}
+									</div>
+								)}
+
 							{sections.favoriteRows.length > 0 && (
 								<div className="mb-1" data-model-section="favorites">
 									<div className="px-2 pt-1 pb-0.5 text-[11.5px] font-semibold text-subtle">Favorites</div>

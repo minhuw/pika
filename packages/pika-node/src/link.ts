@@ -108,6 +108,8 @@ export class Link {
 	#allowlistTimer: NodeJS.Timeout;
 	#stopped = false;
 	#lastPingSentAt = 0;
+	#magpieSyncInFlight: Promise<void> | undefined;
+	#pendingMagpieRevision = 0;
 	lastHubPongAt = Date.now();
 	rttMs: number | undefined;
 	state: LinkState = { state: "disabled", since: Date.now(), channels: 0 };
@@ -275,10 +277,79 @@ export class Link {
 		if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
 	}
 
+	async #syncMagpieRevision(targetRevision: number): Promise<void> {
+		this.#pendingMagpieRevision = Math.max(this.#pendingMagpieRevision, targetRevision);
+		if (this.#magpieSyncInFlight) return;
+		const run = (async () => {
+			while (this.#pendingMagpieRevision > 0 && !this.#stopped) {
+				const wanted = this.#pendingMagpieRevision;
+				this.#pendingMagpieRevision = 0;
+				try {
+					const server = loadConfig(this.#paths).server;
+					if (!server?.url || !server.credential) return;
+					const stored = this.#daemon.models.readStoredMagpieSyncState();
+					if (stored && stored.revision >= wanted && !stored.error) {
+						continue;
+					}
+					const origin = server.url.replace(/\/+$/, "");
+					const res = await fetch(`${origin}/api/node-sync/v1/magpie`, {
+						method: "GET",
+						headers: { Authorization: `Bearer ${server.credential}` },
+						signal: AbortSignal.timeout(10_000),
+					});
+					if (!res.ok) {
+						this.#log(`magpie sync: pull failed HTTP ${res.status}`);
+						continue;
+					}
+					const body = (await res.json()) as {
+						revision?: number;
+						configured?: boolean;
+						cleared?: boolean;
+						baseUrl?: string | null;
+						apiKey?: string | null;
+						updatedAt?: number | null;
+					};
+					const rev = typeof body.revision === "number" ? body.revision : wanted;
+					const applied = await this.#daemon.models.applySyncedMagpie({
+						revision: rev,
+						configured: body.configured === true,
+						cleared: body.cleared === true,
+						baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : null,
+						apiKey: typeof body.apiKey === "string" ? body.apiKey : null,
+						updatedAt: typeof body.updatedAt === "number" ? body.updatedAt : null,
+					});
+					this.#log(
+						`magpie sync: rev ${rev} applied (${applied.modelCount} models${applied.error ? `, note: ${applied.error}` : ""})`,
+					);
+					await fetch(`${origin}/api/node-sync/v1/magpie/ack`, {
+						method: "POST",
+						headers: {
+							Authorization: `Bearer ${server.credential}`,
+							"Content-Type": "application/json",
+						},
+						body: JSON.stringify({
+							revision: rev,
+							modelCount: applied.modelCount,
+							...(applied.effectiveBaseUrl ? { effectiveBaseUrl: applied.effectiveBaseUrl } : {}),
+							...(applied.error ? { error: applied.error } : {}),
+						}),
+						signal: AbortSignal.timeout(10_000),
+					}).catch(() => {});
+				} catch (error) {
+					this.#log(`magpie sync: error ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+		})().finally(() => {
+			this.#magpieSyncInFlight = undefined;
+		});
+		this.#magpieSyncInFlight = run;
+		await run;
+	}
+
 	#onFrame(text: string): void {
 		const ws = this.#ws!;
 		const raw = parseJson(text);
-		// Handle hub-pushed `pending_deletes` (RFC-004 §3.3.2) before strict NodeSocket parser
+		// Handle hub-pushed `pending_deletes` (RFC-004 §3.3.2) and `settings_sync` before strict NodeSocket parser
 		if (raw && typeof raw === "object" && !Array.isArray(raw)) {
 			const rec = raw as Record<string, unknown>;
 			if (rec.type === "pending_deletes" || rec.type === "pending_node_deletes") {
@@ -292,6 +363,11 @@ export class Link {
 						this.sendRaw({ type: "pending_deletes_ack", sessionIds: list });
 					});
 				}
+				return;
+			}
+			if (rec.type === "settings_sync" && rec.scope === "magpie") {
+				const rev = typeof rec.revision === "number" ? rec.revision : 1;
+				void this.#syncMagpieRevision(rev);
 				return;
 			}
 		}

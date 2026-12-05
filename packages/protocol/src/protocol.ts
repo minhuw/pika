@@ -753,7 +753,7 @@ export interface Results {
     "models.login_respond": Record<never, never>;
     "models.login_cancel": Record<never, never>;
     "models.logout": Record<never, never>;
-    "models.sync_magpie": { providerId: string; synced: boolean };
+    "models.sync_magpie": { providerId: string; synced: boolean; modelCount?: number; effectiveBaseUrl?: string; error?: string };
     "node.upgrade": NodeUpgradeResult;
     "node.diagnostics": NodeDiagnosticsResult;
     "browser.attach": {

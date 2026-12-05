@@ -268,8 +268,13 @@ describe("ModelsManager", () => {
 		expect(events.some((e) => e.type === "models.login_prompt_cancel" && e.promptId === promptEvt.promptId)).toBe(true);
 
 		// `models.sync_magpie` writes freshly provided creds to 0600 `$PIKA_NODE_HOME/agent/auth.json`
-		const synced = models.syncMagpie({ apiKey: "magpie-secret-fresh", baseUrl: "https://magpie.example/" });
-		expect(synced).toEqual({ providerId: "magpie", synced: true });
+		const synced = await models.syncMagpie({ apiKey: "magpie-secret-fresh", baseUrl: "https://magpie.example/" });
+		expect(synced).toEqual({
+			providerId: "magpie",
+			synced: true,
+			modelCount: 0,
+			effectiveBaseUrl: "https://magpie.example",
+		});
 		expect(statSync(home.agentAuth).mode & 0o777).toBe(0o600);
 		const stored = JSON.parse(readFileSync(home.agentAuth, "utf8")) as Record<string, { key: string; env?: Record<string, string> }>;
 		expect(stored.magpie?.key).toBe("magpie-secret-fresh");
@@ -325,7 +330,7 @@ describe("ModelsManager", () => {
 		};
 
 		const models = new ModelsManager({ paths: home, runtimeFactory: async () => fakeRuntime });
-		models.syncMagpie({ apiKey: "secret-should-never-appear-in-catalog" });
+		await models.syncMagpie({ apiKey: "secret-should-never-appear-in-catalog" });
 
 		// status() includes contextWindow when > 0 and omits <= 0
 		const status = await models.status();
@@ -354,6 +359,110 @@ describe("ModelsManager", () => {
 		expect(JSON.stringify(catalog)).not.toContain("secret-should-never-appear-in-catalog");
 		expect(JSON.stringify(catalog)).not.toContain("authTypes");
 		expect(JSON.stringify(catalog)).not.toContain("activeType");
+
+		await models.dispose();
+	});
+
+	it("applies synced Magpie vault payloads, discovers models, prioritizes Magpie in catalog, and clears cleanly", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		let magpieConfigured = false;
+		let magpieModels: { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[] = [];
+		let refreshCalls = 0;
+
+		const makeRuntime = (): ModelsRuntimeLike => ({
+			getProviders: () => [
+				{ id: "anthropic", name: "Anthropic", auth: { apiKey: {} } },
+				{ id: "magpie", name: "Magpie", auth: { apiKey: {} } },
+			],
+			getModels: (providerId) => (providerId === "magpie" ? magpieModels : []),
+			refresh: async (opts) => {
+				if (opts?.providers?.includes("magpie")) {
+					refreshCalls += 1;
+					const authRaw = existsSync(home.agentAuth) ? JSON.parse(readFileSync(home.agentAuth, "utf8")) : {};
+					magpieConfigured = Boolean(authRaw?.magpie);
+					magpieModels = magpieConfigured
+						? [
+								{ id: "anthropic/claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 },
+								{ id: "openai/gpt-5", name: "GPT-5", reasoning: true, contextWindow: 400_000 },
+							]
+						: [];
+				}
+				return { errors: new Map() };
+			},
+			listCredentials: async () => [
+				{ providerId: "anthropic", type: "api_key" as const },
+				...(magpieConfigured ? [{ providerId: "magpie", type: "api_key" as const }] : []),
+			],
+			login: async () => ({ type: "api_key", key: "unused" }),
+			logout: vi.fn(async () => {}),
+		});
+
+		const models = new ModelsManager({ paths: home, runtimeFactory: async () => makeRuntime() });
+
+		// 1. Apply remote Magpie payload (revision 3)
+		const applied = await models.applySyncedMagpie({
+			revision: 3,
+			configured: true,
+			cleared: false,
+			baseUrl: "https://magpie.example.com/v1/",
+			apiKey: "mgp_live_secret_token",
+			updatedAt: Date.now(),
+		});
+		expect(applied).toEqual({
+			providerId: "magpie",
+			synced: true,
+			revision: 3,
+			modelCount: 2,
+			effectiveBaseUrl: "https://magpie.example.com",
+		});
+		expect(refreshCalls).toBe(1);
+		expect(statSync(home.agentAuth).mode & 0o777).toBe(0o600);
+		const authJson = JSON.parse(readFileSync(home.agentAuth, "utf8")) as Record<string, { key?: string; env?: Record<string, string> }>;
+		expect(authJson.magpie?.key).toBe("mgp_live_secret_token");
+		expect(authJson.magpie?.env?.MAGPIE_BASE_URL).toBe("https://magpie.example.com");
+
+		// Stored sync state records revision + count without leaking API key
+		const syncState = models.readStoredMagpieSyncState();
+		expect(syncState?.revision).toBe(3);
+		expect(syncState?.modelCount).toBe(2);
+		expect(readFileSync(home.magpieSyncState, "utf8")).not.toContain("mgp_live_secret_token");
+
+		// Catalog sorts configured Magpie FIRST ahead of Anthropic and includes discovered models
+		const catalog = await models.catalog();
+		expect(catalog.providers.map((p) => p.providerId)).toEqual(["magpie", "anthropic"]);
+		expect(catalog.providers[0]?.configured).toBe(true);
+		expect(catalog.providers[0]?.models.map((m) => m.id)).toEqual(["anthropic/claude-sonnet-4-5", "openai/gpt-5"]);
+		expect(JSON.stringify(catalog)).not.toContain("mgp_live_secret_token");
+
+		// 2. Apply loopback URL without explicit API key -> injects loopback placeholder key "magpie-pi"
+		const loopback = await models.applySyncedMagpie({
+			revision: 4,
+			configured: true,
+			cleared: false,
+			baseUrl: "http://127.0.0.1:3425",
+			apiKey: null,
+		});
+		expect(loopback.revision).toBe(4);
+		expect(loopback.effectiveBaseUrl).toBe("http://127.0.0.1:3425");
+		const loopbackAuth = JSON.parse(readFileSync(home.agentAuth, "utf8")) as Record<string, { key?: string; env?: Record<string, string> }>;
+		expect(loopbackAuth.magpie?.key).toBe("magpie-pi");
+		expect(loopbackAuth.magpie?.env?.MAGPIE_BASE_URL).toBe("http://127.0.0.1:3425");
+
+		// 3. Apply cleared payload -> removes magpie entry from auth.json
+		const cleared = await models.applySyncedMagpie({
+			revision: 5,
+			configured: false,
+			cleared: true,
+			baseUrl: null,
+			apiKey: null,
+		});
+		expect(cleared.revision).toBe(5);
+		expect(cleared.modelCount).toBe(0);
+		const afterClear = JSON.parse(readFileSync(home.agentAuth, "utf8")) as Record<string, unknown>;
+		expect(afterClear.magpie).toBeUndefined();
 
 		await models.dispose();
 	});

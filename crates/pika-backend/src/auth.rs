@@ -149,6 +149,7 @@ pub struct WorkerConfig {
     pub turn_urls: Vec<String>,
     pub turn_secret: Option<String>,
     pub tail_ingest_secret: Option<String>,
+    pub vault_key: Option<String>,
     pub telemetry_net_usd_enabled: bool,
 }
 
@@ -178,6 +179,7 @@ impl Default for WorkerConfig {
             turn_urls: Vec::new(),
             turn_secret: None,
             tail_ingest_secret: None,
+            vault_key: None,
             telemetry_net_usd_enabled: false,
         }
     }

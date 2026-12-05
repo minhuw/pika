@@ -39,7 +39,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 
 	// Sync Magpie to Nodes (freshly entered credentials only — never reads existing disk secrets).
 	const [showMagpie, setShowMagpie] = useState(false);
-	const [magpieProvider, setMagpieProvider] = useState("anthropic");
+	const [magpieProvider, setMagpieProvider] = useState("magpie");
 	const [magpieApiKey, setMagpieApiKey] = useState("");
 	const [magpieBaseUrl, setMagpieBaseUrl] = useState("");
 	const [magpieResult, setMagpieResult] = useState<string | null>(null);
@@ -192,9 +192,13 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 				...(magpieBaseUrl.trim() ? { baseUrl: magpieBaseUrl.trim() } : {}),
 			});
 			setMagpieApiKey("");
+			const modelSuffix =
+				typeof res.modelCount === "number" && res.modelCount > 0 ? ` (${res.modelCount} models discovered)` : "";
 			setMagpieResult(
 				res.synced
-					? `Synced freshly entered ${res.providerId ?? magpieProvider} credential to ${nodeName}.`
+					? res.error
+						? `Synced ${res.providerId ?? magpieProvider} to ${nodeName}, but discovery reported: ${res.error}`
+						: `Synced freshly entered ${res.providerId ?? magpieProvider} credential to ${nodeName}${modelSuffix}.`
 					: "Credential was not synced.",
 			);
 			await loadStatus();
@@ -207,11 +211,11 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 	};
 
 	return (
-		<section className={cx(embedded ? "space-y-3" : "rounded-md border border-line bg-raised p-4")} data-models-panel={nodeId}>
+		<section className={cx(embedded ? "space-y-3" : "border-t border-line pt-4")} data-models-panel={nodeId}>
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				{!embedded ? (
 					<div>
-						<h3 className="text-[14px] font-semibold">Models &amp; Providers · {nodeName}</h3>
+						<h3 className="text-[13.5px] font-semibold text-ink">Direct Providers · {nodeName}</h3>
 						<p className="text-[12px] text-muted">Configure provider credentials directly on this node over E2E encrypted RPC.</p>
 					</div>
 				) : (
@@ -224,7 +228,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 						onClick={() => setShowMagpie((v) => !v)}
 						data-toggle-magpie=""
 					>
-						Sync Magpie to Nodes
+						Push Credential to Node
 					</button>
 					<button type="button" className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")} disabled={loading} onClick={() => void loadStatus()}>
 						Refresh
@@ -334,18 +338,18 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 			)}
 
 			{showMagpie && (
-				<div className="mt-3 rounded-sm border border-line bg-soft/60 p-3 text-[12.5px]" data-magpie-sync-form="">
-					<div className="font-medium text-ink">Sync Magpie to Nodes</div>
+				<div className="mt-3 border-y border-line bg-sidebar/45 px-3 py-3 text-[12.5px]" data-magpie-sync-form="">
+					<div className="font-medium text-ink">Push Direct API Key to {nodeName}</div>
 					<p className="mt-0.5 text-[11.5px] text-muted">
-						Pushes freshly entered credentials only; existing credentials on disk are never read back or exported.
+						Pushes freshly entered credentials directly to this node only; existing credentials on disk are never read back or exported.
 					</p>
 					<div className="mt-2 grid gap-2 sm:grid-cols-3">
 						<input
 							value={magpieProvider}
 							onChange={(event) => setMagpieProvider(event.target.value)}
-							placeholder="Provider (e.g. anthropic)"
+							placeholder="Provider (e.g. magpie)"
 							aria-label="Magpie provider"
-							className="h-8 rounded-sm border border-line-strong bg-page px-2 text-[12.5px]"
+							className="h-8 rounded-[4px] border border-line-strong bg-page px-2 text-[12.5px] outline-none focus:border-accent"
 						/>
 						<input
 							type="password"
@@ -353,14 +357,14 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 							onChange={(event) => setMagpieApiKey(event.target.value)}
 							placeholder="Fresh API key / token"
 							aria-label="Magpie API key"
-							className="h-8 rounded-sm border border-line-strong bg-page px-2 text-[12.5px]"
+							className="h-8 rounded-[4px] border border-line-strong bg-page px-2 text-[12.5px] outline-none focus:border-accent"
 						/>
 						<input
 							value={magpieBaseUrl}
 							onChange={(event) => setMagpieBaseUrl(event.target.value)}
 							placeholder="Optional base URL"
 							aria-label="Magpie base URL"
-							className="h-8 rounded-sm border border-line-strong bg-page px-2 text-[12.5px]"
+							className="h-8 rounded-[4px] border border-line-strong bg-page px-2 text-[12.5px] outline-none focus:border-accent"
 						/>
 					</div>
 					<div className="mt-2 flex items-center gap-2">
@@ -372,16 +376,16 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 				</div>
 			)}
 
-			<div className="mt-3 space-y-2">
+			<div className="mt-3 border-t border-line">
 				{loading ? (
-					<div className="text-[12.5px] text-muted">Loading providers…</div>
+					<div className="py-3 text-[12.5px] text-muted">Loading providers…</div>
 				) : providers.length === 0 ? (
-					<div className="text-[12.5px] text-muted">No model providers reported by this node.</div>
+					<div className="py-3 text-[12.5px] text-muted">No model providers reported by this node.</div>
 				) : (
 					providers.map((item) => {
 						const defaultAuth: ModelAuthType = item.authTypes.includes("oauth") ? "oauth" : (item.authTypes[0] ?? "api_key");
 						return (
-							<div key={item.providerId} className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-line bg-page px-3 py-2 text-[12.5px]" data-model-provider={item.providerId}>
+							<div key={item.providerId} className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-1 py-2 text-[12.5px] hover:bg-hover/60" data-model-provider={item.providerId}>
 								<div className="min-w-0">
 									<div className="flex items-center gap-2">
 										<span className="font-medium text-ink">{item.name || item.providerId}</span>

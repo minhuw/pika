@@ -8,8 +8,9 @@
  */
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync } from "node:fs";
-import type { AuthEvent, AuthInteraction, AuthPrompt, AuthType, Credential } from "@earendil-works/pi-ai";
+import type { AuthEvent, AuthInteraction, AuthPrompt, AuthType, Credential, Provider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createMagpieProvider } from "@pika/agent-modules/magpie-provider";
 import type {
 	AgentModelOption,
 	AgentModelProviderCatalog,
@@ -21,6 +22,34 @@ import type {
 } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
+
+const MAGPIE_REFRESH_COOLDOWN_MS = 10_000;
+
+export interface SyncedMagpiePayload {
+	revision: number;
+	configured: boolean;
+	cleared: boolean;
+	baseUrl: string | null;
+	apiKey: string | null;
+	updatedAt?: number | null;
+}
+
+export interface MagpieSyncResult {
+	providerId: string;
+	synced: boolean;
+	revision?: number;
+	modelCount: number;
+	effectiveBaseUrl?: string;
+	error?: string;
+}
+
+export interface StoredMagpieSyncState {
+	revision: number;
+	syncedAt: number;
+	modelCount: number;
+	effectiveBaseUrl?: string;
+	error?: string;
+}
 
 export const DEFAULT_PROMPT_TIMEOUT_MS = 60_000;
 
@@ -39,6 +68,8 @@ export interface ModelsRuntimeLike {
 	}[];
 	getModels?(providerId?: string): readonly { id: string; name?: string; reasoning?: boolean; contextWindow?: number }[];
 	hasConfiguredAuth?(providerId: string): boolean;
+	registerNativeProvider?(provider: Provider): void;
+	refresh?(options?: { providers?: string[]; allowNetwork?: boolean; force?: boolean; signal?: AbortSignal }): Promise<{ errors?: ReadonlyMap<string, unknown> }>;
 	listCredentials(): Promise<readonly { providerId: string; type: AuthType }[]>;
 	login(providerId: string, type: AuthType, interaction: AuthInteraction): Promise<Credential>;
 	logout(providerId: string): Promise<void>;
@@ -139,6 +170,8 @@ export class ModelsManager {
 	#options: ModelsManagerOptions;
 	#promptTimeoutMs: number;
 	#runtimePromise: Promise<ModelsRuntimeLike> | undefined;
+	#magpieRefreshPromise: Promise<{ modelCount: number; error?: string }> | undefined;
+	#lastMagpieRefreshAt = 0;
 	#activeLogins = new Map<string, ActiveLogin>();
 
 	constructor(options: ModelsManagerOptions) {
@@ -152,15 +185,102 @@ export class ModelsManager {
 				? this.#options.runtimeFactory()
 				: (async (): Promise<ModelsRuntimeLike> => {
 						ensureDirs(this.#options.paths);
-						return await ModelRuntime.create({
+						// Root Pi's extension guards (`assertNativeCatalog`) strictly inside `$PIKA_NODE_HOME/agent`
+						// rather than reading an unrelated `~/.pi/agent/models.json`.
+						process.env.PI_CODING_AGENT_DIR = this.#options.paths.agentDir;
+						const runtime = await ModelRuntime.create({
 							authPath: this.#options.paths.agentAuth,
 							modelsPath: null,
 							refreshOnCreate: false,
 						});
+						try {
+							const magpie = createMagpieProvider(process.env);
+							runtime.registerNativeProvider(magpie as unknown as Provider);
+						} catch (error) {
+							this.#options.log?.(`models: failed to register magpie provider: ${error instanceof Error ? error.message : String(error)}`);
+						}
+						return runtime as unknown as ModelsRuntimeLike;
 					})();
 			this.#runtimePromise = created;
 		}
 		return await this.#runtimePromise;
+	}
+
+	async #resetRuntime(): Promise<void> {
+		const prev = this.#runtimePromise;
+		this.#runtimePromise = undefined;
+		this.#lastMagpieRefreshAt = 0;
+		if (prev) {
+			const runtime = await prev.catch(() => undefined);
+			await runtime?.settleCredentialWrites?.();
+		}
+	}
+
+	async #refreshMagpie(force = false): Promise<{ modelCount: number; error?: string }> {
+		if (this.#magpieRefreshPromise) return await this.#magpieRefreshPromise;
+		const now = Date.now();
+		if (!force && now - this.#lastMagpieRefreshAt < MAGPIE_REFRESH_COOLDOWN_MS) {
+			const runtime = await this.#runtime();
+			const existing = runtime.getModels ? runtime.getModels("magpie") : [];
+			return { modelCount: existing.length };
+		}
+		const run = (async (): Promise<{ modelCount: number; error?: string }> => {
+			try {
+				const runtime = await this.#runtime();
+				if (!runtime.refresh) {
+					const existing = runtime.getModels ? runtime.getModels("magpie") : [];
+					return { modelCount: existing.length };
+				}
+				// Ensure the magpie provider exists before refreshing (custom test runtimes may omit it).
+				if (!runtime.getProviders().some((p) => p.id === "magpie")) {
+					return { modelCount: 0 };
+				}
+				const result = await runtime.refresh({ providers: ["magpie"], allowNetwork: true, force });
+				this.#lastMagpieRefreshAt = Date.now();
+				const models = runtime.getModels ? runtime.getModels("magpie") : [];
+				const errVal = result?.errors?.get("magpie");
+				if (errVal) {
+					const msg = errVal instanceof Error ? errVal.message : String(errVal);
+					return { modelCount: models.length, error: msg };
+				}
+				return { modelCount: models.length };
+			} catch (error) {
+				this.#lastMagpieRefreshAt = Date.now();
+				return { modelCount: 0, error: error instanceof Error ? error.message : String(error) };
+			} finally {
+				this.#magpieRefreshPromise = undefined;
+			}
+		})();
+		this.#magpieRefreshPromise = run;
+		return await run;
+	}
+
+	readStoredMagpieSyncState(): StoredMagpieSyncState | undefined {
+		try {
+			if (!existsSync(this.#options.paths.magpieSyncState)) return undefined;
+			const parsed = JSON.parse(readFileSync(this.#options.paths.magpieSyncState, "utf8")) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+			const rec = parsed as Record<string, unknown>;
+			if (typeof rec.revision !== "number") return undefined;
+			return {
+				revision: rec.revision,
+				syncedAt: typeof rec.syncedAt === "number" ? rec.syncedAt : 0,
+				modelCount: typeof rec.modelCount === "number" ? rec.modelCount : 0,
+				...(typeof rec.effectiveBaseUrl === "string" ? { effectiveBaseUrl: rec.effectiveBaseUrl } : {}),
+				...(typeof rec.error === "string" ? { error: rec.error } : {}),
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	#writeMagpieSyncState(state: StoredMagpieSyncState): void {
+		try {
+			ensureDirs(this.#options.paths);
+			writeAtomic(this.#options.paths.magpieSyncState, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+		} catch {
+			// Best effort.
+		}
 	}
 
 	#tightenAuthFilePermissions(): void {
@@ -175,6 +295,10 @@ export class ModelsManager {
 
 	async status(): Promise<{ providers: ModelProviderStatus[] }> {
 		const runtime = await this.#runtime();
+		const magpieModelsBefore = runtime.getModels ? runtime.getModels("magpie") : [];
+		if (magpieModelsBefore.length === 0 && runtime.getProviders().some((p) => p.id === "magpie")) {
+			await this.#refreshMagpie(false);
+		}
 		const creds = await runtime.listCredentials();
 		const credMap = new Map(creds.map((c) => [c.providerId, c.type]));
 		const providers: ModelProviderStatus[] = [];
@@ -192,7 +316,7 @@ export class ModelsManager {
 				providerId: p.id,
 				name: p.name?.trim() || p.id,
 				authTypes,
-				configured: storedType !== undefined,
+				configured: storedType !== undefined || (p.id === "magpie" && models.length > 0),
 				...(storedType ? { activeType: storedType } : {}),
 				...(models.length > 0 ? { models } : {}),
 			});
@@ -203,26 +327,37 @@ export class ModelsManager {
 	/**
 	 * Read-only model catalog (`agent.models`), callable by both `admin` and `member`:
 	 * exposes ONLY `{ providerId, name, configured, models }` — never credentials, tokens, or authTypes.
-	 * Configured providers sort first, alphabetical within each group.
+	 * Configured providers sort first (with Magpie surfaced first when configured), alphabetical within each group.
 	 */
 	async catalog(): Promise<{ providers: AgentModelProviderCatalog[] }> {
 		const runtime = await this.#runtime();
+		const magpieModelsBefore = runtime.getModels ? runtime.getModels("magpie") : [];
+		if (magpieModelsBefore.length === 0 && runtime.getProviders().some((p) => p.id === "magpie")) {
+			await this.#refreshMagpie(false);
+		}
 		const creds = await runtime.listCredentials();
 		const configuredIds = new Set(creds.map((c) => c.providerId));
 		const providers: AgentModelProviderCatalog[] = [];
 
 		for (const p of runtime.getProviders()) {
 			const models = mapModelOptions(runtime.getModels ? runtime.getModels(p.id) : (p.getModels?.() ?? []));
+			const configured =
+				configuredIds.has(p.id) ||
+				runtime.hasConfiguredAuth?.(p.id) === true ||
+				(p.id === "magpie" && models.length > 0);
 			providers.push({
 				providerId: p.id,
 				name: p.name?.trim() || p.id,
-				configured: configuredIds.has(p.id) || runtime.hasConfiguredAuth?.(p.id) === true,
+				configured,
 				models,
 			});
 		}
 
 		providers.sort((a, b) => {
 			if (a.configured !== b.configured) return a.configured ? -1 : 1;
+			if (a.configured && (a.providerId === "magpie") !== (b.providerId === "magpie")) {
+				return a.providerId === "magpie" ? -1 : 1;
+			}
 			return a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.providerId.localeCompare(b.providerId);
 		});
 
@@ -370,12 +505,10 @@ export class ModelsManager {
 	/**
 	 * `models.sync_magpie` (RFC-004 §3.3.3):
 	 * Writes freshly supplied credentials into `0600` `$PIKA_NODE_HOME/agent/auth.json` —
-	 * NEVER reads or returns stored secrets from any node's `auth.json`.
+	 * NEVER reads or returns stored secrets from any node's `auth.json` — and refreshes
+	 * the daemon's `ModelRuntime` so newly discovered Magpie models appear immediately.
 	 */
-	syncMagpie(params: { providerId?: string; apiKey: string; baseUrl?: string; env?: Record<string, string> }): {
-		providerId: string;
-		synced: boolean;
-	} {
+	async syncMagpie(params: { providerId?: string; apiKey: string; baseUrl?: string; env?: Record<string, string> }): Promise<MagpieSyncResult> {
 		ensureDirs(this.#options.paths);
 		const providerId = params.providerId ?? "magpie";
 		let existing: Record<string, unknown> = {};
@@ -390,8 +523,9 @@ export class ModelsManager {
 			}
 		}
 		const env: Record<string, string> = { ...(params.env ?? {}) };
-		if (params.baseUrl) {
-			env.MAGPIE_BASE_URL = params.baseUrl.replace(/\/+$/, "");
+		const cleanBaseUrl = params.baseUrl?.trim().replace(/\/v1\/?$/, "").replace(/\/+$/, "");
+		if (cleanBaseUrl) {
+			env.MAGPIE_BASE_URL = cleanBaseUrl;
 		}
 		existing[providerId] = {
 			type: "api_key",
@@ -399,7 +533,73 @@ export class ModelsManager {
 			...(Object.keys(env).length > 0 ? { env } : {}),
 		};
 		writeAtomic(this.#options.paths.agentAuth, `${JSON.stringify(existing, null, 2)}\n`, 0o600);
-		return { providerId, synced: true };
+		await this.#resetRuntime();
+		const refreshed = providerId === "magpie" ? await this.#refreshMagpie(true) : { modelCount: 0 };
+		return {
+			providerId,
+			synced: true,
+			modelCount: refreshed.modelCount,
+			...(cleanBaseUrl ? { effectiveBaseUrl: cleanBaseUrl } : {}),
+			...(refreshed.error ? { error: refreshed.error } : {}),
+		};
+	}
+
+	/**
+	 * Applies an authoritative server-synced Magpie vault payload (`GET /api/node-sync/v1/magpie`)
+	 * into `0600` `$PIKA_NODE_HOME/agent/auth.json`, reloads `ModelRuntime`, refreshes `/v1/models`,
+	 * and persists the synced revision marker locally.
+	 */
+	async applySyncedMagpie(payload: SyncedMagpiePayload): Promise<MagpieSyncResult> {
+		ensureDirs(this.#options.paths);
+		let existing: Record<string, unknown> = {};
+		if (existsSync(this.#options.paths.agentAuth)) {
+			try {
+				const parsed = JSON.parse(readFileSync(this.#options.paths.agentAuth, "utf8")) as unknown;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					existing = parsed as Record<string, unknown>;
+				}
+			} catch {
+				existing = {};
+			}
+		}
+
+		const cleanBaseUrl = payload.baseUrl?.trim().replace(/\/v1\/?$/, "").replace(/\/+$/, "") || undefined;
+		const cleanKey = payload.apiKey?.trim() || undefined;
+
+		if (payload.cleared || (!cleanBaseUrl && !cleanKey)) {
+			delete existing.magpie;
+		} else {
+			const isLoopback =
+				!cleanBaseUrl || /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$/i.test(cleanBaseUrl);
+			const effectiveKey = cleanKey ?? (isLoopback ? "magpie-pi" : undefined);
+			const env: Record<string, string> = {};
+			if (cleanBaseUrl) env.MAGPIE_BASE_URL = cleanBaseUrl;
+			existing.magpie = {
+				type: "api_key",
+				...(effectiveKey ? { key: effectiveKey } : {}),
+				...(Object.keys(env).length > 0 ? { env } : {}),
+			};
+		}
+
+		writeAtomic(this.#options.paths.agentAuth, `${JSON.stringify(existing, null, 2)}\n`, 0o600);
+		await this.#resetRuntime();
+		const refreshed = payload.cleared ? { modelCount: 0 } : await this.#refreshMagpie(true);
+		const syncState: StoredMagpieSyncState = {
+			revision: payload.revision,
+			syncedAt: Date.now(),
+			modelCount: refreshed.modelCount,
+			...(cleanBaseUrl ? { effectiveBaseUrl: cleanBaseUrl } : {}),
+			...(refreshed.error ? { error: refreshed.error } : {}),
+		};
+		this.#writeMagpieSyncState(syncState);
+		return {
+			providerId: "magpie",
+			synced: true,
+			revision: payload.revision,
+			modelCount: refreshed.modelCount,
+			...(cleanBaseUrl ? { effectiveBaseUrl: cleanBaseUrl } : {}),
+			...(refreshed.error ? { error: refreshed.error } : {}),
+		};
 	}
 
 	cancelPeer(peer: ModelsPeer): void {

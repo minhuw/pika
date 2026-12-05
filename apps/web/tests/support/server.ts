@@ -1155,6 +1155,29 @@ export function createFakeServer({
 			}
 			return json(200, page(matching, params, 50));
 		}
+		if (parts[0] === "settings" && parts[1] === "magpie" && parts.length === 2) {
+			return json(200, {
+				vaultConfigured: true,
+				configured: false,
+				revision: 0,
+				baseUrl: null,
+				hasApiKey: false,
+				keyHint: null,
+				nodeOverrides: {},
+				updatedAt: null,
+				nodes: state.nodes.map((n) => ({
+					nodeId: n.id,
+					name: n.name,
+					online: n.online,
+					overrideBaseUrl: null,
+					syncedRevision: null,
+					syncedAt: null,
+					modelCount: null,
+					effectiveBaseUrl: null,
+					error: null,
+				})),
+			});
+		}
 		return json(404, { error: "not found" });
 	};
 

@@ -35,7 +35,7 @@ function catalogCost(value: unknown): ModelCost | null {
 					|| !Number.isSafeInteger(entry.tier.size) || (entry.tier.size as number) <= 0) throw new Error("Unsupported tier");
 				return { ...rates(entry), inputTokensAbove: entry.tier.size as number };
 			}).sort((a, b) => a.inputTokensAbove - b.inputTokensAbove);
-			if (base.tiers.some((tier, index) => index > 0 && tier.inputTokensAbove === base.tiers![index - 1].inputTokensAbove)) return null;
+			if (base.tiers.some((tier, index) => index > 0 && tier.inputTokensAbove === base.tiers?.[index - 1]?.inputTokensAbove)) return null;
 		} else if (value.context_over_200k !== undefined) {
 			base.tiers = [{ ...rates(value.context_over_200k), inputTokensAbove: 200000 }];
 		}
@@ -57,7 +57,8 @@ function commonCost(costs: (ModelCost | null)[]): ModelCost | null {
 		votes.set(key, vote);
 	}
 	const ranked = [...votes.values()].sort((a, b) => b.count - a.count);
-	return ranked.length && ranked[0].count > (ranked[1]?.count ?? 0) ? ranked[0].cost : null;
+	const top = ranked[0];
+	return top && top.count > (ranked[1]?.count ?? 0) ? top.cost : null;
 }
 
 /** Index only model names. Equal display names connect different advertised model IDs. */

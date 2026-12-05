@@ -307,6 +307,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 public_origin,
                 ..NodesConfig::default()
             };
+            let vault_key = config::env_non_empty("PIKA_VAULT_KEY")
+                .or_else(|| config::ensure_local_vault_key(&cli.data_dir));
             let config = ServerConfig {
                 bind,
                 base_path: config::normalize_base_path(&base_path)?,
@@ -326,6 +328,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 turn_urls: config::env_csv("PIKA_TURN_URLS"),
                 turn_secret: config::env_non_empty("PIKA_TURN_SECRET"),
                 tail_ingest_secret: config::env_non_empty("PIKA_TAIL_INGEST_SECRET"),
+                vault_key,
                 telemetry_net_usd_enabled: config::env_flag_enabled("PIKA_TELEMETRY_NET_USD"),
             };
             let level = if std::env::var_os("PIKA_DEBUG").is_some() {

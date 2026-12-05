@@ -56,7 +56,8 @@ export function addMagpieModelAliases(models: readonly Model<MagpieApi>[], entri
 			const matches = groups.filter(group => group.id.endsWith(`/${row.id}`) && isDeepStrictEqual(metadata(group), metadata(row)));
 			if (matches.length) {
 				route.group = true;
-				if (matches.length === 1) route.canonicalId = matches[0].id;
+				const onlyMatch = matches.length === 1 ? matches[0] : undefined;
+				if (onlyMatch) route.canonicalId = onlyMatch.id;
 			}
 		}
 		routes.set(model.id, route);
@@ -95,7 +96,8 @@ export function addMagpieModelAliases(models: readonly Model<MagpieApi>[], entri
 		if (advertised.has(name) || family.some(model => !model.magpieRoute!.owner)) continue;
 		const canonicalIds = new Set(family.map(model => model.magpieRoute!.canonicalId));
 		if (canonicalIds.size !== 1) continue;
-		const canonicalId = family[0].magpieRoute!.canonicalId;
+		const canonicalId = family[0]?.magpieRoute?.canonicalId;
+		if (!canonicalId) continue;
 		const source = result.find(model => model.id === canonicalId);
 		const route = source?.magpieRoute;
 		if (!source || !route || route.group || !route.owner || !canonicalId.startsWith(`${route.owner}/`) ||

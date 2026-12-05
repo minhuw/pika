@@ -364,6 +364,21 @@ pub fn broadcast_nodes_to_browsers<M: Meta>(meta: &M, transport: &dyn WsTranspor
     broadcast_nodes_to_browsers_excluding(meta, transport, None);
 }
 
+/// Broadcasts a lightweight Magpie vault revision invalidation signal to every connected node daemon.
+pub fn broadcast_magpie_sync_to_nodes(transport: &dyn WsTransport, revision: u64) {
+    let frame = json!({
+        "type": "settings_sync",
+        "scope": "magpie",
+        "revision": revision,
+    })
+    .to_string();
+    for (cid, att) in transport.list_conns() {
+        if att.kind == WsKind::NodeAgent && att.hello_done {
+            transport.send_text(&cid, &frame);
+        }
+    }
+}
+
 fn broadcast_nodes_to_browsers_excluding<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
@@ -915,6 +930,19 @@ fn handle_ws_hello<M: Meta>(
                 let frame = json!({
                     "type": "pending_deletes",
                     "sessionIds": session_ids,
+                })
+                .to_string();
+                transport.send_text(conn_id, &frame);
+            }
+
+            // Notify node of current encrypted Magpie settings revision so offline/new nodes auto-sync.
+            if let Ok(rev) = crate::vault::current_magpie_revision(meta)
+                && rev > 0
+            {
+                let frame = json!({
+                    "type": "settings_sync",
+                    "scope": "magpie",
+                    "revision": rev,
                 })
                 .to_string();
                 transport.send_text(conn_id, &frame);
