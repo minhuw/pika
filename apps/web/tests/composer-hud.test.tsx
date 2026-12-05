@@ -1,0 +1,447 @@
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { AgentInfo } from "../src/nodes/contract";
+import { EditorStore } from "../src/nodes/editor";
+import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
+import {
+	ComposerDock,
+	HUD_CLICK_AFTER_HOVER_GUARD_MS,
+	HUD_HOVER_OPEN_DELAY_MS,
+	HUD_POPOVER_LEAVE_CLOSE_DELAY_MS,
+	HUD_UPWARD_TRAVEL_GRACE_MS,
+} from "../src/nodes/workspace/ComposerDock";
+import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
+import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
+import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
+import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
+import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
+
+beforeAll(() => {
+	Element.prototype.scrollIntoView = () => {};
+});
+
+afterEach(() => {
+	cleanup();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
+
+const PROVIDERS: HarnessModelProvider[] = [
+	{
+		providerId: "anthropic",
+		name: "Anthropic",
+		configured: true,
+		models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }],
+	},
+	{
+		providerId: "google",
+		name: "Google",
+		configured: true,
+		models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true, contextWindow: 1_000_000 }],
+	},
+];
+
+const SAMPLE_TELEMETRY: AgentTelemetrySnapshot = {
+	tokensPerSec: 84,
+	sparkline: [42, 65, 88, 76, 102, 84],
+	ttftMs: 620,
+	usage: {
+		input: 12_100,
+		cacheRead: 54_200,
+		cacheWrite: 6_300,
+		thinking: 6_100,
+		output: 3_900,
+		totalTokens: 82_600,
+		costUsd: 0.56,
+		cacheSavedUsd: 0.42,
+	},
+	contextBreakdown: {
+		system: 20_000,
+		cacheRead: 54_200,
+		input: 12_100,
+		thinking: 6_100,
+		output: 3_900,
+		window: 250_000,
+	},
+	turns: [
+		{
+			id: "t-1",
+			turnIndex: 1,
+			ttftMs: 480,
+			thinkingMs: 1400,
+			outputMs: 1100,
+			toolMs: 400,
+			tokensPerSec: 76,
+			thinkingTokens: 600,
+			outputTokens: 320,
+			toolCount: 2,
+			costUsd: 0.05,
+		},
+		{
+			id: "t-2",
+			turnIndex: 2,
+			ttftMs: 620,
+			thinkingMs: 3400,
+			outputMs: 2100,
+			toolMs: 4100,
+			tokensPerSec: 84,
+			thinkingTokens: 1400,
+			outputTokens: 780,
+			toolCount: 5,
+			costUsd: 0.19,
+			detail: "Turn #2  TTFT 0.62s  Thinking 3.4s (1.4k)  Output 2.1s (84 tok/s)  Tools 4.1s  $0.19",
+		},
+	],
+	toolStats: {
+		totalCalls: 11,
+		errorCount: 1,
+		totalDurationMs: 7900,
+		byTool: [
+			{ name: "Bash", calls: 3, errors: 1, totalMs: 4100 },
+			{ name: "Edit", calls: 2, errors: 0, totalMs: 140 },
+		],
+		hotspots: [
+			{ callId: "c-1", name: "Bash", summary: "pnpm test", durationMs: 2200 },
+			{ callId: "c-2", name: "Bash", summary: "pnpm lint", durationMs: 1420, isError: true },
+		],
+	},
+	chatrooms: [
+		{
+			room: "ws-auth",
+			unread: 2,
+			peerCount: 3,
+			lastSender: "node-worker",
+			lastPreview: "backoff patch green",
+			lastAt: Date.now() - 12_000,
+			isRep: true,
+		},
+		{
+			room: "proj-pika",
+			unread: 0,
+			peerCount: 2,
+		},
+	],
+};
+
+describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", () => {
+	it("renders 34px HUD bezel with sparkline, TTFT, Context Memory Map, Tool Stats, Token/Cost breakdowns, and mutually exclusive popovers", () => {
+		const onCompact = vi.fn();
+
+		const { container } = render(
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				thinking="high"
+				serviceTier="fast"
+				telemetry={SAMPLE_TELEMETRY}
+				onCompact={onCompact}
+				onSelectModel={() => {}}
+				onThinkingChange={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+
+		// Outer HUD frame must NOT use overflow-hidden so hover Breakdown cards never clip.
+		const frame = container.querySelector<HTMLElement>("[data-composer-frame]")!;
+		expect(frame.className).not.toContain("overflow-hidden");
+
+		const bezel = container.querySelector<HTMLElement>("[data-hud-bezel]")!;
+		expect(bezel).not.toBeNull();
+		expect(bezel.textContent).not.toContain("·");
+
+		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("84");
+		expect(container.querySelector("[data-hud-ttft]")?.textContent).toContain("620ms");
+		expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("39%");
+		expect(container.querySelector("[data-hud-tool-count]")?.textContent).toBe("11");
+		expect(container.querySelector("[data-hud-tool-errors]")?.textContent).toBe("1 err");
+		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
+		expect(container.querySelector("[data-hud-cost]")?.textContent).toBe("$0.56");
+
+		// Token & Cost hover breakdown cards contain full breakdown and conditional Cached Write for Claude.
+		const tokCard = container.querySelector("[data-hud-token-breakdown]")!;
+		expect(tokCard.textContent).toContain("Token Breakdown");
+		expect(tokCard.textContent).toContain("Cached Read");
+		expect(tokCard.textContent).toContain("Cached Write");
+		expect(tokCard.textContent).toContain("75% cached");
+
+		const costCard = container.querySelector("[data-hud-cost-breakdown]")!;
+		expect(costCard.textContent).toContain("Cost Breakdown");
+		expect(costCard.textContent).toContain("Fast");
+		expect(costCard.textContent).toContain("Cache Savings");
+		expect(costCard.textContent).toContain("-$0.42");
+		expect(costCard.textContent).toContain("Session Total");
+
+		// Context Memory Map click compacts.
+		fireEvent.click(container.querySelector("[data-context-usage-meter]")!);
+		expect(onCompact).toHaveBeenCalledTimes(1);
+
+		// Unified bottom Loadout capsule shows Model, 5-bar Effort, and Full Tier Name ("Fast").
+		const capsule = container.querySelector("[data-hud-loadout-capsule]")!;
+		expect(capsule.textContent).toContain("Claude Fable 5.2");
+		expect(capsule.textContent).toContain("High");
+		expect(capsule.querySelector("[data-hud-effort-bars]")?.getAttribute("data-hud-effort-bars")).toBe("3");
+		expect(capsule.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+
+		// Open Live Turn Waterfall popover and inspect turn on hover.
+		fireEvent.click(container.querySelector("[data-hud-wf-trigger]")!);
+		const wfPop = container.querySelector("[data-hud-waterfall-popover]")!;
+		expect(wfPop).not.toBeNull();
+		fireEvent.mouseEnter(wfPop.querySelector("[data-waterfall-row='t-2']")!);
+		expect(wfPop.querySelector("[data-waterfall-detail]")?.textContent).toContain("Turn #2");
+		expect(wfPop.querySelector("[data-waterfall-detail]")?.textContent).toContain("84 tok/s");
+
+		// Opening Tool Stats closes Waterfall (mutually exclusive).
+		fireEvent.click(container.querySelector("[data-hud-tools-trigger]")!);
+		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
+		const toolsPop = container.querySelector("[data-hud-tools-popover]")!;
+		expect(toolsPop).not.toBeNull();
+		expect(toolsPop.querySelector("[data-tool-wall-split]")?.textContent).toContain("Session Wall Time Split");
+		expect(toolsPop.querySelector("[data-tool-stat-row='Bash']")?.textContent).toContain("(1 err)");
+		expect(toolsPop.querySelector("[data-tool-hotspot='c-2']")?.textContent).toContain("Bash (err)");
+
+		// Escape closes open HUD popover cleanly.
+		fireEvent.keyDown(container.querySelector("[data-composer-dock]")!, { key: "Escape" });
+		expect(container.querySelector("[data-hud-tools-popover]")).toBeNull();
+	});
+
+	it("degrades gracefully on older nodes without telemetry (falls back to legacy contextUsage and clean placeholders)", () => {
+		const { container } = render(
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="google"
+				modelId="gemini-4-neon"
+				contextUsage={{ tokens: 50_000, contextWindow: 200_000, percent: 25 }}
+				onSelectModel={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+
+		// No fake hardcoded tok/s, TTFT, tokens, or cost!
+		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("—");
+		expect(container.querySelector("[data-hud-ttft]")?.textContent).toContain("—");
+		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("—");
+		expect(container.querySelector("[data-hud-cost]")?.textContent).toBe("—");
+		expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("25%");
+
+		// Opening Waterfall / Tool Stats without telemetry renders clean empty states.
+		fireEvent.click(container.querySelector("[data-hud-wf-trigger]")!);
+		expect(container.querySelector("[data-waterfall-empty]")).not.toBeNull();
+		fireEvent.click(container.querySelector("[data-hud-tools-trigger]")!);
+		expect(container.querySelector("[data-tool-stats-empty]")).not.toBeNull();
+	});
+
+	it("supports hover-to-open (90ms), 450ms click-after-hover guard, 560ms upward travel grace, and 240ms leave auto-close", () => {
+		vi.useFakeTimers();
+
+		const { container } = render(
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				onSelectModel={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+
+		const capsule = container.querySelector<HTMLElement>("[data-hud-loadout-capsule]")!;
+		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		vi.spyOn(capsule, "getBoundingClientRect").mockReturnValue({
+			top: 500,
+			bottom: 528,
+			left: 40,
+			right: 360,
+			width: 320,
+			height: 28,
+			x: 40,
+			y: 500,
+			toJSON: () => {},
+		});
+
+		// Hover opens after 90ms intent delay.
+		fireEvent.mouseEnter(capsule);
+		act(() => {
+			vi.advanceTimersByTime(HUD_HOVER_OPEN_DELAY_MS - 10);
+		});
+		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
+		act(() => {
+			vi.advanceTimersByTime(20);
+		});
+		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+
+		// Clicking trigger within 450ms click-after-hover guard does NOT accidentally close it!
+		act(() => {
+			vi.advanceTimersByTime(200);
+		});
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+
+		// Leaving capsule upward gets generous 560ms travel grace; entering popover cancels close.
+		fireEvent.mouseLeave(capsule, { clientY: 480 });
+		act(() => {
+			vi.advanceTimersByTime(HUD_UPWARD_TRAVEL_GRACE_MS - 60);
+		});
+		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+
+		const panel = container.querySelector("[data-model-intelligence-panel]")!;
+		fireEvent.mouseEnter(panel);
+		act(() => {
+			vi.advanceTimersByTime(500);
+		});
+		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+
+		// Leaving popover auto-closes after 240ms.
+		fireEvent.mouseLeave(panel);
+		act(() => {
+			vi.advanceTimersByTime(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS + 10);
+		});
+		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
+
+		// After >450ms post hover-open, clicking trigger toggles closed normally.
+		fireEvent.mouseEnter(capsule);
+		act(() => {
+			vi.advanceTimersByTime(HUD_HOVER_OPEN_DELAY_MS + HUD_CLICK_AFTER_HOVER_GUARD_MS + 50);
+		});
+		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
+	});
+});
+
+describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pass-through", () => {
+	it("renders Chatrooms section above Subagents and Changes with unread badge, last sender/preview, and click handler", () => {
+		const onSelectChatroom = vi.fn();
+		const chatrooms: AgentChatroomSummary[] = SAMPLE_TELEMETRY.chatrooms!;
+
+		const { container } = render(
+			<FloatingHighlightsCard
+				open
+				onClose={() => {}}
+				modeLabel="Interactive"
+				runState="running"
+				chatrooms={chatrooms}
+				onSelectChatroom={onSelectChatroom}
+				subagentsTelemetry={{ agents: [{ id: "sub-1", name: "token-auditor", state: "done" }] }}
+				changedFiles={[{ path: "src/auth.ts", insertions: 28, deletions: 9 }]}
+			/>,
+		);
+
+		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		const headings = [...card.querySelectorAll("h3")].map((h) => h.textContent);
+		expect(headings).toEqual(["Overview", "Chatrooms", "Subagents", "Changes"]);
+		for (const heading of card.querySelectorAll("h3")) {
+			expect(heading.className).not.toContain("uppercase");
+		}
+		expect(card.textContent).not.toContain("·");
+
+		const activeRoom = card.querySelector<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']")!;
+		expect(activeRoom.textContent).toContain("#ws-auth");
+		expect(activeRoom.querySelector("[data-chatroom-unread='2']")?.textContent).toBe("2 new");
+		expect(activeRoom.querySelector("[data-chatroom-preview]")?.textContent).toContain("@node-worker: backoff patch green");
+		expect(activeRoom.textContent).toContain("3 agents, rep: you");
+
+		const peerRoom = card.querySelector<HTMLButtonElement>("[data-highlights-chatroom='proj-pika']")!;
+		expect(peerRoom.textContent).toContain("#proj-pika");
+		expect(peerRoom.textContent).toContain("2 peers");
+
+		fireEvent.click(activeRoom);
+		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
+	});
+
+	it("threads optional telemetry, serviceTier, and chatrooms through WorkspaceView into ComposerDock and FloatingHighlightsCard", () => {
+		const onSelectChatroom = vi.fn();
+		const onChangeServiceTier = vi.fn();
+
+		let ws = createWorkspace("g1");
+		ws = addTab(ws, agentTab("ag-hud-1"));
+
+		const agentWithTelemetry = {
+			agentId: "ag-hud-1",
+			sessionId: "sess-1",
+			rootSessionId: "sess-1",
+			name: "HUD Agent",
+			cwd: "/home/me/pika",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			provider: "anthropic",
+			model: "claude-fable-5-2",
+			thinking: "high",
+			createdAt: 1_700_000_000_000,
+			serviceTier: "fast",
+			telemetry: SAMPLE_TELEMETRY,
+		} as unknown as AgentInfo;
+
+		const slots: TerminalSlots = {
+			attach: () => {},
+			resizeEnd: () => {},
+			command: () => false,
+			offersFit: () => false,
+		};
+		const actions: WorkspaceActions = {
+			activate: vi.fn(),
+			focusGroup: vi.fn(),
+			close: vi.fn(),
+			closeOthers: vi.fn(),
+			setPinned: vi.fn(),
+			move: vi.fn(),
+			split: vi.fn(),
+			setRatio: vi.fn(),
+			setPanes: vi.fn(),
+			focusPane: vi.fn(),
+			splitPane: vi.fn(),
+			closePane: vi.fn(),
+			newTerminal: vi.fn(),
+			promote: vi.fn(),
+			resizeEnd: vi.fn(),
+		};
+		const agentActions: AgentThreadActions = {
+			attach: vi.fn(),
+			detach: vi.fn(),
+			command: vi.fn(async () => {}),
+			respond: vi.fn(async () => {}),
+			stop: vi.fn(async () => {}),
+		};
+
+		const { container } = render(
+			<WorkspaceView
+				node="n1"
+				nodeName="mac"
+				home="/home/me"
+				ws={ws}
+				modelProviders={PROVIDERS}
+				highlightsOpen
+				onSelectChatroom={onSelectChatroom}
+				onChangeServiceTier={onChangeServiceTier}
+				terminals={new Map()}
+				agents={new Map([["ag-hud-1", agentWithTelemetry]])}
+				agentThreads={new Map()}
+				agentConnected
+				agentActions={agentActions}
+				editors={new EditorStore()}
+				editorSnapshot={{ tabs: [] }}
+				editorKeys={[]}
+				slots={slots}
+				theme="dark"
+				diffInline={false}
+				onDiffInline={() => {}}
+				actions={actions}
+				onLayout={() => {}}
+			/>,
+		);
+
+		// HUD bezel automatically lights up from AgentInfo.telemetry!
+		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("84");
+		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+
+		// Highlights panel automatically surfaces telemetry.chatrooms!
+		const roomBtn = container.querySelector<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']")!;
+		expect(roomBtn).not.toBeNull();
+		fireEvent.click(roomBtn);
+		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
+	});
+});

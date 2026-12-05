@@ -1,0 +1,403 @@
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	chooseTooltipCorner,
+	computeParetoFrontier,
+	placeLabels,
+	rectsOverlap,
+	segIntersectsRect,
+	type LabelRequest,
+	type Point2D,
+	type Segment2D,
+} from "../src/nodes/workspace/hud/ModelCatalogChart";
+import {
+	fetchModelCatalog,
+	getCachedModelCatalog,
+	matchCatalogEntry,
+	MODEL_CATALOG_MAX_AGE_MS,
+	MODEL_CATALOG_STORAGE_KEY,
+	MODEL_CATALOG_SWR_MS,
+	modelMetrics,
+	resetModelCatalogCacheForTests,
+	SEED_MODEL_CATALOG,
+} from "../src/nodes/workspace/hud/modelCatalogClient";
+import { isPointerAimingAtRightPane, pushPointerSample, type PointerSample } from "../src/nodes/workspace/hud/safeTriangle";
+import { CHART_EFFORTS } from "../src/nodes/workspace/hud/types";
+import { ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
+import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
+
+beforeAll(() => {
+	Element.prototype.scrollIntoView = () => {};
+});
+
+beforeEach(() => {
+	localStorage.clear();
+	resetModelCatalogCacheForTests();
+});
+
+afterEach(() => {
+	cleanup();
+	vi.restoreAllMocks();
+});
+
+const FRONTIER_PROVIDERS: HarnessModelProvider[] = [
+	{
+		providerId: "anthropic",
+		name: "Anthropic",
+		configured: true,
+		models: [
+			{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 },
+			{ id: "claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true, contextWindow: 1_000_000 },
+		],
+	},
+	{
+		providerId: "openai",
+		name: "OpenAI",
+		configured: true,
+		models: [
+			{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 },
+			{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", reasoning: true, contextWindow: 1_050_000 },
+		],
+	},
+	{
+		providerId: "google",
+		name: "Google",
+		configured: true,
+		models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true, contextWindow: 1_000_000 }],
+	},
+	{
+		providerId: "zai",
+		name: "Z.ai",
+		configured: true,
+		models: [{ id: "glm-5.4", name: "GLM-5.4", reasoning: true, contextWindow: 1_000_000 }],
+	},
+	{
+		providerId: "ollama",
+		name: "Ollama",
+		configured: true,
+		models: [{ id: "llama3-local", name: "Llama 3 Local", reasoning: false, contextWindow: 128_000 }],
+	},
+];
+
+describe("modelCatalogClient L2 cache & matching", () => {
+	it("fetches /api/v1/model-catalog, persists L2 cache with ETag, handles 304 Not Modified, and falls back on 404/offline", async () => {
+		const calls: Array<{ url: string; ifNoneMatch: string | null }> = [];
+		const baseNow = 1_800_000_000_000;
+
+		const liveCatalog = {
+			...SEED_MODEL_CATALOG,
+			fetchedAt: baseNow,
+			models: SEED_MODEL_CATALOG.models.map((m) =>
+				m.familyId === "claude-fable-5-2" ? { ...m, price: { ...m.price, input: 7.5 } } : m,
+			),
+		};
+
+		const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const headers = new Headers(init?.headers);
+			calls.push({ url, ifNoneMatch: headers.get("if-none-match") });
+			expect(url).toBe("/api/v1/model-catalog");
+			if (headers.get("if-none-match") === '"etag-v1"') {
+				return new Response(null, { status: 304 });
+			}
+			return new Response(JSON.stringify(liveCatalog), {
+				status: 200,
+				headers: { "Content-Type": "application/json", ETag: '"etag-v1"' },
+			});
+		}) as typeof fetch;
+
+		// Initial cold read returns built-in seed synchronously.
+		const initial = getCachedModelCatalog(baseNow);
+		expect(initial.source).toBe("seed");
+		expect(initial.catalog.models.length).toBe(SEED_MODEL_CATALOG.models.length);
+
+		// First fetch populates L2 cache + localStorage.
+		const first = await fetchModelCatalog({ fetchImpl: fetchMock, nowMs: baseNow });
+		expect(first.source).toBe("network");
+		expect(first.catalog.models[0]?.price.input).toBe(7.5);
+		const stored = JSON.parse(localStorage.getItem(MODEL_CATALOG_STORAGE_KEY)!) as { etag?: string };
+		expect(stored.etag).toBe('"etag-v1"');
+
+		// Within 6h SWR window, returns cached catalog with ZERO extra network calls.
+		const fresh = await fetchModelCatalog({ fetchImpl: fetchMock, nowMs: baseNow + MODEL_CATALOG_SWR_MS - 10_000 });
+		expect(fresh.source).toBe("cache");
+		expect(calls).toHaveLength(1);
+
+		// Past 6h SWR window, revalidates with If-None-Match and refreshes cachedAt on 304.
+		const revalidated = await fetchModelCatalog({ fetchImpl: fetchMock, nowMs: baseNow + MODEL_CATALOG_SWR_MS + 1_000 });
+		expect(calls).toHaveLength(2);
+		expect(calls[1]?.ifNoneMatch).toBe('"etag-v1"');
+		expect(revalidated.catalog.models[0]?.price.input).toBe(7.5);
+
+		// Expired past 7d max age + 404 (older server) gracefully falls back to built-in seed.
+		const fetch404 = (async () => new Response("Not Found", { status: 404 })) as typeof fetch;
+		const fallback404 = await fetchModelCatalog({
+			fetchImpl: fetch404,
+			nowMs: baseNow + MODEL_CATALOG_SWR_MS + MODEL_CATALOG_MAX_AGE_MS + 10_000,
+		});
+		expect(fallback404.source).toBe("seed");
+		expect(fallback404.catalog.models[0]?.price.input).toBe(8.0);
+
+		// Network error (offline) falls back cleanly without throwing.
+		resetModelCatalogCacheForTests();
+		localStorage.clear();
+		const fetchOffline = (async () => {
+			throw new TypeError("Failed to fetch");
+		}) as typeof fetch;
+		const offlineRes = await fetchModelCatalog({ fetchImpl: fetchOffline, nowMs: baseNow });
+		expect(offlineRes.source).toBe("seed");
+		expect(offlineRes.catalog.models.length).toBeGreaterThan(0);
+	});
+
+	it("matches canonical and dated model IDs without false positives on unrelated models", () => {
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "anthropic", "claude-fable-5-2")?.familyId).toBe("claude-fable-5-2");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "magpie", "anthropic/claude-fable-5-2-20261115")?.familyId).toBe(
+			"claude-fable-5-2",
+		);
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "zai", "glm-5.4")?.familyId).toBe("glm-5.4");
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "ollama", "llama3-local")).toBeUndefined();
+		expect(matchCatalogEntry(SEED_MODEL_CATALOG.models, "anthropic", "claude-haiku-3-5")).toBeUndefined();
+	});
+});
+
+describe("120Hz-aware Ben Kamens Safe-Triangle (Menu-Aim)", () => {
+	const rightRect = { left: 264, top: 0, bottom: 492, width: 516 };
+
+	it("protects diagonal rightward glide toward the right pane and yields on vertical scanning", () => {
+		const diagonal: PointerSample[] = [];
+		for (let i = 0; i < 12; i++) {
+			pushPointerSample(diagonal, 120 + i * 9, 140 + i * 6, 1000 + i * 8.33);
+		}
+		expect(isPointerAimingAtRightPane(diagonal, rightRect)).toBe(true);
+
+		const vertical: PointerSample[] = [];
+		for (let i = 0; i < 12; i++) {
+			pushPointerSample(vertical, 120, 140 + i * 10, 2000 + i * 8.33);
+		}
+		expect(isPointerAimingAtRightPane(vertical, rightRect)).toBe(false);
+
+		const alreadyInsideRight: PointerSample[] = [
+			{ x: 240, y: 150, t: 3000 },
+			{ x: 280, y: 160, t: 3090 },
+		];
+		expect(isPointerAimingAtRightPane(alreadyInsideRight, rightRect)).toBe(false);
+	});
+});
+
+describe("ModelCatalogChart algorithms: Pareto, Liang-Barsky collision-free labels & corner docking", () => {
+	it("computes strict Pareto frontier scoped ONLY to the compared series in both cost and speed modes", () => {
+		const fable = SEED_MODEL_CATALOG.models.find((m) => m.familyId === "claude-fable-5-2")!;
+		const astra = SEED_MODEL_CATALOG.models.find((m) => m.familyId === "gpt-6.2-astra")!;
+
+		const pts = [fable, astra].flatMap((m) =>
+			CHART_EFFORTS.map((ef, i) => {
+				const pm = modelMetrics(m, "standard", ef);
+				return {
+					id: `${m.familyId}:${ef}`,
+					familyId: m.familyId,
+					score: pm.score,
+					cost: pm.taskCost,
+					speed: Math.max(10, pm.tps - i * 4.5),
+				};
+			}),
+		);
+
+		const costFrontier = computeParetoFrontier(pts, "cost");
+		expect(costFrontier.length).toBeGreaterThan(0);
+		// Every frontier point must strictly increase score as cost increases.
+		for (let i = 1; i < costFrontier.length; i++) {
+			expect(costFrontier[i]!.score).toBeGreaterThan(costFrontier[i - 1]!.score);
+			expect(costFrontier[i]!.cost).toBeGreaterThanOrEqual(costFrontier[i - 1]!.cost);
+		}
+		// Must never include models outside the compared set.
+		expect(costFrontier.every((p) => p.familyId === "claude-fable-5-2" || p.familyId === "gpt-6.2-astra")).toBe(true);
+
+		const speedFrontier = computeParetoFrontier(pts, "speed");
+		expect(speedFrontier.length).toBeGreaterThan(0);
+		// In speed mode (reversed for left-to-right drawing), faster points on the right have lower/equal score unless strictly dominating.
+		for (let i = 1; i < speedFrontier.length; i++) {
+			expect(speedFrontier[i]!.speed).toBeGreaterThanOrEqual(speedFrontier[i - 1]!.speed);
+		}
+	});
+
+	it("places dense multi-model labels with zero label-to-label overlaps and checks Liang-Barsky segment intersection", () => {
+		expect(segIntersectsRect(0, 0, 100, 100, 40, 40, 60, 60)).toBe(true);
+		expect(segIntersectsRect(0, 0, 20, 20, 40, 40, 60, 60)).toBe(false);
+
+		const W = 484;
+		const H = 328;
+		const padL = 24;
+		const padR = 4;
+		const padT = 12;
+		const padB = 20;
+		const bounds = { minX: padL + 3, maxX: W - padR - 3, minY: padT + 1, maxY: H - padB - 4 };
+
+		const allSegments: Segment2D[] = [];
+		const allDots: Point2D[] = [];
+		const requests: LabelRequest[] = SEED_MODEL_CATALOG.models.map((m, idx) => {
+			const baseX = padL + 60 + idx * 45;
+			const baseY = padT + 40 + (idx % 3) * 70;
+			const pts: Point2D[] = CHART_EFFORTS.map((_, i) => ({
+				x: Math.min(bounds.maxX - 20, baseX + i * 16),
+				y: Math.max(bounds.minY + 15, baseY - i * 8),
+			}));
+			for (let i = 0; i < pts.length - 1; i++) {
+				allSegments.push({ x1: pts[i]!.x, y1: pts[i]!.y, x2: pts[i + 1]!.x, y2: pts[i + 1]!.y });
+			}
+			allDots.push(...pts);
+			return {
+				id: m.familyId,
+				text: m.short,
+				color: "var(--color-ink)",
+				opacity: 1,
+				weight: 500,
+				priority: idx,
+				anchors: [
+					{ x: pts[pts.length - 1]!.x, y: pts[pts.length - 1]!.y, pref: 0 },
+					{ x: pts[0]!.x, y: pts[0]!.y, pref: 16 },
+				],
+			};
+		});
+
+		const placed = placeLabels(requests, allSegments, allDots, bounds);
+		expect(placed).toHaveLength(SEED_MODEL_CATALOG.models.length);
+
+		// Verify zero label-to-label box overlaps.
+		for (let i = 0; i < placed.length; i++) {
+			for (let j = i + 1; j < placed.length; j++) {
+				expect(rectsOverlap(placed[i]!.box, placed[j]!.box, 1)).toBe(false);
+			}
+		}
+
+		// Tooltip corner selection avoids covering the hovered dot.
+		const pos = chooseTooltipCorner(420, 260, W, H, padL, padR, padT, padB, "cost", allDots, allSegments);
+		const coversDot = 420 >= pos.left && 420 <= pos.left + 212 && 260 >= pos.top && 260 <= pos.top + 122;
+		expect(coversDot).toBe(false);
+	});
+});
+
+describe("ModelPickerPopover interactive Model Intelligence UX", () => {
+	it("shows pricing strip with conditional Cached Write, Service Tier live multiplier, Compare-gated Pareto, and 1-click scatter selection", () => {
+		const onSelect = vi.fn();
+		const onThinkingChange = vi.fn();
+		const onChangeServiceTier = vi.fn();
+
+		render(
+			<ModelPickerPopover
+				providers={FRONTIER_PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				thinking="high"
+				serviceTier="standard"
+				onSelect={onSelect}
+				onThinkingChange={onThinkingChange}
+				onChangeServiceTier={onChangeServiceTier}
+			/>,
+		);
+
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		const popover = document.querySelector("[data-model-picker-popover]")!;
+		expect(popover).not.toBeNull();
+
+		// Zero "Select" button — clicking a row or chart dot selects immediately.
+		expect(popover.textContent).not.toContain("·");
+
+		// Claude Fable 5.2 shows Cached Write ($10) + Standard pricing ($8 / $40).
+		expect(popover.querySelector("[data-mc-name]")?.textContent).toBe("Claude Fable 5.2");
+		expect(popover.querySelector("[data-mc-company]")?.textContent).toContain("Anthropic");
+		expect(popover.querySelector("[data-mc-price-in]")?.textContent).toBe("$8");
+		expect(popover.querySelector("[data-mc-price-out]")?.textContent).toBe("$40");
+		expect(popover.querySelector("[data-mc-cache-write]")?.textContent).toContain("$10");
+
+		// Z.ai row renders monochrome logo mark.
+		const zaiRow = popover.querySelector("[data-model-row='zai/glm-5.4']")!;
+		expect(zaiRow.querySelector("[data-hud-maker='zai']")).not.toBeNull();
+
+		// Switching Service Tier to Fast doubles prices live ($16 / $80 / $20, 2× badge) and notifies active model tier change.
+		fireEvent.click(popover.querySelector("[data-switch-tier='fast']")!);
+		expect(onChangeServiceTier).toHaveBeenCalledWith("fast");
+		expect(popover.querySelector("[data-mc-price-in]")?.textContent).toBe("$16");
+		expect(popover.querySelector("[data-mc-price-out]")?.textContent).toBe("$80");
+		expect(popover.querySelector("[data-mc-tier-mult]")?.textContent).toBe("2×");
+
+		// Pareto toggle is strictly hidden when Compare has 0 peers!
+		expect(popover.querySelector("[data-pareto-toggle]")).toBeNull();
+
+		// Open Compare dropdown and pick GPT-6.2 Astra -> Pareto toggle appears!
+		fireEvent.click(popover.querySelector("[data-compare-dropdown-btn]")!);
+		fireEvent.click(popover.querySelector("[data-compare-opt='gpt-6.2-astra']")!);
+		const paretoBtn = popover.querySelector<HTMLButtonElement>("[data-pareto-toggle]")!;
+		expect(paretoBtn).not.toBeNull();
+
+		// Toggle Pareto on -> chart activates Pareto frontier strictly over compared models.
+		fireEvent.click(paretoBtn);
+		expect(popover.querySelector("[data-model-chart-svg]")?.getAttribute("data-pareto-active")).toBe("true");
+		expect(popover.querySelector("[data-pareto-frontier-line]")).not.toBeNull();
+
+		// Switch axis to Score vs. Speed.
+		fireEvent.click(popover.querySelector("[data-axis-dropdown-btn]")!);
+		fireEvent.click(popover.querySelector("[data-axis-opt='speed']")!);
+		expect(popover.querySelector("[data-model-chart-svg]")?.getAttribute("data-chart-mode")).toBe("speed");
+
+		// Hover a scatter point -> crosshair + frosted glass tooltip appear.
+		const astraHighDot = popover.querySelector("[data-chart-point='gpt-6.2-astra:standard:high']")!;
+		fireEvent.mouseEnter(astraHighDot);
+		expect(popover.querySelector("[data-chart-crosshair]")).not.toBeNull();
+		const tooltip = popover.querySelector<HTMLElement>("[data-chart-tooltip]")!;
+		expect(tooltip).not.toBeNull();
+		expect(tooltip.textContent).toContain("GPT-6.2 Astra");
+		expect(tooltip.style.backdropFilter).toContain("blur(10px)");
+
+		// Click the scatter point -> immediately equips (openai, gpt-6.2-astra, standard, high) and closes!
+		fireEvent.click(astraHighDot);
+		expect(onSelect).toHaveBeenCalledWith("openai", "gpt-6.2-astra");
+		expect(onChangeServiceTier).toHaveBeenCalledWith("standard");
+		expect(onThinkingChange).toHaveBeenCalledWith("high");
+		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+	});
+
+	it("hides Cached Write when previewing a model without cache write pricing and renders clean fallback for uncataloged local models", () => {
+		const onSelect = vi.fn();
+		render(
+			<ModelPickerPopover
+				providers={FRONTIER_PROVIDERS}
+				provider="google"
+				modelId="gemini-4-neon"
+				onSelect={onSelect}
+			/>,
+		);
+
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		const popover = document.querySelector("[data-model-picker-popover]")!;
+		expect(popover.querySelector("[data-mc-name]")?.textContent).toBe("Gemini 4 Neon");
+		expect(popover.querySelector("[data-mc-cache-write]")).toBeNull();
+		expect(popover.querySelector("[data-switch-tier='flex']")).not.toBeNull();
+
+		// Navigate with keyboard to uncataloged local model -> renders clean unavailable state with 0 errors.
+		const search = popover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+		fireEvent.change(search, { target: { value: "llama3" } });
+		expect(popover.querySelector("[data-model-chart-unavailable]")).not.toBeNull();
+	});
+
+	it("does not allow selecting a compared catalog reference peer that is absent from live node providers", () => {
+		const onSelect = vi.fn();
+		render(
+			<ModelPickerPopover
+				providers={[FRONTIER_PROVIDERS[0]!]}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				onSelect={onSelect}
+			/>,
+		);
+
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		const popover = document.querySelector("[data-model-picker-popover]")!;
+		fireEvent.click(popover.querySelector("[data-compare-dropdown-btn]")!);
+		fireEvent.click(popover.querySelector("[data-compare-opt='deepseek-flash']")!);
+
+		const unavailableDot = popover.querySelector("[data-chart-point='deepseek-flash:standard:high']")!;
+		expect(unavailableDot).not.toBeNull();
+		fireEvent.click(unavailableDot);
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+});

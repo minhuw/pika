@@ -24,6 +24,7 @@
 	--ws-line-strong: rgb(28 27 25 / 0.16);
 	--ws-float-shadow: var(--shadow-float);
 	--ws-composer-shadow: 0 0 0 1px rgb(28 27 25 / 0.15);
+	--ws-hud-shadow: var(--shadow-hud);
 
 	font-size: 13px;
 	line-height: 1.45;
@@ -50,6 +51,7 @@
 	--ws-line-strong: rgb(248 246 240 / 0.16);
 	--ws-float-shadow: var(--shadow-float);
 	--ws-composer-shadow: 0 0 0 1px rgb(248 246 240 / 0.15);
+	--ws-hud-shadow: var(--shadow-hud);
 }
 
 @layer base {

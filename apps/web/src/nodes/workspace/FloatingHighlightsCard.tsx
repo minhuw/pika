@@ -10,6 +10,8 @@ import { sanitize, type AgentRunState, type AgentStopTaskResult, type StopTaskTa
 import { tip } from "../chrome/Tooltips";
 import type { HarnessContextUsage } from "./ComposerDock";
 import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
+import { useHudTelemetry } from "./hud/HudTelemetryContext";
+import { fmtRelativeTime, type AgentChatroomSummary } from "./hud/types";
 import { formatContextWindow } from "./modelPreferences";
 
 export interface FloatingHighlightsChangedFile {
@@ -24,6 +26,9 @@ export interface FloatingHighlightsCardProps {
 	modeLabel?: string;
 	runState?: AgentRunState | string;
 	contextUsage?: HarnessContextUsage;
+	/** Active relay chatrooms rendered above Subagents and Changes. */
+	chatrooms?: readonly AgentChatroomSummary[];
+	onSelectChatroom?: (room: string) => void;
 	subagentsTelemetry?: Record<string, unknown>;
 	herderRuns?: Readonly<Record<string, Record<string, unknown>>>;
 	councils?: Readonly<Record<string, Record<string, unknown>>>;
@@ -176,6 +181,8 @@ export function FloatingHighlightsCard({
 	modeLabel,
 	runState,
 	contextUsage,
+	chatrooms: propChatrooms,
+	onSelectChatroom: propOnSelectChatroom,
 	subagentsTelemetry,
 	herderRuns,
 	councils,
@@ -187,11 +194,16 @@ export function FloatingHighlightsCard({
 	connected = true,
 	className,
 }: FloatingHighlightsCardProps) {
+	const hudCtx = useHudTelemetry();
 	if (!open) return null;
 
 	const cleanModeLabel = modeLabel?.trim() ? sanitize(modeLabel.trim()) : "";
 	const cleanRunState = runState?.trim() ? sanitize(runState.trim()) : "";
 	const hasOverview = Boolean(cleanModeLabel || cleanRunState || contextUsage);
+
+	const chatroomsList = propChatrooms ?? hudCtx?.chatrooms ?? hudCtx?.telemetry?.chatrooms ?? [];
+	const onSelectChatroom = propOnSelectChatroom ?? hudCtx?.onSelectChatroom;
+	const hasChatrooms = chatroomsList.length > 0;
 
 	const parsedSubagents = parseSubagentTree(subagentsTelemetry);
 	const hasSubagents = parsedSubagents.nodes.length > 0 || (parsedSubagents.summaryCount ?? 0) > 0;
@@ -208,9 +220,19 @@ export function FloatingHighlightsCard({
 	const filesList = changedFiles ?? [];
 	const hasChanges = filesList.length > 0;
 
-	if (!hasOverview && !hasSubagents && !hasCouncils && !hasTasks && !hasChanges) return null;
+	if (!hasOverview && !hasChatrooms && !hasSubagents && !hasCouncils && !hasTasks && !hasChanges) return null;
 
-	const firstSection = hasOverview ? "overview" : hasSubagents ? "subagents" : hasCouncils ? "councils" : hasTasks ? "tasks" : "changes";
+	const firstSection = hasOverview
+		? "overview"
+		: hasChatrooms
+			? "chatrooms"
+			: hasSubagents
+				? "subagents"
+				: hasCouncils
+					? "councils"
+					: hasTasks
+						? "tasks"
+						: "changes";
 
 	const closeButton = (
 		<button
@@ -272,6 +294,86 @@ export function FloatingHighlightsCard({
 							</span>
 						</div>
 					)}
+				</section>
+			)}
+
+			{hasChatrooms && (
+				<section className="space-y-1.5" data-highlights-section="chatrooms">
+					<div className="flex items-center justify-between gap-2 pb-0.5">
+						<h3 className="text-[12px] font-medium text-subtle">Chatrooms</h3>
+						<div className="flex items-center gap-1.5">
+							<span className="font-mono text-[11px] text-blue tnum">{chatroomsList.length} active</span>
+							{firstSection === "chatrooms" && closeButton}
+						</div>
+					</div>
+					<div className="space-y-1">
+						{chatroomsList.map((room) => {
+							const cleanRoom = sanitize(room.room.replace(/^#/, ""));
+							const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
+							const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
+							const hasRichDetails = room.unread > 0 || Boolean(cleanPreview);
+							const relTime = fmtRelativeTime(room.lastAt);
+							if (hasRichDetails) {
+								return (
+									<button
+										key={room.room}
+										type="button"
+										onClick={() => onSelectChatroom?.(room.room)}
+										data-highlights-chatroom={room.room}
+										className="block w-full rounded-[5px] border border-line bg-soft p-2 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+									>
+										<div className="flex items-center justify-between gap-1.5">
+											<span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] font-medium text-ink">
+												<span className="relative flex size-1.5 shrink-0" aria-hidden="true">
+													{room.unread > 0 && (
+														<span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />
+													)}
+													<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
+												</span>
+												<span className="truncate">#{cleanRoom}</span>
+											</span>
+											{room.unread > 0 && (
+												<span
+													data-chatroom-unread={room.unread}
+													className="shrink-0 rounded-[3px] bg-blue-soft px-1.5 py-px font-mono text-[10px] font-semibold text-blue tnum"
+												>
+													{room.unread} new
+												</span>
+											)}
+										</div>
+										{cleanPreview && (
+											<p className="mt-1 truncate text-[11px] text-muted" data-chatroom-preview="">
+												{cleanSender && <span className="font-mono text-ink">@{cleanSender}</span>}
+												{cleanSender ? ": " : ""}
+												{cleanPreview}
+											</p>
+										)}
+										<div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-subtle tnum">
+											<span>
+												{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
+												{room.isRep ? ", rep: you" : ""}
+											</span>
+											{relTime && <span>{relTime}</span>}
+										</div>
+									</button>
+								);
+							}
+							return (
+								<button
+									key={room.room}
+									type="button"
+									onClick={() => onSelectChatroom?.(room.room)}
+									data-highlights-chatroom={room.room}
+									className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left text-[11.5px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+								>
+									<span className="truncate font-mono">#{cleanRoom}</span>
+									<span className="shrink-0 text-[10.5px] text-subtle tnum">
+										{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
+									</span>
+								</button>
+							);
+						})}
+					</div>
 				</section>
 			)}
 

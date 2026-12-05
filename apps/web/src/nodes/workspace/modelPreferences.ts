@@ -1,5 +1,6 @@
 import { readLocal, writeLocal } from "../../lib/storage";
 import type { AgentThinkingLevel } from "../contract";
+import { isServiceTier, type ServiceTier } from "./hud/types";
 
 export const MODEL_PREFS_STORAGE_KEY = "pika.workspace.modelPrefs.v1";
 export const MAX_FAVORITE_MODELS = 24;
@@ -27,6 +28,7 @@ export interface ModelSelection {
 export interface ModelPreferences {
 	lastModel?: ModelSelection;
 	lastThinking?: AgentThinkingLevel;
+	lastServiceTier?: ServiceTier;
 	favorites: string[];
 	recents: string[];
 }
@@ -99,9 +101,11 @@ function normalizePreferences(raw: unknown): ModelPreferences {
 		}
 	}
 	const lastThinking = isThinkingLevel(record.lastThinking) ? record.lastThinking : undefined;
+	const lastServiceTier = isServiceTier(record.lastServiceTier) ? record.lastServiceTier : undefined;
 	return {
 		...(lastModel ? { lastModel } : {}),
 		...(lastThinking ? { lastThinking } : {}),
+		...(lastServiceTier ? { lastServiceTier } : {}),
 		favorites: normalizeKeys(record.favorites, MAX_FAVORITE_MODELS),
 		recents: normalizeKeys(record.recents, MAX_RECENT_MODELS),
 	};
@@ -124,9 +128,9 @@ export function loadModelPreferences(): ModelPreferences {
 	}
 }
 
-/** Saves the last selected model and/or thinking level (and records the model in MRU `recents`). */
+/** Saves the last selected model, thinking level, and/or service tier (and records the model in MRU `recents`). */
 export function saveLastSelection(
-	selection: { provider?: string; modelId?: string; thinking?: AgentThinkingLevel },
+	selection: { provider?: string; modelId?: string; thinking?: AgentThinkingLevel; serviceTier?: ServiceTier },
 	current?: ModelPreferences,
 ): ModelPreferences {
 	const base = current ? normalizePreferences(current) : loadModelPreferences();
@@ -146,6 +150,10 @@ export function saveLastSelection(
 
 	if (selection.thinking !== undefined && isThinkingLevel(selection.thinking)) {
 		next.lastThinking = selection.thinking;
+	}
+
+	if (selection.serviceTier !== undefined && isServiceTier(selection.serviceTier)) {
+		next.lastServiceTier = selection.serviceTier;
 	}
 
 	return persistModelPreferences(next);

@@ -176,6 +176,16 @@
 	--color-on-red: #ffffff;
 	--color-red-soft: rgb(200 44 35 / 0.1);
 
+	/* Gaming HUD surfaces, thinking/agent telemetry accents, and frosted chart tooltip glass (`agent-view-hud-redesign`). */
+	--color-hud: #ffffff;
+	--color-hud-bezel: #f7f6f3;
+	--color-hud-think: #894a99;
+	--color-hud-think-soft: rgb(137 74 153 / 0.12);
+	--color-hud-agent: #d95d1e;
+	--color-tip-glass: rgb(255 255 255 / 0.76);
+	--color-tip-head: rgb(244 243 239 / 0.64);
+	--shadow-hud: 0 8px 24px -6px rgb(28 27 25 / 0.11), 0 0 0 1px rgb(28 27 25 / 0.12);
+
 	/*
 	 * Record-kind colours: one per kind of record, harmonized with cool-slate surfaces. Write uses crisp teal so
 	 * normal file edits never read as error red. Each `-ink` token keeps at least 4.5:1 contrast against the fill.
@@ -267,6 +277,15 @@
 	--color-red-glyph: #f6796d;
 	--color-on-red: #141413;
 	--color-red-soft: rgb(246 121 109 / 0.14);
+
+	--color-hud: #191917;
+	--color-hud-bezel: #141412;
+	--color-hud-think: #c78fd4;
+	--color-hud-think-soft: rgb(199 143 212 / 0.16);
+	--color-hud-agent: #f48449;
+	--color-tip-glass: rgb(24 24 21 / 0.72);
+	--color-tip-head: rgb(16 16 14 / 0.58);
+	--shadow-hud: 0 12px 32px -8px rgb(0 0 0 / 0.55), 0 0 0 1px rgb(248 246 240 / 0.11);
 
 	--color-k-user: #6cb0ea;
 	--color-k-user-ink: #141413;
@@ -499,6 +518,25 @@
 		border-radius: var(--radius-sm);
 		animation: pika-pulse 1.6s ease-in-out infinite;
 	}
+
+	.no-scrollbar {
+		scrollbar-width: none;
+		-ms-overflow-style: none;
+	}
+	.no-scrollbar::-webkit-scrollbar {
+		display: none;
+	}
+
+	.hud-model-title {
+		font-family: var(--font-sans);
+		letter-spacing: -0.018em;
+	}
+
+	.hud-fig-svg text {
+		font-family: var(--font-sans);
+		font-variant-numeric: tabular-nums;
+		letter-spacing: -0.01em;
+	}
 }
 
 @keyframes pika-row-in {
@@ -530,11 +568,43 @@
 	animation: pika-running 1.2s ease-in-out infinite;
 }
 
+@keyframes hud-pop-in {
+	from {
+		opacity: 0;
+		transform: translateY(5px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.hud-pop {
+	animation: hud-pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes hud-sonar {
+	0% {
+		transform: scale(1);
+		opacity: 0.75;
+	}
+	100% {
+		transform: scale(2.5);
+		opacity: 0;
+	}
+}
+
+.hud-sonar-ring {
+	animation: hud-sonar 1.9s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.row-in,
 	.menu-in,
 	.running-dot,
-	.skeleton {
+	.skeleton,
+	.hud-pop,
+	.hud-sonar-ring {
 		animation: none;
 	}
 	* {

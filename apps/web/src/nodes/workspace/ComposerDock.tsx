@@ -1,4 +1,5 @@
 import {
+	useCallback,
 	useEffect,
 	useId,
 	useMemo,
@@ -8,21 +9,38 @@ import {
 	type ClipboardEvent,
 	type DragEvent,
 	type KeyboardEvent as ReactKeyboardEvent,
+	type MouseEvent as ReactMouseEvent,
 } from "react";
 import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
+	DropdownMenuGroup,
 	DropdownMenuHint,
 	DropdownMenuIcon,
 	DropdownMenuItem,
+	DropdownMenuLabel,
 	DropdownMenuTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { classifyImageContent } from "../../lib/safe-image";
 import { LIMITS, sanitize, type AgentImage, type AgentThinkingLevel } from "../contract";
 import { rankPaths } from "../fuzzy";
+import { HudBezel } from "./hud/HudBezel";
+import { useHudTelemetry } from "./hud/HudTelemetryContext";
+import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
+import { EffortBars, inferMaker, MakerLogo, makerColorVar, ServiceTierIcon } from "./hud/modelIcons";
+import { ToolStatsPopover } from "./hud/ToolStatsPopover";
+import {
+	thinkingBarCount,
+	thinkingDisplayLabel,
+	thinkingToChartEffort,
+	TIER_META,
+	type AgentTelemetrySnapshot,
+	type ServiceTier,
+} from "./hud/types";
+import { WaterfallPopover } from "./hud/WaterfallPopover";
 import { ModeStatusPill } from "./ModeStatusPill";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
@@ -32,9 +50,10 @@ import {
 	type SurfaceContextChip,
 	type SurfaceContextChipKind,
 } from "./surfaceContext";
-import { cycleThinkingLevel, ThinkingEffortPicker } from "./ThinkingEffortPicker";
+import { cycleThinkingLevel, THINKING_EFFORT_OPTIONS } from "./ThinkingEffortPicker";
 
 export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
+export type { AgentTelemetrySnapshot, ServiceTier } from "./hud/types";
 
 export interface HarnessContextUsage {
 	tokens: number;
@@ -66,15 +85,22 @@ export type AutocompleteTrigger =
 	| { kind: "file"; query: string; start: number; end: number }
 	| { kind: "slash"; query: string; start: number; end: number };
 
+type ActiveHudPopover = "model" | "waterfall" | "tools" | null;
+
 const MAX_AUTOCOMPLETE_ITEMS = 10;
 const MAX_TEXTAREA_HEIGHT_PX = 192; // max-h-48
+
+export const HUD_HOVER_OPEN_DELAY_MS = 90;
+export const HUD_UPWARD_TRAVEL_GRACE_MS = 560;
+export const HUD_SIDE_LEAVE_CLOSE_DELAY_MS = 260;
+export const HUD_POPOVER_LEAVE_CLOSE_DELAY_MS = 240;
+export const HUD_CLICK_AFTER_HOVER_GUARD_MS = 450;
 
 /** Detects an active `@file` mention or leading `/command` token at `cursor`. */
 export function detectAutocompleteTrigger(text: string, cursor: number): AutocompleteTrigger | null {
 	const safeCursor = Math.max(0, Math.min(cursor, text.length));
 	const before = text.slice(0, safeCursor);
 
-	// Slash command autocomplete only triggers at the start of the input before whitespace.
 	const slashMatch = /^\/([^\s]*)$/.exec(before);
 	if (slashMatch) {
 		return {
@@ -85,7 +111,6 @@ export function detectAutocompleteTrigger(text: string, cursor: number): Autocom
 		};
 	}
 
-	// @file mention autocomplete triggers at start of input or right after whitespace.
 	const fileMatch = /(?:^|\s)@([^\s@]*)$/.exec(before);
 	if (fileMatch) {
 		const query = fileMatch[1] ?? "";
@@ -319,7 +344,7 @@ export function ChangesReviewBar({
 
 	return (
 		<div
-			className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[8px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 text-[12px]"
+			className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 text-[12px]"
 			data-composer-diff-bar=""
 		>
 			<div className="flex min-w-0 items-center gap-2">
@@ -329,8 +354,8 @@ export function ChangesReviewBar({
 				</span>
 				{hasLineStats && (
 					<span className="flex shrink-0 items-center gap-1.5 font-mono text-[11.5px] text-subtle tnum" data-composer-diff-stats="">
-						{changedFiles.added !== undefined && <span>+{changedFiles.added}</span>}
-						{changedFiles.removed !== undefined && <span>-{changedFiles.removed}</span>}
+						{changedFiles.added !== undefined && <span style={{ color: "var(--color-green)" }}>+{changedFiles.added}</span>}
+						{changedFiles.removed !== undefined && <span style={{ color: "var(--color-red)" }}>-{changedFiles.removed}</span>}
 					</span>
 				)}
 			</div>
@@ -339,7 +364,7 @@ export function ChangesReviewBar({
 					type="button"
 					disabled={disabled}
 					onClick={onReviewChanges}
-					className="inline-flex h-[22px] items-center rounded-[5px] px-2 text-[11.5px] font-medium ws-ghost disabled:opacity-45"
+					className="inline-flex h-[22px] items-center rounded-[4px] px-2 text-[11.5px] font-medium ws-ghost disabled:opacity-45"
 					data-composer-review-changes=""
 				>
 					Review
@@ -350,7 +375,8 @@ export function ChangesReviewBar({
 }
 
 /**
- * Compact monochrome context-window meter (`ring + tabular %`). Clicking triggers conversation compaction.
+ * Compact monochrome context-window meter (`ring + tabular %`). Used in narrow `compact` panes
+ * (full mode renders the proportional Context Memory Map directly in the top HUD bezel).
  */
 export function ContextUsageMeter({
 	usage,
@@ -418,10 +444,15 @@ export interface ComposerDockProps {
 	onConnectProvider?: (providerId?: string) => void;
 	thinking?: AgentThinkingLevel;
 	onThinkingChange?: (level: AgentThinkingLevel) => void;
+	/** Optional live Service Tier (`standard` | `fast` | `flex`) & setter. */
+	serviceTier?: ServiceTier;
+	onChangeServiceTier?: (tier: ServiceTier) => void;
+	/** Optional live HUD telemetry snapshot (degrades gracefully on older nodes without telemetry). */
+	telemetry?: AgentTelemetrySnapshot;
 	sessionModes?: readonly string[];
 	selfdrive?: boolean;
 	onToggleSelfdrive?: (nextEnabled: boolean) => void;
-	/** Live context usage for the compact meter; clicking invokes `onCompact`. */
+	/** Live context usage for the Context Memory Map; clicking invokes `onCompact`. */
 	contextUsage?: HarnessContextUsage;
 	onCompact?: () => void;
 	/** Optional docked diff review strip shown above the composer when `count > 0`. */
@@ -450,13 +481,15 @@ export interface ComposerDockProps {
 }
 
 /**
- * Unified `8px`-radius GUI Harness 101 Composer Dock (`DESIGN.workspace.md`):
+ * Unified Gaming HUD Command Deck (`agent-view-hud-redesign` + `DESIGN_SYSTEM.md`):
  * - Optional above-composer `ChangesReviewBar`
- * - Inline image attachments (picker, paste, drag-and-drop)
+ * - Mutually exclusive floating HUD popovers (`Live Turn Waterfall`, `Tool Execution & Latency`,
+ *   hover-driven `Model Intelligence Picker`)
+ * - Top 34px Single-Axis Telemetry Bezel (`tok/s` sparkline, `TTFT`, Waterfall button, Context Memory Map,
+ *   Tool Stats pill, Cube + Total Tokens hover card, Receipt + Session Cost hover card)
  * - Auto-growing borderless textarea with `@file` mention and `/` slash-command autocomplete
- * - Bottom control bar: `+` attach, `ModelPickerPopover`, `ThinkingEffortPicker`, `ModeStatusPill`,
- *   `ContextUsageMeter`, conditional Steer/Follow-up selector, and unified Send (`↑`) / Stop (`■`) button
- * - Keyboard shortcuts: `⌘⇧M` (model picker), `⌘⇧E` (cycle thinking), `Escape` (abort when running & empty)
+ * - Bottom Loadout Bar: `+` attach, unified tactile `[Model Logo + Name | 5-bar Effort | Service Tier]` capsule
+ *   (hover opens Model Picker!), `ModeStatusPill`, conditional Steer/Follow-up selector, and circular Send/Stop button
  */
 export function ComposerDock({
 	value: controlledValue,
@@ -472,6 +505,9 @@ export function ComposerDock({
 	onConnectProvider,
 	thinking,
 	onThinkingChange,
+	serviceTier: propServiceTier,
+	onChangeServiceTier: propOnChangeServiceTier,
+	telemetry: propTelemetry,
 	sessionModes,
 	selfdrive,
 	onToggleSelfdrive,
@@ -496,6 +532,26 @@ export function ComposerDock({
 	compact = false,
 	className,
 }: ComposerDockProps) {
+	const hudCtx = useHudTelemetry();
+	const telemetry = propTelemetry ?? hudCtx?.telemetry;
+	const upstreamServiceTier = propServiceTier ?? hudCtx?.serviceTier;
+	const [optimisticTier, setOptimisticTier] = useState<{ base: ServiceTier | undefined; value: ServiceTier } | null>(null);
+	const effectiveServiceTier: ServiceTier =
+		optimisticTier && optimisticTier.base === upstreamServiceTier
+			? optimisticTier.value
+			: (upstreamServiceTier ?? "standard");
+	const handleChangeServiceTier = useCallback(
+		(tier: ServiceTier) => {
+			setOptimisticTier({ base: upstreamServiceTier, value: tier });
+			if (propOnChangeServiceTier) {
+				propOnChangeServiceTier(tier);
+			} else {
+				hudCtx?.onChangeServiceTier?.(tier);
+			}
+		},
+		[hudCtx, propOnChangeServiceTier, upstreamServiceTier],
+	);
+
 	const [localDraft, setLocalDraft] = useState(defaultValue);
 	const draft = controlledValue ?? localDraft;
 
@@ -504,7 +560,9 @@ export function ComposerDock({
 
 	const [delivery, setDelivery] = useState<ComposerDeliveryMode>("steer");
 	const [submitting, setSubmitting] = useState(false);
-	const [modelPickerOpen, setModelPickerOpen] = useState(false);
+	const [activePopover, setActivePopover] = useState<ActiveHudPopover>(null);
+	const [modelOpenedByHover, setModelOpenedByHover] = useState(false);
+	const [effortMenuOpen, setEffortMenuOpen] = useState(false);
 	const [dragActive, setDragActive] = useState(false);
 	const [caret, setCaret] = useState(draft.length);
 	const [autocompleteIndex, setAutocompleteIndex] = useState(0);
@@ -514,7 +572,86 @@ export function ComposerDock({
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const composerBoxRef = useRef<HTMLDivElement>(null);
+	const dockWrapRef = useRef<HTMLDivElement>(null);
+	const modelOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const modelCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const openedByHoverAtRef = useRef<number>(0);
 	const autocompleteListId = useId();
+
+	const modelPickerOpen = activePopover === "model";
+	const waterfallOpen = activePopover === "waterfall";
+	const toolStatsOpen = activePopover === "tools";
+
+	const catalog = useModelCatalog(modelPickerOpen || Boolean(telemetry?.usage));
+
+	const cancelModelOpenTimer = useCallback(() => {
+		if (modelOpenTimerRef.current !== null) {
+			clearTimeout(modelOpenTimerRef.current);
+			modelOpenTimerRef.current = null;
+		}
+	}, []);
+
+	const cancelModelCloseTimer = useCallback(() => {
+		if (modelCloseTimerRef.current !== null) {
+			clearTimeout(modelCloseTimerRef.current);
+			modelCloseTimerRef.current = null;
+		}
+	}, []);
+
+	useEffect(() => {
+		return () => {
+			cancelModelOpenTimer();
+			cancelModelCloseTimer();
+		};
+	}, [cancelModelCloseTimer, cancelModelOpenTimer]);
+
+	const openModelPicker = useCallback(
+		(byHover: boolean) => {
+			cancelModelCloseTimer();
+			cancelModelOpenTimer();
+			setModelOpenedByHover(byHover);
+			if (byHover) {
+				openedByHoverAtRef.current = performance.now();
+			} else {
+				openedByHoverAtRef.current = 0;
+			}
+			setActivePopover("model");
+		},
+		[cancelModelCloseTimer, cancelModelOpenTimer],
+	);
+
+	const closeModelPicker = useCallback(() => {
+		cancelModelCloseTimer();
+		cancelModelOpenTimer();
+		openedByHoverAtRef.current = 0;
+		setModelOpenedByHover(false);
+		setActivePopover((cur) => (cur === "model" ? null : cur));
+	}, [cancelModelCloseTimer, cancelModelOpenTimer]);
+
+	const scheduleModelClose = useCallback(
+		(delayMs: number) => {
+			cancelModelCloseTimer();
+			modelCloseTimerRef.current = setTimeout(() => {
+				modelCloseTimerRef.current = null;
+				closeModelPicker();
+			}, delayMs);
+		},
+		[cancelModelCloseTimer, closeModelPicker],
+	);
+
+	// Close inline HUD popovers on outside click.
+	useEffect(() => {
+		if (activePopover === null) return;
+		const onPointerDown = (event: MouseEvent) => {
+			if (!dockWrapRef.current?.contains(event.target as Node)) {
+				cancelModelOpenTimer();
+				cancelModelCloseTimer();
+				setActivePopover(null);
+			}
+		};
+		document.addEventListener("mousedown", onPointerDown);
+		return () => document.removeEventListener("mousedown", onPointerDown);
+	}, [activePopover, cancelModelCloseTimer, cancelModelOpenTimer]);
 
 	const setDraft = (next: string) => {
 		if (controlledValue === undefined) setLocalDraft(next);
@@ -542,6 +679,20 @@ export function ComposerDock({
 	}, [autoFocus]);
 
 	const activeModelMeta = useMemo(() => findModelMetadata(providers, provider, modelId), [modelId, provider, providers]);
+	const activeCatalogModel = useMemo(
+		() => matchCatalogEntry(catalog.models, provider, modelId),
+		[catalog.models, modelId, provider],
+	);
+
+	const effectiveTierForModel: ServiceTier = useMemo(() => {
+		if (!activeCatalogModel) return effectiveServiceTier;
+		return activeCatalogModel.tiers.includes(effectiveServiceTier) ? effectiveServiceTier : "standard";
+	}, [activeCatalogModel, effectiveServiceTier]);
+
+	const activeMaker = activeCatalogModel?.maker ?? inferMaker(provider, modelId);
+	const activeModelColor = modelId?.trim() ? makerColorVar(activeMaker) : "var(--color-muted)";
+	const activeModelLabel = activeModelMeta?.modelName ?? activeCatalogModel?.name ?? (modelId?.trim() || "Select model");
+	const chartEffort = thinkingToChartEffort(thinking);
 
 	const effectiveCaret = Math.min(caret, draft.length);
 	const trigger = useMemo(() => detectAutocompleteTrigger(draft, effectiveCaret), [draft, effectiveCaret]);
@@ -738,7 +889,8 @@ export function ComposerDock({
 			const lower = event.key.toLowerCase();
 			if (lower === "m" && !disabled) {
 				event.preventDefault();
-				setModelPickerOpen((open) => !open);
+				if (modelPickerOpen) closeModelPicker();
+				else openModelPicker(false);
 				return;
 			}
 			if (lower === "e" && !disabled && activeModelMeta?.reasoning !== false && onThinkingChange) {
@@ -749,10 +901,45 @@ export function ComposerDock({
 		}
 
 		if (event.key === "Escape" && !event.defaultPrevented) {
-			if (running && !hasDraft && !autocompleteOpen && !modelPickerOpen && !disabled) {
+			if (activePopover !== null) {
+				event.preventDefault();
+				cancelModelOpenTimer();
+				cancelModelCloseTimer();
+				setActivePopover(null);
+				return;
+			}
+			if (running && !hasDraft && !autocompleteOpen && !disabled) {
 				event.preventDefault();
 				onAbort?.();
 			}
+		}
+	};
+
+	const handleCapsuleMouseEnter = () => {
+		cancelModelCloseTimer();
+		if (disabled || !onSelectModel || modelPickerOpen || effortMenuOpen || compact) return;
+		cancelModelOpenTimer();
+		modelOpenTimerRef.current = setTimeout(() => {
+			modelOpenTimerRef.current = null;
+			openModelPicker(true);
+		}, HUD_HOVER_OPEN_DELAY_MS);
+	};
+
+	const handleCapsuleMouseLeave = (event: ReactMouseEvent<HTMLDivElement>) => {
+		cancelModelOpenTimer();
+		if (!modelPickerOpen || compact) return;
+		const rect = event.currentTarget.getBoundingClientRect();
+		const movingUp = event.clientY <= rect.top + 4;
+		scheduleModelClose(movingUp ? HUD_UPWARD_TRAVEL_GRACE_MS : HUD_SIDE_LEAVE_CLOSE_DELAY_MS);
+	};
+
+	const handleModelTriggerClick = () => {
+		if (disabled || !onSelectModel) return;
+		cancelModelOpenTimer();
+		if (!modelPickerOpen) {
+			openModelPicker(false);
+		} else if (openedByHoverAtRef.current === 0 || performance.now() - openedByHoverAtRef.current > HUD_CLICK_AFTER_HOVER_GUARD_MS) {
+			closeModelPicker();
 		}
 	};
 
@@ -770,8 +957,22 @@ export function ComposerDock({
 				? "Ask anything…"
 				: "Ask anything, @ to mention files, / for commands…");
 
+	const reasoningUnsupported = activeModelMeta?.reasoning === false;
+	const effortOptions = useMemo(
+		() => [
+			...THINKING_EFFORT_OPTIONS,
+			{ level: "max" as const, label: "Max", description: "Peak reasoning budget", bars: 5 },
+		],
+		[],
+	);
+
 	return (
-		<div className={cx("mx-auto w-full max-w-[680px]", className)} onKeyDown={handleDockKeyDown} data-composer-dock="">
+		<div
+			ref={dockWrapRef}
+			className={cx("relative mx-auto w-full", compact ? "max-w-[680px]" : "max-w-[780px]", className)}
+			onKeyDown={handleDockKeyDown}
+			data-composer-dock=""
+		>
 			{error && (
 				<p role="alert" className="mb-1.5 px-1 text-[12px] text-red" data-composer-error="">
 					{error}
@@ -782,17 +983,85 @@ export function ComposerDock({
 				<ChangesReviewBar changedFiles={changedFiles} onReviewChanges={onReviewChanges} disabled={disabled} />
 			)}
 
+			{/* Mutually-exclusive HUD Popovers anchored cleanly above the HUD frame */}
+			{!compact && waterfallOpen && (
+				<WaterfallPopover turns={telemetry?.turns} onClose={() => setActivePopover(null)} />
+			)}
+			{!compact && toolStatsOpen && (
+				<ToolStatsPopover
+					toolStats={telemetry?.toolStats}
+					turns={telemetry?.turns}
+					onClose={() => setActivePopover(null)}
+				/>
+			)}
+			<ModelPickerPopover
+				providers={providers}
+				provider={provider}
+				modelId={modelId}
+				disabled={disabled || !onSelectModel}
+				open={modelPickerOpen}
+				onOpenChange={(next) => {
+					if (next) openModelPicker(false);
+					else closeModelPicker();
+				}}
+				onSelect={(nextProvider, nextModelId) => onSelectModel?.(nextProvider, nextModelId)}
+				thinking={thinking}
+				onThinkingChange={onThinkingChange}
+				serviceTier={effectiveTierForModel}
+				onChangeServiceTier={handleChangeServiceTier}
+				renderTrigger={false}
+				position={compact ? "portal" : "inline-hud"}
+				openedByHover={modelOpenedByHover}
+				onPopoverMouseEnter={cancelModelCloseTimer}
+				onPopoverMouseLeave={() => {
+					if (!compact) scheduleModelClose(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS);
+				}}
+				canManageProviders={canManageProviders}
+				onConnectProvider={onConnectProvider}
+				preferences={modelPreferences}
+				onPreferencesChange={onModelPreferencesChange}
+				side="top"
+				align="start"
+			/>
+
+			{/* Unified Gaming HUD Frame (NO overflow-hidden so hover Breakdown cards never clip!) */}
 			<div
 				ref={composerBoxRef}
 				onDragOver={handleDragOver}
 				onDragLeave={handleDragLeave}
 				onDrop={handleDrop}
 				className={cx(
-					"rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] transition-colors duration-[120ms] focus-within:border-accent",
+					"rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--color-hud,var(--color-page))] shadow-[var(--ws-hud-shadow,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-accent",
 					dragActive && "ring-2 ring-accent/50",
 				)}
 				data-composer-frame=""
 			>
+				{/* Top 34px Single-Axis Telemetry Bezel */}
+				{!compact && (
+					<HudBezel
+						telemetry={telemetry}
+						contextUsage={contextUsage}
+						onCompact={onCompact}
+						activeCatalogModel={activeCatalogModel}
+						serviceTier={effectiveTierForModel}
+						chartEffort={chartEffort}
+						running={running}
+						disabled={disabled}
+						waterfallOpen={waterfallOpen}
+						onToggleWaterfall={() => {
+							cancelModelOpenTimer();
+							cancelModelCloseTimer();
+							setActivePopover((cur) => (cur === "waterfall" ? null : "waterfall"));
+						}}
+						toolStatsOpen={toolStatsOpen}
+						onToggleToolStats={() => {
+							cancelModelOpenTimer();
+							cancelModelCloseTimer();
+							setActivePopover((cur) => (cur === "tools" ? null : "tools"));
+						}}
+					/>
+				)}
+
 				{autocompleteOpen && (
 					<Popover open modal={false}>
 						<PopoverContent
@@ -927,7 +1196,7 @@ export function ComposerDock({
 							return (
 								<div
 									key={`${img.mimeType}-${index}`}
-									className="inline-flex items-center gap-1.5 rounded-[5px] border border-line bg-sidebar px-1.5 py-1 text-[11.5px] text-muted"
+									className="inline-flex items-center gap-1.5 rounded-[4px] border border-line bg-sidebar px-1.5 py-1 text-[11.5px] text-muted"
 									data-composer-image-chip={index}
 								>
 									{safeUrl && <img src={safeUrl} alt="" className="size-7 rounded-[3px] object-cover" />}
@@ -948,6 +1217,7 @@ export function ComposerDock({
 					</div>
 				)}
 
+				{/* HUD Center: Borderless Prompt Composer */}
 				<textarea
 					ref={textareaRef}
 					value={draft}
@@ -986,13 +1256,14 @@ export function ComposerDock({
 					data-composer-textarea=""
 					data-agent-composer=""
 					className={cx(
-						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3 leading-[1.45] text-ink outline-none placeholder:text-subtle",
-						compact ? "min-h-[38px] pt-2 pb-1 text-[13px]" : "min-h-[42px] pt-2.5 pb-1 text-[13.5px]",
+						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3.5 leading-[1.45] text-ink outline-none placeholder:text-subtle",
+						compact ? "min-h-[38px] pt-2 pb-1 text-[13px]" : "min-h-[44px] pt-2.5 pb-1 text-[13.5px]",
 					)}
 				/>
 
-				<div className="flex flex-wrap items-center justify-between gap-1.5 px-2 pt-1 pb-2" data-composer-controls="">
-					<div className="flex flex-wrap items-center gap-0.5">
+				{/* HUD Bottom Loadout Bar */}
+				<div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2.5" data-composer-controls="">
+					<div className="flex flex-wrap items-center gap-1.5">
 						<input
 							ref={fileInputRef}
 							type="file"
@@ -1010,35 +1281,128 @@ export function ComposerDock({
 							aria-label="Attach image"
 							data-tip="Attach image"
 							data-composer-attach=""
-							className="inline-flex size-[26px] items-center justify-center rounded-[4px] text-muted transition-colors duration-100 outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
+							className="inline-flex size-[28px] items-center justify-center rounded-[5px] text-muted transition-colors duration-100 outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
 						>
 							<Icon name="plus" size={14} />
 						</button>
 
-						<ModelPickerPopover
-							providers={providers}
-							provider={provider}
-							modelId={modelId}
-							disabled={disabled || !onSelectModel}
-							open={modelPickerOpen}
-							onOpenChange={setModelPickerOpen}
-							onSelect={(nextProvider, nextModelId) => onSelectModel?.(nextProvider, nextModelId)}
-							canManageProviders={canManageProviders}
-							onConnectProvider={onConnectProvider}
-							preferences={modelPreferences}
-							onPreferencesChange={onModelPreferencesChange}
-							side="top"
-							align="start"
-						/>
+						{/* Tactile Unified [Model Logo + Name | 5-Bar Effort | Uniform SVG Tier Icon + Full Name] Capsule */}
+						<div
+							role="group"
+							aria-label="Model loadout"
+							data-hud-loadout-capsule=""
+							onMouseEnter={handleCapsuleMouseEnter}
+							onMouseLeave={handleCapsuleMouseLeave}
+							className="inline-flex h-[28px] max-w-full items-center gap-0 overflow-hidden rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-soft text-[12px] select-none transition-colors"
+						>
+							{/* Segment 1: Model Logo + Name */}
+							<button
+								type="button"
+								disabled={disabled || !onSelectModel}
+								aria-haspopup="dialog"
+								aria-expanded={modelPickerOpen}
+								aria-label={modelId?.trim() ? `Model: ${activeModelLabel}` : "Select model"}
+								data-model-picker-trigger=""
+								data-tip="Model Intelligence Card"
+								data-tip-keys="⌘⇧M"
+								onClick={handleModelTriggerClick}
+								className="inline-flex h-full max-w-[200px] items-center gap-1.5 px-2 transition-colors outline-none hover:bg-hover focus-visible:bg-hover disabled:opacity-45"
+							>
+								<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
+									<MakerLogo maker={activeMaker} size={14} />
+								</span>
+								<span className="hud-model-title truncate text-[12.5px] font-medium" style={{ color: activeModelColor }}>
+									{activeModelLabel}
+								</span>
+							</button>
 
-						<ThinkingEffortPicker
-							value={thinking}
-							onChange={(level) => onThinkingChange?.(level)}
-							reasoningSupported={activeModelMeta?.reasoning}
-							disabled={disabled || !onThinkingChange}
-							side="top"
-							align="start"
-						/>
+							<span className="h-3.5 w-px shrink-0 bg-[var(--ws-line-strong,var(--color-line-strong))]" aria-hidden="true" />
+
+							{/* Segment 2: 5-Bar Effort + Label */}
+							{reasoningUnsupported ? (
+								<button
+									type="button"
+									disabled
+									aria-disabled="true"
+									aria-label="Thinking not supported by this model"
+									data-thinking-picker=""
+									data-thinking-unsupported="true"
+									data-tip="This model does not support extended thinking"
+									className="inline-flex h-full items-center gap-1.5 px-2 font-mono text-[11px] text-subtle/75 opacity-70"
+								>
+									<EffortBars bars={0} muted />
+									<span>No thinking</span>
+								</button>
+							) : (
+								<DropdownMenu
+									open={effortMenuOpen}
+									onOpenChange={(next) => {
+										setEffortMenuOpen(next);
+										if (next) closeModelPicker();
+									}}
+								>
+									<DropdownMenuTrigger
+										type="button"
+										disabled={disabled || !onThinkingChange}
+										aria-label={`Thinking effort: ${thinkingDisplayLabel(thinking)}`}
+										data-thinking-picker=""
+										data-thinking-level={thinking ?? "medium"}
+										data-tip="Thinking effort"
+										data-tip-keys="⌘⇧E"
+										className="inline-flex h-full items-center gap-1.5 px-2 font-mono text-[11px] text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:bg-hover disabled:opacity-45"
+									>
+										<EffortBars bars={thinkingBarCount(thinking)} />
+										<span className="truncate">{thinkingDisplayLabel(thinking)}</span>
+									</DropdownMenuTrigger>
+									<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[210px]" data-thinking-menu="">
+										<DropdownMenuGroup>
+											<DropdownMenuLabel>Thinking effort</DropdownMenuLabel>
+											{effortOptions.map((option) => {
+												const active = option.level === (thinking ?? "medium");
+												return (
+													<DropdownMenuItem
+														key={option.level}
+														onClick={() => onThinkingChange?.(option.level)}
+														data-thinking-option={option.level}
+														data-selected={active ? "true" : undefined}
+													>
+														<DropdownMenuIcon>{active ? <CheckGlyph /> : null}</DropdownMenuIcon>
+														<span className={cx("shrink-0", active && "font-medium")}>{option.label}</span>
+														<DropdownMenuHint className="ml-auto">{option.description}</DropdownMenuHint>
+													</DropdownMenuItem>
+												);
+											})}
+										</DropdownMenuGroup>
+									</DropdownMenuContent>
+								</DropdownMenu>
+							)}
+
+							{/* Segment 3: Uniform SVG Tier Icon + Full Name (Standard / Fast / Flex) */}
+							{!compact && (
+								<>
+									<span className="h-3.5 w-px shrink-0 bg-[var(--ws-line-strong,var(--color-line-strong))]" aria-hidden="true" />
+									<button
+										type="button"
+										disabled={disabled || !onSelectModel}
+										onClick={handleModelTriggerClick}
+										aria-label={`Service tier: ${TIER_META[effectiveTierForModel].name}`}
+										data-hud-tier-pill=""
+										data-service-tier={effectiveTierForModel}
+										className="inline-flex h-full items-center gap-1.5 px-2 text-[11px] font-medium transition-colors outline-none hover:bg-hover focus-visible:bg-hover disabled:opacity-45"
+										style={
+											effectiveTierForModel === "fast"
+												? { background: "var(--color-yellow-soft)", color: "var(--color-yellow)" }
+												: effectiveTierForModel === "flex"
+													? { background: "var(--color-green-soft)", color: "var(--color-green)" }
+													: { background: "transparent", color: "var(--color-muted)" }
+										}
+									>
+										<ServiceTierIcon tier={effectiveTierForModel} size={11} />
+										<span>{TIER_META[effectiveTierForModel].name}</span>
+									</button>
+								</>
+							)}
+						</div>
 
 						<ModeStatusPill
 							sessionModes={sessionModes}
@@ -1051,7 +1415,7 @@ export function ComposerDock({
 					</div>
 
 					<div className="ml-auto flex items-center gap-1.5">
-						{contextUsage && <ContextUsageMeter usage={contextUsage} onCompact={onCompact} disabled={disabled} />}
+						{compact && contextUsage && <ContextUsageMeter usage={contextUsage} onCompact={onCompact} disabled={disabled} />}
 
 						{showDeliverySelector && (
 							<DropdownMenu>
@@ -1090,7 +1454,7 @@ export function ComposerDock({
 								data-tip="Stop"
 								data-tip-keys="Esc"
 								data-composer-stop=""
-								className="inline-flex size-7 items-center justify-center rounded-full bg-ink text-page transition-opacity duration-100 outline-none hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-35"
+								className="inline-flex size-7 items-center justify-center rounded-full bg-accent text-on-accent transition-opacity duration-100 outline-none hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-35"
 							>
 								<StopSquareGlyph />
 							</button>
@@ -1105,7 +1469,7 @@ export function ComposerDock({
 								data-composer-send=""
 								data-agent-send=""
 								className={cx(
-									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-ink text-page transition-opacity duration-100 outline-none not-disabled:hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-30",
+									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-accent text-on-accent transition-opacity duration-100 outline-none not-disabled:hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-30",
 									running && hasDraft ? "px-2.5 text-[12px] font-medium" : "w-7",
 								)}
 							>

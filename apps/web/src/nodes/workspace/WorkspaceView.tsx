@@ -17,7 +17,7 @@
  */
 
 import { DndContext, DragOverlay, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core";
-import { useCallback, useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "../../components/icons";
 import { BUTTON, cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
@@ -43,6 +43,8 @@ import type { HarnessChangedFileSummary } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
 import { DraftThreadView, type DraftThreadSubmitParams } from "./DraftThreadView";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import { HudTelemetryContext } from "./hud/HudTelemetryContext";
+import { isServiceTier, type AgentChatroomSummary, type AgentTelemetrySnapshot, type ServiceTier } from "./hud/types";
 import type { MajorMode } from "./majorMode";
 import type { HarnessModelProvider } from "./modelPreferences";
 import type { ReviewComment } from "./reviewComments";
@@ -105,6 +107,11 @@ export interface WorkspaceViewProps {
 	changedFiles?: HarnessChangedFileSummary;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
+	/** Optional live chatrooms surfaced in the top-right Highlights panel. */
+	chatrooms?: readonly AgentChatroomSummary[];
+	onSelectChatroom?: (room: string) => void;
+	/** Optional Service Tier update handler (`standard` | `fast` | `flex`). */
+	onChangeServiceTier?: (agentId: string, tier: ServiceTier) => void | Promise<void>;
 	majorMode?: MajorMode;
 	highlightsOpen?: boolean;
 	onCloseHighlights?: () => void;
@@ -496,32 +503,82 @@ function EmptyGroup({ onNew }: { onNew: () => void }) {
 	);
 }
 
-function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps }) {
-	const api = useContext(ApiContext);
-	const { actions, terminals } = view;
-	if (tab.kind === "terminal") {
-		return (
-			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
-				<TerminalSplitView
-					tree={tab.panes}
-					focused={tab.focused}
-					onChange={(tree) => actions.setPanes(tab.id, tree)}
-					onFocus={(terminalId) => actions.focusPane(tab.id, terminalId)}
-					onSplit={(direction) => actions.splitPane(tab.id, direction)}
-					onClose={(terminalId) => actions.closePane(tab.id, terminalId)}
-					label={(terminalId) => {
-						const terminal = terminals.get(terminalId);
-						return terminal ? paneLabel(terminal) : "Shell";
-					}}
-				/>
-			</div>
-		);
-	}
-	if (tab.kind === "agent") {
-		const agent = view.agents?.get(tab.agentId);
-		const thread = view.agentThreads?.get(tab.agentId);
-		return (
-			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
+/** Tolerant optional HUD fields that light up automatically once `telemetry-proto` merges into `@pika/protocol`. */
+type TolerantHudCarrier = {
+	telemetry?: AgentTelemetrySnapshot;
+	serviceTier?: unknown;
+};
+
+function AgentTabBody({
+	tab,
+	view,
+	agent,
+	thread,
+}: {
+	tab: AgentTab;
+	view: WorkspaceViewProps;
+	agent?: AgentInfo;
+	thread?: AgentThreadState;
+}) {
+	const [optimisticTier, setOptimisticTier] = useState<{ agentId: string; tier: ServiceTier } | null>(null);
+
+	const agentCarrier = agent as (AgentInfo & TolerantHudCarrier) | undefined;
+	const threadCarrier = thread as (AgentThreadState & TolerantHudCarrier) | undefined;
+
+	const telemetry = threadCarrier?.telemetry ?? agentCarrier?.telemetry;
+	const remoteTier = isServiceTier(threadCarrier?.serviceTier)
+		? threadCarrier.serviceTier
+		: isServiceTier(agentCarrier?.serviceTier)
+			? agentCarrier.serviceTier
+			: undefined;
+	const serviceTier =
+		optimisticTier?.agentId === tab.agentId ? optimisticTier.tier : (remoteTier ?? undefined);
+	const chatrooms = view.chatrooms ?? telemetry?.chatrooms;
+
+	const handleChangeServiceTier = useCallback(
+		(tier: ServiceTier) => {
+			setOptimisticTier({ agentId: tab.agentId, tier });
+			if (view.onChangeServiceTier) {
+				try {
+					void Promise.resolve(view.onChangeServiceTier(tab.agentId, tier)).catch((err) => {
+						view.agentActions?.onError?.(err);
+					});
+				} catch (err) {
+					view.agentActions?.onError?.(err);
+				}
+				return;
+			}
+			// Tolerant best-effort RPC on newer nodes; silently degrades on older nodes that return `unsupported`.
+			const ch = view.channel as
+				| { state?: { kind?: string }; request?: (type: string, body: Record<string, unknown>) => Promise<unknown> }
+				| undefined;
+			if (ch?.state?.kind === "ready" && typeof ch.request === "function") {
+				try {
+					void Promise.resolve(ch.request("agent.set_service_tier", { agentId: tab.agentId, serviceTier: tier })).catch(() => {
+						// Graceful degradation for older pika-node builds without `agent.set_service_tier`.
+					});
+				} catch {
+					// Ignore synchronous channel errors on older builds.
+				}
+			}
+		},
+		[tab.agentId, view.agentActions, view.channel, view.onChangeServiceTier],
+	);
+
+	const hudContextValue = useMemo(
+		() => ({
+			...(telemetry ? { telemetry } : {}),
+			...(serviceTier ? { serviceTier } : {}),
+			onChangeServiceTier: handleChangeServiceTier,
+			...(chatrooms ? { chatrooms } : {}),
+			...(view.onSelectChatroom ? { onSelectChatroom: view.onSelectChatroom } : {}),
+		}),
+		[chatrooms, handleChangeServiceTier, serviceTier, telemetry, view.onSelectChatroom],
+	);
+
+	return (
+		<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
+			<HudTelemetryContext.Provider value={hudContextValue}>
 				<AgentThreadView
 					key={tab.id}
 					node={view.node}
@@ -554,8 +611,36 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					{...(view.agentActions?.openShell ? { onOpenShell: view.agentActions.openShell } : {})}
 					hideHeader
 				/>
+			</HudTelemetryContext.Provider>
+		</div>
+	);
+}
+
+function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps }) {
+	const api = useContext(ApiContext);
+	const { actions, terminals } = view;
+	if (tab.kind === "terminal") {
+		return (
+			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
+				<TerminalSplitView
+					tree={tab.panes}
+					focused={tab.focused}
+					onChange={(tree) => actions.setPanes(tab.id, tree)}
+					onFocus={(terminalId) => actions.focusPane(tab.id, terminalId)}
+					onSplit={(direction) => actions.splitPane(tab.id, direction)}
+					onClose={(terminalId) => actions.closePane(tab.id, terminalId)}
+					label={(terminalId) => {
+						const terminal = terminals.get(terminalId);
+						return terminal ? paneLabel(terminal) : "Shell";
+					}}
+				/>
 			</div>
 		);
+	}
+	if (tab.kind === "agent") {
+		const agent = view.agents?.get(tab.agentId);
+		const thread = view.agentThreads?.get(tab.agentId);
+		return <AgentTabBody tab={tab} view={view} agent={agent} thread={thread} />;
 	}
 	if (tab.kind === "draft") {
 		return (

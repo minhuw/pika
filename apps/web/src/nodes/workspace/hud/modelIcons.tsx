@@ -1,0 +1,420 @@
+import { cx } from "../../../components/ui";
+import type { ServiceTier } from "./types";
+
+export type CatalogMaker = "claude" | "gemini" | "openai" | "deepseek" | "grok" | "zai" | "kimi" | "qwen" | "mistral" | "minimax" | "other";
+
+export function inferMaker(providerId?: string, modelId?: string): CatalogMaker {
+	const raw = `${providerId ?? ""} ${modelId ?? ""}`.toLowerCase();
+	if (raw.includes("claude") || raw.includes("anthropic")) return "claude";
+	if (raw.includes("gemini") || raw.includes("google")) return "gemini";
+	if (raw.includes("gpt") || raw.includes("openai") || raw.includes("codex") || /\bo[134]\b/.test(raw)) return "openai";
+	if (raw.includes("deepseek")) return "deepseek";
+	if (raw.includes("grok") || raw.includes("xai")) return "grok";
+	if (raw.includes("glm") || raw.includes("zai") || raw.includes("z.ai") || raw.includes("zhipu")) return "zai";
+	if (raw.includes("kimi") || raw.includes("moonshot")) return "kimi";
+	if (raw.includes("qwen")) return "qwen";
+	if (raw.includes("mistral") || raw.includes("codestral")) return "mistral";
+	if (raw.includes("minimax")) return "minimax";
+	return "other";
+}
+
+export function makerColorVar(maker: string | undefined): string {
+	switch (maker) {
+		case "claude":
+			return "var(--color-model-claude)";
+		case "gemini":
+			return "var(--color-model-gemini)";
+		case "openai":
+			return "var(--color-model-openai)";
+		case "deepseek":
+			return "var(--color-model-deepseek)";
+		case "grok":
+			return "var(--color-model-grok)";
+		case "zai":
+			return "var(--color-model-zai)";
+		case "kimi":
+			return "var(--color-model-kimi)";
+		case "qwen":
+			return "var(--color-model-qwen)";
+		case "mistral":
+			return "var(--color-model-mistral)";
+		case "minimax":
+			return "var(--color-model-minimax)";
+		default:
+			return "var(--color-ink)";
+	}
+}
+
+export function MakerLogo({
+	maker,
+	size = 14,
+	className,
+}: {
+	maker: string;
+	size?: number;
+	className?: string;
+}) {
+	switch (maker) {
+		case "claude":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="claude">
+					<path
+						fill="#D97757"
+						d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"
+					/>
+				</svg>
+			);
+		case "gemini":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="gemini">
+					<path
+						fill="#3186FF"
+						d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z"
+					/>
+				</svg>
+			);
+		case "openai":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="openai">
+					<path
+						fillRule="evenodd"
+						fill="currentColor"
+						d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"
+					/>
+				</svg>
+			);
+		case "deepseek":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="deepseek">
+					<path
+						fill="#4D6BFE"
+						d="M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588z"
+					/>
+				</svg>
+			);
+		case "grok":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)} data-hud-maker="grok">
+					<path
+						fillRule="evenodd"
+						fill="currentColor"
+						d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"
+					/>
+				</svg>
+			);
+		case "zai":
+			return (
+				<svg
+					viewBox="0 0 24 24"
+					width={size}
+					height={size}
+					fill="currentColor"
+					fillRule="evenodd"
+					aria-hidden="true"
+					className={cx("shrink-0", className)}
+					data-hud-maker="zai"
+				>
+					<path d="M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z" />
+				</svg>
+			);
+		default:
+			return (
+				<svg
+					viewBox="0 0 16 16"
+					width={size}
+					height={size}
+					fill="none"
+					stroke="currentColor"
+					strokeWidth={1.45}
+					strokeLinecap="round"
+					strokeLinejoin="round"
+					aria-hidden="true"
+					className={cx("shrink-0 text-muted", className)}
+					data-hud-maker={maker}
+				>
+					<rect x="2.5" y="2.5" width="11" height="11" rx="2.5" />
+					<circle cx="8" cy="8" r="2.2" />
+				</svg>
+			);
+	}
+}
+
+export function CompanyLogo({
+	company,
+	size = 11,
+	className,
+}: {
+	company: string;
+	size?: number;
+	className?: string;
+}) {
+	switch (company) {
+		case "Anthropic":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} fill="currentColor" aria-hidden="true" className={cx("shrink-0", className)}>
+					<path d="M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z" />
+				</svg>
+			);
+		case "OpenAI":
+			return <MakerLogo maker="openai" size={size} className={className} />;
+		case "Google":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" className={cx("shrink-0", className)}>
+					<path
+						fill="#4285F4"
+						d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
+					/>
+					<path
+						fill="#34A853"
+						d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"
+					/>
+					<path
+						fill="#FBBC05"
+						d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29A11.99 11.99 0 000 12c0 1.94.46 3.77 1.29 5.38l3.98-3.09z"
+					/>
+					<path
+						fill="#EA4335"
+						d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
+					/>
+				</svg>
+			);
+		case "DeepSeek":
+			return <MakerLogo maker="deepseek" size={size} className={className} />;
+		case "xAI":
+			return (
+				<svg viewBox="0 0 24 24" width={size} height={size} fill="currentColor" aria-hidden="true" className={cx("shrink-0", className)}>
+					<path d="M2.3 3.2h4.1l5.2 7.2 5.4-7.2h4l-7.4 9.8 7.8 10.8h-4.1l-5.6-7.7-5.8 7.7H2l7.8-10.3L2.3 3.2z" />
+				</svg>
+			);
+		case "Z.ai":
+			return <MakerLogo maker="zai" size={size} className={className} />;
+		default:
+			return null;
+	}
+}
+
+/** Consistent geometric 1.5px-stroke icons for every Service Tier (Flex, Standard, Fast). */
+export function ServiceTierIcon({
+	tier,
+	size = 11,
+	className,
+}: {
+	tier: ServiceTier;
+	size?: number;
+	className?: string;
+}) {
+	if (tier === "flex") {
+		return (
+			<svg
+				viewBox="0 0 16 16"
+				width={size}
+				height={size}
+				fill="none"
+				stroke="currentColor"
+				strokeWidth={1.5}
+				strokeLinecap="round"
+				strokeLinejoin="round"
+				aria-hidden="true"
+				className={cx("shrink-0", className)}
+			>
+				<path d="M4.25 2.5h7.5M4.25 13.5h7.5M5.25 2.5v2.1c0 1.4 2.75 2.2 2.75 3.4s-2.75 2-2.75 3.4v2.1M10.75 2.5v2.1c0 1.4-2.75 2.2-2.75 3.4s2.75 2 2.75 3.4v2.1" />
+			</svg>
+		);
+	}
+	if (tier === "fast") {
+		return (
+			<svg
+				viewBox="0 0 16 16"
+				width={size}
+				height={size}
+				fill="none"
+				stroke="currentColor"
+				strokeWidth={1.5}
+				strokeLinecap="round"
+				strokeLinejoin="round"
+				aria-hidden="true"
+				className={cx("shrink-0", className)}
+			>
+				<path d="M9 1.8 3.6 8.8h4.2L6.9 14.2l5.5-7H8.2L9 1.8Z" />
+			</svg>
+		);
+	}
+	return (
+		<svg
+			viewBox="0 0 16 16"
+			width={size}
+			height={size}
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.5}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0", className)}
+		>
+			<path d="M2.5 11.2a5.5 5.5 0 1 1 11 0" />
+			<path d="M8 11.2V6" />
+			<circle cx="8" cy="11.2" r="1" fill="currentColor" stroke="none" />
+		</svg>
+	);
+}
+
+const EFFORT_BAR_HEIGHTS = [3.5, 5.5, 7.5, 9.5, 11.5] as const;
+
+export function EffortBars({
+	bars,
+	muted = false,
+	className,
+}: {
+	bars: number;
+	muted?: boolean;
+	className?: string;
+}) {
+	const activeCount = Math.max(0, Math.min(5, Math.round(bars)));
+	return (
+		<span className={cx("inline-flex h-2.5 items-end gap-[1.5px]", className)} aria-hidden="true" data-hud-effort-bars={activeCount}>
+			{EFFORT_BAR_HEIGHTS.map((height, idx) => {
+				const lit = !muted && idx < activeCount;
+				return (
+					<span
+						key={height}
+						className="w-[2px] rounded-[0.5px]"
+						style={{
+							height: `${height}px`,
+							background: lit ? "var(--color-hud-think)" : "var(--color-line-strong)",
+							opacity: lit ? 1 : 0.45,
+						}}
+					/>
+				);
+			})}
+		</span>
+	);
+}
+
+export function CubeTokensIcon({ size = 12, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.4}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0 text-subtle", className)}
+		>
+			<path d="M8 2.1 13.1 5v6L8 13.9 2.9 11V5L8 2.1Z" />
+			<path d="M8 8v5.9M8 8l5.1-3M8 8 2.9 5" />
+		</svg>
+	);
+}
+
+export function ReceiptCostIcon({ size = 12, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.4}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0 text-subtle", className)}
+		>
+			<path d="M3.6 2.2h8.8v11.6l-1.45-1.05L9.5 13.8 8 12.75 6.5 13.8l-1.45-1.05L3.6 13.8V2.2Z" />
+			<path d="M5.8 5.8h4.4M5.8 8.6h2.8" />
+		</svg>
+	);
+}
+
+export function WaterfallIcon({ size = 11, className }: { size?: number; className?: string }) {
+	return (
+		<svg width={size} height={size} viewBox="0 0 14 14" fill="currentColor" aria-hidden="true" className={cx("shrink-0", className)}>
+			<rect x="1.5" y="2" width="4.5" height="2" rx="0.6" opacity="0.9" />
+			<rect x="4" y="6" width="6.5" height="2" rx="0.6" opacity="0.75" />
+			<rect x="7.5" y="10" width="5" height="2" rx="0.6" opacity="0.6" />
+		</svg>
+	);
+}
+
+export function WrenchToolIcon({ size = 11, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.45}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0", className)}
+		>
+			<path d="M10.8 2.4a3.6 3.6 0 0 0-4.6 4.6L2.5 10.7a1.3 1.3 0 0 0 1.8 1.8L8 8.8a3.6 3.6 0 0 0 4.6-4.6l-2.1 2.1-1.8-1.8 2.1-2.1Z" />
+		</svg>
+	);
+}
+
+export function ParetoIcon({ size = 11, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.45}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0", className)}
+		>
+			<path d="M2.5 12.5 6.5 7.5 13.5 3.5" strokeDasharray="2.5 2" />
+			<circle cx="6.5" cy="7.5" r="1.6" fill="currentColor" stroke="none" />
+			<circle cx="13.5" cy="3.5" r="1.6" fill="currentColor" stroke="none" />
+		</svg>
+	);
+}
+
+export function CompareIcon({ size = 11, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.5}
+			strokeLinecap="round"
+			aria-hidden="true"
+			className={cx("shrink-0", className)}
+		>
+			<path d="M2 12 6 8l3 2.5L14 4" />
+			<path d="M10.5 4H14v3.5" />
+		</svg>
+	);
+}
+
+export function GreenCheckIcon({ size = 11, className }: { size?: number; className?: string }) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="var(--color-green)"
+			strokeWidth={2}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className={cx("shrink-0", className)}
+		>
+			<path d="M3.5 8.5 6.5 11.5 12.5 4.8" />
+		</svg>
+	);
+}
