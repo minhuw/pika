@@ -648,7 +648,7 @@ export class Daemon {
 					config: cfg,
 					saveConfig: (next) => saveConfig(this.paths, next),
 					currentVersion: VERSION,
-					currentBuildNumber: cfg.buildNumber ?? BUILD_NUMBER,
+					currentBuildNumber: Math.max(BUILD_NUMBER, cfg.buildNumber ?? 0),
 					...(request.version ? { targetVersion: request.version } : {}),
 					...(request.force !== undefined ? { force: request.force } : {}),
 					...(request.drainTimeoutSec !== undefined ? { drainTimeoutSec: request.drainTimeoutSec } : {}),

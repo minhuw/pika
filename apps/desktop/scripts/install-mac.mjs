@@ -42,6 +42,7 @@ export function parseInstallArgs(argv) {
 	let launch = true;
 	let verify = true;
 	let restartNode = true;
+	let forceRestartNode = false;
 	let dryRun = false;
 	let help = false;
 
@@ -127,6 +128,10 @@ export function parseInstallArgs(argv) {
 			restartNode = false;
 			continue;
 		}
+		if (arg === "--force-restart-node") {
+			forceRestartNode = true;
+			continue;
+		}
 		if (arg === "--dry-run") {
 			dryRun = true;
 			continue;
@@ -134,7 +139,7 @@ export function parseInstallArgs(argv) {
 		throw new Error(`Unknown argument: ${arg}. Run with --help for usage.`);
 	}
 
-	return { source, dest, arch, launch, verify, restartNode, dryRun, help };
+	return { source, dest, arch, launch, verify, restartNode, forceRestartNode, dryRun, help };
 }
 
 export function formatInstallUsage() {
@@ -151,6 +156,7 @@ export function formatInstallUsage() {
 		"  --no-launch               Install without opening pika.app afterward",
 		"  --no-verify               Skip codesign --verify checks (for unsigned local builds)",
 		"  --no-restart-node         Skip restarting the com.pika.node LaunchAgent after swap",
+		"  --force-restart-node      Interrupt active agent runs when restarting com.pika.node",
 		"  --dry-run                 Print resolved paths and steps without modifying the system",
 		"  -h, --help                Show this help message",
 	].join("\n");
@@ -463,21 +469,58 @@ export function atomicSwapAppBundle(
 	return { stagingPath, backupPath, replacedExisting: movedExistingToBackup, cleanupBackup };
 }
 
+export function defaultIsPidAlive(pid) {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+}
+
+function readActiveNodeRuns({
+	homeDir = homedir(),
+	nodeHome = process.env.PIKA_NODE_HOME || join(homeDir, ".pika-node"),
+	exists = existsSync,
+	readFile = readFileSync,
+	isPidAlive = defaultIsPidAlive,
+} = {}) {
+	const statePath = join(nodeHome, "run", "state.json");
+	if (!exists(statePath)) return 0;
+	try {
+		const raw = readFile(statePath, "utf8");
+		if (typeof raw !== "string" || !raw.trim()) return 0;
+		const parsed = JSON.parse(raw);
+		const pid = Number(parsed?.pid);
+		if (!isPidAlive(pid)) return 0;
+		const activeRuns = Number(parsed?.activeRuns);
+		return Number.isSafeInteger(activeRuns) && activeRuns > 0 ? activeRuns : 0;
+	} catch {
+		return 0;
+	}
+}
+
 /**
  * Restarts the `com.pika.node` macOS LaunchAgent if installed and loaded so the local
  * daemon picks up the newly installed `Contents/Resources/pika-node` immediately.
+ * Defers restart when active agent runs are reported in `$PIKA_NODE_HOME/run/state.json`
+ * unless `forceRestartNode` is true (`COMPATIBILITY.md` §1.5).
  * When `destPath` is provided and the plist still references a bundled `cli.ts` inside
  * a different `.app` bundle (e.g. `apps/desktop/dist/...`), rewrites it to `destPath`
  * and reloads launchd cleanly.
  */
 export function restartLocalNodeLaunchAgent({
 	homeDir = homedir(),
+	nodeHome = process.env.PIKA_NODE_HOME || join(homeDir, ".pika-node"),
 	uid = typeof process.getuid === "function" ? process.getuid() : undefined,
 	destPath = null,
+	forceRestartNode = false,
 	exists = existsSync,
 	readFile = readFileSync,
 	writeFile = writeFileSync,
 	execFn = defaultExec,
+	isPidAlive = defaultIsPidAlive,
 	log = console.log,
 } = {}) {
 	const plistPath = join(homeDir, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
@@ -504,6 +547,14 @@ export function restartLocalNodeLaunchAgent({
 				// Best-effort plist reconciliation.
 			}
 		}
+	}
+
+	const activeRuns = readActiveNodeRuns({ homeDir, nodeHome, exists, readFile, isPidAlive });
+	if (activeRuns > 0 && !forceRestartNode) {
+		log(
+			`[install-mac] Deferred restarting ${LAUNCHD_LABEL}: ${activeRuns} active agent run(s) in progress (pass --force-restart-node to interrupt, or restart when idle).`,
+		);
+		return { restarted: false, reason: "active-runs", activeRuns, deferred: true, serviceTarget, ...(plistRewritten ? { plistUpdated: true } : {}) };
 	}
 
 	if (plistRewritten) {
@@ -622,12 +673,15 @@ export async function installMacApp(options = {}) {
 	const nodeRestart = restartNode
 		? restartLocalNodeLaunchAgent({
 				homeDir,
+				nodeHome: options.nodeHome,
 				uid: options.uid,
 				destPath,
+				forceRestartNode: options.forceRestartNode === true,
 				exists,
 				readFile,
 				writeFile: options.writeFile,
 				execFn,
+				isPidAlive: options.isPidAlive,
 				log,
 			})
 		: { restarted: false, reason: "disabled" };

@@ -1,13 +1,35 @@
 /**
  * Bounded, monotonic, Ed25519-verified self-upgrades for `pika-node` (RFC-004 §3.1.3).
  * Never fetches release manifests or artifacts from `PIKA_URL`.
+ *
+ * Upgrade commit invariants (`COMPATIBILITY.md` §1.5):
+ * 1. Downloads and verifies Ed25519 signature + SHA-256 checksum from an independent release origin.
+ * 2. Unpacks `.tar.gz` archives safely (rejecting path traversal) and verifies a runnable entry point
+ *    compatible with both standalone `pika-node` and Desktop's `localNode.ts` launcher.
+ * 3. Drains active agent runs (unless `force: true`), snapshots the previous symlink for rollback,
+ *    records `run/pending-upgrade.json`, flips `runtime/current`, and probes the unpacked runtime.
+ * 4. NEVER commits `config.buildNumber` before the target daemon starts and reports the expected
+ *    `buildNumber` (either via `activateTarget` or on target daemon boot via `commitPendingUpgradeOnBoot`).
+ *    On verification or activation failure, rolls `runtime/current` back to the previous release.
  */
+import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fromBase64Url, type NodeUpgradeResult } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
-import { BUILD_NUMBER, type Paths, VERSION } from "./paths.ts";
+import { BUILD_NUMBER, type Paths, VERSION, writeAtomic } from "./paths.ts";
 import type { Config } from "./store.ts";
 
 export const DEFAULT_RELEASE_URL = "https://github.com/pika-ai/pika/releases/latest/download/pika-node-manifest.json";
@@ -37,6 +59,16 @@ export interface SignedReleaseEnvelope {
 	manifest?: ReleaseManifest;
 	manifestJson?: string;
 	signature: string;
+}
+
+export interface PendingUpgradeRecord {
+	targetVersion: string;
+	targetBuildNumber: number;
+	previousVersion: string;
+	previousBuildNumber: number;
+	releaseDir: string;
+	previousReleaseDir?: string;
+	stagedAt: number;
 }
 
 const isLoopbackHost = (hostname: string): boolean =>
@@ -116,6 +148,251 @@ export function verifyManifestSignature(manifestBytes: Buffer | string, signatur
 	}
 }
 
+/**
+ * Resolves the runnable entry inside an unpacked release directory using the exact same layout
+ * contract as `apps/desktop/src/main/localNode.ts` (`resolvePikaNodeEntryFromDir`).
+ */
+export function resolveRunnableReleaseEntry(rootDir: string): { entry: string; pathsModule?: string; needsNode: boolean } | null {
+	const candidates: readonly { entry: string; pathsModule?: string; needsNode: boolean }[] = [
+		{
+			entry: join(rootDir, "packages", "pika-node", "src", "cli.ts"),
+			pathsModule: join(rootDir, "packages", "pika-node", "src", "paths.ts"),
+			needsNode: true,
+		},
+		{
+			entry: join(rootDir, "src", "cli.ts"),
+			pathsModule: join(rootDir, "src", "paths.ts"),
+			needsNode: true,
+		},
+		{
+			entry: join(rootDir, "packages", "pika-node", "bin", "pika-node"),
+			pathsModule: join(rootDir, "packages", "pika-node", "src", "paths.ts"),
+			needsNode: false,
+		},
+		{
+			entry: join(rootDir, "bin", "pika-node"),
+			pathsModule: join(rootDir, "src", "paths.ts"),
+			needsNode: false,
+		},
+	];
+	for (const c of candidates) {
+		if (existsSync(c.entry)) {
+			return {
+				entry: c.entry,
+				...(c.pathsModule && existsSync(c.pathsModule) ? { pathsModule: c.pathsModule } : {}),
+				needsNode: c.needsNode,
+			};
+		}
+	}
+	return null;
+}
+
+function isGzipArchive(bytes: Buffer): boolean {
+	return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+function unpackTarGzSafely(archiveBytes: Buffer, targetDir: string, stagingParent: string): void {
+	mkdirSync(stagingParent, { recursive: true, mode: 0o755 });
+	const tmpWork = join(stagingParent, `.stage-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+	const archivePath = join(tmpWork, "release.tar.gz");
+	const extractDir = join(tmpWork, "extracted");
+	mkdirSync(extractDir, { recursive: true, mode: 0o755 });
+
+	try {
+		writeFileSync(archivePath, archiveBytes, { mode: 0o600 });
+		let listingRaw: string;
+		try {
+			listingRaw = execFileSync("tar", ["-tzf", archivePath], { encoding: "utf8" });
+		} catch (error) {
+			throw new NodeError("invalid", `release archive is not a valid gzip tarball: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		const entries = listingRaw
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter(Boolean);
+		if (entries.length === 0) {
+			throw new NodeError("invalid", "release archive is empty");
+		}
+		for (const entry of entries) {
+			if (entry.startsWith("/") || entry.split("/").includes("..")) {
+				throw new NodeError("invalid", `release archive contains unsafe path: ${entry}`);
+			}
+		}
+
+		execFileSync("tar", ["-xzf", archivePath, "-C", extractDir]);
+
+		// Unwrap a single top-level wrapper directory (e.g. `pika-node-0.2.0-darwin-arm64/`) so
+		// `runtime/current/packages/pika-node/src/cli.ts` is directly resolvable by Desktop and service launchers.
+		const topEntries = readdirSync(extractDir).filter((name) => name !== "." && name !== "..");
+		let payloadRoot = extractDir;
+		if (topEntries.length === 1) {
+			const only = join(extractDir, topEntries[0]!);
+			if (lstatSync(only).isDirectory()) {
+				payloadRoot = only;
+			}
+		}
+
+		if (existsSync(targetDir)) {
+			rmSync(targetDir, { recursive: true, force: true });
+		}
+		mkdirSync(dirname(targetDir), { recursive: true, mode: 0o755 });
+		renameSync(payloadRoot, targetDir);
+	} finally {
+		rmSync(tmpWork, { recursive: true, force: true });
+	}
+}
+
+function probeUnpackedRuntimeBuild(
+	releaseDir: string,
+	resolved: { entry: string; pathsModule?: string; needsNode: boolean },
+): { version?: string; buildNumber?: number } {
+	// 1. Verify `release-metadata.json` when present.
+	const metaPath = join(releaseDir, "release-metadata.json");
+	let metaInfo: { version?: string; buildNumber?: number } | undefined;
+	if (existsSync(metaPath)) {
+		try {
+			const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as { version?: unknown; buildNumber?: unknown };
+			metaInfo = {
+				...(typeof parsed.version === "string" ? { version: parsed.version } : {}),
+				...(typeof parsed.buildNumber === "number" ? { buildNumber: parsed.buildNumber } : {}),
+			};
+		} catch (error) {
+			throw new NodeError("invalid", `invalid release-metadata.json: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	// 2. Execute a real Node probe of the unpacked runtime (`paths.ts` or `--build-info`) to confirm
+	//    it loads cleanly and reports the expected version and BUILD_NUMBER.
+	if (resolved.pathsModule) {
+		try {
+			const out = execFileSync(
+				process.execPath,
+				[
+					"--input-type=module",
+					"-e",
+					'import { pathToFileURL } from "node:url"; const m = await import(pathToFileURL(process.env.PIKA_PROBE_PATHS).href); console.log(JSON.stringify({ version: m.VERSION, buildNumber: m.BUILD_NUMBER }));',
+				],
+				{
+					encoding: "utf8",
+					env: { ...process.env, PIKA_PROBE_PATHS: resolved.pathsModule },
+					timeout: 10_000,
+				},
+			);
+			const probed = JSON.parse(out.trim()) as { version?: unknown; buildNumber?: unknown };
+			const reported = {
+				...(typeof probed.version === "string" ? { version: probed.version } : {}),
+				...(typeof probed.buildNumber === "number" ? { buildNumber: probed.buildNumber } : {}),
+			};
+			if (metaInfo?.version && reported.version && metaInfo.version !== reported.version) {
+				throw new NodeError("conflict", `unpacked runtime VERSION (${reported.version}) does not match release-metadata.json (${metaInfo.version})`);
+			}
+			if (metaInfo?.buildNumber && reported.buildNumber && metaInfo.buildNumber !== reported.buildNumber) {
+				throw new NodeError(
+					"conflict",
+					`unpacked runtime BUILD_NUMBER (${reported.buildNumber}) does not match release-metadata.json (${metaInfo.buildNumber})`,
+				);
+			}
+			return reported;
+		} catch (error) {
+			if (error instanceof NodeError) throw error;
+			throw new NodeError("conflict", `failed to probe unpacked runtime: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	return metaInfo ?? {};
+}
+
+function readSymlinkSafe(linkPath: string): string | undefined {
+	try {
+		return readlinkSync(linkPath);
+	} catch {
+		return undefined;
+	}
+}
+
+function atomicSymlink(target: string, linkPath: string): void {
+	mkdirSync(dirname(linkPath), { recursive: true, mode: 0o700 });
+	const tmpLink = `${linkPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+	symlinkSync(target, tmpLink);
+	renameSync(tmpLink, linkPath);
+}
+
+function rollbackRuntimeSymlink(linkPath: string, previousTarget: string | undefined, pendingUpgradePath: string): void {
+	try {
+		if (previousTarget) {
+			atomicSymlink(previousTarget, linkPath);
+		} else {
+			rmSync(linkPath, { force: true });
+		}
+	} catch {
+		// Best-effort rollback.
+	}
+	try {
+		rmSync(pendingUpgradePath, { force: true });
+	} catch {
+		// Best-effort cleanup.
+	}
+}
+
+export function readPendingUpgrade(paths: Paths): PendingUpgradeRecord | undefined {
+	if (!existsSync(paths.pendingUpgrade)) return undefined;
+	try {
+		const raw = JSON.parse(readFileSync(paths.pendingUpgrade, "utf8")) as Partial<PendingUpgradeRecord>;
+		if (
+			typeof raw.targetVersion !== "string" ||
+			typeof raw.targetBuildNumber !== "number" ||
+			!Number.isSafeInteger(raw.targetBuildNumber) ||
+			typeof raw.releaseDir !== "string"
+		) {
+			return undefined;
+		}
+		return {
+			targetVersion: raw.targetVersion,
+			targetBuildNumber: raw.targetBuildNumber,
+			previousVersion: typeof raw.previousVersion === "string" ? raw.previousVersion : "",
+			previousBuildNumber: typeof raw.previousBuildNumber === "number" ? raw.previousBuildNumber : 0,
+			releaseDir: raw.releaseDir,
+			...(typeof raw.previousReleaseDir === "string" ? { previousReleaseDir: raw.previousReleaseDir } : {}),
+			stagedAt: typeof raw.stagedAt === "number" ? raw.stagedAt : 0,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Called by the newly started daemon (`runDaemon`) AFTER it binds its socket and reports live state.
+ * Commits `config.buildNumber` ONLY when the actually running build matches or exceeds the pending target.
+ */
+export function commitPendingUpgradeOnBoot(
+	paths: Paths,
+	runningVersion: string,
+	runningBuildNumber: number,
+	loadConfigFn: (p: Paths) => Config,
+	saveConfigFn: (p: Paths, cfg: Config) => void,
+	log?: (line: string) => void,
+): { committed: boolean; rolledBack?: boolean; targetBuildNumber?: number } {
+	const pending = readPendingUpgrade(paths);
+	if (!pending) return { committed: false };
+	if (runningBuildNumber >= pending.targetBuildNumber) {
+		try {
+			const cfg = loadConfigFn(paths);
+			cfg.buildNumber = runningBuildNumber;
+			saveConfigFn(paths, cfg);
+		} catch (error) {
+			log?.(`upgrade commit warning: could not update config.buildNumber: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			rmSync(paths.pendingUpgrade, { force: true });
+		} catch {
+			// Best effort.
+		}
+		log?.(`upgrade committed on boot: v${runningVersion} (build ${runningBuildNumber})`);
+		return { committed: true, targetBuildNumber: pending.targetBuildNumber };
+	}
+	return { committed: false, targetBuildNumber: pending.targetBuildNumber };
+}
+
 export interface UpgradeOptions {
 	paths: Paths;
 	config: Config;
@@ -127,6 +404,20 @@ export interface UpgradeOptions {
 	drainTimeoutSec?: number;
 	activeRunsCount?: () => number;
 	waitForDrain?: (timeoutMs: number) => Promise<boolean>;
+	/**
+	 * Optional activation hook that launches/restarts the target daemon and returns the
+	 * `{ version, buildNumber }` reported by the running target daemon.
+	 * When provided, `config.buildNumber` is committed ONLY if activation succeeds and reports
+	 * `buildNumber === manifest.buildNumber`; otherwise `runtime/current` is rolled back automatically.
+	 * When omitted, the release is staged + verified with `pending-upgrade.json` and `config.buildNumber`
+	 * is deferred until the target daemon boots (`commitPendingUpgradeOnBoot`).
+	 */
+	activateTarget?: (ctx: {
+		releaseDir: string;
+		entry: string;
+		targetVersion: string;
+		targetBuildNumber: number;
+	}) => Promise<{ version: string; buildNumber: number }>;
 	fetchFn?: typeof fetch;
 	releaseUrl?: string;
 	publisherPublicKey?: string;
@@ -194,11 +485,13 @@ function parseEnvelope(raw: unknown): { manifest: ReleaseManifest; manifestBytes
 }
 
 /**
- * Fetches, verifies, drains, stages, and atomically switches `paths.runtimeLink` to a newer verified release.
+ * Fetches, verifies, unpacks, drains, stages, probes, and atomically switches `paths.runtimeLink`
+ * to a newer verified release. Commits `config.buildNumber` ONLY after target activation succeeds
+ * (or defers commit to `commitPendingUpgradeOnBoot` when the target daemon boots).
  */
 export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgradeResult> {
 	const currentVersion = options.currentVersion ?? VERSION;
-	const currentBuildNumber = options.currentBuildNumber ?? options.config.buildNumber ?? BUILD_NUMBER;
+	const currentBuildNumber = options.currentBuildNumber ?? Math.max(BUILD_NUMBER, options.config.buildNumber ?? 0);
 	const releaseUrl = options.releaseUrl ?? process.env.PIKA_NODE_RELEASE_URL ?? options.config.releaseUrl ?? DEFAULT_RELEASE_URL;
 	const serverUrl = options.config.server?.url;
 
@@ -273,6 +566,10 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 		throw new NodeError("conflict", `artifact SHA-256 mismatch: expected ${artifact.sha256.toLowerCase()}, got ${actualSha256}`);
 	}
 
+	if (!isGzipArchive(artifactBytes)) {
+		throw new NodeError("invalid", "release artifact must be a gzipped tar archive (.tar.gz) containing a runnable pika-node runtime");
+	}
+
 	const drainTimeoutSec = options.drainTimeoutSec ?? DEFAULT_DRAIN_TIMEOUT_SEC;
 	const activeRunsCount = options.activeRunsCount ?? (() => 0);
 	if (activeRunsCount() > 0) {
@@ -297,26 +594,100 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 	}
 
 	const runtimeDir = options.runtimeDir ?? dirname(options.paths.runtimeLink);
-	const releaseDir = join(runtimeDir, "releases", `b${manifest.buildNumber}-${manifest.version}`);
-	mkdirSync(releaseDir, { recursive: true, mode: 0o755 });
-	writeFileSync(join(releaseDir, "artifact.bin"), artifactBytes, { mode: 0o755 });
-	writeFileSync(join(releaseDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
+	const releasesRoot = join(runtimeDir, "releases");
+	const releaseDir = join(releasesRoot, `b${manifest.buildNumber}-${manifest.version}`);
+	unpackTarGzSafely(artifactBytes, releaseDir, releasesRoot);
 
-	mkdirSync(dirname(options.paths.runtimeLink), { recursive: true, mode: 0o700 });
-	const tmpLink = `${options.paths.runtimeLink}.tmp.${process.pid}.${Date.now()}`;
-	symlinkSync(releaseDir, tmpLink);
-	renameSync(tmpLink, options.paths.runtimeLink);
-
-	if (options.saveConfig) {
-		options.config.buildNumber = manifest.buildNumber;
-		options.saveConfig(options.config);
+	const runnable = resolveRunnableReleaseEntry(releaseDir);
+	if (!runnable) {
+		rmSync(releaseDir, { recursive: true, force: true });
+		throw new NodeError(
+			"invalid",
+			`unpacked release ${manifest.version} (build ${manifest.buildNumber}) has no runnable pika-node entry point`,
+		);
 	}
 
-	options.log?.(`staged release ${manifest.version} (build ${manifest.buildNumber}) at ${releaseDir}`);
+	const probed = probeUnpackedRuntimeBuild(releaseDir, runnable);
+	if (probed.version && probed.version !== manifest.version) {
+		rmSync(releaseDir, { recursive: true, force: true });
+		throw new NodeError("conflict", `unpacked runtime version ${probed.version} does not match manifest version ${manifest.version}`);
+	}
+	if (probed.buildNumber !== undefined && probed.buildNumber !== manifest.buildNumber) {
+		rmSync(releaseDir, { recursive: true, force: true });
+		throw new NodeError(
+			"conflict",
+			`unpacked runtime buildNumber ${probed.buildNumber} does not match manifest buildNumber ${manifest.buildNumber}`,
+		);
+	}
+
+	writeFileSync(join(releaseDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
+
+	const previousTarget = readSymlinkSafe(options.paths.runtimeLink);
+	if (previousTarget && previousTarget !== releaseDir) {
+		atomicSymlink(previousTarget, options.paths.previousRuntimeLink);
+	}
+
+	const pending: PendingUpgradeRecord = {
+		targetVersion: manifest.version,
+		targetBuildNumber: manifest.buildNumber,
+		previousVersion: currentVersion,
+		previousBuildNumber: currentBuildNumber,
+		releaseDir,
+		...(previousTarget && previousTarget !== releaseDir ? { previousReleaseDir: previousTarget } : {}),
+		stagedAt: Date.now(),
+	};
+	writeAtomic(options.paths.pendingUpgrade, `${JSON.stringify(pending, null, 2)}\n`, 0o600);
+	atomicSymlink(releaseDir, options.paths.runtimeLink);
+
+	if (options.activateTarget) {
+		let activated: { version: string; buildNumber: number };
+		try {
+			activated = await options.activateTarget({
+				releaseDir,
+				entry: runnable.entry,
+				targetVersion: manifest.version,
+				targetBuildNumber: manifest.buildNumber,
+			});
+		} catch (error) {
+			rollbackRuntimeSymlink(options.paths.runtimeLink, previousTarget, options.paths.pendingUpgrade);
+			throw new NodeError(
+				"conflict",
+				`target daemon failed to start; rolled back runtime symlink: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		if (activated.buildNumber !== manifest.buildNumber) {
+			rollbackRuntimeSymlink(options.paths.runtimeLink, previousTarget, options.paths.pendingUpgrade);
+			throw new NodeError(
+				"conflict",
+				`target daemon reported buildNumber ${activated.buildNumber} (expected ${manifest.buildNumber}); rolled back runtime symlink`,
+			);
+		}
+		if (options.saveConfig) {
+			options.config.buildNumber = activated.buildNumber;
+			options.saveConfig(options.config);
+		}
+		try {
+			rmSync(options.paths.pendingUpgrade, { force: true });
+		} catch {
+			// Best effort.
+		}
+		options.log?.(`activated and committed release ${manifest.version} (build ${manifest.buildNumber}) at ${releaseDir}`);
+		return {
+			status: "upgrading",
+			currentVersion,
+			targetVersion: manifest.version,
+			buildNumber: manifest.buildNumber,
+			message: `target daemon started and reported build ${activated.buildNumber}`,
+		};
+	}
+
+	// Do NOT commit `config.buildNumber` yet: wait until the target daemon boots and calls `commitPendingUpgradeOnBoot`.
+	options.log?.(`staged and verified release ${manifest.version} (build ${manifest.buildNumber}) at ${releaseDir}; awaiting daemon restart`);
 	return {
 		status: "upgrading",
 		currentVersion,
 		targetVersion: manifest.version,
 		buildNumber: manifest.buildNumber,
+		message: "staged and verified; restart daemon to activate and commit build",
 	};
 }

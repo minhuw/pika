@@ -2,12 +2,15 @@
  * Unit and integration tests for RFC-004/006 operational modules:
  * `join`, `service`, `upgrade`, and `diagnostics`.
  */
+import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey, sign as ed25519Sign, generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { generateIdentity } from "@pika/protocol/crypto";
 import { fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
+import { AgentManager } from "../src/agent.ts";
 import {
 	collectDiagnostics,
 	MAX_DIAGNOSTICS_LOG_BYTES,
@@ -29,12 +32,15 @@ import {
 import { type Config, loadConfig, readClients, saveConfig, upsertClient } from "../src/store.ts";
 import {
 	assertIndependentReleaseOrigin,
+	commitPendingUpgradeOnBoot,
 	EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM,
 	performUpgrade,
+	readPendingUpgrade,
 	type ReleaseManifest,
+	resolveRunnableReleaseEntry,
 	verifyManifestSignature,
 } from "../src/upgrade.ts";
-import { tempHome } from "./support.ts";
+import { ROOT, tempHome } from "./support.ts";
 
 const VALID_CREDENTIAL = `pkn_${"A".repeat(43)}`;
 const VALID_SECRET = `pkt_${"B".repeat(43)}`;
@@ -389,12 +395,33 @@ describe("service (RFC-004 §3.1.3)", () => {
 });
 
 describe("upgrade (RFC-004 §3.1.3)", () => {
+	function buildTestReleaseTarball(version: string, buildNumber: number, marker = "ok"): Buffer {
+		const stageParent = mkdtempSync(join(tmpdir(), "pika-upgrade-fx-"));
+		const rootFolder = `pika-node-${version}-${process.platform}-${process.arch}`;
+		const rootDir = join(stageParent, rootFolder);
+		const srcDir = join(rootDir, "packages", "pika-node", "src");
+		mkdirSync(srcDir, { recursive: true });
+		writeFileSync(srcDir + "/paths.ts", `export const VERSION = ${JSON.stringify(version)};\nexport const BUILD_NUMBER = ${buildNumber};\n`);
+		writeFileSync(srcDir + "/cli.ts", `// marker:${marker}\nexport const MARKER = ${JSON.stringify(marker)};\n`);
+		writeFileSync(join(rootDir, "release-metadata.json"), `${JSON.stringify({ version, buildNumber }, null, 2)}\n`);
+		const tarballPath = join(stageParent, `${rootFolder}.tar.gz`);
+		try {
+			execFileSync("tar", ["-czf", tarballPath, "-C", stageParent, rootFolder], {
+				env: { ...process.env, COPYFILE_DISABLE: "1" },
+			});
+			return readFileSync(tarballPath);
+		} finally {
+			rmSync(stageParent, { recursive: true, force: true });
+		}
+	}
+
 	function makeTestReleaseFixture(
 		options: {
 			version?: string;
 			buildNumber?: number;
 			artifactUrl?: string;
 			artifactContent?: string;
+			rawNonTarball?: boolean;
 			tamperSha?: boolean;
 			envelopeStyle?: "manifest" | "manifestJson";
 		} = {},
@@ -402,13 +429,17 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 		const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
 		const publicKeyDer = publicKey.export({ type: "spki", format: "der" });
-		const artifactBytes = Buffer.from(options.artifactContent ?? "pika-node-release-binary-v2", "utf8");
+		const version = options.version ?? "0.2.0";
+		const buildNumber = options.buildNumber ?? 5;
+		const artifactBytes = options.rawNonTarball
+			? Buffer.from(options.artifactContent ?? "not-a-tarball", "utf8")
+			: buildTestReleaseTarball(version, buildNumber, options.artifactContent ?? `v${version}-b${buildNumber}`);
 		const sha256 = options.tamperSha ? "0".repeat(64) : createHash("sha256").update(artifactBytes).digest("hex");
 		const platformKey = `${process.platform}-${process.arch}`;
-		const artifactUrl = options.artifactUrl ?? "https://releases.example.com/artifacts/pika-node.bin";
+		const artifactUrl = options.artifactUrl ?? `https://releases.example.com/artifacts/pika-node-${version}-${platformKey}.tar.gz`;
 		const manifest: ReleaseManifest = {
-			version: options.version ?? "0.2.0",
-			buildNumber: options.buildNumber ?? 5,
+			version,
+			buildNumber,
 			publishedAt: "2026-12-02T00:00:00Z",
 			artifacts: {
 				[platformKey]: {
@@ -565,7 +596,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 					if (String(url).endsWith("manifest.json")) {
 						return new Response(JSON.stringify(badShaFx.envelope), { status: 200 });
 					}
-					return new Response(badShaFx.artifactBytes, { status: 200 });
+					return new Response(new Uint8Array(badShaFx.artifactBytes), { status: 200 });
 				},
 			}),
 		).rejects.toMatchObject({ code: "conflict" });
@@ -589,7 +620,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 			if (String(url).endsWith("manifest.json")) {
 				return new Response(JSON.stringify(fx.envelope), { status: 200 });
 			}
-			return new Response(fx.artifactBytes, { status: 200 });
+			return new Response(new Uint8Array(fx.artifactBytes), { status: 200 });
 		};
 
 		const aborted = await performUpgrade({
@@ -624,8 +655,12 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(readlinkSync(home.runtimeLink)).toContain("b2-0.2.0");
 	});
 
-	it("performs atomic symlink flip and updates config.buildNumber on verified upgrade", async () => {
+	it("unpacks a runnable runtime, defers config.buildNumber until boot commit, and rolls back on failed activation", async () => {
 		const home = makeTempHome();
+		const oldTarget = join(home.home, "runtime", "releases", "b2-0.2.0");
+		mkdirSync(oldTarget, { recursive: true });
+		symlinkSync(oldTarget, home.runtimeLink);
+
 		const fx = makeTestReleaseFixture({
 			buildNumber: 7,
 			version: "0.7.0",
@@ -639,34 +674,190 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		};
 		saveConfig(home, config);
 
-		const result = await performUpgrade({
+		const fetchFn: typeof fetch = async (url) => {
+			if (String(url).endsWith("pika-node-manifest.json")) {
+				return new Response(JSON.stringify(fx.envelope), { status: 200 });
+			}
+			return new Response(new Uint8Array(fx.artifactBytes), { status: 200 });
+		};
+
+		// 1. Staging without activateTarget unpacks runnable cli.ts + records pending-upgrade.json,
+		//    and MUST NOT commit config.buildNumber before the target daemon boots.
+		const staged = await performUpgrade({
 			paths: home,
-			config,
+			config: loadConfig(home),
 			saveConfig: (updated) => saveConfig(home, updated),
 			currentVersion: "0.2.0",
 			currentBuildNumber: 2,
-			releaseUrl: "https://releases.example.com/manifest.json",
+			releaseUrl: "https://releases.example.com/pika-node-manifest.json",
 			publisherPublicKey: fx.publicKeyB64Url,
-			fetchFn: async (url) => {
-				if (String(url).endsWith("manifest.json")) {
-					return new Response(JSON.stringify(fx.envelope), { status: 200 });
-				}
-				return new Response(fx.artifactBytes, { status: 200 });
-			},
+			fetchFn,
 		});
 
-		expect(result).toEqual({
+		expect(staged).toMatchObject({
 			status: "upgrading",
 			currentVersion: "0.2.0",
 			targetVersion: "0.7.0",
 			buildNumber: 7,
 		});
-
 		const linkTarget = readlinkSync(home.runtimeLink);
 		expect(linkTarget).toBe(join(home.home, "runtime", "releases", "b7-0.7.0"));
-		expect(readFileSync(join(linkTarget, "artifact.bin"), "utf8")).toBe("verified-release-v0.7.0");
+		expect(resolveRunnableReleaseEntry(linkTarget)?.entry).toBe(join(linkTarget, "packages", "pika-node", "src", "cli.ts"));
+		expect(readFileSync(join(linkTarget, "packages", "pika-node", "src", "cli.ts"), "utf8")).toContain("verified-release-v0.7.0");
+		expect(readPendingUpgrade(home)?.targetBuildNumber).toBe(7);
+		expect(loadConfig(home).buildNumber).toBe(2);
+
+		// 2. A second upgrade call BEFORE the target daemon boots must NOT falsely return `up_to_date`.
+		const secondBeforeBoot = await performUpgrade({
+			paths: home,
+			config: loadConfig(home),
+			saveConfig: (updated) => saveConfig(home, updated),
+			currentVersion: "0.2.0",
+			currentBuildNumber: 2,
+			releaseUrl: "https://releases.example.com/pika-node-manifest.json",
+			publisherPublicKey: fx.publicKeyB64Url,
+			fetchFn,
+		});
+		expect(secondBeforeBoot.status).toBe("upgrading");
+		expect(loadConfig(home).buildNumber).toBe(2);
+
+		// 3. Target daemon boots and reports build 7 -> commits config.buildNumber and clears pending marker.
+		const committed = commitPendingUpgradeOnBoot(home, "0.7.0", 7, loadConfig, saveConfig);
+		expect(committed).toEqual({ committed: true, targetBuildNumber: 7 });
 		expect(loadConfig(home).buildNumber).toBe(7);
+		expect(readPendingUpgrade(home)).toBeUndefined();
+
+		const afterBoot = await performUpgrade({
+			paths: home,
+			config: loadConfig(home),
+			currentVersion: "0.7.0",
+			currentBuildNumber: 7,
+			releaseUrl: "https://releases.example.com/pika-node-manifest.json",
+			publisherPublicKey: fx.publicKeyB64Url,
+			fetchFn,
+		});
+		expect(afterBoot.status).toBe("up_to_date");
+
+		// 4. Failed activation rolls runtime/current back to b7-0.7.0 without advancing config.buildNumber.
+		const fx8 = makeTestReleaseFixture({ buildNumber: 8, version: "0.8.0", envelopeStyle: "manifestJson" });
+		await expect(
+			performUpgrade({
+				paths: home,
+				config: loadConfig(home),
+				saveConfig: (updated) => saveConfig(home, updated),
+				currentVersion: "0.7.0",
+				currentBuildNumber: 7,
+				releaseUrl: "https://releases.example.com/pika-node-manifest.json",
+				publisherPublicKey: fx8.publicKeyPem,
+				activateTarget: async () => ({ version: "0.7.0", buildNumber: 7 }),
+				fetchFn: async (url) =>
+					String(url).endsWith("pika-node-manifest.json")
+						? new Response(JSON.stringify(fx8.envelope), { status: 200 })
+						: new Response(new Uint8Array(fx8.artifactBytes), { status: 200 }),
+			}),
+		).rejects.toMatchObject({ code: "conflict" });
+		expect(readlinkSync(home.runtimeLink)).toBe(linkTarget);
+		expect(loadConfig(home).buildNumber).toBe(7);
+		expect(readPendingUpgrade(home)).toBeUndefined();
 	});
+
+	it("accepts real scripts/release-node.mjs pika-node-manifest.json end-to-end through the default updater contract", async () => {
+		const home = makeTempHome();
+		const outDir = mkdtempSync(join(tmpdir(), "pika-release-e2e-"));
+		cleanups.push(() => rmSync(outDir, { recursive: true, force: true }));
+
+		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+		const keyFile = join(outDir, "test-ed25519.pem");
+		writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }).toString(), { mode: 0o600 });
+		const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+
+		const repoRoot = resolve(ROOT, "..", "..");
+		const scriptPath = join(repoRoot, "scripts", "release-node.mjs");
+		const platformKey = `${process.platform}-${process.arch}`;
+		execFileSync(
+			process.execPath,
+			[
+				scriptPath,
+				"--version",
+				"0.9.9",
+				"--build-number",
+				"99",
+				"--sync-staged-build-number",
+				"--platform",
+				platformKey,
+				"--signing-key-file",
+				keyFile,
+				"--out-dir",
+				outDir,
+			],
+			{ cwd: repoRoot },
+		);
+
+		const envelopePath = join(outDir, "pika-node-manifest.json");
+		expect(existsSync(envelopePath)).toBe(true);
+		const envelopeText = readFileSync(envelopePath, "utf8");
+		const parsedManifest = JSON.parse(JSON.parse(envelopeText).manifestJson) as {
+			artifacts: Record<string, { artifact: string }>;
+		};
+		const tarballBytes = readFileSync(join(outDir, parsedManifest.artifacts[platformKey]!.artifact));
+
+		const result = await performUpgrade({
+			paths: home,
+			config: { version: 1, buildNumber: 1 },
+			currentVersion: "0.1.0",
+			currentBuildNumber: 1,
+			releaseUrl: "https://releases.example.com/pika-node-manifest.json",
+			publisherPublicKey: pubPem,
+			platformKey,
+			fetchFn: async (url) =>
+				String(url).endsWith("/pika-node-manifest.json")
+					? new Response(envelopeText, { status: 200 })
+					: new Response(new Uint8Array(tarballBytes), { status: 200 }),
+		});
+
+		expect(result.status).toBe("upgrading");
+		expect(result.targetVersion).toBe("0.9.9");
+		expect(result.buildNumber).toBe(99);
+		const targetDir = readlinkSync(home.runtimeLink);
+		expect(resolveRunnableReleaseEntry(targetDir)?.entry).toBe(join(targetDir, "packages", "pika-node", "src", "cli.ts"));
+	}, 20_000);
+
+	it("refuses to overwrite future-version agents.json, conversations.json, and session-index.json on real rollback write-back", async () => {
+		const home = makeTempHome();
+		const wsDir = mkdtempSync(join(tmpdir(), "pika-agent-rollback-ws-"));
+		cleanups.push(() => rmSync(wsDir, { recursive: true, force: true }));
+
+		const futureAgents = `${JSON.stringify({ version: 2, agents: [{ agentId: "future-a1", sessionId: "s-fut" }] }, null, 2)}\n`;
+		const futureConvs = `${JSON.stringify({ version: 2, conversations: [{ agentId: "future-c1", sessionId: "c-fut" }] }, null, 2)}\n`;
+		const futureIdx = `${JSON.stringify({ version: 2, entries: { "s-fut": { agentId: "future-a1", kind: "agent" } } }, null, 2)}\n`;
+		writeFileSync(home.agents, futureAgents, { mode: 0o600 });
+		writeFileSync(home.conversations, futureConvs, { mode: 0o600 });
+		writeFileSync(home.sessionIndex, futureIdx, { mode: 0o600 });
+
+		const logs: string[] = [];
+		const manager = new AgentManager({
+			paths: home,
+			userHome: wsDir,
+			config: () => ({ version: 1 }),
+			place: () => undefined,
+			broadcast: () => {},
+			log: (line) => logs.push(line),
+			workerPath: join(ROOT, "tests", "fixtures", "mock-agent-host.mjs"),
+		});
+		try {
+			// Trigger an actual `#saveCatalog()` write-back by spawning a session while v2 files exist on disk.
+			await manager.spawn(undefined, { cwd: wsDir, name: "Rollback Guard Test" });
+			expect(readFileSync(home.agents, "utf8")).toBe(futureAgents);
+			expect(readFileSync(home.conversations, "utf8")).toBe(futureConvs);
+			expect(readFileSync(home.sessionIndex, "utf8")).toBe(futureIdx);
+			expect(logs.some((l) => l.includes("refusing to load or overwrite") && l.includes("agents.json"))).toBe(true);
+			expect(logs.some((l) => l.includes("skipped persisting") && l.includes("agents.json"))).toBe(true);
+			expect(logs.some((l) => l.includes("skipped persisting") && l.includes("conversations.json"))).toBe(true);
+			expect(logs.some((l) => l.includes("skipped persisting") && l.includes("session-index.json"))).toBe(true);
+		} finally {
+			await manager.shutdown();
+		}
+	}, 15_000);
 });
 
 describe("diagnostics (RFC-006 §3.3)", () => {

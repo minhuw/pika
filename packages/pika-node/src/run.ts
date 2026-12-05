@@ -6,11 +6,12 @@ import { readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { Link } from "./link.ts";
-import { ensureDirs, paths as defaultPaths, VERSION, writeAtomic, type Paths } from "./paths.ts";
+import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, VERSION, writeAtomic, type Paths } from "./paths.ts";
 import { RelayV2Client } from "./relay.ts";
 import { accept, bind } from "./socket.ts";
 import { ensureSpawnHelper } from "./spawn.ts";
-import { loadConfig, loadIdentity } from "./store.ts";
+import { loadConfig, loadIdentity, saveConfig } from "./store.ts";
+import { commitPendingUpgradeOnBoot } from "./upgrade.ts";
 
 const log = (line: string): void => {
 	process.stderr.write(`${new Date().toISOString()} ${line}\n`);
@@ -80,6 +81,7 @@ export async function runDaemon(
 			`${JSON.stringify(
 				{
 					version: VERSION,
+					buildNumber: BUILD_NUMBER,
 					pid: process.pid,
 					startedAt,
 					socket: p.socket,
@@ -88,6 +90,7 @@ export async function runDaemon(
 					liveTerminals: daemon.liveTerminals,
 					agents: daemon.agents.count,
 					liveAgents: daemon.agents.liveCount,
+					activeRuns: daemon.agents.activeRunCount(),
 					link: link.state,
 				},
 				null,
@@ -117,9 +120,10 @@ export async function runDaemon(
 	};
 	daemon.onTerminalsChanged = writeState;
 	writeState();
+	commitPendingUpgradeOnBoot(p, VERSION, BUILD_NUMBER, loadConfig, saveConfig, log);
 	link.start();
 	relay.start();
-	log(`pika-node ${VERSION} daemon ${process.pid} listening on ${p.socket}; node fingerprint ${identity.fingerprint}`);
+	log(`pika-node ${VERSION} (build ${BUILD_NUMBER}) daemon ${process.pid} listening on ${p.socket}; node fingerprint ${identity.fingerprint}`);
 
 	let stopping: Promise<void> | undefined;
 	const stop = (reason: string): Promise<void> =>

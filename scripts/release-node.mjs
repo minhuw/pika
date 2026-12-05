@@ -25,7 +25,9 @@ function printUsage() {
 Options:
   --version <semver>          Release version (default: packages/pika-node/package.json version)
   --build-number <int>        Strictly increasing positive integer buildNumber
-                              (default: $PIKA_NODE_BUILD_NUMBER or $GITHUB_RUN_NUMBER or UTC YYYYMMDDHH)
+                              (default: BUILD_NUMBER from packages/pika-node/src/paths.ts)
+  --sync-staged-build-number  Allow --build-number to differ from source paths.ts by stamping the
+                              staged tarball's paths.ts so runtime and manifest stay identical
   --min-build-number <int>    Fail unless buildNumber > min-build-number
   --platform <os-arch>        Target platform label (default: ${process.platform}-${process.arch})
   --repo <owner/name>         GitHub repository (default: $GITHUB_REPOSITORY or pika/pika)
@@ -62,6 +64,7 @@ function parseArgs(argv) {
 		allowUnsigned: false,
 		requireRtcHelper: false,
 		generateKeypair: false,
+		syncStagedBuildNumber: false,
 	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
@@ -78,6 +81,9 @@ function parseArgs(argv) {
 				break;
 			case "--build-number":
 				opts.buildNumber = next();
+				break;
+			case "--sync-staged-build-number":
+				opts.syncStagedBuildNumber = true;
 				break;
 			case "--min-build-number":
 				opts.minBuildNumber = next();
@@ -141,17 +147,18 @@ function parsePositiveInt(raw, label) {
 	return value;
 }
 
-function defaultBuildNumber() {
-	if (process.env.PIKA_NODE_BUILD_NUMBER) {
-		return parsePositiveInt(process.env.PIKA_NODE_BUILD_NUMBER, "PIKA_NODE_BUILD_NUMBER");
+function readNodeSourceVersionAndBuild() {
+	const pathsFile = path.join(repoRoot, "packages/pika-node/src/paths.ts");
+	const source = fs.readFileSync(pathsFile, "utf8");
+	const versionMatch = source.match(/export\s+const\s+VERSION\s*=\s*"([^"]+)"/);
+	const buildMatch = source.match(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/);
+	if (!versionMatch || !buildMatch) {
+		fail(`could not parse VERSION / BUILD_NUMBER from ${pathsFile}`);
 	}
-	if (process.env.GITHUB_RUN_NUMBER) {
-		return parsePositiveInt(process.env.GITHUB_RUN_NUMBER, "GITHUB_RUN_NUMBER");
-	}
-	const now = new Date();
-	const pad = (n) => String(n).padStart(2, "0");
-	const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}`;
-	return parsePositiveInt(stamp, "default buildNumber");
+	return {
+		version: versionMatch[1].trim(),
+		buildNumber: parsePositiveInt(buildMatch[1], `${pathsFile} BUILD_NUMBER`),
+	};
 }
 
 function readNodePackageVersion() {
@@ -223,12 +230,63 @@ function copyFilteredTree(srcDir, dstDir) {
 	});
 }
 
+function writeSignedEnvelope(manifestPath, signatureBase64, outPath) {
+	const manifestJson = fs.readFileSync(manifestPath, "utf8");
+	const envelope = {
+		manifestJson,
+		signature: signatureBase64,
+	};
+	fs.writeFileSync(outPath, `${JSON.stringify(envelope, null, 2)}\n`, "utf8");
+	return outPath;
+}
+
+function verifyTarballContract(tarballPath, expectedVersion, expectedBuildNumber) {
+	const listing = execFileSync("tar", ["-tzf", tarballPath], { encoding: "utf8" })
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter(Boolean);
+	for (const entry of listing) {
+		if (entry.startsWith("/") || entry.split("/").includes("..")) {
+			fail(`unsafe path entry in tarball ${tarballPath}: ${entry}`);
+		}
+	}
+	const hasCli = listing.some((e) => e.endsWith("/packages/pika-node/src/cli.ts") || e === "packages/pika-node/src/cli.ts");
+	if (!hasCli) {
+		fail(`tarball ${tarballPath} is missing runnable entry packages/pika-node/src/cli.ts`);
+	}
+	const metaEntry = listing.find((e) => e.endsWith("/release-metadata.json") || e === "release-metadata.json");
+	if (!metaEntry) {
+		fail(`tarball ${tarballPath} is missing release-metadata.json`);
+	}
+	const metaRaw = execFileSync("tar", ["-xOzf", tarballPath, metaEntry], { encoding: "utf8" });
+	const meta = JSON.parse(metaRaw);
+	if (meta.version !== expectedVersion || meta.buildNumber !== expectedBuildNumber) {
+		fail(
+			`tarball metadata mismatch in ${tarballPath}: expected v${expectedVersion} build ${expectedBuildNumber}, got v${meta.version} build ${meta.buildNumber}`,
+		);
+	}
+	const pathsEntry = listing.find((e) => e.endsWith("/packages/pika-node/src/paths.ts") || e === "packages/pika-node/src/paths.ts");
+	if (!pathsEntry) {
+		fail(`tarball ${tarballPath} is missing packages/pika-node/src/paths.ts`);
+	}
+	const pathsSource = execFileSync("tar", ["-xOzf", tarballPath, pathsEntry], { encoding: "utf8" });
+	const vMatch = pathsSource.match(/export\s+const\s+VERSION\s*=\s*"([^"]+)"/);
+	const bMatch = pathsSource.match(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/);
+	if (!vMatch || !bMatch || vMatch[1] !== expectedVersion || Number(bMatch[1]) !== expectedBuildNumber) {
+		fail(
+			`staged paths.ts mismatch in ${tarballPath}: expected VERSION="${expectedVersion}" BUILD_NUMBER=${expectedBuildNumber}`,
+		);
+	}
+}
+
 function verifyReleaseDir(dir, opts) {
 	const manifestPath = path.join(dir, "manifest.json");
 	const sigPath = path.join(dir, "manifest.json.sig");
+	const envelopePath = path.join(dir, "pika-node-manifest.json");
 	const pubPath = path.join(dir, "manifest.pub.pem");
 	if (!fs.existsSync(manifestPath)) fail(`missing ${manifestPath}`);
 	if (!fs.existsSync(sigPath)) fail(`missing ${sigPath}`);
+	if (!fs.existsSync(envelopePath)) fail(`missing ${envelopePath} (default pika-node updater manifest)`);
 
 	const manifestBytes = fs.readFileSync(manifestPath);
 	const manifest = JSON.parse(manifestBytes.toString("utf8"));
@@ -251,6 +309,19 @@ function verifyReleaseDir(dir, opts) {
 		fail(`Ed25519 signature verification FAILED for ${manifestPath}`);
 	}
 
+	// Verify single-file signed envelope consumed by `pika-node` default updater channel (`pika-node-manifest.json`).
+	const envelope = JSON.parse(fs.readFileSync(envelopePath, "utf8"));
+	if (typeof envelope.manifestJson !== "string" || typeof envelope.signature !== "string" || !envelope.signature.trim()) {
+		fail(`${envelopePath} must contain string manifestJson and non-empty signature`);
+	}
+	if (envelope.manifestJson !== manifestBytes.toString("utf8")) {
+		fail(`${envelopePath} manifestJson does not match ${manifestPath}`);
+	}
+	const envSigBytes = Buffer.from(envelope.signature.trim(), "base64");
+	if (!crypto.verify(null, Buffer.from(envelope.manifestJson, "utf8"), publicKey, envSigBytes)) {
+		fail(`Ed25519 signature verification FAILED for ${envelopePath}`);
+	}
+
 	const artifactEntries = manifest.artifacts ? Object.values(manifest.artifacts) : [];
 	if (artifactEntries.length === 0 && manifest.artifact && manifest.sha256) {
 		artifactEntries.push(manifest);
@@ -264,9 +335,10 @@ function verifyReleaseDir(dir, opts) {
 		if (actualHash !== entry.sha256) {
 			fail(`sha256 mismatch for ${entry.artifact}: expected ${entry.sha256}, got ${actualHash}`);
 		}
+		verifyTarballContract(tarballPath, manifest.version, manifest.buildNumber);
 	}
 	process.stdout.write(
-		`release-node: verified ${manifestPath} (v${manifest.version}, build ${manifest.buildNumber}, ${artifactEntries.length} artifact(s), Ed25519 OK)\n`,
+		`release-node: verified ${manifestPath} + ${envelopePath} (v${manifest.version}, build ${manifest.buildNumber}, ${artifactEntries.length} artifact(s), Ed25519 + tarball OK)\n`,
 	);
 }
 
@@ -335,6 +407,7 @@ function mergeManifests(dir, opts) {
 	};
 
 	const manifestPath = path.join(dir, "manifest.json");
+	const envelopePath = path.join(dir, "pika-node-manifest.json");
 	fs.writeFileSync(manifestPath, `${JSON.stringify(unified, null, 2)}\n`, "utf8");
 
 	const keyPair = loadSigningKey(opts);
@@ -342,7 +415,8 @@ function mergeManifests(dir, opts) {
 		fail("missing Ed25519 signing key (set PIKA_NODE_SIGNING_KEY_PEM or pass --signing-key-file / --allow-unsigned)");
 	}
 	if (keyPair) {
-		signManifest(manifestPath, keyPair);
+		const signed = signManifest(manifestPath, keyPair);
+		writeSignedEnvelope(manifestPath, signed.signatureBase64, envelopePath);
 		for (const name of entries) {
 			signManifest(path.join(dir, name), keyPair);
 		}
@@ -350,6 +424,9 @@ function mergeManifests(dir, opts) {
 
 	const checksumLines = platforms.map((p) => `${artifacts[p].sha256}  ${artifacts[p].artifact}`);
 	checksumLines.push(`${sha256File(manifestPath)}  manifest.json`);
+	if (fs.existsSync(envelopePath)) {
+		checksumLines.push(`${sha256File(envelopePath)}  pika-node-manifest.json`);
+	}
 	fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${checksumLines.join("\n")}\n`, "utf8");
 
 	if (keyPair) {
@@ -359,8 +436,25 @@ function mergeManifests(dir, opts) {
 }
 
 function buildPlatformRelease(opts) {
-	const version = opts.version ?? readNodePackageVersion();
-	const buildNumber = opts.buildNumber !== undefined ? parsePositiveInt(opts.buildNumber, "--build-number") : defaultBuildNumber();
+	const pkgVersion = readNodePackageVersion();
+	const sourceInfo = readNodeSourceVersionAndBuild();
+	const version = opts.version ?? pkgVersion;
+	if (!opts.syncStagedBuildNumber && version !== sourceInfo.version) {
+		fail(
+			`version mismatch: requested ${version}, but packages/pika-node/src/paths.ts declares VERSION="${sourceInfo.version}" (pass --sync-staged-build-number only for preview/test builds)`,
+		);
+	}
+	const buildNumber =
+		opts.buildNumber !== undefined
+			? parsePositiveInt(opts.buildNumber, "--build-number")
+			: process.env.PIKA_NODE_BUILD_NUMBER
+				? parsePositiveInt(process.env.PIKA_NODE_BUILD_NUMBER, "PIKA_NODE_BUILD_NUMBER")
+				: sourceInfo.buildNumber;
+	if (!opts.syncStagedBuildNumber && buildNumber !== sourceInfo.buildNumber) {
+		fail(
+			`BUILD_NUMBER mismatch: requested ${buildNumber}, but packages/pika-node/src/paths.ts declares BUILD_NUMBER=${sourceInfo.buildNumber} (allocate a single BUILD_NUMBER in source, or pass --sync-staged-build-number for preview/test builds)`,
+		);
+	}
 	if (opts.minBuildNumber !== undefined) {
 		const minBuild = parsePositiveInt(opts.minBuildNumber, "--min-build-number");
 		if (buildNumber <= minBuild) {
@@ -394,6 +488,15 @@ function buildPlatformRelease(opts) {
 		copyFilteredTree(path.join(repoRoot, "packages/pika-node"), path.join(stageDir, "packages/pika-node"));
 		copyFilteredTree(path.join(repoRoot, "packages/protocol"), path.join(stageDir, "packages/protocol"));
 		copyFilteredTree(path.join(repoRoot, "packages/agent-modules"), path.join(stageDir, "packages/agent-modules"));
+
+		if (opts.syncStagedBuildNumber) {
+			const stagedPathsFile = path.join(stageDir, "packages/pika-node/src/paths.ts");
+			const updatedPaths = fs
+				.readFileSync(stagedPathsFile, "utf8")
+				.replace(/export\s+const\s+VERSION\s*=\s*"[^"]+"/, `export const VERSION = "${version}"`)
+				.replace(/export\s+const\s+BUILD_NUMBER\s*=\s*\d+/, `export const BUILD_NUMBER = ${buildNumber}`);
+			fs.writeFileSync(stagedPathsFile, updatedPaths, "utf8");
+		}
 
 		let includesRtcHelper = false;
 		if (rtcHelperBin) {
@@ -463,6 +566,7 @@ function buildPlatformRelease(opts) {
 		const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
 		const platformManifestPath = path.join(outDir, `manifest-${platform}.json`);
 		const manifestPath = path.join(outDir, "manifest.json");
+		const envelopePath = path.join(outDir, "pika-node-manifest.json");
 		fs.writeFileSync(platformManifestPath, manifestJson, "utf8");
 		fs.writeFileSync(manifestPath, manifestJson, "utf8");
 
@@ -472,7 +576,8 @@ function buildPlatformRelease(opts) {
 		}
 		if (keyPair) {
 			signManifest(platformManifestPath, keyPair);
-			signManifest(manifestPath, keyPair);
+			const signed = signManifest(manifestPath, keyPair);
+			writeSignedEnvelope(manifestPath, signed.signatureBase64, envelopePath);
 			verifyReleaseDir(outDir, opts);
 		}
 

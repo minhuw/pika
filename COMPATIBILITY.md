@@ -47,16 +47,16 @@ Applies to all HTTP routes (`/api/v1/*`, `/api/node-sync/v1/*`, `/api/public/v1/
   - Always deploy **reader support** for a new binary/envelope format version first, verify rollout, and enable **writer output** in a subsequent release.
 - **Local Node State (`$PIKA_NODE_HOME` — `config.json`, `agents.json`, `conversations.json`, `session-index.json`, `auth.json`, `run/*.json`):**
   - Keep state files backward-readable whenever practical.
-  - **Rollback write-back safety invariant:** Rollback safety MUST be verified **through an actual write-back cycle**, not merely startup loading. An older build that encounters an unknown future schema `version` MUST **refuse to overwrite** the file (never skip-load into an empty in-memory list and overwrite the file on the next save!), **OR** the rollback procedure MUST restore the matching pre-migration backup (`*.v<prev>.bak`) **before** starting the older build.
+  - **Rollback write-back safety invariant:** Rollback safety MUST be verified **through an actual write-back cycle**, not merely startup loading. Older builds encountering an unknown future schema `version` MUST **refuse to overwrite** the file (enforced in `packages/pika-node/src/agent.ts` for `agents.json`, `conversations.json`, and `session-index.json`, and fail-closed in `packages/pika-node/src/store.ts` for `config.json`), **OR** the rollback procedure MUST restore the matching pre-migration backup (`*.v<prev>.bak`) **before** starting the older build.
 
 ### 1.5 Safe, Zero-Brick Node & Desktop Upgrades
 
-- **Independent signed release origin:** Preserve the independent release origin and Ed25519 signature verification invariants in `packages/pika-node/src/upgrade.ts` and `scripts/release-node.mjs` — `pika-node` MUST NEVER download release manifests or binaries from `PIKA_URL`.
-- **Upgrade commit & success condition:** An upgrade is **NOT** complete when an archive is downloaded or symlinked. It may commit the installed `buildNumber` ONLY AFTER:
-  1. Active agent runs have drained cleanly (within `drainTimeoutSec`, or explicitly forced / deferred until idle). OS installers and service updaters (including macOS LaunchAgent restarts such as `install-mac.mjs`) MUST likewise avoid blindly terminating active runs (`launchctl kickstart -k`) without draining or explicit user consent.
-  2. The release archive is **unpacked** into its versioned release directory with a verified runnable entry point usable by both standalone `pika-node` and Desktop's `localNode.ts` launcher (never an unextracted raw `artifact.bin`).
-  3. The target daemon process has **started cleanly and reported the expected `buildNumber`**.
-  4. If startup or health verification fails, roll `runtime/current` back to the previous release without advancing the committed build number.
+- **Independent signed release origin & unified manifest:** Preserve the independent release origin and Ed25519 signature verification invariants in `packages/pika-node/src/upgrade.ts` and `scripts/release-node.mjs` — `pika-node` MUST NEVER download release manifests or binaries from `PIKA_URL`. Releases MUST emit and verify the canonical single-file signed envelope `pika-node-manifest.json` (`{ manifestJson, signature }`, matching `DEFAULT_RELEASE_URL`) alongside `manifest.json` + `manifest.json.sig`.
+- **Upgrade commit & success condition:** An upgrade is **NOT** complete when an archive is downloaded or symlinked. It may commit `config.buildNumber` ONLY AFTER:
+  1. Active agent runs have drained cleanly (within `drainTimeoutSec`, or explicitly forced / deferred until idle). OS installers and service updaters (including `apps/desktop/scripts/install-mac.mjs`) check `$PIKA_NODE_HOME/run/state.json` `activeRuns` and defer `launchctl kickstart -k` when active runs are in progress unless `--force-restart-node` is explicitly passed.
+  2. The `.tar.gz` release archive is **safely unpacked** (rejecting path traversal) into its versioned release directory with a verified runnable entry point (`packages/pika-node/src/cli.ts` / `bin/pika-node`, matching `apps/desktop/src/main/localNode.ts`) whose probed `VERSION` and `BUILD_NUMBER` match the signed manifest.
+  3. The target daemon process has **started cleanly and reported the expected `buildNumber`** (`commitPendingUpgradeOnBoot` in `packages/pika-node/src/run.ts` clearing `run/pending-upgrade.json`, or `activateTarget` verification in `packages/pika-node/src/upgrade.ts`).
+  4. If startup or build verification fails, roll `runtime/current` back to `runtime/previous` without advancing `config.buildNumber`.
 - **Security boundaries never regress:** Never weaken owner vs `Bearer pkn_` vs `Bearer pko_` route isolation, `Cache-Control: no-store` on credential/vault routes, `0600` local credential permissions, or fail-closed conflict handling for the sake of backward compatibility.
 
 ---
@@ -112,8 +112,8 @@ When the user approves a version bump, update **all** applicable sources of trut
   - `apps/web/package.json`
   - `apps/desktop/package.json` (used by `electron-builder` bundle metadata)
   - `e2e/package.json`
-- **Single-source `BUILD_NUMBER`:** Allocate **one** strictly monotonic positive integer `BUILD_NUMBER` per release and embed that **exact same** value in both the packaged `pika-node` runtime and the signed release manifest. CI MUST enforce equality between runtime `BUILD_NUMBER` and manifest `buildNumber` rather than letting source constants and `github.run_number` / manual inputs diverge.
-- **Immutable published release artifacts:** Once a release tag and its signed artifacts/manifests are published, **never overwrite them in place** (do not replace published release assets with `gh release upload --clobber`). Any artifact or manifest change MUST be published as a new version and strictly higher `BUILD_NUMBER`.
+- **Single-source `BUILD_NUMBER`:** Allocate **one** strictly monotonic positive integer `BUILD_NUMBER` per release in `packages/pika-node/src/paths.ts` and embed that **exact same** value in both the packaged `pika-node` runtime and the signed release manifest (`scripts/release-node.mjs` and `.github/workflows/release-node.yml` enforce equality on tag releases).
+- **Immutable published release artifacts:** Once a release tag and its signed artifacts/manifests are published, **never overwrite them in place** (`.github/workflows/release-node.yml` and `.github/workflows/release-desktop-mac.yml` fail closed if the release tag already exists instead of using `--clobber`). Any artifact or manifest change MUST be published as a new version and strictly higher `BUILD_NUMBER`.
 - **Protocol wire version (separate lifecycle):** Do NOT bump `PROTOCOL_VERSION` / `PROTOCOL_VERSIONS` in `packages/protocol/src/protocol.ts` during routine SemVer releases; only change it with explicit handshake version negotiation and user sign-off (§1.3).
 
 ### 2.4 Release Acceptance Criteria

@@ -240,7 +240,7 @@ jobs:
         working-directory: ${{ runner.temp }}/release-artifacts
         run: sha256sum -c SHA256SUMS.txt
 
-      - name: Create or update GitHub Release
+      - name: Publish immutable GitHub Release
         working-directory: ${{ runner.temp }}/release-artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -250,16 +250,16 @@ jobs:
           shopt -s nullglob
           assets=(*.dmg *.zip SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber "${assets[@]}"
-          else
-            version="${TAG#desktop-v}"
-            extra_args=()
-            if [[ "$version" == *-* ]]; then
-              extra_args+=(--prerelease)
-            fi
-            gh release create "$TAG" \
-              --title "Pika Desktop ${version}" \
-              --generate-notes \
-              "${extra_args[@]}" \
-              "${assets[@]}"
+            echo "::error::Release $TAG already exists. Published Desktop release artifacts are immutable; cut a new SemVer version instead of overwriting."
+            exit 1
           fi
+          version="${TAG#desktop-v}"
+          extra_args=()
+          if [[ "$version" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            --title "Pika Desktop ${version}" \
+            --generate-notes \
+            "${extra_args[@]}" \
+            "${assets[@]}"

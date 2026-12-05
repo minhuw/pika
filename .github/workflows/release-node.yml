@@ -61,12 +61,22 @@ jobs:
           node-version: 22.19.0
           cache: pnpm
 
-      - name: Check tag matches packages/pika-node/package.json
+      - name: Check tag matches packages/pika-node version and BUILD_NUMBER
         if: startsWith(github.ref, 'refs/tags/node-v')
         run: |
-          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/pika-node/package.json", "utf8")).version')
-          if [[ "${GITHUB_REF_NAME#node-v}" != "$version" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match packages/pika-node/package.json version $version"
+          pkg_version=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/pika-node/package.json", "utf8")).version')
+          src_version=$(node -p 'require("node:fs").readFileSync("packages/pika-node/src/paths.ts", "utf8").match(/export\s+const\s+VERSION\s*=\s*"([^"]+)"/)?.[1] ?? ""')
+          src_build=$(node -p 'require("node:fs").readFileSync("packages/pika-node/src/paths.ts", "utf8").match(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/)?.[1] ?? ""')
+          if [[ "${GITHUB_REF_NAME#node-v}" != "$pkg_version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match packages/pika-node/package.json version $pkg_version"
+            exit 1
+          fi
+          if [[ "$src_version" != "$pkg_version" ]]; then
+            echo "::error::packages/pika-node/src/paths.ts VERSION ($src_version) does not match package.json ($pkg_version)"
+            exit 1
+          fi
+          if [[ -z "$src_build" || "$src_build" -lt 1 ]]; then
+            echo "::error::packages/pika-node/src/paths.ts must declare a positive integer BUILD_NUMBER"
             exit 1
           fi
 
@@ -105,14 +115,21 @@ jobs:
       - name: Build platform tarball and unsigned manifest
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_RUN_NUMBER: ${{ inputs.build_number || github.run_number }}
+          MANUAL_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           version=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/pika-node/package.json", "utf8")).version')
+          src_build=$(node -p 'require("node:fs").readFileSync("packages/pika-node/src/paths.ts", "utf8").match(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/)?.[1] ?? ""')
           tag="${GITHUB_REF_NAME}"
-          if [[ "$tag" != node-v* ]]; then
-            tag="node-v${version}"
-          fi
           extra_args=(--allow-unsigned)
+          if [[ "$tag" == node-v* ]]; then
+            build_number="$src_build"
+          else
+            tag="node-v${version}"
+            build_number="${MANUAL_BUILD_NUMBER:-$src_build}"
+            if [[ "$build_number" != "$src_build" ]]; then
+              extra_args+=(--sync-staged-build-number)
+            fi
+          fi
           if [[ "${{ matrix.build_rtc_helper }}" == "true" ]]; then
             extra_args+=(
               --rtc-helper-bin crates/pika-rtc-helper/target/release/pika-rtc-helper
@@ -122,7 +139,7 @@ jobs:
           fi
           node scripts/release-node.mjs \
             --version "$version" \
-            --build-number "$GITHUB_RUN_NUMBER" \
+            --build-number "$build_number" \
             --platform "${{ matrix.platform }}" \
             --tag "$tag" \
             --repo "$GITHUB_REPOSITORY" \
@@ -150,9 +167,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: pnpm/action-setup@v4
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22.19.0
+          cache: pnpm
+
+      - name: Install workspace dependencies for updater verification
+        env:
+          PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
+        run: |
+          if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
+            echo "::notice::Skipping updater verification dependency install (PIKA_NODE_SIGNING_KEY_PEM not set)."
+            exit 0
+          fi
+          pnpm --filter @pika/protocol... --filter @pika/node... install --frozen-lockfile
 
       - name: Download platform artifacts
         uses: actions/download-artifact@v8
@@ -181,6 +211,59 @@ jobs:
         working-directory: ${{ runner.temp }}/node-release
         run: sha256sum -c SHA256SUMS.txt
 
+      - name: Verify default pika-node updater accepts candidate pika-node-manifest.json
+        env:
+          PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
+          RELEASE_DIR: ${{ runner.temp }}/node-release
+        run: |
+          if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
+            echo "::notice::Skipping signed updater acceptance check (PIKA_NODE_SIGNING_KEY_PEM not set)."
+            exit 0
+          fi
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import os from "node:os";
+            import path from "node:path";
+            import { performUpgrade, resolveRunnableReleaseEntry } from "./packages/pika-node/src/upgrade.ts";
+            import { paths } from "./packages/pika-node/src/paths.ts";
+            const dir = process.env.RELEASE_DIR;
+            const pubPem = fs.readFileSync(path.join(dir, "manifest.pub.pem"), "utf8");
+            const rawEnv = JSON.parse(fs.readFileSync(path.join(dir, "pika-node-manifest.json"), "utf8"));
+            const manifest = JSON.parse(rawEnv.manifestJson);
+            const platformKey = `${process.platform}-${process.arch}`;
+            if (!manifest.artifacts?.[platformKey]) {
+              throw new Error(`missing artifact for runner platform ${platformKey}`);
+            }
+            const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pika-upgrade-verify-"));
+            try {
+              const p = paths(tmpHome);
+              const res = await performUpgrade({
+                paths: p,
+                config: { version: 1, buildNumber: 0 },
+                currentVersion: "0.0.0",
+                currentBuildNumber: 0,
+                releaseUrl: "https://releases.example.com/pika-node-manifest.json",
+                publisherPublicKey: pubPem,
+                platformKey,
+                fetchFn: async (u) => {
+                  const s = String(u);
+                  if (s.endsWith("/pika-node-manifest.json")) {
+                    return new Response(fs.readFileSync(path.join(dir, "pika-node-manifest.json")), { status: 200 });
+                  }
+                  const filePath = path.join(dir, path.basename(new URL(s).pathname));
+                  return new Response(fs.readFileSync(filePath), { status: 200 });
+                },
+              });
+              const runnable = resolveRunnableReleaseEntry(fs.readlinkSync(p.runtimeLink));
+              if (res.status !== "upgrading" || res.buildNumber !== manifest.buildNumber || !runnable) {
+                throw new Error(`unexpected upgrade verification result: ${JSON.stringify({ res, runnable })}`);
+              }
+              console.log("Verified updater acceptance:", JSON.stringify({ res, runnable }));
+            } finally {
+              fs.rmSync(tmpHome, { recursive: true, force: true });
+            }
+          '
+
       - name: Upload signed release bundle artifact
         uses: actions/upload-artifact@v7
         with:
@@ -189,7 +272,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Create or update GitHub Release
+      - name: Publish immutable GitHub Release
         if: startsWith(github.ref, 'refs/tags/node-v')
         working-directory: ${{ runner.temp }}/node-release
         env:
@@ -198,18 +281,18 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           shopt -s nullglob
-          assets=(pika-node-*.tar.gz manifest.json manifest.json.sig manifest-*.json manifest-*.json.sig manifest.pub.pem SHA256SUMS.txt)
+          assets=(pika-node-*.tar.gz pika-node-manifest.json manifest.json manifest.json.sig manifest-*.json manifest-*.json.sig manifest.pub.pem SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber "${assets[@]}"
-          else
-            version="${TAG#node-v}"
-            extra_args=()
-            if [[ "$version" == *-* ]]; then
-              extra_args+=(--prerelease)
-            fi
-            gh release create "$TAG" \
-              --title "Pika Node ${version}" \
-              --generate-notes \
-              "${extra_args[@]}" \
-              "${assets[@]}"
+            echo "::error::Release $TAG already exists. Published release artifacts are immutable; cut a new SemVer version and BUILD_NUMBER instead of overwriting."
+            exit 1
           fi
+          version="${TAG#node-v}"
+          extra_args=()
+          if [[ "$version" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            --title "Pika Node ${version}" \
+            --generate-notes \
+            "${extra_args[@]}" \
+            "${assets[@]}"

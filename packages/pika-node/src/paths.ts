@@ -32,7 +32,9 @@ export interface Paths {
 	leasesDir: string;
 	relayDedupe: string;
 	magpieSyncState: string;
+	pendingUpgrade: string;
 	runtimeLink: string;
+	previousRuntimeLink: string;
 }
 
 export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pika-node")): Paths {
@@ -62,7 +64,9 @@ export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pik
 		leasesDir: join(run, "leases"),
 		relayDedupe: join(run, "relay-dedupe.json"),
 		magpieSyncState: join(run, "magpie-sync.json"),
+		pendingUpgrade: join(run, "pending-upgrade.json"),
 		runtimeLink: join(home, "runtime", "current"),
+		previousRuntimeLink: join(home, "runtime", "previous"),
 	};
 }
 

@@ -479,6 +479,9 @@ export class AgentManager {
 	#totalCoalescedWsFrames = 0;
 	#drainWaiters: (() => void)[] = [];
 	#disposed = false;
+	#agentsWriteProtectedReason: string | undefined;
+	#conversationsWriteProtectedReason: string | undefined;
+	#sessionIndexWriteProtectedReason: string | undefined;
 
 	constructor(options: AgentManagerOptions) {
 		this.#options = options;
@@ -530,9 +533,16 @@ export class AgentManager {
 		if (!existsSync(indexPath)) return;
 		try {
 			const raw = JSON.parse(readFileSync(indexPath, "utf8")) as {
-				version?: number;
+				version?: unknown;
 				entries?: Record<string, SessionIndexEntry>;
 			};
+			if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.version !== undefined && raw.version !== 1) {
+				this.#sessionIndexWriteProtectedReason = `unsupported schema version ${String(raw.version)} (supported: 1)`;
+				this.#options.log(
+					`refusing to load or overwrite ${indexPath}: ${this.#sessionIndexWriteProtectedReason}; restore a v1 backup or upgrade pika-node`,
+				);
+				return;
+			}
 			if (raw?.version !== 1 || !raw.entries || typeof raw.entries !== "object" || Array.isArray(raw.entries)) return;
 			for (const [sid, entry] of Object.entries(raw.entries)) {
 				if (
@@ -562,8 +572,13 @@ export class AgentManager {
 		const agentsPath = this.#options.paths.agents;
 		if (existsSync(agentsPath)) {
 			try {
-				const raw = JSON.parse(readFileSync(agentsPath, "utf8")) as { version?: number; agents?: CatalogAgentRecord[] };
-				if (raw?.version === 1 && Array.isArray(raw.agents)) {
+				const raw = JSON.parse(readFileSync(agentsPath, "utf8")) as { version?: unknown; agents?: CatalogAgentRecord[] };
+				if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.version !== undefined && raw.version !== 1) {
+					this.#agentsWriteProtectedReason = `unsupported schema version ${String(raw.version)} (supported: 1)`;
+					this.#options.log(
+						`refusing to load or overwrite ${agentsPath}: ${this.#agentsWriteProtectedReason}; restore a v1 backup or upgrade pika-node`,
+					);
+				} else if (raw?.version === 1 && Array.isArray(raw.agents)) {
 					for (const rec of raw.agents.slice(0, this.maxCatalogAgents)) {
 						if (!rec || typeof rec.agentId !== "string" || typeof rec.sessionId !== "string" || typeof rec.cwd !== "string") continue;
 						if (rec.kind === "conversation") continue;
@@ -638,10 +653,15 @@ export class AgentManager {
 		if (existsSync(conversationsPath)) {
 			try {
 				const raw = JSON.parse(readFileSync(conversationsPath, "utf8")) as {
-					version?: number;
+					version?: unknown;
 					conversations?: CatalogAgentRecord[];
 				};
-				if (raw?.version === 1 && Array.isArray(raw.conversations)) {
+				if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.version !== undefined && raw.version !== 1) {
+					this.#conversationsWriteProtectedReason = `unsupported schema version ${String(raw.version)} (supported: 1)`;
+					this.#options.log(
+						`refusing to load or overwrite ${conversationsPath}: ${this.#conversationsWriteProtectedReason}; restore a v1 backup or upgrade pika-node`,
+					);
+				} else if (raw?.version === 1 && Array.isArray(raw.conversations)) {
 					for (const rec of raw.conversations) {
 						if (this.#sessions.size >= this.maxCatalogAgents) break;
 						if (!rec || typeof rec.agentId !== "string" || typeof rec.sessionId !== "string" || typeof rec.cwd !== "string") continue;
@@ -734,27 +754,39 @@ export class AgentManager {
 				});
 			}
 		}
-		try {
-			writeAtomic(this.#options.paths.agents, `${JSON.stringify({ version: 1, agents }, null, 2)}\n`, 0o600);
-		} catch (error) {
-			this.#options.log(`failed to persist agents catalog: ${error instanceof Error ? error.message : String(error)}`);
+		if (this.#agentsWriteProtectedReason) {
+			this.#options.log(`skipped persisting ${this.#options.paths.agents}: ${this.#agentsWriteProtectedReason}`);
+		} else {
+			try {
+				writeAtomic(this.#options.paths.agents, `${JSON.stringify({ version: 1, agents }, null, 2)}\n`, 0o600);
+			} catch (error) {
+				this.#options.log(`failed to persist agents catalog: ${error instanceof Error ? error.message : String(error)}`);
+			}
 		}
 		if (conversations.length > 0 || existsSync(this.#options.paths.conversations)) {
-			try {
-				writeAtomic(this.#options.paths.conversations, `${JSON.stringify({ version: 1, conversations }, null, 2)}\n`, 0o600);
-			} catch (error) {
-				this.#options.log(`failed to persist conversations catalog: ${error instanceof Error ? error.message : String(error)}`);
+			if (this.#conversationsWriteProtectedReason) {
+				this.#options.log(`skipped persisting ${this.#options.paths.conversations}: ${this.#conversationsWriteProtectedReason}`);
+			} else {
+				try {
+					writeAtomic(this.#options.paths.conversations, `${JSON.stringify({ version: 1, conversations }, null, 2)}\n`, 0o600);
+				} catch (error) {
+					this.#options.log(`failed to persist conversations catalog: ${error instanceof Error ? error.message : String(error)}`);
+				}
 			}
 		}
 		if (this.#sessionIndex.size > 0 || existsSync(this.#options.paths.sessionIndex)) {
-			try {
-				writeAtomic(
-					this.#options.paths.sessionIndex,
-					`${JSON.stringify({ version: 1, entries: Object.fromEntries(this.#sessionIndex.entries()) }, null, 2)}\n`,
-					0o600,
-				);
-			} catch (error) {
-				this.#options.log(`failed to persist session index: ${error instanceof Error ? error.message : String(error)}`);
+			if (this.#sessionIndexWriteProtectedReason) {
+				this.#options.log(`skipped persisting ${this.#options.paths.sessionIndex}: ${this.#sessionIndexWriteProtectedReason}`);
+			} else {
+				try {
+					writeAtomic(
+						this.#options.paths.sessionIndex,
+						`${JSON.stringify({ version: 1, entries: Object.fromEntries(this.#sessionIndex.entries()) }, null, 2)}\n`,
+						0o600,
+					);
+				} catch (error) {
+					this.#options.log(`failed to persist session index: ${error instanceof Error ? error.message : String(error)}`);
+				}
 			}
 		}
 	}

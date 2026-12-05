@@ -254,7 +254,7 @@ async function upgradeCmd(p: Paths, args: string[]): Promise<void> {
 		config,
 		saveConfig: (next) => saveConfig(p, next),
 		currentVersion: VERSION,
-		currentBuildNumber: config.buildNumber ?? BUILD_NUMBER,
+		currentBuildNumber: Math.max(BUILD_NUMBER, config.buildNumber ?? 0),
 		force,
 	});
 	process.stdout.write(`${JSON.stringify(result)}\n`);
@@ -276,6 +276,9 @@ async function main(argv: string[]): Promise<void> {
 	const p = defaultPaths();
 	const [command, ...rest] = argv;
 	switch (command) {
+		case "--build-info":
+			process.stdout.write(`${JSON.stringify({ version: VERSION, buildNumber: BUILD_NUMBER })}\n`);
+			return;
 		case "start":
 			await start(p);
 			return;
