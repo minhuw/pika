@@ -31,10 +31,11 @@ import {
 	renderSystemdUnit,
 	renderWindowsSchtasksArgs,
 } from "../src/service.ts";
-import { type Config, loadConfig, readClients, saveConfig, upsertClient } from "../src/store.ts";
+import { addPending, type Config, loadConfig, readClients, saveConfig, upsertClient } from "../src/store.ts";
 import {
 	assertIndependentReleaseOrigin,
 	commitPendingUpgradeOnBoot,
+	DEFAULT_RELEASE_REPO,
 	DEFAULT_RELEASE_URL,
 	EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM,
 	performUpgrade,
@@ -777,9 +778,86 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(readPendingUpgrade(home)).toBeUndefined();
 	});
 
-	it("uses a component-scoped node-stable channel URL independent of repo-wide releases/latest", () => {
-		expect(DEFAULT_RELEASE_URL).toContain("/releases/download/node-stable/pika-node-manifest.json");
+	it("uses a component-scoped node-stable channel URL matching DEFAULT_RELEASE_REPO", () => {
+		expect(DEFAULT_RELEASE_REPO).toBe("minhuw/pika");
+		expect(DEFAULT_RELEASE_URL).toBe("https://github.com/minhuw/pika/releases/download/node-stable/pika-node-manifest.json");
 		expect(DEFAULT_RELEASE_URL).not.toContain("/releases/latest/");
+	});
+
+	it("reconciles managed launchd plist to runtime/current during upgrade and restores both symlink and plist on rollback", async () => {
+		const home = makeTempHome();
+		saveConfig(home, { version: 1, buildNumber: 1 });
+		const relBase = join(home.home, "runtime", "releases");
+		const prevDir = join(relBase, "b1-0.1.0");
+		const badDir = join(relBase, "b2-0.2.0");
+		mkdirSync(join(prevDir, "packages", "pika-node", "src"), { recursive: true });
+		mkdirSync(join(badDir, "packages", "pika-node", "src"), { recursive: true });
+		writeFileSync(join(prevDir, "packages", "pika-node", "src", "cli.ts"), "// prev\n");
+		writeFileSync(join(badDir, "packages", "pika-node", "src", "cli.ts"), "// bad\n");
+		symlinkSync(prevDir, home.runtimeLink);
+
+		const fakeHomeDir = mkdtempSync(join(tmpdir(), "pika-sup-launchd-"));
+		cleanups.push(() => rmSync(fakeHomeDir, { recursive: true, force: true }));
+		const plistPath = join(fakeHomeDir, "Library", "LaunchAgents", "com.pika.node.plist");
+		mkdirSync(join(fakeHomeDir, "Library", "LaunchAgents"), { recursive: true });
+		const originalPlist = [
+			'<?xml version="1.0" encoding="UTF-8"?>',
+			'<plist version="1.0"><dict>',
+			"\t<key>Label</key><string>com.pika.node</string>",
+			"\t<key>ProgramArguments</key><array>",
+			"\t\t<string>/opt/homebrew/bin/node</string>",
+			"\t\t<string>/Applications/pika.app/Contents/Resources/pika-node/packages/pika-node/src/cli.ts</string>",
+			"\t\t<string>run</string>",
+			"\t</array>",
+			"\t<key>EnvironmentVariables</key><dict>",
+			"\t\t<key>PIKA_NODE_HOME</key>",
+			`\t\t<string>${home.home}</string>`,
+			"\t</dict>",
+			"</dict></plist>",
+		].join("\n");
+		writeFileSync(plistPath, originalPlist, "utf8");
+
+		const launchctlCalls: string[][] = [];
+		let sawRuntimeCurrentPlist = false;
+		let sawRuntimeCurrentLinkAtReload = false;
+
+		await expect(
+			runSupervisedActivation({
+				home: home.home,
+				targetDir: badDir,
+				targetVersion: "0.2.0",
+				targetBuildNumber: 2,
+				platform: "darwin",
+				homeDir: fakeHomeDir,
+				uid: 501,
+				readyTimeoutMs: 400,
+				restoreTimeoutMs: 200,
+				execFn: (cmd, args) => {
+					if (cmd === "launchctl") {
+						launchctlCalls.push(args);
+						if (args[0] === "bootstrap" && !sawRuntimeCurrentPlist) {
+							sawRuntimeCurrentPlist = readFileSync(plistPath, "utf8").includes(
+								join(home.runtimeLink, "packages", "pika-node", "src", "cli.ts"),
+							);
+							sawRuntimeCurrentLinkAtReload = readlinkSync(home.runtimeLink) === badDir;
+							// Simulate a premature buildNumber write before candidate dies: rollback MUST restore it.
+							saveConfig(home, { version: 1, buildNumber: 2 });
+						}
+						return "state = running\n";
+					}
+					return "";
+				},
+			}),
+		).rejects.toThrow(/did not answer/);
+
+		expect(sawRuntimeCurrentPlist).toBe(true);
+		expect(sawRuntimeCurrentLinkAtReload).toBe(true);
+		expect(readlinkSync(home.runtimeLink)).toBe(prevDir);
+		expect(readFileSync(plistPath, "utf8")).toBe(originalPlist);
+		expect(loadConfig(home).buildNumber).toBe(1);
+		expect(readPendingUpgrade(home)).toBeUndefined();
+		expect(launchctlCalls.filter((a) => a[0] === "bootout").length).toBe(2);
+		expect(launchctlCalls.filter((a) => a[0] === "bootstrap").length).toBe(2);
 	});
 
 	it("accepts real scripts/release-node.mjs self-contained tarball end-to-end and boots candidate daemon on socket", async () => {
@@ -975,10 +1053,28 @@ process.on("SIGINT", stop);
 		const wsDir = mkdtempSync(join(tmpdir(), "pika-v1-roundtrip-ws-"));
 		cleanups.push(() => rmSync(wsDir, { recursive: true, force: true }));
 
-		// Seed v1 config.json, clients.json, agents.json, conversations.json, and session-index.json with unknown future fields.
+		// Seed v1 config.json (including nested server unknown field), clients.json, pending.json, agents.json, conversations.json, and session-index.json with unknown future fields.
 		writeFileSync(
 			home.config,
-			`${JSON.stringify({ version: 1, desktop: "off", futureConfigChannel: { canary: true } }, null, 2)}\n`,
+			`${JSON.stringify(
+				{
+					version: 1,
+					desktop: "off",
+					server: {
+						url: "https://hub.example.com",
+						credential: `pkn_${"a".repeat(43)}`,
+						futureServerRegion: "us-west",
+					},
+					futureConfigChannel: { canary: true },
+				},
+				null,
+				2,
+			)}\n`,
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			home.pending,
+			`${JSON.stringify({ version: 1, futurePendingTop: "keep-pending-top", pending: [] }, null, 2)}\n`,
 			{ mode: 0o600 },
 		);
 		writeFileSync(
@@ -1082,13 +1178,21 @@ process.on("SIGINT", stop);
 			{ mode: 0o600 },
 		);
 
-		// 1. Modify a known field in config.json and save -> unknown field must survive.
+		// 1. Modify a known field in config.json and save -> top-level & nested server unknown fields must survive.
 		const cfg = loadConfig(home);
 		cfg.desktop = "view";
 		saveConfig(home, cfg);
-		const savedCfg = JSON.parse(readFileSync(home.config, "utf8")) as Record<string, unknown>;
+		const savedCfg = JSON.parse(readFileSync(home.config, "utf8")) as Record<string, unknown> & {
+			server?: Record<string, unknown>;
+		};
 		expect(savedCfg.desktop).toBe("view");
 		expect(savedCfg.futureConfigChannel).toEqual({ canary: true });
+		expect(savedCfg.server?.futureServerRegion).toBe("us-west");
+
+		// 1b. Modify pending.json via addPending -> top-level unknown field must survive.
+		addPending(home, { fingerprint: "c".repeat(64), publicKey: "pubC", label: "Pending", at: Date.now() });
+		const savedPending = JSON.parse(readFileSync(home.pending, "utf8")) as Record<string, unknown>;
+		expect(savedPending.futurePendingTop).toBe("keep-pending-top");
 
 		// 2. Modify clients.json via upsertClient -> unknown top-level and existing client fields must survive.
 		upsertClient(home, { fingerprint: "b".repeat(64), publicKey: "pubB", label: "New", addedAt: 2000, role: "admin" });
@@ -1165,7 +1269,13 @@ process.on("SIGINT", stop);
 							`${JSON.stringify({
 								type: "reply",
 								id: msg.id,
-								result: { agents: [{ agentId: "a1", runState: "running" }, { agentId: "a2", runState: "idle" }] },
+								result: {
+									agents: [
+										{ agentId: "a1", runState: "running" },
+										{ agentId: "a2", runState: "queued" },
+										{ agentId: "a3", runState: "idle" },
+									],
+								},
 							})}\n`,
 						);
 					}
@@ -1179,7 +1289,7 @@ process.on("SIGINT", stop);
 		expect(legacySocketBusy).toMatchObject({
 			running: true,
 			confirmedIdle: false,
-			activeRuns: 1,
+			activeRuns: 2,
 			reason: "active_runs",
 		});
 	});

@@ -611,7 +611,7 @@ export function resolveLocalNodePaths(nodeHome = process.env.PIKA_NODE_HOME?.tri
 	};
 }
 
-const ACTIVE_AGENT_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval"]);
+const ACTIVE_AGENT_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval", "queued"]);
 
 export function probeLocalDaemonSocketIdle(socketPath: string, timeoutMs = 1_500): Promise<{ reachable: boolean; activeRuns?: number }> {
 	return new Promise((resolve) => {

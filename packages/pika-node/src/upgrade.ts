@@ -38,7 +38,8 @@ import type { Config } from "./store.ts";
 
 // Component-scoped stable release channel (`COMPATIBILITY.md` §1.5 & §2.3):
 // independent of repo-wide `releases/latest` (which can point at Desktop or Server releases).
-export const DEFAULT_RELEASE_URL = "https://github.com/pika-ai/pika/releases/download/node-stable/pika-node-manifest.json";
+export const DEFAULT_RELEASE_REPO = "minhuw/pika";
+export const DEFAULT_RELEASE_URL = `https://github.com/${DEFAULT_RELEASE_REPO}/releases/download/node-stable/pika-node-manifest.json`;
 export const DEFAULT_DRAIN_TIMEOUT_SEC = 300;
 export const EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAbxpgVE7aZ9yJLu/C/lub9ggrn4VZaP5wMlkP97ET7k8=

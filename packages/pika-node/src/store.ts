@@ -116,11 +116,16 @@ export function loadConfig(p: Paths): Config {
 		}
 	}
 	if (raw.server !== undefined) {
-		const { url, credential } = (raw.server && typeof raw.server === "object" ? raw.server : {}) as Partial<ServerConfig>;
+		const rawServer = (raw.server && typeof raw.server === "object" && !Array.isArray(raw.server) ? raw.server : {}) as Record<string, unknown>;
+		const { url, credential } = rawServer as Partial<ServerConfig>;
 		if (typeof url !== "string" || !/^https?:\/\/[^/]+/.test(url)) throw new Error(`${p.config}: server.url must be an http(s) URL`);
 		if (typeof credential !== "string" || !CREDENTIAL.test(credential))
 			throw new Error(`${p.config}: server.credential must be a pkn_ node credential`);
-		config.server = { url: url.replace(/\/+$/, ""), credential };
+		config.server = {
+			...rawServer,
+			url: url.replace(/\/+$/, ""),
+			credential,
+		};
 	}
 	for (const key of ["roots", "checkouts"] as const) {
 		const list = raw[key];
@@ -317,28 +322,37 @@ export function readClients(p: Paths): ClientsFile {
 	};
 }
 
-export function readPending(p: Paths, now = Date.now()): PendingClient[] {
-	if (!existsSync(p.pending)) return [];
-	const raw = readJson(p.pending) as { version?: number; pending?: PendingClient[] };
+function readPendingFile(p: Paths, now = Date.now()): { extras: Record<string, unknown>; pending: PendingClient[] } {
+	if (!existsSync(p.pending)) return { extras: {}, pending: [] };
+	const raw = readJson(p.pending) as { version?: number; pending?: PendingClient[] } & Record<string, unknown>;
 	if (raw?.version !== 1 || !Array.isArray(raw.pending)) throw new Error(`${p.pending}: expected { "version": 1, "pending": [...] }`);
-	return raw.pending.filter((entry) => now - entry.at < timing.pendingEnrolmentMs);
+	const { version: _v, pending: _p, ...extras } = raw;
+	return {
+		extras,
+		pending: raw.pending.filter((entry) => now - entry.at < timing.pendingEnrolmentMs),
+	};
 }
 
-const writePending = (p: Paths, pending: PendingClient[]): void =>
-	writeAtomic(p.pending, `${JSON.stringify({ version: 1, pending }, null, 2)}\n`);
+export function readPending(p: Paths, now = Date.now()): PendingClient[] {
+	return readPendingFile(p, now).pending;
+}
+
+const writePending = (p: Paths, pending: PendingClient[], extras: Record<string, unknown> = {}): void =>
+	writeAtomic(p.pending, `${JSON.stringify({ ...extras, version: 1, pending }, null, 2)}\n`);
 const writeClients = (p: Paths, file: ClientsFile): void => writeAtomic(p.clients, `${JSON.stringify(file, null, 2)}\n`);
 
 /** Records a client that signed a valid `hs3` but is not allowed; the oldest entry goes first past the cap. */
 export function addPending(p: Paths, entry: PendingClient): void {
-	const pending = readPending(p, entry.at).filter((row) => row.fingerprint !== entry.fingerprint);
+	const { extras, pending: existing } = readPendingFile(p, entry.at);
+	const pending = existing.filter((row) => row.fingerprint !== entry.fingerprint);
 	pending.push(entry);
 	while (pending.length > LIMITS.maxPendingEnrolments) pending.shift();
-	writePending(p, pending);
+	writePending(p, pending, extras);
 }
 
 /** `pika-node clients add <prefix>` or inner `clients.allow`: moves the matching pending entry into the allowlist. */
 export function allowPending(p: Paths, prefix: string, now = Date.now(), options: { role?: ClientRole; label?: string } = {}): ClientKey {
-	const pending = readPending(p, now);
+	const { extras, pending } = readPendingFile(p, now);
 	const matches = matchFingerprint(
 		prefix,
 		pending.map((row) => row.fingerprint),
@@ -362,6 +376,7 @@ export function allowPending(p: Paths, prefix: string, now = Date.now(), options
 	writePending(
 		p,
 		pending.filter((row) => row.fingerprint !== entry.fingerprint),
+		extras,
 	);
 	return key;
 }

@@ -2459,6 +2459,7 @@ export class AgentManager {
 			const session = (indexed ? this.#sessions.get(indexed.agentId) : undefined) ?? this.#bySessionId.get(sid);
 			if (!session) {
 				this.#sessionIndex.delete(sid);
+				this.#sessionIndexEntryExtras.delete(sid);
 				continue;
 			}
 			if (session.worker) {
@@ -2489,6 +2490,7 @@ export class AgentManager {
 				if (entry?.sessionFile) lineage.files.add(entry.sessionFile);
 				this.#bySessionId.delete(linkedSid);
 				this.#sessionIndex.delete(linkedSid);
+				this.#sessionIndexEntryExtras.delete(linkedSid);
 				this.#options.relayBridge?.onSessionDeleted?.(linkedSid);
 			}
 			if (session.record.sessionFile) lineage.files.add(session.record.sessionFile);
@@ -2593,7 +2595,12 @@ export class AgentManager {
 	activeRunCount(): number {
 		let count = 0;
 		for (const s of this.#sessions.values()) {
-			if (s.record.runState === "running" || s.record.runState === "waiting_input" || s.record.runState === "waiting_approval") {
+			if (
+				s.record.runState === "running" ||
+				s.record.runState === "waiting_input" ||
+				s.record.runState === "waiting_approval" ||
+				s.record.runState === "queued"
+			) {
 				count++;
 			}
 		}

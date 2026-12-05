@@ -163,6 +163,7 @@ export class Daemon {
 	#pongCheckTimer: NodeJS.Timeout;
 	#cwdPoll: Promise<void> | undefined;
 	#lingerStatus: LingerStatus;
+	#upgradeInFlight = false;
 	onTerminalsChanged: () => void = () => {};
 
 	constructor(options: DaemonOptions) {
@@ -656,42 +657,54 @@ export class Daemon {
 			}
 			case "node.upgrade": {
 				this.#requireAdmin(peer, "node.upgrade");
-				const cfg = this.config();
-				const currentBuildNumber = Math.max(BUILD_NUMBER, cfg.buildNumber ?? 0);
-				const currentCliEntry = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
-				return await performUpgrade({
-					paths: this.paths,
-					config: cfg,
-					saveConfig: (next) => saveConfig(this.paths, next),
-					currentVersion: VERSION,
-					currentBuildNumber,
-					...(request.version ? { targetVersion: request.version } : {}),
-					...(request.force !== undefined ? { force: request.force } : {}),
-					...(request.drainTimeoutSec !== undefined ? { drainTimeoutSec: request.drainTimeoutSec } : {}),
-					activeRunsCount: () => this.agents.activeRunCount(),
-					waitForDrain: (ms) => this.agents.waitForDrain(ms),
-					deferRuntimeSwitch: true,
-					onStagedForSupervisor: (ctx) => {
-						if (this.#options.onUpgradeStaged) {
-							this.#options.onUpgradeStaged(ctx);
-							return;
-						}
-						spawnDetachedUpgradeSupervisor({
-							paths: this.paths,
-							supervisorScript: ctx.supervisorScript,
-							targetDir: ctx.releaseDir,
-							targetVersion: ctx.targetVersion,
-							targetBuildNumber: ctx.targetBuildNumber,
-							...(ctx.previousDir ? { previousDir: ctx.previousDir } : {}),
-							previousEntry: currentCliEntry,
-							previousPid: process.pid,
-							previousVersion: VERSION,
-							previousBuildNumber: currentBuildNumber,
-							delayMs: 250,
-						});
-					},
-					log: this.#log,
-				});
+				if (this.#upgradeInFlight) {
+					throw new NodeError("conflict", "an upgrade is already in progress");
+				}
+				this.#upgradeInFlight = true;
+				let handedOffToSupervisor = false;
+				try {
+					const cfg = this.config();
+					const currentBuildNumber = Math.max(BUILD_NUMBER, cfg.buildNumber ?? 0);
+					const currentCliEntry = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
+					return await performUpgrade({
+						paths: this.paths,
+						config: cfg,
+						saveConfig: (next) => saveConfig(this.paths, next),
+						currentVersion: VERSION,
+						currentBuildNumber,
+						...(request.version ? { targetVersion: request.version } : {}),
+						...(request.force !== undefined ? { force: request.force } : {}),
+						...(request.drainTimeoutSec !== undefined ? { drainTimeoutSec: request.drainTimeoutSec } : {}),
+						activeRunsCount: () => this.agents.activeRunCount(),
+						waitForDrain: (ms) => this.agents.waitForDrain(ms),
+						deferRuntimeSwitch: true,
+						onStagedForSupervisor: (ctx) => {
+							handedOffToSupervisor = true;
+							if (this.#options.onUpgradeStaged) {
+								this.#options.onUpgradeStaged(ctx);
+								return;
+							}
+							spawnDetachedUpgradeSupervisor({
+								paths: this.paths,
+								supervisorScript: ctx.supervisorScript,
+								targetDir: ctx.releaseDir,
+								targetVersion: ctx.targetVersion,
+								targetBuildNumber: ctx.targetBuildNumber,
+								...(ctx.previousDir ? { previousDir: ctx.previousDir } : {}),
+								previousEntry: currentCliEntry,
+								previousPid: process.pid,
+								previousVersion: VERSION,
+								previousBuildNumber: currentBuildNumber,
+								delayMs: 250,
+							});
+						},
+						log: this.#log,
+					});
+				} finally {
+					if (!handedOffToSupervisor) {
+						this.#upgradeInFlight = false;
+					}
+				}
 			}
 
 			// RFC-005 BrowserTab

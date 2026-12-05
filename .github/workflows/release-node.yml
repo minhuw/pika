@@ -79,6 +79,11 @@ jobs:
             echo "::error::packages/pika-node/src/paths.ts must declare a positive integer BUILD_NUMBER"
             exit 1
           fi
+          default_repo=$(node -p 'require("node:fs").readFileSync("packages/pika-node/src/upgrade.ts", "utf8").match(/export\s+const\s+DEFAULT_RELEASE_REPO\s*=\s*"([^"]+)"/)?.[1] ?? ""')
+          if [[ "$default_repo" != "${GITHUB_REPOSITORY}" ]]; then
+            echo "::error::packages/pika-node/src/upgrade.ts DEFAULT_RELEASE_REPO ($default_repo) does not match GITHUB_REPOSITORY (${GITHUB_REPOSITORY}); update DEFAULT_RELEASE_REPO before publishing."
+            exit 1
+          fi
 
       - name: Install workspace dependencies
         run: pnpm --filter @pika/protocol... --filter @pika/node... install --frozen-lockfile
@@ -188,8 +193,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           CURRENT_TAG: ${{ github.ref_name }}
         run: |
-          prev_json=$(gh api "repos/${GH_REPO}/releases?per_page=100" --jq "
-            [.[] | select(.draft == false and (.tag_name | startswith(\"node-v\")) and .tag_name != \"${CURRENT_TAG}\")]
+          prev_json=$(gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" --jq "
+            [flatten(1)[] | select(.draft == false and (.tag_name | startswith(\"node-v\")) and .tag_name != \"${CURRENT_TAG}\")]
             | sort_by(.published_at) | reverse | .[0] // empty
           ")
           if [[ -z "$prev_json" ]]; then
@@ -288,25 +293,29 @@ jobs:
             # Boot previous released daemon cleanly in isolated PIKA_NODE_HOME.
             PIKA_NODE_HOME="$work_dir/home" node "$prev_cli" start
 
-            # Intercept ONLY HTTP transport for GitHub Release downloads so the previous release keeps its
-            # unmodified DEFAULT_RELEASE_URL and built-in EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM.
+            # Intercept ONLY HTTP transport for this repository's exact GitHub Release URLs so the previous
+            # release keeps its unmodified DEFAULT_RELEASE_URL and built-in EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM.
+            # Clear NODE_OPTIONS immediately after patching so spawned candidate daemons run in a clean Node env.
             cat > "$work_dir/local-release-mirror.mjs" <<'EOF'
           import fs from "node:fs";
           import path from "node:path";
           const releaseDir = process.env.PIKA_VERIFY_RELEASE_DIR;
           const candidateTag = process.env.PIKA_VERIFY_CANDIDATE_TAG;
           const repo = process.env.PIKA_VERIFY_REPO;
+          delete process.env.NODE_OPTIONS;
+          const expectedStableManifestUrl = `https://github.com/${repo}/releases/download/node-stable/pika-node-manifest.json`;
+          const legacyLatestManifestUrl = `https://github.com/${repo}/releases/latest/download/pika-node-manifest.json`;
+          const artifactPrefix = `https://github.com/${repo}/releases/download/${candidateTag}/`;
           const origFetch = globalThis.fetch;
           globalThis.fetch = async (input, init) => {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-            if (url.endsWith("/pika-node-manifest.json")) {
+            if (url === expectedStableManifestUrl || url === legacyLatestManifestUrl) {
               return new Response(fs.readFileSync(path.join(releaseDir, "pika-node-manifest.json")), {
                 status: 200,
                 headers: { "content-type": "application/json" },
               });
             }
-            const prefix = `https://github.com/${repo}/releases/download/${candidateTag}/`;
-            if (url.startsWith(prefix)) {
+            if (url.startsWith(artifactPrefix)) {
               const name = path.basename(new URL(url).pathname);
               const filePath = path.join(releaseDir, name);
               if (fs.existsSync(filePath)) {

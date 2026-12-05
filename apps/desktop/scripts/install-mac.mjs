@@ -480,7 +480,7 @@ export function defaultIsPidAlive(pid) {
 	}
 }
 
-const ACTIVE_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval"]);
+const ACTIVE_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval", "queued"]);
 
 function parseLaunchctlPrintPid(output) {
 	if (typeof output !== "string" || !output.trim()) return undefined;
@@ -697,19 +697,31 @@ export async function restartLocalNodeLaunchAgent({
 	}
 
 	const serviceTarget = `gui/${uid}/${LAUNCHD_LABEL}`;
-	let plistRewritten = false;
+
+	// 1. Inspect live launchd state FIRST (never skip `launchctl print` when plist needs updating),
+	//    and compute any plist reconciliation in memory without touching disk until idle is confirmed.
+	let serviceLoaded = true;
+	let launchdPid;
+	try {
+		const printOut = execFn("launchctl", ["print", serviceTarget]);
+		launchdPid = parseLaunchctlPrintPid(printOut);
+	} catch {
+		serviceLoaded = false;
+	}
+
+	let updatedPlistContent = null;
+	let expectedCli = null;
 	if (destPath) {
-		const expectedCli = join(destPath, "Contents", "Resources", "pika-node", "packages", "pika-node", "src", "cli.ts");
-		if (exists(expectedCli)) {
+		const candidateCli = join(destPath, "Contents", "Resources", "pika-node", "packages", "pika-node", "src", "cli.ts");
+		if (exists(candidateCli)) {
 			try {
 				const rawPlist = readFile(plistPath, "utf8");
 				const bundledCliRe = /<string>[^<]*?\.app\/Contents\/Resources\/pika-node\/packages\/pika-node\/src\/cli\.ts<\/string>/;
 				const match = bundledCliRe.exec(rawPlist);
-				const desiredTag = `<string>${expectedCli}</string>`;
+				const desiredTag = `<string>${candidateCli}</string>`;
 				if (match && match[0] !== desiredTag) {
-					writeFile(plistPath, rawPlist.replace(bundledCliRe, desiredTag), "utf8");
-					plistRewritten = true;
-					log(`[install-mac] Updated ${LAUNCHD_LABEL} plist to ${expectedCli}.`);
+					updatedPlistContent = rawPlist.replace(bundledCliRe, desiredTag);
+					expectedCli = candidateCli;
 				}
 			} catch {
 				// Best-effort plist reconciliation.
@@ -717,20 +729,12 @@ export async function restartLocalNodeLaunchAgent({
 		}
 	}
 
-	let serviceLoaded = true;
-	let launchdPid;
-	if (!plistRewritten) {
-		try {
-			const printOut = execFn("launchctl", ["print", serviceTarget]);
-			launchdPid = parseLaunchctlPrintPid(printOut);
-		} catch {
-			serviceLoaded = false;
-		}
-		if (!serviceLoaded) {
-			return { restarted: false, reason: "not-loaded" };
-		}
+	if (!serviceLoaded && updatedPlistContent === null) {
+		return { restarted: false, reason: "not-loaded" };
 	}
 
+	// 2. Confirm daemon is idle (fail closed on active runs or unconfirmed live legacy daemon)
+	//    BEFORE writing plist or calling launchctl bootout/kickstart.
 	if (!forceRestartNode) {
 		const idle = await confirmLocalNodeIdle({
 			homeDir,
@@ -755,12 +759,21 @@ export async function restartLocalNodeLaunchAgent({
 				...(idle.activeRuns !== undefined ? { activeRuns: idle.activeRuns } : {}),
 				deferred: true,
 				serviceTarget,
-				...(plistRewritten ? { plistUpdated: true } : {}),
+				...(updatedPlistContent !== null ? { plistUpdateDeferred: true } : {}),
 			};
 		}
 	}
 
-	if (plistRewritten) {
+	// 3. Safe to apply plist update (if needed) and reload/kickstart launchd.
+	if (updatedPlistContent !== null) {
+		try {
+			writeFile(plistPath, updatedPlistContent, "utf8");
+			log(`[install-mac] Updated ${LAUNCHD_LABEL} plist to ${expectedCli}.`);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			log(`[install-mac] Warning: could not write ${LAUNCHD_LABEL} plist (${message}).`);
+			return { restarted: false, reason: "plist-write-failed", error: message };
+		}
 		try {
 			execFn("launchctl", ["bootout", serviceTarget]);
 		} catch {

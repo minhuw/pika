@@ -13,7 +13,7 @@ import { connect } from "node:net";
 import { PROTOCOL_VERSION } from "@pika/protocol/protocol";
 import type { Paths } from "./paths.ts";
 
-const ACTIVE_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval"]);
+const ACTIVE_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval", "queued"]);
 
 export interface DaemonSocketProbeResult {
 	reachable: boolean;

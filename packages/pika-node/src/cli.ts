@@ -240,8 +240,18 @@ async function serviceCmd(p: Paths, args: string[]): Promise<void> {
 	const [action = "install", ...rest] = args;
 	if (action !== "install") fail("usage: pika-node service install [--dry-run]");
 	const dryRun = rest.includes("--dry-run");
-	const binPath = join(dirname(dirname(fileURLToPath(import.meta.url))), "bin", "pika-node");
-	const spec = await installService({ paths: p, binPath, dryRun });
+	// Prefer the stable `$PIKA_NODE_HOME/runtime/current/...` symlink when present so OS service restarts
+	// follow future self-upgrades instead of remaining pinned to an old `runtime/releases/b<N>-<ver>/` path.
+	const stableCandidates = [
+		{ path: join(p.runtimeLink, "packages", "pika-node", "src", "cli.ts"), needsNode: true },
+		{ path: join(p.runtimeLink, "src", "cli.ts"), needsNode: true },
+		{ path: join(p.runtimeLink, "packages", "pika-node", "bin", "pika-node"), needsNode: false },
+		{ path: join(p.runtimeLink, "bin", "pika-node"), needsNode: false },
+	];
+	const stable = stableCandidates.find((c) => existsSync(c.path));
+	const binPath = stable ? stable.path : join(dirname(dirname(fileURLToPath(import.meta.url))), "bin", "pika-node");
+	const nodePath = stable?.needsNode ? process.execPath : undefined;
+	const spec = await installService({ paths: p, binPath, ...(nodePath ? { nodePath } : {}), dryRun });
 	process.stdout.write(`service (${spec.platform}): ${spec.targetPath ?? "container"}\n`);
 	if (spec.lingerGuidance) {
 		process.stdout.write(`${spec.lingerGuidance}\n`);

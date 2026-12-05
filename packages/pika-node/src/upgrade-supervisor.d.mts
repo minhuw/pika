@@ -14,6 +14,12 @@ export interface SupervisedActivationOptions {
 	restoreTimeoutMs?: number;
 	stopIfPreviouslyStopped?: boolean;
 	nodeExecPath?: string;
+	platform?: NodeJS.Platform;
+	homeDir?: string;
+	uid?: number;
+	execFn?: (cmd: string, args: string[]) => string | undefined;
+	serviceConfigPath?: string;
+	disableServiceIntegration?: boolean;
 	log?: (line: string) => void;
 }
 

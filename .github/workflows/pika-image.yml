@@ -292,9 +292,8 @@ jobs:
           tags: |
             type=edge,branch=main
             type=sha,prefix=sha-,format=short
-            type=match,pattern=^v(\d+\.\d+\.\d+)$,group=1
-            type=match,pattern=^v(\d+\.\d+)\.\d+$,group=1
-            type=match,pattern=^v(\d+\.\d+\.\d+-.+)$,group=1
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ env.IS_STABLE_TAG == 'true' }}
 
       - name: Create and push the manifest list

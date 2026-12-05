@@ -7,18 +7,21 @@
  * candidate release is missing dependencies or crashes on import.
  *
  * Lifecycle:
- * 1. Stops the previous daemon (if running) after optional RPC flush delay.
- * 2. Atomically points `runtime/current` -> `targetDir` (recording `runtime/previous` & `pending-upgrade.json`).
- * 3. Starts the candidate daemon from `targetDir` (or lets an external OS supervisor pointing at
- *    `runtime/current` respawn it).
- * 4. Probes `run/daemon.sock` (`hello` -> `welcome`) until readiness, early child exit, or timeout.
- * 5. Commits `config.buildNumber` and removes `pending-upgrade.json` ONLY when `welcome.version`
+ * 1. Atomically flips `runtime/current` -> `targetDir` FIRST (recording `runtime/previous` &
+ *    `run/pending-upgrade.json`) so `launchd` (`KeepAlive`) / `systemd` (`Restart=always`) never
+ *    race-respawn the old version during shutdown.
+ * 2. If an active OS service (`launchd` / `systemd`) manages this exact `PIKA_NODE_HOME`, updates
+ *    its entrypoint to the stable `runtime/current` symlink (backing up the original file) and
+ *    reloads/restarts the service; otherwise stops the old PID and spawns the candidate directly
+ *    with `PIKA_UPGRADE_SUPERVISED=1` (preventing premature boot-time commit races).
+ * 3. Probes `run/daemon.sock` (`hello` -> `welcome`) until readiness, early child exit, or timeout.
+ * 4. Commits `config.buildNumber` and removes `pending-upgrade.json` ONLY when `welcome.version`
  *    and `welcome.buildNumber` match the signed manifest EXACTLY.
- * 6. On exit, timeout, or version/buildNumber mismatch: restores `runtime/current` FIRST,
- *    terminates the failed candidate, deletes `pending-upgrade.json`, and restarts the previous
- *    daemon so the node never bricks.
+ * 5. On exit, timeout, or version/buildNumber mismatch: restores `runtime/current` AND any modified
+ *    OS service config FIRST, stops the failed candidate, clears `pending-upgrade.json`, and
+ *    restarts/reloads the previous daemon so the node never bricks.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -33,14 +36,25 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { connect } from "node:net";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 const DEFAULT_READY_TIMEOUT_MS = 15_000;
 const DEFAULT_RESTORE_TIMEOUT_MS = 10_000;
+const LAUNCHD_LABEL = "com.pika.node";
+const SYSTEMD_UNIT_NAME = "pika-node.service";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function defaultExec(cmd, args) {
+	try {
+		return execFileSync(cmd, args, { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
+	} catch {
+		return undefined;
+	}
+}
 
 function isPidAlive(pid) {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -161,6 +175,156 @@ export function probeDaemonSocketWelcome(socketPath, timeoutMs = 1_500) {
 	});
 }
 
+function escapeXml(value) {
+	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+
+function unescapeXml(value) {
+	return value.replace(/&apos;/g, "'").replace(/&quot;/g, '"').replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&");
+}
+
+function quoteSystemdArg(arg) {
+	if (/^[A-Za-z0-9_./:@+-]+$/.test(arg)) return arg;
+	return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function rewriteLaunchdPlistEntry(rawPlist, stableEntryPath, nodeExecPath) {
+	// Match existing cli.ts or bin/pika-node entry in ProgramArguments and point it to `runtime/current/...`.
+	const cliRe = /<string>([^<]*?(?:\/src\/cli\.ts|\/bin\/pika-node))<\/string>/;
+	const match = cliRe.exec(rawPlist);
+	if (!match) return rawPlist;
+	const currentPath = unescapeXml(match[1]);
+	if (currentPath === stableEntryPath) return rawPlist;
+	// If original ran `bin/pika-node` directly without nodeExecPath and new entry is `.ts`, prepend nodeExecPath.
+	if (currentPath.endsWith("/bin/pika-node") && stableEntryPath.endsWith(".ts") && !rawPlist.includes(`>${escapeXml(nodeExecPath)}<`)) {
+		return rawPlist.replace(
+			cliRe,
+			`<string>${escapeXml(nodeExecPath)}</string>\n\t\t<string>${escapeXml(stableEntryPath)}</string>`,
+		);
+	}
+	return rawPlist.replace(cliRe, `<string>${escapeXml(stableEntryPath)}</string>`);
+}
+
+function rewriteSystemdUnitEntry(rawUnit, stableEntryPath, nodeExecPath) {
+	const execRe = /^ExecStart=(.+)$/m;
+	const match = execRe.exec(rawUnit);
+	if (!match) return rawUnit;
+	const existing = match[1].trim();
+	if (existing.includes(stableEntryPath)) return rawUnit;
+	const nextExec = stableEntryPath.endsWith(".ts")
+		? `${quoteSystemdArg(nodeExecPath)} ${quoteSystemdArg(stableEntryPath)} run`
+		: `${quoteSystemdArg(stableEntryPath)} run`;
+	return rawUnit.replace(execRe, `ExecStart=${nextExec}`);
+}
+
+/**
+ * Detects an active user-level OS service (`launchd` on macOS, `systemd --user` on Linux)
+ * managing THIS exact `PIKA_NODE_HOME` so upgrades never fight `KeepAlive` / `Restart=always`.
+ */
+function detectManagedOsService({
+	home,
+	platform,
+	homeDir,
+	uid,
+	execFn,
+	stableEntryPath,
+	nodeExecPath,
+	serviceConfigPath,
+	disableServiceIntegration,
+}) {
+	if (disableServiceIntegration) return null;
+
+	if (platform === "darwin" && uid !== undefined) {
+		const plistPath = serviceConfigPath ?? join(homeDir, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+		if (!existsSync(plistPath)) return null;
+		let originalContent;
+		try {
+			originalContent = readFileSync(plistPath, "utf8");
+		} catch {
+			return null;
+		}
+		const homeTagRe = /<key>PIKA_NODE_HOME<\/key>\s*<string>([^<]+)<\/string>/;
+		const homeMatch = homeTagRe.exec(originalContent);
+		if (!homeMatch?.[1] || unescapeXml(homeMatch[1].trim()) !== home) return null;
+
+		const serviceTarget = `gui/${uid}/${LAUNCHD_LABEL}`;
+		const printOut = execFn("launchctl", ["print", serviceTarget]);
+		if (printOut === undefined) return null;
+
+		const updatedContent = rewriteLaunchdPlistEntry(originalContent, stableEntryPath, nodeExecPath);
+		return {
+			platform: "darwin",
+			configPath: plistPath,
+			serviceTarget,
+			uid,
+			originalContent,
+			updatedContent,
+			needsConfigUpdate: updatedContent !== originalContent,
+		};
+	}
+
+	if (platform === "linux") {
+		const unitPath = serviceConfigPath ?? join(homeDir, ".config", "systemd", "user", SYSTEMD_UNIT_NAME);
+		if (!existsSync(unitPath)) return null;
+		let originalContent;
+		try {
+			originalContent = readFileSync(unitPath, "utf8");
+		} catch {
+			return null;
+		}
+		const envMatch = /^Environment=(?:"PIKA_NODE_HOME=([^"]+)"|PIKA_NODE_HOME=(.+))$/m.exec(originalContent);
+		const configuredHome = (envMatch?.[1] ?? envMatch?.[2] ?? "").replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+		if (configuredHome !== home) return null;
+
+		const activeOut = execFn("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME]);
+		if (typeof activeOut !== "string" || activeOut.trim() !== "active") return null;
+
+		const updatedContent = rewriteSystemdUnitEntry(originalContent, stableEntryPath, nodeExecPath);
+		return {
+			platform: "linux",
+			configPath: unitPath,
+			originalContent,
+			updatedContent,
+			needsConfigUpdate: updatedContent !== originalContent,
+		};
+	}
+
+	return null;
+}
+
+function reloadManagedOsService(service, execFn, contentToWrite, { fullReload = false } = {}) {
+	if (contentToWrite !== undefined) {
+		writeAtomic(service.configPath, contentToWrite, 0o644);
+	}
+	if (service.platform === "darwin") {
+		if (fullReload) {
+			execFn("launchctl", ["bootout", service.serviceTarget]);
+			execFn("launchctl", ["bootstrap", `gui/${service.uid}`, service.configPath]);
+		}
+		execFn("launchctl", ["kickstart", "-k", service.serviceTarget]);
+		return;
+	}
+	if (service.platform === "linux") {
+		if (fullReload) {
+			execFn("systemctl", ["--user", "daemon-reload"]);
+		}
+		execFn("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME]);
+	}
+}
+
+async function waitForPidExit(pid, timeoutMs) {
+	if (!pid || !isPidAlive(pid)) return true;
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!isPidAlive(pid)) {
+			await sleep(50);
+			return true;
+		}
+		await sleep(100);
+	}
+	return !isPidAlive(pid);
+}
+
 async function stopPidGracefully(pid, socketPath, timeoutMs = DEFAULT_STOP_TIMEOUT_MS, allowForceKill = false) {
 	if (!pid || !isPidAlive(pid)) return true;
 	try {
@@ -168,31 +332,19 @@ async function stopPidGracefully(pid, socketPath, timeoutMs = DEFAULT_STOP_TIMEO
 	} catch {
 		return !isPidAlive(pid);
 	}
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		if (!isPidAlive(pid)) {
-			// Give socket unlink a brief moment to settle.
-			await sleep(50);
-			return true;
-		}
-		await sleep(100);
-	}
+	if (await waitForPidExit(pid, timeoutMs)) return true;
 	if (allowForceKill && isPidAlive(pid)) {
 		try {
 			process.kill(pid, "SIGKILL");
 		} catch {
 			// Ignore.
 		}
-		const killDeadline = Date.now() + 2_000;
-		while (Date.now() < killDeadline) {
-			if (!isPidAlive(pid)) return true;
-			await sleep(50);
-		}
+		if (await waitForPidExit(pid, 2_000)) return true;
 	}
 	return !isPidAlive(pid) && !(await probeDaemonSocketWelcome(socketPath, 300)).reachable;
 }
 
-function spawnDaemonEntry(entrySpec, home, daemonLog, nodeExecPath = process.execPath) {
+function spawnDaemonEntry(entrySpec, home, daemonLog, nodeExecPath = process.execPath, extraEnv = {}) {
 	mkdirSync(dirname(daemonLog), { recursive: true, mode: 0o700 });
 	const logFd = openSync(daemonLog, "a", 0o600);
 	const cmd = entrySpec.needsNode ? nodeExecPath : entrySpec.entry;
@@ -200,10 +352,23 @@ function spawnDaemonEntry(entrySpec, home, daemonLog, nodeExecPath = process.exe
 	const child = spawn(cmd, args, {
 		detached: true,
 		stdio: ["ignore", logFd, logFd],
-		env: { ...process.env, PIKA_NODE_HOME: home },
+		env: { ...process.env, ...extraEnv, PIKA_NODE_HOME: home },
 		cwd: "/",
 	});
 	return child;
+}
+
+function readConfigBuildNumber(configPath) {
+	if (!existsSync(configPath)) return undefined;
+	try {
+		const raw = JSON.parse(readFileSync(configPath, "utf8"));
+		if (raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.buildNumber === "number" && Number.isSafeInteger(raw.buildNumber) && raw.buildNumber >= 1) {
+			return raw.buildNumber;
+		}
+	} catch {
+		// Ignore.
+	}
+	return undefined;
 }
 
 function commitConfigBuildNumber(configPath, buildNumber) {
@@ -216,6 +381,23 @@ function commitConfigBuildNumber(configPath, buildNumber) {
 	}
 	raw.buildNumber = buildNumber;
 	writeAtomic(configPath, `${JSON.stringify(raw, null, 2)}\n`, 0o600);
+}
+
+function restoreConfigBuildNumberOnRollback(configPath, targetBuildNumber, previousBuildNumber) {
+	if (!existsSync(configPath)) return;
+	try {
+		const raw = JSON.parse(readFileSync(configPath, "utf8"));
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+		if (raw.buildNumber !== targetBuildNumber) return;
+		if (Number.isSafeInteger(previousBuildNumber) && previousBuildNumber >= 1) {
+			raw.buildNumber = previousBuildNumber;
+		} else {
+			delete raw.buildNumber;
+		}
+		writeAtomic(configPath, `${JSON.stringify(raw, null, 2)}\n`, 0o600);
+	} catch {
+		// Best effort.
+	}
 }
 
 function writeUpgradeResult(resultPath, payload) {
@@ -246,7 +428,8 @@ function restoreSymlink(runtimeLink, previousTarget, pendingUpgradePath) {
 /**
  * Independently activates a staged `pika-node` release, verifies exact `version` and `buildNumber`
  * over `run/daemon.sock`, commits `config.buildNumber` on exact match, or rolls back `runtime/current`
- * and restarts the previous daemon on failure, early exit, timeout, or version/build mismatch.
+ * (and any updated OS service config) and restarts the previous daemon on failure, early exit,
+ * timeout, or version/build mismatch.
  */
 export async function runSupervisedActivation(options) {
 	const home = options.home;
@@ -266,6 +449,10 @@ export async function runSupervisedActivation(options) {
 	const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
 	const restoreTimeoutMs = options.restoreTimeoutMs ?? DEFAULT_RESTORE_TIMEOUT_MS;
 	const nodeExecPath = options.nodeExecPath ?? process.execPath;
+	const platform = options.platform ?? process.platform;
+	const homeDir = options.homeDir ?? homedir();
+	const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+	const execFn = options.execFn ?? defaultExec;
 	const log = options.log ?? ((line) => process.stderr.write(`${new Date().toISOString()} [upgrade-supervisor] ${line}\n`));
 
 	if (options.delayMs && options.delayMs > 0) {
@@ -276,6 +463,7 @@ export async function runSupervisedActivation(options) {
 	if (!targetEntry) {
 		throw new Error(`target release directory ${targetDir} has no runnable pika-node entry point`);
 	}
+	const stableEntryPath = join(runtimeLink, relative(targetDir, targetEntry.entry));
 
 	const currentLinkBefore = readSymlinkSafe(runtimeLink);
 	const previousTarget = options.previousDir ?? (currentLinkBefore && currentLinkBefore !== targetDir ? currentLinkBefore : undefined);
@@ -287,31 +475,30 @@ export async function runSupervisedActivation(options) {
 	const initialProbe = await probeDaemonSocketWelcome(socketPath, 1_000);
 	const wasRunning = Boolean((initialPid && isPidAlive(initialPid)) || initialProbe.reachable);
 
-	// 1. Stop previous daemon cleanly before switching if it was running.
-	if (initialPid && isPidAlive(initialPid)) {
-		log(`stopping previous daemon pid ${initialPid}`);
-		const stopped = await stopPidGracefully(initialPid, socketPath, stopTimeoutMs, false);
-		if (!stopped) {
-			const msg = `previous daemon pid ${initialPid} did not stop within ${stopTimeoutMs}ms; aborting activation without switching runtime`;
-			writeUpgradeResult(upgradeResultPath, {
-				status: "aborted",
-				reason: msg,
-				targetVersion,
-				targetBuildNumber,
-			});
-			throw new Error(msg);
-		}
-	}
+	const managedService = detectManagedOsService({
+		home,
+		platform,
+		homeDir,
+		uid,
+		execFn,
+		stableEntryPath,
+		nodeExecPath,
+		serviceConfigPath: options.serviceConfigPath,
+		disableServiceIntegration: options.disableServiceIntegration === true,
+	});
 
-	// 2. Snapshot previous link, write pending marker, and atomically switch runtime/current -> targetDir.
+	// 1. Snapshot previous link, write pending marker, and atomically switch `runtime/current` -> `targetDir`
+	//    BEFORE stopping the old daemon so `launchd` (`KeepAlive`) / `systemd` (`Restart=always`) never
+	//    race-respawn the old version during shutdown.
 	if (previousTarget && previousTarget !== targetDir) {
 		atomicSymlink(previousTarget, previousRuntimeLink);
 	}
+	const initialConfigBuildNumber = readConfigBuildNumber(configPath);
 	const pending = {
 		targetVersion,
 		targetBuildNumber,
 		previousVersion: options.previousVersion ?? initialProbe.version ?? "",
-		previousBuildNumber: options.previousBuildNumber ?? initialProbe.buildNumber ?? 0,
+		previousBuildNumber: options.previousBuildNumber ?? initialProbe.buildNumber ?? initialConfigBuildNumber ?? 0,
 		releaseDir: targetDir,
 		...(previousTarget && previousTarget !== targetDir ? { previousReleaseDir: previousTarget } : {}),
 		stagedAt: Date.now(),
@@ -319,15 +506,49 @@ export async function runSupervisedActivation(options) {
 	writeAtomic(pendingUpgradePath, `${JSON.stringify(pending, null, 2)}\n`, 0o600);
 	atomicSymlink(targetDir, runtimeLink);
 
-	// 3. Start candidate daemon (unless an OS supervisor already respawned one on runtime/current).
+	// 2. Restart via OS service manager if active, OR stop previous PID and spawn candidate directly.
 	let candidateChild = null;
 	let candidateExited = null;
 	let candidateSpawnError = null;
-	const existingAfterStop = await probeDaemonSocketWelcome(socketPath, 300);
-	if (!existingAfterStop.reachable) {
+	let serviceConfigModified = false;
+
+	if (managedService) {
+		log(`reloading managed ${managedService.platform} service (${managedService.configPath}) for v${targetVersion} (build ${targetBuildNumber})`);
+		try {
+			if (managedService.needsConfigUpdate) {
+				serviceConfigModified = true;
+				reloadManagedOsService(managedService, execFn, managedService.updatedContent, { fullReload: true });
+			} else {
+				reloadManagedOsService(managedService, execFn, undefined, { fullReload: false });
+			}
+		} catch (error) {
+			candidateSpawnError = error;
+		}
+		if (initialPid) {
+			await waitForPidExit(initialPid, stopTimeoutMs);
+		}
+	} else {
+		if (initialPid && isPidAlive(initialPid)) {
+			log(`stopping previous daemon pid ${initialPid}`);
+			const stopped = await stopPidGracefully(initialPid, socketPath, stopTimeoutMs, false);
+			if (!stopped) {
+				restoreSymlink(runtimeLink, previousTarget, pendingUpgradePath);
+				const msg = `previous daemon pid ${initialPid} did not stop within ${stopTimeoutMs}ms; restored runtime/current and aborted activation`;
+				writeUpgradeResult(upgradeResultPath, {
+					status: "aborted",
+					reason: msg,
+					targetVersion,
+					targetBuildNumber,
+				});
+				throw new Error(msg);
+			}
+		}
+
 		log(`starting candidate daemon v${targetVersion} (build ${targetBuildNumber}) from ${targetEntry.entry}`);
 		try {
-			candidateChild = spawnDaemonEntry(targetEntry, home, daemonLog, nodeExecPath);
+			candidateChild = spawnDaemonEntry(targetEntry, home, daemonLog, nodeExecPath, {
+				PIKA_UPGRADE_SUPERVISED: "1",
+			});
 			candidateChild.once("exit", (code, signal) => {
 				candidateExited = { code, signal };
 			});
@@ -339,7 +560,7 @@ export async function runSupervisedActivation(options) {
 		}
 	}
 
-	// 4. Wait for live daemon.sock `welcome` matching exact targetVersion & targetBuildNumber.
+	// 3. Wait for live daemon.sock `welcome` matching exact targetVersion & targetBuildNumber.
 	let failureReason = null;
 	let verifiedWelcome = null;
 	const deadline = Date.now() + readyTimeoutMs;
@@ -348,14 +569,18 @@ export async function runSupervisedActivation(options) {
 			failureReason = `candidate spawn failed: ${candidateSpawnError instanceof Error ? candidateSpawnError.message : String(candidateSpawnError)}`;
 			break;
 		}
-		const probe = await probeDaemonSocketWelcome(socketPath, 500);
-		if (probe.reachable) {
-			if (probe.version === targetVersion && probe.buildNumber === targetBuildNumber) {
-				verifiedWelcome = probe;
+		const livePidNow = readPidFile(pidPath);
+		const oldStillOwningPid = initialPid !== undefined && livePidNow === initialPid && isPidAlive(initialPid);
+		if (!oldStillOwningPid) {
+			const probe = await probeDaemonSocketWelcome(socketPath, 500);
+			if (probe.reachable) {
+				if (probe.version === targetVersion && probe.buildNumber === targetBuildNumber) {
+					verifiedWelcome = probe;
+					break;
+				}
+				failureReason = `candidate daemon reported v${probe.version ?? "?"} build ${probe.buildNumber ?? "?"} (expected exact v${targetVersion} build ${targetBuildNumber})`;
 				break;
 			}
-			failureReason = `candidate daemon reported v${probe.version ?? "?"} build ${probe.buildNumber ?? "?"} (expected exact v${targetVersion} build ${targetBuildNumber})`;
-			break;
 		}
 		if (candidateExited) {
 			failureReason = `candidate daemon exited before socket readiness (code=${candidateExited.code}, signal=${candidateExited.signal})`;
@@ -367,7 +592,7 @@ export async function runSupervisedActivation(options) {
 		failureReason = `candidate daemon did not answer on ${socketPath} within ${readyTimeoutMs}ms`;
 	}
 
-	// 5. Exact match -> commit config.buildNumber & remove pending-upgrade.json!
+	// 4. Exact match -> single-owner atomic commit of config.buildNumber & pending-upgrade cleanup!
 	if (verifiedWelcome) {
 		commitConfigBuildNumber(configPath, targetBuildNumber);
 		try {
@@ -381,7 +606,7 @@ export async function runSupervisedActivation(options) {
 			buildNumber: verifiedWelcome.buildNumber,
 			releaseDir: targetDir,
 		});
-		if (!wasRunning && options.stopIfPreviouslyStopped) {
+		if (!wasRunning && !managedService && options.stopIfPreviouslyStopped) {
 			const newPid = readPidFile(pidPath) ?? candidateChild?.pid;
 			if (newPid) {
 				await stopPidGracefully(newPid, socketPath, stopTimeoutMs, true);
@@ -397,38 +622,62 @@ export async function runSupervisedActivation(options) {
 		};
 	}
 
-	// 6. Failure -> restore runtime/current FIRST, terminate failed candidate, and restart previous daemon!
+	// 5. Failure -> restore runtime/current AND original OS service config FIRST, terminate failed
+	//    candidate, and restart/reload previous daemon!
 	log(`activation failed (${failureReason}); rolling back runtime/current`);
 	restoreSymlink(runtimeLink, previousTarget, pendingUpgradePath);
-
-	const failedPid = candidateChild?.pid ?? readPidFile(pidPath);
-	if (failedPid && failedPid !== initialPid && isPidAlive(failedPid)) {
-		await stopPidGracefully(failedPid, socketPath, 3_000, true);
-	}
+	restoreConfigBuildNumberOnRollback(configPath, targetBuildNumber, pending.previousBuildNumber);
 
 	let restoredPrevious = false;
-	if (wasRunning && previousEntry && existsSync(previousEntry.entry)) {
-		log(`restarting previous daemon from ${previousEntry.entry}`);
-		const prevChild = spawnDaemonEntry(previousEntry, home, daemonLog, nodeExecPath);
-		const restoreDeadline = Date.now() + restoreTimeoutMs;
-		let prevExited = null;
-		prevChild.once("exit", (code, signal) => {
-			prevExited = { code, signal };
-		});
-		while (Date.now() < restoreDeadline) {
-			const probe = await probeDaemonSocketWelcome(socketPath, 500);
-			if (probe.reachable) {
-				restoredPrevious = true;
-				break;
+	if (managedService) {
+		try {
+			reloadManagedOsService(
+				managedService,
+				execFn,
+				serviceConfigModified ? managedService.originalContent : undefined,
+				{ fullReload: serviceConfigModified },
+			);
+			const restoreDeadline = Date.now() + restoreTimeoutMs;
+			while (Date.now() < restoreDeadline) {
+				const probe = await probeDaemonSocketWelcome(socketPath, 500);
+				if (probe.reachable) {
+					restoredPrevious = true;
+					break;
+				}
+				await sleep(100);
 			}
-			if (prevExited) break;
-			await sleep(100);
+		} catch {
+			// Best effort; fall through to log warning.
 		}
-		if (restoredPrevious) {
-			prevChild.unref();
-			log("previous daemon restored and answering on socket");
-		} else {
-			log("warning: previous daemon did not answer on socket within restore timeout");
+	} else {
+		const failedPid = candidateChild?.pid ?? readPidFile(pidPath);
+		if (failedPid && failedPid !== initialPid && isPidAlive(failedPid)) {
+			await stopPidGracefully(failedPid, socketPath, 3_000, true);
+		}
+
+		if (wasRunning && previousEntry && existsSync(previousEntry.entry)) {
+			log(`restarting previous daemon from ${previousEntry.entry}`);
+			const prevChild = spawnDaemonEntry(previousEntry, home, daemonLog, nodeExecPath);
+			const restoreDeadline = Date.now() + restoreTimeoutMs;
+			let prevExited = null;
+			prevChild.once("exit", (code, signal) => {
+				prevExited = { code, signal };
+			});
+			while (Date.now() < restoreDeadline) {
+				const probe = await probeDaemonSocketWelcome(socketPath, 500);
+				if (probe.reachable) {
+					restoredPrevious = true;
+					break;
+				}
+				if (prevExited) break;
+				await sleep(100);
+			}
+			if (restoredPrevious) {
+				prevChild.unref();
+				log("previous daemon restored and answering on socket");
+			} else {
+				log("warning: previous daemon did not answer on socket within restore timeout");
+			}
 		}
 	}
 

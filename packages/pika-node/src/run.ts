@@ -120,7 +120,12 @@ export async function runDaemon(
 	};
 	daemon.onTerminalsChanged = writeState;
 	writeState();
-	commitPendingUpgradeOnBoot(p, VERSION, BUILD_NUMBER, loadConfig, saveConfig, log);
+	// When launched by `upgrade-supervisor.mjs` (`PIKA_UPGRADE_SUPERVISED=1`), let the supervisor remain the
+	// sole owner of committing `config.buildNumber` after live socket `welcome` verification so a crash right
+	// after socket bind cannot leave `config.buildNumber` advanced across a rollback.
+	if (process.env.PIKA_UPGRADE_SUPERVISED !== "1") {
+		commitPendingUpgradeOnBoot(p, VERSION, BUILD_NUMBER, loadConfig, saveConfig, log);
+	}
 	link.start();
 	relay.start();
 	log(`pika-node ${VERSION} (build ${BUILD_NUMBER}) daemon ${process.pid} listening on ${p.socket}; node fingerprint ${identity.fingerprint}`);

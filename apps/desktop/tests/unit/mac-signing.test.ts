@@ -193,7 +193,16 @@ interface InstallMacModule {
 		isPidAlive?: (pid: number) => boolean;
 		probeSocket?: (socketPath: string) => Promise<{ reachable: boolean; activeRuns?: number }>;
 		log?: (msg: string) => void;
-	}) => Promise<{ restarted: boolean; reason?: string; serviceTarget?: string; reloaded?: boolean; activeRuns?: number; deferred?: boolean; plistUpdated?: boolean }>;
+	}) => Promise<{
+		restarted: boolean;
+		reason?: string;
+		serviceTarget?: string;
+		reloaded?: boolean;
+		activeRuns?: number;
+		deferred?: boolean;
+		plistUpdated?: boolean;
+		plistUpdateDeferred?: boolean;
+	}>;
 	installMacApp: (options?: Record<string, unknown>) => Promise<{
 		sourcePath: string;
 		destPath: string;
@@ -1691,6 +1700,33 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			);
 
 			const calls: Array<[string, string[]]> = [];
+
+			// First: if launchctl print reports a live PID without confirmed idle status, MUST NOT rewrite plist or bootout!
+			const deferredRes = await installMac.restartLocalNodeLaunchAgent({
+				homeDir,
+				uid: 501,
+				destPath,
+				isPidAlive: (pid) => pid === 88999,
+				probeSocket: async () => ({ reachable: false }),
+				execFn: (file, args) => {
+					calls.push([file, args]);
+					if (args[0] === "print") return "state = running\n\tpid = 88999\n";
+					return "";
+				},
+				log: () => {},
+			});
+			expect(deferredRes).toEqual({
+				restarted: false,
+				reason: "active-runs-unknown",
+				deferred: true,
+				serviceTarget: "gui/501/com.pika.node",
+				plistUpdateDeferred: true,
+			});
+			expect(readFileSync(plistPath, "utf8")).toContain(staleCli);
+			expect(calls).toEqual([["launchctl", ["print", "gui/501/com.pika.node"]]]);
+
+			// Once idle / not running, rewrites plist and reloads launchd.
+			calls.length = 0;
 			const res = await installMac.restartLocalNodeLaunchAgent({
 				homeDir,
 				uid: 501,
@@ -1708,6 +1744,7 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			expect(updatedPlist).toContain(`<string>${expectedCli}</string>`);
 			expect(updatedPlist).not.toContain(staleCli);
 			expect(calls).toEqual([
+				["launchctl", ["print", "gui/501/com.pika.node"]],
 				["launchctl", ["bootout", "gui/501/com.pika.node"]],
 				["launchctl", ["bootstrap", "gui/501", plistPath]],
 				["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]],
