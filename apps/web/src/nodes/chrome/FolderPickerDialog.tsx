@@ -35,6 +35,14 @@ interface BreadcrumbSegment {
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+function isMissingDirError(error: unknown): boolean {
+	if (error && typeof error === "object" && "code" in error) {
+		const code = (error as { code?: unknown }).code;
+		if (code === "not_found" || code === "not_a_directory") return true;
+	}
+	return /ENOENT|ENOTDIR|not found|no such|not a directory/i.test(errorText(error));
+}
+
 /** Collapse repeated slashes and remove trailing slashes (preserving root `/`). */
 export function normalizeFolderPath(path: string): string {
 	const collapsed = path.trim().replace(/\/+/g, "/");
@@ -176,6 +184,8 @@ function FolderPickerDialogBody({
 	const filterRef = useRef<HTMLInputElement>(null);
 	const listboxRef = useRef<HTMLDivElement>(null);
 	const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const allowInitialFallbackRef = useRef(true);
+	const skipFetchForDirRef = useRef<string | null>(null);
 
 	useEffect(() => {
 		return () => {
@@ -184,28 +194,72 @@ function FolderPickerDialogBody({
 	}, []);
 
 	useEffect(() => {
+		if (skipFetchForDirRef.current === currentDir) {
+			skipFetchForDirRef.current = null;
+			return;
+		}
 		let cancelled = false;
 		const attempt = reloadNonce;
+		const canFallback = allowInitialFallbackRef.current;
 		setStatus("loading");
 		setErrorMessage(undefined);
-		void listFolders(currentDir).then(
-			(names) => {
-				if (cancelled || attempt < 0) return;
-				const unique = Array.from(new Set(names.filter((name) => Boolean(name)))).sort(compareFolderNames);
-				setFolders(unique);
-				setStatus("ready");
-			},
-			(error: unknown) => {
-				if (cancelled || attempt < 0) return;
-				setFolders([]);
-				setErrorMessage(errorText(error));
-				setStatus("error");
-			},
-		);
+
+		const load = async () => {
+			let target = currentDir;
+			const visited = new Set<string>();
+			while (true) {
+				visited.add(target);
+				try {
+					const names = await listFolders(target);
+					if (cancelled || attempt < 0) return;
+					allowInitialFallbackRef.current = false;
+					const unique = Array.from(new Set(names.filter((name) => Boolean(name)))).sort(compareFolderNames);
+					if (target !== currentDir) {
+						skipFetchForDirRef.current = target;
+						setCurrentDir(target);
+					}
+					setFolders(unique);
+					setStatus("ready");
+					return;
+				} catch (error: unknown) {
+					if (cancelled || attempt < 0) return;
+					if (!canFallback || !isMissingDirError(error)) {
+						allowInitialFallbackRef.current = false;
+						if (target !== currentDir) {
+							skipFetchForDirRef.current = target;
+							setCurrentDir(target);
+						}
+						setFolders([]);
+						setErrorMessage(errorText(error));
+						setStatus("error");
+						return;
+					}
+					const parent = target !== "/" ? dirName(target) : undefined;
+					let nextCandidate: string | undefined;
+					if (parent && parent !== "/" && !visited.has(parent)) {
+						nextCandidate = parent;
+					} else if (normalizedHome && normalizedHome !== "/" && !visited.has(normalizedHome)) {
+						nextCandidate = normalizedHome;
+					} else if (parent === "/" && !visited.has("/")) {
+						nextCandidate = "/";
+					}
+					if (!nextCandidate) {
+						allowInitialFallbackRef.current = false;
+						setFolders([]);
+						setErrorMessage(errorText(error));
+						setStatus("error");
+						return;
+					}
+					target = nextCandidate;
+				}
+			}
+		};
+
+		void load();
 		return () => {
 			cancelled = true;
 		};
-	}, [currentDir, listFolders, reloadNonce]);
+	}, [currentDir, listFolders, normalizedHome, reloadNonce]);
 
 	const dedupedRoots = useMemo(() => {
 		const seen = new Set<string>();
@@ -261,6 +315,8 @@ function FolderPickerDialogBody({
 	}, [activeHighlightedIndex, baseId]);
 
 	const navigateTo = (nextDir: string) => {
+		allowInitialFallbackRef.current = false;
+		skipFetchForDirRef.current = null;
 		const normalized = normalizeFolderPath(nextDir) || "/";
 		if (normalized === currentDir) {
 			setHighlightedName(null);
@@ -282,6 +338,8 @@ function FolderPickerDialogBody({
 	};
 
 	const retry = () => {
+		allowInitialFallbackRef.current = false;
+		skipFetchForDirRef.current = null;
 		setReloadNonce((n) => n + 1);
 	};
 
@@ -363,7 +421,7 @@ function FolderPickerDialogBody({
 	const displaySelectedPath = homePath(selectedTargetPath, normalizedHome);
 
 	return (
-		<DialogContent className="max-w-[520px] p-0" data-dialog="folder-picker">
+		<DialogContent className="max-w-[520px] overflow-hidden p-0" data-dialog="folder-picker">
 			{/* Header */}
 			<div className="flex items-start justify-between gap-2 border-b border-line px-4 pt-3.5 pb-2.5">
 				<div className="min-w-0">

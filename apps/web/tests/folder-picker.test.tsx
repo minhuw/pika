@@ -386,6 +386,97 @@ describe("FolderPickerDialog", () => {
 		expect(screen.getByRole("button", { name: "Select Folder" }).hasAttribute("disabled")).toBe(false);
 	});
 
+	it("walks up to nearest readable parent on missing initialPath while keeping errors for EACCES and post-navigation misses", async () => {
+		const notFoundErr = Object.assign(new Error("no directory"), { code: "not_found" });
+		const notDirErr = Object.assign(new Error("is a file"), { code: "not_a_directory" });
+		const listFolders = vi.fn(async (dir: string) => {
+			if (dir === "/home/me/Code/planned-repo") throw notFoundErr;
+			if (dir === "/home/me/Code/file.txt") throw notDirErr;
+			if (dir === "/home/me/Code") return ["pika", "vanished"];
+			if (dir === "/home/me/Code/vanished") throw notFoundErr;
+			if (dir === "/totally/missing/deep" || dir === "/totally/missing") throw new Error("ENOENT: no such directory");
+			if (dir === "/home/me") return ["Code", "Documents"];
+			if (dir === "/restricted") throw new Error("EACCES: permission denied");
+			throw new Error(`ENOENT: ${dir}`);
+		});
+
+		const { rerender } = render(
+			<FolderPickerDialog
+				open
+				nodeName="devbox"
+				home={HOME}
+				initialPath="~/Code/planned-repo"
+				listFolders={listFolders}
+				onSelect={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+
+		// Walks up to ~/Code once without redundantly re-fetching ~/Code
+		await screen.findByRole("option", { name: "pika" });
+		expect(document.querySelector("[data-folder-picker-selection]")?.textContent).toBe("~/Code");
+		expect(listFolders.mock.calls.map(([dir]) => dir)).toEqual(["/home/me/Code/planned-repo", "/home/me/Code"]);
+		expect(screen.getByRole("dialog").className).toContain("overflow-hidden");
+
+		// Post-navigation ENOENT must show the error screen instead of walking back up
+		fireEvent.doubleClick(screen.getByRole("option", { name: "vanished" }));
+		const postNavAlert = await screen.findByRole("alert");
+		expect(postNavAlert.textContent).toContain("no directory");
+
+		// Missing multi-level path outside home falls back to ~ (home)
+		listFolders.mockClear();
+		rerender(
+			<FolderPickerDialog
+				open={false}
+				nodeName="devbox"
+				home={HOME}
+				initialPath="/totally/missing/deep"
+				listFolders={listFolders}
+				onSelect={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		rerender(
+			<FolderPickerDialog
+				open
+				nodeName="devbox"
+				home={HOME}
+				initialPath="/totally/missing/deep"
+				listFolders={listFolders}
+				onSelect={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		await screen.findByRole("option", { name: "Documents" });
+		expect(document.querySelector("[data-folder-picker-selection]")?.textContent).toBe("~");
+
+		// not_a_directory also walks up to parent ~/Code
+		rerender(
+			<FolderPickerDialog
+				open={false}
+				nodeName="devbox"
+				home={HOME}
+				initialPath="~/Code/file.txt"
+				listFolders={listFolders}
+				onSelect={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		rerender(
+			<FolderPickerDialog
+				open
+				nodeName="devbox"
+				home={HOME}
+				initialPath="~/Code/file.txt"
+				listFolders={listFolders}
+				onSelect={vi.fn()}
+				onCancel={vi.fn()}
+			/>,
+		);
+		await screen.findByRole("option", { name: "pika" });
+		expect(document.querySelector("[data-folder-picker-selection]")?.textContent).toBe("~/Code");
+	});
+
 	it("copies the current path to clipboard when Copy is clicked", async () => {
 		const writeText = vi.fn().mockResolvedValue(undefined);
 		Object.defineProperty(navigator, "clipboard", {
@@ -604,12 +695,14 @@ describe("FolderPathField", () => {
 		);
 
 		const input = document.querySelector<HTMLInputElement>("[data-nested-path]")!;
-		// Before focus in non-inline mode, floating dropdown is hidden
+		// Before focus in non-inline mode, floating dropdown is hidden AND no eager listFolders RPC fires
 		expect(screen.queryByRole("option", { name: "Code/" })).toBeNull();
+		expect(listFolders).not.toHaveBeenCalled();
 
-		// Focus shows floating suggestions
+		// Focus triggers listFolders and shows floating suggestions
 		fireEvent.focus(input);
 		await screen.findByRole("option", { name: "Code/" });
+		expect(listFolders).toHaveBeenCalledTimes(1);
 
 		// Escape dismisses floating suggestions without closing parent dialog
 		fireEvent.keyDown(input, { key: "Escape" });

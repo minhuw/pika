@@ -112,7 +112,7 @@ export function FolderPathField({
 	const dir = parts ? expandHome(parts.dir.length > 1 ? parts.dir.slice(0, -1) : parts.dir, home) : undefined;
 
 	useEffect(() => {
-		if (!listFolders || !dir || disabled) return;
+		if (!listFolders || !dir || disabled || (!inlineSuggestions && !focused)) return;
 		if (cacheRef.current.source !== listFolders || cacheRef.current.nodeName !== nodeName) {
 			cacheRef.current = { source: listFolders, nodeName, map: new Map() };
 		}
@@ -128,7 +128,7 @@ export function FolderPathField({
 		return () => {
 			current = false;
 		};
-	}, [dir, disabled, listFolders, nodeName]);
+	}, [dir, disabled, focused, inlineSuggestions, listFolders, nodeName]);
 
 	const suggestions = useMemo(
 		() =>
@@ -266,27 +266,73 @@ export function FolderPathField({
 	) : null;
 
 	return (
-		<div className={cn("relative min-w-0", className)} data-folder-path-field="">
-			{listFolders ? (
-				<Autocomplete
-					inline
-					open={inlineSuggestions ? true : dropdownOpen}
-					mode="none"
-					items={suggestions}
-					itemToStringValue={(suggestion: { path: string }) => suggestion.path}
-					value={value}
-					onValueChange={(next) => {
-						onChange(next);
-						setPicked(undefined);
-						setNativeError(undefined);
-						setSuggestionsDismissed(false);
-					}}
-					onItemHighlighted={(suggestion: { path: string } | undefined) => setPicked(suggestion?.path)}
-				>
+		<div className={cn("min-w-0", className)} data-folder-path-field="">
+			<div className="relative min-w-0">
+				{listFolders ? (
+					<Autocomplete
+						inline
+						open={inlineSuggestions ? true : dropdownOpen}
+						mode="none"
+						items={suggestions}
+						itemToStringValue={(suggestion: { path: string }) => suggestion.path}
+						value={value}
+						onValueChange={(next) => {
+							onChange(next);
+							setPicked(undefined);
+							setNativeError(undefined);
+							setSuggestionsDismissed(false);
+						}}
+						onItemHighlighted={(suggestion: { path: string } | undefined) => setPicked(suggestion?.path)}
+					>
+						<div className="flex items-center gap-1.5">
+							<AutocompleteInput
+								ref={inputRef}
+								id={inputId}
+								placeholder={placeholder}
+								disabled={disabled}
+								autoFocus={autoFocus}
+								spellCheck={false}
+								autoComplete="off"
+								aria-invalid={invalid ? true : undefined}
+								className={sharedInputClassName}
+								onFocus={handleFocus}
+								onBlur={handleBlur}
+								onKeyDown={handleKeyDown}
+								{...(testAttrProps as Record<string, string>)}
+								{...(restInputProps as Record<string, unknown>)}
+							/>
+							{browseButton}
+						</div>
+						{(inlineSuggestions || dropdownOpen) && (
+							<AutocompleteList
+								aria-label="Folders"
+								onMouseDown={(event) => event.preventDefault()}
+								className={cn(
+									inlineSuggestions
+										? "mt-1"
+										: "absolute right-0 left-0 top-full z-40 mt-1 rounded-[6px] border-menu-line bg-float shadow-float",
+								)}
+								data-folder-suggestions=""
+							>
+								{(suggestion: { name: string; path: string }) => (
+									<AutocompleteItem
+										key={suggestion.path}
+										value={suggestion}
+										onClick={() => complete(suggestion.path)}
+										data-folder={suggestion.name}
+									>
+										{suggestion.name}/
+									</AutocompleteItem>
+								)}
+							</AutocompleteList>
+						)}
+					</Autocomplete>
+				) : (
 					<div className="flex items-center gap-1.5">
-						<AutocompleteInput
+						<Input
 							ref={inputRef}
 							id={inputId}
+							value={value}
 							placeholder={placeholder}
 							disabled={disabled}
 							autoFocus={autoFocus}
@@ -294,6 +340,10 @@ export function FolderPathField({
 							autoComplete="off"
 							aria-invalid={invalid ? true : undefined}
 							className={sharedInputClassName}
+							onValueChange={(next) => {
+								onChange(next);
+								setNativeError(undefined);
+							}}
 							onFocus={handleFocus}
 							onBlur={handleBlur}
 							onKeyDown={handleKeyDown}
@@ -302,56 +352,8 @@ export function FolderPathField({
 						/>
 						{browseButton}
 					</div>
-					{(inlineSuggestions || dropdownOpen) && (
-						<AutocompleteList
-							aria-label="Folders"
-							onMouseDown={(event) => event.preventDefault()}
-							className={cn(
-								inlineSuggestions
-									? "mt-1"
-									: "absolute right-0 left-0 top-full z-40 mt-1 rounded-[6px] border-menu-line bg-float shadow-float",
-							)}
-							data-folder-suggestions=""
-						>
-							{(suggestion: { name: string; path: string }) => (
-								<AutocompleteItem
-									key={suggestion.path}
-									value={suggestion}
-									onClick={() => complete(suggestion.path)}
-									data-folder={suggestion.name}
-								>
-									{suggestion.name}/
-								</AutocompleteItem>
-							)}
-						</AutocompleteList>
-					)}
-				</Autocomplete>
-			) : (
-				<div className="flex items-center gap-1.5">
-					<Input
-						ref={inputRef}
-						id={inputId}
-						value={value}
-						placeholder={placeholder}
-						disabled={disabled}
-						autoFocus={autoFocus}
-						spellCheck={false}
-						autoComplete="off"
-						aria-invalid={invalid ? true : undefined}
-						className={sharedInputClassName}
-						onValueChange={(next) => {
-							onChange(next);
-							setNativeError(undefined);
-						}}
-						onFocus={handleFocus}
-						onBlur={handleBlur}
-						onKeyDown={handleKeyDown}
-						{...(testAttrProps as Record<string, string>)}
-						{...(restInputProps as Record<string, unknown>)}
-					/>
-					{browseButton}
-				</div>
-			)}
+				)}
+			</div>
 
 			{nativeError && !pickerOpen && (
 				<p className="mt-1 text-[12px] text-red" role="alert" data-folder-browse-error="">
