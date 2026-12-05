@@ -788,7 +788,7 @@ export function ComposerDock({
 				onDragLeave={handleDragLeave}
 				onDrop={handleDrop}
 				className={cx(
-					"rounded-[14px] bg-[var(--ws-inset,var(--color-page))] shadow-[var(--ws-composer-shadow,0_0_0_1px_var(--color-line-strong))] transition-shadow duration-150",
+					"rounded-[12px] bg-[var(--ws-inset,var(--color-page))] shadow-[var(--ws-composer-shadow,0_0_0_1px_var(--color-line-strong))] transition-shadow duration-[120ms]",
 					dragActive && "ring-2 ring-accent/50",
 				)}
 				data-composer-frame=""

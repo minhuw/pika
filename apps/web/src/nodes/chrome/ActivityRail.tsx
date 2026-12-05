@@ -81,7 +81,7 @@ const DOM_RENDERER: Partial<Record<Renderer, string>> = {
 };
 
 const RAIL_DOMAIN_BUTTON =
-	"relative flex size-10 items-center justify-center rounded-[11px] text-muted transition-[background-color,color,box-shadow] duration-[140ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+	"relative flex size-10 items-center justify-center rounded-[9px] text-muted transition-[background-color,color,box-shadow] duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
 const RAIL_DOMAIN_ACTIVE = "bg-[var(--ws-pill,var(--color-raised))] text-ink shadow-[var(--ws-pill-shadow)]";
 
@@ -435,7 +435,7 @@ export function ActivityRail({
 							finalFocus={false}
 							aria-label="Connection and node health"
 							data-health-popover=""
-							className="w-[240px] rounded-[11px] border border-line bg-raised p-3.5 text-[12px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+							className="w-[240px] rounded-[9px] border border-menu-line bg-float p-3.5 text-[12px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
 						>
 							<div className="flex items-center justify-between gap-2">
 								<span className="inline-flex items-center gap-2 font-medium text-ink" role="status">

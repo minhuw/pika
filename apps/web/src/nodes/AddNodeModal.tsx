@@ -93,7 +93,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, adminFingerprint, serv
 								onChange={(event) => setName(event.target.value)}
 								placeholder="e.g. build-box-1"
 								spellCheck={false}
-								className="mt-1 h-8 w-full rounded-[5px] border border-line-strong bg-page px-2.5 text-[13px] outline-none focus:border-accent"
+								className="mt-1 h-7 w-full rounded-[6px] border border-line bg-raised px-2.5 text-[13px] shadow-[0_1px_2px_rgb(28_27_25/0.04)] outline-none focus:border-line-strong focus:shadow-[0_0_0_2px_var(--color-accent-soft)]"
 							/>
 						</div>
 						{!adminSpkiBytes && (

@@ -12,7 +12,7 @@ function Popover(props: PopoverPrimitive.Root.Props) {
 }
 
 const POPOVER_POPUP =
-	"z-50 max-h-(--available-height) overflow-y-auto rounded-[6px] border border-line-strong bg-raised text-[13px] text-ink shadow-float outline-none";
+	"z-50 max-h-(--available-height) overflow-y-auto rounded-[9px] border border-menu-line bg-float text-[13px] text-ink shadow-float outline-none";
 
 function PopoverContent({
 	anchor,

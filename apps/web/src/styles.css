@@ -6,6 +6,76 @@
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 /*
+ * Primary UI & Code typefaces (`docs/specs/DESIGN_SYSTEM.md`): Google Sans + Google Sans Code (SIL OFL 1.1,
+ * see assets/fonts/LICENSE-GoogleSans.txt and LICENSE-GoogleSansCode.txt), self-hosted offline as latin + latin-ext
+ * variable WOFF2 files so the app works offline and under any base path with zero external CDN requests.
+ */
+@font-face {
+	font-family: "Google Sans";
+	font-style: normal;
+	font-weight: 400 700;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-latin-ext-wght-normal.woff2") format("woff2");
+	unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+	font-family: "Google Sans";
+	font-style: normal;
+	font-weight: 400 700;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-latin-wght-normal.woff2") format("woff2");
+	unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: "Google Sans";
+	font-style: italic;
+	font-weight: 400 700;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-latin-ext-wght-italic.woff2") format("woff2");
+	unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+	font-family: "Google Sans";
+	font-style: italic;
+	font-weight: 400 700;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-latin-wght-italic.woff2") format("woff2");
+	unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: "Google Sans Code";
+	font-style: normal;
+	font-weight: 300 800;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-code-latin-ext-wght-normal.woff2") format("woff2");
+	unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+	font-family: "Google Sans Code";
+	font-style: normal;
+	font-weight: 300 800;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-code-latin-wght-normal.woff2") format("woff2");
+	unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: "Google Sans Code";
+	font-style: italic;
+	font-weight: 300 800;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-code-latin-ext-wght-italic.woff2") format("woff2");
+	unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+	font-family: "Google Sans Code";
+	font-style: italic;
+	font-weight: 300 800;
+	font-display: swap;
+	src: url("./assets/fonts/google-sans-code-latin-wght-italic.woff2") format("woff2");
+	unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/*
  * pika's brand wordmark type: Aileron (CC0, see assets/fonts/LICENSE-Aileron.txt), served from the app's own files so
  * it works offline and under any base path. Weight 600 answers only 600 so `font-medium` (500) stays true medium.
  */
@@ -54,56 +124,57 @@
 }
 
 @theme {
-	--font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-	--font-brand: "Aileron", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-	--font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+	--font-sans: "Google Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	--font-brand: "Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+	--font-mono: "Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-	/* Cool-slate grounds, elevated sheets, ink, and structural hairlines shared with Workspace. */
-	--color-page: #fcfcfd;
-	--color-sidebar: #f1f3f5;
-	--color-soft: #eceff2;
-	--color-hover: #e6eaef;
-	--color-code: #eceff2;
+	/* Subtle Warm Graphite surface ladder, ink, and soft hairlines (`docs/specs/DESIGN_SYSTEM.md`). */
+	--color-page: #ffffff;
+	--color-sidebar: #f5f5f3;
+	--color-soft: #fbfbfa;
+	--color-hover: rgb(28 27 25 / 0.06);
+	--color-code: #f0efec;
 	--color-raised: #ffffff;
-	--color-ink: #161a1f;
-	--color-muted: #4f5863;
-	--color-subtle: #626a74;
-	--color-line: #dde1e6;
-	--color-line-strong: #c3c9d0;
-	--color-menu-line: rgb(22 26 31 / 0.16);
-	--color-menu-hi: rgb(90 70 200 / 0.13);
-	--color-tip: #23282e;
-	--color-tip-ink: #f1f3f5;
-	--color-chip: #161a1f;
-	--color-skeleton: #dde1e6;
+	--color-float: #ffffff;
+	--color-ink: #1a1918;
+	--color-muted: #57544f;
+	--color-subtle: #7d7973;
+	--color-line: #e7e6e2;
+	--color-line-strong: #d5d3cd;
+	--color-menu-line: rgb(28 27 25 / 0.11);
+	--color-menu-hi: rgb(28 27 25 / 0.065);
+	--color-tip: #1c1b1a;
+	--color-tip-ink: #f5f5f3;
+	--color-chip: #1a1918;
+	--color-skeleton: #e6e5e0;
 
-	/* The app masthead band: cool-slate chrome aligned with sidebars and Workspace's app bar. */
-	--color-band: #f1f3f5;
-	--color-band-ink: #161a1f;
-	--color-band-muted: #4f5863;
-	--color-band-hover: #e4e8ee;
+	/* App masthead band aligned with the recessed Graphite shell. */
+	--color-band: #f5f5f3;
+	--color-band-ink: #1a1918;
+	--color-band-muted: #57544f;
+	--color-band-hover: rgb(28 27 25 / 0.065);
 
-	/* Indigo-violet primary accent for selection, focus, and primary controls; 4 reserved status hues. */
-	--color-accent: #5a46c8;
+	/* 95% monochrome Graphite Ink accent for primary CTAs, selections, and focus; 4 reserved status hues. */
+	--color-accent: #1c1b1a;
 	--color-on-accent: #ffffff;
-	--color-accent-soft: rgb(90 70 200 / 0.11);
+	--color-accent-soft: rgb(28 27 25 / 0.08);
 
-	--color-blue: #22609e;
-	--color-blue-glyph: #2b71b8;
-	--color-blue-soft: rgb(43 113 184 / 0.12);
+	--color-blue: #225cc4;
+	--color-blue-glyph: #2563eb;
+	--color-blue-soft: rgb(37 99 235 / 0.1);
 
-	--color-green: #16703b;
-	--color-green-glyph: #1d8a4a;
-	--color-green-soft: rgb(29 138 74 / 0.12);
+	--color-green: #156e39;
+	--color-green-glyph: #167a3e;
+	--color-green-soft: rgb(22 122 62 / 0.11);
 
-	--color-yellow: #8f4b00;
-	--color-yellow-glyph: #b25e00;
-	--color-yellow-soft: rgb(178 94 0 / 0.13);
+	--color-yellow: #964809;
+	--color-yellow-glyph: #b45309;
+	--color-yellow-soft: rgb(180 83 9 / 0.12);
 
-	--color-red: #b02a19;
-	--color-red-glyph: #c4321f;
+	--color-red: #b5261e;
+	--color-red-glyph: #c82c23;
 	--color-on-red: #ffffff;
-	--color-red-soft: rgb(196 50 31 / 0.11);
+	--color-red-soft: rgb(200 44 35 / 0.1);
 
 	/*
 	 * Record-kind colours: one per kind of record, harmonized with cool-slate surfaces. Write uses crisp teal so
@@ -123,7 +194,7 @@
 	--color-k-other: #626a74;
 	--color-k-other-ink: #ffffff;
 	--color-k-agent: #e86420;
-	--color-k-agent-ink: #111417;
+	--color-k-agent-ink: #141413;
 	--color-k-compaction: #8b5e34;
 	--color-k-compaction-ink: #ffffff;
 	--color-k-error: #c4321f;
@@ -144,76 +215,78 @@
 	--color-model-mistral: #f32e02;
 	--color-model-zai: #0e9aa7;
 
-	--radius-sm: 4px;
-	--radius-md: 6px;
-	--radius-lg: 8px;
-	--shadow-float: 0 12px 32px -8px rgb(16 20 24 / 0.22), 0 3px 8px -2px rgb(16 20 24 / 0.1);
+	--radius-xs: 4px;
+	--radius-sm: 6px;
+	--radius-md: 9px;
+	--radius-lg: 12px;
+	--shadow-float: 0 12px 30px -6px rgb(28 27 25 / 0.14), 0 2px 8px -2px rgb(28 27 25 / 0.07), 0 0 0 1px rgb(28 27 25 / 0.085);
 }
 
 [data-theme="dark"] {
-	--color-page: #111417;
-	--color-sidebar: #171a1e;
-	--color-soft: #1d2126;
-	--color-hover: #22272e;
-	--color-code: #1d2126;
-	--color-raised: #1f2328;
-	--color-ink: #e4e7eb;
-	--color-muted: #a6aeb8;
-	--color-subtle: #8a929c;
-	--color-line: #262b31;
-	--color-line-strong: #383f47;
-	--color-menu-line: #383f47;
-	--color-menu-hi: rgb(165 150 255 / 0.2);
-	--color-tip: #e4e7eb;
-	--color-tip-ink: #111417;
-	--color-chip: #e4e7eb;
-	--color-skeleton: #262b31;
+	--color-page: #171715;
+	--color-sidebar: #141413;
+	--color-soft: #1b1b19;
+	--color-hover: rgb(248 246 240 / 0.068);
+	--color-code: #21211e;
+	--color-raised: #242421;
+	--color-float: #20201d;
+	--color-ink: #efeee9;
+	--color-muted: #a3a199;
+	--color-subtle: #7a7870;
+	--color-line: #2a2a27;
+	--color-line-strong: #3b3a36;
+	--color-menu-line: rgb(248 246 240 / 0.11);
+	--color-menu-hi: rgb(248 246 240 / 0.085);
+	--color-tip: #efeee9;
+	--color-tip-ink: #141413;
+	--color-chip: #efeee9;
+	--color-skeleton: #262623;
 
-	--color-band: #171a1e;
-	--color-band-ink: #e4e7eb;
-	--color-band-muted: #a6aeb8;
-	--color-band-hover: #22272e;
+	--color-band: #141413;
+	--color-band-ink: #efeee9;
+	--color-band-muted: #a3a199;
+	--color-band-hover: rgb(248 246 240 / 0.07);
 
-	--color-accent: #a596ff;
-	--color-on-accent: #111417;
-	--color-accent-soft: rgb(165 150 255 / 0.16);
+	--color-accent: #f5f4ef;
+	--color-on-accent: #141413;
+	--color-accent-soft: rgb(245 244 239 / 0.14);
 
-	--color-blue: #6cb0ea;
-	--color-blue-glyph: #6cb0ea;
-	--color-blue-soft: rgb(108 176 234 / 0.15);
+	--color-blue: #68aaf7;
+	--color-blue-glyph: #68aaf7;
+	--color-blue-soft: rgb(104 170 247 / 0.14);
 
-	--color-green: #4fc47f;
-	--color-green-glyph: #4fc47f;
-	--color-green-soft: rgb(79 196 127 / 0.15);
+	--color-green: #52d183;
+	--color-green-glyph: #52d183;
+	--color-green-soft: rgb(82 209 131 / 0.14);
 
-	--color-yellow: #f2a33a;
-	--color-yellow-glyph: #f2a33a;
-	--color-yellow-soft: rgb(242 163 58 / 0.16);
+	--color-yellow: #f5ba42;
+	--color-yellow-glyph: #f5ba42;
+	--color-yellow-soft: rgb(245 186 66 / 0.15);
 
-	--color-red: #ff7a6b;
-	--color-red-glyph: #ff7a6b;
-	--color-on-red: #111417;
-	--color-red-soft: rgb(255 122 107 / 0.15);
+	--color-red: #f6796d;
+	--color-red-glyph: #f6796d;
+	--color-on-red: #141413;
+	--color-red-soft: rgb(246 121 109 / 0.14);
 
 	--color-k-user: #6cb0ea;
-	--color-k-user-ink: #111417;
+	--color-k-user-ink: #141413;
 	--color-k-llm: #c776bf;
-	--color-k-llm-ink: #111417;
+	--color-k-llm-ink: #141413;
 	--color-k-thinking: #6e486b;
 	--color-k-shell: #f2be49;
-	--color-k-shell-ink: #111417;
+	--color-k-shell-ink: #141413;
 	--color-k-read: #4fc47f;
-	--color-k-read-ink: #111417;
+	--color-k-read-ink: #141413;
 	--color-k-write: #2dd4bf;
-	--color-k-write-ink: #111417;
+	--color-k-write-ink: #141413;
 	--color-k-other: #969fa9;
-	--color-k-other-ink: #111417;
+	--color-k-other-ink: #141413;
 	--color-k-agent: #f48449;
-	--color-k-agent-ink: #111417;
+	--color-k-agent-ink: #141413;
 	--color-k-compaction: #bf8b54;
-	--color-k-compaction-ink: #111417;
+	--color-k-compaction-ink: #141413;
 	--color-k-error: #ff7a6b;
-	--color-k-error-ink: #111417;
+	--color-k-error-ink: #141413;
 
 	--color-model-claude: #d97757;
 	--color-model-gemini: #3186ff;
@@ -226,7 +299,7 @@
 	--color-model-mistral: #ff5a33;
 	--color-model-zai: #2cc3cf;
 
-	--shadow-float: 0 14px 36px -8px rgb(0 0 0 / 0.55), 0 3px 10px -2px rgb(0 0 0 / 0.35);
+	--shadow-float: 0 16px 38px -8px rgb(0 0 0 / 0.62), inset 0 1px 0 rgb(255 253 245 / 0.07), 0 0 0 1px rgb(248 246 240 / 0.1);
 	color-scheme: dark;
 }
 
@@ -243,8 +316,8 @@
 		caret-color: var(--color-accent);
 		accent-color: var(--color-accent);
 		font-family: var(--font-sans);
-		font-size: 13.5px;
-		line-height: 1.5;
+		font-size: 13px;
+		line-height: 1.45;
 		font-variant-numeric: tabular-nums;
 		-webkit-font-smoothing: antialiased;
 		-moz-osx-font-smoothing: grayscale;
@@ -316,7 +389,7 @@
 		font-family: var(--font-mono);
 		font-size: 85%;
 		padding: 0.1em 0.35em;
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-xs);
 		background: var(--color-code);
 		color: var(--color-chip);
 	}

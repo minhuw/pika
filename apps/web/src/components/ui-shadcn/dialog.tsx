@@ -18,7 +18,7 @@ function DialogClose(props: DialogPrimitive.Close.Props) {
 }
 
 export const DIALOG_SHEET =
-	"fixed top-1/2 left-1/2 z-50 w-[calc(100%-48px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-[8px] border border-line-strong bg-raised px-5 py-4 text-ink shadow-float outline-none";
+	"fixed top-1/2 left-1/2 z-50 w-[calc(100%-48px)] max-w-[440px] -translate-x-1/2 -translate-y-1/2 rounded-[9px] border border-menu-line bg-float px-5 py-4 text-ink shadow-float outline-none";
 
 function DialogContent({
 	className,
@@ -46,7 +46,7 @@ function DialogFooter({ className, ...props }: ComponentProps<"div">) {
 }
 
 function DialogTitle({ className, ...props }: DialogPrimitive.Title.Props) {
-	return <DialogPrimitive.Title data-slot="dialog-title" className={cn("text-[15px] font-semibold break-words", className)} {...props} />;
+	return <DialogPrimitive.Title data-slot="dialog-title" className={cn("text-[14px] font-semibold tracking-[-0.01em] break-words", className)} {...props} />;
 }
 
 function DialogDescription({ className, ...props }: DialogPrimitive.Description.Props) {

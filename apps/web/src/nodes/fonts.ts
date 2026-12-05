@@ -4,7 +4,7 @@
  * system font has. Its `unicode-range` keeps it off every other character, so it never replaces text.
  */
 export const SYMBOLS_FONT = "Symbols Nerd Font Mono";
-const MONO_FONTS = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas';
+const MONO_FONTS = '"Google Sans Code", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas';
 export const MONO_FONT_FAMILY = `${MONO_FONTS}, "${SYMBOLS_FONT}", monospace`;
 
 /** An icon in the symbols font's range (md-source-branch, pi's branch icon): a face loads only for text it covers. */

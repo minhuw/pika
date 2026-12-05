@@ -14,8 +14,8 @@ export const WORKSPACE_ROOT = { "data-workspace": "" } as const;
  * what a canvas or a Monaco theme needs is here; the page reads CSS variables.
  */
 export const WORKSPACE_TOKENS = {
-	light: { ground: "#fcfcfd", chrome: "#f1f3f5", line: "#dde1e6", ink: "#161a1f", ink2: "#4f5863", accent: "#5a46c8" },
-	dark: { ground: "#111417", chrome: "#171a1e", line: "#262b31", ink: "#e4e7eb", ink2: "#a6aeb8", accent: "#a596ff" },
+	light: { ground: "#ffffff", chrome: "#f5f5f3", line: "#e7e6e2", ink: "#1a1918", ink2: "#57544f", accent: "#1c1b1a" },
+	dark: { ground: "#171715", chrome: "#141413", line: "#2a2a27", ink: "#efeee9", ink2: "#a3a199", accent: "#f5f4ef" },
 } as const satisfies Record<Theme, Record<string, string>>;
 
 /** `hex` over `base` at `alpha`, as `#rrggbb`: the terminal's search decorations accept no transparency. */

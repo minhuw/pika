@@ -47,6 +47,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 ## Conventions
 
 - Use conventional commits with a scope (`feat(server): ...`, `fix(node): ...`, `test(e2e): ...`).
+- Web UI visual language follows `docs/specs/DESIGN_SYSTEM.md` (**Graphite Compact**): Subtle Warm Graphite unified tokens (`styles.css` + `workspace.css`), 95% monochrome accent (color reserved for semantic status), Google Sans / Google Sans Code self-hosted fonts, 4 radii (`4 / 6 / 9 / 12px`), 5 type steps (`11 / 12 / 13 / 14 / 16px+`), and `24 / 28 / 32px` control heights via `apps/web/src/components/ui-shadcn/`. Avoid inventing off-scale arbitrary radii/sizes or duplicate color layers.
 - TypeScript is strict (`noEmit`), linted with Biome (`biome.json`). Extension/app suites use Vitest; `apps/desktop/` E2E uses Playwright.
 - Keep `packages/agent-modules/pika/index.ts` strictly last in `packages/agent-modules/manifest.ts` so payload/trajectory capture runs last.
 - Keep `systemPromptOptions.sections` fixed after a session's first request so prompt prefix caches hold; send mid-session mode or language switches as hidden custom messages appended to the conversation.

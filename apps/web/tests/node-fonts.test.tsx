@@ -54,15 +54,24 @@ describe("the symbols font", () => {
 		expect(existsSync("src/assets/fonts/LICENSE-SymbolsNerdFont.txt")).toBe(true);
 	});
 
-	it("comes after the system monospace fonts in the terminal, before the generic family", () => {
+	it("comes after Google Sans Code and the system monospace fonts in the terminal, before the generic family", () => {
 		expect(SYMBOLS_FONT).toBe("Symbols Nerd Font Mono");
 		expect(TERMINAL_OPTIONS.fontFamily).toBe(MONO_FONT_FAMILY);
 		const families = TERMINAL_OPTIONS.fontFamily.split(",").map((family) => family.trim());
-		expect(families.slice(0, 2)).toEqual(["ui-monospace", '"SF Mono"']);
+		expect(families.slice(0, 3)).toEqual(['"Google Sans Code"', "ui-monospace", '"SF Mono"']);
 		expect(families.at(-2)).toBe('"Symbols Nerd Font Mono"');
 		expect(families.at(-1)).toBe("monospace");
 		// Box, block and powerline characters are drawn by xterm to the cell, not from a font.
 		expect(TERMINAL_OPTIONS.customGlyphs).toBe(true);
+	});
+
+	it("bundles Google Sans and Google Sans Code offline under SIL OFL 1.1", () => {
+		expect(css).toContain('font-family: "Google Sans";');
+		expect(css).toContain('font-family: "Google Sans Code";');
+		expect(existsSync("src/assets/fonts/google-sans-latin-wght-normal.woff2")).toBe(true);
+		expect(existsSync("src/assets/fonts/google-sans-code-latin-wght-normal.woff2")).toBe(true);
+		expect(existsSync("src/assets/fonts/LICENSE-GoogleSans.txt")).toBe(true);
+		expect(existsSync("src/assets/fonts/LICENSE-GoogleSansCode.txt")).toBe(true);
 	});
 });
 
@@ -74,7 +83,7 @@ describe("followFonts", () => {
 		const ready = vi.fn();
 		const changed = vi.fn();
 		const stop = followFonts(fonts, 13, { ready, changed });
-		expect(fonts.loads).toEqual(['13px ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas', '13px "Symbols Nerd Font Mono"']);
+		expect(fonts.loads).toEqual(['13px "Google Sans Code", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas', '13px "Symbols Nerd Font Mono"']);
 		fonts.loadingDone();
 		expect(ready).not.toHaveBeenCalled();
 		expect(changed).not.toHaveBeenCalled();

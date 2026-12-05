@@ -417,7 +417,7 @@ export function ConversationsSidebar({
 						aria-label="Search conversations"
 						spellCheck={false}
 						data-conversations-search=""
-						className="h-8 w-full rounded-[8px] bg-[var(--ws-card,var(--color-soft))] pr-2.5 pl-7 text-[12.5px] text-ink shadow-[var(--ws-card-shadow)] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
+						className="h-[30px] w-full rounded-[6px] bg-[var(--ws-pill,var(--color-raised))] pr-2.5 pl-7 text-[12px] text-ink shadow-[var(--ws-pill-shadow)] outline-none placeholder:text-subtle focus-visible:ring-1 focus-visible:ring-accent"
 					/>
 				</div>
 			</div>
@@ -449,7 +449,7 @@ export function ConversationsSidebar({
 							<span className="flex-1">Pinned</span>
 							<span className="tnum">{pinned.length}</span>
 						</div>
-						<ul className="space-y-0.5 p-1.5">{pinned.map(renderRow)}</ul>
+						<ul className="space-y-0.5 p-1">{pinned.map(renderRow)}</ul>
 					</section>
 				)}
 
@@ -459,7 +459,7 @@ export function ConversationsSidebar({
 							<span className="flex-1">Recents</span>
 							<span className="tnum">{recents.length}</span>
 						</div>
-						<ul className="space-y-0.5 p-1.5">{recents.map(renderRow)}</ul>
+						<ul className="space-y-0.5 p-1">{recents.map(renderRow)}</ul>
 					</section>
 				)}
 			</div>
@@ -996,7 +996,7 @@ export function ConversationCanvas({
 					</div>
 				)}
 				<div
-					className="mx-auto w-full max-w-[680px] rounded-[12px] border border-[var(--ws-line,var(--color-line-strong))] bg-page px-3 pt-2.5 pb-2 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors focus-within:border-[var(--ws-line-strong,var(--color-line-strong))]"
+					className="mx-auto w-full max-w-[680px] rounded-[12px] bg-[var(--ws-inset,var(--color-page))] px-3 pt-2.5 pb-2 shadow-[var(--ws-composer-shadow)] transition-shadow duration-[120ms]"
 					data-conversation-composer=""
 				>
 					<textarea
@@ -1014,7 +1014,7 @@ export function ConversationCanvas({
 						}
 						aria-label="Conversation message"
 						data-conversation-input=""
-						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent text-[13.5px] leading-[1.5] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
+						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent text-[13px] leading-[1.45] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
 					/>
 
 					<div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ws-line,var(--color-line))] pt-2">

@@ -455,7 +455,7 @@ describe("FloatingHighlightsCard", () => {
 		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
 		expect(card).not.toBeNull();
 		expect(card.className).toContain("w-[224px]");
-		expect(card.className).toContain("rounded-[12px]");
+		expect(card.className).toContain("rounded-[9px]");
 
 		// Only Overview renders when other sections are empty.
 		expect(card.querySelector('[data-highlights-section="overview"]')).not.toBeNull();

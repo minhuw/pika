@@ -29,7 +29,7 @@ function TooltipContent({
 				<TooltipPrimitive.Popup
 					data-slot="tooltip-content"
 					className={cn(
-						"pointer-events-none flex w-fit max-w-[320px] items-baseline gap-2 rounded-[4px] bg-tip px-[7px] py-1 text-[12px] leading-4 text-tip-ink shadow-[0_4px_12px_-2px_rgb(0_0_0/0.25)] [overflow-wrap:anywhere]",
+						"pointer-events-none flex w-fit max-w-[320px] items-baseline gap-2 rounded-[6px] bg-tip px-2 py-1 text-[12px] leading-4 text-tip-ink shadow-[0_4px_12px_-2px_rgb(0_0_0/0.25)] [overflow-wrap:anywhere]",
 						className,
 					)}
 					{...props}

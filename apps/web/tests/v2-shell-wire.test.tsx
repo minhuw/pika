@@ -264,12 +264,12 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			// 4. Single online node hides lonely node chip / header
 			expect(agentRail.querySelector("[data-node-strip]")).toBeNull();
 			expect(agentRail.querySelector("[data-node]")).toBeNull();
-			// 5. Project view is default; 1-worktree project flattens cleanly to single-line 30 px thread rows
+			// 5. Project view is default; 1-worktree project flattens cleanly to single-line compact 28 px thread rows
 			expect(agentRail.querySelector("[data-rail-list]")?.getAttribute("data-rail-list")).toBe("project");
 			expect(agentRail.querySelector("[data-project-name]")?.textContent).toBe("repo");
 			expect(agentRail.querySelector("[data-worktree-card]")).toBeNull();
 			const threadRow = agentRail.querySelector<HTMLElement>("[data-agent-row='agent:ag-v2']")!;
-			expect(threadRow.className).toContain("h-[30px]");
+			expect(threadRow.className).toContain("h-[28px]");
 			expect(threadRow.textContent).toContain("Refactor Shell");
 			expect(threadRow.textContent).not.toContain("main · repo");
 			expect(threadRow.getAttribute("data-tip")).toContain("main · repo");

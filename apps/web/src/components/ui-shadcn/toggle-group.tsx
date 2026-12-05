@@ -7,7 +7,7 @@ import { ToggleGroup as ToggleGroupPrimitive } from "@base-ui/react/toggle-group
 import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "./utils";
 
-const toggleGroupVariants = cva("shrink-0 items-stretch gap-0.5 rounded-[5px] border border-line bg-soft p-0.5", {
+const toggleGroupVariants = cva("shrink-0 items-stretch gap-0.5 rounded-[6px] border border-line bg-sidebar p-0.5", {
 	variants: {
 		size: {
 			sm: "h-7",
@@ -22,11 +22,11 @@ const toggleGroupVariants = cva("shrink-0 items-stretch gap-0.5 rounded-[5px] bo
 });
 
 const toggleGroupItemVariants = cva(
-	"inline-flex items-center justify-center rounded-[4px] font-medium whitespace-nowrap text-muted transition-colors duration-150 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent data-pressed:bg-raised data-pressed:text-ink data-pressed:shadow-xs",
+	"inline-flex items-center justify-center rounded-[4px] font-medium whitespace-nowrap text-muted transition-colors duration-[120ms] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent data-pressed:bg-raised data-pressed:text-ink data-pressed:shadow-[0_1px_2px_rgb(28_27_25/0.06)]",
 	{
 		variants: {
 			size: {
-				sm: "px-2.5 text-[12.5px]",
+				sm: "px-2.5 text-[12px]",
 				md: "px-3 text-[13px]",
 			},
 			fullWidth: {

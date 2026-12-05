@@ -160,9 +160,9 @@ describe("the agent rail", () => {
 		expect(project.querySelector("[data-worktree-card]")).toBeNull();
 		expect([...project.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row"))).toEqual(["agent:a", "agent:b"]);
 
-		// Single-line 30 px thread rows with zero 2nd metadata line repeating branch · project · node.
+		// Single-line compact 28 px thread rows with zero 2nd metadata line repeating branch · project · node.
 		const rowA = project.querySelector<HTMLElement>("[data-agent-row='agent:a']")!;
-		expect(rowA.className).toContain("h-[30px]");
+		expect(rowA.className).toContain("h-[28px]");
 		expect(rowA.textContent).not.toContain("main · repo");
 		expect(rowA.getAttribute("data-tip")).toContain("main · repo");
 		expect(rowA.getAttribute("data-tip")).toContain("mac");

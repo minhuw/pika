@@ -21,7 +21,7 @@ function DropdownMenuTrigger(props: MenuPrimitive.Trigger.Props) {
 }
 
 const POPUP =
-	"z-50 max-h-(--available-height) min-w-[220px] max-w-[380px] overflow-x-hidden overflow-y-auto rounded-[10px] border border-menu-line bg-raised p-1.5 text-[12.5px] leading-4 text-ink shadow-float outline-none";
+	"z-50 max-h-(--available-height) min-w-[216px] max-w-[380px] overflow-x-hidden overflow-y-auto rounded-[9px] border border-menu-line bg-float p-1 text-[12px] leading-4 text-ink shadow-float outline-none";
 
 function DropdownMenuContent({
 	anchor,
@@ -52,14 +52,14 @@ function DropdownMenuLabel({ className, ...props }: MenuPrimitive.GroupLabel.Pro
 	return (
 		<MenuPrimitive.GroupLabel
 			data-slot="dropdown-menu-label"
-			className={cn("truncate pt-1.5 pr-2 pb-[3px] pl-[30px] text-[11.5px] leading-[14px] font-semibold whitespace-nowrap text-subtle first:pt-1", className)}
+			className={cn("truncate pt-1.5 pr-2 pb-[3px] pl-[30px] text-[11px] leading-[14px] font-semibold whitespace-nowrap text-subtle first:pt-1", className)}
 			{...props}
 		/>
 	);
 }
 
 const ITEM =
-	"group/menu-item flex h-[28px] w-full cursor-default items-center gap-2 rounded-[6px] pr-2.5 pl-2 text-left whitespace-nowrap text-ink transition-colors duration-[90ms] outline-none select-none data-highlighted:bg-menu-hi data-disabled:text-ink/40 data-disabled:data-highlighted:bg-hover data-[variant=destructive]:text-red data-[variant=destructive]:data-highlighted:bg-red-soft";
+	"group/menu-item flex h-[26px] w-full cursor-default items-center gap-2 rounded-[6px] pr-2.5 pl-2 text-left whitespace-nowrap text-ink transition-colors duration-[90ms] outline-none select-none data-highlighted:bg-menu-hi data-disabled:text-ink/40 data-disabled:data-highlighted:bg-hover data-[variant=destructive]:text-red data-[variant=destructive]:data-highlighted:bg-red-soft";
 
 function DropdownMenuItem({ className, variant = "default", ...props }: MenuPrimitive.Item.Props & { variant?: "default" | "destructive" }) {
 	return <MenuPrimitive.Item data-slot="dropdown-menu-item" data-variant={variant} className={cn(ITEM, className)} {...props} />;

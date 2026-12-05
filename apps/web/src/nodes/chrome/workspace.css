@@ -1,31 +1,29 @@
 /*
- * Workspace chrome rules (`docs/specs/DESIGN.workspace.md` & `docs/specs/DESIGN.workspace.v2.md`),
+ * Workspace chrome rules (`docs/specs/DESIGN_SYSTEM.md` & `docs/specs/DESIGN.workspace.v2.md`),
  * scoped under `[data-workspace]`.
  *
- * Palette tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]`). This sheet adds the
- * desktop-chrome overrides Workspace needs: recessed-shell + inset-sheet v2 surfaces, 95% neutral tonal
- * hover/active fills, floating card elevation, translucent hover ink, arrow cursor, non-selectable chrome,
- * 28 px dialog/toolbar buttons, and the synchronized working ring.
+ * Palette tokens live once in `styles.css` (`@theme` and `[data-theme="dark"]` — Subtle Warm Graphite).
+ * This sheet aliases Workspace's `--ws-*` surface utilities onto that single ladder and adds desktop-chrome
+ * behavior: recessed shell, inset canvas sheet, adaptive sidebar cards, soft hairline shadows, arrow cursor,
+ * non-selectable chrome, compact 28 px controls, and the synchronized working ring.
  */
 
 [data-workspace] {
-	--color-hover: rgb(22 26 31 / 0.055);
-	--color-soft: var(--color-sidebar);
-
-	/* Workspace v2 recessed shell, rounded inset canvas sheet, adaptive sidebar cards, and subtle elevation. */
-	--ws-shell: #f4f4f5;
-	--ws-card: #f9f9fb;
-	--ws-card-shadow: 0 1px 2px rgb(15 17 21 / 0.04), 0 0 0 1px rgb(15 17 21 / 0.075);
-	--ws-pill: #ffffff;
-	--ws-pill-shadow: 0 1px 2.5px rgb(15 17 21 / 0.07), 0 0 0 1px rgb(15 17 21 / 0.08);
-	--ws-inset: #ffffff;
-	--ws-inset-shadow: 0 0 0 1px rgb(15 17 21 / 0.065), 0 1px 2px rgb(15 17 21 / 0.025);
-	--ws-subtle: rgb(15 17 21 / 0.045);
-	--ws-hover: rgb(15 17 21 / 0.055);
-	--ws-active: rgb(15 17 21 / 0.075);
-	--ws-line: rgb(15 17 21 / 0.075);
-	--ws-float-shadow: 0 8px 28px rgb(15 17 21 / 0.07), 0 0 0 1px rgb(15 17 21 / 0.06);
-	--ws-composer-shadow: 0 2px 10px rgb(15 17 21 / 0.04), 0 0 0 1px rgb(15 17 21 / 0.09);
+	/* Workspace v2 recessed shell, rounded inset canvas sheet, adaptive sidebar cards, and soft hairline elevation. */
+	--ws-shell: var(--color-sidebar);
+	--ws-card: var(--color-soft);
+	--ws-card-shadow: 0 1px 2px rgb(28 27 25 / 0.04), 0 0 0 1px rgb(28 27 25 / 0.075);
+	--ws-pill: var(--color-raised);
+	--ws-pill-shadow: 0 1px 2px rgb(28 27 25 / 0.06), 0 0 0 1px rgb(28 27 25 / 0.085);
+	--ws-inset: var(--color-page);
+	--ws-inset-shadow: 0 0 0 1px rgb(28 27 25 / 0.07), 0 1px 2px rgb(28 27 25 / 0.025);
+	--ws-subtle: rgb(28 27 25 / 0.045);
+	--ws-hover: var(--color-hover);
+	--ws-active: rgb(28 27 25 / 0.085);
+	--ws-line: rgb(28 27 25 / 0.085);
+	--ws-line-strong: rgb(28 27 25 / 0.15);
+	--ws-float-shadow: var(--shadow-float);
+	--ws-composer-shadow: 0 2px 10px rgb(28 27 25 / 0.04), 0 0 0 1px rgb(28 27 25 / 0.1);
 
 	font-size: 13px;
 	line-height: 1.45;
@@ -38,24 +36,20 @@
 
 [data-theme="dark"] [data-workspace],
 [data-theme="dark"][data-workspace] {
-	--color-hover: rgb(228 231 235 / 0.06);
-	--color-red-soft: rgb(255 122 107 / 0.12);
-	--color-yellow-soft: rgb(242 163 58 / 0.12);
-	--color-green-soft: rgb(79 196 127 / 0.12);
-
-	--ws-shell: #121316;
-	--ws-card: #191b20;
-	--ws-card-shadow: 0 1px 2px rgb(0 0 0 / 0.28), inset 0 1px 0 rgb(255 255 255 / 0.035), 0 0 0 1px rgb(255 255 255 / 0.07);
-	--ws-pill: #232730;
-	--ws-pill-shadow: 0 1px 3px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.06), 0 0 0 1px rgb(255 255 255 / 0.09);
-	--ws-inset: #181a1e;
-	--ws-inset-shadow: 0 0 0 1px rgb(255 255 255 / 0.065);
-	--ws-subtle: rgb(255 255 255 / 0.05);
-	--ws-hover: rgb(255 255 255 / 0.065);
-	--ws-active: rgb(255 255 255 / 0.095);
-	--ws-line: rgb(255 255 255 / 0.075);
-	--ws-float-shadow: 0 12px 34px rgb(0 0 0 / 0.42), 0 0 0 1px rgb(255 255 255 / 0.075);
-	--ws-composer-shadow: 0 4px 16px rgb(0 0 0 / 0.24), 0 0 0 1px rgb(255 255 255 / 0.11);
+	--ws-shell: var(--color-sidebar);
+	--ws-card: var(--color-soft);
+	--ws-card-shadow: 0 1px 2px rgb(0 0 0 / 0.28), inset 0 1px 0 rgb(255 253 245 / 0.04), 0 0 0 1px rgb(248 246 240 / 0.075);
+	--ws-pill: var(--color-raised);
+	--ws-pill-shadow: 0 1px 2.5px rgb(0 0 0 / 0.34), inset 0 1px 0 rgb(255 253 245 / 0.06), 0 0 0 1px rgb(248 246 240 / 0.095);
+	--ws-inset: var(--color-page);
+	--ws-inset-shadow: 0 0 0 1px rgb(248 246 240 / 0.075);
+	--ws-subtle: rgb(248 246 240 / 0.05);
+	--ws-hover: var(--color-hover);
+	--ws-active: rgb(248 246 240 / 0.105);
+	--ws-line: rgb(248 246 240 / 0.085);
+	--ws-line-strong: rgb(248 246 240 / 0.15);
+	--ws-float-shadow: var(--shadow-float);
+	--ws-composer-shadow: 0 4px 16px rgb(0 0 0 / 0.28), 0 0 0 1px rgb(248 246 240 / 0.11);
 }
 
 @layer base {
@@ -119,13 +113,13 @@
 
 	[data-workspace] .ws-inset-sheet {
 		background: var(--ws-inset);
-		border-radius: 10px;
+		border-radius: var(--radius-lg);
 		box-shadow: var(--ws-inset-shadow);
 	}
 
 	[data-workspace] .ws-card {
 		background: var(--ws-card);
-		border-radius: 11px;
+		border-radius: var(--radius-md);
 		box-shadow: var(--ws-card-shadow);
 	}
 
@@ -135,15 +129,16 @@
 	}
 
 	[data-workspace] .ws-float-card {
-		background: var(--ws-inset);
+		background: var(--color-float);
+		border-radius: var(--radius-md);
 		box-shadow: var(--ws-float-shadow);
 	}
 
 	[data-workspace] .ws-ghost {
 		color: var(--color-muted);
 		transition:
-			background-color 140ms ease,
-			color 140ms ease;
+			background-color 120ms ease,
+			color 120ms ease;
 	}
 	[data-workspace] .ws-ghost:not(:disabled):hover {
 		background: var(--ws-hover);
@@ -159,9 +154,9 @@
 	[data-workspace] .ws-nav-row {
 		color: var(--color-muted);
 		transition:
-			background-color 140ms ease,
-			color 140ms ease,
-			box-shadow 140ms ease;
+			background-color 120ms ease,
+			color 120ms ease,
+			box-shadow 120ms ease;
 	}
 	[data-workspace] .ws-nav-row:not(:disabled):hover {
 		background: var(--ws-hover);
@@ -185,18 +180,18 @@
 
 	[data-workspace] .ws-transition {
 		transition:
-			background-color 140ms ease,
-			border-color 140ms ease,
-			color 140ms ease,
-			opacity 140ms ease,
-			transform 140ms ease;
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease,
+			opacity 120ms ease,
+			transform 120ms ease;
 	}
 }
 
-/* Compact 28 px buttons inside Workspace chrome. */
+/* Compact 28 px buttons inside Workspace chrome, unified on 6 px control radius. */
 [data-workspace] .ui-button {
 	height: 28px;
-	border-radius: 4px;
+	border-radius: var(--radius-sm);
 	padding-inline: 10px;
 }
 
