@@ -29,14 +29,26 @@ import {
 	type StopTaskTarget,
 } from "../contract";
 import type { NodeFiles } from "../files";
-import { ComposerDock, type ComposerSubmitPayload, type HarnessChangedFileSummary } from "./ComposerDock";
+import { ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessChangedFileSummary } from "./ComposerDock";
 import { DescendantInspector } from "./DescendantInspector";
 import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
-import { FloatingHighlightsCard, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { agentMark, StatusGlyph } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
-import { groupTranscriptEntries, WorklogGroupView, type AssistantProseItem } from "./WorklogGroup";
+import {
+	groupTranscriptEntries,
+	StreamingBashBlock,
+	StreamingThinkingBlock,
+	WorklogGroupView,
+	type AssistantProseItem,
+} from "./WorklogGroup";
+
+type ComposerTelemetryProp = ComposerDockProps extends { telemetry?: infer T } ? Exclude<T, undefined> : Record<string, unknown>;
+type ComposerServiceTierProp = ComposerDockProps extends { serviceTier?: infer T } ? Exclude<T, undefined> : "standard" | "fast" | "flex";
+type HighlightsChatroomsProp = FloatingHighlightsCardProps extends { chatrooms?: infer T }
+	? Exclude<T, undefined>
+	: readonly Record<string, unknown>[];
 
 export interface AgentThreadViewProps {
 	node: string;
@@ -72,6 +84,15 @@ export interface AgentThreadViewProps {
 	/** Transparent removable surface context chips forwarded to `ComposerDock`. */
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
+	/** Optional live HUD telemetry snapshot forwarded to `ComposerDock` (falls back to `agent.telemetry` when present). */
+	telemetry?: ComposerTelemetryProp;
+	/** Optional active service tier forwarded to `ComposerDock` (falls back to `agent.serviceTier` when present). */
+	serviceTier?: ComposerServiceTierProp;
+	/** Optional callback invoked when the user switches service tier in `ComposerDock`. */
+	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void;
+	/** Optional active chatroom summaries forwarded to `FloatingHighlightsCard`. */
+	chatrooms?: HighlightsChatroomsProp;
+	onSelectChatroom?: (room: string) => void;
 	/** Compact layout for the right-docked `CompanionAgentPane`. */
 	compact?: boolean;
 	/** Hide the internal thread header when embedded in a Workspace tab whose strip renders agent actions. */
@@ -909,6 +930,11 @@ export function AgentThreadView({
 	onOpenShell,
 	surfaceChips,
 	onDismissSurfaceChip,
+	telemetry,
+	serviceTier,
+	onChangeServiceTier,
+	chatrooms,
+	onSelectChatroom,
 	compact = false,
 	hideHeader = false,
 }: AgentThreadViewProps) {
@@ -1122,6 +1148,26 @@ export function AgentThreadView({
 
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const agentHudMeta = agent as AgentInfo & {
+		telemetry?: ComposerTelemetryProp;
+		serviceTier?: ComposerServiceTierProp;
+	};
+	const resolvedTelemetry = telemetry ?? agentHudMeta.telemetry;
+	const resolvedServiceTier = serviceTier ?? agentHudMeta.serviceTier;
+	const resolvedChatrooms =
+		chatrooms ??
+		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
+			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
+			: undefined);
+	const composerHudProps = {
+		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
+		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
+		...(onChangeServiceTier ? { onChangeServiceTier } : {}),
+	} as unknown as Partial<ComposerDockProps>;
+	const highlightsHudProps = {
+		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
+		...(onSelectChatroom ? { onSelectChatroom } : {}),
+	} as unknown as Partial<FloatingHighlightsCardProps>;
 
 	return (
 		<div
@@ -1242,6 +1288,7 @@ export function AgentThreadView({
 						onSelectChangedFile={onSelectChangedFile}
 						onSelectDescendant={setInspectedDescendant}
 						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+						{...highlightsHudProps}
 						connected={connected}
 						className="absolute top-3 right-5 z-20 max-h-[calc(100%-24px)] overflow-y-auto max-lg:hidden"
 					/>
@@ -1321,15 +1368,10 @@ export function AgentThreadView({
 					})}
 
 					{streamingMessages.map((msg) => (
-						<div key={msg.messageId} className="space-y-2 py-1 text-[13.5px] leading-[1.55] text-ink" data-agent-streaming={msg.messageId}>
-							{msg.thinking && (
-								<details open className="rounded-[6px] border border-line bg-sidebar/50 px-2.5 py-1.5 text-[12px] text-muted" data-thinking-block="">
-									<summary className="cursor-pointer font-medium">Thinking…</summary>
-									<pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]">{msg.thinking}</pre>
-								</details>
-							)}
+						<div key={msg.messageId} className="space-y-2 py-1 text-[13px] leading-[1.55] text-ink" data-agent-streaming={msg.messageId}>
+							{msg.thinking && <StreamingThinkingBlock thinking={msg.thinking} />}
 							{msg.text && <Markdown text={msg.text} />}
-							<span className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
+							<span className="inline-flex items-center gap-1.5 text-[11px] text-subtle">
 								<StatusGlyph mark="working" size={11} />
 								Streaming…
 							</span>
@@ -1337,11 +1379,7 @@ export function AgentThreadView({
 					))}
 
 					{bashExecutions.map((bash) => (
-						<div key={bash.id} className="rounded-[6px] border border-line bg-sidebar/60 p-3 text-[12px]" data-bash-stream={bash.id}>
-							<div className="font-mono font-medium text-ink">$ {bash.command ?? "bash"}</div>
-							{bash.stdout && <pre className="mt-1.5 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-ink">{bash.stdout}</pre>}
-							{bash.stderr && <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] text-red">{bash.stderr}</pre>}
-						</div>
+						<StreamingBashBlock key={bash.id} id={bash.id} command={bash.command} stdout={bash.stdout} stderr={bash.stderr} />
 					))}
 
 					{notices.map((n) => (
@@ -1411,6 +1449,7 @@ export function AgentThreadView({
 					modelPreferences={modelPrefs}
 					onModelPreferencesChange={setModelPrefs}
 					compact={compact}
+					{...composerHudProps}
 					{...(compact ? { className: "max-w-none" } : {})}
 				/>
 			</div>

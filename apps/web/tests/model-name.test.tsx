@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { ModelName, modelMaker } from "../src/components/ModelName";
+import { ModelMark, ModelName, modelMaker } from "../src/components/ModelName";
 import { bareModel, bareModelOf } from "../src/lib/model";
 import { buildTimeline } from "../src/session/timeline";
 import type { TraceRecord } from "../src/lib/types";
@@ -51,14 +51,17 @@ describe("bare model names", () => {
 describe("model names", () => {
 	it.each([
 		["gpt-6-astra", "openai"],
+		["gpt-6.2-astra", "openai"],
 		["codex/gpt-6.1-sol", "openai"],
 		["magpie/codex/gpt-6-luna", "openai"],
 		["openai/gpt-6", "openai"],
 		["o3-mini", "openai"],
 		["claude-opus-5-5", "claude"],
+		["claude-fable-5-2", "claude"],
 		["mercerrouter/claude-opus-5-5", "claude"],
 		["auto/claude-fable-5", "claude"],
 		["gemini-3.7-flash-high", "gemini"],
+		["gemini-4-neon", "gemini"],
 		["grok-4.7@500k", "grok"],
 		["grok/grok-4.7", "grok"],
 		["deepseek/deepseek-flash", "deepseek"],
@@ -67,6 +70,11 @@ describe("model names", () => {
 		["k3.1-pro", "kimi"],
 		["kimi/k3.1-pro", "kimi"],
 		["k3", "kimi"],
+		["glm-5.4", "zai"],
+		["zai", "zai"],
+		["zai/glm-5.4", "zai"],
+		["zai/glm-5.4@200k", "zai"],
+		["zhipu/glm-4.7-flash", "zai"],
 	])("knows who makes %s", (model, maker) => {
 		expect(modelMaker(model)).toBe(maker);
 	});
@@ -102,6 +110,29 @@ describe("model names", () => {
 		const name = screen.getByText("mock-model");
 		expect(name.querySelector("svg")).toBeNull();
 		expect(name.title).toBe("");
+	});
+
+	it("renders Z.ai monochrome mark for glm-5.4 and zai via ModelName and ModelMark", () => {
+		render(
+			<>
+				<ModelName model="glm-5.4" />
+				<ModelMark model="zai/glm-5.4" size={14} />
+			</>,
+		);
+		const name = screen.getByText("glm-5.4");
+		const label = name.parentElement!;
+		expect(label.title).toBe("glm-5.4, by Z.ai");
+		expect(label.className).toContain("text-ink/80");
+		const marks = document.querySelectorAll<SVGSVGElement>("[data-model-mark='zai']");
+		expect(marks).toHaveLength(2);
+		for (const svg of marks) {
+			const path = svg.querySelector("path")!;
+			expect(path.getAttribute("fill")).toBe("currentColor");
+			expect(path.getAttribute("fill-rule")).toBe("evenodd");
+			expect(path.getAttribute("d")).toBe(
+				"M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z",
+			);
+		}
 	});
 });
 

@@ -205,30 +205,36 @@ describe("WorklogGroupView", () => {
 		],
 	};
 
-	it("starts expanded when live, auto-collapses when settled, shows failed glyph without colored pills, and expands individual step output", () => {
+	it("defaults folded when live and when settled, shows failed glyph without middle-dot or pill clutter, and expands shared tool renderers in 1 click", () => {
 		const onFork = vi.fn();
 		const { rerender } = render(<WorklogGroupView block={sampleBlock} isLive onFork={onFork} />);
 
 		const group = document.querySelector<HTMLElement>("[data-worklog-group]")!;
 		expect(group.dataset.worklogLive).toBe("true");
-		expect(group.dataset.worklogExpanded).toBe("true");
-		expect(group.querySelector("[data-worklog-summary]")!.textContent).toContain("Working · 3 steps");
-		expect(group.querySelector("[data-worklog-summary] [data-pane-mark='working']")).not.toBeNull();
-		expect(group.querySelector("[data-worklog-steps]")).not.toBeNull();
+		expect(group.dataset.worklogExpanded).toBe("false");
+		const liveSummary = group.querySelector("[data-worklog-summary]")!;
+		expect(liveSummary.textContent).toContain("Thought");
+		expect(liveSummary.textContent).toContain("2 tools");
+		expect(liveSummary.textContent).toContain("Expand");
+		expect(liveSummary.textContent).not.toContain("·");
+		expect(liveSummary.querySelector("[data-pane-mark='working']")).not.toBeNull();
 
-		// Transition to settled -> auto-collapses into single-line summary with error glyph and zero Pill badges.
+		// Transition to settled -> stays cleanly folded with error glyph and zero Pill badges.
 		rerender(<WorklogGroupView block={sampleBlock} isLive={false} onFork={onFork} />);
 		expect(group.dataset.worklogLive).toBe("false");
 		expect(group.dataset.worklogExpanded).toBe("false");
 		const summary = group.querySelector("[data-worklog-summary]")!;
-		expect(summary.textContent).toContain("Worked · 3 steps");
+		expect(summary.textContent).toContain("Thought");
+		expect(summary.textContent).toContain("2 tools");
 		expect(summary.textContent).toContain("1 error");
+		expect(summary.textContent).not.toContain("·");
 		expect(summary.querySelector("[data-pane-mark='error']")).not.toBeNull();
 		expect(group.querySelector("[data-slot='badge']")).toBeNull();
 
-		// Click summary to expand step list, then click error step to inspect output.
+		// Click summary to expand step list, then click error step to inspect output via shared BashTool renderer.
 		fireEvent.click(summary);
 		expect(group.dataset.worklogExpanded).toBe("true");
+		expect(summary.textContent).toContain("Collapse");
 		expect(screen.getByText("src/app.ts")).toBeTruthy();
 
 		const bashTrigger = document.querySelector<HTMLButtonElement>("[data-worklog-step-trigger='a-2:tool:tc-2']")!;
@@ -248,7 +254,9 @@ describe("WorklogGroupView", () => {
 		};
 		render(<WorklogGroupView block={cleanBlock} isLive={false} />);
 		const summary = document.querySelector("[data-worklog-summary]")!;
-		expect(summary.textContent).toContain("Worked · 2 steps");
+		expect(summary.textContent).toContain("Thought");
+		expect(summary.textContent).toContain("1 tool");
+		expect(summary.textContent).not.toContain("·");
 		expect(summary.querySelector("[data-worklog-errors]")).toBeNull();
 		expect(summary.querySelector("[data-pane-mark='error']")).toBeNull();
 	});

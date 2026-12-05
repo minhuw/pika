@@ -304,11 +304,13 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 		// Close overflow menu.
 		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
-		// Worklog expands live while running (`Working · 2 steps`).
+		// Worklog folds by default while running (calm 1-line summary, zero middle-dot slop).
 		const liveWorklog = document.querySelector("[data-worklog-group]")!;
 		expect(liveWorklog.getAttribute("data-worklog-live")).toBe("true");
-		expect(liveWorklog.getAttribute("data-worklog-expanded")).toBe("true");
-		expect(liveWorklog.textContent).toContain("Working · 2 steps");
+		expect(liveWorklog.getAttribute("data-worklog-expanded")).toBe("false");
+		expect(liveWorklog.textContent).toContain("Thought");
+		expect(liveWorklog.textContent).toContain("1 tool");
+		expect(liveWorklog.textContent).not.toContain("·");
 
 		// Transition to settled idle turn -> worklog auto-collapses to `Worked · 2 steps` and prose renders cleanly.
 		rerender(
@@ -353,7 +355,9 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 		const settledWorklog = document.querySelector("[data-worklog-group]")!;
 		expect(settledWorklog.getAttribute("data-worklog-live")).toBe("false");
 		expect(settledWorklog.getAttribute("data-worklog-expanded")).toBe("false");
-		expect(settledWorklog.textContent).toContain("Worked · 2 steps");
+		expect(settledWorklog.textContent).toContain("Thought");
+		expect(settledWorklog.textContent).toContain("1 tool");
+		expect(settledWorklog.textContent).not.toContain("·");
 		expect(screen.getByText("Fixed the login validation check.")).toBeTruthy();
 
 		// Above-composer ChangesReviewBar opens the Changes sidebar.
