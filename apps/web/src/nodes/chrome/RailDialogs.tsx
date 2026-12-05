@@ -6,9 +6,8 @@
  * once, and Undo puts it back for five seconds). None is open on Workspace's first paint, so Workspace loads them on demand
  * (`OnDemand.tsx`); the inline rename field the rail draws is `InlineRename.tsx`.
  */
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../../components/ui-shadcn/alert-dialog";
-import { Autocomplete, AutocompleteInput, AutocompleteItem, AutocompleteList } from "../../components/ui-shadcn/autocomplete";
 import { Button } from "../../components/ui-shadcn/button";
 import { Checkbox } from "../../components/ui-shadcn/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
@@ -20,6 +19,7 @@ import { homePath } from "../client";
 import type { Checkout, CheckoutSettings } from "../contract";
 import { expandHome } from "../files";
 import { worktreePathFor } from "../workspace/places";
+import { FolderPathField, type FolderQuickRoot } from "./FolderPathField";
 
 export { expandHome };
 
@@ -48,80 +48,49 @@ export function AddCheckoutDialog({
 	nodeName,
 	home,
 	listFolders,
+	quickRoots,
+	onPickNative,
+	onSwitchToClone,
 	onAdd,
 	onCancel,
 }: {
 	nodeName: string;
 	home: string;
 	/** A directory's folder names on the node; rejects when it cannot be read. */
-	listFolders: (dir: string) => Promise<string[]>;
+	listFolders?: (dir: string) => Promise<string[]>;
+	quickRoots?: readonly FolderQuickRoot[];
+	onPickNative?: (defaultPath?: string) => Promise<string | null>;
+	onSwitchToClone?: () => void;
 	onAdd: (path: string) => Promise<void>;
 	onCancel: () => void;
 }) {
 	const [value, setValue] = useState("~/");
-	const [folders, setFolders] = useState<{ dir: string; names: string[] }>();
-	const [picked, setPicked] = useState<string>();
 	const [error, setError] = useState<string>();
 	const [busy, setBusy] = useState(false);
-	const cache = useRef(new Map<string, Promise<string[]>>());
+	const busyRef = useRef(false);
 	const id = useId();
-	const parts = completionParts(value);
-	const dir = parts ? expandHome(parts.dir.length > 1 ? parts.dir.slice(0, -1) : parts.dir, home) : undefined;
 
-	useEffect(() => {
-		if (!dir) return;
-		let current = true;
-		let request = cache.current.get(dir);
-		if (!request) {
-			request = listFolders(dir).catch(() => []);
-			cache.current.set(dir, request);
-		}
-		void request.then((names) => {
-			if (current) setFolders({ dir, names });
-		});
-		return () => {
-			current = false;
-		};
-	}, [dir, listFolders]);
-
-	// Each suggestion is the whole completed path, so choosing one fills it in.
-	const suggestions = useMemo(
-		() => (parts && folders && folders.dir === dir ? matchFolders(folders.names, parts.prefix).map((name) => ({ name, path: `${parts.dir}${name}/` })) : []),
-		[parts?.dir, parts?.prefix, folders, dir],
-	);
 	const submit = async () => {
+		if (busyRef.current) return;
 		const typed = value.trim();
 		const expanded = expandHome(typed, home);
 		if (!expanded) {
 			setError("Give an absolute path, or one that starts with ~");
 			return;
 		}
+		busyRef.current = true;
 		setBusy(true);
 		setError(undefined);
 		try {
 			await onAdd(expanded.length > 1 ? expanded.replace(/\/+$/, "") : expanded);
 		} catch (failure) {
 			setError(errorText(failure));
+		} finally {
+			busyRef.current = false;
 			setBusy(false);
 		}
 	};
-	const complete = (path: string) => {
-		setValue(path);
-		setPicked(undefined);
-		setError(undefined);
-	};
-	// Tab completes the folder picked (or the first); Enter completes the one picked, or adds what is typed.
-	const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-		const chosen = suggestions.find((suggestion) => suggestion.path === picked)?.path;
-		if (event.key === "Tab" && suggestions.length > 0 && !event.shiftKey) {
-			event.preventDefault();
-			complete(chosen ?? suggestions[0]!.path);
-		} else if (event.key === "Enter") {
-			event.preventDefault();
-			if (chosen) complete(chosen);
-			else void submit();
-		}
-	};
+
 	return (
 		<Dialog open onOpenChange={(open) => !open && !busy && onCancel()}>
 			<DialogContent data-dialog="add-checkout">
@@ -130,44 +99,46 @@ export function AddCheckoutDialog({
 				<label className="mt-3 block text-[12px] font-medium text-muted" htmlFor={`${id}-path`}>
 					Folder
 				</label>
-				<Autocomplete
-					inline
-					open
-					mode="none"
-					items={suggestions}
-					itemToStringValue={(suggestion: { path: string }) => suggestion.path}
+				<FolderPathField
+					id={`${id}-path`}
+					className="mt-1"
 					value={value}
-					onValueChange={(next) => {
+					onChange={(next) => {
 						setValue(next);
-						setPicked(undefined);
 						setError(undefined);
 					}}
-					onItemHighlighted={(suggestion: { path: string } | undefined) => setPicked(suggestion?.path)}
-				>
-					<AutocompleteInput
-						id={`${id}-path`}
-						className="mt-1"
-						spellCheck={false}
-						autoComplete="off"
-						autoFocus
-						aria-invalid={error ? true : undefined}
-						onKeyDown={onKeyDown}
-						data-add-checkout-path=""
-					/>
-					<AutocompleteList aria-label="Folders" className="mt-1" data-folder-suggestions="">
-						{(suggestion: { name: string; path: string }) => (
-							<AutocompleteItem key={suggestion.path} value={suggestion} onClick={() => complete(suggestion.path)} data-folder={suggestion.name}>
-								{suggestion.name}/
-							</AutocompleteItem>
-						)}
-					</AutocompleteList>
-				</Autocomplete>
+					home={home}
+					nodeName={nodeName}
+					{...(listFolders ? { listFolders } : {})}
+					{...(quickRoots ? { quickRoots } : {})}
+					{...(onPickNative ? { onPickNative } : {})}
+					inlineSuggestions
+					autoFocus
+					disabled={busy}
+					invalid={Boolean(error)}
+					browseTitle={`Choose a folder on ${nodeName}`}
+					browseConfirmLabel="Select Folder"
+					onEnterSubmit={() => void submit()}
+					inputProps={{ "data-add-checkout-path": "" }}
+				/>
 				{error && (
 					<p className="mt-2 text-[13px] text-red" role="alert" data-dialog-error="">
 						{error}
 					</p>
 				)}
 				<DialogFooter>
+					{onSwitchToClone && (
+						<Button
+							type="button"
+							variant="ghost"
+							disabled={busy}
+							onClick={onSwitchToClone}
+							className="mr-auto px-2 text-[12px] text-muted hover:text-ink"
+							data-add-checkout-switch-clone=""
+						>
+							Clone or create new…
+						</Button>
+					)}
 					<DialogClose render={<Button variant="outline" />} disabled={busy}>
 						Cancel
 					</DialogClose>
@@ -266,7 +237,7 @@ export function NewWorktreeDialog({
 					Start from
 				</label>
 				<Input id={`${id}-base`} className="mt-1" value={base} placeholder="HEAD" spellCheck={false} autoComplete="off" onValueChange={setBase} onKeyDown={enter} data-worktree-base="" />
-				<dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12.5px]" data-worktree-preview="">
+				<dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px]" data-worktree-preview="">
 					<dt className="text-subtle">Branch</dt>
 					<dd className="truncate font-mono text-ink" data-worktree-branch-preview="">
 						{typed || "—"}
@@ -277,7 +248,7 @@ export function NewWorktreeDialog({
 					</dd>
 				</dl>
 				{checkout.settings.setupScript && (
-					<p className="mt-2 text-[12.5px] text-muted" data-worktree-setup="">
+					<p className="mt-2 text-[12px] text-muted" data-worktree-setup="">
 						Then its setup script runs there, in a terminal you can watch.
 					</p>
 				)}
@@ -537,7 +508,7 @@ export function CheckoutSettingsDialog({
 }
 
 const INPUT_AREA =
-	"w-full min-w-0 resize-y rounded-[4px] border border-line-strong bg-raised px-2 py-1.5 font-mono text-[12.5px] text-ink outline-none placeholder:text-subtle focus:border-accent focus:shadow-[0_0_0_2px_var(--color-accent-soft)]";
+	"w-full min-w-0 resize-y rounded-[4px] border border-line-strong bg-raised px-2 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-subtle focus:border-accent focus:shadow-[0_0_0_2px_var(--color-accent-soft)]";
 
 /**
  * A confirmation of something that ends or destroys (Kill, Close without saving, Remove Worktree, Forget the Key):

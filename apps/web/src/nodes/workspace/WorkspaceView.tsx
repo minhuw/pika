@@ -103,6 +103,10 @@ export interface WorkspaceViewProps {
 	checkouts?: readonly Checkout[];
 	activeWorktreePath?: string;
 	files?: NodeFiles;
+	/** Optional folder listing callback forwarded to `DraftThreadView`. */
+	listFolders?: (dir: string) => Promise<string[]>;
+	/** Native OS directory picker callback (ONLY when targeting the verified local Desktop node). */
+	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	modelProviders?: readonly HarnessModelProvider[];
 	changedFiles?: HarnessChangedFileSummary;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
@@ -665,12 +669,15 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
 				<DraftThreadView
 					key={tab.id}
+					nodeId={view.node}
 					nodeName={view.nodeName}
 					home={view.home}
 					checkouts={view.checkouts ?? []}
 					activeWorktreePath={tab.initialCwd ?? view.activeWorktreePath}
 					providers={view.modelProviders}
 					files={view.files}
+					{...(view.listFolders ? { listFolders: view.listFolders } : {})}
+					{...(view.onPickNative ? { onPickNative: view.onPickNative } : {})}
 					canManageProviders={view.clientRole === "admin"}
 					onConnectProvider={view.onConnectProvider}
 					onOpenSpawnDialog={view.onOpenSpawnDialog}

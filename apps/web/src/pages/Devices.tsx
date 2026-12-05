@@ -7,13 +7,20 @@ import { useSigningOut } from "../components/Layout";
 import { BUTTON, Callout, ConfirmDialog, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines, Switch } from "../components/ui";
 import { ApiError, apiErrorCode, authModeOf, useApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
-import { useDesktop } from "../lib/desktop";
+import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import { DEVICE_NAME_RULE, isValidDeviceName, shortUserAgent } from "../lib/devices";
 import { formatDateTime, formatRelative } from "../lib/format";
 import { indexedDbName, readStorageBase } from "../lib/storage";
 import type { BrowserSession, NodeSummary } from "../lib/types";
 import { toBase64Url } from "@pika/protocol";
 import { AddNodeModal } from "../nodes/AddNodeModal";
+import {
+	buildQuickRoots,
+	extractLocalNodeIdentity,
+	makeNativeDirectoryPicker,
+	makeNodeListFolders,
+	type LocalDesktopNodeIdentity,
+} from "../nodes/chrome/folderPickerWiring";
 import { CloneCheckoutDialog } from "../nodes/CloneCheckoutDialog";
 import { clientIdentity, IndexedDbKeyStore } from "../nodes/identity";
 import { ModelsPanel } from "../nodes/ModelsPanel";
@@ -648,25 +655,32 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 	const [diagnosticsNode, setDiagnosticsNode] = useState<NodeSummary | null>(null);
 	const [cloneNode, setCloneNode] = useState<NodeSummary | null>(null);
 	const [detectedLinger, setDetectedLinger] = useState<string | undefined>(undefined);
+	const [localNodeIdentity, setLocalNodeIdentity] = useState<LocalDesktopNodeIdentity | undefined>(undefined);
 	const [localIdentity, setLocalIdentity] = useState<{ spki: string; spkiBytes: Uint8Array; fingerprint: string } | undefined>(undefined);
+	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 
 	const nodes = useQuery({ queryKey: NODES_KEY, queryFn: () => api.listNodes() });
 
-	// Detect Linux loginctl linger status when running in Electron desktop.
+	// Detect Linux loginctl linger status and local node identity once per Desktop session.
 	useEffect(() => {
-		const localNode = desktop.bridge?.localNode;
-		if (!localNode) return;
+		const localNode = desktopBridge?.localNode;
+		if (!localNode) {
+			setLocalNodeIdentity(undefined);
+			return;
+		}
 		let cancelled = false;
 		void localNode
 			.getStatus()
 			.then((status) => {
-				if (!cancelled) setDetectedLinger(status.lingerStatus);
+				if (cancelled) return;
+				setDetectedLinger(status.lingerStatus);
+				setLocalNodeIdentity(extractLocalNodeIdentity(status));
 			})
 			.catch(() => {});
 		return () => {
 			cancelled = true;
 		};
-	}, [desktop.bridge]);
+	}, [desktopBridge]);
 
 	// Load browser SPKI identity locally when opening Add Node if NodesClient has not already started.
 	useEffect(() => {
@@ -690,11 +704,16 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 
 	const canManageNode = (nodeId: string) => Boolean(client?.channel(nodeId));
 	const managedNode = (nodes.data?.items ?? []).find((item) => item.id === selectedNodeId && canManageNode(item.id));
-	const managedNodeHome = (() => {
-		if (!managedNode) return "/";
-		const view = snapshot.nodes.find((v) => v.info.id === managedNode.id);
-		return view?.link.kind === "ready" ? view.link.welcome.home : "/";
-	})();
+	const cloneNodeView = cloneNode ? snapshot.nodes.find((v) => v.info.id === cloneNode.id) : undefined;
+	const cloneNodeHome = cloneNodeView?.link.kind === "ready" ? cloneNodeView.link.welcome.home : "/";
+	const cloneListFolders = cloneNode ? makeNodeListFolders(client?.files(cloneNode.id)) : undefined;
+	const cloneQuickRoots = cloneNode ? buildQuickRoots(cloneNodeView?.checkouts, cloneNodeHome) : undefined;
+	const clonePickNative = cloneNode
+		? makeNativeDirectoryPicker(cloneNodeView, localNodeIdentity, desktopBridge, {
+				title: `Choose folder on ${cloneNode.name}`,
+				buttonLabel: "Select Folder",
+			})
+		: undefined;
 
 	const resolvedAdminSpki = identityProp?.spki ?? client?.identitySpki() ?? localIdentity?.spki;
 	const resolvedAdminSpkiBytes = identityProp?.spkiBytes ?? client?.identitySpkiBytes() ?? localIdentity?.spkiBytes;
@@ -780,8 +799,12 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 
 			{cloneNode && client && (
 				<CloneCheckoutDialog
+					key={cloneNode.id}
 					nodeName={cloneNode.name}
-					home={managedNodeHome}
+					home={cloneNodeHome}
+					{...(cloneListFolders ? { listFolders: cloneListFolders } : {})}
+					{...(cloneQuickRoots ? { quickRoots: cloneQuickRoots } : {})}
+					{...(clonePickNative ? { onPickNative: clonePickNative } : {})}
 					onClone={async (params) => {
 						await client.cloneCheckout(cloneNode.id, params);
 						setCloneNode(null);

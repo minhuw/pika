@@ -18,6 +18,8 @@ export interface FolderPathFieldProps {
 	nodeName: string;
 	listFolders?: (dir: string) => Promise<string[]>;
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
+	/** Optional override invoked with the selected absolute path when chosen via `Browse…` (native or remote dialog). */
+	onBrowseSelect?: (selectedAbsPath: string) => void;
 	quickRoots?: readonly FolderQuickRoot[];
 	placeholder?: string;
 	disabled?: boolean;
@@ -70,6 +72,7 @@ export function FolderPathField({
 	nodeName,
 	listFolders,
 	onPickNative,
+	onBrowseSelect,
 	quickRoots,
 	placeholder,
 	disabled = false,
@@ -214,7 +217,8 @@ export function FolderPathField({
 			try {
 				const pickedPath = await onPickNative(startDir);
 				if (pickedPath?.trim()) {
-					onChange(formatDisplayPath(pickedPath, home));
+					if (onBrowseSelect) onBrowseSelect(pickedPath);
+					else onChange(formatDisplayPath(pickedPath, home));
 					setPicked(undefined);
 					setSuggestionsDismissed(true);
 				}
@@ -243,13 +247,14 @@ export function FolderPathField({
 	const handleDialogSelect = (selectedAbsPath: string) => {
 		setPickerOpen(false);
 		setNativeError(undefined);
-		onChange(formatDisplayPath(selectedAbsPath, home));
+		if (onBrowseSelect) onBrowseSelect(selectedAbsPath);
+		else onChange(formatDisplayPath(selectedAbsPath, home));
 		setPicked(undefined);
 		setSuggestionsDismissed(true);
 		inputRef.current?.focus();
 	};
 
-	const sharedInputClassName = cn("flex-1 font-mono text-[12px]", compact && "h-[26px] px-2", extraInputClassName);
+	const sharedInputClassName = cn("flex-1 font-mono text-[12px]", compact && "h-6 px-2", extraInputClassName);
 
 	const browseButton = canBrowse ? (
 		<Button
@@ -257,7 +262,7 @@ export function FolderPathField({
 			variant="outline"
 			disabled={disabled || nativePicking}
 			onClick={() => void handleBrowse()}
-			className={cn(compact ? "h-[26px] gap-1 px-2 text-[12px]" : "h-7 gap-1.5 px-2.5 text-[12px]")}
+			className={cn(compact ? "h-6 gap-1 px-2 text-[12px]" : "h-7 gap-1.5 px-2.5 text-[12px]")}
 			data-folder-browse=""
 		>
 			<Icons.folder size={compact ? 12 : 13} className="shrink-0 text-muted" />

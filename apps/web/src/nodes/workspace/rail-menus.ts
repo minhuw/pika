@@ -381,7 +381,7 @@ export function nodeMenu(state: NodeMenuState, run: NodeMenuActions): MenuEntry[
 			on && state.canAgent && run.newRpcAgent && item("new-rpc-agent", "New Agent", run.newRpcAgent, { icon: "sparkle" }),
 			on && item("new-terminal", "Open Shell in Home", run.newTerminal, { icon: "terminal" }),
 			on && item("add-checkout", "Add Repository…", run.addCheckout, { icon: "folder", ...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)) }),
-			on && run.cloneCheckout && item("clone-checkout", "Clone / Create Repo…", run.cloneCheckout, { icon: "branch", ...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)) }),
+			on && run.cloneCheckout && item("clone-checkout", "Clone or Create Repository…", run.cloneCheckout, { icon: "branch", ...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)) }),
 			on && state.canRtc && run.openDesktop && item("open-desktop", "Open DesktopTab", run.openDesktop, { icon: "node" }),
 		],
 		[
@@ -626,8 +626,8 @@ export function sidebarBackgroundMenu(state: SidebarBackgroundMenuState, run: Si
 		run.cloneCheckout &&
 		state.checkoutNodes.length > 0 &&
 		(state.checkoutNodes.length === 1
-			? item("clone-checkout", "Clone / Create Repo…", () => run.cloneCheckout!(state.checkoutNodes[0]!.id), { icon: "branch" })
-			: item("clone-checkout", "Clone / Create Repo", () => {}, {
+			? item("clone-checkout", "Clone or Create Repository…", () => run.cloneCheckout!(state.checkoutNodes[0]!.id), { icon: "branch" })
+			: item("clone-checkout", "Clone or Create Repository", () => {}, {
 					icon: "branch",
 					submenu: state.checkoutNodes.map((node) =>
 						item(`clone-checkout:${node.id}`, node.name, () => run.cloneCheckout!(node.id), { icon: "node" }),

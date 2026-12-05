@@ -787,14 +787,14 @@ export function AgentRail(props: AgentRailProps) {
 		if (checkoutNodes.length === 1) {
 			const only = checkoutNodes[0]!;
 			const items: MenuEntry[] = [
-				{ id: `add-checkout:${only.info.id}`, label: "Add Local Repository…", icon: "folder", run: () => ops.addCheckout(only.info.id) },
-				{ id: `clone-checkout:${only.info.id}`, label: "Clone Repository…", icon: "branch", run: () => ops.cloneCheckout!(only.info.id) },
+				{ id: `add-checkout:${only.info.id}`, label: "Add Existing Repository…", icon: "folder", run: () => ops.addCheckout(only.info.id) },
+				{ id: `clone-checkout:${only.info.id}`, label: "Clone or Create Repository…", icon: "branch", run: () => ops.cloneCheckout!(only.info.id) },
 			];
 			rowMenu.open({ ...menuBelow(button), items, label: "Add Project", attrs: { "data-add-project-menu": "" } });
 			return;
 		}
 		const items: MenuEntry[] = [
-			{ kind: "header", label: "Add Local Repository" },
+			{ kind: "header", label: "Add Existing Repository" },
 			...checkoutNodes.map((view) => ({
 				id: `add-checkout:${view.info.id}`,
 				label: view.info.name,
@@ -804,7 +804,7 @@ export function AgentRail(props: AgentRailProps) {
 			...(ops.cloneCheckout
 				? [
 						"separator" as const,
-						{ kind: "header" as const, label: "Clone Repository" },
+						{ kind: "header" as const, label: "Clone or Create Repository" },
 						...checkoutNodes.map((view) => ({
 							id: `clone-checkout:${view.info.id}`,
 							label: view.info.name,
@@ -1054,14 +1054,14 @@ export function AgentRail(props: AgentRailProps) {
 				{...(props.darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
 				{props.header ?? (
-					<span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
+					<span className="truncate text-[13px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
 						Agents
 					</span>
 				)}
 				<div className="ml-auto flex shrink-0 items-center gap-0.5">
 					<button
 						type="button"
-						className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+						className="flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
 						aria-label="Sidebar options"
 						aria-haspopup="menu"
 						aria-expanded={rowMenu.openFor === "Sidebar"}
@@ -1080,7 +1080,7 @@ export function AgentRail(props: AgentRailProps) {
 					{props.onCollapse && (
 						<button
 							type="button"
-							className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+							className="flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
 							aria-label="Hide sidebar"
 							aria-pressed={true}
 							onClick={props.onCollapse}
@@ -1215,7 +1215,7 @@ export function AgentRail(props: AgentRailProps) {
 							<DashboardGlyph className="text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 							<span className="min-w-0 flex-1 truncate">{props.activeFleetLabel ?? "Active fleet"}</span>
 							{liveFleetCount > 0 && (
-								<span className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium text-muted tnum" data-active-fleet-count="">
+								<span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-muted tnum" data-active-fleet-count="">
 									<span className="size-[6.5px] rounded-full bg-green-glyph" aria-hidden="true" />
 									{liveFleetCount}
 								</span>
@@ -2577,12 +2577,29 @@ function ProjectGroupView(props: ViewProps) {
 						{ready && rail && rail.projects.length === 0 && !nodeHasAnyAgents && !filter && ops && (
 							<div className="rounded-[4px] border border-[var(--ws-line,var(--color-line))] p-3 text-[12px] text-subtle" data-no-projects={nodeId}>
 								{ops.can(nodeId, "checkouts") ? (
-									<>
-										No repositories yet.{" "}
-										<button type="button" className="font-medium text-accent hover:underline" onClick={() => ops.addCheckout(nodeId)} data-empty-add-checkout="">
-											Add Repository…
-										</button>
-									</>
+									<div className="space-y-1.5">
+										<p>No repositories yet.</p>
+										<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+											<button
+												type="button"
+												className="font-medium text-accent hover:underline"
+												onClick={() => ops.addCheckout(nodeId)}
+												data-empty-add-checkout=""
+											>
+												Add Repository…
+											</button>
+											{ops.cloneCheckout && (
+												<button
+													type="button"
+													className="text-muted hover:text-ink hover:underline"
+													onClick={() => ops.cloneCheckout!(nodeId)}
+													data-empty-clone-checkout=""
+												>
+													Clone or create…
+												</button>
+											)}
+										</div>
+									</div>
 								) : (
 									<span data-update-node="">Update pika-node on {view.info.name} to see its repositories and worktrees.</span>
 								)}

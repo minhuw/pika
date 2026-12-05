@@ -8,7 +8,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { PortalContainer } from "../components/ui-shadcn/portal";
 import { useApi, type PikaApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
-import { useDesktop } from "../lib/desktop";
+import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import { bareModelOf } from "../lib/model";
 import { whenIdle } from "../lib/onDemand";
 import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
@@ -69,6 +69,13 @@ import { Splitter } from "../nodes/Splitter";
 import { ActivityRail } from "../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, SidebarGlyph, WorkspaceTopStrip } from "../nodes/chrome/Chrome";
 import { ClientSettingsView, type ClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
+import {
+	buildQuickRoots,
+	extractLocalNodeIdentity,
+	makeNativeDirectoryPicker,
+	makeNodeListFolders,
+	type LocalDesktopNodeIdentity,
+} from "../nodes/chrome/folderPickerWiring";
 import type { ModeActivityMap } from "../nodes/chrome/ModeArcSwitcher";
 import { menuBelow, useMenu, type MenuEntry } from "../nodes/chrome/Menu";
 import {
@@ -1017,6 +1024,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [actionErrorRequestId, setActionErrorRequestId] = useState<string | null>(null);
 	const [lingerWarning, setLingerWarning] = useState(false);
+	const [localNodeIdentity, setLocalNodeIdentity] = useState<LocalDesktopNodeIdentity | undefined>(undefined);
+	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 	const [permission, requestPermission] = useNotificationPermission();
 	const { catalogs: modelCatalogs, refreshModels } = useNodeModelCatalog(client, snapshot);
 	const openClientSettings = useCallback((section: ClientSettingsSection = "general") => {
@@ -1520,10 +1529,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		}
 	}, [snapshot, ready?.info.id, activeAgent]);
 
-	// Check Linux systemd user linger status when running inside Electron desktop.
+	// Check Linux systemd user linger status and local node identity once per Desktop session.
 	useEffect(() => {
-		const localNode = desktop.bridge?.localNode;
-		if (!localNode) return;
+		const localNode = desktopBridge?.localNode;
+		if (!localNode) {
+			setLocalNodeIdentity(undefined);
+			return;
+		}
 		let cancelled = false;
 		void localNode
 			.getStatus()
@@ -1531,12 +1543,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				if (cancelled) return;
 				const raw = status.lingerStatus?.toLowerCase() ?? "";
 				setLingerWarning(raw === "no" || raw.includes("linger=no"));
+				setLocalNodeIdentity(extractLocalNodeIdentity(status));
 			})
 			.catch(() => {});
 		return () => {
 			cancelled = true;
 		};
-	}, [desktop.bridge]);
+	}, [desktopBridge]);
 
 	// Handle ?resume=<sessionId> deep link from Dashboard or SessionView.
 	const resumedRef = useRef<string | null>(null);
@@ -2041,11 +2054,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		revealed.current = undefined;
 		if (latest.current.nodeId !== node) navigate(`/workspace/${encodeURIComponent(node)}`);
 	};
-	const nodeFiles = (node: string) => {
-		const files = client?.files(node);
-		if (!files) throw new Error("The node is not connected.");
-		return files;
-	};
+	const listFoldersFor = (node: string) => makeNodeListFolders(client?.files(node));
+	const quickRootsFor = (node: string) => buildQuickRoots(viewOf(node)?.checkouts, homeOf(node));
+	const nativePickerFor = (node: string, title: string) =>
+		makeNativeDirectoryPicker(viewOf(node), localNodeIdentity, desktopBridge, { title, buttonLabel: "Select Folder" });
+	const readyListFolders = makeNodeListFolders(readyFiles || undefined);
+	const readyDraftPickNative = ready ? nativePickerFor(ready.info.id, `Choose working directory on ${ready.info.name}`) : undefined;
 	const nodeClient = () => {
 		if (!client) throw new Error("Workspace is not connected.");
 		return client;
@@ -3561,29 +3575,38 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							: `Sends SIGTERM to ${paneLabel(killing.terminal!)} (pid ${killing.terminal!.pid}) on ${viewOf(killing.node)?.info.name ?? "the node"}. Anything running in it stops.`}
 				</ConfirmDialog>
 			)}
-			{spawningAgent && (
-				<AgentSpawnDialog
-					nodeName={viewOf(spawningAgent.node)?.info.name ?? spawningAgent.node}
-					defaultCwd={placePath(spawningAgent.place) ?? homeOf(spawningAgent.node)}
-					home={homeOf(spawningAgent.node)}
-					providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}
-					canManageProviders={client?.clientRole(spawningAgent.node) === "admin"}
-					onConnectProvider={(providerId) => handleConnectProvider(spawningAgent.node, providerId)}
-					onSpawn={async (params) => {
-						const { node, place: targetPlace } = spawningAgent;
-						const ws = hub.get(node);
-						const created = await nodeClient().spawnAgent(node, params);
-						ws.knowAgent(created.agentId);
-						const tab = agentTab(created.agentId);
-						ws.update(targetPlace, (current) => addTab(current, tab), { tabId: tab.id });
-						if (ws.active !== targetPlace) ws.setActive(targetPlace);
-						setSpawningAgent(null);
-						await client?.attachAgent(node, created.agentId).catch(() => {});
-						navigate(`/workspace/${encodeURIComponent(node)}/agent:${encodeURIComponent(created.agentId)}`);
-					}}
-					onCancel={() => setSpawningAgent(null)}
-				/>
-			)}
+			{spawningAgent && (() => {
+				const spawnNodeName = viewOf(spawningAgent.node)?.info.name ?? spawningAgent.node;
+				const spawnListFolders = listFoldersFor(spawningAgent.node);
+				const spawnPickNative = nativePickerFor(spawningAgent.node, `Choose working directory on ${spawnNodeName}`);
+				return (
+					<AgentSpawnDialog
+						key={`${spawningAgent.node}:${spawningAgent.place}`}
+						nodeName={spawnNodeName}
+						defaultCwd={placePath(spawningAgent.place) ?? homeOf(spawningAgent.node)}
+						home={homeOf(spawningAgent.node)}
+						{...(spawnListFolders ? { listFolders: spawnListFolders } : {})}
+						quickRoots={quickRootsFor(spawningAgent.node)}
+						{...(spawnPickNative ? { onPickNative: spawnPickNative } : {})}
+						providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}
+						canManageProviders={client?.clientRole(spawningAgent.node) === "admin"}
+						onConnectProvider={(providerId) => handleConnectProvider(spawningAgent.node, providerId)}
+						onSpawn={async (params) => {
+							const { node, place: targetPlace } = spawningAgent;
+							const ws = hub.get(node);
+							const created = await nodeClient().spawnAgent(node, params);
+							ws.knowAgent(created.agentId);
+							const tab = agentTab(created.agentId);
+							ws.update(targetPlace, (current) => addTab(current, tab), { tabId: tab.id });
+							if (ws.active !== targetPlace) ws.setActive(targetPlace);
+							setSpawningAgent(null);
+							await client?.attachAgent(node, created.agentId).catch(() => {});
+							navigate(`/workspace/${encodeURIComponent(node)}/agent:${encodeURIComponent(created.agentId)}`);
+						}}
+						onCancel={() => setSpawningAgent(null)}
+					/>
+				);
+			})()}
 			{managingModels && client && (
 				<Dialog
 					open
@@ -3668,44 +3691,64 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					{viewOf(deletingAgent.node)?.info.name ?? "the node"}. <strong className="font-medium text-ink">It cannot be undone.</strong>
 				</ConfirmDialog>
 			)}
-			{cloningCheckout && (
-				<CloneCheckoutDialog
-					nodeName={viewOf(cloningCheckout)?.info.name ?? cloningCheckout}
-					home={homeOf(cloningCheckout)}
-					onClone={async (params) => {
-						const node = cloningCheckout;
-						const added = await nodeClient().cloneCheckout(node, params);
-						setCloningCheckout(null);
-						const first = worktreeCards(added)[0];
-						if (first) openPlace(node, first.place);
-					}}
-					onCreate={async (params) => {
-						const node = cloningCheckout;
-						const added = await nodeClient().createCheckout(node, params);
-						setCloningCheckout(null);
-						const first = worktreeCards(added)[0];
-						if (first) openPlace(node, first.place);
-					}}
-					onCancel={() => setCloningCheckout(null)}
-				/>
-			)}
-			{addingCheckout && (
-				<AddCheckoutDialog
-					nodeName={viewOf(addingCheckout)?.info.name ?? addingCheckout}
-					home={homeOf(addingCheckout)}
-					listFolders={async (dir) =>
-						(await nodeFiles(addingCheckout).readDir(dir)).entries.filter((entry) => entry.kind === "dir").map((entry) => entry.name)
-					}
-					onAdd={async (path) => {
-						const node = addingCheckout;
-						const added = await nodeClient().addCheckout(node, path);
-						setAddingCheckout(null);
-						const first = worktreeCards(added)[0];
-						if (first) openPlace(node, first.place);
-					}}
-					onCancel={() => setAddingCheckout(null)}
-				/>
-			)}
+			{cloningCheckout && (() => {
+				const cloneNodeName = viewOf(cloningCheckout)?.info.name ?? cloningCheckout;
+				const cloneListFolders = listFoldersFor(cloningCheckout);
+				const clonePickNative = nativePickerFor(cloningCheckout, `Choose folder on ${cloneNodeName}`);
+				return (
+					<CloneCheckoutDialog
+						key={cloningCheckout}
+						nodeName={cloneNodeName}
+						home={homeOf(cloningCheckout)}
+						{...(cloneListFolders ? { listFolders: cloneListFolders } : {})}
+						quickRoots={quickRootsFor(cloningCheckout)}
+						{...(clonePickNative ? { onPickNative: clonePickNative } : {})}
+						onClone={async (params) => {
+							const node = cloningCheckout;
+							const added = await nodeClient().cloneCheckout(node, params);
+							setCloningCheckout(null);
+							const first = worktreeCards(added)[0];
+							if (first) openPlace(node, first.place);
+						}}
+						onCreate={async (params) => {
+							const node = cloningCheckout;
+							const added = await nodeClient().createCheckout(node, params);
+							setCloningCheckout(null);
+							const first = worktreeCards(added)[0];
+							if (first) openPlace(node, first.place);
+						}}
+						onCancel={() => setCloningCheckout(null)}
+					/>
+				);
+			})()}
+			{addingCheckout && (() => {
+				const addNodeName = viewOf(addingCheckout)?.info.name ?? addingCheckout;
+				const addListFolders = listFoldersFor(addingCheckout);
+				const addPickNative = nativePickerFor(addingCheckout, `Choose a folder on ${addNodeName}`);
+				return (
+					<AddCheckoutDialog
+						key={addingCheckout}
+						nodeName={addNodeName}
+						home={homeOf(addingCheckout)}
+						{...(addListFolders ? { listFolders: addListFolders } : {})}
+						quickRoots={quickRootsFor(addingCheckout)}
+						{...(addPickNative ? { onPickNative: addPickNative } : {})}
+						onSwitchToClone={() => {
+							const node = addingCheckout;
+							setAddingCheckout(null);
+							setCloningCheckout(node);
+						}}
+						onAdd={async (path) => {
+							const node = addingCheckout;
+							const added = await nodeClient().addCheckout(node, path);
+							setAddingCheckout(null);
+							const first = worktreeCards(added)[0];
+							if (first) openPlace(node, first.place);
+						}}
+						onCancel={() => setAddingCheckout(null)}
+					/>
+				);
+			})()}
 			{creatingWorktree && checkoutOf(creatingWorktree.node, creatingWorktree.checkoutId) && (
 				<NewWorktreeDialog
 					projectName={
@@ -4024,6 +4067,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										checkouts={ready.checkouts ?? []}
 										activeWorktreePath={placeRoot}
 										{...(readyFiles ? { files: readyFiles } : {})}
+										{...(readyListFolders ? { listFolders: readyListFolders } : {})}
+										{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
 										modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
 										{...(changedFiles ? { changedFiles } : {})}
 										{...(changedFileItems ? { changedFileItems } : {})}
@@ -4181,12 +4226,15 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 								) : (
 									<DraftThreadView
 										key={`companion-draft:${ready.info.id}`}
+										nodeId={ready.info.id}
 										nodeName={ready.info.name}
 										home={home}
 										checkouts={ready.checkouts ?? []}
 										activeWorktreePath={placeRoot}
 										providers={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
 										{...(readyFiles ? { files: readyFiles } : {})}
+										{...(readyListFolders ? { listFolders: readyListFolders } : {})}
+										{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
 										canManageProviders={client?.clientRole(ready.info.id) === "admin"}
 										onConnectProvider={(providerId) => handleConnectProvider(ready.info.id, providerId)}
 										{...(place ? { onOpenSpawnDialog: () => setSpawningAgent({ node: ready.info.id, place }) } : {})}

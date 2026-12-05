@@ -2,6 +2,8 @@ import { useId, useMemo, useState, type FormEvent } from "react";
 import { Button } from "../../components/ui-shadcn/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../../components/ui-shadcn/dialog";
 import { Input } from "../../components/ui-shadcn/input";
+import { FolderPathField, type FolderQuickRoot } from "../chrome/FolderPathField";
+import { homePath } from "../client";
 import { LIMITS, type AgentThinkingLevel, type Requests, type ServiceTier } from "../contract";
 import { expandHome } from "../files";
 import { ModelPickerPopover } from "./ModelPickerPopover";
@@ -14,6 +16,9 @@ export function AgentSpawnDialog({
 	nodeName,
 	defaultCwd,
 	home,
+	listFolders,
+	quickRoots,
+	onPickNative,
 	providers = [],
 	canManageProviders = false,
 	onConnectProvider,
@@ -23,13 +28,16 @@ export function AgentSpawnDialog({
 	nodeName: string;
 	defaultCwd: string;
 	home: string;
+	listFolders?: (dir: string) => Promise<string[]>;
+	quickRoots?: readonly FolderQuickRoot[];
+	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	providers?: readonly HarnessModelProvider[];
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
 	onSpawn: (params: Requests["agent.spawn"]) => Promise<void>;
 	onCancel: () => void;
 }) {
-	const [cwd, setCwd] = useState(defaultCwd || home || "/");
+	const [cwd, setCwd] = useState(() => homePath(defaultCwd || home || "/", home));
 	const [name, setName] = useState("");
 	const [prefs, setPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [provider, setProvider] = useState<string | undefined>(() => prefs.lastModel?.provider);
@@ -114,28 +122,42 @@ export function AgentSpawnDialog({
 				<DialogDescription>Start a managed pi session on {nodeName} with a custom directory or name.</DialogDescription>
 				<form onSubmit={(event) => void submit(event)} className="mt-3 space-y-3">
 					<div>
-						<label htmlFor={cwdId} className="block text-[12.5px] font-medium text-ink">
+						<label htmlFor={cwdId} className="block text-[12px] font-medium text-muted">
 							Working directory
 						</label>
-						<Input
+						<FolderPathField
 							id={cwdId}
+							className="mt-1"
 							value={cwd}
-							onChange={(event) => setCwd(event.target.value)}
-							placeholder="/path/to/repo"
+							onChange={(next) => {
+								setCwd(next);
+								if (error) setError(undefined);
+							}}
+							home={home}
+							nodeName={nodeName}
+							{...(listFolders ? { listFolders } : {})}
+							{...(quickRoots ? { quickRoots } : {})}
+							{...(onPickNative ? { onPickNative } : {})}
+							placeholder="/path/to/repo or ~/project"
 							disabled={busy}
 							autoFocus
-							className="mt-1 font-mono text-[12.5px]"
-							data-spawn-cwd=""
+							invalid={Boolean(error)}
+							browseTitle={`Choose working directory on ${nodeName}`}
+							browseConfirmLabel="Select Folder"
+							inputProps={{ "data-spawn-cwd": "" }}
 						/>
 					</div>
 					<div>
-						<label htmlFor={nameId} className="block text-[12.5px] font-medium text-ink">
+						<label htmlFor={nameId} className="block text-[12px] font-medium text-muted">
 							Name <span className="font-normal text-subtle">(optional)</span>
 						</label>
 						<Input
 							id={nameId}
 							value={name}
-							onChange={(event) => setName(event.target.value)}
+							onChange={(event) => {
+								setName(event.target.value);
+								if (error) setError(undefined);
+							}}
 							placeholder="Refactor auth flow"
 							disabled={busy}
 							className="mt-1"
@@ -143,10 +165,10 @@ export function AgentSpawnDialog({
 						/>
 					</div>
 					<div className="space-y-1.5">
-						<div className="text-[12.5px] font-medium text-ink">
+						<div className="text-[12px] font-medium text-muted">
 							Model &amp; thinking <span className="font-normal text-subtle">(optional)</span>
 						</div>
-						<div className="flex flex-wrap items-center gap-1.5 rounded-[6px] border border-line bg-sidebar/50 px-2 py-1.5">
+						<div className="flex flex-wrap items-center gap-1.5 rounded-[4px] border border-line bg-soft px-2 py-1.5">
 							<ModelPickerPopover
 								providers={providers}
 								provider={provider}
@@ -180,7 +202,7 @@ export function AgentSpawnDialog({
 										setThinking(undefined);
 										setServiceTier(undefined);
 									}}
-									className="ml-auto text-[11.5px] text-subtle hover:text-ink"
+									className="ml-auto text-[11px] text-subtle hover:text-ink"
 									data-spawn-reset-model=""
 								>
 									Use default
@@ -189,7 +211,7 @@ export function AgentSpawnDialog({
 						</div>
 					</div>
 					{error && (
-						<p role="alert" className="text-[12.5px] text-red" data-spawn-error="">
+						<p role="alert" className="text-[13px] text-red" data-spawn-error="">
 							{error}
 						</p>
 					)}
