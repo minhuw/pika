@@ -42,7 +42,7 @@ export const DEFAULT_RELEASE_REPO = "minhuw/pika";
 export const DEFAULT_RELEASE_URL = `https://github.com/${DEFAULT_RELEASE_REPO}/releases/download/node-stable/pika-node-manifest.json`;
 export const DEFAULT_DRAIN_TIMEOUT_SEC = 300;
 export const EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAbxpgVE7aZ9yJLu/C/lub9ggrn4VZaP5wMlkP97ET7k8=
+MCowBQYDK2VwAyEA9fQP0QchfpVIlRjKwYF4Z8he19dAJj1nVksrVkaO6Ag=
 -----END PUBLIC KEY-----
 `;
 
