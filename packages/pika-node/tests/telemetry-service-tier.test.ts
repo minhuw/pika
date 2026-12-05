@@ -1,0 +1,752 @@
+/**
+ * Unit and integration tests for live Agent View HUD telemetry aggregation, per-tool `durationMs`,
+ * throttled telemetry broadcasting, best-effort Relay chatroom summaries, and `serviceTier` support.
+ */
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+	isAgentInfo,
+	isAgentTelemetrySnapshot,
+	parseNodeMessage,
+	type AgentInfo,
+	type AgentTelemetrySnapshot,
+	type NodeMessage,
+} from "@pika/protocol/protocol";
+import { projectSessionEvent } from "../src/agent-host.ts";
+import {
+	AgentTelemetryTracker,
+	forwardServiceTierToSession,
+	installServiceTierWrapper,
+	MAX_SPARKLINE_SAMPLES,
+	MAX_TELEMETRY_TURNS,
+	MAX_TOOL_HOTSPOTS,
+	modelSupportsServiceTier,
+	serviceTierToProviderValue,
+	summarizeToolArgs,
+	TelemetryBroadcaster,
+	type ModelCostLike,
+	type ServiceTierSessionLike,
+} from "../src/agent-telemetry.ts";
+import { Daemon, type Peer } from "../src/daemon.ts";
+import { ensureDirs } from "../src/paths.ts";
+import { saveConfig } from "../src/store.ts";
+import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, type InnerClient } from "./support.ts";
+
+const MOCK_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
+const REAL_WORKER = join(ROOT, "src", "agent-host.ts");
+
+interface TestEnv {
+	home: ReturnType<typeof tempHome>;
+	workspace: ReturnType<typeof tempWorkspace>;
+	daemon: Daemon;
+	connect(role?: "admin" | "member", name?: string): InnerClient;
+	cleanup(): Promise<void>;
+}
+
+const activeEnvs: TestEnv[] = [];
+
+afterEach(async () => {
+	while (activeEnvs.length > 0) {
+		await activeEnvs.pop()!.cleanup();
+	}
+});
+
+function createEnv(
+	options: {
+		workerPath?: string;
+		injectFauxProvider?: boolean;
+		skipAgentModules?: boolean;
+		idleHibernateMs?: number;
+		telemetryThrottleMs?: number;
+		home?: ReturnType<typeof tempHome>;
+		workspace?: ReturnType<typeof tempWorkspace>;
+	} = {},
+): TestEnv {
+	const home = options.home ?? tempHome();
+	const workspace = options.workspace ?? tempWorkspace();
+	ensureDirs(home);
+	saveConfig(home, {
+		version: 1,
+		roots: [workspace.dir],
+		server: { url: "https://pika.example", credential: `pkn_${"b".repeat(43)}` },
+	});
+
+	const daemon = new Daemon({
+		paths: home,
+		account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
+		agentOptions: {
+			workerPath: options.workerPath ?? MOCK_WORKER,
+			...(options.injectFauxProvider !== undefined ? { injectFauxProvider: options.injectFauxProvider } : {}),
+			...(options.skipAgentModules !== undefined ? { skipAgentModules: options.skipAgentModules } : {}),
+			...(options.idleHibernateMs !== undefined ? { idleHibernateMs: options.idleHibernateMs } : {}),
+			...(options.telemetryThrottleMs !== undefined ? { telemetryThrottleMs: options.telemetryThrottleMs } : {}),
+		},
+	});
+
+	let peerSeq = 0;
+	const connect = (role: "admin" | "member" = "admin", name = `peer-${++peerSeq}`): InnerClient => {
+		const inbox = new Inbox();
+		let closed = false;
+		const peer: Peer = {
+			name,
+			channelId: `ch-tel-${peerSeq}`,
+			clientFingerprint: `${peerSeq}`.padStart(64, "c"),
+			role,
+			get closed() {
+				return closed;
+			},
+			send(message: NodeMessage) {
+				if (closed) return;
+				const parsed = parseNodeMessage(message);
+				if (!parsed.ok) {
+					throw new Error(`daemon emitted invalid ${message.type}: ${JSON.stringify(message).slice(0, 500)}`);
+				}
+				inbox.push(message as NodeMessage & Record<string, unknown>);
+			},
+			buffered: () => 0,
+		};
+		daemon.addPeer(peer);
+		return innerClient(
+			inbox,
+			(msg) => daemon.handle(peer, msg),
+			() => {
+				if (closed) return;
+				closed = true;
+				daemon.removePeer(peer);
+			},
+		);
+	};
+
+	const env: TestEnv = {
+		home,
+		workspace,
+		daemon,
+		connect,
+		async cleanup() {
+			await daemon.shutdown();
+			if (!options.home) home.cleanup();
+			if (!options.workspace) workspace.cleanup();
+		},
+	};
+	activeEnvs.push(env);
+	return env;
+}
+
+describe("AgentTelemetryTracker live HUD aggregation", () => {
+	it("computes TTFT, live tok/s, rolling sparkline (max 12), usage, cache savings, context breakdown, and waterfall turns", () => {
+		let now = 1_000;
+		const modelCost: ModelCostLike = {
+			input: 5.0, // $5 / 1M input
+			output: 25.0, // $25 / 1M output
+			cacheRead: 0.5, // $0.50 / 1M cache read ($4.50 saved per 1M!)
+			cacheWrite: 6.25, // $6.25 / 1M cache write
+		};
+		let ctxTokens = 56_000;
+
+		const tracker = new AgentTelemetryTracker({
+			now: () => now,
+			sparklineIntervalMs: 100,
+			modelCostProvider: () => modelCost,
+			contextProvider: () => ({
+				contextUsage: { tokens: ctxTokens, contextWindow: 200_000, percent: Math.round((ctxTokens / 200_000) * 100) },
+				contextWindow: 200_000,
+				systemTokens: 8_000,
+			}),
+		});
+
+		// Before any context tokens or turns exist, snapshot is undefined.
+		ctxTokens = 0;
+		expect(tracker.snapshot()).toBeUndefined();
+		ctxTokens = 56_000;
+
+		// Turn 1 starts at t=1000
+		tracker.onEvent({ type: "turn_start" });
+		// First thinking token arrives at t=1450 -> TTFT = 450ms
+		now = 1_450;
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+		now = 1_950;
+		// 200 chars = ~50 tokens over 500ms -> 100 tok/s
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "a".repeat(200) },
+		});
+		const liveMid = tracker.snapshot()!;
+		expect(isAgentTelemetrySnapshot(liveMid)).toBe(true);
+		expect(liveMid.ttftMs).toBe(450);
+		expect(liveMid.tokensPerSec).toBe(100);
+		expect(liveMid.sparkline).toEqual([100]);
+		expect(liveMid.turns).toHaveLength(1);
+		expect(liveMid.turns![0]!.ttftMs).toBe(450);
+
+		// End thinking at t=2450 (thinkingMs = 1000), stream text from 2450..3450 (outputMs = 1000)
+		now = 2_450;
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_end", contentIndex: 0 } });
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 1 } });
+		now = 2_950;
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "b".repeat(160) },
+		});
+		now = 3_450;
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "c".repeat(160) },
+		});
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 1 } });
+
+		// Two parallel tool calls overlapping [3500..4100] and [3600..3900] -> wall toolMs = 600, total tool duration = 900
+		now = 3_500;
+		tracker.onEvent({
+			type: "tool_execution_start",
+			toolCallId: "tc-1",
+			toolName: "bash",
+			args: { command: "pnpm test" },
+		});
+		now = 3_600;
+		tracker.onEvent({
+			type: "tool_execution_start",
+			toolCallId: "tc-2",
+			toolName: "read",
+			args: { path: "packages/protocol/src/protocol.ts" },
+		});
+		now = 3_900;
+		const end2 = tracker.onEvent({
+			type: "tool_execution_end",
+			toolCallId: "tc-2",
+			toolName: "read",
+			isError: false,
+		});
+		expect(end2.durationMs).toBe(300);
+
+		now = 4_100;
+		const end1 = tracker.onEvent({
+			type: "tool_execution_end",
+			toolCallId: "tc-1",
+			toolName: "bash",
+			isError: true,
+		});
+		expect(end1.durationMs).toBe(600);
+
+		// Authoritative usage delivered at message_end AND echoed at turn_end -> must NEVER double-count!
+		const assistantMsg = {
+			role: "assistant",
+			content: [{ type: "thinking", thinking: "a".repeat(200) }, { type: "text", text: "b".repeat(320) }],
+			usage: {
+				input: 4_000,
+				output: 240, // includes 100 reasoning tokens -> 100 thinking + 140 output
+				reasoning: 100,
+				cacheRead: 40_000,
+				cacheWrite: 2_000,
+				totalTokens: 46_240,
+				cost: {
+					input: 0.02,
+					output: 0.006,
+					cacheRead: 0.02,
+					cacheWrite: 0.0125,
+					total: 0.0585,
+				},
+			},
+		};
+		tracker.onEvent({ type: "message_end", message: assistantMsg });
+		tracker.onEvent({ type: "turn_end", message: assistantMsg });
+		tracker.onEvent({ type: "agent_end", messages: [assistantMsg] });
+
+		const snap = tracker.snapshot()!;
+		expect(isAgentTelemetrySnapshot(snap)).toBe(true);
+		expect(snap.ttftMs).toBe(450);
+		// Finalized turn: 240 generated tokens over (1000 + 1000)ms = 120 tok/s
+		expect(snap.tokensPerSec).toBe(120);
+		expect(snap.usage).toEqual({
+			input: 4_000,
+			output: 140,
+			thinking: 100,
+			cacheRead: 40_000,
+			cacheWrite: 2_000,
+			totalTokens: 46_240,
+			costUsd: 0.0585,
+			// 40k cacheRead * ($5 - $0.50)/1M = $0.18 saved!
+			cacheSavedUsd: 0.18,
+		});
+		// Context breakdown sums exactly to ctxTokens (56_000) with system carved cleanly from cacheRead prefix.
+		expect(snap.contextBreakdown).toEqual({
+			system: 8_000,
+			cacheRead: 32_000,
+			input: 15_760,
+			thinking: 100,
+			output: 140,
+			window: 200_000,
+		});
+		const bd = snap.contextBreakdown!;
+		expect(bd.system + bd.cacheRead + bd.input + bd.thinking + bd.output).toBe(ctxTokens);
+
+		// Waterfall turn entry has exact timings, zero middle-dots, and tool count.
+		expect(snap.turns).toHaveLength(1);
+		expect(snap.turns![0]).toMatchObject({
+			id: "turn-1",
+			turnIndex: 1,
+			ttftMs: 450,
+			thinkingMs: 1_000,
+			outputMs: 1_000,
+			toolMs: 600, // parallel wall-clock time!
+			tokensPerSec: 120,
+			thinkingTokens: 100,
+			outputTokens: 140,
+			toolCount: 2,
+			costUsd: 0.0585,
+		});
+		expect(snap.turns![0]!.detail).not.toContain("·");
+
+		// Tool stats reflect both calls, error count, sorted byTool, and hotspots.
+		expect(snap.toolStats).toEqual({
+			totalCalls: 2,
+			errorCount: 1,
+			totalDurationMs: 900,
+			byTool: [
+				{ name: "bash", calls: 1, errors: 1, totalMs: 600 },
+				{ name: "read", calls: 1, errors: 0, totalMs: 300 },
+			],
+			hotspots: [
+				{ callId: "tc-1", name: "bash", summary: "pnpm test", durationMs: 600, isError: true },
+				{ callId: "tc-2", name: "read", summary: "packages/protocol/src/protocol.ts", durationMs: 300 },
+			],
+		});
+	});
+
+	it("caps sparkline at 12 samples, turns at 16 most recent, and hotspots at top 6 slowest calls", () => {
+		let now = 0;
+		const tracker = new AgentTelemetryTracker({ now: () => now, sparklineIntervalMs: 50 });
+
+		// Run 20 turns with 1 tool call each (durations 100..2000ms)
+		for (let i = 1; i <= 20; i++) {
+			now += 100;
+			tracker.onEvent({ type: "turn_start" });
+			now += 100;
+			tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } });
+			now += 500;
+			tracker.onEvent({
+				type: "message_update",
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x".repeat(40 * i) },
+			});
+			tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0 } });
+			tracker.onEvent({
+				type: "tool_execution_start",
+				toolCallId: `tc-${i}`,
+				toolName: i % 2 === 0 ? "bash" : "read",
+				args: i % 2 === 0 ? { command: `cmd-${i}` } : { path: `file-${i}.ts` },
+			});
+			now += i * 100;
+			tracker.onEvent({
+				type: "tool_execution_end",
+				toolCallId: `tc-${i}`,
+				toolName: i % 2 === 0 ? "bash" : "read",
+				isError: i === 18,
+				durationMs: i * 100,
+			});
+			tracker.onEvent({
+				type: "turn_end",
+				message: {
+					role: "assistant",
+					usage: { input: 100, output: 10 * i, cacheRead: 0, cacheWrite: 0, totalTokens: 100 + 10 * i },
+				},
+			});
+		}
+
+		const snap = tracker.snapshot()!;
+		expect(isAgentTelemetrySnapshot(snap)).toBe(true);
+		expect(snap.sparkline!.length).toBe(MAX_SPARKLINE_SAMPLES);
+		expect(snap.turns!.length).toBe(MAX_TELEMETRY_TURNS);
+		expect(snap.turns![0]!.turnIndex).toBe(5); // 20 - 16 + 1
+		expect(snap.turns!.at(-1)!.turnIndex).toBe(20);
+		expect(snap.toolStats!.totalCalls).toBe(20);
+		expect(snap.toolStats!.errorCount).toBe(1);
+		expect(snap.toolStats!.hotspots).toHaveLength(MAX_TOOL_HOTSPOTS);
+		expect(snap.toolStats!.hotspots.map((h) => h.durationMs)).toEqual([2000, 1900, 1800, 1700, 1600, 1500]);
+		expect(snap.toolStats!.hotspots[2]).toMatchObject({ callId: "tc-18", isError: true });
+	});
+
+	it("tracks Relay chatrooms best-effort (rooms list, incoming unread, send/read clear, representative) and omits when empty", () => {
+		let now = 5_000;
+		const tracker = new AgentTelemetryTracker({
+			now: () => now,
+			sessionIdProvider: () => "sess-self",
+		});
+
+		// Empty by default -> no chatrooms field.
+		expect(tracker.snapshot()).toBeUndefined();
+
+		// HTTP GET /api/relay/v1/rooms response
+		const changed1 = tracker.ingestRelayHttpReply("/api/relay/v1/rooms", {
+			items: [
+				{
+					name: "release-prep",
+					representative: "sess-self",
+					members: [{ sessionId: "sess-self" }, { sessionId: "sess-2" }, { sessionId: "sess-3" }],
+					lastMessage: {
+						from: { kind: "session", sessionId: "sess-2", name: "Builder" },
+						text: "Green build on main",
+						at: 4_800,
+					},
+				},
+				{
+					// Not a member -> ignored
+					name: "unrelated-room",
+					members: [{ sessionId: "sess-other" }],
+				},
+			],
+		});
+		expect(changed1).toBe(true);
+		expect(tracker.snapshot()?.chatrooms).toEqual([
+			{
+				room: "release-prep",
+				unread: 0,
+				peerCount: 3,
+				lastSender: "Builder",
+				lastPreview: "Green build on main",
+				lastAt: 4_800,
+				isRep: true,
+			},
+		]);
+
+		// Inbound room message increments unread and updates preview
+		now = 5_500;
+		tracker.ingestRelayFrame(
+			{
+				type: "message",
+				room: "#release-prep",
+				from: { kind: "session", sessionId: "sess-3", name: "QA" },
+				text: "Verified \x1b[31mdiff\x1b[0m cleanly",
+				sentAt: 5_500,
+			},
+			"in",
+		);
+		expect(tracker.snapshot()?.chatrooms?.[0]).toMatchObject({
+			room: "release-prep",
+			unread: 1,
+			lastSender: "QA",
+			lastPreview: "Verified diff cleanly",
+			lastAt: 5_500,
+		});
+
+		// Outbound send clears unread
+		now = 6_000;
+		tracker.ingestRelayFrame({ type: "send", to: "#release-prep", text: "Merging now" }, "out");
+		expect(tracker.snapshot()?.chatrooms?.[0]).toMatchObject({
+			room: "release-prep",
+			unread: 0,
+			lastSender: "you",
+			lastPreview: "Merging now",
+			lastAt: 6_000,
+		});
+
+		// Representative change frame updates isRep
+		tracker.ingestRelayFrame({ type: "room", room: "release-prep", representative: "sess-2" }, "in");
+		expect(tracker.snapshot()?.chatrooms?.[0]?.isRep).toBe(false);
+	});
+
+	it("attaches durationMs onto projected tool_execution_end events and summarizes tool args cleanly", () => {
+		const projectedComputed = projectSessionEvent(
+			"a1",
+			{
+				type: "tool_execution_end",
+				toolCallId: "tc-1",
+				toolName: "bash",
+				result: { content: [] },
+				isError: false,
+			} as never,
+			{ durationMs: 247.6 },
+		);
+		expect(projectedComputed).toMatchObject({
+			type: "tool_execution_end",
+			agentId: "a1",
+			toolCallId: "tc-1",
+			durationMs: 248,
+		});
+
+		const projectedNative = projectSessionEvent("a1", {
+			type: "tool_execution_end",
+			toolCallId: "tc-2",
+			toolName: "read",
+			result: { content: [] },
+			isError: false,
+			durationMs: 19,
+		} as never);
+		expect(projectedNative).toMatchObject({ durationMs: 19 });
+
+		expect(summarizeToolArgs("bash", { command: "pnpm   test\n--run" })).toBe("pnpm test --run");
+		expect(summarizeToolArgs("ffgrep", { pattern: "ServiceTier", path: "packages/protocol" })).toBe(
+			"ServiceTier in packages/protocol",
+		);
+		expect(summarizeToolArgs("relay_post", { room: "#backend", text: "hi" })).toBe("#backend");
+	});
+
+	it("seeds cumulative usage from historical session entries on rebind/resume", () => {
+		const tracker = new AgentTelemetryTracker({
+			modelCostProvider: () => ({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }),
+		});
+		tracker.seedFromEntries([
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "thinking", thinking: "a".repeat(400) }, { type: "text", text: "done" }],
+					usage: { input: 1_000, output: 200, cacheRead: 10_000, cacheWrite: 0, totalTokens: 11_200 },
+				},
+			},
+		]);
+		const snap = tracker.snapshot()!;
+		expect(snap.usage).toEqual({
+			input: 1_000,
+			thinking: 100, // estimated from 400-char thinking block
+			output: 100,
+			cacheRead: 10_000,
+			cacheWrite: 0,
+			totalTokens: 11_200,
+			costUsd: 0.009,
+			cacheSavedUsd: 0.027,
+		});
+	});
+});
+
+describe("TelemetryBroadcaster throttling", () => {
+	it("coalesces rapid delta bursts to leading + trailing emissions without flooding, and flushes barriers immediately", async () => {
+		const emitted: AgentTelemetrySnapshot[] = [];
+		const broadcaster = new TelemetryBroadcaster((snap) => emitted.push(snap), 40);
+
+		// Burst of 30 rapid updates -> leading emit immediately, rest coalesced into 1 trailing emit.
+		for (let i = 1; i <= 30; i++) {
+			broadcaster.schedule(() => ({ tokensPerSec: i }), false);
+		}
+		expect(emitted).toEqual([{ tokensPerSec: 1 }]);
+
+		await new Promise((r) => setTimeout(r, 70));
+		expect(emitted).toEqual([{ tokensPerSec: 1 }, { tokensPerSec: 30 }]);
+
+		// Barrier update flushes immediately even inside throttle window.
+		broadcaster.schedule(() => ({ tokensPerSec: 40 }), false);
+		broadcaster.schedule(() => ({ tokensPerSec: 99 }), true);
+		expect(emitted.at(-1)).toEqual({ tokensPerSec: 99 });
+		broadcaster.cancel();
+	});
+});
+
+describe("Service Tier forwarding & graceful degradation", () => {
+	it("maps standard/fast/flex to OpenAI Responses service_tier without stacking wrappers and ignores unsupported APIs", async () => {
+		expect(serviceTierToProviderValue("standard")).toBe("default");
+		expect(serviceTierToProviderValue("fast")).toBe("priority");
+		expect(serviceTierToProviderValue("flex")).toBe("flex");
+		expect(modelSupportsServiceTier({ api: "openai-responses" })).toBe(true);
+		expect(modelSupportsServiceTier({ api: "openai-codex-responses" })).toBe(true);
+		expect(modelSupportsServiceTier({ api: "anthropic-messages" })).toBe(false);
+
+		let activeTier: "standard" | "fast" | "flex" = "fast";
+		const capturedCalls: Array<{ model: Record<string, unknown>; options?: Record<string, unknown>; payload?: unknown }> = [];
+		const baseStream = async (model: { api?: string } & Record<string, unknown>, _ctx: unknown, options?: Record<string, unknown>) => {
+			const basePayload = { model: model.id, input: [] };
+			const transformed =
+				typeof options?.onPayload === "function"
+					? await (options.onPayload as (p: unknown, m: unknown) => unknown)(basePayload, model)
+					: basePayload;
+			capturedCalls.push({ model, options, payload: transformed ?? basePayload });
+			return {};
+		};
+
+		const nativeCalls: string[] = [];
+		const session: ServiceTierSessionLike = {
+			setServiceTier: (tier) => {
+				nativeCalls.push(tier);
+			},
+			agent: { streamFunction: baseStream },
+		};
+
+		// Installing repeatedly never stacks wrappers.
+		installServiceTierWrapper(session, () => activeTier);
+		const wrappedFn = session.agent!.streamFunction;
+		forwardServiceTierToSession(session, "fast", () => activeTier);
+		expect(session.agent!.streamFunction).toBe(wrappedFn);
+		expect(nativeCalls).toEqual(["fast"]);
+
+		// 1. OpenAI Responses + fast -> priority
+		await session.agent!.streamFunction!({ api: "openai-responses", id: "gpt-6.2-astra" }, {}, {});
+		expect(capturedCalls[0]!.options?.serviceTier).toBe("priority");
+		expect(capturedCalls[0]!.payload).toEqual({ model: "gpt-6.2-astra", input: [], service_tier: "priority" });
+
+		// 2. Switch to flex -> flex
+		activeTier = "flex";
+		await session.agent!.streamFunction!({ api: "openai-codex-responses", id: "gpt-6.2-sol" }, {}, {});
+		expect(capturedCalls[1]!.options?.serviceTier).toBe("flex");
+		expect(capturedCalls[1]!.payload).toEqual({ model: "gpt-6.2-sol", input: [], service_tier: "flex" });
+
+		// 3. Switch to standard -> passes through untouched
+		activeTier = "standard";
+		await session.agent!.streamFunction!({ api: "openai-responses", id: "gpt-6.2-astra" }, {}, {});
+		expect(capturedCalls[2]!.options?.serviceTier).toBeUndefined();
+		expect(capturedCalls[2]!.payload).toEqual({ model: "gpt-6.2-astra", input: [] });
+
+		// 4. Unsupported API (Anthropic) with fast -> passes through untouched without error
+		activeTier = "fast";
+		await session.agent!.streamFunction!({ api: "anthropic-messages", id: "claude-fable-5-2" }, {}, {});
+		expect(capturedCalls[3]!.options?.serviceTier).toBeUndefined();
+		expect(capturedCalls[3]!.payload).toEqual({ model: "claude-fable-5-2", input: [] });
+
+		// 5. Older Pi build whose setServiceTier throws or is absent -> degrades gracefully without throwing
+		const throwingSession: ServiceTierSessionLike = {
+			setServiceTier: () => {
+				throw new Error("unsupported in older Pi build");
+			},
+		};
+		expect(() => forwardServiceTierToSession(throwingSession, "fast")).not.toThrow();
+	});
+});
+
+describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real agent-host telemetry)", () => {
+	it("persists serviceTier via spawn, agent.set_service_tier, and agent.command across restart & hibernation, and merges workspace rooms", async () => {
+		const home = tempHome();
+		const workspace = tempWorkspace();
+		try {
+			const env1 = createEnv({ home, workspace });
+			const c = env1.connect("admin");
+
+			// Welcome advertises additive telemetry & service_tier capabilities
+			const welcome = await c.inbox.waitFor((m) => m.type === "welcome");
+			expect(welcome.capabilities).toContain("agent.telemetry");
+			expect(welcome.capabilities).toContain("agent.service_tier");
+
+			// Spawn with initial serviceTier: "fast"
+			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+				cwd: workspace.dir,
+				name: "Tiered Agent",
+				serviceTier: "fast",
+			});
+			expect(agent.serviceTier).toBe("fast");
+
+			// Switch via dedicated agent.set_service_tier RPC -> "flex"
+			const { agent: updated } = await c.request<{ agent: AgentInfo }>("agent.set_service_tier", {
+				agentId: agent.agentId,
+				serviceTier: "flex",
+			});
+			expect(updated.serviceTier).toBe("flex");
+
+			// Switch via agent.command set_model with serviceTier -> "standard"
+			await c.request("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "set_model", provider: "openai", modelId: "gpt-6.2-astra", serviceTier: "standard" },
+			});
+			const listAfterModel = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
+			expect(listAfterModel.agents.find((a) => a.agentId === agent.agentId)?.serviceTier).toBe("standard");
+
+			// Switch back to "fast" via agent.command set_service_tier
+			await c.request("agent.command", {
+				agentId: agent.agentId,
+				command: { type: "set_service_tier", serviceTier: "fast" },
+			});
+
+			// Workspace sync with rooms populates telemetry.chatrooms best-effort
+			const changed = env1.daemon.agents.applyWorkspaceSync([
+				{ agentId: agent.agentId, workspaceId: "ws_123", rooms: ["#ws-123", "backend-team"] },
+			]);
+			expect(changed).toBe(true);
+			const listWithRooms = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
+			const withRooms = listWithRooms.agents.find((a) => a.agentId === agent.agentId)!;
+			expect(withRooms.telemetry?.chatrooms?.map((r) => r.room)).toEqual(["ws-123", "backend-team"]);
+
+			// Verify agents.json stays at schema version 1 (rollback safe!)
+			const savedCatalog = JSON.parse(readFileSync(home.agents, "utf8")) as { version: number; agents: Array<{ serviceTier?: string }> };
+			expect(savedCatalog.version).toBe(1);
+			expect(savedCatalog.agents[0]?.serviceTier).toBe("fast");
+
+			// Shutdown & restart daemon -> hibernated agent retains serviceTier and accepts set_service_tier without hydrating
+			await env1.daemon.shutdown();
+			activeEnvs.pop();
+
+			const env2 = createEnv({ home, workspace });
+			const c2 = env2.connect("admin");
+			const listed2 = await c2.request<{ agents: AgentInfo[] }>("agent.list", {});
+			const restored = listed2.agents.find((a) => a.agentId === agent.agentId)!;
+			expect(restored.runState).toBe("hibernated");
+			expect(restored.serviceTier).toBe("fast");
+
+			const { agent: hibUpdated } = await c2.request<{ agent: AgentInfo }>("agent.set_service_tier", {
+				agentId: agent.agentId,
+				serviceTier: "flex",
+			});
+			expect(hibUpdated.serviceTier).toBe("flex");
+			expect(hibUpdated.runState).toBe("hibernated");
+		} finally {
+			while (activeEnvs.length > 0) {
+				await activeEnvs.pop()!.cleanup();
+			}
+			home.cleanup();
+			workspace.cleanup();
+		}
+	});
+
+	it("emits live HUD telemetry and tool_execution_end durationMs from a real headless agent-host worker", async () => {
+		const env = createEnv({
+			workerPath: REAL_WORKER,
+			injectFauxProvider: true,
+			skipAgentModules: true,
+			telemetryThrottleMs: 10,
+		});
+		const sampleFile = join(env.workspace.dir, "hello.txt");
+		writeFileSync(sampleFile, "hello telemetry world\n", "utf8");
+
+		const c = env.connect("admin");
+		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			cwd: env.workspace.dir,
+			name: "Real Telemetry Worker",
+			serviceTier: "fast",
+		});
+		expect(agent.serviceTier).toBe("fast");
+		await c.request("agent.attach", { agentId: agent.agentId });
+
+		// Trigger a real tool call (`read`) followed by assistant completion through Pi's faux provider.
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: {
+				type: "prompt",
+				message: `__FAUX_CALL_TOOL__ read ${JSON.stringify({ path: sampleFile })}`,
+			},
+		});
+
+		// Wait for tool_execution_end event carrying numeric durationMs
+		const toolEndFrame = await c.inbox.waitFor(
+			(m) =>
+				m.type === "agent.event" &&
+				m.agentId === agent.agentId &&
+				(m.event as Record<string, unknown>).type === "tool_execution_end",
+			15_000,
+		);
+		const toolEndPayload = toolEndFrame.event as Record<string, unknown>;
+		expect(toolEndPayload.toolName).toBe("read");
+		expect(typeof toolEndPayload.durationMs).toBe("number");
+		expect(toolEndPayload.durationMs as number).toBeGreaterThanOrEqual(0);
+
+		// Wait for idle status with finalized live telemetry snapshot
+		const idleStatus = await c.inbox.waitFor(
+			(m) => {
+				if (m.type !== "agent.status") return false;
+				const info = m.agent as AgentInfo;
+				return info.agentId === agent.agentId && info.runState === "idle" && (info.telemetry?.toolStats?.totalCalls ?? 0) >= 1;
+			},
+			15_000,
+		);
+		const settledAgent = idleStatus.agent as AgentInfo;
+		expect(isAgentInfo(settledAgent)).toBe(true);
+		expect(settledAgent.serviceTier).toBe("fast");
+		expect(settledAgent.telemetry).toBeDefined();
+		expect(isAgentTelemetrySnapshot(settledAgent.telemetry)).toBe(true);
+		expect(settledAgent.telemetry!.toolStats!.totalCalls).toBeGreaterThanOrEqual(1);
+		expect(settledAgent.telemetry!.toolStats!.byTool.some((t) => t.name === "read")).toBe(true);
+		expect(settledAgent.telemetry!.toolStats!.hotspots[0]?.name).toBe("read");
+		expect(settledAgent.telemetry!.toolStats!.hotspots[0]?.summary).toContain("hello.txt");
+		expect((settledAgent.telemetry!.turns?.length ?? 0)).toBeGreaterThanOrEqual(1);
+
+		// Switch service tier live on the real worker -> persists and broadcasts cleanly without error
+		const { agent: flexAgent } = await c.request<{ agent: AgentInfo }>("agent.set_service_tier", {
+			agentId: agent.agentId,
+			serviceTier: "flex",
+		});
+		expect(flexAgent.serviceTier).toBe("flex");
+	}, 25_000);
+});

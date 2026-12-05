@@ -1,0 +1,1561 @@
+/**
+ * Live Agent View HUD telemetry aggregation, Service Tier forwarding, best-effort Relay chatroom
+ * summaries, and throttled snapshot broadcasting for `agent-host` workers.
+ */
+import {
+	sanitize,
+	type AgentContextBreakdown,
+	type AgentContextUsage,
+	type AgentTelemetrySnapshot,
+	type AgentToolHotspot,
+	type AgentToolStatEntry,
+	type AgentToolStats,
+	type AgentTurnTelemetry,
+	type AgentUsageTelemetry,
+	type ServiceTier,
+} from "@pika/protocol/protocol";
+
+export const MAX_SPARKLINE_SAMPLES = 12;
+export const MAX_TELEMETRY_TURNS = 16;
+export const MAX_TOOL_HOTSPOTS = 6;
+export const MAX_TOOL_STATS_BY_TOOL = 32;
+export const MAX_CHATROOMS = 32;
+export const DEFAULT_TELEMETRY_THROTTLE_MS = 250;
+export const DEFAULT_SPARKLINE_INTERVAL_MS = 250;
+const STREAM_RATE_WINDOW_MS = 1_500;
+const MAX_TOOL_SUMMARY_CHARS = 120;
+const MAX_TURN_DETAIL_CHARS = 240;
+const MAX_CHATROOM_SENDER_CHARS = 128;
+const MAX_CHATROOM_PREVIEW_CHARS = 160;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Service Tier support
+
+export type ProviderServiceTierValue = "default" | "priority" | "flex";
+
+/** Pi-ai provider APIs whose request options accept OpenAI-style `serviceTier` / `service_tier`. */
+export const OPENAI_SERVICE_TIER_APIS = new Set([
+	"openai-responses",
+	"openai-codex-responses",
+	"cliproxyapi-codex-responses",
+	"azure-openai-responses",
+]);
+
+const SERVICE_TIER_TO_PROVIDER: Record<ServiceTier, ProviderServiceTierValue> = {
+	standard: "default",
+	fast: "priority",
+	flex: "flex",
+};
+
+/** Maps a Pika `ServiceTier` to the provider wire value (`standard` → `default`, `fast` → `priority`, `flex` → `flex`). */
+export function serviceTierToProviderValue(tier: ServiceTier): ProviderServiceTierValue {
+	return SERVICE_TIER_TO_PROVIDER[tier];
+}
+
+/** Whether `model` uses an API that accepts OpenAI-style `service_tier` parameters. */
+export function modelSupportsServiceTier(model: { api?: string } | undefined | null): boolean {
+	return Boolean(model?.api && OPENAI_SERVICE_TIER_APIS.has(model.api));
+}
+
+export type ServiceTierStreamFn = (
+	model: { api?: string } & Record<string, unknown>,
+	context: unknown,
+	options?: Record<string, unknown>,
+) => unknown;
+
+export interface ServiceTierSessionLike {
+	setServiceTier?: (tier: ServiceTier) => unknown;
+	agent?: {
+		setServiceTier?: (tier: ServiceTier) => unknown;
+		streamFunction?: ServiceTierStreamFn;
+	};
+}
+
+const WRAPPED_STREAM_FNS = new WeakSet<ServiceTierStreamFn>();
+
+/**
+ * Installs a single non-stacking `streamFunction` wrapper on `session.agent` that forwards the
+ * active `ServiceTier` for supported provider APIs while degrading gracefully on unsupported
+ * models or older Pi builds.
+ */
+export function installServiceTierWrapper(
+	session: ServiceTierSessionLike | undefined,
+	getTier: () => ServiceTier | undefined,
+): void {
+	const agent = session?.agent;
+	if (!agent || typeof agent.streamFunction !== "function") return;
+	if (WRAPPED_STREAM_FNS.has(agent.streamFunction)) return;
+
+	const base = agent.streamFunction;
+	const wrapped: ServiceTierStreamFn = (model, context, options) => {
+		const tier = getTier();
+		if (!tier || tier === "standard" || !modelSupportsServiceTier(model)) {
+			return base(model, context, options);
+		}
+		const providerTier = serviceTierToProviderValue(tier);
+		const previousOnPayload =
+			typeof options?.onPayload === "function"
+				? (options.onPayload as (payload: unknown, payloadModel: unknown) => unknown)
+				: undefined;
+		return base(model, context, {
+			...(options ?? {}),
+			serviceTier: providerTier,
+			onPayload: async (payload: unknown, payloadModel: unknown) => {
+				const transformed = previousOnPayload ? await previousOnPayload(payload, payloadModel) : undefined;
+				const finalPayload = transformed === undefined ? payload : transformed;
+				if (!finalPayload || typeof finalPayload !== "object" || Array.isArray(finalPayload)) {
+					return finalPayload;
+				}
+				return { ...(finalPayload as Record<string, unknown>), service_tier: providerTier };
+			},
+		});
+	};
+	WRAPPED_STREAM_FNS.add(wrapped);
+	agent.streamFunction = wrapped;
+}
+
+/**
+ * Applies `tier` to a live Pi `AgentSession` via native `setServiceTier` (when available) and the
+ * `streamFunction` wrapper, swallowing any error on older Pi builds.
+ */
+export function forwardServiceTierToSession(
+	session: ServiceTierSessionLike | undefined,
+	tier: ServiceTier,
+	getTier: () => ServiceTier | undefined = () => tier,
+): void {
+	if (!session) return;
+	installServiceTierWrapper(session, getTier);
+	try {
+		if (typeof session.setServiceTier === "function") {
+			void session.setServiceTier(tier);
+		} else if (typeof session.agent?.setServiceTier === "function") {
+			void session.agent.setServiceTier(tier);
+		}
+	} catch {
+		// Older Pi builds or providers without native setServiceTier degrade gracefully.
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Usage, cost & formatting helpers
+
+export interface ModelCostRatesLike {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+export interface ModelCostLike extends ModelCostRatesLike {
+	tiers?: readonly (ModelCostRatesLike & { inputTokensAbove: number })[];
+}
+
+interface RawUsageLike {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	reasoning?: number;
+	totalTokens?: number;
+	cost?: {
+		input?: number;
+		output?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+		total?: number;
+	};
+}
+
+interface AssistantMessageLike {
+	role?: string;
+	content?: unknown;
+	usage?: RawUsageLike;
+	durationMs?: number;
+	timestamp?: number;
+}
+
+function nonNegInt(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+}
+
+function nonNegFloat(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function roundUsd(value: number): number {
+	if (!Number.isFinite(value) || value <= 0) return 0;
+	return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function roundTps(value: number): number {
+	if (!Number.isFinite(value) || value <= 0) return 0;
+	return value >= 10 ? Math.round(value) : Math.round(value * 10) / 10;
+}
+
+function cleanText(raw: unknown, maxChars: number): string {
+	const cleaned = sanitize(raw).replace(/\s+/g, " ").trim();
+	if (!cleaned) return "";
+	return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned;
+}
+
+function fmtSeconds(ms: number): string {
+	const sec = Math.max(0, ms) / 1000;
+	if (sec < 1) return `${sec.toFixed(2)}s`;
+	if (sec < 10) return `${sec.toFixed(1)}s`;
+	return `${Math.round(sec)}s`;
+}
+
+function fmtTokensShort(tokens: number): string {
+	if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+	if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+	return `${Math.round(tokens)}`;
+}
+
+function fmtCostShort(usd: number): string {
+	if (usd >= 10) return `$${usd.toFixed(1).replace(/\.0$/, "")}`;
+	if (usd < 0.01) return `$${usd.toFixed(4)}`;
+	return `$${usd.toFixed(2)}`;
+}
+
+function resolveModelCostRates(cost: ModelCostLike | undefined, totalInputTokens: number): ModelCostRatesLike | undefined {
+	if (!cost) return undefined;
+	let rates: ModelCostRatesLike = cost;
+	let matchedThreshold = -1;
+	for (const tier of cost.tiers ?? []) {
+		if (totalInputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+			rates = tier;
+			matchedThreshold = tier.inputTokensAbove;
+		}
+	}
+	return rates;
+}
+
+function countThinkingCharsInContent(content: unknown): number {
+	if (!Array.isArray(content)) return 0;
+	let chars = 0;
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const rec = block as { type?: unknown; thinking?: unknown; text?: unknown };
+		if (rec.type === "thinking") {
+			if (typeof rec.thinking === "string") chars += rec.thinking.length;
+			else if (typeof rec.text === "string") chars += rec.text.length;
+		}
+	}
+	return chars;
+}
+
+/** Extracts a concise, sanitized single-line summary of a tool call's primary argument. */
+export function summarizeToolArgs(toolName: string, args: unknown): string {
+	if (typeof args === "string") return cleanText(args, MAX_TOOL_SUMMARY_CHARS);
+	if (!args || typeof args !== "object" || Array.isArray(args)) return "";
+	const rec = args as Record<string, unknown>;
+	const lower = toolName.toLowerCase();
+
+	const pickString = (...keys: string[]): string => {
+		for (const key of keys) {
+			if (typeof rec[key] === "string" && rec[key]!.trim().length > 0) {
+				return cleanText(rec[key], MAX_TOOL_SUMMARY_CHARS);
+			}
+		}
+		return "";
+	};
+
+	if (lower === "bash" || lower === "powershell" || lower.startsWith("process_")) {
+		const cmd = pickString("command", "cmd", "script", "id", "name");
+		if (cmd) return cmd;
+	}
+	if (lower === "read" || lower === "edit" || lower === "write" || lower === "ls") {
+		const file = pickString("path", "file_path", "filePath", "target");
+		if (file) return file;
+	}
+	if (lower.includes("grep") || lower.includes("find") || lower.includes("search")) {
+		const pat = pickString("pattern", "query", "glob");
+		const dir = pickString("path", "dir", "cwd");
+		if (pat && dir) return cleanText(`${pat} in ${dir}`, MAX_TOOL_SUMMARY_CHARS);
+		if (pat) return pat;
+		if (dir) return dir;
+	}
+	if (lower.startsWith("relay_")) {
+		const target = pickString("room", "to", "target", "sessionId");
+		if (target) return target;
+	}
+	if (lower === "agent" || lower.includes("subagent")) {
+		const desc = pickString("description", "agent", "subagent_type", "prompt");
+		if (desc) return desc;
+	}
+	const common = pickString("path", "file_path", "command", "pattern", "query", "url", "room", "description", "name", "title", "id");
+	if (common) return common;
+
+	for (const value of Object.values(rec)) {
+		if (typeof value === "string" && value.trim().length > 0) {
+			return cleanText(value, MAX_TOOL_SUMMARY_CHARS);
+		}
+	}
+	try {
+		const raw = JSON.stringify(rec);
+		if (raw && raw !== "{}") return cleanText(raw, MAX_TOOL_SUMMARY_CHARS);
+	} catch {
+		// Unserializable tool args fall back to empty summary.
+	}
+	return "";
+}
+
+/** Estimates system prompt + tool declaration tokens from a live `AgentSession` without I/O. */
+export function estimateSessionSystemTokens(session: unknown): number {
+	if (!session || typeof session !== "object") return 0;
+	const s = session as {
+		systemPrompt?: unknown;
+		agent?: { state?: { systemPrompt?: unknown; messages?: readonly unknown[] } };
+	};
+	let chars = 0;
+	if (typeof s.systemPrompt === "string") {
+		chars += s.systemPrompt.length;
+	} else if (typeof s.agent?.state?.systemPrompt === "string") {
+		chars += s.agent.state.systemPrompt.length;
+	}
+	if (chars === 0 && Array.isArray(s.agent?.state?.messages)) {
+		for (const msg of s.agent.state.messages) {
+			if (!msg || typeof msg !== "object" || (msg as { role?: unknown }).role !== "system") continue;
+			const content = (msg as { content?: unknown }).content;
+			if (typeof content === "string") {
+				chars += content.length;
+			} else if (Array.isArray(content)) {
+				for (const part of content) {
+					if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+						chars += (part as { text: string }).text.length;
+					}
+				}
+			}
+			const sections = (msg as { sections?: Record<string, unknown> }).sections;
+			if (sections && typeof sections === "object") {
+				for (const val of Object.values(sections)) {
+					if (typeof val === "string") chars += val.length;
+				}
+			}
+		}
+	}
+	return chars > 0 ? Math.round(chars / 4) : 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Live telemetry tracker
+
+interface ActiveToolCall {
+	callId: string;
+	name: string;
+	startedAt: number;
+	summary: string;
+	turnIndex: number;
+}
+
+interface ActiveTurnState {
+	id: string;
+	turnIndex: number;
+	startedAt: number;
+	firstTokenAt?: number;
+	ttftMs: number;
+	thinkingStartedAt?: number;
+	thinkingMs: number;
+	outputStartedAt?: number;
+	outputMs: number;
+	toolMs: number;
+	activeToolCount: number;
+	toolIntervalStartedAt?: number;
+	toolIntervalMaxDurationMs: number;
+	toolCount: number;
+	toolNames: string[];
+	thinkingChars: number;
+	outputChars: number;
+	thinkingTokens?: number;
+	outputTokens?: number;
+	tokensPerSec?: number;
+	costUsd?: number;
+	usageFinalized: boolean;
+}
+
+interface InternalToolStat {
+	name: string;
+	calls: number;
+	errors: number;
+	totalMs: number;
+}
+
+interface InternalChatroomState {
+	room: string;
+	unread: number;
+	peerCount: number;
+	lastSender?: string;
+	lastPreview?: string;
+	lastAt?: number;
+	isRep?: boolean;
+}
+
+export interface TelemetryContextInfo {
+	contextUsage?: AgentContextUsage;
+	contextWindow?: number;
+	systemTokens?: number;
+}
+
+export interface TelemetryTrackerOptions {
+	now?: () => number;
+	sparklineIntervalMs?: number;
+	modelCostProvider?: () => ModelCostLike | undefined;
+	contextProvider?: () => TelemetryContextInfo;
+	sessionIdProvider?: () => string | undefined;
+}
+
+export interface TelemetryEventInput {
+	type: string;
+	message?: unknown;
+	messages?: readonly unknown[];
+	assistantMessageEvent?: {
+		type?: string;
+		delta?: string;
+		contentIndex?: number;
+		content?: string;
+		message?: unknown;
+		error?: unknown;
+		partial?: unknown;
+	};
+	/** Also supports projected wire-format `message_update` events. */
+	kind?: string;
+	delta?: string;
+	toolCallId?: string;
+	toolName?: string;
+	args?: unknown;
+	isError?: boolean;
+	durationMs?: number;
+}
+
+export interface TelemetryEventOutcome {
+	durationMs?: number;
+	isBarrier: boolean;
+	changed: boolean;
+}
+
+export class AgentTelemetryTracker {
+	#now: () => number;
+	#sparklineIntervalMs: number;
+	#modelCostProvider: () => ModelCostLike | undefined;
+	#contextProvider: () => TelemetryContextInfo;
+	#sessionIdProvider: () => string | undefined;
+
+	#turnCounter = 0;
+	#currentTurn: ActiveTurnState | undefined;
+	#completedTurns: AgentTurnTelemetry[] = [];
+
+	#tokensPerSec: number | undefined;
+	#ttftMs: number | undefined;
+	#sparkline: number[] = [];
+	#lastSparkAt = -Infinity;
+	#streamSamples: Array<{ at: number; tokens: number }> = [];
+
+	#usage = {
+		input: 0,
+		output: 0,
+		thinking: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		costUsd: 0,
+		cacheSavedUsd: 0,
+		hasUsage: false,
+		hasCost: false,
+	};
+
+	#latestRequestUsage = {
+		input: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		thinking: 0,
+		output: 0,
+		hasData: false,
+	};
+
+	#activeTools = new Map<string, ActiveToolCall>();
+	#toolTotalCalls = 0;
+	#toolErrorCount = 0;
+	#toolTotalDurationMs = 0;
+	#byTool = new Map<string, InternalToolStat>();
+	#hotspots: AgentToolHotspot[] = [];
+
+	#chatrooms = new Map<string, InternalChatroomState>();
+
+	constructor(options: TelemetryTrackerOptions = {}) {
+		this.#now = options.now ?? (() => Date.now());
+		this.#sparklineIntervalMs = options.sparklineIntervalMs ?? DEFAULT_SPARKLINE_INTERVAL_MS;
+		this.#modelCostProvider = options.modelCostProvider ?? (() => undefined);
+		this.#contextProvider = options.contextProvider ?? (() => ({}));
+		this.#sessionIdProvider = options.sessionIdProvider ?? (() => undefined);
+	}
+
+	reset(options: { preserveChatrooms?: boolean } = {}): void {
+		this.#turnCounter = 0;
+		this.#currentTurn = undefined;
+		this.#completedTurns = [];
+		this.#tokensPerSec = undefined;
+		this.#ttftMs = undefined;
+		this.#sparkline = [];
+		this.#lastSparkAt = -Infinity;
+		this.#streamSamples = [];
+		this.#usage = {
+			input: 0,
+			output: 0,
+			thinking: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			costUsd: 0,
+			cacheSavedUsd: 0,
+			hasUsage: false,
+			hasCost: false,
+		};
+		this.#latestRequestUsage = {
+			input: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			thinking: 0,
+			output: 0,
+			hasData: false,
+		};
+		this.#activeTools.clear();
+		this.#toolTotalCalls = 0;
+		this.#toolErrorCount = 0;
+		this.#toolTotalDurationMs = 0;
+		this.#byTool.clear();
+		this.#hotspots = [];
+		if (!options.preserveChatrooms) {
+			this.#chatrooms.clear();
+		}
+	}
+
+	/** Seeds cumulative usage and latest context breakdown from persisted branch entries on resume/rebind. */
+	seedFromEntries(entries: readonly unknown[], modelCost?: ModelCostLike): void {
+		const effectiveCost = modelCost ?? this.#modelCostProvider();
+		for (const rawEntry of entries) {
+			if (!rawEntry || typeof rawEntry !== "object") continue;
+			const entry = rawEntry as { type?: unknown; message?: AssistantMessageLike };
+			if (entry.type !== "message" || !entry.message || entry.message.role !== "assistant") continue;
+			const applied = this.#extractAndAccumulateUsage(entry.message, 0, effectiveCost);
+			if (applied) {
+				this.#turnCounter++;
+			}
+		}
+	}
+
+	onEvent(event: TelemetryEventInput): TelemetryEventOutcome {
+		if (!event || typeof event.type !== "string") {
+			return { isBarrier: false, changed: false };
+		}
+		const now = this.#now();
+
+		switch (event.type) {
+			case "turn_start": {
+				if (this.#currentTurn) {
+					this.#finalizeCurrentTurn(now);
+				}
+				this.#startTurn(now);
+				return { isBarrier: true, changed: true };
+			}
+			case "message_start": {
+				const msg = event.message as AssistantMessageLike | undefined;
+				if (msg?.role === "assistant" && !this.#currentTurn) {
+					this.#startTurn(now);
+					return { isBarrier: false, changed: true };
+				}
+				return { isBarrier: false, changed: false };
+			}
+			case "message_update": {
+				const changed = this.#handleMessageUpdate(event, now);
+				return { isBarrier: false, changed };
+			}
+			case "tool_execution_start": {
+				const callId = typeof event.toolCallId === "string" && event.toolCallId.length > 0 ? event.toolCallId : `tc-${now}-${this.#toolTotalCalls + 1}`;
+				const toolName = cleanText(event.toolName, 256) || "tool";
+				const turn = this.#currentTurn ?? this.#startTurn(now);
+				this.#closeGenerationPhases(turn, now);
+				if (turn.activeToolCount === 0) {
+					turn.toolIntervalStartedAt = now;
+					turn.toolIntervalMaxDurationMs = 0;
+				}
+				turn.activeToolCount++;
+				turn.toolCount++;
+				turn.toolNames.push(toolName);
+				this.#activeTools.set(callId, {
+					callId,
+					name: toolName,
+					startedAt: now,
+					summary: summarizeToolArgs(toolName, event.args),
+					turnIndex: turn.turnIndex,
+				});
+				return { isBarrier: true, changed: true };
+			}
+			case "tool_execution_end": {
+				const callId = typeof event.toolCallId === "string" && event.toolCallId.length > 0 ? event.toolCallId : `tc-${now}-${this.#toolTotalCalls + 1}`;
+				const active = this.#activeTools.get(callId);
+				if (active) this.#activeTools.delete(callId);
+				const toolName = cleanText(event.toolName, 256) || active?.name || "tool";
+				const isError = event.isError === true;
+				const durationMs =
+					typeof event.durationMs === "number" && Number.isFinite(event.durationMs) && event.durationMs >= 0
+						? Math.round(event.durationMs)
+						: active
+							? Math.max(0, Math.round(now - active.startedAt))
+							: 0;
+
+				const turn = this.#currentTurn;
+				if (turn) {
+					if (durationMs > turn.toolIntervalMaxDurationMs) {
+						turn.toolIntervalMaxDurationMs = durationMs;
+					}
+					if (turn.activeToolCount > 0) {
+						turn.activeToolCount--;
+						if (turn.activeToolCount === 0) {
+							const wallDelta = turn.toolIntervalStartedAt !== undefined ? Math.max(0, Math.round(now - turn.toolIntervalStartedAt)) : 0;
+							turn.toolMs += Math.max(wallDelta, turn.toolIntervalMaxDurationMs);
+							turn.toolIntervalStartedAt = undefined;
+							turn.toolIntervalMaxDurationMs = 0;
+						}
+					} else {
+						turn.toolMs += durationMs;
+					}
+				}
+
+				this.#recordToolCompletion(callId, toolName, active?.summary ?? "", durationMs, isError);
+				return { durationMs, isBarrier: true, changed: true };
+			}
+			case "message_end": {
+				const msg = event.message as AssistantMessageLike | undefined;
+				if (msg?.role === "assistant") {
+					const turn = this.#currentTurn;
+					if (turn) {
+						this.#closeGenerationPhases(turn, now);
+						if (!turn.usageFinalized) {
+							this.#applyTurnMessageUsage(turn, msg, now);
+						}
+						return { isBarrier: true, changed: true };
+					}
+					// Out-of-turn assistant message still updates cumulative usage.
+					if (this.#extractAndAccumulateUsage(msg, 0, this.#modelCostProvider())) {
+						return { isBarrier: true, changed: true };
+					}
+				}
+				return { isBarrier: false, changed: false };
+			}
+			case "turn_end": {
+				const msg = event.message as AssistantMessageLike | undefined;
+				if (this.#currentTurn) {
+					if (msg?.role === "assistant" && !this.#currentTurn.usageFinalized) {
+						this.#applyTurnMessageUsage(this.#currentTurn, msg, now);
+					}
+					this.#finalizeCurrentTurn(now);
+					return { isBarrier: true, changed: true };
+				}
+				if (msg?.role === "assistant" && this.#extractAndAccumulateUsage(msg, 0, this.#modelCostProvider())) {
+					return { isBarrier: true, changed: true };
+				}
+				return { isBarrier: true, changed: false };
+			}
+			case "agent_end":
+			case "agent_settled": {
+				if (this.#currentTurn) {
+					if (!this.#currentTurn.usageFinalized && Array.isArray(event.messages)) {
+						for (let i = event.messages.length - 1; i >= 0; i--) {
+							const candidate = event.messages[i] as AssistantMessageLike | undefined;
+							if (candidate?.role === "assistant") {
+								this.#applyTurnMessageUsage(this.#currentTurn, candidate, now);
+								break;
+							}
+						}
+					}
+					this.#finalizeCurrentTurn(now);
+					return { isBarrier: true, changed: true };
+				}
+				return { isBarrier: true, changed: false };
+			}
+			case "compaction_end": {
+				return { isBarrier: true, changed: true };
+			}
+			default:
+				return { isBarrier: false, changed: false };
+		}
+	}
+
+	// -----------------------------------------------------------------------------------------------------------
+	// Relay chatroom ingestion (best-effort, non-blocking)
+
+	ingestRelayRooms(rooms: readonly unknown[], selfSessionId = this.#sessionIdProvider()): boolean {
+		if (!Array.isArray(rooms)) return false;
+		const seen = new Set<string>();
+		let changed = false;
+		for (const item of rooms) {
+			const parsed = this.#parseRelayRoomObject(item, selfSessionId);
+			if (!parsed) continue;
+			seen.add(parsed.room);
+			const prev = this.#chatrooms.get(parsed.room);
+			const next: InternalChatroomState = {
+				room: parsed.room,
+				unread: prev?.unread ?? 0,
+				peerCount: parsed.peerCount,
+				...(parsed.lastSender ? { lastSender: parsed.lastSender } : prev?.lastSender ? { lastSender: prev.lastSender } : {}),
+				...(parsed.lastPreview ? { lastPreview: parsed.lastPreview } : prev?.lastPreview ? { lastPreview: prev.lastPreview } : {}),
+				...(parsed.lastAt !== undefined ? { lastAt: parsed.lastAt } : prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
+				...(parsed.isRep !== undefined ? { isRep: parsed.isRep } : {}),
+			};
+			if (!prev || !chatroomStateEqual(prev, next)) {
+				this.#chatrooms.set(parsed.room, next);
+				changed = true;
+			}
+		}
+		for (const existing of [...this.#chatrooms.keys()]) {
+			if (!seen.has(existing)) {
+				this.#chatrooms.delete(existing);
+				changed = true;
+			}
+		}
+		return changed;
+	}
+
+	ingestRelayRoom(room: unknown, selfSessionId = this.#sessionIdProvider()): boolean {
+		const parsed = this.#parseRelayRoomObject(room, selfSessionId);
+		if (!parsed) return false;
+		const prev = this.#chatrooms.get(parsed.room);
+		const next: InternalChatroomState = {
+			room: parsed.room,
+			unread: prev?.unread ?? 0,
+			peerCount: parsed.peerCount,
+			...(parsed.lastSender ? { lastSender: parsed.lastSender } : prev?.lastSender ? { lastSender: prev.lastSender } : {}),
+			...(parsed.lastPreview ? { lastPreview: parsed.lastPreview } : prev?.lastPreview ? { lastPreview: prev.lastPreview } : {}),
+			...(parsed.lastAt !== undefined ? { lastAt: parsed.lastAt } : prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
+			...(parsed.isRep !== undefined ? { isRep: parsed.isRep } : {}),
+		};
+		if (prev && chatroomStateEqual(prev, next)) return false;
+		this.#chatrooms.set(parsed.room, next);
+		return true;
+	}
+
+	ingestRelayHttpReply(path: string | undefined, value: unknown, selfSessionId = this.#sessionIdProvider()): boolean {
+		if (!value || typeof value !== "object") return false;
+		const rec = value as Record<string, unknown>;
+		const cleanPath = typeof path === "string" ? path.split("?")[0] ?? "" : "";
+		if (Array.isArray(rec.items) && (cleanPath === "" || cleanPath.endsWith("/rooms"))) {
+			const hasRooms = rec.items.some((item) => item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string");
+			if (hasRooms || cleanPath.endsWith("/rooms")) {
+				return this.ingestRelayRooms(rec.items, selfSessionId);
+			}
+		}
+		if (rec.room && typeof rec.room === "object") {
+			const changed = this.ingestRelayRoom(rec.room, selfSessionId);
+			const roomName = normalizeRoomName((rec.room as { name?: unknown }).name);
+			// Reading a room detail clears local unread count for that room.
+			if (roomName && Array.isArray(rec.messages)) {
+				const existing = this.#chatrooms.get(roomName);
+				if (existing && existing.unread > 0) {
+					existing.unread = 0;
+					return true;
+				}
+			}
+			return changed;
+		}
+		return false;
+	}
+
+	ingestRelayFrame(
+		frame: Record<string, unknown>,
+		direction: "in" | "out",
+		selfSessionId = this.#sessionIdProvider(),
+	): boolean {
+		if (!frame || typeof frame !== "object") return false;
+		const type = frame.type;
+		if (type === "room" && typeof frame.room === "string") {
+			const room = normalizeRoomName(frame.room);
+			if (!room) return false;
+			const existing = this.#chatrooms.get(room) ?? { room, unread: 0, peerCount: 1 };
+			const isRep = typeof frame.representative === "string" && selfSessionId ? frame.representative === selfSessionId : false;
+			const next: InternalChatroomState = { ...existing, isRep };
+			if (this.#chatrooms.has(room) && chatroomStateEqual(existing, next)) return false;
+			this.#chatrooms.set(room, next);
+			return true;
+		}
+		if (type === "message" || (direction === "out" && type === "send")) {
+			const rawRoom =
+				typeof frame.room === "string"
+					? frame.room
+					: typeof frame.to === "string" && frame.to.trim().startsWith("#")
+						? frame.to
+						: undefined;
+			const room = normalizeRoomName(rawRoom);
+			if (!room) return false;
+			const existing = this.#chatrooms.get(room) ?? { room, unread: 0, peerCount: 1 };
+			const lastPreview = cleanText(frame.text, MAX_CHATROOM_PREVIEW_CHARS);
+			const lastAt = parseTimestampMs(frame.sentAt ?? frame.at) ?? this.#now();
+			let lastSender: string | undefined;
+			if (direction === "out") {
+				lastSender = "you";
+			} else {
+				lastSender = extractSenderLabel(frame.from) || cleanText(frame.fromSessionId, MAX_CHATROOM_SENDER_CHARS) || undefined;
+			}
+			const next: InternalChatroomState = {
+				...existing,
+				unread: direction === "in" ? existing.unread + 1 : 0,
+				...(lastSender ? { lastSender } : {}),
+				...(lastPreview ? { lastPreview } : {}),
+				lastAt,
+			};
+			this.#chatrooms.set(room, next);
+			return true;
+		}
+		return false;
+	}
+
+	mergeWorkspaceRooms(rooms: readonly string[]): boolean {
+		let changed = false;
+		for (const raw of rooms) {
+			const room = normalizeRoomName(raw);
+			if (!room || this.#chatrooms.has(room)) continue;
+			this.#chatrooms.set(room, { room, unread: 0, peerCount: 1 });
+			changed = true;
+		}
+		return changed;
+	}
+
+	// -----------------------------------------------------------------------------------------------------------
+	// Snapshot builder
+
+	snapshot(): AgentTelemetrySnapshot | undefined {
+		const now = this.#now();
+		const snap: AgentTelemetrySnapshot = {};
+		let populated = false;
+
+		if (this.#tokensPerSec !== undefined) {
+			snap.tokensPerSec = roundTps(this.#tokensPerSec);
+			populated = true;
+		}
+		if (this.#sparkline.length > 0) {
+			snap.sparkline = this.#sparkline.slice(-MAX_SPARKLINE_SAMPLES);
+			populated = true;
+		}
+		if (this.#ttftMs !== undefined) {
+			snap.ttftMs = Math.max(0, Math.round(this.#ttftMs));
+			populated = true;
+		}
+
+		const inflightThinking =
+			this.#currentTurn && !this.#currentTurn.usageFinalized ? Math.round(this.#currentTurn.thinkingChars / 4) : 0;
+		const inflightOutput =
+			this.#currentTurn && !this.#currentTurn.usageFinalized ? Math.round(this.#currentTurn.outputChars / 4) : 0;
+
+		if (this.#usage.hasUsage || inflightThinking > 0 || inflightOutput > 0) {
+			const thinking = this.#usage.thinking + inflightThinking;
+			const output = this.#usage.output + inflightOutput;
+			const input = this.#usage.input;
+			const cacheRead = this.#usage.cacheRead;
+			const cacheWrite = this.#usage.cacheWrite;
+			const totalTokens = Math.max(this.#usage.totalTokens + inflightThinking + inflightOutput, input + output + thinking + cacheRead + cacheWrite);
+			const usage: AgentUsageTelemetry = {
+				input,
+				output,
+				thinking,
+				cacheRead,
+				cacheWrite,
+				totalTokens,
+				...(this.#usage.hasCost ? { costUsd: roundUsd(this.#usage.costUsd) } : {}),
+				...(this.#usage.cacheSavedUsd > 0 ? { cacheSavedUsd: roundUsd(this.#usage.cacheSavedUsd) } : {}),
+			};
+			snap.usage = usage;
+			populated = true;
+		}
+
+		const contextBreakdown = this.#buildContextBreakdown(inflightThinking, inflightOutput);
+		if (contextBreakdown) {
+			snap.contextBreakdown = contextBreakdown;
+			populated = true;
+		}
+
+		const turns = this.#buildTurnsSnapshot(now);
+		if (turns.length > 0) {
+			snap.turns = turns;
+			populated = true;
+		}
+
+		if (this.#toolTotalCalls > 0) {
+			const byTool: AgentToolStatEntry[] = [...this.#byTool.values()]
+				.sort((a, b) => b.totalMs - a.totalMs || b.calls - a.calls || a.name.localeCompare(b.name))
+				.slice(0, MAX_TOOL_STATS_BY_TOOL)
+				.map((entry) => ({
+					name: entry.name,
+					calls: entry.calls,
+					errors: entry.errors,
+					totalMs: Math.max(0, Math.round(entry.totalMs)),
+				}));
+			const toolStats: AgentToolStats = {
+				totalCalls: this.#toolTotalCalls,
+				errorCount: this.#toolErrorCount,
+				totalDurationMs: Math.max(0, Math.round(this.#toolTotalDurationMs)),
+				byTool,
+				hotspots: this.#hotspots.slice(0, MAX_TOOL_HOTSPOTS).map((h) => ({ ...h })),
+			};
+			snap.toolStats = toolStats;
+			populated = true;
+		}
+
+		if (this.#chatrooms.size > 0) {
+			snap.chatrooms = [...this.#chatrooms.values()]
+				.sort((a, b) => b.unread - a.unread || (b.lastAt ?? 0) - (a.lastAt ?? 0) || a.room.localeCompare(b.room))
+				.slice(0, MAX_CHATROOMS)
+				.map((room) => ({
+					room: room.room,
+					unread: room.unread,
+					peerCount: room.peerCount,
+					...(room.lastSender ? { lastSender: room.lastSender } : {}),
+					...(room.lastPreview ? { lastPreview: room.lastPreview } : {}),
+					...(room.lastAt !== undefined ? { lastAt: room.lastAt } : {}),
+					...(room.isRep !== undefined ? { isRep: room.isRep } : {}),
+				}));
+			populated = true;
+		}
+
+		return populated ? snap : undefined;
+	}
+
+	// -----------------------------------------------------------------------------------------------------------
+	// Internal lifecycle helpers
+
+	#startTurn(now: number): ActiveTurnState {
+		const turnIndex = ++this.#turnCounter;
+		const turn: ActiveTurnState = {
+			id: `turn-${turnIndex}`,
+			turnIndex,
+			startedAt: now,
+			ttftMs: 0,
+			thinkingMs: 0,
+			outputMs: 0,
+			toolMs: 0,
+			activeToolCount: 0,
+			toolIntervalMaxDurationMs: 0,
+			toolCount: 0,
+			toolNames: [],
+			thinkingChars: 0,
+			outputChars: 0,
+			usageFinalized: false,
+		};
+		this.#currentTurn = turn;
+		this.#streamSamples = [];
+		return turn;
+	}
+
+	#handleMessageUpdate(event: TelemetryEventInput, now: number): boolean {
+		const ame = event.assistantMessageEvent;
+		const kind = typeof ame?.type === "string" ? ame.type : typeof event.kind === "string" ? event.kind : undefined;
+		if (!kind) return false;
+		const delta = typeof ame?.delta === "string" ? ame.delta : typeof event.delta === "string" ? event.delta : "";
+		const turn = this.#currentTurn ?? this.#startTurn(now);
+
+		switch (kind) {
+			case "start":
+				return false;
+			case "thinking_start": {
+				this.#recordFirstToken(turn, now);
+				this.#closeOutputPhase(turn, now);
+				if (turn.thinkingStartedAt === undefined) turn.thinkingStartedAt = now;
+				return true;
+			}
+			case "thinking_delta": {
+				this.#recordFirstToken(turn, now);
+				this.#closeOutputPhase(turn, now);
+				if (turn.thinkingStartedAt === undefined) turn.thinkingStartedAt = now;
+				if (delta.length > 0) {
+					turn.thinkingChars += delta.length;
+					this.#recordStreamDelta(turn, now, delta.length / 4);
+				}
+				return true;
+			}
+			case "thinking_end": {
+				this.#closeThinkingPhase(turn, now);
+				return true;
+			}
+			case "text_start":
+			case "toolcall_start": {
+				this.#recordFirstToken(turn, now);
+				this.#closeThinkingPhase(turn, now);
+				if (turn.outputStartedAt === undefined) turn.outputStartedAt = now;
+				return true;
+			}
+			case "text_delta":
+			case "toolcall_delta": {
+				this.#recordFirstToken(turn, now);
+				this.#closeThinkingPhase(turn, now);
+				if (turn.outputStartedAt === undefined) turn.outputStartedAt = now;
+				if (delta.length > 0) {
+					turn.outputChars += delta.length;
+					this.#recordStreamDelta(turn, now, delta.length / 4);
+				}
+				return true;
+			}
+			case "text_end":
+			case "toolcall_end": {
+				this.#closeOutputPhase(turn, now);
+				return true;
+			}
+			case "done":
+			case "error": {
+				this.#closeGenerationPhases(turn, now);
+				const finalMsg = (ame?.message ?? ame?.error) as AssistantMessageLike | undefined;
+				if (finalMsg && !turn.usageFinalized) {
+					this.#applyTurnMessageUsage(turn, finalMsg, now);
+				}
+				return true;
+			}
+			default:
+				return false;
+		}
+	}
+
+	#recordFirstToken(turn: ActiveTurnState, now: number): void {
+		if (turn.firstTokenAt !== undefined) return;
+		turn.firstTokenAt = now;
+		turn.ttftMs = Math.max(0, Math.round(now - turn.startedAt));
+		this.#ttftMs = turn.ttftMs;
+	}
+
+	#closeThinkingPhase(turn: ActiveTurnState, now: number): void {
+		if (turn.thinkingStartedAt === undefined) return;
+		turn.thinkingMs += Math.max(0, Math.round(now - turn.thinkingStartedAt));
+		turn.thinkingStartedAt = undefined;
+	}
+
+	#closeOutputPhase(turn: ActiveTurnState, now: number): void {
+		if (turn.outputStartedAt === undefined) return;
+		turn.outputMs += Math.max(0, Math.round(now - turn.outputStartedAt));
+		turn.outputStartedAt = undefined;
+	}
+
+	#closeGenerationPhases(turn: ActiveTurnState, now: number): void {
+		this.#closeThinkingPhase(turn, now);
+		this.#closeOutputPhase(turn, now);
+	}
+
+	#recordStreamDelta(turn: ActiveTurnState, now: number, deltaTokens: number): void {
+		if (deltaTokens <= 0) return;
+		this.#streamSamples.push({ at: now, tokens: deltaTokens });
+		const cutoff = now - STREAM_RATE_WINDOW_MS;
+		while (this.#streamSamples.length > 1 && this.#streamSamples[0]!.at < cutoff) {
+			this.#streamSamples.shift();
+		}
+		const earliestAt = this.#streamSamples[0]!.at;
+		const spanMs = now - earliestAt;
+		const totalElapsedMs = turn.firstTokenAt !== undefined ? now - turn.firstTokenAt : 0;
+		let effectiveMs = 0;
+		let tokensInWindow = 0;
+		if (spanMs > 0) {
+			effectiveMs = spanMs;
+			for (let i = 1; i < this.#streamSamples.length; i++) {
+				tokensInWindow += this.#streamSamples[i]!.tokens;
+			}
+		} else if (totalElapsedMs > 0) {
+			effectiveMs = totalElapsedMs;
+			for (const sample of this.#streamSamples) {
+				tokensInWindow += sample.tokens;
+			}
+		} else {
+			return;
+		}
+		if (effectiveMs <= 0 || tokensInWindow <= 0) return;
+
+		const tps = roundTps((tokensInWindow * 1000) / effectiveMs);
+		if (tps > 0) {
+			this.#tokensPerSec = tps;
+			turn.tokensPerSec = tps;
+			if (now - this.#lastSparkAt >= this.#sparklineIntervalMs) {
+				this.#pushSparkline(tps, now);
+			}
+		}
+	}
+
+	#pushSparkline(tps: number, now: number): void {
+		const rounded = roundTps(tps);
+		this.#sparkline.push(rounded);
+		while (this.#sparkline.length > MAX_SPARKLINE_SAMPLES) {
+			this.#sparkline.shift();
+		}
+		this.#lastSparkAt = now;
+	}
+
+	#extractAndAccumulateUsage(
+		msg: AssistantMessageLike,
+		streamedThinkingChars: number,
+		modelCost: ModelCostLike | undefined,
+	):
+		| {
+				input: number;
+				cacheRead: number;
+				cacheWrite: number;
+				thinkingTokens: number;
+				outputTokens: number;
+				costUsd?: number;
+				cacheSavedUsd: number;
+		  }
+		| undefined {
+		const raw = msg.usage;
+		if (!raw || typeof raw !== "object") return undefined;
+
+		const input = nonNegInt(raw.input);
+		const rawOutput = nonNegInt(raw.output);
+		const cacheRead = nonNegInt(raw.cacheRead);
+		const cacheWrite = nonNegInt(raw.cacheWrite);
+
+		let thinkingTokens = 0;
+		if (typeof raw.reasoning === "number" && Number.isFinite(raw.reasoning) && raw.reasoning >= 0) {
+			thinkingTokens = Math.min(rawOutput, Math.round(raw.reasoning));
+		} else {
+			const blockThinkingChars = countThinkingCharsInContent(msg.content);
+			const effectiveThinkingChars = blockThinkingChars > 0 ? blockThinkingChars : streamedThinkingChars;
+			if (effectiveThinkingChars > 0 && rawOutput > 0) {
+				thinkingTokens = Math.min(rawOutput, Math.round(effectiveThinkingChars / 4));
+			}
+		}
+		const outputTokens = Math.max(0, rawOutput - thinkingTokens);
+		const sumTokens = input + cacheRead + cacheWrite + thinkingTokens + outputTokens;
+		const totalTokens = Math.max(nonNegInt(raw.totalTokens), sumTokens);
+
+		if (totalTokens === 0 && !raw.cost) return undefined;
+
+		const rates = resolveModelCostRates(modelCost, input + cacheRead + cacheWrite);
+		const reportedTotal = nonNegFloat(raw.cost?.total);
+		const reportedSum =
+			nonNegFloat(raw.cost?.input) +
+			nonNegFloat(raw.cost?.output) +
+			nonNegFloat(raw.cost?.cacheRead) +
+			nonNegFloat(raw.cost?.cacheWrite);
+
+		let costUsd: number | undefined;
+		if (reportedTotal > 0) {
+			costUsd = reportedTotal;
+		} else if (reportedSum > 0) {
+			costUsd = reportedSum;
+		} else if (rates) {
+			const computed =
+				(input * rates.input + rawOutput * rates.output + cacheRead * rates.cacheRead + cacheWrite * rates.cacheWrite) / 1_000_000;
+			if (computed > 0) costUsd = computed;
+		} else if (raw.cost && typeof raw.cost.total === "number" && Number.isFinite(raw.cost.total) && raw.cost.total >= 0) {
+			costUsd = raw.cost.total;
+		}
+
+		let cacheSavedUsd = 0;
+		if (cacheRead > 0) {
+			const reportedInputCost = nonNegFloat(raw.cost?.input);
+			const reportedCacheReadCost = nonNegFloat(raw.cost?.cacheRead);
+			if (input > 0 && reportedInputCost > 0) {
+				const effectiveInputRatePerTok = reportedInputCost / input;
+				const actualCacheReadCost =
+					reportedCacheReadCost > 0 ? reportedCacheReadCost : rates ? (cacheRead * rates.cacheRead) / 1_000_000 : 0;
+				cacheSavedUsd = Math.max(0, cacheRead * effectiveInputRatePerTok - actualCacheReadCost);
+			} else if (rates) {
+				const uncachedCost = (cacheRead * rates.input) / 1_000_000;
+				const actualCacheReadCost =
+					reportedCacheReadCost > 0 ? reportedCacheReadCost : (cacheRead * rates.cacheRead) / 1_000_000;
+				cacheSavedUsd = Math.max(0, uncachedCost - actualCacheReadCost);
+			}
+		}
+
+		this.#usage.input += input;
+		this.#usage.output += outputTokens;
+		this.#usage.thinking += thinkingTokens;
+		this.#usage.cacheRead += cacheRead;
+		this.#usage.cacheWrite += cacheWrite;
+		this.#usage.totalTokens += totalTokens;
+		this.#usage.hasUsage = true;
+		if (costUsd !== undefined) {
+			this.#usage.costUsd += costUsd;
+			this.#usage.hasCost = true;
+		}
+		if (cacheSavedUsd > 0) {
+			this.#usage.cacheSavedUsd += cacheSavedUsd;
+		}
+
+		this.#latestRequestUsage = {
+			input,
+			cacheRead,
+			cacheWrite,
+			thinking: thinkingTokens,
+			output: outputTokens,
+			hasData: true,
+		};
+
+		return {
+			input,
+			cacheRead,
+			cacheWrite,
+			thinkingTokens,
+			outputTokens,
+			...(costUsd !== undefined ? { costUsd: roundUsd(costUsd) } : {}),
+			cacheSavedUsd: roundUsd(cacheSavedUsd),
+		};
+	}
+
+	#applyTurnMessageUsage(turn: ActiveTurnState, msg: AssistantMessageLike, now: number): void {
+		turn.usageFinalized = true;
+		const applied = this.#extractAndAccumulateUsage(msg, turn.thinkingChars, this.#modelCostProvider());
+		if (!applied) return;
+
+		turn.thinkingTokens = applied.thinkingTokens;
+		turn.outputTokens = applied.outputTokens;
+		if (applied.costUsd !== undefined) turn.costUsd = applied.costUsd;
+
+		// Refine tokens/sec using authoritative generated token count and measured generation duration.
+		const totalGenTokens = applied.thinkingTokens + applied.outputTokens;
+		let genMs = turn.thinkingMs + turn.outputMs;
+		if (genMs <= 0 && typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > 0) {
+			genMs = Math.max(1, Math.round(msg.durationMs - turn.ttftMs));
+			if (applied.thinkingTokens > 0 && applied.outputTokens > 0) {
+				const thinkShare = applied.thinkingTokens / Math.max(1, totalGenTokens);
+				turn.thinkingMs = Math.round(genMs * thinkShare);
+				turn.outputMs = Math.max(0, genMs - turn.thinkingMs);
+			} else if (applied.thinkingTokens > 0) {
+				turn.thinkingMs = genMs;
+			} else {
+				turn.outputMs = genMs;
+			}
+		}
+		if (totalGenTokens > 0 && genMs > 0) {
+			const finalTps = roundTps((totalGenTokens * 1000) / genMs);
+			if (finalTps > 0) {
+				turn.tokensPerSec = finalTps;
+				this.#tokensPerSec = finalTps;
+				this.#pushSparkline(finalTps, now);
+			}
+		}
+	}
+
+	#finalizeCurrentTurn(now: number): void {
+		const turn = this.#currentTurn;
+		if (!turn) return;
+		this.#closeGenerationPhases(turn, now);
+		if (turn.activeToolCount > 0 && turn.toolIntervalStartedAt !== undefined) {
+			const wallDelta = Math.max(0, Math.round(now - turn.toolIntervalStartedAt));
+			turn.toolMs += Math.max(wallDelta, turn.toolIntervalMaxDurationMs);
+			turn.activeToolCount = 0;
+			turn.toolIntervalStartedAt = undefined;
+			turn.toolIntervalMaxDurationMs = 0;
+		}
+		const finalized = this.#materializeTurn(turn, now, false);
+		if (finalized.tokensPerSec !== undefined && finalized.tokensPerSec > 0 && this.#sparkline.at(-1) !== finalized.tokensPerSec) {
+			this.#pushSparkline(finalized.tokensPerSec, now);
+		}
+		this.#completedTurns.push(finalized);
+		while (this.#completedTurns.length > MAX_TELEMETRY_TURNS) {
+			this.#completedTurns.shift();
+		}
+		this.#currentTurn = undefined;
+		this.#streamSamples = [];
+	}
+
+	#materializeTurn(turn: ActiveTurnState, now: number, isLive: boolean): AgentTurnTelemetry {
+		const liveThinkingMs =
+			turn.thinkingMs + (isLive && turn.thinkingStartedAt !== undefined ? Math.max(0, Math.round(now - turn.thinkingStartedAt)) : 0);
+		const liveOutputMs =
+			turn.outputMs + (isLive && turn.outputStartedAt !== undefined ? Math.max(0, Math.round(now - turn.outputStartedAt)) : 0);
+		const liveToolMs =
+			turn.toolMs +
+			(isLive && turn.activeToolCount > 0 && turn.toolIntervalStartedAt !== undefined
+				? Math.max(Math.max(0, Math.round(now - turn.toolIntervalStartedAt)), turn.toolIntervalMaxDurationMs)
+				: 0);
+		const ttftMs =
+			turn.firstTokenAt !== undefined
+				? turn.ttftMs
+				: isLive && turn.toolCount === 0
+					? Math.max(0, Math.round(now - turn.startedAt))
+					: turn.ttftMs;
+
+		const thinkingTokens =
+			turn.thinkingTokens !== undefined
+				? turn.thinkingTokens
+				: turn.thinkingChars > 0
+					? Math.round(turn.thinkingChars / 4)
+					: undefined;
+		const outputTokens =
+			turn.outputTokens !== undefined
+				? turn.outputTokens
+				: turn.outputChars > 0
+					? Math.round(turn.outputChars / 4)
+					: undefined;
+
+		let tokensPerSec = turn.tokensPerSec;
+		const totalGenTok = (thinkingTokens ?? 0) + (outputTokens ?? 0);
+		const totalGenMs = liveThinkingMs + liveOutputMs;
+		if (tokensPerSec === undefined && totalGenTok > 0 && totalGenMs > 0) {
+			tokensPerSec = roundTps((totalGenTok * 1000) / totalGenMs);
+		}
+
+		const detailParts: string[] = [`Turn #${turn.turnIndex}`];
+		if (ttftMs > 0) detailParts.push(`TTFT ${fmtSeconds(ttftMs)}`);
+		if (liveThinkingMs > 0 || (thinkingTokens ?? 0) > 0) {
+			detailParts.push(
+				`Thinking ${fmtSeconds(liveThinkingMs)}${thinkingTokens ? ` (${fmtTokensShort(thinkingTokens)})` : ""}`,
+			);
+		}
+		if (liveOutputMs > 0 || (outputTokens ?? 0) > 0) {
+			detailParts.push(
+				`Output ${fmtSeconds(liveOutputMs)}${tokensPerSec ? ` (${tokensPerSec} tok/s)` : ""}`,
+			);
+		}
+		if (turn.toolCount > 0 || liveToolMs > 0) {
+			const uniqueNames = [...new Set(turn.toolNames)].slice(0, 2).join(" + ");
+			detailParts.push(`Tools ${fmtSeconds(liveToolMs)}${uniqueNames ? ` (${uniqueNames})` : ""}`);
+		}
+		if (turn.costUsd !== undefined && turn.costUsd > 0) {
+			detailParts.push(fmtCostShort(turn.costUsd));
+		}
+
+		return {
+			id: turn.id,
+			turnIndex: turn.turnIndex,
+			ttftMs: Math.max(0, Math.round(ttftMs)),
+			thinkingMs: Math.max(0, Math.round(liveThinkingMs)),
+			outputMs: Math.max(0, Math.round(liveOutputMs)),
+			toolMs: Math.max(0, Math.round(liveToolMs)),
+			...(tokensPerSec !== undefined ? { tokensPerSec: roundTps(tokensPerSec) } : {}),
+			...(thinkingTokens !== undefined ? { thinkingTokens: Math.max(0, Math.round(thinkingTokens)) } : {}),
+			...(outputTokens !== undefined ? { outputTokens: Math.max(0, Math.round(outputTokens)) } : {}),
+			toolCount: turn.toolCount,
+			...(turn.costUsd !== undefined ? { costUsd: roundUsd(turn.costUsd) } : {}),
+			detail: cleanText(detailParts.join("  "), MAX_TURN_DETAIL_CHARS),
+		};
+	}
+
+	#buildTurnsSnapshot(now: number): AgentTurnTelemetry[] {
+		const out = [...this.#completedTurns];
+		if (this.#currentTurn) {
+			out.push(this.#materializeTurn(this.#currentTurn, now, true));
+		}
+		return out.slice(-MAX_TELEMETRY_TURNS);
+	}
+
+	#buildContextBreakdown(inflightThinking: number, inflightOutput: number): AgentContextBreakdown | undefined {
+		const ctx = this.#contextProvider();
+		const window = nonNegInt(ctx.contextUsage?.contextWindow ?? ctx.contextWindow);
+		if (window <= 0) return undefined;
+
+		const hasAnyTokens =
+			(ctx.contextUsage?.tokens ?? 0) > 0 ||
+			this.#latestRequestUsage.hasData ||
+			inflightThinking > 0 ||
+			inflightOutput > 0;
+		if (!hasAnyTokens) return undefined;
+
+		const thinking = this.#latestRequestUsage.thinking + inflightThinking;
+		const output = this.#latestRequestUsage.output + inflightOutput;
+		const latestPromptTokens =
+			this.#latestRequestUsage.input + this.#latestRequestUsage.cacheRead + this.#latestRequestUsage.cacheWrite;
+		const totalCtx = ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : latestPromptTokens + thinking + output;
+
+		const promptBudget = Math.max(0, totalCtx - thinking - output);
+		const rawCacheRead = Math.min(promptBudget, this.#latestRequestUsage.cacheRead);
+		const rawUncachedInput = Math.max(0, promptBudget - rawCacheRead);
+		const rawSystem = nonNegInt(ctx.systemTokens);
+
+		let system = 0;
+		let cacheRead = rawCacheRead;
+		let input = rawUncachedInput;
+		if (rawSystem > 0 && promptBudget > 0) {
+			system = Math.min(rawSystem, promptBudget);
+			const fromCache = Math.min(system, cacheRead);
+			cacheRead -= fromCache;
+			const remainder = system - fromCache;
+			input = Math.max(0, input - remainder);
+		}
+
+		return {
+			system,
+			cacheRead,
+			input,
+			thinking,
+			output,
+			window,
+		};
+	}
+
+	#recordToolCompletion(callId: string, name: string, summary: string, durationMs: number, isError: boolean): void {
+		this.#toolTotalCalls += 1;
+		if (isError) this.#toolErrorCount += 1;
+		this.#toolTotalDurationMs += durationMs;
+
+		const existing = this.#byTool.get(name);
+		if (existing) {
+			existing.calls += 1;
+			if (isError) existing.errors += 1;
+			existing.totalMs += durationMs;
+		} else {
+			this.#byTool.set(name, { name, calls: 1, errors: isError ? 1 : 0, totalMs: durationMs });
+		}
+
+		const hotspot: AgentToolHotspot = {
+			callId: cleanText(callId, 256) || `tc-${this.#toolTotalCalls}`,
+			name,
+			summary: cleanText(summary, MAX_TOOL_SUMMARY_CHARS),
+			durationMs,
+			...(isError ? { isError: true } : {}),
+		};
+		this.#hotspots.push(hotspot);
+		this.#hotspots.sort((a, b) => b.durationMs - a.durationMs || a.callId.localeCompare(b.callId));
+		if (this.#hotspots.length > MAX_TOOL_HOTSPOTS) {
+			this.#hotspots.length = MAX_TOOL_HOTSPOTS;
+		}
+	}
+
+	#parseRelayRoomObject(raw: unknown, selfSessionId: string | undefined): InternalChatroomState | undefined {
+		if (!raw || typeof raw !== "object") return undefined;
+		const rec = raw as {
+			name?: unknown;
+			members?: unknown;
+			representative?: unknown;
+			lastMessage?: { from?: unknown; text?: unknown; at?: unknown; sentAt?: unknown };
+			updatedAt?: unknown;
+		};
+		const room = normalizeRoomName(rec.name);
+		if (!room) return undefined;
+		const members = Array.isArray(rec.members) ? rec.members : [];
+		if (selfSessionId && members.length > 0) {
+			const isMember = members.some(
+				(m) => m && typeof m === "object" && (m as { sessionId?: unknown }).sessionId === selfSessionId,
+			);
+			if (!isMember) return undefined;
+		}
+		const peerCount = members.length;
+		const isRep = typeof rec.representative === "string" && selfSessionId ? rec.representative === selfSessionId : undefined;
+		const lastSender = extractSenderLabel(rec.lastMessage?.from);
+		const lastPreview = cleanText(rec.lastMessage?.text, MAX_CHATROOM_PREVIEW_CHARS);
+		const lastAt = parseTimestampMs(rec.lastMessage?.at ?? rec.lastMessage?.sentAt ?? rec.updatedAt);
+		return {
+			room,
+			unread: 0,
+			peerCount,
+			...(lastSender ? { lastSender } : {}),
+			...(lastPreview ? { lastPreview } : {}),
+			...(lastAt !== undefined ? { lastAt } : {}),
+			...(isRep !== undefined ? { isRep } : {}),
+		};
+	}
+}
+
+function normalizeRoomName(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const clean = cleanText(raw, 256).replace(/^#+/, "").trim();
+	return clean.length > 0 ? clean : undefined;
+}
+
+function extractSenderLabel(raw: unknown): string | undefined {
+	if (typeof raw === "string") return cleanText(raw, MAX_CHATROOM_SENDER_CHARS) || undefined;
+	if (!raw || typeof raw !== "object") return undefined;
+	const rec = raw as { kind?: unknown; name?: unknown; title?: unknown; sessionId?: unknown; deviceName?: unknown };
+	if (rec.kind === "web") return "web";
+	const label =
+		cleanText(rec.name, MAX_CHATROOM_SENDER_CHARS) ||
+		cleanText(rec.title, MAX_CHATROOM_SENDER_CHARS) ||
+		cleanText(rec.sessionId, MAX_CHATROOM_SENDER_CHARS);
+	return label || undefined;
+}
+
+function parseTimestampMs(raw: unknown): number | undefined {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.round(raw);
+	if (typeof raw === "string" && raw.trim().length > 0) {
+		const parsed = Date.parse(raw);
+		if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+	}
+	return undefined;
+}
+
+function chatroomStateEqual(a: InternalChatroomState, b: InternalChatroomState): boolean {
+	return (
+		a.room === b.room &&
+		a.unread === b.unread &&
+		a.peerCount === b.peerCount &&
+		a.lastSender === b.lastSender &&
+		a.lastPreview === b.lastPreview &&
+		a.lastAt === b.lastAt &&
+		a.isRep === b.isRep
+	);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Throttled telemetry broadcaster
+
+/**
+ * Leading + trailing edge throttler for live telemetry updates so high-frequency streaming deltas
+ * never flood IPC or WebSocket channels while lifecycle boundaries flush immediately.
+ */
+export class TelemetryBroadcaster {
+	#emit: (snapshot: AgentTelemetrySnapshot) => void;
+	#throttleMs: number;
+	#now: () => number;
+	#lastEmitAt = -Infinity;
+	#timer: NodeJS.Timeout | undefined;
+	#pendingGetter: (() => AgentTelemetrySnapshot | undefined) | undefined;
+
+	constructor(
+		emit: (snapshot: AgentTelemetrySnapshot) => void,
+		throttleMs = DEFAULT_TELEMETRY_THROTTLE_MS,
+		now: () => number = () => Date.now(),
+	) {
+		this.#emit = emit;
+		this.#throttleMs = Math.max(0, throttleMs);
+		this.#now = now;
+	}
+
+	schedule(getSnapshot: () => AgentTelemetrySnapshot | undefined, immediate = false): void {
+		if (immediate || this.#throttleMs === 0) {
+			this.#clearTimer();
+			const snap = getSnapshot();
+			if (snap) {
+				this.#lastEmitAt = this.#now();
+				this.#emit(snap);
+			}
+			return;
+		}
+		const elapsed = this.#now() - this.#lastEmitAt;
+		if (elapsed >= this.#throttleMs && !this.#timer) {
+			const snap = getSnapshot();
+			if (snap) {
+				this.#lastEmitAt = this.#now();
+				this.#emit(snap);
+			}
+			return;
+		}
+		this.#pendingGetter = getSnapshot;
+		if (this.#timer) return;
+		const delay = Math.max(1, this.#throttleMs - Math.max(0, elapsed));
+		this.#timer = setTimeout(() => {
+			this.#timer = undefined;
+			const getter = this.#pendingGetter;
+			this.#pendingGetter = undefined;
+			const snap = getter?.();
+			if (snap) {
+				this.#lastEmitAt = this.#now();
+				this.#emit(snap);
+			}
+		}, delay);
+		this.#timer.unref();
+	}
+
+	flush(getSnapshot?: () => AgentTelemetrySnapshot | undefined): void {
+		const getter = getSnapshot ?? this.#pendingGetter;
+		this.#clearTimer();
+		const snap = getter?.();
+		if (snap) {
+			this.#lastEmitAt = this.#now();
+			this.#emit(snap);
+		}
+	}
+
+	cancel(): void {
+		this.#clearTimer();
+	}
+
+	#clearTimer(): void {
+		if (this.#timer) {
+			clearTimeout(this.#timer);
+			this.#timer = undefined;
+		}
+		this.#pendingGetter = undefined;
+	}
+}

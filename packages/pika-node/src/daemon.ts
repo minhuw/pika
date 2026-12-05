@@ -582,6 +582,8 @@ export class Daemon {
 				return {};
 			case "agent.command":
 				return await this.agents.command(request.agentId, request.command);
+			case "agent.set_service_tier":
+				return { agent: await this.agents.setServiceTier(request.agentId, request.serviceTier) };
 			case "agent.respond":
 				return { agent: this.agents.respond(request.agentId, request.requestId, request.response) };
 			case "agent.archive":

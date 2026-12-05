@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-    AGENT_KINDS, becameDone, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentContextUsage, isAgentInfo, isAgentKind, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isAgentStopTaskResult, isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isConversationTools, isOversizedSessionEntryStub, isStopTaskTarget, isWorktree,
-    encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SETUP_ROLE, STOP_TASK_KINDS,
+    AGENT_KINDS, becameDone, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentChatroomSummary, isAgentContextUsage, isAgentInfo, isAgentKind, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isAgentStopTaskResult, isAgentTelemetrySnapshot, isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isConversationTools, isOversizedSessionEntryStub, isServiceTier, isStopTaskTarget, isWorktree,
+    encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SERVICE_TIERS, SETUP_ROLE, STOP_TASK_KINDS,
     parseBridgeMessage, parseChannelBody, parseClientMessage, parseClientToServer, parseDaemonToBridge, parseNodeMessage,
     parseNodeToServer, parseProgramStatus, parseServerToClient, parseServerToNode, toBase64Url, utf8Length, verifySdpSingleFingerprint,
-    type AgentInfo, type AgentKind, type AgentStopTaskResult, type BridgeStatus, type ClientKey, type ConversationTools, type ProgramStatus, type Request, type Results, type StopTaskTarget,
+    type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentKind, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot, type AgentToolStatEntry, type AgentTurnTelemetry, type BridgeStatus, type ClientKey, type ConversationTools, type NodeEvent, type ProgramStatus, type Request, type Results, type ServiceTier, type StopTaskTarget,
 } from "../src/index.ts";
 
 const b64 = (length: number, fill = 7) => toBase64Url(new Uint8Array(length).fill(fill));
@@ -361,6 +361,7 @@ describe("checkouts", () => {
         expect(CAPABILITIES).toEqual([
             "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
             "agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
+            "agent.telemetry", "agent.service_tier",
         ]);
         expect(ERROR_CODES).toContain("busy");
         expect(ERROR_CODES).toContain("forbidden");
@@ -1374,5 +1375,309 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
         for (const key of legacyRequiredKeys) {
             expect(rfc008ConversationInfo[key]).not.toBeUndefined();
         }
+    });
+});
+
+describe("Agent HUD telemetry & Service Tier additive wire contract", () => {
+    const roundTrip = <T,>(value: T): unknown => JSON.parse(JSON.stringify(value));
+
+    const baseAgent: AgentInfo = {
+        agentId: "a-hud-1",
+        sessionId: "sess-hud-1",
+        rootSessionId: "sess-hud-1",
+        cwd: "/work/repo",
+        runState: "running",
+        archived: false,
+        pinned: false,
+        generation: 1,
+        leafId: "e1",
+        pendingRequests: [],
+    };
+
+    const fullTurn: AgentTurnTelemetry = {
+        id: "turn-1",
+        turnIndex: 1,
+        ttftMs: 420,
+        thinkingMs: 1400,
+        outputMs: 1100,
+        toolMs: 650,
+        tokensPerSec: 84,
+        thinkingTokens: 600,
+        outputTokens: 320,
+        toolCount: 2,
+        costUsd: 0.048,
+        detail: "Turn #1  TTFT 0.42s  Thinking 1.4s (600)  Output 1.1s (84 tok/s)  Tools 0.65s (read + bash)  $0.05",
+    };
+
+    const fullToolEntry: AgentToolStatEntry = {
+        name: "bash",
+        calls: 3,
+        errors: 1,
+        totalMs: 2450,
+    };
+
+    const fullHotspot: AgentToolHotspot = {
+        callId: "tc-slow-1",
+        name: "bash",
+        summary: "pnpm test",
+        durationMs: 2150,
+        isError: true,
+    };
+
+    const fullChatroom: AgentChatroomSummary = {
+        room: "backend-sync",
+        unread: 2,
+        peerCount: 4,
+        lastSender: "alice",
+        lastPreview: "Shipped the protocol update",
+        lastAt: now,
+        isRep: true,
+    };
+
+    const fullTelemetry: AgentTelemetrySnapshot = {
+        tokensPerSec: 84,
+        sparkline: [42, 65, 88, 76, 84],
+        ttftMs: 420,
+        usage: {
+            input: 2400,
+            output: 920,
+            thinking: 1400,
+            cacheRead: 42000,
+            cacheWrite: 1200,
+            totalTokens: 47920,
+            costUsd: 0.19,
+            cacheSavedUsd: 0.11,
+        },
+        contextBreakdown: {
+            system: 6000,
+            cacheRead: 36000,
+            input: 2400,
+            thinking: 1400,
+            output: 920,
+            window: 200000,
+        },
+        turns: [fullTurn],
+        toolStats: {
+            totalCalls: 3,
+            errorCount: 1,
+            totalDurationMs: 2450,
+            byTool: [fullToolEntry],
+            hotspots: [fullHotspot],
+        },
+        chatrooms: [fullChatroom],
+    };
+
+    it("keeps PROTOCOL_VERSION = 1 and exposes telemetry & ServiceTier capabilities and validators", () => {
+        expect(PROTOCOL_VERSION).toBe(1);
+        expect(PROTOCOL_VERSIONS).toEqual([1]);
+        expect(SERVICE_TIERS).toEqual(["standard", "fast", "flex"]);
+        expect(CAPABILITIES).toContain("agent.telemetry");
+        expect(CAPABILITIES).toContain("agent.service_tier");
+    });
+
+    it("validates ServiceTier, telemetry sub-structures, and rejects malformed values & accessor traps", () => {
+        for (const tier of ["standard", "fast", "flex"] satisfies ServiceTier[]) {
+            expect(isServiceTier(tier)).toBe(true);
+        }
+        for (const bad of [null, undefined, "", "priority", "default", "turbo", "FAST", 1, {}]) {
+            expect(isServiceTier(bad), JSON.stringify(bad)).toBe(false);
+        }
+
+        expect(isAgentTurnTelemetry(roundTrip(fullTurn))).toBe(true);
+        expect(isAgentToolStatEntry(roundTrip(fullToolEntry))).toBe(true);
+        expect(isAgentToolHotspot(roundTrip(fullHotspot))).toBe(true);
+        expect(isAgentChatroomSummary(roundTrip(fullChatroom))).toBe(true);
+        expect(isAgentTelemetrySnapshot(roundTrip(fullTelemetry))).toBe(true);
+        expect(isAgentTelemetrySnapshot({})).toBe(true);
+
+        for (const badTurn of [
+            { ...fullTurn, id: "" },
+            { ...fullTurn, turnIndex: -1 },
+            { ...fullTurn, ttftMs: -5 },
+            { ...fullTurn, thinkingMs: Number.NaN },
+            { ...fullTurn, tokensPerSec: Number.POSITIVE_INFINITY },
+            { ...fullTurn, toolCount: 1.5 },
+            { ...fullTurn, costUsd: -0.01 },
+        ]) {
+            expect(isAgentTurnTelemetry(badTurn), JSON.stringify(badTurn)).toBe(false);
+        }
+
+        for (const badStat of [
+            { ...fullToolEntry, name: "" },
+            { ...fullToolEntry, calls: -1 },
+            { ...fullToolEntry, errors: -1 },
+            { ...fullToolEntry, totalMs: -10 },
+        ]) {
+            expect(isAgentToolStatEntry(badStat), JSON.stringify(badStat)).toBe(false);
+        }
+
+        for (const badHotspot of [
+            { ...fullHotspot, callId: "" },
+            { ...fullHotspot, name: "" },
+            { ...fullHotspot, durationMs: -1 },
+            { ...fullHotspot, isError: "yes" },
+        ]) {
+            expect(isAgentToolHotspot(badHotspot), JSON.stringify(badHotspot)).toBe(false);
+        }
+
+        for (const badRoom of [
+            { ...fullChatroom, room: "" },
+            { ...fullChatroom, unread: -1 },
+            { ...fullChatroom, peerCount: -1 },
+            { ...fullChatroom, lastAt: -100 },
+            { ...fullChatroom, isRep: "true" },
+        ]) {
+            expect(isAgentChatroomSummary(badRoom), JSON.stringify(badRoom)).toBe(false);
+        }
+
+        for (const badSnap of [
+            null,
+            "telemetry",
+            { tokensPerSec: -1 },
+            { sparkline: [10, -5] },
+            { sparkline: Array.from({ length: 65 }, () => 50) },
+            { ttftMs: Number.NaN },
+            { usage: { input: -1, output: 0, thinking: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } },
+            { contextBreakdown: { system: 0, cacheRead: 0, input: 0, thinking: 0, output: -1, window: 1000 } },
+            { toolStats: { totalCalls: 1, errorCount: 0, totalDurationMs: -1, byTool: [], hotspots: [] } },
+        ]) {
+            expect(isAgentTelemetrySnapshot(badSnap), JSON.stringify(badSnap)).toBe(false);
+        }
+
+        // Accessor traps must never run during validation.
+        const getterTrap: Record<string, unknown> = {};
+        Object.defineProperty(getterTrap, "tokensPerSec", { get: () => { throw new Error("getter ran"); }, enumerable: true });
+        expect(isAgentTelemetrySnapshot(getterTrap)).toBe(true);
+    });
+
+    it("preserves tolerant readers and full backward compatibility on AgentInfo & node events", () => {
+        // Legacy AgentInfo without telemetry or serviceTier still passes cleanly.
+        expect(isAgentInfo(roundTrip(baseAgent))).toBe(true);
+        expect(parseNodeMessage(roundTrip({ type: "agent.status", agent: baseAgent }))).toEqual({
+            ok: true,
+            message: { type: "agent.status", agent: baseAgent },
+        });
+
+        // Enriched AgentInfo with serviceTier + telemetry passes cleanly.
+        const enrichedAgent: AgentInfo = {
+            ...baseAgent,
+            serviceTier: "fast",
+            telemetry: fullTelemetry,
+        };
+        expect(isAgentInfo(roundTrip(enrichedAgent))).toBe(true);
+        expect(parseNodeMessage(roundTrip({ type: "agent.status", agent: enrichedAgent }))).toEqual({
+            ok: true,
+            message: { type: "agent.status", agent: enrichedAgent },
+        });
+
+        // Tolerant reader: unknown future fields inside AgentInfo and nested telemetry are accepted without failure.
+        const futureAgent = {
+            ...enrichedAgent,
+            futureAgentField: "vNext",
+            telemetry: {
+                ...fullTelemetry,
+                futureMetric: 99,
+                turns: [{ ...fullTurn, futureTurnField: "ok" }],
+                toolStats: {
+                    ...fullTelemetry.toolStats!,
+                    futureToolField: true,
+                    byTool: [{ ...fullToolEntry, p95Ms: 1200 }],
+                    hotspots: [{ ...fullHotspot, parentCallId: "p-1" }],
+                },
+                chatrooms: [{ ...fullChatroom, topic: "release" }],
+            },
+        };
+        expect(isAgentInfo(roundTrip(futureAgent))).toBe(true);
+        expect(parseNodeMessage(roundTrip({ type: "agent.status", agent: futureAgent })).ok).toBe(true);
+
+        // Invalid serviceTier or telemetry on AgentInfo is rejected.
+        expect(isAgentInfo({ ...baseAgent, serviceTier: "turbo" })).toBe(false);
+        expect(isAgentInfo({ ...baseAgent, telemetry: { ttftMs: -1 } })).toBe(false);
+
+        // tool_execution_end event with additive durationMs parses cleanly.
+        const toolEndEvent: NodeEvent = {
+            type: "agent.event",
+            agentId: baseAgent.agentId,
+            generation: 1,
+            seq: 5,
+            event: {
+                type: "tool_execution_end",
+                agentId: baseAgent.agentId,
+                toolCallId: "tc-1",
+                toolName: "bash",
+                isError: false,
+                durationMs: 184,
+            },
+        };
+        expect(parseNodeMessage(roundTrip(toolEndEvent))).toEqual({ ok: true, message: toolEndEvent });
+    });
+
+    it("validates additive serviceTier on agent.set_service_tier, spawn, and agent.command RPCs", () => {
+        // Dedicated agent.set_service_tier RPC.
+        const setTierReq: Request<"agent.set_service_tier"> = {
+            type: "agent.set_service_tier",
+            id: "tier-1",
+            agentId: "a1",
+            serviceTier: "flex",
+        };
+        expect(parseClientMessage(roundTrip(setTierReq))).toEqual({ ok: true, message: setTierReq });
+        for (const bad of [
+            { type: "agent.set_service_tier", id: "tier-2", agentId: "a1" },
+            { type: "agent.set_service_tier", id: "tier-2", agentId: "a1", serviceTier: "priority" },
+            { type: "agent.set_service_tier", id: "tier-2", serviceTier: "fast" },
+            { type: "agent.set_service_tier", id: "tier-2", agentId: "bad id", serviceTier: "fast" },
+        ]) {
+            expect(parseClientMessage(bad).ok, JSON.stringify(bad)).toBe(false);
+        }
+
+        const setTierResult: Results["agent.set_service_tier"] = {
+            agent: { ...baseAgent, serviceTier: "flex" },
+        };
+        const setTierReply = parseNodeMessage(roundTrip({ type: "reply", id: "tier-1", result: setTierResult }));
+        expect(setTierReply.ok).toBe(true);
+
+        // Optional serviceTier on agent.spawn & conversation.spawn (omitted remains valid).
+        const spawnWithTier: Request<"agent.spawn"> = {
+            type: "agent.spawn",
+            id: "sp-tier-1",
+            cwd: "/work/repo",
+            provider: "openai",
+            model: "gpt-5",
+            serviceTier: "fast",
+        };
+        expect(parseClientMessage(roundTrip(spawnWithTier))).toEqual({ ok: true, message: spawnWithTier });
+        expect(parseClientMessage({ ...spawnWithTier, serviceTier: "turbo" }).ok).toBe(false);
+
+        const convSpawnWithTier: Request<"conversation.spawn"> = {
+            type: "conversation.spawn",
+            id: "cs-tier-1",
+            serviceTier: "flex",
+        };
+        expect(parseClientMessage(roundTrip(convSpawnWithTier))).toEqual({ ok: true, message: convSpawnWithTier });
+        expect(parseClientMessage({ ...convSpawnWithTier, serviceTier: "turbo" }).ok).toBe(false);
+
+        // Optional serviceTier on set_model & new set_service_tier AgentCommand.
+        const setModelWithTier: AgentCommand = {
+            type: "set_model",
+            provider: "openai",
+            modelId: "gpt-5",
+            serviceTier: "fast",
+        };
+        expect(parseClientMessage(roundTrip({ type: "agent.command", id: "cmd-m1", agentId: "a1", command: setModelWithTier })).ok).toBe(true);
+        expect(parseClientMessage({
+            type: "agent.command",
+            id: "cmd-m2",
+            agentId: "a1",
+            command: { type: "set_model", provider: "openai", modelId: "gpt-5", serviceTier: "turbo" },
+        }).ok).toBe(false);
+
+        const setTierCmd: AgentCommand = { type: "set_service_tier", serviceTier: "standard" };
+        expect(parseClientMessage(roundTrip({ type: "agent.command", id: "cmd-t1", agentId: "a1", command: setTierCmd })).ok).toBe(true);
+        expect(parseClientMessage({
+            type: "agent.command",
+            id: "cmd-t2",
+            agentId: "a1",
+            command: { type: "set_service_tier", serviceTier: "invalid" },
+        }).ok).toBe(false);
     });
 });

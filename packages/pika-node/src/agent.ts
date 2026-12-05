@@ -21,9 +21,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
+	isServiceTier,
 	LIMITS,
+	sanitize,
 	timing,
 	type AgentAttachEntry,
+	type AgentChatroomSummary,
 	type AgentCommand,
 	type AgentCommandResponse,
 	type AgentContextUsage,
@@ -34,6 +37,7 @@ import {
 	type AgentSignal,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
+	type AgentTelemetrySnapshot,
 	type AgentUIResponse,
 	type Checkout,
 	type ConversationTools,
@@ -41,6 +45,7 @@ import {
 	type NodeWorkerDiagnostic,
 	type OversizedSessionEntryStub,
 	type PendingAgentUIRequest,
+	type ServiceTier,
 	type SessionEntryRecord,
 	type StopTaskTarget,
 } from "@pika/protocol/protocol";
@@ -111,6 +116,7 @@ export interface AgentManagerOptions {
 	maxCatalogAgents?: number;
 	idleHibernateMs?: number;
 	coalesceMs?: number;
+	telemetryThrottleMs?: number;
 	workerPath?: string;
 	skipAgentModules?: boolean;
 	injectFauxProvider?: boolean;
@@ -139,6 +145,7 @@ export interface CatalogAgentRecord {
 	provider?: string;
 	model?: string;
 	thinking?: string;
+	serviceTier?: ServiceTier;
 	sessionFile?: string;
 	projectKey?: string;
 	projectName?: string;
@@ -178,6 +185,12 @@ interface PendingStopTask {
 	timer: NodeJS.Timeout;
 }
 
+interface PendingSetServiceTier {
+	reqId: string;
+	resolve: (serviceTier: ServiceTier) => void;
+	timer: NodeJS.Timeout;
+}
+
 interface LiveWorker {
 	child: ChildProcess;
 	pid: number;
@@ -201,6 +214,7 @@ interface LiveWorker {
 	pendingCommands: Map<string, PendingCommand>;
 	pendingUpdateTools: Map<string, PendingUpdateTools>;
 	pendingStopTasks: Map<string, PendingStopTask>;
+	pendingSetServiceTier: Map<string, PendingSetServiceTier>;
 	onHibernateDeclined?: (activeDescendants: number) => void;
 	readyPromise: Promise<void>;
 	resolveReady: () => void;
@@ -223,6 +237,8 @@ interface ManagedSession {
 	eventSeq: number;
 	exited?: { code: number | null; signal: string | null };
 	contextUsage?: AgentContextUsage;
+	telemetry?: AgentTelemetrySnapshot;
+	workspaceRooms?: string[];
 	sessionModes?: string[];
 	availableCommands?: AgentSlashCommand[];
 	worker?: LiveWorker;
@@ -661,6 +677,7 @@ export class AgentManager {
 							...(rec.provider ? { provider: rec.provider } : {}),
 							...(rec.model ? { model: rec.model } : {}),
 							...(rec.thinking ? { thinking: rec.thinking } : {}),
+							...(isServiceTier(rec.serviceTier) ? { serviceTier: rec.serviceTier } : {}),
 							...(rec.sessionFile ? { sessionFile: rec.sessionFile } : {}),
 							projectKey: typeof rec.projectKey === "string" && rec.projectKey ? rec.projectKey : fallbackIdentity!.projectKey,
 							projectName: typeof rec.projectName === "string" && rec.projectName ? rec.projectName : fallbackIdentity!.projectName,
@@ -739,6 +756,7 @@ export class AgentManager {
 							...(rec.provider ? { provider: rec.provider } : {}),
 							...(rec.model ? { model: rec.model } : {}),
 							...(rec.thinking ? { thinking: rec.thinking } : {}),
+							...(isServiceTier(rec.serviceTier) ? { serviceTier: rec.serviceTier } : {}),
 							...(rec.sessionFile ? { sessionFile: rec.sessionFile } : {}),
 							conversationTools: normalizeConversationTools(rec.conversationTools),
 							createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
@@ -930,10 +948,32 @@ export class AgentManager {
 	// -----------------------------------------------------------------------------------------------------------
 	// Info & Listing
 
+	#telemetryForInfo(session: ManagedSession): AgentTelemetrySnapshot | undefined {
+		const base = session.telemetry;
+		const workspaceRooms = session.workspaceRooms;
+		if (!base && (!workspaceRooms || workspaceRooms.length === 0)) return undefined;
+		if (!workspaceRooms || workspaceRooms.length === 0) return base;
+		const existing = base?.chatrooms ?? [];
+		const seen = new Set(existing.map((c) => c.room));
+		const merged: AgentChatroomSummary[] = [...existing];
+		for (const room of workspaceRooms) {
+			if (merged.length >= 32) break;
+			if (!seen.has(room)) {
+				seen.add(room);
+				merged.push({ room, unread: 0, peerCount: 1 });
+			}
+		}
+		return {
+			...(base ?? {}),
+			...(merged.length > 0 ? { chatrooms: merged } : {}),
+		};
+	}
+
 	#info(session: ManagedSession): AgentInfo {
 		const r = session.record;
 		const isConversation = r.kind === "conversation";
 		const activeDescendants = session.worker ? Math.max(0, Math.floor(session.worker.activeDescendants)) : 0;
+		const telemetry = this.#telemetryForInfo(session);
 		return {
 			agentId: r.agentId,
 			sessionId: r.sessionId,
@@ -952,12 +992,14 @@ export class AgentManager {
 			...(r.provider ? { provider: r.provider } : {}),
 			...(r.model ? { model: r.model } : {}),
 			...(r.thinking ? { thinking: r.thinking } : {}),
+			...(r.serviceTier ? { serviceTier: r.serviceTier } : {}),
 			...(r.sessionFile ? { sessionFile: r.sessionFile } : {}),
 			...(session.exited ? { exited: session.exited } : {}),
 			...(!isConversation && session.placed
 				? { checkoutId: session.placed.checkoutId, worktreePath: session.placed.worktreePath }
 				: {}),
 			...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
+			...(telemetry ? { telemetry } : {}),
 			...(session.sessionModes !== undefined ? { sessionModes: session.sessionModes } : {}),
 			kind: isConversation ? "conversation" : "agent",
 			...(!isConversation && r.workspaceId ? { workspaceId: r.workspaceId } : {}),
@@ -1060,9 +1102,22 @@ export class AgentManager {
 			if (!session || session.record.kind === "conversation") continue;
 			const nextWorkspaceId =
 				typeof item.workspaceId === "string" && item.workspaceId.trim().length > 0 ? item.workspaceId.trim() : undefined;
-			if (session.record.workspaceId === nextWorkspaceId) continue;
-			session.record.workspaceId = nextWorkspaceId;
-			session.record.updatedAt = Date.now();
+			const nextRooms = Array.isArray(item.rooms)
+				? [...new Set(item.rooms.map((r) => sanitize(r).replace(/^#+/, "").trim()).filter(Boolean))].slice(0, 32)
+				: undefined;
+			const roomsChanged =
+				nextRooms !== undefined &&
+				(nextRooms.length !== (session.workspaceRooms?.length ?? 0) ||
+					nextRooms.some((r, idx) => r !== session.workspaceRooms?.[idx]));
+			const wsChanged = session.record.workspaceId !== nextWorkspaceId;
+			if (!wsChanged && !roomsChanged) continue;
+			if (wsChanged) {
+				session.record.workspaceId = nextWorkspaceId;
+				session.record.updatedAt = Date.now();
+			}
+			if (roomsChanged) {
+				session.workspaceRooms = nextRooms.length > 0 ? nextRooms : undefined;
+			}
 			changed = true;
 			updatedSessions.push(session);
 		}
@@ -1296,6 +1351,7 @@ export class AgentManager {
 			pendingCommands: new Map(),
 			pendingUpdateTools: new Map(),
 			pendingStopTasks: new Map(),
+			pendingSetServiceTier: new Map(),
 			readyPromise,
 			resolveReady,
 			rejectReady,
@@ -1376,11 +1432,13 @@ export class AgentManager {
 			...(session.record.provider ? { provider: session.record.provider } : {}),
 			...(session.record.model ? { model: session.record.model } : {}),
 			...(session.record.thinking ? { thinking: session.record.thinking } : {}),
+			...(session.record.serviceTier ? { serviceTier: session.record.serviceTier } : {}),
 			hostConfig,
 			browserLeases: Object.fromEntries(this.#browserLeases.entries()),
 			...(this.#desktopLease !== undefined ? { desktopLease: this.#desktopLease } : {}),
 			idleHibernateMs: this.#options.idleHibernateMs ?? IDLE_HIBERNATE_MS,
 			coalesceMs: this.#options.coalesceMs ?? DEFAULT_COALESCE_MS,
+			...(this.#options.telemetryThrottleMs !== undefined ? { telemetryThrottleMs: this.#options.telemetryThrottleMs } : {}),
 			...(this.#options.skipAgentModules ? { skipAgentModules: true } : {}),
 			...(this.#options.injectFauxProvider ? { injectFauxProvider: true } : {}),
 		};
@@ -1409,7 +1467,9 @@ export class AgentManager {
 				if (msg.provider) session.record.provider = msg.provider;
 				if (msg.model) session.record.model = msg.model;
 				if (msg.thinking) session.record.thinking = msg.thinking;
+				if (isServiceTier(msg.serviceTier)) session.record.serviceTier = msg.serviceTier;
 				if (msg.contextUsage !== undefined) session.contextUsage = msg.contextUsage ?? undefined;
+				if (msg.telemetry !== undefined) session.telemetry = msg.telemetry;
 				if (msg.sessionModes !== undefined) session.sessionModes = msg.sessionModes;
 				if (msg.availableCommands !== undefined) session.availableCommands = msg.availableCommands;
 				if (typeof msg.activeDescendants === "number" && Number.isFinite(msg.activeDescendants)) {
@@ -1455,6 +1515,12 @@ export class AgentManager {
 				this.#deliverEvent(session, msg.event);
 				return;
 			}
+			case "telemetry": {
+				session.telemetry = msg.telemetry;
+				// Broadcast live telemetry without rewriting the persistent catalog on disk.
+				this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
+				return;
+			}
 			case "status": {
 				const prev = session.record.runState;
 				const next = msg.runState as AgentRunState;
@@ -1467,7 +1533,9 @@ export class AgentManager {
 				if (msg.provider) session.record.provider = msg.provider;
 				if (msg.model) session.record.model = msg.model;
 				if (msg.thinking) session.record.thinking = msg.thinking;
+				if (isServiceTier(msg.serviceTier)) session.record.serviceTier = msg.serviceTier;
 				if (msg.contextUsage !== undefined) session.contextUsage = msg.contextUsage ?? undefined;
+				if (msg.telemetry !== undefined) session.telemetry = msg.telemetry;
 				if (msg.sessionModes !== undefined) session.sessionModes = msg.sessionModes;
 				if (msg.availableCommands !== undefined) session.availableCommands = msg.availableCommands;
 				if (typeof msg.activeDescendants === "number" && Number.isFinite(msg.activeDescendants)) {
@@ -1528,6 +1596,7 @@ export class AgentManager {
 						if (typeof msg.data.provider === "string") session.record.provider = msg.data.provider;
 						if (typeof msg.data.model === "string") session.record.model = msg.data.model;
 						if (typeof msg.data.thinking === "string") session.record.thinking = msg.data.thinking;
+						if (isServiceTier(msg.data.serviceTier)) session.record.serviceTier = msg.data.serviceTier;
 						this.#saveCatalog();
 						if (rotated) {
 							this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
@@ -1564,6 +1633,17 @@ export class AgentManager {
 				} else {
 					pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "agent.stopTask failed"));
 				}
+				return;
+			}
+			case "set_service_tier_reply": {
+				const pending = worker.pendingSetServiceTier.get(msg.reqId);
+				if (!pending) return;
+				worker.pendingSetServiceTier.delete(msg.reqId);
+				clearTimeout(pending.timer);
+				if (msg.ok && isServiceTier(msg.serviceTier)) {
+					session.record.serviceTier = msg.serviceTier;
+				}
+				pending.resolve(session.record.serviceTier ?? "standard");
 				return;
 			}
 			case "fff.call": {
@@ -1667,6 +1747,11 @@ export class AgentManager {
 			pending.reject(new NodeError("exited", `agent host exited (code=${code}, signal=${signal})`));
 		}
 		worker.pendingStopTasks.clear();
+		for (const [, pending] of worker.pendingSetServiceTier) {
+			clearTimeout(pending.timer);
+			pending.resolve(session.record.serviceTier ?? "standard");
+		}
+		worker.pendingSetServiceTier.clear();
 		worker.onHibernateDeclined = undefined;
 		worker.rejectReady(new NodeError("exited", `agent host exited before ready (code=${code}, signal=${signal})`));
 
@@ -1734,7 +1819,7 @@ export class AgentManager {
 
 	async spawn(
 		peer: AgentPeer | undefined,
-		params: { cwd: string; name?: string; provider?: string; model?: string; thinking?: string },
+		params: { cwd: string; name?: string; provider?: string; model?: string; thinking?: string; serviceTier?: ServiceTier },
 	): Promise<AgentInfo> {
 		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
@@ -1779,6 +1864,7 @@ export class AgentManager {
 			...(params.provider ? { provider: params.provider } : {}),
 			...(params.model ? { model: params.model } : {}),
 			...(params.thinking ? { thinking: params.thinking } : {}),
+			...(params.serviceTier && isServiceTier(params.serviceTier) ? { serviceTier: params.serviceTier } : {}),
 			projectKey: project.projectKey,
 			projectName: project.projectName,
 			projectRoot: project.projectRoot,
@@ -1834,6 +1920,7 @@ export class AgentManager {
 			provider?: string;
 			model?: string;
 			thinking?: string;
+			serviceTier?: ServiceTier;
 			conversationTools?: ConversationTools;
 		},
 	): Promise<AgentInfo> {
@@ -1871,6 +1958,7 @@ export class AgentManager {
 			...(params.provider ? { provider: params.provider } : {}),
 			...(params.model ? { model: params.model } : {}),
 			...(params.thinking ? { thinking: params.thinking } : {}),
+			...(params.serviceTier && isServiceTier(params.serviceTier) ? { serviceTier: params.serviceTier } : {}),
 			conversationTools,
 			createdAt: now,
 			updatedAt: now,
@@ -2014,6 +2102,38 @@ export class AgentManager {
 			worker.pendingStopTasks.set(reqId, { reqId, resolve: resolvePromise, reject: rejectPromise, timer });
 			this.#sendToWorker(worker, { type: "stop_task", reqId, target });
 		});
+	}
+
+	/**
+	 * Persists `serviceTier` (`standard` | `fast` | `flex`) on the agent record and forwards it to
+	 * any live worker, degrading gracefully without error on hibernated sessions or older Pi builds.
+	 */
+	async setServiceTier(agentId: string, serviceTier: ServiceTier): Promise<AgentInfo> {
+		if (!isServiceTier(serviceTier)) {
+			throw new NodeError("invalid", `invalid serviceTier ${String(serviceTier)}`);
+		}
+		const session = this.#requireAgent(agentId);
+		session.record.serviceTier = serviceTier;
+		session.record.updatedAt = Date.now();
+		this.#saveCatalog();
+
+		const worker = session.worker;
+		if (worker && !worker.hibernating && !worker.stopping && !worker.deleting) {
+			const reqId = `tier-${randomBytes(6).toString("hex")}`;
+			await new Promise<ServiceTier>((resolvePromise) => {
+				const timer = setTimeout(() => {
+					worker.pendingSetServiceTier.delete(reqId);
+					resolvePromise(serviceTier);
+				}, Math.min(timing.agentCommandTimeoutMs, 3_000));
+				timer.unref();
+				worker.pendingSetServiceTier.set(reqId, { reqId, resolve: resolvePromise, timer });
+				this.#sendToWorker(worker, { type: "set_service_tier", reqId, serviceTier });
+			});
+		}
+
+		const info = this.#info(session);
+		this.#options.broadcast({ type: "agent.status", agent: info });
+		return info;
 	}
 
 	#requireAgent(agentId: string): ManagedSession {

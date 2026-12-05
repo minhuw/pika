@@ -30,6 +30,7 @@ let skipHibernatingFrame = false;
 let rotationCounter = 0;
 let currentConversationTools = null;
 let loadedConversationTools = null;
+let currentServiceTier;
 
 function send(msg) {
 	if (typeof process.send === "function" && process.connected) {
@@ -134,6 +135,7 @@ process.on("message", (msg) => {
 		currentSessionId = msg.sessionId;
 		currentConversationTools = msg.conversationTools ?? null;
 		loadedConversationTools = msg.conversationTools ? { ...msg.conversationTools } : null;
+		currentServiceTier = msg.serviceTier;
 		mkdirSync(msg.sessionDir, { recursive: true });
 		if (msg.sessionFile && existsSync(msg.sessionFile)) {
 			sessionFile = msg.sessionFile;
@@ -158,6 +160,7 @@ process.on("message", (msg) => {
 			provider: msg.provider || "mock",
 			model: msg.model || "mock-1",
 			thinking: msg.thinking || "medium",
+			...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
 			activeDescendants,
 			tools: ["read", "bash", "mcp", "codemode", "tool_search"],
 			chdirDisabled: Boolean(process.chdir.disabled),
@@ -316,13 +319,36 @@ process.on("message", (msg) => {
 			return;
 		}
 		if (cmd.type === "set_model") {
-			send({ type: "status", runState: "idle", leafId, provider: cmd.provider, model: cmd.modelId });
-			send({ type: "command_reply", reqId, ok: true, data: { provider: cmd.provider, model: cmd.modelId } });
+			if (cmd.serviceTier) currentServiceTier = cmd.serviceTier;
+			send({
+				type: "status",
+				runState: "idle",
+				leafId,
+				provider: cmd.provider,
+				model: cmd.modelId,
+				...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
+			});
+			send({
+				type: "command_reply",
+				reqId,
+				ok: true,
+				data: {
+					provider: cmd.provider,
+					model: cmd.modelId,
+					...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
+				},
+			});
 			return;
 		}
 		if (cmd.type === "set_thinking_level") {
 			send({ type: "status", runState: "idle", leafId, thinking: cmd.level, activeDescendants });
 			send({ type: "command_reply", reqId, ok: true, data: { thinking: cmd.level } });
+			return;
+		}
+		if (cmd.type === "set_service_tier") {
+			currentServiceTier = cmd.serviceTier;
+			send({ type: "status", runState: "idle", leafId, serviceTier: currentServiceTier, activeDescendants });
+			send({ type: "command_reply", reqId, ok: true, data: { serviceTier: currentServiceTier } });
 			return;
 		}
 		if (cmd.type === "new_session" || cmd.type === "fork") {
@@ -332,6 +358,13 @@ process.on("message", (msg) => {
 			return;
 		}
 		send({ type: "command_reply", reqId, ok: true, data: { command: cmd.type, leafId } });
+		return;
+	}
+
+	if (msg.type === "set_service_tier") {
+		currentServiceTier = msg.serviceTier;
+		send({ type: "status", runState: "idle", leafId, serviceTier: currentServiceTier, activeDescendants });
+		send({ type: "set_service_tier_reply", reqId: msg.reqId, ok: true, serviceTier: currentServiceTier });
 		return;
 	}
 

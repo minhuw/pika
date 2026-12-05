@@ -107,12 +107,15 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * or fields a client may use only when listed (an older daemon answers `unsupported`, or drops a notice): `checkouts`
  * (`checkouts.list`, `checkout.*`, `worktree.*`, `checkouts.changed`, `term.placed`, `TerminalInfo.checkoutId` and
  * `worktreePath`), `term.rename`, `pane.unread`, `term.restart` (`term.restart`, `term.removed.replacedBy`), `agent`,
- * `models`, `browser`, `rtc`, `diagnostics`, `upgrade`, and `conversation` (`conversation.spawn`,
- * `conversation.updateTools`, `AgentInfo.kind === "conversation"`, and `AgentInfo.conversationTools`).
+ * `models`, `browser`, `rtc`, `diagnostics`, `upgrade`, `conversation` (`conversation.spawn`,
+ * `conversation.updateTools`, `AgentInfo.kind === "conversation"`, and `AgentInfo.conversationTools`),
+ * `agent.telemetry` (`AgentInfo.telemetry` live HUD snapshot and tool execution `durationMs`), and
+ * `agent.service_tier` (`AgentInfo.serviceTier`, `agent.set_service_tier`, and `serviceTier` on spawn/model commands).
  */
 export const CAPABILITIES = [
     "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
     "agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
+    "agent.telemetry", "agent.service_tier",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -310,6 +313,8 @@ export type AgentRunState =
     | "queued";
 export type AgentSignal = "SIGTERM" | "SIGKILL";
 export type AgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const SERVICE_TIERS = ["standard", "fast", "flex"] as const;
+export type ServiceTier = typeof SERVICE_TIERS[number];
 export const AGENT_KINDS = ["agent", "conversation"] as const;
 export type AgentKind = typeof AGENT_KINDS[number];
 export interface ConversationTools {
@@ -384,6 +389,77 @@ export interface AgentContextUsage {
     contextWindow: number;
     percent: number;
 }
+export interface AgentTurnTelemetry {
+    id: string;
+    turnIndex: number;
+    ttftMs: number;
+    thinkingMs: number;
+    outputMs: number;
+    toolMs: number;
+    tokensPerSec?: number;
+    thinkingTokens?: number;
+    outputTokens?: number;
+    toolCount: number;
+    costUsd?: number;
+    detail?: string;
+}
+export interface AgentToolStatEntry {
+    name: string;
+    calls: number;
+    errors: number;
+    totalMs: number;
+}
+export interface AgentToolHotspot {
+    callId: string;
+    name: string;
+    summary: string;
+    durationMs: number;
+    isError?: boolean;
+}
+export interface AgentChatroomSummary {
+    room: string;
+    unread: number;
+    peerCount: number;
+    lastSender?: string;
+    lastPreview?: string;
+    lastAt?: number;
+    isRep?: boolean;
+}
+export interface AgentUsageTelemetry {
+    input: number;
+    output: number;
+    thinking: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    costUsd?: number;
+    cacheSavedUsd?: number;
+}
+export interface AgentContextBreakdown {
+    system: number;
+    cacheRead: number;
+    input: number;
+    thinking: number;
+    output: number;
+    window: number;
+}
+export interface AgentToolStats {
+    totalCalls: number;
+    errorCount: number;
+    totalDurationMs: number;
+    byTool: AgentToolStatEntry[];
+    hotspots: AgentToolHotspot[];
+}
+export interface AgentTelemetrySnapshot {
+    tokensPerSec?: number;
+    sparkline?: number[];
+    ttftMs?: number;
+    usage?: AgentUsageTelemetry;
+    contextBreakdown?: AgentContextBreakdown;
+    turns?: AgentTurnTelemetry[];
+    toolStats?: AgentToolStats;
+    chatrooms?: AgentChatroomSummary[];
+}
 export interface AgentSlashCommand {
     name: string;
     description?: string;
@@ -420,11 +496,13 @@ export interface AgentInfo {
     provider?: string;
     model?: string;
     thinking?: string;
+    serviceTier?: ServiceTier;
     sessionFile?: string;
     exited?: { code: number | null; signal: string | null };
     checkoutId?: string;
     worktreePath?: string;
     contextUsage?: AgentContextUsage;
+    telemetry?: AgentTelemetrySnapshot;
     sessionModes?: string[];
     kind?: AgentKind;
     workspaceId?: string;
@@ -455,8 +533,9 @@ export type AgentCommand =
     | { type: "steer"; message: string; images?: AgentImage[] }
     | { type: "follow_up"; message: string; images?: AgentImage[] }
     | { type: "abort" }
-    | { type: "set_model"; provider: string; modelId: string }
+    | { type: "set_model"; provider: string; modelId: string; serviceTier?: ServiceTier }
     | { type: "set_thinking_level"; level: AgentThinkingLevel }
+    | { type: "set_service_tier"; serviceTier: ServiceTier }
     | { type: "compact"; customInstructions?: string }
     | { type: "new_session"; parentSession?: string }
     | { type: "fork"; entryId: string }
@@ -653,12 +732,13 @@ export interface Requests {
     "clients.allow": { fingerprint: string; role?: ClientRole; label?: string };
     "clients.remove": { fingerprint: string };
     "agent.list": { includeArchived?: boolean };
-    "agent.spawn": { cwd: string; name?: string; provider?: string; model?: string; thinking?: string };
+    "agent.spawn": { cwd: string; name?: string; provider?: string; model?: string; thinking?: string; serviceTier?: ServiceTier };
     "agent.attach": { agentId: string; afterEntryId?: string; limit?: number };
     "agent.entries": { agentId: string; beforeEntryId: string; limit: number };
     "agent.entry_read": { agentId: string; entryId: string; offset: number; length: number };
     "agent.detach": { agentId: string };
     "agent.command": { agentId: string; command: AgentCommand };
+    "agent.set_service_tier": { agentId: string; serviceTier: ServiceTier };
     "agent.respond": { agentId: string; requestId: string; response: AgentUIResponse };
     "agent.archive": { agentId: string; archived: boolean; pinned?: boolean };
     "agent.resume": { sessionId: string };
@@ -666,7 +746,7 @@ export interface Requests {
     "agent.stop": { agentId: string; signal?: AgentSignal };
     "agent.stopTask": { agentId: string; target: StopTaskTarget };
     "agent.models": Record<never, never>;
-    "conversation.spawn": { name?: string; provider?: string; model?: string; thinking?: string; conversationTools?: ConversationTools };
+    "conversation.spawn": { name?: string; provider?: string; model?: string; thinking?: string; serviceTier?: ServiceTier; conversationTools?: ConversationTools };
     "conversation.updateTools": { agentId: string; conversationTools: ConversationTools };
     "models.status": Record<never, never>;
     "models.login_start": { providerId: string; authType: ModelAuthType };
@@ -739,6 +819,7 @@ export interface Results {
     "agent.entry_read": { entryId: string; offset: number; byteLength: number; data: string; encoding?: Encoding; eof: boolean };
     "agent.detach": Record<never, never>;
     "agent.command": { response: AgentCommandResponse };
+    "agent.set_service_tier": { agent: AgentInfo };
     "agent.respond": { agent: AgentInfo };
     "agent.archive": { agent: AgentInfo };
     "agent.resume": { agent: AgentInfo };
@@ -965,6 +1046,7 @@ const requestId: Check = value => typeof value === "string" && REQUEST_ID.test(v
 const safeId: Check = value => typeof value === "string" && SAFE_ID.test(value) && !value.includes("..");
 const int = (min: number, max = Number.MAX_SAFE_INTEGER): Check => value => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 const finiteNum: Check = value => typeof value === "number" && Number.isFinite(value);
+const nonNegNum: Check = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const unitRatio: Check = value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 const time = int(0);
 const bool: Check = value => typeof value === "boolean";
@@ -1199,6 +1281,8 @@ const controlMode = literal("view_only", "interactive");
 const modelAuthType = literal("api_key", "oauth");
 const agentRunState = literal("idle", "running", "waiting_input", "waiting_approval", "interrupted", "hibernated", "queued");
 const agentThinkingLevel = literal("off", "minimal", "low", "medium", "high", "xhigh", "max");
+const serviceTier = literal(...SERVICE_TIERS);
+export const isServiceTier = (value: unknown): value is ServiceTier => serviceTier(value);
 const agentKind = literal(...AGENT_KINDS);
 export const isAgentKind = (value: unknown): value is AgentKind => agentKind(value);
 const conversationTools = exactObject({
@@ -1294,10 +1378,13 @@ const agentCommand: Check = value => {
     }
     if (type === "abort") return fields({ type: literal("abort") }, value) !== undefined;
     if (type === "set_model") {
-        return fields({ type: literal("set_model"), provider: agentIdent, modelId: agentIdent }, value) !== undefined;
+        return fields({ type: literal("set_model"), provider: agentIdent, modelId: agentIdent, "?serviceTier": serviceTier }, value) !== undefined;
     }
     if (type === "set_thinking_level") {
         return fields({ type: literal("set_thinking_level"), level: agentThinkingLevel }, value) !== undefined;
+    }
+    if (type === "set_service_tier") {
+        return fields({ type: literal("set_service_tier"), serviceTier }, value) !== undefined;
     }
     if (type === "compact") {
         return fields({ type: literal("compact"), "?customInstructions": str(64 * KiB) }, value) !== undefined;
@@ -1406,12 +1493,13 @@ export const parseClientMessage = parser<ClientMessage>({
     "clients.allow": { id: requestId, fingerprint: hex64, "?role": clientRole, "?label": label(64) },
     "clients.remove": { id: requestId, fingerprint: hex64 },
     "agent.list": { id: requestId, "?includeArchived": bool },
-    "agent.spawn": { id: requestId, cwd: isAbsolutePath, "?name": label(LIMITS.maxAgentName), "?provider": agentIdent, "?model": agentIdent, "?thinking": agentIdent },
+    "agent.spawn": { id: requestId, cwd: isAbsolutePath, "?name": label(LIMITS.maxAgentName), "?provider": agentIdent, "?model": agentIdent, "?thinking": agentIdent, "?serviceTier": serviceTier },
     "agent.attach": { id: requestId, agentId: id, "?afterEntryId": safeId, "?limit": int(1, LIMITS.maxAgentPageLimit) },
     "agent.entries": { id: requestId, agentId: id, beforeEntryId: safeId, limit: int(1, LIMITS.maxAgentPageLimit) },
     "agent.entry_read": { id: requestId, agentId: id, entryId: safeId, offset: int(0), length: int(1, LIMITS.maxEntryReadBytes) },
     "agent.detach": { id: requestId, agentId: id },
     "agent.command": { id: requestId, agentId: id, command: agentCommand },
+    "agent.set_service_tier": { id: requestId, agentId: id, serviceTier },
     "agent.respond": { id: requestId, agentId: id, requestId, response: agentUiResponse },
     "agent.archive": { id: requestId, agentId: id, archived: bool, "?pinned": bool },
     "agent.resume": { id: requestId, sessionId: safeId },
@@ -1425,6 +1513,7 @@ export const parseClientMessage = parser<ClientMessage>({
         "?provider": agentIdent,
         "?model": agentIdent,
         "?thinking": agentIdent,
+        "?serviceTier": serviceTier,
         "?conversationTools": conversationTools,
     },
     "conversation.updateTools": { id: requestId, agentId: id, conversationTools },
@@ -1543,6 +1632,90 @@ const agentContextUsage = object({
 });
 export const isAgentContextUsage: Check = agentContextUsage;
 
+const agentTurnTelemetry = object({
+    id: nonEmptyBounded(128),
+    turnIndex: int(0),
+    ttftMs: nonNegNum,
+    thinkingMs: nonNegNum,
+    outputMs: nonNegNum,
+    toolMs: nonNegNum,
+    "?tokensPerSec": nonNegNum,
+    "?thinkingTokens": int(0),
+    "?outputTokens": int(0),
+    toolCount: int(0),
+    "?costUsd": nonNegNum,
+    "?detail": str(1_024),
+});
+export const isAgentTurnTelemetry = (value: unknown): value is AgentTurnTelemetry => agentTurnTelemetry(value);
+
+const agentToolStatEntry = object({
+    name: nonEmptyBounded(256),
+    calls: int(0),
+    errors: int(0),
+    totalMs: nonNegNum,
+});
+export const isAgentToolStatEntry = (value: unknown): value is AgentToolStatEntry => agentToolStatEntry(value);
+
+const agentToolHotspot = object({
+    callId: nonEmptyBounded(256),
+    name: nonEmptyBounded(256),
+    summary: str(1_024),
+    durationMs: nonNegNum,
+    "?isError": bool,
+});
+export const isAgentToolHotspot = (value: unknown): value is AgentToolHotspot => agentToolHotspot(value);
+
+const agentChatroomSummary = object({
+    room: nonEmptyBounded(256),
+    unread: int(0),
+    peerCount: int(0),
+    "?lastSender": str(256),
+    "?lastPreview": str(1_024),
+    "?lastAt": time,
+    "?isRep": bool,
+});
+export const isAgentChatroomSummary = (value: unknown): value is AgentChatroomSummary => agentChatroomSummary(value);
+
+const agentUsageTelemetry = object({
+    input: int(0),
+    output: int(0),
+    thinking: int(0),
+    cacheRead: int(0),
+    cacheWrite: int(0),
+    totalTokens: int(0),
+    "?costUsd": nonNegNum,
+    "?cacheSavedUsd": nonNegNum,
+});
+
+const agentContextBreakdown = object({
+    system: int(0),
+    cacheRead: int(0),
+    input: int(0),
+    thinking: int(0),
+    output: int(0),
+    window: int(0),
+});
+
+const agentToolStats = object({
+    totalCalls: int(0),
+    errorCount: int(0),
+    totalDurationMs: nonNegNum,
+    byTool: arrayOf(agentToolStatEntry, 256),
+    hotspots: arrayOf(agentToolHotspot, 64),
+});
+
+const agentTelemetrySnapshot = object({
+    "?tokensPerSec": nonNegNum,
+    "?sparkline": arrayOf(nonNegNum, 64),
+    "?ttftMs": nonNegNum,
+    "?usage": agentUsageTelemetry,
+    "?contextBreakdown": agentContextBreakdown,
+    "?turns": arrayOf(agentTurnTelemetry, 64),
+    "?toolStats": agentToolStats,
+    "?chatrooms": arrayOf(agentChatroomSummary, 64),
+});
+export const isAgentTelemetrySnapshot = (value: unknown): value is AgentTelemetrySnapshot => agentTelemetrySnapshot(value);
+
 const agentSlashCommand = object({
     name: slashCommandName,
     "?description": str(1_024),
@@ -1625,11 +1798,13 @@ const agentInfo = object({
     "?provider": label(256),
     "?model": label(256),
     "?thinking": label(256),
+    "?serviceTier": serviceTier,
     "?sessionFile": isAbsolutePath,
     "?exited": object({ code: nullable(int(-(2 ** 31), 2 ** 31)), signal: nullable(label(32)) }),
     "?checkoutId": isCheckoutId,
     "?worktreePath": isAbsolutePath,
     "?contextUsage": agentContextUsage,
+    "?telemetry": agentTelemetrySnapshot,
     "?sessionModes": arrayOf(label(64), 64),
     "?kind": agentKind,
     "?workspaceId": safeId,

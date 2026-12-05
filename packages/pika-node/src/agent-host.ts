@@ -61,6 +61,7 @@ import {
 } from "@pika/agent-modules/runtime-registry";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
+	isServiceTier,
 	LIMITS,
 	type AgentCommand,
 	type AgentContextUsage,
@@ -68,14 +69,36 @@ import {
 	type AgentKind,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
+	type AgentTelemetrySnapshot,
 	type AgentUIResponse,
 	type ConversationTools,
 	type DiffReviewPayload,
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
 	type PendingAgentUIRequest,
+	type ServiceTier,
 	type StopTaskTarget,
 } from "@pika/protocol/protocol";
+import {
+	AgentTelemetryTracker,
+	DEFAULT_TELEMETRY_THROTTLE_MS,
+	estimateSessionSystemTokens,
+	forwardServiceTierToSession,
+	installServiceTierWrapper,
+	TelemetryBroadcaster,
+	type ModelCostLike,
+	type ServiceTierSessionLike,
+	type TelemetryEventInput,
+} from "./agent-telemetry.ts";
+
+export {
+	AgentTelemetryTracker,
+	DEFAULT_TELEMETRY_THROTTLE_MS,
+	estimateSessionSystemTokens,
+	forwardServiceTierToSession,
+	installServiceTierWrapper,
+	TelemetryBroadcaster,
+};
 
 export const IDLE_HIBERNATE_MS = 15 * 60_000;
 export const DEFAULT_COALESCE_MS = 33;
@@ -104,11 +127,13 @@ export interface WorkerInitMessage {
 	provider?: string;
 	model?: string;
 	thinking?: string;
+	serviceTier?: ServiceTier;
 	hostConfig: HostConfigPayload;
 	browserLeases?: Record<string, unknown>;
 	desktopLease?: unknown;
 	idleHibernateMs?: number;
 	coalesceMs?: number;
+	telemetryThrottleMs?: number;
 	readOnlyDream?: boolean;
 	skipAgentModules?: boolean;
 	injectFauxProvider?: boolean;
@@ -117,6 +142,7 @@ export interface WorkerInitMessage {
 export type ParentToWorkerMessage =
 	| WorkerInitMessage
 	| { type: "command"; reqId: string; command: AgentCommand }
+	| { type: "set_service_tier"; reqId: string; serviceTier: ServiceTier }
 	| { type: "conversation.update_tools"; reqId: string; conversationTools: ConversationTools }
 	| { type: "stop_task"; reqId: string; target: StopTaskTarget }
 	| { type: "ui_response"; requestId: string; response: AgentUIResponse }
@@ -139,7 +165,9 @@ export type WorkerToParentMessage =
 			provider?: string;
 			model?: string;
 			thinking?: string;
+			serviceTier?: ServiceTier;
 			contextUsage?: AgentContextUsage | null;
+			telemetry?: AgentTelemetrySnapshot;
 			sessionModes?: string[];
 			availableCommands?: AgentSlashCommand[];
 			activeDescendants?: number;
@@ -148,6 +176,7 @@ export type WorkerToParentMessage =
 	  }
 	| { type: "init_error"; message: string }
 	| { type: "event"; event: AgentEventPayload; leafId?: string | null; rawSdkDeltas?: number; coalescedWsFrames?: number }
+	| { type: "telemetry"; telemetry: AgentTelemetrySnapshot }
 	| {
 			type: "status";
 			runState: string;
@@ -157,12 +186,15 @@ export type WorkerToParentMessage =
 			provider?: string;
 			model?: string;
 			thinking?: string;
+			serviceTier?: ServiceTier;
 			contextUsage?: AgentContextUsage | null;
+			telemetry?: AgentTelemetrySnapshot;
 			sessionModes?: string[];
 			availableCommands?: AgentSlashCommand[];
 			activeDescendants?: number;
 	  }
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
+	| { type: "set_service_tier_reply"; reqId: string; ok: boolean; serviceTier?: ServiceTier; code?: string; message?: string }
 	| {
 			type: "conversation.update_tools_reply";
 			reqId: string;
@@ -674,7 +706,11 @@ export async function dispatchHostStopTask(target: StopTaskTarget): Promise<Agen
 }
 
 /** Projects a raw pi-coding-agent `AgentSessionEvent` to an RFC-004 wire `AgentEventPayload` (delta-only). */
-export function projectSessionEvent(agentId: string, event: AgentSessionEvent): AgentEventPayload | undefined {
+export function projectSessionEvent(
+	agentId: string,
+	event: AgentSessionEvent,
+	extra?: { durationMs?: number },
+): AgentEventPayload | undefined {
 	if (event.type === "message_update") {
 		const raw = event as unknown as {
 			message?: { id?: string; timestamp?: number };
@@ -704,10 +740,21 @@ export function projectSessionEvent(agentId: string, event: AgentSessionEvent): 
 			delta: event.delta,
 		};
 	}
+	const durationMs =
+		event.type === "tool_execution_end"
+			? typeof extra?.durationMs === "number" && Number.isFinite(extra.durationMs) && extra.durationMs >= 0
+				? Math.round(extra.durationMs)
+				: typeof (event as { durationMs?: unknown }).durationMs === "number" &&
+					  Number.isFinite((event as { durationMs: number }).durationMs) &&
+					  (event as { durationMs: number }).durationMs >= 0
+					? Math.round((event as { durationMs: number }).durationMs)
+					: undefined
+			: undefined;
 	return {
 		...(event as unknown as Record<string, unknown>),
 		type: event.type,
 		agentId,
+		...(durationMs !== undefined ? { durationMs } : {}),
 	};
 }
 
@@ -863,7 +910,7 @@ async function runWorkerMain(): Promise<void> {
 	disableProcessChdir();
 
 	const pendingFff = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-	const pendingRelayHttp = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+	const pendingRelayHttp = new Map<string, { path?: string; resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 	const relayHandles = new Map<
 		string,
 		{
@@ -882,7 +929,10 @@ async function runWorkerMain(): Promise<void> {
 
 	let runtime: AgentSessionRuntime | undefined;
 	let coalescer: DeltaCoalescer | undefined;
+	let telemetryTracker: AgentTelemetryTracker | undefined;
+	let telemetryBroadcaster: TelemetryBroadcaster | undefined;
 	let agentId = "";
+	let currentServiceTier: ServiceTier | undefined;
 	let sessionKind: AgentKind = "agent";
 	let currentConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 	let loadedConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
@@ -924,9 +974,11 @@ async function runWorkerMain(): Promise<void> {
 
 	const emitStatus = (runState: string, session?: AgentSession, extra?: { availableCommands?: AgentSlashCommand[] }) => {
 		lastRunState = runState;
+		telemetryBroadcaster?.cancel();
 		const contextUsage = extractContextUsage(session);
 		const sessionModes = readSessionModes(session?.sessionId);
 		const activeDescendants = computeTotalActiveDescendants(session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses);
+		const telemetry = telemetryTracker?.snapshot();
 		sendToParent({
 			type: "status",
 			runState,
@@ -936,7 +988,9 @@ async function runWorkerMain(): Promise<void> {
 			...(session?.model?.provider ? { provider: session.model.provider } : {}),
 			...(session?.model?.id ? { model: session.model.id } : {}),
 			...(session?.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
+			...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
 			contextUsage: contextUsage ?? null,
+			...(telemetry ? { telemetry } : {}),
 			sessionModes,
 			activeDescendants,
 			...(extra?.availableCommands ? { availableCommands: extra.availableCommands } : {}),
@@ -972,6 +1026,7 @@ async function runWorkerMain(): Promise<void> {
 		unsubActiveDescendants?.();
 		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
+		telemetryBroadcaster?.cancel();
 		coalescer?.flush();
 		sendToParent({ type: "hibernating" });
 		try {
@@ -1123,6 +1178,7 @@ async function runWorkerMain(): Promise<void> {
 
 	const initWorker = async (init: WorkerInitMessage): Promise<void> => {
 		agentId = init.agentId;
+		currentServiceTier = isServiceTier(init.serviceTier) ? init.serviceTier : undefined;
 		sessionKind = init.sessionKind ?? init.hostConfig.sessionKind ?? "agent";
 		currentConversationTools = normalizeConversationTools(init.conversationTools ?? init.hostConfig.conversationTools);
 		loadedConversationTools = { ...currentConversationTools };
@@ -1130,6 +1186,22 @@ async function runWorkerMain(): Promise<void> {
 		coalescer = new DeltaCoalescer(
 			(ev) => emitEvent(ev, runtime?.session.sessionManager.getLeafId()),
 			init.coalesceMs ?? DEFAULT_COALESCE_MS,
+		);
+		telemetryTracker = new AgentTelemetryTracker({
+			modelCostProvider: () => runtime?.session.model?.cost as ModelCostLike | undefined,
+			contextProvider: () => {
+				const session = runtime?.session;
+				return {
+					contextUsage: extractContextUsage(session),
+					contextWindow: session?.model?.contextWindow,
+					systemTokens: estimateSessionSystemTokens(session),
+				};
+			},
+			sessionIdProvider: () => runtime?.session.sessionId,
+		});
+		telemetryBroadcaster = new TelemetryBroadcaster(
+			(telemetry) => sendToParent({ type: "telemetry", telemetry }),
+			init.telemetryThrottleMs ?? DEFAULT_TELEMETRY_THROTTLE_MS,
 		);
 
 		// 1. Strict IPC host-config injection (never ambient process.env)
@@ -1191,6 +1263,13 @@ async function runWorkerMain(): Promise<void> {
 				sendToParent({ type: "relay.connect", handleId, hello: options.hello as Record<string, unknown> });
 				return {
 					send(frame: Record<string, unknown>) {
+						try {
+							if (telemetryTracker?.ingestRelayFrame(frame, "out") && isReady) {
+								telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
+							}
+						} catch {
+							// Best-effort chatroom tracking must never interrupt relay sends.
+						}
 						sendToParent({ type: "relay.send", handleId, frame });
 						return true;
 					},
@@ -1202,8 +1281,13 @@ async function runWorkerMain(): Promise<void> {
 			},
 			fetch(options: Record<string, unknown>): Promise<unknown> {
 				const callId = `rhttp-${randomBytes(6).toString("hex")}`;
+				const path = typeof options?.path === "string" ? options.path : undefined;
 				return new Promise((resolvePromise, rejectPromise) => {
-					pendingRelayHttp.set(callId, { resolve: resolvePromise, reject: rejectPromise });
+					pendingRelayHttp.set(callId, {
+						...(path ? { path } : {}),
+						resolve: resolvePromise,
+						reject: rejectPromise,
+					});
 					sendToParent({ type: "relay.http", callId, options });
 				});
 			},
@@ -1535,7 +1619,19 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 			applyConversationToolAllowlist(session);
+			installServiceTierWrapper(session as unknown as ServiceTierSessionLike, () => currentServiceTier);
+			if (currentServiceTier) {
+				forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
+			}
+			telemetryTracker?.reset({ preserveChatrooms: true });
+			try {
+				telemetryTracker?.seedFromEntries(session.sessionManager.getBranch(), session.model?.cost as ModelCostLike | undefined);
+			} catch {
+				// Best-effort telemetry seeding from existing session history.
+			}
 			unsubSession = session.subscribe((event) => {
+				const telemetryOutcome = telemetryTracker?.onEvent(event as unknown as TelemetryEventInput);
+				let statusEmitted = false;
 				if (event.type === "agent_start") {
 					isBusy = true;
 					if (idleTimer) {
@@ -1543,22 +1639,33 @@ async function runWorkerMain(): Promise<void> {
 						idleTimer = undefined;
 					}
 					emitStatus("running", session);
+					statusEmitted = true;
 				} else if (event.type === "turn_end" || event.type === "compaction_end" || event.type === "thinking_level_changed") {
 					emitStatus(pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle", session);
+					statusEmitted = true;
 				} else if (event.type === "agent_end") {
 					// Emit live metadata on agent_end without claiming idle while post-run settlement is still active.
 					const settled = !session.isStreaming;
 					if (settled) isBusy = false;
 					emitStatus(pendingUi.size > 0 ? lastRunState : settled ? "idle" : "running", session);
+					statusEmitted = true;
 					if (settled) resetIdleTimer();
 				} else if (event.type === "agent_settled") {
 					isBusy = false;
 					emitStatus(pendingUi.size > 0 ? lastRunState : "idle", session);
+					statusEmitted = true;
 					resetIdleTimer();
 				}
-				const projected = projectSessionEvent(agentId, event);
+				const projected = projectSessionEvent(
+					agentId,
+					event,
+					telemetryOutcome?.durationMs !== undefined ? { durationMs: telemetryOutcome.durationMs } : undefined,
+				);
 				if (projected) {
 					coalescer?.push(projected);
+				}
+				if (!statusEmitted && telemetryOutcome?.changed && isReady) {
+					telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), telemetryOutcome.isBarrier);
 				}
 			});
 			// If this bind happened after initial startup (e.g., /molt, /new, /fork, switchSession), emit updated status immediately.
@@ -1585,6 +1692,7 @@ async function runWorkerMain(): Promise<void> {
 		const contextUsage = extractContextUsage(runtime.session);
 		const sessionModes = readSessionModes(runtime.session.sessionId);
 		const activeDescendants = computeActiveDescendants();
+		const initialTelemetry = telemetryTracker?.snapshot();
 		isReady = true;
 		sendToParent({
 			type: "ready",
@@ -1594,7 +1702,9 @@ async function runWorkerMain(): Promise<void> {
 			...(runtime.session.model?.provider ? { provider: runtime.session.model.provider } : {}),
 			...(runtime.session.model?.id ? { model: runtime.session.model.id } : {}),
 			...(runtime.session.thinkingLevel ? { thinking: runtime.session.thinkingLevel } : {}),
+			...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
 			contextUsage: contextUsage ?? null,
+			...(initialTelemetry ? { telemetry: initialTelemetry } : {}),
 			sessionModes,
 			availableCommands,
 			activeDescendants,
@@ -1774,14 +1884,34 @@ async function runWorkerMain(): Promise<void> {
 						return;
 					}
 					await session.setModel(found);
+					if (command.serviceTier && isServiceTier(command.serviceTier)) {
+						currentServiceTier = command.serviceTier;
+						forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
+					}
 					emitStatus(lastRunState, session);
-					sendToParent({ type: "command_reply", reqId, ok: true, data: { provider: found.provider, model: found.id } });
+					sendToParent({
+						type: "command_reply",
+						reqId,
+						ok: true,
+						data: {
+							provider: found.provider,
+							model: found.id,
+							...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
+						},
+					});
 					return;
 				}
 				case "set_thinking_level": {
 					session.setThinkingLevel(command.level as never);
 					emitStatus(lastRunState, session);
 					sendToParent({ type: "command_reply", reqId, ok: true, data: { thinking: session.thinkingLevel } });
+					return;
+				}
+				case "set_service_tier": {
+					currentServiceTier = command.serviceTier;
+					forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
+					emitStatus(lastRunState, session);
+					sendToParent({ type: "command_reply", reqId, ok: true, data: { serviceTier: currentServiceTier } });
 					return;
 				}
 				case "compact": {
@@ -1881,6 +2011,18 @@ async function runWorkerMain(): Promise<void> {
 			case "command":
 				void executeCommand(msg.reqId, msg.command);
 				return;
+			case "set_service_tier": {
+				currentServiceTier = msg.serviceTier;
+				if (runtime) {
+					forwardServiceTierToSession(runtime.session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
+					if (isReady) {
+						const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
+						emitStatus(effectiveState, runtime.session);
+					}
+				}
+				sendToParent({ type: "set_service_tier_reply", reqId: msg.reqId, ok: true, serviceTier: currentServiceTier });
+				return;
+			}
 			case "conversation.update_tools": {
 				if (sessionKind !== "conversation" || !runtime) {
 					sendToParent({
@@ -1945,6 +2087,13 @@ async function runWorkerMain(): Promise<void> {
 				return;
 			}
 			case "relay.frame": {
+				try {
+					if (telemetryTracker?.ingestRelayFrame(msg.frame, "in") && isReady) {
+						telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
+					}
+				} catch {
+					// Best-effort chatroom tracking must never interrupt relay delivery.
+				}
 				relayHandles.get(msg.handleId)?.onFrame(msg.frame);
 				return;
 			}
@@ -1958,8 +2107,16 @@ async function runWorkerMain(): Promise<void> {
 				const pending = pendingRelayHttp.get(msg.callId);
 				if (!pending) return;
 				pendingRelayHttp.delete(msg.callId);
-				if (msg.ok) pending.resolve(msg.value);
-				else pending.reject(new Error(msg.error ?? "relay http call failed"));
+				if (msg.ok) {
+					try {
+						if (telemetryTracker?.ingestRelayHttpReply(pending.path, msg.value) && isReady) {
+							telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
+						}
+					} catch {
+						// Best-effort chatroom tracking must never interrupt relay HTTP replies.
+					}
+					pending.resolve(msg.value);
+				} else pending.reject(new Error(msg.error ?? "relay http call failed"));
 				return;
 			}
 			case "lease.browser": {
