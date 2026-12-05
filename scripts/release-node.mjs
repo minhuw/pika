@@ -366,6 +366,14 @@ function pruneStagedRuntime(stageDir, platform) {
 	removeMatchingEntries(nodeModulesDir, (_entry, _full, st) => st.isSymbolicLink());
 }
 
+function formatExecError(err) {
+	const base = err instanceof Error ? err.message : String(err);
+	const stderr = err?.stderr ? String(err.stderr).trim() : "";
+	const stdout = err?.stdout ? String(err.stdout).trim() : "";
+	const details = [stderr, stdout].filter(Boolean).join("\n");
+	return details ? `${base}\n${details}` : base;
+}
+
 /**
  * Stages a self-contained, symlink-free runnable `pika-node` runtime into `stageDir`
  * with hoisted production `node_modules` and `.mjs` shims for `@pika/protocol` and `@pika/agent-modules`.
@@ -374,18 +382,25 @@ function stageSelfContainedNodeRuntime(stageDir, platform) {
 	const deployTmp = fs.mkdtempSync(path.join(os.tmpdir(), "pika-node-deploy-"));
 	try {
 		const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+		const runDeploy = (extraArgs) =>
+			execFileSync(
+				pnpmBin,
+				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", ...extraArgs, deployTmp],
+				{ cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+			);
 		try {
-			execFileSync(
-				pnpmBin,
-				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", "--offline", deployTmp],
-				{ cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
-			);
+			runDeploy(["--offline"]);
 		} catch {
-			execFileSync(
-				pnpmBin,
-				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", deployTmp],
-				{ cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
-			);
+			// A failed `--offline` deploy can leave copied workspace files in `deployTmp`
+			// (for example on a cold CI runner missing metadata cache); reset `deployTmp`
+			// before retrying online so pnpm does not fail with ERR_PNPM_DEPLOY_DIR_NOT_EMPTY.
+			fs.rmSync(deployTmp, { recursive: true, force: true });
+			fs.mkdirSync(deployTmp, { recursive: true });
+			try {
+				runDeploy(["--prefer-offline"]);
+			} catch (retryErr) {
+				throw new Error(formatExecError(retryErr));
+			}
 		}
 
 		const packagesDir = path.join(stageDir, "packages");

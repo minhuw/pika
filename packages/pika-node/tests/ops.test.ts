@@ -932,7 +932,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(readPendingUpgrade(home)).toBeUndefined();
 		const targetDir = readlinkSync(home.runtimeLink);
 		expect(resolveRunnableReleaseEntry(targetDir)?.entry).toBe(join(targetDir, "packages", "pika-node", "src", "cli.ts"));
-	}, 60_000);
+	}, 120_000);
 
 	it("independently rolls back runtime/current and restarts previous daemon when candidate crashes or reports wrong build", async () => {
 		const home = makeTempHome();

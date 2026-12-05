@@ -10,7 +10,7 @@ import type { SurfaceContextChip } from "../src/nodes/workspace/surfaceContext";
 import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { gitCheckout } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
-import { renderWithApi } from "./support/render";
+import { firstRender, renderWithApi } from "./support/render";
 
 interface SelectionStub {
 	startLineNumber: number;
@@ -457,7 +457,7 @@ async function mountPhase2Workspace({
 		"/workspace/n1/agent:ag-1",
 	);
 
-	await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-1']")).not.toBeNull());
+	await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-1']")).not.toBeNull(), firstRender);
 
 	return {
 		view,
