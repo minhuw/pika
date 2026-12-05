@@ -4,10 +4,11 @@
 
 Standalone **Pika** monorepo (`pnpm` workspaces + Cargo workspace): shared storage core (`pika-core`) and runtime-neutral backend (`pika-backend`), primary Cloudflare Worker (`workers/pika-edge`), thin standalone native adapter (`crates/pika-server`), zero-dep node protocol (`packages/protocol`), local `pika-node` daemon (`packages/pika-node`), 23 headless Pi agent modules (`packages/agent-modules`), unified Dashboard + Workspace web app (`apps/web`), hardened Electron desktop shell (`apps/desktop`), and real-stack E2E/perf suites (`e2e/`, `scripts/`).
 
-Read [README.md](README.md) and the target crate, package, or app README before modifying code.
+Read [README.md](README.md), [COMPATIBILITY.md](COMPATIBILITY.md), and the target crate, package, or app README before modifying code.
 
 ## Layout
 
+- `COMPATIBILITY.md` — Backward/forward compatibility invariants across Server, Web, Desktop, and `pika-node`, plus the SemVer & `BUILD_NUMBER` bumping policy (agents must read before changing any protocol, API, storage schema, or version).
 - `Cargo.toml` — Native Rust workspace (`members = ["crates/pika-core", "crates/pika-backend", "crates/pika-server"]`, `resolver = "3"`).
 - `crates/pika-core/` — Shared storage engine, zstd blob store, derived trajectory projections, redaction, and `ObjectSearchIndex` (embeds `docs/specs/project-names.json`).
 - `crates/pika-backend/` — Shared `wasm32`-clean Rust backend & domain layer (`auth`, `handlers`, `jobs`, `maintenance`, `memory`, `platform`, `read`, `routing`, `ui`, `ws_hub`) consumed by `workers/pika-edge` and `crates/pika-server`.
@@ -47,6 +48,7 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 ## Conventions
 
 - Use conventional commits with a scope (`feat(server): ...`, `fix(node): ...`, `test(e2e): ...`).
+- Follow [COMPATIBILITY.md](COMPATIBILITY.md) for every HTTP API, WebSocket frame, E2E RPC, SQLite schema, R2 object format, and `$PIKA_NODE_HOME` state change (additive-only Expand & Contract, tolerant readers, capability negotiation). **Never bump SemVer versions or `BUILD_NUMBER` silently** — propose the bump level to the user and wait for explicit confirmation.
 - Web UI visual language follows `docs/specs/DESIGN_SYSTEM.md` (**Graphite Flat Compact**): full-bleed tiled split panes (`0px`), flat hairline-divided sidebar sections (no nested rounded-rectangle cards), Subtle Warm Graphite unified tokens (`styles.css` + `workspace.css`), 95% monochrome accent (color reserved for semantic status), Google Sans / Google Sans Code self-hosted fonts, crisp micro-radii (`3 / 4 / 6px`), 5 type steps (`11 / 12 / 13 / 14 / 16px+`), and `24 / 28 / 32px` control heights via `apps/web/src/components/ui-shadcn/`. Avoid inventing boxy card wrappers, off-scale radii, or duplicate color layers.
 - TypeScript is strict (`noEmit`), linted with Biome (`biome.json`). Extension/app suites use Vitest; `apps/desktop/` E2E uses Playwright.
 - Keep `packages/agent-modules/pika/index.ts` strictly last in `packages/agent-modules/manifest.ts` so payload/trajectory capture runs last.
