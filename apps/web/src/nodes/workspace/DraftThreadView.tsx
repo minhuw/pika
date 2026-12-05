@@ -460,7 +460,7 @@ export function DraftThreadView({
 							·
 						</span>
 
-						<DropdownMenu>
+						<DropdownMenu modal={false}>
 							<DropdownMenuTrigger
 								type="button"
 								disabled={!connected || submitting}

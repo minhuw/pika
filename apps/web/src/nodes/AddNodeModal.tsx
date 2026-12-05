@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { BUTTON, Callout, Dialog } from "../components/ui";
+import { BUTTON, Callout, cx, Dialog } from "../components/ui";
 import { ApiError, useApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
+import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import { shortUserAgent } from "../lib/devices";
 import { Sha256 } from "./sha256";
 
@@ -28,16 +29,23 @@ export interface AddNodeModalProps {
  */
 export function AddNodeModal({ adminSpki, adminSpkiBytes, adminFingerprint, serverUrl, onClose }: AddNodeModalProps) {
 	const api = useApi();
+	const desktop = useDesktop();
+	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 	const [name, setName] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [forbidden, setForbidden] = useState(false);
 	const [pinnedTicket, setPinnedTicket] = useState<string | null>(null);
 	const [expiresAt, setExpiresAt] = useState<string | null>(null);
 	const { copied, copy } = useCopyFeedback();
 
+	const cleanServerUrl = serverUrl.trim().replace(/\/+$/, "");
+	const webNodesUrl = /^https?:\/\//i.test(cleanServerUrl) ? `${cleanServerUrl}/nodes` : undefined;
+
 	const mint = async () => {
 		setBusy(true);
 		setError(null);
+		setForbidden(false);
 		try {
 			const label = typeof navigator !== "undefined" ? shortUserAgent(navigator.userAgent).slice(0, 64) : "Browser admin";
 			const res = await api.createJoinTicket({
@@ -58,6 +66,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, adminFingerprint, serv
 			setExpiresAt(res.expiresAt);
 		} catch (cause) {
 			if (cause instanceof ApiError && cause.status === 403) {
+				setForbidden(true);
 				setError("Minting a join ticket requires interactive browser sign-in (cookie auth; Bearer pko_ tokens are not allowed).");
 			} else {
 				setError(cause instanceof Error ? cause.message : String(cause));
@@ -101,7 +110,21 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, adminFingerprint, serv
 								This browser&apos;s E2E key is still initializing; connect Workspace once to pin your admin key hash into the join ticket.
 							</Callout>
 						)}
-						{error && <Callout tone="red">{error}</Callout>}
+						{error && (
+							<Callout tone="red">
+								<div>{error}</div>
+								{forbidden && desktopBridge && webNodesUrl && (
+									<button
+										type="button"
+										onClick={() => void desktopBridge.openExternal(webNodesUrl)}
+										className={cx(BUTTON.secondary, "mt-2 h-7 px-2.5 text-[12px]")}
+										data-add-node-open-browser=""
+									>
+										Open Web Hub in Browser ↗
+									</button>
+								)}
+							</Callout>
+						)}
 						<div className="flex justify-end gap-2 pt-2">
 							<button type="button" className={BUTTON.secondary} onClick={onClose}>
 								Cancel

@@ -130,6 +130,24 @@ describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
 		expect(await within(dialog).findByText(/requires interactive browser sign-in/i)).toBeTruthy();
 	});
 
+	it("renders read-only notice instead of error state when /api/v1/nodes and /api/v1/auth/sessions return 403 for Bearer pko_", async () => {
+		const server = signedIn({ nodes: [], browserSessions: [] });
+		const forbiddenFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/api/v1/nodes") || url.includes("/api/v1/auth/sessions")) {
+				return new Response(JSON.stringify({ error: "forbidden" }), {
+					status: 403,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			return server.fetch(input, init);
+		};
+		renderWithApi(<NodesPage />, forbiddenFetch, "/nodes");
+		await waitFor(() => expect(document.querySelector("[data-nodes-token-notice]")).not.toBeNull());
+		await waitFor(() => expect(document.querySelector("[data-browser-sessions-token-notice]")).not.toBeNull());
+		expect(screen.queryByText("Something went wrong")).toBeNull();
+	});
+
 	it("renders Linux loginctl enable-linger guidance banner when lingerStatus reports Linger=no", async () => {
 		const server = signedIn({ nodes: [] });
 		renderWithApi(<NodesPage lingerStatus="Linger=no" />, server.fetch, "/nodes");

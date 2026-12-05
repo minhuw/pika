@@ -22,17 +22,24 @@ export const DIALOG_SHEET =
 
 function DialogContent({
 	className,
+	backdropClassName,
+	forceBackdrop = false,
 	children,
 	onBackdropClick,
 	...props
-}: DialogPrimitive.Popup.Props & { onBackdropClick?: () => void }) {
+}: DialogPrimitive.Popup.Props & {
+	backdropClassName?: string;
+	forceBackdrop?: boolean;
+	onBackdropClick?: () => void;
+}) {
 	const container = usePortalContainer();
 	return (
 		<DialogPrimitive.Portal container={container}>
 			<DialogPrimitive.Backdrop
 				data-slot="dialog-overlay"
+				forceRender={forceBackdrop}
 				onClick={onBackdropClick}
-				className="fixed inset-0 isolate z-50 bg-black/30 dark:bg-black/50"
+				className={cn("fixed inset-0 isolate z-50 bg-black/30 dark:bg-black/50", backdropClassName)}
 			/>
 			<DialogPrimitive.Popup data-slot="dialog-content" aria-modal="true" className={cn(DIALOG_SHEET, className)} {...props}>
 				{children}

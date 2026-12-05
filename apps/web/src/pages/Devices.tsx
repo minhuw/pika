@@ -258,8 +258,19 @@ function AdoptDeviceDialog({
 	);
 }
 
+function webHubNodesUrl(origin: string | undefined, basePath: string | undefined): string | undefined {
+	const cleanOrigin = origin?.trim().replace(/\/+$/, "");
+	if (!cleanOrigin || !/^https?:\/\//i.test(cleanOrigin)) return undefined;
+	const cleanBase = basePath && basePath !== "/" ? `/${basePath.replace(/^\/+|\/+$/g, "")}` : "";
+	return `${cleanOrigin}${cleanBase}/nodes`;
+}
+
 function NodesSection({
 	nodes,
+	fallbackItems,
+	restricted,
+	webNodesUrl,
+	onOpenWebHub,
 	selectedNodeId,
 	onSelectNode,
 	onOpenAddNode,
@@ -268,7 +279,11 @@ function NodesSection({
 	onNotice,
 	canManageNode,
 }: {
-	nodes: UseQueryResult<{ items: NodeSummary[] }>;
+	nodes: UseQueryResult<{ items: NodeSummary[]; restricted: boolean }>;
+	fallbackItems: readonly NodeSummary[];
+	restricted: boolean;
+	webNodesUrl?: string;
+	onOpenWebHub?: (url: string) => void;
 	selectedNodeId: string | null;
 	onSelectNode: (nodeId: string) => void;
 	onOpenAddNode: () => void;
@@ -284,13 +299,13 @@ function NodesSection({
 	const [adopting, setAdopting] = useState<NodeSummary | null>(null);
 	const [busy, setBusy] = useState(false);
 	const [savingAccess, setSavingAccess] = useState<Readonly<Record<string, boolean>>>({});
-	const items = nodes.data?.items ?? [];
+	const items = restricted ? fallbackItems : (nodes.data?.items ?? []);
 
 	const setReadAccess = async (node: NodeSummary, readAccess: boolean) => {
 		setSavingAccess((saving) => ({ ...saving, [node.id]: readAccess }));
 		try {
 			const result = await api.patchNode(node.id, { readAccess });
-			queryClient.setQueryData<{ items: NodeSummary[] }>(NODES_KEY, (data) =>
+			queryClient.setQueryData<{ items: NodeSummary[]; restricted: boolean }>(NODES_KEY, (data) =>
 				data ? { ...data, items: data.items.map((item) => (item.id === node.id ? { ...item, readAccess: result.readAccess } : item)) } : data,
 			);
 			onNotice({
@@ -325,14 +340,30 @@ function NodesSection({
 		<>
 			<H2
 				aside={
-					<button type="button" onClick={onOpenAddNode} className={cx(BUTTON.primary, "ml-auto h-7 px-3 text-[12.5px]")} data-add-node-btn="">
-						<Icon name="plus" size={13} />
-						Add Node
-					</button>
+					restricted && webNodesUrl && onOpenWebHub ? (
+						<button
+							type="button"
+							onClick={() => onOpenWebHub(webNodesUrl)}
+							className={cx(BUTTON.secondary, "ml-auto h-7 px-3 text-[12.5px]")}
+							data-manage-nodes-web-btn=""
+						>
+							Manage in Browser ↗
+						</button>
+					) : (
+						<button type="button" onClick={onOpenAddNode} className={cx(BUTTON.primary, "ml-auto h-7 px-3 text-[12.5px]")} data-add-node-btn="">
+							<Icon name="plus" size={13} />
+							Add Node
+						</button>
+					)
 				}
 			>
 				Nodes
 			</H2>
+			{restricted && (
+				<div className="mb-3 rounded-[4px] border border-line bg-soft px-3 py-2 text-[12px] text-muted" data-nodes-token-notice="">
+					Signed in with a desktop token (<Code>pko_</Code>). Live connected nodes are shown below; enrolling, renaming, toggling read access, or revoking nodes requires interactive browser sign-in.
+				</div>
+			)}
 			{nodes.isPending ? (
 				<SkeletonLines lines={3} />
 			) : nodes.isError && !nodes.data ? (
@@ -355,7 +386,7 @@ function NodesSection({
 									<th className={TH}>Status</th>
 									<th className={TH}>Host</th>
 									<th className={TH}>Last seen</th>
-									<th className={TH}>Agents</th>
+									{!restricted && <th className={TH}>Agents</th>}
 									<th className={TH}>
 										<span className="sr-only">Actions</span>
 									</th>
@@ -400,9 +431,11 @@ function NodesSection({
 											>
 												{node.lastSeenAt ? formatRelative(typeof node.lastSeenAt === "number" ? new Date(node.lastSeenAt).toISOString() : node.lastSeenAt) : "never"}
 											</td>
-											<td className={TD}>
-												<ReadAccessSwitch node={node} saving={savingAccess[node.id]} onChange={(next) => void setReadAccess(node, next)} />
-											</td>
+											{!restricted && (
+												<td className={TD}>
+													<ReadAccessSwitch node={node} saving={savingAccess[node.id]} onChange={(next) => void setReadAccess(node, next)} />
+												</td>
+											)}
 											<td className={cx(TD, "text-right whitespace-nowrap")}>
 												{connected && (
 													<>
@@ -432,31 +465,35 @@ function NodesSection({
 														</button>
 													</>
 												)}
-												<button
-													type="button"
-													onClick={() => setAdopting(node)}
-													className={cx(BUTTON.quiet, "!px-2")}
-													aria-label={`Adopt device on ${node.name}`}
-													data-adopt-device-btn={node.id}
-												>
-													Adopt device
-												</button>
-												<button
-													type="button"
-													onClick={() => setRenaming(node)}
-													className={cx(BUTTON.quiet, "!px-2")}
-													aria-label={`Rename ${node.name}`}
-												>
-													Rename
-												</button>
-												<button
-													type="button"
-													onClick={() => setRevoking(node)}
-													className={cx(BUTTON.quiet, "!px-2 text-red")}
-													aria-label={`Revoke ${node.name}`}
-												>
-													Revoke
-												</button>
+												{!restricted && (
+													<>
+														<button
+															type="button"
+															onClick={() => setAdopting(node)}
+															className={cx(BUTTON.quiet, "!px-2")}
+															aria-label={`Adopt device on ${node.name}`}
+															data-adopt-device-btn={node.id}
+														>
+															Adopt device
+														</button>
+														<button
+															type="button"
+															onClick={() => setRenaming(node)}
+															className={cx(BUTTON.quiet, "!px-2")}
+															aria-label={`Rename ${node.name}`}
+														>
+															Rename
+														</button>
+														<button
+															type="button"
+															onClick={() => setRevoking(node)}
+															className={cx(BUTTON.quiet, "!px-2 text-red")}
+															aria-label={`Revoke ${node.name}`}
+														>
+															Revoke
+														</button>
+													</>
+												)}
 											</td>
 										</tr>
 									);
@@ -511,9 +548,22 @@ function BrowserSessionSection({ onNotice }: { onNotice: (notice: Notice) => voi
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
 	const { setSigningOut } = useSigningOut();
-	const sessions = useQuery({ queryKey: BROWSER_SESSIONS_KEY, queryFn: () => api.browserSessions() });
+	const sessions = useQuery({
+		queryKey: BROWSER_SESSIONS_KEY,
+		queryFn: async (): Promise<{ items: BrowserSession[]; restricted: boolean }> => {
+			try {
+				const res = await api.browserSessions();
+				return { items: res.items, restricted: false };
+			} catch (cause) {
+				if (cause instanceof ApiError && cause.status === 403) return { items: [], restricted: true };
+				throw cause;
+			}
+		},
+		retry: false,
+	});
 	const [confirmAll, setConfirmAll] = useState(false);
 	const [busy, setBusy] = useState(false);
+	const restricted = sessions.data?.restricted === true;
 	const items = sessions.data?.items ?? [];
 
 	const signedOut = () => {
@@ -570,6 +620,10 @@ function BrowserSessionSection({ onNotice }: { onNotice: (notice: Notice) => voi
 				<SkeletonLines lines={2} />
 			) : sessions.isError && !sessions.data ? (
 				<ErrorState error={sessions.error} onRetry={() => void sessions.refetch()} />
+			) : restricted ? (
+				<div className="rounded-[4px] border border-line bg-soft px-3 py-2 text-[12px] text-muted" data-browser-sessions-token-notice="">
+					Managing browser sessions requires interactive browser sign-in (cookie auth; desktop <Code>pko_</Code> tokens are excluded).
+				</div>
 			) : (
 				<div className="overflow-x-auto">
 					<table className="w-full border-collapse text-[13px]" data-browser-sessions="">
@@ -659,7 +713,19 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 	const [localIdentity, setLocalIdentity] = useState<{ spki: string; spkiBytes: Uint8Array; fingerprint: string } | undefined>(undefined);
 	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 
-	const nodes = useQuery({ queryKey: NODES_KEY, queryFn: () => api.listNodes() });
+	const nodes = useQuery({
+		queryKey: NODES_KEY,
+		queryFn: async (): Promise<{ items: NodeSummary[]; restricted: boolean }> => {
+			try {
+				const res = await api.listNodes();
+				return { items: res.items, restricted: false };
+			} catch (cause) {
+				if (cause instanceof ApiError && cause.status === 403) return { items: [], restricted: true };
+				throw cause;
+			}
+		},
+		retry: false,
+	});
 
 	// Detect Linux loginctl linger status and local node identity once per Desktop session.
 	useEffect(() => {
@@ -703,7 +769,21 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 	const showLingerBanner = effectiveLinger === "no" || effectiveLinger === "disabled" || effectiveLinger.includes("linger=no");
 
 	const canManageNode = (nodeId: string) => Boolean(client?.channel(nodeId));
-	const managedNode = (nodes.data?.items ?? []).find((item) => item.id === selectedNodeId && canManageNode(item.id));
+	const restricted = nodes.data?.restricted === true;
+	const fallbackNodes: NodeSummary[] = snapshot.nodes.map((view) => ({
+		id: view.info.id,
+		name: view.info.name,
+		online: view.info.online,
+		readAccess: false,
+		legacyDeviceIds: [],
+		...(view.info.publicKey ? { publicKey: view.info.publicKey } : {}),
+		...(view.info.host ? { host: view.info.host, lastHost: view.info.host } : {}),
+		...(view.info.connectedAt !== undefined ? { connectedAt: view.info.connectedAt } : {}),
+		...(view.info.lastSeenAt !== undefined ? { lastSeenAt: view.info.lastSeenAt } : {}),
+	}));
+	const activeNodeItems = restricted ? fallbackNodes : (nodes.data?.items ?? []);
+	const managedNode = activeNodeItems.find((item) => item.id === selectedNodeId && canManageNode(item.id));
+	const webNodesUrl = webHubNodesUrl(desktop.config?.origin || api.origin, desktop.config?.basePath ?? api.base);
 	const cloneNodeView = cloneNode ? snapshot.nodes.find((v) => v.info.id === cloneNode.id) : undefined;
 	const cloneNodeHome = cloneNodeView?.link.kind === "ready" ? cloneNodeView.link.welcome.home : "/";
 	const cloneListFolders = cloneNode ? makeNodeListFolders(client?.files(cloneNode.id)) : undefined;
@@ -750,6 +830,10 @@ export function NodesPage({ lingerStatus: lingerProp, adminIdentity: identityPro
 
 			<NodesSection
 				nodes={nodes}
+				fallbackItems={fallbackNodes}
+				restricted={restricted}
+				{...(webNodesUrl ? { webNodesUrl } : {})}
+				{...(desktopBridge ? { onOpenWebHub: (url: string) => void desktopBridge.openExternal(url) } : {})}
 				selectedNodeId={selectedNodeId}
 				onSelectNode={(id) => setSelectedNodeId((current) => (current === id ? null : id))}
 				onOpenAddNode={() => setAddNodeOpen(true)}

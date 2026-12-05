@@ -5,9 +5,10 @@ import { MagpieSettingsSection } from "../components/MagpieSettingsSection";
 import { BUTTON, Callout, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines, Switch } from "../components/ui";
 import { VisitorOriginsSection } from "../components/VisitorOrigins";
 import { ambiguousProjectCandidates, ApiError, useApi, type PublishingProjectEntry } from "../lib/api";
+import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import { formatCount, plural } from "../lib/format";
 import { applyThemePreference, readThemePreference, type ThemePreference } from "../lib/theme";
-import type { AdoptLocalCandidate, PublishingConflict } from "../lib/types";
+import type { AdoptLocalCandidate, NodeSummary, PublishingConflict } from "../lib/types";
 import type { NodesClient, NodeView } from "../nodes/client";
 import { ModelsPanel } from "../nodes/ModelsPanel";
 
@@ -442,15 +443,40 @@ export function DirectProvidersSection({ workspace }: { workspace?: SettingsWork
 	);
 }
 
+function webHubNodesUrl(origin: string | undefined, basePath: string | undefined): string | undefined {
+	const cleanOrigin = origin?.trim().replace(/\/+$/, "");
+	if (!cleanOrigin || !/^https?:\/\//i.test(cleanOrigin)) return undefined;
+	const cleanBase = basePath && basePath !== "/" ? `/${basePath.replace(/^\/+|\/+$/g, "")}` : "";
+	return `${cleanOrigin}${cleanBase}/nodes`;
+}
+
+function nodeViewToSummary(view: NodeView): NodeSummary {
+	return {
+		id: view.info.id,
+		name: view.info.name,
+		online: view.info.online,
+		readAccess: false,
+		legacyDeviceIds: [],
+		...(view.info.publicKey ? { publicKey: view.info.publicKey } : {}),
+		...(view.info.host ? { host: view.info.host, lastHost: view.info.host } : {}),
+		...(view.info.connectedAt !== undefined ? { connectedAt: view.info.connectedAt } : {}),
+		...(view.info.lastSeenAt !== undefined ? { lastSeenAt: view.info.lastSeenAt } : {}),
+	};
+}
+
 export function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspaceContext }) {
 	const api = useApi();
+	const desktop = useDesktop();
+	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 	const nodesQuery = useQuery({
 		queryKey: NODES_LIST_KEY,
-		queryFn: async () => {
+		queryFn: async (): Promise<{ items: NodeSummary[]; restricted: boolean }> => {
 			try {
-				return await api.listNodes();
+				const res = await api.listNodes();
+				return { items: res.items, restricted: false };
 			} catch (cause) {
-				if (cause instanceof ApiError && cause.status === 404) return { items: [] };
+				if (cause instanceof ApiError && cause.status === 404) return { items: [], restricted: false };
+				if (cause instanceof ApiError && cause.status === 403) return { items: [], restricted: true };
 				throw cause;
 			}
 		},
@@ -463,7 +489,10 @@ export function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspace
 		return map;
 	}, [workspace?.nodes]);
 
-	const items = nodesQuery.data?.items ?? [];
+	const restricted = nodesQuery.data?.restricted === true;
+	const fallbackItems = useMemo(() => (workspace?.nodes ?? []).map(nodeViewToSummary), [workspace?.nodes]);
+	const items = restricted ? fallbackItems : (nodesQuery.data?.items ?? []);
+	const manageInBrowserUrl = webHubNodesUrl(desktop.config?.origin || api.origin, desktop.config?.basePath ?? api.base);
 
 	return (
 		<section aria-labelledby="nodes-fleet-title" data-nodes-fleet-section="">
@@ -476,7 +505,16 @@ export function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspace
 						Machines paired to your Pika account. Paired nodes automatically pull synced Magpie settings on connect.
 					</p>
 				</div>
-				{workspace?.onAddNode ? (
+				{restricted && desktopBridge && manageInBrowserUrl ? (
+					<button
+						type="button"
+						onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)}
+						className={cx(BUTTON.secondary, "h-8 px-3 text-[12.5px]")}
+						data-settings-manage-nodes-web=""
+					>
+						Manage in Browser ↗
+					</button>
+				) : workspace?.onAddNode ? (
 					<button type="button" onClick={workspace.onAddNode} className={cx(BUTTON.primary, "h-8 px-3 text-[12.5px]")} data-settings-add-node="">
 						+ Add Machine / Node
 					</button>
@@ -486,6 +524,31 @@ export function NodesFleetSection({ workspace }: { workspace?: SettingsWorkspace
 					</Link>
 				)}
 			</div>
+
+			{restricted && (
+				<div
+					className="mt-3 max-w-[820px] rounded-[4px] border border-line bg-soft px-3 py-2 text-[12px] text-muted"
+					data-nodes-fleet-token-notice=""
+				>
+					Signed in with a desktop token (<code className="code-chip">pko_</code>). Live fleet presence is shown below; enrolling, renaming, or revoking machines requires interactive browser sign-in
+					{desktopBridge && manageInBrowserUrl ? (
+						<>
+							{" "}
+							on the{" "}
+							<button
+								type="button"
+								onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)}
+								className="font-medium text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
+							>
+								web hub ↗
+							</button>
+							.
+						</>
+					) : (
+						"."
+					)}
+				</div>
+			)}
 
 			{nodesQuery.isPending ? (
 				<div className="mt-4">

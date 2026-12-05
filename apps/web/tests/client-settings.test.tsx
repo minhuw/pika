@@ -274,4 +274,74 @@ describe("ClientSettingsView", () => {
 		expect(document.querySelector("[data-client-settings-nav='about']")).not.toBeNull();
 		expect(document.querySelector("[data-client-settings-nav='desktop']")).toBeNull();
 	});
+
+	it("falls back to live workspace nodes in Nodes & Fleet when GET /api/v1/nodes returns 403 for Desktop pko_ tokens", async () => {
+		const server = createFakeServer({ features: ["nodes"] });
+		const { desktop } = createMockDesktopState();
+		const openExternal = vi.mocked(desktop.bridge!.openExternal);
+		const forbiddenFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/api/v1/nodes")) {
+				return new Response(JSON.stringify({ error: "forbidden" }), {
+					status: 403,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			return server.fetch(input, init);
+		};
+
+		renderWithDesktop(
+			<ClientSettingsView
+				section="nodes"
+				onSelectSection={() => {}}
+				onClose={() => {}}
+				workspace={{
+					nodes: [
+						{
+							info: { id: "node-local-1", name: "Alice Mini", host: "alice-mini.local", online: true, version: "0.1.0" },
+							link: {
+								kind: "ready",
+								nodeFingerprint: "aa".repeat(32),
+								welcome: {
+									type: "welcome",
+									node: "node-local-1",
+									name: "Alice Mini",
+									version: "0.1.0",
+									protocolVersion: 1,
+									host: "alice-mini.local",
+									home: "/Users/alice",
+									capabilities: ["checkouts", "agent"],
+									limits: {
+										maxRecordBytes: 1024,
+										maxSnapshotBytes: 1024,
+										maxReadBytes: 1024,
+										maxUploadBytes: 1024,
+										maxUploadChunkBytes: 1024,
+									},
+								},
+							},
+							terminals: [],
+							listed: true,
+							epoch: 1,
+						},
+					],
+					onAddNode: vi.fn(),
+				}}
+			/>,
+			forbiddenFetch,
+			desktop,
+			"/workspace",
+		);
+
+		await waitFor(() => expect(document.querySelector("[data-nodes-fleet-token-notice]")).not.toBeNull());
+		expect(screen.queryByText("Something went wrong")).toBeNull();
+		expect(document.querySelector("[data-settings-node-row='node-local-1']")?.textContent).toContain("Alice Mini");
+		expect(document.querySelector("[data-settings-node-row='node-local-1']")?.textContent).toContain("E2E ready");
+		expect(document.querySelector("[data-settings-add-node]")).toBeNull();
+
+		const manageBtn = document.querySelector<HTMLButtonElement>("[data-settings-manage-nodes-web]")!;
+		expect(manageBtn).not.toBeNull();
+		fireEvent.click(manageBtn);
+		expect(openExternal).toHaveBeenCalledWith("https://pika.example/nodes");
+	});
 });

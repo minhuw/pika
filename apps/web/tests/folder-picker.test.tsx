@@ -709,7 +709,18 @@ describe("FolderPathField", () => {
 		expect(screen.queryByRole("option", { name: "Code/" })).toBeNull();
 		expect(onParentCancel).not.toHaveBeenCalled();
 
-		// Opening nested FolderPickerDialog and pressing Escape closes only FolderPickerDialog
+		// Opening nested FolderPickerDialog renders its own backdrop layer so clicking outside dismisses only FolderPickerDialog
+		fireEvent.click(screen.getByRole("button", { name: "Browse…" }));
+		await screen.findByRole("dialog", { name: "Browse folders on remote-box" });
+		const overlays = document.querySelectorAll<HTMLElement>("[data-slot='dialog-overlay']");
+		expect(overlays.length).toBeGreaterThanOrEqual(2);
+		fireEvent.mouseDown(overlays[overlays.length - 1]!);
+		fireEvent.click(overlays[overlays.length - 1]!);
+		await waitFor(() => expect(screen.queryByRole("dialog", { name: "Browse folders on remote-box" })).toBeNull());
+		expect(screen.getByRole("dialog", { name: "Parent Dialog" })).toBeTruthy();
+		expect(onParentCancel).not.toHaveBeenCalled();
+
+		// Opening nested FolderPickerDialog again and pressing Escape closes only FolderPickerDialog
 		fireEvent.click(screen.getByRole("button", { name: "Browse…" }));
 		const picker = await screen.findByRole("dialog", { name: "Browse folders on remote-box" });
 		fireEvent.keyDown(picker, { key: "Escape" });

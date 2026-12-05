@@ -421,7 +421,12 @@ function FolderPickerDialogBody({
 	const displaySelectedPath = homePath(selectedTargetPath, normalizedHome);
 
 	return (
-		<DialogContent className="max-w-[520px] overflow-hidden p-0" data-dialog="folder-picker">
+		<DialogContent
+			forceBackdrop
+			backdropClassName="z-[60]"
+			className="z-[60] max-w-[520px] overflow-hidden p-0"
+			data-dialog="folder-picker"
+		>
 			{/* Header */}
 			<div className="flex items-start justify-between gap-2 border-b border-line px-4 pt-3.5 pb-2.5">
 				<div className="min-w-0">
