@@ -23,6 +23,14 @@ pub const HEADER_EXPLICIT_MOUNT: &str = "x-pika-explicit-mount";
 pub const HEADER_REQ_ID: &str = "x-pika-req-id";
 pub const INTERNAL_JOB_HEADER_VALUE: &str = "1";
 
+/// Returns true when a Worker/DO HTTP response must use `Response::empty()` (JS `null` body).
+/// Per the Fetch standard enforced by Cloudflare `workerd`, statuses `101`, `204`, `205`, and
+/// `304` cannot carry a `ReadableStream` body; passing one panics inside `worker::Response ->
+/// web_sys::Response` and aborts the isolate with HTTP 500.
+pub fn is_null_body_response(status: u16, body_len: usize) -> bool {
+    matches!(status, 101 | 204 | 205 | 304) || body_len == 0
+}
+
 #[cfg(target_arch = "wasm32")]
 fn env_bool_default_true(env: &worker::Env, name: &str) -> bool {
     env.var(name)
@@ -255,8 +263,13 @@ mod entrypoints {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<Response> {
-        let stream = futures_util::stream::once(async move { Ok::<Vec<u8>, worker::Error>(body) });
-        let mut resp = Response::from_stream(stream)?.with_status(status);
+        let mut resp = if crate::is_null_body_response(status, body.len()) {
+            Response::empty()?.with_status(status)
+        } else {
+            let stream =
+                futures_util::stream::once(async move { Ok::<Vec<u8>, worker::Error>(body) });
+            Response::from_stream(stream)?.with_status(status)
+        };
         {
             let h = resp.headers_mut();
             for (k, v) in headers {
@@ -2275,5 +2288,22 @@ mod entrypoints {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::is_null_body_response;
+
+    #[test]
+    fn null_body_statuses_and_empty_bodies_avoid_streamed_response() {
+        for status in [101, 204, 205, 304] {
+            assert!(is_null_body_response(status, 0));
+            assert!(is_null_body_response(status, 16));
+        }
+        assert!(is_null_body_response(200, 0));
+        assert!(!is_null_body_response(200, 1));
+        assert!(!is_null_body_response(404, 24));
+        assert!(!is_null_body_response(500, 32));
     }
 }

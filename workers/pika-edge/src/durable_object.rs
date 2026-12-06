@@ -138,8 +138,13 @@ mod wasm_do {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<Response> {
-        let stream = futures_util::stream::once(async move { Ok::<Vec<u8>, worker::Error>(body) });
-        let mut resp = Response::from_stream(stream)?.with_status(status);
+        let mut resp = if crate::is_null_body_response(status, body.len()) {
+            Response::empty()?.with_status(status)
+        } else {
+            let stream =
+                futures_util::stream::once(async move { Ok::<Vec<u8>, worker::Error>(body) });
+            Response::from_stream(stream)?.with_status(status)
+        };
         {
             let h = resp.headers_mut();
             for (k, v) in headers {
