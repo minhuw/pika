@@ -12,7 +12,16 @@ import {
 const platform: DesktopPlatform =
 	process.platform === "darwin" ? "darwin" : process.platform === "linux" ? "linux" : "win32";
 
-if (window.location.protocol === "app:" && window.location.hostname === "pika") {
+const isAppOrigin = window.location.protocol === "app:" && window.location.hostname === "pika";
+const allowedDevOrigin: string | null =
+	!isAppOrigin && window.location.protocol === "http:"
+		? (() => {
+				const origin = ipcRenderer.sendSync(IPC_CHANNELS.getDevOrigin);
+				return typeof origin === "string" && origin.length > 0 && window.location.origin === origin ? origin : null;
+			})()
+		: null;
+
+if (isAppOrigin || allowedDevOrigin !== null) {
 	const nonce = globalThis.crypto.randomUUID();
 	const { port1, port2 } = new MessageChannel();
 	const activeWsIds = new Set<string>();
@@ -207,7 +216,11 @@ if (window.location.protocol === "app:" && window.location.hostname === "pika") 
 
 	const mainWorldScript = `(() => {
   if (window.electronAPI) return false;
-  if (window.location.protocol !== "app:" || window.location.hostname !== "pika") return false;
+  const ALLOWED_DEV_ORIGIN = ${JSON.stringify(allowedDevOrigin)};
+  if (
+    (window.location.protocol !== "app:" || window.location.hostname !== "pika") &&
+    (!ALLOWED_DEV_ORIGIN || window.location.origin !== ALLOWED_DEV_ORIGIN)
+  ) return false;
 
   const NONCE = ${JSON.stringify(nonce)};
   const PLATFORM = ${JSON.stringify(platform)};

@@ -18,7 +18,9 @@ function deleteHeaderCaseInsensitive(headers: Record<string, string>, name: stri
 	}
 }
 
-export function setupNetworkAuth(session: Session, tokenStore: TokenStore): void {
+export function setupNetworkAuth(session: Session, tokenStore: TokenStore, devOrigin?: string | null): void {
+	const allowedCorsOrigin = devOrigin || "app://pika";
+
 	session.webRequest.onBeforeSendHeaders((details, callback) => {
 		const token = tokenStore.getToken();
 		const target = tokenStore.getServerConfig();
@@ -52,7 +54,7 @@ export function setupNetworkAuth(session: Session, tokenStore: TokenStore): void
 
 		const responseHeaders = { ...(details.responseHeaders ?? {}) };
 		if (!hasHeader(responseHeaders, "access-control-allow-origin")) {
-			responseHeaders["Access-Control-Allow-Origin"] = ["app://pika"];
+			responseHeaders["Access-Control-Allow-Origin"] = [allowedCorsOrigin];
 		}
 		if (!hasHeader(responseHeaders, "access-control-allow-methods")) {
 			responseHeaders["Access-Control-Allow-Methods"] = ["GET, POST, PUT, PATCH, DELETE, OPTIONS"];

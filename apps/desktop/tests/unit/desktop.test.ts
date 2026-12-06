@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { createConnection, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { WebContents } from "electron";
+import type { Session, WebContents } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 
@@ -19,7 +19,7 @@ vi.mock("electron", () => ({
 import { buildAuthorizeUrl, generatePkcePair, PkcePairingController, verifyStateEqual } from "../../src/main/auth";
 import { DesktopStateController } from "../../src/main/ipc";
 import type { MacOsIntegration } from "../../src/main/macos";
-import { WebSocketBridge } from "../../src/main/network";
+import { setupNetworkAuth, WebSocketBridge } from "../../src/main/network";
 import { handleAppProtocolRequest, injectDesktopMeta, resolveSafeDistFile } from "../../src/main/protocol";
 import {
 	buildCspHeader,
@@ -926,5 +926,77 @@ describe("DesktopStateController setServerUrl + concurrent startPairing race", (
 			process.off("unhandledRejection", onUnhandled);
 			ctrl.cancel();
 		}
+	});
+});
+
+describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and unpackaged dev:hmr", () => {
+	function createFakeSession() {
+		let beforeSend: ((details: { url: string; requestHeaders: Record<string, string> }, cb: (res: { requestHeaders: Record<string, string> }) => void) => void) | null = null;
+		let headersReceived:
+			| ((
+					details: { url: string; method: string; responseHeaders?: Record<string, string[]> },
+					cb: (res: { statusLine?: string; responseHeaders?: Record<string, string[]> }) => void,
+			  ) => void)
+			| null = null;
+		const fakeSession = {
+			webRequest: {
+				onBeforeSendHeaders(fn: NonNullable<typeof beforeSend>) {
+					beforeSend = fn;
+				},
+				onHeadersReceived(fn: NonNullable<typeof headersReceived>) {
+					headersReceived = fn;
+				},
+			},
+		} as unknown as Session;
+		return {
+			session: fakeSession,
+			runBeforeSend(url: string, requestHeaders: Record<string, string> = {}) {
+				let out: { requestHeaders: Record<string, string> } = { requestHeaders };
+				beforeSend?.({ url, requestHeaders }, (res) => {
+					out = res;
+				});
+				return out;
+			},
+			runHeadersReceived(url: string, method = "GET", responseHeaders: Record<string, string[]> = {}) {
+				let out: { statusLine?: string; responseHeaders?: Record<string, string[]> } = { responseHeaders };
+				headersReceived?.({ url, method, responseHeaders }, (res) => {
+					out = res;
+				});
+				return out;
+			},
+		};
+	}
+
+	it("allows app://pika by default and allows explicit loopback devOrigin in unpackaged dev:hmr without leaking to third-party origins", () => {
+		const fakeTokenStore = {
+			getToken: () => "pko_secret_token",
+			getServerConfig: () => ({ origin: "https://pika-dev.minhuw.dev", basePath: "/" }),
+		} as unknown as TokenStore;
+
+		// 1. Default packaged mode -> strictly app://pika
+		const packaged = createFakeSession();
+		setupNetworkAuth(packaged.session, fakeTokenStore);
+		const pkgGet = packaged.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/me", "GET");
+		expect(pkgGet.responseHeaders?.["Access-Control-Allow-Origin"]).toEqual(["app://pika"]);
+
+		// 2. Unpackaged dev:hmr mode -> reflects explicit loopback devOrigin for target server API & OPTIONS preflight
+		const devHmr = createFakeSession();
+		setupNetworkAuth(devHmr.session, fakeTokenStore, "http://127.0.0.1:5173");
+
+		const authReq = devHmr.runBeforeSend("https://pika-dev.minhuw.dev/api/v1/me");
+		expect(authReq.requestHeaders.Authorization).toBe("Bearer pko_secret_token");
+
+		const hmrGet = devHmr.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/me", "GET");
+		expect(hmrGet.responseHeaders?.["Access-Control-Allow-Origin"]).toEqual(["http://127.0.0.1:5173"]);
+
+		const hmrOpt = devHmr.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/sessions", "OPTIONS");
+		expect(hmrOpt.statusLine).toBe("HTTP/1.1 204 No Content");
+		expect(hmrOpt.responseHeaders?.["Access-Control-Allow-Origin"]).toEqual(["http://127.0.0.1:5173"]);
+
+		// 3. Unrelated third-party origin receives neither Authorization nor injected CORS header
+		const otherReq = devHmr.runBeforeSend("https://evil.example/api/v1/me");
+		expect(otherReq.requestHeaders.Authorization).toBeUndefined();
+		const otherResp = devHmr.runHeadersReceived("https://evil.example/api/v1/me", "GET");
+		expect(otherResp.responseHeaders?.["Access-Control-Allow-Origin"]).toBeUndefined();
 	});
 });

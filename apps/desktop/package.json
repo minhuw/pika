@@ -16,7 +16,8 @@
 		"pack:mac:signed": "pnpm run build && node scripts/build-mac.mjs --mode dir",
 		"dist:mac": "pnpm run build && node scripts/build-mac.mjs --mode dist",
 		"install:mac": "node scripts/install-mac.mjs",
-		"build:install:mac": "pnpm run build && node scripts/build-mac.mjs --mode dir --no-op --install"
+		"build:install:mac": "pnpm run build && node scripts/build-mac.mjs --mode dir --no-op --install",
+		"build:install:mac:fast": "pnpm run build && node scripts/build-mac.mjs --mode dir --fast --no-op --install"
 	},
 	"dependencies": {
 		"@pika/protocol": "workspace:*",

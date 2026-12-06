@@ -90,7 +90,7 @@ export function resolveOnePasswordEnvFile(env = process.env, options = {}) {
  * `scripts/with-secrets.sh --scope macos` to inject missing local 1Password secrets.
  */
 export function shouldUseOnePassword(parsed = {}, env = process.env, paths = {}) {
-	if (parsed.help || parsed.noOp) {
+	if (parsed.help || parsed.noOp || parsed.fast) {
 		return false;
 	}
 	if (isCiEnv(env) || isTruthyFlag(env.PIKA_NO_OP) || isTruthyFlag(env.PIKA_SECRETS_LOADED)) {
@@ -126,11 +126,13 @@ export function buildOnePasswordReexecArgs({ scriptPath = DEFAULT_SCRIPT_PATH, a
  * - `--mode <dir|dist>` / `--mode=<dir|dist>` / `--dir` / `--dist` (default: `dist`)
  * - `--require-notarize`
  * - `--no-notarize`
+ * - `--fast`
  * - `--no-op`
  * - `--dry-run`
  * - `--arm64` | `--x64` | `--universal`
  * - `--install`
  * - `--no-launch`
+ * - `--no-restart-node`
  * - `--dest <path>` / `--dest=<path>`
  * - `-h` | `--help`
  */
@@ -138,11 +140,13 @@ export function parseCliArgs(argv) {
 	let mode = "dist";
 	let requireNotarize = false;
 	let noNotarize = false;
+	let fast = false;
 	let noOp = false;
 	let dryRun = false;
 	let arch = null;
 	let install = false;
 	let noLaunch = false;
+	let noRestartNode = false;
 	let dest = null;
 	let help = false;
 
@@ -195,6 +199,10 @@ export function parseCliArgs(argv) {
 			noNotarize = true;
 			continue;
 		}
+		if (arg === "--fast") {
+			fast = true;
+			continue;
+		}
 		if (arg === "--no-op") {
 			noOp = true;
 			continue;
@@ -209,6 +217,10 @@ export function parseCliArgs(argv) {
 		}
 		if (arg === "--no-launch") {
 			noLaunch = true;
+			continue;
+		}
+		if (arg === "--no-restart-node") {
+			noRestartNode = true;
 			continue;
 		}
 		if (arg === "--dest") {
@@ -238,8 +250,14 @@ export function parseCliArgs(argv) {
 	if (requireNotarize && noNotarize) {
 		throw new Error("Cannot combine --require-notarize and --no-notarize.");
 	}
+	if (fast && requireNotarize) {
+		throw new Error("Cannot combine --fast with --require-notarize (Apple notarization requires a secure timestamp).");
+	}
+	if (fast && mode !== "dir") {
+		throw new Error("Cannot combine --fast with --mode dist (use --mode dir for local fast builds).");
+	}
 
-	return { mode, requireNotarize, noNotarize, noOp, dryRun, arch, install, noLaunch, dest, help };
+	return { mode, requireNotarize, noNotarize, fast, noOp, dryRun, arch, install, noLaunch, noRestartNode, dest, help };
 }
 
 function validatePrivateKeyPem(pemText, source) {
@@ -450,12 +468,18 @@ export function detectNotarizationConfig(env = process.env) {
 /**
  * Construct CLI arguments for `electron-builder` v26.
  */
-export function buildElectronBuilderArgs({ mode, notarize, arch = null, configFile = MAC_CONFIG_FILE }) {
+export function buildElectronBuilderArgs({ mode, notarize, fast = false, arch = null, configFile = MAC_CONFIG_FILE }) {
 	if (!VALID_MODES.has(mode)) {
 		throw new Error(`Invalid build mode: ${mode} (expected "dir" or "dist").`);
 	}
 	if (arch !== null && !VALID_ARCHES.has(arch)) {
 		throw new Error(`Invalid architecture: ${arch} (expected "arm64", "x64", or "universal").`);
+	}
+	if (fast && mode !== "dir") {
+		throw new Error("Cannot enable fast signing for --mode dist.");
+	}
+	if (fast && notarize) {
+		throw new Error("Cannot enable fast signing when notarization is enabled.");
 	}
 
 	const args = ["--mac"];
@@ -463,6 +487,9 @@ export function buildElectronBuilderArgs({ mode, notarize, arch = null, configFi
 		args.push("--dir");
 	}
 	args.push("--publish", "never", "-c", configFile, `-c.mac.notarize=${notarize ? "true" : "false"}`);
+	if (fast) {
+		args.push("-c.mac.timestamp=none");
+	}
 	if (arch !== null) {
 		args.push(`--${arch}`);
 	}
@@ -473,12 +500,18 @@ export function buildElectronBuilderArgs({ mode, notarize, arch = null, configFi
  * Resolve the complete macOS signing & notarization build plan.
  */
 export function resolveBuildPlan(options, env = process.env) {
-	const { mode = "dist", requireNotarize = false, noNotarize = false, arch = null } = options;
+	const { mode = "dist", requireNotarize = false, noNotarize = false, fast = false, arch = null } = options;
 	if (!VALID_MODES.has(mode)) {
 		throw new Error(`Invalid build mode: ${mode} (expected "dir" or "dist").`);
 	}
 	if (requireNotarize && noNotarize) {
 		throw new Error("Cannot combine --require-notarize and --no-notarize.");
+	}
+	if (fast && requireNotarize) {
+		throw new Error("Cannot combine --fast with --require-notarize (Apple notarization requires a secure timestamp).");
+	}
+	if (fast && mode !== "dir") {
+		throw new Error("Cannot combine --fast with --mode dist (use --mode dir for local fast builds).");
 	}
 
 	let notarize = false;
@@ -487,7 +520,11 @@ export function resolveBuildPlan(options, env = process.env) {
 	let reason = "";
 	let credentialVars = [];
 
-	if (noNotarize) {
+	if (fast) {
+		notarize = false;
+		notarizeMode = "disabled";
+		reason = "disabled via --fast (local dev signing without Apple TSA timestamp)";
+	} else if (noNotarize) {
 		notarize = false;
 		notarizeMode = "disabled";
 		reason = "disabled via --no-notarize";
@@ -519,11 +556,12 @@ export function resolveBuildPlan(options, env = process.env) {
 		}
 	}
 
-	const args = buildElectronBuilderArgs({ mode, notarize, arch, configFile: MAC_CONFIG_FILE });
+	const args = buildElectronBuilderArgs({ mode, notarize, fast, arch, configFile: MAC_CONFIG_FILE });
 	return {
 		mode,
 		arch,
 		configFile: MAC_CONFIG_FILE,
+		fast,
 		notarize,
 		notarizeMode,
 		apiKeySource,
@@ -647,11 +685,13 @@ export function formatUsage() {
 		"  --dist               Shorthand for --mode dist (dist:mac)",
 		"  --require-notarize   Require notarization credentials and fail fast if missing/partial",
 		"  --no-notarize        Skip notarization even when APPLE_* env vars are present",
+		"  --fast               Local dev fast signing for --mode dir (skips Apple TSA timestamp & notarization)",
 		"  --no-op              Skip local 1Password (.env.op) secret injection and use current env vars only",
 		"  --dry-run            Validate flags & credentials and print the build plan without running electron-builder",
 		"  --arm64|--x64|--universal  Override target macOS architecture (defaults to host arch)",
 		"  --install            Atomically install built pika.app into /Applications (or --dest) and relaunch",
 		"  --no-launch          When used with --install, skip opening pika.app after installation",
+		"  --no-restart-node    When used with --install, skip restarting com.pika.node LaunchAgent",
 		"  --dest <path>        Override target install directory or .app path when used with --install",
 		"  -h, --help           Show this help message",
 	].join("\n");
@@ -1111,10 +1151,15 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 	const plan = resolveBuildPlan(parsed, env);
 
 	console.log(`[build-mac] mode=${plan.mode} config=${plan.configFile} arch=${plan.arch ?? `${process.arch} (host)`}`);
+	if (plan.fast) {
+		console.log("[build-mac] fast=true (local Developer ID signing with -c.mac.timestamp=none)");
+	}
 	console.log(`[build-mac] notarization=${plan.notarize ? "enabled" : "skipped"} (${plan.reason})`);
 	console.log(`[build-mac] command: electron-builder ${plan.args.join(" ")}`);
 	if (parsed.install) {
-		console.log(`[build-mac] post-build install: dest=${parsed.dest ?? "/Applications/pika.app"} launch=${!parsed.noLaunch}`);
+		console.log(
+			`[build-mac] post-build install: dest=${parsed.dest ?? "/Applications/pika.app"} launch=${!parsed.noLaunch} restartNode=${!parsed.noRestartNode}`,
+		);
 	}
 
 	if (parsed.dryRun) {
@@ -1175,6 +1220,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 			arch: plan.arch,
 			dest: parsed.dest,
 			launch: !parsed.noLaunch,
+			...(parsed.noRestartNode ? { restartNode: false } : {}),
 			platform,
 		});
 	}

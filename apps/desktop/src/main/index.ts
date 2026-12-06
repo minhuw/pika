@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, Menu, type MenuItemConstructorOptions, protocol, safeStorage, session, shell } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, type MenuItemConstructorOptions, protocol, safeStorage, session, shell } from "electron";
+import { IPC_CHANNELS } from "../shared/ipc";
 import { PkcePairingController } from "./auth";
 import { DesktopStateController } from "./ipc";
 import { LocalNodeController } from "./localNode";
@@ -213,10 +214,14 @@ if (hasSingleInstanceLock) {
 		const devOrigin = resolveDevRendererUrl(process.env.PIKA_DESKTOP_DEV_URL, app.isPackaged);
 		const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
 
+		ipcMain.on(IPC_CHANNELS.getDevOrigin, (event) => {
+			event.returnValue = devOrigin;
+		});
+
 		const webDistDir = resolveWebDistDir();
 		protocol.handle("app", (request) => handleAppProtocolRequest(request, webDistDir, () => stateController.getConfig()));
 
-		setupNetworkAuth(session.defaultSession, tokenStore);
+		setupNetworkAuth(session.defaultSession, tokenStore, devOrigin);
 
 		session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
 			callback(isAllowedRendererUrl(webContents.getURL(), devOrigin) && permission === "notifications");

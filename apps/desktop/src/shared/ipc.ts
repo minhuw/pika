@@ -197,6 +197,7 @@ export type WsBridgeEvent =
 	| { id: string; kind: "close"; code: number; reason: string; wasClean: boolean };
 
 export const IPC_CHANNELS = {
+	getDevOrigin: "pika:desktop:get-dev-origin",
 	getConfig: "pika:desktop:get-config",
 	configChanged: "pika:desktop:config-changed",
 	setServerUrl: "pika:desktop:set-server-url",

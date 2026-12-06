@@ -20,11 +20,13 @@ interface ParsedCliArgs {
 	mode: "dir" | "dist";
 	requireNotarize: boolean;
 	noNotarize: boolean;
+	fast: boolean;
 	noOp: boolean;
 	dryRun: boolean;
 	arch: "arm64" | "x64" | "universal" | null;
 	install: boolean;
 	noLaunch: boolean;
+	noRestartNode: boolean;
 	dest: string | null;
 	help: boolean;
 }
@@ -42,6 +44,7 @@ interface BuildPlan {
 	mode: "dir" | "dist";
 	arch: "arm64" | "x64" | "universal" | null;
 	configFile: string;
+	fast: boolean;
 	notarize: boolean;
 	notarizeMode: "none" | "disabled" | "skipped-dir" | "api-key" | "apple-id" | "keychain-profile";
 	apiKeySource: ApiKeySource | null;
@@ -82,12 +85,13 @@ interface BuildMacModule {
 	parseInlineAppleApiKey: (source: string, rawValue: string) => string;
 	materializeAppleApiKeyFile: (source: string, rawValue: string, options?: { baseDir?: string }) => MaterializedApiKey;
 	detectNotarizationConfig: (env?: Record<string, string | undefined>) => NotarizationConfig;
-	buildElectronBuilderArgs: (options: { mode: string; notarize: boolean; arch?: string | null; configFile?: string }) => string[];
+	buildElectronBuilderArgs: (options: { mode: string; notarize: boolean; fast?: boolean; arch?: string | null; configFile?: string }) => string[];
 	resolveBuildPlan: (
 		options: {
 			mode?: string;
 			requireNotarize?: boolean;
 			noNotarize?: boolean;
+			fast?: boolean;
 			arch?: string | null;
 		},
 		env?: Record<string, string | undefined>,
@@ -953,11 +957,13 @@ describe("build-mac CLI parsing, build plan resolution, and electron-builder arg
 			mode: "dir",
 			requireNotarize: false,
 			noNotarize: false,
+			fast: false,
 			noOp: false,
 			dryRun: false,
 			arch: null,
 			install: false,
 			noLaunch: false,
+			noRestartNode: false,
 			dest: null,
 			help: false,
 		});
@@ -965,11 +971,13 @@ describe("build-mac CLI parsing, build plan resolution, and electron-builder arg
 			mode: "dist",
 			requireNotarize: true,
 			noNotarize: false,
+			fast: false,
 			noOp: true,
 			dryRun: true,
 			arch: "arm64",
 			install: false,
 			noLaunch: false,
+			noRestartNode: false,
 			dest: null,
 			help: false,
 		});
@@ -977,11 +985,13 @@ describe("build-mac CLI parsing, build plan resolution, and electron-builder arg
 			mode: "dir",
 			requireNotarize: false,
 			noNotarize: true,
+			fast: false,
 			noOp: false,
 			dryRun: false,
 			arch: "universal",
 			install: true,
 			noLaunch: true,
+			noRestartNode: false,
 			dest: "/tmp/Apps",
 			help: false,
 		});
@@ -2077,5 +2087,32 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			expect(execCalls).toContainEqual(["open", ["-a", dest]]);
 			expect(logs.some((line) => line.includes("Warning: could not remove backup bundle") && line.includes("ENOTEMPTY"))).toBe(true);
 		});
+	});
+
+	it("supports --fast local dir signing (-c.mac.timestamp=none, skips 1Password & notarization) and --no-restart-node while blocking --dist/--require-notarize", () => {
+		const parsed = buildMac.parseCliArgs(["--mode", "dir", "--fast", "--install", "--no-restart-node"]);
+		expect(parsed.mode).toBe("dir");
+		expect(parsed.fast).toBe(true);
+		expect(parsed.install).toBe(true);
+		expect(parsed.noRestartNode).toBe(true);
+
+		expect(buildMac.shouldUseOnePassword(parsed, {}, { exists: () => true })).toBe(false);
+
+		const plan = buildMac.resolveBuildPlan(parsed, {
+			APPLE_API_KEY: "/tmp/key.p8",
+			APPLE_API_KEY_ID: "ABC123",
+			APPLE_API_ISSUER: "issuer-uuid",
+		});
+		expect(plan.fast).toBe(true);
+		expect(plan.notarize).toBe(false);
+		expect(plan.notarizeMode).toBe("disabled");
+		expect(plan.args).toContain("-c.mac.timestamp=none");
+		expect(plan.args).toContain("-c.mac.notarize=false");
+		expect(plan.args).toContain("--dir");
+
+		expect(() => buildMac.parseCliArgs(["--dist", "--fast"])).toThrow(/Cannot combine --fast with --mode dist/);
+		expect(() => buildMac.parseCliArgs(["--dir", "--fast", "--require-notarize"])).toThrow(/Cannot combine --fast with --require-notarize/);
+		expect(() => buildMac.buildElectronBuilderArgs({ mode: "dist", notarize: false, fast: true })).toThrow(/Cannot enable fast signing/);
+		expect(() => buildMac.buildElectronBuilderArgs({ mode: "dir", notarize: true, fast: true })).toThrow(/Cannot enable fast signing/);
 	});
 });
