@@ -1,11 +1,11 @@
 import { ipcRenderer, webFrame } from "electron";
 import {
+	type DesktopNotificationPayload,
+	type DesktopPlatform,
 	IPC_CHANNELS,
 	isValidDesktopPolicy,
 	sanitizeClientLabel,
 	sanitizePickDirectoryOptions,
-	type DesktopNotificationPayload,
-	type DesktopPlatform,
 	type WsBridgeEvent,
 } from "../shared/ipc";
 
@@ -25,87 +25,76 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 	const nonce = globalThis.crypto.randomUUID();
 	const { port1, port2 } = new MessageChannel();
 	const activeWsIds = new Set<string>();
+	const optStr = (v: unknown) => (typeof v === "string" ? v : undefined);
+
+	const simpleChannels: Record<string, string> = {
+		getConfig: IPC_CHANNELS.getConfig,
+		cancelPairing: IPC_CHANNELS.cancelPairing,
+		signOut: IPC_CHANNELS.signOut,
+		"localNode.getStatus": IPC_CHANNELS.localNodeGetStatus,
+		"localNode.start": IPC_CHANNELS.localNodeStart,
+		"localNode.stop": IPC_CHANNELS.localNodeStop,
+		"localNode.getStopOnQuit": IPC_CHANNELS.localNodeGetStopOnQuit,
+		"localNode.getLingerStatus": IPC_CHANNELS.localNodeGetLingerStatus,
+		"localNode.getDesktopPolicy": IPC_CHANNELS.localNodeGetDesktopPolicy,
+		"localNode.getRtcHelperStatus": IPC_CHANNELS.localNodeGetRtcHelperStatus,
+		"localNode.installRtcHelper": IPC_CHANNELS.localNodeInstallRtcHelper,
+	};
 
 	const invokeHandlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {
-		getConfig: () => ipcRenderer.invoke(IPC_CHANNELS.getConfig),
-		setServerUrl: (url: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setServerUrl, String(url ?? "")),
-		startPairing: (serverUrl?: unknown, clientName?: unknown, options?: unknown) => {
-			const rawOpts = options && typeof options === "object" ? (options as { requestLocalJoinTicket?: unknown }) : null;
-			const cleanOpts =
-				rawOpts && typeof rawOpts.requestLocalJoinTicket === "boolean"
-					? { requestLocalJoinTicket: rawOpts.requestLocalJoinTicket }
-					: undefined;
+		...Object.fromEntries(Object.entries(simpleChannels).map(([k, ch]) => [k, () => ipcRenderer.invoke(ch)])),
+		setServerUrl: (url) => ipcRenderer.invoke(IPC_CHANNELS.setServerUrl, String(url ?? "")),
+		startPairing: (serverUrl, clientName, options) => {
+			const ticket = options && typeof options === "object" ? (options as { requestLocalJoinTicket?: unknown }).requestLocalJoinTicket : undefined;
 			return ipcRenderer.invoke(
 				IPC_CHANNELS.startPairing,
-				typeof serverUrl === "string" ? serverUrl : undefined,
-				typeof clientName === "string" ? clientName : undefined,
-				cleanOpts,
+				optStr(serverUrl),
+				optStr(clientName),
+				typeof ticket === "boolean" ? { requestLocalJoinTicket: ticket } : undefined,
 			);
 		},
-		cancelPairing: () => ipcRenderer.invoke(IPC_CHANNELS.cancelPairing),
-		signOut: () => ipcRenderer.invoke(IPC_CHANNELS.signOut),
-		openExternal: (url: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openExternal, String(url ?? "")),
-		pickDirectory: (options?: unknown) =>
-			ipcRenderer.invoke(IPC_CHANNELS.pickDirectory, sanitizePickDirectoryOptions(options)),
-		"localNode.getStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetStatus),
-		"localNode.installService": (options?: unknown) => {
-			const rawOpts = options && typeof options === "object" ? (options as { dryRun?: unknown }) : null;
-			return ipcRenderer.invoke(IPC_CHANNELS.localNodeInstallService, {
-				dryRun: Boolean(rawOpts?.dryRun),
-			});
-		},
-		"localNode.start": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeStart),
-		"localNode.stop": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeStop),
-		"localNode.getStopOnQuit": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetStopOnQuit),
-		"localNode.setStopOnQuit": (enabled: unknown) =>
-			ipcRenderer.invoke(IPC_CHANNELS.localNodeSetStopOnQuit, Boolean(enabled)),
-		"localNode.getLingerStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetLingerStatus),
-		"localNode.getDesktopPolicy": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetDesktopPolicy),
-		"localNode.setDesktopPolicy": (policy: unknown, options?: unknown) => {
-			if (!isValidDesktopPolicy(policy)) {
-				return Promise.reject(new Error('Invalid desktop policy. Expected "off", "view", or "control".'));
-			}
-			const confirmed =
-				Boolean(options && typeof options === "object" && (options as { confirmed?: unknown }).confirmed === true);
-			return ipcRenderer.invoke(IPC_CHANNELS.localNodeSetDesktopPolicy, policy, { confirmed });
-		},
-		"localNode.bootstrapAdminKey": (label?: unknown) =>
-			ipcRenderer.invoke(
-				IPC_CHANNELS.localNodeBootstrapAdminKey,
-				typeof label === "string" ? sanitizeClientLabel(label) : undefined,
-			),
-		"localNode.trustClientKey": (publicKey: unknown, label?: unknown) =>
+		openExternal: (url) => ipcRenderer.invoke(IPC_CHANNELS.openExternal, String(url ?? "")),
+		pickDirectory: (options) => ipcRenderer.invoke(IPC_CHANNELS.pickDirectory, sanitizePickDirectoryOptions(options)),
+		"localNode.installService": (options) =>
+			ipcRenderer.invoke(IPC_CHANNELS.localNodeInstallService, {
+				dryRun: Boolean(options && typeof options === "object" && (options as { dryRun?: unknown }).dryRun),
+			}),
+		"localNode.setStopOnQuit": (enabled) => ipcRenderer.invoke(IPC_CHANNELS.localNodeSetStopOnQuit, Boolean(enabled)),
+		"localNode.setDesktopPolicy": (policy, options) =>
+			isValidDesktopPolicy(policy)
+				? ipcRenderer.invoke(IPC_CHANNELS.localNodeSetDesktopPolicy, policy, {
+						confirmed: Boolean(options && typeof options === "object" && (options as { confirmed?: unknown }).confirmed === true),
+					})
+				: Promise.reject(new Error('Invalid desktop policy. Expected "off", "view", or "control".')),
+		"localNode.bootstrapAdminKey": (label) =>
+			ipcRenderer.invoke(IPC_CHANNELS.localNodeBootstrapAdminKey, typeof label === "string" ? sanitizeClientLabel(label) : undefined),
+		"localNode.trustClientKey": (publicKey, label) =>
 			ipcRenderer.invoke(
 				IPC_CHANNELS.localNodeTrustClientKey,
 				typeof publicKey === "string" ? publicKey : "",
 				typeof label === "string" ? sanitizeClientLabel(label) : undefined,
 			),
-		"localNode.getRtcHelperStatus": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeGetRtcHelperStatus),
-		"localNode.installRtcHelper": () => ipcRenderer.invoke(IPC_CHANNELS.localNodeInstallRtcHelper),
 	};
 
-	const onWsEvent = (_event: Electron.IpcRendererEvent, payload: WsBridgeEvent) => {
-		if (payload.kind === "close") {
-			activeWsIds.delete(payload.id);
-		}
-		port1.postMessage({ type: "wsEvent", payload });
-	};
-	const forwardedEvents: Array<[string, (_event: Electron.IpcRendererEvent, payload?: unknown) => void]> = [
-		[IPC_CHANNELS.wsEvent, onWsEvent as (_event: Electron.IpcRendererEvent, payload?: unknown) => void],
+	type IpcListener = (_event: Electron.IpcRendererEvent, payload?: unknown) => void;
+	const forwardedEvents: Array<[string, IpcListener]> = [
+		[
+			IPC_CHANNELS.wsEvent,
+			(_e, raw) => {
+				const payload = raw as WsBridgeEvent;
+				if (payload.kind === "close") activeWsIds.delete(payload.id);
+				port1.postMessage({ type: "wsEvent", payload });
+			},
+		],
 		...(
 			[
 				[IPC_CHANNELS.configChanged, "configChanged"],
 				[IPC_CHANNELS.navigate, "navigate"],
 				[IPC_CHANNELS.toggleWorkspace, "toggleWorkspace"],
 			] as const
-		).map(([channel, event]) => [
-			channel,
-			(_e: Electron.IpcRendererEvent, payload?: unknown) => port1.postMessage({ type: "event", event, payload }),
-		] as [string, (_event: Electron.IpcRendererEvent, payload?: unknown) => void]),
+		).map(([ch, event]): [string, IpcListener] => [ch, (_e, payload) => port1.postMessage({ type: "event", event, payload })]),
 	];
-	for (const [channel, listener] of forwardedEvents) {
-		ipcRenderer.on(channel, listener);
-	}
+	for (const [ch, fn] of forwardedEvents) ipcRenderer.on(ch, fn);
 
 	const closePort = (p: MessagePort) => {
 		try {
@@ -119,96 +108,57 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 	const cleanup = () => {
 		if (cleanedUp) return;
 		cleanedUp = true;
-		for (const id of activeWsIds) {
-			ipcRenderer.send(IPC_CHANNELS.wsClose, id, 1001, "pagehide");
-		}
+		for (const id of activeWsIds) ipcRenderer.send(IPC_CHANNELS.wsClose, id, 1001, "pagehide");
 		activeWsIds.clear();
-		for (const [channel, listener] of forwardedEvents) {
-			ipcRenderer.removeListener(channel, listener);
-		}
+		for (const [ch, fn] of forwardedEvents) ipcRenderer.removeListener(ch, fn);
 		port1.onmessage = null;
 		closePort(port1);
 	};
-
 	window.addEventListener("pagehide", cleanup, { once: true });
 
 	port1.onmessage = (ev: MessageEvent) => {
 		const msg = ev.data as Record<string, unknown> | null;
 		if (!msg || typeof msg !== "object") return;
-		switch (msg.type) {
-			case "invoke": {
-				const reqId = msg.reqId;
-				const method = typeof msg.method === "string" ? msg.method : "";
-				const args = Array.isArray(msg.args) ? msg.args : [];
-				const handler = Object.prototype.hasOwnProperty.call(invokeHandlers, method)
-					? invokeHandlers[method]
-					: undefined;
-				if (!handler) {
-					port1.postMessage({ type: "invokeResult", reqId, ok: false, error: `Unsupported IPC method: ${method}` });
-					return;
-				}
-				void handler(...args).then(
-					(result) => {
-						if (!cleanedUp) {
-							port1.postMessage({ type: "invokeResult", reqId, ok: true, result });
-						}
-					},
-					(err) => {
-						if (!cleanedUp) {
-							port1.postMessage({
-								type: "invokeResult",
-								reqId,
-								ok: false,
-								error: err instanceof Error ? err.message : String(err),
-							});
-						}
-					},
-				);
-				break;
+		const args = Array.isArray(msg.args) ? msg.args : [];
+		if (msg.type === "invoke") {
+			const method = typeof msg.method === "string" ? msg.method : "";
+			const handler = Object.prototype.hasOwnProperty.call(invokeHandlers, method) ? invokeHandlers[method] : undefined;
+			if (!handler) {
+				port1.postMessage({ type: "invokeResult", reqId: msg.reqId, ok: false, error: `Unsupported IPC method: ${method}` });
+				return;
 			}
-			case "send": {
-				const method = typeof msg.method === "string" ? msg.method : "";
-				const args = Array.isArray(msg.args) ? msg.args : [];
-				if (method === "setBadgeCount") {
-					ipcRenderer.send(IPC_CHANNELS.setBadgeCount, Number(args[0]));
-				} else if (method === "notify") {
-					const raw = args[0] as Partial<DesktopNotificationPayload> | undefined;
-					if (raw && typeof raw === "object") {
-						ipcRenderer.send(IPC_CHANNELS.notify, {
-							id: String(raw.id ?? ""),
-							title: String(raw.title ?? ""),
-							body: String(raw.body ?? ""),
-							route: String(raw.route ?? ""),
-						} satisfies DesktopNotificationPayload);
-					}
-				} else if (method === "closeNotification") {
-					ipcRenderer.send(IPC_CHANNELS.closeNotification, String(args[0] ?? ""));
-				}
-				break;
+			void handler(...args).then(
+				(result) => !cleanedUp && port1.postMessage({ type: "invokeResult", reqId: msg.reqId, ok: true, result }),
+				(err) =>
+					!cleanedUp &&
+					port1.postMessage({
+						type: "invokeResult",
+						reqId: msg.reqId,
+						ok: false,
+						error: err instanceof Error ? err.message : String(err),
+					}),
+			);
+		} else if (msg.type === "send") {
+			if (msg.method === "setBadgeCount") ipcRenderer.send(IPC_CHANNELS.setBadgeCount, Number(args[0]));
+			else if (msg.method === "notify" && args[0] && typeof args[0] === "object") {
+				const raw = args[0] as Partial<DesktopNotificationPayload>;
+				ipcRenderer.send(IPC_CHANNELS.notify, {
+					id: String(raw.id ?? ""),
+					title: String(raw.title ?? ""),
+					body: String(raw.body ?? ""),
+					route: String(raw.route ?? ""),
+				} satisfies DesktopNotificationPayload);
+			} else if (msg.method === "closeNotification") {
+				ipcRenderer.send(IPC_CHANNELS.closeNotification, String(args[0] ?? ""));
 			}
-			case "wsOpen": {
-				const id = typeof msg.id === "string" ? msg.id : "";
-				if (id) {
-					activeWsIds.add(id);
-					ipcRenderer.send(IPC_CHANNELS.wsOpen, id, String(msg.url ?? ""));
-				}
-				break;
-			}
-			case "wsSend": {
-				const id = typeof msg.id === "string" ? msg.id : "";
-				if (id && activeWsIds.has(id)) {
-					ipcRenderer.send(IPC_CHANNELS.wsSend, id, String(msg.data ?? ""));
-				}
-				break;
-			}
-			case "wsClose": {
-				const id = typeof msg.id === "string" ? msg.id : "";
-				if (id && activeWsIds.has(id)) {
-					const code = typeof msg.code === "number" ? msg.code : undefined;
-					const reason = typeof msg.reason === "string" ? msg.reason : undefined;
-					ipcRenderer.send(IPC_CHANNELS.wsClose, id, code, reason);
-				}
-				break;
+		} else if (typeof msg.id === "string" && msg.id) {
+			if (msg.type === "wsOpen") {
+				activeWsIds.add(msg.id);
+				ipcRenderer.send(IPC_CHANNELS.wsOpen, msg.id, String(msg.url ?? ""));
+			} else if (msg.type === "wsSend" && activeWsIds.has(msg.id)) {
+				ipcRenderer.send(IPC_CHANNELS.wsSend, msg.id, String(msg.data ?? ""));
+			} else if (msg.type === "wsClose" && activeWsIds.has(msg.id)) {
+				ipcRenderer.send(IPC_CHANNELS.wsClose, msg.id, typeof msg.code === "number" ? msg.code : undefined, optStr(msg.reason));
 			}
 		}
 	};
@@ -217,258 +167,129 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 	const mainWorldScript = `(() => {
   if (window.electronAPI) return false;
   const ALLOWED_DEV_ORIGIN = ${JSON.stringify(allowedDevOrigin)};
-  if (
-    (window.location.protocol !== "app:" || window.location.hostname !== "pika") &&
-    (!ALLOWED_DEV_ORIGIN || window.location.origin !== ALLOWED_DEV_ORIGIN)
-  ) return false;
-
-  const NONCE = ${JSON.stringify(nonce)};
-  const PLATFORM = ${JSON.stringify(platform)};
-  const WS_PREFIX = ${JSON.stringify(nonce.slice(0, 8))};
-  const addListener = window.addEventListener.bind(window);
-  const removeListener = window.removeEventListener.bind(window);
-
-  let port = null;
-  const pendingPosts = [];
-  let nextReqId = 1;
-  let nextWsId = 1;
-  const pendingResolvers = new Map();
-  const wsHandlers = new Map();
-  const eventListeners = {
-    configChanged: new Set(),
-    navigate: new Set(),
-    toggleWorkspace: new Set()
-  };
-
-  const sendOrQueue = (msg) => {
-    if (port) {
-      port.postMessage(msg);
-    } else {
-      pendingPosts.push(msg);
-    }
-  };
-
+  if ((window.location.protocol !== "app:" || window.location.hostname !== "pika") && (!ALLOWED_DEV_ORIGIN || window.location.origin !== ALLOWED_DEV_ORIGIN)) return false;
+  const NONCE = ${JSON.stringify(nonce)}, PLATFORM = ${JSON.stringify(platform)}, WS_PREFIX = ${JSON.stringify(nonce.slice(0, 8))};
+  const addListener = window.addEventListener.bind(window), removeListener = window.removeEventListener.bind(window);
+  let port = null, nextReqId = 1, nextWsId = 1;
+  const pendingPosts = [], pendingResolvers = new Map(), wsHandlers = new Map();
+  const eventListeners = { configChanged: new Set(), navigate: new Set(), toggleWorkspace: new Set() };
+  const sendOrQueue = (msg) => (port ? port.postMessage(msg) : pendingPosts.push(msg));
   const onPortMessage = (ev) => {
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "invokeResult") {
-      const pending = pendingResolvers.get(msg.reqId);
-      if (!pending) return;
+      const p = pendingResolvers.get(msg.reqId);
+      if (!p) return;
       pendingResolvers.delete(msg.reqId);
-      if (msg.ok) {
-        pending.resolve(msg.result);
-      } else {
-        pending.reject(new Error(typeof msg.error === "string" ? msg.error : "IPC call failed"));
-      }
-      return;
-    }
-    if (msg.type === "wsEvent") {
-      const payload = msg.payload;
-      if (!payload || typeof payload.id !== "string") return;
-      const handler = wsHandlers.get(payload.id);
-      if (!handler) return;
-      handler(payload);
-      if (payload.kind === "close") {
-        wsHandlers.delete(payload.id);
-      }
-      return;
-    }
-    if (msg.type === "event") {
-      const listeners = Object.prototype.hasOwnProperty.call(eventListeners, msg.event) ? eventListeners[msg.event] : null;
-      if (!listeners) return;
-      for (const fn of [...listeners]) {
-        try {
-          if (msg.event === "toggleWorkspace") fn();
-          else fn(msg.payload);
-        } catch (err) {
-          console.error(err);
-        }
+      msg.ok ? p.resolve(msg.result) : p.reject(new Error(typeof msg.error === "string" ? msg.error : "IPC call failed"));
+    } else if (msg.type === "wsEvent") {
+      const pl = msg.payload, h = pl && typeof pl.id === "string" ? wsHandlers.get(pl.id) : null;
+      if (!h) return;
+      h(pl);
+      if (pl.kind === "close") wsHandlers.delete(pl.id);
+    } else if (msg.type === "event") {
+      const set = Object.prototype.hasOwnProperty.call(eventListeners, msg.event) ? eventListeners[msg.event] : null;
+      if (!set) return;
+      for (const fn of [...set]) {
+        try { msg.event === "toggleWorkspace" ? fn() : fn(msg.payload); } catch (err) { console.error(err); }
       }
     }
   };
-
   const onInit = (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.__pikaInit !== NONCE || !ev.ports || ev.ports.length !== 1) {
-      return;
-    }
+    if (ev.source !== window || !ev.data || ev.data.__pikaInit !== NONCE || !ev.ports || ev.ports.length !== 1) return;
     ev.stopImmediatePropagation();
     removeListener("message", onInit, true);
     port = ev.ports[0];
     port.onmessage = onPortMessage;
     port.start();
-    while (pendingPosts.length > 0) {
-      port.postMessage(pendingPosts.shift());
-    }
+    while (pendingPosts.length > 0) port.postMessage(pendingPosts.shift());
   };
-
   addListener("message", onInit, true);
-
-  const invoke = (method, ...args) => {
+  const invoke = (method, ...args) => new Promise((resolve, reject) => {
     const reqId = nextReqId++;
-    return new Promise((resolve, reject) => {
-      pendingResolvers.set(reqId, { resolve, reject });
-      sendOrQueue({ type: "invoke", reqId, method, args });
-    });
-  };
-
-  const subscribe = (set, listener) => {
-    if (typeof listener !== "function") return () => {};
-    set.add(listener);
-    return () => {
-      set.delete(listener);
-    };
-  };
-
+    pendingResolvers.set(reqId, { resolve, reject });
+    sendOrQueue({ type: "invoke", reqId, method, args });
+  });
+  const subscribe = (set, fn) => (typeof fn !== "function" ? () => {} : (set.add(fn), () => { set.delete(fn); }));
+  const optStr = (v) => (typeof v === "string" ? v : undefined);
   function createWebSocket(url) {
     let state = 0;
-    const listeners = new Map();
-    const id = "ws-" + WS_PREFIX + "-" + String(nextWsId++);
-
+    const listeners = new Map(), id = "ws-" + WS_PREFIX + "-" + String(nextWsId++);
     const ws = {
-      CONNECTING: 0,
-      OPEN: 1,
-      CLOSING: 2,
-      CLOSED: 3,
+      CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3,
       get readyState() { return state; },
-      onopen: null,
-      onmessage: null,
-      onclose: null,
-      onerror: null,
+      onopen: null, onmessage: null, onclose: null, onerror: null,
       addEventListener(type, fn) {
         if (typeof fn !== "function") return;
         let set = listeners.get(type);
-        if (!set) {
-          set = new Set();
-          listeners.set(type, set);
-        }
+        if (!set) { set = new Set(); listeners.set(type, set); }
         set.add(fn);
       },
-      removeEventListener(type, fn) {
-        listeners.get(type)?.delete(fn);
-      },
-      send(text) {
-        sendOrQueue({ type: "wsSend", id, data: String(text) });
-      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      send(text) { sendOrQueue({ type: "wsSend", id, data: String(text) }); },
       close(code, reason) {
         if (state === 2 || state === 3) return;
         state = 2;
         sendOrQueue({ type: "wsClose", id, code, reason });
       }
     };
-
     const emit = (type, ev) => {
       const prop = ws["on" + type];
-      if (typeof prop === "function") {
-        try { prop.call(ws, ev); } catch (err) { console.error(err); }
-      }
-      const set = listeners.get(type);
-      if (set) {
-        for (const fn of [...set]) {
-          try { fn.call(ws, ev); } catch (err) { console.error(err); }
-        }
-      }
+      if (typeof prop === "function") { try { prop.call(ws, ev); } catch (err) { console.error(err); } }
+      for (const fn of [...(listeners.get(type) ?? [])]) { try { fn.call(ws, ev); } catch (err) { console.error(err); } }
     };
-
     wsHandlers.set(id, (ev) => {
-      if (ev.kind === "open") {
-        if (state !== 0) return;
-        state = 1;
-        emit("open", new Event("open"));
-      } else if (ev.kind === "message") {
-        if (state !== 1) return;
-        emit("message", new MessageEvent("message", { data: ev.data }));
-      } else if (ev.kind === "error") {
-        if (state === 3) return;
-        emit("error", new Event("error"));
-      } else if (ev.kind === "close") {
-        if (state === 3) return;
+      if (ev.kind === "open" && state === 0) { state = 1; emit("open", new Event("open")); }
+      else if (ev.kind === "message" && state === 1) emit("message", new MessageEvent("message", { data: ev.data }));
+      else if (ev.kind === "error" && state !== 3) emit("error", new Event("error"));
+      else if (ev.kind === "close" && state !== 3) {
         state = 3;
-        emit("close", new CloseEvent("close", {
-          code: typeof ev.code === "number" ? ev.code : 1006,
-          reason: typeof ev.reason === "string" ? ev.reason : "",
-          wasClean: Boolean(ev.wasClean)
-        }));
+        emit("close", new CloseEvent("close", { code: typeof ev.code === "number" ? ev.code : 1006, reason: typeof ev.reason === "string" ? ev.reason : "", wasClean: Boolean(ev.wasClean) }));
       }
     });
-
     sendOrQueue({ type: "wsOpen", id, url: String(url) });
     return ws;
   }
-
   const localNode = Object.freeze({
     getStatus: () => invoke("localNode.getStatus"),
-    installService: (options) =>
-      invoke("localNode.installService", options && typeof options === "object" ? { dryRun: Boolean(options.dryRun) } : undefined),
+    installService: (o) => invoke("localNode.installService", o && typeof o === "object" ? { dryRun: Boolean(o.dryRun) } : undefined),
     start: () => invoke("localNode.start"),
     stop: () => invoke("localNode.stop"),
     getStopOnQuit: () => invoke("localNode.getStopOnQuit"),
     setStopOnQuit: (enabled) => invoke("localNode.setStopOnQuit", Boolean(enabled)),
     getLingerStatus: () => invoke("localNode.getLingerStatus"),
     getDesktopPolicy: () => invoke("localNode.getDesktopPolicy"),
-    setDesktopPolicy: (policy, options) =>
-      invoke(
-        "localNode.setDesktopPolicy",
-        policy,
-        options && typeof options === "object" ? { confirmed: options.confirmed === true } : { confirmed: false }
-      ),
-    bootstrapAdminKey: (label) => invoke("localNode.bootstrapAdminKey", typeof label === "string" ? label : undefined),
-    trustClientKey: (publicKey, label) =>
-      invoke("localNode.trustClientKey", typeof publicKey === "string" ? publicKey : "", typeof label === "string" ? label : undefined),
+    setDesktopPolicy: (p, o) => invoke("localNode.setDesktopPolicy", p, { confirmed: Boolean(o && typeof o === "object" && o.confirmed === true) }),
+    bootstrapAdminKey: (label) => invoke("localNode.bootstrapAdminKey", optStr(label)),
+    trustClientKey: (pub, label) => invoke("localNode.trustClientKey", typeof pub === "string" ? pub : "", optStr(label)),
     getRtcHelperStatus: () => invoke("localNode.getRtcHelperStatus"),
     installRtcHelper: () => invoke("localNode.installRtcHelper")
   });
-
   const electronAPI = Object.freeze({
     platform: PLATFORM,
     getConfig: () => invoke("getConfig"),
-    onConfigChange: (listener) => subscribe(eventListeners.configChanged, listener),
+    onConfigChange: (fn) => subscribe(eventListeners.configChanged, fn),
     setServerUrl: (url) => invoke("setServerUrl", String(url)),
-    startPairing: (serverUrl, clientName, options) =>
-      invoke(
-        "startPairing",
-        serverUrl,
-        clientName,
-        options && typeof options === "object" && typeof options.requestLocalJoinTicket === "boolean"
-          ? { requestLocalJoinTicket: options.requestLocalJoinTicket }
-          : undefined
-      ),
+    startPairing: (url, name, o) => invoke("startPairing", url, name, o && typeof o === "object" && typeof o.requestLocalJoinTicket === "boolean" ? { requestLocalJoinTicket: o.requestLocalJoinTicket } : undefined),
     cancelPairing: () => invoke("cancelPairing"),
     signOut: () => invoke("signOut"),
     createWebSocket,
     setBadgeCount: (count) => sendOrQueue({ type: "send", method: "setBadgeCount", args: [Number(count)] }),
-    notify: (payload) => {
-      const clean = payload && typeof payload === "object"
-        ? {
-            id: String(payload.id ?? ""),
-            title: String(payload.title ?? ""),
-            body: String(payload.body ?? ""),
-            route: String(payload.route ?? "")
-          }
-        : null;
-      if (clean) sendOrQueue({ type: "send", method: "notify", args: [clean] });
-    },
+    notify: (p) => { if (p && typeof p === "object") sendOrQueue({ type: "send", method: "notify", args: [{ id: String(p.id ?? ""), title: String(p.title ?? ""), body: String(p.body ?? ""), route: String(p.route ?? "") }] }); },
     closeNotification: (id) => sendOrQueue({ type: "send", method: "closeNotification", args: [String(id ?? "")] }),
     openExternal: (url) => invoke("openExternal", String(url)),
-    pickDirectory: (options) => {
+    pickDirectory: (o) => {
       const clean = {};
-      if (options && typeof options === "object") {
-        if (typeof options.defaultPath === "string") clean.defaultPath = options.defaultPath;
-        if (typeof options.title === "string") clean.title = options.title;
-        if (typeof options.buttonLabel === "string") clean.buttonLabel = options.buttonLabel;
+      if (o && typeof o === "object") {
+        for (const k of ["defaultPath", "title", "buttonLabel"]) if (typeof o[k] === "string") clean[k] = o[k];
       }
       return invoke("pickDirectory", clean);
     },
-    onNavigate: (listener) => subscribe(eventListeners.navigate, listener),
-    onToggleWorkspace: (listener) => subscribe(eventListeners.toggleWorkspace, listener),
+    onNavigate: (fn) => subscribe(eventListeners.navigate, fn),
+    onToggleWorkspace: (fn) => subscribe(eventListeners.toggleWorkspace, fn),
     localNode
   });
-
-  Object.defineProperty(window, "electronAPI", {
-    value: electronAPI,
-    enumerable: true,
-    configurable: false,
-    writable: false
-  });
+  Object.defineProperty(window, "electronAPI", { value: electronAPI, enumerable: true, configurable: false, writable: false });
   return true;
 })();`;
 
@@ -476,11 +297,9 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 		(ready) => {
 			if (!ready) {
 				cleanup();
-				closePort(port2);
-				return;
+				return closePort(port2);
 			}
-			const targetOrigin =
-				window.location.origin && window.location.origin !== "null" ? window.location.origin : "*";
+			const targetOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "*";
 			window.postMessage({ __pikaInit: nonce }, targetOrigin, [port2]);
 		},
 		() => {

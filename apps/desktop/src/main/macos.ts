@@ -1,4 +1,4 @@
-import { app, BrowserWindow, globalShortcut, Menu, Notification } from "electron";
+import { app, type BrowserWindow, globalShortcut, Menu, Notification } from "electron";
 import { IPC_CHANNELS, type DesktopNotificationPayload } from "../shared/ipc";
 
 export class MacOsIntegration {
@@ -7,19 +7,13 @@ export class MacOsIntegration {
 
 	constructor(private readonly getMainWindow: () => BrowserWindow | null) {}
 
-	installMenu(): void {
-		const toggleItem: Electron.MenuItemConstructorOptions = {
-			label: "Toggle Dashboard / Workspace",
-			accelerator: "CmdOrCtrl+Shift+D",
-			registerAccelerator: false,
-			click: () => {
-				const win = this.getMainWindow();
-				if (win && !win.isDestroyed()) {
-					win.webContents.send(IPC_CHANNELS.toggleWorkspace);
-				}
-			},
-		};
+	private sendToWindow(channel: string, ...args: unknown[]): void {
+		const win = this.getMainWindow();
+		if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
+	}
 
+	installMenu(): void {
+		const sep = { type: "separator" as const };
 		const template: Electron.MenuItemConstructorOptions[] = [
 			...(process.platform === "darwin"
 				? [
@@ -27,23 +21,18 @@ export class MacOsIntegration {
 							label: app.name,
 							submenu: [
 								{ role: "about" as const },
-								{ type: "separator" as const },
+								sep,
 								{
 									label: "Settings…",
 									accelerator: "CmdOrCtrl+,",
 									registerAccelerator: false,
-									click: () => {
-										const win = this.getMainWindow();
-										if (win && !win.isDestroyed()) {
-											win.webContents.send(IPC_CHANNELS.navigate, "/settings");
-										}
-									},
+									click: () => this.sendToWindow(IPC_CHANNELS.navigate, "/settings"),
 								},
-								{ type: "separator" as const },
+								sep,
 								{ role: "hide" as const },
 								{ role: "hideOthers" as const },
 								{ role: "unhide" as const },
-								{ type: "separator" as const },
+								sep,
 								{ role: "quit" as const },
 							],
 						},
@@ -54,7 +43,7 @@ export class MacOsIntegration {
 				submenu: [
 					{ role: "undo" },
 					{ role: "redo" },
-					{ type: "separator" },
+					sep,
 					{ role: "cut" },
 					{ role: "copy" },
 					{ role: "paste" },
@@ -64,33 +53,32 @@ export class MacOsIntegration {
 			{
 				label: "View",
 				submenu: [
-					toggleItem,
-					{ type: "separator" },
+					{
+						label: "Toggle Dashboard / Workspace",
+						accelerator: "CmdOrCtrl+Shift+D",
+						registerAccelerator: false,
+						click: () => this.sendToWindow(IPC_CHANNELS.toggleWorkspace),
+					},
+					sep,
 					{ role: "reload" },
 					{ role: "forceReload" },
 					{ role: "toggleDevTools" },
-					{ type: "separator" },
+					sep,
 					{ role: "resetZoom" },
 					{ role: "zoomIn" },
 					{ role: "zoomOut" },
-					{ type: "separator" },
+					sep,
 					{ role: "togglefullscreen" },
 				],
 			},
-			{
-				label: "Window",
-				submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "close" }],
-			},
+			{ label: "Window", submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "close" }] },
 		];
-
 		Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 	}
 
 	registerGlobalSummon(): void {
 		try {
-			globalShortcut.register(this.summonAccelerator, () => {
-				this.focusWindow();
-			});
+			globalShortcut.register(this.summonAccelerator, () => this.focusWindow());
 		} catch {
 			// Headless / CI environments may not permit global shortcuts.
 		}
@@ -106,11 +94,8 @@ export class MacOsIntegration {
 
 	setBadgeCount(count: number): void {
 		const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
-		if (process.platform === "darwin") {
-			app.dock?.setBadge(n > 0 ? String(n) : "");
-		} else {
-			app.setBadgeCount?.(n);
-		}
+		if (process.platform === "darwin") app.dock?.setBadge(n > 0 ? String(n) : "");
+		else app.setBadgeCount?.(n);
 	}
 
 	notify(payload: DesktopNotificationPayload): void {
@@ -118,21 +103,15 @@ export class MacOsIntegration {
 		this.closeNotification(payload.id);
 		if (!Notification.isSupported()) return;
 
-		const notification = new Notification({
-			title: payload.title,
-			body: payload.body ?? "",
-		});
+		const notification = new Notification({ title: payload.title, body: payload.body ?? "" });
 		notification.on("click", () => {
 			this.focusWindow();
-			const win = this.getMainWindow();
-			if (win && !win.isDestroyed() && typeof payload.route === "string" && payload.route.startsWith("/")) {
-				win.webContents.send(IPC_CHANNELS.navigate, payload.route);
+			if (typeof payload.route === "string" && payload.route.startsWith("/")) {
+				this.sendToWindow(IPC_CHANNELS.navigate, payload.route);
 			}
 		});
 		notification.on("close", () => {
-			if (this.notifications.get(payload.id) === notification) {
-				this.notifications.delete(payload.id);
-			}
+			if (this.notifications.get(payload.id) === notification) this.notifications.delete(payload.id);
 		});
 		this.notifications.set(payload.id, notification);
 		notification.show();
@@ -152,12 +131,8 @@ export class MacOsIntegration {
 	focusWindow(): void {
 		const win = this.getMainWindow();
 		if (!win || win.isDestroyed()) return;
-		if (process.platform === "darwin") {
-			app.focus({ steal: true });
-		}
-		if (win.isMinimized()) {
-			win.restore();
-		}
+		if (process.platform === "darwin") app.focus({ steal: true });
+		if (win.isMinimized()) win.restore();
 		win.show();
 		win.focus();
 	}

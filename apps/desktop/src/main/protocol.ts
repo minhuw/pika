@@ -25,34 +25,21 @@ const MIME_TYPES: Record<string, string> = {
 	".map": "application/json; charset=utf-8",
 };
 
-function escapeHtmlAttr(value: string): string {
-	return value
-		.replaceAll("&", "&amp;")
-		.replaceAll('"', "&quot;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;");
-}
+const escapeHtmlAttr = (value: string): string =>
+	value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 export function injectDesktopMeta(html: string, config: DesktopConfig): string {
 	const basePath = normalizeBasePath(config.basePath);
 	const apiBase = config.paired ? formatServerUrl(config.origin, basePath) : "";
-
 	const cleaned = html
 		.replace(/(src|href)=(["'])\.\//gi, "$1=$2/")
-		.replace(/<meta\s+name=["']pika-base["'][^>]*>\s*/gi, "")
-		.replace(/<meta\s+name=["']pika-storage-base["'][^>]*>\s*/gi, "")
-		.replace(/<meta\s+name=["']pika-api-base["'][^>]*>\s*/gi, "");
-
+		.replace(/<meta\s+name=["']pika-(?:base|storage-base|api-base)["'][^>]*>\s*/gi, "");
 	const metas = [
 		`<meta name="pika-base" content="/" />`,
 		`<meta name="pika-storage-base" content="${escapeHtmlAttr(basePath)}" />`,
 		...(apiBase ? [`<meta name="pika-api-base" content="${escapeHtmlAttr(apiBase)}" />`] : []),
 	].join("\n\t\t");
-
-	if (/<head[^>]*>/i.test(cleaned)) {
-		return cleaned.replace(/<head([^>]*)>/i, `<head$1>\n\t\t${metas}`);
-	}
-	return `${metas}\n${cleaned}`;
+	return /<head[^>]*>/i.test(cleaned) ? cleaned.replace(/<head([^>]*)>/i, `<head$1>\n\t\t${metas}`) : `${metas}\n${cleaned}`;
 }
 
 export function resolveSafeDistFile(webDistDir: string, urlPathname: string): string | null {
@@ -63,15 +50,13 @@ export function resolveSafeDistFile(webDistDir: string, urlPathname: string): st
 	} catch {
 		return null;
 	}
-	if (decoded.includes("\0") || decoded.includes("\\")) return null;
-	if (decoded.split("/").some((segment) => segment === "..")) return null;
+	if (decoded.includes("\0") || decoded.includes("\\") || decoded.split("/").includes("..")) return null;
 	const normalized = posix.normalize(decoded.startsWith("/") ? decoded : `/${decoded}`);
 	if (normalized.includes("..")) return null;
 	const rel = normalized.replace(/^\/+/, "");
 	const root = resolve(webDistDir);
 	const candidate = rel ? resolve(root, rel) : resolve(root, "index.html");
-	if (candidate !== root && !candidate.startsWith(root + sep)) return null;
-	return candidate;
+	return candidate === root || candidate.startsWith(root + sep) ? candidate : null;
 }
 
 async function isRegularFile(path: string): Promise<boolean> {
@@ -80,6 +65,14 @@ async function isRegularFile(path: string): Promise<boolean> {
 	} catch {
 		return false;
 	}
+}
+
+async function serveHtml(filePath: string, method: string, config: DesktopConfig, baseHeaders: Record<string, string>): Promise<Response> {
+	const html = injectDesktopMeta(await readFile(filePath, "utf8"), config);
+	return new Response(method === "HEAD" ? null : html, {
+		status: 200,
+		headers: { ...baseHeaders, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+	});
 }
 
 export async function handleAppProtocolRequest(
@@ -93,73 +86,43 @@ export async function handleAppProtocolRequest(
 			headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" },
 		});
 	}
-
 	let parsed: URL;
 	try {
 		parsed = new URL(request.url);
 	} catch {
 		return new Response("Bad Request", { status: 400 });
 	}
-	if (!isWithinAppOrigin(request.url)) {
-		return new Response("Not Found", { status: 404 });
-	}
+	if (!isWithinAppOrigin(request.url)) return new Response("Not Found", { status: 404 });
 
 	const config = getConfig();
-	const csp = buildCspHeader(config.origin);
 	const baseHeaders: Record<string, string> = {
-		"content-security-policy": csp,
+		"content-security-policy": buildCspHeader(config.origin),
 		"x-content-type-options": "nosniff",
 	};
+	const textError = (body: string, status: number) =>
+		new Response(body, { status, headers: { ...baseHeaders, "content-type": "text/plain; charset=utf-8" } });
 
 	const safePath = resolveSafeDistFile(webDistDir, parsed.pathname);
-	if (!safePath) {
-		return new Response("Forbidden", { status: 403, headers: baseHeaders });
-	}
+	if (!safePath) return new Response("Forbidden", { status: 403, headers: baseHeaders });
 
 	const isAssetRoute = parsed.pathname === "/assets" || parsed.pathname.startsWith("/assets/");
 	if (await isRegularFile(safePath)) {
 		const ext = extname(safePath).toLowerCase();
-		const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
-		if (ext === ".html") {
-			const html = injectDesktopMeta(await readFile(safePath, "utf8"), config);
-			return new Response(request.method === "HEAD" ? null : html, {
-				status: 200,
-				headers: { ...baseHeaders, "content-type": contentType, "cache-control": "no-store" },
-			});
-		}
+		if (ext === ".html") return serveHtml(safePath, request.method, config, baseHeaders);
 		const bytes = await readFile(safePath);
 		return new Response(request.method === "HEAD" ? null : bytes, {
 			status: 200,
 			headers: {
 				...baseHeaders,
-				"content-type": contentType,
+				"content-type": MIME_TYPES[ext] ?? "application/octet-stream",
 				"cache-control": isAssetRoute ? "public, max-age=31536000, immutable" : "no-store",
 			},
 		});
 	}
 
 	// Never fall back missing /assets/* to index.html.
-	if (isAssetRoute) {
-		return new Response("Not Found", {
-			status: 404,
-			headers: { ...baseHeaders, "content-type": "text/plain; charset=utf-8" },
-		});
-	}
-
+	if (isAssetRoute) return textError("Not Found", 404);
 	const indexPath = resolve(webDistDir, "index.html");
-	if (!(await isRegularFile(indexPath))) {
-		return new Response("Renderer bundle missing", {
-			status: 500,
-			headers: { ...baseHeaders, "content-type": "text/plain; charset=utf-8" },
-		});
-	}
-	const html = injectDesktopMeta(await readFile(indexPath, "utf8"), config);
-	return new Response(request.method === "HEAD" ? null : html, {
-		status: 200,
-		headers: {
-			...baseHeaders,
-			"content-type": "text/html; charset=utf-8",
-			"cache-control": "no-store",
-		},
-	});
+	if (!(await isRegularFile(indexPath))) return textError("Renderer bundle missing", 500);
+	return serveHtml(indexPath, request.method, config, baseHeaders);
 }

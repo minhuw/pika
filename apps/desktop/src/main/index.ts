@@ -14,65 +14,43 @@ import { isAllowedRendererUrl, openExternalWithEnv, parseServerUrl, resolveDevRe
 import { TokenStore } from "./tokenStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
-
-// Honor isolated userData directory before app ready (used by E2E and multi-profile runs).
 const customUserDataDir = process.env.PIKA_USER_DATA_DIR?.trim();
-if (customUserDataDir) {
-	app.setPath("userData", customUserDataDir);
-}
+if (customUserDataDir) app.setPath("userData", customUserDataDir);
 
-// Prevent concurrent app instances sharing the same userData profile from locking
-// Chromium's LevelDB IndexedDB backing store (e.g., an unpacked dist/pika.app alongside /Applications/pika.app).
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
-if (!hasSingleInstanceLock) {
-	app.quit();
-}
+if (!hasSingleInstanceLock) app.quit();
 
 // Register app:// as standard + secure before app ready.
 protocol.registerSchemesAsPrivileged([
-	{
-		scheme: "app",
-		privileges: {
-			standard: true,
-			secure: true,
-			supportFetchAPI: true,
-			corsEnabled: false,
-			stream: true,
-		},
-	},
+	{ scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false, stream: true } },
 ]);
 
 function resolveWebDistDir(): string {
-	const packagedRenderer = resolve(here, "../renderer");
-	if (existsSync(resolve(packagedRenderer, "index.html"))) {
-		return packagedRenderer;
-	}
-	const workspaceWebDist = resolve(here, "../../../web/dist");
-	if (existsSync(resolve(workspaceWebDist, "index.html"))) {
-		return workspaceWebDist;
-	}
-	return packagedRenderer;
+	const packaged = resolve(here, "../renderer");
+	if (existsSync(resolve(packaged, "index.html"))) return packaged;
+	const workspace = resolve(here, "../../../web/dist");
+	return existsSync(resolve(workspace, "index.html")) ? workspace : packaged;
 }
 
-function resolveAppIconPath(): string | undefined {
+const resolveAppIconPath = (): string | undefined => {
 	const candidate = resolve(here, "../../build/icon.png");
 	return existsSync(candidate) ? candidate : undefined;
-}
+};
 
-function resolvePreloadPath(): string {
+const resolvePreloadPath = (): string => {
 	const cjsPath = resolve(here, "../preload/index.cjs");
-	if (existsSync(cjsPath)) return cjsPath;
-	return resolve(here, "../preload/index.js");
-}
+	return existsSync(cjsPath) ? cjsPath : resolve(here, "../preload/index.js");
+};
 
-function updateGlobalUpdateOrigin(pikaOrigin: string | null | undefined): void {
+const updateGlobalUpdateOrigin = (pikaOrigin: string | null | undefined): void => {
 	(globalThis as Record<string, unknown>).__pikaUpdateOrigin = resolveSafeUpdateOrigin(process.env.PIKA_UPDATE_URL, pikaOrigin);
-}
+};
 
 let mainWindow: BrowserWindow | null = null;
 
 function createMainWindow(devOrigin: string | null): BrowserWindow {
 	const icon = resolveAppIconPath();
+	const isMac = process.platform === "darwin";
 	const win = new BrowserWindow({
 		width: 1280,
 		height: 820,
@@ -81,8 +59,8 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 		show: process.env.PIKA_DESKTOP_HEADLESS !== "1",
 		title: "pika",
 		...(icon ? { icon } : {}),
-		titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-		...(process.platform === "darwin" ? { trafficLightPosition: { x: 16, y: 13 } } : {}),
+		titleBarStyle: isMac ? "hiddenInset" : "default",
+		...(isMac ? { trafficLightPosition: { x: 16, y: 13 } } : {}),
 		webPreferences: {
 			preload: resolvePreloadPath(),
 			contextIsolation: true,
@@ -91,58 +69,39 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 			webSecurity: true,
 			allowRunningInsecureContent: false,
 			webviewTag: false,
-			// Keep WebSocket v2 heartbeats (20 s) and live agent/terminal streams unthrottled
-			// when the desktop window is occluded or behind other apps.
 			backgroundThrottling: false,
 		},
 	});
 
 	win.webContents.on("will-navigate", (event, targetUrl) => {
-		if (!isAllowedRendererUrl(targetUrl, devOrigin)) {
-			event.preventDefault();
-		}
+		if (!isAllowedRendererUrl(targetUrl, devOrigin)) event.preventDefault();
 	});
-
 	win.webContents.setWindowOpenHandler(({ url }) => {
 		void openExternalWithEnv(url, (target) => shell.openExternal(target));
 		return { action: "deny" };
 	});
-
-	// Native OS Cut/Copy/Paste/Select All context menu for editable fields and text selections
-	// (custom React right-click menus call event.preventDefault() and never trigger this event).
 	win.webContents.on("context-menu", (_event, params) => {
 		const hasSelection = params.selectionText.trim().length > 0;
 		if (!params.isEditable && !hasSelection) return;
-		const template: MenuItemConstructorOptions[] = [];
-		if (params.isEditable) {
-			template.push(
-				{ role: "undo", enabled: params.editFlags.canUndo },
-				{ role: "redo", enabled: params.editFlags.canRedo },
-				{ type: "separator" },
-				{ role: "cut", enabled: params.editFlags.canCut },
-				{ role: "copy", enabled: params.editFlags.canCopy },
-				{ role: "paste", enabled: params.editFlags.canPaste },
-				{ type: "separator" },
-				{ role: "selectAll", enabled: params.editFlags.canSelectAll },
-			);
-		} else if (hasSelection) {
-			template.push(
-				{ role: "copy", enabled: params.editFlags.canCopy },
-				{ type: "separator" },
-				{ role: "selectAll", enabled: params.editFlags.canSelectAll },
-			);
-		}
-		if (template.length > 0) {
-			Menu.buildFromTemplate(template).popup({ window: win });
-		}
+		const f = params.editFlags;
+		const sep: MenuItemConstructorOptions = { type: "separator" };
+		const template: MenuItemConstructorOptions[] = params.isEditable
+			? [
+					{ role: "undo", enabled: f.canUndo },
+					{ role: "redo", enabled: f.canRedo },
+					sep,
+					{ role: "cut", enabled: f.canCut },
+					{ role: "copy", enabled: f.canCopy },
+					{ role: "paste", enabled: f.canPaste },
+					sep,
+					{ role: "selectAll", enabled: f.canSelectAll },
+				]
+			: [{ role: "copy", enabled: f.canCopy }, sep, { role: "selectAll", enabled: f.canSelectAll }];
+		Menu.buildFromTemplate(template).popup({ window: win });
 	});
-
 	win.on("closed", () => {
-		if (mainWindow === win) {
-			mainWindow = null;
-		}
+		if (mainWindow === win) mainWindow = null;
 	});
-
 	return win;
 }
 
@@ -150,12 +109,8 @@ const initialUrlRaw = process.env.PIKA_URL?.trim();
 const initialParsed = initialUrlRaw ? parseServerUrl(initialUrlRaw) : null;
 updateGlobalUpdateOrigin(initialParsed?.ok ? initialParsed.origin : null);
 
-function resolveDesktopNodeHome(customUserDataDirPath: string | undefined): string {
-	const explicit = process.env.PIKA_NODE_HOME?.trim();
-	if (explicit) return explicit;
-	if (customUserDataDirPath) return join(customUserDataDirPath, "pika-node");
-	return join(homedir(), ".pika-node");
-}
+const resolveDesktopNodeHome = (udDir: string | undefined): string =>
+	process.env.PIKA_NODE_HOME?.trim() || (udDir ? join(udDir, "pika-node") : join(homedir(), ".pika-node"));
 
 let pairingController: PkcePairingController | null = null;
 let wsBridge: WebSocketBridge | null = null;
@@ -192,12 +147,7 @@ if (hasSingleInstanceLock) {
 		});
 
 		let stateController: DesktopStateController;
-		wsBridge = new WebSocketBridge(tokenStore, () => {
-			stateController.handleAuthRevoked();
-		});
-
-		const autoStartLocalNode = process.env.PIKA_DESKTOP_HEADLESS !== "1" && process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART !== "1";
-
+		wsBridge = new WebSocketBridge(tokenStore, () => stateController.handleAuthRevoked());
 		stateController = new DesktopStateController(
 			tokenStore,
 			pairingController,
@@ -205,7 +155,10 @@ if (hasSingleInstanceLock) {
 			macosIntegration,
 			() => mainWindow,
 			localNodeController,
-			{ autoStartLocalNode },
+			{
+				autoStartLocalNode:
+					process.env.PIKA_DESKTOP_HEADLESS !== "1" && process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART !== "1",
+			},
 		);
 
 		await stateController.initializeAuthState();
@@ -213,16 +166,13 @@ if (hasSingleInstanceLock) {
 
 		const devOrigin = resolveDevRendererUrl(process.env.PIKA_DESKTOP_DEV_URL, app.isPackaged);
 		const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
-
 		ipcMain.on(IPC_CHANNELS.getDevOrigin, (event) => {
 			event.returnValue = devOrigin;
 		});
 
 		const webDistDir = resolveWebDistDir();
 		protocol.handle("app", (request) => handleAppProtocolRequest(request, webDistDir, () => stateController.getConfig()));
-
 		setupNetworkAuth(session.defaultSession, tokenStore, devOrigin);
-
 		session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
 			callback(isAllowedRendererUrl(webContents.getURL(), devOrigin) && permission === "notifications");
 		});
@@ -261,13 +211,9 @@ app.on("will-quit", () => {
 	macosIntegration?.unregisterShortcuts();
 	pairingController?.cancel();
 	wsBridge?.closeAll(1000, "app quitting");
-	// RFC-004 Phase 3: Leave local pika-node OS service running across ⌘Q unless the user
-	// explicitly enabled "Stop local node when quitting app" (stopLocalNodeOnQuit === true).
 	localNodeController?.handleAppQuit();
 });
 
 app.on("window-all-closed", () => {
-	if (process.platform !== "darwin") {
-		app.quit();
-	}
+	if (process.platform !== "darwin") app.quit();
 });

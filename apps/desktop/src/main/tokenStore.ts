@@ -29,6 +29,10 @@ export interface StorageStatus {
 const SERVER_CONFIG_FILE = "server-config.json";
 const CREDENTIAL_FILE = "owner-credential.enc";
 
+const clearPlaintextFlag = () => {
+	(globalThis as Record<string, unknown>).__pikaPersistedPlaintextToken = false;
+};
+
 export class TokenStore {
 	private memoryToken: string | null = null;
 	private serverConfig: PersistedServerConfig = { origin: "", basePath: "/" };
@@ -37,16 +41,11 @@ export class TokenStore {
 	constructor(
 		private readonly userDataDir: string,
 		private readonly safeStorage: SafeStorageAdapter,
-		private readonly options: {
-			platform?: NodeJS.Platform;
-			forcedBackend?: string;
-			initialServerUrl?: string;
-		} = {},
+		private readonly options: { platform?: NodeJS.Platform; forcedBackend?: string; initialServerUrl?: string } = {},
 	) {
 		const platform = options.platform ?? process.platform;
 		const backend =
-			options.forcedBackend ??
-			(platform === "linux" ? (safeStorage.getSelectedStorageBackend?.() ?? "basic_text") : "keychain");
+			options.forcedBackend ?? (platform === "linux" ? (safeStorage.getSelectedStorageBackend?.() ?? "basic_text") : "keychain");
 		const encryptedAvailable = safeStorage.isEncryptionAvailable() && backend !== "basic_text";
 		this.storageStatus = encryptedAvailable
 			? { persistenceRefused: false, backend }
@@ -56,7 +55,7 @@ export class TokenStore {
 						"OS encrypted credential storage is unavailable (basic_text). Your sign-in will stay in memory for this session only.",
 					backend,
 				};
-		(globalThis as Record<string, unknown>).__pikaPersistedPlaintextToken = false;
+		clearPlaintextFlag();
 	}
 
 	getStorageStatus(): StorageStatus {
@@ -79,21 +78,19 @@ export class TokenStore {
 		return Boolean(this.memoryToken);
 	}
 
+	private applyServer(origin: string, basePath: string, clientName = this.serverConfig.clientName): void {
+		this.serverConfig = { origin, basePath, ...(clientName ? { clientName } : {}) };
+	}
+
 	load(): void {
 		const configPath = join(this.userDataDir, SERVER_CONFIG_FILE);
 		if (existsSync(configPath)) {
 			try {
 				const raw = JSON.parse(readFileSync(configPath, "utf8")) as Partial<PersistedServerConfig>;
 				if (typeof raw.origin === "string" && raw.origin) {
-					const parsed = parseServerUrl(
-						raw.basePath && raw.basePath !== "/" ? `${raw.origin}${raw.basePath}` : raw.origin,
-					);
+					const parsed = parseServerUrl(raw.basePath && raw.basePath !== "/" ? `${raw.origin}${raw.basePath}` : raw.origin);
 					if (parsed.ok) {
-						this.serverConfig = {
-							origin: parsed.origin,
-							basePath: parsed.basePath,
-							...(typeof raw.clientName === "string" && raw.clientName ? { clientName: raw.clientName } : {}),
-						};
+						this.applyServer(parsed.origin, parsed.basePath, typeof raw.clientName === "string" ? raw.clientName : undefined);
 					}
 				}
 			} catch {
@@ -101,51 +98,25 @@ export class TokenStore {
 			}
 		}
 
-		if (this.options.initialServerUrl) {
-			const envParsed = parseServerUrl(this.options.initialServerUrl);
-			if (envParsed.ok) {
-				this.serverConfig = {
-					origin: envParsed.origin,
-					basePath: envParsed.basePath,
-					...(this.serverConfig.clientName ? { clientName: this.serverConfig.clientName } : {}),
-				};
-			}
-		}
+		const envParsed = this.options.initialServerUrl ? parseServerUrl(this.options.initialServerUrl) : null;
+		if (envParsed?.ok) this.applyServer(envParsed.origin, envParsed.basePath);
 
+		this.memoryToken = null;
 		if (this.storageStatus.persistenceRefused) {
-			this.memoryToken = null;
-			(globalThis as Record<string, unknown>).__pikaPersistedPlaintextToken = false;
+			clearPlaintextFlag();
 			return;
 		}
-
 		const credPath = join(this.userDataDir, CREDENTIAL_FILE);
-		if (!existsSync(credPath)) {
-			this.memoryToken = null;
-			return;
-		}
+		if (!existsSync(credPath)) return;
 
 		try {
-			const encrypted = readFileSync(credPath);
-			const decrypted = this.safeStorage.decryptString(encrypted);
-			const parsed = JSON.parse(decrypted) as Partial<EncryptedCredentialPayload>;
-			if (typeof parsed.token !== "string" || !parsed.token.startsWith("pko_")) {
-				this.memoryToken = null;
-				return;
-			}
+			const parsed = JSON.parse(this.safeStorage.decryptString(readFileSync(credPath))) as Partial<EncryptedCredentialPayload>;
+			if (typeof parsed.token !== "string" || !parsed.token.startsWith("pko_")) return;
 			if (typeof parsed.serverUrl === "string" && parsed.serverUrl) {
 				const credServer = parseServerUrl(parsed.serverUrl);
 				if (credServer.ok) {
-					if (!this.serverConfig.origin) {
-						this.serverConfig = {
-							origin: credServer.origin,
-							basePath: credServer.basePath,
-							...(this.serverConfig.clientName ? { clientName: this.serverConfig.clientName } : {}),
-						};
-					} else if (credServer.serverUrl !== this.getServerUrl()) {
-						// Token belongs to a different server URL/basePath than currently configured.
-						this.memoryToken = null;
-						return;
-					}
+					if (!this.serverConfig.origin) this.applyServer(credServer.origin, credServer.basePath);
+					else if (credServer.serverUrl !== this.getServerUrl()) return;
 				}
 			}
 			this.memoryToken = parsed.token;
@@ -157,30 +128,25 @@ export class TokenStore {
 	setServerConfig(next: { origin: string; basePath: string; clientName?: string }): void {
 		const prevServerUrl = this.getServerUrl();
 		const normalizedBase = normalizeBasePath(next.basePath);
-		const nextServerUrl = normalizedBase === "/" ? next.origin : `${next.origin}${normalizedBase}`;
-		this.serverConfig = {
-			origin: next.origin,
-			basePath: normalizedBase,
-			...(next.clientName ? { clientName: next.clientName } : {}),
+		this.applyServer(next.origin, normalizedBase, next.clientName);
+		if (prevServerUrl && prevServerUrl !== formatServerUrl(next.origin, normalizedBase)) this.clearToken();
+		mkdirSync(this.userDataDir, { recursive: true });
+		// Never store token/secret fields in server-config.json.
+		const safePayload: PersistedServerConfig = {
+			origin: this.serverConfig.origin,
+			basePath: this.serverConfig.basePath,
+			...(this.serverConfig.clientName ? { clientName: this.serverConfig.clientName } : {}),
 		};
-		if (prevServerUrl && prevServerUrl !== nextServerUrl) {
-			this.clearToken();
-		}
-		this.persistServerConfig();
+		writeFileSync(join(this.userDataDir, SERVER_CONFIG_FILE), JSON.stringify(safePayload, null, 2), { encoding: "utf8", mode: 0o600 });
 	}
 
 	setToken(token: string, serverUrl = this.getServerUrl()): void {
 		this.memoryToken = token;
-		(globalThis as Record<string, unknown>).__pikaPersistedPlaintextToken = false;
-		if (this.storageStatus.persistenceRefused) {
-			// Refuse disk write when OS encryption is unavailable / basic_text.
-			return;
-		}
+		clearPlaintextFlag();
+		if (this.storageStatus.persistenceRefused) return;
 		mkdirSync(this.userDataDir, { recursive: true });
-		const payload: EncryptedCredentialPayload = { serverUrl, token };
-		const encrypted = this.safeStorage.encryptString(JSON.stringify(payload));
 		const credPath = join(this.userDataDir, CREDENTIAL_FILE);
-		writeFileSync(credPath, encrypted, { mode: 0o600 });
+		writeFileSync(credPath, this.safeStorage.encryptString(JSON.stringify({ serverUrl, token })), { mode: 0o600 });
 		try {
 			chmodSync(credPath, 0o600);
 		} catch {
@@ -190,22 +156,8 @@ export class TokenStore {
 
 	clearToken(): void {
 		this.memoryToken = null;
-		(globalThis as Record<string, unknown>).__pikaPersistedPlaintextToken = false;
+		clearPlaintextFlag();
 		const credPath = join(this.userDataDir, CREDENTIAL_FILE);
-		if (existsSync(credPath)) {
-			rmSync(credPath, { force: true });
-		}
-	}
-
-	private persistServerConfig(): void {
-		mkdirSync(this.userDataDir, { recursive: true });
-		const configPath = join(this.userDataDir, SERVER_CONFIG_FILE);
-		// Never store token/secret fields in server-config.json.
-		const safePayload: PersistedServerConfig = {
-			origin: this.serverConfig.origin,
-			basePath: this.serverConfig.basePath,
-			...(this.serverConfig.clientName ? { clientName: this.serverConfig.clientName } : {}),
-		};
-		writeFileSync(configPath, JSON.stringify(safePayload, null, 2), { encoding: "utf8", mode: 0o600 });
+		if (existsSync(credPath)) rmSync(credPath, { force: true });
 	}
 }

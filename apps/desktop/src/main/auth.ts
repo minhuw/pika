@@ -1,20 +1,19 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { errorMessage } from "./rtcHelper";
 import { normalizeBasePath, openExternalWithEnv } from "./security";
 
-function sendLoopbackResponse(
-	res: ServerResponse,
-	status: number,
-	body: string,
-	contentType = "text/plain; charset=utf-8",
-): void {
+const HTML_CT = "text/html; charset=utf-8";
+const LOCAL_JOIN_TICKET_RE = /^pkt_[A-Za-z0-9_-]{16,128}$/;
+const htmlPage = (title: string, msg: string) =>
+	`<!doctype html><html><body style='font-family:system-ui,sans-serif;padding:2rem'><h1>${title}</h1><p>${msg}</p></body></html>`;
+const CANCELLED_HTML = htmlPage("Pairing cancelled", "This pairing request was cancelled or timed out. You may close this tab.");
+const PAIRED_HTML = htmlPage("Paired", "Paired — you may close this tab.");
+
+function sendLoopbackResponse(res: ServerResponse, status: number, body: string, contentType = "text/plain; charset=utf-8"): void {
 	if (res.headersSent || res.writableEnded) return;
-	res.writeHead(status, {
-		"content-type": contentType,
-		"cache-control": "no-store",
-		connection: "close",
-	});
+	res.writeHead(status, { "content-type": contentType, "cache-control": "no-store", connection: "close" });
 	res.end(body);
 }
 
@@ -37,9 +36,11 @@ export interface PkcePair {
 
 export function generatePkcePair(): PkcePair {
 	const codeVerifier = randomBytes(32).toString("base64url");
-	const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
-	const state = randomBytes(16).toString("base64url");
-	return { codeVerifier, codeChallenge, state };
+	return {
+		codeVerifier,
+		codeChallenge: createHash("sha256").update(codeVerifier).digest("base64url"),
+		state: randomBytes(16).toString("base64url"),
+	};
 }
 
 export function verifyStateEqual(actual: string | null | undefined, expected: string): boolean {
@@ -52,38 +53,34 @@ export function verifyStateEqual(actual: string | null | undefined, expected: st
 export function joinServerPath(origin: string, basePath: string, relPath: string): string {
 	const normBase = normalizeBasePath(basePath);
 	const cleanRel = relPath.replace(/^\/+/, "");
-	const joined = normBase === "/" ? `/${cleanRel}` : `${normBase}/${cleanRel}`;
-	return `${origin.replace(/\/+$/, "")}${joined}`;
+	return `${origin.replace(/\/+$/, "")}${normBase === "/" ? `/${cleanRel}` : `${normBase}/${cleanRel}`}`;
 }
 
-const LOCAL_JOIN_TICKET_RE = /^pkt_[A-Za-z0-9_-]{16,128}$/;
+interface TokenExchangeBody {
+	id?: unknown;
+	name?: unknown;
+	token?: unknown;
+	localJoinTicket?: unknown;
+	local_join_ticket?: unknown;
+	error?: unknown;
+}
 
 export function parseTokenExchangeResponse(
 	status: number,
 	ok: boolean,
-	body:
-		| {
-				id?: unknown;
-				name?: unknown;
-				token?: unknown;
-				localJoinTicket?: unknown;
-				local_join_ticket?: unknown;
-				error?: unknown;
-		  }
-		| undefined,
+	body: TokenExchangeBody | undefined,
 	fallbackClientName: string,
 ): PairingOutcome {
 	if (!ok || typeof body?.token !== "string" || !body.token.startsWith("pko_")) {
-		const errMsg = typeof body?.error === "string" ? body.error : `Token exchange failed (${status})`;
-		return { ok: false, error: errMsg };
+		return { ok: false, error: typeof body?.error === "string" ? body.error : `Token exchange failed (${status})` };
 	}
-	const rawLocalTicket =
+	const rawTicket =
 		typeof body.localJoinTicket === "string"
 			? body.localJoinTicket.trim()
 			: typeof body.local_join_ticket === "string"
 				? body.local_join_ticket.trim()
 				: "";
-	const localJoinTicket = LOCAL_JOIN_TICKET_RE.test(rawLocalTicket) ? rawLocalTicket : undefined;
+	const localJoinTicket = LOCAL_JOIN_TICKET_RE.test(rawTicket) ? rawTicket : undefined;
 	return {
 		ok: true,
 		id: typeof body.id === "string" ? body.id : "",
@@ -103,15 +100,16 @@ export function buildAuthorizeUrl(params: {
 	localJoinTicket?: boolean;
 }): string {
 	const url = new URL(joinServerPath(params.origin, params.basePath, "auth/client/authorize"));
-	url.searchParams.set("response_type", "code");
-	url.searchParams.set("code_challenge", params.codeChallenge);
-	url.searchParams.set("code_challenge_method", "S256");
-	url.searchParams.set("redirect_uri", params.redirectUri);
-	url.searchParams.set("state", params.state);
-	url.searchParams.set("client_name", params.clientName);
-	if (params.localJoinTicket) {
-		url.searchParams.set("local_join_ticket", "1");
-	}
+	const entries: Record<string, string> = {
+		response_type: "code",
+		code_challenge: params.codeChallenge,
+		code_challenge_method: "S256",
+		redirect_uri: params.redirectUri,
+		state: params.state,
+		client_name: params.clientName,
+		...(params.localJoinTicket ? { local_join_ticket: "1" } : {}),
+	};
+	for (const [k, v] of Object.entries(entries)) url.searchParams.set(k, v);
 	return url.toString();
 }
 
@@ -127,9 +125,6 @@ interface ActivePairing {
 	cancelAbort: () => void;
 }
 
-const CANCELLED_HTML =
-	"<!doctype html><html><body style='font-family:system-ui,sans-serif;padding:2rem'><h1>Pairing cancelled</h1><p>This pairing request was cancelled or timed out. You may close this tab.</p></body></html>";
-
 export class PkcePairingController {
 	private active: ActivePairing | null = null;
 
@@ -143,9 +138,7 @@ export class PkcePairingController {
 	}): Promise<PairingOutcome> {
 		this.cancel();
 		(globalThis as Record<string, unknown>).__lastExternalUrl = null;
-
 		const { codeVerifier, codeChallenge, state } = generatePkcePair();
-		const timeoutMs = params.timeoutMs ?? 5 * 60_000;
 
 		return new Promise<PairingOutcome>((resolve) => {
 			let settled = false;
@@ -155,6 +148,10 @@ export class PkcePairingController {
 			let exchanging = false;
 			const exchangeAbort = new AbortController();
 
+			const abortIfPending = () => {
+				cancelled = true;
+				if (!responseArrived) exchangeAbort.abort();
+			};
 			const finish = (outcome: PairingOutcome) => {
 				if (settled) return;
 				settled = true;
@@ -168,146 +165,78 @@ export class PkcePairingController {
 			};
 
 			const server = createServer(async (req, res) => {
-				if (settled || cancelled) {
-					sendLoopbackResponse(res, 410, "Pairing no longer active.");
-					return;
-				}
+				if (settled || cancelled) return sendLoopbackResponse(res, 410, "Pairing no longer active.");
 				try {
-					if (req.method !== "GET") {
-						sendLoopbackResponse(res, 405, "Method Not Allowed");
-						return;
-					}
+					if (req.method !== "GET") return sendLoopbackResponse(res, 405, "Method Not Allowed");
 					let reqUrl: URL;
 					try {
 						reqUrl = new URL(req.url ?? "/", redirectUri || "http://127.0.0.1");
 					} catch {
-						sendLoopbackResponse(res, 400, "Bad Request");
-						return;
+						return sendLoopbackResponse(res, 400, "Bad Request");
 					}
-					if (reqUrl.pathname !== "/callback") {
-						sendLoopbackResponse(res, 404, "Not Found");
-						return;
-					}
+					if (reqUrl.pathname !== "/callback") return sendLoopbackResponse(res, 404, "Not Found");
 					const code = reqUrl.searchParams.get("code");
-					const cbState = reqUrl.searchParams.get("state");
-					if (!verifyStateEqual(cbState, state)) {
-						sendLoopbackResponse(res, 400, "Invalid state parameter.");
-						return;
+					if (!verifyStateEqual(reqUrl.searchParams.get("state"), state)) {
+						return sendLoopbackResponse(res, 400, "Invalid state parameter.");
 					}
 					if (!code) {
-						const errParam = reqUrl.searchParams.get("error") ?? "missing_code";
-						sendLoopbackResponse(res, 400, `Authorization failed: ${errParam}`);
-						finish({ ok: false, error: `Authorization failed: ${errParam}` });
-						return;
+						const msg = `Authorization failed: ${reqUrl.searchParams.get("error") ?? "missing_code"}`;
+						sendLoopbackResponse(res, 400, msg);
+						return finish({ ok: false, error: msg });
 					}
-					if (exchanging) {
-						sendLoopbackResponse(res, 409, "Authorization already in progress.");
-						return;
-					}
+					if (exchanging) return sendLoopbackResponse(res, 409, "Authorization already in progress.");
 					exchanging = true;
 
-					const tokenUrl = joinServerPath(params.origin, params.basePath, "api/v1/auth/clients/token");
-					const tokenResp = await fetch(tokenUrl, {
+					const tokenResp = await fetch(joinServerPath(params.origin, params.basePath, "api/v1/auth/clients/token"), {
 						method: "POST",
-						headers: {
-							"content-type": "application/json",
-							accept: "application/json",
-						},
-						body: JSON.stringify({
-							code,
-							code_verifier: codeVerifier,
-							redirect_uri: redirectUri,
-						}),
+						headers: { "content-type": "application/json", accept: "application/json" },
+						body: JSON.stringify({ code, code_verifier: codeVerifier, redirect_uri: redirectUri }),
 						signal: exchangeAbort.signal,
 					});
 					responseArrived = true;
-					const body = (await tokenResp.json().catch(() => undefined)) as
-						| {
-								id?: unknown;
-								name?: unknown;
-								token?: unknown;
-								localJoinTicket?: unknown;
-								local_join_ticket?: unknown;
-								error?: unknown;
-						  }
-						| undefined;
+					const body = (await tokenResp.json().catch(() => undefined)) as TokenExchangeBody | undefined;
 
 					if (settled || cancelled) {
 						if (tokenResp.ok && typeof body?.token === "string" && body.token.startsWith("pko_")) {
 							void revokeSelfToken(params.origin, params.basePath, body.token);
 						}
-						sendLoopbackResponse(res, 409, CANCELLED_HTML, "text/html; charset=utf-8");
-						return;
+						return sendLoopbackResponse(res, 409, CANCELLED_HTML, HTML_CT);
 					}
 
 					const outcome = parseTokenExchangeResponse(tokenResp.status, tokenResp.ok, body, params.clientName);
 					if (!outcome.ok) {
 						sendLoopbackResponse(res, 400, "Pairing failed. You may close this tab.");
-						finish(outcome);
-						return;
+						return finish(outcome);
 					}
-
-					sendLoopbackResponse(
-						res,
-						200,
-						"<!doctype html><html><body style='font-family:system-ui,sans-serif;padding:2rem'><h1>Paired</h1><p>Paired — you may close this tab.</p></body></html>",
-						"text/html; charset=utf-8",
-					);
+					sendLoopbackResponse(res, 200, PAIRED_HTML, HTML_CT);
 					finish(outcome);
 				} catch (err) {
-					if (settled || cancelled) {
-						sendLoopbackResponse(res, 409, CANCELLED_HTML, "text/html; charset=utf-8");
-						return;
-					}
+					if (settled || cancelled) return sendLoopbackResponse(res, 409, CANCELLED_HTML, HTML_CT);
 					sendLoopbackResponse(res, 500, "Internal pairing error.");
-					finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+					finish({ ok: false, error: errorMessage(err) });
 				}
 			});
 
 			server.on("clientError", (_err, socket) => {
-				if (socket.writable) {
-					socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-				}
+				if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
 			});
+			server.on("error", (err) => finish({ ok: false, error: errorMessage(err) }));
 
 			const timer = setTimeout(() => {
-				cancelled = true;
-				if (!responseArrived) {
-					exchangeAbort.abort();
-				}
+				abortIfPending();
 				finish({ ok: false, error: "Pairing timed out waiting for browser callback." });
-			}, timeoutMs);
+			}, params.timeoutMs ?? 5 * 60_000);
 
-			this.active = {
-				server,
-				timer,
-				resolve,
-				settled: false,
-				cancelAbort: () => {
-					cancelled = true;
-					if (!responseArrived) {
-						exchangeAbort.abort();
-					}
-				},
-			};
-
-			server.on("error", (err) => {
-				finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
-			});
+			this.active = { server, timer, resolve, settled: false, cancelAbort: abortIfPending };
 
 			server.listen(0, "127.0.0.1", () => {
 				void (async () => {
 					try {
 						if (settled || cancelled) return;
 						const addr = server.address() as AddressInfo | null;
-						if (!addr) {
-							finish({ ok: false, error: "Failed to bind loopback callback port." });
-							return;
-						}
-						const port = addr.port;
-						(globalThis as Record<string, unknown>).__pikaLoopbackPort = port;
-						redirectUri = `http://127.0.0.1:${port}/callback`;
-
+						if (!addr) return finish({ ok: false, error: "Failed to bind loopback callback port." });
+						(globalThis as Record<string, unknown>).__pikaLoopbackPort = addr.port;
+						redirectUri = `http://127.0.0.1:${addr.port}/callback`;
 						const authUrl = buildAuthorizeUrl({
 							origin: params.origin,
 							basePath: params.basePath,
@@ -318,18 +247,11 @@ export class PkcePairingController {
 							...(params.requestLocalJoinTicket ? { localJoinTicket: true } : {}),
 						});
 						(globalThis as Record<string, unknown>).__lastExternalUrl = authUrl;
-
-						const opened = await openExternalWithEnv(authUrl, params.openExternal, params.origin);
-						if (!opened && !settled && !cancelled) {
+						if (!(await openExternalWithEnv(authUrl, params.openExternal, params.origin)) && !settled && !cancelled) {
 							finish({ ok: false, error: "Refused to open invalid authorization URL." });
 						}
 					} catch (err) {
-						if (!settled && !cancelled) {
-							finish({
-								ok: false,
-								error: err instanceof Error ? err.message : String(err),
-							});
-						}
+						if (!settled && !cancelled) finish({ ok: false, error: errorMessage(err) });
 					}
 				})();
 			});
@@ -337,8 +259,8 @@ export class PkcePairingController {
 	}
 
 	cancel(): void {
-		if (!this.active) return;
 		const current = this.active;
+		if (!current) return;
 		this.active = null;
 		if (!current.settled) {
 			current.settled = true;
@@ -350,14 +272,10 @@ export class PkcePairingController {
 	}
 }
 
-export async function probeServerAuthMode(
-	origin: string,
-	basePath: string,
-): Promise<"none" | "proxy" | "password" | "unknown"> {
+export async function probeServerAuthMode(origin: string, basePath: string): Promise<"none" | "proxy" | "password" | "unknown"> {
 	if (!origin) return "unknown";
 	try {
-		const meUrl = joinServerPath(origin, basePath, "api/v1/me");
-		const resp = await fetch(meUrl, {
+		const resp = await fetch(joinServerPath(origin, basePath, "api/v1/me"), {
 			headers: { accept: "application/json" },
 			signal: AbortSignal.timeout(1_500),
 		});
@@ -378,13 +296,9 @@ export async function probeServerAuthMode(
 export async function revokeSelfToken(origin: string, basePath: string, token: string): Promise<void> {
 	if (!origin || !token) return;
 	try {
-		const url = joinServerPath(origin, basePath, "api/v1/auth/clients/self");
-		await fetch(url, {
+		await fetch(joinServerPath(origin, basePath, "api/v1/auth/clients/self"), {
 			method: "DELETE",
-			headers: {
-				authorization: `Bearer ${token}`,
-				accept: "application/json",
-			},
+			headers: { authorization: `Bearer ${token}`, accept: "application/json" },
 			signal: AbortSignal.timeout(5_000),
 		});
 	} catch {

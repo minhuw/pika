@@ -1,9 +1,6 @@
 export type DesktopPlatform = "darwin" | "linux" | "win32";
-
 export type LocalNodeServicePlatform = "darwin" | "linux" | "win32" | "container";
-
 export type LingerStatus = "enabled" | "disabled" | "unknown" | "not_applicable";
-
 export type DesktopPolicy = "off" | "view" | "control";
 
 export function isValidDesktopPolicy(value: unknown): value is DesktopPolicy {
@@ -35,18 +32,16 @@ export function sanitizeDialogLabel(value: unknown): string | undefined {
 export function sanitizePickDirectoryOptions(value: unknown): PickDirectoryOptions {
 	if (!value || typeof value !== "object") return {};
 	const raw = value as Record<string, unknown>;
-	const result: PickDirectoryOptions = {};
-	if (typeof raw.defaultPath === "string") {
-		const trimmed = raw.defaultPath.trim();
-		if (trimmed.length > 0 && trimmed.length <= MAX_DIALOG_PATH_LENGTH && !DIALOG_CONTROL_CHAR_TEST_RE.test(trimmed)) {
-			result.defaultPath = trimmed;
-		}
-	}
+	const defaultPath = typeof raw.defaultPath === "string" ? raw.defaultPath.trim() : "";
 	const title = sanitizeDialogLabel(raw.title);
-	if (title) result.title = title;
 	const buttonLabel = sanitizeDialogLabel(raw.buttonLabel);
-	if (buttonLabel) result.buttonLabel = buttonLabel;
-	return result;
+	return {
+		...(defaultPath.length > 0 && defaultPath.length <= MAX_DIALOG_PATH_LENGTH && !DIALOG_CONTROL_CHAR_TEST_RE.test(defaultPath)
+			? { defaultPath }
+			: {}),
+		...(title ? { title } : {}),
+		...(buttonLabel ? { buttonLabel } : {}),
+	};
 }
 
 export function sanitizeClientLabel(value: unknown, fallback = "pika Desktop"): string {
