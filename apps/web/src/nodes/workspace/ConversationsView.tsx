@@ -49,6 +49,9 @@ import {
 	type OptimisticUserPrompt,
 } from "./AgentThreadView";
 import { detectAutocompleteTrigger, filterSlashCommands } from "./ComposerDock";
+import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
+import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
+import { thinkingToChartEffort, type AgentTelemetrySnapshot } from "./hud/types";
 import { shortAgo } from "./inbox";
 import {
 	findModelMetadata,
@@ -599,6 +602,8 @@ export function ConversationCanvas({
 	const [caret, setCaret] = useState(0);
 	const [autocompleteIndex, setAutocompleteIndex] = useState(0);
 	const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
+	const [hudPopover, setHudPopover] = useState<HudStripPopover>(null);
+	const [modelPickerOpen, setModelPickerOpen] = useState(false);
 	const [loadingMore, setLoadingMore] = useState(false);
 	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
 	const [localOptimisticPrompts, setLocalOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
@@ -898,6 +903,32 @@ export function ConversationCanvas({
 		() => (currentProvider && currentModelId ? findModelMetadata(resolvedProviders, currentProvider, currentModelId) : undefined),
 		[resolvedProviders, currentProvider, currentModelId],
 	);
+	const threadHudMeta = thread as (AgentThreadState & { telemetry?: AgentTelemetrySnapshot }) | undefined;
+	const fallbackTelemetry = threadHudMeta?.telemetry ?? active?.agent.telemetry;
+	const fallbackContextUsage = active?.agent.contextUsage;
+	const catalog = useModelCatalog(Boolean(modelPickerOpen || hudPopover !== null || fallbackTelemetry?.usage));
+	const activeCatalogModel = useMemo(
+		() => matchCatalogEntry(catalog.models, currentProvider, currentModelId),
+		[catalog.models, currentModelId, currentProvider],
+	);
+	const effectiveServiceTier: ServiceTier = useMemo(() => {
+		const candidate = currentServiceTier ?? "standard";
+		if (!activeCatalogModel) return candidate;
+		return activeCatalogModel.tiers.includes(candidate) ? candidate : "standard";
+	}, [activeCatalogModel, currentServiceTier]);
+	const chartEffort = thinkingToChartEffort(currentThinking);
+	const hudStreamTarget = useMemo(
+		() =>
+			active && resolvedStreamSource
+				? { source: resolvedStreamSource, node: active.node.info.id, agentId: active.agent.agentId }
+				: null,
+		[active, resolvedStreamSource],
+	);
+
+	// Close open top-strip telemetry popovers when switching conversations.
+	useEffect(() => {
+		setHudPopover(null);
+	}, [activeNodeId, activeAgentId]);
 
 	// Read back authoritative `AgentInfo.conversationTools` when attached to an active Conversation.
 	const currentTools: ConversationTools = active
@@ -1148,6 +1179,12 @@ export function ConversationCanvas({
 				setDismissedTriggerKey(slashTriggerKey);
 				return;
 			}
+		}
+		if (event.key === "Escape" && hudPopover !== null) {
+			event.preventDefault();
+			event.stopPropagation();
+			setHudPopover(null);
+			return;
 		}
 		if (event.key === "Enter" && !event.shiftKey && !composingRef.current && !event.nativeEvent.isComposing) {
 			event.preventDefault();
@@ -1424,7 +1461,7 @@ export function ConversationCanvas({
 				)}
 				<div
 					ref={composerBoxRef}
-					className="surface-composer mx-auto w-full max-w-[760px] rounded-[12px] border border-line-strong bg-raised px-3.5 pt-3 pb-2 shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25"
+					className="surface-composer mx-auto w-full max-w-[760px] rounded-[12px] border border-line-strong bg-raised shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25"
 					data-conversation-composer=""
 				>
 					<Popover open={slashOpen} modal={false}>
@@ -1471,6 +1508,28 @@ export function ConversationCanvas({
 						</PopoverContent>
 					</Popover>
 
+					{active && (
+						<ContextTelemetryTrigger
+							streamTarget={hudStreamTarget}
+							telemetry={fallbackTelemetry}
+							contextUsage={fallbackContextUsage}
+							onCompact={!isSpeculativeActive ? () => void runActiveCmd({ type: "compact" }) : undefined}
+							compacting={compacting}
+							activeCatalogModel={activeCatalogModel}
+							serviceTier={effectiveServiceTier}
+							chartEffort={chartEffort}
+							running={running}
+							disabled={composerDisabled || !activeConnected}
+							activePopover={hudPopover}
+							onActivePopoverChange={(next) => {
+								setHudPopover(next);
+								if (next !== null) setModelPickerOpen(false);
+							}}
+							suppressHover={modelPickerOpen || slashOpen}
+						/>
+					)}
+
+					<div className="px-3.5 pt-3 pb-2">
 					<textarea
 						ref={textareaRef}
 						rows={2}
@@ -1527,6 +1586,11 @@ export function ConversationCanvas({
 								provider={currentProvider}
 								modelId={currentModelId}
 								disabled={active ? !activeConnected : capableNodes.length === 0}
+								open={modelPickerOpen}
+								onOpenChange={(next) => {
+									setModelPickerOpen(next);
+									if (next) setHudPopover(null);
+								}}
 								onSelect={handleSelectModel}
 								thinking={currentThinking}
 								onThinkingChange={handleSelectThinking}
@@ -1595,6 +1659,7 @@ export function ConversationCanvas({
 								</button>
 							)}
 						</div>
+					</div>
 					</div>
 				</div>
 			</div>

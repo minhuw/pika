@@ -691,6 +691,87 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 		expect(toggled).toEqual(["memory", "web"]);
 	});
 
+	it("renders the integrated top telemetry status strip on active ConversationCanvas and omits it on empty drafts", () => {
+		const convAgent = makeAgent({
+			agentId: "conv-hud",
+			kind: "conversation",
+			provider: "anthropic",
+			model: "claude-sonnet-5-5",
+			telemetry: {
+				tokensPerSec: 92,
+				ttftMs: 410,
+				sparkline: [60, 78, 92],
+				contextBreakdown: {
+					system: 4_000,
+					cacheRead: 20_000,
+					input: 6_000,
+					thinking: 2_000,
+					output: 3_000,
+					window: 200_000,
+				},
+				usage: {
+					input: 6_000,
+					output: 3_000,
+					thinking: 2_000,
+					cacheRead: 20_000,
+					cacheWrite: 1_000,
+					totalTokens: 32_000,
+					costUsd: 0.08,
+					cacheSavedUsd: 0.14,
+				},
+				toolStats: { totalCalls: 3, totalDurationMs: 220, errorCount: 0, byTool: [], hotspots: [] },
+			},
+		});
+		const nodeView = makeNodeView("n1", [convAgent]);
+		const onCommand = vi.fn(async () => {});
+
+		// Empty draft omits the telemetry strip.
+		const draftView = render(
+			<ConversationCanvas
+				nodes={[nodeView]}
+				onSpawnConversation={async () => {}}
+				onUpdateTools={async () => {}}
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={onCommand}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
+		expect(draftView.container.querySelector("[data-hud-bezel]")).toBeNull();
+		draftView.unmount();
+
+		// Active conversation renders the full top hairline status strip inside `.surface-composer` with split popovers & Compact.
+		const activeView = render(
+			<ConversationCanvas
+				nodes={[nodeView]}
+				active={{ key: "n1\nconv-hud", node: nodeView, agent: convAgent }}
+				thread={makeThread({ agentId: "conv-hud" })}
+				onSpawnConversation={async () => {}}
+				onUpdateTools={async () => {}}
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={onCommand}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
+		const composer = activeView.container.querySelector<HTMLElement>("[data-conversation-composer]")!;
+		const bezel = composer.querySelector<HTMLElement>("[data-hud-bezel]")!;
+		expect(bezel).not.toBeNull();
+		expect(bezel.querySelector("[data-hud-tps]")?.textContent).toBe("92");
+		expect(bezel.querySelector("[data-hud-ttft]")?.textContent).toContain("410ms");
+		expect(bezel.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("18%");
+		expect(bezel.querySelector("[data-hud-tool-count]")?.textContent).toBe("3");
+		expect(bezel.querySelector("[data-hud-total-tokens]")?.textContent).toBe("32.0k");
+		expect(bezel.querySelector("[data-hud-cost]")?.textContent).toBe("$0.080");
+
+		fireEvent.click(bezel.querySelector("[data-hud-telemetry-trigger]")!);
+		fireEvent.click(bezel.querySelector("[data-hud-compact-btn]")!);
+		expect(onCommand).toHaveBeenCalledWith("n1", "conv-hud", { type: "compact" });
+		activeView.unmount();
+	});
+
 	it("shows immediate Compacting… tactile state in HudBezel and dedups Compact & FloatingHighlightsCard Stop clicks", () => {
 		const onCompact = vi.fn();
 		const { container, rerender } = render(

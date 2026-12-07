@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
@@ -841,6 +841,72 @@ function stepLivePreview(step: WorklogStep): string {
 	return summary ? `${label} ${summary}` : label;
 }
 
+const THINKING_FOLLOW_THRESHOLD_PX = 24;
+
+/**
+ * Scrollable thinking transcript body (`max-h-72 overflow-auto`) that automatically follows the latest
+ * streamed tokens whenever a live thinking block is expanded, while yielding immediately if the user
+ * scrolls upward to read earlier reasoning (and re-attaching once scrolled back within 24px of bottom).
+ */
+function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolean; isLive: boolean }) {
+	const scrollRef = useRef<HTMLDivElement>(null);
+	const pinnedRef = useRef(true);
+	const prevOpenRef = useRef(false);
+
+	const handleScroll = useCallback(() => {
+		const el = scrollRef.current;
+		if (!el) return;
+		const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+		pinnedRef.current = remaining <= THINKING_FOLLOW_THRESHOLD_PX;
+	}, []);
+
+	useLayoutEffect(() => {
+		const wasOpen = prevOpenRef.current;
+		prevOpenRef.current = open;
+		if (!open || !isLive) return;
+		if (!wasOpen) {
+			pinnedRef.current = true;
+		}
+		if (!pinnedRef.current) return;
+		const el = scrollRef.current;
+		if (!el) return;
+		el.scrollTop = el.scrollHeight;
+		if (!wasOpen && typeof requestAnimationFrame === "function") {
+			const rafId = requestAnimationFrame(() => {
+				const node = scrollRef.current;
+				if (node && pinnedRef.current) {
+					node.scrollTop = node.scrollHeight;
+				}
+			});
+			return () => cancelAnimationFrame(rafId);
+		}
+	}, [open, isLive, text]);
+
+	useEffect(() => {
+		if (!open || !isLive || typeof ResizeObserver === "undefined") return;
+		const el = scrollRef.current;
+		if (!el) return;
+		const ro = new ResizeObserver(() => {
+			if (pinnedRef.current && scrollRef.current) {
+				scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+			}
+		});
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, [open, isLive]);
+
+	return (
+		<div
+			ref={scrollRef}
+			onScroll={handleScroll}
+			data-thinking-scroll=""
+			className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text"
+		>
+			{text}
+		</div>
+	);
+}
+
 function WorklogThinkingRow({
 	step,
 	isLive,
@@ -892,9 +958,7 @@ function WorklogThinkingRow({
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
 				<div className="mt-1 mb-1.5 ml-1.5 border-l border-line pl-3">
-					<div className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text">
-						{step.thinkingText}
-					</div>
+					<ThinkingScrollBody text={step.thinkingText ?? ""} open={open} isLive={isLive && step.status === "running"} />
 				</div>
 			</CollapsiblePanel>
 		</Collapsible>
@@ -1236,7 +1300,7 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-thinking-body="">
 				<div className="ml-[5px] border-l border-line py-1 pl-3.5">
-					<div className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text">{thinking}</div>
+					<ThinkingScrollBody text={thinking} open={open} isLive />
 				</div>
 			</CollapsiblePanel>
 		</Collapsible>

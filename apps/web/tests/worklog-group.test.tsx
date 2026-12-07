@@ -281,4 +281,36 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		expect(container.querySelector("[data-thinking-trigger]")?.textContent).toContain("420 tok");
 		expect(screen.getByText("cargo test")).toBeTruthy();
 	});
+
+	it("auto-scrolls an opened live StreamingThinkingBlock to the latest tokens and respects manual upward scroll", () => {
+		const { container, rerender } = render(
+			<StreamingThinkingBlock thinking="Line 1\nLine 2" defaultExpanded />,
+		);
+		const scrollEl = container.querySelector<HTMLDivElement>("[data-thinking-scroll]")!;
+		expect(scrollEl).not.toBeNull();
+
+		let mockScrollHeight = 420;
+		const mockClientHeight = 288;
+		Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, get: () => mockScrollHeight });
+		Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => mockClientHeight });
+
+		// Initial expanded stream jumps to bottom as new tokens arrive.
+		mockScrollHeight = 560;
+		rerender(<StreamingThinkingBlock thinking="Line 1\nLine 2\nLine 3" defaultExpanded />);
+		expect(scrollEl.scrollTop).toBe(560);
+
+		// User manually scrolls upward to read earlier reasoning -> pauses auto-follow.
+		scrollEl.scrollTop = 40;
+		fireEvent.scroll(scrollEl);
+		mockScrollHeight = 700;
+		rerender(<StreamingThinkingBlock thinking="Line 1\nLine 2\nLine 3\nLine 4" defaultExpanded />);
+		expect(scrollEl.scrollTop).toBe(40);
+
+		// User scrolls back near the bottom -> resumes auto-follow on subsequent tokens.
+		scrollEl.scrollTop = 412; // 700 - 412 - 288 = 0 <= 24
+		fireEvent.scroll(scrollEl);
+		mockScrollHeight = 840;
+		rerender(<StreamingThinkingBlock thinking="Line 1\nLine 2\nLine 3\nLine 4\nLine 5" defaultExpanded />);
+		expect(scrollEl.scrollTop).toBe(840);
+	});
 });
