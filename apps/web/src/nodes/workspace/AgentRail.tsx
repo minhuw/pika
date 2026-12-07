@@ -1,5 +1,24 @@
+import {
+	Bell,
+	BookMarked,
+	ChevronDown,
+	ChevronRight,
+	Ellipsis,
+	Folder,
+	FolderPlus,
+	GitBranch,
+	Layers,
+	LayoutGrid,
+	MessageSquare,
+	Monitor,
+	Plus,
+	Search,
+	SquarePen,
+	Trash2,
+	X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type ReactNode } from "react";
-import { Icon } from "../../components/icons";
+import { Icon, UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
 	DropdownMenu,
@@ -1097,11 +1116,7 @@ export function AgentRail(props: AgentRailProps) {
 						{...tip("Grouping & actions")}
 						onClick={(event) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(event.currentTarget))}
 					>
-						<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-							<circle cx="6" cy="12" r="1.35" />
-							<circle cx="12" cy="12" r="1.35" />
-							<circle cx="18" cy="12" r="1.35" />
-						</svg>
+						<Ellipsis size={15} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
 					</button>
 					{props.onCollapse && (
 						<button
@@ -1123,21 +1138,13 @@ export function AgentRail(props: AgentRailProps) {
 			<div className="shrink-0 px-2 pb-1.5">
 				{showFilter ? (
 					<div className="relative flex items-center">
-						<svg
-							width="13.5"
-							height="13.5"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.6"
-							strokeLinecap="round"
-							strokeLinejoin="round"
+						<Search
+							size={14}
+							strokeWidth={UI_ICON_STROKE}
+							absoluteStrokeWidth
 							className="pointer-events-none absolute left-2.5 text-subtle"
 							aria-hidden="true"
-						>
-							<circle cx="11" cy="11" r="7" />
-							<path d="m20 20-3.8-3.8" />
-						</svg>
+						/>
 						<input
 							ref={filterField}
 							type="search"
@@ -1178,21 +1185,13 @@ export function AgentRail(props: AgentRailProps) {
 						{...tip("Search threads, projects & machines", "rail.filter")}
 						className="flex h-[28px] w-full items-center gap-2 rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-left text-[13px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
 					>
-						<svg
-							width="13.5"
-							height="13.5"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.6"
-							strokeLinecap="round"
-							strokeLinejoin="round"
+						<Search
+							size={14}
+							strokeWidth={UI_ICON_STROKE}
+							absoluteStrokeWidth
 							className="shrink-0 text-subtle"
 							aria-hidden="true"
-						>
-							<circle cx="11" cy="11" r="7" />
-							<path d="m20 20-3.8-3.8" />
-						</svg>
+						/>
 						<span className="min-w-0 flex-1 truncate">Search</span>
 						{filterShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{filterShortcut}</span>}
 					</button>
@@ -1211,21 +1210,13 @@ export function AgentRail(props: AgentRailProps) {
 							{...tip("New thread", "agent.new")}
 							data-new-rpc-agent=""
 						>
-							<svg
-								width="14.5"
-								height="14.5"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="1.6"
-								strokeLinecap="round"
-								strokeLinejoin="round"
+							<SquarePen
+								size={14}
+								strokeWidth={UI_ICON_STROKE}
+								absoluteStrokeWidth
 								className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink"
 								aria-hidden="true"
-							>
-								<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-								<path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
-							</svg>
+							/>
 							<span className="min-w-0 flex-1 truncate">New thread</span>
 							{newThreadShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>}
 						</button>
@@ -1265,20 +1256,7 @@ export function AgentRail(props: AgentRailProps) {
 						className="inline-flex h-[26px] min-w-0 items-center gap-1 rounded-[4px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
 					>
 						<span className="truncate">{sectionHeadingLabel}</span>
-						<svg
-							width="11"
-							height="11"
-							viewBox="0 0 12 12"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.6"
-							strokeLinecap="round"
-							strokeLinejoin="round"
-							className="shrink-0 opacity-65"
-							aria-hidden="true"
-						>
-							<path d="m3 4.5 3 3 3-3" />
-						</svg>
+						<ChevronDown size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 opacity-65" aria-hidden="true" />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[164px]" data-group-by-menu="">
 						{AGENT_GROUP_BY_OPTIONS.map((option) => (
@@ -1415,77 +1393,26 @@ type ViewProps = AgentRailProps & {
 
 function Chevron({ open }: { open: boolean }) {
 	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 12 12"
+		<ChevronRight
+			size={12}
+			strokeWidth={UI_ICON_STROKE}
+			absoluteStrokeWidth
 			className={cx("shrink-0 text-subtle transition-transform duration-[140ms] motion-reduce:transition-none", open && "rotate-90")}
 			aria-hidden="true"
-		>
-			<path d="M4.25 2.75 7.5 6l-3.25 3.25" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-		</svg>
+		/>
 	);
 }
 
 function FolderGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="13.5"
-			height="13.5"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.6"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0 text-muted", className)}
-			aria-hidden="true"
-		>
-			<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-		</svg>
-	);
+	return <Folder size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0 text-muted", className)} aria-hidden="true" />;
 }
 
 function RepoGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="13.5"
-			height="13.5"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.6"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0 text-muted", className)}
-			aria-hidden="true"
-		>
-			<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
-			<path d="M8 7h6" />
-		</svg>
-	);
+	return <BookMarked size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0 text-muted", className)} aria-hidden="true" />;
 }
 
 function BranchGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="10.5"
-			height="10.5"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.75"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0", className)}
-			aria-hidden="true"
-		>
-			<circle cx="6" cy="6" r="2.2" />
-			<circle cx="18" cy="8" r="2.2" />
-			<circle cx="6" cy="18" r="2.2" />
-			<path d="M6 8.2v7.6M18 10.2a6 6 0 0 1-6 6H8.2" />
-		</svg>
-	);
+	return <GitBranch size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0", className)} aria-hidden="true" />;
 }
 
 function countRunning(list: readonly RailAgent[], inbox: Inbox): number {
@@ -1533,86 +1460,19 @@ function RunningCountPill({ count }: { count: number }) {
 }
 
 function DashboardGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="14.5"
-			height="14.5"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.6"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0", className)}
-			aria-hidden="true"
-		>
-			<rect x="3.5" y="3.5" width="7" height="7" rx="1.5" />
-			<rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
-			<rect x="3.5" y="13.5" width="7" height="7" rx="1.5" />
-			<rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
-		</svg>
-	);
+	return <LayoutGrid size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0", className)} aria-hidden="true" />;
 }
 
 function BellGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="13.5"
-			height="13.5"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.6"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0", className)}
-			aria-hidden="true"
-		>
-			<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-			<path d="M13.73 21a2 2 0 0 1-3.46 0" />
-		</svg>
-	);
+	return <Bell size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0", className)} aria-hidden="true" />;
 }
 
 function FolderPlusGlyph({ size = 14, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.6"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0", className)}
-			aria-hidden="true"
-		>
-			<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-			<path d="M12 11v5M9.5 13.5h5" />
-		</svg>
-	);
+	return <FolderPlus size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0", className)} aria-hidden="true" />;
 }
 
 function ServerPlusGlyph({ size = 14, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.6"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0", className)}
-			aria-hidden="true"
-		>
-			<rect x="3" y="4" width="18" height="12" rx="2" />
-			<path d="M8 20h6M12 16v4" />
-			<path d="M12 7.5v5M9.5 10h5" />
-		</svg>
-	);
+	return <Monitor size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0", className)} aria-hidden="true" />;
 }
 
 /** Whether an agent shows under the filter. */
@@ -1724,45 +1584,14 @@ function NodeStrip({ nodes, currentNode, onNode, onNodeMenu, onlyAttention = fal
 	);
 }
 
-/** Crisp 1.5 px stroke Workspace icon (RFC-008: zero emoji/Unicode glyphs). */
+/** Crisp Lucide Workspace icon (RFC-008: zero emoji/Unicode glyphs). */
 function WorkspaceGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="13"
-			height="13"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.5"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={cx("shrink-0 text-subtle", className)}
-			aria-hidden="true"
-		>
-			<path d="M12 3 3 7.5 12 12l9-4.5L12 3Z" />
-			<path d="m3 12 9 4.5 9-4.5" />
-			<path d="m3 16.5 9 4.5 9-4.5" />
-		</svg>
-	);
+	return <Layers size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={cx("shrink-0 text-subtle", className)} aria-hidden="true" />;
 }
 
-/** Crisp 1.5 px stroke Chatroom glyph for inline Workspace -> `#ws-*` action. */
+/** Crisp Lucide Chatroom glyph for inline Workspace -> `#ws-*` action. */
 function ChatroomGlyph() {
-	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.6"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-		>
-			<path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z" />
-		</svg>
-	);
+	return <MessageSquare size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0" aria-hidden="true" />;
 }
 
 /** Pinned "Needs you" attention card rendered cleanly at the top of grouped views when any Agent requires user attention. */
@@ -2402,22 +2231,12 @@ function InlineHoverButton({
 	);
 }
 
-function PlusIcon({ size = 12 }: { size?: number }) {
-	return (
-		<svg width={size} height={size} viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
-			<path d="M6 2.5v7M2.5 6h7" />
-		</svg>
-	);
+function PlusIcon({ size = 13 }: { size?: number }) {
+	return <Plus size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0" aria-hidden="true" />;
 }
 
 function DotsIcon() {
-	return (
-		<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-			<circle cx="2.5" cy="6" r="1.05" />
-			<circle cx="6" cy="6" r="1.05" />
-			<circle cx="9.5" cy="6" r="1.05" />
-		</svg>
-	);
+	return <Ellipsis size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0" aria-hidden="true" />;
 }
 
 /** Right-click and the menu key open a row's or card's menu without bubbling to the empty-sidebar background menu. */
@@ -3419,9 +3238,7 @@ function AgentRow({
 				</RowAction>
 				{closable && (
 					<RowAction label={`Close ${label}'s pane`} onClick={() => onClosePane(key)} rowKey={key} action="close-pane">
-						<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
-							<path d="M3 3l6 6M9 3l-6 6" />
-						</svg>
+						<X size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 					</RowAction>
 				)}
 				{showKillAction && (
@@ -3431,13 +3248,11 @@ function AgentRow({
 						rowKey={key}
 						action={exited ? "remove" : "kill"}
 					>
-						<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-							{exited ? (
-								<path d="M2.5 3.5h7M4.5 3.5V2.5h3v1M3.5 3.5l.5 6.5h4l.5-6.5" />
-							) : (
-								<path d="M3 3l6 6M9 3l-6 6" />
-							)}
-						</svg>
+						{exited ? (
+							<Trash2 size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+						) : (
+							<X size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+						)}
 					</RowAction>
 				)}
 			</span>

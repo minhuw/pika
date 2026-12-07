@@ -1,3 +1,4 @@
+import { ArrowUp, Check, ChevronDown, Square, X } from "lucide-react";
 import {
 	useCallback,
 	useEffect,
@@ -12,7 +13,7 @@ import {
 	type KeyboardEvent as ReactKeyboardEvent,
 	type MouseEvent as ReactMouseEvent,
 } from "react";
-import { Icon } from "../../components/icons";
+import { Icon, UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
 	DropdownMenu,
@@ -222,85 +223,23 @@ function readFileAsAgentImage(file: File): Promise<AgentImage> {
 }
 
 function UpArrowGlyph() {
-	return (
-		<svg
-			width="13"
-			height="13"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.75}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-		>
-			<path d="M8 12.8V3.2M4.2 7 8 3.2 11.8 7" />
-		</svg>
-	);
+	return <ArrowUp size={14} strokeWidth={1.85} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function StopSquareGlyph() {
-	return (
-		<svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-			<rect x="2" y="2" width="8" height="8" rx="1.4" />
-		</svg>
-	);
+	return <Square size={10} fill="currentColor" stroke="none" aria-hidden="true" className="shrink-0" />;
 }
 
 function CheckGlyph() {
-	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.6}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-		>
-			<path d="M3.5 8.4 6.6 11.4 12.5 4.6" />
-		</svg>
-	);
+	return <Check size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function ChevronGlyph() {
-	return (
-		<svg
-			width="9"
-			height="9"
-			viewBox="0 0 10 10"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0 opacity-65"
-		>
-			<path d="M2.25 3.75 5 6.5l2.75-2.75" />
-		</svg>
-	);
+	return <ChevronDown size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-65" />;
 }
 
 function ChipCloseGlyph() {
-	return (
-		<svg
-			width="10"
-			height="10"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.75}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0"
-		>
-			<path d="M18 6 6 18M6 6l12 12" />
-		</svg>
-	);
+	return <X size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function SurfaceChipGlyph({ kind }: { kind: SurfaceContextChipKind }) {

@@ -1,4 +1,7 @@
+import { AppWindow, ArrowUp, Bookmark, Ellipsis, Globe, Pin, Plug, Search, Square, SquarePen } from "lucide-react";
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
+import { KubaiConversationHero } from "../../components/KubaiIcons";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import {
 	DropdownMenu,
@@ -89,127 +92,45 @@ export function listConversations(nodes: readonly NodeView[]): ConversationEntry
 }
 
 // =========================================================================
-// Crisp 1.5 px stroke vector glyphs (DESIGN.workspace.v2.md §1.4: zero emoji)
+// Crisp Lucide vector glyphs (unified optical 1.55px stroke)
 // =========================================================================
 
 function SearchGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.5"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={className}
-			aria-hidden="true"
-		>
-			<circle cx="11" cy="11" r="7" />
-			<path d="m20 20-3.8-3.8" />
-		</svg>
-	);
+	return <Search size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={className} aria-hidden="true" />;
 }
 
 function ComposeGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="14"
-			height="14"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.5"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className={className}
-			aria-hidden="true"
-		>
-			<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-			<path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
-		</svg>
-	);
+	return <SquarePen size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={className} aria-hidden="true" />;
 }
 
 function PinGlyph({ filled = false }: { filled?: boolean }) {
-	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 24 24"
-			fill={filled ? "currentColor" : "none"}
-			stroke="currentColor"
-			strokeWidth="1.5"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-		>
-			<path d="M12 17v5" />
-			<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-		</svg>
-	);
+	return <Pin size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth fill={filled ? "currentColor" : "none"} aria-hidden="true" />;
 }
 
 function MoreDotsGlyph() {
-	return (
-		<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-			<circle cx="3.5" cy="8" r="1.2" />
-			<circle cx="8" cy="8" r="1.2" />
-			<circle cx="12.5" cy="8" r="1.2" />
-		</svg>
-	);
+	return <Ellipsis size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />;
 }
 
 function ToolGlyph({ tool }: { tool: keyof ConversationTools }) {
+	const common = { size: 13, strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 	switch (tool) {
 		case "memory":
-			return (
-				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-					<path d="M5 4h14v16l-7-4.5L5 20V4Z" />
-				</svg>
-			);
+			return <Bookmark {...common} />;
 		case "web":
-			return (
-				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-					<circle cx="12" cy="12" r="9" />
-					<path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18" />
-				</svg>
-			);
+			return <Globe {...common} />;
 		case "browser":
-			return (
-				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-					<rect x="3" y="4" width="18" height="16" rx="2" />
-					<path d="M3 9h18" />
-				</svg>
-			);
+			return <AppWindow {...common} />;
 		case "mcp":
-			return (
-				<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-					<path d="M12 22v-5" />
-					<path d="M9 8V2" />
-					<path d="M15 8V2" />
-					<path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
-				</svg>
-			);
+			return <Plug {...common} />;
 	}
 }
 
 function SendArrowGlyph() {
-	return (
-		<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-			<path d="M12 19V5" />
-			<path d="m6 11 6-6 6 6" />
-		</svg>
-	);
+	return <ArrowUp size={14} strokeWidth={1.85} absoluteStrokeWidth aria-hidden="true" />;
 }
 
 function StopSquareGlyph() {
-	return (
-		<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-			<rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
-		</svg>
-	);
+	return <Square size={10} fill="currentColor" stroke="none" aria-hidden="true" />;
 }
 
 const CONVERSATION_TOOL_ITEMS: readonly {
@@ -1414,6 +1335,7 @@ export function ConversationCanvas({
 								</div>
 							) : (
 								<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
+									<KubaiConversationHero size={48} className="mb-3" />
 									<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
 									<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
 										General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.

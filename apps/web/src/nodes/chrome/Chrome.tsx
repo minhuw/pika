@@ -5,7 +5,9 @@
  * harmonized `6 px` ghost controls, hairline `border-b border-line` separation, and a quiet Inspector activity dot.
  */
 
+import { ChevronDown, GitBranch, PanelLeft, PanelRight, Search, Terminal } from "lucide-react";
 import type { ReactNode } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { actionShortcut } from "../keys";
 import type { MajorMode, ShellDomain } from "../workspace/majorMode";
@@ -16,104 +18,35 @@ import { tip } from "./Tooltips";
 export const BAR_BUTTON =
 	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[6px] px-1.5 text-[12px] ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
 
-function StripSvg({ size = 15, children }: { size?: number; children: ReactNode }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0"
-			aria-hidden="true"
-		>
-			{children}
-		</svg>
-	);
-}
-
-/** Crisp 1.5 px stroke sidebar toggle glyph (`[◧]`), shared by the reveal button and sidebar collapse trigger. */
+/** Crisp Lucide sidebar toggle glyph (`[◧]`), shared by the reveal button and sidebar collapse trigger. */
 export function SidebarGlyph({ open }: { open: boolean }) {
-	return (
-		<StripSvg size={15}>
-			<rect x="3" y="4" width="18" height="16" rx="2.5" />
-			<path d="M9 4v16" />
-			{open && <rect x="4" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" opacity="0.22" />}
-		</StripSvg>
-	);
+	return <PanelLeft size={15} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", open && "text-ink")} />;
 }
 
 function SearchGlyph() {
-	return (
-		<StripSvg size={14}>
-			<circle cx="11" cy="11" r="7" />
-			<path d="m20 20-3.8-3.8" />
-		</StripSvg>
-	);
+	return <Search size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function HighlightsGlyph({ open = false }: { open?: boolean }) {
-	return (
-		<StripSvg size={15}>
-			<rect x="3" y="4" width="18" height="16" rx="2.5" />
-			<path d="M15 4v16" />
-			{open && <rect x="16" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" opacity="0.22" />}
-		</StripSvg>
-	);
+	return <PanelRight size={15} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", open && "text-ink")} />;
 }
 
-/** Crisp 1.5 px stroke right-docked Companion Agent toggle glyph (`[◨]`). */
+/** Crisp Lucide right-docked Companion Agent toggle glyph (`[◨]`). */
 export function CompanionGlyph({ open }: { open: boolean }) {
-	return (
-		<StripSvg size={15}>
-			<rect x="3" y="4" width="18" height="16" rx="2.5" />
-			<path d="M15 4v16" />
-			{open && <rect x="16" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" opacity="0.22" />}
-		</StripSvg>
-	);
+	return <PanelRight size={15} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", open && "text-ink")} />;
 }
 
-/** Crisp 1.5 px stroke bottom terminal drawer toggle glyph (`[>_]`). */
+/** Crisp Lucide bottom terminal drawer toggle glyph (`[>_]`). */
 export function TerminalDrawerGlyph() {
-	return (
-		<StripSvg size={14}>
-			<path d="m5 8 4 4-4 4" />
-			<path d="M11.5 16h7.5" />
-		</StripSvg>
-	);
+	return <Terminal size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function BranchGlyph() {
-	return (
-		<StripSvg size={13}>
-			<circle cx="6" cy="6" r="2.2" />
-			<circle cx="18" cy="8" r="2.2" />
-			<circle cx="6" cy="18" r="2.2" />
-			<path d="M6 8.2v7.6M18 10.2a6 6 0 0 1-6 6H8.2" />
-		</StripSvg>
-	);
+	return <GitBranch size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function ChevronDownGlyph() {
-	return (
-		<svg
-			width="11"
-			height="11"
-			viewBox="0 0 12 12"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.5"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0 opacity-65"
-			aria-hidden="true"
-		>
-			<path d="m3 4.5 3 3 3-3" />
-		</svg>
-	);
+	return <ChevronDown size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-65" />;
 }
 
 export interface WorkspacePlaceControl {

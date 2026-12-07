@@ -6,7 +6,16 @@
  * node health popover, light/dark toggle, and the application menu).
  */
 
-import { useRef, useState, type ReactNode } from "react";
+import { Moon, Sun } from "lucide-react";
+import { useRef, useState } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
+import {
+	KubaiAgentsIcon,
+	KubaiArchiveIcon,
+	KubaiChatroomsIcon,
+	KubaiConversationsIcon,
+	KubaiSettingsIcon,
+} from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import type { Theme } from "../../lib/theme";
@@ -70,31 +79,12 @@ const DOM_RENDERER: Partial<Record<Renderer, string>> = {
 };
 
 const RAIL_DOMAIN_BUTTON =
-	"relative flex size-10 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+	"group/rail relative flex size-10 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
 const RAIL_DOMAIN_ACTIVE = "bg-[var(--ws-active,var(--color-hover))] text-ink";
 
 const RAIL_UTILITY_BUTTON =
-	"relative flex size-9 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
-
-function RailSvg({ size = 20, strokeWidth = 1.65, children }: { size?: number; strokeWidth?: number; children: ReactNode }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={strokeWidth}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0"
-			aria-hidden="true"
-		>
-			{children}
-		</svg>
-	);
-}
+	"group/rail relative flex size-9 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
 function ActiveRailPill() {
 	return (
@@ -106,65 +96,32 @@ function ActiveRailPill() {
 	);
 }
 
-function AgentsGlyph() {
-	return (
-		<RailSvg size={20}>
-			<path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z" />
-			<path d="M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16z" />
-		</RailSvg>
-	);
-}
-
-function ConversationsGlyph() {
-	return (
-		<RailSvg size={20}>
-			<path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z" />
-			<path d="M8.5 8.5h7M8.5 12h4.5" />
-		</RailSvg>
-	);
-}
-
-function ChatroomsGlyph() {
-	return (
-		<RailSvg size={20}>
-			<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18" />
-		</RailSvg>
-	);
-}
-
-function ArchiveGlyph() {
-	return (
-		<RailSvg size={20}>
-			<circle cx="12" cy="12" r="9" />
-			<path d="M12 7v5l3 2" />
-		</RailSvg>
-	);
-}
-
 function SunGlyph() {
 	return (
-		<RailSvg size={18}>
-			<circle cx="12" cy="12" r="4" />
-			<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-		</RailSvg>
+		<Sun
+			size={18}
+			strokeWidth={UI_ICON_STROKE}
+			absoluteStrokeWidth
+			aria-hidden="true"
+			className="shrink-0 origin-center transition-transform duration-[220ms] ease-(--ease-out-expo) group-hover/rail:rotate-45 motion-reduce:transition-none"
+		/>
 	);
 }
 
 function MoonGlyph() {
 	return (
-		<RailSvg size={18}>
-			<path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z" />
-		</RailSvg>
+		<Moon
+			size={18}
+			strokeWidth={UI_ICON_STROKE}
+			absoluteStrokeWidth
+			aria-hidden="true"
+			className="shrink-0 origin-center transition-transform duration-[220ms] ease-(--ease-out-expo) group-hover/rail:-rotate-12 motion-reduce:transition-none"
+		/>
 	);
 }
 
-function SettingsGlyph({ size = 18 }: { size?: number }) {
-	return (
-		<RailSvg size={size} strokeWidth={size <= 15 ? 1.5 : 1.6}>
-			<circle cx="12" cy="12" r="3" />
-			<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-		</RailSvg>
-	);
+function SettingsGlyph({ size = 18, active = false }: { size?: number; active?: boolean }) {
+	return <KubaiSettingsIcon size={size} active={active} />;
 }
 
 function connectionLabel(socket: string): string {
@@ -285,7 +242,7 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "agents" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "agents" && <ActiveRailPill />}
-						<AgentsGlyph />
+						<KubaiAgentsIcon active={domain === "agents"} />
 					</button>
 
 					<button
@@ -299,7 +256,7 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "conversations" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "conversations" && <ActiveRailPill />}
-						<ConversationsGlyph />
+						<KubaiConversationsIcon active={domain === "conversations"} />
 					</button>
 
 					{showChatrooms && (
@@ -314,7 +271,7 @@ export function ActivityRail({
 							className={cx(RAIL_DOMAIN_BUTTON, domain === "chatrooms" && RAIL_DOMAIN_ACTIVE)}
 						>
 							{domain === "chatrooms" && <ActiveRailPill />}
-							<ChatroomsGlyph />
+							<KubaiChatroomsIcon active={domain === "chatrooms"} />
 							{unreadChatrooms && (
 								<span
 									className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-accent ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
@@ -336,7 +293,7 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "pika" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "pika" && <ActiveRailPill />}
-						<ArchiveGlyph />
+						<KubaiArchiveIcon active={domain === "pika"} />
 						{onlineSessions > 0 && (
 							<span
 								className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-green-glyph ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
@@ -414,7 +371,7 @@ export function ActivityRail({
 								{nodeItems && nodeItems.length > 0 && (
 									<ul className="space-y-1 pt-1">
 										{nodeItems.map((node) => (
-											<li key={node.id} className="flex items-center justify-between gap-2 text-[11.5px]">
+											<li key={node.id} className="flex items-center justify-between gap-2 text-[12px]">
 												<span className="inline-flex min-w-0 items-center gap-1.5 text-ink">
 													<span
 														className={cx(
@@ -462,7 +419,7 @@ export function ActivityRail({
 							{(rendererNote || onNotify) && (
 								<div className="mt-2.5 space-y-1.5 border-t border-line pt-2.5">
 									{renderer && rendererNote && (
-										<div className="space-y-0.5 text-[11.5px]" data-renderer={renderer} {...tip(rendererNote)}>
+										<div className="space-y-0.5 text-[12px]" data-renderer={renderer} {...tip(rendererNote)}>
 											<div className="font-medium text-ink">DOM renderer</div>
 											<p className="text-[11px] leading-4 text-subtle">{rendererNote}</p>
 										</div>
@@ -508,7 +465,7 @@ export function ActivityRail({
 					{...tip(settingsShortcut ? `Settings (${settingsShortcut})` : "Settings")}
 					className={cx(RAIL_UTILITY_BUTTON, settingsOpen && RAIL_DOMAIN_ACTIVE)}
 				>
-					<SettingsGlyph size={18} />
+					<SettingsGlyph size={18} active={Boolean(settingsOpen)} />
 				</button>
 			</div>
 			</div>

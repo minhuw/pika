@@ -1,3 +1,5 @@
+import { Box, Check, Gauge, Hourglass, Receipt, TrendingUp, Wrench, Zap } from "lucide-react";
+import { UI_ICON_STROKE } from "../../../components/icons";
 import { cx } from "../../../components/ui";
 import type { ServiceTier } from "./types";
 
@@ -273,7 +275,7 @@ export function CompanyLogo({
 	}
 }
 
-/** Consistent geometric 1.5px-stroke icons for every Service Tier (Flex, Standard, Fast). */
+/** Consistent Lucide icons for every Service Tier (Flex, Standard, Fast). */
 export function ServiceTierIcon({
 	tier,
 	size = 11,
@@ -284,59 +286,12 @@ export function ServiceTierIcon({
 	className?: string;
 }) {
 	if (tier === "flex") {
-		return (
-			<svg
-				viewBox="0 0 16 16"
-				width={size}
-				height={size}
-				fill="none"
-				stroke="currentColor"
-				strokeWidth={1.5}
-				strokeLinecap="round"
-				strokeLinejoin="round"
-				aria-hidden="true"
-				className={cx("shrink-0", className)}
-			>
-				<path d="M4.25 2.5h7.5M4.25 13.5h7.5M5.25 2.5v2.1c0 1.4 2.75 2.2 2.75 3.4s-2.75 2-2.75 3.4v2.1M10.75 2.5v2.1c0 1.4-2.75 2.2-2.75 3.4s2.75 2 2.75 3.4v2.1" />
-			</svg>
-		);
+		return <Hourglass size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />;
 	}
 	if (tier === "fast") {
-		return (
-			<svg
-				viewBox="0 0 16 16"
-				width={size}
-				height={size}
-				fill="none"
-				stroke="currentColor"
-				strokeWidth={1.5}
-				strokeLinecap="round"
-				strokeLinejoin="round"
-				aria-hidden="true"
-				className={cx("shrink-0", className)}
-			>
-				<path d="M9 1.8 3.6 8.8h4.2L6.9 14.2l5.5-7H8.2L9 1.8Z" />
-			</svg>
-		);
+		return <Zap size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />;
 	}
-	return (
-		<svg
-			viewBox="0 0 16 16"
-			width={size}
-			height={size}
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={cx("shrink-0", className)}
-		>
-			<path d="M2.5 11.2a5.5 5.5 0 1 1 11 0" />
-			<path d="M8 11.2V6" />
-			<circle cx="8" cy="11.2" r="1" fill="currentColor" stroke="none" />
-		</svg>
-	);
+	return <Gauge size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />;
 }
 
 const EFFORT_BAR_HEIGHTS = [3.5, 5.5, 7.5, 9.5, 11.5] as const;
@@ -372,43 +327,11 @@ export function EffortBars({
 }
 
 export function CubeTokensIcon({ size = 12, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={cx("shrink-0 text-subtle", className)}
-		>
-			<path d="M8 2.1 13.1 5v6L8 13.9 2.9 11V5L8 2.1Z" />
-			<path d="M8 8v5.9M8 8l5.1-3M8 8 2.9 5" />
-		</svg>
-	);
+	return <Box size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0 text-subtle", className)} />;
 }
 
 export function ReceiptCostIcon({ size = 12, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={cx("shrink-0 text-subtle", className)}
-		>
-			<path d="M3.6 2.2h8.8v11.6l-1.45-1.05L9.5 13.8 8 12.75 6.5 13.8l-1.45-1.05L3.6 13.8V2.2Z" />
-			<path d="M5.8 5.8h4.4M5.8 8.6h2.8" />
-		</svg>
-	);
+	return <Receipt size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0 text-subtle", className)} />;
 }
 
 export function WaterfallIcon({ size = 11, className }: { size?: number; className?: string }) {
@@ -422,22 +345,7 @@ export function WaterfallIcon({ size = 11, className }: { size?: number; classNa
 }
 
 export function WrenchToolIcon({ size = 11, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.45}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={cx("shrink-0", className)}
-		>
-			<path d="M10.8 2.4a3.6 3.6 0 0 0-4.6 4.6L2.5 10.7a1.3 1.3 0 0 0 1.8 1.8L8 8.8a3.6 3.6 0 0 0 4.6-4.6l-2.1 2.1-1.8-1.8 2.1-2.1Z" />
-		</svg>
-	);
+	return <Wrench size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />;
 }
 
 export function ParetoIcon({ size = 11, className }: { size?: number; className?: string }) {
@@ -462,41 +370,11 @@ export function ParetoIcon({ size = 11, className }: { size?: number; className?
 }
 
 export function CompareIcon({ size = 11, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			aria-hidden="true"
-			className={cx("shrink-0", className)}
-		>
-			<path d="M2 12 6 8l3 2.5L14 4" />
-			<path d="M10.5 4H14v3.5" />
-		</svg>
-	);
+	return <TrendingUp size={size} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0", className)} />;
 }
 
 export function GreenCheckIcon({ size = 11, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="var(--color-green)"
-			strokeWidth={2}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={cx("shrink-0", className)}
-		>
-			<path d="M3.5 8.5 6.5 11.5 12.5 4.8" />
-		</svg>
-	);
+	return <Check size={size} strokeWidth={2} absoluteStrokeWidth stroke="var(--color-green)" aria-hidden="true" className={cx("shrink-0", className)} />;
 }
 
 /** Mechanical compress glyph for context compaction (top & bottom chevrons converge inward on button hover). */

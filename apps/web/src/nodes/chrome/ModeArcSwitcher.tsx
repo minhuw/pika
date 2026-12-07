@@ -9,8 +9,10 @@
  * 1-word label, and optional live activity dot only — zero subtitles, zero instruction hints, zero emojis.
  */
 
-import { type ReactNode, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
+import { Code, Globe, Monitor, PencilLine, Sparkles } from "lucide-react";
+import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { usePortalContainer } from "../../components/ui-shadcn/portal";
 import { getMajorModeMeta, type MajorMode } from "../workspace/majorMode";
@@ -56,53 +58,19 @@ function prefersReducedMotion(): boolean {
 }
 
 function ModeGlyph({ mode, size }: { mode: MajorMode; size: number }) {
-	const paths: Record<MajorMode, ReactNode> = {
-		agent: <path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z" />,
-		code: (
-			<>
-				<path d="m16 18 6-6-6-6" />
-				<path d="m8 6-6 6 6 6" />
-			</>
-		),
-		writing: (
-			<>
-				<path d="M12 20h9" />
-				<path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-			</>
-		),
-		browser: (
-			<>
-				<circle cx="12" cy="12" r="9" />
-				<path d="M3 12h18" />
-				<path d="M12 3a13 13 0 0 1 0 18" />
-				<path d="M12 3a13 13 0 0 0 0 18" />
-			</>
-		),
-		desktop: (
-			<>
-				<rect x="2.5" y="3.5" width="19" height="13" rx="2" />
-				<path d="M8 20.5h8" />
-				<path d="M12 16.5v4" />
-			</>
-		),
-	};
-
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0"
-			aria-hidden="true"
-		>
-			{paths[mode]}
-		</svg>
-	);
+	const common = { size, strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, className: "shrink-0", "aria-hidden": true as const };
+	switch (mode) {
+		case "agent":
+			return <Sparkles {...common} />;
+		case "code":
+			return <Code {...common} />;
+		case "writing":
+			return <PencilLine {...common} />;
+		case "browser":
+			return <Globe {...common} />;
+		case "desktop":
+			return <Monitor {...common} />;
+	}
 }
 
 function toneDotClass(tone: ModeActivityTone | undefined): string {

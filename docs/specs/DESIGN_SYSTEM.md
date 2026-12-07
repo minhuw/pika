@@ -137,7 +137,7 @@ Borders belong exclusively to `border` (`1px solid var(--color-line-strong)` or 
 - **Contextual Left Sidebar:** `272px` default width (`220–420px` resizable), recessed `bg-sidebar`, `border-r border-line`.
 - **Floating Right Session Inspector Card:** `256px` width (`w-[256px] surface-inspector`, `top-3 right-3`, auto-height capped to `calc(100% - 24px)` of the transcript viewport so it never collides with `ComposerDock` or shifts prose), closed by default (`highlightsOpen: false`), toggled via `[◨]` in the top strip.
 - **Top Chrome Strip:** `44px` height (`h-11`), hairline `border-b border-line`, unified `rounded-[6px]` `h-7` ghost controls, borderless inline status indicator.
-- **Icons & Motion:** Linear stroke `1.5px` in standard UI (`1.65px` on Activity Rail); `120ms` micro-interactions, `180ms` panel collapse/expand; respect `prefers-reduced-motion`.
+- **Icons & Motion:** Two-tier icon system — **Lucide** (`lucide-react`, uniform `1.55px` `absoluteStrokeWidth` via `apps/web/src/components/icons.tsx`) for all high-frequency `11–16px` UI controls, paired with **Kubai-style layered Graphite icons** (`apps/web/src/components/KubaiIcons.tsx`) for the 5 Activity Rail domains (`20px`) and empty-state/onboarding focal heroes (`32–48px`); `120ms` micro-interactions, `180ms` panel transitions; respect `prefers-reduced-motion`.
 
 ---
 

@@ -8,7 +8,10 @@
  * - Strict 5-step type scale (`11 / 12 / 13px`), single 1px border (`--color-menu-line`), and ambient `--shadow-float`.
  */
 
+import { FileDiff, GitFork, Hash, ListChecks, MessageSquare, Square, Terminal, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
+import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
 import { sanitize, type AgentRunState, type AgentStopTaskResult, type StopTaskTarget } from "../contract";
@@ -92,153 +95,35 @@ function statusTextTone(status: string): string {
 }
 
 function CloseGlyph() {
-	return (
-		<svg
-			width={13}
-			height={13}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.6}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0"
-			aria-hidden="true"
-		>
-			<path d="M18 6 6 18M6 6l12 12" />
-		</svg>
-	);
+	return <X size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0" aria-hidden="true" />;
 }
 
 function FileDiffGlyph() {
-	return (
-		<svg
-			width={14}
-			height={14}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0 text-muted"
-			aria-hidden="true"
-		>
-			<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5Z" />
-			<path d="M14 2v6h6" />
-			<path d="M9 13h6M12 10v6" />
-		</svg>
-	);
+	return <FileDiff size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-muted" aria-hidden="true" />;
 }
 
 function TerminalPromptGlyph() {
-	return (
-		<svg
-			width={14}
-			height={14}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.6}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0 text-subtle"
-			aria-hidden="true"
-		>
-			<polyline points="5 17 11 11 5 5" />
-			<line x1="12.5" y1="18" x2="19.5" y2="18" />
-		</svg>
-	);
+	return <Terminal size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-subtle" aria-hidden="true" />;
 }
 
 function WorkflowRunGlyph() {
-	return (
-		<svg
-			width={14}
-			height={14}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0 text-muted"
-			aria-hidden="true"
-		>
-			<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
-			<path d="M8 9.5h8M8 14.5h5" />
-		</svg>
-	);
+	return <ListChecks size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-muted" aria-hidden="true" />;
 }
 
 function SubagentGlyph() {
-	return (
-		<svg
-			width={14}
-			height={14}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0 text-muted"
-			aria-hidden="true"
-		>
-			<circle cx="6.5" cy="6.5" r="2.5" />
-			<circle cx="17.5" cy="17.5" r="2.5" />
-			<path d="M6.5 9v5.5a3 3 0 0 0 3 3H15" />
-		</svg>
-	);
+	return <GitFork size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-muted" aria-hidden="true" />;
 }
 
 function CouncilGlyph() {
-	return (
-		<svg
-			width={14}
-			height={14}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0 text-muted"
-			aria-hidden="true"
-		>
-			<path d="M21 15a2 2 0 0 1-2 2H8l-4 3V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2Z" />
-		</svg>
-	);
+	return <MessageSquare size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-muted" aria-hidden="true" />;
 }
 
 function ChatroomGlyph() {
-	return (
-		<svg
-			width={14}
-			height={14}
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			className="shrink-0 text-muted"
-			aria-hidden="true"
-		>
-			<line x1="9.5" y1="4.5" x2="7.5" y2="19.5" />
-			<line x1="16.5" y1="4.5" x2="14.5" y2="19.5" />
-			<line x1="4.5" y1="9.5" x2="19.5" y2="9.5" />
-			<line x1="3.5" y1="15" x2="18.5" y2="15" />
-		</svg>
-	);
+	return <Hash size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-muted" aria-hidden="true" />;
 }
 
 function StopMiniGlyph() {
-	return (
-		<svg width={9} height={9} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-			<rect x="2.5" y="2.5" width="7" height="7" rx="1.2" />
-		</svg>
-	);
+	return <Square size={9} fill="currentColor" stroke="none" className="shrink-0" aria-hidden="true" />;
 }
 
 function DiffStatBadges({ insertions, deletions }: { insertions: number | undefined; deletions: number | undefined }) {
@@ -452,7 +337,8 @@ export function FloatingHighlightsCard({
 
 			<div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
 				{!hasAnySection && (
-					<div className="px-3.5 py-5" data-highlights-empty="">
+					<div className="flex flex-col items-start px-3.5 py-5" data-highlights-empty="">
+						<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
 						<p className="font-sans text-[12px] font-medium text-muted">Nothing active</p>
 						<p className="mt-1 font-sans text-[11px] leading-[1.45] text-subtle">
 							Changed files, subagents, tasks, and chatrooms appear here while this session works.

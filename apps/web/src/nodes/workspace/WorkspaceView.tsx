@@ -19,6 +19,7 @@
 import { DndContext, DragOverlay, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core";
 import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "../../components/icons";
+import { KubaiCodeEmptyHero, KubaiWorkspaceEmptyHero } from "../../components/KubaiIcons";
 import { BUTTON, cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
@@ -458,7 +459,7 @@ function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Grou
 	const multi = Object.keys(ws.groups).length > 1;
 	const hideTabStrip =
 		!multi &&
-		((view.majorMode === "agent" && (active?.kind === "agent" || active?.kind === "draft")) ||
+		((view.majorMode === "agent" && (!active || active.kind === "agent" || active.kind === "draft")) ||
 			view.majorMode === "code" ||
 			view.majorMode === "browser" ||
 			view.majorMode === "desktop");
@@ -506,7 +507,8 @@ function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Grou
 function EmptyCodeCanvas({ onQuickOpen }: { onQuickOpen?: () => void }) {
 	return (
 		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-muted" data-code-empty="">
-			<p>Select a file or changed diff from the sidebar to inspect or edit.</p>
+			<KubaiCodeEmptyHero size={46} />
+			<p className="max-w-[320px] leading-[1.5]">Select a file or changed diff from the sidebar to inspect or edit.</p>
 			{onQuickOpen && (
 				<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={onQuickOpen}>
 					Open file
@@ -519,7 +521,8 @@ function EmptyCodeCanvas({ onQuickOpen }: { onQuickOpen?: () => void }) {
 function EmptyGroup({ onNew }: { onNew: () => void }) {
 	return (
 		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-muted" data-group-empty="">
-			<p>Nothing open here. Open a file from the explorer, or start a terminal.</p>
+			<KubaiWorkspaceEmptyHero size={48} />
+			<p className="max-w-[340px] leading-[1.5]">Nothing open here. Open a file from the explorer, or start a terminal.</p>
 			<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={onNew}>
 				<Icon name="plus" size={13} />
 				New terminal

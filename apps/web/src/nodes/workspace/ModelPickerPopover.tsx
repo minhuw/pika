@@ -1,3 +1,4 @@
+import { ChartColumn, ChevronDown, ChevronRight, Search, Sparkle, Star } from "lucide-react";
 import {
 	useCallback,
 	useEffect,
@@ -9,6 +10,7 @@ import {
 	type KeyboardEvent as ReactKeyboardEvent,
 	type MouseEvent as ReactMouseEvent,
 } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
@@ -221,118 +223,44 @@ function matchesSearch(
 }
 
 function SearchGlyph() {
-	return (
-		<svg
-			width="13"
-			height="13"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0 text-subtle"
-		>
-			<circle cx="7" cy="7" r="4.5" />
-			<path d="m10.5 10.5 3 3" />
-		</svg>
-	);
+	return <Search size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-subtle" />;
 }
 
 function BenchmarksGlyph() {
-	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0"
-		>
-			<path d="M2.5 13.5h11" />
-			<path d="M4.5 10.5v-3M8 10.5V4.5M11.5 10.5V7" />
-		</svg>
-	);
+	return <ChartColumn size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function ChevronGlyph({ className }: { className?: string }) {
-	return (
-		<svg
-			width="9"
-			height="9"
-			viewBox="0 0 10 10"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={cx("shrink-0 opacity-65", className)}
-		>
-			<path d="M2.25 3.75 5 6.5l2.75-2.75" />
-		</svg>
-	);
+	return <ChevronDown size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className={cx("shrink-0 opacity-65", className)} />;
 }
 
 function SideChevronGlyph({ open }: { open: boolean }) {
 	return (
-		<svg
-			width="10"
-			height="10"
-			viewBox="0 0 10 10"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
+		<ChevronRight
+			size={11}
+			strokeWidth={UI_ICON_STROKE}
+			absoluteStrokeWidth
 			aria-hidden="true"
 			className={cx("shrink-0 text-subtle transition-transform duration-100", open && "rotate-90")}
-		>
-			<path d="M3.75 2.25 6.5 5 3.75 7.75" />
-		</svg>
+		/>
 	);
 }
 
 function StarGlyph({ filled }: { filled: boolean }) {
 	return (
-		<svg
-			width="11"
-			height="11"
-			viewBox="0 0 16 16"
+		<Star
+			size={12}
+			strokeWidth={UI_ICON_STROKE}
+			absoluteStrokeWidth
 			fill={filled ? "currentColor" : "none"}
-			stroke="currentColor"
-			strokeWidth={1.35}
-			strokeLinecap="round"
-			strokeLinejoin="round"
 			aria-hidden="true"
-		>
-			<path d="M8 2.2 9.8 5.8l4 .6-2.9 2.8.7 4-3.6-1.9-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2Z" />
-		</svg>
+			className="shrink-0"
+		/>
 	);
 }
 
 function ReasoningDotGlyph() {
-	return (
-		<svg
-			width="11"
-			height="11"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0"
-		>
-			<path d="M8 2.4 9.2 6.3 13.1 7.5 9.2 8.7 8 12.6 6.8 8.7 2.9 7.5 6.8 6.3 8 2.4Z" />
-		</svg>
-	);
+	return <Sparkle size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 /**

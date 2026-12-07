@@ -1,4 +1,6 @@
+import { Check, ChevronDown, Crosshair, Zap } from "lucide-react";
 import { useMemo } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
 	DropdownMenu,
@@ -36,75 +38,18 @@ function runtimeModeMeta(mode: string): { label: string; description: string } {
 
 function ModeGlyph({ selfdrive }: { selfdrive: boolean }) {
 	return selfdrive ? (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.45}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0 text-accent"
-		>
-			<path d="M9.2 2 3.8 9h4.4L6.8 14l5.4-7H7.8L9.2 2Z" />
-		</svg>
+		<Zap size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-accent" />
 	) : (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.45}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0 text-muted"
-		>
-			<circle cx="8" cy="8" r="5.5" />
-			<circle cx="8" cy="8" r="1.6" />
-			<path d="M8 2.5v2M8 11.5v2M2.5 8h2M11.5 8h2" />
-		</svg>
+		<Crosshair size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-muted" />
 	);
 }
 
 function CheckGlyph() {
-	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.6}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-		>
-			<path d="M3.5 8.4 6.6 11.4 12.5 4.6" />
-		</svg>
-	);
+	return <Check size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
 }
 
 function ChevronGlyph() {
-	return (
-		<svg
-			width="9"
-			height="9"
-			viewBox="0 0 10 10"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0 opacity-65"
-		>
-			<path d="M2.25 3.75 5 6.5l2.75-2.75" />
-		</svg>
-	);
+	return <ChevronDown size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-65" />;
 }
 
 export interface ModeStatusPillProps {
