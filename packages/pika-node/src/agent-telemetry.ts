@@ -598,6 +598,145 @@ export function estimateSessionContextComposition(session: unknown): SessionCont
 	return rawSum > 0 ? totals : undefined;
 }
 
+const MODEL_CONTEXT_WINDOW_SUFFIX_RE = /@(\d+(?:\.\d+)?)([km])(?:\b|[^a-z0-9])/i;
+
+/** Infers an explicit context-window size from model IDs carrying an `@500k` / `@1m` suffix. */
+export function inferContextWindowFromModelId(modelId?: string): number | undefined {
+	if (typeof modelId !== "string" || !modelId) return undefined;
+	const match = MODEL_CONTEXT_WINDOW_SUFFIX_RE.exec(modelId);
+	if (!match?.[1] || !match[2]) return undefined;
+	const num = Number(match[1]);
+	if (!Number.isFinite(num) || num <= 0) return undefined;
+	const mult = match[2].toLowerCase() === "m" ? 1_000_000 : 1_000;
+	return Math.round(num * mult);
+}
+
+/**
+ * Estimates Magpie-style semantic context-window composition directly from persisted JSONL branch entries
+ * (without waking an `AgentSession` worker), honoring the latest `compaction` boundary and the latest
+ * `pi-extensions.context-snapshot` (`sections` + `tools`).
+ */
+export function estimateBranchContextComposition(
+	entries: readonly unknown[],
+): { composition?: SessionContextComposition; systemTokens: number } {
+	const totals: SessionContextComposition = {
+		systemPrompt: 0,
+		toolDefinitions: 0,
+		userMessages: 0,
+		assistantText: 0,
+		toolCalls: 0,
+		toolResults: 0,
+		thinking: 0,
+	};
+
+	let latestCompactionIdx = -1;
+	let latestCompactionFirstKeptId: string | undefined;
+	let latestCompactionSummary: string | undefined;
+	let latestSnapshot: { sections?: Record<string, unknown>; tools?: readonly unknown[] } | undefined;
+
+	for (let i = 0; i < entries.length; i++) {
+		const raw = entries[i];
+		if (!raw || typeof raw !== "object") continue;
+		const entry = raw as {
+			type?: unknown;
+			customType?: unknown;
+			data?: unknown;
+			summary?: unknown;
+			firstKeptEntryId?: unknown;
+		};
+		if (entry.type === "compaction") {
+			latestCompactionIdx = i;
+			latestCompactionFirstKeptId = typeof entry.firstKeptEntryId === "string" && entry.firstKeptEntryId ? entry.firstKeptEntryId : undefined;
+			latestCompactionSummary = typeof entry.summary === "string" && entry.summary.trim() ? entry.summary : undefined;
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === "pi-extensions.context-snapshot" &&
+			entry.data &&
+			typeof entry.data === "object"
+		) {
+			latestSnapshot = entry.data as { sections?: Record<string, unknown>; tools?: readonly unknown[] };
+		}
+	}
+
+	if (latestSnapshot) {
+		if (latestSnapshot.sections && typeof latestSnapshot.sections === "object") {
+			let secBytes = 0;
+			for (const val of Object.values(latestSnapshot.sections)) {
+				if (typeof val === "string") secBytes += utf8Length(val);
+			}
+			if (secBytes > 0) totals.systemPrompt += Math.round(secBytes / 4);
+		}
+		if (Array.isArray(latestSnapshot.tools) && latestSnapshot.tools.length > 0) {
+			totals.toolDefinitions += estimateToolListTokens(latestSnapshot.tools);
+		}
+	}
+
+	let startIdx = 0;
+	if (latestCompactionIdx >= 0) {
+		if (latestCompactionSummary) {
+			totals.userMessages += estimateUtf8Tokens(latestCompactionSummary);
+		}
+		startIdx = latestCompactionIdx + 1;
+		if (latestCompactionFirstKeptId) {
+			const keptIdx = entries.findIndex(
+				(item) => item && typeof item === "object" && (item as { id?: unknown }).id === latestCompactionFirstKeptId,
+			);
+			if (keptIdx >= 0 && keptIdx < latestCompactionIdx) {
+				startIdx = keptIdx;
+			}
+		}
+	}
+
+	const hadSnapshotSystem = totals.systemPrompt > 0;
+	for (let i = startIdx; i < entries.length; i++) {
+		if (i === latestCompactionIdx) continue;
+		const raw = entries[i];
+		if (!raw || typeof raw !== "object") continue;
+		const entry = raw as {
+			type?: unknown;
+			oversized?: unknown;
+			byteLength?: unknown;
+			message?: unknown;
+			summary?: unknown;
+			content?: unknown;
+		};
+		if (entry.oversized === true && typeof entry.byteLength === "number" && Number.isFinite(entry.byteLength) && entry.byteLength > 0) {
+			if (entry.type === "message") {
+				totals.toolResults += Math.round(entry.byteLength / 4);
+			}
+			continue;
+		}
+		if (entry.type === "message" && entry.message && typeof entry.message === "object") {
+			const est = estimateMessageComposition(entry.message);
+			if (!hadSnapshotSystem) totals.systemPrompt += est.systemPrompt;
+			totals.userMessages += est.userMessages;
+			totals.assistantText += est.assistantText;
+			totals.toolCalls += est.toolCalls;
+			totals.toolResults += est.toolResults;
+			totals.thinking += est.thinking;
+		} else if (entry.type === "branch_summary" && typeof entry.summary === "string") {
+			totals.userMessages += estimateUtf8Tokens(entry.summary);
+		} else if (entry.type === "custom_message" && entry.content !== undefined) {
+			const { textTokens, imageTokens } = measureContentTokens(entry.content);
+			totals.userMessages += textTokens + imageTokens;
+		}
+	}
+
+	const systemTokens = totals.systemPrompt + totals.toolDefinitions;
+	const rawSum =
+		totals.systemPrompt +
+		totals.toolDefinitions +
+		totals.userMessages +
+		totals.assistantText +
+		totals.toolCalls +
+		totals.toolResults +
+		totals.thinking;
+	return {
+		...(rawSum > 0 ? { composition: totals } : {}),
+		systemTokens,
+	};
+}
+
 const COMPOSITION_KEYS = [
 	"systemPrompt",
 	"toolDefinitions",
@@ -885,17 +1024,255 @@ export class AgentTelemetryTracker {
 		}
 	}
 
-	/** Seeds cumulative usage and latest context breakdown from persisted branch entries on resume/rebind. */
+	/**
+	 * Seeds cumulative usage, per-turn waterfall timings (`pi-extensions.timing`), tool execution stats,
+	 * and latest context usage from persisted JSONL branch entries on resume/rebind or hibernated attach.
+	 */
 	seedFromEntries(entries: readonly unknown[], modelCost?: ModelCostLike): void {
 		const effectiveCost = modelCost ?? this.#modelCostProvider();
+
+		// Pass 1: index inline `pi-extensions.timing` entries by their `targetEntryId`.
+		const timingsByTargetId = new Map<
+			string,
+			{ sentAt?: number; responseAt?: number; firstTokenAt?: number; firstToken?: string }
+		>();
 		for (const rawEntry of entries) {
 			if (!rawEntry || typeof rawEntry !== "object") continue;
-			const entry = rawEntry as { type?: unknown; message?: AssistantMessageLike };
-			if (entry.type !== "message" || !entry.message || entry.message.role !== "assistant") continue;
-			const applied = this.#extractAndAccumulateUsage(entry.message, 0, effectiveCost);
-			if (applied) {
-				this.#turnCounter++;
+			const entry = rawEntry as { type?: unknown; customType?: unknown; data?: unknown };
+			if (entry.type !== "custom" || entry.customType !== "pi-extensions.timing" || !entry.data || typeof entry.data !== "object") {
+				continue;
 			}
+			const data = entry.data as {
+				targetEntryId?: unknown;
+				sentAt?: unknown;
+				responseAt?: unknown;
+				firstTokenAt?: unknown;
+				firstToken?: unknown;
+			};
+			if (typeof data.targetEntryId !== "string" || !data.targetEntryId) continue;
+			timingsByTargetId.set(data.targetEntryId, {
+				...(typeof data.sentAt === "number" && Number.isFinite(data.sentAt) ? { sentAt: data.sentAt } : {}),
+				...(typeof data.responseAt === "number" && Number.isFinite(data.responseAt) ? { responseAt: data.responseAt } : {}),
+				...(typeof data.firstTokenAt === "number" && Number.isFinite(data.firstTokenAt) ? { firstTokenAt: data.firstTokenAt } : {}),
+				...(typeof data.firstToken === "string" ? { firstToken: data.firstToken } : {}),
+			});
+		}
+
+		interface SeededTurn {
+			id: string;
+			turnIndex: number;
+			ttftMs: number;
+			thinkingMs: number;
+			outputMs: number;
+			toolMs: number;
+			tokensPerSec?: number;
+			thinkingTokens: number;
+			outputTokens: number;
+			toolCount: number;
+			toolNames: string[];
+			costUsd?: number;
+			lastToolResultAt?: number;
+		}
+
+		interface SeededPendingTool {
+			callId: string;
+			name: string;
+			summary: string;
+			turn: SeededTurn;
+		}
+
+		const seededTurns: SeededTurn[] = [];
+		const pendingTools = new Map<string, SeededPendingTool>();
+		let currentSeededTurn: SeededTurn | undefined;
+
+		// Pass 2: walk chronological branch entries to reconstruct usage, turns, and tool completions.
+		for (const rawEntry of entries) {
+			if (!rawEntry || typeof rawEntry !== "object") continue;
+			const entry = rawEntry as {
+				id?: unknown;
+				type?: unknown;
+				timestamp?: unknown;
+				message?: AssistantMessageLike & {
+					toolCallId?: unknown;
+					toolName?: unknown;
+					isError?: unknown;
+					timestamp?: unknown;
+				};
+			};
+			if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+			const msg = entry.message;
+
+			if (msg.role === "assistant") {
+				const applied = this.#extractAndAccumulateUsage(msg, 0, effectiveCost);
+				const entryId = typeof entry.id === "string" ? entry.id : undefined;
+				const timing = entryId ? timingsByTargetId.get(entryId) : undefined;
+				const entryEndAt = parseTimestampMs(entry.timestamp);
+				const sentAt = timing?.sentAt ?? parseTimestampMs(msg.timestamp);
+				const firstTokenAt = timing?.firstTokenAt ?? timing?.responseAt;
+
+				// Extract any declared tool calls in this assistant message.
+				const callBlocks: Array<{ callId: string; name: string; summary: string }> = [];
+				if (Array.isArray(msg.content)) {
+					for (const part of msg.content) {
+						if (!part || typeof part !== "object") continue;
+						const block = part as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
+						if (block.type !== "toolCall") continue;
+						const callId =
+							typeof block.id === "string" && block.id.length > 0 ? block.id : `seed-tc-${this.#toolTotalCalls + callBlocks.length + 1}`;
+						const toolName = cleanText(block.name, 256) || "tool";
+						callBlocks.push({ callId, name: toolName, summary: summarizeToolArgs(toolName, block.arguments) });
+					}
+				}
+
+				if (!applied && callBlocks.length === 0) continue;
+
+				const turnIndex = ++this.#turnCounter;
+				let ttftMs = 0;
+				let thinkingMs = 0;
+				let outputMs = 0;
+				let tokensPerSec: number | undefined;
+
+				if (timing && sentAt !== undefined) {
+					if (firstTokenAt !== undefined && firstTokenAt >= sentAt && firstTokenAt - sentAt <= 3_600_000) {
+						ttftMs = Math.round(firstTokenAt - sentAt);
+						if (ttftMs > 0) this.#ttftMs = ttftMs;
+					}
+					let genMs = 0;
+					if (entryEndAt !== undefined) {
+						if (firstTokenAt !== undefined && entryEndAt > firstTokenAt && entryEndAt - firstTokenAt <= 86_400_000) {
+							genMs = Math.round(entryEndAt - firstTokenAt);
+						} else if (entryEndAt > sentAt && entryEndAt - sentAt <= 86_400_000) {
+							genMs = Math.max(0, Math.round(entryEndAt - sentAt - ttftMs));
+						}
+					}
+					const thinkingTokens = applied?.thinkingTokens ?? 0;
+					const outputTokens = applied?.outputTokens ?? 0;
+					const totalGenTokens = thinkingTokens + outputTokens;
+					if (genMs > 0) {
+						if (thinkingTokens > 0 && outputTokens > 0) {
+							const share = thinkingTokens / Math.max(1, totalGenTokens);
+							thinkingMs = Math.round(genMs * share);
+							outputMs = Math.max(0, genMs - thinkingMs);
+						} else if (thinkingTokens > 0) {
+							thinkingMs = genMs;
+						} else {
+							outputMs = genMs;
+						}
+						if (totalGenTokens > 0) {
+							let effectiveGenMs = genMs;
+							if (effectiveGenMs < MIN_FINAL_GEN_MS && (totalGenTokens * 1000) / effectiveGenMs > BUFFERED_FLUSH_TPS_THRESHOLD) {
+								const wallMs = entryEndAt !== undefined && entryEndAt > sentAt ? Math.round(entryEndAt - sentAt) : effectiveGenMs;
+								if (wallMs > effectiveGenMs) effectiveGenMs = wallMs;
+							}
+							const tps = roundTps((totalGenTokens * 1000) / effectiveGenMs);
+							if (tps > 0) {
+								tokensPerSec = tps;
+								this.#tokensPerSec = tps;
+								this.#sparkline.push(tps);
+								if (this.#sparkline.length > MAX_SPARKLINE_SAMPLES) {
+									this.#sparkline.shift();
+								}
+							}
+						}
+					}
+				}
+
+				const turn: SeededTurn = {
+					id: `t${turnIndex}`,
+					turnIndex,
+					ttftMs,
+					thinkingMs,
+					outputMs,
+					toolMs: 0,
+					...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
+					thinkingTokens: applied?.thinkingTokens ?? 0,
+					outputTokens: applied?.outputTokens ?? 0,
+					toolCount: callBlocks.length,
+					toolNames: callBlocks.map((b) => b.name),
+					...(applied?.costUsd !== undefined ? { costUsd: applied.costUsd } : {}),
+					...(entryEndAt !== undefined ? { lastToolResultAt: entryEndAt } : {}),
+				};
+				seededTurns.push(turn);
+				currentSeededTurn = turn;
+				for (const call of callBlocks) {
+					pendingTools.set(call.callId, { ...call, turn });
+				}
+				continue;
+			}
+
+			if (msg.role === "toolResult") {
+				const rawCallId = typeof msg.toolCallId === "string" && msg.toolCallId.length > 0 ? msg.toolCallId : undefined;
+				const pending = rawCallId ? pendingTools.get(rawCallId) : undefined;
+				if (rawCallId && pending) pendingTools.delete(rawCallId);
+				const ownerTurn = pending?.turn ?? currentSeededTurn;
+				const toolName = cleanText(msg.toolName, 256) || pending?.name || "tool";
+				const isError = msg.isError === true;
+				const resultAt = parseTimestampMs(entry.timestamp) ?? parseTimestampMs(msg.timestamp);
+				let durationMs = 0;
+				if (
+					ownerTurn &&
+					resultAt !== undefined &&
+					ownerTurn.lastToolResultAt !== undefined &&
+					resultAt >= ownerTurn.lastToolResultAt &&
+					resultAt - ownerTurn.lastToolResultAt <= 3_600_000
+				) {
+					durationMs = Math.round(resultAt - ownerTurn.lastToolResultAt);
+					ownerTurn.lastToolResultAt = resultAt;
+				}
+				if (ownerTurn) {
+					ownerTurn.toolMs += durationMs;
+					if (!pending) {
+						ownerTurn.toolCount += 1;
+						ownerTurn.toolNames.push(toolName);
+					}
+				}
+				this.#recordToolCompletion(
+					rawCallId ?? `seed-tr-${this.#toolTotalCalls + 1}`,
+					toolName,
+					pending?.summary ?? "",
+					durationMs,
+					isError,
+				);
+			}
+		}
+
+		for (const turn of seededTurns) {
+			const detailParts: string[] = [`Turn #${turn.turnIndex}`];
+			if (turn.ttftMs > 0) detailParts.push(`TTFT ${fmtSeconds(turn.ttftMs)}`);
+			if (turn.thinkingMs > 0 || turn.thinkingTokens > 0) {
+				detailParts.push(
+					`Thinking ${fmtSeconds(turn.thinkingMs)}${turn.thinkingTokens > 0 ? ` (${fmtTokensShort(turn.thinkingTokens)})` : ""}`,
+				);
+			}
+			if (turn.outputMs > 0 || turn.outputTokens > 0) {
+				detailParts.push(
+					`Output ${fmtSeconds(turn.outputMs)}${turn.tokensPerSec ? ` (${turn.tokensPerSec} tok/s)` : ""}`,
+				);
+			}
+			if (turn.toolCount > 0 || turn.toolMs > 0) {
+				const uniqueNames = [...new Set(turn.toolNames)].slice(0, 2).join(" + ");
+				detailParts.push(`Tools ${fmtSeconds(turn.toolMs)}${uniqueNames ? ` (${uniqueNames})` : ""}`);
+			}
+			if (turn.costUsd !== undefined && turn.costUsd > 0) {
+				detailParts.push(fmtCostShort(turn.costUsd));
+			}
+			this.#completedTurns.push({
+				id: turn.id,
+				turnIndex: turn.turnIndex,
+				ttftMs: turn.ttftMs,
+				thinkingMs: turn.thinkingMs,
+				outputMs: turn.outputMs,
+				toolMs: turn.toolMs,
+				...(turn.tokensPerSec !== undefined ? { tokensPerSec: turn.tokensPerSec } : {}),
+				...(turn.thinkingTokens > 0 ? { thinkingTokens: turn.thinkingTokens } : {}),
+				...(turn.outputTokens > 0 ? { outputTokens: turn.outputTokens } : {}),
+				toolCount: turn.toolCount,
+				...(turn.costUsd !== undefined ? { costUsd: roundUsd(turn.costUsd) } : {}),
+				detail: cleanText(detailParts.join("  "), MAX_TURN_DETAIL_CHARS),
+			});
+		}
+		if (this.#completedTurns.length > MAX_TELEMETRY_TURNS) {
+			this.#completedTurns.splice(0, this.#completedTurns.length - MAX_TELEMETRY_TURNS);
 		}
 	}
 
@@ -2053,4 +2430,96 @@ export class TelemetryBroadcaster {
 		}
 		this.#pendingGetter = undefined;
 	}
+}
+
+export interface ReconstructTelemetryOptions {
+	provider?: string;
+	model?: string;
+	contextWindow?: number;
+	modelCost?: ModelCostLike;
+}
+
+export interface ReconstructedSessionTelemetry {
+	telemetry?: AgentTelemetrySnapshot;
+	contextUsage?: AgentContextUsage;
+	provider?: string;
+	model?: string;
+	contextWindow?: number;
+}
+
+/**
+ * Reconstructs historical HUD telemetry (`usage`, `contextBreakdown`, `turns`, `toolStats`, `tokensPerSec`,
+ * `ttftMs`) and `contextUsage` directly from persisted JSONL branch entries without waking a worker.
+ */
+export function reconstructTelemetryFromBranchEntries(
+	entries: readonly unknown[],
+	options: ReconstructTelemetryOptions = {},
+): ReconstructedSessionTelemetry {
+	let provider = options.provider;
+	let model = options.model;
+	let latestCompactionIdx = -1;
+	let latestContextTokens: number | undefined;
+
+	for (let i = 0; i < entries.length; i++) {
+		const raw = entries[i];
+		if (!raw || typeof raw !== "object") continue;
+		const entry = raw as {
+			type?: unknown;
+			provider?: unknown;
+			modelId?: unknown;
+			message?: AssistantMessageLike & { provider?: unknown; model?: unknown; stopReason?: unknown };
+		};
+		if (entry.type === "model_change") {
+			if (typeof entry.provider === "string" && entry.provider) provider = entry.provider;
+			if (typeof entry.modelId === "string" && entry.modelId) model = entry.modelId;
+		} else if (entry.type === "compaction") {
+			latestCompactionIdx = i;
+			latestContextTokens = undefined;
+		} else if (entry.type === "message" && entry.message && entry.message.role === "assistant") {
+			const msg = entry.message;
+			if (typeof msg.provider === "string" && msg.provider) provider = msg.provider;
+			if (typeof msg.model === "string" && msg.model) model = msg.model;
+			if (i > latestCompactionIdx && msg.stopReason !== "aborted" && msg.stopReason !== "error" && msg.usage) {
+				const u = msg.usage;
+				const sum = nonNegInt(u.input) + nonNegInt(u.cacheRead) + nonNegInt(u.cacheWrite) + nonNegInt(u.output);
+				const total = Math.max(nonNegInt(u.totalTokens), sum);
+				if (total > 0) latestContextTokens = total;
+			}
+		}
+	}
+
+	const contextWindow =
+		typeof options.contextWindow === "number" && Number.isFinite(options.contextWindow) && options.contextWindow > 0
+			? Math.round(options.contextWindow)
+			: inferContextWindowFromModelId(model);
+
+	const contextUsage: AgentContextUsage | undefined =
+		latestContextTokens !== undefined && contextWindow !== undefined && contextWindow > 0
+			? {
+					tokens: latestContextTokens,
+					contextWindow,
+					percent: Math.min(100, Math.max(0, Math.round((latestContextTokens / contextWindow) * 100))),
+				}
+			: undefined;
+
+	const { composition, systemTokens } = estimateBranchContextComposition(entries);
+	const tracker = new AgentTelemetryTracker({
+		modelCostProvider: () => options.modelCost,
+		contextProvider: () => ({
+			...(contextUsage ? { contextUsage } : {}),
+			...(contextWindow !== undefined ? { contextWindow } : {}),
+			...(systemTokens > 0 ? { systemTokens } : {}),
+			...(composition ? { composition } : {}),
+		}),
+	});
+	tracker.seedFromEntries(entries, options.modelCost);
+	const telemetry = tracker.snapshot();
+
+	return {
+		...(telemetry ? { telemetry } : {}),
+		...(contextUsage ? { contextUsage } : {}),
+		...(provider ? { provider } : {}),
+		...(model ? { model } : {}),
+		...(contextWindow !== undefined ? { contextWindow } : {}),
+	};
 }

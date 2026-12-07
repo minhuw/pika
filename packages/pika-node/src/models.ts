@@ -200,6 +200,11 @@ function mapModelOptions(rawModels: readonly RawModelLike[]): AgentModelOption[]
 	});
 }
 
+export interface CachedModelMetadata {
+	contextWindow?: number;
+	cost?: AgentModelCost;
+}
+
 export class ModelsManager {
 	#options: ModelsManagerOptions;
 	#promptTimeoutMs: number;
@@ -207,6 +212,7 @@ export class ModelsManager {
 	#magpieRefreshPromise: Promise<{ modelCount: number; error?: string }> | undefined;
 	#lastMagpieRefreshAt = 0;
 	#activeLogins = new Map<string, ActiveLogin>();
+	#modelInfoCache = new Map<string, CachedModelMetadata>();
 
 	constructor(options: ModelsManagerOptions) {
 		this.#options = options;
@@ -244,9 +250,65 @@ export class ModelsManager {
 		const prev = this.#runtimePromise;
 		this.#runtimePromise = undefined;
 		this.#lastMagpieRefreshAt = 0;
+		this.#modelInfoCache.clear();
 		if (prev) {
 			const runtime = await prev.catch(() => undefined);
 			await runtime?.settleCredentialWrites?.();
+		}
+	}
+
+	#indexRuntimeModels(runtime: ModelsRuntimeLike): void {
+		for (const p of runtime.getProviders()) {
+			const rawModels = runtime.getModels ? runtime.getModels(p.id) : (p.getModels?.() ?? []);
+			for (const m of rawModels) {
+				if (!m || typeof m.id !== "string" || !m.id) continue;
+				const contextWindow =
+					typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0
+						? Math.round(m.contextWindow)
+						: undefined;
+				const cost = mapModelCost(m.cost);
+				if (contextWindow === undefined && !cost) continue;
+				const meta: CachedModelMetadata = {
+					...(contextWindow !== undefined ? { contextWindow } : {}),
+					...(cost ? { cost } : {}),
+				};
+				this.#modelInfoCache.set(`${p.id}/${m.id}`, meta);
+				if (!this.#modelInfoCache.has(m.id)) {
+					this.#modelInfoCache.set(m.id, meta);
+				}
+			}
+		}
+	}
+
+	/** Synchronous O(1) metadata lookup from models already loaded by `status()` / `catalog()` / `resolveModelInfo()`. */
+	lookupCachedModel(providerId?: string, modelId?: string): CachedModelMetadata | undefined {
+		if (providerId && modelId) {
+			const exact = this.#modelInfoCache.get(`${providerId}/${modelId}`);
+			if (exact) return exact;
+		}
+		if (modelId) {
+			return this.#modelInfoCache.get(modelId);
+		}
+		return undefined;
+	}
+
+	/** Resolves model `contextWindow` and pricing metadata on demand without spawning an agent worker. */
+	async resolveModelInfo(providerId?: string, modelId?: string): Promise<CachedModelMetadata | undefined> {
+		const cached = this.lookupCachedModel(providerId, modelId);
+		if (cached?.contextWindow) return cached;
+		try {
+			const runtime = await this.#runtime();
+			this.#indexRuntimeModels(runtime);
+			const afterInit = this.lookupCachedModel(providerId, modelId);
+			if (afterInit?.contextWindow) return afterInit;
+			const magpieModels = runtime.getModels ? runtime.getModels("magpie") : [];
+			if ((providerId === "magpie" || !providerId) && magpieModels.length === 0 && runtime.getProviders().some((p) => p.id === "magpie")) {
+				await this.#refreshMagpie(false);
+				this.#indexRuntimeModels(runtime);
+			}
+			return this.lookupCachedModel(providerId, modelId);
+		} catch {
+			return cached;
 		}
 	}
 
@@ -333,6 +395,7 @@ export class ModelsManager {
 		if (magpieModelsBefore.length === 0 && runtime.getProviders().some((p) => p.id === "magpie")) {
 			await this.#refreshMagpie(false);
 		}
+		this.#indexRuntimeModels(runtime);
 		const creds = await runtime.listCredentials();
 		const credMap = new Map(creds.map((c) => [c.providerId, c.type]));
 		const providers: ModelProviderStatus[] = [];
@@ -369,6 +432,7 @@ export class ModelsManager {
 		if (magpieModelsBefore.length === 0 && runtime.getProviders().some((p) => p.id === "magpie")) {
 			await this.#refreshMagpie(false);
 		}
+		this.#indexRuntimeModels(runtime);
 		const creds = await runtime.listCredentials();
 		const configuredIds = new Set(creds.map((c) => c.providerId));
 		const providers: AgentModelProviderCatalog[] = [];

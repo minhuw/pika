@@ -64,10 +64,11 @@ import {
 	type WorkerInitMessage,
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
-import { normalizeChatroomName } from "./agent-telemetry.ts";
+import { normalizeChatroomName, reconstructTelemetryFromBranchEntries } from "./agent-telemetry.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
+import type { CachedModelMetadata } from "./models.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 import { deriveProjectIdentity } from "./repository.ts";
 import { assertAllowedNodePath, DEFAULT_HOST_WORKER_MAX_OLD_SPACE_MB, type Config } from "./store.ts";
@@ -117,6 +118,8 @@ export interface AgentManagerOptions {
 	onRunSettled?: (cwd: string, sessionId: string) => void;
 	fffHost?: FffHost;
 	relayBridge?: RelayWorkerBridge;
+	lookupModelInfo?: (providerId?: string, modelId?: string) => CachedModelMetadata | undefined;
+	resolveModelInfo?: (providerId?: string, modelId?: string) => Promise<CachedModelMetadata | undefined>;
 	/** Test overrides */
 	maxHostWorkers?: number;
 	maxCatalogAgents?: number;
@@ -153,6 +156,7 @@ export interface CatalogAgentRecord {
 	model?: string;
 	thinking?: string;
 	serviceTier?: ServiceTier;
+	contextWindow?: number;
 	sessionFile?: string;
 	projectKey?: string;
 	projectName?: string;
@@ -289,6 +293,8 @@ const KNOWN_CATALOG_RECORD_KEYS = new Set([
 	"provider",
 	"model",
 	"thinking",
+	"serviceTier",
+	"contextWindow",
 	"sessionFile",
 	"projectKey",
 	"projectName",
@@ -607,6 +613,7 @@ export class AgentManager {
 	#sessionIndexFileExtras: Record<string, unknown> | undefined;
 	#sessionIndexEntryExtras = new Map<string, Record<string, unknown>>();
 	#projectRefreshEpoch = new Map<string, number>();
+	#hydratingModelWindow = new Set<string>();
 
 	constructor(options: AgentManagerOptions) {
 		this.#options = options;
@@ -752,6 +759,9 @@ export class AgentManager {
 							...(rec.model ? { model: rec.model } : {}),
 							...(rec.thinking ? { thinking: rec.thinking } : {}),
 							...(isServiceTier(rec.serviceTier) ? { serviceTier: rec.serviceTier } : {}),
+							...(typeof rec.contextWindow === "number" && Number.isFinite(rec.contextWindow) && rec.contextWindow > 0
+								? { contextWindow: Math.round(rec.contextWindow) }
+								: {}),
 							...(rec.sessionFile ? { sessionFile: rec.sessionFile } : {}),
 							projectKey: typeof rec.projectKey === "string" && rec.projectKey ? rec.projectKey : fallbackIdentity!.projectKey,
 							projectName: typeof rec.projectName === "string" && rec.projectName ? rec.projectName : fallbackIdentity!.projectName,
@@ -835,6 +845,9 @@ export class AgentManager {
 							...(rec.model ? { model: rec.model } : {}),
 							...(rec.thinking ? { thinking: rec.thinking } : {}),
 							...(isServiceTier(rec.serviceTier) ? { serviceTier: rec.serviceTier } : {}),
+							...(typeof rec.contextWindow === "number" && Number.isFinite(rec.contextWindow) && rec.contextWindow > 0
+								? { contextWindow: Math.round(rec.contextWindow) }
+								: {}),
 							...(rec.sessionFile ? { sessionFile: rec.sessionFile } : {}),
 							conversationTools: normalizeConversationTools(rec.conversationTools),
 							createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
@@ -1624,7 +1637,12 @@ export class AgentManager {
 				if (msg.model) session.record.model = msg.model;
 				if (msg.thinking) session.record.thinking = msg.thinking;
 				if (isServiceTier(msg.serviceTier)) session.record.serviceTier = msg.serviceTier;
-				if (msg.contextUsage !== undefined) session.contextUsage = msg.contextUsage ?? undefined;
+				if (msg.contextUsage !== undefined) {
+					session.contextUsage = msg.contextUsage ?? undefined;
+					if (msg.contextUsage && msg.contextUsage.contextWindow > 0) {
+						session.record.contextWindow = Math.round(msg.contextUsage.contextWindow);
+					}
+				}
 				if (msg.telemetry !== undefined) session.telemetry = msg.telemetry;
 				if (msg.sessionModes !== undefined) session.sessionModes = msg.sessionModes;
 				if (msg.availableCommands !== undefined) session.availableCommands = msg.availableCommands;
@@ -1718,7 +1736,12 @@ export class AgentManager {
 				if (msg.model) session.record.model = msg.model;
 				if (msg.thinking) session.record.thinking = msg.thinking;
 				if (isServiceTier(msg.serviceTier)) session.record.serviceTier = msg.serviceTier;
-				if (msg.contextUsage !== undefined) session.contextUsage = msg.contextUsage ?? undefined;
+				if (msg.contextUsage !== undefined) {
+					session.contextUsage = msg.contextUsage ?? undefined;
+					if (msg.contextUsage && msg.contextUsage.contextWindow > 0) {
+						session.record.contextWindow = Math.round(msg.contextUsage.contextWindow);
+					}
+				}
 				if (msg.telemetry !== undefined) session.telemetry = msg.telemetry;
 				if (msg.sessionModes !== undefined) session.sessionModes = msg.sessionModes;
 				if (msg.availableCommands !== undefined) session.availableCommands = msg.availableCommands;
@@ -2698,6 +2721,137 @@ export class AgentManager {
 		return session;
 	}
 
+	/**
+	 * Reconstructs HUD telemetry (`usage`, `contextBreakdown`, `turns`, `toolStats`, `tokensPerSec`, `ttftMs`)
+	 * and `contextUsage` from local JSONL branch entries for hibernated sessions without waking a worker.
+	 * Preserves exact live runtime telemetry if already populated in memory before hibernation.
+	 */
+	#seedHibernatedTelemetryFromBranch(session: ManagedSession, branch: ParsedSessionLines["entries"]): void {
+		if (session.worker || branch.length === 0) return;
+		if (session.telemetry && session.contextUsage) return;
+
+		const rawBranch = branch.map((item) => item.parsed ?? item.stub);
+		let detectedProvider = session.record.provider;
+		let detectedModel = session.record.model;
+		for (const item of rawBranch) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as {
+				type?: unknown;
+				provider?: unknown;
+				modelId?: unknown;
+				message?: { role?: unknown; provider?: unknown; model?: unknown };
+			};
+			if (rec.type === "model_change") {
+				if (typeof rec.provider === "string" && rec.provider) detectedProvider = rec.provider;
+				if (typeof rec.modelId === "string" && rec.modelId) detectedModel = rec.modelId;
+			} else if (rec.type === "message" && rec.message?.role === "assistant") {
+				if (typeof rec.message.provider === "string" && rec.message.provider) detectedProvider = rec.message.provider;
+				if (typeof rec.message.model === "string" && rec.message.model) detectedModel = rec.message.model;
+			}
+		}
+
+		const cachedModel = this.#options.lookupModelInfo?.(detectedProvider, detectedModel);
+		const cachedCost = cachedModel?.cost
+			? {
+					input: cachedModel.cost.input,
+					output: cachedModel.cost.output,
+					cacheRead: cachedModel.cost.cacheRead ?? 0,
+					cacheWrite: cachedModel.cost.cacheWrite ?? 0,
+				}
+			: undefined;
+		const knownWindow = session.record.contextWindow ?? cachedModel?.contextWindow;
+		if (session.telemetry && !knownWindow) {
+			this.#scheduleModelWindowHydration(session, detectedProvider, detectedModel);
+			return;
+		}
+
+		const reconstructed = reconstructTelemetryFromBranchEntries(rawBranch, {
+			...(detectedProvider ? { provider: detectedProvider } : {}),
+			...(detectedModel ? { model: detectedModel } : {}),
+			...(knownWindow ? { contextWindow: knownWindow } : {}),
+			...(cachedCost ? { modelCost: cachedCost } : {}),
+		});
+
+		let catalogDirty = false;
+		if (!session.telemetry && reconstructed.telemetry) {
+			session.telemetry = reconstructed.telemetry;
+		} else if (session.telemetry && reconstructed.telemetry?.contextBreakdown && !session.telemetry.contextBreakdown) {
+			session.telemetry = { ...session.telemetry, contextBreakdown: reconstructed.telemetry.contextBreakdown };
+		}
+		if (!session.contextUsage && reconstructed.contextUsage) {
+			session.contextUsage = reconstructed.contextUsage;
+		}
+		if (!session.record.contextWindow && reconstructed.contextWindow && reconstructed.contextWindow > 0) {
+			session.record.contextWindow = reconstructed.contextWindow;
+			catalogDirty = true;
+		}
+		if (catalogDirty) {
+			this.#saveCatalog();
+		}
+		if (reconstructed.telemetry && !session.contextUsage) {
+			this.#scheduleModelWindowHydration(
+				session,
+				reconstructed.provider ?? detectedProvider,
+				reconstructed.model ?? detectedModel,
+			);
+		}
+	}
+
+	#scheduleModelWindowHydration(session: ManagedSession, provider: string | undefined, model: string | undefined): void {
+		if (!this.#options.resolveModelInfo || (!provider && !model)) return;
+		const agentId = session.record.agentId;
+		if (this.#hydratingModelWindow.has(agentId)) return;
+		this.#hydratingModelWindow.add(agentId);
+		void this.#options
+			.resolveModelInfo(provider, model)
+			.then((meta) => {
+				if (this.#disposed || !meta?.contextWindow || meta.contextWindow <= 0) return;
+				const current = this.#sessions.get(agentId);
+				if (!current || current.worker || current.contextUsage) return;
+				current.record.contextWindow = meta.contextWindow;
+				if (!current.record.sessionFile || !existsSync(current.record.sessionFile)) return;
+				const parsed = readSessionEntriesFromFile(current.record.sessionFile);
+				const branch = buildBranchOrder(parsed, current.record.leafId);
+				if (branch.length === 0) return;
+				const hydratedCost = meta.cost
+					? {
+							input: meta.cost.input,
+							output: meta.cost.output,
+							cacheRead: meta.cost.cacheRead ?? 0,
+							cacheWrite: meta.cost.cacheWrite ?? 0,
+						}
+					: undefined;
+				const reconstructed = reconstructTelemetryFromBranchEntries(
+					branch.map((item) => item.parsed ?? item.stub),
+					{
+						...(provider ? { provider } : {}),
+						...(model ? { model } : {}),
+						contextWindow: meta.contextWindow,
+						...(hydratedCost ? { modelCost: hydratedCost } : {}),
+					},
+				);
+				if (reconstructed.contextUsage) current.contextUsage = reconstructed.contextUsage;
+				if (reconstructed.telemetry) {
+					current.telemetry = current.telemetry
+						? {
+								...current.telemetry,
+								...(reconstructed.telemetry.contextBreakdown
+									? { contextBreakdown: reconstructed.telemetry.contextBreakdown }
+									: {}),
+							}
+						: reconstructed.telemetry;
+				}
+				this.#saveCatalog();
+				this.#options.broadcast({ type: "agent.status", agent: this.#info(current) });
+			})
+			.catch(() => {
+				/* best effort */
+			})
+			.finally(() => {
+				this.#hydratingModelWindow.delete(agentId);
+			});
+	}
+
 	attach(
 		peer: AgentPeer,
 		params: { agentId: string; afterEntryId?: string; limit?: number },
@@ -2729,6 +2883,7 @@ export class AgentManager {
 				}
 			}
 		}
+		this.#seedHibernatedTelemetryFromBranch(session, branch);
 
 		let slice: ParsedSessionLines["entries"];
 		let hasMoreBefore = false;
@@ -2857,6 +3012,12 @@ export class AgentManager {
 			if (command.type === "set_model") {
 				session.record.provider = command.provider;
 				session.record.model = command.modelId;
+				const nextWindow = this.#options.lookupModelInfo?.(command.provider, command.modelId)?.contextWindow;
+				if (nextWindow && nextWindow > 0) {
+					session.record.contextWindow = nextWindow;
+				} else {
+					delete session.record.contextWindow;
+				}
 				if (command.thinking !== undefined) {
 					session.record.thinking = command.thinking;
 				}

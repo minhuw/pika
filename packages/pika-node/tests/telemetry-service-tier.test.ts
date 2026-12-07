@@ -2,7 +2,7 @@
  * Unit and integration tests for live Agent View HUD telemetry aggregation, per-tool `durationMs`,
  * throttled telemetry broadcasting, best-effort Relay chatroom summaries, and `serviceTier` support.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -17,13 +17,16 @@ import {
 import { projectSessionEvent } from "../src/agent-host.ts";
 import {
 	AgentTelemetryTracker,
+	estimateBranchContextComposition,
 	estimateSessionContextComposition,
 	forwardServiceTierToSession,
+	inferContextWindowFromModelId,
 	installServiceTierWrapper,
 	MAX_SPARKLINE_SAMPLES,
 	MAX_TELEMETRY_TURNS,
 	MAX_TOOL_HOTSPOTS,
 	modelSupportsServiceTier,
+	reconstructTelemetryFromBranchEntries,
 	serviceTierToProviderValue,
 	summarizeToolArgs,
 	TelemetryBroadcaster,
@@ -31,6 +34,7 @@ import {
 	type ServiceTierSessionLike,
 } from "../src/agent-telemetry.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
+import type { ModelsManagerOptions } from "../src/models.ts";
 import { ensureDirs } from "../src/paths.ts";
 import { saveConfig } from "../src/store.ts";
 import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, type InnerClient } from "./support.ts";
@@ -63,6 +67,8 @@ function createEnv(
 		telemetryThrottleMs?: number;
 		home?: ReturnType<typeof tempHome>;
 		workspace?: ReturnType<typeof tempWorkspace>;
+		modelsOptions?: Partial<ModelsManagerOptions>;
+		beforeDaemon?: (home: ReturnType<typeof tempHome>, workspace: ReturnType<typeof tempWorkspace>) => void;
 	} = {},
 ): TestEnv {
 	const home = options.home ?? tempHome();
@@ -73,6 +79,7 @@ function createEnv(
 		roots: [workspace.dir],
 		server: { url: "https://pika.example", credential: `pkn_${"b".repeat(43)}` },
 	});
+	options.beforeDaemon?.(home, workspace);
 
 	const daemon = new Daemon({
 		paths: home,
@@ -84,6 +91,7 @@ function createEnv(
 			...(options.idleHibernateMs !== undefined ? { idleHibernateMs: options.idleHibernateMs } : {}),
 			...(options.telemetryThrottleMs !== undefined ? { telemetryThrottleMs: options.telemetryThrottleMs } : {}),
 		},
+		...(options.modelsOptions ? { modelsOptions: options.modelsOptions } : {}),
 	});
 
 	let peerSeq = 0;
@@ -1011,4 +1019,394 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 		});
 		expect(flexAgent.serviceTier).toBe("flex");
 	}, 25_000);
+
+	it("reconstructs full historical HUD telemetry (tokens, cost, 7-category breakdown, waterfall timings, tool stats) from JSONL entries", () => {
+		expect(inferContextWindowFromModelId("grok/grok-4.7@500k")).toBe(500_000);
+		expect(inferContextWindowFromModelId("claude-opus-5-5@1m")).toBe(1_000_000);
+		expect(inferContextWindowFromModelId("gpt-6.2-sol")).toBeUndefined();
+
+		const t0 = 1_796_667_796_000;
+		const entries = [
+			{ id: "mc1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" },
+			{
+				id: "cs1",
+				parentId: "mc1",
+				type: "custom",
+				customType: "pi-extensions.context-snapshot",
+				data: {
+					hash: "abc",
+					sections: { preamble: "System prompt instructions ".repeat(80) },
+					tools: [
+						{ name: "web_search", description: "Search the web", parameters: { type: "object", properties: { q: { type: "string" } } } },
+					],
+				},
+			},
+			{
+				id: "u1",
+				parentId: "cs1",
+				type: "message",
+				timestamp: new Date(t0).toISOString(),
+				message: { role: "user", content: [{ type: "text", text: "Evaluate the 100-server study sample." }], timestamp: t0 },
+			},
+			{
+				id: "a1",
+				parentId: "u1",
+				type: "message",
+				timestamp: new Date(t0 + 14_000).toISOString(),
+				message: {
+					role: "assistant",
+					provider: "magpie",
+					model: "grok/grok-4.7@500k",
+					timestamp: t0 + 10,
+					stopReason: "toolUse",
+					content: [
+						{ type: "thinking", thinking: "Thinking through study sample criteria ".repeat(40) },
+						{ type: "toolCall", id: "tc-1", name: "web_search", arguments: { query: "server benchmark sample" } },
+					],
+					usage: {
+						input: 5_000,
+						output: 1_000,
+						reasoning: 800,
+						cacheRead: 1_000,
+						cacheWrite: 0,
+						totalTokens: 7_000,
+						cost: { input: 0.01, output: 0.006, cacheRead: 0.0005, cacheWrite: 0, total: 0.0165 },
+					},
+				},
+			},
+			{
+				id: "tm1",
+				parentId: "a1",
+				type: "custom",
+				customType: "pi-extensions.timing",
+				data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 3_950, firstTokenAt: t0 + 4_000, firstToken: "thinking" },
+			},
+			{
+				id: "tr1",
+				parentId: "tm1",
+				type: "message",
+				timestamp: new Date(t0 + 16_500).toISOString(),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc-1",
+					toolName: "web_search",
+					isError: false,
+					content: [{ type: "text", text: "Search findings ".repeat(30) }],
+					timestamp: t0 + 16_500,
+				},
+			},
+			{
+				id: "a2",
+				parentId: "tr1",
+				type: "message",
+				timestamp: new Date(t0 + 26_500).toISOString(),
+				message: {
+					role: "assistant",
+					provider: "magpie",
+					model: "grok/grok-4.7@500k",
+					timestamp: t0 + 16_520,
+					stopReason: "stop",
+					content: [
+						{ type: "thinking", thinking: "Synthesizing findings ".repeat(20) },
+						{ type: "text", text: "Here is a defensible 100-server study design ".repeat(30) },
+					],
+					usage: {
+						input: 1_000,
+						output: 800,
+						reasoning: 300,
+						cacheRead: 6_500,
+						cacheWrite: 0,
+						totalTokens: 8_300,
+						cost: { input: 0.002, output: 0.0048, cacheRead: 0.00325, cacheWrite: 0, total: 0.01005 },
+					},
+				},
+			},
+			{
+				id: "tm2",
+				parentId: "a2",
+				type: "custom",
+				customType: "pi-extensions.timing",
+				data: { targetEntryId: "a2", sentAt: t0 + 16_500, responseAt: t0 + 18_400, firstTokenAt: t0 + 18_500, firstToken: "thinking" },
+			},
+		];
+
+		const comp = estimateBranchContextComposition(entries);
+		expect(comp.composition?.systemPrompt).toBeGreaterThan(0);
+		expect(comp.composition?.toolDefinitions).toBeGreaterThan(0);
+		expect(comp.composition?.toolCalls).toBeGreaterThan(0);
+		expect(comp.composition?.toolResults).toBeGreaterThan(0);
+
+		const reconstructed = reconstructTelemetryFromBranchEntries(entries);
+		expect(reconstructed.provider).toBe("magpie");
+		expect(reconstructed.model).toBe("grok/grok-4.7@500k");
+		expect(reconstructed.contextWindow).toBe(500_000);
+		expect(reconstructed.contextUsage).toEqual({ tokens: 8_300, contextWindow: 500_000, percent: 2 });
+
+		const tel = reconstructed.telemetry!;
+		expect(tel).toBeDefined();
+		expect(isAgentTelemetrySnapshot(tel)).toBe(true);
+		// Cumulative tokens + cost across both turns
+		expect(tel.usage?.input).toBe(6_000);
+		expect(tel.usage?.cacheRead).toBe(7_500);
+		expect(tel.usage?.thinking).toBe(1_100);
+		expect(tel.usage?.output).toBe(700);
+		expect(tel.usage?.costUsd).toBeCloseTo(0.02655, 5);
+		// Waterfall timings: turn 1 = 4s TTFT + 10s gen (1000 tok => 100 tok/s) + 2.5s tool; turn 2 = 2s TTFT + 8s gen (800 tok => 100 tok/s)
+		expect(tel.turns?.length).toBe(2);
+		expect(tel.turns?.[0]?.ttftMs).toBe(4_000);
+		expect(tel.turns?.[0]?.thinkingMs).toBe(8_000);
+		expect(tel.turns?.[0]?.outputMs).toBe(2_000);
+		expect(tel.turns?.[0]?.toolMs).toBe(2_500);
+		expect(tel.turns?.[0]?.tokensPerSec).toBe(100);
+		expect(tel.turns?.[1]?.ttftMs).toBe(2_000);
+		expect(tel.turns?.[1]?.tokensPerSec).toBe(100);
+		expect(tel.ttftMs).toBe(2_000);
+		expect(tel.tokensPerSec).toBe(100);
+		// Tool stats
+		expect(tel.toolStats?.totalCalls).toBe(1);
+		expect(tel.toolStats?.errorCount).toBe(0);
+		expect(tel.toolStats?.totalDurationMs).toBe(2_500);
+		expect(tel.toolStats?.byTool[0]?.name).toBe("web_search");
+		// Semantic 7-category contextBreakdown sums cleanly to 8,300
+		const cb = tel.contextBreakdown!;
+		expect(cb.window).toBe(500_000);
+		const semanticTotal =
+			(cb.systemPrompt ?? 0) +
+			(cb.toolDefinitions ?? 0) +
+			(cb.userMessages ?? 0) +
+			(cb.assistantText ?? 0) +
+			(cb.toolCalls ?? 0) +
+			(cb.toolResults ?? 0) +
+			cb.thinking;
+		expect(semanticTotal).toBe(8_300);
+	});
+
+	it("returns reconstructed telemetry on hibernated agent.attach with 0 live workers and hydrates model contextWindow in background", async () => {
+		const t0 = 1_796_667_800_000;
+		const env = createEnv({
+			modelsOptions: {
+				runtimeFactory: async () => ({
+					getProviders: () => [{ id: "magpie", name: "Magpie" }],
+					getModels: (providerId?: string) =>
+						providerId === "magpie"
+							? [
+									{
+										id: "gpt-6.2-sol",
+										name: "GPT-6.2 Sol",
+										reasoning: true,
+										contextWindow: 1_050_000,
+										cost: { input: 2, output: 10, cacheRead: 0.5, cacheWrite: 0 },
+									},
+								]
+							: [],
+					listCredentials: async () => [{ providerId: "magpie", type: "api_key" as const }],
+					login: async () => {
+						throw new Error("unused");
+					},
+					logout: async () => {},
+				}),
+			},
+			beforeDaemon(home) {
+				const convDir1 = join(home.conversationsDir, "sess_hist_grok");
+				const convDir2 = join(home.conversationsDir, "sess_hist_sol");
+				mkdirSync(convDir1, { recursive: true });
+				mkdirSync(convDir2, { recursive: true });
+
+				const file1 = join(convDir1, "sess_hist_grok.jsonl");
+				writeFileSync(
+					file1,
+					[
+						JSON.stringify({ type: "session", version: 3, id: "sess_hist_grok", timestamp: new Date(t0).toISOString(), cwd: convDir1 }),
+						JSON.stringify({ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" }),
+						JSON.stringify({
+							id: "c1",
+							parentId: "m1",
+							type: "custom",
+							customType: "pi-extensions.context-snapshot",
+							data: { hash: "h1", sections: { preamble: "System instructions ".repeat(60) }, tools: [] },
+						}),
+						JSON.stringify({
+							id: "u1",
+							parentId: "c1",
+							type: "message",
+							timestamp: new Date(t0).toISOString(),
+							message: { role: "user", content: [{ type: "text", text: "Assess sample size" }], timestamp: t0 },
+						}),
+						JSON.stringify({
+							id: "a1",
+							parentId: "u1",
+							type: "message",
+							timestamp: new Date(t0 + 24_000).toISOString(),
+							message: {
+								role: "assistant",
+								provider: "magpie",
+								model: "grok/grok-4.7@500k",
+								stopReason: "stop",
+								timestamp: t0 + 10,
+								content: [
+									{ type: "thinking", thinking: "Reasoning ".repeat(50) },
+									{ type: "text", text: "Answer ".repeat(50) },
+								],
+								usage: {
+									input: 5_000,
+									output: 2_000,
+									reasoning: 1_500,
+									cacheRead: 1_000,
+									cacheWrite: 0,
+									totalTokens: 8_000,
+									cost: { input: 0.01, output: 0.012, cacheRead: 0.0005, cacheWrite: 0, total: 0.0225 },
+								},
+							},
+						}),
+						JSON.stringify({
+							id: "t1",
+							parentId: "a1",
+							type: "custom",
+							customType: "pi-extensions.timing",
+							data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 3_980, firstTokenAt: t0 + 4_000, firstToken: "thinking" },
+						}),
+					].join("\n") + "\n",
+					"utf8",
+				);
+
+				const file2 = join(convDir2, "sess_hist_sol.jsonl");
+				writeFileSync(
+					file2,
+					[
+						JSON.stringify({ type: "session", version: 3, id: "sess_hist_sol", timestamp: new Date(t0).toISOString(), cwd: convDir2 }),
+						JSON.stringify({ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "gpt-6.2-sol" }),
+						JSON.stringify({
+							id: "c1",
+							parentId: "m1",
+							type: "custom",
+							customType: "pi-extensions.context-snapshot",
+							data: { hash: "h2", sections: { preamble: "System instructions ".repeat(60) }, tools: [] },
+						}),
+						JSON.stringify({
+							id: "a1",
+							parentId: "c1",
+							type: "message",
+							timestamp: new Date(t0 + 12_000).toISOString(),
+							message: {
+								role: "assistant",
+								provider: "magpie",
+								model: "gpt-6.2-sol",
+								stopReason: "stop",
+								timestamp: t0 + 10,
+								content: [{ type: "text", text: "Methodology review ".repeat(50) }],
+								usage: {
+									input: 11_000,
+									output: 10_000,
+									reasoning: 8_000,
+									cacheRead: 0,
+									cacheWrite: 0,
+									totalTokens: 21_000,
+									cost: { input: 0.022, output: 0.1, cacheRead: 0, cacheWrite: 0, total: 0.122 },
+								},
+							},
+						}),
+						JSON.stringify({
+							id: "t1",
+							parentId: "a1",
+							type: "custom",
+							customType: "pi-extensions.timing",
+							data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 1_900, firstTokenAt: t0 + 2_000, firstToken: "thinking" },
+						}),
+					].join("\n") + "\n",
+					"utf8",
+				);
+
+				writeFileSync(
+					home.conversations,
+					JSON.stringify({
+						version: 1,
+						conversations: [
+							{
+								agentId: "a3333333333333333",
+								sessionId: "sess_hist_grok",
+								rootSessionId: "sess_hist_grok",
+								sessionIds: ["sess_hist_grok"],
+								kind: "conversation",
+								name: "Grok Sample Study",
+								cwd: convDir1,
+								realCwd: convDir1,
+								provider: "magpie",
+								model: "grok/grok-4.7@500k",
+								archived: false,
+								pinned: false,
+								generation: 1,
+								leafId: "t1",
+								sessionFile: file1,
+								createdAt: 1000,
+								updatedAt: 2000,
+								runState: "hibernated",
+							},
+							{
+								agentId: "a4444444444444444",
+								sessionId: "sess_hist_sol",
+								rootSessionId: "sess_hist_sol",
+								sessionIds: ["sess_hist_sol"],
+								kind: "conversation",
+								name: "Sol Corpus Review",
+								cwd: convDir2,
+								realCwd: convDir2,
+								provider: "magpie",
+								model: "gpt-6.2-sol",
+								archived: false,
+								pinned: false,
+								generation: 1,
+								leafId: "t1",
+								sessionFile: file2,
+								createdAt: 1000,
+								updatedAt: 3000,
+								runState: "hibernated",
+							},
+						],
+					}),
+					"utf8",
+				);
+			},
+		});
+
+		const c = env.connect("admin", "history-stats-peer");
+
+		// 1. `@500k` model: returns complete telemetry + contextUsage + 7-category breakdown synchronously on attach (0 live workers).
+		const attachGrok = await c.request<{ agent: AgentInfo }>("agent.attach", { agentId: "a3333333333333333" });
+		expect(env.daemon.agents.liveCount).toBe(0);
+		expect(isAgentInfo(attachGrok.agent)).toBe(true);
+		expect(attachGrok.agent.contextUsage).toEqual({ tokens: 8_000, contextWindow: 500_000, percent: 2 });
+		expect(attachGrok.agent.telemetry?.usage?.costUsd).toBeCloseTo(0.0225, 5);
+		expect(attachGrok.agent.telemetry?.tokensPerSec).toBe(100);
+		expect(attachGrok.agent.telemetry?.ttftMs).toBe(4_000);
+		expect(attachGrok.agent.telemetry?.contextBreakdown?.window).toBe(500_000);
+		expect(attachGrok.agent.telemetry?.contextBreakdown?.systemPrompt).toBeGreaterThan(0);
+
+		// 2. Model without suffix (`gpt-6.2-sol`): immediately returns usage/turns/speed on attach, then hydrates
+		//    `contextWindow = 1_050_000` from ModelsManager in background and broadcasts `agent.status` (still 0 live workers!).
+		const hydratedStatus = c.inbox.waitFor(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === "a4444444444444444" &&
+				(m.agent as AgentInfo).contextUsage?.contextWindow === 1_050_000,
+			5_000,
+		);
+		const attachSol = await c.request<{ agent: AgentInfo }>("agent.attach", { agentId: "a4444444444444444" });
+		expect(env.daemon.agents.liveCount).toBe(0);
+		expect(attachSol.agent.telemetry?.usage?.totalTokens).toBe(21_000);
+		expect(attachSol.agent.telemetry?.usage?.costUsd).toBeCloseTo(0.122, 5);
+		expect(attachSol.agent.telemetry?.tokensPerSec).toBe(1_000);
+
+		const solUpdated = (await hydratedStatus).agent as AgentInfo;
+		expect(env.daemon.agents.liveCount).toBe(0);
+		expect(solUpdated.contextUsage).toEqual({ tokens: 21_000, contextWindow: 1_050_000, percent: 2 });
+		expect(solUpdated.telemetry?.contextBreakdown?.window).toBe(1_050_000);
+		expect(solUpdated.telemetry?.contextBreakdown?.systemPrompt).toBeGreaterThan(0);
+
+		// Persisted `contextWindow` in conversations.json so future cold starts have it synchronously.
+		const saved = JSON.parse(readFileSync(env.home.conversations, "utf8")) as {
+			conversations: Array<{ agentId: string; contextWindow?: number }>;
+		};
+		expect(saved.conversations.find((item) => item.agentId === "a3333333333333333")?.contextWindow).toBe(500_000);
+		expect(saved.conversations.find((item) => item.agentId === "a4444444444444444")?.contextWindow).toBe(1_050_000);
+	});
 });

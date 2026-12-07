@@ -202,6 +202,12 @@ export class Daemon {
 			log: this.#log,
 		});
 
+		this.models = new ModelsManager({
+			paths: this.paths,
+			log: this.#log,
+			...options.modelsOptions,
+		});
+
 		this.agents = new AgentManager({
 			paths: this.paths,
 			config: () => this.config(),
@@ -220,13 +226,9 @@ export class Daemon {
 				this.dream.onRunSettled(cwd);
 			},
 			fffHost: this.fffHost,
+			lookupModelInfo: (providerId, modelId) => this.models.lookupCachedModel(providerId, modelId),
+			resolveModelInfo: (providerId, modelId) => this.models.resolveModelInfo(providerId, modelId),
 			...options.agentOptions,
-		});
-
-		this.models = new ModelsManager({
-			paths: this.paths,
-			log: this.#log,
-			...options.modelsOptions,
 		});
 
 		this.rtc = new RtcManager({
