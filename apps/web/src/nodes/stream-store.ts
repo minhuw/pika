@@ -24,6 +24,7 @@ export interface AgentStreamSnapshot {
 	readonly subagentsTelemetry?: Record<string, unknown>;
 	readonly herderRuns: Readonly<Record<string, Record<string, unknown>>>;
 	readonly councils?: Readonly<Record<string, Record<string, unknown>>>;
+	readonly swarmBoard?: Record<string, unknown>;
 	readonly processes: readonly Record<string, unknown>[];
 	/** True once `setProcesses` has delivered an authoritative `processes_state` (including empty `[]`). */
 	readonly hasProcesses: boolean;
@@ -80,6 +81,7 @@ interface AgentStreamBucket {
 	subagentsTelemetry?: Record<string, unknown>;
 	herderRuns: Record<string, Record<string, unknown>>;
 	councils?: Record<string, Record<string, unknown>>;
+	swarmBoard?: Record<string, unknown>;
 	processes: Record<string, unknown>[];
 	hasProcesses: boolean;
 	handoffKeys: Map<string, string>;
@@ -223,6 +225,7 @@ function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
 		...(bucket.subagentsTelemetry !== undefined ? { subagentsTelemetry: bucket.subagentsTelemetry } : {}),
 		herderRuns,
 		...(councils !== undefined ? { councils } : {}),
+		...(bucket.swarmBoard !== undefined ? { swarmBoard: bucket.swarmBoard } : {}),
 		processes,
 		hasProcesses: bucket.hasProcesses,
 		handoffKeys,
@@ -433,6 +436,15 @@ export class AgentStreamStore {
 		this.#markDirty(key);
 	}
 
+	applySwarmBoard(node: string, agentId: string, board: Record<string, unknown> | undefined): void {
+		if (this.#disposed) return;
+		const key = streamKey(node, agentId);
+		const bucket = this.#bucket(key, node, agentId);
+		bucket.swarmBoard = board;
+		bucket.metaDirty = true;
+		this.#markDirty(key);
+	}
+
 	setProcesses(node: string, agentId: string, processes: Record<string, unknown>[]): void {
 		if (this.#disposed) return;
 		const key = streamKey(node, agentId);
@@ -571,6 +583,7 @@ export class AgentStreamStore {
 		subagentsTelemetry?: Record<string, unknown>;
 		herderRuns: Record<string, Record<string, unknown>>;
 		councils?: Record<string, Record<string, unknown>>;
+		swarmBoard?: Record<string, unknown>;
 		processes: Record<string, unknown>[];
 		hasProcesses: boolean;
 	} {
@@ -582,6 +595,7 @@ export class AgentStreamStore {
 			...(bucket.subagentsTelemetry !== undefined ? { subagentsTelemetry: bucket.subagentsTelemetry } : {}),
 			herderRuns: { ...bucket.herderRuns },
 			...(bucket.councils !== undefined ? { councils: { ...bucket.councils } } : {}),
+			...(bucket.swarmBoard !== undefined ? { swarmBoard: bucket.swarmBoard } : {}),
 			processes: [...bucket.processes],
 			hasProcesses: bucket.hasProcesses,
 		};

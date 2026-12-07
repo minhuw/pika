@@ -316,6 +316,72 @@ describe("ModeStatusPill", () => {
 		fireEvent.click(interactiveItem);
 		expect(onToggle).toHaveBeenCalledWith(false);
 	});
+
+	it("toggles Swarm coordination mode in the dropdown and renders a clickable Swarm status chip without middle dots", async () => {
+		const onToggleSelfdrive = vi.fn();
+		const onToggleSwarm = vi.fn();
+		const onOpenSwarmBoard = vi.fn();
+		const { rerender } = render(
+			<ModeStatusPill
+				sessionModes={["interactive"]}
+				onToggleSelfdrive={onToggleSelfdrive}
+				onToggleSwarm={onToggleSwarm}
+				onOpenSwarmBoard={onOpenSwarmBoard}
+			/>,
+		);
+
+		expect(document.querySelector("[data-swarm-chip]")).toBeNull();
+
+		// Open dropdown and toggle Swarm on.
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-mode-pill]")!);
+		const swarmOption = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-mode-option='swarm']");
+			if (!el) throw new Error("Swarm dropdown option missing");
+			return el;
+		});
+		fireEvent.click(swarmOption);
+		expect(onToggleSwarm).toHaveBeenCalledWith(true);
+
+		// Re-render with Swarm active and a live board containing 1 blocked + 2 doing cards.
+		rerender(
+			<ModeStatusPill
+				sessionModes={["interactive", "swarm"]}
+				onToggleSelfdrive={onToggleSelfdrive}
+				onToggleSwarm={onToggleSwarm}
+				onOpenSwarmBoard={onOpenSwarmBoard}
+				swarmBoard={{
+					version: 1,
+					updatedAt: 1_765_152_000_000,
+					cards: [
+						{ id: "c1", title: "Blocked task", status: "blocked", agent: "auditor" },
+						{ id: "c2", title: "Doing task A", status: "doing", agent: "builder-1" },
+						{ id: "c3", title: "Doing task B", status: "doing", agent: "builder-2" },
+					],
+				}}
+			/>,
+		);
+
+		const swarmChip = document.querySelector<HTMLButtonElement>("[data-swarm-chip]")!;
+		expect(swarmChip).not.toBeNull();
+		expect(swarmChip.dataset.swarmBlocked).toBe("1");
+		expect(swarmChip.textContent).toContain("Swarm");
+		expect(swarmChip.textContent).toContain("1 blocked");
+		expect(swarmChip.textContent).not.toContain("·");
+
+		fireEvent.click(swarmChip);
+		expect(onOpenSwarmBoard).toHaveBeenCalledTimes(1);
+
+		// Toggle Swarm off via dropdown.
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-mode-pill]")!);
+		const swarmOptionOn = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-mode-option='swarm']");
+			if (!el) throw new Error("Swarm dropdown option missing");
+			return el;
+		});
+		expect(swarmOptionOn.dataset.selected).toBe("true");
+		fireEvent.click(swarmOptionOn);
+		expect(onToggleSwarm).toHaveBeenCalledWith(false);
+	});
 });
 
 describe("ComposerDock", () => {

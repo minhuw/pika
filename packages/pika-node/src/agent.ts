@@ -374,6 +374,21 @@ function readSessionNameFromParsedEntries(entries: ParsedSessionLines["entries"]
 	return undefined;
 }
 
+/** Reads persisted branch swarm mode (`customType: "swarm"`), matching `delegation/swarm.ts` `active ?? base`. */
+function readPersistedSwarmModeFromBranch(branch: ParsedSessionLines["entries"]): boolean {
+	let pin: boolean | undefined;
+	let active: boolean | undefined;
+	for (const item of branch) {
+		const parsed = item.parsed as { type?: unknown; customType?: unknown; data?: { base?: unknown; active?: unknown } } | undefined;
+		if (!parsed || parsed.type !== "custom" || parsed.customType !== "swarm" || !parsed.data || typeof parsed.data !== "object") {
+			continue;
+		}
+		if (typeof parsed.data.base === "boolean") pin = parsed.data.base;
+		else if (typeof parsed.data.active === "boolean") active = parsed.data.active;
+	}
+	return (active ?? pin) === true;
+}
+
 function readSessionKindFromFile(filePath: string): AgentKind | undefined {
 	if (!existsSync(filePath)) return undefined;
 	try {
@@ -1999,7 +2014,10 @@ export class AgentManager {
 			session.record.runState = "hibernated";
 			session.record.updatedAt = Date.now();
 			session.pendingRequests.clear();
-			if (session.sessionModes && session.sessionModes.length > 0) session.sessionModes = [];
+			if (session.sessionModes && session.sessionModes.length > 0) {
+				// Preserve persistent branch modes (`swarm`); drop volatile runtime-only modes (`selfdrive`, `goal`, `herder`).
+				session.sessionModes = session.sessionModes.includes("swarm") ? ["swarm"] : [];
+			}
 			this.#saveCatalog();
 			this.#options.broadcast({ type: "agent.status", agent: this.#info(session) });
 			this.#options.onChanged?.();
@@ -2884,6 +2902,13 @@ export class AgentManager {
 			}
 		}
 		this.#seedHibernatedTelemetryFromBranch(session, branch);
+		if (!session.worker && session.record.kind !== "conversation") {
+			if (readPersistedSwarmModeFromBranch(branch)) {
+				session.sessionModes = ["swarm"];
+			} else if (session.sessionModes?.includes("swarm")) {
+				session.sessionModes = session.sessionModes.filter((m) => m !== "swarm");
+			}
+		}
 
 		let slice: ParsedSessionLines["entries"];
 		let hasMoreBefore = false;

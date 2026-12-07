@@ -61,9 +61,14 @@ async function mountWiredWorkspace({
 		capabilities: [...baseWelcome().capabilities, "agent", "checkouts", "files", "git.status", "rtc"],
 	});
 
+	const commands: Array<{ agentId: string; command: unknown }> = [];
 	const baseOnMessage = fake.onMessage;
 	fake.onMessage = (message: ClientMessage, node: FakeNode) => {
 		if ("id" in message) {
+			if (message.type === "agent.command") {
+				commands.push({ agentId: message.agentId, command: message.command });
+				return void node.send({ type: "reply", id: message.id, result: { ok: true } } as NodeMessage);
+			}
 			if (message.type === "term.list") {
 				return void node.send({ type: "reply", id: message.id, result: { terminals: [] } } as NodeMessage);
 			}
@@ -172,6 +177,9 @@ async function mountWiredWorkspace({
 
 	return {
 		view,
+		fake,
+		repo,
+		commands,
 		cleanup: async () => {
 			view.unmount();
 			client?.dispose();
@@ -414,6 +422,89 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(document.querySelector("[data-file-panel] [data-activity='changes']")?.getAttribute("aria-pressed")).toBe("true");
 			await waitFor(() => expect(document.querySelector("[data-workspace-bar] [data-tab-kind='diff']")).not.toBeNull());
 			expect(document.querySelector("[data-tab-strip]")).toBeNull();
+		} finally {
+			await ctx.cleanup();
+		}
+	});
+
+	it("surfaces live Swarm Board alerts in the top strip, opens the floating Inspector from the Composer Swarm chip, sorts cards by priority, and dispatches /swarm board clear", async () => {
+		const ctx = await mountWiredWorkspace();
+		try {
+			// Push a live `swarm_board` event containing blocked, doing, todo, and done cards.
+			await act(async () => {
+				await ctx.fake.send({
+					type: "agent.status",
+					agent: makeAgent({ checkoutId: ctx.repo.id, sessionModes: ["selfdrive", "swarm"] }),
+				} as NodeMessage);
+				await ctx.fake.send({
+					type: "agent.event",
+					agentId: "ag-v2",
+					event: {
+						type: "swarm_board",
+						board: {
+							version: 1,
+							sessionId: "sess-v2",
+							updatedAt: 1_765_152_000_000,
+							cards: [
+								{ id: "c-done", title: "Settled task", status: "done", agent: "worker-3", updatedAt: 100 },
+								{ id: "c-todo", title: "Queued task", status: "todo", updatedAt: 200 },
+								{ id: "c-doing", title: "Active task", status: "doing", agent: "worker-2", updatedAt: 300 },
+								{
+									id: "c-blocked",
+									title: "Blocked decision",
+									status: "blocked",
+									agent: "worker-1",
+									note: "Waiting on API contract",
+									updatedAt: 400,
+								},
+							],
+						},
+					},
+				} as NodeMessage);
+				await settle(20);
+			});
+
+			// 1. Top strip Inspector toggle shows amber alert dot while Inspector is closed.
+			await waitFor(() => expect(document.querySelector("[data-highlights-activity-dot][data-highlights-alert='true']")).not.toBeNull());
+
+			// 2. Composer Swarm chip displays `1 blocked` without middle dots and opens the floating Inspector on click.
+			const swarmChip = await waitFor(() => {
+				const el = document.querySelector<HTMLButtonElement>("[data-swarm-chip]");
+				if (!el || !el.textContent?.includes("1 blocked")) throw new Error("Swarm blocked chip not ready");
+				return el;
+			});
+			expect(swarmChip.dataset.swarmBlocked).toBe("1");
+			expect(swarmChip.textContent).not.toContain("·");
+
+			fireEvent.click(swarmChip);
+			const swarmSection = await waitFor(() => {
+				const el = document.querySelector<HTMLElement>("[data-floating-highlights] [data-highlights-section='swarm']");
+				if (!el) throw new Error("Swarm Board section not visible in Inspector");
+				return el;
+			});
+
+			// 3. Cards are sorted strictly `blocked -> doing -> todo -> done` and show notes + summary counts.
+			const renderedIds = Array.from(swarmSection.querySelectorAll<HTMLElement>("[data-highlights-swarm-card]")).map(
+				(el) => el.dataset.highlightsSwarmCard,
+			);
+			expect(renderedIds).toEqual(["c-blocked", "c-doing", "c-todo", "c-done"]);
+			expect(swarmSection.querySelector("[data-highlights-swarm-summary]")?.textContent).toContain("1 blocked");
+			expect(swarmSection.querySelector("[data-swarm-card-note]")?.textContent).toContain("Waiting on API contract");
+
+			// 4. Clicking Clear dispatches `/swarm board clear`.
+			const clearBtn = swarmSection.querySelector<HTMLButtonElement>("[data-highlights-clear-swarm]")!;
+			expect(clearBtn).not.toBeNull();
+			fireEvent.click(clearBtn);
+			await waitFor(() =>
+				expect(
+					ctx.commands.some(
+						(entry) =>
+							entry.agentId === "ag-v2" &&
+							(entry.command as { type?: string; message?: string }).type === "prompt" &&
+							(entry.command as { type?: string; message?: string }).message === "/swarm board clear",
+					),
+				).toBe(true),
+			);
 		} finally {
 			await ctx.cleanup();
 		}

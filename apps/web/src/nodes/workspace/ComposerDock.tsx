@@ -448,6 +448,9 @@ export interface ComposerDockProps {
 	sessionModes?: readonly string[];
 	selfdrive?: boolean;
 	onToggleSelfdrive?: (nextEnabled: boolean) => void;
+	onToggleSwarm?: (nextEnabled: boolean) => void;
+	swarmBoard?: Record<string, unknown>;
+	onOpenSwarmBoard?: () => void;
 	/** Live context usage for the Context Memory Map; clicking invokes `onCompact`. */
 	contextUsage?: HarnessContextUsage;
 	onCompact?: () => void;
@@ -526,6 +529,9 @@ export function ComposerDock({
 	sessionModes,
 	selfdrive,
 	onToggleSelfdrive,
+	onToggleSwarm,
+	swarmBoard,
+	onOpenSwarmBoard,
 	contextUsage,
 	onCompact,
 	compacting = false,
@@ -1651,6 +1657,9 @@ export function ComposerDock({
 							sessionModes={sessionModes}
 							selfdrive={selfdrive}
 							onToggleSelfdrive={onToggleSelfdrive}
+							onToggleSwarm={onToggleSwarm}
+							swarmBoard={swarmBoard}
+							onOpenSwarmBoard={onOpenSwarmBoard}
 							syncing={showSelfdriveHairline}
 							disabled={disabled}
 							side="top"

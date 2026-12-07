@@ -50,6 +50,7 @@ import {
 import { FileListCache, loadFilePathsSWR, sharedFileListCache } from "./file-list-cache";
 import { NodeFiles } from "./files";
 import { clientIdentity, webCryptoAvailable, type KeyStore, type PinnedNode } from "./identity";
+import { latestSwarmBoardFromEntries } from "./workspace/swarm-board";
 import {
 	agentLane,
 	buildResolvedApprovalRecord,
@@ -275,6 +276,7 @@ export interface AgentThreadState {
 	subagentsTelemetry?: Record<string, unknown>;
 	herderRuns: Record<string, Record<string, unknown>>;
 	councils?: Record<string, Record<string, unknown>>;
+	swarmBoard?: Record<string, unknown>;
 	processes: Record<string, unknown>[];
 	loadedEntries: Record<string, string>;
 	notices: AgentNoticeItem[];
@@ -2162,6 +2164,9 @@ export class NodesClient {
 				this.#streamStore.applyCouncil(node, toAgentId, councilId, payload);
 			}
 		}
+		if (snap.swarmBoard !== undefined) {
+			this.#streamStore.applySwarmBoard(node, toAgentId, snap.swarmBoard);
+		}
 		if (snap.hasProcesses) {
 			this.#streamStore.setProcesses(node, toAgentId, [...snap.processes]);
 		}
@@ -2611,6 +2616,14 @@ export class NodesClient {
 				: current.speculativePhase === "attaching"
 					? "hydrating"
 					: current.speculativePhase;
+		const persistedSwarmBoard = latestSwarmBoardFromEntries(nextEntries);
+		if (persistedSwarmBoard && (sessionChanged || replaceEntries || !extras.swarmBoard)) {
+			this.#streamStore.applySwarmBoard(node, agentId, persistedSwarmBoard);
+		} else if (sessionChanged && !persistedSwarmBoard) {
+			this.#streamStore.applySwarmBoard(node, agentId, undefined);
+		}
+		const resolvedSwarmBoard =
+			sessionChanged ? persistedSwarmBoard : (extras.swarmBoard ?? persistedSwarmBoard ?? current.swarmBoard);
 		const nextThread: AgentThreadState = {
 			...current,
 			attached: meta.stillAttached,
@@ -2629,6 +2642,7 @@ export class NodesClient {
 			...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
 			herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : current.herderRuns,
 			...(extras.councils !== undefined ? { councils: extras.councils } : {}),
+			...(resolvedSwarmBoard !== undefined ? { swarmBoard: resolvedSwarmBoard } : { swarmBoard: undefined }),
 			processes: extras.hasProcesses ? extras.processes : current.processes,
 			loadedEntries: sessionChanged ? {} : current.loadedEntries,
 			resolvedApprovals: nextResolvedApprovals,
@@ -5136,6 +5150,7 @@ export class NodesClient {
 				...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
 				herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : thread.herderRuns,
 				...(extras.councils !== undefined ? { councils: extras.councils } : {}),
+				...(extras.swarmBoard !== undefined ? { swarmBoard: extras.swarmBoard } : {}),
 				processes: extras.hasProcesses ? extras.processes : thread.processes,
 			};
 		};
@@ -5186,12 +5201,18 @@ export class NodesClient {
 					const entries = mergeEntriesById(existing.entries, [record], false);
 					const nextOptimisticPrompts = reconcilePromptsForEntries(existing.optimisticPrompts, entries);
 					entry.agentSyncAttemptedLeaf.delete(agentId);
+					const persistedBoard =
+						record.type === "custom" && record.customType === "swarm-board" ? asRecord(record.data) : undefined;
+					if (persistedBoard) {
+						this.#streamStore.applySwarmBoard(node, agentId, persistedBoard);
+					}
 					nextThread = withStreamExtras({
 						...existing,
 						entries,
 						leafId: record.id,
 						resolvedApprovals: nextResolvedApprovals,
 						optimisticPrompts: nextOptimisticPrompts,
+						...(persistedBoard ? { swarmBoard: persistedBoard } : {}),
 						...(role === "assistant" ? { speculativePhase: undefined } : {}),
 						streamingMessages: clearsStreaming ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
 						bashExecutions: clearsBash ? [] : this.#streamStore.peekBashExecutions(node, agentId),
@@ -5219,6 +5240,27 @@ export class NodesClient {
 				});
 				if (updatedName) {
 					this.#reprojectAgents(entry);
+					structuralChanged = true;
+				}
+				break;
+			}
+			case "swarm_board": {
+				const hasBoardProp = "board" in event;
+				const rawBoard = (event as { board?: unknown }).board;
+				const board = hasBoardProp ? asRecord(rawBoard) : asRecord(event);
+				if (board) {
+					this.#streamStore.applySwarmBoard(node, agentId, board);
+					nextThread = withStreamExtras({
+						...existing,
+						swarmBoard: board,
+					});
+					structuralChanged = true;
+				} else if (hasBoardProp && rawBoard == null) {
+					this.#streamStore.applySwarmBoard(node, agentId, undefined);
+					nextThread = withStreamExtras({
+						...existing,
+						swarmBoard: undefined,
+					});
 					structuralChanged = true;
 				}
 				break;

@@ -104,8 +104,10 @@ export interface WorkspaceTopStripProps {
 	highlights?: {
 		open: boolean;
 		onToggle: () => void;
-		/** Quiet indicator dot surfaced when active subagents, tasks, or processes exist while closed. */
+		/** Quiet indicator dot surfaced when active subagents, tasks, swarm cards, or processes exist while closed. */
 		hasActivity?: boolean;
+		/** Amber indicator dot surfaced when attention is needed (e.g. blocked Swarm card) while closed. */
+		hasAlert?: boolean;
 	};
 	/** Single `⋯` overflow menu slot on the far right. */
 	overflowMenu?: ReactNode;
@@ -306,10 +308,14 @@ export function WorkspaceTopStrip({
 						)}
 					>
 						<HighlightsGlyph open={highlights.open} />
-						{highlights.hasActivity && !highlights.open && (
+						{(highlights.hasActivity || highlights.hasAlert) && !highlights.open && (
 							<span
-								className="pointer-events-none absolute top-1.5 right-1.5 size-[5.5px] rounded-full bg-blue-glyph ring-2 ring-[var(--ws-inset,var(--color-page))]"
+								className={cx(
+									"pointer-events-none absolute top-1.5 right-1.5 size-[5.5px] rounded-full ring-2 ring-[var(--ws-inset,var(--color-page))]",
+									highlights.hasAlert ? "bg-yellow-glyph" : "bg-blue-glyph",
+								)}
 								data-highlights-activity-dot=""
+								data-highlights-alert={highlights.hasAlert ? "true" : undefined}
 								aria-hidden="true"
 							/>
 						)}

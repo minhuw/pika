@@ -23,10 +23,11 @@ import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelec
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { fmtRelativeTime, type AgentChatroomSummary } from "./hud/types";
 import { WorkingRing } from "./status";
+import { parseSwarmBoard, summarizeSwarmBoard, type WorkspaceSwarmCardStatus } from "./swarm-board";
 
 const MAX_PREVIEW_ROWS = 4;
 
-type CollapsibleSectionKey = "chatrooms" | "subagents" | "councils" | "tasks" | "changes";
+type CollapsibleSectionKey = "swarm" | "chatrooms" | "subagents" | "councils" | "tasks" | "changes";
 
 export interface FloatingHighlightsChangedFile {
 	path: string;
@@ -46,6 +47,12 @@ export interface FloatingHighlightsCardProps {
 	/** Active relay chatrooms rendered above Subagents and Changes. */
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
+	/** Latest Swarm Board snapshot (from `AgentThreadState.swarmBoard` or live `AgentStreamStore`). */
+	swarmBoard?: Record<string, unknown>;
+	/** True when Swarm mode is active on the session (shows the section even before cards are created). */
+	swarmActive?: boolean;
+	/** Dispatches `/swarm board clear` to remove settled (`done` / `failed` / `dropped`) cards. */
+	onClearSwarmSettled?: () => void;
 	subagentsTelemetry?: Record<string, unknown>;
 	herderRuns?: Readonly<Record<string, Record<string, unknown>>>;
 	councils?: Readonly<Record<string, Record<string, unknown>>>;
@@ -92,6 +99,38 @@ function statusTextTone(status: string): string {
 	if (lower === "failed" || lower === "error") return "text-red";
 	if (lower === "done" || lower === "completed" || lower === "ok" || lower === "passed") return "text-green";
 	return "text-subtle";
+}
+
+function swarmCardDotTone(status: WorkspaceSwarmCardStatus): string {
+	switch (status) {
+		case "blocked":
+			return "bg-yellow-glyph";
+		case "doing":
+			return "bg-blue-glyph";
+		case "failed":
+			return "bg-red-glyph";
+		case "done":
+			return "bg-green-glyph";
+		case "dropped":
+			return "bg-subtle/60";
+		default:
+			return "bg-subtle";
+	}
+}
+
+function swarmCardTextTone(status: WorkspaceSwarmCardStatus): string {
+	switch (status) {
+		case "blocked":
+			return "text-yellow";
+		case "doing":
+			return "text-blue";
+		case "failed":
+			return "text-red";
+		case "done":
+			return "text-green";
+		default:
+			return "text-subtle";
+	}
 }
 
 function CloseGlyph() {
@@ -213,6 +252,9 @@ export function FloatingHighlightsCard({
 	onClose,
 	chatrooms: propChatrooms,
 	onSelectChatroom: propOnSelectChatroom,
+	swarmBoard: propSwarmBoard,
+	swarmActive = false,
+	onClearSwarmSettled,
 	subagentsTelemetry: propSubagentsTelemetry,
 	herderRuns: propHerderRuns,
 	councils: propCouncils,
@@ -267,6 +309,11 @@ export function FloatingHighlightsCard({
 		setExpandedLists((cur) => ({ ...cur, [key]: !cur[key] }));
 	};
 
+	const rawSwarmBoard = stream?.swarmBoard ?? propSwarmBoard;
+	const parsedSwarm = parseSwarmBoard(rawSwarmBoard);
+	const swarmSummary = summarizeSwarmBoard(parsedSwarm);
+	const hasSwarm = swarmActive || parsedSwarm.cards.length > 0;
+
 	const subagentsTelemetry = stream?.subagentsTelemetry ?? propSubagentsTelemetry;
 	const herderRuns = stream && Object.keys(stream.herderRuns).length > 0 ? stream.herderRuns : propHerderRuns;
 	const councils = stream?.councils ?? propCouncils;
@@ -290,7 +337,7 @@ export function FloatingHighlightsCard({
 
 	const filesList = changedFiles ?? [];
 	const hasChanges = filesList.length > 0;
-	const hasAnySection = hasChatrooms || hasSubagents || hasCouncils || hasTasks || hasChanges;
+	const hasAnySection = hasSwarm || hasChatrooms || hasSubagents || hasCouncils || hasTasks || hasChanges;
 
 	const totalInsertions = filesList.reduce(
 		(acc, f) => acc + (typeof f.insertions === "number" && Number.isFinite(f.insertions) && f.insertions > 0 ? f.insertions : 0),
@@ -301,6 +348,7 @@ export function FloatingHighlightsCard({
 		0,
 	);
 
+	const visibleSwarmCards = expandedLists.swarm ? parsedSwarm.cards : parsedSwarm.cards.slice(0, MAX_PREVIEW_ROWS);
 	const visibleChatrooms = expandedLists.chatrooms ? chatroomsList : chatroomsList.slice(0, MAX_PREVIEW_ROWS);
 	const visibleSubagents = expandedLists.subagents ? parsedSubagents.nodes : parsedSubagents.nodes.slice(0, MAX_PREVIEW_ROWS);
 	const visibleFiles = expandedLists.changes ? filesList : filesList.slice(0, MAX_PREVIEW_ROWS);
@@ -341,9 +389,121 @@ export function FloatingHighlightsCard({
 						<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
 						<p className="font-sans text-[12px] font-medium text-muted">Nothing active</p>
 						<p className="mt-1 font-sans text-[11px] leading-[1.45] text-subtle">
-							Changed files, subagents, tasks, and chatrooms appear here while this session works.
+							Changed files, swarm board, subagents, tasks, and chatrooms appear here while this session works.
 						</p>
 					</div>
+				)}
+
+				{hasSwarm && (
+					<section className="px-3.5 py-3" data-highlights-section="swarm">
+						<Collapsible open={!collapsedSections.swarm} onOpenChange={(isOpen) => setSectionOpen("swarm", isOpen)}>
+							<SectionHeader
+								title="Swarm Board"
+								count={swarmSummary.total > 0 ? swarmSummary.total : undefined}
+								collapsible
+								toggleKey="swarm"
+								right={
+									swarmSummary.settled > 0 && onClearSwarmSettled ? (
+										<button
+											type="button"
+											disabled={!connected}
+											onClick={onClearSwarmSettled}
+											data-highlights-clear-swarm=""
+											{...tip("Clear settled Swarm cards (/swarm board clear)")}
+											className="rounded-[4px] px-1.5 py-0.5 font-sans text-[11px] font-medium text-subtle transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink disabled:opacity-45 outline-none focus-visible:outline-2 focus-visible:outline-accent"
+										>
+											Clear
+										</button>
+									) : undefined
+								}
+							/>
+							<CollapsiblePanel className="my-0 py-0">
+								{parsedSwarm.cards.length > 0 ? (
+									<div className="mt-2">
+										<div
+											className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-sans text-[11px] font-medium tnum"
+											data-highlights-swarm-summary=""
+										>
+											{swarmSummary.blocked > 0 && <span className="text-yellow">{swarmSummary.blocked} blocked</span>}
+											{swarmSummary.doing > 0 && <span className="text-blue">{swarmSummary.doing} doing</span>}
+											{swarmSummary.todo > 0 && <span className="text-muted">{swarmSummary.todo} todo</span>}
+											{swarmSummary.failed > 0 && <span className="text-red">{swarmSummary.failed} failed</span>}
+											{swarmSummary.done > 0 && <span className="text-green">{swarmSummary.done} done</span>}
+											{swarmSummary.dropped > 0 && <span className="text-subtle">{swarmSummary.dropped} dropped</span>}
+										</div>
+										<ul className="-mx-1.5 space-y-1">
+											{visibleSwarmCards.map((card) => {
+												const relTime = fmtRelativeTime(card.updatedAt);
+												const tooltipParts = [card.title, `[${card.status}]`];
+												if (card.agent) tooltipParts.push(`@${card.agent}`);
+												if (card.note) tooltipParts.push(card.note);
+												return (
+													<li
+														key={card.id}
+														data-highlights-swarm-card={card.id}
+														data-swarm-card-status={card.status}
+														{...tip(tooltipParts.join(" — "))}
+														className={cx(
+															"rounded-[6px] px-2 py-1.5",
+															card.status === "blocked" && "bg-yellow-soft/45",
+														)}
+													>
+														<div className="flex items-start justify-between gap-2">
+															<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+																<span
+																	className={cx("size-1.5 shrink-0 rounded-full", swarmCardDotTone(card.status))}
+																	aria-hidden="true"
+																/>
+																<span
+																	className={cx(
+																		"truncate",
+																		(card.status === "done" || card.status === "dropped") && "text-muted",
+																		card.status === "dropped" && "line-through",
+																	)}
+																>
+																	{card.title}
+																</span>
+															</span>
+															<span className={cx("shrink-0 font-sans text-[11px] font-medium", swarmCardTextTone(card.status))}>
+																{card.status}
+															</span>
+														</div>
+														{(card.agent || card.note) && (
+															<div className="mt-0.5 space-y-0.5 pl-3.5">
+																{card.agent && (
+																	<div className="flex items-center justify-between gap-2 font-sans text-[11px] text-subtle">
+																		<span className="truncate font-mono text-[11px] text-muted">@{card.agent}</span>
+																		{relTime && <span className="shrink-0 tnum">{relTime}</span>}
+																	</div>
+																)}
+																{card.note && (
+																	<p className="line-clamp-2 font-reading text-[12px] leading-[1.35] text-muted" data-swarm-card-note="">
+																		{card.note}
+																	</p>
+																)}
+															</div>
+														)}
+													</li>
+												);
+											})}
+										</ul>
+										{parsedSwarm.cards.length > MAX_PREVIEW_ROWS && (
+											<SeeAllButton
+												section="swarm"
+												expanded={Boolean(expandedLists.swarm)}
+												hiddenCount={parsedSwarm.cards.length - MAX_PREVIEW_ROWS}
+												onToggle={() => toggleExpandedList("swarm")}
+											/>
+										)}
+									</div>
+								) : (
+									<p className="mt-2 font-sans text-[12px] leading-[1.4] text-subtle" data-highlights-swarm-empty="">
+										Swarm mode active — no board cards yet.
+									</p>
+								)}
+							</CollapsiblePanel>
+						</Collapsible>
+					</section>
 				)}
 
 				{hasChatrooms && (

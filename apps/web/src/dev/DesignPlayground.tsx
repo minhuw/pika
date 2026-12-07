@@ -20,6 +20,7 @@ import { AgentRail, useInbox, type RailAgent } from "../nodes/workspace/AgentRai
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
 import type { HarnessChangedFileSummary } from "../nodes/workspace/ComposerDock";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
+import { summarizeSwarmBoard } from "../nodes/workspace/swarm-board";
 import { MODEL_CATALOG_STORAGE_KEY, SEED_MODEL_CATALOG } from "../nodes/workspace/hud/modelCatalogClient";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../nodes/workspace/hud/types";
 import type { MajorMode, ShellDomain } from "../nodes/workspace/majorMode";
@@ -735,7 +736,7 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			worktreePath: checkout.path,
 			contextUsage: { tokens: 343_000, contextWindow: 1_000_000, percent: 34 },
 			telemetry: DENSE_TELEMETRY,
-			sessionModes: ["interactive"],
+			sessionModes: ["interactive", "swarm"],
 			projectName: "pika",
 			projectRoot: checkout.path,
 			activeDescendants: 2,
@@ -803,6 +804,42 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			processes: [
 				{ id: "proc-1", name: "vite dev --port 5173", status: "running", pid: 48210 },
 			],
+			swarmBoard: {
+				version: 1,
+				sessionId: agent.sessionId,
+				updatedAt: BASE_TIME - 18_000,
+				cards: [
+					{
+						id: "c1",
+						title: "Verify dark-theme shadow separation across popovers",
+						status: "blocked",
+						agent: "design-auditor",
+						note: "Waiting for approval on .surface-popover 1px border token",
+						updatedAt: BASE_TIME - 18_000,
+					},
+					{
+						id: "c2",
+						title: "Align ComposerDock vertical rhythm and Swarm chip",
+						status: "doing",
+						agent: "ui-builder",
+						note: "Checking narrow 1100px wrapping behavior",
+						updatedAt: BASE_TIME - 45_000,
+					},
+					{
+						id: "c3",
+						title: "Run design-system-gate and visual Playwright audit",
+						status: "todo",
+						updatedAt: BASE_TIME - 90_000,
+					},
+					{
+						id: "c4",
+						title: "Remove legacy double-border shadow rings",
+						status: "done",
+						agent: "token-verifier",
+						updatedAt: BASE_TIME - 180_000,
+					},
+				],
+			},
 			loadedEntries: {},
 			notices: [],
 		};
@@ -1005,14 +1042,32 @@ export function DesignPlayground() {
 	}, [modelOverride, preset, scenario.agent, studioState]);
 
 	const [pendingRequests, setPendingRequests] = useState<PendingAgentUIRequest[]>(scenario.agent.pendingRequests);
+	const [swarmOverride, setSwarmOverride] = useState<boolean | undefined>(undefined);
+	const [swarmBoardOverride, setSwarmBoardOverride] = useState<Record<string, unknown> | undefined>(undefined);
 	useEffect(() => {
 		setPendingRequests(scenario.agent.pendingRequests);
-	}, [scenario.agent.pendingRequests]);
+		setSwarmOverride(undefined);
+		setSwarmBoardOverride(undefined);
+	}, [scenario.agent.pendingRequests, scenario.thread.swarmBoard]);
 
-	const agentWithRequests = useMemo<AgentInfo>(
-		() => ({ ...activeAgent, pendingRequests }),
-		[activeAgent, pendingRequests],
+	const agentWithRequests = useMemo<AgentInfo>(() => {
+		const baseModes = activeAgent.sessionModes ?? [];
+		const nextModes =
+			swarmOverride === undefined
+				? baseModes
+				: swarmOverride
+					? baseModes.includes("swarm")
+						? baseModes
+						: [...baseModes, "swarm"]
+					: baseModes.filter((m) => m !== "swarm");
+		return { ...activeAgent, sessionModes: nextModes, pendingRequests };
+	}, [activeAgent, pendingRequests, swarmOverride]);
+
+	const effectiveThread = useMemo<AgentThreadState>(
+		() => (swarmBoardOverride !== undefined ? { ...scenario.thread, swarmBoard: swarmBoardOverride } : scenario.thread),
+		[scenario.thread, swarmBoardOverride],
 	);
+	const designSwarmSummary = useMemo(() => summarizeSwarmBoard(effectiveThread.swarmBoard), [effectiveThread.swarmBoard]);
 
 	// Sync inspector state & deterministically open the requested popover when `studioState` changes.
 	useEffect(() => {
@@ -1142,8 +1197,24 @@ export function DesignPlayground() {
 			setModelOverride((prev) => ({ ...prev, thinking: command.level }));
 		} else if (command.type === "set_service_tier") {
 			setModelOverride((prev) => ({ ...prev, serviceTier: command.serviceTier }));
+		} else if (command.type === "prompt") {
+			const trimmed = command.message.trim();
+			if (trimmed === "/swarm on") {
+				setSwarmOverride(true);
+			} else if (trimmed === "/swarm off") {
+				setSwarmOverride(false);
+			} else if (trimmed === "/swarm board clear") {
+				const currentBoard = (swarmBoardOverride ?? scenario.thread.swarmBoard) as { cards?: Array<{ status?: string }> } | undefined;
+				if (currentBoard && Array.isArray(currentBoard.cards)) {
+					setSwarmBoardOverride({
+						...currentBoard,
+						updatedAt: Date.now(),
+						cards: currentBoard.cards.filter((c) => c.status !== "done" && c.status !== "failed" && c.status !== "dropped"),
+					});
+				}
+			}
 		}
-	}, []);
+	}, [scenario.thread.swarmBoard, swarmBoardOverride]);
 
 	const handleRespond = useCallback(async (_agentId: string, requestId: string) => {
 		setPendingRequests((prev) => prev.filter((item) => item.id !== requestId));
@@ -1316,7 +1387,8 @@ export function DesignPlayground() {
 										return next;
 									});
 								},
-								hasActivity: scenario.hasInspectorActivity,
+								hasActivity: scenario.hasInspectorActivity || designSwarmSummary.active > 0,
+								hasAlert: designSwarmSummary.blocked > 0,
 							}}
 						/>
 
@@ -1327,7 +1399,7 @@ export function DesignPlayground() {
 								nodeName={scenario.nodeName}
 								home={scenario.home}
 								agent={agentWithRequests}
-								thread={scenario.thread}
+								thread={effectiveThread}
 								connected
 								clientRole="admin"
 								providers={effectiveProviders}
@@ -1336,6 +1408,10 @@ export function DesignPlayground() {
 								{...(scenario.changedFileItems ? { changedFileItems: scenario.changedFileItems } : {})}
 								onSelectChangedFile={() => {}}
 								highlightsOpen={highlightsOpen}
+								onOpenHighlights={() => {
+									setHighlightsOpen(true);
+									setStudioState("inspector");
+								}}
 								onCloseHighlights={() => {
 									setHighlightsOpen(false);
 									if (studioState === "inspector") setStudioState("idle");

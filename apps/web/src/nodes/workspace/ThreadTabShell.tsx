@@ -89,6 +89,7 @@ export interface ThreadTabShellProps {
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
 	highlightsOpen?: boolean;
+	onOpenHighlights?: () => void;
 	onCloseHighlights?: () => void;
 	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
@@ -161,6 +162,7 @@ export function ThreadTabShell({
 	changedFileItems,
 	onSelectChangedFile,
 	highlightsOpen,
+	onOpenHighlights,
 	onCloseHighlights,
 	onReviewChanges,
 	onConnectProvider,
@@ -479,6 +481,14 @@ export function ThreadTabShell({
 		void runAgentCmd({ type: "prompt", message: "/selfdrive" });
 	};
 
+	const handleAgentToggleSwarm = (nextEnabled: boolean) => {
+		void runAgentCmd({ type: "prompt", message: nextEnabled ? "/swarm on" : "/swarm off" });
+	};
+
+	const handleClearSwarmSettled = () => {
+		void runAgentCmd({ type: "prompt", message: "/swarm board clear" });
+	};
+
 	const handleDraftValueChange = (nextValue: string) => {
 		setDraftText(nextValue);
 		if (isDraft) {
@@ -626,7 +636,9 @@ export function ThreadTabShell({
 		Boolean(onPrewarm);
 
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
+	const handleOpenHighlights = onOpenHighlights ?? (() => setLocalHighlightsOpen(true));
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const swarmActive = Boolean(agent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
 	const resolvedChatrooms =
 		chatrooms ??
 		hudCtx?.chatrooms ??
@@ -750,6 +762,9 @@ export function ThreadTabShell({
 							<FloatingHighlightsCard
 								open={effectiveHighlightsOpen}
 								onClose={handleCloseHighlights}
+								swarmBoard={thread?.swarmBoard}
+								swarmActive={swarmActive}
+								onClearSwarmSettled={handleClearSwarmSettled}
 								subagentsTelemetry={thread?.subagentsTelemetry}
 								herderRuns={thread?.herderRuns}
 								councils={thread?.councils}
@@ -817,6 +832,9 @@ export function ThreadTabShell({
 								: {
 										sessionModes: agent?.sessionModes,
 										onToggleSelfdrive: handleAgentToggleSelfdrive,
+										onToggleSwarm: handleAgentToggleSwarm,
+										swarmBoard: thread?.swarmBoard,
+										onOpenSwarmBoard: compact ? undefined : handleOpenHighlights,
 										contextUsage: agent?.contextUsage,
 										onCompact: () => void runAgentCmd({ type: "compact" }),
 										compacting,

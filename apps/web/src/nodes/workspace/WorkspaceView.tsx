@@ -124,6 +124,7 @@ export interface WorkspaceViewProps {
 	onChangeServiceTier?: (agentId: string, tier: ServiceTier) => void | Promise<void>;
 	majorMode?: MajorMode;
 	highlightsOpen?: boolean;
+	onOpenHighlights?: () => void;
 	onCloseHighlights?: () => void;
 	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
@@ -636,6 +637,7 @@ function ThreadTabShellBody({
 					changedFileItems={view.changedFileItems}
 					onSelectChangedFile={view.onSelectChangedFile}
 					highlightsOpen={view.highlightsOpen}
+					onOpenHighlights={view.onOpenHighlights}
 					onCloseHighlights={view.onCloseHighlights}
 					onReviewChanges={view.onReviewChanges}
 					onConnectProvider={view.onConnectProvider}

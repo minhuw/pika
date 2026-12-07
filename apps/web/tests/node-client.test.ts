@@ -907,6 +907,119 @@ describe("Deck client", () => {
 		const convAfterStatus = c.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === "ag-conv-1");
 		expect(convAfterStatus?.name).toBe("Benchmark Methodology Critique");
 	});
+
+	it("hydrates Swarm Board from hibernated attach entries and updates live on swarm_board and entry_appended events", async () => {
+		const initialAgent: AgentInfo = {
+			agentId: "ag-swarm-1",
+			sessionId: "sess_swarm_1",
+			rootSessionId: "sess_swarm_1",
+			kind: "agent",
+			cwd: "/home/me/pika",
+			runState: "hibernated",
+			sessionModes: ["swarm"],
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: "sw-1",
+			pendingRequests: [],
+		};
+
+		const { node, client: c } = await setup();
+		const baseWelcome = node.welcome.bind(node);
+		node.welcome = () => ({ ...baseWelcome(), capabilities: [...baseWelcome().capabilities, "agent"] });
+		node.onMessage = (message, fake) => {
+			if (message.type === "term.list") void fake.send({ type: "reply", id: message.id, result: { terminals: [] } });
+			if (message.type === "agent.list") void fake.send({ type: "reply", id: message.id, result: { agents: [initialAgent] } });
+			if (message.type === "agent.attach") {
+				void fake.send({
+					type: "reply",
+					id: message.id,
+					result: {
+						generation: 1,
+						sessionId: "sess_swarm_1",
+						leafId: "sw-1",
+						entries: [
+							{
+								id: "sw-1",
+								type: "custom",
+								parentId: null,
+								customType: "swarm-board",
+								data: {
+									version: 1,
+									sessionId: "sess_swarm_1",
+									updatedAt: 1000,
+									cards: [{ id: "c1", title: "Persisted card", status: "todo" }],
+								},
+							},
+						],
+						hasMoreBefore: false,
+						resync: false,
+						runState: "hibernated",
+						pendingRequests: [],
+						agent: initialAgent,
+					},
+				});
+			}
+		};
+		node.allowed.add(c.getSnapshot().fingerprint!);
+		c.pair("node-1");
+		await settle();
+		await c.confirmPin("node-1");
+		await settle();
+
+		// 1. Hibernated attach hydrates thread.swarmBoard + isolated stream snapshot from persisted `swarm-board` custom entry.
+		await c.attachAgent("node-1", "ag-swarm-1");
+		await settle();
+		const threadAfterAttach = c.getSnapshot().nodes[0]?.agentThreads?.get("ag-swarm-1");
+		expect((threadAfterAttach?.swarmBoard as { cards?: Array<{ id: string }> })?.cards?.[0]?.id).toBe("c1");
+		expect((c.getAgentStreamSnapshot("node-1", "ag-swarm-1").swarmBoard as { cards?: Array<{ id: string }> })?.cards?.[0]?.id).toBe("c1");
+
+		// 2. Live `swarm_board` event updates both `thread.swarmBoard` and isolated stream snapshot immediately.
+		await node.send({
+			type: "agent.event",
+			agentId: "ag-swarm-1",
+			event: {
+				type: "swarm_board",
+				board: {
+					version: 1,
+					sessionId: "sess_swarm_1",
+					updatedAt: 2000,
+					cards: [
+						{ id: "c1", title: "Persisted card", status: "blocked", agent: "auditor", note: "Needs decision" },
+						{ id: "c2", title: "Live worker card", status: "doing", agent: "builder" },
+					],
+				},
+			},
+		});
+		await settle();
+		const threadAfterLive = c.getSnapshot().nodes[0]?.agentThreads?.get("ag-swarm-1");
+		expect((threadAfterLive?.swarmBoard as { cards?: Array<{ status: string }> })?.cards).toHaveLength(2);
+		expect((c.getAgentStreamSnapshot("node-1", "ag-swarm-1").swarmBoard as { cards?: Array<{ status: string }> })?.cards?.[0]?.status).toBe("blocked");
+
+		// 3. Persisted `entry_appended` with `customType: "swarm-board"` also refreshes state (N-1 fallback).
+		await node.send({
+			type: "agent.event",
+			agentId: "ag-swarm-1",
+			event: {
+				type: "entry_appended",
+				entry: {
+					id: "sw-2",
+					type: "custom",
+					parentId: "sw-1",
+					customType: "swarm-board",
+					data: {
+						version: 1,
+						sessionId: "sess_swarm_1",
+						updatedAt: 3000,
+						cards: [{ id: "c1", title: "Persisted card", status: "done" }],
+					},
+				},
+			},
+		});
+		await settle();
+		const threadAfterAppend = c.getSnapshot().nodes[0]?.agentThreads?.get("ag-swarm-1");
+		expect((threadAfterAppend?.swarmBoard as { cards?: Array<{ status: string }> })?.cards?.[0]?.status).toBe("done");
+	});
 });
 
 describe("liveBridge", () => {

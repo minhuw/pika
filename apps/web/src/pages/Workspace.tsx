@@ -123,6 +123,7 @@ import type { DraftThreadSubmitParams } from "../nodes/workspace/DraftThreadView
 import { ThreadTabShell } from "../nodes/workspace/ThreadTabShell";
 import { parseCouncils, parseHerderRuns, parseSubagentTree } from "../nodes/workspace/descendants";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
+import { summarizeSwarmBoard } from "../nodes/workspace/swarm-board";
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode, type MajorMode, type ShellDomain } from "../nodes/workspace/majorMode";
 import type { ReviewComment } from "../nodes/workspace/reviewComments";
@@ -3957,19 +3958,24 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					}
 				: {})}
 			{...(domain === "agents" && layout.majorMode === "agent" && activeAgentInfo
-				? {
-						highlights: {
-							open: layout.highlightsOpen,
-							onToggle: () => setLayout({ highlightsOpen: !layout.highlightsOpen }),
-							hasActivity: Boolean(
-								(activeAgentThread?.processes?.length ?? 0) > 0 ||
-									parseSubagentTree(activeAgentThread?.subagentsTelemetry).nodes.some((node) => node.running) ||
-									(parseSubagentTree(activeAgentThread?.subagentsTelemetry).summaryCount ?? 0) > 0 ||
-									parseHerderRuns(activeAgentThread?.herderRuns).some((run) => run.running) ||
-									parseCouncils(activeAgentThread?.councils).some((council) => council.running),
-							),
-						},
-					}
+				? (() => {
+						const swarmSummary = summarizeSwarmBoard(activeAgentThread?.swarmBoard);
+						return {
+							highlights: {
+								open: layout.highlightsOpen,
+								onToggle: () => setLayout({ highlightsOpen: !layout.highlightsOpen }),
+								hasAlert: swarmSummary.blocked > 0,
+								hasActivity: Boolean(
+									swarmSummary.active > 0 ||
+										(activeAgentThread?.processes?.length ?? 0) > 0 ||
+										parseSubagentTree(activeAgentThread?.subagentsTelemetry).nodes.some((node) => node.running) ||
+										(parseSubagentTree(activeAgentThread?.subagentsTelemetry).summaryCount ?? 0) > 0 ||
+										parseHerderRuns(activeAgentThread?.herderRuns).some((run) => run.running) ||
+										parseCouncils(activeAgentThread?.councils).some((council) => council.running),
+								),
+							},
+						};
+					})()
 				: {})}
 			overflowMenu={stripOverflow}
 		/>
@@ -4673,6 +4679,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										ws={workspace}
 										majorMode={layout.majorMode}
 										highlightsOpen={layout.highlightsOpen}
+										onOpenHighlights={() => setLayout({ highlightsOpen: true })}
 										onCloseHighlights={() => setLayout({ highlightsOpen: false })}
 										{...(client?.channel(ready.info.id) ? { channel: client.channel(ready.info.id) } : {})}
 										{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}

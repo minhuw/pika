@@ -1258,4 +1258,160 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const afterWakeList = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
 		expect(afterWakeList.agents.find((a) => a.agentId === agent.agentId)?.name).toBe(updated.name);
 	}, 35_000);
+
+	it("restores persisted swarm mode on hibernated attach at 0 live workers and emits live swarm_board updates across /swarm board clear and hibernation", async () => {
+		const realWorker = join(ROOT, "src", "agent-host.ts");
+		const env = createEnv({
+			workerPath: realWorker,
+			skipAgentModules: false,
+			injectFauxProvider: true,
+			idleHibernateMs: 2_500,
+			beforeDaemon(home, workspace) {
+				const sessDir = join(home.agentSessions, "swarm-test");
+				mkdirSync(sessDir, { recursive: true });
+				const activeFile = join(sessDir, "swarm-active.jsonl");
+				const disabledFile = join(sessDir, "swarm-off.jsonl");
+				const writeJsonl = (file: string, lines: unknown[]) =>
+					writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, "utf8");
+
+				writeJsonl(activeFile, [
+					{ type: "session", version: 3, id: "sess_swarm_active", timestamp: "2026-12-08T00:00:00.000Z", cwd: workspace.dir },
+					{ type: "message", id: "e1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", message: { role: "user", content: "start swarm" } },
+					{ type: "custom", id: "e2", parentId: "e1", timestamp: "2026-12-08T00:00:02.000Z", customType: "swarm", data: { base: true } },
+					{
+						type: "custom",
+						id: "e3",
+						parentId: "e2",
+						timestamp: "2026-12-08T00:00:03.000Z",
+						customType: "swarm-board",
+						data: {
+							version: 1,
+							sessionId: "sess_swarm_active",
+							updatedAt: 1765152003000,
+							cards: [
+								{
+									id: "c1",
+									title: "Audit token contrast",
+									status: "blocked",
+									agent: "auditor",
+									note: "Needs border token confirmation",
+									createdBy: "coordinator",
+									updatedBy: "auditor",
+									createdAt: 1765152001000,
+									updatedAt: 1765152003000,
+								},
+								{
+									id: "c2",
+									title: "Clean legacy shadows",
+									status: "done",
+									agent: "builder",
+									createdBy: "coordinator",
+									updatedBy: "builder",
+									createdAt: 1765152000000,
+									updatedAt: 1765152002000,
+								},
+							],
+						},
+					},
+				]);
+
+				writeJsonl(disabledFile, [
+					{ type: "session", version: 3, id: "sess_swarm_off", timestamp: "2026-12-08T00:00:00.000Z", cwd: workspace.dir },
+					{ type: "custom", id: "o1", parentId: null, timestamp: "2026-12-08T00:00:01.000Z", customType: "swarm", data: { base: true } },
+					{ type: "custom", id: "o2", parentId: "o1", timestamp: "2026-12-08T00:00:02.000Z", customType: "swarm", data: { active: false } },
+				]);
+
+				writeFileSync(
+					home.agents,
+					JSON.stringify({
+						version: 1,
+						agents: [
+							{
+								agentId: "a3333333333333333",
+								sessionId: "sess_swarm_active",
+								rootSessionId: "sess_swarm_active",
+								sessionIds: ["sess_swarm_active"],
+								kind: "agent",
+								name: "Swarm active session",
+								cwd: workspace.dir,
+								realCwd: workspace.dir,
+								archived: false,
+								pinned: false,
+								generation: 1,
+								leafId: "e3",
+								sessionFile: activeFile,
+								createdAt: 1000,
+								updatedAt: 3000,
+								runState: "hibernated",
+							},
+							{
+								agentId: "a4444444444444444",
+								sessionId: "sess_swarm_off",
+								rootSessionId: "sess_swarm_off",
+								sessionIds: ["sess_swarm_off"],
+								kind: "agent",
+								name: "Swarm disabled session",
+								cwd: workspace.dir,
+								realCwd: workspace.dir,
+								archived: false,
+								pinned: false,
+								generation: 1,
+								leafId: "o2",
+								sessionFile: disabledFile,
+								createdAt: 1000,
+								updatedAt: 3000,
+								runState: "hibernated",
+							},
+						],
+					}),
+					"utf8",
+				);
+			},
+		});
+
+		const c = env.connect("admin", "swarm-peer");
+
+		// 1. Zero-wake hibernated attach restores persisted `swarm` mode and returns the persisted `swarm-board` entry.
+		expect(env.daemon.agents.liveCount).toBe(0);
+		const attachedActive = await c.request<{ agent: AgentInfo; entries: Array<{ customType?: string }> }>("agent.attach", {
+			agentId: "a3333333333333333",
+		});
+		expect(env.daemon.agents.liveCount).toBe(0);
+		expect(attachedActive.agent.sessionModes).toEqual(["swarm"]);
+		expect(attachedActive.entries.some((e) => e.customType === "swarm-board")).toBe(true);
+
+		const attachedOff = await c.request<{ agent: AgentInfo }>("agent.attach", {
+			agentId: "a4444444444444444",
+		});
+		expect(env.daemon.agents.liveCount).toBe(0);
+		expect(attachedOff.agent.sessionModes ?? []).not.toContain("swarm");
+
+		// 2. Wake the active swarm session via `/swarm board clear` -> real `agent-host` emits live `swarm_board` with settled `c2` removed.
+		const prunedBoardEvent = c.inbox.next(
+			(m) => {
+				if (m.type !== "agent.event" || m.agentId !== "a3333333333333333") return false;
+				const ev = m.event as { type?: string; board?: { cards?: Array<{ id?: string }> } };
+				return ev.type === "swarm_board" && Array.isArray(ev.board?.cards) && ev.board.cards.length === 1 && ev.board.cards[0]?.id === "c1";
+			},
+			15_000,
+			"live swarm_board event after /swarm board clear",
+		);
+
+		await c.request("agent.command", {
+			agentId: "a3333333333333333",
+			command: { type: "prompt", message: "/swarm board clear" },
+		});
+
+		const boardMsg = await prunedBoardEvent;
+		const boardPayload = (boardMsg.event as { board: { cards: Array<{ id: string; status: string }> } }).board;
+		expect(boardPayload.cards).toHaveLength(1);
+		expect(boardPayload.cards[0]?.status).toBe("blocked");
+
+		// 3. Clean hibernation preserves persistent `"swarm"` in `sessionModes`.
+		await until(() => env.daemon.agents.liveCount === 0, 10_000, "swarm agent hibernated cleanly");
+		const afterHibernate = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
+		const hibernatedSwarm = afterHibernate.agents.find((a) => a.agentId === "a3333333333333333");
+		expect(hibernatedSwarm?.runState).toBe("hibernated");
+		expect(hibernatedSwarm?.sessionModes).toEqual(["swarm"]);
+	}, 35_000);
 });

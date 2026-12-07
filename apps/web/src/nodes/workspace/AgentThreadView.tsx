@@ -101,6 +101,7 @@ export interface AgentThreadViewProps {
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
 	highlightsOpen?: boolean;
+	onOpenHighlights?: () => void;
 	onCloseHighlights?: () => void;
 	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
@@ -2161,6 +2162,7 @@ export function AgentThreadTranscriptBody({
 	const resolvedTelemetry = telemetry ?? hudCtx?.telemetry ?? threadHudMeta?.telemetry ?? agentHudMeta.telemetry;
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const swarmActive = Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
 	const resolvedChatrooms =
 		chatrooms ??
 		hudCtx?.chatrooms ??
@@ -2376,6 +2378,9 @@ export function AgentThreadTranscriptBody({
 						modeLabel={modeLabel}
 						runState={runState}
 						contextUsage={agent.contextUsage}
+						swarmBoard={thread?.swarmBoard}
+						swarmActive={swarmActive}
+						onClearSwarmSettled={() => void runCmd({ type: "prompt", message: "/swarm board clear" })}
 						subagentsTelemetry={thread?.subagentsTelemetry}
 						herderRuns={thread?.herderRuns}
 						councils={thread?.councils}
@@ -2421,6 +2426,7 @@ export function AgentThreadView({
 	changedFileItems,
 	onSelectChangedFile,
 	highlightsOpen,
+	onOpenHighlights,
 	onCloseHighlights,
 	onReviewChanges,
 	onConnectProvider,
@@ -2644,6 +2650,14 @@ export function AgentThreadView({
 		void runCmd({ type: "prompt", message: "/selfdrive" });
 	};
 
+	const handleToggleSwarm = (nextEnabled: boolean) => {
+		void runCmd({ type: "prompt", message: nextEnabled ? "/swarm on" : "/swarm off" });
+	};
+
+	const handleClearSwarmSettled = () => {
+		void runCmd({ type: "prompt", message: "/swarm board clear" });
+	};
+
 	// Non-blocking follow-up submission: captures prompt into store-owned (or standalone fallback)
 	// `optimisticPrompts` at t=0ms, clears the composer, and keeps ComposerDock unlocked across 1–4s wakes.
 	const handleComposerSubmit = (payload: ComposerSubmitPayload) => {
@@ -2695,7 +2709,9 @@ export function AgentThreadView({
 	};
 
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
+	const handleOpenHighlights = onOpenHighlights ?? (() => setLocalHighlightsOpen(true));
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const swarmActive = Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
 	const resolvedChatrooms =
 		chatrooms ??
 		hudCtx?.chatrooms ??
@@ -2764,6 +2780,9 @@ export function AgentThreadView({
 						<FloatingHighlightsCard
 							open={effectiveHighlightsOpen}
 							onClose={handleCloseHighlights}
+							swarmBoard={thread?.swarmBoard}
+							swarmActive={swarmActive}
+							onClearSwarmSettled={handleClearSwarmSettled}
 							subagentsTelemetry={thread?.subagentsTelemetry}
 							herderRuns={thread?.herderRuns}
 							councils={thread?.councils}
@@ -2804,6 +2823,9 @@ export function AgentThreadView({
 						onThinkingChange={handleSelectThinking}
 						sessionModes={agent.sessionModes}
 						onToggleSelfdrive={handleToggleSelfdrive}
+						onToggleSwarm={handleToggleSwarm}
+						swarmBoard={thread?.swarmBoard}
+						onOpenSwarmBoard={compact ? undefined : handleOpenHighlights}
 						contextUsage={agent.contextUsage}
 						onCompact={() => void runCmd({ type: "compact" })}
 						compacting={compacting}

@@ -46,6 +46,7 @@ import {
 	getHerderHostStop,
 	getHostConfig,
 	getOrCreateSessionModesRegistry,
+	getOrCreateSwarmBoardsRegistry,
 	getSubagentsHostStop,
 	readActiveDescendants,
 	readSessionModes,
@@ -58,6 +59,7 @@ import {
 	subscribeActiveDescendants,
 	type RuntimeHostConfig,
 	type SessionModesRegistry,
+	type SwarmBoard,
 } from "@pika/agent-modules/runtime-registry";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
@@ -1224,6 +1226,7 @@ async function runWorkerMain(): Promise<void> {
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
 	const modesRegistry = getOrCreateSessionModesRegistry();
+	const swarmBoardsRegistry = getOrCreateSwarmBoardsRegistry();
 
 	const computeActiveDescendants = (): number =>
 		computeTotalActiveDescendants(runtime?.session.sessionId, activeOneShotProcesses);
@@ -1280,6 +1283,36 @@ async function runWorkerMain(): Promise<void> {
 		resetIdleTimer();
 	};
 
+	const emitSwarmBoardSnapshot = (board: SwarmBoard) => {
+		emitEvent({
+			type: "swarm_board",
+			agentId,
+			board: {
+				version: board.version,
+				sessionId: board.sessionId,
+				updatedAt: board.updatedAt,
+				cards: board.cards.map((card) => ({
+					id: card.id,
+					title: card.title,
+					status: card.status,
+					...(card.agentId ? { agentId: card.agentId } : {}),
+					...(card.agent ? { agent: card.agent } : {}),
+					...(card.note ? { note: card.note } : {}),
+					createdBy: card.createdBy,
+					updatedBy: card.updatedBy,
+					createdAt: card.createdAt,
+					updatedAt: card.updatedAt,
+				})),
+			},
+		});
+	};
+
+	const onSwarmBoardChanged = (board: SwarmBoard) => {
+		if (!isReady || !runtime || board.sessionId !== runtime.session.sessionId) return;
+		emitSwarmBoardSnapshot(board);
+		resetIdleTimer();
+	};
+
 	const onActiveDescendantsChanged = () => {
 		if (!isReady || !runtime) return;
 		const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
@@ -1299,6 +1332,7 @@ async function runWorkerMain(): Promise<void> {
 		if (hibernating) return;
 		hibernating = true;
 		modesRegistry.listeners.delete(onSessionModesChanged);
+		swarmBoardsRegistry.listeners.delete(onSwarmBoardChanged);
 		unsubActiveDescendants?.();
 		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
@@ -2105,10 +2139,13 @@ async function runWorkerMain(): Promise<void> {
 				emitStatus(pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle", session, {
 					availableCommands: collectAvailableCommands(session),
 				});
+				const reboundBoard = swarmBoardsRegistry.boards.get(session.sessionId);
+				if (reboundBoard) emitSwarmBoardSnapshot(reboundBoard);
 			}
 		};
 
 		modesRegistry.listeners.add(onSessionModesChanged);
+		swarmBoardsRegistry.listeners.add(onSwarmBoardChanged);
 		unsubActiveDescendants = subscribeActiveDescendants(onActiveDescendantsChanged);
 		runtime.setRebindSession(bindSession);
 		await bindSession(runtime.session);
@@ -2147,6 +2184,8 @@ async function runWorkerMain(): Promise<void> {
 			tools: activeTools,
 			chdirDisabled: Boolean((process.chdir as unknown as { disabled?: boolean }).disabled),
 		});
+		const initialBoard = swarmBoardsRegistry.boards.get(runtime.session.sessionId);
+		if (initialBoard) emitSwarmBoardSnapshot(initialBoard);
 		resetIdleTimer();
 
 		if ((init.initialSelfdrive && !isConversation) || init.initialPrompt) {
