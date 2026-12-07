@@ -1,23 +1,10 @@
-/**
- * One place's workspace (a worktree, or a node's "Other") on screen: its group split tree with dividers, and each group's tab strip and active tab.
- * Terminal tabs draw only slots (`TerminalSplitView`); the terminal layer draws the terminals over them.
- *
- * - **Dividers** follow the pointer live and commit their ratio on release, which is also when terminals send their
- *   sizes to the node (`TerminalSlots.resizeEnd`).
- * - **Dragging a tab** (with `@dnd-kit/core`, past 4 px): onto a strip it reorders or moves there, into the outer 20%
- *   of a group's body it splits that edge, into the rest of the body it moves into the group (`drop-zone.ts`).
- * - **Tab strips** are tab lists: arrows move between tabs, Home and End, Delete closes, Shift+F10 or the context
- *   menu key opens the tab's menu (Move Tab to Split Right/Left/Down/Up, Pin, Close, Close Others).
- * - **Terminal & agent actions:** while a group's active tab is a terminal or agent, its strip ends in that tab's
- *   compact icon actions before the group's "+" (terminals: Find, Upload, Split Right, Split Down through
- *   `TerminalSlots.command`; agents: Browser, Shell, and the `⋯` overflow menu). Neither tab has a toolbar of its own.
- *
- * After Orca's tab groups (`src/renderer/src/components/tab-group/`: `TabGroupSplitNodeTree.tsx`,
- * `TabGroupPanel.tsx`, `useTabDragSplit.ts`; MIT, Copyright (c) 2026 Lovecast Inc.; see ORCA-LICENSE); pika's own code.
- */
+/** One place's workspace: split tree of tab groups with live dividers, drag-to-reorder/split, and strip actions. */
 
 import { DndContext, DragOverlay, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core";
-import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import {
+	useCallback, useContext, useLayoutEffect, useMemo, useRef, useState,
+	type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode,
+} from "react";
 import { Icon } from "../../components/icons";
 import { KubaiCodeEmptyHero, KubaiWorkspaceEmptyHero } from "../../components/KubaiIcons";
 import { BUTTON, cx } from "../../components/ui";
@@ -29,7 +16,10 @@ import { agentLabel, isSpeculativeAgentId, paneLabel, type AgentThreadState } fr
 import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
-import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentStopTaskResult, type AgentUIResponse, type Checkout, type ClientRole, type StopTaskTarget, type TerminalInfo } from "../contract";
+import {
+	sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentStopTaskResult, type AgentUIResponse,
+	type Checkout, type ClientRole, type StopTaskTarget, type TerminalInfo,
+} from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
@@ -58,27 +48,27 @@ import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-t
 import { activeTab, groupOf, tabTerminals, type AgentTab, type DraftTab, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
 import { agentMark, paneMark, StatusGlyph, strongestMark } from "./status";
 
+function opt<T extends object>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
+	return out as { [K in keyof T]?: Exclude<T[K], undefined> };
+}
+
 export interface WorkspaceActions {
 	activate(tabId: string): void;
 	focusGroup(groupId: string): void;
-	/** Closes a tab (asking first when it has unsaved edits). */
 	close(tabId: string): void;
 	closeOthers(tabId: string): void;
 	setPinned(tabId: string, pinned: boolean): void;
-	/** Moves a tab within or between groups, at `index` (after the target's active tab without one). */
 	move(tabId: string, groupId: string, index?: number): void;
-	/** Moves a tab into a new group on `side` of `groupId`. */
 	split(tabId: string, groupId: string, side: Side): void;
 	setRatio(path: TreePath, ratio: number): void;
-	/** A terminal tab's new pane tree (a divider or a moved pane). */
 	setPanes(tabId: string, tree: PaneTree): void;
 	focusPane(tabId: string, terminalId: string): void;
 	splitPane(tabId: string, direction: PaneDirection): void;
 	closePane(tabId: string, terminalId: string): void;
 	newTerminal(groupId: string): void;
-	/** An edited preview is kept. */
 	promote(tabId: string): void;
-	/** Tells the terminals their slots may have moved, and that a resize ended. */
 	resizeEnd(): void;
 }
 
@@ -109,18 +99,14 @@ export interface WorkspaceViewProps {
 	checkouts?: readonly Checkout[];
 	activeWorktreePath?: string;
 	files?: NodeFiles;
-	/** Optional folder listing callback forwarded to `DraftThreadView`. */
 	listFolders?: (dir: string) => Promise<string[]>;
-	/** Native OS directory picker callback (ONLY when targeting the verified local Desktop node). */
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	modelProviders?: readonly HarnessModelProvider[];
 	changedFiles?: HarnessChangedFileSummary;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
-	/** Optional live chatrooms surfaced in the top-right Highlights panel. */
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
-	/** Optional Service Tier update handler (`standard` | `fast` | `flex`). */
 	onChangeServiceTier?: (agentId: string, tier: ServiceTier) => void | Promise<void>;
 	majorMode?: MajorMode;
 	highlightsOpen?: boolean;
@@ -133,29 +119,21 @@ export interface WorkspaceViewProps {
 	terminals: ReadonlyMap<string, TerminalInfo>;
 	agents?: ReadonlyMap<string, AgentInfo>;
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
-	/** Per-agent optimistic mutation metadata from `NodesClient`'s `OptimisticLedger`. */
 	agentMutationMeta?: ReadonlyMap<string, AgentMutationMeta>;
-	/** Tier 1 learned agent slash commands for instant 0ms `/` autocomplete on Draft & unhydrated threads. */
 	learnedCommands?: readonly HarnessSlashCommand[];
 	agentConnected?: boolean;
 	agentActions?: AgentThreadActions;
-	/** Optional isolated stream store source (`NodesClient`); falls back to enclosing `AgentStreamProvider` / `WorkspaceRuntime`. */
 	streamSource?: AgentStreamSource | null;
-	/** True when `agentActions.command` persists optimistic prompts in `NodesClient` (`AgentThreadState.optimisticPrompts`). */
 	storeOwnedOptimistic?: boolean;
-	/** True when the connected daemon advertises `"agent.atomic_config"`, enabling 1-RPC `set_model` with `thinking`. */
 	supportsAtomicConfig?: boolean;
 	editors: EditorStore;
 	editorSnapshot: EditorSnapshot;
-	/** Every editor key open on the node, for Monaco's models. */
 	editorKeys: readonly string[];
 	slots: TerminalSlots;
 	theme: Theme;
 	diffInline: boolean;
 	onDiffInline: (inline: boolean) => void;
-	/** Non-empty Monaco selection emitted for Composer Context Chips. */
 	onEditorSelectionChange?: (selection: CodeEditorSelection | null) => void;
-	/** Batched inline review comments across open diff tabs. */
 	reviewComments?: readonly ReviewComment[];
 	onAddReviewComment?: (comment: ReviewComment) => void;
 	onRemoveReviewComment?: (id: string) => void;
@@ -165,16 +143,10 @@ export interface WorkspaceViewProps {
 	onRefreshChanges?: () => void;
 	onQuickOpen?: () => void;
 	actions: WorkspaceActions;
-	/** Called after every layout this view commits, so terminals can follow slots that moved without resizing. */
 	onLayout: () => void;
 }
 
-/** A tab's title, icon, and status. */
-function tabTitle(
-	tab: WorkspaceTab,
-	terminals: ReadonlyMap<string, TerminalInfo>,
-	agents?: ReadonlyMap<string, AgentInfo>,
-): { name: string; detail?: string; title: string } {
+function tabTitle(tab: WorkspaceTab, terminals: ReadonlyMap<string, TerminalInfo>, agents?: ReadonlyMap<string, AgentInfo>): { name: string; detail?: string; title: string } {
 	if (tab.kind === "terminal") {
 		const ids = tabTerminals(tab);
 		const focused = terminals.get(tab.focused);
@@ -186,17 +158,13 @@ function tabTitle(
 		const name = agent ? agentLabel(agent) : "Agent";
 		return { name, title: agent?.cwd ?? name };
 	}
-	if (tab.kind === "draft") {
-		return { name: "New thread", title: tab.initialCwd ? `New thread (${sanitize(tab.initialCwd)})` : "New thread" };
-	}
+	if (tab.kind === "draft") return { name: "New thread", title: tab.initialCwd ? `New thread (${sanitize(tab.initialCwd)})` : "New thread" };
 	if (tab.kind === "browser") {
 		const agent = agents?.get(tab.agentId);
 		const name = agent ? `${agentLabel(agent)} Browser` : "Browser";
 		return { name, detail: "CDP", title: name };
 	}
-	if (tab.kind === "desktop") {
-		return { name: "Desktop", detail: "RTC", title: `Remote Desktop (${tab.nodeId})` };
-	}
+	if (tab.kind === "desktop") return { name: "Desktop", detail: "RTC", title: `Remote Desktop (${tab.nodeId})` };
 	const name = sanitize(baseName(tab.path));
 	return tab.kind === "diff" ? { name, detail: diffKind(tab), title: sanitize(tab.path) } : { name, title: sanitize(tab.path) };
 }
@@ -204,9 +172,7 @@ function tabTitle(
 interface DragTarget {
 	groupId: string;
 	zone: DropZone;
-	/** For a strip: where among the group's tabs (without the dragged one) it goes. */
 	index?: number;
-	/** The preview, relative to the workspace. */
 	preview: Box;
 }
 
@@ -224,15 +190,16 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 	const [target, setTarget] = useState<DragTarget>();
 	const start = useRef<{ x: number; y: number } | null>(null);
 	const tabMenu = useMenu();
+	const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
+
+	useLayoutEffect(() => props.onLayout());
+
 	const openMenu = (at: Menu) => {
 		const tab = ws.tabs[at.tabId];
 		if (!tab) return;
 		const terminal = tab.kind === "terminal" ? terminalMenuOf(tab, props) : undefined;
 		tabMenu.open({ anchor: { x: at.x, y: at.y }, items: tabMenuItems(ws, at.tabId, actions, terminal), label: "Tab", attrs: { "data-tab-menu": at.tabId } });
 	};
-	const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
-
-	useLayoutEffect(() => props.onLayout());
 
 	const locate = (point: { x: number; y: number }, tabId: string): DragTarget | undefined => {
 		const view = root.current?.getBoundingClientRect();
@@ -255,7 +222,6 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 				const x = (after ? after.right : before ? before.left : rect.left) - view.left;
 				return { groupId, zone, index, preview: { left: x - 1, top: rect.top - view.top + 4, width: 2, height: TAB_STRIP_HEIGHT - 8 } };
 			}
-			// A group's only tab dropped on its own body changes nothing.
 			if (from?.id === groupId && (zone === "center" || group.tabOrder.length === 1)) return undefined;
 			const fill = zonePreview(zone, rect);
 			return { groupId, zone, preview: { left: rect.left - view.left + fill.left, top: rect.top - view.top + fill.top, width: fill.width, height: fill.height } };
@@ -264,7 +230,11 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 	};
 
 	const pointOf = (event: DragMoveEvent | DragEndEvent) => (start.current ? { x: start.current.x + event.delta.x, y: start.current.y + event.delta.y } : undefined);
-
+	const clearDrag = () => {
+		setDragging(undefined);
+		setTarget(undefined);
+		start.current = null;
+	};
 	const onDragStart = (event: DragStartEvent) => {
 		const activator = event.activatorEvent as PointerEvent | MouseEvent;
 		start.current = "clientX" in activator ? { x: activator.clientX, y: activator.clientY } : null;
@@ -279,43 +249,32 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 		const point = pointOf(event);
 		const tabId = String(event.active.id);
 		const drop = point ? locate(point, tabId) : undefined;
-		setDragging(undefined);
-		setTarget(undefined);
-		start.current = null;
+		clearDrag();
 		if (!drop) return;
 		if (drop.zone === "strip") actions.move(tabId, drop.groupId, drop.index);
 		else if (drop.zone === "center") actions.move(tabId, drop.groupId);
 		else actions.split(tabId, drop.groupId, drop.zone);
 		actions.resizeEnd();
 	};
-	const onDragCancel = () => {
-		setDragging(undefined);
-		setTarget(undefined);
-		start.current = null;
-	};
 
 	const draggedTab = dragging ? ws.tabs[dragging] : undefined;
-
 	const content = (
 		<TerminalSlotsContext.Provider value={props.slots}>
-			<DndContext sensors={sensors} onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd} onDragCancel={onDragCancel}>
+			<DndContext sensors={sensors} onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd} onDragCancel={clearDrag}>
 				<div ref={root} className="relative flex min-h-0 min-w-0 flex-1" data-workspace="">
 					<SplitNode node={ws.root} path={[]} view={props} groupElements={groupElements} onMenu={openMenu} style={{ flex: "1 1 0%" }} />
 					{target && (
 						<div
 							className={cx("pointer-events-none absolute z-20", target.zone === "strip" ? "bg-accent" : "border-2 border-accent bg-accent-soft")}
-							style={{ left: target.preview.left, top: target.preview.top, width: target.preview.width, height: target.preview.height }}
+							style={target.preview}
 							data-tab-drop={`${target.groupId}:${target.zone}`}
 						/>
 					)}
 					{props.reviewComments && props.reviewComments.length > 0 && props.onSendReviewComments && props.onRemoveReviewComment && (
 						<ReviewCommentsCard
-							comments={props.reviewComments}
-							onRemoveComment={props.onRemoveReviewComment}
-							{...(props.onClearReviewComments ? { onClearComments: props.onClearReviewComments } : {})}
-							onSendToAgent={props.onSendReviewComments}
-							sending={Boolean(props.sendingReviewComments)}
-							className="absolute right-4 bottom-4 z-20"
+							comments={props.reviewComments} onRemoveComment={props.onRemoveReviewComment}
+							{...opt({ onClearComments: props.onClearReviewComments })} onSendToAgent={props.onSendReviewComments}
+							sending={Boolean(props.sendingReviewComments)} className="absolute right-4 bottom-4 z-20"
 						/>
 					)}
 				</div>
@@ -330,24 +289,14 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 			{tabMenu.menu}
 		</TerminalSlotsContext.Provider>
 	);
-
-	return props.streamSource !== undefined ? (
-		<AgentStreamProvider value={props.streamSource}>{content}</AgentStreamProvider>
-	) : (
-		content
-	);
+	return props.streamSource !== undefined ? <AgentStreamProvider value={props.streamSource}>{content}</AgentStreamProvider> : content;
 }
 
-interface NodeProps {
-	node: GroupTree;
-	path: TreePath;
-	view: WorkspaceViewProps;
-	groupElements: Map<string, HTMLElement>;
-	onMenu: (menu: Menu) => void;
-	style: CSSProperties;
-}
-
-function SplitNode({ node, path, view, groupElements, onMenu, style }: NodeProps) {
+function SplitNode({
+	node, path, view, groupElements, onMenu, style,
+}: {
+	node: GroupTree; path: TreePath; view: WorkspaceViewProps; groupElements: Map<string, HTMLElement>; onMenu: (menu: Menu) => void; style: CSSProperties;
+}) {
 	const [live, setLive] = useState<number>();
 	if (node.type === "leaf") {
 		const group = view.ws.groups[node.groupId];
@@ -359,9 +308,7 @@ function SplitNode({ node, path, view, groupElements, onMenu, style }: NodeProps
 		<div className={cx("flex min-h-0 min-w-0", row ? "flex-row" : "flex-col")} style={style} data-group-split={path.join("/")} data-direction={node.direction}>
 			<SplitNode node={node.first} path={[...path, "first"]} view={view} groupElements={groupElements} onMenu={onMenu} style={{ flex: `${ratio} 1 0%` }} />
 			<GroupDivider
-				row={row}
-				ratio={node.ratio}
-				onLive={setLive}
+				row={row} ratio={node.ratio} onLive={setLive}
 				onCommit={(next) => {
 					setLive(undefined);
 					if (next !== node.ratio) view.actions.setRatio(path, next);
@@ -373,54 +320,43 @@ function SplitNode({ node, path, view, groupElements, onMenu, style }: NodeProps
 	);
 }
 
-/** A 5 px gap between two groups: drag it (the layout follows live; the ratio commits on release), or arrow keys. */
 function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: number; onLive: (ratio: number | undefined) => void; onCommit: (ratio: number) => void }) {
 	const drag = useRef<{ pointerId: number; total: number; origin: number; start: number; last: number; frame: number | null } | null>(null);
+	const axis = (e: ReactPointerEvent<HTMLDivElement>) => (row ? e.clientX : e.clientY);
 
 	const down = (event: ReactPointerEvent<HTMLDivElement>) => {
-		if (event.button !== 0) return;
-		const element = event.currentTarget;
-		const parent = element.parentElement;
-		if (!parent) return;
+		if (event.button !== 0 || !event.currentTarget.parentElement) return;
 		event.preventDefault();
-		const box = parent.getBoundingClientRect();
-		const total = (row ? box.width : box.height) - element.getBoundingClientRect()[row ? "width" : "height"];
+		const box = event.currentTarget.parentElement.getBoundingClientRect();
+		const total = (row ? box.width : box.height) - event.currentTarget.getBoundingClientRect()[row ? "width" : "height"];
 		if (total <= 0) return;
-		element.setPointerCapture?.(event.pointerId);
-		drag.current = { pointerId: event.pointerId, total, origin: row ? event.clientX : event.clientY, start: ratio, last: ratio, frame: null };
+		event.currentTarget.setPointerCapture?.(event.pointerId);
+		drag.current = { pointerId: event.pointerId, total, origin: axis(event), start: ratio, last: ratio, frame: null };
 	};
 	const move = (event: ReactPointerEvent<HTMLDivElement>) => {
 		const state = drag.current;
 		if (!state || event.pointerId !== state.pointerId) return;
-		state.last = clampRatio(state.start + ((row ? event.clientX : event.clientY) - state.origin) / state.total);
-		if (state.frame === null)
+		state.last = clampRatio(state.start + (axis(event) - state.origin) / state.total);
+		if (state.frame === null) {
 			state.frame = requestAnimationFrame(() => {
 				state.frame = null;
 				onLive(state.last);
 			});
+		}
 	};
-	const up = (event: ReactPointerEvent<HTMLDivElement>) => {
+	const finish = (commitStart: boolean, pointerId?: number) => {
 		const state = drag.current;
-		if (!state || event.pointerId !== state.pointerId) return;
+		if (!state || (pointerId !== undefined && pointerId !== state.pointerId)) return;
 		drag.current = null;
 		if (state.frame !== null) cancelAnimationFrame(state.frame);
-		onCommit(state.last);
-	};
-	const cancel = () => {
-		const state = drag.current;
-		drag.current = null;
-		if (state?.frame) cancelAnimationFrame(state.frame);
-		if (state) onCommit(state.start);
+		onCommit(commitStart ? state.start : state.last);
 	};
 	const key = (event: KeyboardEvent<HTMLDivElement>) => {
 		const step = event.shiftKey ? 0.2 : 0.05;
-		const less = row ? "ArrowLeft" : "ArrowUp";
-		const more = row ? "ArrowRight" : "ArrowDown";
-		let next: number | undefined;
-		if (event.key === less) next = ratio - step;
-		else if (event.key === more) next = ratio + step;
-		else if (event.key === "Home") next = 0;
-		else if (event.key === "End") next = 1;
+		const next =
+			event.key === (row ? "ArrowLeft" : "ArrowUp") ? ratio - step :
+			event.key === (row ? "ArrowRight" : "ArrowDown") ? ratio + step :
+			event.key === "Home" ? 0 : event.key === "End" ? 1 : undefined;
 		if (next === undefined) return;
 		event.preventDefault();
 		onCommit(clampRatio(next));
@@ -428,44 +364,33 @@ function GroupDivider({ row, ratio, onLive, onCommit }: { row: boolean; ratio: n
 
 	return (
 		<div
-			role="separator"
-			aria-orientation={row ? "vertical" : "horizontal"}
+			role="separator" aria-orientation={row ? "vertical" : "horizontal"}
 			aria-label={row ? "Resize the groups side by side" : "Resize the groups above and below"}
-			aria-valuenow={Math.round(ratio * 100)}
-			aria-valuemin={15}
-			aria-valuemax={85}
-			tabIndex={0}
-			onPointerDown={down}
-			onPointerMove={move}
-			onPointerUp={up}
-			onPointerCancel={cancel}
-			onLostPointerCapture={(event) => {
-				if (drag.current?.pointerId === event.pointerId) up(event);
-			}}
-			onDoubleClick={() => onCommit(0.5)}
-			onKeyDown={key}
-			className={cx(
-				"relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-accent",
-				row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize",
-			)}
-			data-group-divider=""
+			aria-valuenow={Math.round(ratio * 100)} aria-valuemin={15} aria-valuemax={85} tabIndex={0}
+			onPointerDown={down} onPointerMove={move} onPointerUp={(e) => finish(false, e.pointerId)}
+			onPointerCancel={() => finish(true)} onLostPointerCapture={(e) => finish(false, e.pointerId)}
+			onDoubleClick={() => onCommit(0.5)} onKeyDown={key} data-group-divider=""
+			className={cx("relative shrink-0 touch-none bg-line outline-none hover:bg-line-strong focus-visible:bg-accent", row ? "w-[5px] cursor-col-resize" : "h-[5px] cursor-row-resize")}
 		/>
 	);
 }
 
-function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Group; view: WorkspaceViewProps; groupElements: Map<string, HTMLElement>; onMenu: (menu: Menu) => void; style: CSSProperties }) {
+function GroupPanel({
+	group, view, groupElements, onMenu, style,
+}: {
+	group: Group; view: WorkspaceViewProps; groupElements: Map<string, HTMLElement>; onMenu: (menu: Menu) => void; style: CSSProperties;
+}) {
 	const { ws, actions } = view;
 	const active = activeTab(ws, group.id);
 	const focused = ws.activeGroupId === group.id;
 	const multi = Object.keys(ws.groups).length > 1;
+	const isThreadOrEmpty = !active || active.kind === "agent" || active.kind === "draft";
 	const hideTabStrip =
-		!multi &&
-		((view.majorMode === "agent" && (!active || active.kind === "agent" || active.kind === "draft")) ||
-			view.majorMode === "code" ||
-			view.majorMode === "browser" ||
-			view.majorMode === "desktop");
-	const codePlaceholder =
-		view.majorMode === "code" && !multi && (!active || active.kind === "agent" || active.kind === "draft");
+		!multi && ((view.majorMode === "agent" && isThreadOrEmpty) || view.majorMode === "code" || view.majorMode === "browser" || view.majorMode === "desktop");
+	const codePlaceholder = view.majorMode === "code" && !multi && isThreadOrEmpty;
+	const focusIfNeeded = () => {
+		if (!focused) actions.focusGroup(group.id);
+	};
 	const ref = useCallback(
 		(element: HTMLDivElement | null) => {
 			if (!element) return;
@@ -479,95 +404,64 @@ function GroupPanel({ group, view, groupElements, onMenu, style }: { group: Grou
 
 	return (
 		<div
-			ref={ref}
-			className="flex min-h-0 min-w-0 flex-col"
-			style={style}
-			onPointerDownCapture={() => {
-				if (!focused) actions.focusGroup(group.id);
-			}}
-			onFocusCapture={() => {
-				if (!focused) actions.focusGroup(group.id);
-			}}
-			data-group-id={group.id}
-			data-group-focused={focused ? "" : undefined}
+			ref={ref} className="flex min-h-0 min-w-0 flex-col" style={style}
+			onPointerDownCapture={focusIfNeeded} onFocusCapture={focusIfNeeded}
+			data-group-id={group.id} data-group-focused={focused ? "" : undefined}
 		>
 			{!hideTabStrip && <TabStrip group={group} view={view} focused={focused && multi} onMenu={onMenu} />}
 			<div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-group-body={group.id}>
 				{codePlaceholder ? (
-					<EmptyCodeCanvas onQuickOpen={view.onQuickOpen} />
+					<EmptyCanvas
+						attr="data-code-empty" hero={<KubaiCodeEmptyHero size={46} />} maxWidth="max-w-[320px]"
+						message="Select a file or changed diff from the sidebar to inspect or edit."
+						action={view.onQuickOpen && <button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={view.onQuickOpen}>Open file</button>}
+					/>
 				) : active ? (
 					<TabBody tab={active} view={view} />
 				) : (
-					<EmptyGroup onNew={() => actions.newTerminal(group.id)} />
+					<EmptyCanvas
+						attr="data-group-empty" hero={<KubaiWorkspaceEmptyHero size={48} />} maxWidth="max-w-[340px]"
+						message="Nothing open here. Open a file from the explorer, or start a terminal."
+						action={
+							<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={() => actions.newTerminal(group.id)}>
+								<Icon name="plus" size={13} />
+								New terminal
+							</button>
+						}
+					/>
 				)}
 			</div>
 		</div>
 	);
 }
 
-function EmptyCodeCanvas({ onQuickOpen }: { onQuickOpen?: () => void }) {
+function EmptyCanvas({ attr, hero, maxWidth, message, action }: { attr: string; hero: ReactNode; maxWidth: string; message: string; action?: ReactNode }) {
 	return (
-		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-muted" data-code-empty="">
-			<KubaiCodeEmptyHero size={46} />
-			<p className="max-w-[320px] leading-[1.5]">Select a file or changed diff from the sidebar to inspect or edit.</p>
-			{onQuickOpen && (
-				<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={onQuickOpen}>
-					Open file
-				</button>
-			)}
+		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-muted" {...{ [attr]: "" }}>
+			{hero}
+			<p className={cx(maxWidth, "leading-[1.5]")}>{message}</p>
+			{action}
 		</div>
 	);
 }
 
-function EmptyGroup({ onNew }: { onNew: () => void }) {
-	return (
-		<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-[13px] text-muted" data-group-empty="">
-			<KubaiWorkspaceEmptyHero size={48} />
-			<p className="max-w-[340px] leading-[1.5]">Nothing open here. Open a file from the explorer, or start a terminal.</p>
-			<button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={onNew}>
-				<Icon name="plus" size={13} />
-				New terminal
-			</button>
-		</div>
-	);
-}
+type TolerantHudCarrier = { telemetry?: AgentTelemetrySnapshot; serviceTier?: unknown };
 
-/** Tolerant optional HUD fields that light up automatically once `telemetry-proto` merges into `@pika/protocol`. */
-type TolerantHudCarrier = {
-	telemetry?: AgentTelemetrySnapshot;
-	serviceTier?: unknown;
-};
-
-function ThreadTabShellBody({
-	tab,
-	view,
-}: {
-	tab: AgentTab | DraftTab;
-	view: WorkspaceViewProps;
-}) {
+function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: WorkspaceViewProps }) {
 	const isDraft = tab.kind === "draft";
 	const agentId = !isDraft ? tab.agentId : undefined;
 	const agent = agentId ? view.agents?.get(agentId) : undefined;
 	const thread = agentId ? view.agentThreads?.get(agentId) : undefined;
-	const mountKey = tab.mountKey ?? tab.id;
 	const agentCarrier = agent as (AgentInfo & TolerantHudCarrier) | undefined;
 	const threadCarrier = thread as (AgentThreadState & TolerantHudCarrier) | undefined;
-
 	const telemetry = !isDraft ? (threadCarrier?.telemetry ?? agentCarrier?.telemetry) : undefined;
 	const serviceTier = !isDraft
-		? isServiceTier(threadCarrier?.serviceTier)
-			? threadCarrier.serviceTier
-			: isServiceTier(agentCarrier?.serviceTier)
-				? agentCarrier.serviceTier
-				: undefined
+		? isServiceTier(threadCarrier?.serviceTier) ? threadCarrier.serviceTier : isServiceTier(agentCarrier?.serviceTier) ? agentCarrier.serviceTier : undefined
 		: undefined;
 	const chatrooms = view.chatrooms ?? telemetry?.chatrooms;
 	const mutationMeta = agentId ? view.agentMutationMeta?.get(agentId) : undefined;
 	const availableCommands = useMemo(
-		() =>
-			isDraft
-				? resolveSlashCommands("agent", undefined, view.learnedCommands)
-				: resolveSlashCommands("agent", thread?.availableCommands ?? thread?.lastKnownCommands, view.learnedCommands),
+		() => resolveSlashCommands("agent", isDraft ? undefined : (thread?.availableCommands ?? thread?.lastKnownCommands), view.learnedCommands),
 		[isDraft, thread?.availableCommands, thread?.lastKnownCommands, view.learnedCommands],
 	);
 
@@ -576,97 +470,65 @@ function ThreadTabShellBody({
 			if (!agentId || isSpeculativeAgentId(agentId)) return;
 			if (view.onChangeServiceTier) {
 				try {
-					void Promise.resolve(view.onChangeServiceTier(agentId, tier)).catch((err) => {
-						view.agentActions?.onError?.(err);
-					});
+					void Promise.resolve(view.onChangeServiceTier(agentId, tier)).catch((err) => view.agentActions?.onError?.(err));
 				} catch (err) {
 					view.agentActions?.onError?.(err);
 				}
 				return;
 			}
-			// Tolerant best-effort RPC on newer nodes; silently degrades on older nodes that return `unsupported`.
-			const ch = view.channel as
-				| { state?: { kind?: string }; request?: (type: string, body: Record<string, unknown>) => Promise<unknown> }
-				| undefined;
+			const ch = view.channel as { state?: { kind?: string }; request?: (type: string, body: Record<string, unknown>) => Promise<unknown> } | undefined;
 			if (ch?.state?.kind === "ready" && typeof ch.request === "function") {
 				try {
-					void Promise.resolve(ch.request("agent.set_service_tier", { agentId, serviceTier: tier })).catch(() => {
-						// Graceful degradation for older pika-node builds without `agent.set_service_tier`.
-					});
-				} catch {
-					// Ignore synchronous channel errors on older builds.
-				}
+					void Promise.resolve(ch.request("agent.set_service_tier", { agentId, serviceTier: tier })).catch(() => {});
+				} catch {}
 			}
 		},
 		[agentId, view.agentActions, view.channel, view.onChangeServiceTier],
 	);
 
 	const hudContextValue = useMemo(
-		() => ({
-			...(telemetry ? { telemetry } : {}),
-			...(serviceTier ? { serviceTier } : {}),
-			onChangeServiceTier: handleChangeServiceTier,
-			...(chatrooms ? { chatrooms } : {}),
-			...(view.onSelectChatroom ? { onSelectChatroom: view.onSelectChatroom } : {}),
-		}),
+		() => ({ ...opt({ telemetry, serviceTier, chatrooms, onSelectChatroom: view.onSelectChatroom }), onChangeServiceTier: handleChangeServiceTier }),
 		[chatrooms, handleChangeServiceTier, serviceTier, telemetry, view.onSelectChatroom],
 	);
+	const aa = view.agentActions;
+	const {
+		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
+		highlightsOpen, onOpenHighlights, onCloseHighlights, onReviewChanges, onConnectProvider, learnedCommands,
+	} = view;
+	const threadProps = {
+		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
+		highlightsOpen, onOpenHighlights, onCloseHighlights, onReviewChanges, onConnectProvider, learnedCommands,
+		mode: (isDraft ? "draft" : "agent") as "draft" | "agent",
+		mountKey: tab.mountKey ?? tab.id,
+		connected: Boolean(view.agentConnected),
+		providers: view.modelProviders,
+		checkouts: view.checkouts ?? [],
+		activeWorktreePath: (isDraft ? tab.initialCwd : undefined) ?? view.activeWorktreePath,
+		onSubmitDraft: (params: DraftThreadSubmitParams) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve()),
+		agent,
+		thread,
+		changedFiles: highlightsOpen ? undefined : view.changedFiles,
+		onChangeServiceTier: handleChangeServiceTier,
+		availableCommands,
+		storeOwnedOptimistic: Boolean(view.storeOwnedOptimistic),
+		supportsAtomicConfig: Boolean(view.supportsAtomicConfig),
+		onAttach: (id: string) => aa?.attach(id),
+		onDetach: (id: string) => aa?.detach(id),
+		onCommand: (id: string, cmd: AgentCommand) => aa?.command(id, cmd) ?? Promise.resolve(),
+		onRespond: (id: string, reqId: string, resp: AgentUIResponse) => aa?.respond(id, reqId, resp) ?? Promise.resolve(),
+		onStop: (id: string, signal?: AgentSignal) => aa?.stop(id, signal) ?? Promise.resolve(),
+		...opt({
+			listFolders: view.listFolders, onPickNative: view.onPickNative, telemetry, serviceTier, chatrooms,
+			onSelectChatroom: view.onSelectChatroom, mutationMeta, onLoadMore: aa?.loadMore, onReadEntry: aa?.readEntry,
+			onPrewarm: aa?.prewarm, onStopTask: aa?.stopTask, onArchive: aa?.archive, onDelete: aa?.deleteSession,
+			onOpenBrowser: aa?.openBrowser, onOpenShell: aa?.openShell, streamSource: view.streamSource,
+		}),
+	};
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
 			<HudTelemetryContext.Provider value={hudContextValue}>
-				<ThreadTabShell
-					mode={isDraft ? "draft" : "agent"}
-					mountKey={mountKey}
-					node={view.node}
-					nodeName={view.nodeName}
-					home={view.home}
-					connected={Boolean(view.agentConnected)}
-					clientRole={view.clientRole}
-					providers={view.modelProviders}
-					files={view.files}
-					checkouts={view.checkouts ?? []}
-					activeWorktreePath={(isDraft ? tab.initialCwd : undefined) ?? view.activeWorktreePath}
-					{...(view.listFolders ? { listFolders: view.listFolders } : {})}
-					{...(view.onPickNative ? { onPickNative: view.onPickNative } : {})}
-					onOpenSpawnDialog={view.onOpenSpawnDialog}
-					onSubmitDraft={(params) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve())}
-					agent={agent}
-					thread={thread}
-					changedFiles={view.highlightsOpen ? undefined : view.changedFiles}
-					changedFileItems={view.changedFileItems}
-					onSelectChangedFile={view.onSelectChangedFile}
-					highlightsOpen={view.highlightsOpen}
-					onOpenHighlights={view.onOpenHighlights}
-					onCloseHighlights={view.onCloseHighlights}
-					onReviewChanges={view.onReviewChanges}
-					onConnectProvider={view.onConnectProvider}
-					{...(telemetry !== undefined ? { telemetry } : {})}
-					{...(serviceTier !== undefined ? { serviceTier } : {})}
-					onChangeServiceTier={handleChangeServiceTier}
-					{...(chatrooms !== undefined ? { chatrooms } : {})}
-					{...(view.onSelectChatroom ? { onSelectChatroom: view.onSelectChatroom } : {})}
-					availableCommands={availableCommands}
-					learnedCommands={view.learnedCommands}
-					{...(mutationMeta ? { mutationMeta } : {})}
-					storeOwnedOptimistic={Boolean(view.storeOwnedOptimistic)}
-					onAttach={(id) => view.agentActions?.attach(id)}
-					onDetach={(id) => view.agentActions?.detach(id)}
-					{...(view.agentActions?.loadMore ? { onLoadMore: view.agentActions.loadMore } : {})}
-					{...(view.agentActions?.readEntry ? { onReadEntry: view.agentActions.readEntry } : {})}
-					onCommand={(id, cmd) => view.agentActions?.command(id, cmd) ?? Promise.resolve()}
-					{...(view.agentActions?.prewarm ? { onPrewarm: view.agentActions.prewarm } : {})}
-					supportsAtomicConfig={Boolean(view.supportsAtomicConfig)}
-					onRespond={(id, reqId, resp) => view.agentActions?.respond(id, reqId, resp) ?? Promise.resolve()}
-					onStop={(id, signal) => view.agentActions?.stop(id, signal) ?? Promise.resolve()}
-					{...(view.agentActions?.stopTask ? { onStopTask: view.agentActions.stopTask } : {})}
-					{...(view.agentActions?.archive ? { onArchive: view.agentActions.archive } : {})}
-					{...(view.agentActions?.deleteSession ? { onDelete: view.agentActions.deleteSession } : {})}
-					{...(view.agentActions?.openBrowser ? { onOpenBrowser: view.agentActions.openBrowser } : {})}
-					{...(view.agentActions?.openShell ? { onOpenShell: view.agentActions.openShell } : {})}
-					{...(view.streamSource !== undefined ? { streamSource: view.streamSource } : {})}
-					hideHeader
-				/>
+				<ThreadTabShell {...threadProps} hideHeader />
 			</HudTelemetryContext.Provider>
 		</div>
 	);
@@ -675,77 +537,41 @@ function ThreadTabShellBody({
 function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps }) {
 	const api = useContext(ApiContext);
 	const { actions, terminals } = view;
+	if (tab.kind === "agent" || tab.kind === "draft") return <ThreadTabShellBody key={tab.mountKey ?? tab.id} tab={tab} view={view} />;
+	const wrap = (body: ReactNode, col = false) => (
+		<div className={cx("flex min-h-0 min-w-0 flex-1", col && "flex-col")} data-tab-body={tab.id}>
+			{body}
+		</div>
+	);
 	if (tab.kind === "terminal") {
-		return (
-			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
-				<TerminalSplitView
-					tree={tab.panes}
-					focused={tab.focused}
-					onChange={(tree) => actions.setPanes(tab.id, tree)}
-					onFocus={(terminalId) => actions.focusPane(tab.id, terminalId)}
-					onSplit={(direction) => actions.splitPane(tab.id, direction)}
-					onClose={(terminalId) => actions.closePane(tab.id, terminalId)}
-					label={(terminalId) => {
-						const terminal = terminals.get(terminalId);
-						return terminal ? paneLabel(terminal) : "Shell";
-					}}
-				/>
-			</div>
+		return wrap(
+			<TerminalSplitView
+				tree={tab.panes} focused={tab.focused}
+				onChange={(tree) => actions.setPanes(tab.id, tree)} onFocus={(id) => actions.focusPane(tab.id, id)}
+				onSplit={(dir) => actions.splitPane(tab.id, dir)} onClose={(id) => actions.closePane(tab.id, id)}
+				label={(id) => {
+					const t = terminals.get(id);
+					return t ? paneLabel(t) : "Shell";
+				}}
+			/>,
 		);
-	}
-	if (tab.kind === "agent" || tab.kind === "draft") {
-		return <ThreadTabShellBody key={tab.mountKey ?? tab.id} tab={tab} view={view} />;
 	}
 	if (tab.kind === "browser") {
-		const agent = view.agents?.get(tab.agentId);
-		return (
-			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
-				<BrowserTab
-					key={tab.id}
-					node={view.node}
-					nodeName={view.nodeName}
-					agentId={tab.agentId}
-					channel={view.channel}
-					agentRunning={agent?.runState === "running"}
-				/>
-			</div>
-		);
+		return wrap(<BrowserTab key={tab.id} node={view.node} nodeName={view.nodeName} agentId={tab.agentId} channel={view.channel} agentRunning={view.agents?.get(tab.agentId)?.runState === "running"} />);
 	}
 	if (tab.kind === "desktop") {
-		return (
-			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
-				<DesktopTab
-					key={tab.id}
-					node={tab.nodeId}
-					nodeName={view.nodeName}
-					channel={view.channel}
-					clientRole={view.clientRole}
-					displayId={tab.displayId}
-					mintIceServers={() => (api ? api.mintIceServers() : Promise.resolve({ iceServers: [], ttl: 0, provider: "none" }))}
-				/>
-			</div>
-		);
+		const mintIceServers = () => (api ? api.mintIceServers() : Promise.resolve({ iceServers: [], ttl: 0, provider: "none" }));
+		return wrap(<DesktopTab key={tab.id} node={tab.nodeId} nodeName={view.nodeName} channel={view.channel} clientRole={view.clientRole} displayId={tab.displayId} mintIceServers={mintIceServers} />);
 	}
 	const editorTab = view.editorSnapshot.tabs.find((item) => item.key === tab.id);
 	if (!editorTab) return <div className="flex flex-1 items-center justify-center text-[13px] text-muted">Opening {sanitize(baseName(tab.path))}…</div>;
-	return (
-		<div className="flex min-h-0 min-w-0 flex-1 flex-col" data-tab-body={tab.id}>
-			<EditorTabBody
-				node={view.node}
-				nodeName={view.nodeName}
-				home={view.home}
-				store={view.editors}
-				tab={editorTab}
-				keys={view.editorKeys}
-				theme={view.theme}
-				diffInline={view.diffInline}
-				onDiffInline={view.onDiffInline}
-				onEdit={() => actions.promote(tab.id)}
-				{...(view.onEditorSelectionChange ? { onSelectionChange: view.onEditorSelectionChange } : {})}
-				{...(view.onAddReviewComment ? { onAddReviewComment: view.onAddReviewComment } : {})}
-				{...(view.onRefreshChanges ? { onRefreshChanges: view.onRefreshChanges } : {})}
-			/>
-		</div>
+	const { node, nodeName, home, editors: store, editorKeys: keys, theme, diffInline, onDiffInline } = view;
+	return wrap(
+		<EditorTabBody
+			{...{ node, nodeName, home, store, keys, theme, diffInline, onDiffInline }} tab={editorTab} onEdit={() => actions.promote(tab.id)}
+			{...opt({ onSelectionChange: view.onEditorSelectionChange, onAddReviewComment: view.onAddReviewComment, onRefreshChanges: view.onRefreshChanges })}
+		/>,
+		true,
 	);
 }
 
@@ -753,6 +579,7 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 	const { ws, actions } = view;
 	const strip = useRef<HTMLDivElement>(null);
 	const active = activeTab(ws, group.id);
+	const multi = Object.keys(ws.groups).length > 1;
 
 	const focusTab = (index: number) => {
 		const id = group.tabOrder[Math.max(0, Math.min(group.tabOrder.length - 1, index))];
@@ -775,13 +602,10 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 		event.preventDefault();
 	};
 
-	const multi = Object.keys(ws.groups).length > 1;
 	return (
 		<div
-			ref={strip}
+			ref={strip} style={{ height: TAB_STRIP_HEIGHT }} data-tab-strip={group.id}
 			className={cx("flex shrink-0 items-stretch border-b border-line bg-[var(--ws-shell,var(--color-sidebar))]", focused && "shadow-[inset_0_1.5px_0_var(--color-ink)]")}
-			style={{ height: TAB_STRIP_HEIGHT }}
-			data-tab-strip={group.id}
 		>
 			<div className="flex min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:thin]" role="tablist" aria-label="Tabs">
 				{group.tabOrder.map((id) => {
@@ -790,18 +614,11 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 				})}
 			</div>
 			{active?.kind === "terminal" && <TerminalActions tab={active} view={view} />}
-			{active?.kind === "agent" && !isSpeculativeAgentId(active.agentId) && (view.majorMode === undefined || multi) && (
-				<AgentActions tab={active} view={view} />
-			)}
-			{/* An empty group says the same in its body, with a labelled button: one offer, not two. */}
+			{active?.kind === "agent" && !isSpeculativeAgentId(active.agentId) && (view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
 			{group.tabOrder.length > 0 && (
 				<button
-					type="button"
-					className="flex w-8 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
-					aria-label="New terminal here"
-					{...tip("New terminal here")}
-					onClick={() => actions.newTerminal(group.id)}
-					data-group-new-terminal={group.id}
+					type="button" className="flex w-8 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
+					aria-label="New terminal here" {...tip("New terminal here")} onClick={() => actions.newTerminal(group.id)} data-group-new-terminal={group.id}
 				>
 					<Icon name="plus" size={13} />
 				</button>
@@ -810,7 +627,6 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 	);
 }
 
-/** The active terminal tab's actions, at the strip's right end before the group's "+"; they act on its focused pane. */
 function TerminalActions({ tab, view }: { tab: TerminalTab; view: WorkspaceViewProps }) {
 	const terminal = view.terminals.get(tab.focused);
 	const run = (command: TerminalCommand) => view.slots.command(tab.focused, command);
@@ -828,7 +644,14 @@ function TerminalActions({ tab, view }: { tab: TerminalTab; view: WorkspaceViewP
 const STRIP_ICON_BUTTON =
 	"flex w-7 shrink-0 items-center justify-center text-muted outline-none hover:bg-hover hover:text-ink focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)] disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted";
 
-/** The active agent tab's actions, at the strip's right end before the group's "+"; mirrors TerminalActions so agent tabs never add a third bar. */
+function AgentStripButton({ label, icon, disabled, onClick, attr }: { label: string; icon: "globe" | "terminal"; disabled: boolean; onClick: () => void; attr: string }) {
+	return (
+		<button type="button" disabled={disabled} className={STRIP_ICON_BUTTON} aria-label={label} {...tip(label)} onClick={onClick} {...{ [attr]: "" }}>
+			<Icon name={icon} size={14} />
+		</button>
+	);
+}
+
 function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }) {
 	if (isSpeculativeAgentId(tab.agentId)) return null;
 	const agent = view.agents?.get(tab.agentId);
@@ -837,50 +660,16 @@ function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }
 	const runState = thread?.runState ?? agent.runState;
 	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
 	const connected = Boolean(view.agentConnected);
-	const agentActions = view.agentActions;
+	const aa = view.agentActions;
 	return (
 		<div className="flex shrink-0 items-stretch" role="group" aria-label="Agent actions" data-agent-actions={tab.id}>
-			{agentActions?.openBrowser && (
-				<button
-					type="button"
-					disabled={!connected}
-					className={STRIP_ICON_BUTTON}
-					aria-label="Open BrowserTab"
-					{...tip("Open BrowserTab")}
-					onClick={() => agentActions.openBrowser?.(agent.agentId)}
-					data-open-browser-tab=""
-				>
-					<Icon name="globe" size={14} />
-				</button>
-			)}
-			{agentActions?.openShell && (
-				<button
-					type="button"
-					disabled={!connected}
-					className={STRIP_ICON_BUTTON}
-					aria-label="Open auxiliary ShellTab"
-					{...tip("Open auxiliary ShellTab")}
-					onClick={() => agentActions.openShell?.()}
-					data-open-shell-tab=""
-				>
-					<Icon name="terminal" size={14} />
-				</button>
-			)}
+			{aa?.openBrowser && <AgentStripButton label="Open BrowserTab" icon="globe" disabled={!connected} onClick={() => aa.openBrowser?.(agent.agentId)} attr="data-open-browser-tab" />}
+			{aa?.openShell && <AgentStripButton label="Open auxiliary ShellTab" icon="terminal" disabled={!connected} onClick={() => aa.openShell?.()} attr="data-open-shell-tab" />}
 			<AgentOverflowMenu
-				agent={agent}
-				home={view.home}
-				connected={connected}
-				running={running}
-				compacting={Boolean(
-					view.agentThreads?.get(tab.agentId)?.compacting ||
-						view.agentMutationMeta?.get(tab.agentId)?.compactingSince,
-				)}
-				onCommand={(id, cmd) => agentActions?.command(id, cmd) ?? Promise.resolve()}
-				onStop={(id, signal) => agentActions?.stop(id, signal) ?? Promise.resolve()}
-				{...(agentActions?.archive ? { onArchive: agentActions.archive } : {})}
-				{...(agentActions?.deleteSession ? { onDelete: agentActions.deleteSession } : {})}
-				{...(agentActions?.onError ? { onError: agentActions.onError } : {})}
-				triggerClassName={STRIP_ICON_BUTTON}
+				agent={agent} home={view.home} connected={connected} running={running} triggerClassName={STRIP_ICON_BUTTON}
+				compacting={Boolean(thread?.compacting || view.agentMutationMeta?.get(tab.agentId)?.compactingSince)}
+				onCommand={(id, cmd) => aa?.command(id, cmd) ?? Promise.resolve()} onStop={(id, signal) => aa?.stop(id, signal) ?? Promise.resolve()}
+				{...opt({ onArchive: aa?.archive, onDelete: aa?.deleteSession, onError: aa?.onError })}
 			/>
 			<span className="my-2.5 w-px bg-line" aria-hidden="true" />
 		</div>
@@ -890,32 +679,22 @@ function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }
 function StripButton({ label, action, glyph, onClick, id }: { label: string; action?: ActionId; glyph: MenuGlyph; onClick: () => void; id: string }) {
 	return (
 		<button
-			type="button"
-			className="flex w-7 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
-			aria-label={label}
-			{...tip(label, action)}
-			// The terminal keeps focus, as a click on a toolbar button in a desktop terminal leaves it there.
-			onMouseDown={(event) => event.preventDefault()}
-			onClick={onClick}
-			data-terminal-action={id}
+			type="button" className="flex w-7 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
+			aria-label={label} {...tip(label, action)} onMouseDown={(e) => e.preventDefault()} onClick={onClick} data-terminal-action={id}
 		>
 			<MenuIcon glyph={glyph} />
 		</button>
 	);
 }
 
+const TAB_KIND_ICON: Partial<Record<WorkspaceTab["kind"], "sparkle" | "branch" | "globe" | "device">> = {
+	draft: "sparkle", diff: "branch", browser: "globe", desktop: "device",
+};
+
 function TabItem({
-	tab,
-	active,
-	view,
-	onKeyDown,
-	onMenu,
+	tab, active, view, onKeyDown, onMenu,
 }: {
-	tab: WorkspaceTab;
-	active: boolean;
-	view: WorkspaceViewProps;
-	onKeyDown: (event: KeyboardEvent<HTMLDivElement>, tabId: string) => void;
-	onMenu: (menu: Menu) => void;
+	tab: WorkspaceTab; active: boolean; view: WorkspaceViewProps; onKeyDown: (event: KeyboardEvent<HTMLDivElement>, tabId: string) => void; onMenu: (menu: Menu) => void;
 }) {
 	const { actions } = view;
 	const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: tab.id });
@@ -925,11 +704,8 @@ function TabItem({
 	const mark =
 		tab.kind === "terminal"
 			? strongestMark(tabTerminals(tab).map((id) => paneMark(view.terminals.get(id))))
-			: tab.kind === "agent"
-				? agentMark(view.agents?.get(tab.agentId))
-				: undefined;
+			: tab.kind === "agent" ? agentMark(view.agents?.get(tab.agentId)) : undefined;
 	const preview = tab.kind === "file" && tab.preview;
-	// dnd-kit's own button role and description do not apply: this is a tab, and dragging it is a pointer gesture.
 	const { role: _role, "aria-roledescription": _description, tabIndex: _tabIndex, ...dragAttributes } = attributes;
 
 	return (
@@ -948,49 +724,24 @@ function TabItem({
 			onAuxClick={(event) => {
 				if (event.button === 1) actions.close(tab.id);
 			}}
-			data-tab-id={tab.id}
-			data-tab-kind={tab.kind}
-			data-preview={preview ? "" : undefined}
-			data-pinned={tab.pinned ? "" : undefined}
-			data-dirty={dirty ? "" : undefined}
+			data-tab-id={tab.id} data-tab-kind={tab.kind} data-preview={preview ? "" : undefined}
+			data-pinned={tab.pinned ? "" : undefined} data-dirty={dirty ? "" : undefined}
 		>
 			<button
-				type="button"
-				role="tab"
-				aria-selected={active}
-				tabIndex={active ? 0 : -1}
+				type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1}
 				className="flex h-full min-w-0 items-center gap-1.5 pr-1 pl-2.5 outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)]"
-				{...tip(title)}
-				onClick={() => actions.activate(tab.id)}
-				onDoubleClick={() => preview && actions.promote(tab.id)}
-				{...dragAttributes}
-				{...listeners}
+				{...tip(title)} onClick={() => actions.activate(tab.id)} onDoubleClick={() => preview && actions.promote(tab.id)}
+				{...dragAttributes} {...listeners}
 			>
 				{tab.pinned && <PinGlyph />}
-				{mark ? (
-					<StatusGlyph mark={mark} />
-				) : tab.kind === "draft" ? (
-					<Icon name="sparkle" size={12} className="shrink-0" />
-				) : tab.kind === "diff" ? (
-					<Icon name="branch" size={12} className="shrink-0" />
-				) : tab.kind === "browser" ? (
-					<Icon name="globe" size={12} className="shrink-0" />
-				) : tab.kind === "desktop" ? (
-					<Icon name="device" size={12} className="shrink-0" />
-				) : (
-					<Icon name="file" size={12} className="shrink-0" />
-				)}
+				{mark ? <StatusGlyph mark={mark} /> : <Icon name={TAB_KIND_ICON[tab.kind] ?? "file"} size={12} className="shrink-0" />}
 				<span className={cx("min-w-0 truncate", preview && "italic")}>{name}</span>
 				{detail && <span className="shrink-0 text-[11px] text-muted">{detail}</span>}
 			</button>
 			<button
-				type="button"
-				tabIndex={-1}
-				className="mr-1 flex size-5 shrink-0 items-center justify-center rounded-sm hover:bg-hover"
-				aria-label={dirty ? `Close ${name} (unsaved)` : `Close ${name}`}
-				{...tip(dirty ? "Close (unsaved)" : "Close", "tab.close")}
-				onClick={() => actions.close(tab.id)}
-				data-tab-close={tab.id}
+				type="button" tabIndex={-1} className="mr-1 flex size-5 shrink-0 items-center justify-center rounded-sm hover:bg-hover"
+				aria-label={dirty ? `Close ${name} (unsaved)` : `Close ${name}`} {...tip(dirty ? "Close (unsaved)" : "Close", "tab.close")}
+				onClick={() => actions.close(tab.id)} data-tab-close={tab.id}
 			>
 				{dirty ? (
 					<>
@@ -1020,15 +771,12 @@ const SPLITS: readonly [Side, string][] = [
 	["up", "Move Tab to Split Up"],
 ];
 
-/** What a terminal tab's menu needs of its focused pane's terminal. */
 export interface TerminalMenu {
 	exited: boolean;
-	/** The terminal offers "Fit here" (another window owns its size and this one fits another): the menu offers Fit Here. */
 	offersFit?: boolean;
 	run: (command: TerminalCommand) => void;
 }
 
-/** The terminal a terminal tab's menu acts on (its focused pane), when the node has told the page of it. */
 function terminalMenuOf(tab: TerminalTab, view: WorkspaceViewProps): TerminalMenu | undefined {
 	const terminal = view.terminals.get(tab.focused);
 	if (!terminal) return undefined;
@@ -1041,18 +789,11 @@ const withShortcut = (action: ActionId): { shortcut?: string } => {
 	return keys ? { shortcut: keys } : {};
 };
 
-/**
- * A tab's context menu entries (Workspace's shared menu): for a terminal tab first its terminal's actions (Find, Upload
- * Files, Fit Here while another window owns the size, Split Terminal Right and Down); then the splits, Pin, Copy Path for a file, Close, Close Others; last, for a
- * terminal, Kill Terminal (Remove Terminal once it exited). A group's only tab has no splits to move into, and a tab
- * with no unpinned neighbours no others to close: both are left out rather than shown disabled.
- */
 export function tabMenuItems(ws: Workspace, tabId: string, actions: WorkspaceActions, terminal?: TerminalMenu): MenuEntry[] {
 	const tab = ws.tabs[tabId]!;
 	const group = groupOf(ws, tab.id)!;
 	const alone = group.tabOrder.length === 1;
 	const others = group.tabOrder.some((id) => id !== tab.id && !ws.tabs[id]?.pinned);
-	const closeKeys = actionShortcut("tab.close");
 	const own: MenuEntry[] = terminal
 		? [
 				{ id: "find", label: "Find", icon: "search", run: () => terminal.run("find"), ...withShortcut("find") },
@@ -1064,20 +805,36 @@ export function tabMenuItems(ws: Workspace, tabId: string, actions: WorkspaceAct
 			]
 		: [];
 	const kill: MenuEntry[] = terminal
-		? ["separator", terminal.exited ? { id: "kill", label: "Remove Terminal…", icon: "trash", danger: true, run: () => terminal.run("kill") } : { id: "kill", label: "Kill Terminal…", icon: "kill", danger: true, run: () => terminal.run("kill") }]
+		? [
+				"separator",
+				{
+					id: "kill",
+					label: terminal.exited ? "Remove Terminal…" : "Kill Terminal…",
+					icon: terminal.exited ? "trash" : "kill",
+					danger: true,
+					run: () => terminal.run("kill"),
+				},
+			]
 		: [];
 	return [
 		...own,
 		...(alone
 			? []
 			: [
-					...SPLITS.map(([side, label]): MenuEntry => ({ id: `split-${side}`, label, icon: side === "left" || side === "right" ? "split-right" : "split-down", run: () => actions.split(tab.id, group.id, side) })),
+					...SPLITS.map(
+						([side, label]): MenuEntry => ({
+							id: `split-${side}`,
+							label,
+							icon: side === "left" || side === "right" ? "split-right" : "split-down",
+							run: () => actions.split(tab.id, group.id, side),
+						}),
+					),
 					"separator" as const,
 				]),
-		{id: "pin", label: tab.pinned ? "Unpin" : "Pin", icon: "pin", run: () => actions.setPinned(tab.id, !tab.pinned) },
-		...((tab.kind === "file" || tab.kind === "diff") ? [{ id: "copy-path", label: "Copy Path", icon: "copy" as const, run: () => void copyText(tab.path) }] : []),
+		{ id: "pin", label: tab.pinned ? "Unpin" : "Pin", icon: "pin", run: () => actions.setPinned(tab.id, !tab.pinned) },
+		...(tab.kind === "file" || tab.kind === "diff" ? [{ id: "copy-path", label: "Copy Path", icon: "copy" as const, run: () => void copyText(tab.path) }] : []),
 		"separator",
-		{ id: "close", label: "Close", icon: "close", run: () => actions.close(tab.id), ...(closeKeys ? { shortcut: closeKeys } : {}) },
+		{ id: "close", label: "Close", icon: "close", run: () => actions.close(tab.id), ...withShortcut("tab.close") },
 		...(others ? [{ id: "close-others", label: "Close Others", run: () => actions.closeOthers(tab.id) }] : []),
 		...kill,
 	];

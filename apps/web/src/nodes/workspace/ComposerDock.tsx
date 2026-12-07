@@ -1,8 +1,7 @@
-import { ArrowUp, Check, ChevronDown, Square, X } from "lucide-react";
+import { AlertCircle, ArrowUp, Check, ChevronDown, Code, Crosshair, Globe, Image, Monitor, PenLine, Square, X } from "lucide-react";
 import {
 	useCallback,
 	useEffect,
-	useEffectEvent,
 	useId,
 	useMemo,
 	useRef,
@@ -27,7 +26,6 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { classifyImageContent } from "../../lib/safe-image";
-import { PREWARM_DEBOUNCE_MS } from "../client";
 import { LIMITS, sanitize, type AgentImage, type AgentKind, type AgentThinkingLevel } from "../contract";
 import { rankPaths } from "../fuzzy";
 import type { AgentMutationMeta } from "../optimistic-ledger";
@@ -49,36 +47,17 @@ import {
 import { ModeStatusPill } from "./ModeStatusPill";
 import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
-import {
-	extractContextImages,
-	prependSurfaceContext,
-	type SurfaceContextChip,
-	type SurfaceContextChipKind,
-} from "./surfaceContext";
 import { WorkingRing } from "./status";
+import { extractContextImages, prependSurfaceContext, type SurfaceContextChip, type SurfaceContextChipKind } from "./surfaceContext";
 import { cycleThinkingLevel, THINKING_EFFORT_OPTIONS } from "./ThinkingEffortPicker";
+import {
+	applyAutocompleteInsertion,
+	handleAutocompleteMenuKeyDown,
+	SlashAutocompleteOptions,
+	useHoverTimers,
+	usePrewarmOnDraft,
+} from "./threadCanvasHooks";
 import { useDelayedPending } from "./useDelayedPending";
-
-function supportsCssFieldSizing(): boolean {
-	return typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
-}
-
-function LiveCompactContextUsageMeter({
-	fallbackUsage,
-	onCompact,
-	compacting = false,
-	disabled,
-}: {
-	fallbackUsage?: HarnessContextUsage;
-	onCompact?: () => void;
-	compacting?: boolean;
-	disabled: boolean;
-}) {
-	const stream = useOptionalTargetAgentStream();
-	const usage = stream?.contextUsage ?? fallbackUsage;
-	if (!usage) return null;
-	return <ContextUsageMeter usage={usage} onCompact={onCompact} compacting={compacting} disabled={disabled} />;
-}
 
 export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
 export type { AgentTelemetrySnapshot, ServiceTier } from "./hud/types";
@@ -116,7 +95,7 @@ export type AutocompleteTrigger =
 type ActiveHudPopover = "model" | HudStripPopover;
 
 const MAX_AUTOCOMPLETE_ITEMS = 10;
-const MAX_TEXTAREA_HEIGHT_PX = 192; // max-h-48
+const MAX_TEXTAREA_HEIGHT_PX = 192;
 
 export const HUD_HOVER_OPEN_DELAY_MS = 90;
 export const HUD_UPWARD_TRAVEL_GRACE_MS = 560;
@@ -124,45 +103,58 @@ export const HUD_SIDE_LEAVE_CLOSE_DELAY_MS = 260;
 export const HUD_POPOVER_LEAVE_CLOSE_DELAY_MS = 240;
 export const HUD_CLICK_AFTER_HOVER_GUARD_MS = 450;
 
+const DELIVERY_OPTIONS: readonly { mode: ComposerDeliveryMode; label: string; hint: string }[] = [
+	{ mode: "steer", label: "Steer", hint: "Redirect current turn" },
+	{ mode: "follow_up", label: "Follow up", hint: "Queue after turn" },
+];
+
+const EFFORT_OPTIONS = [
+	...THINKING_EFFORT_OPTIONS,
+	{ level: "max" as const, label: "Max", description: "Peak reasoning budget", bars: 5 },
+] as const;
+
+const DOCK_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
+
+const SURFACE_CHIP_ICONS: Readonly<Record<SurfaceContextChipKind, typeof Code>> = {
+	"code-selection": Code,
+	"writing-range": PenLine,
+	"compile-error": AlertCircle,
+	"browser-url": Globe,
+	"browser-pin": Crosshair,
+	"desktop-display": Monitor,
+	"desktop-frame": Image,
+};
+
+const TOOLBAR_TRIGGER_BASE =
+	"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45";
+
+const supportsCssFieldSizing = () =>
+	typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
+
+const hasPendingLane = (lanes: ReadonlySet<string> | undefined, suffixes: readonly string[]) =>
+	Boolean(lanes && [...lanes].some((lane) => suffixes.some((suffix) => lane.endsWith(suffix))));
+
 /** Detects an active `@file` mention or leading `/command` token at `cursor`. */
 export function detectAutocompleteTrigger(text: string, cursor: number): AutocompleteTrigger | null {
 	const safeCursor = Math.max(0, Math.min(cursor, text.length));
 	const before = text.slice(0, safeCursor);
 
 	const slashMatch = /^\/([^\s]*)$/.exec(before);
-	if (slashMatch) {
-		return {
-			kind: "slash",
-			query: slashMatch[1] ?? "",
-			start: 0,
-			end: safeCursor,
-		};
-	}
+	if (slashMatch) return { kind: "slash", query: slashMatch[1] ?? "", start: 0, end: safeCursor };
 
 	const fileMatch = /(?:^|\s)@([^\s@]*)$/.exec(before);
 	if (fileMatch) {
 		const query = fileMatch[1] ?? "";
-		const start = safeCursor - query.length - 1;
-		return {
-			kind: "file",
-			query,
-			start,
-			end: safeCursor,
-		};
+		return { kind: "file", query, start: safeCursor - query.length - 1, end: safeCursor };
 	}
-
 	return null;
 }
 
 export function filterSlashCommands(query: string, commands: readonly HarnessSlashCommand[]): HarnessSlashCommand[] {
 	const q = query.trim().toLowerCase();
 	const normalized = commands
-		.map((cmd) => ({
-			...cmd,
-			name: cmd.name.replace(/^\/+/, "").trim(),
-		}))
+		.map((cmd) => ({ ...cmd, name: cmd.name.replace(/^\/+/, "").trim() }))
 		.filter((cmd) => cmd.name.length > 0);
-
 	if (!q) return normalized.slice(0, MAX_AUTOCOMPLETE_ITEMS);
 
 	const scored: Array<{ cmd: HarnessSlashCommand; rank: number; order: number }> = [];
@@ -173,7 +165,6 @@ export function filterSlashCommands(query: string, commands: readonly HarnessSla
 		else if (lowerName.includes(q)) scored.push({ cmd, rank: 1, order });
 		else if (lowerDesc.includes(q)) scored.push({ cmd, rank: 2, order });
 	});
-
 	scored.sort((a, b) => a.rank - b.rank || a.cmd.name.length - b.cmd.name.length || a.order - b.order);
 	return scored.slice(0, MAX_AUTOCOMPLETE_ITEMS).map((entry) => entry.cmd);
 }
@@ -185,116 +176,35 @@ function readFileAsAgentImage(file: File): Promise<AgentImage> {
 			const result = typeof reader.result === "string" ? reader.result : "";
 			const comma = result.indexOf(",");
 			if (comma < 0) return reject(new Error("Invalid image data"));
-			resolve({
-				type: "image",
-				data: result.slice(comma + 1),
-				mimeType: file.type || "image/png",
-			});
+			resolve({ type: "image", data: result.slice(comma + 1), mimeType: file.type || "image/png" });
 		};
 		reader.onerror = () => reject(reader.error ?? new Error("Failed to read image"));
 		reader.readAsDataURL(file);
 	});
 }
 
-function UpArrowGlyph() {
-	return <ArrowUp size={14} strokeWidth={1.85} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
-}
-
-function StopSquareGlyph() {
-	return <Square size={10} fill="currentColor" stroke="none" aria-hidden="true" className="shrink-0" />;
-}
-
-function CheckGlyph() {
-	return <Check size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
-}
-
-function ChevronGlyph() {
-	return <ChevronDown size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-65" />;
-}
-
-function ChipCloseGlyph() {
-	return <X size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
+function MenuCheckIcon({ active }: { active: boolean }) {
+	return <DropdownMenuIcon>{active ? <Check size={12} {...DOCK_ICON} className="shrink-0" /> : null}</DropdownMenuIcon>;
 }
 
 function SurfaceChipGlyph({ kind }: { kind: SurfaceContextChipKind }) {
-	const paths = (() => {
-		switch (kind) {
-			case "code-selection":
-				return (
-					<>
-						<path d="m16 18 6-6-6-6" />
-						<path d="m8 6-6 6 6 6" />
-					</>
-				);
-			case "writing-range":
-				return (
-					<>
-						<path d="M12 20h9" />
-						<path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-					</>
-				);
-			case "compile-error":
-				return (
-					<>
-						<circle cx="12" cy="12" r="9" />
-						<path d="M12 8v4.5M12 16h.01" />
-					</>
-				);
-			case "browser-url":
-				return (
-					<>
-						<circle cx="12" cy="12" r="9" />
-						<path d="M3 12h18" />
-						<path d="M12 3a13 13 0 0 1 0 18" />
-						<path d="M12 3a13 13 0 0 0 0 18" />
-					</>
-				);
-			case "browser-pin":
-				return (
-					<>
-						<circle cx="12" cy="12" r="5" />
-						<path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
-					</>
-				);
-			case "desktop-display":
-				return (
-					<>
-						<rect x="2.5" y="3.5" width="19" height="13" rx="2" />
-						<path d="M8 20.5h8M12 16.5v4" />
-					</>
-				);
-			case "desktop-frame":
-				return (
-					<>
-						<rect x="3.5" y="4.5" width="17" height="15" rx="2" />
-						<circle cx="9" cy="9.5" r="1.25" />
-						<path d="m20.5 15.5-4.5-4.5-6.5 6.5" />
-					</>
-				);
-		}
-	})();
-
-	return (
-		<svg
-			width="11.5"
-			height="11.5"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0 text-subtle"
-		>
-			{paths}
-		</svg>
-	);
+	const Glyph = SURFACE_CHIP_ICONS[kind];
+	return <Glyph size={11.5} {...DOCK_ICON} className="shrink-0 text-subtle" />;
 }
 
-/**
- * Quiet docked diff review strip rendered directly above the composer when workspace files have changed.
- */
+function LiveCompactContextUsageMeter(props: {
+	fallbackUsage?: HarnessContextUsage;
+	onCompact?: () => void;
+	compacting?: boolean;
+	disabled: boolean;
+}) {
+	const stream = useOptionalTargetAgentStream();
+	const usage = stream?.contextUsage ?? props.fallbackUsage;
+	if (!usage) return null;
+	return <ContextUsageMeter usage={usage} onCompact={props.onCompact} compacting={props.compacting} disabled={props.disabled} />;
+}
+
+/** Quiet docked diff review strip rendered directly above the composer when workspace files have changed. */
 export function ChangesReviewBar({
 	changedFiles,
 	onReviewChanges,
@@ -305,18 +215,13 @@ export function ChangesReviewBar({
 	disabled?: boolean;
 }) {
 	if (changedFiles.count <= 0) return null;
-	const fileWord = changedFiles.count === 1 ? "file" : "files";
 	const hasLineStats = changedFiles.added !== undefined || changedFiles.removed !== undefined;
-
 	return (
-		<div
-			className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[8px] bg-soft px-3 py-1.5 text-[12px]"
-			data-composer-diff-bar=""
-		>
+		<div className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[8px] bg-soft px-3 py-1.5 text-[12px]" data-composer-diff-bar="">
 			<div className="flex min-w-0 items-center gap-2">
 				<Icon name="file" size={12} className="shrink-0 text-muted" />
 				<span className="truncate font-medium text-ink tnum">
-					{changedFiles.count} {fileWord} changed
+					{changedFiles.count} {changedFiles.count === 1 ? "file" : "files"} changed
 				</span>
 				{hasLineStats && (
 					<span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-subtle tnum" data-composer-diff-stats="">
@@ -340,9 +245,7 @@ export function ChangesReviewBar({
 	);
 }
 
-/**
- * Compact monochrome context-window meter (`ring + tabular %`). Used in narrow `compact` panes.
- */
+/** Compact monochrome context-window meter (`ring + tabular %`). Used in narrow `compact` panes. */
 export function ContextUsageMeter({
 	usage,
 	onCompact,
@@ -357,7 +260,6 @@ export function ContextUsageMeter({
 	const pct = Math.max(0, Math.min(100, Math.round(usage.percent)));
 	const radius = 5;
 	const circumference = 2 * Math.PI * radius;
-	const dashOffset = circumference * (1 - pct / 100);
 	const tokensLabel = formatContextWindow(usage.tokens) ?? String(usage.tokens);
 	const windowLabel = formatContextWindow(usage.contextWindow) ?? String(usage.contextWindow);
 	const tipText = compacting
@@ -369,16 +271,8 @@ export function ContextUsageMeter({
 			type="button"
 			disabled={disabled || compacting || !onCompact}
 			aria-busy={compacting || undefined}
-			onClick={() => {
-				if (!compacting) onCompact?.();
-			}}
-			aria-label={
-				compacting
-					? "Compacting context…"
-					: onCompact
-						? `Context usage ${pct}%, click to compact`
-						: `Context usage ${pct}%`
-			}
+			onClick={() => !compacting && onCompact?.()}
+			aria-label={compacting ? "Compacting context…" : onCompact ? `Context usage ${pct}%, click to compact` : `Context usage ${pct}%`}
 			data-context-usage-meter=""
 			data-hud-compacting={compacting ? "true" : undefined}
 			data-tip={tipText}
@@ -405,7 +299,7 @@ export function ContextUsageMeter({
 							strokeWidth={1.6}
 							strokeLinecap="round"
 							strokeDasharray={circumference}
-							strokeDashoffset={dashOffset}
+							strokeDashoffset={circumference * (1 - pct / 100)}
 						/>
 					</svg>
 					<span className="tnum">{pct}%</span>
@@ -416,34 +310,23 @@ export function ContextUsageMeter({
 }
 
 export interface ComposerDockProps {
-	/** Controlled draft value; omit for uncontrolled draft management. */
 	value?: string;
 	defaultValue?: string;
 	onValueChange?: (value: string) => void;
-	/** Controlled attached images; omit for uncontrolled image state. */
 	images?: AgentImage[];
 	onImagesChange?: (images: AgentImage[]) => void;
-	/** Model catalog from `agent.models`. */
 	providers?: readonly HarnessModelProvider[];
 	provider?: string;
 	modelId?: string;
 	switchingModel?: boolean;
-	onSelectModel?: (
-		provider: string,
-		modelId: string,
-		serviceTier?: ServiceTier,
-		thinking?: AgentThinkingLevel,
-	) => void;
-	/** True when the connected daemon advertises `"agent.atomic_config"`, enabling 1-RPC `set_model` with `thinking`. */
+	onSelectModel?: (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => void;
 	supportsAtomicConfig?: boolean;
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
 	thinking?: AgentThinkingLevel;
 	onThinkingChange?: (level: AgentThinkingLevel) => void;
-	/** Optional live Service Tier (`standard` | `fast` | `flex`) & setter. */
 	serviceTier?: ServiceTier;
 	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
-	/** Optional live HUD telemetry snapshot (degrades gracefully on older nodes without telemetry). */
 	telemetry?: AgentTelemetrySnapshot;
 	sessionModes?: readonly string[];
 	selfdrive?: boolean;
@@ -451,28 +334,18 @@ export interface ComposerDockProps {
 	onToggleSwarm?: (nextEnabled: boolean) => void;
 	swarmBoard?: Record<string, unknown>;
 	onOpenSwarmBoard?: () => void;
-	/** Live context usage for the Context Memory Map; clicking invokes `onCompact`. */
 	contextUsage?: HarnessContextUsage;
 	onCompact?: () => void;
-	/** True while a context compaction command is in flight (shows tactile `Compacting…` feedback & dedups clicks). */
 	compacting?: boolean;
-	/** Per-agent optimistic mutation metadata from `NodesClient`'s `OptimisticLedger`. */
 	mutationMeta?: AgentMutationMeta;
-	/** Optional docked diff review strip shown above the composer when `count > 0`. */
 	changedFiles?: HarnessChangedFileSummary;
 	onReviewChanges?: () => void;
-	/** Transparent removable surface context chips (code selection, browser pin, desktop frame, etc.). */
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
-	/** Workspace file paths for `@file` mention autocomplete. */
 	filePaths?: readonly string[];
-	/** Recently modified / changed workspace file paths boosted to the top on empty `@` query. */
 	recentFilePaths?: readonly string[];
-	/** True while workspace file paths are loading on a cold cache miss. */
 	filePathsLoading?: boolean;
-	/** Registered slash commands for `/` autocomplete (falls back to 3-tier built-ins at 0ms). */
 	availableCommands?: readonly HarnessSlashCommand[];
-	/** Slash command profile (`agent` by default; `conversation` for repo-less chats). */
 	slashCommandKind?: AgentKind;
 	running?: boolean;
 	sending?: boolean;
@@ -482,31 +355,16 @@ export interface ComposerDockProps {
 	error?: string;
 	onSubmit: (payload: ComposerSubmitPayload) => void | Promise<void>;
 	onAbort?: () => void;
-	/** Silent typing-triggered pre-warm callback for hibernated agents (Locked Decision #1). */
 	onPrewarm?: () => void;
-	/** True when `connected && runState === "hibernated" && !agent.archived`. */
 	canPrewarm?: boolean;
-	/** Optional agent scope key so switching agents inside a mounted dock cancels any pending pre-warm timer. */
 	prewarmScopeKey?: string;
 	modelPreferences?: ModelPreferences;
 	onModelPreferencesChange?: (prefs: ModelPreferences) => void;
-	/** Compact mode for narrow docked sidebars (e.g. `CompanionAgentPane` at 340px). */
 	compact?: boolean;
 	className?: string;
 }
 
-/**
- * Serene Single-Layer ComposerDock:
- * - Optional quiet borderless `ChangesReviewBar`
- * - Mutually exclusive floating popovers (`ModelPickerPopover`, on-demand `ContextTelemetryTrigger` card,
- *   `Live Turn Waterfall`, `Tool Execution & Latency`)
- * - Single `.surface-composer` container (`rounded-[12px]`, subtle hairline border, gentle focus state)
- * - Auto-growing borderless textarea with `@file` mention and `/` slash-command autocomplete
- * - Borderless bottom toolbar: `+` attach, clean Model trigger (`MakerLogo` + cleaned title + optional quiet
- *   context suffix), Thinking Effort trigger (hidden quietly on non-reasoning models), active Service Tier pill,
- *   `ModeStatusPill`, quiet micro Context Ring + on-demand Telemetry popover, conditional Steer/Follow-up selector,
- *   and crisp circular Send/Stop button
- */
+/** Serene Single-Layer ComposerDock (`.surface-composer`, `@file`/`/` autocomplete, HUD popovers, and borderless controls). */
 export function ComposerDock({
 	value: controlledValue,
 	defaultValue = "",
@@ -566,6 +424,7 @@ export function ComposerDock({
 	const effectiveServiceTier: ServiceTier = propServiceTier ?? hudCtx?.serviceTier ?? "standard";
 	const rawServiceTierHandler = propOnChangeServiceTier ?? hudCtx?.onChangeServiceTier;
 	const canChangeServiceTier = Boolean(rawServiceTierHandler);
+
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
 			const handler = propOnChangeServiceTier ?? hudCtx?.onChangeServiceTier;
@@ -584,7 +443,6 @@ export function ComposerDock({
 
 	const [localDraft, setLocalDraft] = useState(defaultValue);
 	const draft = controlledValue ?? localDraft;
-
 	const [localImages, setLocalImages] = useState<AgentImage[]>([]);
 	const images = controlledImages ?? localImages;
 
@@ -597,107 +455,70 @@ export function ComposerDock({
 	const [caret, setCaret] = useState(draft.length);
 	const [autocompleteIndex, setAutocompleteIndex] = useState(0);
 	const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
-
 	const [capsuleEl, setCapsuleEl] = useState<HTMLDivElement | null>(null);
 	const [dockNarrow, setDockNarrow] = useState(false);
+
 	const composingRef = useRef(false);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const composerBoxRef = useRef<HTMLDivElement>(null);
 	const dockWrapRef = useRef<HTMLDivElement>(null);
-	const lastMeasuredDraftRef = useRef<string>("");
-	const lastMeasuredHeightRef = useRef<string>("");
+	const lastMeasuredDraftRef = useRef("");
+	const lastMeasuredHeightRef = useRef("");
+	const openedByHoverAtRef = useRef(0);
+	const modelHover = useHoverTimers();
+	const autocompleteListId = useId();
 
 	useEffect(() => {
 		const el = dockWrapRef.current;
 		if (!el || typeof ResizeObserver === "undefined") return;
-		const update = (width: number) => setDockNarrow(width > 0 && width < 720);
+		const update = (w: number) => setDockNarrow(w > 0 && w < 720);
 		update(el.getBoundingClientRect().width);
-		const ro = new ResizeObserver((entries) => {
-			const w = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
-			update(w);
-		});
+		const ro = new ResizeObserver((entries) => update(entries[0]?.contentRect.width ?? el.getBoundingClientRect().width));
 		ro.observe(el);
 		return () => ro.disconnect();
 	}, []);
-	const modelOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const modelCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const openedByHoverAtRef = useRef<number>(0);
-	const autocompleteListId = useId();
 
 	const modelPickerOpen = activePopover === "model";
 	const stripPopover: HudStripPopover = activePopover !== null && activePopover !== "model" ? activePopover : null;
-
 	const catalog = useModelCatalog(modelPickerOpen || stripPopover !== null || Boolean(telemetry?.usage));
-
-	const cancelModelOpenTimer = useCallback(() => {
-		if (modelOpenTimerRef.current !== null) {
-			clearTimeout(modelOpenTimerRef.current);
-			modelOpenTimerRef.current = null;
-		}
-	}, []);
-
-	const cancelModelCloseTimer = useCallback(() => {
-		if (modelCloseTimerRef.current !== null) {
-			clearTimeout(modelCloseTimerRef.current);
-			modelCloseTimerRef.current = null;
-		}
-	}, []);
-
-	useEffect(() => {
-		return () => {
-			cancelModelOpenTimer();
-			cancelModelCloseTimer();
-		};
-	}, [cancelModelCloseTimer, cancelModelOpenTimer]);
 
 	const openModelPicker = useCallback(
 		(byHover: boolean) => {
-			cancelModelCloseTimer();
-			cancelModelOpenTimer();
+			modelHover.cancelClose();
+			modelHover.cancelOpen();
 			setModelOpenedByHover(byHover);
-			if (byHover) {
-				openedByHoverAtRef.current = performance.now();
-			} else {
-				openedByHoverAtRef.current = 0;
-			}
+			openedByHoverAtRef.current = byHover ? performance.now() : 0;
 			setActivePopover("model");
 		},
-		[cancelModelCloseTimer, cancelModelOpenTimer],
+		[modelHover],
 	);
 
 	const closeModelPicker = useCallback(() => {
-		cancelModelCloseTimer();
-		cancelModelOpenTimer();
+		modelHover.cancelClose();
+		modelHover.cancelOpen();
 		openedByHoverAtRef.current = 0;
 		setModelOpenedByHover(false);
 		setActivePopover((cur) => (cur === "model" ? null : cur));
-	}, [cancelModelCloseTimer, cancelModelOpenTimer]);
+	}, [modelHover]);
 
 	const scheduleModelClose = useCallback(
-		(delayMs: number) => {
-			cancelModelCloseTimer();
-			modelCloseTimerRef.current = setTimeout(() => {
-				modelCloseTimerRef.current = null;
-				closeModelPicker();
-			}, delayMs);
-		},
-		[cancelModelCloseTimer, closeModelPicker],
+		(delayMs: number) => modelHover.scheduleClose(delayMs, closeModelPicker),
+		[closeModelPicker, modelHover],
 	);
 
-	// Close inline HUD popovers on outside click (Base UI portal Popover handles outside-press in compact mode).
 	useEffect(() => {
 		if (activePopover === null || (compact && activePopover === "model")) return;
 		const onPointerDown = (event: MouseEvent) => {
 			if (!dockWrapRef.current?.contains(event.target as Node)) {
-				cancelModelOpenTimer();
-				cancelModelCloseTimer();
+				modelHover.cancelOpen();
+				modelHover.cancelClose();
 				setActivePopover(null);
 			}
 		};
 		document.addEventListener("mousedown", onPointerDown);
 		return () => document.removeEventListener("mousedown", onPointerDown);
-	}, [activePopover, cancelModelCloseTimer, cancelModelOpenTimer, compact]);
+	}, [activePopover, compact, modelHover]);
 
 	const setDraft = (next: string) => {
 		if (controlledValue === undefined) setLocalDraft(next);
@@ -710,7 +531,6 @@ export function ComposerDock({
 		onImagesChange?.(resolved);
 	};
 
-	// Auto-grow textarea height smoothly up to `max-h-48` (192px) without forced layout reflow on empty/unchanged drafts.
 	useEffect(() => {
 		const el = textareaRef.current;
 		if (!el || supportsCssFieldSizing()) return;
@@ -724,7 +544,6 @@ export function ComposerDock({
 		}
 		if (lastMeasuredDraftRef.current === draft) return;
 		lastMeasuredDraftRef.current = draft;
-
 		const measure = () => {
 			el.style.height = "auto";
 			const nextHeight = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX)}px`;
@@ -733,7 +552,6 @@ export function ComposerDock({
 				lastMeasuredHeightRef.current = nextHeight;
 			}
 		};
-
 		if (typeof requestAnimationFrame !== "function") {
 			measure();
 			return;
@@ -743,124 +561,90 @@ export function ComposerDock({
 	}, [draft]);
 
 	useEffect(() => {
-		if (autoFocus) {
-			textareaRef.current?.focus();
-		}
+		if (autoFocus) textareaRef.current?.focus();
 	}, [autoFocus]);
 
 	const activeModelMeta = useMemo(() => findModelMetadata(providers, provider, modelId), [modelId, provider, providers]);
-	const activeCatalogModel = useMemo(
-		() => matchCatalogEntry(catalog.models, provider, modelId),
-		[catalog.models, modelId, provider],
+	const activeCatalogModel = useMemo(() => matchCatalogEntry(catalog.models, provider, modelId), [catalog.models, modelId, provider]);
+	const effectiveTierForModel: ServiceTier = useMemo(
+		() => (!activeCatalogModel ? effectiveServiceTier : activeCatalogModel.tiers.includes(effectiveServiceTier) ? effectiveServiceTier : "standard"),
+		[activeCatalogModel, effectiveServiceTier],
 	);
-
-	const effectiveTierForModel: ServiceTier = useMemo(() => {
-		if (!activeCatalogModel) return effectiveServiceTier;
-		return activeCatalogModel.tiers.includes(effectiveServiceTier) ? effectiveServiceTier : "standard";
-	}, [activeCatalogModel, effectiveServiceTier]);
-
 	const activeMaker = activeCatalogModel?.maker ?? inferMaker(provider, modelId);
 	const activeCleanModel = useMemo(
-		() =>
-			cleanModelLabel(
-				activeModelMeta?.modelName,
-				modelId,
-				activeCatalogModel?.name,
-				activeModelMeta?.contextWindow,
-				activeCatalogModel?.contextLabel,
-			),
+		() => cleanModelLabel(activeModelMeta?.modelName, modelId, activeCatalogModel?.name, activeModelMeta?.contextWindow, activeCatalogModel?.contextLabel),
 		[activeCatalogModel?.contextLabel, activeCatalogModel?.name, activeModelMeta?.contextWindow, activeModelMeta?.modelName, modelId],
 	);
 	const chartEffort = thinkingToChartEffort(thinking);
 
-	const effectiveCaret = Math.min(caret, draft.length);
-	const trigger = useMemo(() => detectAutocompleteTrigger(draft, effectiveCaret), [draft, effectiveCaret]);
+	const trigger = useMemo(() => detectAutocompleteTrigger(draft, Math.min(caret, draft.length)), [caret, draft]);
 	const triggerKey = trigger ? `${trigger.kind}:${trigger.start}:${trigger.query}` : null;
 
 	const recentFilePathSet = useMemo(() => {
 		const set = new Set<string>();
-		if (recentFilePaths) {
-			for (const path of recentFilePaths) {
-				const clean = path.trim();
-				if (clean) set.add(clean);
-			}
+		for (const p of recentFilePaths ?? []) {
+			const clean = p.trim();
+			if (clean) set.add(clean);
 		}
 		return set;
 	}, [recentFilePaths]);
 
-	const resolvedCommands = useMemo(
-		() => resolveSlashCommands(slashCommandKind, availableCommands),
-		[availableCommands, slashCommandKind],
-	);
+	const resolvedCommands = useMemo(() => resolveSlashCommands(slashCommandKind, availableCommands), [availableCommands, slashCommandKind]);
 
 	const fileSuggestions = useMemo(() => {
 		if (trigger?.kind !== "file") return [];
 		if (trigger.query === "") {
 			const out: string[] = [];
 			const seen = new Set<string>();
-			if (recentFilePaths && recentFilePaths.length > 0) {
-				for (const path of recentFilePaths) {
-					const clean = path.trim();
+			for (const list of [recentFilePaths ?? [], filePaths]) {
+				for (const raw of list) {
+					const clean = list === filePaths ? raw : raw.trim();
 					if (!clean || seen.has(clean)) continue;
 					seen.add(clean);
 					out.push(clean);
 					if (out.length >= MAX_AUTOCOMPLETE_ITEMS) return out;
 				}
 			}
-			for (const path of filePaths) {
-				if (seen.has(path)) continue;
-				seen.add(path);
-				out.push(path);
-				if (out.length >= MAX_AUTOCOMPLETE_ITEMS) break;
-			}
 			return out;
 		}
-		const hasRecent = recentFilePaths !== undefined && recentFilePaths.length > 0;
+		const hasRecent = (recentFilePaths?.length ?? 0) > 0;
 		if (filePaths.length === 0 && !hasRecent) return [];
-		const pool = hasRecent ? Array.from(new Set([...recentFilePaths, ...filePaths])) : filePaths;
+		const pool = hasRecent ? Array.from(new Set([...(recentFilePaths ?? []), ...filePaths])) : filePaths;
 		return rankPaths(trigger.query, pool, MAX_AUTOCOMPLETE_ITEMS).map((item) => item.path);
 	}, [filePaths, recentFilePaths, trigger]);
 
-	const slashSuggestions = useMemo(() => {
-		if (trigger?.kind !== "slash" || resolvedCommands.length === 0) return [];
-		return filterSlashCommands(trigger.query, resolvedCommands);
-	}, [resolvedCommands, trigger]);
+	const slashSuggestions = useMemo(
+		() => (trigger?.kind === "slash" && resolvedCommands.length > 0 ? filterSlashCommands(trigger.query, resolvedCommands) : []),
+		[resolvedCommands, trigger],
+	);
 
 	const suggestionCount = trigger?.kind === "file" ? fileSuggestions.length : trigger?.kind === "slash" ? slashSuggestions.length : 0;
 	const showFileStatusRow =
-		trigger?.kind === "file" &&
-		fileSuggestions.length === 0 &&
-		(filePathsLoading || (trigger.query.length > 0 && filePaths.length > 0));
-	const autocompleteOpen = Boolean(
-		trigger && (suggestionCount > 0 || showFileStatusRow) && triggerKey !== dismissedTriggerKey && !disabled,
-	);
+		trigger?.kind === "file" && fileSuggestions.length === 0 && (filePathsLoading || (trigger.query.length > 0 && filePaths.length > 0));
+	const autocompleteOpen = Boolean(trigger && (suggestionCount > 0 || showFileStatusRow) && triggerKey !== dismissedTriggerKey && !disabled);
 	const activeSuggestionIndex = suggestionCount > 0 ? Math.min(autocompleteIndex, suggestionCount - 1) : 0;
 
 	const applyAutocomplete = (index: number) => {
 		if (!trigger) return;
-		let insertion: string | undefined;
-		if (trigger.kind === "file") {
-			const picked = fileSuggestions[index];
-			if (!picked) return;
-			insertion = `@${picked} `;
-		} else {
-			const picked = slashSuggestions[index];
-			if (!picked) return;
-			insertion = `/${picked.name.replace(/^\/+/, "")} `;
-		}
-
-		const nextText = `${draft.slice(0, trigger.start)}${insertion}${draft.slice(trigger.end)}`;
-		const nextCaret = trigger.start + insertion.length;
-		setDraft(nextText);
-		setCaret(nextCaret);
-		setAutocompleteIndex(0);
-		setDismissedTriggerKey(null);
-
-		queueMicrotask(() => {
-			const el = textareaRef.current;
-			if (!el) return;
-			el.focus();
-			el.setSelectionRange(nextCaret, nextCaret);
+		const insertion =
+			trigger.kind === "file"
+				? fileSuggestions[index]
+					? `@${fileSuggestions[index]} `
+					: undefined
+				: slashSuggestions[index]
+					? `/${slashSuggestions[index]!.name.replace(/^\/+/, "")} `
+					: undefined;
+		if (!insertion) return;
+		applyAutocompleteInsertion({
+			text: draft,
+			start: trigger.start,
+			end: trigger.end,
+			insertion,
+			textareaRef,
+			setText: setDraft,
+			setCaret,
+			setIndex: setAutocompleteIndex,
+			setDismissed: setDismissedTriggerKey,
 		});
 	};
 
@@ -875,103 +659,26 @@ export function ComposerDock({
 				// Ignore unreadable file.
 			}
 		}
-		if (next.length > 0) {
-			setImages((current) => [...current, ...next].slice(0, LIMITS.maxAgentImages));
-		}
-	};
-
-	const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
-		if (event.target.files) void appendImageFiles(event.target.files);
-		event.target.value = "";
+		if (next.length > 0) setImages((cur) => [...cur, ...next].slice(0, LIMITS.maxAgentImages));
 	};
 
 	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-		const pastedFiles: File[] = [];
-		if (event.clipboardData?.files?.length) {
-			for (const file of Array.from(event.clipboardData.files)) {
-				if (file.type.startsWith("image/")) pastedFiles.push(file);
-			}
-		} else if (event.clipboardData?.items?.length) {
-			for (const item of Array.from(event.clipboardData.items)) {
-				if (item.kind === "file" && item.type.startsWith("image/")) {
-					const file = item.getAsFile();
-					if (file) pastedFiles.push(file);
-				}
-			}
-		}
-		if (pastedFiles.length > 0) void appendImageFiles(pastedFiles);
-	};
-
-	const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-		if (disabled) return;
-		if (event.dataTransfer?.types?.includes("Files")) {
-			event.preventDefault();
-			if (!dragActive) setDragActive(true);
-		}
-	};
-
-	const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
-		if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-			setDragActive(false);
-		}
-	};
-
-	const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-		setDragActive(false);
-		if (disabled) return;
-		const files = event.dataTransfer?.files;
-		if (files && files.length > 0) {
-			const imageFiles = Array.from(files).filter((file) => file.type.startsWith("image/"));
-			if (imageFiles.length > 0) {
-				event.preventDefault();
-				void appendImageFiles(imageFiles);
-			}
-		}
+		const pasted: File[] = event.clipboardData?.files?.length
+			? Array.from(event.clipboardData.files).filter((f) => f.type.startsWith("image/"))
+			: Array.from(event.clipboardData?.items ?? [])
+					.filter((i) => i.kind === "file" && i.type.startsWith("image/"))
+					.map((i) => i.getAsFile())
+					.filter((f): f is File => f !== null);
+		if (pasted.length > 0) void appendImageFiles(pasted);
 	};
 
 	const hasTextDraft = draft.trim().length > 0;
 	const hasDraft = hasTextDraft || images.length > 0;
-	const isBusy = sending || submitting;
-	const canSubmit = !disabled && !isBusy && hasDraft;
+	const canSubmit = !disabled && !(sending || submitting) && hasDraft;
 	const showStopButton = running && !hasDraft;
 	const showDeliverySelector = running && hasTextDraft;
 
-	const firePrewarm = useEffectEvent(() => {
-		onPrewarm?.();
-	});
-	const prewarmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const prevHasDraftRef = useRef(false);
-	const prevPrewarmScopeRef = useRef(prewarmScopeKey);
-
-	const cancelPrewarmTimer = useCallback(() => {
-		if (prewarmTimerRef.current !== null) {
-			clearTimeout(prewarmTimerRef.current);
-			prewarmTimerRef.current = null;
-		}
-	}, []);
-
-	useEffect(() => {
-		if (prevPrewarmScopeRef.current !== prewarmScopeKey) {
-			prevPrewarmScopeRef.current = prewarmScopeKey;
-			cancelPrewarmTimer();
-			prevHasDraftRef.current = hasDraft;
-			return;
-		}
-		const wasNonEmpty = prevHasDraftRef.current;
-		prevHasDraftRef.current = hasDraft;
-		if (!canPrewarm || disabled || !onPrewarm || !hasDraft) {
-			cancelPrewarmTimer();
-			return;
-		}
-		if (!wasNonEmpty && prewarmTimerRef.current === null) {
-			prewarmTimerRef.current = setTimeout(() => {
-				prewarmTimerRef.current = null;
-				firePrewarm();
-			}, PREWARM_DEBOUNCE_MS);
-		}
-	}, [canPrewarm, cancelPrewarmTimer, disabled, hasDraft, onPrewarm, prewarmScopeKey]);
-
-	useEffect(() => () => cancelPrewarmTimer(), [cancelPrewarmTimer]);
+	const cancelPrewarmTimer = usePrewarmOnDraft({ canPrewarm, disabled, hasDraft, scopeKey: prewarmScopeKey, onPrewarm });
 
 	const submitPrompt = async () => {
 		if (!canSubmit) return;
@@ -997,56 +704,37 @@ export function ComposerDock({
 		if (controlledValue === undefined) setLocalDraft("");
 		if (controlledImages === undefined) setLocalImages([]);
 		setCaret(0);
-
 		try {
 			await onSubmit({ message, images: attachedImages, delivery });
 			if (controlledValue !== undefined) onValueChange?.("");
 			if (controlledImages !== undefined) onImagesChange?.([]);
 		} catch {
 			if (controlledValue === undefined) setLocalDraft((cur) => (cur === "" ? rawDraft : cur));
-			if (controlledImages === undefined && prevImages.length > 0) {
-				setLocalImages((cur) => (cur.length === 0 ? prevImages : cur));
-			}
+			if (controlledImages === undefined && prevImages.length > 0) setLocalImages((cur) => (cur.length === 0 ? prevImages : cur));
 		} finally {
 			setSubmitting(false);
 		}
 	};
 
 	const handleTextareaKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-		if (autocompleteOpen) {
-			if (suggestionCount > 0 && event.key === "ArrowDown") {
-				event.preventDefault();
-				setAutocompleteIndex((current) => (current + 1) % suggestionCount);
-				return;
-			}
-			if (suggestionCount > 0 && event.key === "ArrowUp") {
-				event.preventDefault();
-				setAutocompleteIndex((current) => (current - 1 + suggestionCount) % suggestionCount);
-				return;
-			}
-			if (suggestionCount > 0 && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
-				if (composingRef.current || event.nativeEvent.isComposing) return;
-				if (event.key === "Enter" && trigger?.kind === "slash") {
-					const picked = slashSuggestions[activeSuggestionIndex];
-					if (picked && draft.trim().toLowerCase() === `/${picked.name.replace(/^\/+/, "").toLowerCase()}`) {
-						event.preventDefault();
-						setDismissedTriggerKey(triggerKey);
-						void submitPrompt();
-						return;
-					}
-				}
-				event.preventDefault();
-				applyAutocomplete(activeSuggestionIndex);
-				return;
-			}
-			if (event.key === "Escape") {
-				event.preventDefault();
-				event.stopPropagation();
-				setDismissedTriggerKey(triggerKey);
-				return;
-			}
+		if (
+			autocompleteOpen &&
+			handleAutocompleteMenuKeyDown({
+				event,
+				suggestionCount,
+				activeIndex: activeSuggestionIndex,
+				isSlash: trigger?.kind === "slash",
+				currentText: draft,
+				pickedSlashName: slashSuggestions[activeSuggestionIndex]?.name,
+				composing: composingRef.current,
+				onIndexChange: setAutocompleteIndex,
+				onDismiss: () => setDismissedTriggerKey(triggerKey),
+				onApply: applyAutocomplete,
+				onSubmitExactSlash: () => void submitPrompt(),
+			})
+		) {
+			return;
 		}
-
 		if (event.key === "Enter" && !event.shiftKey) {
 			if (composingRef.current || event.nativeEvent.isComposing) return;
 			event.preventDefault();
@@ -1054,9 +742,16 @@ export function ComposerDock({
 		}
 	};
 
+	const reasoningUnsupported = activeModelMeta?.reasoning === false;
+	const pendingLanes = mutationMeta?.pendingLanes;
+	const isModelSyncing = Boolean(switchingModel || hasPendingLane(pendingLanes, [":model", ":thinking", ":serviceTier"]));
+	const showSwitchingHairline = useDelayedPending(isModelSyncing, { showDelayMs: 350, minHoldMs: 300 });
+	const showSelfdriveHairline = useDelayedPending(hasPendingLane(pendingLanes, [":selfdrive"]), { showDelayMs: 350, minHoldMs: 300 });
+	const isCompacting = Boolean(compacting || mutationMeta?.compactingSince);
+	const isAborting = Boolean(mutationMeta?.abortingSince);
+
 	const handleDockKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-		const mod = event.metaKey || event.ctrlKey;
-		if (mod && event.shiftKey && !event.altKey) {
+		if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey) {
 			const lower = event.key.toLowerCase();
 			if (lower === "m" && !disabled) {
 				event.preventDefault();
@@ -1064,54 +759,35 @@ export function ComposerDock({
 				else openModelPicker(false);
 				return;
 			}
-			if (lower === "e" && !disabled && activeModelMeta?.reasoning !== false && onThinkingChange) {
+			if (lower === "e" && !disabled && !reasoningUnsupported && onThinkingChange) {
 				event.preventDefault();
 				onThinkingChange(cycleThinkingLevel(thinking));
 				return;
 			}
 		}
-
 		if (event.key === "Escape" && !event.defaultPrevented) {
 			if (activePopover !== null) {
 				event.preventDefault();
-				cancelModelOpenTimer();
-				cancelModelCloseTimer();
+				modelHover.cancelOpen();
+				modelHover.cancelClose();
 				setActivePopover(null);
-				return;
-			}
-			if (running && !hasDraft && !autocompleteOpen && !disabled && !isAborting) {
+			} else if (running && !hasDraft && !autocompleteOpen && !disabled && !isAborting) {
 				event.preventDefault();
 				onAbort?.();
 			}
 		}
 	};
 
-	const handleCapsuleMouseEnter = () => {
-		cancelModelCloseTimer();
-		if (disabled || !onSelectModel || modelPickerOpen || effortMenuOpen || compact) return;
-		cancelModelOpenTimer();
-		modelOpenTimerRef.current = setTimeout(() => {
-			modelOpenTimerRef.current = null;
-			openModelPicker(true);
-		}, HUD_HOVER_OPEN_DELAY_MS);
-	};
-
-	const handleCapsuleMouseLeave = (event: ReactMouseEvent<HTMLDivElement>) => {
-		cancelModelOpenTimer();
-		if (!modelPickerOpen || compact) return;
-		const rect = event.currentTarget.getBoundingClientRect();
-		const movingUp = event.clientY <= rect.top + 4;
-		scheduleModelClose(movingUp ? HUD_UPWARD_TRAVEL_GRACE_MS : HUD_SIDE_LEAVE_CLOSE_DELAY_MS);
-	};
-
 	const handleModelTriggerClick = () => {
 		if (disabled || !onSelectModel) return;
-		cancelModelOpenTimer();
-		if (!modelPickerOpen) {
-			openModelPicker(false);
-		} else if (openedByHoverAtRef.current === 0 || performance.now() - openedByHoverAtRef.current > HUD_CLICK_AFTER_HOVER_GUARD_MS) {
-			closeModelPicker();
-		}
+		modelHover.cancelOpen();
+		if (!modelPickerOpen) openModelPicker(false);
+		else if (openedByHoverAtRef.current === 0 || performance.now() - openedByHoverAtRef.current > HUD_CLICK_AFTER_HOVER_GUARD_MS) closeModelPicker();
+	};
+
+	const syncCaret = (el: HTMLTextAreaElement) => {
+		const nextCaret = el.selectionStart ?? el.value.length;
+		setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
 	};
 
 	const computedPlaceholder =
@@ -1128,24 +804,27 @@ export function ComposerDock({
 				? "Ask anything…"
 				: "Ask anything, @ to mention files, / for commands…");
 
-	const reasoningUnsupported = activeModelMeta?.reasoning === false;
-	const pendingLanes = mutationMeta?.pendingLanes;
-	const hasModelLanePending = Boolean(
-		pendingLanes &&
-			[...pendingLanes].some((lane) => lane.endsWith(":model") || lane.endsWith(":thinking") || lane.endsWith(":serviceTier")),
-	);
-	const isModelSyncing = Boolean(switchingModel || hasModelLanePending);
-	const showSwitchingHairline = useDelayedPending(isModelSyncing, { showDelayMs: 350, minHoldMs: 300 });
-	const isSelfdriveSyncing = Boolean(pendingLanes && [...pendingLanes].some((lane) => lane.endsWith(":selfdrive")));
-	const showSelfdriveHairline = useDelayedPending(isSelfdriveSyncing, { showDelayMs: 350, minHoldMs: 300 });
-	const isCompacting = Boolean(compacting || mutationMeta?.compactingSince);
-	const isAborting = Boolean(mutationMeta?.abortingSince);
-	const effortOptions = useMemo(
-		() => [
-			...THINKING_EFFORT_OPTIONS,
-			{ level: "max" as const, label: "Max", description: "Peak reasoning budget", bars: 5 },
-		],
-		[],
+	const tierTriggerCommon =
+		!compact && effectiveTierForModel !== "standard"
+			? {
+					type: "button" as const,
+					"aria-label": `Service tier: ${TIER_META[effectiveTierForModel].name}`,
+					"data-hud-tier-pill": "",
+					"data-service-tier": effectiveTierForModel,
+					className: cx(
+						TOOLBAR_TRIGGER_BASE,
+						"font-medium",
+						effectiveTierForModel === "fast" ? "bg-yellow-soft text-yellow hover:opacity-85" : "bg-green-soft text-green hover:opacity-85",
+					),
+				}
+			: null;
+
+	const tierTriggerInner = tierTriggerCommon && (
+		<>
+			<ServiceTierIcon tier={effectiveTierForModel} size={11} />
+			<span>{TIER_META[effectiveTierForModel].name}</span>
+			{canChangeServiceTier && <ChevronDown size={11} {...DOCK_ICON} className="shrink-0 opacity-65" />}
+		</>
 	);
 
 	return (
@@ -1165,27 +844,18 @@ export function ComposerDock({
 				<ChangesReviewBar changedFiles={changedFiles} onReviewChanges={onReviewChanges} disabled={disabled} />
 			)}
 
-			{/* Model Picker popover anchored cleanly above the HUD frame (top-strip popovers live flush on HudBezel) */}
 			<ModelPickerPopover
 				providers={providers}
 				provider={provider}
 				modelId={modelId}
 				disabled={disabled || !onSelectModel}
 				open={modelPickerOpen}
-				onOpenChange={(next) => {
-					if (next) openModelPicker(false);
-					else closeModelPicker();
-				}}
+				onOpenChange={(next) => (next ? openModelPicker(false) : closeModelPicker())}
 				onSelect={(nextProvider, nextModelId, nextServiceTier, nextThinking) => {
-					const tierToSend =
-						nextServiceTier !== undefined && nextServiceTier !== effectiveTierForModel ? nextServiceTier : undefined;
-					if (supportsAtomicConfig && nextThinking !== undefined) {
-						onSelectModel?.(nextProvider, nextModelId, tierToSend, nextThinking);
-					} else if (tierToSend !== undefined) {
-						onSelectModel?.(nextProvider, nextModelId, tierToSend);
-					} else {
-						onSelectModel?.(nextProvider, nextModelId);
-					}
+					const tierToSend = nextServiceTier !== undefined && nextServiceTier !== effectiveTierForModel ? nextServiceTier : undefined;
+					if (supportsAtomicConfig && nextThinking !== undefined) onSelectModel?.(nextProvider, nextModelId, tierToSend, nextThinking);
+					else if (tierToSend !== undefined) onSelectModel?.(nextProvider, nextModelId, tierToSend);
+					else onSelectModel?.(nextProvider, nextModelId);
 				}}
 				thinking={thinking}
 				onThinkingChange={onThinkingChange}
@@ -1196,10 +866,8 @@ export function ComposerDock({
 				position={compact || dockNarrow ? "portal" : "inline-hud"}
 				anchor={compact || dockNarrow ? capsuleEl : null}
 				openedByHover={modelOpenedByHover}
-				onPopoverMouseEnter={cancelModelCloseTimer}
-				onPopoverMouseLeave={() => {
-					if (!compact) scheduleModelClose(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS);
-				}}
+				onPopoverMouseEnter={modelHover.cancelClose}
+				onPopoverMouseLeave={() => !compact && scheduleModelClose(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS)}
 				canManageProviders={canManageProviders}
 				onConnectProvider={onConnectProvider}
 				preferences={modelPreferences}
@@ -1208,12 +876,26 @@ export function ComposerDock({
 				align="start"
 			/>
 
-			{/* Serene Single-Layer Composer Surface (NO overflow-hidden so on-demand popovers never clip) */}
 			<div
 				ref={composerBoxRef}
-				onDragOver={handleDragOver}
-				onDragLeave={handleDragLeave}
-				onDrop={handleDrop}
+				onDragOver={(e: DragEvent<HTMLDivElement>) => {
+					if (!disabled && e.dataTransfer?.types?.includes("Files")) {
+						e.preventDefault();
+						if (!dragActive) setDragActive(true);
+					}
+				}}
+				onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+					if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false);
+				}}
+				onDrop={(e: DragEvent<HTMLDivElement>) => {
+					setDragActive(false);
+					if (disabled || !e.dataTransfer?.files?.length) return;
+					const imageFiles = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
+					if (imageFiles.length > 0) {
+						e.preventDefault();
+						void appendImageFiles(imageFiles);
+					}
+				}}
 				className={cx(
 					"surface-composer rounded-[12px] border border-line-strong bg-raised shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25",
 					dragActive && "ring-2 ring-accent/40",
@@ -1253,7 +935,7 @@ export function ComposerDock({
 											aria-selected={active}
 											data-autocomplete-option={filePath}
 											data-highlighted={active ? "" : undefined}
-											onMouseDown={(event) => event.preventDefault()}
+											onMouseDown={(e) => e.preventDefault()}
 											onMouseEnter={() => setAutocompleteIndex(index)}
 											onClick={() => applyAutocomplete(index)}
 											className={cx(
@@ -1265,9 +947,7 @@ export function ComposerDock({
 											<span className="shrink-0 font-mono text-[12px] font-medium text-ink">{fileName}</span>
 											{dirName && <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-subtle">{dirName}</span>}
 											{recentFilePathSet.has(filePath) && (
-												<span className="ml-auto shrink-0 rounded-[4px] bg-soft px-1.5 py-px text-[11px] font-medium text-subtle">
-													modified
-												</span>
+												<span className="ml-auto shrink-0 rounded-[4px] bg-soft px-1.5 py-px text-[11px] font-medium text-subtle">modified</span>
 											)}
 										</div>
 									);
@@ -1284,40 +964,19 @@ export function ComposerDock({
 								</div>
 							)}
 
-							{trigger?.kind === "slash" &&
-								slashSuggestions.map((cmd, index) => {
-									const active = index === activeSuggestionIndex;
-									const cleanName = sanitize(cmd.name);
-									return (
-										<div
-											key={cmd.name}
-											id={`${autocompleteListId}-${index}`}
-											role="option"
-											tabIndex={-1}
-											aria-selected={active}
-											data-autocomplete-option={`/${cmd.name}`}
-											data-highlighted={active ? "" : undefined}
-											onMouseDown={(event) => event.preventDefault()}
-											onMouseEnter={() => setAutocompleteIndex(index)}
-											onClick={() => applyAutocomplete(index)}
-											className={cx(
-												"flex min-h-[28px] cursor-default items-center gap-2 rounded-[6px] px-2 py-1 text-[12px] text-ink select-none",
-												active && "bg-menu-hi",
-											)}
-										>
-											<span className="shrink-0 font-mono text-[12px] font-medium text-ink">/{cleanName}</span>
-											{cmd.description && (
-												<span className="min-w-0 flex-1 truncate text-[12px] text-muted">{sanitize(cmd.description)}</span>
-											)}
-											{cmd.source && <span className="ml-auto shrink-0 text-[11px] text-subtle">{cmd.source}</span>}
-										</div>
-									);
-								})}
+							{trigger?.kind === "slash" && (
+								<SlashAutocompleteOptions
+									listId={autocompleteListId}
+									suggestions={slashSuggestions}
+									activeIndex={activeSuggestionIndex}
+									onHover={setAutocompleteIndex}
+									onPick={applyAutocomplete}
+								/>
+							)}
 						</div>
 					</PopoverContent>
 				</Popover>
 
-				{/* Integrated Hairline Top Telemetry Strip inside `.surface-composer` (absent on empty drafts & compact panes) */}
 				{!compact && (
 					<ContextTelemetryTrigger
 						telemetry={telemetry}
@@ -1331,8 +990,8 @@ export function ComposerDock({
 						disabled={disabled}
 						activePopover={stripPopover}
 						onActivePopoverChange={(next) => {
-							cancelModelOpenTimer();
-							cancelModelCloseTimer();
+							modelHover.cancelOpen();
+							modelHover.cancelClose();
 							setActivePopover(next);
 						}}
 						suppressHover={modelPickerOpen || effortMenuOpen || autocompleteOpen}
@@ -1343,13 +1002,10 @@ export function ComposerDock({
 					<div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5" data-surface-context-strip="">
 						{surfaceChips.map((chip) => {
 							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
-							const chipImageCheck = chip.image
-								? classifyImageContent({
-										mimeType: chip.image.mimeType,
-										data: chip.image.data.replace(/^data:[^;,]+;base64,/i, ""),
-									})
+							const chipCheck = chip.image
+								? classifyImageContent({ mimeType: chip.image.mimeType, data: chip.image.data.replace(/^data:[^;,]+;base64,/i, "") })
 								: undefined;
-							const chipThumb = chipImageCheck?.kind === "allowed" ? chipImageCheck.src : undefined;
+							const chipThumb = chipCheck?.kind === "allowed" ? chipCheck.src : undefined;
 							return (
 								<span
 									key={chip.id}
@@ -1357,11 +1013,7 @@ export function ComposerDock({
 									data-surface-chip-kind={chip.kind}
 									className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-soft py-0.5 pr-1.5 pl-2.5 text-[11px] text-muted"
 								>
-									{chipThumb ? (
-										<img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" />
-									) : (
-										<SurfaceChipGlyph kind={chip.kind} />
-									)}
+									{chipThumb ? <img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
 									<span className="max-w-[220px] truncate text-ink">{cleanLabel}</span>
 									{chip.dismissible !== false && onDismissSurfaceChip && (
 										<button
@@ -1372,7 +1024,7 @@ export function ComposerDock({
 											data-dismiss-surface-chip={chip.id}
 											className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
 										>
-											<ChipCloseGlyph />
+											<X size={11} {...DOCK_ICON} className="shrink-0" />
 										</button>
 									)}
 								</span>
@@ -1386,7 +1038,6 @@ export function ComposerDock({
 						{images.map((img, index) => {
 							const check = classifyImageContent(img);
 							const safeUrl = check.kind === "allowed" ? check.src : undefined;
-							const shortMime = img.mimeType.replace(/^image\//, "").toUpperCase();
 							return (
 								<div
 									key={`${img.mimeType}-${index}`}
@@ -1394,16 +1045,16 @@ export function ComposerDock({
 									data-composer-image-chip={index}
 								>
 									{safeUrl && <img src={safeUrl} alt="" className="size-7 rounded-[4px] object-cover" />}
-									<span className="font-mono text-[11px] text-subtle">{shortMime}</span>
+									<span className="font-mono text-[11px] text-subtle">{img.mimeType.replace(/^image\//, "").toUpperCase()}</span>
 									<button
 										type="button"
 										disabled={disabled}
-										onClick={() => setImages((current) => current.filter((_, i) => i !== index))}
+										onClick={() => setImages((cur) => cur.filter((_, i) => i !== index))}
 										aria-label="Remove attached image"
 										data-remove-image={index}
 										className="inline-flex size-4 items-center justify-center rounded-[4px] text-muted transition-colors hover:bg-hover hover:text-ink"
 									>
-										<ChipCloseGlyph />
+										<X size={11} {...DOCK_ICON} className="shrink-0" />
 									</button>
 								</div>
 							);
@@ -1411,7 +1062,6 @@ export function ComposerDock({
 					</div>
 				)}
 
-				{/* Borderless Prompt Composer */}
 				<textarea
 					ref={textareaRef}
 					value={draft}
@@ -1422,28 +1072,17 @@ export function ComposerDock({
 					aria-autocomplete="list"
 					aria-controls={autocompleteOpen ? autocompleteListId : undefined}
 					aria-activedescendant={autocompleteOpen ? `${autocompleteListId}-${activeSuggestionIndex}` : undefined}
-					onChange={(event) => {
-						const nextValue = event.target.value;
-						const nextCaret = event.target.selectionStart ?? nextValue.length;
-						setDraft(nextValue);
-						setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
+					onChange={(e) => {
+						setDraft(e.target.value);
+						syncCaret(e.target);
 						setAutocompleteIndex((cur) => (cur === 0 ? cur : 0));
 						setDismissedTriggerKey((cur) => (cur === null ? cur : null));
 					}}
-					onClick={(event) => {
-						const nextCaret = event.currentTarget.selectionStart ?? event.currentTarget.value.length;
-						setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
+					onClick={(e) => syncCaret(e.currentTarget)}
+					onKeyUp={(e) => {
+						if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Escape") syncCaret(e.currentTarget);
 					}}
-					onKeyUp={(event) => {
-						if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Escape") {
-							const nextCaret = event.currentTarget.selectionStart ?? event.currentTarget.value.length;
-							setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
-						}
-					}}
-					onSelect={(event) => {
-						const nextCaret = event.currentTarget.selectionStart ?? event.currentTarget.value.length;
-						setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
-					}}
+					onSelect={(e) => syncCaret(e.currentTarget)}
 					onKeyDown={handleTextareaKeyDown}
 					onPaste={handlePaste}
 					onCompositionStart={() => {
@@ -1460,7 +1099,6 @@ export function ComposerDock({
 					)}
 				/>
 
-				{/* Effortless Borderless Bottom Toolbar (38px, zero iron-box capsule!) */}
 				<div className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 px-2.5 pt-1 pb-2" data-composer-controls="">
 					<div className="flex flex-wrap items-center gap-0.5">
 						<input
@@ -1469,7 +1107,10 @@ export function ComposerDock({
 							accept="image/*"
 							multiple
 							hidden
-							onChange={handleFileInputChange}
+							onChange={(e: ChangeEvent<HTMLInputElement>) => {
+								if (e.target.files) void appendImageFiles(e.target.files);
+								e.target.value = "";
+							}}
 							data-composer-file-input=""
 							data-agent-image-input=""
 						/>
@@ -1485,11 +1126,20 @@ export function ComposerDock({
 							<Icon name="plus" size={14} />
 						</button>
 
-						{/* Clean Borderless Model Trigger (hover opens adaptive ModelPickerPopover) */}
 						<div
 							ref={setCapsuleEl}
-							onMouseEnter={handleCapsuleMouseEnter}
-							onMouseLeave={handleCapsuleMouseLeave}
+							onMouseEnter={() => {
+								modelHover.cancelClose();
+								if (!disabled && onSelectModel && !modelPickerOpen && !effortMenuOpen && !compact) {
+									modelHover.scheduleOpen(HUD_HOVER_OPEN_DELAY_MS, () => openModelPicker(true));
+								}
+							}}
+							onMouseLeave={(e: ReactMouseEvent<HTMLDivElement>) => {
+								modelHover.cancelOpen();
+								if (!modelPickerOpen || compact) return;
+								const movingUp = e.clientY <= e.currentTarget.getBoundingClientRect().top + 4;
+								scheduleModelClose(movingUp ? HUD_UPWARD_TRAVEL_GRACE_MS : HUD_SIDE_LEAVE_CLOSE_DELAY_MS);
+							}}
 							className="relative inline-flex items-center"
 						>
 							<button
@@ -1505,45 +1155,30 @@ export function ComposerDock({
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
 								className={cx(
-									"relative inline-flex h-[28px] max-w-[248px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[13px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+									"relative max-w-[248px] overflow-hidden hover:bg-hover",
+									TOOLBAR_TRIGGER_BASE,
 									modelPickerOpen && "bg-hover",
 									modelId?.trim() ? "font-medium text-ink" : "text-muted hover:text-ink",
 								)}
 							>
 								{showSwitchingHairline && (
-									<span
-										aria-hidden="true"
-										data-model-switching-hairline=""
-										className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
-									/>
+									<span aria-hidden="true" data-model-switching-hairline="" className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]" />
 								)}
 								<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
 									<MakerLogo maker={activeMaker} size={14} />
 								</span>
-								<span className="hud-model-title truncate text-[13px] font-medium text-ink">
-									{activeCleanModel.title}
-								</span>
+								<span className="hud-model-title truncate text-[13px] font-medium text-ink">{activeCleanModel.title}</span>
 								{!compact && activeCleanModel.contextTag && (
 									<span className="shrink-0 font-mono text-[12px] font-normal text-subtle tnum" data-model-trigger-context="">
 										{activeCleanModel.contextTag}
 									</span>
 								)}
-								<ChevronGlyph />
+								<ChevronDown size={11} {...DOCK_ICON} className="shrink-0 opacity-65" />
 							</button>
 						</div>
 
-						{/* Thinking Effort Trigger (omitted/hidden quietly when model does not support reasoning) */}
 						{reasoningUnsupported ? (
-							/* Hidden disabled anchor keeps non-reasoning keyboard/test invariants without visual noise. */
-							<button
-								type="button"
-								hidden
-								disabled
-								aria-hidden="true"
-								tabIndex={-1}
-								data-thinking-picker=""
-								data-thinking-unsupported="true"
-							/>
+							<button type="button" hidden disabled aria-hidden="true" tabIndex={-1} data-thinking-picker="" data-thinking-unsupported="true" />
 						) : (
 							<DropdownMenu
 								open={effortMenuOpen}
@@ -1560,7 +1195,7 @@ export function ComposerDock({
 									data-thinking-level={thinking ?? "medium"}
 									data-tip="Thinking effort"
 									data-tip-keys="⌘⇧E"
-									className="inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] text-muted transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
+									className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink")}
 								>
 									<EffortBars bars={thinkingBarCount(thinking)} />
 									<span className="truncate">{thinkingDisplayLabel(thinking)}</span>
@@ -1568,7 +1203,7 @@ export function ComposerDock({
 								<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[210px]" data-thinking-menu="">
 									<DropdownMenuGroup>
 										<DropdownMenuLabel>Thinking effort</DropdownMenuLabel>
-										{effortOptions.map((option) => {
+										{EFFORT_OPTIONS.map((option) => {
 											const active = option.level === (thinking ?? "medium");
 											return (
 												<DropdownMenuItem
@@ -1577,7 +1212,7 @@ export function ComposerDock({
 													data-thinking-option={option.level}
 													data-selected={active ? "true" : undefined}
 												>
-													<DropdownMenuIcon>{active ? <CheckGlyph /> : null}</DropdownMenuIcon>
+													<MenuCheckIcon active={active} />
 													<span className={cx("shrink-0", active && "font-medium")}>{option.label}</span>
 													<DropdownMenuHint className="ml-auto">{option.description}</DropdownMenuHint>
 												</DropdownMenuItem>
@@ -1588,26 +1223,11 @@ export function ComposerDock({
 							</DropdownMenu>
 						)}
 
-						{/* Service Tier Pill: shown compactly only when Fast / Flex is active (default Standard stays clutter-free) */}
-						{!compact && effectiveTierForModel !== "standard" &&
+						{tierTriggerCommon &&
 							(canChangeServiceTier ? (
 								<DropdownMenu>
-									<DropdownMenuTrigger
-										type="button"
-										disabled={disabled}
-										aria-label={`Service tier: ${TIER_META[effectiveTierForModel].name}`}
-										data-hud-tier-pill=""
-										data-service-tier={effectiveTierForModel}
-										className={cx(
-											"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
-											effectiveTierForModel === "fast"
-												? "bg-yellow-soft text-yellow hover:opacity-85"
-												: "bg-green-soft text-green hover:opacity-85",
-										)}
-									>
-										<ServiceTierIcon tier={effectiveTierForModel} size={11} />
-										<span>{TIER_META[effectiveTierForModel].name}</span>
-										<ChevronGlyph />
+									<DropdownMenuTrigger {...tierTriggerCommon} disabled={disabled}>
+										{tierTriggerInner}
 									</DropdownMenuTrigger>
 									<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[180px]" data-service-tier-menu="">
 										<DropdownMenuGroup>
@@ -1621,12 +1241,10 @@ export function ComposerDock({
 														data-service-tier-option={tier}
 														data-selected={active ? "true" : undefined}
 													>
-														<DropdownMenuIcon>{active ? <CheckGlyph /> : null}</DropdownMenuIcon>
+														<MenuCheckIcon active={active} />
 														<ServiceTierIcon tier={tier} size={11} />
 														<span className={cx("shrink-0", active && "font-medium")}>{TIER_META[tier].name}</span>
-														{TIER_META[tier].tag && (
-															<DropdownMenuHint className="ml-auto">{TIER_META[tier].tag}</DropdownMenuHint>
-														)}
+														{TIER_META[tier].tag && <DropdownMenuHint className="ml-auto">{TIER_META[tier].tag}</DropdownMenuHint>}
 													</DropdownMenuItem>
 												);
 											})}
@@ -1634,22 +1252,8 @@ export function ComposerDock({
 									</DropdownMenuContent>
 								</DropdownMenu>
 							) : (
-								<button
-									type="button"
-									disabled={disabled || !onSelectModel}
-									onClick={handleModelTriggerClick}
-									aria-label={`Service tier: ${TIER_META[effectiveTierForModel].name}`}
-									data-hud-tier-pill=""
-									data-service-tier={effectiveTierForModel}
-									className={cx(
-										"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
-										effectiveTierForModel === "fast"
-											? "bg-yellow-soft text-yellow hover:opacity-85"
-											: "bg-green-soft text-green hover:opacity-85",
-									)}
-								>
-									<ServiceTierIcon tier={effectiveTierForModel} size={11} />
-									<span>{TIER_META[effectiveTierForModel].name}</span>
+								<button {...tierTriggerCommon} disabled={disabled || !onSelectModel} onClick={handleModelTriggerClick}>
+									{tierTriggerInner}
 								</button>
 							))}
 
@@ -1679,41 +1283,28 @@ export function ComposerDock({
 									className="inline-flex h-[28px] items-center gap-1 rounded-[6px] bg-soft px-2 text-[12px] font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
 								>
 									<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
-									<ChevronGlyph />
+									<ChevronDown size={11} {...DOCK_ICON} className="shrink-0 opacity-65" />
 								</DropdownMenuTrigger>
 								<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[215px]">
-									<DropdownMenuItem onClick={() => setDelivery("steer")} data-delivery-option="steer">
-										<DropdownMenuIcon>{delivery === "steer" ? <CheckGlyph /> : null}</DropdownMenuIcon>
-										<span className={cx("shrink-0", delivery === "steer" && "font-medium")}>Steer</span>
-										<DropdownMenuHint className="ml-auto">Redirect current turn</DropdownMenuHint>
-									</DropdownMenuItem>
-									<DropdownMenuItem onClick={() => setDelivery("follow_up")} data-delivery-option="follow_up">
-										<DropdownMenuIcon>{delivery === "follow_up" ? <CheckGlyph /> : null}</DropdownMenuIcon>
-										<span className={cx("shrink-0", delivery === "follow_up" && "font-medium")}>Follow up</span>
-										<DropdownMenuHint className="ml-auto">Queue after turn</DropdownMenuHint>
-									</DropdownMenuItem>
+									{DELIVERY_OPTIONS.map((opt) => (
+										<DropdownMenuItem key={opt.mode} onClick={() => setDelivery(opt.mode)} data-delivery-option={opt.mode}>
+											<MenuCheckIcon active={delivery === opt.mode} />
+											<span className={cx("shrink-0", delivery === opt.mode && "font-medium")}>{opt.label}</span>
+											<DropdownMenuHint className="ml-auto">{opt.hint}</DropdownMenuHint>
+										</DropdownMenuItem>
+									))}
 								</DropdownMenuContent>
 							</DropdownMenu>
 						)}
 
-						{/* Compact narrow-pane context meter only (full mode renders the integrated top telemetry strip without duplicating here) */}
-						{compact && (
-							<LiveCompactContextUsageMeter
-								fallbackUsage={contextUsage}
-								onCompact={onCompact}
-								compacting={isCompacting}
-								disabled={disabled}
-							/>
-						)}
+						{compact && <LiveCompactContextUsageMeter fallbackUsage={contextUsage} onCompact={onCompact} compacting={isCompacting} disabled={disabled} />}
 
 						{showStopButton ? (
 							<button
 								type="button"
 								disabled={disabled || isAborting}
 								aria-busy={isAborting || undefined}
-								onClick={() => {
-									if (!isAborting) onAbort?.();
-								}}
+								onClick={() => !isAborting && onAbort?.()}
 								aria-label={isAborting ? "Stopping generation" : "Stop generation"}
 								data-tip={isAborting ? "Stopping…" : "Stop"}
 								data-tip-keys={isAborting ? undefined : "Esc"}
@@ -1721,12 +1312,10 @@ export function ComposerDock({
 								data-composer-aborting={isAborting ? "true" : undefined}
 								className={cx(
 									"inline-flex h-[28px] items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
-									isAborting
-										? "bg-soft px-2.5 text-[12px] font-medium text-muted"
-										: "size-[28px] bg-ink text-page hover:opacity-85",
+									isAborting ? "bg-soft px-2.5 text-[12px] font-medium text-muted" : "size-[28px] bg-ink text-page hover:opacity-85",
 								)}
 							>
-								<StopSquareGlyph />
+								<Square size={10} fill="currentColor" stroke="none" aria-hidden="true" className="shrink-0" />
 								{isAborting && <span>Stopping…</span>}
 							</button>
 						) : (
@@ -1745,7 +1334,7 @@ export function ComposerDock({
 								)}
 							>
 								{running && hasDraft && <span>{delivery === "steer" ? "Steer" : "Queue"}</span>}
-								<UpArrowGlyph />
+								<ArrowUp size={14} strokeWidth={1.85} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
 							</button>
 						)}
 					</div>

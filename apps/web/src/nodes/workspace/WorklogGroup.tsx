@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
@@ -9,12 +10,8 @@ import { editDiffCounts, findToolRenderer, parseToolName } from "../../session/t
 import { ToolErrorCallout } from "../../session/tools/shared";
 import { formatSpan } from "../../trace/format";
 import {
-	sanitize,
-	type AgentAttachEntry,
-	type AgentImage,
-	type OversizedSessionEntryStub,
-	type PendingAgentUIRequest,
-	type SessionEntryRecord,
+	sanitize, type AgentAttachEntry, type AgentImage, type OversizedSessionEntryStub,
+	type PendingAgentUIRequest, type SessionEntryRecord,
 } from "../contract";
 import { StatusGlyph, type PaneMark } from "./status";
 
@@ -24,46 +21,31 @@ export type WorklogStepStatus = "running" | "done" | "error";
 export interface WorklogStep {
 	id: string;
 	kind: WorklogStepKind;
-	/** Source session entry id (assistant message for thinking/toolCall, or toolResult for orphan results). */
 	entryId: string;
-	/** Matching `toolResult` entry id once completed. */
 	resultEntryId?: string;
 	toolCallId?: string;
 	toolName?: string;
-	/** Human-friendly verb (`Thought`, `Read`, `Edited`, `Ran`, `Searched`, etc.). */
 	verb: string;
-	/** Concise 1-line target summary (file path, shell command, query, or thinking preview). */
 	summary: string;
 	thinkingText?: string;
-	/** Parsed structured arguments object for shared `session/tools/registry` renderers. */
 	argsObject?: Record<string, unknown>;
 	argsText?: string;
 	resultText?: string;
-	/** Original `toolResult` content blocks (preserves inline images for screenshots/reads). */
 	resultContent?: Array<TextContent | ImageContent>;
-	/** Structured `details` payload from `toolResult` (truncation, delivery state, subagent metrics, etc.). */
 	resultDetails?: unknown;
-	/** Tool execution latency in ms (explicit `durationMs` or timestamp delta). */
 	durationMs?: number;
-	/** Thinking duration in ms when recorded on the message or thinking block. */
 	thinkingDurationMs?: number;
-	/** Thinking token count when recorded on the message or thinking block. */
 	thinkingTokens?: number;
-	/** Computed line additions/deletions for edit steps. */
 	diffStats?: { added: number; removed: number };
-	/** Epoch ms when the call/step began. */
 	startedAt?: number;
-	/** Epoch ms when the call/step completed. */
 	finishedAt?: number;
 	status: WorklogStepStatus;
 }
 
 export interface WorklogBlock {
 	kind: "worklog";
-	/** Stable block key derived from the first folded entry id. */
 	id: string;
 	steps: WorklogStep[];
-	/** All session entry IDs folded into this block (preserves fork/navigate navigation). */
 	entryIds: string[];
 	firstEntryId: string;
 	lastEntryId: string;
@@ -77,17 +59,11 @@ export interface WorklogBlock {
 	diffRemoved?: number;
 }
 
-export interface AssistantProseItem {
-	kind: "assistant";
-	id: string;
-	entry: SessionEntryRecord;
-	text: string;
-	images: AgentImage[];
-}
+export interface AssistantProseItem { kind: "assistant"; id: string; entry: SessionEntryRecord; text: string; images: AgentImage[] }
+export interface PassthroughEntryItem { kind: "entry"; id: string; entry: AgentAttachEntry }
 
 export interface ApprovalResolutionItem {
 	kind: "approval_resolution";
-	/** Entry ID of the persisted `pika.approval_resolution` custom session entry. */
 	id: string;
 	entryId: string;
 	entry: SessionEntryRecord;
@@ -103,92 +79,30 @@ export interface ApprovalResolutionItem {
 	resolvedAt: number;
 }
 
-export interface PassthroughEntryItem {
-	kind: "entry";
-	id: string;
-	entry: AgentAttachEntry;
-}
-
 export type TranscriptGroupItem = WorklogBlock | AssistantProseItem | ApprovalResolutionItem | PassthroughEntryItem;
 
 const APPROVAL_RESOLUTION_METHODS: ReadonlySet<PendingAgentUIRequest["method"]> = new Set([
-	"select",
-	"confirm",
-	"input",
-	"editor",
-	"diff_review",
-	"findings_picker",
-	"herder_review",
+	"select", "confirm", "input", "editor", "diff_review", "findings_picker", "herder_review",
 ]);
+const APPROVAL_OUTCOME_TONES: ReadonlySet<ApprovalResolutionItem["outcomeTone"]> = new Set(["positive", "neutral", "negative"]);
+const SUMMARY_TRIGGER_CLASS =
+	"group/wl -ml-1.5 inline-flex max-w-full min-h-[24px] items-center gap-2 rounded-[5px] px-1.5 py-0.5 text-left text-[12px] text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent";
+const STEP_TRIGGER_CLASS =
+	"flex min-h-[24px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12px] outline-none transition-colors duration-100 hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent";
+const WORKLOG_PANEL_CLASS = "ml-[5px] border-l border-line py-1 pl-3.5";
+const THINKING_FOLLOW_THRESHOLD_PX = 24;
 
-const APPROVAL_OUTCOME_TONES: ReadonlySet<ApprovalResolutionItem["outcomeTone"]> = new Set([
-	"positive",
-	"neutral",
-	"negative",
-]);
-
-/**
- * Parses a persisted Phase 4 `pika.approval_resolution` (`v: 1`) Pi custom session entry into a
- * first-class `ApprovalResolutionItem` so resolved approvals survive reloads, hibernation, and multi-device attach.
- */
-export function parseApprovalResolutionEntry(rec: SessionEntryRecord): ApprovalResolutionItem | undefined {
-	if (rec.type !== "custom" || rec.customType !== "pika.approval_resolution") return undefined;
-	const data = asRecord(rec.data);
-	if (!data || data.v !== 1) return undefined;
-	const requestId = typeof data.requestId === "string" ? sanitize(data.requestId).trim() : "";
-	if (!requestId) return undefined;
-	const outcome = asRecord(data.outcome);
-	if (!outcome) return undefined;
-	const rawTone = outcome.tone;
-	if (typeof rawTone !== "string" || !APPROVAL_OUTCOME_TONES.has(rawTone as ApprovalResolutionItem["outcomeTone"])) {
-		return undefined;
-	}
-	const decisionLabel = typeof outcome.decisionLabel === "string" ? sanitize(outcome.decisionLabel).trim() : "";
-	if (!decisionLabel) return undefined;
-
-	const rawMethod = data.method;
-	const method: PendingAgentUIRequest["method"] =
-		typeof rawMethod === "string" && APPROVAL_RESOLUTION_METHODS.has(rawMethod as PendingAgentUIRequest["method"])
-			? (rawMethod as PendingAgentUIRequest["method"])
-			: "confirm";
-	const title = (typeof data.title === "string" ? sanitize(data.title).trim() : "") || "Approval request";
-	const path = typeof data.path === "string" && sanitize(data.path).trim() ? sanitize(data.path).trim() : undefined;
-	const tool = data.tool === "edit" || data.tool === "write" ? data.tool : undefined;
-	const summary =
-		(typeof outcome.summary === "string" && sanitize(outcome.summary).trim() ? sanitize(outcome.summary).trim() : undefined) ??
-		path;
-	const note = typeof outcome.note === "string" && sanitize(outcome.note).trim() ? sanitize(outcome.note).trim() : undefined;
-	const resolvedAt =
-		typeof data.resolvedAt === "number" && Number.isFinite(data.resolvedAt) && data.resolvedAt >= 0 ? data.resolvedAt : 0;
-
-	return {
-		kind: "approval_resolution",
-		id: rec.id,
-		entryId: rec.id,
-		entry: rec,
-		requestId,
-		method,
-		title,
-		outcomeTone: rawTone as ApprovalResolutionItem["outcomeTone"],
-		decisionLabel,
-		...(summary ? { summary } : {}),
-		...(note ? { note } : {}),
-		...(path ? { path } : {}),
-		...(tool ? { tool } : {}),
-		resolvedAt,
-	};
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-function isOversizedStub(entry: AgentAttachEntry): entry is OversizedSessionEntryStub {
-	return "oversized" in entry && entry.oversized === true;
-}
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+const isOversizedStub = (entry: AgentAttachEntry): entry is OversizedSessionEntryStub => "oversized" in entry && entry.oversized === true;
+const finiteNonNegative = (value: unknown): number | undefined =>
+	typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+const cleanString = (value: unknown): string | undefined =>
+	typeof value === "string" ? sanitize(value).trim() || undefined : undefined;
 
 function parseEpochMs(value: unknown): number | undefined {
-	if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+	const num = finiteNonNegative(value);
+	if (num !== undefined) return num;
 	if (typeof value === "string" && value.trim()) {
 		const parsed = Date.parse(value);
 		if (Number.isFinite(parsed)) return parsed;
@@ -196,35 +110,23 @@ function parseEpochMs(value: unknown): number | undefined {
 	return undefined;
 }
 
-function finiteNonNegative(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
 function truncateLine(text: string, max = 88): string {
-	const firstLine =
-		text
-			.split(/\r?\n/)
-			.map((line) => line.trim())
-			.find(Boolean) ?? "";
-	const collapsed = firstLine.replace(/\s+/g, " ").trim();
-	if (collapsed.length <= max) return collapsed;
-	return `${collapsed.slice(0, max - 1)}…`;
+	const collapsed = (text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "").replace(/\s+/g, " ").trim();
+	return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max - 1)}…`;
 }
 
-function firstStringField(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+function firstStringField(record: Record<string, unknown> | undefined, keys: readonly string[]): string | undefined {
+	if (!record) return undefined;
 	for (const key of keys) {
-		const value = record[key];
-		if (typeof value === "string" && value.trim()) return sanitize(value.trim());
+		const clean = cleanString(record[key]);
+		if (clean) return clean;
 	}
 	return undefined;
 }
 
 function formatArgsText(args: unknown): string | undefined {
-	if (args === undefined || args === null) return undefined;
-	if (typeof args === "string") {
-		const trimmed = args.trim();
-		return trimmed || undefined;
-	}
+	if (args == null) return undefined;
+	if (typeof args === "string") return args.trim() || undefined;
 	try {
 		const serialized = JSON.stringify(args, null, 2);
 		return serialized && serialized !== "{}" ? serialized : undefined;
@@ -235,177 +137,140 @@ function formatArgsText(args: unknown): string | undefined {
 
 function parseArgsObject(args: unknown): Record<string, unknown> | undefined {
 	if (typeof args === "string") {
-		try {
-			return asRecord(JSON.parse(args));
-		} catch {
-			return undefined;
-		}
+		try { return asRecord(JSON.parse(args)); } catch { return undefined; }
 	}
 	return asRecord(args);
 }
 
+/** Parses a persisted `pika.approval_resolution` (`v: 1`) custom session entry into an `ApprovalResolutionItem`. */
+export function parseApprovalResolutionEntry(rec: SessionEntryRecord): ApprovalResolutionItem | undefined {
+	if (rec.type !== "custom" || rec.customType !== "pika.approval_resolution") return undefined;
+	const data = asRecord(rec.data);
+	const outcome = data?.v === 1 ? asRecord(data.outcome) : undefined;
+	const requestId = cleanString(data?.requestId);
+	const decisionLabel = cleanString(outcome?.decisionLabel);
+	const rawTone = outcome?.tone;
+	if (!data || !outcome || !requestId || !decisionLabel) return undefined;
+	if (typeof rawTone !== "string" || !APPROVAL_OUTCOME_TONES.has(rawTone as ApprovalResolutionItem["outcomeTone"])) return undefined;
+
+	const rawMethod = data.method;
+	const method: PendingAgentUIRequest["method"] =
+		typeof rawMethod === "string" && APPROVAL_RESOLUTION_METHODS.has(rawMethod as PendingAgentUIRequest["method"])
+			? (rawMethod as PendingAgentUIRequest["method"])
+			: "confirm";
+	const path = cleanString(data.path);
+	const tool = data.tool === "edit" || data.tool === "write" ? data.tool : undefined;
+	const summary = cleanString(outcome.summary) ?? path;
+	const note = cleanString(outcome.note);
+
+	return {
+		kind: "approval_resolution", id: rec.id, entryId: rec.id, entry: rec, requestId, method,
+		title: cleanString(data.title) ?? "Approval request", outcomeTone: rawTone as ApprovalResolutionItem["outcomeTone"], decisionLabel,
+		...(summary ? { summary } : {}), ...(note ? { note } : {}), ...(path ? { path } : {}), ...(tool ? { tool } : {}),
+		resolvedAt: finiteNonNegative(data.resolvedAt) ?? 0,
+	};
+}
+
+type ToolKind = "read" | "edit" | "write" | "shell" | "grep" | "find" | "web_search" | "fetch" | "browser" | "desktop" | "delegate";
+
+const TOOL_KIND_MAP: ReadonlyMap<string, ToolKind> = new Map(
+	(
+		[
+			["read", ["read", "read_file", "view_file", "cat"]],
+			["edit", ["edit", "edit_file", "multi_edit", "replace_file_content", "patch"]],
+			["write", ["write", "write_file", "create_file"]],
+			["shell", ["bash", "shell", "run_command", "exec", "terminal"]],
+			["grep", ["grep", "rg", "ripgrep", "search", "grep_search", "find_in_files", "ffgrep", "multi_grep", "fff-multi-grep"]],
+			["find", ["find", "fffind", "find_files", "glob", "ls", "list_dir", "find_by_name"]],
+			["web_search", ["web_search", "search_web"]],
+			["fetch", ["fetch", "web_fetch", "read_url"]],
+			["browser", ["agent_browser", "browser"]],
+			["desktop", ["agent_desktop"]],
+			["delegate", ["subagent", "invoke_subagent", "delegate"]],
+		] as const
+	).flatMap(([kind, names]) => names.map((name) => [name, kind] as const)),
+);
+
 /** Extracts a concise verb + 1-line target summary from a tool call name and arguments. */
 export function summarizeToolCall(rawName: string, rawArgs: unknown): { verb: string; summary: string } {
 	const name = sanitize(rawName).trim() || "tool";
-	const lower = name.toLowerCase();
 	const args = parseArgsObject(rawArgs);
+	const path = firstStringField(args, ["path", "file_path", "filePath", "file", "target", "dir", "directory"]);
+	const command = firstStringField(args, ["command", "cmd", "script"]);
+	const pattern = firstStringField(args, ["pattern", "query", "regex", "search", "text"]);
+	const url = firstStringField(args, ["url", "href"]);
+	const rawStringArg = typeof rawArgs === "string" ? sanitize(rawArgs) : "";
 
-	const path = args ? firstStringField(args, ["path", "file_path", "filePath", "file", "target", "dir", "directory"]) : undefined;
-	const command = args ? firstStringField(args, ["command", "cmd", "script"]) : undefined;
-	const pattern = args ? firstStringField(args, ["pattern", "query", "regex", "search", "text"]) : undefined;
-	const url = args ? firstStringField(args, ["url", "href"]) : undefined;
-
-	if (lower === "read" || lower === "read_file" || lower === "view_file" || lower === "cat") {
-		let target = path ?? "";
-		if (args && target) {
-			const start = typeof args.offset === "number" ? args.offset : typeof args.startLine === "number" ? args.startLine : undefined;
-			const end =
-				typeof args.endLine === "number"
-					? args.endLine
-					: start !== undefined && typeof args.limit === "number"
-						? start + args.limit - 1
-						: undefined;
-			if (start !== undefined && end !== undefined) target = `${target}:${start}-${end}`;
-			else if (start !== undefined) target = `${target}:${start}`;
+	switch (TOOL_KIND_MAP.get(name.toLowerCase())) {
+		case "read": {
+			let target = path ?? "";
+			if (args && target) {
+				const start = typeof args.offset === "number" ? args.offset : typeof args.startLine === "number" ? args.startLine : undefined;
+				const end = typeof args.endLine === "number" ? args.endLine : start !== undefined && typeof args.limit === "number" ? start + args.limit - 1 : undefined;
+				if (start !== undefined) target += end !== undefined ? `:${start}-${end}` : `:${start}`;
+			}
+			return { verb: "Read", summary: truncateLine(target) };
 		}
-		return { verb: "Read", summary: truncateLine(target) };
+		case "edit": return { verb: "Edited", summary: truncateLine(path ?? "") };
+		case "write": return { verb: "Wrote", summary: truncateLine(path ?? "") };
+		case "shell": return { verb: "Ran", summary: truncateLine(command ?? rawStringArg) };
+		case "grep": {
+			const patterns = Array.isArray(args?.patterns) ? args.patterns.filter((p): p is string => typeof p === "string") : [];
+			const effectivePattern = pattern ?? (patterns.length > 0 ? patterns.join(" | ") : undefined);
+			const scope = path ?? firstStringField(args, ["constraints"]);
+			return { verb: "Searched", summary: truncateLine(effectivePattern ? (scope ? `${effectivePattern} in ${scope}` : effectivePattern) : (scope ?? "")) };
+		}
+		case "find": return { verb: "Found", summary: truncateLine(pattern ?? path ?? "") };
+		case "web_search": return { verb: "Searched web", summary: truncateLine(pattern ?? url ?? "") };
+		case "fetch": return { verb: "Fetched", summary: truncateLine(url ?? "") };
+		case "browser":
+		case "desktop": {
+			const argv = Array.isArray(args?.argv) ? args.argv.filter((a): a is string => typeof a === "string").join(" ") : undefined;
+			return { verb: name.toLowerCase() === "agent_desktop" ? "Desktop" : "Browser", summary: truncateLine(argv || firstStringField(args, ["action", "command", "url", "selector"]) || "") };
+		}
+		case "delegate": return { verb: "Delegated", summary: truncateLine(firstStringField(args, ["task", "prompt", "name", "agent", "role"]) ?? "") };
 	}
 
-	if (lower === "edit" || lower === "edit_file" || lower === "multi_edit" || lower === "replace_file_content" || lower === "patch") {
-		return { verb: "Edited", summary: truncateLine(path ?? "") };
-	}
-
-	if (lower === "write" || lower === "write_file" || lower === "create_file") {
-		return { verb: "Wrote", summary: truncateLine(path ?? "") };
-	}
-
-	if (lower === "bash" || lower === "shell" || lower === "run_command" || lower === "exec" || lower === "terminal") {
-		const cmdText = command ?? (typeof rawArgs === "string" ? sanitize(rawArgs) : "");
-		return { verb: "Ran", summary: truncateLine(cmdText) };
-	}
-
-	if (
-		lower === "grep" ||
-		lower === "rg" ||
-		lower === "ripgrep" ||
-		lower === "search" ||
-		lower === "grep_search" ||
-		lower === "find_in_files" ||
-		lower === "ffgrep" ||
-		lower === "multi_grep" ||
-		lower === "fff-multi-grep"
-	) {
-		const patterns = args && Array.isArray(args.patterns) ? args.patterns.filter((p): p is string => typeof p === "string") : [];
-		const effectivePattern = pattern ?? (patterns.length > 0 ? patterns.join(" | ") : undefined);
-		const scope = path ?? (args ? firstStringField(args, ["constraints"]) : undefined);
-		const desc = effectivePattern ? (scope ? `${effectivePattern} in ${scope}` : effectivePattern) : (scope ?? "");
-		return { verb: "Searched", summary: truncateLine(desc) };
-	}
-
-	if (lower === "find" || lower === "fffind" || lower === "find_files" || lower === "glob" || lower === "ls" || lower === "list_dir" || lower === "find_by_name") {
-		return { verb: "Found", summary: truncateLine(pattern ?? path ?? "") };
-	}
-
-	if (lower === "web_search" || lower === "search_web") {
-		return { verb: "Searched web", summary: truncateLine(pattern ?? url ?? "") };
-	}
-
-	if (lower === "fetch" || lower === "web_fetch" || lower === "read_url") {
-		return { verb: "Fetched", summary: truncateLine(url ?? "") };
-	}
-
-	if (lower === "agent_browser" || lower === "browser" || lower === "agent_desktop") {
-		const argv = args && Array.isArray(args.argv) ? args.argv.filter((a): a is string => typeof a === "string").join(" ") : undefined;
-		const action = argv || (args ? firstStringField(args, ["action", "command", "url", "selector"]) : undefined);
-		return { verb: lower === "agent_desktop" ? "Desktop" : "Browser", summary: truncateLine(action ?? "") };
-	}
-
-	if (lower === "subagent" || lower === "invoke_subagent" || lower === "delegate") {
-		const task = args ? firstStringField(args, ["task", "prompt", "name", "agent", "role"]) : undefined;
-		return { verb: "Delegated", summary: truncateLine(task ?? "") };
-	}
-
-	// Delegate to the shared tool renderer registry when an extension renderer defines a summary.
 	const renderer = findToolRenderer(name);
 	if (renderer.id !== "generic" && args) {
 		const toolSummary = renderer.summary?.({ type: "toolCall", id: "summary", name, arguments: args });
-		if (toolSummary) {
-			const label = renderer.label ? renderer.label(parseToolName(name)) : name;
-			return { verb: label, summary: truncateLine(toolSummary) };
-		}
+		if (toolSummary) return { verb: renderer.label ? renderer.label(parseToolName(name)) : name, summary: truncateLine(toolSummary) };
 	}
 
-	const fallback =
-		path ??
-		command ??
-		pattern ??
-		url ??
-		(args ? firstStringField(args, ["name", "id", "title", "message", "label", "room", "topic"]) : undefined) ??
-		(typeof rawArgs === "string" ? sanitize(rawArgs) : "");
-	return { verb: name, summary: truncateLine(fallback) };
+	return {
+		verb: name,
+		summary: truncateLine(path ?? command ?? pattern ?? url ?? firstStringField(args, ["name", "id", "title", "message", "label", "room", "topic"]) ?? rawStringArg),
+	};
 }
 
-interface ExtractedThinkingBlock {
-	thinking: string;
-	durationMs?: number;
-	tokens?: number;
-}
-
-interface ExtractedAssistantContent {
-	text: string;
-	thinkingBlocks: ExtractedThinkingBlock[];
-	images: AgentImage[];
-	toolCalls: Array<{ id: string; name: string; args?: unknown }>;
-}
-
-function extractMessageContent(content: unknown): ExtractedAssistantContent {
-	if (typeof content === "string") {
-		return { text: content, thinkingBlocks: [], images: [], toolCalls: [] };
-	}
-	if (!Array.isArray(content)) {
-		return { text: "", thinkingBlocks: [], images: [], toolCalls: [] };
-	}
-	const textParts: string[] = [];
-	const thinkingBlocks: ExtractedThinkingBlock[] = [];
+function extractMessageContent(content: unknown) {
+	const thinkingBlocks: Array<{ thinking: string; durationMs?: number; tokens?: number }> = [];
 	const images: AgentImage[] = [];
 	const toolCalls: Array<{ id: string; name: string; args?: unknown }> = [];
+	if (typeof content === "string") return { text: content, thinkingBlocks, images, toolCalls };
+	if (!Array.isArray(content)) return { text: "", thinkingBlocks, images, toolCalls };
 
+	const textParts: string[] = [];
 	for (const block of content) {
 		const item = asRecord(block);
 		if (!item) continue;
 		if (item.type === "text" && typeof item.text === "string") {
 			textParts.push(item.text);
-		} else if (item.type === "thinking" && typeof item.thinking === "string") {
-			const trimmed = item.thinking.trim();
-			if (trimmed) {
-				const durationMs = finiteNonNegative(item.durationMs);
-				const tokens = finiteNonNegative(item.tokens) ?? finiteNonNegative(item.thinkingTokens);
-				thinkingBlocks.push({
-					thinking: trimmed,
-					...(durationMs !== undefined ? { durationMs } : {}),
-					...(tokens !== undefined ? { tokens } : {}),
-				});
-			}
+		} else if (item.type === "thinking" && typeof item.thinking === "string" && item.thinking.trim()) {
+			const durationMs = finiteNonNegative(item.durationMs);
+			const tokens = finiteNonNegative(item.tokens) ?? finiteNonNegative(item.thinkingTokens);
+			thinkingBlocks.push({ thinking: item.thinking.trim(), ...(durationMs !== undefined ? { durationMs } : {}), ...(tokens !== undefined ? { tokens } : {}) });
 		} else if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
 			images.push({ type: "image", data: item.data, mimeType: item.mimeType });
 		} else if (item.type === "toolCall" && typeof item.name === "string") {
-			toolCalls.push({
-				id: typeof item.id === "string" && item.id ? item.id : `tc-${toolCalls.length}`,
-				name: sanitize(item.name),
-				args: item.arguments ?? item.args,
-			});
+			toolCalls.push({ id: typeof item.id === "string" && item.id ? item.id : `tc-${toolCalls.length}`, name: sanitize(item.name), args: item.arguments ?? item.args });
 		}
 	}
 	return { text: textParts.join(""), thinkingBlocks, images, toolCalls };
 }
 
-function extractToolResultContent(content: unknown): {
-	text: string;
-	blocks: Array<TextContent | ImageContent>;
-} {
-	if (typeof content === "string") {
-		return { text: content, blocks: content ? [{ type: "text", text: content }] : [] };
-	}
+function extractToolResultContent(content: unknown): { text: string; blocks: Array<TextContent | ImageContent> } {
+	if (typeof content === "string") return { text: content, blocks: content ? [{ type: "text", text: content }] : [] };
 	if (!Array.isArray(content)) return { text: "", blocks: [] };
 	const parts: string[] = [];
 	const blocks: Array<TextContent | ImageContent> = [];
@@ -416,12 +281,7 @@ function extractToolResultContent(content: unknown): {
 			parts.push(item.text);
 			blocks.push({ type: "text", text: item.text });
 		} else if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
-			blocks.push({
-				type: "image",
-				data: item.data,
-				mimeType: item.mimeType,
-				...(typeof item.src === "string" ? { src: item.src } : {}),
-			});
+			blocks.push({ type: "image", data: item.data, mimeType: item.mimeType, ...(typeof item.src === "string" ? { src: item.src } : {}) });
 		}
 	}
 	return { text: parts.join("\n"), blocks };
@@ -430,13 +290,7 @@ function extractToolResultContent(content: unknown): {
 /** Adapts a `WorklogStep` into the shared `session/tools/registry` `ToolCall` + `ToolResultMessage` shapes. */
 export function stepToToolRenderProps(step: WorklogStep): { call: ToolCall; result?: ToolResultMessage } {
 	const name = step.toolName || step.verb || "tool";
-	const parsedArgs = step.argsObject ?? parseArgsObject(step.argsText) ?? {};
-	const call: ToolCall = {
-		type: "toolCall",
-		id: step.toolCallId || step.id,
-		name,
-		arguments: parsedArgs,
-	};
+	const call: ToolCall = { type: "toolCall", id: step.toolCallId || step.id, name, arguments: step.argsObject ?? parseArgsObject(step.argsText) ?? {} };
 	const hasResult =
 		step.status !== "running" ||
 		step.resultEntryId !== undefined ||
@@ -452,74 +306,58 @@ export function stepToToolRenderProps(step: WorklogStep): { call: ToolCall; resu
 				? [{ type: "text", text: step.resultText }]
 				: [];
 
-	const result: ToolResultMessage = {
-		role: "toolResult",
-		toolCallId: call.id,
-		toolName: name,
-		content,
-		...(step.resultDetails !== undefined ? { details: step.resultDetails } : {}),
-		isError: step.status === "error",
-		timestamp: step.finishedAt ?? 0,
+	return {
+		call,
+		result: {
+			role: "toolResult", toolCallId: call.id, toolName: name, content,
+			...(step.resultDetails !== undefined ? { details: step.resultDetails } : {}),
+			isError: step.status === "error", timestamp: step.finishedAt ?? 0,
+		},
 	};
-	return { call, result };
 }
 
-function computeStepDiffStats(name: string, argsObject: Record<string, unknown> | undefined): { added: number; removed: number } | undefined {
+function computeStepDiffStats(name: string, argsObject: Record<string, unknown> | undefined) {
 	if (!argsObject) return undefined;
 	const lower = name.toLowerCase();
 	if (lower !== "edit" && lower !== "edit_file" && lower !== "multi_edit" && lower !== "multiedit") return undefined;
 	return editDiffCounts({ type: "toolCall", id: "diff", name, arguments: argsObject });
 }
 
-function summarizeWorklogSteps(steps: readonly WorklogStep[]): {
-	thinkingCount: number;
-	toolCount: number;
-	thinkingDurationMs: number | undefined;
-	toolDurationMs: number | undefined;
-	diffAdded: number;
-	diffRemoved: number;
-} {
-	let thinkingCount = 0;
-	let toolCount = 0;
-	let thinkingDurationTotal = 0;
-	let hasThinkingDuration = false;
-	let toolDurationTotal = 0;
-	let hasToolDuration = false;
-	let diffAdded = 0;
-	let diffRemoved = 0;
+function summarizeWorklogSteps(steps: readonly WorklogStep[]) {
+	let thinkingCount = 0, toolCount = 0, thinkingDurationTotal = 0, toolDurationTotal = 0, diffAdded = 0, diffRemoved = 0;
+	let hasThinkingDuration = false, hasToolDuration = false;
 
 	for (const step of steps) {
 		if (step.kind === "thinking") {
 			thinkingCount += 1;
-			const dur = step.thinkingDurationMs ?? step.durationMs;
-			if (dur !== undefined && Number.isFinite(dur) && dur >= 0) {
-				thinkingDurationTotal += dur;
-				hasThinkingDuration = true;
-			}
+			const dur = finiteNonNegative(step.thinkingDurationMs ?? step.durationMs);
+			if (dur !== undefined) { thinkingDurationTotal += dur; hasThinkingDuration = true; }
 		} else {
 			toolCount += 1;
-			if (step.durationMs !== undefined && Number.isFinite(step.durationMs) && step.durationMs >= 0) {
-				toolDurationTotal += step.durationMs;
-				hasToolDuration = true;
-			}
-			const diff =
-				step.diffStats ??
-				(step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
-			if (diff) {
-				diffAdded += diff.added;
-				diffRemoved += diff.removed;
-			}
+			const dur = finiteNonNegative(step.durationMs);
+			if (dur !== undefined) { toolDurationTotal += dur; hasToolDuration = true; }
+			const diff = step.diffStats ?? (step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
+			if (diff) { diffAdded += diff.added; diffRemoved += diff.removed; }
 		}
 	}
 
 	return {
-		thinkingCount,
-		toolCount,
+		thinkingCount, toolCount,
 		thinkingDurationMs: hasThinkingDuration ? thinkingDurationTotal : undefined,
 		toolDurationMs: hasToolDuration ? toolDurationTotal : undefined,
-		diffAdded,
-		diffRemoved,
+		diffAdded, diffRemoved,
 	};
+}
+
+function resolveWorklogStats(block: WorklogBlock) {
+	if (block.thinkingCount !== undefined && block.toolCount !== undefined && block.diffAdded !== undefined && block.diffRemoved !== undefined) {
+		return {
+			thinkingCount: block.thinkingCount, toolCount: block.toolCount,
+			thinkingDurationMs: block.thinkingDurationMs, toolDurationMs: block.toolDurationMs,
+			diffAdded: block.diffAdded, diffRemoved: block.diffRemoved,
+		};
+	}
+	return summarizeWorklogSteps(block.steps);
 }
 
 function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): WorklogBlock {
@@ -533,102 +371,57 @@ function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): W
 	const firstEntryId = draft.entryIds[0] ?? draft.steps[0]?.entryId ?? "worklog";
 	const lastEntryId = draft.entryIds[draft.entryIds.length - 1] ?? firstEntryId;
 	return {
-		kind: "worklog",
-		id: `worklog:${firstEntryId}`,
-		steps: draft.steps,
-		entryIds: draft.entryIds,
-		firstEntryId,
-		lastEntryId,
-		errorCount,
-		hasPending,
-		thinkingCount: stats.thinkingCount,
-		toolCount: stats.toolCount,
+		kind: "worklog", id: `worklog:${firstEntryId}`, steps: draft.steps, entryIds: draft.entryIds, firstEntryId, lastEntryId,
+		errorCount, hasPending, thinkingCount: stats.thinkingCount, toolCount: stats.toolCount,
 		...(stats.thinkingDurationMs !== undefined ? { thinkingDurationMs: stats.thinkingDurationMs } : {}),
 		...(stats.toolDurationMs !== undefined ? { toolDurationMs: stats.toolDurationMs } : {}),
-		diffAdded: stats.diffAdded,
-		diffRemoved: stats.diffRemoved,
+		diffAdded: stats.diffAdded, diffRemoved: stats.diffRemoved,
 	};
 }
 
-/**
- * Pure transcript grouping pass: collapses consecutive thinking blocks, assistant tool calls, and matching tool
- * results within a turn into structured `WorklogBlock` items while preserving user prompts, assistant prose
- * answers, oversized entry stubs, compaction dividers, and every underlying entry ID for fork/navigate actions.
- */
+/** Groups consecutive thinking blocks, tool calls, and matching tool results into `WorklogBlock` items. */
 export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): TranscriptGroupItem[] {
 	const items: TranscriptGroupItem[] = [];
 	let openWorklog: { steps: WorklogStep[]; entryIds: string[] } | null = null;
 	const deferredAfterWorklog: ApprovalResolutionItem[] = [];
 
-	const ensureWorklog = (): { steps: WorklogStep[]; entryIds: string[] } => {
-		if (!openWorklog) openWorklog = { steps: [], entryIds: [] };
-		return openWorklog;
-	};
-
+	const ensureWorklog = () => (openWorklog ??= { steps: [], entryIds: [] });
+	const hasOpenSteps = () => (openWorklog?.steps.length ?? 0) > 0;
 	const recordEntryId = (wl: { entryIds: string[] }, id: string) => {
 		if (wl.entryIds[wl.entryIds.length - 1] !== id) wl.entryIds.push(id);
 	};
-
-	const hasOpenWorklog = (): boolean => openWorklog !== null && openWorklog.steps.length > 0;
-
 	const flushWorklog = () => {
-		if (openWorklog && openWorklog.steps.length > 0) {
-			items.push(finalizeWorklog(openWorklog));
-		}
+		if (openWorklog && openWorklog.steps.length > 0) items.push(finalizeWorklog(openWorklog));
 		openWorklog = null;
-		if (deferredAfterWorklog.length > 0) {
-			items.push(...deferredAfterWorklog.splice(0));
-		}
+		if (deferredAfterWorklog.length > 0) items.push(...deferredAfterWorklog.splice(0));
 	};
+	const pushPassthrough = (entry: AgentAttachEntry) => { flushWorklog(); items.push({ kind: "entry", id: entry.id, entry }); };
 
 	for (const entry of entries) {
-		if (isOversizedStub(entry)) {
-			flushWorklog();
-			items.push({ kind: "entry", id: entry.id, entry });
-			continue;
-		}
-
+		if (isOversizedStub(entry)) { pushPassthrough(entry); continue; }
 		const rec = entry as SessionEntryRecord;
-		if (rec.type === "compaction") {
-			flushWorklog();
-			items.push({ kind: "entry", id: rec.id, entry: rec });
-			continue;
-		}
+		if (rec.type === "compaction") { pushPassthrough(rec); continue; }
 
-		// First-class Phase 4 persisted `pika.approval_resolution` entry: emit directly outside a worklog,
-		// or defer until the enclosing worklog flushes so mid-worklog `toolCall <-> toolResult` pairing stays intact.
 		const approvalResolution = parseApprovalResolutionEntry(rec);
 		if (approvalResolution) {
-			if (hasOpenWorklog()) {
-				deferredAfterWorklog.push(approvalResolution);
-			} else {
-				items.push(approvalResolution);
-			}
+			if (hasOpenSteps()) deferredAfterWorklog.push(approvalResolution);
+			else items.push(approvalResolution);
 			continue;
 		}
 
 		const msg = asRecord(rec.message);
 		const role = typeof msg?.role === "string" ? msg.role : rec.type;
-
-		if (role === "user") {
-			flushWorklog();
-			items.push({ kind: "entry", id: rec.id, entry: rec });
-			continue;
-		}
+		if (role === "user") { pushPassthrough(rec); continue; }
 
 		if (role === "assistant") {
 			const { text, thinkingBlocks, images, toolCalls } = extractMessageContent(msg?.content);
-			const hasProse = text.trim().length > 0 || images.length > 0;
 			const callTime = parseEpochMs(msg?.timestamp) ?? parseEpochMs(rec.timestamp);
 			const usage = asRecord(msg?.usage);
 			const msgThinkingDuration = finiteNonNegative(msg?.thinkingDurationMs) ?? finiteNonNegative(msg?.thinkingMs);
 			const msgThinkingTokens =
-				finiteNonNegative(usage?.thinking) ??
-				finiteNonNegative(usage?.thinkingTokens) ??
-				finiteNonNegative(usage?.reasoningTokens) ??
-				finiteNonNegative(msg?.thinkingTokens);
+				finiteNonNegative(usage?.thinking) ?? finiteNonNegative(usage?.thinkingTokens) ??
+				finiteNonNegative(usage?.reasoningTokens) ?? finiteNonNegative(msg?.thinkingTokens);
 
-			// Fold thinking blocks into the active turn's worklog before any final prose answer.
 			if (thinkingBlocks.length > 0) {
 				const wl = ensureWorklog();
 				recordEntryId(wl, rec.id);
@@ -636,12 +429,8 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 					const thinkingDurationMs = tb.durationMs ?? (idx === 0 ? msgThinkingDuration : undefined);
 					const thinkingTokens = tb.tokens ?? (idx === 0 ? msgThinkingTokens : undefined);
 					wl.steps.push({
-						id: `${rec.id}:thinking:${idx}`,
-						kind: "thinking",
-						entryId: rec.id,
-						verb: "Thought",
-						summary: truncateLine(tb.thinking) || "Reasoning",
-						thinkingText: tb.thinking,
+						id: `${rec.id}:thinking:${idx}`, kind: "thinking", entryId: rec.id, verb: "Thought",
+						summary: truncateLine(tb.thinking) || "Reasoning", thinkingText: tb.thinking,
 						...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
 						...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
 						status: "done",
@@ -649,15 +438,7 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 				});
 			}
 
-			if (hasProse && toolCalls.length === 0) {
-				// Final prose answer for this turn: close worklog first, then emit clean prose block preserving entry ID.
-				flushWorklog();
-				items.push({ kind: "assistant", id: rec.id, entry: rec, text, images });
-				continue;
-			}
-
-			if (hasProse && toolCalls.length > 0) {
-				// Model emitted visible prose alongside tool calls: flush prior work, emit prose, then collect new tool calls.
+			if (text.trim().length > 0 || images.length > 0) {
 				flushWorklog();
 				items.push({ kind: "assistant", id: rec.id, entry: rec, text, images });
 			}
@@ -671,17 +452,9 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 					const argsText = formatArgsText(tc.args);
 					const diffStats = computeStepDiffStats(tc.name, argsObject);
 					wl.steps.push({
-						id: `${rec.id}:tool:${tc.id || idx}`,
-						kind: "tool",
-						entryId: rec.id,
-						toolCallId: tc.id,
-						toolName: tc.name,
-						verb,
-						summary,
-						...(argsObject ? { argsObject } : {}),
-						...(argsText ? { argsText } : {}),
-						...(diffStats ? { diffStats } : {}),
-						...(callTime !== undefined ? { startedAt: callTime } : {}),
+						id: `${rec.id}:tool:${tc.id || idx}`, kind: "tool", entryId: rec.id, toolCallId: tc.id, toolName: tc.name, verb, summary,
+						...(argsObject ? { argsObject } : {}), ...(argsText ? { argsText } : {}),
+						...(diffStats ? { diffStats } : {}), ...(callTime !== undefined ? { startedAt: callTime } : {}),
 						status: "running",
 					});
 				});
@@ -690,30 +463,21 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 		}
 
 		if (role === "toolResult") {
-			const toolCallId =
-				typeof msg?.toolCallId === "string" ? msg.toolCallId : typeof msg?.tool_call_id === "string" ? msg.tool_call_id : undefined;
+			const toolCallId = typeof msg?.toolCallId === "string" ? msg.toolCallId : typeof msg?.tool_call_id === "string" ? msg.tool_call_id : undefined;
 			const toolName = sanitize(typeof msg?.toolName === "string" ? msg.toolName : typeof msg?.name === "string" ? msg.name : "tool");
 			const isError = msg?.isError === true;
 			const { text: resultText, blocks: resultContent } = extractToolResultContent(msg?.content);
 			const resultDetails = msg?.details;
 			const resultTime = parseEpochMs(msg?.timestamp) ?? parseEpochMs(rec.timestamp);
 			const explicitDuration =
-				finiteNonNegative(msg?.durationMs) ??
-				finiteNonNegative((rec as Record<string, unknown>).durationMs) ??
-				finiteNonNegative(asRecord(resultDetails)?.durationMs);
+				finiteNonNegative(msg?.durationMs) ?? finiteNonNegative((rec as Record<string, unknown>).durationMs) ?? finiteNonNegative(asRecord(resultDetails)?.durationMs);
 
 			const wl = ensureWorklog();
 			recordEntryId(wl, rec.id);
 
-			let matched: WorklogStep | undefined;
-			if (toolCallId) {
-				matched = wl.steps.find((step) => step.kind === "tool" && step.toolCallId === toolCallId && step.resultEntryId === undefined);
-			}
-			if (!matched) {
-				matched = wl.steps.find(
-					(step) => step.kind === "tool" && step.resultEntryId === undefined && step.toolName?.toLowerCase() === toolName.toLowerCase(),
-				);
-			}
+			const matched =
+				(toolCallId && wl.steps.find((s) => s.kind === "tool" && s.toolCallId === toolCallId && s.resultEntryId === undefined)) ||
+				wl.steps.find((s) => s.kind === "tool" && s.resultEntryId === undefined && s.toolName?.toLowerCase() === toolName.toLowerCase());
 
 			if (matched) {
 				matched.resultEntryId = rec.id;
@@ -722,25 +486,14 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 				if (resultContent.length > 0) matched.resultContent = resultContent;
 				if (resultDetails !== undefined) matched.resultDetails = resultDetails;
 				if (resultTime !== undefined) matched.finishedAt = resultTime;
-				const computedDuration =
-					explicitDuration ??
-					(matched.startedAt !== undefined && resultTime !== undefined && resultTime >= matched.startedAt
-						? resultTime - matched.startedAt
-						: undefined);
-				if (computedDuration !== undefined) matched.durationMs = computedDuration;
+				const dur = explicitDuration ?? (matched.startedAt !== undefined && resultTime !== undefined && resultTime >= matched.startedAt ? resultTime - matched.startedAt : undefined);
+				if (dur !== undefined) matched.durationMs = dur;
 			} else {
-				const { verb } = summarizeToolCall(toolName, undefined);
 				wl.steps.push({
-					id: `${rec.id}:result`,
-					kind: "tool",
-					entryId: rec.id,
-					resultEntryId: rec.id,
-					...(toolCallId ? { toolCallId } : {}),
-					toolName,
-					verb,
+					id: `${rec.id}:result`, kind: "tool", entryId: rec.id, resultEntryId: rec.id,
+					...(toolCallId ? { toolCallId } : {}), toolName, verb: summarizeToolCall(toolName, undefined).verb,
 					summary: isError ? truncateLine(resultText) || "Error" : "",
-					...(resultText ? { resultText } : {}),
-					...(resultContent.length > 0 ? { resultContent } : {}),
+					...(resultText ? { resultText } : {}), ...(resultContent.length > 0 ? { resultContent } : {}),
 					...(resultDetails !== undefined ? { resultDetails } : {}),
 					...(explicitDuration !== undefined ? { durationMs: explicitDuration } : {}),
 					...(resultTime !== undefined ? { finishedAt: resultTime } : {}),
@@ -750,39 +503,21 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 			continue;
 		}
 
-		// Non-visual session metadata entries (e.g. model_change, thinking_level_change) pass through when no worklog
-		// is open, without splitting a toolCall from its toolResult mid-turn.
-		if (!openWorklog) {
-			items.push({ kind: "entry", id: rec.id, entry: rec });
-		}
+		if (!openWorklog) items.push({ kind: "entry", id: rec.id, entry: rec });
 	}
 
 	flushWorklog();
 	return items;
 }
 
-/**
- * Returns true when at least one grouped transcript item renders visible UI (`worklog`, `assistant`,
- * `approval_resolution`, `user` message, `compaction` divider, or oversized stub), excluding invisible
- * session metadata entries such as `model_change`, `thinking_level_change`, `system`, and unknown `custom`.
- */
 export function hasVisibleTranscriptItems(items: readonly TranscriptGroupItem[]): boolean {
-	for (const item of items) {
-		if (item.kind === "worklog" || item.kind === "assistant" || item.kind === "approval_resolution") return true;
-		if (isOversizedStub(item.entry)) return true;
+	return items.some((item) => {
+		if (item.kind !== "entry" || isOversizedStub(item.entry)) return true;
 		const rec = item.entry as SessionEntryRecord;
-		if (rec.type === "compaction") return true;
-		const msg = asRecord(rec.message);
-		if (msg?.role === "user") return true;
-	}
-	return false;
+		return rec.type === "compaction" || asRecord(rec.message)?.role === "user";
+	});
 }
 
-/**
- * Collects all disclosure identity keys for a `WorklogBlock` (`block.id` plus every mapped live
- * `handoffKey` for its folded entries) so expanding a live worklog stays open even if a later merged
- * entry introduces a `handoffKey`, and collapsing clears every alias atomically.
- */
 export function collectWorklogKeys(block: WorklogBlock, handoffKeys?: ReadonlyMap<string, string>): string[] {
 	const keys = [block.id];
 	if (handoffKeys && handoffKeys.size > 0) {
@@ -794,10 +529,6 @@ export function collectWorklogKeys(block: WorklogBlock, handoffKeys?: ReadonlyMa
 	return keys;
 }
 
-/**
- * Resolves a stable turn key for a settled `WorklogBlock` using `handoffKeys` so a user who expanded
- * `StreamingThinkingBlock` during live streaming keeps the settled `WorklogGroupView` expanded seamlessly.
- */
 export function resolveWorklogTurnKey(block: WorklogBlock, handoffKeys?: ReadonlyMap<string, string>): string {
 	if (handoffKeys && handoffKeys.size > 0) {
 		for (const entryId of block.entryIds) {
@@ -810,28 +541,17 @@ export function resolveWorklogTurnKey(block: WorklogBlock, handoffKeys?: Readonl
 
 function ChevronGlyph({ open, size = 10 }: { open: boolean; size?: number }) {
 	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 10 10"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
+		<ChevronRight
+			size={size}
+			strokeWidth={1.6}
 			aria-hidden="true"
 			className={cx("shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none", open && "rotate-90")}
-		>
-			<path d="M3.75 2.25 6.5 5 3.75 7.75" />
-		</svg>
+		/>
 	);
 }
 
-function stepPaneMark(step: WorklogStep, isLive: boolean): PaneMark {
-	if (step.status === "error") return "error";
-	if (step.status === "running") return isLive ? "working" : "exited";
-	return "done";
-}
+const stepPaneMark = (step: WorklogStep, isLive: boolean): PaneMark =>
+	step.status === "error" ? "error" : step.status === "running" ? (isLive ? "working" : "exited") : "done";
 
 function stepLivePreview(step: WorklogStep): string {
 	if (step.kind === "thinking") return step.summary;
@@ -842,15 +562,6 @@ function stepLivePreview(step: WorklogStep): string {
 	return summary ? `${label} ${summary}` : label;
 }
 
-const THINKING_FOLLOW_THRESHOLD_PX = 24;
-
-/**
- * Scrollable Markdown thinking body (`max-h-72 overflow-auto`) shared by `StreamingThinkingBlock`
- * and `WorklogThinkingRow` across Agent and Conversations views:
- * - Renders GFM Markdown (bold, lists, inline code, fenced code blocks, tables) via block-memoized `StreamingMarkdown`.
- * - Automatically stays scrolled to the latest tokens while live (observing both outer & inner content height),
- *   pausing immediately if the user scrolls upward and resuming when scrolled back within 24px of bottom.
- */
 function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolean; isLive: boolean }) {
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const contentRef = useRef<HTMLDivElement>(null);
@@ -859,55 +570,37 @@ function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolea
 
 	const handleScroll = useCallback(() => {
 		const el = scrollRef.current;
-		if (!el) return;
-		const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
-		pinnedRef.current = remaining <= THINKING_FOLLOW_THRESHOLD_PX;
+		if (el) pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= THINKING_FOLLOW_THRESHOLD_PX;
 	}, []);
 
 	useLayoutEffect(() => {
 		const wasOpen = prevOpenRef.current;
 		prevOpenRef.current = open;
 		if (!open || !isLive) return;
-		if (!wasOpen) {
-			pinnedRef.current = true;
-		}
-		if (!pinnedRef.current) return;
-		const el = scrollRef.current;
-		if (!el) return;
-		el.scrollTop = el.scrollHeight;
+		if (!wasOpen) pinnedRef.current = true;
+		if (!pinnedRef.current || !scrollRef.current) return;
+		scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
 		if (!wasOpen && typeof requestAnimationFrame === "function") {
 			const rafId = requestAnimationFrame(() => {
-				const node = scrollRef.current;
-				if (node && pinnedRef.current) {
-					node.scrollTop = node.scrollHeight;
-				}
+				if (scrollRef.current && pinnedRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
 			});
 			return () => cancelAnimationFrame(rafId);
 		}
 	}, [open, isLive, text]);
 
 	useEffect(() => {
-		if (!open || !isLive || typeof ResizeObserver === "undefined") return;
 		const scrollEl = scrollRef.current;
-		const contentEl = contentRef.current;
-		if (!scrollEl) return;
+		if (!open || !isLive || !scrollEl || typeof ResizeObserver === "undefined") return;
 		const ro = new ResizeObserver(() => {
-			if (pinnedRef.current && scrollRef.current) {
-				scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-			}
+			if (pinnedRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
 		});
 		ro.observe(scrollEl);
-		if (contentEl) ro.observe(contentEl);
+		if (contentRef.current) ro.observe(contentRef.current);
 		return () => ro.disconnect();
 	}, [open, isLive]);
 
 	return (
-		<div
-			ref={scrollRef}
-			onScroll={handleScroll}
-			data-thinking-scroll=""
-			className="max-h-72 overflow-auto pr-1 select-text"
-		>
+		<div ref={scrollRef} onScroll={handleScroll} data-thinking-scroll="" className="max-h-72 overflow-auto pr-1 select-text">
 			<div ref={contentRef}>
 				<StreamingMarkdown text={text} streaming={isLive} showCursor={false} className="prose-thinking" />
 			</div>
@@ -915,54 +608,51 @@ function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolea
 	);
 }
 
-function WorklogThinkingRow({
-	step,
-	isLive,
-	defaultExpanded = false,
-}: {
-	step: WorklogStep;
-	isLive: boolean;
-	defaultExpanded?: boolean;
-}) {
+function useControllableOpen(
+	controlled: boolean | undefined, defaultOpen: boolean, onOpenChange?: (open: boolean) => void,
+	turnKey?: string, onToggleExpanded?: (turnKey: string, expanded: boolean) => void,
+) {
+	const [uncontrolled, setUncontrolled] = useState(defaultOpen);
+	const isControlled = controlled !== undefined;
+	const open = isControlled ? controlled : uncontrolled;
+	const handleOpenChange = (next: boolean) => {
+		if (!isControlled) setUncontrolled(next);
+		onOpenChange?.(next);
+		if (turnKey !== undefined) onToggleExpanded?.(turnKey, next);
+	};
+	return [open, handleOpenChange] as const;
+}
+
+function WorklogThinkingRow({ step, isLive, defaultExpanded = false }: { step: WorklogStep; isLive: boolean; defaultExpanded?: boolean }) {
 	const [open, setOpen] = useState(defaultExpanded);
 	const duration = step.thinkingDurationMs ?? step.durationMs;
 	const hasDetail = Boolean(step.thinkingText);
-	const label = step.status === "running" && isLive ? "Thinking" : "Thought";
+	const rowContent = (
+		<>
+			<span className="shrink-0 italic font-medium">{step.status === "running" && isLive ? "Thinking" : "Thought"}</span>
+			{step.summary && <span className="min-w-0 flex-1 truncate text-[11px] text-subtle">{step.summary}</span>}
+			{(hasDetail || duration !== undefined || step.thinkingTokens !== undefined) && (
+				<span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle tnum">
+					{duration !== undefined && <span data-step-duration="">{formatSpan(duration)}</span>}
+					{step.thinkingTokens !== undefined && <span data-step-tokens="">{formatCount(step.thinkingTokens)} tok</span>}
+					{hasDetail && <ChevronGlyph open={open} size={9} />}
+				</span>
+			)}
+		</>
+	);
 
 	if (!hasDetail) {
 		return (
-			<div
-				className="flex min-h-[24px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-muted"
-				data-worklog-step={step.id}
-				data-step-kind="thinking"
-				data-step-status={step.status}
-			>
-				<span className="shrink-0 italic font-medium">{label}</span>
-				{step.summary && <span className="min-w-0 flex-1 truncate text-[11px] text-subtle">{step.summary}</span>}
-				{(duration !== undefined || step.thinkingTokens !== undefined) && (
-					<span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle tnum">
-						{duration !== undefined && <span data-step-duration="">{formatSpan(duration)}</span>}
-						{step.thinkingTokens !== undefined && <span data-step-tokens="">{formatCount(step.thinkingTokens)} tok</span>}
-					</span>
-				)}
+			<div className="flex min-h-[24px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-muted" data-worklog-step={step.id} data-step-kind="thinking" data-step-status={step.status}>
+				{rowContent}
 			</div>
 		);
 	}
 
 	return (
 		<Collapsible open={open} onOpenChange={setOpen} data-worklog-step={step.id} data-step-kind="thinking" data-step-status={step.status}>
-			<CollapsibleTrigger
-				type="button"
-				data-worklog-step-trigger={step.id}
-				className="flex min-h-[24px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12px] text-muted outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-			>
-				<span className="shrink-0 italic font-medium">{label}</span>
-				{step.summary && <span className="min-w-0 flex-1 truncate text-[11px] text-subtle">{step.summary}</span>}
-				<span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle tnum">
-					{duration !== undefined && <span data-step-duration="">{formatSpan(duration)}</span>}
-					{step.thinkingTokens !== undefined && <span data-step-tokens="">{formatCount(step.thinkingTokens)} tok</span>}
-					<ChevronGlyph open={open} size={9} />
-				</span>
+			<CollapsibleTrigger type="button" data-worklog-step-trigger={step.id} className={cx(STEP_TRIGGER_CLASS, "text-muted hover:text-ink")}>
+				{rowContent}
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
 				<div className="mt-1 mb-1.5 ml-1.5 border-l border-line pl-3">
@@ -983,140 +673,49 @@ function WorklogToolRow({ step, isLive }: { step: WorklogStep; isLive: boolean }
 	const summary = renderer.summary?.(call) ?? step.summary;
 	const summaryTone = renderer.summaryTone?.(call) ?? "muted";
 	const metric = renderer.metric?.(call, result);
-	const mark = stepPaneMark(step, isLive);
-	const showGlyph = step.status === "error" || (step.status === "running" && isLive);
 
 	return (
-		<Collapsible
-			open={open}
-			onOpenChange={setOpen}
-			data-worklog-step={step.id}
-			data-step-kind="tool"
-			data-step-status={step.status}
-			data-tool={renderer.id}
-			data-tool-name={call.name}
-		>
-			<CollapsibleTrigger
-				type="button"
-				data-worklog-step-trigger={step.id}
-				className="flex min-h-[24px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12px] outline-none transition-colors duration-100 hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
-			>
-				{showGlyph && <StatusGlyph mark={mark} size={11} />}
+		<Collapsible open={open} onOpenChange={setOpen} data-worklog-step={step.id} data-step-kind="tool" data-step-status={step.status} data-tool={renderer.id} data-tool-name={call.name}>
+			<CollapsibleTrigger type="button" data-worklog-step-trigger={step.id} className={STEP_TRIGGER_CLASS}>
+				{(step.status === "error" || (step.status === "running" && isLive)) && <StatusGlyph mark={stepPaneMark(step, isLive)} size={11} />}
 				<span className={cx("shrink-0 font-medium", step.status === "error" ? "text-red" : "text-ink")}>{label}</span>
-				{summary && (
-					<span className={cx("min-w-0 flex-1 truncate font-mono text-[11px]", summaryTone === "blue" ? "text-blue" : "text-muted")}>
-						{summary}
-					</span>
-				)}
+				{summary && <span className={cx("min-w-0 flex-1 truncate font-mono text-[11px]", summaryTone === "blue" ? "text-blue" : "text-muted")}>{summary}</span>}
 				<span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] tnum">
 					{metric}
-					{step.durationMs !== undefined && (
-						<span className="text-subtle" data-step-duration="">
-							{formatSpan(step.durationMs)}
-						</span>
-					)}
+					{step.durationMs !== undefined && <span className="text-subtle" data-step-duration="">{formatSpan(step.durationMs)}</span>}
 					<ChevronGlyph open={open} size={9} />
 				</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
 				<div className="mt-1.5 mb-2 ml-2 border-l border-line pl-3">
 					<Component call={call} result={result} />
-					{result?.isError && !renderer.handlesErrors && (
-						<div className="mt-2">
-							<ToolErrorCallout result={result} />
-						</div>
-					)}
+					{result?.isError && !renderer.handlesErrors && <div className="mt-2"><ToolErrorCallout result={result} /></div>}
 				</div>
 			</CollapsiblePanel>
 		</Collapsible>
 	);
 }
 
-function WorklogStepRow({
-	step,
-	isLive,
-	defaultThinkingExpanded = false,
-}: {
-	step: WorklogStep;
-	isLive: boolean;
-	defaultThinkingExpanded?: boolean;
-}) {
-	if (step.kind === "thinking") return <WorklogThinkingRow step={step} isLive={isLive} defaultExpanded={defaultThinkingExpanded} />;
-	return <WorklogToolRow step={step} isLive={isLive} />;
-}
-
 export interface WorklogGroupViewProps {
 	block: WorklogBlock;
-	/** True while the worklog belongs to the active streaming/running turn. */
 	isLive?: boolean;
 	defaultExpanded?: boolean;
-	/** Optional controlled expanded state for carrying disclosure continuity from `StreamingThinkingBlock`. */
 	expanded?: boolean;
-	/** Called when expanded state changes in controlled or uncontrolled mode. */
 	onExpandedChange?: (expanded: boolean) => void;
-	/** Stable turn key passed back to `onToggleExpanded` to avoid per-item inline closures. */
 	turnKey?: string;
-	/** Stable keyed toggle handler `(turnKey, expanded) => void` for memoized transcript rows. */
 	onToggleExpanded?: (turnKey: string, expanded: boolean) => void;
-	/** Opens nested thinking rows automatically when carrying an expanded live thinking block into settled state. */
 	defaultThinkingExpanded?: boolean;
 	onFork?: (entryId: string) => void;
 	onNavigateTree?: (targetId: string) => void;
 	className?: string;
 }
 
-/**
- * Calm default-folded turn workstream (`docs/specs/DESIGN_SYSTEM.md` — Graphite Flat Compact):
- * - Folded by default both while streaming (`isLive === true`) and once settled (`isLive === false`).
- * - Single flat 1-line summary button (`Thought 3.4s  5 tools (4.1s)  +28 -9  Expand`, zero `·` middle-dots,
- *   zero boxy cards) that expands/collapses in 1 click at any time.
- * - Expanded rows render thinking blocks cleanly and delegate every tool call to the unified
- *   `apps/web/src/session/tools/registry.tsx` renderer with right-aligned tabular execution latency.
- */
 export const WorklogGroupView = memo(function WorklogGroupView({
-	block,
-	isLive = false,
-	defaultExpanded = false,
-	expanded: controlledExpanded,
-	onExpandedChange,
-	turnKey,
-	onToggleExpanded,
-	defaultThinkingExpanded = false,
-	onFork,
-	onNavigateTree,
-	className,
+	block, isLive = false, defaultExpanded = false, expanded: controlledExpanded, onExpandedChange,
+	turnKey, onToggleExpanded, defaultThinkingExpanded = false, onFork, onNavigateTree, className,
 }: WorklogGroupViewProps) {
-	const [uncontrolledExpanded, setUncontrolledExpanded] = useState<boolean>(() => defaultExpanded);
-	const isControlled = controlledExpanded !== undefined;
-	const expanded = isControlled ? controlledExpanded : uncontrolledExpanded;
-	const resolvedTurnKey = turnKey ?? block.id;
-
-	const handleOpenChange = (next: boolean) => {
-		if (!isControlled) setUncontrolledExpanded(next);
-		onExpandedChange?.(next);
-		onToggleExpanded?.(resolvedTurnKey, next);
-	};
-
-	const stats = useMemo(() => {
-		if (
-			block.thinkingCount !== undefined &&
-			block.toolCount !== undefined &&
-			block.diffAdded !== undefined &&
-			block.diffRemoved !== undefined
-		) {
-			return {
-				thinkingCount: block.thinkingCount,
-				toolCount: block.toolCount,
-				thinkingDurationMs: block.thinkingDurationMs,
-				toolDurationMs: block.toolDurationMs,
-				diffAdded: block.diffAdded,
-				diffRemoved: block.diffRemoved,
-			};
-		}
-		return summarizeWorklogSteps(block.steps);
-	}, [block]);
-
-	const errorWord = block.errorCount === 1 ? "1 error" : `${block.errorCount} errors`;
+	const [expanded, handleOpenChange] = useControllableOpen(controlledExpanded, defaultExpanded, onExpandedChange, turnKey ?? block.id, onToggleExpanded);
+	const stats = useMemo(() => resolveWorklogStats(block), [block]);
 	const latestRunningStep = useMemo(() => {
 		if (!isLive) return undefined;
 		for (let i = block.steps.length - 1; i >= 0; i -= 1) {
@@ -1124,6 +723,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 		}
 		return block.steps[block.steps.length - 1];
 	}, [block.steps, isLive]);
+	const thinkingVerb = isLive && stats.toolCount === 0 ? "Thinking" : "Thought";
 
 	return (
 		<Collapsible
@@ -1135,41 +735,18 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 			data-worklog-live={isLive ? "true" : "false"}
 			data-worklog-expanded={expanded ? "true" : "false"}
 		>
-			<CollapsibleTrigger
-				type="button"
-				data-worklog-summary=""
-				className="group/wl -ml-1.5 inline-flex max-w-full min-h-[24px] items-center gap-2 rounded-[5px] px-1.5 py-0.5 text-left text-[12px] text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-			>
+			<CollapsibleTrigger type="button" data-worklog-summary="" className={SUMMARY_TRIGGER_CLASS}>
 				<ChevronGlyph open={expanded} size={10} />
-				{isLive ? (
-					<StatusGlyph mark="working" size={11} />
-				) : block.errorCount > 0 ? (
-					<StatusGlyph mark="error" size={11} />
-				) : null}
+				{isLive ? <StatusGlyph mark="working" size={11} /> : block.errorCount > 0 ? <StatusGlyph mark="error" size={11} /> : null}
 
 				{stats.thinkingCount > 0 && (
-					<span
-						className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")}
-						data-worklog-thinking-summary=""
-					>
-						{isLive && stats.toolCount === 0
-							? stats.thinkingDurationMs !== undefined
-								? `Thinking ${formatSpan(stats.thinkingDurationMs)}`
-								: "Thinking"
-							: stats.thinkingDurationMs !== undefined
-								? `Thought ${formatSpan(stats.thinkingDurationMs)}`
-								: "Thought"}
+					<span className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")} data-worklog-thinking-summary="">
+						{stats.thinkingDurationMs !== undefined ? `${thinkingVerb} ${formatSpan(stats.thinkingDurationMs)}` : thinkingVerb}
 					</span>
 				)}
 
 				{stats.toolCount > 0 && (
-					<span
-						className={cx(
-							"shrink-0 tnum transition-colors",
-							stats.thinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted",
-						)}
-						data-worklog-tools-summary=""
-					>
+					<span className={cx("shrink-0 tnum transition-colors", stats.thinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted")} data-worklog-tools-summary="">
 						{stats.toolCount} {stats.toolCount === 1 ? "tool" : "tools"}
 						{stats.toolDurationMs !== undefined ? ` (${formatSpan(stats.toolDurationMs)})` : ""}
 					</span>
@@ -1184,7 +761,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 
 				{block.errorCount > 0 && (
 					<span className="shrink-0 font-medium text-red tnum" data-worklog-errors="">
-						{errorWord}
+						{block.errorCount === 1 ? "1 error" : `${block.errorCount} errors`}
 					</span>
 				)}
 
@@ -1192,48 +769,26 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 					<span className="min-w-0 truncate font-mono text-[11px] text-subtle">{stepLivePreview(latestRunningStep)}</span>
 				)}
 
-				<span
-					className="shrink-0 text-[11px] text-subtle/80 opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100"
-					data-worklog-toggle-label=""
-				>
+				<span className="shrink-0 text-[11px] text-subtle/80 opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100" data-worklog-toggle-label="">
 					{expanded ? "Collapse" : "Expand"}
 				</span>
 			</CollapsibleTrigger>
 
 			<CollapsiblePanel className="my-0 py-0" data-worklog-steps="">
-				<div className="ml-[5px] space-y-1 border-l border-line py-1 pl-3.5">
+				<div className={cx(WORKLOG_PANEL_CLASS, "space-y-1")}>
 					<div className="space-y-0.5">
-						{block.steps.map((step) => (
-							<WorklogStepRow
-								key={step.id}
-								step={step}
-								isLive={isLive}
-								defaultThinkingExpanded={defaultThinkingExpanded}
-							/>
-						))}
+						{block.steps.map((step) =>
+							step.kind === "thinking" ? (
+								<WorklogThinkingRow key={step.id} step={step} isLive={isLive} defaultExpanded={defaultThinkingExpanded} />
+							) : (
+								<WorklogToolRow key={step.id} step={step} isLive={isLive} />
+							),
+						)}
 					</div>
 					{(onFork || onNavigateTree) && (
 						<div className="mt-1.5 flex items-center gap-3 border-t border-line/70 px-1.5 pt-1.5 text-[11px] text-subtle">
-							{onFork && (
-								<button
-									type="button"
-									onClick={() => onFork(block.lastEntryId)}
-									className="hover:text-ink"
-									data-worklog-fork={block.lastEntryId}
-								>
-									Fork here
-								</button>
-							)}
-							{onNavigateTree && (
-								<button
-									type="button"
-									onClick={() => onNavigateTree(block.lastEntryId)}
-									className="hover:text-ink"
-									data-worklog-navigate={block.lastEntryId}
-								>
-									Navigate branch
-								</button>
-							)}
+							{onFork && <button type="button" onClick={() => onFork(block.lastEntryId)} className="hover:text-ink" data-worklog-fork={block.lastEntryId}>Fork here</button>}
+							{onNavigateTree && <button type="button" onClick={() => onNavigateTree(block.lastEntryId)} className="hover:text-ink" data-worklog-navigate={block.lastEntryId}>Navigate branch</button>}
 						</div>
 					)}
 				</div>
@@ -1247,67 +802,32 @@ export interface StreamingThinkingBlockProps {
 	durationMs?: number;
 	tokens?: number;
 	defaultExpanded?: boolean;
-	/** Optional controlled expanded state carried into `WorklogGroupView` upon `entry_appended`. */
 	expanded?: boolean;
 	onExpandedChange?: (expanded: boolean) => void;
-	/** Stable turn key passed back to `onToggleExpanded` to avoid per-item inline closures. */
 	turnKey?: string;
 	onToggleExpanded?: (turnKey: string, expanded: boolean) => void;
 }
 
-/**
- * Default-folded live streaming thinking row for `AgentThreadView` and `ConversationsView`.
- * Expands/collapses cleanly in 1 click at any time without jumping open while tokens arrive.
- */
 export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
-	thinking,
-	durationMs,
-	tokens,
-	defaultExpanded = false,
-	expanded: controlledExpanded,
-	onExpandedChange,
-	turnKey,
-	onToggleExpanded,
+	thinking, durationMs, tokens, defaultExpanded = false, expanded: controlledExpanded, onExpandedChange, turnKey, onToggleExpanded,
 }: StreamingThinkingBlockProps) {
-	const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultExpanded);
-	const isControlled = controlledExpanded !== undefined;
-	const open = isControlled ? controlledExpanded : uncontrolledOpen;
+	const [open, handleOpenChange] = useControllableOpen(controlledExpanded, defaultExpanded, onExpandedChange, turnKey, onToggleExpanded);
 	const preview = truncateLine(thinking, 76);
 
-	const handleOpenChange = (next: boolean) => {
-		if (!isControlled) setUncontrolledOpen(next);
-		onExpandedChange?.(next);
-		if (turnKey !== undefined) onToggleExpanded?.(turnKey, next);
-	};
-
 	return (
-		<Collapsible
-			open={open}
-			onOpenChange={handleOpenChange}
-			className="space-y-1"
-			data-thinking-block=""
-			data-thinking-expanded={open ? "true" : "false"}
-		>
-			<CollapsibleTrigger
-				type="button"
-				data-thinking-trigger=""
-				className="group/wl -ml-1.5 inline-flex max-w-full min-h-[24px] items-center gap-2 rounded-[5px] px-1.5 py-0.5 text-left text-[12px] text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-			>
+		<Collapsible open={open} onOpenChange={handleOpenChange} className="space-y-1" data-thinking-block="" data-thinking-expanded={open ? "true" : "false"}>
+			<CollapsibleTrigger type="button" data-thinking-trigger="" className={SUMMARY_TRIGGER_CLASS}>
 				<ChevronGlyph open={open} size={10} />
 				<StatusGlyph mark="working" size={11} />
-				<span className="shrink-0 font-medium text-ink tnum">
-					{durationMs !== undefined ? `Thinking ${formatSpan(durationMs)}` : "Thinking"}
-				</span>
+				<span className="shrink-0 font-medium text-ink tnum">{durationMs !== undefined ? `Thinking ${formatSpan(durationMs)}` : "Thinking"}</span>
 				{!open && preview && <span className="min-w-0 truncate text-[11px] text-subtle">{preview}</span>}
 				<span className="flex shrink-0 items-center gap-2 text-[11px] text-subtle tnum">
 					{tokens !== undefined && <span className="font-mono">{formatCount(tokens)} tok</span>}
-					<span className="opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100">
-						{open ? "Collapse" : "Expand"}
-					</span>
+					<span className="opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100">{open ? "Collapse" : "Expand"}</span>
 				</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-thinking-body="">
-				<div className="ml-[5px] border-l border-line py-1 pl-3.5">
+				<div className={WORKLOG_PANEL_CLASS}>
 					<ThinkingScrollBody text={thinking} open={open} isLive />
 				</div>
 			</CollapsiblePanel>
@@ -1315,33 +835,13 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 	);
 });
 
-/**
- * Default-folded live streaming shell command row for `AgentThreadView`.
- */
 export const StreamingBashBlock = memo(function StreamingBashBlock({
-	id,
-	command,
-	stdout,
-	stderr,
-	defaultExpanded = false,
-}: {
-	id: string;
-	command?: string;
-	stdout: string;
-	stderr: string;
-	defaultExpanded?: boolean;
-}) {
+	id, command, stdout, stderr, defaultExpanded = false,
+}: { id: string; command?: string; stdout: string; stderr: string; defaultExpanded?: boolean }) {
 	const [open, setOpen] = useState(defaultExpanded);
-	const summary = truncateLine(command ?? "bash", 80);
 
 	return (
-		<Collapsible
-			open={open}
-			onOpenChange={setOpen}
-			className="space-y-1"
-			data-bash-stream={id}
-			data-bash-expanded={open ? "true" : "false"}
-		>
+		<Collapsible open={open} onOpenChange={setOpen} className="space-y-1" data-bash-stream={id} data-bash-expanded={open ? "true" : "false"}>
 			<CollapsibleTrigger
 				type="button"
 				data-bash-trigger=""
@@ -1350,18 +850,14 @@ export const StreamingBashBlock = memo(function StreamingBashBlock({
 				<ChevronGlyph open={open} size={10} />
 				<StatusGlyph mark="working" size={11} />
 				<span className="shrink-0 font-medium text-ink">Bash</span>
-				<span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">{summary}</span>
+				<span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">{truncateLine(command ?? "bash", 80)}</span>
 				<span className="ml-auto shrink-0 text-[11px] text-subtle">{open ? "Collapse" : "Expand"}</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-bash-body="">
-				<div className="ml-[5px] space-y-2 border-l border-line py-1 pl-3.5">
+				<div className={cx(WORKLOG_PANEL_CLASS, "space-y-2")}>
 					{command && <CodeBlock code={command} language="bash" wrap />}
 					{stdout && <OutputBlock text={stdout} />}
-					{stderr && (
-						<pre className="max-h-60 overflow-auto rounded-[4px] border border-red/25 bg-red-soft p-2 font-mono text-[12px] whitespace-pre-wrap text-red">
-							{stderr}
-						</pre>
-					)}
+					{stderr && <pre className="max-h-60 overflow-auto rounded-[4px] border border-red/25 bg-red-soft p-2 font-mono text-[12px] whitespace-pre-wrap text-red">{stderr}</pre>}
 				</div>
 			</CollapsiblePanel>
 		</Collapsible>

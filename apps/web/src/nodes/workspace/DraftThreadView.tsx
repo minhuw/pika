@@ -1,16 +1,10 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuGroup,
-	DropdownMenuHint,
-	DropdownMenuIcon,
-	DropdownMenuItem,
-	DropdownMenuLabel,
-	DropdownMenuSeparator,
-	DropdownMenuTrigger,
+	DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuHint, DropdownMenuIcon,
+	DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Input } from "../../components/ui-shadcn/input";
 import { Switch } from "../../components/ui-shadcn/switch";
@@ -19,13 +13,14 @@ import { FolderPickerDialog, normalizeFolderPath, resolveAbsFolderPath } from ".
 import { buildQuickRoots, loadRecentFolders, makeNodeListFolders, saveRecentFolder } from "../chrome/folderPickerWiring";
 import { homePath } from "../client";
 import { sanitize, type AgentImage, type AgentThinkingLevel, type Checkout, type ServiceTier } from "../contract";
-import { loadFilePathsSWR, normalizeFileListRoot, sharedFileListCache } from "../file-list-cache";
+import { normalizeFileListRoot } from "../file-list-cache";
 import { baseName, expandHome, type NodeFiles } from "../files";
 import { resolveSlashCommands } from "../slash-commands";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, worktreePathFor, worktreeSlug } from "./places";
 import type { SurfaceContextChip } from "./surfaceContext";
+import { errorMessage, useWorkspaceFilePaths } from "./threadCanvasHooks";
 
 export interface DraftThreadSubmitParams {
 	cwd: string;
@@ -40,33 +35,28 @@ export interface DraftThreadSubmitParams {
 	selfdrive?: boolean;
 }
 
-export interface DraftThreadViewProps {
-	/** Stable node identifier used to scope recent custom folders in `localStorage` (falls back to `nodeName`). */
+export interface DraftTargetControllerOptions {
 	nodeId?: string;
 	nodeName: string;
 	home: string;
 	checkouts: readonly Checkout[];
-	/** Active worktree or directory path to pre-select by default. */
 	activeWorktreePath?: string;
 	providers?: readonly HarnessModelProvider[];
-	/** Optional preloaded file paths for `@file` autocomplete (overrides lazy `files` fetch). */
 	filePaths?: readonly string[];
-	/** Optional node filesystem client used to lazily load `@file` candidates for the chosen target directory. */
 	files?: NodeFiles;
-	/** Optional folder listing callback for custom path autocomplete and remote `FolderPickerDialog`. */
 	listFolders?: (dir: string) => Promise<string[]>;
-	/** Native OS directory picker callback (passed ONLY when targeting the verified local Desktop node). */
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
+	connected?: boolean;
+	active?: boolean;
+}
+
+export interface DraftThreadViewProps extends Omit<DraftTargetControllerOptions, "active"> {
 	availableCommands?: readonly HarnessSlashCommand[];
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
-	/** Optional escape hatch to open the custom spawn dialog (e.g. for custom session naming). */
 	onOpenSpawnDialog?: () => void;
-	connected?: boolean;
-	/** Transparent removable surface context chips forwarded to `ComposerDock`. */
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
-	/** Compact layout for the right-docked `CompanionAgentPane`. */
 	compact?: boolean;
 	onSubmitDraft: (params: DraftThreadSubmitParams) => Promise<void>;
 	className?: string;
@@ -82,124 +72,66 @@ export interface DraftTargetOption {
 	canCreateWorktree: boolean;
 }
 
-function normalizeDirPath(path: string | undefined): string {
-	if (!path) return "";
-	return path.length > 1 ? path.replace(/\/+$/, "") : path;
-}
+const normalizeDirPath = (path: string | undefined) => (!path ? "" : path.length > 1 ? path.replace(/\/+$/, "") : path);
 
 export function buildTargetOptions(checkouts: readonly Checkout[]): DraftTargetOption[] {
 	const options: DraftTargetOption[] = [];
 	for (const checkout of checkouts) {
 		const checkoutName = sanitize(checkout.name || baseName(checkout.path));
-		const canCreate = makesWorktrees(checkout);
+		const canCreateWorktree = makesWorktrees(checkout);
 		if (checkout.kind === "folder" || checkout.worktrees.length === 0) {
-			options.push({
-				key: `${checkout.id}:${checkout.path}`,
-				checkout,
-				path: checkout.path,
-				checkoutName,
-				isMain: true,
-				canCreateWorktree: canCreate,
-			});
+			options.push({ key: `${checkout.id}:${checkout.path}`, checkout, path: checkout.path, checkoutName, isMain: true, canCreateWorktree });
 			continue;
 		}
 		for (const wt of checkout.worktrees) {
 			const branch = wt.branch ? sanitize(wt.branch) : wt.head?.slice(0, 7);
 			options.push({
-				key: `${checkout.id}:${wt.path}`,
-				checkout,
-				path: wt.path,
-				checkoutName,
-				...(branch ? { branch } : {}),
-				isMain: wt.isMain,
-				canCreateWorktree: canCreate,
+				key: `${checkout.id}:${wt.path}`, checkout, path: wt.path, checkoutName,
+				...(branch ? { branch } : {}), isMain: wt.isMain, canCreateWorktree,
 			});
 		}
 	}
 	return options;
 }
 
-function CheckGlyph() {
+function DraftCheckmark({ active }: { active: boolean }) {
+	return <DropdownMenuIcon>{active ? <Check size={12} strokeWidth={1.6} aria-hidden="true" /> : null}</DropdownMenuIcon>;
+}
+
+function TargetOptionItem({
+	label, path, home, active, dataAttr, onClick,
+}: {
+	label: string; path: string; home: string; active: boolean; dataAttr: Record<string, string>; onClick: () => void;
+}) {
 	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.6}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-		>
-			<path d="M3.5 8.4 6.6 11.4 12.5 4.6" />
-		</svg>
+		<DropdownMenuItem {...dataAttr} onClick={onClick}>
+			<DraftCheckmark active={active} />
+			<span className={cx("shrink-0", active && "font-medium")}>{label}</span>
+			<DropdownMenuHint className="ml-auto font-mono text-[11px]">{homePath(path, home)}</DropdownMenuHint>
+		</DropdownMenuItem>
 	);
 }
 
-function ChevronGlyph() {
+function DraftFieldRow({ inputId, label, dataAttr, children }: { inputId: string; label: string; dataAttr: string; children: ReactNode }) {
 	return (
-		<svg
-			width="9"
-			height="9"
-			viewBox="0 0 10 10"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.4}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0 opacity-65"
-		>
-			<path d="M2.25 3.75 5 6.5l2.75-2.75" />
-		</svg>
+		<div className="flex flex-wrap items-center gap-2 rounded-[4px] border border-line bg-soft px-2.5 py-1.5" {...{ [dataAttr]: "" }}>
+			<label htmlFor={inputId} className="shrink-0 text-[12px] font-medium text-muted">
+				{label}
+			</label>
+			{children}
+		</div>
 	);
 }
 
-export interface DraftTargetControllerOptions {
-	nodeId?: string;
-	nodeName: string;
-	home: string;
-	checkouts: readonly Checkout[];
-	activeWorktreePath?: string;
-	providers?: readonly HarnessModelProvider[];
-	filePaths?: readonly string[];
-	files?: NodeFiles;
-	listFolders?: (dir: string) => Promise<string[]>;
-	onPickNative?: (defaultPath?: string) => Promise<string | null>;
-	connected?: boolean;
-	/** When false (e.g. `ThreadTabShell` currently in live agent mode), suppresses draft SWR file-list fetches. */
-	active?: boolean;
-}
-
-/**
- * Shared stateful controller for Draft Thread target directory, isolated worktree branch,
- * sticky model/thinking/tier preferences, selfdrive toggle, and SWR `@file` candidates.
- * Used identically by standalone `DraftThreadView` and unified 0-unmount `ThreadTabShell`.
- */
+/** Shared stateful controller for Draft Thread target directory, isolated worktree, sticky prefs, and SWR `@file` candidates. */
 export function useDraftTargetController({
-	nodeId,
-	nodeName,
-	home,
-	checkouts,
-	activeWorktreePath,
-	providers = [],
-	filePaths,
-	files,
-	listFolders,
-	onPickNative,
-	connected = true,
-	active = true,
+	nodeId, nodeName, home, checkouts, activeWorktreePath, providers = [], filePaths, files, listFolders, onPickNative, connected = true, active = true,
 }: DraftTargetControllerOptions) {
 	const targets = useMemo(() => buildTargetOptions(checkouts), [checkouts]);
-
-	const initialTarget = useMemo(() => {
-		if (activeWorktreePath) {
-			const exact = targets.find((item) => item.path === activeWorktreePath);
-			if (exact) return exact;
-		}
-		return targets[0];
-	}, [activeWorktreePath, targets]);
+	const initialTarget = useMemo(
+		() => (activeWorktreePath ? targets.find((item) => item.path === activeWorktreePath) : undefined) ?? targets[0],
+		[activeWorktreePath, targets],
+	);
 
 	const recentKey = nodeId || nodeName;
 	const [selectedTargetKey, setSelectedTargetKey] = useState<string | null>(() => initialTarget?.key ?? null);
@@ -220,23 +152,17 @@ export function useDraftTargetController({
 	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
 	const [selfdrive, setSelfdrive] = useState(false);
 	const [error, setError] = useState<string>();
+	const [mentionRequested, setMentionRequested] = useState(false);
 
-	useEffect(() => {
-		setRecentFolders(loadRecentFolders(recentKey));
-	}, [recentKey]);
+	useEffect(() => { setRecentFolders(loadRecentFolders(recentKey)); }, [recentKey]);
 
 	const resolvedListFolders = useMemo(() => listFolders ?? makeNodeListFolders(files), [files, listFolders]);
 	const quickRoots = useMemo(() => buildQuickRoots(checkouts, home), [checkouts, home]);
 	const canBrowseFolder = Boolean(onPickNative || resolvedListFolders);
-
-	const selectedTarget = useMemo(() => {
-		if (useCustomPath) return undefined;
-		if (selectedTargetKey) {
-			const exact = targets.find((item) => item.key === selectedTargetKey);
-			if (exact) return exact;
-		}
-		return initialTarget;
-	}, [initialTarget, selectedTargetKey, targets, useCustomPath]);
+	const selectedTarget = useMemo(
+		() => (useCustomPath ? undefined : (selectedTargetKey ? targets.find((item) => item.key === selectedTargetKey) : undefined) ?? initialTarget),
+		[initialTarget, selectedTargetKey, targets, useCustomPath],
+	);
 
 	const isCustomMode = useCustomPath || !selectedTarget;
 	const canIsolateWorktree = !isCustomMode && Boolean(selectedTarget?.canCreateWorktree);
@@ -248,63 +174,21 @@ export function useDraftTargetController({
 		[recentFolders, targetPathSet],
 	);
 
-	const [loadedFiles, setLoadedFiles] = useState<{ root: string; paths: readonly string[] } | null>(null);
-	const [loadingFiles, setLoadingFiles] = useState(false);
-	const [mentionRequested, setMentionRequested] = useState(false);
-
 	const normalizedHome = useMemo(() => normalizeDirPath(home), [home]);
 	const activeDirectory = useMemo(
 		() => normalizeFileListRoot(isCustomMode ? customPath.trim() : selectedTarget.path, home),
 		[customPath, home, isCustomMode, selectedTarget],
 	);
 	const isBroadRoot = !activeDirectory || activeDirectory === "/" || (normalizedHome !== "" && activeDirectory === normalizedHome);
-	const shouldLoadFilePaths =
-		active &&
-		filePaths === undefined &&
-		Boolean(files) &&
-		connected &&
-		!isBroadRoot &&
-		(!isCustomMode || mentionRequested);
+	const { filePaths: resolvedFilePaths, loading: filePathsLoading } = useWorkspaceFilePaths({
+		files, root: activeDirectory, home, enabled: active && connected && !isBroadRoot && (!isCustomMode || mentionRequested),
+		preloaded: filePaths, requireEnabledForPaths: true,
+	});
 
-	useEffect(() => {
-		if (!shouldLoadFilePaths || !files) {
-			setLoadingFiles(false);
-			return;
-		}
-		let cancelled = false;
-		const cached = sharedFileListCache.peek(files, activeDirectory, { home });
-		if (cached) {
-			setLoadedFiles({ root: activeDirectory, paths: cached.paths });
-			setLoadingFiles(false);
-		} else {
-			setLoadingFiles(true);
-		}
-		void loadFilePathsSWR(files, activeDirectory, {
-			home,
-			onUpdate: (freshPaths) => {
-				if (!cancelled) {
-					setLoadedFiles({ root: activeDirectory, paths: freshPaths });
-					setLoadingFiles(false);
-				}
-			},
-		}).then((paths) => {
-			if (!cancelled) {
-				setLoadedFiles({ root: activeDirectory, paths });
-				setLoadingFiles(false);
-			}
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [activeDirectory, files, home, shouldLoadFilePaths]);
-
-	const resolvedFilePaths =
-		filePaths ?? (shouldLoadFilePaths && loadedFiles?.root === activeDirectory ? loadedFiles.paths : []);
-
-	const previewWorktreePath = useMemo(() => {
-		if (!isolateActive || !selectedTarget) return undefined;
-		return worktreePathFor(selectedTarget.checkout, branchName);
-	}, [branchName, isolateActive, selectedTarget]);
+	const previewWorktreePath = useMemo(
+		() => (isolateActive && selectedTarget ? worktreePathFor(selectedTarget.checkout, branchName) : undefined),
+		[branchName, isolateActive, selectedTarget],
+	);
 
 	const groupedByCheckout = useMemo(() => {
 		const groups: Array<{ checkout: Checkout; name: string; items: DraftTargetOption[] }> = [];
@@ -326,11 +210,11 @@ export function useDraftTargetController({
 	const applyPickedFolder = (pickedAbsPath: string) => {
 		const abs = normalizeFolderPath(pickedAbsPath);
 		if (!abs) return;
-		const matchedTarget = targets.find((item) => normalizeDirPath(item.path) === abs);
-		if (matchedTarget) {
+		const matched = targets.find((item) => normalizeDirPath(item.path) === abs);
+		if (matched) {
 			setUseCustomPath(false);
-			setSelectedTargetKey(matchedTarget.key);
-			if (!matchedTarget.canCreateWorktree) setCreateWorktree(false);
+			setSelectedTargetKey(matched.key);
+			if (!matched.canCreateWorktree) setCreateWorktree(false);
 			setError(undefined);
 			return;
 		}
@@ -344,8 +228,12 @@ export function useDraftTargetController({
 
 	const handleMenuBrowseFolder = async (disabled = false) => {
 		if (!connected || disabled) return;
-		const currentPath = isCustomMode ? customPath : selectedTarget?.path || activeWorktreePath || home || "/";
-		const startDir = resolveAbsFolderPath(currentPath, home);
+		const startDir = resolveAbsFolderPath(isCustomMode ? customPath : selectedTarget?.path || activeWorktreePath || home || "/", home);
+		const openRemote = (notice?: string) => {
+			setMenuPickerNotice(notice);
+			setMenuPickerInitialPath(startDir);
+			setMenuPickerOpen(true);
+		};
 		setMenuPickerNotice(undefined);
 		setError(undefined);
 
@@ -356,57 +244,37 @@ export function useDraftTargetController({
 				const picked = await onPickNative(startDir);
 				if (picked?.trim()) applyPickedFolder(picked);
 			} catch (failure) {
-				const message = failure instanceof Error ? failure.message : String(failure);
-				if (resolvedListFolders) {
-					setMenuPickerNotice(`Native picker unavailable (${message}); browsing folders on ${nodeName}.`);
-					setMenuPickerInitialPath(startDir);
-					setMenuPickerOpen(true);
-				} else {
-					setError(`Could not open folder picker: ${message}`);
-				}
+				const message = errorMessage(failure);
+				if (resolvedListFolders) openRemote(`Native picker unavailable (${message}); browsing folders on ${nodeName}.`);
+				else setError(`Could not open folder picker: ${message}`);
 			} finally {
 				menuNativePickingRef.current = false;
 			}
 			return;
 		}
-
-		if (resolvedListFolders) {
-			setMenuPickerInitialPath(startDir);
-			setMenuPickerOpen(true);
-		}
+		if (resolvedListFolders) openRemote();
 	};
 
-	const handleSelectModel = (
-		nextProvider: string,
-		nextModelId: string,
-		nextServiceTier?: ServiceTier,
-		nextThinking?: AgentThinkingLevel,
-	) => {
+	const updatePrefs = (patch: Parameters<typeof saveLastSelection>[0]) => setPrefs((cur) => saveLastSelection(patch, cur));
+
+	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) => {
 		setProvider(nextProvider);
 		setModelId(nextModelId);
 		if (nextServiceTier) setServiceTier(nextServiceTier);
 		if (nextThinking) setThinking(nextThinking);
-		setPrefs((current) =>
-			saveLastSelection(
-				{
-					provider: nextProvider,
-					modelId: nextModelId,
-					...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
-					...(nextThinking ? { thinking: nextThinking } : {}),
-				},
-				current,
-			),
-		);
+		updatePrefs({
+			provider: nextProvider, modelId: nextModelId,
+			...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
+			...(nextThinking ? { thinking: nextThinking } : {}),
+		});
 	};
-
 	const handleThinkingChange = (nextThinking: AgentThinkingLevel) => {
 		setThinking(nextThinking);
-		setPrefs((current) => saveLastSelection({ thinking: nextThinking }, current));
+		updatePrefs({ thinking: nextThinking });
 	};
-
 	const handleServiceTierChange = (nextTier: ServiceTier) => {
 		setServiceTier(nextTier);
-		setPrefs((current) => saveLastSelection({ serviceTier: nextTier }, current));
+		updatePrefs({ serviceTier: nextTier });
 	};
 
 	const buildSubmitParams = (payload: ComposerSubmitPayload): { params: DraftThreadSubmitParams; saveCustomCwd?: string } => {
@@ -422,7 +290,7 @@ export function useDraftTargetController({
 				setError(err.message);
 				throw err;
 			}
-			resolvedCwd = expanded.length > 1 ? expanded.replace(/\/+$/, "") : expanded;
+			resolvedCwd = normalizeDirPath(expanded);
 		} else {
 			resolvedCwd = selectedTarget.path;
 			checkoutId = selectedTarget.checkout.id;
@@ -437,15 +305,11 @@ export function useDraftTargetController({
 			}
 		}
 
-		const nextPrefs = saveLastSelection(
-			{
-				...(provider && modelId ? { provider, modelId } : {}),
-				...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
-				...(serviceTier ? { serviceTier } : {}),
-			},
-			prefs,
-		);
-		setPrefs(nextPrefs);
+		setPrefs(saveLastSelection({
+			...(provider && modelId ? { provider, modelId } : {}),
+			...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
+			...(serviceTier ? { serviceTier } : {}),
+		}, prefs));
 
 		const params: DraftThreadSubmitParams = {
 			cwd: resolvedCwd,
@@ -458,15 +322,12 @@ export function useDraftTargetController({
 			images: payload.images,
 			...(selfdrive ? { selfdrive: true } : {}),
 		};
-
-		const saveCustomCwd =
-			isCustomMode && !targetPathSet.has(normalizeDirPath(resolvedCwd)) ? resolvedCwd : undefined;
+		const saveCustomCwd = isCustomMode && !targetPathSet.has(normalizeDirPath(resolvedCwd)) ? resolvedCwd : undefined;
 		return { params, ...(saveCustomCwd ? { saveCustomCwd } : {}) };
 	};
 
 	const recordRecentCustomCwd = (cwd: string | undefined) => {
-		if (!cwd) return;
-		setRecentFolders(saveRecentFolder(recentKey, cwd));
+		if (cwd) setRecentFolders(saveRecentFolder(recentKey, cwd));
 	};
 
 	const targetTriggerLabel = isCustomMode
@@ -476,54 +337,14 @@ export function useDraftTargetController({
 			: selectedTarget.checkoutName;
 
 	return {
-		targets,
-		selectedTarget,
-		isCustomMode,
-		canIsolateWorktree,
-		isolateActive,
-		groupedByCheckout,
-		filteredRecentFolders,
-		activeDirectory,
-		resolvedFilePaths,
-		filePathsLoading: shouldLoadFilePaths && loadingFiles,
-		previewWorktreePath,
-		targetTriggerLabel,
-		canBrowseFolder,
-		resolvedListFolders,
-		quickRoots,
-		onPickNative,
-		customPath,
-		setCustomPath,
-		createWorktree,
-		setCreateWorktree,
-		branchName,
-		setBranchName,
-		setUseCustomPath,
-		setSelectedTargetKey,
-		setMentionRequested,
-		mentionRequested,
-		menuPickerOpen,
-		setMenuPickerOpen,
-		menuPickerInitialPath,
-		menuPickerNotice,
-		setMenuPickerNotice,
-		applyPickedFolder,
-		handleMenuBrowseFolder,
-		prefs,
-		setPrefs,
-		provider,
-		modelId,
-		thinking,
-		serviceTier,
-		selfdrive,
-		setSelfdrive,
-		handleSelectModel,
-		handleThinkingChange,
-		handleServiceTierChange,
-		error,
-		setError,
-		buildSubmitParams,
-		recordRecentCustomCwd,
+		targets, selectedTarget, isCustomMode, canIsolateWorktree, isolateActive, groupedByCheckout, filteredRecentFolders,
+		activeDirectory, resolvedFilePaths, filePathsLoading, previewWorktreePath, targetTriggerLabel, canBrowseFolder,
+		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
+		branchName, setBranchName, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
+		menuPickerOpen, setMenuPickerOpen, menuPickerInitialPath, menuPickerNotice, setMenuPickerNotice,
+		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier, selfdrive,
+		setSelfdrive, handleSelectModel, handleThinkingChange, handleServiceTierChange, error, setError,
+		buildSubmitParams, recordRecentCustomCwd,
 	};
 }
 
@@ -539,47 +360,21 @@ export interface DraftTargetHeaderProps {
 	onOpenSpawnDialog?: () => void;
 }
 
-/** Shared target-directory & worktree header used by both `DraftThreadView` and unified `ThreadTabShell`. */
-export function DraftTargetHeader({
-	nodeName,
-	home,
-	controller,
-	connected,
-	disabled = false,
-	compact = false,
-	onOpenSpawnDialog,
-}: DraftTargetHeaderProps) {
+export function DraftTargetHeader({ nodeName, home, controller: c, connected, disabled = false, compact = false, onOpenSpawnDialog }: DraftTargetHeaderProps) {
 	const branchInputId = useId();
 	const customPathInputId = useId();
 	const worktreeToggleId = useId();
-	const {
-		selectedTarget,
-		isCustomMode,
-		canIsolateWorktree,
-		isolateActive,
-		groupedByCheckout,
-		filteredRecentFolders,
-		activeDirectory,
-		previewWorktreePath,
-		targetTriggerLabel,
-		canBrowseFolder,
-		resolvedListFolders,
-		quickRoots,
-		onPickNative,
-		customPath,
-		setCustomPath,
-		createWorktree,
-		setCreateWorktree,
-		branchName,
-		setBranchName,
-		setUseCustomPath,
-		setSelectedTargetKey,
-		setMentionRequested,
-		handleMenuBrowseFolder,
-		applyPickedFolder,
-		error,
-		setError,
-	} = controller;
+	const controlsDisabled = !connected || disabled;
+
+	const selectCustom = (folderPath?: string) => {
+		c.setUseCustomPath(true);
+		c.setCreateWorktree(false);
+		if (folderPath !== undefined) {
+			c.setCustomPath(formatDisplayPath(folderPath, home));
+			c.setMentionRequested(false);
+		}
+		c.setError(undefined);
+	};
 
 	return (
 		<div className="space-y-2 px-0.5">
@@ -590,122 +385,85 @@ export function DraftTargetHeader({
 					<Icon name="device" size={13} className="shrink-0 text-muted" />
 					<span className="font-medium">{nodeName}</span>
 				</span>
-
-				<span className="text-subtle" aria-hidden="true">
-					·
-				</span>
+				<span className="text-subtle" aria-hidden="true">·</span>
 
 				<DropdownMenu modal={false}>
 					<DropdownMenuTrigger
 						type="button"
-						disabled={!connected || disabled}
-						aria-label={`Target directory: ${targetTriggerLabel}`}
+						disabled={controlsDisabled}
+						aria-label={`Target directory: ${c.targetTriggerLabel}`}
 						data-draft-worktree-picker=""
 						className={cx(
 							"inline-flex min-w-0 items-center gap-1.5 rounded-[4px] border border-line bg-sidebar px-2 text-[12px] text-ink outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
 							compact ? "h-6 max-w-full" : "h-7 max-w-[340px]",
 						)}
 					>
-						<Icon
-							name={!isCustomMode && selectedTarget?.checkout.kind === "git" ? "branch" : "folder"}
-							size={12}
-							className="shrink-0 text-muted"
-						/>
-						<span className="min-w-0 truncate font-medium">{targetTriggerLabel}</span>
-						<ChevronGlyph />
+						<Icon name={!c.isCustomMode && c.selectedTarget?.checkout.kind === "git" ? "branch" : "folder"} size={12} className="shrink-0 text-muted" />
+						<span className="min-w-0 truncate font-medium">{c.targetTriggerLabel}</span>
+						<ChevronDown size={10} strokeWidth={1.6} aria-hidden="true" className="shrink-0 opacity-65" />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[260px]" data-draft-worktree-menu="">
-						{groupedByCheckout.map((group) => (
+						{c.groupedByCheckout.map((group) => (
 							<DropdownMenuGroup key={group.checkout.id}>
 								<DropdownMenuLabel>{group.name}</DropdownMenuLabel>
-								{group.items.map((item) => {
-									const active = !isCustomMode && selectedTarget?.key === item.key;
-									return (
-										<DropdownMenuItem
-											key={item.key}
-											data-draft-worktree-option={item.path}
-											onClick={() => {
-												setUseCustomPath(false);
-												setSelectedTargetKey(item.key);
-												if (!item.canCreateWorktree) setCreateWorktree(false);
-												setError(undefined);
-											}}
-										>
-											<DropdownMenuIcon>{active ? <CheckGlyph /> : null}</DropdownMenuIcon>
-											<span className={cx("shrink-0", active && "font-medium")}>{item.branch ?? baseName(item.path)}</span>
-											<DropdownMenuHint className="ml-auto font-mono text-[11px]">{homePath(item.path, home)}</DropdownMenuHint>
-										</DropdownMenuItem>
-									);
-								})}
+								{group.items.map((item) => (
+									<TargetOptionItem
+										key={item.key}
+										label={item.branch ?? baseName(item.path)}
+										path={item.path}
+										home={home}
+										active={!c.isCustomMode && c.selectedTarget?.key === item.key}
+										dataAttr={{ "data-draft-worktree-option": item.path }}
+										onClick={() => {
+											c.setUseCustomPath(false);
+											c.setSelectedTargetKey(item.key);
+											if (!item.canCreateWorktree) c.setCreateWorktree(false);
+											c.setError(undefined);
+										}}
+									/>
+								))}
 							</DropdownMenuGroup>
 						))}
-						{filteredRecentFolders.length > 0 && (
+						{c.filteredRecentFolders.length > 0 && (
 							<>
-								{groupedByCheckout.length > 0 && <DropdownMenuSeparator />}
+								{c.groupedByCheckout.length > 0 && <DropdownMenuSeparator />}
 								<DropdownMenuGroup>
 									<DropdownMenuLabel>Recent folders</DropdownMenuLabel>
-									{filteredRecentFolders.map((folderPath) => {
-										const active = isCustomMode && activeDirectory === normalizeDirPath(folderPath);
-										return (
-											<DropdownMenuItem
-												key={folderPath}
-												data-draft-recent-folder-option={folderPath}
-												onClick={() => {
-													setUseCustomPath(true);
-													setCreateWorktree(false);
-													setCustomPath(formatDisplayPath(folderPath, home));
-													setMentionRequested(false);
-													setError(undefined);
-												}}
-											>
-												<DropdownMenuIcon>{active ? <CheckGlyph /> : null}</DropdownMenuIcon>
-												<span className={cx("shrink-0", active && "font-medium")}>{baseName(folderPath) || folderPath}</span>
-												<DropdownMenuHint className="ml-auto font-mono text-[11px]">{homePath(folderPath, home)}</DropdownMenuHint>
-											</DropdownMenuItem>
-										);
-									})}
+									{c.filteredRecentFolders.map((folderPath) => (
+										<TargetOptionItem
+											key={folderPath}
+											label={baseName(folderPath) || folderPath}
+											path={folderPath}
+											home={home}
+											active={c.isCustomMode && c.activeDirectory === normalizeDirPath(folderPath)}
+											dataAttr={{ "data-draft-recent-folder-option": folderPath }}
+											onClick={() => selectCustom(folderPath)}
+										/>
+									))}
 								</DropdownMenuGroup>
 							</>
 						)}
-						{(groupedByCheckout.length > 0 || filteredRecentFolders.length > 0) && <DropdownMenuSeparator />}
-						{canBrowseFolder && (
-							<DropdownMenuItem
-								data-draft-browse-folder-option=""
-								onClick={() => void handleMenuBrowseFolder(disabled)}
-							>
-								<DropdownMenuIcon>
-									<Icon name="folder" size={12} className="text-muted" />
-								</DropdownMenuIcon>
+						{(c.groupedByCheckout.length > 0 || c.filteredRecentFolders.length > 0) && <DropdownMenuSeparator />}
+						{c.canBrowseFolder && (
+							<DropdownMenuItem data-draft-browse-folder-option="" onClick={() => void c.handleMenuBrowseFolder(disabled)}>
+								<DropdownMenuIcon><Icon name="folder" size={12} className="text-muted" /></DropdownMenuIcon>
 								<span>Browse folder…</span>
 							</DropdownMenuItem>
 						)}
-						<DropdownMenuItem
-							data-draft-custom-path-option=""
-							onClick={() => {
-								setUseCustomPath(true);
-								setCreateWorktree(false);
-								setError(undefined);
-							}}
-						>
-							<DropdownMenuIcon>{isCustomMode ? <CheckGlyph /> : null}</DropdownMenuIcon>
-							<span className={cx(isCustomMode && "font-medium")}>Custom path…</span>
+						<DropdownMenuItem data-draft-custom-path-option="" onClick={() => selectCustom()}>
+							<DraftCheckmark active={c.isCustomMode} />
+							<span className={cx(c.isCustomMode && "font-medium")}>Custom path…</span>
 						</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
 
-				{canIsolateWorktree && (
-					<label
-						htmlFor={worktreeToggleId}
-						className="ml-1 inline-flex items-center gap-1.5 text-[12px] text-muted select-none hover:text-ink"
-					>
+				{c.canIsolateWorktree && (
+					<label htmlFor={worktreeToggleId} className="ml-1 inline-flex items-center gap-1.5 text-[12px] text-muted select-none hover:text-ink">
 						<Switch
 							id={worktreeToggleId}
-							checked={createWorktree}
-							disabled={!connected || disabled}
-							onCheckedChange={(checked) => {
-								setCreateWorktree(checked);
-								setError(undefined);
-							}}
+							checked={c.createWorktree}
+							disabled={controlsDisabled}
+							onCheckedChange={(checked) => { c.setCreateWorktree(checked); c.setError(undefined); }}
 							data-draft-worktree-toggle=""
 						/>
 						<span>New isolated worktree</span>
@@ -715,7 +473,7 @@ export function DraftTargetHeader({
 				{onOpenSpawnDialog && (
 					<button
 						type="button"
-						disabled={!connected || disabled}
+						disabled={controlsDisabled}
 						onClick={onOpenSpawnDialog}
 						className="ml-auto shrink-0 rounded-[4px] px-1.5 py-0.5 text-[11px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
 						data-draft-open-spawn-dialog=""
@@ -725,81 +483,57 @@ export function DraftTargetHeader({
 				)}
 			</div>
 
-			{isolateActive && (
-				<div
-					className="flex flex-wrap items-center gap-2 rounded-[4px] border border-line bg-soft px-2.5 py-1.5"
-					data-draft-branch-row=""
-				>
-					<label htmlFor={branchInputId} className="shrink-0 text-[12px] font-medium text-muted">
-						Branch
-					</label>
+			{c.isolateActive && (
+				<DraftFieldRow inputId={branchInputId} label="Branch" dataAttr="data-draft-branch-row">
 					<Input
 						id={branchInputId}
-						value={branchName}
-						disabled={!connected || disabled}
-						onChange={(event) => {
-							setBranchName(event.target.value);
-							if (error) setError(undefined);
-						}}
+						value={c.branchName}
+						disabled={controlsDisabled}
+						onChange={(event) => { c.setBranchName(event.target.value); if (c.error) c.setError(undefined); }}
 						placeholder="feat/new-branch"
 						className={cx(compact ? "h-6" : "h-7", "max-w-[260px] flex-1")}
 						data-draft-branch-input=""
 					/>
-					{previewWorktreePath && (
+					{c.previewWorktreePath && (
 						<span className="min-w-0 truncate font-mono text-[11px] text-subtle" data-draft-worktree-preview="">
-							{homePath(previewWorktreePath, home)}
+							{homePath(c.previewWorktreePath, home)}
 						</span>
 					)}
-				</div>
+				</DraftFieldRow>
 			)}
 
-			{isCustomMode && (
-				<div
-					className="flex flex-wrap items-center gap-2 rounded-[4px] border border-line bg-soft px-2.5 py-1.5"
-					data-draft-custom-path-row=""
-				>
-					<label htmlFor={customPathInputId} className="shrink-0 text-[12px] font-medium text-muted">
-						Directory
-					</label>
+			{c.isCustomMode && (
+				<DraftFieldRow inputId={customPathInputId} label="Directory" dataAttr="data-draft-custom-path-row">
 					<FolderPathField
 						id={customPathInputId}
 						className="min-w-0 flex-1"
-						value={customPath}
-						onChange={(next) => {
-							setCustomPath(next);
-							setMentionRequested(false);
-							if (error) setError(undefined);
-						}}
-						onBrowseSelect={applyPickedFolder}
+						value={c.customPath}
+						onChange={(next) => { c.setCustomPath(next); c.setMentionRequested(false); if (c.error) c.setError(undefined); }}
+						onBrowseSelect={c.applyPickedFolder}
 						home={home}
 						nodeName={nodeName}
-						{...(resolvedListFolders ? { listFolders: resolvedListFolders } : {})}
-						quickRoots={quickRoots}
-						{...(onPickNative ? { onPickNative } : {})}
+						{...(c.resolvedListFolders ? { listFolders: c.resolvedListFolders } : {})}
+						quickRoots={c.quickRoots}
+						{...(c.onPickNative ? { onPickNative: c.onPickNative } : {})}
 						placeholder="/path/to/repo or ~/project"
-						disabled={!connected || disabled}
+						disabled={controlsDisabled}
 						compact={compact}
 						browseTitle={`Choose working directory on ${nodeName}`}
 						browseConfirmLabel="Select Folder"
 						inputProps={{ "data-draft-custom-path-input": "" }}
 					/>
-				</div>
+				</DraftFieldRow>
 			)}
 		</div>
 	);
 }
 
-/** Shared `FolderPickerDialog` bound to a `DraftTargetController`. */
-export function DraftFolderPickerModal({
-	nodeName,
-	home,
-	controller,
-}: {
-	nodeName: string;
-	home: string;
-	controller: DraftTargetController;
-}) {
+export function DraftFolderPickerModal({ nodeName, home, controller }: { nodeName: string; home: string; controller: DraftTargetController }) {
 	if (!controller.resolvedListFolders) return null;
+	const close = () => {
+		controller.setMenuPickerOpen(false);
+		controller.setMenuPickerNotice(undefined);
+	};
 	return (
 		<FolderPickerDialog
 			open={controller.menuPickerOpen}
@@ -811,61 +545,18 @@ export function DraftFolderPickerModal({
 			{...(controller.menuPickerNotice ? { notice: controller.menuPickerNotice } : {})}
 			listFolders={controller.resolvedListFolders}
 			quickRoots={controller.quickRoots}
-			onSelect={(selectedAbsPath) => {
-				controller.setMenuPickerOpen(false);
-				controller.setMenuPickerNotice(undefined);
-				controller.applyPickedFolder(selectedAbsPath);
-			}}
-			onCancel={() => {
-				controller.setMenuPickerOpen(false);
-				controller.setMenuPickerNotice(undefined);
-			}}
+			onSelect={(selectedAbsPath) => { close(); controller.applyPickedFolder(selectedAbsPath); }}
+			onCancel={close}
 		/>
 	);
 }
 
-/**
- * Zero-modal New Thread canvas (`DESIGN.workspace.md`):
- * - Quiet centered heading ("New thread") with inline node + Checkout/Worktree target bar
- * - Optional "New isolated worktree" toggle + branch input for git checkouts, plus "Browse folder…", recent folders, and "Custom path…"
- * - Immediately focused `ComposerDock` pre-filled with sticky `(provider, model, thinking)` preferences
- */
-export function DraftThreadView({
-	nodeId,
-	nodeName,
-	home,
-	checkouts,
-	activeWorktreePath,
-	providers = [],
-	filePaths,
-	files,
-	listFolders,
-	onPickNative,
-	availableCommands = [],
-	canManageProviders = false,
-	onConnectProvider,
-	onOpenSpawnDialog,
-	connected = true,
-	surfaceChips,
-	onDismissSurfaceChip,
-	compact = false,
-	onSubmitDraft,
-	className,
-}: DraftThreadViewProps) {
-	const controller = useDraftTargetController({
-		nodeId,
-		nodeName,
-		home,
-		checkouts,
-		activeWorktreePath,
-		providers,
-		filePaths,
-		files,
-		listFolders,
-		onPickNative,
-		connected,
-		active: true,
-	});
+export function DraftThreadView(props: DraftThreadViewProps) {
+	const {
+		nodeName, home, providers = [], availableCommands = [], canManageProviders = false, onConnectProvider,
+		onOpenSpawnDialog, connected = true, surfaceChips, onDismissSurfaceChip, compact = false, onSubmitDraft, className,
+	} = props;
+	const controller = useDraftTargetController({ ...props, providers, connected, active: true });
 	const [submitting, setSubmitting] = useState(false);
 	const resolvedCommands = useMemo(() => resolveSlashCommands("agent", availableCommands), [availableCommands]);
 
@@ -876,8 +567,7 @@ export function DraftThreadView({
 			await onSubmitDraft(params);
 			controller.recordRecentCustomCwd(saveCustomCwd);
 		} catch (failure) {
-			const message = failure instanceof Error ? failure.message : String(failure);
-			controller.setError(message);
+			controller.setError(errorMessage(failure));
 			throw failure;
 		} finally {
 			setSubmitting(false);
@@ -894,15 +584,7 @@ export function DraftThreadView({
 			data-draft-thread=""
 		>
 			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-[780px]")}>
-				<DraftTargetHeader
-					nodeName={nodeName}
-					home={home}
-					controller={controller}
-					connected={connected}
-					disabled={submitting}
-					compact={compact}
-					onOpenSpawnDialog={onOpenSpawnDialog}
-				/>
+				<DraftTargetHeader nodeName={nodeName} home={home} controller={controller} connected={connected} disabled={submitting} compact={compact} onOpenSpawnDialog={onOpenSpawnDialog} />
 
 				<ComposerDock
 					providers={providers}
@@ -930,13 +612,7 @@ export function DraftThreadView({
 					disabled={!connected}
 					autoFocus={!compact}
 					error={controller.error}
-					placeholder={
-						submitting
-							? "Starting thread…"
-							: compact
-								? "Ask anything…"
-								: "Ask anything, @ to mention files, / for commands…"
-					}
+					placeholder={submitting ? "Starting thread…" : compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…"}
 					onSubmit={handleSubmit}
 					modelPreferences={controller.prefs}
 					onModelPreferencesChange={controller.setPrefs}

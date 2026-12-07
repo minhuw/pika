@@ -23,19 +23,22 @@ import { ModelsPanel } from "../../nodes/ModelsPanel";
 import { NodeClientsPanel } from "../../nodes/NodeClientsPanel";
 import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
+import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
+import type { SettingsWorkspaceContext } from "../../pages/Settings";
 import { Icon } from "../icons";
 import { MAGPIE_SETTINGS_KEY } from "../MagpieSettingsSection";
 import { Callout, cx, Dialog, EmptyState, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
-import type { SettingsWorkspaceContext } from "../../pages/Settings";
 
 export const NODES_QUERY_KEY = ["nodes"] as const;
 const EMPTY_SNAP = { status: "loading" as const, nodes: [] as NodeView[] };
 const noop = () => () => {};
 
-function messageOf(cause: unknown): string {
-	return cause instanceof Error ? cause.message : String(cause);
+function formatChannelLabel(linkKind: string | undefined, online: boolean | undefined, onlineFallback: string): string {
+	if (linkKind === "ready") return "E2E ready";
+	if (linkKind) return linkKind.replace(/_/g, " ");
+	return online ? onlineFallback : "Offline";
 }
 
 function webHubNodesUrl(origin: string | undefined, basePath: string | undefined): string | undefined {
@@ -80,9 +83,7 @@ function AdoptDeviceDialog({
 	const [error, setError] = useState<string | null>(null);
 	const inputRef = useRef<HTMLInputElement>(null);
 
-	useEffect(() => {
-		inputRef.current?.focus();
-	}, []);
+	useEffect(() => inputRef.current?.focus(), []);
 
 	const submit = async () => {
 		const trimmed = legacyDeviceId.trim();
@@ -91,13 +92,9 @@ function AdoptDeviceDialog({
 		setError(null);
 		try {
 			const res = await api.adoptDevice(node.id, trimmed);
-			onDone({
-				legacyDeviceId: res.legacyDeviceId,
-				reboundSessions: res.reboundSessions,
-				reboundScopes: res.reboundScopes,
-			});
+			onDone({ legacyDeviceId: res.legacyDeviceId, reboundSessions: res.reboundSessions, reboundScopes: res.reboundScopes });
 		} catch (cause) {
-			setError(messageOf(cause));
+			setError(errorMessage(cause));
 			setBusy(false);
 		}
 	};
@@ -106,8 +103,8 @@ function AdoptDeviceDialog({
 		<Dialog title={`Adopt legacy device · ${node.name}`} onCancel={onCancel} label="adopt-device" initialFocus={inputRef}>
 			<form
 				className="mt-3 space-y-3 text-[13px]"
-				onSubmit={(event) => {
-					event.preventDefault();
+				onSubmit={(e) => {
+					e.preventDefault();
 					void submit();
 				}}
 				data-adopt-device-dialog={node.id}
@@ -124,7 +121,7 @@ function AdoptDeviceDialog({
 						ref={inputRef}
 						id="legacy-device-id"
 						value={legacyDeviceId}
-						onChange={(event) => setLegacyDeviceId(event.target.value)}
+						onChange={(e) => setLegacyDeviceId(e.target.value)}
 						placeholder="e.g. dev-old-laptop"
 						spellCheck={false}
 						data-adopt-device-input=""
@@ -146,14 +143,10 @@ function AdoptDeviceDialog({
 
 export interface NodesSettingsSectionProps {
 	workspace?: SettingsWorkspaceContext;
-	/** Controlled node drill-down ID (for `/settings/nodes/:nodeId` URL sync). */
 	selectedNodeId?: string | null;
 	onSelectNodeId?: (nodeId: string | null) => void;
-	/** Navigate directly to Models › Magpie overrides. */
 	onEditMagpieOverrides?: () => void;
-	/** Optional toast feedback callback. */
 	onFeedback?: (message: string) => void;
-	/** Optional overrides useful for tests without IndexedDB/Desktop bridge. */
 	lingerStatus?: string;
 	adminIdentity?: { spki: string; spkiBytes: Uint8Array; fingerprint: string };
 }
@@ -184,10 +177,7 @@ export function NodesSettingsSection({
 
 	const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
 	const selectedNodeId = controlledNodeId !== undefined ? controlledNodeId : internalSelectedId;
-	const setSelectedNodeId = (next: string | null) => {
-		if (onSelectNodeId) onSelectNodeId(next);
-		else setInternalSelectedId(next);
-	};
+	const setSelectedNodeId = (next: string | null) => (onSelectNodeId ? onSelectNodeId(next) : setInternalSelectedId(next));
 
 	const [addNodeOpen, setAddNodeOpen] = useState(false);
 	const [diagnosticsNode, setDiagnosticsNode] = useState<NodeSummary | null>(null);
@@ -212,8 +202,7 @@ export function NodesSettingsSection({
 		queryKey: NODES_QUERY_KEY,
 		queryFn: async (): Promise<{ items: NodeSummary[]; restricted: boolean }> => {
 			try {
-				const res = await api.listNodes();
-				return { items: res.items, restricted: false };
+				return { items: (await api.listNodes()).items, restricted: false };
 			} catch (cause) {
 				if (cause instanceof ApiError && cause.status === 404) return { items: [], restricted: false };
 				if (cause instanceof ApiError && cause.status === 403) return { items: [], restricted: true };
@@ -227,7 +216,6 @@ export function NodesSettingsSection({
 		MAGPIE_SETTINGS_KEY,
 	);
 
-	// Detect Linux loginctl linger status & local node identity when running in Desktop.
 	useEffect(() => {
 		const localNode = desktopBridge?.localNode;
 		if (!localNode) {
@@ -238,9 +226,10 @@ export function NodesSettingsSection({
 		void localNode
 			.getStatus()
 			.then((status) => {
-				if (cancelled) return;
-				setDetectedLinger(status.lingerStatus);
-				setLocalNodeIdentity(extractLocalNodeIdentity(status));
+				if (!cancelled) {
+					setDetectedLinger(status.lingerStatus);
+					setLocalNodeIdentity(extractLocalNodeIdentity(status));
+				}
 			})
 			.catch(() => {});
 		return () => {
@@ -248,16 +237,12 @@ export function NodesSettingsSection({
 		};
 	}, [desktopBridge]);
 
-	// Load browser SPKI identity locally when opening Add Node if NodesClient hasn't initialized.
 	useEffect(() => {
 		if (!addNodeOpen || identityProp || client?.identitySpkiBytes()) return;
 		let cancelled = false;
-		const storageScope = desktop.config?.basePath ?? readStorageBase();
-		void clientIdentity(new IndexedDbKeyStore(indexedDbName(storageScope)))
+		void clientIdentity(new IndexedDbKeyStore(indexedDbName(desktop.config?.basePath ?? readStorageBase())))
 			.then((id) => {
-				if (!cancelled) {
-					setLocalIdentity({ spki: toBase64Url(id.spki), spkiBytes: id.spki, fingerprint: id.fingerprint });
-				}
+				if (!cancelled) setLocalIdentity({ spki: toBase64Url(id.spki), spkiBytes: id.spki, fingerprint: id.fingerprint });
 			})
 			.catch(() => {});
 		return () => {
@@ -265,7 +250,6 @@ export function NodesSettingsSection({
 		};
 	}, [addNodeOpen, identityProp, client, desktop.config?.basePath]);
 
-	// Reset detail-local UI state when changing selected node.
 	useEffect(() => {
 		setRenaming(false);
 		setRenameError(null);
@@ -274,12 +258,7 @@ export function NodesSettingsSection({
 		setProvidersOpen(false);
 	}, [selectedNodeId]);
 
-	const liveById = useMemo(() => {
-		const map = new Map<string, NodeView>();
-		for (const view of liveViews) map.set(view.info.id, view);
-		return map;
-	}, [liveViews]);
-
+	const liveById = useMemo(() => new Map(liveViews.map((v) => [v.info.id, v])), [liveViews]);
 	const restricted = nodesQuery.data?.restricted === true;
 	const fallbackItems = useMemo(() => liveViews.map(nodeViewToSummary), [liveViews]);
 	const items = restricted ? fallbackItems : (nodesQuery.data?.items ?? []);
@@ -288,7 +267,7 @@ export function NodesSettingsSection({
 	const effectiveLinger = (lingerProp ?? detectedLinger ?? "").toLowerCase();
 	const showLingerBanner = effectiveLinger === "no" || effectiveLinger === "disabled" || effectiveLinger.includes("linger=no");
 
-	const activeNode = selectedNodeId ? items.find((item) => item.id === selectedNodeId) ?? null : null;
+	const activeNode = selectedNodeId ? (items.find((item) => item.id === selectedNodeId) ?? null) : null;
 	const activeLive = activeNode ? liveById.get(activeNode.id) : undefined;
 	const activeConnected = Boolean(activeNode && client?.channel(activeNode.id));
 
@@ -306,24 +285,12 @@ export function NodesSettingsSection({
 		try {
 			const result = await api.patchNode(node.id, { readAccess });
 			queryClient.setQueryData<{ items: NodeSummary[]; restricted: boolean }>(NODES_QUERY_KEY, (prev) =>
-				prev
-					? {
-							...prev,
-							items: prev.items.map((item) => (item.id === node.id ? { ...item, readAccess: result.readAccess } : item)),
-						}
-					: prev,
+				prev ? { ...prev, items: prev.items.map((i) => (i.id === node.id ? { ...i, readAccess: result.readAccess } : i)) } : prev,
 			);
-			notify(
-				"green",
-				result.readAccess
-					? `Agents on ${node.name} can now read trajectories.`
-					: `Agents on ${node.name} can no longer read trajectories.`,
-			);
+			notify("green", result.readAccess ? `Agents on ${node.name} can now read trajectories.` : `Agents on ${node.name} can no longer read trajectories.`);
 		} catch (cause) {
-			notify("red", `Could not update read access for ${node.name}: ${messageOf(cause)}`);
-			if (cause instanceof ApiError && cause.status === 404) {
-				void queryClient.invalidateQueries({ queryKey: NODES_QUERY_KEY });
-			}
+			notify("red", `Could not update read access for ${node.name}: ${errorMessage(cause)}`);
+			if (cause instanceof ApiError && cause.status === 404) void queryClient.invalidateQueries({ queryKey: NODES_QUERY_KEY });
 		} finally {
 			setSavingAccess(({ [node.id]: _done, ...rest }) => rest);
 		}
@@ -342,7 +309,7 @@ export function NodesSettingsSection({
 			const code = apiErrorCode(cause);
 			if (code === "invalid_name") setRenameError(`Server refused this name. ${DEVICE_NAME_RULE}`);
 			else if (cause instanceof ApiError && cause.status === 404) setRenameError("This node no longer exists.");
-			else setRenameError(messageOf(cause));
+			else setRenameError(errorMessage(cause));
 		} finally {
 			setRenameBusy(false);
 		}
@@ -356,16 +323,11 @@ export function NodesSettingsSection({
 			setConfirmRevoke(false);
 			notify("green", `Revoked ${node.name}.`);
 		} catch (cause) {
-			notify("red", `Could not revoke ${node.name}: ${messageOf(cause)}`);
+			notify("red", `Could not revoke ${node.name}: ${errorMessage(cause)}`);
 		} finally {
 			setRevoking(false);
 			void queryClient.invalidateQueries({ queryKey: NODES_QUERY_KEY });
 		}
-	};
-
-	const handleOpenAddNode = () => {
-		if (workspace?.onAddNode) workspace.onAddNode();
-		else setAddNodeOpen(true);
 	};
 
 	const cloneNodeView = cloneNode ? liveById.get(cloneNode.id) : undefined;
@@ -373,10 +335,7 @@ export function NodesSettingsSection({
 	const cloneListFolders = cloneNode ? makeNodeListFolders(client?.files(cloneNode.id)) : undefined;
 	const cloneQuickRoots = cloneNode ? buildQuickRoots(cloneNodeView?.checkouts, cloneNodeHome) : undefined;
 	const clonePickNative = cloneNode
-		? makeNativeDirectoryPicker(cloneNodeView, localNodeIdentity, desktopBridge, {
-				title: `Choose folder on ${cloneNode.name}`,
-				buttonLabel: "Select Folder",
-			})
+		? makeNativeDirectoryPicker(cloneNodeView, localNodeIdentity, desktopBridge, { title: `Choose folder on ${cloneNode.name}`, buttonLabel: "Select Folder" })
 		: undefined;
 
 	const resolvedAdminSpki = identityProp?.spki ?? client?.identitySpki() ?? localIdentity?.spki;
@@ -410,13 +369,7 @@ export function NodesSettingsSection({
 				/>
 			)}
 			{diagnosticsNode && client && (
-				<NodeDiagnosticsModal
-					nodeId={diagnosticsNode.id}
-					nodeName={diagnosticsNode.name}
-					client={client}
-					clientRole={client.clientRole(diagnosticsNode.id)}
-					onClose={() => setDiagnosticsNode(null)}
-				/>
+				<NodeDiagnosticsModal nodeId={diagnosticsNode.id} nodeName={diagnosticsNode.name} client={client} clientRole={client.clientRole(diagnosticsNode.id)} onClose={() => setDiagnosticsNode(null)} />
 			)}
 			{cloneNode && client && (
 				<CloneCheckoutDialog
@@ -442,39 +395,19 @@ export function NodesSettingsSection({
 		</>
 	);
 
-	// ── Breadcrumb Drill-Down View (`Nodes › <nodeName>`) ───────────────────────
 	if (activeNode) {
-		const linkKind = activeLive?.link.kind;
-		const channelLabel =
-			linkKind === "ready"
-				? "E2E ready"
-				: linkKind
-					? linkKind.replace(/_/g, " ")
-					: activeNode.online
-						? "Connected"
-						: "Offline";
+		const channelLabel = formatChannelLabel(activeLive?.link.kind, activeNode.online, "Connected");
 		const readChecked = savingAccess[activeNode.id] ?? activeNode.readAccess === true;
 		const magpieOverride = magpieCache?.nodeOverrides?.[activeNode.id]?.baseUrl;
-		const magpieDisplay = magpieOverride
-			? magpieOverride
-			: magpieCache?.baseUrl
-				? `Inherits ${magpieCache.baseUrl}`
-				: "Inherits fleet gateway";
-		const nodeFingerprint =
-			activeLive?.link.kind === "ready" ? activeLive.link.nodeFingerprint : undefined;
+		const magpieDisplay = magpieOverride ? magpieOverride : magpieCache?.baseUrl ? `Inherits ${magpieCache.baseUrl}` : "Inherits fleet gateway";
+		const nodeFingerprint = activeLive?.link.kind === "ready" ? activeLive.link.nodeFingerprint : undefined;
 		const lastSeen = formatLastSeen(activeNode.lastSeenAt);
 
 		return (
 			<section data-nodes-fleet-section="" data-node-detail={activeNode.id}>
-				{/* Breadcrumb + Node Title Header */}
 				<div className="border-b border-line pb-4">
 					<nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[12px] text-muted">
-						<button
-							type="button"
-							onClick={() => setSelectedNodeId(null)}
-							data-node-detail-back=""
-							className="hover:text-ink hover:underline underline-offset-2"
-						>
+						<button type="button" onClick={() => setSelectedNodeId(null)} data-node-detail-back="" className="hover:text-ink hover:underline underline-offset-2">
 							Nodes
 						</button>
 						<Icon name="chevronRight" size={12} className="text-subtle" />
@@ -487,16 +420,16 @@ export function NodesSettingsSection({
 							{renaming ? (
 								<form
 									className="flex flex-wrap items-center gap-1.5"
-									onSubmit={(event) => {
-										event.preventDefault();
+									onSubmit={(e) => {
+										e.preventDefault();
 										void saveRename(activeNode);
 									}}
 									data-rename-node-form=""
 								>
 									<Input
 										value={renameDraft}
-										onChange={(event) => {
-											setRenameDraft(event.target.value);
+										onChange={(e) => {
+											setRenameDraft(e.target.value);
 											setRenameError(null);
 										}}
 										aria-label="Node name"
@@ -546,9 +479,7 @@ export function NodesSettingsSection({
 						<Pill tone={activeNode.online ? "green" : "neutral"}>{channelLabel}</Pill>
 					</div>
 
-					{renaming && !isValidDeviceName(renameDraft) && (
-						<p className="mt-1.5 text-[12px] text-red">{DEVICE_NAME_RULE}</p>
-					)}
+					{renaming && !isValidDeviceName(renameDraft) && <p className="mt-1.5 text-[12px] text-red">{DEVICE_NAME_RULE}</p>}
 					{renameError && (
 						<p role="alert" className="mt-1.5 text-[12px] text-red">
 							{renameError}
@@ -556,9 +487,7 @@ export function NodesSettingsSection({
 					)}
 
 					<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
-						{(activeNode.host || activeNode.lastHost) && (
-							<span className="font-mono">{activeNode.host || activeNode.lastHost}</span>
-						)}
+						{(activeNode.host || activeNode.lastHost) && <span className="font-mono">{activeNode.host || activeNode.lastHost}</span>}
 						{activeLive?.info.version && <span className="font-mono">{activeLive.info.version}</span>}
 						<span className="inline-flex items-center gap-1 font-mono" data-node-id={activeNode.id}>
 							<span>{activeNode.id}</span>
@@ -590,198 +519,135 @@ export function NodesSettingsSection({
 					)}
 				</div>
 
-				{notice && (
-					<div className="mt-4">
-						<Callout tone={notice.tone}>
-							<div className="flex items-center justify-between gap-2 text-[12px]">
-								<span>{notice.text}</span>
-								<button
-									type="button"
-									onClick={() => setNotice(null)}
-									aria-label="Dismiss notice"
-									className="inline-flex size-5 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink"
-								>
-									<Icon name="close" size={12} />
-								</button>
-							</div>
-						</Callout>
-					</div>
-				)}
+				{notice && <DismissibleNotice tone={notice.tone} text={notice.text} onDismiss={() => setNotice(null)} className="mt-4" />}
 
 				<div className="mt-6 space-y-8">
-					{/* Permissions & Routing */}
 					<div>
 						<h3 className="text-[14px] font-semibold text-ink">Permissions &amp; routing</h3>
 						<div className="mt-3 border-t border-line">
 							{!restricted && (
-								<div className="flex items-center justify-between gap-4 border-b border-line py-3">
-									<div className="min-w-0 flex-1">
-										<div className="text-[13px] font-medium text-ink">Agents can read trajectories</div>
-										<div className="text-[12px] text-muted">
-											Off by default. Allows agents on this node to search and read prior sessions (credentials scrubbed).
+								<SettingRow
+									title="Agents can read trajectories"
+									description="Off by default. Allows agents on this node to search and read prior sessions (credentials scrubbed)."
+									right={
+										<div data-read-access={readChecked ? "on" : "off"}>
+											<Switch
+												checked={readChecked}
+												disabled={savingAccess[activeNode.id] !== undefined}
+												aria-label={`Agents can read on ${activeNode.name}`}
+												onCheckedChange={(next) => void setReadAccess(activeNode, next)}
+											/>
 										</div>
-									</div>
-									<div data-read-access={readChecked ? "on" : "off"}>
-										<Switch
-											checked={readChecked}
-											disabled={savingAccess[activeNode.id] !== undefined}
-											aria-label={`Agents can read on ${activeNode.name}`}
-											onCheckedChange={(next) => void setReadAccess(activeNode, next)}
-										/>
-									</div>
-								</div>
+									}
+								/>
 							)}
-
-							<div className="flex items-center justify-between gap-4 border-b border-line py-3">
-								<div className="min-w-0 flex-1">
-									<div className="text-[13px] font-medium text-ink">Magpie Gateway URL</div>
-									<div className="truncate font-mono text-[12px] text-muted">{magpieDisplay}</div>
-								</div>
-								{onEditMagpieOverrides && (
-									<Button type="button" variant="outline" onClick={onEditMagpieOverrides} data-node-jump-magpie="">
-										<span>Models</span>
-										<Icon name="arrowRight" size={12} />
-									</Button>
-								)}
-							</div>
+							<SettingRow
+								title="Magpie Gateway URL"
+								description={<span className="block truncate font-mono text-[12px] text-muted">{magpieDisplay}</span>}
+								right={
+									onEditMagpieOverrides && (
+										<Button type="button" variant="outline" onClick={onEditMagpieOverrides} data-node-jump-magpie="">
+											<span>Models</span>
+											<Icon name="arrowRight" size={12} />
+										</Button>
+									)
+								}
+							/>
 						</div>
 					</div>
 
-					{/* Management */}
 					<div>
 						<h3 className="text-[14px] font-semibold text-ink">Management</h3>
 						<div className="mt-3 border-t border-line">
-							{/* Authorized clients */}
 							<div className="border-b border-line py-2.5">
-								<button
-									type="button"
-									onClick={() => setClientsOpen((open) => !open)}
-									aria-expanded={clientsOpen}
-									data-toggle-node-clients=""
-									className="-mx-1 flex h-7 w-[calc(100%+8px)] items-center justify-between gap-2 rounded-[4px] px-1 text-left transition-colors duration-[120ms] hover:bg-hover"
+								<SettingsDisclosure
+									open={clientsOpen}
+									onToggle={() => setClientsOpen((o) => !o)}
+									title="Authorized clients"
+									badge={<span className="text-[12px] text-muted">E2E allowlist</span>}
+									buttonAttrs={{ "data-toggle-node-clients": "" }}
+									panelAttrs={{ "data-node-clients-container": "" }}
 								>
-									<span className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
-										<Icon name={clientsOpen ? "chevronDown" : "chevronRight"} size={13} className="text-muted" />
-										<span>Authorized clients</span>
-									</span>
-									<span className="text-[12px] text-muted">E2E allowlist</span>
-								</button>
-								{clientsOpen && (
-									<div className="mt-2 pl-5" data-node-clients-container="">
-										{activeConnected && client ? (
-											<NodeClientsPanel
-												nodeId={activeNode.id}
-												nodeName={activeNode.name}
-												client={client}
-												clientRole={client.clientRole(activeNode.id)}
-											/>
-										) : (
-											<p className="py-1 text-[12px] text-muted">
-												Connect this node over an active E2E channel in Workspace to inspect authorized client keys.
-											</p>
-										)}
-									</div>
-								)}
+									{activeConnected && client ? (
+										<NodeClientsPanel nodeId={activeNode.id} nodeName={activeNode.name} client={client} clientRole={client.clientRole(activeNode.id)} />
+									) : (
+										<p className="py-1 text-[12px] text-muted">
+											Connect this node over an active E2E channel in Workspace to inspect authorized client keys.
+										</p>
+									)}
+								</SettingsDisclosure>
 							</div>
 
-							{/* Direct model providers */}
 							<div className="border-b border-line py-2.5">
-								<button
-									type="button"
-									onClick={() => setProvidersOpen((open) => !open)}
-									aria-expanded={providersOpen}
-									data-toggle-node-providers=""
-									className="-mx-1 flex h-7 w-[calc(100%+8px)] items-center justify-between gap-2 rounded-[4px] px-1 text-left transition-colors duration-[120ms] hover:bg-hover"
+								<SettingsDisclosure
+									open={providersOpen}
+									onToggle={() => setProvidersOpen((o) => !o)}
+									title="Direct model providers"
+									badge={<span className="text-[12px] text-muted">Local OAuth / API keys</span>}
+									buttonAttrs={{ "data-toggle-node-providers": "" }}
+									panelAttrs={{ "data-node-providers-container": "" }}
 								>
-									<span className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
-										<Icon name={providersOpen ? "chevronDown" : "chevronRight"} size={13} className="text-muted" />
-										<span>Direct model providers</span>
-									</span>
-									<span className="text-[12px] text-muted">Local OAuth / API keys</span>
-								</button>
-								{providersOpen && (
-									<div className="mt-2 pl-5" data-node-providers-container="">
-										{activeConnected && client ? (
-											<ModelsPanel
-												key={activeNode.id}
-												nodeId={activeNode.id}
-												nodeName={activeNode.name}
-												client={client}
-												embedded
-												onChanged={workspace?.onRefreshAllModels}
-												onFeedback={onFeedback}
-											/>
-										) : (
-											<p className="py-1 text-[12px] text-muted">
-												Connect this node over an active E2E channel to manage direct per-node provider logins.
-											</p>
-										)}
-									</div>
-								)}
+									{activeConnected && client ? (
+										<ModelsPanel
+											key={activeNode.id}
+											nodeId={activeNode.id}
+											nodeName={activeNode.name}
+											client={client}
+											embedded
+											onChanged={workspace?.onRefreshAllModels}
+											onFeedback={onFeedback}
+										/>
+									) : (
+										<p className="py-1 text-[12px] text-muted">
+											Connect this node over an active E2E channel to manage direct per-node provider logins.
+										</p>
+									)}
+								</SettingsDisclosure>
 							</div>
 
-							{/* Tools */}
-							<div className="flex flex-col justify-between gap-3 border-b border-line py-3 sm:flex-row sm:items-center">
-								<div className="min-w-0 flex-1">
-									<div className="text-[13px] font-medium text-ink">Tools</div>
-									<div className="text-[12px] text-muted">
-										Channel diagnostics, clone a repository onto this node, or adopt a legacy device ID.
+							<SettingRow
+								stackOnMobile
+								title="Tools"
+								description="Channel diagnostics, clone a repository onto this node, or adopt a legacy device ID."
+								right={
+									<div className="flex shrink-0 flex-wrap items-center gap-1.5">
+										{activeConnected && (
+											<>
+												<Button type="button" variant="outline" onClick={() => setDiagnosticsNode(activeNode)} data-diagnostics-node={activeNode.id}>
+													<Icon name="pulse" size={13} />
+													<span>Diagnostics</span>
+												</Button>
+												<Button type="button" variant="outline" onClick={() => setCloneNode(activeNode)} data-clone-node={activeNode.id}>
+													<Icon name="branch" size={13} />
+													<span>Clone</span>
+												</Button>
+											</>
+										)}
+										{!restricted && (
+											<Button type="button" variant="outline" onClick={() => setAdoptNode(activeNode)} data-adopt-device-btn={activeNode.id}>
+												<Icon name="link" size={13} />
+												<span>Adopt</span>
+											</Button>
+										)}
 									</div>
-								</div>
-								<div className="flex shrink-0 flex-wrap items-center gap-1.5">
-									{activeConnected && (
-										<>
-											<Button
-												type="button"
-												variant="outline"
-												onClick={() => setDiagnosticsNode(activeNode)}
-												data-diagnostics-node={activeNode.id}
-											>
-												<Icon name="pulse" size={13} />
-												<span>Diagnostics</span>
-											</Button>
-											<Button
-												type="button"
-												variant="outline"
-												onClick={() => setCloneNode(activeNode)}
-												data-clone-node={activeNode.id}
-											>
-												<Icon name="branch" size={13} />
-												<span>Clone</span>
-											</Button>
-										</>
-									)}
-									{!restricted && (
-										<Button
-											type="button"
-											variant="outline"
-											onClick={() => setAdoptNode(activeNode)}
-											data-adopt-device-btn={activeNode.id}
-										>
-											<Icon name="link" size={13} />
-											<span>Adopt</span>
-										</Button>
-									)}
-								</div>
-							</div>
+								}
+							/>
 						</div>
 					</div>
 
-					{/* Danger zone */}
 					{!restricted && (
 						<div>
 							<h3 className="text-[14px] font-semibold text-red">Danger zone</h3>
 							<div className="mt-3 border-t border-line">
-								<div className="border-b border-line py-3">
-									<div className="flex items-center justify-between gap-4">
-										<div className="min-w-0 flex-1">
-											<div className="text-[13px] font-medium text-ink">Revoke node</div>
-											<div className="text-[12px] text-muted">
-												Immediately invalidates its <code className="code-chip">pkn_</code> credential and closes active connections.
-												Uploaded sessions remain intact.
-											</div>
-										</div>
-										{!confirmRevoke && (
+								<SettingRow
+									title="Revoke node"
+									description={
+										<>
+											Immediately invalidates its <code className="code-chip">pkn_</code> credential and closes active connections. Uploaded sessions remain intact.
+										</>
+									}
+									right={
+										!confirmRevoke && (
 											<Button
 												type="button"
 												variant="ghost"
@@ -793,8 +659,9 @@ export function NodesSettingsSection({
 												<Icon name="trash" size={13} />
 												<span>Revoke</span>
 											</Button>
-										)}
-									</div>
+										)
+									}
+								>
 									{confirmRevoke && (
 										<div className="mt-3" data-revoke-node-confirm="">
 											<Callout tone="red" title={`Revoke ${activeNode.name}?`}>
@@ -802,13 +669,7 @@ export function NodesSettingsSection({
 													Node ID <code className="code-chip">{activeNode.id}</code> will lose access immediately.
 												</p>
 												<div className="mt-2.5 flex items-center gap-1.5">
-													<Button
-														type="button"
-														variant="destructive"
-														disabled={revoking}
-														onClick={() => void revokeNode(activeNode)}
-														data-confirm-revoke-node=""
-													>
+													<Button type="button" variant="destructive" disabled={revoking} onClick={() => void revokeNode(activeNode)} data-confirm-revoke-node="">
 														{revoking ? "Revoking…" : "Revoke node"}
 													</Button>
 													<Button type="button" variant="outline" disabled={revoking} onClick={() => setConfirmRevoke(false)}>
@@ -818,18 +679,16 @@ export function NodesSettingsSection({
 											</Callout>
 										</div>
 									)}
-								</div>
+								</SettingRow>
 							</div>
 						</div>
 					)}
 				</div>
-
 				{dialogs}
 			</section>
 		);
 	}
 
-	// ── Paired Fleet List View ──────────────────────────────────────────────────
 	const onlineCount = items.filter((n) => n.online).length;
 
 	return (
@@ -845,23 +704,7 @@ export function NodesSettingsSection({
 				</div>
 			)}
 
-			{notice && (
-				<div className="mb-4">
-					<Callout tone={notice.tone}>
-						<div className="flex items-center justify-between gap-2 text-[12px]">
-							<span>{notice.text}</span>
-							<button
-								type="button"
-								onClick={() => setNotice(null)}
-								aria-label="Dismiss notice"
-								className="inline-flex size-5 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink"
-							>
-								<Icon name="close" size={12} />
-							</button>
-						</div>
-					</Callout>
-				</div>
-			)}
+			{notice && <DismissibleNotice tone={notice.tone} text={notice.text} onDismiss={() => setNotice(null)} className="mb-4" />}
 
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div>
@@ -875,17 +718,12 @@ export function NodesSettingsSection({
 					</p>
 				</div>
 				{restricted && desktopBridge && manageInBrowserUrl ? (
-					<Button
-						type="button"
-						variant="outline"
-						onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)}
-						data-settings-manage-nodes-web=""
-					>
+					<Button type="button" variant="outline" onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)} data-settings-manage-nodes-web="">
 						<span>Manage in Browser</span>
 						<Icon name="external" size={12} />
 					</Button>
 				) : !restricted ? (
-					<Button type="button" onClick={handleOpenAddNode} data-settings-add-node="" data-add-node-btn="">
+					<Button type="button" onClick={() => (workspace?.onAddNode ? workspace.onAddNode() : setAddNodeOpen(true))} data-settings-add-node="" data-add-node-btn="">
 						<Icon name="plus" size={13} />
 						<span>Add Node</span>
 					</Button>
@@ -935,15 +773,6 @@ export function NodesSettingsSection({
 				<ul className="mt-3 border-t border-line" data-node-list="">
 					{items.map((node) => {
 						const live = liveById.get(node.id);
-						const linkKind = live?.link.kind;
-						const channelBadge =
-							linkKind === "ready"
-								? "E2E ready"
-								: linkKind
-									? linkKind.replace(/_/g, " ")
-									: node.online
-										? "Online"
-										: "Offline";
 						const lastSeen = formatLastSeen(node.lastSeenAt);
 						return (
 							<li key={node.id} data-settings-node-row={node.id} data-node={node.id} className="border-b border-line">
@@ -954,10 +783,7 @@ export function NodesSettingsSection({
 									className="flex w-full items-center justify-between gap-3 px-1.5 py-2.5 text-left transition-colors duration-[120ms] hover:bg-hover"
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
-										<span
-											className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")}
-											title={node.online ? "Online" : "Offline"}
-										/>
+										<span className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")} title={node.online ? "Online" : "Offline"} />
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-1.5">
 												<span className="truncate text-[13px] font-medium text-ink">{node.name}</span>
@@ -968,9 +794,7 @@ export function NodesSettingsSection({
 												)}
 											</div>
 											<div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-subtle tnum">
-												{(node.host || node.lastHost) && (
-													<span className="truncate font-mono">{node.host || node.lastHost}</span>
-												)}
+												{(node.host || node.lastHost) && <span className="truncate font-mono">{node.host || node.lastHost}</span>}
 												{live?.info.version && <span className="font-mono">{live.info.version}</span>}
 												<span className="inline-flex items-center gap-1" title={lastSeen.full ? `Last seen ${lastSeen.full}` : undefined}>
 													<Icon name="clock" size={11} />
@@ -980,7 +804,7 @@ export function NodesSettingsSection({
 										</div>
 									</div>
 									<div className="flex shrink-0 items-center gap-2">
-										<Pill tone={node.online ? "green" : "neutral"}>{channelBadge}</Pill>
+										<Pill tone={node.online ? "green" : "neutral"}>{formatChannelLabel(live?.link.kind, node.online, "Online")}</Pill>
 										<Icon name="chevronRight" size={14} className="text-subtle" />
 									</div>
 								</button>
@@ -989,7 +813,6 @@ export function NodesSettingsSection({
 					})}
 				</ul>
 			)}
-
 			{dialogs}
 		</section>
 	);

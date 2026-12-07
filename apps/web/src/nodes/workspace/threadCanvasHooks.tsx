@@ -1,0 +1,693 @@
+import {
+	useCallback,
+	useEffect,
+	useEffectEvent,
+	useMemo,
+	useRef,
+	useState,
+	type Dispatch,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type RefObject,
+	type SetStateAction,
+} from "react";
+import { BUTTON, cx } from "../../components/ui";
+import {
+	isSpeculativeAgentId,
+	PREWARM_DEBOUNCE_MS,
+	reconcileOptimisticPromptsWithEntries,
+	type AgentThreadState,
+	type OptimisticUserPrompt,
+} from "../client";
+import {
+	sanitize,
+	type AgentAttachEntry,
+	type AgentCommand,
+	type AgentImage,
+	type AgentInfo,
+	type AgentRunState,
+	type AgentThinkingLevel,
+} from "../contract";
+import { loadFilePathsSWR, normalizeFileListRoot, sharedFileListCache } from "../file-list-cache";
+import type { NodeFiles } from "../files";
+import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic-ledger";
+import { resolveSlashCommands } from "../slash-commands";
+import type { ComposerDockProps, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
+import type { DescendantSelection } from "./descendants";
+import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
+import { useHudTelemetry } from "./hud/HudTelemetryContext";
+import { isServiceTier, type ServiceTier } from "./hud/types";
+import { loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
+import { WorkingRing } from "./status";
+import { useDelayedPending } from "./useDelayedPending";
+import { useLoadMoreScrollAnchor, useStickyScroll } from "./useStickyScroll";
+
+export type ComposerTelemetryProp = ComposerDockProps extends { telemetry?: infer T } ? Exclude<T, undefined> : Record<string, unknown>;
+export type ComposerServiceTierProp = ComposerDockProps extends { serviceTier?: infer T } ? Exclude<T, undefined> : "standard" | "fast" | "flex";
+export type HighlightsChatroomsProp = FloatingHighlightsCardProps extends { chatrooms?: infer T } ? Exclude<T, undefined> : readonly Record<string, unknown>[];
+
+export const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
+export const isAgentRunningState = (runState: AgentRunState): boolean =>
+	runState === "running" || runState === "waiting_approval" || runState === "queued";
+export const prefersReducedMotion = (): boolean =>
+	typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+export function useWorkspaceFilePaths(opts: {
+	files?: NodeFiles;
+	root?: string;
+	home: string;
+	enabled: boolean;
+	preloaded?: readonly string[];
+	requireEnabledForPaths?: boolean;
+}) {
+	const { files, root, home, enabled, preloaded, requireEnabledForPaths = false } = opts;
+	const [loaded, setLoaded] = useState<{ root: string; paths: readonly string[] } | null>(null);
+	const [loading, setLoading] = useState(false);
+
+	const normalizedRoot = useMemo(() => (root ? normalizeFileListRoot(root, home) : ""), [root, home]);
+	const shouldLoad = enabled && preloaded === undefined && Boolean(files) && Boolean(normalizedRoot);
+
+	useEffect(() => {
+		if (!shouldLoad || !files) {
+			setLoading(false);
+			return;
+		}
+		let cancelled = false;
+		const cached = sharedFileListCache.peek(files, normalizedRoot, { home });
+		if (cached) {
+			setLoaded({ root: normalizedRoot, paths: cached.paths });
+			setLoading(false);
+		} else {
+			setLoading(true);
+		}
+		const commit = (paths: readonly string[]) => {
+			if (!cancelled) {
+				setLoaded({ root: normalizedRoot, paths });
+				setLoading(false);
+			}
+		};
+		void loadFilePathsSWR(files, normalizedRoot, { home, onUpdate: commit }).then(commit);
+		return () => {
+			cancelled = true;
+		};
+	}, [files, home, normalizedRoot, shouldLoad]);
+
+	return {
+		normalizedRoot,
+		filePaths: preloaded ?? ((!requireEnabledForPaths || shouldLoad) && loaded?.root === normalizedRoot ? loaded.paths : []),
+		loading: shouldLoad && loading,
+	};
+}
+
+export function usePrewarmOnDraft(opts: { canPrewarm: boolean; disabled: boolean; hasDraft: boolean; scopeKey?: string; onPrewarm?: () => void }): () => void {
+	const { canPrewarm, disabled, hasDraft, scopeKey, onPrewarm } = opts;
+	const firePrewarm = useEffectEvent(() => onPrewarm?.());
+	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const prevHasDraftRef = useRef(false);
+	const prevScopeRef = useRef(scopeKey);
+
+	const cancel = useCallback(() => {
+		if (timerRef.current !== null) {
+			clearTimeout(timerRef.current);
+			timerRef.current = null;
+		}
+	}, []);
+
+	useEffect(() => {
+		if (prevScopeRef.current !== scopeKey) {
+			prevScopeRef.current = scopeKey;
+			cancel();
+			prevHasDraftRef.current = hasDraft;
+			return;
+		}
+		const wasNonEmpty = prevHasDraftRef.current;
+		prevHasDraftRef.current = hasDraft;
+		if (!canPrewarm || disabled || !onPrewarm || !hasDraft) return cancel();
+		if (!wasNonEmpty && timerRef.current === null) {
+			timerRef.current = setTimeout(() => {
+				timerRef.current = null;
+				firePrewarm();
+			}, PREWARM_DEBOUNCE_MS);
+		}
+	}, [canPrewarm, cancel, disabled, hasDraft, onPrewarm, scopeKey]);
+
+	useEffect(() => cancel, [cancel]);
+	return cancel;
+}
+
+export function useHoverTimers() {
+	const openRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const closeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const clearSlot = (ref: RefObject<ReturnType<typeof setTimeout> | null>) => {
+		if (ref.current !== null) {
+			clearTimeout(ref.current);
+			ref.current = null;
+		}
+	};
+	const armSlot = (ref: RefObject<ReturnType<typeof setTimeout> | null>, delayMs: number, fn: () => void) => {
+		clearSlot(ref);
+		ref.current = setTimeout(() => {
+			ref.current = null;
+			fn();
+		}, delayMs);
+	};
+	const cancelOpen = useCallback(() => clearSlot(openRef), []);
+	const cancelClose = useCallback(() => clearSlot(closeRef), []);
+	const scheduleOpen = useCallback((ms: number, fn: () => void) => armSlot(openRef, ms, fn), []);
+	const scheduleClose = useCallback((ms: number, fn: () => void) => armSlot(closeRef, ms, fn), []);
+	useEffect(() => () => {
+		clearSlot(openRef);
+		clearSlot(closeRef);
+	}, []);
+	return { cancelOpen, cancelClose, scheduleOpen, scheduleClose };
+}
+
+export function useAttachLifecycle(opts: {
+	nodeId?: string;
+	agentId?: string;
+	connected: boolean;
+	onAttach: (nodeId: string, agentId: string) => void;
+	onDetach: (nodeId: string, agentId: string) => void;
+}) {
+	const { nodeId, agentId, connected, onAttach, onDetach } = opts;
+	const attach = useEffectEvent((n: string, id: string) => onAttach(n, id));
+	const detach = useEffectEvent((n: string, id: string) => onDetach(n, id));
+	useEffect(() => {
+		if (!connected || !nodeId || !agentId || isSpeculativeAgentId(agentId)) return;
+		attach(nodeId, agentId);
+		return () => detach(nodeId, agentId);
+	}, [agentId, connected, nodeId]);
+}
+
+export function useTranscriptEntryLoaders(opts: {
+	firstEntryId?: string;
+	onLoadMore?: (beforeEntryId: string) => Promise<void>;
+	onReadEntry?: (entryId: string) => Promise<string>;
+	onError?: (message: string | undefined) => void;
+}) {
+	const { firstEntryId, onLoadMore, onReadEntry, onError } = opts;
+	const [loadingMore, setLoadingMore] = useState(false);
+	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
+	const showLoadingMore = useDelayedPending(loadingMore);
+
+	const handleLoadMore = async () => {
+		if (!onLoadMore || !firstEntryId || loadingMore) return;
+		setLoadingMore(true);
+		onError?.(undefined);
+		try {
+			await onLoadMore(firstEntryId);
+		} catch (failure) {
+			onError?.(errorMessage(failure));
+		} finally {
+			setLoadingMore(false);
+		}
+	};
+
+	const handleReadEntry = useCallback(
+		async (entryId: string) => {
+			if (!onReadEntry) return;
+			let alreadyLoading = false;
+			setLoadingEntries((prev) => {
+				if (prev.has(entryId)) {
+					alreadyLoading = true;
+					return prev;
+				}
+				return new Set(prev).add(entryId);
+			});
+			if (alreadyLoading) return;
+			try {
+				await onReadEntry(entryId);
+			} catch (failure) {
+				onError?.(errorMessage(failure));
+			} finally {
+				setLoadingEntries((prev) => {
+					const next = new Set(prev);
+					next.delete(entryId);
+					return next;
+				});
+			}
+		},
+		[onError, onReadEntry],
+	);
+
+	const handleReadEntryAction = useMemo(
+		() => (onReadEntry ? (id: string) => void handleReadEntry(id) : undefined),
+		[handleReadEntry, onReadEntry],
+	);
+	return { loadingMore, showLoadingMore, loadingEntries, handleLoadMore, handleReadEntryAction };
+}
+
+export function useTranscriptScrollSync(opts: {
+	scrollRef: RefObject<HTMLDivElement | null>;
+	contentRef: RefObject<HTMLDivElement | null>;
+	threadKey: string | null;
+	anchorThreadKey: string | null;
+	firstEntryId: string | null;
+	entryCount: number;
+	itemCount: number;
+	enabled: boolean;
+	scrollPinTrigger?: number;
+}) {
+	const { scrollRef, contentRef, threadKey, anchorThreadKey, firstEntryId, entryCount, itemCount, enabled, scrollPinTrigger = 0 } = opts;
+	useLoadMoreScrollAnchor(scrollRef, firstEntryId, entryCount, anchorThreadKey);
+	const sticky = useStickyScroll({ scrollRef, contentRef, threadKey, enabled });
+
+	const prevPinTriggerRef = useRef(scrollPinTrigger);
+	useEffect(() => {
+		if (scrollPinTrigger !== prevPinTriggerRef.current) {
+			prevPinTriggerRef.current = scrollPinTrigger;
+			sticky.onContentMutate({ forcePin: true });
+		}
+	}, [scrollPinTrigger, sticky]);
+
+	const prevTranscriptRef = useRef<{ key: string | null; count: number }>({ key: null, count: 0 });
+	useEffect(() => {
+		if (prevTranscriptRef.current.key === anchorThreadKey && itemCount > prevTranscriptRef.current.count) sticky.onContentMutate();
+		prevTranscriptRef.current = { key: anchorThreadKey, count: itemCount };
+	}, [anchorThreadKey, itemCount, sticky]);
+
+	return { ...sticky, handleStreamMutate: useCallback(() => sticky.onContentMutate(), [sticky]) };
+}
+
+export function useReconciledOptimisticPrompts(opts: {
+	agentId?: string;
+	entries: readonly AgentAttachEntry[];
+	storePrompts?: readonly OptimisticUserPrompt[];
+	storeOwnedOptimistic: boolean;
+}) {
+	const { agentId, entries, storePrompts, storeOwnedOptimistic } = opts;
+	const [localOptimisticPrompts, setLocalOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
+	const usesStoreOptimistic = storePrompts !== undefined || storeOwnedOptimistic;
+	const activeSource = usesStoreOptimistic ? (storePrompts ?? []) : localOptimisticPrompts;
+
+	const visibleOptimisticPrompts = useMemo(
+		() => (agentId ? reconcileOptimisticPromptsWithEntries(activeSource, agentId, entries).remaining : []),
+		[activeSource, agentId, entries],
+	);
+
+	useEffect(() => {
+		if (!usesStoreOptimistic && localOptimisticPrompts.length > 0 && visibleOptimisticPrompts.length < localOptimisticPrompts.length) {
+			setLocalOptimisticPrompts(visibleOptimisticPrompts);
+		}
+	}, [localOptimisticPrompts.length, usesStoreOptimistic, visibleOptimisticPrompts]);
+
+	return { usesStoreOptimistic, visibleOptimisticPrompts, setLocalOptimisticPrompts };
+}
+
+export function applyModelSelectionCommand(opts: {
+	nextProvider: string;
+	nextModelId: string;
+	currentServiceTier?: ServiceTier;
+	nextServiceTier?: ServiceTier;
+	nextThinking?: AgentThinkingLevel;
+	supportsAtomicConfig: boolean;
+	setModelPrefs: Dispatch<SetStateAction<ModelPreferences>>;
+	runCmd: (command: AgentCommand) => Promise<void>;
+}) {
+	const { nextProvider, nextModelId, currentServiceTier, nextServiceTier, nextThinking, supportsAtomicConfig, setModelPrefs, runCmd } = opts;
+	const includeTier = nextServiceTier !== undefined && nextServiceTier !== (currentServiceTier ?? "standard");
+	const includeThinking = Boolean(supportsAtomicConfig && nextThinking !== undefined);
+	setModelPrefs((cur) =>
+		saveLastSelection(
+			{ provider: nextProvider, modelId: nextModelId, ...(includeTier ? { serviceTier: nextServiceTier } : {}), ...(nextThinking !== undefined ? { thinking: nextThinking } : {}) },
+			cur,
+		),
+	);
+	void runCmd({
+		type: "set_model",
+		provider: nextProvider,
+		modelId: nextModelId,
+		...(includeTier ? { serviceTier: nextServiceTier } : {}),
+		...(includeThinking ? { thinking: nextThinking } : {}),
+	});
+	if (!includeThinking && nextThinking !== undefined) void runCmd({ type: "set_thinking_level", level: nextThinking });
+}
+
+export function useResolvedAgentHud(opts: {
+	active?: boolean;
+	agent?: AgentInfo;
+	thread?: AgentThreadState;
+	telemetry?: ComposerTelemetryProp;
+	serviceTier?: ComposerServiceTierProp;
+	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
+	chatrooms?: HighlightsChatroomsProp;
+	onSelectChatroom?: (room: string) => void;
+}) {
+	const { active = true, agent, thread, telemetry, serviceTier, onChangeServiceTier, chatrooms, onSelectChatroom } = opts;
+	const hudCtx = useHudTelemetry();
+	type HudMeta = { telemetry?: ComposerTelemetryProp; serviceTier?: ComposerServiceTierProp };
+	const agentHud = agent as (AgentInfo & HudMeta) | undefined;
+	const threadHud = thread as (AgentThreadState & HudMeta) | undefined;
+
+	const resolvedTelemetry = active ? (telemetry ?? hudCtx?.telemetry ?? threadHud?.telemetry ?? agentHud?.telemetry) : undefined;
+	const resolvedServiceTier = active
+		? (serviceTier ?? hudCtx?.serviceTier ?? (isServiceTier(threadHud?.serviceTier) ? threadHud.serviceTier : undefined) ?? (isServiceTier(agentHud?.serviceTier) ? agentHud.serviceTier : undefined))
+		: undefined;
+	const resolvedOnChangeServiceTier = active ? (onChangeServiceTier ?? hudCtx?.onChangeServiceTier) : undefined;
+	const resolvedChatrooms =
+		chatrooms ??
+		hudCtx?.chatrooms ??
+		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
+			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
+			: undefined);
+	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
+	const highlightsHudProps = {
+		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
+		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
+	} as unknown as Partial<FloatingHighlightsCardProps>;
+
+	return { resolvedTelemetry, resolvedServiceTier, resolvedOnChangeServiceTier, highlightsHudProps };
+}
+
+export interface AgentThreadControllerOpts {
+	active?: boolean;
+	resetDraftOnSwitch?: boolean;
+	node: string;
+	home: string;
+	agent?: AgentInfo;
+	thread?: AgentThreadState;
+	connected: boolean;
+	filePaths?: readonly string[];
+	files?: NodeFiles;
+	changedFileItems?: readonly { path: string }[];
+	highlightsOpen?: boolean;
+	onOpenHighlights?: () => void;
+	onCloseHighlights?: () => void;
+	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
+	onPrewarm?: (agentId: string) => void;
+	supportsAtomicConfig?: boolean;
+	telemetry?: ComposerTelemetryProp;
+	serviceTier?: ComposerServiceTierProp;
+	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
+	chatrooms?: HighlightsChatroomsProp;
+	onSelectChatroom?: (room: string) => void;
+	availableCommands?: readonly HarnessSlashCommand[];
+	learnedCommands?: readonly HarnessSlashCommand[];
+	mutationMeta?: AgentMutationMeta;
+	storeOwnedOptimistic?: boolean;
+}
+
+export function useAgentThreadController(opts: AgentThreadControllerOpts) {
+	const {
+		active = true,
+		resetDraftOnSwitch = false,
+		node,
+		home,
+		agent,
+		thread,
+		connected,
+		filePaths,
+		files,
+		changedFileItems,
+		highlightsOpen,
+		onOpenHighlights,
+		onCloseHighlights,
+		onCommand,
+		onPrewarm,
+		supportsAtomicConfig = false,
+		telemetry,
+		serviceTier,
+		onChangeServiceTier,
+		chatrooms,
+		onSelectChatroom,
+		availableCommands,
+		learnedCommands,
+		mutationMeta,
+		storeOwnedOptimistic = false,
+	} = opts;
+	const agentId = active ? agent?.agentId : undefined;
+	const [draftText, setDraftText] = useState("");
+	const [draftImages, setDraftImages] = useState<AgentImage[]>([]);
+	const [commandError, setCommandError] = useState<string>();
+	const [scrollPinTrigger, setScrollPinTrigger] = useState(0);
+	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
+	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
+	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
+	const prevAgentIdRef = useRef<string | undefined>(agentId);
+	const localOptSeqRef = useRef(0);
+
+	const entries = thread?.entries ?? [];
+	const { usesStoreOptimistic, visibleOptimisticPrompts, setLocalOptimisticPrompts } = useReconciledOptimisticPrompts({
+		agentId,
+		entries,
+		storePrompts: thread?.optimisticPrompts,
+		storeOwnedOptimistic,
+	});
+
+	useEffect(() => {
+		if (prevAgentIdRef.current !== agentId) {
+			const prevWasSpec = isSpeculativeAgentId(prevAgentIdRef.current);
+			prevAgentIdRef.current = agentId;
+			if (!prevWasSpec && (resetDraftOnSwitch || agentId)) {
+				setCommandError(undefined);
+				setLocalOptimisticPrompts([]);
+				if (resetDraftOnSwitch) {
+					setDraftText("");
+					setDraftImages([]);
+				}
+				setInspectedDescendant(null);
+				setModelPrefs(loadModelPreferences());
+			}
+		}
+	}, [agentId, resetDraftOnSwitch, setLocalOptimisticPrompts]);
+
+	const { filePaths: resolvedAgentFilePaths, loading: agentFilesLoading } = useWorkspaceFilePaths({
+		files,
+		root: active ? agent?.cwd : undefined,
+		home,
+		enabled: active && connected,
+		preloaded: filePaths,
+	});
+
+	const runCmd = useCallback(
+		async (command: AgentCommand) => {
+			if (!agentId) return;
+			setCommandError(undefined);
+			try {
+				await onCommand(agentId, command);
+			} catch (failure) {
+				setCommandError(errorMessage(failure));
+			}
+		},
+		[agentId, onCommand],
+	);
+
+	const runState: AgentRunState = thread?.runState ?? agent?.runState ?? "idle";
+	const running = active && isAgentRunningState(runState);
+	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
+	const hud = useResolvedAgentHud({ active, agent, thread, telemetry, serviceTier, onChangeServiceTier, chatrooms, onSelectChatroom });
+	const resolvedCommands = useMemo(
+		() =>
+			availableCommands && availableCommands.length > 0
+				? availableCommands
+				: resolveSlashCommands("agent", active ? (thread?.availableCommands ?? thread?.lastKnownCommands) : undefined, learnedCommands),
+		[active, availableCommands, learnedCommands, thread?.availableCommands, thread?.lastKnownCommands],
+	);
+	const recentFilePaths = useMemo(() => (active ? changedFileItems?.map((i) => i.path) : undefined), [active, changedFileItems]);
+
+	const submitAgentPrompt = (payload: ComposerSubmitPayload) => {
+		if (!agent) return;
+		const rawDraft = draftText;
+		const prevImages = [...draftImages];
+		const command: AgentCommand = {
+			type: running ? payload.delivery : "prompt",
+			message: payload.message,
+			...(payload.images.length > 0 ? { images: payload.images } : {}),
+		};
+		const isSlash = payload.message.trim().startsWith("/");
+		const localOptId = !usesStoreOptimistic && !isSlash ? `opt-${Date.now()}-${++localOptSeqRef.current}` : undefined;
+		if (localOptId) {
+			setLocalOptimisticPrompts((prev) => [
+				...prev,
+				{
+					id: localOptId,
+					agentId: agent.agentId,
+					text: payload.message,
+					imageCount: payload.images.length,
+					baselineLastEntryId: entries.at(-1)?.id ?? null,
+					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued" || thread?.speculativePhase !== undefined,
+					settled: false,
+				},
+			]);
+		}
+		if (!isSlash) setScrollPinTrigger((n) => n + 1);
+		setDraftText("");
+		setDraftImages([]);
+		setCommandError(undefined);
+		void onCommand(agent.agentId, command)
+			.then(() => localOptId && setLocalOptimisticPrompts((prev) => prev.map((i) => (i.id === localOptId ? { ...i, settled: true } : i))))
+			.catch((failure) => {
+				if (localOptId) setLocalOptimisticPrompts((prev) => prev.filter((i) => i.id !== localOptId));
+				setDraftText((cur) => (cur === "" ? rawDraft : cur));
+				if (prevImages.length > 0) setDraftImages((cur) => (cur.length === 0 ? prevImages : cur));
+				setCommandError(errorMessage(failure));
+			});
+	};
+
+	return {
+		node,
+		agentId,
+		draftText,
+		setDraftText,
+		draftImages,
+		setDraftImages,
+		commandError,
+		setCommandError,
+		scrollPinTrigger,
+		setScrollPinTrigger,
+		modelPrefs,
+		setModelPrefs,
+		inspectedDescendant,
+		setInspectedDescendant,
+		visibleOptimisticPrompts,
+		resolvedAgentFilePaths,
+		agentFilesLoading,
+		runCmd,
+		runState,
+		running,
+		effectiveMutationMeta,
+		compacting: active && Boolean(thread?.compacting || effectiveMutationMeta.compactingSince),
+		hud,
+		resolvedCommands,
+		recentFilePaths,
+		handleSelectModel: (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) =>
+			applyModelSelectionCommand({ nextProvider, nextModelId, currentServiceTier: hud.resolvedServiceTier, nextServiceTier, nextThinking, supportsAtomicConfig, setModelPrefs, runCmd }),
+		handleSelectThinking: (level: AgentThinkingLevel) => {
+			setModelPrefs((cur) => saveLastSelection({ thinking: level }, cur));
+			void runCmd({ type: "set_thinking_level", level });
+		},
+		handleToggleSelfdrive: () => void runCmd({ type: "prompt", message: "/selfdrive" }),
+		handleToggleSwarm: (nextEnabled: boolean) => void runCmd({ type: "prompt", message: nextEnabled ? "/swarm on" : "/swarm off" }),
+		handleClearSwarmSettled: () => void runCmd({ type: "prompt", message: "/swarm board clear" }),
+		submitAgentPrompt,
+		effectiveHighlightsOpen: highlightsOpen ?? localHighlightsOpen,
+		handleOpenHighlights: onOpenHighlights ?? (() => setLocalHighlightsOpen(true)),
+		handleCloseHighlights: onCloseHighlights ?? (() => setLocalHighlightsOpen(false)),
+		swarmActive: Boolean(agent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
+		canPrewarm: active && connected && Boolean(agent) && !isSpeculativeAgentId(agent?.agentId) && !agent?.archived && runState === "hibernated" && Boolean(onPrewarm),
+	};
+}
+
+export type AgentThreadController = ReturnType<typeof useAgentThreadController>;
+
+export function LoadEarlierEntriesButton({ disabled, showLoading, onClick, dataAttr }: { disabled: boolean; showLoading: boolean; onClick: () => void; dataAttr?: string }) {
+	return (
+		<div className="flex justify-center">
+			<button
+				type="button"
+				disabled={disabled}
+				onClick={onClick}
+				className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-3 text-[12px]")}
+				{...(dataAttr ? { [dataAttr]: "" } : {})}
+			>
+				{showLoading && <WorkingRing size={11} />}
+				<span>{showLoading ? "Loading earlier entries…" : "Load earlier entries"}</span>
+			</button>
+		</div>
+	);
+}
+
+export function SlashAutocompleteOptions({
+	listId,
+	suggestions,
+	activeIndex,
+	optionRadius = "rounded-[6px]",
+	onHover,
+	onPick,
+}: {
+	listId: string;
+	suggestions: readonly HarnessSlashCommand[];
+	activeIndex: number;
+	optionRadius?: string;
+	onHover: (index: number) => void;
+	onPick: (index: number) => void;
+}) {
+	return (
+		<>
+			{suggestions.map((cmd, index) => {
+				const active = index === activeIndex;
+				return (
+					<div
+						key={cmd.name}
+						id={`${listId}-${index}`}
+						role="option"
+						tabIndex={-1}
+						aria-selected={active}
+						data-autocomplete-option={`/${cmd.name}`}
+						data-highlighted={active ? "" : undefined}
+						onMouseDown={(e) => e.preventDefault()}
+						onMouseEnter={() => onHover(index)}
+						onClick={() => onPick(index)}
+						className={cx("flex min-h-[28px] cursor-default items-center gap-2 px-2 py-1 text-[12px] text-ink select-none", optionRadius, active && "bg-menu-hi")}
+					>
+						<span className="shrink-0 font-mono text-[12px] font-medium text-ink">/{sanitize(cmd.name)}</span>
+						{cmd.description && <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{sanitize(cmd.description)}</span>}
+						{cmd.source && <span className="ml-auto shrink-0 text-[11px] text-subtle">{cmd.source}</span>}
+					</div>
+				);
+			})}
+		</>
+	);
+}
+
+export function applyAutocompleteInsertion(opts: {
+	text: string;
+	start: number;
+	end: number;
+	insertion: string;
+	textareaRef: RefObject<HTMLTextAreaElement | null>;
+	setText: (next: string) => void;
+	setCaret: (next: number) => void;
+	setIndex: (next: number) => void;
+	setDismissed: (next: string | null) => void;
+}) {
+	const nextCaret = opts.start + opts.insertion.length;
+	opts.setText(`${opts.text.slice(0, opts.start)}${opts.insertion}${opts.text.slice(opts.end)}`);
+	opts.setCaret(nextCaret);
+	opts.setIndex(0);
+	opts.setDismissed(null);
+	queueMicrotask(() => {
+		const el = opts.textareaRef.current;
+		if (!el) return;
+		el.focus();
+		el.setSelectionRange(nextCaret, nextCaret);
+	});
+}
+
+export function handleAutocompleteMenuKeyDown(opts: {
+	event: ReactKeyboardEvent<HTMLTextAreaElement>;
+	suggestionCount: number;
+	activeIndex: number;
+	isSlash: boolean;
+	currentText: string;
+	pickedSlashName?: string;
+	composing: boolean;
+	onIndexChange: (updater: (current: number) => number) => void;
+	onDismiss: () => void;
+	onApply: (index: number) => void;
+	onSubmitExactSlash: () => void;
+}): boolean {
+	const { event, suggestionCount, activeIndex, isSlash, currentText, pickedSlashName, composing, onIndexChange, onDismiss, onApply, onSubmitExactSlash } = opts;
+	if (suggestionCount > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+		event.preventDefault();
+		onIndexChange((cur) => (cur + (event.key === "ArrowDown" ? 1 : -1) + suggestionCount) % suggestionCount);
+		return true;
+	}
+	if (suggestionCount > 0 && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
+		if (composing || event.nativeEvent.isComposing) return true;
+		event.preventDefault();
+		if (event.key === "Enter" && isSlash && pickedSlashName && currentText.trim().toLowerCase() === `/${pickedSlashName.replace(/^\/+/, "").toLowerCase()}`) {
+			onDismiss();
+			onSubmitExactSlash();
+		} else {
+			onApply(activeIndex);
+		}
+		return true;
+	}
+	if (event.key === "Escape") {
+		event.preventDefault();
+		event.stopPropagation();
+		onDismiss();
+		return true;
+	}
+	return false;
+}

@@ -1,10 +1,13 @@
+import { Lock, Square, X } from "lucide-react";
 import { useContext, useEffect, useState } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { BUTTON, cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
 import type { Turn } from "../../lib/types";
 import type { AgentStopTaskResult, StopTaskTarget } from "../contract";
 import type { DescendantSelection } from "./descendants";
+import { errorMessage } from "./threadCanvasHooks";
 
 export interface DescendantInspectorProps {
 	selection: DescendantSelection;
@@ -13,143 +16,143 @@ export interface DescendantInspectorProps {
 	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 }
 
-function CloseGlyph() {
-	return (
-		<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-			<path d="M18 6 6 18M6 6l12 12" />
-		</svg>
-	);
-}
-
-function StopGlyph() {
-	return (
-		<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-			<rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
-		</svg>
-	);
-}
-
-function LockGlyph() {
-	return (
-		<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-			<rect x="4" y="11" width="16" height="10" rx="2" />
-			<path d="M8 11V7a4 4 0 0 1 8 0v4" />
-		</svg>
-	);
-}
+const RED_STATUSES = new Set(["failed", "error"]);
+const GREEN_STATUSES = new Set(["done", "completed", "ok", "passed"]);
+const YELLOW_STATUSES = new Set(["waiting", "waiting_input", "waiting_approval"]);
+const BLUE_STATUSES = new Set(["running", "working", "active", "launching", "deliberating"]);
 
 function statusDotClass(status: string): string {
-	const lower = status.toLowerCase();
-	if (lower === "failed" || lower === "error") return "bg-red-glyph";
-	if (lower === "done" || lower === "completed" || lower === "ok" || lower === "passed") return "bg-green-glyph";
-	if (lower === "waiting" || lower === "waiting_input" || lower === "waiting_approval") return "bg-yellow-glyph";
-	if (lower === "running" || lower === "working" || lower === "active" || lower === "launching" || lower === "deliberating") {
-		return "bg-blue-glyph";
-	}
-	return "bg-subtle";
+	const l = status.toLowerCase();
+	return RED_STATUSES.has(l) ? "bg-red-glyph" : GREEN_STATUSES.has(l) ? "bg-green-glyph" : YELLOW_STATUSES.has(l) ? "bg-yellow-glyph" : BLUE_STATUSES.has(l) ? "bg-blue-glyph" : "bg-subtle";
 }
 
-function selectionDetails(selection: DescendantSelection): {
-	badge: string;
-	title: string;
-	status: string;
-	sessionId?: string;
-	summary?: string;
-	meta: Array<{ label: string; value: string }>;
-} {
+const metaRows = (pairs: readonly [string, string | undefined][]) =>
+	pairs.filter((p): p is [string, string] => Boolean(p[1])).map(([label, value]) => ({ label, value }));
+
+function selectionDetails(selection: DescendantSelection) {
 	switch (selection.kind) {
 		case "subagent": {
 			const { node } = selection;
-			const meta: Array<{ label: string; value: string }> = [];
-			if (node.agentType) meta.push({ label: "Type", value: node.agentType });
-			if (node.depth > 0) meta.push({ label: "Depth", value: String(node.depth + 1) });
-			if (node.model) meta.push({ label: "Model", value: node.model });
-			if (node.activeTool) meta.push({ label: "Active tool", value: node.activeTool });
-			if (node.sessionId) meta.push({ label: "Session", value: node.sessionId });
 			return {
 				badge: "Subagent",
 				title: node.label,
 				status: node.status,
 				...(node.sessionId ? { sessionId: node.sessionId } : {}),
 				...(node.output || node.description ? { summary: node.output ?? node.description } : {}),
-				meta,
+				meta: metaRows([["Type", node.agentType], ["Depth", node.depth > 0 ? String(node.depth + 1) : undefined], ["Model", node.model], ["Active tool", node.activeTool], ["Session", node.sessionId]]),
 			};
 		}
 		case "herder_run": {
 			const { run } = selection;
-			const meta: Array<{ label: string; value: string }> = [{ label: "Run", value: run.runId }];
-			if (run.completedSteps !== undefined && run.totalSteps !== undefined) {
-				meta.push({ label: "Progress", value: `${run.completedSteps}/${run.totalSteps} steps` });
-			}
 			return {
 				badge: "Herder Run",
 				title: run.title,
 				status: run.status,
-				meta,
+				meta: metaRows([["Run", run.runId], ["Progress", run.completedSteps !== undefined && run.totalSteps !== undefined ? `${run.completedSteps}/${run.totalSteps} steps` : undefined]]),
 			};
 		}
 		case "herder_step": {
 			const { run, step } = selection;
-			const meta: Array<{ label: string; value: string }> = [
-				{ label: "Run", value: run.title },
-				{ label: "Step", value: step.stepId },
-			];
-			if (step.role) meta.push({ label: "Role", value: step.role });
-			if (step.attempt !== undefined) meta.push({ label: "Attempt", value: String(step.attempt) });
-			if (step.sessionId) meta.push({ label: "Session", value: step.sessionId });
 			return {
 				badge: "Herder Step",
 				title: step.label,
 				status: step.status,
 				...(step.sessionId ? { sessionId: step.sessionId } : {}),
 				...(step.summary ? { summary: step.summary } : {}),
-				meta,
+				meta: metaRows([["Run", run.title], ["Step", step.stepId], ["Role", step.role], ["Attempt", step.attempt !== undefined ? String(step.attempt) : undefined], ["Session", step.sessionId]]),
 			};
 		}
 		case "council": {
 			const { council } = selection;
-			const meta: Array<{ label: string; value: string }> = [
-				{ label: "Council", value: council.councilId },
-				{ label: "Advisors", value: String(council.advisors.length) },
-			];
-			if (council.phase) meta.push({ label: "Phase", value: council.phase });
 			return {
 				badge: "Council",
 				title: council.title,
 				status: council.status,
-				meta,
+				meta: metaRows([["Council", council.councilId], ["Advisors", String(council.advisors.length)], ["Phase", council.phase]]),
 			};
 		}
 		case "council_advisor": {
 			const { council, advisor } = selection;
-			const meta: Array<{ label: string; value: string }> = [{ label: "Council", value: council.title }];
-			if (advisor.role) meta.push({ label: "Role", value: advisor.role });
-			if (advisor.model) meta.push({ label: "Model", value: advisor.model });
-			if (advisor.sessionId) meta.push({ label: "Session", value: advisor.sessionId });
 			return {
 				badge: "Council Advisor",
 				title: advisor.label,
 				status: advisor.status,
 				...(advisor.sessionId ? { sessionId: advisor.sessionId } : {}),
 				...(advisor.summary ? { summary: advisor.summary } : {}),
-				meta,
+				meta: metaRows([["Council", council.title], ["Role", advisor.role], ["Model", advisor.model], ["Session", advisor.sessionId]]),
 			};
 		}
 	}
 }
 
-/**
- * RFC-008 Read-Only Descendant Trajectory Inspector.
- *
- * Opens in-place for any nested Subagent (at any depth), Herder run/step, or Council deliberation/advisor.
- * Strictly read-only (ZERO prompt composer) and exposes typed Stop controls ONLY at runtime-supported boundaries:
- * - Subagent -> `agent.stopTask { kind: "subagent", subagentId }` (cancels full subtree)
- * - Herder launch / run -> `agent.stopTask { kind: "herder_launch" | "herder_run", runId }` (NO per-step Stop button)
- * - Council deliberation -> `agent.stopTask { kind: "council", councilId }` (NO per-advisor Stop button)
- */
+interface StopBarConfig {
+	barKind: "subagent" | "herder" | "council";
+	note: string;
+	noteAttr?: string;
+	buttons: Array<{ target: StopTaskTarget; targetId: string; variant: "danger" | "secondary"; busyLabel: string; idleLabel: string }>;
+}
+
+function getStopBarConfig(selection: DescendantSelection): StopBarConfig | null {
+	if (selection.kind === "subagent" && selection.node.running) {
+		return {
+			barKind: "subagent",
+			note: "Stops this subagent and all nested child subagents.",
+			noteAttr: "data-subtree-cancel-label",
+			buttons: [{ target: { kind: "subagent", subagentId: selection.node.subagentId }, targetId: selection.node.subagentId, variant: "danger", busyLabel: "Stopping…", idleLabel: "Stop Subagent" }],
+		};
+	}
+	if (selection.kind === "herder_run" && selection.run.running) {
+		return {
+			barKind: "herder",
+			note: "Cancels the Herder run at the orchestration level.",
+			buttons: [
+				...(selection.run.launchActive
+					? [{ target: { kind: "herder_launch" as const, runId: selection.run.runId }, targetId: selection.run.runId, variant: "secondary" as const, busyLabel: "Stopping…", idleLabel: "Stop Launch" }]
+					: []),
+				{ target: { kind: "herder_run", runId: selection.run.runId }, targetId: selection.run.runId, variant: "danger", busyLabel: "Aborting…", idleLabel: "Abort Run" },
+			],
+		};
+	}
+	if (selection.kind === "council" && selection.council.running) {
+		return {
+			barKind: "council",
+			note: "Stops the active council deliberation and all participating advisors.",
+			buttons: [{ target: { kind: "council", councilId: selection.council.councilId }, targetId: selection.council.councilId, variant: "danger", busyLabel: "Stopping…", idleLabel: "Stop Council" }],
+		};
+	}
+	return null;
+}
+
+const READONLY_NOTES: Partial<Record<DescendantSelection["kind"], { attr: string; text: string }>> = {
+	herder_step: { attr: "data-herder-step-readonly-note", text: "Individual Herder steps are read-only and cannot be stopped separately. Stop or abort from the parent Herder run." },
+	council_advisor: { attr: "data-council-advisor-readonly-note", text: "Individual council advisors are read-only. Stop the deliberation from the Council header." },
+};
+
+function DescendantMemberSection({ ariaLabel, heading, items }: { ariaLabel: string; heading: string; items: readonly { id: string; label: string; status: string }[] }) {
+	if (items.length === 0) return null;
+	return (
+		<section className="space-y-1.5" aria-label={ariaLabel}>
+			<h3 className="text-[11.5px] font-medium text-subtle">{heading}</h3>
+			<ul className="space-y-1">
+				{items.map((item) => (
+					<li key={item.id} className="flex items-center justify-between gap-2 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-1.5 text-[12px]">
+						<span className="inline-flex min-w-0 items-center gap-1.5">
+							<span className={cx("size-[5px] shrink-0 rounded-full", statusDotClass(item.status))} aria-hidden="true" />
+							<span className="truncate text-ink">{item.label}</span>
+						</span>
+						<span className="shrink-0 text-[11px] text-subtle">{item.status}</span>
+					</li>
+				))}
+			</ul>
+		</section>
+	);
+}
+
 export function DescendantInspector({ selection, connected, onClose, onStopTask }: DescendantInspectorProps) {
 	const api = useContext(ApiContext);
 	const details = selectionDetails(selection);
+	const stopBar = onStopTask ? getStopBarConfig(selection) : null;
+	const readonlyNote = READONLY_NOTES[selection.kind];
 	const [turns, setTurns] = useState<Turn[] | null>(null);
 	const [loadingTurns, setLoadingTurns] = useState(false);
 	const [stoppingKind, setStoppingKind] = useState<StopTaskTarget["kind"] | null>(null);
@@ -162,8 +165,7 @@ export function DescendantInspector({ selection, connected, onClose, onStopTask 
 	}, [selection]);
 
 	useEffect(() => {
-		const sessionId = details.sessionId;
-		if (!sessionId || !api) {
+		if (!details.sessionId || !api) {
 			setTurns(null);
 			setLoadingTurns(false);
 			return;
@@ -171,16 +173,10 @@ export function DescendantInspector({ selection, connected, onClose, onStopTask 
 		let cancelled = false;
 		setLoadingTurns(true);
 		void api
-			.turns(sessionId)
-			.then((res) => {
-				if (!cancelled) setTurns(res.items);
-			})
-			.catch(() => {
-				if (!cancelled) setTurns(null);
-			})
-			.finally(() => {
-				if (!cancelled) setLoadingTurns(false);
-			});
+			.turns(details.sessionId)
+			.then((res) => !cancelled && setTurns(res.items))
+			.catch(() => !cancelled && setTurns(null))
+			.finally(() => !cancelled && setLoadingTurns(false));
 		return () => {
 			cancelled = true;
 		};
@@ -193,16 +189,10 @@ export function DescendantInspector({ selection, connected, onClose, onStopTask 
 		setStopStatus(undefined);
 		try {
 			const res = await onStopTask(target);
-			const abortedCount = res.abortedIds?.length ?? 0;
-			setStopStatus(
-				res.stopped
-					? abortedCount > 1
-						? `Stopped ${abortedCount} tasks.`
-						: "Stop signal delivered."
-					: "Task already finished.",
-			);
+			const n = res.abortedIds?.length ?? 0;
+			setStopStatus(res.stopped ? (n > 1 ? `Stopped ${n} tasks.` : "Stop signal delivered.") : "Task already finished.");
 		} catch (failure) {
-			setStopError(failure instanceof Error ? failure.message : String(failure));
+			setStopError(errorMessage(failure));
 		} finally {
 			setStoppingKind(null);
 		}
@@ -220,11 +210,9 @@ export function DescendantInspector({ selection, connected, onClose, onStopTask 
 			<header className="flex shrink-0 items-start justify-between gap-2 border-b border-line px-4 py-3">
 				<div className="min-w-0 space-y-1">
 					<div className="flex flex-wrap items-center gap-1.5 text-[11px] text-subtle">
-						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-medium text-muted">
-							{details.badge}
-						</span>
+						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 font-medium text-muted">{details.badge}</span>
 						<span className="inline-flex items-center gap-1">
-							<LockGlyph />
+							<Lock size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 							<span>Read-only</span>
 						</span>
 						<span className="inline-flex items-center gap-1 text-ink">
@@ -236,101 +224,38 @@ export function DescendantInspector({ selection, connected, onClose, onStopTask 
 						{details.title}
 					</h2>
 				</div>
-				<button
-					type="button"
-					onClick={onClose}
-					aria-label="Close inspector"
-					data-descendant-close=""
-					className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
-				>
-					<CloseGlyph />
+				<button type="button" onClick={onClose} aria-label="Close inspector" data-descendant-close="" className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost">
+					<X size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 				</button>
 			</header>
 
-			{/* Typed Stop controls matching exact runtime scope */}
-			{selection.kind === "subagent" && selection.node.running && onStopTask && (
-				<div className="shrink-0 space-y-1.5 border-b border-line bg-sidebar/50 px-4 py-2.5" data-descendant-stop-bar="subagent">
-					<div className="flex items-center justify-between gap-2">
-						<button
-							type="button"
-							disabled={!connected || stoppingKind !== null}
-							onClick={() => void triggerStop({ kind: "subagent", subagentId: selection.node.subagentId })}
-							data-stop-task="subagent"
-							data-stop-target={selection.node.subagentId}
-							className={cx(BUTTON.danger, "inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]")}
-						>
-							<StopGlyph />
-							<span>{stoppingKind === "subagent" ? "Stopping…" : "Stop Subagent"}</span>
-						</button>
-					</div>
-					<p className="text-[11px] leading-[1.4] text-subtle" data-subtree-cancel-label="">
-						Stops this subagent and all nested child subagents.
-					</p>
-				</div>
-			)}
-
-			{selection.kind === "herder_run" && selection.run.running && onStopTask && (
-				<div className="shrink-0 space-y-1.5 border-b border-line bg-sidebar/50 px-4 py-2.5" data-descendant-stop-bar="herder">
+			{stopBar && (
+				<div className="shrink-0 space-y-1.5 border-b border-line bg-sidebar/50 px-4 py-2.5" data-descendant-stop-bar={stopBar.barKind}>
 					<div className="flex flex-wrap items-center gap-2">
-						{selection.run.launchActive && (
+						{stopBar.buttons.map((btn) => (
 							<button
+								key={btn.target.kind}
 								type="button"
 								disabled={!connected || stoppingKind !== null}
-								onClick={() => void triggerStop({ kind: "herder_launch", runId: selection.run.runId })}
-								data-stop-task="herder_launch"
-								data-stop-target={selection.run.runId}
-								className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]")}
+								onClick={() => void triggerStop(btn.target)}
+								data-stop-task={btn.target.kind}
+								data-stop-target={btn.targetId}
+								className={cx(BUTTON[btn.variant], "inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]")}
 							>
-								<StopGlyph />
-								<span>{stoppingKind === "herder_launch" ? "Stopping…" : "Stop Launch"}</span>
+								<Square size={9} fill="currentColor" stroke="none" aria-hidden="true" />
+								<span>{stoppingKind === btn.target.kind ? btn.busyLabel : btn.idleLabel}</span>
 							</button>
-						)}
-						<button
-							type="button"
-							disabled={!connected || stoppingKind !== null}
-							onClick={() => void triggerStop({ kind: "herder_run", runId: selection.run.runId })}
-							data-stop-task="herder_run"
-							data-stop-target={selection.run.runId}
-							className={cx(BUTTON.danger, "inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]")}
-						>
-							<StopGlyph />
-							<span>{stoppingKind === "herder_run" ? "Aborting…" : "Abort Run"}</span>
-						</button>
+						))}
 					</div>
-					<p className="text-[11px] leading-[1.4] text-subtle">
-						Cancels the Herder run at the orchestration level.
+					<p className="text-[11px] leading-[1.4] text-subtle" {...(stopBar.noteAttr ? { [stopBar.noteAttr]: "" } : {})}>
+						{stopBar.note}
 					</p>
 				</div>
 			)}
 
-			{selection.kind === "herder_step" && (
-				<div className="shrink-0 border-b border-line bg-sidebar/40 px-4 py-2 text-[11.5px] text-subtle" data-herder-step-readonly-note="">
-					Individual Herder steps are read-only and cannot be stopped separately. Stop or abort from the parent Herder run.
-				</div>
-			)}
-
-			{selection.kind === "council" && selection.council.running && onStopTask && (
-				<div className="shrink-0 space-y-1.5 border-b border-line bg-sidebar/50 px-4 py-2.5" data-descendant-stop-bar="council">
-					<button
-						type="button"
-						disabled={!connected || stoppingKind !== null}
-						onClick={() => void triggerStop({ kind: "council", councilId: selection.council.councilId })}
-						data-stop-task="council"
-						data-stop-target={selection.council.councilId}
-						className={cx(BUTTON.danger, "inline-flex h-7 items-center gap-1.5 px-2.5 text-[12px]")}
-					>
-						<StopGlyph />
-						<span>{stoppingKind === "council" ? "Stopping…" : "Stop Council"}</span>
-					</button>
-					<p className="text-[11px] leading-[1.4] text-subtle">
-						Stops the active council deliberation and all participating advisors.
-					</p>
-				</div>
-			)}
-
-			{selection.kind === "council_advisor" && (
-				<div className="shrink-0 border-b border-line bg-sidebar/40 px-4 py-2 text-[11.5px] text-subtle" data-council-advisor-readonly-note="">
-					Individual council advisors are read-only. Stop the deliberation from the Council header.
+			{readonlyNote && (
+				<div className="shrink-0 border-b border-line bg-sidebar/40 px-4 py-2 text-[11.5px] text-subtle" {...{ [readonlyNote.attr]: "" }}>
+					{readonlyNote.text}
 				</div>
 			)}
 
@@ -361,38 +286,11 @@ export function DescendantInspector({ selection, connected, onClose, onStopTask 
 					</dl>
 				)}
 
-				{selection.kind === "herder_run" && selection.run.steps.length > 0 && (
-					<section className="space-y-1.5" aria-label="Run steps">
-						<h3 className="text-[11.5px] font-medium text-subtle">Steps</h3>
-						<ul className="space-y-1">
-							{selection.run.steps.map((step) => (
-								<li key={step.stepId} className="flex items-center justify-between gap-2 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-1.5 text-[12px]">
-									<span className="inline-flex min-w-0 items-center gap-1.5">
-										<span className={cx("size-[5px] shrink-0 rounded-full", statusDotClass(step.status))} aria-hidden="true" />
-										<span className="truncate text-ink">{step.label}</span>
-									</span>
-									<span className="shrink-0 text-[11px] text-subtle">{step.status}</span>
-								</li>
-							))}
-						</ul>
-					</section>
+				{selection.kind === "herder_run" && (
+					<DescendantMemberSection ariaLabel="Run steps" heading="Steps" items={selection.run.steps.map((s) => ({ id: s.stepId, label: s.label, status: s.status }))} />
 				)}
-
-				{selection.kind === "council" && selection.council.advisors.length > 0 && (
-					<section className="space-y-1.5" aria-label="Council advisors">
-						<h3 className="text-[11.5px] font-medium text-subtle">Advisors</h3>
-						<ul className="space-y-1">
-							{selection.council.advisors.map((advisor) => (
-								<li key={advisor.advisorId} className="flex items-center justify-between gap-2 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 py-1.5 text-[12px]">
-									<span className="inline-flex min-w-0 items-center gap-1.5">
-										<span className={cx("size-[5px] shrink-0 rounded-full", statusDotClass(advisor.status))} aria-hidden="true" />
-										<span className="truncate text-ink">{advisor.label}</span>
-									</span>
-									<span className="shrink-0 text-[11px] text-subtle">{advisor.status}</span>
-								</li>
-							))}
-						</ul>
-					</section>
+				{selection.kind === "council" && (
+					<DescendantMemberSection ariaLabel="Council advisors" heading="Advisors" items={selection.council.advisors.map((a) => ({ id: a.advisorId, label: a.label, status: a.status }))} />
 				)}
 
 				{loadingTurns && (
@@ -405,11 +303,7 @@ export function DescendantInspector({ selection, connected, onClose, onStopTask 
 					<div className="space-y-3" data-descendant-turns="">
 						{turns.map((turn) => (
 							<article key={turn.index} className="space-y-2 border-t border-line pt-3 first:border-t-0 first:pt-0">
-								{turn.userText && (
-									<div className="rounded-[10px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 text-[12.5px] leading-[1.5] text-ink">
-										{turn.userText}
-									</div>
-								)}
+								{turn.userText && <div className="rounded-[10px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-2 text-[12.5px] leading-[1.5] text-ink">{turn.userText}</div>}
 								{turn.finalText && (
 									<div className="text-[12.5px] leading-[1.55] text-ink">
 										<Markdown text={turn.finalText} />

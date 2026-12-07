@@ -1,8 +1,4 @@
-/**
- * Inline Diff Hunk Keep/Revert controls, lightweight `+ Review note` composer, and neutral
- * `Review notes (N)` batching card (`docs/specs/DESIGN.workspace.v2.md` §4.2).
- */
-
+import { Plus, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { cx } from "../../components/ui";
 import { NodeRequestError } from "../channel";
@@ -11,54 +7,18 @@ import type { DiffTab, EditorStore } from "../editor";
 import { baseName } from "../files";
 import { formatReviewCommentsPrompt, revertSingleHunk, type DiffHunk, type ReviewComment } from "./reviewComments";
 
-function PlusGlyph() {
-	return (
-		<svg
-			width="12"
-			height="12"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0"
-		>
-			<path d="M12 5v14M5 12h14" />
-		</svg>
-	);
-}
+const HUNK_BTN_CLASS =
+	"inline-flex h-[16px] items-center rounded-[4px] px-1 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45";
+const NOTE_INPUT_CLASS =
+	"h-6 rounded-[5px] border border-line bg-[var(--ws-inset,var(--color-page))] text-ink outline-none focus:border-accent";
+const PRIMARY_CHIP_BTN = "inline-flex h-6 items-center rounded-[5px] bg-ink text-[11.5px] font-medium text-page transition-opacity hover:opacity-85";
 
-function CloseGlyph() {
-	return (
-		<svg
-			width="11"
-			height="11"
-			viewBox="0 0 24 24"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.6}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className="shrink-0"
-		>
-			<path d="M18 6 6 18M6 6l12 12" />
-		</svg>
-	);
-}
-
-function formatHunkRange(hunk: DiffHunk): string {
+const formatRange = (start: number, end: number) => (end > start ? `${start}-${end}` : String(start));
+const formatHunkRange = (hunk: DiffHunk) => {
 	const start = Math.max(1, hunk.newStart);
-	const end = hunk.newCount > 1 ? start + hunk.newCount - 1 : start;
-	return end > start ? `L${start}-${end}` : `L${start}`;
-}
+	return `L${formatRange(start, hunk.newCount > 1 ? start + hunk.newCount - 1 : start)}`;
+};
 
-/**
- * Applies `revertSingleHunk` to disk through `EditorStore`'s open file buffer (when open) or
- * directly via `NodeFiles` optimistic-concurrency `fs.write`, then refreshes the diff tab.
- */
 export async function applyDiffHunkRevert(store: EditorStore, tab: DiffTab, hunk: DiffHunk): Promise<boolean> {
 	const nextText = revertSingleHunk(tab.original, tab.modified, hunk);
 	if (nextText === tab.modified) return false;
@@ -80,17 +40,14 @@ export async function applyDiffHunkRevert(store: EditorStore, tab: DiffTab, hunk
 
 	let expected: Expected;
 	try {
-		const read = await files.read(tab.path);
+		const { stat } = await files.read(tab.path);
 		expected =
-			typeof read.stat.hash === "string" && /^[0-9a-f]{64}$/.test(read.stat.hash)
-				? { hash: read.stat.hash }
-				: { mtimeMs: read.stat.mtimeMs, size: read.stat.size };
+			typeof stat.hash === "string" && /^[0-9a-f]{64}$/.test(stat.hash)
+				? { hash: stat.hash }
+				: { mtimeMs: stat.mtimeMs, size: stat.size };
 	} catch (error) {
-		if (error instanceof NodeRequestError && error.code === "not_found") {
-			expected = { absent: true };
-		} else {
-			throw error;
-		}
+		if (error instanceof NodeRequestError && error.code === "not_found") expected = { absent: true };
+		else throw error;
 	}
 
 	await files.request("fs.write", { path: tab.path, encoding: "utf8", data: nextText, expected });
@@ -107,17 +64,7 @@ export interface DiffHunkInlineControlsProps {
 	onRevert: (hunk: DiffHunk) => void;
 }
 
-/**
- * Compact inline per-hunk `Keep` / `Revert` controls fused directly into `DiffBody`'s single header row.
- */
-export function DiffHunkInlineControls({
-	hunks,
-	keptIds,
-	canRevert,
-	revertingId,
-	onKeep,
-	onRevert,
-}: DiffHunkInlineControlsProps) {
+export function DiffHunkInlineControls({ hunks, keptIds, canRevert, revertingId, onKeep, onRevert }: DiffHunkInlineControlsProps) {
 	if (hunks.length === 0) return null;
 	const pending = hunks.filter((hunk) => !keptIds.has(hunk.id));
 	if (pending.length === 0) {
@@ -128,43 +75,32 @@ export function DiffHunkInlineControls({
 		);
 	}
 
-	// Cap to 2 inline hunk pills + remaining count so the compact 2-row diff header never wraps to a 3rd row.
 	const visible = pending.slice(0, 2);
 	const remaining = pending.length - visible.length;
-
 	return (
 		<div className="flex min-w-0 items-center gap-1 overflow-hidden" data-diff-hunks="">
-			{visible.map((hunk) => {
-				const busy = revertingId === hunk.id;
-				return (
-					<span
-						key={hunk.id}
-						data-diff-hunk={hunk.id}
-						className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] bg-[var(--ws-subtle,var(--color-soft))] pr-1 pl-1.5 text-[11px]"
+			{visible.map((hunk) => (
+				<span
+					key={hunk.id}
+					data-diff-hunk={hunk.id}
+					className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] bg-[var(--ws-subtle,var(--color-soft))] pr-1 pl-1.5 text-[11px]"
+				>
+					<span className="font-mono text-subtle tnum">{formatHunkRange(hunk)}</span>
+					<button type="button" disabled={revertingId !== null} onClick={() => onKeep(hunk)} data-hunk-keep={hunk.id} className={HUNK_BTN_CLASS}>
+						Keep
+					</button>
+					<button
+						type="button"
+						disabled={!canRevert || revertingId !== null}
+						onClick={() => onRevert(hunk)}
+						data-hunk-revert={hunk.id}
+						title={canRevert ? "Revert this hunk back to original" : "Unstage file to revert hunk on disk"}
+						className={HUNK_BTN_CLASS}
 					>
-						<span className="font-mono text-subtle tnum">{formatHunkRange(hunk)}</span>
-						<button
-							type="button"
-							disabled={revertingId !== null}
-							onClick={() => onKeep(hunk)}
-							data-hunk-keep={hunk.id}
-							className="inline-flex h-[16px] items-center rounded-[4px] px-1 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
-						>
-							Keep
-						</button>
-						<button
-							type="button"
-							disabled={!canRevert || revertingId !== null}
-							onClick={() => onRevert(hunk)}
-							data-hunk-revert={hunk.id}
-							title={canRevert ? "Revert this hunk back to original" : "Unstage file to revert hunk on disk"}
-							className="inline-flex h-[16px] items-center rounded-[4px] px-1 font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
-						>
-							{busy ? "Reverting…" : "Revert"}
-						</button>
-					</span>
-				);
-			})}
+						{revertingId === hunk.id ? "Reverting…" : "Revert"}
+					</button>
+				</span>
+			))}
 			{remaining > 0 && <span className="shrink-0 text-[11px] text-subtle tnum">+{remaining}</span>}
 		</div>
 	);
@@ -180,7 +116,6 @@ export interface InlineReviewNoteComposerProps {
 	onAddComment: (comment: ReviewComment) => void;
 }
 
-/** Compact `+ Review note` trigger for the diff header. */
 export function ReviewNoteTrigger({ open, onToggle }: { open: boolean; onToggle: () => void }) {
 	return (
 		<button
@@ -191,48 +126,31 @@ export function ReviewNoteTrigger({ open, onToggle }: { open: boolean; onToggle:
 			onClick={onToggle}
 			className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] ws-ghost"
 		>
-			<PlusGlyph />
+			<Plus size={12} strokeWidth={1.5} aria-hidden="true" className="shrink-0" />
 			<span>Review note</span>
 		</button>
 	);
 }
 
-/** Lightweight inline note composer rendered cleanly beneath the diff header only while opened. */
 export function InlineReviewNoteComposer({
-	file,
-	defaultStartLine,
-	defaultEndLine,
-	defaultSnippet,
-	open,
-	onOpenChange,
-	onAddComment,
+	file, defaultStartLine, defaultEndLine, defaultSnippet, open, onOpenChange, onAddComment,
 }: InlineReviewNoteComposerProps) {
-	const [lineDraft, setLineDraft] = useState(
-		defaultEndLine > defaultStartLine ? `${defaultStartLine}-${defaultEndLine}` : String(defaultStartLine),
-	);
+	const [lineDraft, setLineDraft] = useState(() => formatRange(defaultStartLine, defaultEndLine));
 	const [text, setText] = useState("");
 
 	useEffect(() => {
-		if (open) {
-			setLineDraft(defaultEndLine > defaultStartLine ? `${defaultStartLine}-${defaultEndLine}` : String(defaultStartLine));
-		}
+		if (open) setLineDraft(formatRange(defaultStartLine, defaultEndLine));
 	}, [open, defaultStartLine, defaultEndLine]);
 
 	if (!open) return null;
-
-	const parseLines = (raw: string): { startLine: number; endLine: number } => {
-		const match = /^\s*(\d+)(?:\s*[-–:]\s*(\d+))?\s*$/.exec(raw);
-		if (!match) return { startLine: Math.max(1, defaultStartLine), endLine: Math.max(defaultStartLine, defaultEndLine) };
-		const start = Math.max(1, Number.parseInt(match[1]!, 10));
-		const end = match[2] ? Math.max(start, Number.parseInt(match[2], 10)) : start;
-		return { startLine: start, endLine: end };
-	};
 
 	const handleSubmit = (event: FormEvent) => {
 		event.preventDefault();
 		const cleanText = text.trim();
 		if (!cleanText) return;
-		const { startLine, endLine } = parseLines(lineDraft);
+		const match = /^\s*(\d+)(?:\s*[-–:]\s*(\d+))?\s*$/.exec(lineDraft);
+		const startLine = match ? Math.max(1, Number.parseInt(match[1]!, 10)) : Math.max(1, defaultStartLine);
+		const endLine = match ? (match[2] ? Math.max(startLine, Number.parseInt(match[2], 10)) : startLine) : Math.max(defaultStartLine, defaultEndLine);
 		onAddComment({
 			id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
 			file,
@@ -260,7 +178,7 @@ export function InlineReviewNoteComposer({
 					onChange={(event) => setLineDraft(event.target.value)}
 					aria-label="Review note line range"
 					data-review-note-line=""
-					className="h-6 w-16 rounded-[5px] border border-line bg-[var(--ws-inset,var(--color-page))] px-1.5 font-mono text-[11.5px] text-ink outline-none focus:border-accent"
+					className={cx(NOTE_INPUT_CLASS, "w-16 px-1.5 font-mono text-[11.5px]")}
 				/>
 			</label>
 			<input
@@ -276,21 +194,12 @@ export function InlineReviewNoteComposer({
 				placeholder={`Add review note for ${sanitize(baseName(file))}…`}
 				aria-label="Review note"
 				data-review-note-input=""
-				className="h-6 min-w-[200px] flex-1 rounded-[5px] border border-line bg-[var(--ws-inset,var(--color-page))] px-2 text-[12px] text-ink outline-none placeholder:text-subtle focus:border-accent"
+				className={cx(NOTE_INPUT_CLASS, "min-w-[200px] flex-1 px-2 text-[12px] placeholder:text-subtle")}
 			/>
-			<button
-				type="submit"
-				disabled={text.trim().length === 0}
-				data-review-note-submit=""
-				className="inline-flex h-6 items-center rounded-[5px] bg-ink px-2.5 text-[11.5px] font-medium text-page transition-opacity hover:opacity-85 disabled:opacity-35"
-			>
+			<button type="submit" disabled={text.trim().length === 0} data-review-note-submit="" className={cx(PRIMARY_CHIP_BTN, "px-2.5 disabled:opacity-35")}>
 				Add note
 			</button>
-			<button
-				type="button"
-				onClick={() => onOpenChange(false)}
-				className="inline-flex h-6 items-center rounded-[5px] px-2 text-[11.5px] ws-ghost"
-			>
+			<button type="button" onClick={() => onOpenChange(false)} className="inline-flex h-6 items-center rounded-[5px] px-2 text-[11.5px] ws-ghost">
 				Cancel
 			</button>
 		</form>
@@ -306,25 +215,8 @@ export interface ReviewCommentsCardProps {
 	className?: string;
 }
 
-/**
- * Neutral floating card showing accumulated inline review notes (`Review notes (N)`) with one-click
- * `Send to Agent` dispatching `formatReviewCommentsPrompt(comments)` in one batched turn.
- */
-export function ReviewCommentsCard({
-	comments,
-	onRemoveComment,
-	onClearComments,
-	onSendToAgent,
-	sending = false,
-	className,
-}: ReviewCommentsCardProps) {
+export function ReviewCommentsCard({ comments, onRemoveComment, onClearComments, onSendToAgent, sending = false, className }: ReviewCommentsCardProps) {
 	if (comments.length === 0) return null;
-
-	const handleSend = () => {
-		const prompt = formatReviewCommentsPrompt(comments);
-		if (!prompt) return;
-		void onSendToAgent(prompt);
-	};
 
 	return (
 		<section
@@ -339,22 +231,19 @@ export function ReviewCommentsCard({
 				<span className="font-medium text-ink tnum">Review notes ({comments.length})</span>
 				<div className="flex items-center gap-1">
 					{onClearComments && (
-						<button
-							type="button"
-							disabled={sending}
-							onClick={onClearComments}
-							data-clear-review-comments=""
-							className="inline-flex h-6 items-center rounded-[5px] px-1.5 text-[11px] ws-ghost disabled:opacity-45"
-						>
+						<button type="button" disabled={sending} onClick={onClearComments} data-clear-review-comments="" className="inline-flex h-6 items-center rounded-[5px] px-1.5 text-[11px] ws-ghost disabled:opacity-45">
 							Clear
 						</button>
 					)}
 					<button
 						type="button"
 						disabled={sending}
-						onClick={handleSend}
+						onClick={() => {
+							const prompt = formatReviewCommentsPrompt(comments);
+							if (prompt) void onSendToAgent(prompt);
+						}}
 						data-send-review-comments=""
-						className="inline-flex h-6 items-center rounded-[5px] bg-ink px-2 text-[11.5px] font-medium text-page transition-opacity hover:opacity-85 disabled:opacity-40"
+						className={cx(PRIMARY_CHIP_BTN, "px-2 disabled:opacity-40")}
 					>
 						{sending ? "Sending…" : "Send to Agent"}
 					</button>
@@ -363,29 +252,22 @@ export function ReviewCommentsCard({
 
 			<ul className="max-h-40 space-y-1 overflow-y-auto">
 				{comments.map((comment) => {
-					const loc =
-						comment.endLine > comment.startLine
-							? `${baseName(comment.file)}:L${comment.startLine}-${comment.endLine}`
-							: `${baseName(comment.file)}:L${comment.startLine}`;
+					const loc = sanitize(`${baseName(comment.file)}:L${formatRange(comment.startLine, comment.endLine)}`);
 					return (
-						<li
-							key={comment.id}
-							data-review-comment-item={comment.id}
-							className="flex items-start gap-1.5 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2 py-1.5"
-						>
+						<li key={comment.id} data-review-comment-item={comment.id} className="flex items-start gap-1.5 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2 py-1.5">
 							<div className="min-w-0 flex-1">
-								<div className="truncate font-mono text-[11px] text-subtle">{sanitize(loc)}</div>
+								<div className="truncate font-mono text-[11px] text-subtle">{loc}</div>
 								<div className="line-clamp-2 text-[12px] text-ink">{sanitize(comment.text)}</div>
 							</div>
 							<button
 								type="button"
 								disabled={sending}
 								onClick={() => onRemoveComment(comment.id)}
-								aria-label={`Remove review note on ${sanitize(loc)}`}
+								aria-label={`Remove review note on ${loc}`}
 								data-remove-review-comment={comment.id}
 								className="inline-flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-hover hover:text-ink disabled:opacity-45"
 							>
-								<CloseGlyph />
+								<X size={11} strokeWidth={1.6} aria-hidden="true" className="shrink-0" />
 							</button>
 						</li>
 					);

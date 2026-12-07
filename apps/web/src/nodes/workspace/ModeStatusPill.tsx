@@ -17,58 +17,28 @@ import { useOptionalTargetAgentStream, type AgentStreamTarget } from "./AgentStr
 import { summarizeSwarmBoard } from "./swarm-board";
 
 const RUNTIME_MODE_INFO: Readonly<Record<string, { label: string; description: string }>> = {
-	goal: {
-		label: "Goal",
-		description: "Goal mode is active — autonomous multi-step execution toward the stated objective.",
-	},
-	herder: {
-		label: "Herder",
-		description: "Herder workflow is active — structured plan, execution, and verification run.",
-	},
-	swarm: {
-		label: "Swarm",
-		description: "Swarm mode is active — collaborating with peer agents on the shared message board.",
-	},
+	goal: { label: "Goal", description: "Goal mode is active — autonomous multi-step execution toward the stated objective." },
+	herder: { label: "Herder", description: "Herder workflow is active — structured plan, execution, and verification run." },
+	swarm: { label: "Swarm", description: "Swarm mode is active — collaborating with peer agents on the shared message board." },
 };
 
+const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
+
 function runtimeModeMeta(mode: string): { label: string; description: string } {
-	const known = RUNTIME_MODE_INFO[mode];
-	if (known) return known;
-	const label = mode.length > 0 ? mode[0]!.toUpperCase() + mode.slice(1) : mode;
-	return { label, description: `Runtime mode "${mode}" is active in this session.` };
-}
-
-function ModeGlyph({ selfdrive }: { selfdrive: boolean }) {
-	return selfdrive ? (
-		<Zap size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-accent" />
-	) : (
-		<Crosshair size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-muted" />
-	);
-}
-
-function CheckGlyph() {
-	return <Check size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />;
-}
-
-function ChevronGlyph() {
-	return <ChevronDown size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-65" />;
+	return RUNTIME_MODE_INFO[mode] ?? {
+		label: mode.length > 0 ? mode[0]!.toUpperCase() + mode.slice(1) : mode,
+		description: `Runtime mode "${mode}" is active in this session.`,
+	};
 }
 
 export interface ModeStatusPillProps {
-	/** Live session modes reported by `agent-host` (e.g. `["selfdrive", "goal", "herder", "swarm"]`). */
 	sessionModes?: readonly string[];
-	/** Optional explicit controlled override for Selfdrive (useful before session spawn, e.g. in `DraftThreadView`). */
 	selfdrive?: boolean;
 	onToggleSelfdrive?: (nextEnabled: boolean) => void;
-	/** Optional handler to toggle Swarm coordination mode (`/swarm on` / `/swarm off`). */
 	onToggleSwarm?: (nextEnabled: boolean) => void;
-	/** Optional latest Swarm Board snapshot (from `AgentThreadState.swarmBoard` or live `AgentStreamStore`). */
 	swarmBoard?: Record<string, unknown>;
-	/** Optional click handler for the Swarm status chip (opens the floating Inspector Swarm Board). */
 	onOpenSwarmBoard?: () => void;
-	/** Optional isolated stream target so live `swarm_board` card updates reflect without root re-renders. */
 	streamTarget?: AgentStreamTarget;
-	/** Shows a subtle bottom hairline sweep when a selfdrive toggle mutation exceeds 350ms in flight. */
 	syncing?: boolean;
 	disabled?: boolean;
 	side?: "top" | "bottom";
@@ -76,12 +46,6 @@ export interface ModeStatusPillProps {
 	className?: string;
 }
 
-/**
- * Native Pika execution mode selector built on Base UI `DropdownMenu`.
- * Toggles between Interactive (default) and Selfdrive (autonomous with standing-approval guards),
- * optionally toggles Swarm coordination mode, and renders quiet neutral-framed indicator chips
- * for active runtime modes (`goal`, `herder`, `swarm` with live doing/blocked card counts).
- */
 export function ModeStatusPill({
 	sessionModes,
 	selfdrive,
@@ -97,26 +61,22 @@ export function ModeStatusPill({
 	className,
 }: ModeStatusPillProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
-	const effectiveSwarmBoard = stream?.swarmBoard ?? propSwarmBoard;
-	const swarmSummary = useMemo(() => summarizeSwarmBoard(effectiveSwarmBoard), [effectiveSwarmBoard]);
+	const swarmSummary = useMemo(() => summarizeSwarmBoard(stream?.swarmBoard ?? propSwarmBoard), [propSwarmBoard, stream?.swarmBoard]);
 
 	const normalizedModes = useMemo(() => {
-		const out: string[] = [];
 		const seen = new Set<string>();
 		for (const raw of sessionModes ?? []) {
 			const clean = raw.trim().toLowerCase();
-			if (!clean || seen.has(clean)) continue;
-			seen.add(clean);
-			out.push(clean);
+			if (clean) seen.add(clean);
 		}
-		return out;
+		return [...seen];
 	}, [sessionModes]);
 
 	const isSelfdrive = selfdrive ?? normalizedModes.includes("selfdrive");
 	const isSwarm = normalizedModes.includes("swarm");
 	const showSwarmChip = isSwarm || swarmSummary.total > 0;
 	const otherModes = useMemo(
-		() => normalizedModes.filter((mode) => mode !== "selfdrive" && mode !== "interactive" && mode !== "swarm"),
+		() => normalizedModes.filter((m) => m !== "selfdrive" && m !== "interactive" && m !== "swarm"),
 		[normalizedModes],
 	);
 
@@ -137,15 +97,21 @@ export function ModeStatusPill({
 								: undefined;
 
 	const swarmTooltip = useMemo(() => {
-		const parts: string[] = [];
-		if (swarmSummary.blocked > 0) parts.push(`${swarmSummary.blocked} blocked`);
-		if (swarmSummary.doing > 0) parts.push(`${swarmSummary.doing} doing`);
-		if (swarmSummary.todo > 0) parts.push(`${swarmSummary.todo} todo`);
-		if (swarmSummary.settled > 0) parts.push(`${swarmSummary.settled} settled`);
+		const parts = (["blocked", "doing", "todo", "settled"] as const)
+			.filter((k) => swarmSummary[k] > 0)
+			.map((k) => `${swarmSummary[k]} ${k}`);
 		const base = isSwarm ? RUNTIME_MODE_INFO.swarm!.description : "Swarm board snapshot from this session.";
 		const details = parts.length > 0 ? ` (${parts.join(", ")})` : "";
 		return onOpenSwarmBoard ? `${base}${details} — click to open board` : `${base}${details}`;
 	}, [isSwarm, onOpenSwarmBoard, swarmSummary]);
+
+	const swarmChipBody = (
+		<>
+			<Layers size={12} {...ICON} className="shrink-0 opacity-80" />
+			<span>Swarm</span>
+			{swarmBadgeText && <span className={cx("tnum", swarmSummary.blocked > 0 ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
+		</>
+	);
 
 	return (
 		<div className={cx("inline-flex items-center gap-1", className)} data-mode-bar="">
@@ -156,71 +122,48 @@ export function ModeStatusPill({
 					aria-label={`Mode: ${modeLabel}`}
 					data-mode-pill=""
 					data-mode={isSelfdrive ? "selfdrive" : "interactive"}
-					data-tip={
-						isSelfdrive
-							? "Selfdrive mode — autonomous execution with standing-approval guards"
-							: "Interactive mode — asks before guarded approvals"
-					}
+					data-tip={isSelfdrive ? "Selfdrive mode — autonomous execution with standing-approval guards" : "Interactive mode — asks before guarded approvals"}
 					className={cx(
-						"relative inline-flex h-[28px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[13px] ws-ghost outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+						"relative inline-flex h-[28px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[13px] outline-none select-none ws-ghost focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 						isSelfdrive && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 					)}
 				>
-					{syncing && (
-						<span
-							aria-hidden="true"
-							data-mode-syncing-hairline=""
-							className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
-						/>
-					)}
-					<ModeGlyph selfdrive={isSelfdrive} />
+					{syncing && <span aria-hidden="true" data-mode-syncing-hairline="" className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]" />}
+					{isSelfdrive ? <Zap size={13} {...ICON} className="shrink-0 text-accent" /> : <Crosshair size={13} {...ICON} className="shrink-0 text-muted" />}
 					<span className={cx("truncate", isSelfdrive && "font-medium")}>{modeLabel}</span>
-					<ChevronGlyph />
+					<ChevronDown size={11} {...ICON} className="shrink-0 opacity-65" />
 				</DropdownMenuTrigger>
 				<DropdownMenuContent side={side} align={align} sideOffset={6} className="min-w-[235px]" data-mode-menu="">
 					<DropdownMenuGroup>
 						<DropdownMenuLabel>Execution mode</DropdownMenuLabel>
-						<DropdownMenuItem
-							onClick={() => {
-								if (isSelfdrive) onToggleSelfdrive?.(false);
-							}}
-							data-mode-option="interactive"
-							data-selected={!isSelfdrive ? "true" : undefined}
-						>
-							<DropdownMenuIcon>{!isSelfdrive ? <CheckGlyph /> : null}</DropdownMenuIcon>
-							<span className={cx("shrink-0", !isSelfdrive && "font-medium")}>Interactive</span>
-							<DropdownMenuHint className="ml-auto">Ask on approvals</DropdownMenuHint>
-						</DropdownMenuItem>
-						<DropdownMenuItem
-							onClick={() => {
-								if (!isSelfdrive) onToggleSelfdrive?.(true);
-							}}
-							data-mode-option="selfdrive"
-							data-selected={isSelfdrive ? "true" : undefined}
-						>
-							<DropdownMenuIcon>{isSelfdrive ? <CheckGlyph /> : null}</DropdownMenuIcon>
-							<span className={cx("shrink-0", isSelfdrive && "font-medium")}>Selfdrive</span>
-							<DropdownMenuHint className="ml-auto">Autonomous guards</DropdownMenuHint>
-						</DropdownMenuItem>
+						{(
+							[
+								{ option: "interactive", label: "Interactive", hint: "Ask on approvals", target: false, active: !isSelfdrive },
+								{ option: "selfdrive", label: "Selfdrive", hint: "Autonomous guards", target: true, active: isSelfdrive },
+							] as const
+						).map((item) => (
+							<DropdownMenuItem
+								key={item.option}
+								onClick={() => isSelfdrive !== item.target && onToggleSelfdrive?.(item.target)}
+								data-mode-option={item.option}
+								data-selected={item.active ? "true" : undefined}
+							>
+								<DropdownMenuIcon>{item.active ? <Check size={12} {...ICON} className="shrink-0" /> : null}</DropdownMenuIcon>
+								<span className={cx("shrink-0", item.active && "font-medium")}>{item.label}</span>
+								<DropdownMenuHint className="ml-auto">{item.hint}</DropdownMenuHint>
+							</DropdownMenuItem>
+						))}
 					</DropdownMenuGroup>
 					{onToggleSwarm && (
 						<>
 							<DropdownMenuSeparator />
 							<DropdownMenuGroup>
 								<DropdownMenuLabel>Coordination</DropdownMenuLabel>
-								<DropdownMenuItem
-									onClick={() => onToggleSwarm(!isSwarm)}
-									data-mode-option="swarm"
-									data-selected={isSwarm ? "true" : undefined}
-								>
-									<DropdownMenuIcon>{isSwarm ? <CheckGlyph /> : null}</DropdownMenuIcon>
+								<DropdownMenuItem onClick={() => onToggleSwarm(!isSwarm)} data-mode-option="swarm" data-selected={isSwarm ? "true" : undefined}>
+									<DropdownMenuIcon>{isSwarm ? <Check size={12} {...ICON} className="shrink-0" /> : null}</DropdownMenuIcon>
 									<span className={cx("shrink-0", isSwarm && "font-medium")}>Swarm</span>
 									<DropdownMenuHint className="ml-auto">
-										{swarmSummary.blocked > 0
-											? `${swarmSummary.blocked} blocked`
-											: swarmSummary.active > 0
-												? `${swarmSummary.active} active`
-												: "Background board"}
+										{swarmSummary.blocked > 0 ? `${swarmSummary.blocked} blocked` : swarmSummary.active > 0 ? `${swarmSummary.active} active` : "Background board"}
 									</DropdownMenuHint>
 								</DropdownMenuItem>
 							</DropdownMenuGroup>
@@ -229,9 +172,7 @@ export function ModeStatusPill({
 					{otherModes.length > 0 && (
 						<>
 							<DropdownMenuSeparator />
-							<div className="px-2 py-1 text-[11px] text-subtle">
-								Active modes: {otherModes.map((m) => runtimeModeMeta(m).label).join(", ")}
-							</div>
+							<div className="px-2 py-1 text-[11px] text-subtle">Active modes: {otherModes.map((m) => runtimeModeMeta(m).label).join(", ")}</div>
 						</>
 					)}
 				</DropdownMenuContent>
@@ -256,13 +197,7 @@ export function ModeStatusPill({
 									: "bg-[var(--ws-subtle,var(--color-soft))] text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
 						)}
 					>
-						<Layers size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-80" />
-						<span>Swarm</span>
-						{swarmBadgeText && (
-							<span className={cx("tnum", swarmSummary.blocked > 0 ? "font-semibold" : "text-subtle")}>
-								{swarmBadgeText}
-							</span>
-						)}
+						{swarmChipBody}
 					</button>
 				) : (
 					<span
@@ -274,18 +209,10 @@ export function ModeStatusPill({
 						data-tip={swarmTooltip}
 						className={cx(
 							"inline-flex h-[22px] items-center gap-1 rounded-[5px] px-1.5 text-[11px] font-medium select-none",
-							swarmSummary.blocked > 0
-								? "bg-yellow-soft text-yellow"
-								: "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
+							swarmSummary.blocked > 0 ? "bg-yellow-soft text-yellow" : "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
 						)}
 					>
-						<Layers size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 opacity-80" />
-						<span>Swarm</span>
-						{swarmBadgeText && (
-							<span className={cx("tnum", swarmSummary.blocked > 0 ? "font-semibold" : "text-subtle")}>
-								{swarmBadgeText}
-							</span>
-						)}
+						{swarmChipBody}
 					</span>
 				))}
 

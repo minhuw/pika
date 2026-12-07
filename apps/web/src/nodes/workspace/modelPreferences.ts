@@ -47,16 +47,14 @@ export interface ModelMetadata {
 
 const VALID_THINKING_LEVELS: ReadonlySet<AgentThinkingLevel> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-export function isThinkingLevel(value: unknown): value is AgentThinkingLevel {
-	return typeof value === "string" && VALID_THINKING_LEVELS.has(value as AgentThinkingLevel);
-}
+export const isThinkingLevel = (value: unknown): value is AgentThinkingLevel =>
+	typeof value === "string" && VALID_THINKING_LEVELS.has(value as AgentThinkingLevel);
 
 /** Formats a canonical `"provider/modelId"` preference key. */
 export function formatModelKey(provider: string, modelId: string): string {
 	const p = provider.trim();
 	const m = modelId.trim();
-	if (!p || !m) return "";
-	return `${p}/${m}`;
+	return p && m ? `${p}/${m}` : "";
 }
 
 /** Parses `"provider/modelId"` into `{ provider, modelId }`, preserving nested slashes in `modelId`. */
@@ -67,8 +65,7 @@ export function parseModelKey(key: string): ModelSelection | undefined {
 	if (slash <= 0 || slash >= trimmed.length - 1) return undefined;
 	const provider = trimmed.slice(0, slash).trim();
 	const modelId = trimmed.slice(slash + 1).trim();
-	if (!provider || !modelId) return undefined;
-	return { provider, modelId };
+	return provider && modelId ? { provider, modelId } : undefined;
 }
 
 function normalizeKeys(value: unknown, cap: number): string[] {
@@ -78,8 +75,7 @@ function normalizeKeys(value: unknown, cap: number): string[] {
 	for (const entry of value) {
 		if (typeof entry !== "string") continue;
 		const parsed = parseModelKey(entry);
-		if (!parsed) continue;
-		const canonical = formatModelKey(parsed.provider, parsed.modelId);
+		const canonical = parsed ? formatModelKey(parsed.provider, parsed.modelId) : "";
 		if (!canonical || seen.has(canonical)) continue;
 		seen.add(canonical);
 		out.push(canonical);
@@ -89,19 +85,12 @@ function normalizeKeys(value: unknown, cap: number): string[] {
 }
 
 function normalizePreferences(raw: unknown): ModelPreferences {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		return { favorites: [], recents: [] };
-	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { favorites: [], recents: [] };
 	const record = raw as Record<string, unknown>;
-	let lastModel: ModelSelection | undefined;
-	if (record.lastModel && typeof record.lastModel === "object" && !Array.isArray(record.lastModel)) {
-		const lm = record.lastModel as Record<string, unknown>;
-		if (typeof lm.provider === "string" && typeof lm.modelId === "string") {
-			const provider = lm.provider.trim();
-			const modelId = lm.modelId.trim();
-			if (provider && modelId) lastModel = { provider, modelId };
-		}
-	}
+	const lm = record.lastModel && typeof record.lastModel === "object" && !Array.isArray(record.lastModel) ? (record.lastModel as Record<string, unknown>) : undefined;
+	const provider = typeof lm?.provider === "string" ? lm.provider.trim() : "";
+	const modelId = typeof lm?.modelId === "string" ? lm.modelId.trim() : "";
+	const lastModel: ModelSelection | undefined = provider && modelId ? { provider, modelId } : undefined;
 	const lastThinking = isThinkingLevel(record.lastThinking) ? record.lastThinking : undefined;
 	const lastServiceTier = isServiceTier(record.lastServiceTier) ? record.lastServiceTier : undefined;
 	return {
@@ -119,7 +108,6 @@ function persistModelPreferences(prefs: ModelPreferences): ModelPreferences {
 	return normalized;
 }
 
-/** Safely reads and validates persisted model preferences from `localStorage`. */
 export function loadModelPreferences(): ModelPreferences {
 	const raw = readLocal(MODEL_PREFS_STORAGE_KEY);
 	if (!raw) return { favorites: [], recents: [] };
@@ -130,66 +118,41 @@ export function loadModelPreferences(): ModelPreferences {
 	}
 }
 
-/** Saves the last selected model, thinking level, and/or service tier (and records the model in MRU `recents`). */
+const basePrefs = (current?: ModelPreferences) => (current ? normalizePreferences(current) : loadModelPreferences());
+
 export function saveLastSelection(
 	selection: { provider?: string; modelId?: string; thinking?: AgentThinkingLevel; serviceTier?: ServiceTier },
 	current?: ModelPreferences,
 ): ModelPreferences {
-	const base = current ? normalizePreferences(current) : loadModelPreferences();
+	const base = basePrefs(current);
 	const provider = selection.provider?.trim();
 	const modelId = selection.modelId?.trim();
-	const next: ModelPreferences = {
-		...base,
-		favorites: [...base.favorites],
-		recents: [...base.recents],
-	};
-
+	const next: ModelPreferences = { ...base, favorites: [...base.favorites], recents: [...base.recents] };
 	if (provider && modelId) {
 		next.lastModel = { provider, modelId };
 		const key = formatModelKey(provider, modelId);
 		next.recents = [key, ...next.recents.filter((item) => item !== key)].slice(0, MAX_RECENT_MODELS);
 	}
-
-	if (selection.thinking !== undefined && isThinkingLevel(selection.thinking)) {
-		next.lastThinking = selection.thinking;
-	}
-
-	if (selection.serviceTier !== undefined && isServiceTier(selection.serviceTier)) {
-		next.lastServiceTier = selection.serviceTier;
-	}
-
+	if (selection.thinking !== undefined && isThinkingLevel(selection.thinking)) next.lastThinking = selection.thinking;
+	if (selection.serviceTier !== undefined && isServiceTier(selection.serviceTier)) next.lastServiceTier = selection.serviceTier;
 	return persistModelPreferences(next);
 }
 
-/** Toggles a model in the persisted favorites list (capped at `MAX_FAVORITE_MODELS`). */
 export function toggleFavoriteModel(provider: string, modelId: string, current?: ModelPreferences): ModelPreferences {
-	const base = current ? normalizePreferences(current) : loadModelPreferences();
+	const base = basePrefs(current);
 	const key = formatModelKey(provider, modelId);
 	if (!key || !parseModelKey(key)) return base;
-
-	const exists = base.favorites.includes(key);
-	const favorites = exists ? base.favorites.filter((item) => item !== key) : [key, ...base.favorites].slice(0, MAX_FAVORITE_MODELS);
-
-	return persistModelPreferences({
-		...base,
-		favorites,
-	});
+	const favorites = base.favorites.includes(key) ? base.favorites.filter((item) => item !== key) : [key, ...base.favorites].slice(0, MAX_FAVORITE_MODELS);
+	return persistModelPreferences({ ...base, favorites });
 }
 
-/** Records a model in MRU order in `recents` (capped at `MAX_RECENT_MODELS`). */
 export function recordRecentModel(provider: string, modelId: string, current?: ModelPreferences): ModelPreferences {
-	const base = current ? normalizePreferences(current) : loadModelPreferences();
+	const base = basePrefs(current);
 	const key = formatModelKey(provider, modelId);
 	if (!key || !parseModelKey(key)) return base;
-
-	const recents = [key, ...base.recents.filter((item) => item !== key)].slice(0, MAX_RECENT_MODELS);
-	return persistModelPreferences({
-		...base,
-		recents,
-	});
+	return persistModelPreferences({ ...base, recents: [key, ...base.recents.filter((item) => item !== key)].slice(0, MAX_RECENT_MODELS) });
 }
 
-/** Looks up rich catalog metadata for a `(provider, modelId)` pair. */
 export function findModelMetadata(
 	providers: readonly HarnessModelProvider[],
 	provider: string | undefined,
@@ -198,7 +161,6 @@ export function findModelMetadata(
 	const targetModel = modelId?.trim();
 	if (!targetModel) return undefined;
 	const targetProvider = provider?.trim();
-
 	const matchInProvider = (entry: HarnessModelProvider): ModelMetadata | undefined => {
 		const model = entry.models.find((m) => m.id === targetModel);
 		if (!model) return undefined;
@@ -213,41 +175,25 @@ export function findModelMetadata(
 			configured: entry.configured,
 		};
 	};
-
 	if (targetProvider) {
-		const exactProvider =
-			providers.find((entry) => entry.providerId === targetProvider) ??
-			providers.find((entry) => entry.providerId.toLowerCase() === targetProvider.toLowerCase());
-		if (exactProvider) {
-			return matchInProvider(exactProvider);
+		const exact = providers.find((e) => e.providerId === targetProvider) ?? providers.find((e) => e.providerId.toLowerCase() === targetProvider.toLowerCase());
+		return exact ? matchInProvider(exact) : undefined;
+	}
+	for (const configured of [true, false]) {
+		for (const entry of providers) {
+			if (entry.configured !== configured) continue;
+			const found = matchInProvider(entry);
+			if (found) return found;
 		}
-		return undefined;
-	}
-
-	// No explicit provider: prefer configured providers first, then unconfigured.
-	for (const entry of providers) {
-		if (!entry.configured) continue;
-		const found = matchInProvider(entry);
-		if (found) return found;
-	}
-	for (const entry of providers) {
-		if (entry.configured) continue;
-		const found = matchInProvider(entry);
-		if (found) return found;
 	}
 	return undefined;
 }
 
-/** Formats a token count as compact tabular metadata (e.g. `200000` -> `"200k"`, `1000000` -> `"1M"`). */
 export function formatContextWindow(tokens: number | undefined): string | undefined {
 	if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return undefined;
 	if (tokens >= 1_000_000) {
-		const millions = tokens / 1_000_000;
-		const rounded = millions >= 10 || Math.abs(millions - Math.round(millions)) < 0.05 ? Math.round(millions) : Number(millions.toFixed(1));
-		return `${rounded}M`;
+		const m = tokens / 1_000_000;
+		return `${m >= 10 || Math.abs(m - Math.round(m)) < 0.05 ? Math.round(m) : Number(m.toFixed(1))}M`;
 	}
-	if (tokens >= 1_000) {
-		return `${Math.round(tokens / 1_000)}k`;
-	}
-	return String(Math.round(tokens));
+	return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}k` : String(Math.round(tokens));
 }

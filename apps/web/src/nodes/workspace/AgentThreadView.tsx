@@ -1,90 +1,43 @@
-import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
-import { Icon } from "../../components/icons";
+import { ArrowDown, Ellipsis } from "lucide-react";
+import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { Icon, UI_ICON_STROKE } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
-import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuItem,
-	DropdownMenuSeparator,
-	DropdownMenuTrigger,
-} from "../../components/ui-shadcn/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { classifyImageContent } from "../../lib/safe-image";
 import { NodeRequestError } from "../channel";
 import {
-	agentLabel,
-	homePath,
-	isSpeculativeAgentId,
-	reconcileOptimisticPromptsWithEntries,
-	type AgentThreadState,
-	type OptimisticUserPrompt,
-	type SpeculativePhase,
-	type StreamingBashState,
-	type StreamingMessageState,
+	agentLabel, homePath, isSpeculativeAgentId, reconcileOptimisticPromptsWithEntries,
+	type AgentThreadState, type OptimisticUserPrompt, type SpeculativePhase, type StreamingBashState, type StreamingMessageState,
 } from "../client";
 import {
-	sanitize,
-	type AgentAttachEntry,
-	type AgentCommand,
-	type AgentImage,
-	type AgentInfo,
-	type AgentSignal,
-	type AgentStopTaskResult,
-	type AgentThinkingLevel,
-	type AgentUIResponse,
-	type ClientRole,
-	type OversizedSessionEntryStub,
-	type PendingAgentUIRequest,
-	type SessionEntryRecord,
-	type StopTaskTarget,
+	sanitize, type AgentAttachEntry, type AgentCommand, type AgentImage, type AgentInfo, type AgentRunState,
+	type AgentSignal, type AgentStopTaskResult, type AgentUIResponse, type ClientRole,
+	type OversizedSessionEntryStub, type PendingAgentUIRequest, type SessionEntryRecord, type StopTaskTarget,
 } from "../contract";
-import { loadFilePathsSWR, normalizeFileListRoot, sharedFileListCache } from "../file-list-cache";
+import { loadFilePathsSWR } from "../file-list-cache";
 import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprovalRecord } from "../optimistic-ledger";
-import { resolveSlashCommands } from "../slash-commands";
-import {
-	AgentStreamTargetProvider,
-	useAgentStream,
-	useAgentStreamSource,
-	useOptionalTargetAgentStream,
-	type AgentStreamSource,
-} from "./AgentStreamContext";
-import {
-	ComposerDock,
-	type ComposerDockProps,
-	type ComposerSubmitPayload,
-	type HarnessChangedFileSummary,
-	type HarnessSlashCommand,
-} from "./ComposerDock";
+import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
+import { ComposerDock, type ComposerDockProps, type HarnessChangedFileSummary, type HarnessSlashCommand } from "./ComposerDock";
 import { DescendantInspector } from "./DescendantInspector";
 import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
-import { useHudTelemetry } from "./hud/HudTelemetryContext";
-import { isServiceTier, type ServiceTier } from "./hud/types";
-import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
+import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
 import { agentMark, StatusGlyph, WorkingRing } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
-import { useDelayedPending } from "./useDelayedPending";
-import { useLoadMoreScrollAnchor, useStickyScroll } from "./useStickyScroll";
 import {
-	collectWorklogKeys,
-	groupTranscriptEntries,
-	hasVisibleTranscriptItems,
-	StreamingBashBlock,
-	StreamingThinkingBlock,
-	WorklogGroupView,
-	type ApprovalResolutionItem,
-	type AssistantProseItem,
-	type TranscriptGroupItem,
+	errorMessage, isAgentRunningState, LoadEarlierEntriesButton, useAgentThreadController, useAttachLifecycle,
+	useResolvedAgentHud, useTranscriptEntryLoaders, useTranscriptScrollSync,
+	type AgentThreadController, type ComposerServiceTierProp, type ComposerTelemetryProp, type HighlightsChatroomsProp,
+} from "./threadCanvasHooks";
+import { useDelayedPending } from "./useDelayedPending";
+import {
+	collectWorklogKeys, groupTranscriptEntries, hasVisibleTranscriptItems, StreamingBashBlock, StreamingThinkingBlock, WorklogGroupView,
+	type ApprovalResolutionItem, type AssistantProseItem, type TranscriptGroupItem,
 } from "./WorklogGroup";
-
-type ComposerTelemetryProp = ComposerDockProps extends { telemetry?: infer T } ? Exclude<T, undefined> : Record<string, unknown>;
-type ComposerServiceTierProp = ComposerDockProps extends { serviceTier?: infer T } ? Exclude<T, undefined> : "standard" | "fast" | "flex";
-type HighlightsChatroomsProp = FloatingHighlightsCardProps extends { chatrooms?: infer T }
-	? Exclude<T, undefined>
-	: readonly Record<string, unknown>[];
 
 export interface AgentThreadViewProps {
 	node: string;
@@ -110,69 +63,42 @@ export interface AgentThreadViewProps {
 	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
 	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
-	/** Silent typing-triggered pre-warm callback for hibernated agents (Locked Decision #1). */
 	onPrewarm?: (agentId: string) => void;
-	/** True when the connected daemon advertises `"agent.atomic_config"`, enabling 1-RPC `set_model` with `thinking`. */
 	supportsAtomicConfig?: boolean;
 	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
-	/** RFC-008 typed Stop control (`agent.stopTask`) for subagents, Herder launch/run, and Council deliberations. */
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onArchive?: (agentId: string, archived: boolean) => Promise<void>;
 	onDelete?: (agent: AgentInfo) => void;
 	onOpenBrowser?: (agentId: string) => void;
 	onOpenShell?: () => void;
-	/** Transparent removable surface context chips forwarded to `ComposerDock`. */
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
-	/** Optional live HUD telemetry snapshot forwarded to `ComposerDock` (falls back to `agent.telemetry` when present). */
 	telemetry?: ComposerTelemetryProp;
-	/** Optional active service tier forwarded to `ComposerDock` (falls back to `agent.serviceTier` when present). */
 	serviceTier?: ComposerServiceTierProp;
-	/** Optional callback invoked when the user switches service tier in `ComposerDock`. */
 	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
-	/** Optional active chatroom summaries forwarded to `FloatingHighlightsCard`. */
 	chatrooms?: HighlightsChatroomsProp;
 	onSelectChatroom?: (room: string) => void;
-	/** Optional isolated stream store source (`NodesClient`); falls back to `AgentStreamContext` / `WorkspaceRuntime` / static `thread` props. */
 	streamSource?: AgentStreamSource | null;
-	/** Optional 3-tier resolved slash commands (`NodesClient.resolveCommands`); falls back to `resolveSlashCommands("agent", thread?.availableCommands)`. */
 	availableCommands?: readonly HarnessSlashCommand[];
-	/** Per-agent optimistic mutation metadata from `NodesClient`'s `OptimisticLedger`. */
 	mutationMeta?: AgentMutationMeta;
-	/** Compact layout for the right-docked `CompanionAgentPane`. */
 	compact?: boolean;
-	/** Hide the internal thread header when embedded in a Workspace tab whose strip renders agent actions. */
 	hideHeader?: boolean;
-	/** Stable mount key carried across `draft -> pending:<nonce> -> realId` so transcript regions never remount. */
 	mountKey?: string;
-	/** True when `onCommand` writes optimistic prompts into `NodesClient` (`AgentThreadState.optimisticPrompts`). */
 	storeOwnedOptimistic?: boolean;
 }
 
-/** Non-sticky SWR file list loader (`file-list-cache.ts`); retained under legacy export name for callers. */
 export function loadFilePathsCached(files: NodeFiles, root: string, home?: string): Promise<string[]> {
 	return loadFilePathsSWR(files, root, home ? { home } : undefined);
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+const isOversizedStub = (entry: AgentAttachEntry): entry is OversizedSessionEntryStub => "oversized" in entry && entry.oversized === true;
+const formatBytes = (size: number) =>
+	size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${(size / (1024 * 1024)).toFixed(2)} MiB`;
 
-function isOversizedStub(entry: AgentAttachEntry): entry is OversizedSessionEntryStub {
-	return "oversized" in entry && entry.oversized === true;
-}
-
-function formatBytes(size: number): string {
-	if (size < 1024) return `${size} B`;
-	if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
-	return `${(size / (1024 * 1024)).toFixed(2)} MiB`;
-}
-
-function extractTextFromContent(content: unknown): {
-	text: string;
-	images: AgentImage[];
-} {
+function extractTextFromContent(content: unknown): { text: string; images: AgentImage[] } {
 	if (typeof content === "string") return { text: content, images: [] };
 	if (!Array.isArray(content)) return { text: "", images: [] };
 	const textParts: string[] = [];
@@ -188,67 +114,24 @@ function extractTextFromContent(content: unknown): {
 	return { text: textParts.join(""), images };
 }
 
-// =========================================================================
-// Native Structured React Approval Cards (`(agentId, requestId)` keyed)
-// Dual-View Persistent Compact 32px Settled Confirmation Row (Locked Decision #2)
-// =========================================================================
+const APPROVAL_BTN_PRESS =
+	"transition-[background-color,border-color,color,scale] duration-(--dur-press) ease-(--ease-out-cubic) active:scale-[var(--scale-press)] motion-reduce:transition-none";
+const APPROVAL_INPUT_CLASS =
+	"h-8 w-full rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent";
+const ENTRY_ACTION_BTN = "text-[11px] text-subtle hover:text-ink disabled:opacity-40";
+const HEADER_ACTION_BTN = "inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45";
 
-function ApprovalOutcomeGlyph({
-	tone,
-	animate = true,
-}: {
-	tone: ResolvedApprovalRecord["outcomeTone"];
-	animate?: boolean;
-}) {
-	if (tone === "positive") {
-		return (
-			<svg
-				width="14"
-				height="14"
-				viewBox="0 0 16 16"
-				fill="none"
-				stroke="var(--color-green-glyph)"
-				strokeWidth={1.8}
-				strokeLinecap="round"
-				strokeLinejoin="round"
-				aria-hidden="true"
-				className="shrink-0"
-			>
-				<path className={animate ? "pika-approval-check" : undefined} d="M3.2 8.4 6.5 11.6 12.8 4.6" />
-			</svg>
-		);
-	}
-	if (tone === "negative") {
-		return (
-			<svg
-				width="14"
-				height="14"
-				viewBox="0 0 16 16"
-				fill="none"
-				stroke="var(--color-red-glyph)"
-				strokeWidth={1.8}
-				strokeLinecap="round"
-				strokeLinejoin="round"
-				aria-hidden="true"
-				className="shrink-0"
-			>
-				<path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8" />
-			</svg>
-		);
-	}
+function ApprovalOutcomeGlyph({ tone, animate = true }: { tone: ResolvedApprovalRecord["outcomeTone"]; animate?: boolean }) {
+	const stroke = tone === "positive" ? "var(--color-green-glyph)" : tone === "negative" ? "var(--color-red-glyph)" : "var(--color-subtle)";
 	return (
-		<svg
-			width="14"
-			height="14"
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="var(--color-subtle)"
-			strokeWidth={1.8}
-			strokeLinecap="round"
-			aria-hidden="true"
-			className="shrink-0"
-		>
-			<path d="M4 8h8" />
+		<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke={stroke} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="shrink-0">
+			{tone === "positive" ? (
+				<path className={animate ? "pika-approval-check" : undefined} d="M3.2 8.4 6.5 11.6 12.8 4.6" />
+			) : tone === "negative" ? (
+				<path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8" />
+			) : (
+				<path d="M4 8h8" />
+			)}
 		</svg>
 	);
 }
@@ -264,97 +147,68 @@ export interface SettledApprovalRowProps {
 	className?: string;
 }
 
-/**
- * Shared 32px monochrome Graphite Flat Compact settled approval confirmation row (Locked Decision #2).
- * Used identically for both live-resolved `ApprovalCard` records and persisted `pika.approval_resolution` entries.
- */
 export const SettledApprovalRow = memo(function SettledApprovalRow({
-	tone,
-	decisionLabel,
-	title,
-	summary,
-	note,
-	syncing = false,
-	animateCheck = true,
-	className,
+	tone, decisionLabel, title, summary, note, syncing = false, animateCheck = true, className,
 }: SettledApprovalRowProps) {
 	return (
-		<div
-			role="status"
-			className={cx("flex min-h-[32px] items-center gap-2 px-2.5 py-1.5 text-[12px] leading-[1.35]", className)}
-			data-approval-settled-row=""
-			data-approval-tone={tone}
-		>
+		<div role="status" className={cx("flex min-h-[32px] items-center gap-2 px-2.5 py-1.5 text-[12px] leading-[1.35]", className)} data-approval-settled-row="" data-approval-tone={tone}>
 			<ApprovalOutcomeGlyph tone={tone} animate={animateCheck} />
-			<span className="shrink-0 font-medium text-ink" data-approval-decision="">
-				{decisionLabel}
-			</span>
-			<span className="shrink-0 text-subtle" aria-hidden="true">
-				·
-			</span>
-			<span className="min-w-0 truncate text-muted" data-approval-title="">
-				{title}
-			</span>
-			{summary && summary !== title && (
-				<span className="hidden min-w-0 truncate font-mono text-[11px] text-subtle sm:inline" data-approval-summary="">
-					{summary}
-				</span>
-			)}
-			{note && (
-				<span className="min-w-0 truncate text-[11px] italic text-subtle" data-approval-note="">
-					“{note}”
-				</span>
-			)}
-			{syncing && (
-				<span className="ml-auto shrink-0 text-[11px] text-subtle" data-approval-syncing="">
-					Syncing…
-				</span>
-			)}
+			<span className="shrink-0 font-medium text-ink" data-approval-decision="">{decisionLabel}</span>
+			<span className="shrink-0 text-subtle" aria-hidden="true">·</span>
+			<span className="min-w-0 truncate text-muted" data-approval-title="">{title}</span>
+			{summary && summary !== title && <span className="hidden min-w-0 truncate font-mono text-[11px] text-subtle sm:inline" data-approval-summary="">{summary}</span>}
+			{note && <span className="min-w-0 truncate text-[11px] italic text-subtle" data-approval-note="">“{note}”</span>}
+			{syncing && <span className="ml-auto shrink-0 text-[11px] text-subtle" data-approval-syncing="">Syncing…</span>}
 		</div>
 	);
 });
 
 export interface ApprovalCardProps {
 	agentId: string;
-	/** Active pending request (present while awaiting decision, or via `resolved.pendingSnapshot` while in flight). */
 	request?: PendingAgentUIRequest;
-	/** Persistent resolved approval record (`in_flight` -> `settled`, retained permanently in transcript). */
 	resolved?: ResolvedApprovalRecord;
-	/** Persisted `pika.approval_resolution` session entry ID when backed by JSONL on disk. */
 	entryId?: string;
-	/** True when rendered directly from a persisted `pika.approval_resolution` entry (skips re-drawing check stroke on cold reload). */
 	persisted?: boolean;
-	/** Optional rollback error surfaced from `AgentMutationMeta` or direct `onRespond` failure. */
 	rollbackError?: string;
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
 }
 
-const APPROVAL_BTN_PRESS =
-	"transition-[background-color,border-color,color,scale] duration-(--dur-press) ease-(--ease-out-cubic) active:scale-[var(--scale-press)] motion-reduce:transition-none";
+interface ApprovalChoiceSpec {
+	label: ReactNode;
+	dataAttr: string;
+	dataValue?: string;
+	response?: AgentUIResponse;
+	variant?: "primary" | "secondary" | "quiet";
+	danger?: boolean;
+	type?: "button" | "submit";
+	height?: "h-7" | "h-8";
+}
+
+function approvalHeaderLabel(req: PendingAgentUIRequest): string {
+	if (req.method === "diff_review") return "Diff Review";
+	if (req.method === "findings_picker") return "Findings Picker";
+	if (req.method === "herder_review") return `Herder Review${req.payload.kind ? ` · ${req.payload.kind}` : ""}`;
+	return `Approval required (${req.method})`;
+}
 
 export function ApprovalCard({ agentId, request, resolved, entryId, persisted = false, rollbackError, onRespond }: ApprovalCardProps) {
 	const effectiveRequest = request ?? resolved?.pendingSnapshot;
 	const requestId = request?.id ?? resolved?.requestId ?? "";
 	const method = effectiveRequest?.method ?? resolved?.method ?? "confirm";
-	const initialPrefill = effectiveRequest?.method === "editor" ? (effectiveRequest.prefill ?? "") : "";
+	const prefill = effectiveRequest?.method === "editor" ? (effectiveRequest.prefill ?? "") : undefined;
 
-	const [inputValue, setInputValue] = useState(initialPrefill);
+	const [inputValue, setInputValue] = useState(prefill ?? "");
 	const [note, setNote] = useState("");
 	const [selectedFindings, setSelectedFindings] = useState<string[]>(() =>
-		effectiveRequest?.method === "findings_picker"
-			? effectiveRequest.payload.findings.filter((f) => f.recommended !== false).map((f) => f.id)
-			: [],
+		effectiveRequest?.method === "findings_picker" ? effectiveRequest.payload.findings.filter((f) => f.recommended !== false).map((f) => f.id) : [],
 	);
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string>();
 	const [rollbackNudge, setRollbackNudge] = useState(false);
 	const dirtyRef = useRef(false);
-	const prefill = effectiveRequest?.method === "editor" ? (effectiveRequest.prefill ?? "") : undefined;
 
 	useEffect(() => {
-		if (effectiveRequest?.method === "editor" && !dirtyRef.current) {
-			setInputValue(prefill ?? "");
-		}
+		if (effectiveRequest?.method === "editor" && !dirtyRef.current) setInputValue(prefill ?? "");
 	}, [effectiveRequest?.method, prefill]);
 
 	const isResolved = resolved !== undefined;
@@ -362,6 +216,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 	const showSyncing = useDelayedPending(isInFlight, { showDelayMs: 350, minHoldMs: 300 });
 	const busy = submitting || isInFlight;
 	const displayError = !isResolved ? (error ?? rollbackError) : undefined;
+	const notePayload = note.trim() ? { note: note.trim() } : {};
 
 	const submit = async (response: AgentUIResponse) => {
 		if (!onRespond || !requestId || busy) return;
@@ -371,9 +226,8 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 		try {
 			await onRespond(requestId, response);
 		} catch (failure) {
-			const isNotFound = failure instanceof NodeRequestError && failure.code === "not_found";
-			if (!isNotFound) {
-				setError(failure instanceof Error ? failure.message : String(failure));
+			if (!(failure instanceof NodeRequestError && failure.code === "not_found")) {
+				setError(errorMessage(failure));
 				setRollbackNudge(true);
 			}
 		} finally {
@@ -381,17 +235,176 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 		}
 	};
 
-	const toggleFinding = (id: string) => {
-		setSelectedFindings((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+	const renderButton = (spec: ApprovalChoiceSpec, key?: string) => (
+		<button
+			key={key ?? `${spec.dataAttr}:${spec.dataValue ?? ""}`}
+			type={spec.type ?? "button"}
+			disabled={busy}
+			onClick={spec.response ? () => void submit(spec.response!) : undefined}
+			className={cx(BUTTON[spec.variant ?? "secondary"], spec.height ?? "h-7", "text-[12px]", spec.danger && "text-red", APPROVAL_BTN_PRESS)}
+			{...{ [spec.dataAttr]: spec.dataValue ?? "" }}
+		>
+			{spec.label}
+		</button>
+	);
+
+	const renderActions = (choices: readonly ApprovalChoiceSpec[], rowClass = "flex flex-wrap gap-2", cancelHeight: "h-7" | "h-8" = "h-7") => (
+		<div className={rowClass}>
+			{choices.map((spec, idx) => renderButton(spec, `${spec.dataAttr}:${spec.dataValue ?? idx}`))}
+			{renderButton({ label: "Cancel", dataAttr: "data-approval-cancel", response: { cancelled: true }, variant: "quiet", height: cancelHeight })}
+		</div>
+	);
+
+	const renderNoteInput = (placeholder: string, ariaLabel: string, dataAttr: string) => (
+		<input type="text" value={note} onChange={(e) => setNote(e.target.value)} placeholder={placeholder} disabled={busy} aria-label={ariaLabel} className={APPROVAL_INPUT_CLASS} {...{ [dataAttr]: "" }} />
+	);
+
+	const handleValueChange = (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => { dirtyRef.current = true; setInputValue(event.target.value); };
+	const handleValueSubmit = (event: FormEvent) => { event.preventDefault(); void submit({ value: inputValue }); };
+
+	const renderBody = (req: PendingAgentUIRequest): ReactNode => {
+		switch (req.method) {
+			case "diff_review":
+				return (
+					<div className="mt-2.5 space-y-2.5" data-card-diff-review="">
+						<div className="flex flex-wrap items-center gap-2 text-[12px]">
+							<code className="code-chip font-mono">{req.payload.path}</code>
+							{req.payload.tool && <Pill>{req.payload.tool}</Pill>}
+							{req.payload.existed === false && <Pill tone="green">new file</Pill>}
+						</div>
+						{req.payload.lintError && <div className="rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red">{req.payload.lintError}</div>}
+						{req.payload.diff ? (
+							<pre className="max-h-72 overflow-auto rounded-[4px] border border-line bg-page p-2.5 font-mono text-[12px] leading-relaxed">{req.payload.diff}</pre>
+						) : (
+							<div className="grid gap-2 md:grid-cols-2">
+								{([["Before", req.payload.before], ["After", req.payload.after]] as const).map(([heading, content]) => (
+									<div key={heading}>
+										<div className="mb-1 text-[11px] font-medium text-subtle">{heading}</div>
+										<pre className="max-h-60 overflow-auto rounded-[4px] border border-line bg-page p-2 font-mono text-[11px]">{content || "(empty)"}</pre>
+									</div>
+								))}
+							</div>
+						)}
+						{renderNoteInput("Optional review note…", "Diff review note", "data-diff-review-note")}
+						{renderActions([
+							{ label: "Apply", dataAttr: "data-diff-apply", response: { choice: "apply", ...notePayload }, variant: "primary" },
+							{ label: "Approve", dataAttr: "data-diff-approve", response: { choice: "approve", ...notePayload } },
+							{ label: "Reject", dataAttr: "data-diff-reject", response: { choice: "reject", ...notePayload }, danger: true },
+						])}
+					</div>
+				);
+
+			case "findings_picker":
+				return (
+					<div className="mt-2.5 space-y-2.5" data-card-findings-picker="">
+						{req.payload.title && <p className="text-[12px] text-muted">{req.payload.title}</p>}
+						<ul className="max-h-64 space-y-1.5 overflow-y-auto">
+							{req.payload.findings.map((finding) => (
+								<li key={finding.id} className="rounded-[4px] border border-line bg-page px-2.5 py-2">
+									<label className="flex cursor-pointer items-start gap-2">
+										<input
+											type="checkbox"
+											checked={selectedFindings.includes(finding.id)}
+											disabled={busy}
+											onChange={() => setSelectedFindings((prev) => (prev.includes(finding.id) ? prev.filter((id) => id !== finding.id) : [...prev, finding.id]))}
+											className="mt-0.5 size-3.5 accent-accent"
+											data-finding-checkbox={finding.id}
+										/>
+										<span className="min-w-0 flex-1">
+											<span className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-ink">
+												<span>{finding.title}</span>
+												{finding.kind && <Pill>{finding.kind}</Pill>}
+												{finding.effort && <Pill>effort: {finding.effort}</Pill>}
+												{finding.risk && <Pill tone={finding.risk === "high" ? "red" : "neutral"}>risk: {finding.risk}</Pill>}
+												{finding.recommended && <Pill tone="green">recommended</Pill>}
+											</span>
+											<p className="mt-0.5 text-[12px] text-muted">{finding.summary}</p>
+											{finding.evidence && <p className="mt-0.5 font-mono text-[11px] text-subtle">{finding.evidence}</p>}
+										</span>
+									</label>
+								</li>
+							))}
+						</ul>
+						{renderNoteInput("Optional instructions for selected findings…", "Findings picker note", "data-findings-note")}
+						{renderActions([
+							{ label: `Apply Selected (${selectedFindings.length})`, dataAttr: "data-findings-submit", response: { selected: selectedFindings, ...notePayload }, variant: "primary" },
+						])}
+					</div>
+				);
+
+			case "herder_review":
+				return (
+					<div className="mt-2.5 space-y-2.5" data-card-herder-review="">
+						{(req.payload.markdown || req.payload.body || req.payload.summary) && (
+							<div className="max-h-72 overflow-y-auto rounded-[4px] border border-line bg-page p-3 text-[13px]">
+								<Markdown text={req.payload.markdown ?? req.payload.body ?? req.payload.summary ?? ""} />
+							</div>
+						)}
+						{req.payload.footerNote && <p className="text-[11px] text-subtle">{req.payload.footerNote}</p>}
+						{req.payload.allowNote !== false && renderNoteInput("Optional feedback or revision note…", "Herder review note", "data-herder-review-note")}
+						{renderActions([
+							{ label: "Approve", dataAttr: "data-herder-approve", response: { choice: "approve", ...notePayload }, variant: "primary" },
+							{ label: "Reject", dataAttr: "data-herder-reject", response: { choice: "reject", ...notePayload }, danger: true },
+						])}
+					</div>
+				);
+
+			case "confirm":
+				return (
+					<>
+						{req.message && <p className="mt-1.5 whitespace-pre-wrap text-[13px] text-muted">{req.message}</p>}
+						{renderActions([
+							{ label: "Approve", dataAttr: "data-approval-approve", response: { confirmed: true }, variant: "primary" },
+							{ label: "Deny", dataAttr: "data-approval-deny", response: { confirmed: false } },
+						], "mt-3 flex flex-wrap gap-2")}
+					</>
+				);
+
+			case "select":
+				return renderActions(
+					req.options.map((opt) => ({ label: opt, dataAttr: "data-approval-option", dataValue: opt, response: { value: opt } })),
+					"mt-2.5 flex flex-wrap gap-1.5",
+				);
+
+			case "input":
+				return (
+					<form className="mt-2.5 flex items-center gap-2" onSubmit={handleValueSubmit}>
+						<input
+							type="text"
+							value={inputValue}
+							placeholder={req.placeholder ?? "Enter response…"}
+							disabled={busy}
+							onChange={handleValueChange}
+							className="h-8 min-w-0 flex-1 rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent"
+							data-approval-input=""
+						/>
+						{renderButton({ label: "Submit", dataAttr: "data-approval-submit", variant: "primary", type: "submit", height: "h-8" })}
+						{renderButton({ label: "Cancel", dataAttr: "data-approval-cancel", response: { cancelled: true }, variant: "quiet", height: "h-8" })}
+					</form>
+				);
+
+			case "editor":
+				return (
+					<form className="mt-2.5 space-y-2" onSubmit={handleValueSubmit}>
+						<textarea
+							value={inputValue}
+							disabled={busy}
+							rows={4}
+							onChange={handleValueChange}
+							className="w-full rounded-[4px] border border-line-strong bg-page p-2 font-mono text-[12px] text-ink outline-none focus:border-accent"
+							data-approval-editor=""
+						/>
+						{renderActions([{ label: "Submit", dataAttr: "data-approval-submit", variant: "primary", type: "submit" }], "flex gap-2")}
+					</form>
+				);
+		}
 	};
 
 	return (
 		<div
 			className={cx(
 				"relative overflow-hidden transition-[background-color,border-color,border-radius] duration-(--dur-panel) ease-(--ease-out-quint) motion-reduce:transition-none",
-				isResolved
-					? "rounded-[4px] border border-line bg-soft"
-					: "rounded-[6px] border border-yellow-glyph/45 bg-sidebar shadow-sm",
+				isResolved ? "rounded-[4px] border border-line bg-soft" : "rounded-[6px] border border-yellow-glyph/45 bg-sidebar shadow-sm",
 				!isResolved && rollbackNudge && displayError && "pika-rollback-nudge",
 			)}
 			data-agent-approval={requestId}
@@ -400,14 +413,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 			data-approval-phase={resolved ? resolved.phase : "pending"}
 			{...(entryId ? { "data-entry-id": entryId } : {})}
 		>
-			{isInFlight && showSyncing && (
-				<span
-					aria-hidden="true"
-					data-approval-syncing-hairline=""
-					className="pika-hairline-sweep pointer-events-none absolute inset-x-0 top-0 h-[1.5px]"
-				/>
-			)}
-
+			{isInFlight && showSyncing && <span aria-hidden="true" data-approval-syncing-hairline="" className="pika-hairline-sweep pointer-events-none absolute inset-x-0 top-0 h-[1.5px]" />}
 			{resolved && (
 				<SettledApprovalRow
 					tone={resolved.outcomeTone}
@@ -419,13 +425,10 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 					animateCheck={!persisted}
 				/>
 			)}
-
 			<div
 				className={cx(
 					"grid transition-[grid-template-rows,opacity] ease-(--ease-out-quint) motion-reduce:transition-none",
-					isResolved
-						? "pointer-events-none grid-rows-[0fr] opacity-0 duration-(--dur-panel)"
-						: "grid-rows-[1fr] opacity-100 duration-[200ms]",
+					isResolved ? "pointer-events-none grid-rows-[0fr] opacity-0 duration-(--dur-panel)" : "grid-rows-[1fr] opacity-100 duration-[200ms]",
 				)}
 				aria-hidden={isResolved || undefined}
 				data-approval-body-collapse={isResolved ? "collapsed" : "expanded"}
@@ -435,363 +438,14 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 						<div className="p-3.5">
 							<div className="flex items-start justify-between gap-2">
 								<div>
-									<div className="text-[11px] font-semibold uppercase tracking-wide text-yellow">
-										{effectiveRequest.method === "diff_review"
-											? "Diff Review"
-											: effectiveRequest.method === "findings_picker"
-												? "Findings Picker"
-												: effectiveRequest.method === "herder_review"
-													? `Herder Review${effectiveRequest.payload.kind ? ` · ${effectiveRequest.payload.kind}` : ""}`
-													: `Approval required (${effectiveRequest.method})`}
-									</div>
-									<h3 className="mt-0.5 text-[14px] font-semibold text-ink">
-										{effectiveRequest.title || "Agent request"}
-									</h3>
+									<div className="text-[11px] font-semibold uppercase tracking-wide text-yellow">{approvalHeaderLabel(effectiveRequest)}</div>
+									<h3 className="mt-0.5 text-[14px] font-semibold text-ink">{effectiveRequest.title || "Agent request"}</h3>
 								</div>
 								<span className="font-mono text-[11px] text-subtle">{effectiveRequest.id}</span>
 							</div>
-
-							{effectiveRequest.method === "diff_review" && (
-								<div className="mt-2.5 space-y-2.5" data-card-diff-review="">
-									<div className="flex flex-wrap items-center gap-2 text-[12px]">
-										<code className="code-chip font-mono">{effectiveRequest.payload.path}</code>
-										{effectiveRequest.payload.tool && <Pill>{effectiveRequest.payload.tool}</Pill>}
-										{effectiveRequest.payload.existed === false && <Pill tone="green">new file</Pill>}
-									</div>
-									{effectiveRequest.payload.lintError && (
-										<div className="rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red">
-											{effectiveRequest.payload.lintError}
-										</div>
-									)}
-									{effectiveRequest.payload.diff ? (
-										<pre className="max-h-72 overflow-auto rounded-[4px] border border-line bg-page p-2.5 font-mono text-[12px] leading-relaxed">
-											{effectiveRequest.payload.diff}
-										</pre>
-									) : (
-										<div className="grid gap-2 md:grid-cols-2">
-											<div>
-												<div className="mb-1 text-[11px] font-medium text-subtle">Before</div>
-												<pre className="max-h-60 overflow-auto rounded-[4px] border border-line bg-page p-2 font-mono text-[11px]">
-													{effectiveRequest.payload.before || "(empty)"}
-												</pre>
-											</div>
-											<div>
-												<div className="mb-1 text-[11px] font-medium text-subtle">After</div>
-												<pre className="max-h-60 overflow-auto rounded-[4px] border border-line bg-page p-2 font-mono text-[11px]">
-													{effectiveRequest.payload.after || "(empty)"}
-												</pre>
-											</div>
-										</div>
-									)}
-									<input
-										type="text"
-										value={note}
-										onChange={(e) => setNote(e.target.value)}
-										placeholder="Optional review note…"
-										disabled={busy}
-										aria-label="Diff review note"
-										className="h-8 w-full rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent"
-										data-diff-review-note=""
-									/>
-									<div className="flex flex-wrap gap-2">
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ choice: "apply", ...(note.trim() ? { note: note.trim() } : {}) })}
-											className={cx(BUTTON.primary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-diff-apply=""
-										>
-											Apply
-										</button>
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ choice: "approve", ...(note.trim() ? { note: note.trim() } : {}) })}
-											className={cx(BUTTON.secondary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-diff-approve=""
-										>
-											Approve
-										</button>
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ choice: "reject", ...(note.trim() ? { note: note.trim() } : {}) })}
-											className={cx(BUTTON.secondary, "h-7 text-[12px] text-red", APPROVAL_BTN_PRESS)}
-											data-diff-reject=""
-										>
-											Reject
-										</button>
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ cancelled: true })}
-											className={cx(BUTTON.quiet, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-approval-cancel=""
-										>
-											Cancel
-										</button>
-									</div>
-								</div>
-							)}
-
-							{effectiveRequest.method === "findings_picker" && (
-								<div className="mt-2.5 space-y-2.5" data-card-findings-picker="">
-									{effectiveRequest.payload.title && <p className="text-[12px] text-muted">{effectiveRequest.payload.title}</p>}
-									<ul className="max-h-64 space-y-1.5 overflow-y-auto">
-										{effectiveRequest.payload.findings.map((finding) => {
-											const checked = selectedFindings.includes(finding.id);
-											return (
-												<li key={finding.id} className="rounded-[4px] border border-line bg-page px-2.5 py-2">
-													<label className="flex cursor-pointer items-start gap-2">
-														<input
-															type="checkbox"
-															checked={checked}
-															disabled={busy}
-															onChange={() => toggleFinding(finding.id)}
-															className="mt-0.5 size-3.5 accent-accent"
-															data-finding-checkbox={finding.id}
-														/>
-														<span className="min-w-0 flex-1">
-															<span className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-ink">
-																<span>{finding.title}</span>
-																{finding.kind && <Pill>{finding.kind}</Pill>}
-																{finding.effort && <Pill>effort: {finding.effort}</Pill>}
-																{finding.risk && <Pill tone={finding.risk === "high" ? "red" : "neutral"}>risk: {finding.risk}</Pill>}
-																{finding.recommended && <Pill tone="green">recommended</Pill>}
-															</span>
-															<p className="mt-0.5 text-[12px] text-muted">{finding.summary}</p>
-															{finding.evidence && (
-																<p className="mt-0.5 font-mono text-[11px] text-subtle">{finding.evidence}</p>
-															)}
-														</span>
-													</label>
-												</li>
-											);
-										})}
-									</ul>
-									<input
-										type="text"
-										value={note}
-										onChange={(e) => setNote(e.target.value)}
-										placeholder="Optional instructions for selected findings…"
-										disabled={busy}
-										aria-label="Findings picker note"
-										className="h-8 w-full rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent"
-										data-findings-note=""
-									/>
-									<div className="flex flex-wrap gap-2">
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() =>
-												void submit({ selected: selectedFindings, ...(note.trim() ? { note: note.trim() } : {}) })
-											}
-											className={cx(BUTTON.primary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-findings-submit=""
-										>
-											Apply Selected ({selectedFindings.length})
-										</button>
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ cancelled: true })}
-											className={cx(BUTTON.quiet, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-approval-cancel=""
-										>
-											Cancel
-										</button>
-									</div>
-								</div>
-							)}
-
-							{effectiveRequest.method === "herder_review" && (
-								<div className="mt-2.5 space-y-2.5" data-card-herder-review="">
-									{(effectiveRequest.payload.markdown || effectiveRequest.payload.body || effectiveRequest.payload.summary) && (
-										<div className="max-h-72 overflow-y-auto rounded-[4px] border border-line bg-page p-3 text-[13px]">
-											<Markdown
-												text={effectiveRequest.payload.markdown ?? effectiveRequest.payload.body ?? effectiveRequest.payload.summary ?? ""}
-											/>
-										</div>
-									)}
-									{effectiveRequest.payload.footerNote && <p className="text-[11px] text-subtle">{effectiveRequest.payload.footerNote}</p>}
-									{effectiveRequest.payload.allowNote !== false && (
-										<input
-											type="text"
-											value={note}
-											onChange={(e) => setNote(e.target.value)}
-											placeholder="Optional feedback or revision note…"
-											disabled={busy}
-											aria-label="Herder review note"
-											className="h-8 w-full rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent"
-											data-herder-review-note=""
-										/>
-									)}
-									<div className="flex flex-wrap gap-2">
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ choice: "approve", ...(note.trim() ? { note: note.trim() } : {}) })}
-											className={cx(BUTTON.primary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-herder-approve=""
-										>
-											Approve
-										</button>
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ choice: "reject", ...(note.trim() ? { note: note.trim() } : {}) })}
-											className={cx(BUTTON.secondary, "h-7 text-[12px] text-red", APPROVAL_BTN_PRESS)}
-											data-herder-reject=""
-										>
-											Reject
-										</button>
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ cancelled: true })}
-											className={cx(BUTTON.quiet, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-approval-cancel=""
-										>
-											Cancel
-										</button>
-									</div>
-								</div>
-							)}
-
-							{effectiveRequest.method === "confirm" && effectiveRequest.message && (
-								<p className="mt-1.5 whitespace-pre-wrap text-[13px] text-muted">{effectiveRequest.message}</p>
-							)}
-							{effectiveRequest.method === "select" && (
-								<div className="mt-2.5 flex flex-wrap gap-1.5">
-									{effectiveRequest.options.map((opt) => (
-										<button
-											key={opt}
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ value: opt })}
-											className={cx(BUTTON.secondary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-approval-option={opt}
-										>
-											{opt}
-										</button>
-									))}
-									<button
-										type="button"
-										disabled={busy}
-										onClick={() => void submit({ cancelled: true })}
-										className={cx(BUTTON.quiet, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-										data-approval-cancel=""
-									>
-										Cancel
-									</button>
-								</div>
-							)}
-							{effectiveRequest.method === "confirm" && (
-								<div className="mt-3 flex flex-wrap gap-2">
-									<button
-										type="button"
-										disabled={busy}
-										onClick={() => void submit({ confirmed: true })}
-										className={cx(BUTTON.primary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-										data-approval-approve=""
-									>
-										Approve
-									</button>
-									<button
-										type="button"
-										disabled={busy}
-										onClick={() => void submit({ confirmed: false })}
-										className={cx(BUTTON.secondary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-										data-approval-deny=""
-									>
-										Deny
-									</button>
-									<button
-										type="button"
-										disabled={busy}
-										onClick={() => void submit({ cancelled: true })}
-										className={cx(BUTTON.quiet, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-										data-approval-cancel=""
-									>
-										Cancel
-									</button>
-								</div>
-							)}
-							{effectiveRequest.method === "input" && (
-								<form
-									className="mt-2.5 flex items-center gap-2"
-									onSubmit={(event) => {
-										event.preventDefault();
-										void submit({ value: inputValue });
-									}}
-								>
-									<input
-										type="text"
-										value={inputValue}
-										placeholder={effectiveRequest.placeholder ?? "Enter response…"}
-										disabled={busy}
-										onChange={(event) => {
-											dirtyRef.current = true;
-											setInputValue(event.target.value);
-										}}
-										className="h-8 min-w-0 flex-1 rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent"
-										data-approval-input=""
-									/>
-									<button type="submit" disabled={busy} className={cx(BUTTON.primary, "h-8 text-[12px]", APPROVAL_BTN_PRESS)} data-approval-submit="">
-										Submit
-									</button>
-									<button
-										type="button"
-										disabled={busy}
-										onClick={() => void submit({ cancelled: true })}
-										className={cx(BUTTON.quiet, "h-8 text-[12px]", APPROVAL_BTN_PRESS)}
-										data-approval-cancel=""
-									>
-										Cancel
-									</button>
-								</form>
-							)}
-							{effectiveRequest.method === "editor" && (
-								<form
-									className="mt-2.5 space-y-2"
-									onSubmit={(event) => {
-										event.preventDefault();
-										void submit({ value: inputValue });
-									}}
-								>
-									<textarea
-										value={inputValue}
-										disabled={busy}
-										rows={4}
-										onChange={(event) => {
-											dirtyRef.current = true;
-											setInputValue(event.target.value);
-										}}
-										className="w-full rounded-[4px] border border-line-strong bg-page p-2 font-mono text-[12px] text-ink outline-none focus:border-accent"
-										data-approval-editor=""
-									/>
-									<div className="flex gap-2">
-										<button type="submit" disabled={busy} className={cx(BUTTON.primary, "h-7 text-[12px]", APPROVAL_BTN_PRESS)} data-approval-submit="">
-											Submit
-										</button>
-										<button
-											type="button"
-											disabled={busy}
-											onClick={() => void submit({ cancelled: true })}
-											className={cx(BUTTON.quiet, "h-7 text-[12px]", APPROVAL_BTN_PRESS)}
-											data-approval-cancel=""
-										>
-											Cancel
-										</button>
-									</div>
-								</form>
-							)}
+							{renderBody(effectiveRequest)}
 							{displayError && (
-								<div
-									role="alert"
-									className="mt-2.5 rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red"
-									data-approval-error=""
-								>
+								<div role="alert" className="mt-2.5 rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red" data-approval-error="">
 									{displayError}
 								</div>
 							)}
@@ -803,69 +457,23 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 	);
 }
 
-// =========================================================================
-// DAG Session Entry Renderer
-// =========================================================================
-
 function EntryActionBar({
-	entryId,
-	copyTextValue,
-	connected,
-	onFork,
-	onNavigateTree,
-	className,
+	entryId, copyTextValue, connected, onFork, onNavigateTree, className,
 }: {
-	entryId: string;
-	copyTextValue?: string;
-	connected: boolean;
-	onFork: (entryId: string) => void;
-	onNavigateTree: (targetId: string) => void;
-	className?: string;
+	entryId: string; copyTextValue?: string; connected: boolean; onFork: (entryId: string) => void; onNavigateTree: (targetId: string) => void; className?: string;
 }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
-		<div
-			className={cx(
-				"mt-1.5 flex items-center gap-3 opacity-0 transition-opacity duration-(--dur-micro) ease-(--ease-standard) group-hover/entry:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
-				className,
-			)}
-		>
-			{copyTextValue && (
-				<button
-					type="button"
-					onClick={() => void copy(copyTextValue)}
-					className="text-[11px] text-subtle hover:text-ink"
-					data-entry-copy={entryId}
-				>
-					{copied ? "Copied" : "Copy"}
-				</button>
-			)}
-			<button
-				type="button"
-				disabled={!connected}
-				onClick={() => onFork(entryId)}
-				className="text-[11px] text-subtle hover:text-ink disabled:opacity-40"
-				data-entry-fork={entryId}
-			>
-				Fork here
-			</button>
-			<button
-				type="button"
-				disabled={!connected}
-				onClick={() => onNavigateTree(entryId)}
-				className="text-[11px] text-subtle hover:text-ink disabled:opacity-40"
-				data-entry-navigate={entryId}
-			>
-				Navigate branch
-			</button>
+		<div className={cx("mt-1.5 flex items-center gap-3 opacity-0 transition-opacity duration-(--dur-micro) ease-(--ease-standard) group-hover/entry:opacity-100 focus-within:opacity-100 motion-reduce:transition-none", className)}>
+			{copyTextValue && <button type="button" onClick={() => void copy(copyTextValue)} className="text-[11px] text-subtle hover:text-ink" data-entry-copy={entryId}>{copied ? "Copied" : "Copy"}</button>}
+			<button type="button" disabled={!connected} onClick={() => onFork(entryId)} className={ENTRY_ACTION_BTN} data-entry-fork={entryId}>Fork here</button>
+			<button type="button" disabled={!connected} onClick={() => onNavigateTree(entryId)} className={ENTRY_ACTION_BTN} data-entry-navigate={entryId}>Navigate branch</button>
 		</div>
 	);
 }
 
 export interface AssistantMessageSurfaceProps {
-	/** Stable identity key (`handoffKeys.get(entryId) ?? entryId` or live `messageId`). */
 	surfaceId: string;
-	/** Persisted session entry ID once settled (undefined while actively streaming). */
 	entryId?: string;
 	text: string;
 	images?: readonly AgentImage[];
@@ -877,36 +485,15 @@ export interface AssistantMessageSurfaceProps {
 	onNavigateTree?: (targetId: string) => void;
 }
 
-/**
- * Shared assistant message surface across live streaming and persisted `SessionEntry` states:
- * - Keeps identical component type, `StreamingMarkdown` frozen block keys, and DOM element identity
- *   when `handoffKeys` transfers `messageId -> entryId` on `entry_appended` (0 unmount/flicker).
- * - Reserves a fixed `20px` footer slot that crossfades (`120ms opacity`) from the working ring to
- *   `EntryActionBar` with 0px vertical layout jump.
- */
 export const AssistantMessageSurface = memo(function AssistantMessageSurface({
-	surfaceId,
-	entryId,
-	text,
-	images,
-	streaming,
-	surface = "agent",
-	connected,
-	compact = false,
-	onFork,
-	onNavigateTree,
+	surfaceId, entryId, text, images, streaming, surface = "agent", connected, compact = false, onFork, onNavigateTree,
 }: AssistantMessageSurfaceProps) {
 	return (
 		<div
-			className={cx(
-				"group/entry space-y-1.5 font-reading text-ink",
-				compact ? "text-[13px] leading-[1.52]" : "text-[15px] leading-[1.62]",
-			)}
+			className={cx("group/entry space-y-1.5 font-reading text-ink", compact ? "text-[13px] leading-[1.52]" : "text-[15px] leading-[1.62]")}
 			data-assistant-surface={surfaceId}
 			{...(streaming
-				? surface === "conversation"
-					? { "data-conversation-streaming": surfaceId }
-					: { "data-agent-streaming": surfaceId }
+				? surface === "conversation" ? { "data-conversation-streaming": surfaceId } : { "data-agent-streaming": surfaceId }
 				: { "data-agent-assistant": "", ...(entryId ? { "data-entry-id": entryId } : {}) })}
 		>
 			{text && <StreamingMarkdown text={text} streaming={streaming} showCursor={streaming} />}
@@ -914,22 +501,13 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				<div className="flex flex-wrap gap-2">
 					{images.map((img, index) => {
 						const check = classifyImageContent(img);
-						if (check.kind !== "allowed") return null;
-						return (
-							<img
-								key={`${entryId ?? surfaceId}-img-${index}`}
-								src={check.src}
-								alt=""
-								className="max-h-72 rounded-[6px] border border-line object-contain"
-							/>
-						);
+						return check.kind === "allowed" ? (
+							<img key={`${entryId ?? surfaceId}-img-${index}`} src={check.src} alt="" className="max-h-72 rounded-[6px] border border-line object-contain" />
+						) : null;
 					})}
 				</div>
 			)}
-			<div
-				className="relative mt-0.5 -mb-1 flex h-[16px] items-center"
-				data-assistant-footer-slot={streaming ? "streaming" : "settled"}
-			>
+			<div className="relative mt-0.5 -mb-1 flex h-[16px] items-center" data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
 				<span
 					aria-hidden={!streaming}
 					className={cx(
@@ -937,23 +515,11 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 						streaming ? "opacity-100" : "pointer-events-none opacity-0",
 					)}
 				>
-					{streaming && (
-						<>
-							<StatusGlyph mark="working" size={11} />
-							<span>Streaming…</span>
-						</>
-					)}
+					{streaming && (<><StatusGlyph mark="working" size={11} /><span>Streaming…</span></>)}
 				</span>
 				{!streaming && entryId && onFork && onNavigateTree && (
 					<div className="absolute inset-0 flex items-center">
-						<EntryActionBar
-							entryId={entryId}
-							copyTextValue={text || undefined}
-							connected={connected}
-							onFork={onFork}
-							onNavigateTree={onNavigateTree}
-							className="mt-0 h-[16px]"
-						/>
+						<EntryActionBar entryId={entryId} copyTextValue={text || undefined} connected={connected} onFork={onFork} onNavigateTree={onNavigateTree} className="mt-0 h-[16px]" />
 					</div>
 				)}
 			</div>
@@ -962,37 +528,13 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 });
 
 export const AssistantProseView = memo(function AssistantProseView({
-	item,
-	connected,
-	compact = false,
-	onFork,
-	onNavigateTree,
-}: {
-	item: AssistantProseItem;
-	connected: boolean;
-	compact?: boolean;
-	onFork: (entryId: string) => void;
-	onNavigateTree: (targetId: string) => void;
-}) {
-	return (
-		<AssistantMessageSurface
-			surfaceId={item.id}
-			entryId={item.id}
-			text={item.text}
-			images={item.images}
-			streaming={false}
-			connected={connected}
-			compact={compact}
-			onFork={onFork}
-			onNavigateTree={onNavigateTree}
-		/>
-	);
+	item, connected, compact = false, onFork, onNavigateTree,
+}: { item: AssistantProseItem; connected: boolean; compact?: boolean; onFork: (entryId: string) => void; onNavigateTree: (targetId: string) => void }) {
+	return <AssistantMessageSurface surfaceId={item.id} entryId={item.id} text={item.text} images={item.images} streaming={false} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />;
 });
 
 export interface UserPromptBubbleProps {
-	/** Stable identity key (`handoffKeys.get(entryId) ?? entryId` or live `optPrompt.id`). */
 	surfaceId: string;
-	/** Persisted session entry ID once settled (undefined while optimistic). */
 	entryId?: string;
 	text: string;
 	imageCount: number;
@@ -1004,22 +546,8 @@ export interface UserPromptBubbleProps {
 	onNavigateTree?: (targetId: string) => void;
 }
 
-/**
- * Shared user prompt bubble across optimistic (`t = 0ms`) and persisted `SessionEntry` states.
- * Keeping the exact same component type + `handoffKeys` key prevents DOM unmount/remount and
- * ensures `pika-bubble-morph` never replays when persisted `entry_appended` reconciles.
- */
 export const UserPromptBubble = memo(function UserPromptBubble({
-	surfaceId,
-	entryId,
-	text,
-	imageCount,
-	optimistic,
-	surface = "agent",
-	connected,
-	compact = false,
-	onFork,
-	onNavigateTree,
+	surfaceId, entryId, text, imageCount, optimistic, surface = "agent", connected, compact = false, onFork, onNavigateTree,
 }: UserPromptBubbleProps) {
 	return (
 		<div
@@ -1027,36 +555,16 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 			data-user-surface={surfaceId}
 			data-agent-user-prompt=""
 			{...(optimistic
-				? surface === "conversation"
-					? { "data-conversation-optimistic-prompt": surfaceId }
-					: { "data-agent-optimistic-prompt": surfaceId }
-				: entryId
-					? { "data-entry-id": entryId }
-					: {})}
+				? surface === "conversation" ? { "data-conversation-optimistic-prompt": surfaceId } : { "data-agent-optimistic-prompt": surfaceId }
+				: entryId ? { "data-entry-id": entryId } : {})}
 		>
-			<div
-				className={cx(
-					"w-fit max-w-[82%] rounded-[10px] border border-line/70 bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 font-reading text-ink",
-					compact ? "text-[13px] leading-[1.48]" : "text-[15px] leading-[1.52]",
-				)}
-			>
+			<div className={cx("w-fit max-w-[82%] rounded-[10px] border border-line/70 bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 font-reading text-ink", compact ? "text-[13px] leading-[1.48]" : "text-[15px] leading-[1.52]")}>
 				{text && <p className="whitespace-pre-wrap break-words">{text}</p>}
-				{imageCount > 0 && (
-					<p className={cx("mt-1 text-muted", optimistic ? "text-[11.5px]" : "text-[11px]")}>
-						{imageCount} attached image(s)
-					</p>
-				)}
+				{imageCount > 0 && <p className={cx("mt-1 text-muted", optimistic ? "text-[11.5px]" : "text-[11px]")}>{imageCount} attached image(s)</p>}
 			</div>
 			{!optimistic && entryId && onFork && onNavigateTree && (
 				<div className="absolute top-full right-1 z-10 flex h-[18px] items-center pt-0.5">
-					<EntryActionBar
-						entryId={entryId}
-						copyTextValue={text || undefined}
-						connected={connected}
-						onFork={onFork}
-						onNavigateTree={onNavigateTree}
-						className="mt-0"
-					/>
+					<EntryActionBar entryId={entryId} copyTextValue={text || undefined} connected={connected} onFork={onFork} onNavigateTree={onNavigateTree} className="mt-0" />
 				</div>
 			)}
 		</div>
@@ -1064,23 +572,10 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 });
 
 export const SessionEntryView = memo(function SessionEntryView({
-	entry,
-	loadedContent,
-	loadingEntry,
-	connected,
-	compact = false,
-	onReadEntry,
-	onFork,
-	onNavigateTree,
+	entry, loadedContent, loadingEntry, connected, compact = false, onReadEntry, onFork, onNavigateTree,
 }: {
-	entry: AgentAttachEntry;
-	loadedContent?: string;
-	loadingEntry: boolean;
-	connected: boolean;
-	compact?: boolean;
-	onReadEntry?: (entryId: string) => void;
-	onFork: (entryId: string) => void;
-	onNavigateTree: (targetId: string) => void;
+	entry: AgentAttachEntry; loadedContent?: string; loadingEntry: boolean; connected: boolean; compact?: boolean;
+	onReadEntry?: (entryId: string) => void; onFork: (entryId: string) => void; onNavigateTree: (targetId: string) => void;
 }) {
 	const showLoadingEntry = useDelayedPending(loadingEntry);
 
@@ -1092,29 +587,16 @@ export const SessionEntryView = memo(function SessionEntryView({
 					<span className="font-mono text-[11px] text-subtle">{entry.type}</span>
 					<span className="tnum text-[11.5px] text-muted">{formatBytes(entry.byteLength)}</span>
 					{!loadedContent && onReadEntry && (
-						<button
-							type="button"
-							disabled={!connected || loadingEntry}
-							onClick={() => onReadEntry(entry.id)}
-							className={cx(BUTTON.secondary, "ml-auto inline-flex h-6 items-center gap-1.5 px-2 text-[11.5px]")}
-							data-load-oversized={entry.id}
-						>
+						<button type="button" disabled={!connected || loadingEntry} onClick={() => onReadEntry(entry.id)} className={cx(BUTTON.secondary, "ml-auto inline-flex h-6 items-center gap-1.5 px-2 text-[11.5px]")} data-load-oversized={entry.id}>
 							{showLoadingEntry && <WorkingRing size={10} />}
 							<span>{showLoadingEntry ? "Streaming chunks…" : "Load full entry"}</span>
 						</button>
 					)}
 				</div>
 				{loadedContent ? (
-					<pre
-						className="mt-2 max-h-96 overflow-auto rounded-[4px] border border-line bg-page p-2 font-mono text-[11.5px] whitespace-pre-wrap"
-						data-oversized-loaded={entry.id}
-					>
-						{loadedContent}
-					</pre>
+					<pre className="mt-2 max-h-96 overflow-auto rounded-[4px] border border-line bg-page p-2 font-mono text-[11.5px] whitespace-pre-wrap" data-oversized-loaded={entry.id}>{loadedContent}</pre>
 				) : (
-					<pre className="mt-2 overflow-x-auto font-mono text-[11.5px] whitespace-pre-wrap text-muted">
-						{sanitize(entry.preview)}
-					</pre>
+					<pre className="mt-2 overflow-x-auto font-mono text-[11.5px] whitespace-pre-wrap text-muted">{sanitize(entry.preview)}</pre>
 				)}
 			</div>
 		);
@@ -1126,21 +608,8 @@ export const SessionEntryView = memo(function SessionEntryView({
 
 	if (role === "user") {
 		const { text, images } = extractTextFromContent(msg?.content);
-		return (
-			<UserPromptBubble
-				surfaceId={rec.id}
-				entryId={rec.id}
-				text={text}
-				imageCount={images.length}
-				optimistic={false}
-				connected={connected}
-				compact={compact}
-				onFork={onFork}
-				onNavigateTree={onNavigateTree}
-			/>
-		);
+		return <UserPromptBubble surfaceId={rec.id} entryId={rec.id} text={text} imageCount={images.length} optimistic={false} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />;
 	}
-
 	if (rec.type === "compaction") {
 		return (
 			<div className="flex items-center gap-3 py-1 text-[11.5px] text-subtle" data-entry-compaction={rec.id}>
@@ -1150,20 +619,10 @@ export const SessionEntryView = memo(function SessionEntryView({
 			</div>
 		);
 	}
-
 	return null;
 });
 
-/** Floating Graphite "Jump to bottom" chip shown when scrolled up away from live output. */
-export function JumpToBottomChip({
-	visible,
-	hasUnread,
-	onClick,
-}: {
-	visible: boolean;
-	hasUnread: boolean;
-	onClick: () => void;
-}) {
+export function JumpToBottomChip({ visible, hasUnread, onClick }: { visible: boolean; hasUnread: boolean; onClick: () => void }) {
 	if (!visible) return null;
 	return (
 		<div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
@@ -1175,28 +634,9 @@ export function JumpToBottomChip({
 				data-jump-unread={hasUnread ? "true" : "false"}
 				className="hud-pop pointer-events-auto inline-flex h-[28px] items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-[12px] font-medium text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] motion-reduce:transition-none"
 			>
-				{hasUnread && (
-					<span
-						className="size-1.5 shrink-0 rounded-full bg-blue-glyph"
-						data-jump-unread-dot=""
-						aria-hidden="true"
-					/>
-				)}
+				{hasUnread && <span className="size-1.5 shrink-0 rounded-full bg-blue-glyph" data-jump-unread-dot="" aria-hidden="true" />}
 				<span>Jump to bottom</span>
-				<svg
-					width="12"
-					height="12"
-					viewBox="0 0 16 16"
-					fill="none"
-					stroke="currentColor"
-					strokeWidth="1.6"
-					strokeLinecap="round"
-					strokeLinejoin="round"
-					aria-hidden="true"
-					className="shrink-0 text-muted"
-				>
-					<path d="M8 3.25v9.5M4.25 9.25 8 13l3.75-3.75" />
-				</svg>
+				<ArrowDown size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0 text-muted" />
 			</button>
 		</div>
 	);
@@ -1227,89 +667,36 @@ export interface AgentLiveStreamRegionProps {
 	onFork: (entryId: string) => void;
 	onNavigateTree: (targetId: string) => void;
 	onStreamMutate?: () => void;
-	/** Active pending approval requests merged with `resolvedApprovals` under a single mounted `<ApprovalCard>` key. */
 	pendingRequests?: readonly PendingAgentUIRequest[];
-	/** Persistent resolved approval records rendered chronologically at their `anchorEntryId` slot. */
 	resolvedApprovals?: readonly ResolvedApprovalRecord[];
-	/** Optional active speculative phase driving staged status via `useDelayedPending`. */
 	speculativePhase?: SpeculativePhase;
-	/** Optional rollback info from `AgentMutationMeta.lastRollback` for approval lane errors. */
 	lastRollback?: AgentMutationMeta["lastRollback"];
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
 }
 
-function speculativeStatusLabel(phase: SpeculativePhase, surface: "agent" | "conversation"): string {
-	switch (phase) {
-		case "creating_worktree":
-			return "Creating worktree…";
-		case "spawning":
-			return surface === "conversation" ? "Starting conversation…" : "Starting agent…";
-		case "attaching":
-		case "hydrating":
-			return "Hydrating session…";
-		case "queued":
-			return "Queued (worker pool busy)…";
-	}
+const speculativeStatusLabel = (phase: SpeculativePhase, surface: "agent" | "conversation") =>
+	phase === "creating_worktree" ? "Creating worktree…" : phase === "spawning" ? (surface === "conversation" ? "Starting conversation…" : "Starting agent…") : phase === "queued" ? "Queued (worker pool busy)…" : "Hydrating session…";
+
+interface ApprovalRenderItem { requestId: string; request?: PendingAgentUIRequest; resolved?: ResolvedApprovalRecord; anchorEntryId: string | null }
+
+const approvalResolutionToRecord = (item: ApprovalResolutionItem): ResolvedApprovalRecord => ({
+	requestId: item.requestId, method: item.method, title: item.title,
+	...(item.summary ? { summary: item.summary } : {}), outcomeTone: item.outcomeTone, decisionLabel: item.decisionLabel,
+	...(item.note ? { note: item.note } : {}), anchorEntryId: null, resolvedAt: item.resolvedAt, phase: "settled",
+});
+
+function toggleKeysInSet(prev: ReadonlySet<string>, keys: readonly string[], next: boolean): ReadonlySet<string> {
+	if (keys.every((k) => prev.has(k) === next)) return prev;
+	const copy = new Set(prev);
+	for (const key of keys) next ? copy.add(key) : copy.delete(key);
+	return copy;
 }
 
-interface ApprovalRenderItem {
-	requestId: string;
-	request?: PendingAgentUIRequest;
-	resolved?: ResolvedApprovalRecord;
-	anchorEntryId: string | null;
-}
-
-function approvalResolutionToRecord(item: ApprovalResolutionItem): ResolvedApprovalRecord {
-	return {
-		requestId: item.requestId,
-		method: item.method,
-		title: item.title,
-		...(item.summary ? { summary: item.summary } : {}),
-		outcomeTone: item.outcomeTone,
-		decisionLabel: item.decisionLabel,
-		...(item.note ? { note: item.note } : {}),
-		anchorEntryId: null,
-		resolvedAt: item.resolvedAt,
-		phase: "settled",
-	};
-}
-
-/**
- * Isolated leaf transcript region subscribing directly to `AgentStreamStore` via `useSyncExternalStore`.
- * - High-frequency `message_update` / `bash_execution_update` ticks re-render ONLY this leaf and the active
- *   tail block (0 re-renders in `Workspace`, `AgentRail`, `AgentThreadView`, `ComposerDock`, or memoized completed items).
- * - Renders persisted `grouped` items and live streaming messages in one flat keyed array so `handoffKeys`
- *   transfers live `AssistantMessageSurface` DOM nodes into persisted entries with 0 unmount/flicker.
- * - Carries `StreamingThinkingBlock -> WorklogGroupView` disclosure state via controlled `ReadonlySet<string>` state.
- */
 export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
-	streamSource,
-	node,
-	agentId,
-	surface = "agent",
-	grouped,
-	hasVisibleEntries,
-	visibleOptimisticPrompts,
-	loadedEntries,
-	loadingEntries,
-	fallbackStreamingMessages,
-	fallbackBashExecutions,
-	running,
-	connected,
-	compact = false,
-	attaching = false,
-	emptyMessage,
-	pendingWakingLabel,
-	pendingThinkingLabel,
-	onReadEntry,
-	onFork,
-	onNavigateTree,
-	onStreamMutate,
-	pendingRequests = [],
-	resolvedApprovals = [],
-	speculativePhase,
-	lastRollback,
-	onRespond,
+	streamSource, node, agentId, surface = "agent", grouped, hasVisibleEntries, visibleOptimisticPrompts, loadedEntries, loadingEntries,
+	fallbackStreamingMessages, fallbackBashExecutions, running, connected, compact = false, attaching = false, emptyMessage,
+	pendingWakingLabel, pendingThinkingLabel, onReadEntry, onFork, onNavigateTree, onStreamMutate,
+	pendingRequests = [], resolvedApprovals = [], speculativePhase, lastRollback, onRespond,
 }: AgentLiveStreamRegionProps) {
 	const stream = useAgentStream(streamSource, node, agentId);
 	const liveStreamingMessages = stream ? stream.streamingMessages : fallbackStreamingMessages;
@@ -1322,138 +709,70 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	const handleToggleWorklogExpanded = useCallback((encodedKeys: string, next: boolean) => {
 		const keys = encodedKeys.split("\0").filter(Boolean);
 		if (keys.length === 0) return;
-		setExpandedWorklogKeys((prev) => {
-			const alreadyMatches = next ? keys.every((k) => prev.has(k)) : keys.every((k) => !prev.has(k));
-			if (alreadyMatches) return prev;
-			const copy = new Set(prev);
-			for (const key of keys) {
-				if (next) copy.add(key);
-				else copy.delete(key);
-			}
-			return copy;
-		});
-		if (!next) {
-			setExpandedLiveThinkingKeys((prev) => {
-				if (keys.every((k) => !prev.has(k))) return prev;
-				const copy = new Set(prev);
-				for (const key of keys) copy.delete(key);
-				return copy;
-			});
-		}
+		setExpandedWorklogKeys((prev) => toggleKeysInSet(prev, keys, next));
+		if (!next) setExpandedLiveThinkingKeys((prev) => toggleKeysInSet(prev, keys, false));
 	}, []);
 
 	const handleToggleLiveThinking = useCallback((turnKey: string, next: boolean) => {
-		setExpandedWorklogKeys((prev) => {
-			if (prev.has(turnKey) === next) return prev;
-			const copy = new Set(prev);
-			if (next) copy.add(turnKey);
-			else copy.delete(turnKey);
-			return copy;
-		});
-		setExpandedLiveThinkingKeys((prev) => {
-			if (prev.has(turnKey) === next) return prev;
-			const copy = new Set(prev);
-			if (next) copy.add(turnKey);
-			else copy.delete(turnKey);
-			return copy;
-		});
+		setExpandedWorklogKeys((prev) => toggleKeysInSet(prev, [turnKey], next));
+		setExpandedLiveThinkingKeys((prev) => toggleKeysInSet(prev, [turnKey], next));
 	}, []);
 
-	const notifyStreamMutate = useEffectEvent(() => {
-		onStreamMutate?.();
-	});
-
+	const notifyStreamMutate = useEffectEvent(() => onStreamMutate?.());
 	useEffect(() => {
-		if (liveStreamingMessages.length > 0 || liveBashExecutions.length > 0) {
-			notifyStreamMutate();
-		}
+		if (liveStreamingMessages.length > 0 || liveBashExecutions.length > 0) notifyStreamMutate();
 	}, [liveBashExecutions, liveStreamingMessages]);
 
 	const { anchoredApprovals, trailingApprovals } = useMemo(() => {
-		const entryIdToGroupIndex = new Map<string, number>();
-		const persistedApprovalRequestIds = new Set<string>();
-		for (let i = 0; i < grouped.length; i++) {
-			const item = grouped[i]!;
+		const indexById = new Map<string, number>();
+		const seenIds = new Set<string>();
+		grouped.forEach((item, i) => {
 			if (item.kind === "worklog") {
-				entryIdToGroupIndex.set(item.id, i);
-				entryIdToGroupIndex.set(item.firstEntryId, i);
-				entryIdToGroupIndex.set(item.lastEntryId, i);
-				for (const id of item.entryIds) {
-					entryIdToGroupIndex.set(id, i);
-				}
+				indexById.set(item.id, i);
+				indexById.set(item.firstEntryId, i);
+				indexById.set(item.lastEntryId, i);
+				for (const id of item.entryIds) indexById.set(id, i);
 			} else if (item.kind === "assistant") {
-				entryIdToGroupIndex.set(item.id, i);
+				indexById.set(item.id, i);
 			} else if (item.kind === "approval_resolution") {
-				entryIdToGroupIndex.set(item.entryId, i);
-				persistedApprovalRequestIds.add(item.requestId);
+				indexById.set(item.entryId, i);
+				seenIds.add(item.requestId);
 			} else {
-				entryIdToGroupIndex.set(item.entry.id, i);
+				indexById.set(item.entry.id, i);
 			}
-		}
+		});
 
 		const merged: ApprovalRenderItem[] = [];
-		const seenIds = new Set<string>(persistedApprovalRequestIds);
 		for (const rec of resolvedApprovals) {
 			if (seenIds.has(rec.requestId)) continue;
 			seenIds.add(rec.requestId);
-			merged.push({
-				requestId: rec.requestId,
-				...(rec.pendingSnapshot ? { request: rec.pendingSnapshot } : {}),
-				resolved: rec,
-				anchorEntryId: rec.anchorEntryId,
-			});
+			merged.push({ requestId: rec.requestId, ...(rec.pendingSnapshot ? { request: rec.pendingSnapshot } : {}), resolved: rec, anchorEntryId: rec.anchorEntryId });
 		}
 		for (const req of pendingRequests) {
 			if (seenIds.has(req.id)) continue;
 			seenIds.add(req.id);
-			merged.push({
-				requestId: req.id,
-				request: req,
-				anchorEntryId: null,
-			});
+			merged.push({ requestId: req.id, request: req, anchorEntryId: null });
 		}
 
 		const anchored = new Map<number, ApprovalRenderItem[]>();
 		const trailing: ApprovalRenderItem[] = [];
 		for (const item of merged) {
-			const slot = item.anchorEntryId !== null ? entryIdToGroupIndex.get(item.anchorEntryId) : undefined;
-			if (slot !== undefined) {
-				const bucket = anchored.get(slot);
-				if (bucket) bucket.push(item);
-				else anchored.set(slot, [item]);
-			} else {
-				trailing.push(item);
-			}
+			const slot = item.anchorEntryId !== null ? indexById.get(item.anchorEntryId) : undefined;
+			if (slot !== undefined) (anchored.get(slot) ?? (anchored.set(slot, []), anchored.get(slot)!)).push(item);
+			else trailing.push(item);
 		}
 		return { anchoredApprovals: anchored, trailingApprovals: trailing };
 	}, [grouped, pendingRequests, resolvedApprovals]);
 
-	const isEmpty =
-		!hasVisibleEntries &&
-		visibleOptimisticPrompts.length === 0 &&
-		liveStreamingMessages.length === 0 &&
-		liveBashExecutions.length === 0 &&
-		resolvedApprovals.length === 0 &&
-		speculativePhase === undefined;
+	const isEmpty = !hasVisibleEntries && visibleOptimisticPrompts.length === 0 && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0 && resolvedApprovals.length === 0 && speculativePhase === undefined;
 	const showAttaching = useDelayedPending(attaching && isEmpty);
-	const hasPendingWork =
-		(visibleOptimisticPrompts.length > 0 || speculativePhase !== undefined) &&
-		liveStreamingMessages.length === 0 &&
-		liveBashExecutions.length === 0;
-	const showSpeculativeStatus = useDelayedPending(hasPendingWork && speculativePhase !== undefined, {
-		showDelayMs: 200,
-		minHoldMs: 300,
-	});
+	const hasPendingWork = (visibleOptimisticPrompts.length > 0 || speculativePhase !== undefined) && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0;
+	const showSpeculativeStatus = useDelayedPending(hasPendingWork && speculativePhase !== undefined, { showDelayMs: 200, minHoldMs: 300 });
 	const showPendingStatus = hasPendingWork && (speculativePhase !== undefined ? showSpeculativeStatus : true);
-	const pendingStatusText = speculativePhase
-		? speculativeStatusLabel(speculativePhase, surface)
-		: visibleOptimisticPrompts.some((p) => p.waking)
-			? pendingWakingLabel
-			: pendingThinkingLabel;
+	const pendingStatusText = speculativePhase ? speculativeStatusLabel(speculativePhase, surface) : visibleOptimisticPrompts.some((p) => p.waking) ? pendingWakingLabel : pendingThinkingLabel;
 
 	const renderApproval = (item: ApprovalRenderItem) => {
-		const respondLane = `agent:${agentId}:respond:${item.requestId}`;
-		const rollbackMsg = lastRollback?.lane === respondLane ? lastRollback.message : undefined;
+		const rollbackMsg = lastRollback?.lane === `agent:${agentId}:respond:${item.requestId}` ? lastRollback.message : undefined;
 		return (
 			<ApprovalCard
 				key={`${agentId}:${item.requestId}`}
@@ -1467,28 +786,18 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	};
 
 	const nodes: ReactNode[] = [];
-
 	if (isEmpty) {
 		if (attaching) {
 			if (showAttaching) {
 				nodes.push(
-					<div
-						key="__attaching__"
-						className="flex items-center justify-center gap-2 py-8 text-[12.5px] text-subtle"
-						data-agent-attaching=""
-					>
-						<WorkingRing size={12} />
-						<span>Loading thread…</span>
+					<div key="__attaching__" className="flex items-center justify-center gap-2 py-8 text-[12.5px] text-subtle" data-agent-attaching="">
+						<WorkingRing size={12} /><span>Loading thread…</span>
 					</div>,
 				);
 			}
 		} else {
 			nodes.push(
-				<p
-					key="__empty__"
-					className={cx("text-center text-[13px] text-subtle", surface === "conversation" ? "py-10" : "py-6")}
-					{...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}
-				>
+				<p key="__empty__" className={cx("text-center text-[13px] text-subtle", surface === "conversation" ? "py-10" : "py-6")} {...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}>
 					{emptyMessage}
 				</p>,
 			);
@@ -1496,190 +805,68 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	}
 
 	const lastGroupIndex = grouped.length - 1;
-	for (let index = 0; index < grouped.length; index++) {
-		const item = grouped[index]!;
-		const isLastGroup = index === lastGroupIndex;
+	grouped.forEach((item, index) => {
 		if (item.kind === "worklog") {
 			const worklogKeys = collectWorklogKeys(item, handoffKeys);
-			const isExpanded = worklogKeys.some((key) => expandedWorklogKeys.has(key));
-			const hasExpandedLiveThinking = worklogKeys.some((key) => expandedLiveThinkingKeys.has(key));
 			nodes.push(
 				<WorklogGroupView
 					key={item.id}
 					block={item}
-					isLive={running && isLastGroup}
-					expanded={isExpanded}
+					isLive={running && index === lastGroupIndex}
+					expanded={worklogKeys.some((key) => expandedWorklogKeys.has(key))}
 					turnKey={worklogKeys.join("\0")}
 					onToggleExpanded={handleToggleWorklogExpanded}
-					defaultThinkingExpanded={hasExpandedLiveThinking}
+					defaultThinkingExpanded={worklogKeys.some((key) => expandedLiveThinkingKeys.has(key))}
 					{...(connected ? { onFork, onNavigateTree } : {})}
 				/>,
 			);
 		} else if (item.kind === "assistant") {
 			const surfaceKey = handoffKeys.get(item.id) ?? item.id;
-			nodes.push(
-				<AssistantMessageSurface
-					key={surfaceKey}
-					surfaceId={surfaceKey}
-					entryId={item.id}
-					text={item.text}
-					images={item.images}
-					streaming={false}
-					surface={surface}
-					connected={connected}
-					compact={compact}
-					onFork={onFork}
-					onNavigateTree={onNavigateTree}
-				/>,
-			);
+			nodes.push(<AssistantMessageSurface key={surfaceKey} surfaceId={surfaceKey} entryId={item.id} text={item.text} images={item.images} streaming={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
 		} else if (item.kind === "approval_resolution") {
-			const approvalKey = handoffKeys.get(item.entryId) ?? item.id;
-			const persistedRecord = approvalResolutionToRecord(item);
-			nodes.push(
-				<ApprovalCard
-					key={approvalKey}
-					agentId={agentId}
-					entryId={item.entryId}
-					persisted
-					resolved={persistedRecord}
-				/>,
-			);
+			nodes.push(<ApprovalCard key={handoffKeys.get(item.entryId) ?? item.id} agentId={agentId} entryId={item.entryId} persisted resolved={approvalResolutionToRecord(item)} />);
 		} else {
 			const entryKey = handoffKeys.get(item.entry.id) ?? item.entry.id;
 			const userRecord = !isOversizedStub(item.entry) ? (item.entry as SessionEntryRecord) : undefined;
 			const userMsg = userRecord ? asRecord(userRecord.message) : undefined;
 			if (userRecord && userMsg?.role === "user") {
 				const { text, images } = extractTextFromContent(userMsg.content);
-				nodes.push(
-					<UserPromptBubble
-						key={entryKey}
-						surfaceId={entryKey}
-						entryId={userRecord.id}
-						text={text}
-						imageCount={images.length}
-						optimistic={false}
-						surface={surface}
-						connected={connected}
-						compact={compact}
-						onFork={onFork}
-						onNavigateTree={onNavigateTree}
-					/>,
-				);
+				nodes.push(<UserPromptBubble key={entryKey} surfaceId={entryKey} entryId={userRecord.id} text={text} imageCount={images.length} optimistic={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
 			} else {
-				nodes.push(
-					<SessionEntryView
-						key={entryKey}
-						entry={item.entry}
-						loadedContent={loadedEntries?.[item.entry.id]}
-						loadingEntry={loadingEntries.has(item.entry.id)}
-						connected={connected}
-						compact={compact}
-						{...(onReadEntry ? { onReadEntry } : {})}
-						onFork={onFork}
-						onNavigateTree={onNavigateTree}
-					/>,
-				);
+				nodes.push(<SessionEntryView key={entryKey} entry={item.entry} loadedContent={loadedEntries?.[item.entry.id]} loadingEntry={loadingEntries.has(item.entry.id)} connected={connected} compact={compact} {...(onReadEntry ? { onReadEntry } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
 			}
 		}
-		const anchoredHere = anchoredApprovals.get(index);
-		if (anchoredHere) {
-			for (const approval of anchoredHere) {
-				nodes.push(renderApproval(approval));
-			}
-		}
-	}
+		for (const approval of anchoredApprovals.get(index) ?? []) nodes.push(renderApproval(approval));
+	});
 
 	for (const prompt of visibleOptimisticPrompts) {
-		nodes.push(
-			<UserPromptBubble
-				key={prompt.id}
-				surfaceId={prompt.id}
-				text={prompt.text}
-				imageCount={prompt.imageCount}
-				optimistic={true}
-				surface={surface}
-				connected={connected}
-				compact={compact}
-			/>,
-		);
+		nodes.push(<UserPromptBubble key={prompt.id} surfaceId={prompt.id} text={prompt.text} imageCount={prompt.imageCount} optimistic surface={surface} connected={connected} compact={compact} />);
 	}
-
 	if (showPendingStatus) {
 		nodes.push(
-			<div
-				key="__pending-status__"
-				className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle"
-				{...(speculativePhase ? { "data-speculative-phase": speculativePhase } : {})}
-				{...(surface === "conversation"
-					? { "data-conversation-pending-status": "" }
-					: { "data-agent-pending-status": "" })}
-			>
-				<StatusGlyph mark="working" size={11} />
-				<span>{pendingStatusText}</span>
+			<div key="__pending-status__" className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle" {...(speculativePhase ? { "data-speculative-phase": speculativePhase } : {})} {...(surface === "conversation" ? { "data-conversation-pending-status": "" } : { "data-agent-pending-status": "" })}>
+				<StatusGlyph mark="working" size={11} /><span>{pendingStatusText}</span>
 			</div>,
 		);
 	}
-
 	for (const msg of liveStreamingMessages) {
 		if (msg.thinking) {
-			nodes.push(
-				<StreamingThinkingBlock
-					key={`thinking:${msg.messageId}`}
-					thinking={msg.thinking}
-					expanded={expandedWorklogKeys.has(msg.messageId)}
-					turnKey={msg.messageId}
-					onToggleExpanded={handleToggleLiveThinking}
-				/>,
-			);
+			nodes.push(<StreamingThinkingBlock key={`thinking:${msg.messageId}`} thinking={msg.thinking} expanded={expandedWorklogKeys.has(msg.messageId)} turnKey={msg.messageId} onToggleExpanded={handleToggleLiveThinking} />);
 		}
-		nodes.push(
-			<AssistantMessageSurface
-				key={msg.messageId}
-				surfaceId={msg.messageId}
-				text={msg.text}
-				streaming={true}
-				surface={surface}
-				connected={connected}
-				compact={compact}
-			/>,
-		);
+		nodes.push(<AssistantMessageSurface key={msg.messageId} surfaceId={msg.messageId} text={msg.text} streaming surface={surface} connected={connected} compact={compact} />);
 	}
-
-	for (const bash of liveBashExecutions) {
-		nodes.push(
-			<StreamingBashBlock
-				key={`bash:${bash.id}`}
-				id={bash.id}
-				command={bash.command}
-				stdout={bash.stdout}
-				stderr={bash.stderr}
-			/>,
-		);
-	}
-
-	for (const approval of trailingApprovals) {
-		nodes.push(renderApproval(approval));
-	}
+	for (const bash of liveBashExecutions) nodes.push(<StreamingBashBlock key={`bash:${bash.id}`} id={bash.id} command={bash.command} stdout={bash.stdout} stderr={bash.stderr} />);
+	for (const approval of trailingApprovals) nodes.push(renderApproval(approval));
 
 	return <>{nodes}</>;
 });
 
 export function LiveDescendantInspector({
-	selection,
-	fallbackSubagents,
-	fallbackHerderRuns,
-	fallbackCouncils,
-	connected,
-	onClose,
-	onStopTask,
+	selection, fallbackSubagents, fallbackHerderRuns, fallbackCouncils, connected, onClose, onStopTask,
 }: {
-	selection: DescendantSelection;
-	fallbackSubagents?: Record<string, unknown>;
-	fallbackHerderRuns?: Readonly<Record<string, Record<string, unknown>>>;
-	fallbackCouncils?: Readonly<Record<string, Record<string, unknown>>>;
-	connected: boolean;
-	onClose: () => void;
-	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	selection: DescendantSelection; fallbackSubagents?: Record<string, unknown>;
+	fallbackHerderRuns?: Readonly<Record<string, Record<string, unknown>>>; fallbackCouncils?: Readonly<Record<string, Record<string, unknown>>>;
+	connected: boolean; onClose: () => void; onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 }) {
 	const stream = useOptionalTargetAgentStream();
 	const subagentsTelemetry = stream?.subagentsTelemetry ?? fallbackSubagents;
@@ -1689,48 +876,31 @@ export function LiveDescendantInspector({
 	const liveSelection = useMemo<DescendantSelection>(() => {
 		switch (selection.kind) {
 			case "subagent": {
-				const found = parseSubagentTree(subagentsTelemetry).nodes.find((n) => n.subagentId === selection.node.subagentId);
-				return found ? { kind: "subagent", node: found } : selection;
+				const node = parseSubagentTree(subagentsTelemetry).nodes.find((n) => n.subagentId === selection.node.subagentId);
+				return node ? { kind: "subagent", node } : selection;
 			}
 			case "herder_run": {
-				const found = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
-				return found ? { kind: "herder_run", run: found } : selection;
+				const run = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
+				return run ? { kind: "herder_run", run } : selection;
 			}
 			case "herder_step": {
-				const foundRun = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
-				const foundStep = foundRun?.steps.find((s) => s.stepId === selection.step.stepId);
-				return foundRun && foundStep ? { kind: "herder_step", run: foundRun, step: foundStep } : selection;
+				const run = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
+				const step = run?.steps.find((s) => s.stepId === selection.step.stepId);
+				return run && step ? { kind: "herder_step", run, step } : selection;
 			}
 			case "council": {
-				const found = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
-				return found ? { kind: "council", council: found } : selection;
+				const council = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
+				return council ? { kind: "council", council } : selection;
 			}
 			case "council_advisor": {
-				const foundCouncil = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
-				const foundAdvisor = foundCouncil?.advisors.find((a) => a.advisorId === selection.advisor.advisorId);
-				return foundCouncil && foundAdvisor ? { kind: "council_advisor", council: foundCouncil, advisor: foundAdvisor } : selection;
+				const council = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
+				const advisor = council?.advisors.find((a) => a.advisorId === selection.advisor.advisorId);
+				return council && advisor ? { kind: "council_advisor", council, advisor } : selection;
 			}
 		}
 	}, [councils, herderRuns, selection, subagentsTelemetry]);
 
-	return (
-		<DescendantInspector
-			selection={liveSelection}
-			connected={connected}
-			onClose={onClose}
-			{...(onStopTask ? { onStopTask } : {})}
-		/>
-	);
-}
-
-function MoreDotsGlyph() {
-	return (
-		<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-			<circle cx="3.5" cy="8" r="1.25" />
-			<circle cx="8" cy="8" r="1.25" />
-			<circle cx="12.5" cy="8" r="1.25" />
-		</svg>
-	);
+	return <DescendantInspector selection={liveSelection} connected={connected} onClose={onClose} {...(onStopTask ? { onStopTask } : {})} />;
 }
 
 export interface AgentOverflowMenuProps {
@@ -1750,27 +920,16 @@ export interface AgentOverflowMenuProps {
 	triggerClassName?: string;
 }
 
-/** Shared `⋯` thread overflow menu used in the v2 top strip, WorkspaceView's TabStrip, and standalone headers. */
 export function AgentOverflowMenu({
-	agent,
-	home,
-	connected,
-	running,
-	compacting = false,
-	onCommand,
-	onStop,
-	onArchive,
-	onDelete,
-	onOpenBrowser,
-	onOpenShell,
-	onOpenDesktop,
-	onError,
-	triggerClassName,
+	agent, home, connected, running, compacting = false, onCommand, onStop, onArchive, onDelete,
+	onOpenBrowser, onOpenShell, onOpenDesktop, onError, triggerClassName,
 }: AgentOverflowMenuProps) {
-	const reportError = (failure: unknown) => {
-		onError?.(failure);
-	};
-	const hasSurfaceActions = Boolean(onOpenShell || onOpenBrowser || onOpenDesktop);
+	const reportError = (failure: unknown) => onError?.(failure);
+	const surfaceActions = [
+		onOpenShell && { label: "New Shell", attr: "data-open-shell-tab", run: onOpenShell },
+		onOpenBrowser && { label: "Open Browser", attr: "data-open-browser-tab", run: () => onOpenBrowser(agent.agentId) },
+		onOpenDesktop && { label: "Open Desktop", attr: "data-open-desktop", run: onOpenDesktop },
+	].filter(Boolean) as Array<{ label: string; attr: string; run: () => void }>;
 
 	return (
 		<DropdownMenu modal={false}>
@@ -1779,93 +938,43 @@ export function AgentOverflowMenu({
 				aria-label="Thread actions"
 				data-tip="Thread actions"
 				data-agent-overflow-menu=""
-				className={
-					triggerClassName ??
-					"inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost outline-none focus-visible:outline-2 focus-visible:outline-accent"
-				}
+				className={triggerClassName ?? "inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost outline-none focus-visible:outline-2 focus-visible:outline-accent"}
 			>
-				<MoreDotsGlyph />
+				<Ellipsis size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 			</DropdownMenuTrigger>
 			<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[200px]" data-agent-overflow-content="">
-				{hasSurfaceActions && (
+				{surfaceActions.length > 0 && (
 					<>
-						{onOpenShell && (
-							<DropdownMenuItem disabled={!connected} onClick={() => onOpenShell()} data-open-shell-tab="">
-								New Shell
-							</DropdownMenuItem>
-						)}
-						{onOpenBrowser && (
-							<DropdownMenuItem disabled={!connected} onClick={() => onOpenBrowser(agent.agentId)} data-open-browser-tab="">
-								Open Browser
-							</DropdownMenuItem>
-						)}
-						{onOpenDesktop && (
-							<DropdownMenuItem disabled={!connected} onClick={() => onOpenDesktop()} data-open-desktop="">
-								Open Desktop
-							</DropdownMenuItem>
-						)}
+						{surfaceActions.map((act) => (
+							<DropdownMenuItem key={act.attr} disabled={!connected} onClick={act.run} {...{ [act.attr]: "" }}>{act.label}</DropdownMenuItem>
+						))}
 						<DropdownMenuSeparator />
 					</>
 				)}
-				<DropdownMenuItem
-					disabled={!connected || compacting}
-					onClick={() => void onCommand(agent.agentId, { type: "compact" }).catch(reportError)}
-					data-agent-compact=""
-				>
+				<DropdownMenuItem disabled={!connected || compacting} onClick={() => void onCommand(agent.agentId, { type: "compact" }).catch(reportError)} data-agent-compact="">
 					{compacting ? "Compacting…" : "Compact"}
 				</DropdownMenuItem>
-				<DropdownMenuItem
-					disabled={!connected}
-					onClick={() =>
-						void onCommand(agent.agentId, { type: "new_session", parentSession: agent.sessionId }).catch(reportError)
-					}
-					data-agent-new-session=""
-				>
+				<DropdownMenuItem disabled={!connected} onClick={() => void onCommand(agent.agentId, { type: "new_session", parentSession: agent.sessionId }).catch(reportError)} data-agent-new-session="">
 					New Session
 				</DropdownMenuItem>
 				{onArchive && (
-					<DropdownMenuItem
-						disabled={!connected}
-						onClick={() => void onArchive(agent.agentId, !agent.archived).catch(reportError)}
-						data-agent-archive=""
-					>
+					<DropdownMenuItem disabled={!connected} onClick={() => void onArchive(agent.agentId, !agent.archived).catch(reportError)} data-agent-archive="">
 						{agent.archived ? "Unarchive" : "Archive"}
 					</DropdownMenuItem>
 				)}
 				{(running || onDelete) && <DropdownMenuSeparator />}
 				{running && (
-					<DropdownMenuItem
-						variant="destructive"
-						disabled={!connected}
-						onClick={() => void onStop(agent.agentId, "SIGTERM").catch(reportError)}
-						data-agent-stop=""
-					>
+					<DropdownMenuItem variant="destructive" disabled={!connected} onClick={() => void onStop(agent.agentId, "SIGTERM").catch(reportError)} data-agent-stop="">
 						Stop process
 					</DropdownMenuItem>
 				)}
-				{onDelete && (
-					<DropdownMenuItem
-						variant="destructive"
-						onClick={() => onDelete(agent)}
-						data-agent-delete=""
-					>
-						Delete
-					</DropdownMenuItem>
-				)}
+				{onDelete && <DropdownMenuItem variant="destructive" onClick={() => onDelete(agent)} data-agent-delete="">Delete</DropdownMenuItem>}
 				{(agent.cwd || agent.pid !== undefined) && (
 					<>
 						<DropdownMenuSeparator />
 						<div className="space-y-0.5 px-2 py-1 font-mono text-[11px] text-subtle select-text">
-							{agent.cwd && (
-								<div className="truncate" data-tip={agent.cwd} data-agent-cwd="">
-									{homePath(agent.cwd, home)}
-								</div>
-							)}
-							{agent.pid !== undefined && (
-								<div className="tabular-nums" data-agent-pid={agent.pid}>
-									pid {agent.pid}
-								</div>
-							)}
+							{agent.cwd && <div className="truncate" data-tip={agent.cwd} data-agent-cwd="">{homePath(agent.cwd, home)}</div>}
+							{agent.pid !== undefined && <div className="tabular-nums" data-agent-pid={agent.pid}>pid {agent.pid}</div>}
 						</div>
 					</>
 				)}
@@ -1874,121 +983,119 @@ export function AgentOverflowMenu({
 	);
 }
 
-// =========================================================================
-// Main `AgentThreadView`
-// =========================================================================
-
 export type { OptimisticUserPrompt };
 
-/**
- * Reconciles pending optimistic user prompt bubbles against newly arrived `SessionEntry` records so
- * submitted prompts appear at 0 ms and seamlessly hand off to persisted entries with zero duplication.
- * Anchored on `baselineLastEntryId` so upward `loadMore` prepends never shift indices or corrupt dedup.
- */
 export function filterUnmatchedOptimisticPrompts(
-	prompts: readonly OptimisticUserPrompt[],
-	agentId: string | undefined,
-	entries: readonly AgentAttachEntry[],
+	prompts: readonly OptimisticUserPrompt[], agentId: string | undefined, entries: readonly AgentAttachEntry[],
 ): OptimisticUserPrompt[] {
 	return reconcileOptimisticPromptsWithEntries(prompts, agentId, entries).remaining;
 }
 
-export interface AgentThreadTranscriptBodyProps {
-	node: string;
-	nodeName: string;
-	home: string;
+export interface AgentThreadTranscriptBodyProps
+	extends Pick<
+		AgentThreadViewProps,
+		| "node" | "nodeName" | "home" | "thread" | "connected" | "changedFileItems" | "onSelectChangedFile"
+		| "highlightsOpen" | "onCloseHighlights" | "onAttach" | "onDetach" | "onLoadMore" | "onReadEntry"
+		| "onCommand" | "onRespond" | "onStop" | "onStopTask" | "onArchive" | "onDelete" | "onOpenBrowser"
+		| "onOpenShell" | "chatrooms" | "onSelectChatroom" | "telemetry" | "streamSource" | "mutationMeta"
+		| "mountKey" | "compact" | "hideHeader"
+	> {
 	agent: AgentInfo;
-	thread?: AgentThreadState;
-	connected: boolean;
-	changedFileItems?: readonly FloatingHighlightsChangedFile[];
-	onSelectChangedFile?: (path: string) => void;
-	highlightsOpen?: boolean;
-	onCloseHighlights?: () => void;
-	onAttach: (agentId: string) => void;
-	onDetach: (agentId: string) => void;
-	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
-	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
-	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
-	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
-	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
-	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
-	onArchive?: (agentId: string, archived: boolean) => Promise<void>;
-	onDelete?: (agent: AgentInfo) => void;
-	onOpenBrowser?: (agentId: string) => void;
-	onOpenShell?: () => void;
-	chatrooms?: HighlightsChatroomsProp;
-	onSelectChatroom?: (room: string) => void;
-	telemetry?: ComposerTelemetryProp;
-	streamSource?: AgentStreamSource | null;
-	mutationMeta?: AgentMutationMeta;
-	/** Combined store-owned or standalone fallback optimistic prompts for this agent. */
 	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
-	/** Monotonic counter incremented when the composer submits a prompt to force-pin sticky scroll. */
 	scrollPinTrigger?: number;
-	/** Stable key preserved across `draft -> pending:<nonce> -> realId` so the stream leaf never remounts. */
-	mountKey?: string;
-	compact?: boolean;
-	hideHeader?: boolean;
-	/** Set false when the enclosing view docks the full-height right Inspector rail beside transcript + composer. */
 	renderInspector?: boolean;
 	onCommandError?: (message: string | undefined) => void;
 }
 
-/**
- * Shared transcript region (header, interrupted banner, FloatingHighlightsCard, scrollable
- * `AgentLiveStreamRegion`, JumpToBottomChip, and LiveDescendantInspector) used by both
- * standalone `AgentThreadView` and unified 0-unmount `ThreadTabShell`.
- */
+const AGENT_STATUS_META: Readonly<Record<AgentRunState, { label: string; ink: string }>> = {
+	idle: { label: "Idle", ink: "text-subtle" },
+	running: { label: "Running", ink: "text-blue" },
+	waiting_input: { label: "Ready", ink: "text-subtle" },
+	waiting_approval: { label: "Waiting for approval", ink: "text-yellow" },
+	interrupted: { label: "Interrupted", ink: "text-red" },
+	hibernated: { label: "Hibernated", ink: "text-subtle" },
+	queued: { label: "Queued", ink: "text-blue" },
+};
+
+export function AgentHighlightsCard(opts: {
+	open: boolean; onClose: () => void; agent: AgentInfo; thread?: AgentThreadState; swarmActive: boolean;
+	onClearSwarmSettled: () => void; changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	onSelectChangedFile?: (path: string) => void; onSelectDescendant: (selection: DescendantSelection) => void;
+	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	mutationMeta: AgentMutationMeta; highlightsHudProps: Partial<FloatingHighlightsCardProps>;
+	connected: boolean; modeLabel?: string; runState?: AgentRunState;
+}) {
+	return (
+		<FloatingHighlightsCard
+			open={opts.open}
+			onClose={opts.onClose}
+			{...(opts.modeLabel ? { modeLabel: opts.modeLabel } : {})}
+			{...(opts.runState ? { runState: opts.runState, contextUsage: opts.agent.contextUsage } : {})}
+			swarmBoard={opts.thread?.swarmBoard}
+			swarmActive={opts.swarmActive}
+			onClearSwarmSettled={opts.onClearSwarmSettled}
+			subagentsTelemetry={opts.thread?.subagentsTelemetry}
+			herderRuns={opts.thread?.herderRuns}
+			councils={opts.thread?.councils}
+			processes={opts.thread?.processes}
+			changedFiles={opts.changedFileItems}
+			onSelectChangedFile={opts.onSelectChangedFile}
+			onSelectDescendant={opts.onSelectDescendant}
+			{...(opts.onStopTask ? { onStopTask: (target) => opts.onStopTask!(opts.agent.agentId, target) } : {})}
+			mutationMeta={opts.mutationMeta}
+			{...opts.highlightsHudProps}
+			connected={opts.connected}
+			className="max-lg:hidden"
+		/>
+	);
+}
+
+export function AgentDescendantOverlay(opts: {
+	selection: DescendantSelection | null; agentId: string; thread?: AgentThreadState; connected: boolean;
+	onClose: () => void; onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+}) {
+	if (!opts.selection) return null;
+	return (
+		<LiveDescendantInspector
+			selection={opts.selection}
+			fallbackSubagents={opts.thread?.subagentsTelemetry}
+			fallbackHerderRuns={opts.thread?.herderRuns}
+			fallbackCouncils={opts.thread?.councils}
+			connected={opts.connected}
+			onClose={opts.onClose}
+			{...(opts.onStopTask ? { onStopTask: (target) => opts.onStopTask!(opts.agentId, target) } : {})}
+		/>
+	);
+}
+
+export function buildAgentLiveComposerProps(opts: {
+	agent?: AgentInfo; thread?: AgentThreadState; ctrl: AgentThreadController; changedFiles?: HarnessChangedFileSummary;
+	onReviewChanges?: () => void; onPrewarm?: (agentId: string) => void; compact: boolean;
+}): Partial<ComposerDockProps> {
+	const { agent, thread, ctrl, changedFiles, onReviewChanges, onPrewarm, compact } = opts;
+	return {
+		sessionModes: agent?.sessionModes, onToggleSelfdrive: ctrl.handleToggleSelfdrive, onToggleSwarm: ctrl.handleToggleSwarm,
+		swarmBoard: thread?.swarmBoard, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
+		contextUsage: agent?.contextUsage, onCompact: () => void ctrl.runCmd({ type: "compact" }), compacting: ctrl.compacting,
+		mutationMeta: ctrl.effectiveMutationMeta, changedFiles: compact || ctrl.effectiveHighlightsOpen ? undefined : changedFiles,
+		onReviewChanges, onAbort: () => void ctrl.runCmd({ type: "abort" }),
+		...(ctrl.agentId && onPrewarm ? { onPrewarm: () => onPrewarm(ctrl.agentId!) } : {}),
+		canPrewarm: ctrl.canPrewarm, ...(ctrl.agentId ? { prewarmScopeKey: ctrl.agentId } : {}),
+	};
+}
+
 export function AgentThreadTranscriptBody({
-	node,
-	home,
-	agent,
-	thread,
-	connected,
-	changedFileItems,
-	onSelectChangedFile,
-	highlightsOpen,
-	onCloseHighlights,
-	onAttach,
-	onDetach,
-	onLoadMore,
-	onReadEntry,
-	onCommand,
-	onRespond,
-	onStop,
-	onStopTask,
-	onArchive,
-	onDelete,
-	onOpenBrowser,
-	onOpenShell,
-	chatrooms,
-	onSelectChatroom,
-	telemetry,
-	streamSource,
-	mutationMeta,
-	visibleOptimisticPrompts,
-	scrollPinTrigger = 0,
-	mountKey,
-	compact = false,
-	hideHeader = false,
-	renderInspector = true,
-	onCommandError,
+	node, home, agent, thread, connected, changedFileItems, onSelectChangedFile, highlightsOpen, onCloseHighlights,
+	onAttach, onDetach, onLoadMore, onReadEntry, onCommand, onRespond, onStop, onStopTask, onArchive, onDelete,
+	onOpenBrowser, onOpenShell, chatrooms, onSelectChatroom, telemetry, streamSource, mutationMeta, visibleOptimisticPrompts,
+	scrollPinTrigger = 0, mountKey, compact = false, hideHeader = false, renderInspector = true, onCommandError,
 }: AgentThreadTranscriptBodyProps) {
-	const hudCtx = useHudTelemetry();
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const agentId = agent.agentId;
 	const isSpeculative = isSpeculativeAgentId(agentId);
 
-	const attachAgent = useEffectEvent((_targetNode: string, id: string) => onAttach(id));
-	const detachAgent = useEffectEvent((_targetNode: string, id: string) => onDetach(id));
-	useEffect(() => {
-		if (!connected || !agentId || isSpeculativeAgentId(agentId)) return;
-		attachAgent(node, agentId);
-		return () => detachAgent(node, agentId);
-	}, [agentId, connected, node]);
+	useAttachLifecycle({ nodeId: node, agentId, connected, onAttach: (_n, id) => onAttach(id), onDetach: (_n, id) => onDetach(id) });
 
-	const [loadingMore, setLoadingMore] = useState(false);
-	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
 	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
@@ -1999,15 +1106,13 @@ export function AgentThreadTranscriptBody({
 		if (prevAgentIdRef.current !== agentId) {
 			const prevWasSpec = isSpeculativeAgentId(prevAgentIdRef.current);
 			prevAgentIdRef.current = agentId;
-			if (!prevWasSpec) {
-				setInspectedDescendant(null);
-			}
+			if (!prevWasSpec) setInspectedDescendant(null);
 		}
 	}, [agentId]);
 
 	const modeLabel = useMemo(() => {
 		const modes = (agent.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
-		const labels: string[] = [modes.includes("selfdrive") ? "Selfdrive" : "Interactive"];
+		const labels = [modes.includes("selfdrive") ? "Selfdrive" : "Interactive"];
 		for (const mode of modes) {
 			if (mode === "selfdrive" || mode === "interactive") continue;
 			const pretty = mode[0]!.toUpperCase() + mode.slice(1);
@@ -2025,174 +1130,44 @@ export function AgentThreadTranscriptBody({
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
 
-	const stableRegionKey = mountKey
-		? `${node}:${mountKey}`
-		: thread?.speculativeNonce
-			? `${node}:spec:${thread.speculativeNonce}`
-			: `${node}:${agentId}`;
-
-	const showLoadingMore = useDelayedPending(loadingMore);
-	const anchorThreadKey = `${stableRegionKey}:${thread?.sessionId ?? agent.sessionId ?? ""}`;
-	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length, anchorThreadKey);
-	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
-		scrollRef,
-		contentRef,
-		threadKey: stableRegionKey,
-		enabled: true,
+	const stableRegionKey = mountKey ? `${node}:${mountKey}` : thread?.speculativeNonce ? `${node}:spec:${thread.speculativeNonce}` : `${node}:${agentId}`;
+	const { isDetached, hasUnread, scrollToBottom, handleStreamMutate } = useTranscriptScrollSync({
+		scrollRef, contentRef, threadKey: stableRegionKey, anchorThreadKey: `${stableRegionKey}:${thread?.sessionId ?? agent.sessionId ?? ""}`,
+		firstEntryId: entries[0]?.id ?? null, entryCount: entries.length,
+		itemCount: grouped.length + visibleOptimisticPrompts.length + pendingRequests.length + resolvedApprovals.length,
+		enabled: true, scrollPinTrigger,
 	});
 
-	const prevPinTriggerRef = useRef(scrollPinTrigger);
-	useEffect(() => {
-		if (scrollPinTrigger !== prevPinTriggerRef.current) {
-			prevPinTriggerRef.current = scrollPinTrigger;
-			onContentMutate({ forcePin: true });
-		}
-	}, [onContentMutate, scrollPinTrigger]);
+	const { loadingMore, showLoadingMore, loadingEntries, handleLoadMore, handleReadEntryAction } = useTranscriptEntryLoaders({
+		firstEntryId: entries[0]?.id,
+		onLoadMore: onLoadMore ? (beforeId) => onLoadMore(agentId, beforeId) : undefined,
+		onReadEntry: onReadEntry ? (entryId) => onReadEntry(agentId, entryId) : undefined,
+		onError: onCommandError,
+	});
 
-	const prevTranscriptRef = useRef<{ key: string | null; count: number }>({ key: null, count: 0 });
-	useEffect(() => {
-		const nextCount = grouped.length + visibleOptimisticPrompts.length + pendingRequests.length + resolvedApprovals.length;
-		if (prevTranscriptRef.current.key === anchorThreadKey && nextCount > prevTranscriptRef.current.count) {
-			onContentMutate();
-		}
-		prevTranscriptRef.current = { key: anchorThreadKey, count: nextCount };
-	}, [
-		anchorThreadKey,
-		grouped.length,
-		onContentMutate,
-		pendingRequests.length,
-		resolvedApprovals.length,
-		visibleOptimisticPrompts.length,
-	]);
-
-	const runCmd = useCallback(
-		async (command: AgentCommand) => {
-			onCommandError?.(undefined);
-			try {
-				await onCommand(agentId, command);
-			} catch (failure) {
-				onCommandError?.(failure instanceof Error ? failure.message : String(failure));
-			}
-		},
-		[agentId, onCommand, onCommandError],
-	);
-
-	const handleForkEntry = useCallback(
-		(entryId: string) => {
-			void runCmd({ type: "fork", entryId });
-		},
-		[runCmd],
-	);
-
-	const handleNavigateTreeEntry = useCallback(
-		(targetId: string) => {
-			void runCmd({ type: "navigate_tree", targetId });
-		},
-		[runCmd],
-	);
-
-	const handleReadEntry = useCallback(
-		async (entryId: string) => {
-			if (!onReadEntry) return;
-			let alreadyLoading = false;
-			setLoadingEntries((prev) => {
-				if (prev.has(entryId)) {
-					alreadyLoading = true;
-					return prev;
-				}
-				return new Set(prev).add(entryId);
-			});
-			if (alreadyLoading) return;
-			try {
-				await onReadEntry(agentId, entryId);
-			} catch (failure) {
-				onCommandError?.(failure instanceof Error ? failure.message : String(failure));
-			} finally {
-				setLoadingEntries((prev) => {
-					const next = new Set(prev);
-					next.delete(entryId);
-					return next;
-				});
-			}
-		},
-		[agentId, onCommandError, onReadEntry],
-	);
-
-	const handleReadEntryAction = useMemo(
-		() => (onReadEntry ? (id: string) => void handleReadEntry(id) : undefined),
-		[handleReadEntry, onReadEntry],
-	);
-
-	const handleStreamMutate = useCallback(() => {
-		onContentMutate();
-	}, [onContentMutate]);
-
-	const handleRespondApproval = useCallback(
-		(requestId: string, response: AgentUIResponse) => onRespond(agentId, requestId, response),
-		[agentId, onRespond],
-	);
-
-	const handleLoadMore = async () => {
-		if (!onLoadMore || !entries[0] || loadingMore) return;
-		setLoadingMore(true);
+	const runCmd = useCallback(async (command: AgentCommand) => {
 		onCommandError?.(undefined);
-		try {
-			await onLoadMore(agentId, entries[0].id);
-		} catch (failure) {
-			onCommandError?.(failure instanceof Error ? failure.message : String(failure));
-		} finally {
-			setLoadingMore(false);
-		}
-	};
+		try { await onCommand(agentId, command); } catch (failure) { onCommandError?.(errorMessage(failure)); }
+	}, [agentId, onCommand, onCommandError]);
+	const handleForkEntry = useCallback((entryId: string) => void runCmd({ type: "fork", entryId }), [runCmd]);
+	const handleNavigateTreeEntry = useCallback((targetId: string) => void runCmd({ type: "navigate_tree", targetId }), [runCmd]);
+	const handleRespondApproval = useCallback((requestId: string, response: AgentUIResponse) => onRespond(agentId, requestId, response), [agentId, onRespond]);
 
 	const runState = thread?.runState ?? agent.runState;
-	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
+	const running = isAgentRunningState(runState);
 	const interrupted = !isSpeculative && (runState === "interrupted" || Boolean(thread?.hostExit));
-	const attaching =
-		connected &&
-		!isSpeculative &&
-		runState !== "hibernated" &&
-		thread?.speculativePhase === undefined &&
-		(thread === undefined || thread.hydrationState === "loading");
+	const attaching = connected && !isSpeculative && runState !== "hibernated" && thread?.speculativePhase === undefined && (thread === undefined || thread.hydrationState === "loading");
 	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
 	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
-
-	const agentHudMeta = agent as AgentInfo & { telemetry?: ComposerTelemetryProp };
-	const threadHudMeta = thread as (AgentThreadState & { telemetry?: ComposerTelemetryProp }) | undefined;
-	const resolvedTelemetry = telemetry ?? hudCtx?.telemetry ?? threadHudMeta?.telemetry ?? agentHudMeta.telemetry;
+	const { highlightsHudProps } = useResolvedAgentHud({ agent, thread, telemetry, chatrooms, onSelectChatroom });
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
 	const swarmActive = Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
-	const resolvedChatrooms =
-		chatrooms ??
-		hudCtx?.chatrooms ??
-		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
-			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
-			: undefined);
-	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
-	const highlightsHudProps = {
-		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
-		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
-	} as unknown as Partial<FloatingHighlightsCardProps>;
+	const statusMeta = AGENT_STATUS_META[runState];
 
-	const mark = agentMark({ ...agent, runState });
-	const statusLabel: Record<typeof runState, string> = {
-		idle: "Idle",
-		running: "Running",
-		waiting_input: "Ready",
-		waiting_approval: "Waiting for approval",
-		interrupted: "Interrupted",
-		hibernated: "Hibernated",
-		queued: "Queued",
-	};
-	const statusInk: Record<typeof runState, string> = {
-		idle: "text-subtle",
-		running: "text-blue",
-		waiting_input: "text-subtle",
-		waiting_approval: "text-yellow",
-		interrupted: "text-red",
-		hibernated: "text-subtle",
-		queued: "text-blue",
+	const clearErrAnd = <A extends unknown[]>(fn: (...args: A) => Promise<void>) => async (...args: A) => {
+		onCommandError?.(undefined);
+		await fn(...args);
 	};
 
 	return (
@@ -2200,70 +1175,30 @@ export function AgentThreadTranscriptBody({
 			{!hideHeader && (
 				<header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] px-4 text-[12.5px]">
 					<div className="flex min-w-0 flex-1 items-center gap-2">
-						<StatusGlyph mark={mark} size={12} />
-						<span className="truncate font-semibold text-ink" data-agent-title="">
-							{agentLabel(agent)}
-						</span>
-						<span className={cx("shrink-0 text-[11.5px] font-medium", statusInk[runState])}>
-							{statusLabel[runState]}
-						</span>
-						<span className="min-w-0 truncate font-mono text-[11.5px] text-subtle" data-tip={agent.cwd}>
-							{homePath(agent.cwd, home)}
-						</span>
+						<StatusGlyph mark={agentMark({ ...agent, runState })} size={12} />
+						<span className="truncate font-semibold text-ink" data-agent-title="">{agentLabel(agent)}</span>
+						<span className={cx("shrink-0 text-[11.5px] font-medium", statusMeta.ink)}>{statusMeta.label}</span>
+						<span className="min-w-0 truncate font-mono text-[11.5px] text-subtle" data-tip={agent.cwd}>{homePath(agent.cwd, home)}</span>
 					</div>
 
 					{!isSpeculative && (
 						<div className="ml-auto flex shrink-0 items-center gap-1">
 							{onOpenBrowser && (
-								<button
-									type="button"
-									disabled={!connected}
-									onClick={() => onOpenBrowser(agent.agentId)}
-									className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
-									data-tip="Open BrowserTab for this agent"
-									data-open-browser-tab=""
-								>
-									<Icon name="globe" size={13} />
-									Browser
+								<button type="button" disabled={!connected} onClick={() => onOpenBrowser(agent.agentId)} className={HEADER_ACTION_BTN} data-tip="Open BrowserTab for this agent" data-open-browser-tab="">
+									<Icon name="globe" size={13} />Browser
 								</button>
 							)}
 							{onOpenShell && (
-								<button
-									type="button"
-									disabled={!connected}
-									onClick={onOpenShell}
-									className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
-									data-tip="Open auxiliary ShellTab"
-									data-open-shell-tab=""
-								>
-									<Icon name="terminal" size={13} />
-									Shell
+								<button type="button" disabled={!connected} onClick={onOpenShell} className={HEADER_ACTION_BTN} data-tip="Open auxiliary ShellTab" data-open-shell-tab="">
+									<Icon name="terminal" size={13} />Shell
 								</button>
 							)}
 							<AgentOverflowMenu
-								agent={agent}
-								home={home}
-								connected={connected}
-								running={running}
-								compacting={compacting}
-								onCommand={async (id, command) => {
-									onCommandError?.(undefined);
-									await onCommand(id, command);
-								}}
-								onStop={async (id, signal) => {
-									onCommandError?.(undefined);
-									await onStop(id, signal);
-								}}
-								{...(onArchive
-									? {
-											onArchive: async (id, archived) => {
-												onCommandError?.(undefined);
-												await onArchive(id, archived);
-											},
-										}
-									: {})}
+								agent={agent} home={home} connected={connected} running={running} compacting={compacting}
+								onCommand={clearErrAnd(onCommand)} onStop={clearErrAnd(onStop)}
+								{...(onArchive ? { onArchive: clearErrAnd(onArchive) } : {})}
 								{...(onDelete ? { onDelete } : {})}
-								onError={(failure) => onCommandError?.(failure instanceof Error ? failure.message : String(failure))}
+								onError={(failure) => onCommandError?.(errorMessage(failure))}
 							/>
 						</div>
 					)}
@@ -2281,13 +1216,7 @@ export function AgentThreadTranscriptBody({
 										: ""}
 									Pending tool calls were not auto-replayed to protect against duplicate side effects.
 								</span>
-								<button
-									type="button"
-									disabled={!connected}
-									onClick={() => void runCmd({ type: "prompt", message: "Continue" })}
-									className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}
-									data-agent-continue=""
-								>
+								<button type="button" disabled={!connected} onClick={() => void runCmd({ type: "prompt", message: "Continue" })} className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")} data-agent-continue="">
 									Continue
 								</button>
 							</div>
@@ -2302,29 +1231,13 @@ export function AgentThreadTranscriptBody({
 						ref={scrollRef}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
-							compact
-								? "px-3 py-3"
-								: cx(
-										"py-4 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]",
-										effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5",
-									),
+							compact ? "px-3 py-3" : cx("py-4 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
 						)}
 						data-agent-stream=""
 					>
 						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", compact ? "gap-2" : "max-w-[780px] gap-2.5")}>
 							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
-								<div className="flex justify-center">
-									<button
-										type="button"
-										disabled={!connected || loadingMore}
-										onClick={() => void handleLoadMore()}
-										className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-3 text-[12px]")}
-										data-agent-load-more=""
-									>
-										{showLoadingMore && <WorkingRing size={11} />}
-										<span>{showLoadingMore ? "Loading earlier entries…" : "Load earlier entries"}</span>
-									</button>
-								</div>
+								<LoadEarlierEntriesButton disabled={!connected || loadingMore} showLoading={showLoadingMore} onClick={() => void handleLoadMore()} dataAttr="data-agent-load-more" />
 							)}
 
 							<AgentLiveStreamRegion
@@ -2344,11 +1257,7 @@ export function AgentThreadTranscriptBody({
 								connected={connected}
 								compact={compact}
 								attaching={attaching}
-								emptyMessage={
-									runState === "hibernated"
-										? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
-										: "Send a prompt below to start working with this agent."
-								}
+								emptyMessage={runState === "hibernated" ? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it." : "Send a prompt below to start working with this agent."}
 								pendingWakingLabel="Waking agent…"
 								pendingThinkingLabel="Thinking…"
 								{...(handleReadEntryAction ? { onReadEntry: handleReadEntryAction } : {})}
@@ -2362,517 +1271,119 @@ export function AgentThreadTranscriptBody({
 								onRespond={handleRespondApproval}
 							/>
 
-							{notices.map((n) => (
-								<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
-									{n.message}
-								</Callout>
-							))}
+							{notices.map((n) => <Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>{n.message}</Callout>)}
 						</div>
 					</div>
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
 				{renderInspector && !compact && (
-					<FloatingHighlightsCard
-						open={effectiveHighlightsOpen}
-						onClose={handleCloseHighlights}
-						modeLabel={modeLabel}
-						runState={runState}
-						contextUsage={agent.contextUsage}
-						swarmBoard={thread?.swarmBoard}
-						swarmActive={swarmActive}
-						onClearSwarmSettled={() => void runCmd({ type: "prompt", message: "/swarm board clear" })}
-						subagentsTelemetry={thread?.subagentsTelemetry}
-						herderRuns={thread?.herderRuns}
-						councils={thread?.councils}
-						processes={thread?.processes}
-						changedFiles={changedFileItems}
-						onSelectChangedFile={onSelectChangedFile}
-						onSelectDescendant={setInspectedDescendant}
-						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
-						mutationMeta={effectiveMutationMeta}
-						{...highlightsHudProps}
-						connected={connected}
-						className="max-lg:hidden"
+					<AgentHighlightsCard
+						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={thread} modeLabel={modeLabel} runState={runState}
+						swarmActive={swarmActive} onClearSwarmSettled={() => void runCmd({ type: "prompt", message: "/swarm board clear" })}
+						changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={setInspectedDescendant}
+						onStopTask={onStopTask} mutationMeta={effectiveMutationMeta} highlightsHudProps={highlightsHudProps} connected={connected}
 					/>
 				)}
-				{renderInspector && inspectedDescendant && (
-					<LiveDescendantInspector
-						selection={inspectedDescendant}
-						fallbackSubagents={thread?.subagentsTelemetry}
-						fallbackHerderRuns={thread?.herderRuns}
-						fallbackCouncils={thread?.councils}
-						connected={connected}
-						onClose={() => setInspectedDescendant(null)}
-						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
-					/>
+				{renderInspector && (
+					<AgentDescendantOverlay selection={inspectedDescendant} agentId={agent.agentId} thread={thread} connected={connected} onClose={() => setInspectedDescendant(null)} onStopTask={onStopTask} />
 				)}
 			</div>
 		</>
 	);
 }
 
-export function AgentThreadView({
-	node,
-	nodeName,
-	home,
-	agent,
-	thread,
-	connected,
-	clientRole,
-	providers = [],
-	filePaths,
-	files,
-	changedFiles,
-	changedFileItems,
-	onSelectChangedFile,
-	highlightsOpen,
-	onOpenHighlights,
-	onCloseHighlights,
-	onReviewChanges,
-	onConnectProvider,
-	onAttach,
-	onDetach,
-	onLoadMore,
-	onReadEntry,
-	onCommand,
-	onPrewarm,
-	supportsAtomicConfig = false,
-	onRespond,
-	onStop,
-	onStopTask,
-	onArchive,
-	onDelete,
-	onOpenBrowser,
-	onOpenShell,
-	surfaceChips,
-	onDismissSurfaceChip,
-	telemetry,
-	serviceTier,
-	onChangeServiceTier,
-	chatrooms,
-	onSelectChatroom,
-	streamSource,
-	availableCommands,
-	mutationMeta,
-	compact = false,
-	hideHeader = false,
-	mountKey,
-	storeOwnedOptimistic = false,
-}: AgentThreadViewProps) {
-	const hudCtx = useHudTelemetry();
+export function AgentThreadView(props: AgentThreadViewProps) {
+	const {
+		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFiles, changedFileItems,
+		onSelectChangedFile, onReviewChanges, onConnectProvider, onPrewarm, supportsAtomicConfig = false, onStopTask,
+		surfaceChips, onDismissSurfaceChip, streamSource, compact = false, hideHeader = false, mountKey, storeOwnedOptimistic = false,
+	} = props;
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
-	const agentId = agent?.agentId;
-	const agentCwd = agent?.cwd;
-
-	const [commandError, setCommandError] = useState<string>();
-	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
-	const [localOptimisticPrompts, setLocalOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
-	const [draftText, setDraftText] = useState("");
-	const [draftImages, setDraftImages] = useState<AgentImage[]>([]);
-	const [scrollPinTrigger, setScrollPinTrigger] = useState(0);
-	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: readonly string[] } | null>(null);
-	const [loadingFiles, setLoadingFiles] = useState(false);
-	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
-	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
-	const prevAgentIdRef = useRef(agentId);
-	const configSeqRef = useRef(0);
-
-	useEffect(() => {
-		if (prevAgentIdRef.current !== agentId) {
-			const prevWasSpec = isSpeculativeAgentId(prevAgentIdRef.current);
-			prevAgentIdRef.current = agentId;
-			if (!prevWasSpec) {
-				setCommandError(undefined);
-				setLocalOptimisticPrompts([]);
-				setDraftText("");
-				setDraftImages([]);
-				setInspectedDescendant(null);
-				setModelPrefs(loadModelPreferences());
-			}
-		}
-	}, [agentId]);
-
+	const ctrl = useAgentThreadController({ ...props, active: true, resetDraftOnSwitch: true, supportsAtomicConfig, storeOwnedOptimistic });
 	const streamTarget = useMemo(
-		() => (resolvedStreamSource && agentId ? { source: resolvedStreamSource, node, agentId } : null),
-		[agentId, node, resolvedStreamSource],
-	);
-
-	const normalizedAgentCwd = useMemo(
-		() => (agentCwd ? normalizeFileListRoot(agentCwd, home) : ""),
-		[agentCwd, home],
-	);
-
-	// Lazily load file paths via non-sticky SWR `file-list-cache.ts` (expands `~` via `home`, never poisons on error).
-	useEffect(() => {
-		if (filePaths !== undefined || !connected || !files || !normalizedAgentCwd) {
-			setLoadingFiles(false);
-			return;
-		}
-		let cancelled = false;
-		const cached = sharedFileListCache.peek(files, normalizedAgentCwd, { home });
-		if (cached) {
-			setLoadedFiles({ cwd: normalizedAgentCwd, paths: cached.paths });
-			setLoadingFiles(false);
-		} else {
-			setLoadingFiles(true);
-		}
-		void loadFilePathsSWR(files, normalizedAgentCwd, {
-			home,
-			onUpdate: (freshPaths) => {
-				if (!cancelled) {
-					setLoadedFiles({ cwd: normalizedAgentCwd, paths: freshPaths });
-					setLoadingFiles(false);
-				}
-			},
-		}).then((paths) => {
-			if (!cancelled) {
-				setLoadedFiles({ cwd: normalizedAgentCwd, paths });
-				setLoadingFiles(false);
-			}
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [connected, filePaths, files, home, normalizedAgentCwd]);
-
-	const entries = thread?.entries ?? [];
-	const usesStoreOptimistic = thread?.optimisticPrompts !== undefined || storeOwnedOptimistic;
-	const activeOptimisticSource = usesStoreOptimistic ? (thread?.optimisticPrompts ?? []) : localOptimisticPrompts;
-	const visibleOptimisticPrompts = useMemo(
-		() => filterUnmatchedOptimisticPrompts(activeOptimisticSource, agentId, entries),
-		[activeOptimisticSource, agentId, entries],
-	);
-	const resolvedCommands = useMemo(
-		() =>
-			availableCommands && availableCommands.length > 0
-				? availableCommands
-				: resolveSlashCommands("agent", thread?.availableCommands ?? thread?.lastKnownCommands),
-		[availableCommands, thread?.availableCommands, thread?.lastKnownCommands],
-	);
-	const recentFilePaths = useMemo(
-		() => changedFileItems?.map((item) => item.path),
-		[changedFileItems],
-	);
-
-	useEffect(() => {
-		if (usesStoreOptimistic || localOptimisticPrompts.length === 0) return;
-		if (visibleOptimisticPrompts.length < localOptimisticPrompts.length) {
-			setLocalOptimisticPrompts(visibleOptimisticPrompts);
-		}
-	}, [localOptimisticPrompts.length, usesStoreOptimistic, visibleOptimisticPrompts]);
-
-	const runCmd = useCallback(
-		async (command: AgentCommand) => {
-			if (!agentId) return;
-			setCommandError(undefined);
-			try {
-				await onCommand(agentId, command);
-			} catch (failure) {
-				setCommandError(failure instanceof Error ? failure.message : String(failure));
-			}
-		},
-		[agentId, onCommand],
+		() => (resolvedStreamSource && ctrl.agentId ? { source: resolvedStreamSource, node, agentId: ctrl.agentId } : null),
+		[ctrl.agentId, node, resolvedStreamSource],
 	);
 
 	if (!agent) {
-		return (
-			<div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">
-				Agent session is not available on {nodeName}.
-			</div>
-		);
+		return <div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">Agent session is not available on {nodeName}.</div>;
 	}
-
-	const runState = thread?.runState ?? agent.runState;
-	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
-	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
-	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
-	const displayProvider = agent.provider;
-	const displayModelId = agent.model;
-	const activeThinking = isThinkingLevel(agent.thinking) ? agent.thinking : undefined;
-	const resolvedFilePaths = filePaths ?? (loadedFiles?.cwd === normalizedAgentCwd ? loadedFiles.paths : []);
-
-	const agentHudMeta = agent as AgentInfo & {
-		telemetry?: ComposerTelemetryProp;
-		serviceTier?: ComposerServiceTierProp;
-	};
-	const threadHudMeta = thread as
-		| (AgentThreadState & {
-				telemetry?: ComposerTelemetryProp;
-				serviceTier?: ComposerServiceTierProp;
-		  })
-		| undefined;
-	const resolvedTelemetry = telemetry ?? hudCtx?.telemetry ?? threadHudMeta?.telemetry ?? agentHudMeta.telemetry;
-	const resolvedServiceTier =
-		serviceTier ??
-		hudCtx?.serviceTier ??
-		(isServiceTier(threadHudMeta?.serviceTier) ? threadHudMeta.serviceTier : undefined) ??
-		(isServiceTier(agentHudMeta.serviceTier) ? agentHudMeta.serviceTier : undefined);
-	const resolvedOnChangeServiceTier = onChangeServiceTier ?? hudCtx?.onChangeServiceTier;
-
-	const handleSelectModel = (
-		nextProvider: string,
-		nextModelId: string,
-		nextServiceTier?: ServiceTier,
-		nextThinking?: AgentThinkingLevel,
-	) => {
-		const currentTier = resolvedServiceTier ?? "standard";
-		const includeTier = nextServiceTier !== undefined && nextServiceTier !== currentTier;
-		const includeThinking = Boolean(supportsAtomicConfig && nextThinking !== undefined);
-		setModelPrefs((current) =>
-			saveLastSelection(
-				{
-					provider: nextProvider,
-					modelId: nextModelId,
-					...(includeTier ? { serviceTier: nextServiceTier } : {}),
-					...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
-				},
-				current,
-			),
-		);
-		void runCmd({
-			type: "set_model",
-			provider: nextProvider,
-			modelId: nextModelId,
-			...(includeTier ? { serviceTier: nextServiceTier } : {}),
-			...(includeThinking ? { thinking: nextThinking } : {}),
-		});
-		if (!includeThinking && nextThinking !== undefined) {
-			void runCmd({ type: "set_thinking_level", level: nextThinking });
-		}
-	};
-
-	const handleSelectThinking = (level: AgentThinkingLevel) => {
-		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
-		void runCmd({ type: "set_thinking_level", level });
-	};
-
-	const handleToggleSelfdrive = () => {
-		void runCmd({ type: "prompt", message: "/selfdrive" });
-	};
-
-	const handleToggleSwarm = (nextEnabled: boolean) => {
-		void runCmd({ type: "prompt", message: nextEnabled ? "/swarm on" : "/swarm off" });
-	};
-
-	const handleClearSwarmSettled = () => {
-		void runCmd({ type: "prompt", message: "/swarm board clear" });
-	};
-
-	// Non-blocking follow-up submission: captures prompt into store-owned (or standalone fallback)
-	// `optimisticPrompts` at t=0ms, clears the composer, and keeps ComposerDock unlocked across 1–4s wakes.
-	const handleComposerSubmit = (payload: ComposerSubmitPayload) => {
-		const rawDraft = draftText;
-		const prevImages = [...draftImages];
-		const attachedImages = payload.images.length > 0 ? payload.images : undefined;
-		const command: AgentCommand = running
-			? { type: payload.delivery, message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) }
-			: { type: "prompt", message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) };
-		const isSlashCommand = payload.message.trim().startsWith("/");
-		const localOptId = !usesStoreOptimistic && !isSlashCommand ? `opt-${Date.now()}-${++configSeqRef.current}` : undefined;
-		if (localOptId) {
-			setLocalOptimisticPrompts((prev) => [
-				...prev,
-				{
-					id: localOptId,
-					agentId: agent.agentId,
-					text: payload.message,
-					imageCount: payload.images.length,
-					baselineLastEntryId: entries.at(-1)?.id ?? null,
-					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued",
-					settled: false,
-				},
-			]);
-		}
-		if (!isSlashCommand) {
-			setScrollPinTrigger((n) => n + 1);
-		}
-		setDraftText("");
-		setDraftImages([]);
-		setCommandError(undefined);
-
-		void onCommand(agent.agentId, command)
-			.then(() => {
-				if (localOptId) {
-					setLocalOptimisticPrompts((prev) => prev.map((item) => (item.id === localOptId ? { ...item, settled: true } : item)));
-				}
-			})
-			.catch((failure) => {
-				if (localOptId) {
-					setLocalOptimisticPrompts((prev) => prev.filter((item) => item.id !== localOptId));
-				}
-				setDraftText((cur) => (cur === "" ? rawDraft : cur));
-				if (prevImages.length > 0) {
-					setDraftImages((cur) => (cur.length === 0 ? prevImages : cur));
-				}
-				setCommandError(failure instanceof Error ? failure.message : String(failure));
-			});
-	};
-
-	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
-	const handleOpenHighlights = onOpenHighlights ?? (() => setLocalHighlightsOpen(true));
-	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
-	const swarmActive = Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
-	const resolvedChatrooms =
-		chatrooms ??
-		hudCtx?.chatrooms ??
-		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
-			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
-			: undefined);
-	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
-	const highlightsHudProps = {
-		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
-		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
-	} as unknown as Partial<FloatingHighlightsCardProps>;
-
-	const composerHudProps = {
-		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
-		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
-		...(resolvedOnChangeServiceTier ? { onChangeServiceTier: resolvedOnChangeServiceTier } : {}),
-	} as unknown as Partial<ComposerDockProps>;
 
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
-		<div
-			className="flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink"
-			data-agent-thread={agent.agentId}
-			data-agent-status={runState}
-			aria-label={agentLabel(agent)}
-		>
-			<div className="flex min-h-0 min-w-0 flex-1 flex-col">
-				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-					<AgentThreadTranscriptBody
-						node={node}
-						nodeName={nodeName}
-						home={home}
-						agent={agent}
-						thread={thread}
-						connected={connected}
-						changedFileItems={changedFileItems}
-						onSelectChangedFile={onSelectChangedFile}
-						highlightsOpen={effectiveHighlightsOpen}
-						onCloseHighlights={handleCloseHighlights}
-						onAttach={onAttach}
-						onDetach={onDetach}
-						onLoadMore={onLoadMore}
-						onReadEntry={onReadEntry}
-						onCommand={onCommand}
-						onRespond={onRespond}
-						onStop={onStop}
-						onStopTask={onStopTask}
-						onArchive={onArchive}
-						onDelete={onDelete}
-						onOpenBrowser={onOpenBrowser}
-						onOpenShell={onOpenShell}
-						chatrooms={chatrooms}
-						onSelectChatroom={onSelectChatroom}
-						telemetry={resolvedTelemetry}
-						streamSource={streamSource}
-						mutationMeta={effectiveMutationMeta}
-						visibleOptimisticPrompts={visibleOptimisticPrompts}
-						scrollPinTrigger={scrollPinTrigger}
-						{...(mountKey ? { mountKey } : {})}
-						compact={compact}
-						hideHeader={hideHeader}
-						renderInspector={false}
-						onCommandError={setCommandError}
-					/>
-					{!compact && (
-						<FloatingHighlightsCard
-							open={effectiveHighlightsOpen}
-							onClose={handleCloseHighlights}
-							swarmBoard={thread?.swarmBoard}
-							swarmActive={swarmActive}
-							onClearSwarmSettled={handleClearSwarmSettled}
-							subagentsTelemetry={thread?.subagentsTelemetry}
-							herderRuns={thread?.herderRuns}
-							councils={thread?.councils}
-							processes={thread?.processes}
-							changedFiles={changedFileItems}
-							onSelectChangedFile={onSelectChangedFile}
-							onSelectDescendant={setInspectedDescendant}
-							{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
-							mutationMeta={effectiveMutationMeta}
-							{...highlightsHudProps}
-							connected={connected}
-							className="max-lg:hidden"
+			<div className="flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink" data-agent-thread={agent.agentId} data-agent-status={ctrl.runState} aria-label={agentLabel(agent)}>
+				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+					<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+						<AgentThreadTranscriptBody
+							{...props}
+							agent={agent}
+							home={home}
+							highlightsOpen={ctrl.effectiveHighlightsOpen}
+							onCloseHighlights={ctrl.handleCloseHighlights}
+							telemetry={ctrl.hud.resolvedTelemetry}
+							mutationMeta={ctrl.effectiveMutationMeta}
+							visibleOptimisticPrompts={ctrl.visibleOptimisticPrompts}
+							scrollPinTrigger={ctrl.scrollPinTrigger}
+							{...(mountKey ? { mountKey } : {})}
+							compact={compact}
+							hideHeader={hideHeader}
+							renderInspector={false}
+							onCommandError={ctrl.setCommandError}
 						/>
-					)}
+						{!compact && (
+							<AgentHighlightsCard
+								open={ctrl.effectiveHighlightsOpen} onClose={ctrl.handleCloseHighlights} agent={agent} thread={thread}
+								swarmActive={ctrl.swarmActive} onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+								changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={ctrl.setInspectedDescendant}
+								onStopTask={onStopTask} mutationMeta={ctrl.effectiveMutationMeta} highlightsHudProps={ctrl.hud.highlightsHudProps} connected={connected}
+							/>
+						)}
+					</div>
+
+					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
+						{ctrl.commandError && (
+							<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[780px]")}>
+								<p role="alert" className="text-[12px] text-red" data-agent-command-error="">{ctrl.commandError}</p>
+							</div>
+						)}
+						<ComposerDock
+							value={ctrl.draftText}
+							onValueChange={ctrl.setDraftText}
+							images={ctrl.draftImages}
+							onImagesChange={ctrl.setDraftImages}
+							providers={providers}
+							provider={agent.provider}
+							modelId={agent.model}
+							onSelectModel={ctrl.handleSelectModel}
+							supportsAtomicConfig={supportsAtomicConfig}
+							canManageProviders={clientRole === "admin"}
+							onConnectProvider={onConnectProvider}
+							thinking={isThinkingLevel(agent.thinking) ? agent.thinking : undefined}
+							onThinkingChange={ctrl.handleSelectThinking}
+							{...buildAgentLiveComposerProps({ agent, thread, ctrl, changedFiles, onReviewChanges, onPrewarm, compact })}
+							{...(surfaceChips ? { surfaceChips } : {})}
+							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
+							filePaths={ctrl.resolvedAgentFilePaths}
+							{...(ctrl.recentFilePaths && ctrl.recentFilePaths.length > 0 ? { recentFilePaths: ctrl.recentFilePaths } : {})}
+							filePathsLoading={ctrl.agentFilesLoading}
+							availableCommands={ctrl.resolvedCommands}
+							slashCommandKind="agent"
+							running={ctrl.running}
+							disabled={!connected}
+							onSubmit={ctrl.submitAgentPrompt}
+							modelPreferences={ctrl.modelPrefs}
+							onModelPreferencesChange={ctrl.setModelPrefs}
+							compact={compact}
+							{...(ctrl.hud.resolvedTelemetry !== undefined ? { telemetry: ctrl.hud.resolvedTelemetry } : {})}
+							{...(ctrl.hud.resolvedServiceTier !== undefined ? { serviceTier: ctrl.hud.resolvedServiceTier } : {})}
+							{...(ctrl.hud.resolvedOnChangeServiceTier ? { onChangeServiceTier: ctrl.hud.resolvedOnChangeServiceTier } : {})}
+							{...(compact ? { className: "max-w-none" } : {})}
+						/>
+					</div>
 				</div>
 
-				<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
-					{commandError && (
-						<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[780px]")}>
-							<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
-								{commandError}
-							</p>
-						</div>
-					)}
-					<ComposerDock
-						value={draftText}
-						onValueChange={setDraftText}
-						images={draftImages}
-						onImagesChange={setDraftImages}
-						providers={providers}
-						provider={displayProvider}
-						modelId={displayModelId}
-						onSelectModel={handleSelectModel}
-						supportsAtomicConfig={supportsAtomicConfig}
-						canManageProviders={clientRole === "admin"}
-						onConnectProvider={onConnectProvider}
-						thinking={activeThinking}
-						onThinkingChange={handleSelectThinking}
-						sessionModes={agent.sessionModes}
-						onToggleSelfdrive={handleToggleSelfdrive}
-						onToggleSwarm={handleToggleSwarm}
-						swarmBoard={thread?.swarmBoard}
-						onOpenSwarmBoard={compact ? undefined : handleOpenHighlights}
-						contextUsage={agent.contextUsage}
-						onCompact={() => void runCmd({ type: "compact" })}
-						compacting={compacting}
-						mutationMeta={effectiveMutationMeta}
-						changedFiles={compact || effectiveHighlightsOpen ? undefined : changedFiles}
-						onReviewChanges={onReviewChanges}
-						{...(surfaceChips ? { surfaceChips } : {})}
-						{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
-						filePaths={resolvedFilePaths}
-						{...(recentFilePaths && recentFilePaths.length > 0 ? { recentFilePaths } : {})}
-						filePathsLoading={loadingFiles}
-						availableCommands={resolvedCommands}
-						slashCommandKind="agent"
-						running={running}
-						disabled={!connected}
-						onSubmit={handleComposerSubmit}
-						onAbort={() => void runCmd({ type: "abort" })}
-						{...(onPrewarm ? { onPrewarm: () => onPrewarm(agent.agentId) } : {})}
-						canPrewarm={
-							connected &&
-							!isSpeculativeAgentId(agent.agentId) &&
-							!agent.archived &&
-							runState === "hibernated" &&
-							Boolean(onPrewarm)
-						}
-						prewarmScopeKey={agent.agentId}
-						modelPreferences={modelPrefs}
-						onModelPreferencesChange={setModelPrefs}
-						compact={compact}
-						{...composerHudProps}
-						{...(compact ? { className: "max-w-none" } : {})}
-					/>
-				</div>
+				<AgentDescendantOverlay selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={thread} connected={connected} onClose={() => ctrl.setInspectedDescendant(null)} onStopTask={onStopTask} />
 			</div>
-
-			{inspectedDescendant && (
-				<LiveDescendantInspector
-					selection={inspectedDescendant}
-					fallbackSubagents={thread?.subagentsTelemetry}
-					fallbackHerderRuns={thread?.herderRuns}
-					fallbackCouncils={thread?.councils}
-					connected={connected}
-					onClose={() => setInspectedDescendant(null)}
-					{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
-				/>
-			)}
-		</div>
 		</AgentStreamTargetProvider>
 	);
 }

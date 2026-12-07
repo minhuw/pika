@@ -1,7 +1,4 @@
-/**
- * Pure line-level Diff Hunk Keep/Revert and Batched Inline Review Comments helpers
- * (`docs/specs/DESIGN.workspace.v2.md` §4.2).
- */
+/** Pure line-level Diff Hunk Keep/Revert and Batched Inline Review Comments helpers (`docs/specs/DESIGN.workspace.v2.md` §4.2). */
 
 export interface ReviewComment {
 	id: string;
@@ -36,50 +33,29 @@ const MAX_MYERS_EDIT_DISTANCE = 1500;
 
 function splitDocument(text: string): SplitDocument {
 	const eol: "\n" | "\r\n" = text.includes("\r\n") ? "\r\n" : "\n";
-	if (text.length === 0) {
-		return { lines: [], trailingNewline: false, eol };
-	}
+	if (text.length === 0) return { lines: [], trailingNewline: false, eol };
 	const normalized = text.replace(/\r\n/g, "\n");
 	const trailingNewline = normalized.endsWith("\n");
-	const body = trailingNewline ? normalized.slice(0, -1) : normalized;
-	const lines = body.split("\n");
-	return { lines, trailingNewline, eol };
+	return { lines: (trailingNewline ? normalized.slice(0, -1) : normalized).split("\n"), trailingNewline, eol };
 }
 
-function linesEqual(a: readonly string[], b: readonly string[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i += 1) {
-		if (a[i] !== b[i]) return false;
-	}
-	return true;
-}
+const linesEqual = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((line, i) => line === b[i]);
 
 function linesMatchAt(lines: readonly string[], startIdx: number, expected: readonly string[]): boolean {
 	if (startIdx < 0 || startIdx + expected.length > lines.length) return false;
-	for (let i = 0; i < expected.length; i += 1) {
-		if (lines[startIdx + i] !== expected[i]) return false;
-	}
+	for (let i = 0; i < expected.length; i += 1) if (lines[startIdx + i] !== expected[i]) return false;
 	return true;
 }
 
-/**
- * Deterministic Myers O((N+M)D) minimal edit script on trimmed slices `a` and `b`.
- * Falls back cleanly to a single block replacement if edit distance exceeds `MAX_MYERS_EDIT_DISTANCE`.
- */
 function myersDiff(a: readonly string[], b: readonly string[]): EditOp[] {
 	const n = a.length;
 	const m = b.length;
 	if (n === 0 && m === 0) return [];
-	if (n === 0) {
-		return Array.from({ length: m }, (_, newIdx): EditOp => ({ kind: "insert", newIdx }));
-	}
-	if (m === 0) {
-		return Array.from({ length: n }, (_, oldIdx): EditOp => ({ kind: "delete", oldIdx }));
-	}
+	if (n === 0) return Array.from({ length: m }, (_, newIdx): EditOp => ({ kind: "insert", newIdx }));
+	if (m === 0) return Array.from({ length: n }, (_, oldIdx): EditOp => ({ kind: "delete", oldIdx }));
 
 	const max = n + m;
 	const maxD = Math.min(max, MAX_MYERS_EDIT_DISTANCE);
-	const offset = max;
 	const v = new Int32Array(2 * max + 1);
 	const trace: Int32Array[] = [];
 	let foundD = -1;
@@ -87,102 +63,55 @@ function myersDiff(a: readonly string[], b: readonly string[]): EditOp[] {
 	for (let d = 0; d <= maxD; d += 1) {
 		const snapshot = new Int32Array(2 * d + 1);
 		for (let k = -d; k <= d; k += 2) {
-			let x: number;
-			if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
-				x = v[offset + k + 1];
-			} else {
-				x = v[offset + k - 1] + 1;
-			}
+			let x = k === -d || (k !== d && v[max + k - 1] < v[max + k + 1]) ? v[max + k + 1] : v[max + k - 1] + 1;
 			let y = x - k;
-			while (x < n && y < m && a[x] === b[y]) {
-				x += 1;
-				y += 1;
-			}
-			v[offset + k] = x;
+			while (x < n && y < m && a[x] === b[y]) { x += 1; y += 1; }
+			v[max + k] = x;
 			snapshot[k + d] = x;
-			if (x === n && y === m) {
-				foundD = d;
-				break;
-			}
+			if (x === n && y === m) { foundD = d; break; }
 		}
 		trace.push(snapshot);
 		if (foundD >= 0) break;
 	}
 
 	if (foundD < 0) {
-		const fallback: EditOp[] = [];
-		for (let oldIdx = 0; oldIdx < n; oldIdx += 1) fallback.push({ kind: "delete", oldIdx });
-		for (let newIdx = 0; newIdx < m; newIdx += 1) fallback.push({ kind: "insert", newIdx });
-		return fallback;
+		return [
+			...Array.from({ length: n }, (_, oldIdx): EditOp => ({ kind: "delete", oldIdx })),
+			...Array.from({ length: m }, (_, newIdx): EditOp => ({ kind: "insert", newIdx })),
+		];
 	}
 
 	const reversed: EditOp[] = [];
 	let x = n;
 	let y = m;
-
 	for (let d = foundD; d > 0; d -= 1) {
 		const prevV = trace[d - 1];
 		const k = x - y;
 		const prevK = k === -d || (k !== d && prevV[k - 1 + (d - 1)] < prevV[k + 1 + (d - 1)]) ? k + 1 : k - 1;
 		const prevX = prevV[prevK + (d - 1)];
 		const prevY = prevX - prevK;
-
-		while (x > prevX && y > prevY) {
-			x -= 1;
-			y -= 1;
-			reversed.push({ kind: "equal", oldIdx: x, newIdx: y });
-		}
-
-		if (x === prevX) {
-			y -= 1;
-			reversed.push({ kind: "insert", newIdx: y });
-		} else {
-			x -= 1;
-			reversed.push({ kind: "delete", oldIdx: x });
-		}
+		while (x > prevX && y > prevY) reversed.push({ kind: "equal", oldIdx: --x, newIdx: --y });
+		reversed.push(x === prevX ? { kind: "insert", newIdx: --y } : { kind: "delete", oldIdx: --x });
 	}
-
-	while (x > 0 && y > 0) {
-		x -= 1;
-		y -= 1;
-		reversed.push({ kind: "equal", oldIdx: x, newIdx: y });
-	}
-
-	reversed.reverse();
-	return reversed;
+	while (x > 0 && y > 0) reversed.push({ kind: "equal", oldIdx: --x, newIdx: --y });
+	return reversed.reverse();
 }
 
-/**
- * Computes deterministic minimal line-level diff hunks between `original` and `modified`.
- * Line numbers (`oldStart`, `newStart`) are 1-based anchor positions (matching Monaco line numbers).
- */
 export function computeDiffHunks(original: string, modified: string): DiffHunk[] {
 	if (original === modified) return [];
-
-	const origDoc = splitDocument(original);
-	const modDoc = splitDocument(modified);
-	const oldAll = origDoc.lines;
-	const newAll = modDoc.lines;
-
-	// Trim matching prefix and suffix lines so large files with small edits diff instantaneously.
+	const oldAll = splitDocument(original).lines;
+	const newAll = splitDocument(modified).lines;
 	let prefixLen = 0;
 	const minLen = Math.min(oldAll.length, newAll.length);
-	while (prefixLen < minLen && oldAll[prefixLen] === newAll[prefixLen]) {
-		prefixLen += 1;
-	}
-
+	while (prefixLen < minLen && oldAll[prefixLen] === newAll[prefixLen]) prefixLen += 1;
 	let suffixLen = 0;
-	while (suffixLen < minLen - prefixLen && oldAll[oldAll.length - 1 - suffixLen] === newAll[newAll.length - 1 - suffixLen]) {
-		suffixLen += 1;
-	}
+	while (suffixLen < minLen - prefixLen && oldAll[oldAll.length - 1 - suffixLen] === newAll[newAll.length - 1 - suffixLen]) suffixLen += 1;
 
 	const oldMid = oldAll.slice(prefixLen, oldAll.length - suffixLen);
 	const newMid = newAll.slice(prefixLen, newAll.length - suffixLen);
 	if (oldMid.length === 0 && newMid.length === 0) return [];
 
-	const ops = myersDiff(oldMid, newMid);
 	const hunks: DiffHunk[] = [];
-
 	let curOldPos = prefixLen;
 	let curNewPos = prefixLen;
 	let pendingOldStart = -1;
@@ -197,66 +126,36 @@ export function computeDiffHunks(original: string, modified: string): DiffHunk[]
 		const oldCount = pendingOldLines.length;
 		const newStart = pendingNewStart + 1;
 		const newCount = pendingNewLines.length;
-		hunks.push({
-			id: `hunk-${index}-${oldStart}-${oldCount}-${newStart}-${newCount}`,
-			index,
-			oldStart,
-			oldCount,
-			newStart,
-			newCount,
-			oldLines: pendingOldLines,
-			newLines: pendingNewLines,
-		});
-		pendingOldStart = -1;
-		pendingNewStart = -1;
+		hunks.push({ id: `hunk-${index}-${oldStart}-${oldCount}-${newStart}-${newCount}`, index, oldStart, oldCount, newStart, newCount, oldLines: pendingOldLines, newLines: pendingNewLines });
+		pendingOldStart = pendingNewStart = -1;
 		pendingOldLines = [];
 		pendingNewLines = [];
 	};
 
-	for (const op of ops) {
-		if (op.kind === "equal") {
-			flush();
-			curOldPos += 1;
-			curNewPos += 1;
-			continue;
-		}
-		if (pendingOldStart < 0) {
-			pendingOldStart = curOldPos;
-			pendingNewStart = curNewPos;
-		}
-		if (op.kind === "delete") {
-			pendingOldLines.push(oldMid[op.oldIdx]);
-			curOldPos += 1;
-		} else {
-			pendingNewLines.push(newMid[op.newIdx]);
-			curNewPos += 1;
-		}
+	for (const op of myersDiff(oldMid, newMid)) {
+		if (op.kind === "equal") { flush(); curOldPos += 1; curNewPos += 1; continue; }
+		if (pendingOldStart < 0) { pendingOldStart = curOldPos; pendingNewStart = curNewPos; }
+		if (op.kind === "delete") { pendingOldLines.push(oldMid[op.oldIdx]); curOldPos += 1; }
+		else { pendingNewLines.push(newMid[op.newIdx]); curNewPos += 1; }
 	}
 	flush();
-
 	return hunks;
 }
 
-/**
- * Reverts a single `DiffHunk` back to its `original` lines while preserving all other hunks in `modified`.
- */
 export function revertSingleHunk(original: string, modified: string, hunk: DiffHunk): string {
 	if (hunk.oldCount === 0 && hunk.newCount === 0) return modified;
-
 	const origDoc = splitDocument(original);
 	const modDoc = splitDocument(modified);
-
 	let targetStart = hunk.newStart <= 0 ? 0 : Math.min(modDoc.lines.length, hunk.newStart - 1);
 	let targetNewCount = hunk.newCount;
 	let targetOldLines = hunk.oldLines;
 
 	if (!linesMatchAt(modDoc.lines, targetStart, hunk.newLines) || hunk.newLines.length !== hunk.newCount) {
-		// Fallback: locate the matching live hunk if sibling hunks shifted line numbers.
 		const liveHunks = computeDiffHunks(original, modified);
 		const matched =
-			liveHunks.find((candidate) => candidate.id === hunk.id) ??
+			liveHunks.find((c) => c.id === hunk.id) ??
 			liveHunks
-				.filter((candidate) => linesEqual(candidate.oldLines, hunk.oldLines) && linesEqual(candidate.newLines, hunk.newLines))
+				.filter((c) => linesEqual(c.oldLines, hunk.oldLines) && linesEqual(c.newLines, hunk.newLines))
 				.sort((a, b) => Math.abs(a.newStart - hunk.newStart) - Math.abs(b.newStart - hunk.newStart))[0];
 		if (!matched) return modified;
 		targetStart = matched.newStart <= 0 ? 0 : Math.min(modDoc.lines.length, matched.newStart - 1);
@@ -265,14 +164,8 @@ export function revertSingleHunk(original: string, modified: string, hunk: DiffH
 	}
 
 	const nextLines = [...modDoc.lines.slice(0, targetStart), ...targetOldLines, ...modDoc.lines.slice(targetStart + targetNewCount)];
-
-	if (linesEqual(nextLines, origDoc.lines)) {
-		return original;
-	}
-	if (nextLines.length === 0) {
-		return "";
-	}
-
+	if (linesEqual(nextLines, origDoc.lines)) return original;
+	if (nextLines.length === 0) return "";
 	const eol = modified.length > 0 ? modDoc.eol : origDoc.eol;
 	const trailingNewline = modified.length > 0 ? modDoc.trailingNewline : origDoc.trailingNewline;
 	return nextLines.join(eol) + (trailingNewline ? eol : "");
@@ -281,31 +174,19 @@ export function revertSingleHunk(original: string, modified: string, hunk: DiffH
 function chooseCodeFence(content: string): string {
 	const matches = content.match(/`{3,}/g);
 	if (!matches) return "```";
-	let longest = 3;
-	for (const run of matches) {
-		if (run.length >= longest) longest = run.length + 1;
-	}
-	return "`".repeat(longest);
+	return "`".repeat(Math.max(3, ...matches.map((run) => run.length + 1)));
 }
 
 function formatLineLabel(file: string, startLine: number, endLine: number): string {
 	const start = Math.max(1, Math.trunc(startLine));
 	const end = Math.max(start, Math.trunc(endLine));
-	if (end > start) {
-		return `Lines ${start}–${end} (\`${file}:${start}-${end}\`)`;
-	}
-	return `Line ${start} (\`${file}:${start}\`)`;
+	return end > start ? `Lines ${start}–${end} (\`${file}:${start}-${end}\`)` : `Line ${start} (\`${file}:${start}\`)`;
 }
 
-/**
- * Formats 1..N batched inline review comments across 1..N files into one crisp, structured prompt
- * for the bound Agent. Returns `""` when there are no comments with non-empty text.
- */
 export function formatReviewCommentsPrompt(comments: readonly ReviewComment[]): string {
 	const valid = comments.filter((c) => c.file.trim().length > 0 && c.text.trim().length > 0);
 	if (valid.length === 0) return "";
 
-	// Group by file preserving first-seen order; sort comments within each file top-to-bottom.
 	const byFile = new Map<string, ReviewComment[]>();
 	for (const comment of valid) {
 		const file = comment.file.trim();
@@ -314,26 +195,21 @@ export function formatReviewCommentsPrompt(comments: readonly ReviewComment[]): 
 		else byFile.set(file, [comment]);
 	}
 
-	const fileCount = byFile.size;
-	const commentCount = valid.length;
 	const header =
-		commentCount === 1
+		valid.length === 1
 			? "Please address this inline review comment:"
-			: fileCount === 1
-				? `Please address these ${commentCount} inline review comments:`
-				: `Please address these ${commentCount} inline review comments across ${fileCount} files:`;
+			: byFile.size === 1
+				? `Please address these ${valid.length} inline review comments:`
+				: `Please address these ${valid.length} inline review comments across ${byFile.size} files:`;
 
-	const sections: string[] = [header];
-
+	const sections = [header];
 	for (const [file, list] of byFile) {
 		const sorted = [...list].sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine || a.createdAt - b.createdAt);
-		const fileLines: string[] = [`### \`${file}\``];
-
+		const fileLines = [`### \`${file}\``];
 		sorted.forEach((comment, idx) => {
 			const loc = formatLineLabel(file, comment.startLine, comment.endLine);
 			const body = comment.text.trim();
 			const snippet = comment.snippet?.replace(/\r\n?/g, "\n").trim();
-
 			if (snippet) {
 				const fence = chooseCodeFence(snippet);
 				fileLines.push(`${idx + 1}. **${loc}**\n${fence}\n${snippet}\n${fence}\n${body}`);
@@ -341,9 +217,7 @@ export function formatReviewCommentsPrompt(comments: readonly ReviewComment[]): 
 				fileLines.push(`${idx + 1}. **${loc}**\n${body}`);
 			}
 		});
-
 		sections.push(fileLines.join("\n\n"));
 	}
-
 	return sections.join("\n\n");
 }

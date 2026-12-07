@@ -9,6 +9,7 @@ import { expandHome } from "../files";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
+import { errorMessage } from "./threadCanvasHooks";
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
@@ -51,68 +52,35 @@ export function AgentSpawnDialog({
 
 	const activeModelMeta = useMemo(() => findModelMetadata(providers, provider, model), [model, provider, providers]);
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
-		setProvider(nextProvider);
-		setModel(nextModelId);
-		if (nextServiceTier) setServiceTier(nextServiceTier);
-		setPrefs((current) =>
-			saveLastSelection(
-				{
-					provider: nextProvider,
-					modelId: nextModelId,
-					...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
-				},
-				current,
-			),
-		);
-	};
-
-	const handleSelectThinking = (nextThinking: AgentThinkingLevel) => {
-		setThinking(nextThinking);
-		setPrefs((current) => saveLastSelection({ thinking: nextThinking }, current));
-	};
-
-	const handleSelectServiceTier = (nextTier: ServiceTier) => {
-		setServiceTier(nextTier);
-		setPrefs((current) => saveLastSelection({ serviceTier: nextTier }, current));
-	};
-
 	const submit = async (event: FormEvent) => {
 		event.preventDefault();
 		const expanded = expandHome(cwd.trim(), home);
-		if (!expanded) {
-			setError("Working directory must be an absolute path or start with ~.");
-			return;
-		}
 		const trimmedName = name.trim();
-		if (trimmedName.length > LIMITS.maxAgentName) {
-			setError(`Name must be at most ${LIMITS.maxAgentName} characters.`);
-			return;
-		}
 		const trimmedProvider = (provider ?? "").trim();
 		const trimmedModel = (model ?? "").trim();
 		const trimmedThinking = activeModelMeta?.reasoning === false ? "" : (thinking ?? "").trim();
-		if (trimmedProvider && !trimmedModel) {
-			setError("Provider requires a model.");
-			return;
-		}
-		if (trimmedProvider && !IDENT_RE.test(trimmedProvider)) {
-			setError("Provider must start with an alphanumeric character (no leading '-').");
-			return;
-		}
-		if (trimmedModel && !IDENT_RE.test(trimmedModel)) {
-			setError("Model must start with an alphanumeric character (no leading '-').");
-			return;
-		}
-		if (trimmedThinking && !IDENT_RE.test(trimmedThinking)) {
-			setError("Thinking level must start with an alphanumeric character.");
+		const validationError = !expanded
+			? "Working directory must be an absolute path or start with ~."
+			: trimmedName.length > LIMITS.maxAgentName
+				? `Name must be at most ${LIMITS.maxAgentName} characters.`
+				: trimmedProvider && !trimmedModel
+					? "Provider requires a model."
+					: trimmedProvider && !IDENT_RE.test(trimmedProvider)
+						? "Provider must start with an alphanumeric character (no leading '-')."
+						: trimmedModel && !IDENT_RE.test(trimmedModel)
+							? "Model must start with an alphanumeric character (no leading '-')."
+							: trimmedThinking && !IDENT_RE.test(trimmedThinking)
+								? "Thinking level must start with an alphanumeric character."
+								: undefined;
+		if (validationError) {
+			setError(validationError);
 			return;
 		}
 		setBusy(true);
 		setError(undefined);
 		try {
 			await onSpawn({
-				cwd: expanded.length > 1 ? expanded.replace(/\/+$/, "") : expanded,
+				cwd: expanded!.length > 1 ? expanded!.replace(/\/+$/, "") : expanded!,
 				...(trimmedName ? { name: trimmedName } : {}),
 				...(trimmedProvider ? { provider: trimmedProvider } : {}),
 				...(trimmedModel ? { model: trimmedModel } : {}),
@@ -120,7 +88,7 @@ export function AgentSpawnDialog({
 				...(serviceTier ? { serviceTier } : {}),
 			});
 		} catch (failure) {
-			setError(failure instanceof Error ? failure.message : String(failure));
+			setError(errorMessage(failure));
 			setBusy(false);
 		}
 	};
@@ -130,7 +98,7 @@ export function AgentSpawnDialog({
 			<DialogContent className="max-w-[460px]" data-agent-spawn-dialog="">
 				<DialogTitle>New Agent on {nodeName}</DialogTitle>
 				<DialogDescription>Start a managed pi session on {nodeName} with a custom directory or name.</DialogDescription>
-				<form onSubmit={(event) => void submit(event)} className="mt-3 space-y-3">
+				<form onSubmit={(e) => void submit(e)} className="mt-3 space-y-3">
 					<div>
 						<label htmlFor={cwdId} className="block text-[12px] font-medium text-muted">
 							Working directory
@@ -164,8 +132,8 @@ export function AgentSpawnDialog({
 						<Input
 							id={nameId}
 							value={name}
-							onChange={(event) => {
-								setName(event.target.value);
+							onChange={(e) => {
+								setName(e.target.value);
 								if (error) setError(undefined);
 							}}
 							placeholder="Refactor auth flow"
@@ -184,9 +152,17 @@ export function AgentSpawnDialog({
 								provider={provider}
 								modelId={model}
 								disabled={busy}
-								onSelect={handleSelectModel}
+								onSelect={(nextProvider, nextModelId, nextServiceTier) => {
+									setProvider(nextProvider);
+									setModel(nextModelId);
+									if (nextServiceTier) setServiceTier(nextServiceTier);
+									setPrefs((cur) => saveLastSelection({ provider: nextProvider, modelId: nextModelId, ...(nextServiceTier ? { serviceTier: nextServiceTier } : {}) }, cur));
+								}}
 								{...(serviceTier ? { serviceTier } : {})}
-								onChangeServiceTier={handleSelectServiceTier}
+								onChangeServiceTier={(nextTier) => {
+									setServiceTier(nextTier);
+									setPrefs((cur) => saveLastSelection({ serviceTier: nextTier }, cur));
+								}}
 								canManageProviders={canManageProviders}
 								onConnectProvider={onConnectProvider}
 								preferences={prefs}
@@ -196,7 +172,10 @@ export function AgentSpawnDialog({
 							/>
 							<ThinkingEffortPicker
 								value={thinking}
-								onChange={handleSelectThinking}
+								onChange={(nextThinking) => {
+									setThinking(nextThinking);
+									setPrefs((cur) => saveLastSelection({ thinking: nextThinking }, cur));
+								}}
 								reasoningSupported={activeModelMeta?.reasoning}
 								disabled={busy}
 								side="bottom"

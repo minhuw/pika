@@ -8,41 +8,49 @@ import { BUTTON, Callout, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, S
 import { Button } from "../components/ui-shadcn/button";
 import { Input } from "../components/ui-shadcn/input";
 import { ToggleGroup, ToggleGroupItem } from "../components/ui-shadcn/toggle-group";
-import { ambiguousProjectCandidates, ApiError, type PublishingProjectEntry, useApi } from "../lib/api";
+import { ambiguousProjectCandidates, ApiError, useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { formatCount, plural } from "../lib/format";
 import { useHealth } from "../lib/relay";
 import { applyThemePreference, readThemePreference, type ThemePreference } from "../lib/theme";
 import type { AdoptLocalCandidate, PublishingConflict } from "../lib/types";
 import { useWorkspaceMode } from "../lib/workspaceMode";
-import {
-	ClientSettingsView,
-	type ClientSettingsSection,
-	isClientSettingsSection,
-} from "../nodes/chrome/ClientSettingsView";
+import { ClientSettingsView, type ClientSettingsSection, isClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
 import type { NodesClient, NodeView } from "../nodes/client";
 import { ModelsPanel } from "../nodes/ModelsPanel";
 import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
+import { errorMessage, SettingRow, SettingsDisclosure } from "../nodes/workspace/settingsPrimitives";
 
 const PUBLISHING_KEY = ["settings", "publishing"] as const;
 const CONFLICTS_KEY = ["settings", "publishing", "conflicts"] as const;
 const ADOPT_CANDIDATES_KEY = ["projects", "adopt-candidates"] as const;
+const THEME_OPTIONS: readonly { id: ThemePreference; label: string; icon: "sun" | "moon" | "device" }[] = [
+	{ id: "light", label: "Light", icon: "sun" },
+	{ id: "dark", label: "Dark", icon: "moon" },
+	{ id: "system", label: "System", icon: "device" },
+];
+
+async function tolerate404<T>(load: () => Promise<T>, fallback: T): Promise<T> {
+	try {
+		return await load();
+	} catch (cause) {
+		if (cause instanceof ApiError && cause.status === 404) return fallback;
+		throw cause;
+	}
+}
 
 export type SettingsTab = "all" | "models" | "nodes" | "appearance" | "publishing";
 
 export interface SettingsWorkspaceContext {
 	client?: NodesClient | null;
 	nodes?: readonly NodeView[];
-	/** Live model providers aggregated across connected Workspace nodes for the Default Model picker. */
 	providers?: readonly HarnessModelProvider[];
 	onRefreshAllModels?: () => void;
 	onAddNode?: () => void;
 }
 
 export interface SettingsPageProps {
-	/** Optional initial tab/section override (e.g. `"models"` in tests). */
 	initialTab?: SettingsTab | ClientSettingsSection;
-	/** Optional live Workspace node-client context for per-node direct provider auth & fleet actions. */
 	workspace?: SettingsWorkspaceContext;
 }
 
@@ -51,7 +59,6 @@ interface DeletingTarget {
 	projectKey?: string;
 }
 
-/** Deleting a project: previews sessions, cross-project children, and Herder runs, and deletes strictly by canonical `projectKey` when present. */
 function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTarget; onDone: (text: string) => void; onCancel: () => void }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
@@ -88,7 +95,7 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 				setAmbiguousChoices(conflictCandidates);
 				setError("Multiple projects share this name. Choose the exact project key to delete.");
 			} else {
-				setError(cause instanceof Error ? cause.message : String(cause));
+				setError(errorMessage(cause));
 			}
 			setBusy(false);
 		}
@@ -97,8 +104,8 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 	return (
 		<Dialog title={`Delete ${target.project}?`} onCancel={onCancel} label="delete-project" locked={busy} initialFocus={inputRef}>
 			<form
-				onSubmit={(event) => {
-					event.preventDefault();
+				onSubmit={(e) => {
+					e.preventDefault();
 					void confirm();
 				}}
 			>
@@ -148,18 +155,12 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 						<Callout tone="yellow" title={`${plural(crossChildren.length, "child session")} in other projects will also be deleted`}>
 							<ul className="mt-1 max-h-36 space-y-1 overflow-y-auto">
 								{crossChildren.map((child) => (
-									<li
-										key={child.sessionId}
-										data-cross-project-child={child.sessionId}
-										className="flex items-center justify-between gap-2 text-[12px] text-muted"
-									>
+									<li key={child.sessionId} data-cross-project-child={child.sessionId} className="flex items-center justify-between gap-2 text-[12px] text-muted">
 										<span className="min-w-0 truncate">
 											<span className="font-mono text-ink">{child.sessionId.slice(0, 12)}</span>
 											{child.agentType ? ` · ${child.agentType}` : ""}
 										</span>
-										<span className="shrink-0 font-mono text-[11px] text-subtle">
-											{child.projectName || child.projectKey || "other project"}
-										</span>
+										<span className="shrink-0 font-mono text-[11px] text-subtle">{child.projectName || child.projectKey || "other project"}</span>
 									</li>
 								))}
 							</ul>
@@ -170,15 +171,7 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 				<label htmlFor={inputId} className="mt-3 block text-[12px] text-muted">
 					Type <code className="font-mono text-ink">{target.project}</code> to confirm
 				</label>
-				<Input
-					ref={inputRef}
-					id={inputId}
-					value={typed}
-					onChange={(event) => setTyped(event.target.value)}
-					spellCheck={false}
-					autoComplete="off"
-					className="mt-1 font-sans text-[13px]"
-				/>
+				<Input ref={inputRef} id={inputId} value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} autoComplete="off" className="mt-1 font-sans text-[13px]" />
 				{error && (
 					<div role="alert" className="mt-2 text-[12px] text-red" data-delete-project-error="">
 						Could not delete it: {error}
@@ -197,53 +190,22 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 	);
 }
 
-/** RFC-008 unresolved legacy publishing conflicts Callout & per-projectKey resolution checklist. */
-function PublishingConflictCard({
-	conflict,
-	onResolved,
-}: {
-	conflict: PublishingConflict;
-	onResolved: (message: string) => void;
-}) {
+function PublishingConflictCard({ conflict, onResolved }: { conflict: PublishingConflict; onResolved: (message: string) => void }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const [selected, setSelected] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
-	const toggle = (key: string) => {
-		setSelected((current) => (current.includes(key) ? current.filter((item) => item !== key) : [...current, key]));
-	};
-
-	const resolve = async () => {
+	const submitResolution = async (run: () => Promise<unknown>, message: string) => {
 		setBusy(true);
 		setError(null);
 		try {
-			const updated = await api.resolvePublishingConflict(conflict.legacyName, selected);
-			queryClient.setQueryData(PUBLISHING_KEY, updated);
+			queryClient.setQueryData(PUBLISHING_KEY, await run());
 			void queryClient.invalidateQueries({ queryKey: CONFLICTS_KEY });
-			onResolved(
-				selected.length > 0
-					? `Resolved publishing conflict for “${conflict.legacyName}” (${plural(selected.length, "project")} published).`
-					: `Resolved publishing conflict for “${conflict.legacyName}” (all kept private).`,
-			);
+			onResolved(message);
 		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	const dismiss = async () => {
-		setBusy(true);
-		setError(null);
-		try {
-			const updated = await api.dismissPublishingConflict(conflict.legacyName);
-			queryClient.setQueryData(PUBLISHING_KEY, updated);
-			void queryClient.invalidateQueries({ queryKey: CONFLICTS_KEY });
-			onResolved(`Kept all “${conflict.legacyName}” projects private.`);
-		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
+			setError(errorMessage(cause));
 		} finally {
 			setBusy(false);
 		}
@@ -263,7 +225,7 @@ function PublishingConflictCard({
 									type="checkbox"
 									checked={selected.includes(candidate)}
 									disabled={busy}
-									onChange={() => toggle(candidate)}
+									onChange={() => setSelected((cur) => (cur.includes(candidate) ? cur.filter((k) => k !== candidate) : [...cur, candidate]))}
 									data-conflict-candidate={candidate}
 									className="accent-accent"
 								/>
@@ -281,7 +243,14 @@ function PublishingConflictCard({
 					<Button
 						type="button"
 						disabled={busy}
-						onClick={() => void resolve()}
+						onClick={() =>
+							void submitResolution(
+								() => api.resolvePublishingConflict(conflict.legacyName, selected),
+								selected.length > 0
+									? `Resolved publishing conflict for “${conflict.legacyName}” (${plural(selected.length, "project")} published).`
+									: `Resolved publishing conflict for “${conflict.legacyName}” (all kept private).`,
+							)
+						}
 						data-conflict-resolve={conflict.legacyName}
 					>
 						{busy ? "Saving…" : "Save selection"}
@@ -290,7 +259,12 @@ function PublishingConflictCard({
 						type="button"
 						variant="outline"
 						disabled={busy}
-						onClick={() => void dismiss()}
+						onClick={() =>
+							void submitResolution(
+								() => api.dismissPublishingConflict(conflict.legacyName),
+								`Kept all “${conflict.legacyName}” projects private.`,
+							)
+						}
 						data-conflict-dismiss={conflict.legacyName}
 					>
 						Keep all private
@@ -301,14 +275,7 @@ function PublishingConflictCard({
 	);
 }
 
-/** RFC-008 Adopt Local Project prompts (`GET /api/v1/projects/adopt-candidates`, `POST /api/v1/projects/adopt-local`). */
-function AdoptLocalProjectsSection({
-	candidates,
-	onAdopted,
-}: {
-	candidates: readonly AdoptLocalCandidate[];
-	onAdopted: (message: string) => void;
-}) {
+function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: readonly AdoptLocalCandidate[]; onAdopted: (message: string) => void }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -322,12 +289,11 @@ function AdoptLocalProjectsSection({
 		try {
 			const res = await api.adoptLocalProject({ fromKey: candidate.fromKey, toKey: candidate.toKey });
 			void queryClient.invalidateQueries();
-			const label = candidate.projectName || candidate.fromKey;
 			onAdopted(
-				`Adopted ${label} into ${candidate.toKey}: rebound ${plural(res.reboundSessions, "session")}, ${plural(res.reboundMemoryScopes, "memory scope")}, and ${plural(res.reboundHerderRuns, "Herder run")}.`,
+				`Adopted ${candidate.projectName || candidate.fromKey} into ${candidate.toKey}: rebound ${plural(res.reboundSessions, "session")}, ${plural(res.reboundMemoryScopes, "memory scope")}, and ${plural(res.reboundHerderRuns, "Herder run")}.`,
 			);
 		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
+			setError(errorMessage(cause));
 		} finally {
 			setBusyKey(null);
 		}
@@ -366,13 +332,7 @@ function AdoptLocalProjectsSection({
 								{candidate.fromKey} → {candidate.toKey}
 							</div>
 						</div>
-						<Button
-							type="button"
-							variant="outline"
-							disabled={busyKey !== null}
-							onClick={() => void adopt(candidate)}
-							data-adopt-local-btn={candidate.fromKey}
-						>
+						<Button type="button" variant="outline" disabled={busyKey !== null} onClick={() => void adopt(candidate)} data-adopt-local-btn={candidate.fromKey}>
 							<Icon name="link" size={12} />
 							<span>{busyKey === candidate.fromKey ? "Adopting…" : "Adopt into repository"}</span>
 						</Button>
@@ -394,12 +354,9 @@ export function DirectProvidersSection({
 	initialNodeId?: string;
 	onFeedback?: (message: string) => void;
 }) {
-	const readyNodes = useMemo(
-		() => (workspace?.nodes ?? []).filter((n) => n.link.kind === "ready"),
-		[workspace?.nodes],
-	);
+	const readyNodes = useMemo(() => (workspace?.nodes ?? []).filter((n) => n.link.kind === "ready"), [workspace?.nodes]);
 	const [open, setOpen] = useState(defaultOpen || Boolean(initialNodeId));
-	const [selectedNodeId, setSelectedNodeId] = useState<string>(() => initialNodeId || readyNodes[0]?.info.id || "");
+	const [selectedNodeId, setSelectedNodeId] = useState(() => initialNodeId || readyNodes[0]?.info.id || "");
 
 	useEffect(() => {
 		if (defaultOpen || initialNodeId) setOpen(true);
@@ -407,76 +364,65 @@ export function DirectProvidersSection({
 	}, [defaultOpen, initialNodeId]);
 
 	useEffect(() => {
-		if (readyNodes.length > 0 && !readyNodes.some((n) => n.info.id === selectedNodeId)) {
-			setSelectedNodeId(readyNodes[0]!.info.id);
-		}
+		if (readyNodes.length > 0 && !readyNodes.some((n) => n.info.id === selectedNodeId)) setSelectedNodeId(readyNodes[0]!.info.id);
 	}, [readyNodes, selectedNodeId]);
 
 	if (!workspace?.client) return null;
-
 	const activeNode = readyNodes.find((n) => n.info.id === selectedNodeId) ?? readyNodes[0];
 
 	return (
 		<section className="mt-8 border-t border-line pt-5" aria-labelledby="direct-providers-title" data-direct-providers-section="">
-			<button
-				type="button"
-				onClick={() => setOpen((v) => !v)}
-				aria-expanded={open}
-				data-direct-providers-toggle=""
-				className="-mx-1 flex w-[calc(100%+8px)] items-center justify-between gap-3 rounded-[4px] px-1 py-1 text-left transition-colors duration-[120ms] hover:bg-hover"
+			<SettingsDisclosure
+				open={open}
+				onToggle={() => setOpen((v) => !v)}
+				iconSize={14}
+				title={
+					<h2 id="direct-providers-title" className="text-[14px] font-semibold text-ink">
+						Direct providers (per-node)
+					</h2>
+				}
+				titleClassName=""
+				subtitle="Optional local OAuth or API-key logins stored only on an individual node over E2E RPC."
+				badge={<span className="text-[11px] text-subtle">Advanced</span>}
+				buttonClassName="gap-3"
+				buttonAttrs={{ "data-direct-providers-toggle": "" }}
+				panelClassName="mt-3 pl-5"
 			>
-				<div className="flex min-w-0 items-center gap-2">
-					<Icon name={open ? "chevronDown" : "chevronRight"} size={14} className="shrink-0 text-muted" />
-					<div className="min-w-0">
-						<h2 id="direct-providers-title" className="text-[14px] font-semibold text-ink">
-							Direct providers (per-node)
-						</h2>
-						<p className="text-[12px] text-muted">
-							Optional local OAuth or API-key logins stored only on an individual node over E2E RPC.
-						</p>
-					</div>
-				</div>
-				<span className="shrink-0 text-[11px] text-subtle">Advanced</span>
-			</button>
-
-			{open && (
-				<div className="mt-3 pl-5">
-					{!activeNode ? (
-						<p className="text-[12px] text-muted">
-							Connect at least one online node in Workspace to configure direct per-node provider logins. Global Magpie settings above work even while nodes are offline.
-						</p>
-					) : (
-						<>
-							{readyNodes.length > 1 && (
-								<div className="mb-2.5 flex items-center justify-between gap-2">
-									<span className="text-[12px] text-muted">Target node</span>
-									<select
-										value={activeNode.info.id}
-										onChange={(event) => setSelectedNodeId(event.target.value)}
-										aria-label="Select node for direct providers"
-										className="h-7 rounded-[4px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
-									>
-										{readyNodes.map((node) => (
-											<option key={node.info.id} value={node.info.id}>
-												{node.info.name}
-											</option>
-										))}
-									</select>
-								</div>
-							)}
-							<ModelsPanel
-								key={activeNode.info.id}
-								nodeId={activeNode.info.id}
-								nodeName={activeNode.info.name}
-								client={workspace.client}
-								embedded
-								onChanged={workspace.onRefreshAllModels}
-								onFeedback={onFeedback}
-							/>
-						</>
-					)}
-				</div>
-			)}
+				{!activeNode ? (
+					<p className="text-[12px] text-muted">
+						Connect at least one online node in Workspace to configure direct per-node provider logins. Global Magpie settings above work even while nodes are offline.
+					</p>
+				) : (
+					<>
+						{readyNodes.length > 1 && (
+							<div className="mb-2.5 flex items-center justify-between gap-2">
+								<span className="text-[12px] text-muted">Target node</span>
+								<select
+									value={activeNode.info.id}
+									onChange={(e) => setSelectedNodeId(e.target.value)}
+									aria-label="Select node for direct providers"
+									className="h-7 rounded-[4px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
+								>
+									{readyNodes.map((node) => (
+										<option key={node.info.id} value={node.info.id}>
+											{node.info.name}
+										</option>
+									))}
+								</select>
+							</div>
+						)}
+						<ModelsPanel
+							key={activeNode.info.id}
+							nodeId={activeNode.info.id}
+							nodeName={activeNode.info.name}
+							client={workspace.client}
+							embedded
+							onChanged={workspace.onRefreshAllModels}
+							onFeedback={onFeedback}
+						/>
+					</>
+				)}
+			</SettingsDisclosure>
 		</section>
 	);
 }
@@ -490,62 +436,35 @@ export function AppearanceSection({ onFeedback }: { onFeedback?: (message: strin
 	const choose = (next: ThemePreference) => {
 		setPref(next);
 		applyThemePreference(next);
-		const label = next === "light" ? "Light" : next === "dark" ? "Dark" : "System";
-		onFeedback?.(`Theme set to ${label}`);
+		onFeedback?.(`Theme set to ${THEME_OPTIONS.find((opt) => opt.id === next)?.label ?? "System"}`);
 	};
-
-	const options: readonly { id: ThemePreference; label: string; icon: "sun" | "moon" | "device" }[] = [
-		{ id: "light", label: "Light", icon: "sun" },
-		{ id: "dark", label: "Dark", icon: "moon" },
-		{ id: "system", label: "System", icon: "device" },
-	];
 
 	return (
 		<section aria-labelledby="appearance-title" data-appearance-section="">
 			<h2 id="appearance-title" className="text-[14px] font-semibold text-ink">
 				Appearance
 			</h2>
-
 			<div className="mt-3 border-t border-line">
-				<div className="flex flex-col justify-between gap-2.5 border-b border-line py-3 sm:flex-row sm:items-center">
-					<div className="min-w-0 flex-1">
-						<div className="text-[13px] font-medium text-ink">Color theme</div>
-						<div className="text-[12px] text-muted">Follows your OS setting when set to System.</div>
-					</div>
-					<ToggleGroup
-						size="sm"
-						aria-label="Color theme"
-						value={[pref]}
-						onValueChange={(values) => {
-							const next = values[0] as ThemePreference | undefined;
-							if (next) choose(next);
-						}}
-					>
-						{options.map((opt) => (
-							<ToggleGroupItem
-								key={opt.id}
-								size="sm"
-								value={opt.id}
-								role="radio"
-								aria-checked={pref === opt.id}
-								data-settings-theme-option={opt.id}
-								className="gap-1.5"
-							>
-								<Icon name={opt.icon} size={13} />
-								<span>{opt.label}</span>
-							</ToggleGroupItem>
-						))}
-					</ToggleGroup>
-				</div>
+				<SettingRow
+					stackOnMobile
+					title="Color theme"
+					description="Follows your OS setting when set to System."
+					right={
+						<ToggleGroup size="sm" aria-label="Color theme" value={[pref]} onValueChange={(values) => values[0] && choose(values[0] as ThemePreference)}>
+							{THEME_OPTIONS.map((opt) => (
+								<ToggleGroupItem key={opt.id} size="sm" value={opt.id} role="radio" aria-checked={pref === opt.id} data-settings-theme-option={opt.id} className="gap-1.5">
+									<Icon name={opt.icon} size={13} />
+									<span>{opt.label}</span>
+								</ToggleGroupItem>
+							))}
+						</ToggleGroup>
+					}
+				/>
 			</div>
 		</section>
 	);
 }
 
-/**
- * Publishing & Data management section (Published projects, conflict resolution,
- * project deletion, and Adopt local projects). Visitor Origins analytics live in Statistics › Visitors.
- */
 export function PublishingDataSection({
 	className,
 	onFeedback,
@@ -558,41 +477,24 @@ export function PublishingDataSection({
 	const api = useApi();
 	const queryClient = useQueryClient();
 
-	const settings = useQuery({
-		queryKey: PUBLISHING_KEY,
-		queryFn: () => api.publishing(),
-	});
+	const settings = useQuery({ queryKey: PUBLISHING_KEY, queryFn: () => api.publishing() });
 	const extraConflicts = useQuery({
 		queryKey: CONFLICTS_KEY,
-		queryFn: async () => {
-			try {
-				return await api.publishingConflicts();
-			} catch (cause) {
-				if (cause instanceof ApiError && cause.status === 404) return { conflicts: [] };
-				throw cause;
-			}
-		},
+		queryFn: () => tolerate404(() => api.publishingConflicts(), { conflicts: [] }),
 		enabled: settings.isSuccess && settings.data.conflicts === undefined,
 		retry: false,
 	});
 	const adoptCandidates = useQuery({
 		queryKey: ADOPT_CANDIDATES_KEY,
-		queryFn: async () => {
-			try {
-				return await api.projectAdoptCandidates();
-			} catch (cause) {
-				if (cause instanceof ApiError && cause.status === 404) return { candidates: [] };
-				throw cause;
-			}
-		},
+		queryFn: () => tolerate404(() => api.projectAdoptCandidates(), { candidates: [] }),
 		retry: false,
 	});
 	const update = useMutation({
 		mutationFn: ({ project, projectKey, published }: { project: string; projectKey?: string; published: boolean }) =>
 			api.setPublished(project, published, projectKey),
-		onSuccess: (value, variables) => {
+		onSuccess: (value, vars) => {
 			queryClient.setQueryData(PUBLISHING_KEY, value);
-			onFeedback?.(variables.published ? `Published ${variables.project}` : `Made ${variables.project} private`);
+			onFeedback?.(vars.published ? `Published ${vars.project}` : `Made ${vars.project} private`);
 		},
 	});
 	const [deleting, setDeleting] = useState<DeletingTarget | null>(null);
@@ -602,33 +504,30 @@ export function PublishingDataSection({
 	const conflicts: readonly PublishingConflict[] = settings.data?.conflicts ?? extraConflicts.data?.conflicts ?? [];
 	const nameCounts = useMemo(() => {
 		const counts = new Map<string, number>();
-		for (const item of settings.data?.projects ?? []) {
-			counts.set(item.project, (counts.get(item.project) ?? 0) + 1);
-		}
+		for (const item of settings.data?.projects ?? []) counts.set(item.project, (counts.get(item.project) ?? 0) + 1);
 		return counts;
 	}, [settings.data?.projects]);
 
 	const filteredProjects = useMemo(() => {
 		const list = settings.data?.projects ?? [];
 		const q = filter.trim().toLowerCase();
-		if (!q) return list;
-		return list.filter((entry) => `${entry.project} ${entry.projectKey ?? ""}`.toLowerCase().includes(q));
+		return q ? list.filter((e) => `${e.project} ${e.projectKey ?? ""}`.toLowerCase().includes(q)) : list;
 	}, [filter, settings.data?.projects]);
 
-	const rowKey = (entry: PublishingProjectEntry) => entry.projectKey ?? entry.project;
+	const statsLinkCls = "inline-flex items-center gap-1 font-medium text-ink hover:underline underline-offset-2";
+	const statsLinkBody = (
+		<>
+			<span>Statistics › Visitors</span>
+			<Icon name="arrowRight" size={12} />
+		</>
+	);
 
 	return (
 		<div className={className} data-publishing-data-section="">
 			{conflicts.length > 0 && (
 				<div className="mb-6 space-y-2.5" data-publishing-conflicts="">
 					{conflicts.map((conflict) => (
-						<PublishingConflictCard
-							key={conflict.legacyName}
-							conflict={conflict}
-							onResolved={(message) => {
-								setNotice(message);
-							}}
-						/>
+						<PublishingConflictCard key={conflict.legacyName} conflict={conflict} onResolved={setNotice} />
 					))}
 				</div>
 			)}
@@ -640,14 +539,7 @@ export function PublishingDataSection({
 					</h2>
 					<div className="flex items-center gap-2">
 						{(settings.data?.projects.length ?? 0) > 3 && (
-							<Input
-								type="search"
-								value={filter}
-								onChange={(event) => setFilter(event.target.value)}
-								placeholder="Filter…"
-								aria-label="Filter projects"
-								className="w-[160px] font-sans"
-							/>
+							<Input type="search" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter…" aria-label="Filter projects" className="w-[160px] font-sans" />
 						)}
 						<Link
 							to="/public"
@@ -686,23 +578,18 @@ export function PublishingDataSection({
 					<ul className="mt-3 border-t border-line">
 						{filteredProjects.map((entry) => {
 							const { project, projectKey, sessionCount, hiddenCount = 0, published } = entry;
-							const key = rowKey(entry);
 							const duplicateName = (nameCounts.get(project) ?? 0) > 1;
-							const publicHref = projectKey
-								? `/public?projectKey=${encodeURIComponent(projectKey)}`
-								: `/public?project=${encodeURIComponent(project)}`;
+							const qualifiedLabel = duplicateName && projectKey ? `${project} (${projectKey})` : project;
+							const publicHref = projectKey ? `/public?projectKey=${encodeURIComponent(projectKey)}` : `/public?project=${encodeURIComponent(project)}`;
 							return (
 								<li
-									key={key}
+									key={projectKey ?? project}
 									className="flex items-center justify-between gap-3 border-b border-line py-2.5 text-[13px]"
 									data-publishing-project={project}
 									{...(projectKey ? { "data-publishing-project-key": projectKey } : {})}
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
-										<span
-											className={cx("shrink-0", published ? "text-green" : "text-subtle")}
-											title={published ? "Public in gallery" : "Private"}
-										>
+										<span className={cx("shrink-0", published ? "text-green" : "text-subtle")} title={published ? "Public in gallery" : "Private"}>
 											<Icon name={published ? "globe" : "lock"} size={14} />
 										</span>
 										<div className="min-w-0 flex-1">
@@ -713,10 +600,7 @@ export function PublishingDataSection({
 													{hiddenCount > 0 && (
 														<>
 															{" · "}
-															<span
-																data-hidden-count=""
-																title="Hidden from public, themselves or with the session that started them"
-															>
+															<span data-hidden-count="" title="Hidden from public, themselves or with the session that started them">
 																{formatCount(hiddenCount)} hidden
 															</span>
 														</>
@@ -747,10 +631,8 @@ export function PublishingDataSection({
 										<Switch
 											checked={published}
 											disabled={update.isPending}
-											aria-label={duplicateName && projectKey ? `Publish ${project} (${projectKey})` : `Publish ${project}`}
-											onCheckedChange={(next) =>
-												update.mutate({ project, ...(projectKey ? { projectKey } : {}), published: next })
-											}
+											aria-label={`Publish ${qualifiedLabel}`}
+											onCheckedChange={(next) => update.mutate({ project, ...(projectKey ? { projectKey } : {}), published: next })}
 										/>
 										<button
 											type="button"
@@ -759,7 +641,7 @@ export function PublishingDataSection({
 												setDeleting({ project, ...(projectKey ? { projectKey } : {}) });
 											}}
 											title={`Delete project ${project}…`}
-											aria-label={duplicateName && projectKey ? `Delete project ${project} (${projectKey})` : `Delete project ${project}`}
+											aria-label={`Delete project ${qualifiedLabel}`}
 											className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red"
 										>
 											<Icon name="trash" size={13} />
@@ -787,33 +669,17 @@ export function PublishingDataSection({
 				)}
 			</section>
 
-			<AdoptLocalProjectsSection
-				candidates={adoptCandidates.data?.candidates ?? []}
-				onAdopted={(message) => {
-					setNotice(message);
-				}}
-			/>
+			<AdoptLocalProjectsSection candidates={adoptCandidates.data?.candidates ?? []} onAdopted={setNotice} />
 
 			<div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4 text-[12px] text-muted">
 				<span>Public traffic &amp; visitor origins live in Statistics.</span>
 				{onOpenStatisticsVisitors ? (
-					<button
-						type="button"
-						onClick={onOpenStatisticsVisitors}
-						data-open-statistics-visitors=""
-						className="inline-flex items-center gap-1 font-medium text-ink hover:underline underline-offset-2"
-					>
-						<span>Statistics › Visitors</span>
-						<Icon name="arrowRight" size={12} />
+					<button type="button" onClick={onOpenStatisticsVisitors} data-open-statistics-visitors="" className={statsLinkCls}>
+						{statsLinkBody}
 					</button>
 				) : (
-					<Link
-						to="/statistics?view=visitors"
-						data-open-statistics-visitors=""
-						className="inline-flex items-center gap-1 font-medium text-ink hover:underline underline-offset-2"
-					>
-						<span>Statistics › Visitors</span>
-						<Icon name="arrowRight" size={12} />
+					<Link to="/statistics?view=visitors" data-open-statistics-visitors="" className={statsLinkCls}>
+						{statsLinkBody}
 					</Link>
 				)}
 			</div>
@@ -831,21 +697,13 @@ export function ArchivePublishingPage() {
 	);
 }
 
-function resolveInitialSection(
-	routeSection: string | undefined,
-	initialTab: SettingsTab | ClientSettingsSection | undefined,
-): ClientSettingsSection {
+function resolveInitialSection(routeSection: string | undefined, initialTab: SettingsTab | ClientSettingsSection | undefined): ClientSettingsSection {
 	if (routeSection && isClientSettingsSection(routeSection)) return routeSection;
 	if (routeSection === "appearance") return "general";
 	if (initialTab && isClientSettingsSection(initialTab)) return initialTab;
-	if (initialTab === "appearance" || initialTab === "all" || !initialTab) return "general";
 	return "general";
 }
 
-/**
- * Unified full-viewport Settings page for standalone web routes (`/settings`, `/settings/:section`,
- * `/settings/nodes/:nodeId`). Uses the exact same `ClientSettingsView` shell as Workspace Settings.
- */
 export function SettingsPage({ initialTab, workspace }: SettingsPageProps = {}) {
 	const params = useParams<{ section?: string; nodeId?: string }>();
 	const navigate = useNavigate();
@@ -859,10 +717,7 @@ export function SettingsPage({ initialTab, workspace }: SettingsPageProps = {}) 
 	const [localSection, setLocalSection] = useState<ClientSettingsSection>(derivedSection);
 	const [localNodeId, setLocalNodeId] = useState<string | null>(params.nodeId ?? null);
 
-	useEffect(() => {
-		setLocalSection(resolveInitialSection(params.section, initialTab));
-	}, [params.section, initialTab]);
-
+	useEffect(() => setLocalSection(resolveInitialSection(params.section, initialTab)), [params.section, initialTab]);
 	useEffect(() => {
 		if (params.nodeId !== undefined) setLocalNodeId(params.nodeId);
 		else if (params.section !== "nodes") setLocalNodeId(null);
@@ -871,39 +726,29 @@ export function SettingsPage({ initialTab, workspace }: SettingsPageProps = {}) 
 	const activeSection: ClientSettingsSection = hasRouteParams ? derivedSection : localSection;
 	const activeNodeId: string | null = params.nodeId ?? localNodeId;
 
-	const handleSelectSection = (next: ClientSettingsSection) => {
-		setLocalSection(next);
-		setLocalNodeId(null);
-		if (hasRouteParams || !initialTab) {
-			navigate(`/settings/${next}`, { replace: true });
-		}
-	};
-
-	const handleSelectNodeId = (nodeId: string | null) => {
-		setLocalNodeId(nodeId);
-		if (hasRouteParams || !initialTab) {
-			navigate(nodeId ? `/settings/nodes/${encodeURIComponent(nodeId)}` : "/settings/nodes", { replace: true });
-		}
-	};
-
-	const handleClose = () => {
-		const target =
-			workspaceMode.lastDashboardRoute && !workspaceMode.lastDashboardRoute.startsWith("/settings")
-				? workspaceMode.lastDashboardRoute
-				: desktop.bridge
-					? "/workspace"
-					: "/";
-		navigate(target);
-	};
-
 	return (
 		<div className="relative h-full w-full">
 			<ClientSettingsView
 				section={activeSection}
-				onSelectSection={handleSelectSection}
+				onSelectSection={(next) => {
+					setLocalSection(next);
+					setLocalNodeId(null);
+					if (hasRouteParams || !initialTab) navigate(`/settings/${next}`, { replace: true });
+				}}
 				selectedNodeId={activeNodeId}
-				onSelectNodeId={handleSelectNodeId}
-				onClose={handleClose}
+				onSelectNodeId={(nodeId) => {
+					setLocalNodeId(nodeId);
+					if (hasRouteParams || !initialTab) navigate(nodeId ? `/settings/nodes/${encodeURIComponent(nodeId)}` : "/settings/nodes", { replace: true });
+				}}
+				onClose={() =>
+					navigate(
+						workspaceMode.lastDashboardRoute && !workspaceMode.lastDashboardRoute.startsWith("/settings")
+							? workspaceMode.lastDashboardRoute
+							: desktop.bridge
+								? "/workspace"
+								: "/",
+					)
+				}
 				backLabel={desktop.bridge ? "Back to workspace" : "Back to Pika"}
 				darwinDesktop={desktop.bridge?.platform === "darwin"}
 				workspace={workspace}
