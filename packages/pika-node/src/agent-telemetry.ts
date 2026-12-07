@@ -23,7 +23,12 @@ export const MAX_TOOL_STATS_BY_TOOL = 32;
 export const MAX_CHATROOMS = 32;
 export const DEFAULT_TELEMETRY_THROTTLE_MS = 250;
 export const DEFAULT_SPARKLINE_INTERVAL_MS = 250;
-const STREAM_RATE_WINDOW_MS = 1_500;
+const STREAM_RATE_WINDOW_MS = 2_000;
+const MIN_LIVE_RATE_WINDOW_MS = 250;
+const STREAM_RATE_EMA_TAU_MS = 500;
+const MAX_STREAM_RATE_EMA_ALPHA = 0.45;
+const MIN_FINAL_GEN_MS = 100;
+const BUFFERED_FLUSH_TPS_THRESHOLD = 1_500;
 const MAX_TOOL_SUMMARY_CHARS = 120;
 const MAX_TURN_DETAIL_CHARS = 240;
 const MAX_CHATROOM_SENDER_CHARS = 128;
@@ -380,6 +385,7 @@ interface ActiveTurnState {
 	turnIndex: number;
 	startedAt: number;
 	firstTokenAt?: number;
+	streamAnchorAt?: number;
 	ttftMs: number;
 	thinkingStartedAt?: number;
 	thinkingMs: number;
@@ -472,6 +478,10 @@ export class AgentTelemetryTracker {
 	#completedTurns: AgentTurnTelemetry[] = [];
 
 	#tokensPerSec: number | undefined;
+	#turnSmoothedTps: number | undefined;
+	#prevSmoothedTps: number | undefined;
+	#lastRateAt: number | undefined;
+	#lastRateDtMs = 0;
 	#ttftMs: number | undefined;
 	#sparkline: number[] = [];
 	#lastSparkAt = -Infinity;
@@ -521,6 +531,10 @@ export class AgentTelemetryTracker {
 		this.#currentTurn = undefined;
 		this.#completedTurns = [];
 		this.#tokensPerSec = undefined;
+		this.#turnSmoothedTps = undefined;
+		this.#prevSmoothedTps = undefined;
+		this.#lastRateAt = undefined;
+		this.#lastRateDtMs = 0;
 		this.#ttftMs = undefined;
 		this.#sparkline = [];
 		this.#lastSparkAt = -Infinity;
@@ -601,6 +615,8 @@ export class AgentTelemetryTracker {
 				const toolName = cleanText(event.toolName, 256) || "tool";
 				const turn = this.#currentTurn ?? this.#startTurn(now);
 				this.#closeGenerationPhases(turn, now);
+				this.#streamSamples = [];
+				turn.streamAnchorAt = undefined;
 				if (turn.activeToolCount === 0) {
 					turn.toolIntervalStartedAt = now;
 					turn.toolIntervalMaxDurationMs = 0;
@@ -968,6 +984,10 @@ export class AgentTelemetryTracker {
 		};
 		this.#currentTurn = turn;
 		this.#streamSamples = [];
+		this.#turnSmoothedTps = undefined;
+		this.#prevSmoothedTps = undefined;
+		this.#lastRateAt = undefined;
+		this.#lastRateDtMs = 0;
 		return turn;
 	}
 
@@ -985,15 +1005,17 @@ export class AgentTelemetryTracker {
 				this.#recordFirstToken(turn, now);
 				this.#closeOutputPhase(turn, now);
 				if (turn.thinkingStartedAt === undefined) turn.thinkingStartedAt = now;
+				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
 				return true;
 			}
 			case "thinking_delta": {
 				this.#recordFirstToken(turn, now);
 				this.#closeOutputPhase(turn, now);
 				if (turn.thinkingStartedAt === undefined) turn.thinkingStartedAt = now;
+				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
 				if (delta.length > 0) {
 					turn.thinkingChars += delta.length;
-					this.#recordStreamDelta(turn, now, delta.length / 4);
+					this.#recordStreamDelta(turn, now, utf8Length(delta) / 4);
 				}
 				return true;
 			}
@@ -1006,6 +1028,7 @@ export class AgentTelemetryTracker {
 				this.#recordFirstToken(turn, now);
 				this.#closeThinkingPhase(turn, now);
 				if (turn.outputStartedAt === undefined) turn.outputStartedAt = now;
+				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
 				return true;
 			}
 			case "text_delta":
@@ -1013,9 +1036,10 @@ export class AgentTelemetryTracker {
 				this.#recordFirstToken(turn, now);
 				this.#closeThinkingPhase(turn, now);
 				if (turn.outputStartedAt === undefined) turn.outputStartedAt = now;
+				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
 				if (delta.length > 0) {
 					turn.outputChars += delta.length;
-					this.#recordStreamDelta(turn, now, delta.length / 4);
+					this.#recordStreamDelta(turn, now, utf8Length(delta) / 4);
 				}
 				return true;
 			}
@@ -1064,32 +1088,69 @@ export class AgentTelemetryTracker {
 
 	#recordStreamDelta(turn: ActiveTurnState, now: number, deltaTokens: number): void {
 		if (deltaTokens <= 0) return;
-		this.#streamSamples.push({ at: now, tokens: deltaTokens });
+		if (turn.streamAnchorAt === undefined) {
+			turn.streamAnchorAt = turn.firstTokenAt ?? now;
+		}
 		const cutoff = now - STREAM_RATE_WINDOW_MS;
-		while (this.#streamSamples.length > 1 && this.#streamSamples[0]!.at < cutoff) {
+		while (this.#streamSamples.length > 0 && this.#streamSamples[0]!.at < cutoff) {
 			this.#streamSamples.shift();
 		}
-		const earliestAt = this.#streamSamples[0]!.at;
-		const spanMs = now - earliestAt;
-		const totalElapsedMs = turn.firstTokenAt !== undefined ? now - turn.firstTokenAt : 0;
-		let effectiveMs = 0;
-		let tokensInWindow = 0;
-		if (spanMs > 0) {
-			effectiveMs = spanMs;
-			for (let i = 1; i < this.#streamSamples.length; i++) {
-				tokensInWindow += this.#streamSamples[i]!.tokens;
-			}
-		} else if (totalElapsedMs > 0) {
-			effectiveMs = totalElapsedMs;
-			for (const sample of this.#streamSamples) {
-				tokensInWindow += sample.tokens;
-			}
-		} else {
+		// If a long pause (>= 2s) evicted every prior sample, start a fresh burst anchor at `now`
+		// so the first resuming chunk neither collapses to 1 tok/s nor causes a 1ms-later 7000 tok/s spike.
+		if (
+			this.#streamSamples.length === 0 &&
+			turn.streamAnchorAt !== undefined &&
+			now - turn.streamAnchorAt >= STREAM_RATE_WINDOW_MS
+		) {
+			turn.streamAnchorAt = now;
+		}
+		this.#streamSamples.push({ at: now, tokens: deltaTokens });
+
+		// Require a minimum elapsed burst window before reporting live throughput so coalesced
+		// 1-2ms TCP SSE bursts never produce thousands of tok/s spikes.
+		const burstElapsedMs = Math.max(0, now - turn.streamAnchorAt);
+		if (burstElapsedMs < MIN_LIVE_RATE_WINDOW_MS) {
 			return;
+		}
+
+		// Fixed trailing window denominator (`min(burstElapsedMs, 2000ms)`) ensures both chunked
+		// bursts and post-pause resumptions reflect real trailing throughput without divide-by-1ms
+		// explosions or single-chunk-over-entire-turn collapses.
+		const effectiveMs = Math.min(burstElapsedMs, STREAM_RATE_WINDOW_MS);
+		let tokensInWindow = 0;
+		for (const sample of this.#streamSamples) {
+			tokensInWindow += sample.tokens;
 		}
 		if (effectiveMs <= 0 || tokensInWindow <= 0) return;
 
-		const tps = roundTps((tokensInWindow * 1000) / effectiveMs);
+		const rawTps = (tokensInWindow * 1000) / effectiveMs;
+		let smoothedTps: number;
+		if (this.#lastRateAt === undefined) {
+			this.#prevSmoothedTps = undefined;
+			this.#lastRateAt = now;
+			this.#lastRateDtMs = 0;
+			smoothedTps = rawTps;
+		} else if (now <= this.#lastRateAt) {
+			// Same-millisecond TCP burst: recompute from the prior timestamp's anchor so
+			// chunk slicing never over-compounds EMA smoothing.
+			if (this.#prevSmoothedTps === undefined || this.#lastRateDtMs <= 0) {
+				smoothedTps = rawTps;
+			} else {
+				const alpha = Math.min(MAX_STREAM_RATE_EMA_ALPHA, 1 - Math.exp(-this.#lastRateDtMs / STREAM_RATE_EMA_TAU_MS));
+				smoothedTps = this.#prevSmoothedTps * (1 - alpha) + rawTps * alpha;
+			}
+		} else {
+			const dtMs = now - this.#lastRateAt;
+			this.#prevSmoothedTps = this.#turnSmoothedTps;
+			this.#lastRateAt = now;
+			this.#lastRateDtMs = dtMs;
+			const alpha = Math.min(MAX_STREAM_RATE_EMA_ALPHA, 1 - Math.exp(-dtMs / STREAM_RATE_EMA_TAU_MS));
+			smoothedTps =
+				this.#prevSmoothedTps === undefined ? rawTps : this.#prevSmoothedTps * (1 - alpha) + rawTps * alpha;
+		}
+		this.#turnSmoothedTps = smoothedTps;
+
+		const tps = roundTps(smoothedTps);
 		if (tps > 0) {
 			this.#tokensPerSec = tps;
 			turn.tokensPerSec = tps;
@@ -1245,7 +1306,19 @@ export class AgentTelemetryTracker {
 			}
 		}
 		if (totalGenTokens > 0 && genMs > 0) {
-			const finalTps = roundTps((totalGenTokens * 1000) / genMs);
+			let effectiveGenMs = genMs;
+			// Guard against buffered/non-streaming gateway responses where the entire body arrives in
+			// <100ms after a long TTFT (preventing 10,000+ tok/s finalization artifacts).
+			if (effectiveGenMs < MIN_FINAL_GEN_MS && (totalGenTokens * 1000) / effectiveGenMs > BUFFERED_FLUSH_TPS_THRESHOLD) {
+				const wallMs =
+					typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > effectiveGenMs
+						? Math.round(msg.durationMs)
+						: Math.max(effectiveGenMs, Math.round(now - turn.startedAt));
+				if (wallMs > effectiveGenMs) {
+					effectiveGenMs = wallMs;
+				}
+			}
+			const finalTps = roundTps((totalGenTokens * 1000) / effectiveGenMs);
 			if (finalTps > 0) {
 				turn.tokensPerSec = finalTps;
 				this.#tokensPerSec = finalTps;

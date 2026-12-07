@@ -433,6 +433,92 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		expect(snap.toolStats!.hotspots[2]).toMatchObject({ callId: "tc-18", isError: true });
 	});
 
+	it("avoids 1500/7000 tok/s TCP burst spikes, post-pause 1 tok/s collapses, and buffered-flush artifacts", () => {
+		let now = 1_000;
+		const tracker = new AgentTelemetryTracker({ now: () => now, sparklineIntervalMs: 250 });
+
+		// 1. Initial coalesced TCP burst (multiple chunks arriving 1-2ms apart right after first token)
+		tracker.onEvent({ type: "turn_start" });
+		now = 2_000;
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+		now = 2_001;
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "a".repeat(28) } }); // 7 tok
+		now = 2_002;
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "b".repeat(28) } }); // 7 tok
+		// Under 250ms minimum window -> must NOT emit 7000 tok/s spike!
+		expect(tracker.snapshot()?.tokensPerSec).toBeUndefined();
+
+		// 2. Steady ~80 tok/s streaming for 4 seconds (32 chars = 8 tok every 100ms)
+		for (let step = 1; step <= 40; step++) {
+			now = 2_000 + step * 100;
+			tracker.onEvent({
+				type: "message_update",
+				assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "x".repeat(32) },
+			});
+		}
+		const steady = tracker.snapshot()!;
+		expect(steady.tokensPerSec).toBeGreaterThanOrEqual(70);
+		expect(steady.tokensPerSec).toBeLessThanOrEqual(95);
+
+		// 3. Long 2.6s stall (evicts entire 2s window), then 1-token chunk followed 1ms later by 7-token burst:
+		// Must NOT drop to 1 tok/s on the first chunk and must NOT explode to 7000 tok/s on the 1ms-later chunk!
+		now += 2_600;
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "abcd" }, // 1 tok
+		});
+		const afterStall1 = tracker.snapshot()!.tokensPerSec!;
+		expect(afterStall1).toBeGreaterThan(2);
+		expect(afterStall1).toBeLessThan(120);
+
+		now += 1;
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "z".repeat(28) }, // 7 tok in 1ms
+		});
+		const afterStallBurst = tracker.snapshot()!.tokensPerSec!;
+		expect(afterStallBurst).toBeGreaterThan(2);
+		expect(afterStallBurst).toBeLessThan(120);
+
+		// Resumed steady streaming after stall continues tracking ~80 tok/s smoothly
+		for (let step = 1; step <= 10; step++) {
+			now += 100;
+			tracker.onEvent({
+				type: "message_update",
+				assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "r".repeat(32) },
+			});
+		}
+		const afterResume = tracker.snapshot()!.tokensPerSec!;
+		expect(afterResume).toBeGreaterThanOrEqual(65);
+		expect(afterResume).toBeLessThanOrEqual(105);
+
+		// End Turn 1 cleanly
+		tracker.onEvent({ type: "turn_end" });
+
+		// 4. Buffered/non-streaming gateway flush: 2000ms TTFT, then 200 tokens dumped in 2ms
+		now += 500;
+		tracker.onEvent({ type: "turn_start" });
+		now += 2_000; // TTFT = 2000ms
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } });
+		now += 2;
+		tracker.onEvent({
+			type: "message_update",
+			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "w".repeat(800) },
+		});
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0 } });
+		tracker.onEvent({
+			type: "message_end",
+			message: {
+				role: "assistant",
+				usage: { input: 500, output: 200, cacheRead: 0, cacheWrite: 0, totalTokens: 700 },
+			},
+		});
+		const bufferedSnap = tracker.snapshot()!;
+		// Must fall back to request wall time (~200 tokens / 2.002s ~= 100 tok/s), NOT 100,000 tok/s!
+		expect(bufferedSnap.tokensPerSec).toBeGreaterThanOrEqual(80);
+		expect(bufferedSnap.tokensPerSec).toBeLessThanOrEqual(120);
+	});
+
 	it("tracks Relay chatrooms best-effort (rooms list, incoming unread, send/read clear, representative) and omits when empty", () => {
 		let now = 5_000;
 		const tracker = new AgentTelemetryTracker({
