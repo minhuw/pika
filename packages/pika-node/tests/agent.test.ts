@@ -11,7 +11,7 @@
  * - `agent.archive`, header-verified `agent.resume` (`origin_unavailable`), and recursive `agent.delete` + offline `pending_node_deletes`
  * - Clean `idleHibernateMs` hibernation (`runState: "hibernated"`, no `host_exit` crash)
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -963,5 +963,66 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(woken.model).toBe("test-small");
 		expect(woken.serviceTier).toBe("fast");
 		expect(env.daemon.agents.liveCount).toBe(1);
+	}, 30_000);
+
+	it("real agent-host spawns without startup timeout in projects with .agents/skills and defers trust confirmation to first prompt", async () => {
+		const realWorker = join(ROOT, "src", "agent-host.ts");
+		const env = createEnv({
+			workerPath: realWorker,
+			skipAgentModules: true,
+			injectFauxProvider: true,
+		});
+		// Presence of `.agents/skills` triggers `hasTrustRequiringProjectResources(cwd) === true`.
+		mkdirSync(join(env.workspace.dir, ".agents", "skills"), { recursive: true });
+		const c = env.connect("admin", "trust-peer");
+
+		// Must NOT deadlock/time out during `agent.spawn` before any client can attach.
+		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			cwd: env.workspace.dir,
+			name: "trust-project-test",
+			provider: "pika-host-faux",
+			model: "test",
+		});
+		expect(agent.runState).toBe("idle");
+
+		await c.request("agent.attach", { agentId: agent.agentId });
+
+		const approvalWait = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				(m.agent as AgentInfo).pendingRequests.some((r) => r.method === "confirm" && r.title === "Trust project resources?"),
+			10_000,
+			"trust project confirm card",
+		);
+		const promptRes = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "hello trusted workspace" },
+		});
+		expect(promptRes.response.data?.disposition).toBe("waiting_ui");
+
+		const approvalStatus = await approvalWait;
+		const trustReq = (approvalStatus.agent as AgentInfo).pendingRequests.find((r) => r.title === "Trust project resources?")!;
+		expect(trustReq).toBeDefined();
+
+		const turnDone = c.inbox.next(
+			(m) =>
+				m.type === "agent.event" &&
+				m.agentId === agent.agentId &&
+				(m.event as { type?: string }).type === "agent_end",
+			15_000,
+			"prompt completed after approving project trust",
+		);
+		await c.request("agent.respond", {
+			agentId: agent.agentId,
+			requestId: trustReq.id,
+			response: { confirmed: true },
+		});
+		await turnDone;
+
+		const trustFile = join(env.home.agentDir, "trust.json");
+		expect(existsSync(trustFile)).toBe(true);
+		const trustJson = JSON.parse(readFileSync(trustFile, "utf8")) as Record<string, boolean>;
+		expect(Object.values(trustJson)).toContain(true);
 	}, 30_000);
 });

@@ -1380,6 +1380,10 @@ export class AgentManager {
 		});
 
 		const readyTimer = setTimeout(() => {
+			const stderrTail = worker.stderrChunks.join("").trim();
+			this.#options.log(
+				`agent-host worker startup timed out for ${session.record.agentId} after ${timing.agentStartupTimeoutMs}ms${stderrTail ? `\n${stderrTail}` : ""}`,
+			);
 			worker.rejectReady(new NodeError("io", `agent-host worker startup timed out for ${session.record.agentId}`));
 			try {
 				child.kill("SIGKILL");

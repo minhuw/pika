@@ -1026,6 +1026,7 @@ async function runWorkerMain(): Promise<void> {
 	let unsubActiveDescendants: (() => void) | undefined;
 	let flushSessionEntries: () => void = () => {};
 	let seedSessionEntries: () => void = () => {};
+	let ensureProjectTrust: (session: AgentSession) => Promise<void> = async () => {};
 
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
@@ -1454,6 +1455,56 @@ async function runWorkerMain(): Promise<void> {
 		const settingsManager = SettingsManager.create(init.cwd, init.agentDir);
 
 		const isConversation = sessionKind === "conversation";
+		if (!isConversation && trustStore.get(init.cwd) === true) {
+			settingsManager.setProjectTrusted(true);
+		}
+		let projectTrustPromise: Promise<void> | undefined;
+		ensureProjectTrust = async (session: AgentSession): Promise<void> => {
+			if (isConversation) return;
+			const targetCwd = init.cwd;
+			if (!hasTrustRequiringProjectResources(targetCwd)) return;
+			const existingTrust = trustStore.get(targetCwd);
+			const applyTrustedReload = async () => {
+				if (settingsManager.isProjectTrusted()) return;
+				settingsManager.setProjectTrusted(true);
+				try {
+					await session.reload();
+					installServiceTierWrapper(session as unknown as ServiceTierSessionLike, () => currentServiceTier);
+					if (currentServiceTier) {
+						forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
+					}
+					emitStatus(lastRunState, session, {
+						availableCommands: collectAvailableCommands(session),
+					});
+				} catch (error) {
+					process.stderr.write(
+						`agent-host trust reload error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+					);
+				}
+			};
+			if (existingTrust !== null) {
+				if (existingTrust) await applyTrustedReload();
+				return;
+			}
+			if (!projectTrustPromise) {
+				projectTrustPromise = (async () => {
+					const ans = await requestUi({
+						id: newReqId(),
+						method: "confirm",
+						title: "Trust project resources?",
+						message: `Allow project-local skills and configuration under ${targetCwd}?`,
+						createdAt: Date.now(),
+					});
+					if ("confirmed" in ans) {
+						trustStore.set(targetCwd, ans.confirmed);
+						if (ans.confirmed) await applyTrustedReload();
+					}
+				})().finally(() => {
+					projectTrustPromise = undefined;
+				});
+			}
+			await projectTrustPromise;
+		};
 		const modulePaths = init.skipAgentModules
 			? { extensionPaths: [] as string[], skillPaths: [] as string[], promptPaths: [] as string[] }
 			: isConversation
@@ -1605,6 +1656,12 @@ async function runWorkerMain(): Promise<void> {
 					...extraFactories,
 				];
 			}
+			// Never block worker startup (`ready`) on a UI confirm dialog: `agent.spawn` awaits `ready`
+			// before any client attaches to render approval cards. Apply already-persisted trust here;
+			// undecided projects prompt via `ensureProjectTrust` on the first interactive prompt.
+			if (!isConversation && trustStore.get(runtimeCwd) === true && !settingsManager.isProjectTrusted()) {
+				settingsManager.setProjectTrusted(true);
+			}
 			const services = await createAgentSessionServices({
 				cwd: runtimeCwd,
 				agentDir: runtimeAgentDir,
@@ -1621,22 +1678,6 @@ async function runWorkerMain(): Promise<void> {
 					extensionFactories: builtinFactories,
 				},
 			});
-
-			// Resolve ProjectTrustStore decision via confirm card if project has trust-requiring resources (coding Agents only)
-			if (!isConversation && hasTrustRequiringProjectResources(runtimeCwd)) {
-				const existingTrust = trustStore.get(runtimeCwd);
-				if (existingTrust === null) {
-					const ans = await requestUi({
-						id: newReqId(),
-						method: "confirm",
-						title: "Trust project resources?",
-						message: `Allow project-local skills and configuration under ${runtimeCwd}?`,
-						createdAt: Date.now(),
-					});
-					const trusted = "confirmed" in ans ? ans.confirmed : false;
-					trustStore.set(runtimeCwd, trusted);
-				}
-			}
 
 			const selectedModel =
 				init.provider && init.model
@@ -1980,8 +2021,9 @@ async function runWorkerMain(): Promise<void> {
 					const onUi = () => replyOk({ disposition: "waiting_ui" });
 					promptUiListeners.add(onUi);
 
-					void session
-						.prompt(promptText, {
+					void (async () => {
+						await ensureProjectTrust(session);
+						await session.prompt(promptText, {
 							...(command.images ? { images: command.images } : {}),
 							...(command.streamingBehavior ? { streamingBehavior: command.streamingBehavior } : {}),
 							source: "rpc",
@@ -2000,7 +2042,8 @@ async function runWorkerMain(): Promise<void> {
 								}
 								replyOk({ disposition });
 							},
-						})
+						});
+					})()
 						.then(() => {
 							flushSessionEntries();
 							if (!replied) {
