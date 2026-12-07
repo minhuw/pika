@@ -3,6 +3,7 @@ import type { SessionTrace, TraceChild, TraceRecord, TraceToolRecord, TraceTurn 
 import type { Interval } from "./axis";
 import {
 	childRanPast,
+	createArrayIndexCache,
 	isSubagentTool,
 	recordBadge,
 	recordFamily,
@@ -137,11 +138,6 @@ function callNames(trace: SessionTrace): Map<number, string[]> {
 
 type ChildrenByCallId = ReadonlyMap<string | undefined, readonly TraceChild[]>;
 
-const childrenByCallIdCache = new WeakMap<
-	readonly TraceChild[],
-	{ length: number; first: TraceChild | undefined; last: TraceChild | undefined; index: ChildrenByCallId }
->();
-
 function indexChildrenByCallId(children: readonly TraceChild[]): ChildrenByCallId {
 	const map = new Map<string | undefined, TraceChild[]>();
 	for (const child of children) {
@@ -152,16 +148,7 @@ function indexChildrenByCallId(children: readonly TraceChild[]): ChildrenByCallI
 	return map;
 }
 
-function cachedChildrenByCallId(children: readonly TraceChild[]): ChildrenByCallId {
-	const length = children.length;
-	const first = children[0];
-	const last = length > 0 ? children[length - 1] : undefined;
-	const cached = childrenByCallIdCache.get(children);
-	if (cached && cached.length === length && cached.first === first && cached.last === last) return cached.index;
-	const index = indexChildrenByCallId(children);
-	childrenByCallIdCache.set(children, { length, first, last, index });
-	return index;
-}
+const cachedChildrenByCallId = createArrayIndexCache(indexChildrenByCallId);
 
 function resolveChildrenOf(byCallId: ChildrenByCallId, record: TraceToolRecord): TraceChild[] {
 	const matched = byCallId.get(record.callId);
@@ -316,21 +303,7 @@ function lookupTurnSeq(index: TurnSeqIndex, seq: number): TraceTurn | undefined 
 	return points[candidate] === seq ? pointBest[candidate] : openBest[candidate];
 }
 
-const turnSeqCache = new WeakMap<
-	readonly TraceTurn[],
-	{ length: number; first: TraceTurn | undefined; last: TraceTurn | undefined; index: TurnSeqIndex }
->();
-
-function cachedTurnSeqIndex(turns: readonly TraceTurn[]): TurnSeqIndex {
-	const length = turns.length;
-	const first = turns[0];
-	const last = length > 0 ? turns[length - 1] : undefined;
-	const cached = turnSeqCache.get(turns);
-	if (cached && cached.length === length && cached.first === first && cached.last === last) return cached.index;
-	const index = buildTurnSeqIndex(turns);
-	turnSeqCache.set(turns, { length, first, last, index });
-	return index;
-}
+const cachedTurnSeqIndex = createArrayIndexCache(buildTurnSeqIndex);
 
 /** A session's span for mini waterfall bars, if its start is known. */
 function sessionWindow(trace: SessionTrace): Interval | undefined {
@@ -386,9 +359,46 @@ function recordsByTurn(trace: SessionTrace): { loose: TraceRecord[]; byTurn: Map
 	return { loose, byTurn };
 }
 
+function pushRecordRows(
+	rows: LedgerRow[],
+	trace: SessionTrace,
+	records: TraceRecord[],
+	opts: {
+		depth: number;
+		window?: Interval;
+		turnIndex?: number;
+		keyPrefix?: string;
+		calls: Map<number, string[]>;
+		childrenByCall: ChildrenByCallId;
+		input: LedgerInput;
+		ancestors: string[];
+	},
+) {
+	const { depth, window, turnIndex, keyPrefix, calls, childrenByCall, input, ancestors } = opts;
+	for (const record of records) {
+		const baseKey = recordKey(trace.sessionId, record);
+		const key = keyPrefix ? `${keyPrefix}>${baseKey}` : baseKey;
+		const children = isSubagentTool(record) ? resolveChildrenOf(childrenByCall, record) : [];
+		const open = children.length > 0 && input.expanded.has(key);
+		rows.push({
+			type: "record",
+			key,
+			record,
+			sessionId: trace.sessionId,
+			depth,
+			turnIndex: keyPrefix ? record.turn : turnIndex,
+			window,
+			children,
+			expanded: open,
+			calls: record.kind === "llm" ? calls.get(record.seq) : undefined,
+		});
+		if (open) pushChildren(rows, key, children, depth + 1, input, ancestors, record.kind === "tool" ? record : undefined);
+	}
+}
+
 /** Builds the ledger's rows; pure, so selection, filtering, and expansion are cheap to test. */
 export function buildLedger(input: LedgerInput): LedgerRow[] {
-	const { trace, expanded } = input;
+	const { trace } = input;
 	const ancestors = input.ancestors ?? [trace.sessionId];
 	const filtering = filterActive(input.filter) || input.range !== undefined;
 	const matches = filtering ? compileFilter(input.filter, input.range) : undefined;
@@ -397,15 +407,8 @@ export function buildLedger(input: LedgerInput): LedgerRow[] {
 
 	const calls = callNames(trace);
 	const childrenByCall = indexChildrenByCallId(trace.children);
-	const pushRecords = (records: TraceRecord[], window: Interval | undefined, turnIndex: number | undefined) => {
-		for (const record of records) {
-			const key = recordKey(trace.sessionId, record);
-			const children = isSubagentTool(record) ? resolveChildrenOf(childrenByCall, record) : [];
-			const open = children.length > 0 && expanded.has(key);
-			rows.push({ type: "record", key, record, sessionId: trace.sessionId, depth: 0, turnIndex, window, children, expanded: open, calls: record.kind === "llm" ? calls.get(record.seq) : undefined });
-			if (open) pushChildren(rows, key, children, 1, input, ancestors, record.kind === "tool" ? record : undefined);
-		}
-	};
+	const pushRecords = (records: TraceRecord[], window: Interval | undefined, turnIndex: number | undefined) =>
+		pushRecordRows(rows, trace, records, { depth: 0, window, turnIndex, calls, childrenByCall, input, ancestors });
 
 	const looseShown = matches ? loose.filter(matches) : loose;
 	if (looseShown.length) pushRecords(looseShown, sessionWindow(trace), undefined);
@@ -464,28 +467,15 @@ function pushChildRecords(rows: LedgerRow[], parentKey: string, child: TraceChil
 		rows.push({ type: "status", key: statusKey, depth, status: "empty", sessionId: child.sessionId });
 		return;
 	}
-	const window = sessionWindow(trace);
-	const nested = [...ancestors, child.sessionId];
-	const calls = callNames(trace);
-	const childrenByCall = indexChildrenByCallId(trace.children);
-	for (const record of trace.records) {
-		const key = `${parentKey}>${recordKey(trace.sessionId, record)}`;
-		const grandchildren = isSubagentTool(record) ? resolveChildrenOf(childrenByCall, record) : [];
-		const open = grandchildren.length > 0 && input.expanded.has(key);
-		rows.push({
-			type: "record",
-			key,
-			record,
-			sessionId: trace.sessionId,
-			depth,
-			window,
-			children: grandchildren,
-			expanded: open,
-			turnIndex: record.turn,
-			calls: record.kind === "llm" ? calls.get(record.seq) : undefined,
-		});
-		if (open) pushChildren(rows, key, grandchildren, depth + 1, input, nested, record.kind === "tool" ? record : undefined);
-	}
+	pushRecordRows(rows, trace, trace.records, {
+		depth,
+		window: sessionWindow(trace),
+		keyPrefix: parentKey,
+		calls: callNames(trace),
+		childrenByCall: indexChildrenByCallId(trace.children),
+		input,
+		ancestors: [...ancestors, child.sessionId],
+	});
 }
 
 /** The row to select for a deep-linked seq: its model call, the tool whose result it is, or the nearest record before it. */

@@ -1,12 +1,11 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
 import { Glyph, type GlyphName } from "../components/glyphs";
 import { ModelMark, modelMaker } from "../components/ModelName";
 import { cx } from "../components/ui";
-import { unifiedDiff } from "../lib/diff";
 import { COST_DIAMETERS, costStep, formatCost, type CostScale } from "../lib/format";
 import type { Entry, ToolCall, TraceRecord } from "../lib/types";
-import { editPairs } from "../session/tools/files";
-import { argString } from "../session/tools/shared";
+import { countEditDiff, editPairs } from "../session/tools/files";
+import { argString, lineCount } from "../session/tools/shared";
 import type { Interval } from "./axis";
 import {
 	FAMILY_CLASSES,
@@ -158,18 +157,10 @@ export function diffStatOf(call: ToolCall): DiffStatValue | undefined {
 	let value: DiffStatValue | undefined;
 	if (base === "write") {
 		const content = argString(call, "content");
-		if (content !== undefined) value = { added: content === "" ? 0 : content.split("\n").length - (content.endsWith("\n") ? 1 : 0), removed: 0 };
+		if (content !== undefined) value = { added: lineCount(content), removed: 0 };
 	} else if (base === "edit" || base === "multiedit") {
 		const pairs = editPairs(call);
-		if (pairs.length) {
-			value = { added: 0, removed: 0 };
-			for (const pair of pairs) {
-				for (const line of unifiedDiff(pair.oldText, pair.newText)) {
-					if (line.kind === "add") value.added++;
-					else if (line.kind === "del") value.removed++;
-				}
-			}
-		}
+		if (pairs.length) value = countEditDiff(pairs);
 	}
 	if (value) diffCache.set(call, value);
 	return value;
@@ -329,6 +320,33 @@ export function callIn(entry: Entry | null | undefined, callId: string): ToolCal
 	const message = entry?.raw.message as { content?: unknown } | undefined;
 	if (!message || !Array.isArray(message.content)) return undefined;
 	return message.content.find((block): block is ToolCall => typeof block === "object" && block !== null && block.type === "toolCall" && block.id === callId);
+}
+
+/** Extracts a failed shell call's exit label from its loaded result entry. */
+export function failedShellExitLabel(entry: Entry | null | undefined): string {
+	const code = /Command exited with code (-?\d+)/.exec(JSON.stringify(entry?.raw.message ?? ""))?.[1];
+	return code !== undefined ? `exit ${code}` : "failed";
+}
+
+/** Tracks an element's width via ResizeObserver, supporting either a RefObject or a callback-ref element. */
+export function useElementWidth(target: HTMLElement | null | RefObject<HTMLElement | null>, initial: number, fallback: number, preferRect = false): number {
+	const [width, setWidth] = useState(initial);
+	useLayoutEffect(() => {
+		const el = target && "current" in target ? target.current : target;
+		if (!el) return;
+		const measure = () =>
+			setWidth(
+				preferRect
+					? Math.floor(el.getBoundingClientRect().width) || el.clientWidth || fallback
+					: el.clientWidth || el.getBoundingClientRect().width || fallback,
+			);
+		measure();
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(measure);
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, [target, fallback, preferRect]);
+	return width;
 }
 
 /** A cost as a dot on the fixed four-step magnitude ramp, the same sizes on the strip map, the tree, and the lists. */

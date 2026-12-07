@@ -17,6 +17,7 @@ import { turnStart } from "../trace/kinds";
 import { KindBullet } from "../trace/parts";
 import { buildTimeline, type TimelineItem } from "./timeline";
 import { TimelineItemView } from "./TimelineItemView";
+import { Chevron } from "./tools/shared";
 
 export const TURN_PAGE_SIZE = 100;
 export const ENTRY_PAGE_SIZE = 200;
@@ -54,25 +55,6 @@ function estimateRow(row: Row | undefined): number {
 		default:
 			return 48;
 	}
-}
-
-function Chevron({ open }: { open: boolean }) {
-	return (
-		<svg
-			width={14}
-			height={14}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.4"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
-		>
-			<path d="M6 4.25 9.75 8 6 11.75" />
-		</svg>
-	);
 }
 
 function WorkStrip({ turn, expanded, onToggle }: { turn: Turn; expanded: boolean; onToggle: () => void }) {

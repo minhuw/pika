@@ -1,4 +1,4 @@
-import { Callout } from "../../components/ui";
+import { Callout, cx } from "../../components/ui";
 import { classifyImageContent } from "../../lib/safe-image";
 import type { Entry, ToolCall, ToolResultMessage } from "../../lib/types";
 import { contentImages, contentText } from "../timeline";
@@ -39,52 +39,50 @@ export function okResult(result: ToolResultMessage | undefined): ToolResultMessa
 	return result && !result.isError ? result : undefined;
 }
 
-export function ResultImages({ result }: { result: ToolResultMessage | undefined }) {
-	const images = result ? contentImages(result.content) : [];
+export function lineCount(text: string): number {
+	return text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+}
+
+export function Chevron({ open, size = 14, className }: { open: boolean; size?: number; className?: string }) {
+	return (
+		<svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90", className)}>
+			<path d="M6 4.25 9.75 8 6 11.75" />
+		</svg>
+	);
+}
+
+export function ContentImages({ content, labelPrefix = "Image" }: { content: unknown; labelPrefix?: string }) {
+	const images = contentImages(content);
 	if (images.length === 0) return null;
 	return (
 		<div className="mt-2 flex flex-wrap gap-2">
 			{images.map((image, index) => {
 				const classified = classifyImageContent(image);
+				const label = `${labelPrefix} ${index + 1}`;
 				if (classified.kind === "allowed") {
-					return (
-						<img
-							key={index}
-							src={classified.src}
-							alt={`Tool result image ${index + 1}`}
-							referrerPolicy="no-referrer"
-							className="max-h-80 max-w-full rounded-sm border border-line"
-						/>
-					);
+					return <img key={index} src={classified.src} alt={label} referrerPolicy="no-referrer" className="max-h-80 max-w-full rounded-sm border border-line" />;
 				}
 				if (classified.kind === "external") {
 					return (
-						<a
-							key={index}
-							href={classified.href}
-							target="_blank"
-							rel="noopener noreferrer"
-							data-blocked-external-image=""
-							className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-[12px] text-muted underline decoration-ink/30 underline-offset-[3px] hover:text-ink hover:decoration-ink"
-						>
-							[External image: Tool result image {index + 1}]
+						<a key={index} href={classified.href} target="_blank" rel="noopener noreferrer" data-blocked-external-image="" className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-[12px] text-muted underline decoration-ink/30 underline-offset-[3px] hover:text-ink hover:decoration-ink">
+							[External image: {label}]
 						</a>
 					);
 				}
 				const mime = typeof image.mimeType === "string" && image.mimeType.trim() ? image.mimeType.trim() : "unsupported type";
 				const detail = classified.reason === "disallowed-mime" ? ` (${mime})` : "";
 				return (
-					<div
-						key={index}
-						data-blocked-image=""
-						className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-[12px] text-muted"
-					>
+					<div key={index} data-blocked-image="" className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-[12px] text-muted">
 						Blocked image{detail}
 					</div>
 				);
 			})}
 		</div>
 	);
+}
+
+export function ResultImages({ result }: { result: ToolResultMessage | undefined }) {
+	return result ? <ContentImages content={result.content} labelPrefix="Tool result image" /> : null;
 }
 
 export function ToolErrorCallout({ result, title = "Tool error" }: { result: ToolResultMessage; title?: string }) {

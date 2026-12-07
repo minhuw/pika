@@ -1,6 +1,5 @@
 import type { ComponentType, ReactNode } from "react";
 import type { IconName } from "../../components/icons";
-import { unifiedDiff } from "../../lib/diff";
 import { formatCount } from "../../lib/format";
 import type { ToolCall, ToolResultMessage } from "../../lib/types";
 import { AgentTool, GenericTool } from "./agent";
@@ -40,8 +39,8 @@ import {
 	SwarmBoardTool,
 	swarmBoardSummary,
 } from "./extensions";
-import { CodemodeTool, EditTool, editPairs, ReadTool, readRange, toolPath, WriteTool } from "./files";
-import { argNumber, argString, okResult, resultText, type ToolRenderProps } from "./shared";
+import { CodemodeTool, countEditDiff, EditTool, editPairs, ReadTool, readRange, toolPath, WriteTool } from "./files";
+import { argNumber, argString, lineCount, okResult, resultText, type ToolRenderProps } from "./shared";
 import { TicketCreateTool } from "./ticket";
 import { WebTool } from "./web";
 
@@ -91,18 +90,19 @@ function isLocalPrefix(prefix: string) {
 	return (name: ToolName) => name.server === undefined && name.base.toLowerCase().startsWith(prefix);
 }
 
+function prefixLabel(prefix: string, title: string, replaceUnderscores = false) {
+	return (name: ToolName) => {
+		const raw = name.base.toLowerCase().slice(prefix.length);
+		const op = replaceUnderscores ? raw.replace(/_/g, " ") : raw;
+		return op ? `${title} ${op}` : title;
+	};
+}
+
 /** Computes added and deleted line totals for an edit tool call. */
 export function editDiffCounts(call: ToolCall): { added: number; removed: number } | undefined {
 	const pairs = editPairs(call);
 	if (pairs.length === 0) return undefined;
-	let added = 0;
-	let removed = 0;
-	for (const pair of pairs) {
-		for (const line of unifiedDiff(pair.oldText, pair.newText)) {
-			if (line.kind === "add") added += 1;
-			else if (line.kind === "del") removed += 1;
-		}
-	}
+	const { added, removed } = countEditDiff(pairs);
 	return added > 0 || removed > 0 ? { added, removed } : undefined;
 }
 
@@ -120,10 +120,9 @@ function readMetric(call: ToolCall, result?: ToolResultMessage): ReactNode {
 	if (result?.isError) return <span className="text-red">error</span>;
 	const range = readRange(argNumber(call, "offset", "startLine"), argNumber(call, "limit"));
 	if (range) return <span className="text-subtle tnum">{range}</span>;
-	const ok = okResult(result);
-	const text = resultText(ok);
+	const text = resultText(okResult(result));
 	if (!text) return null;
-	const lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+	const lines = lineCount(text);
 	return (
 		<span className="text-subtle tnum">
 			{formatCount(lines)} {lines === 1 ? "line" : "lines"}
@@ -147,7 +146,7 @@ function writeMetric(call: ToolCall, result?: ToolResultMessage): ReactNode {
 	if (result?.isError) return <span className="text-red">error</span>;
 	const content = argString(call, "content");
 	if (content === undefined) return null;
-	const lines = content === "" ? 0 : content.split("\n").length - (content.endsWith("\n") ? 1 : 0);
+	const lines = lineCount(content);
 	return (
 		<span className="text-green tnum">
 			+{formatCount(lines)} {lines === 1 ? "line" : "lines"}
@@ -223,10 +222,7 @@ const builtins: ToolRenderer[] = [
 		id: "memory",
 		icon: "memory",
 		match: isLocalPrefix("memory_"),
-		label: (name) => {
-			const op = name.base.toLowerCase().replace(/^memory_/, "");
-			return op ? `Memory ${op}` : "Memory";
-		},
+		label: prefixLabel("memory_", "Memory"),
 		summary: memorySummary,
 		metric: memoryMetric,
 		Component: MemoryTool,
@@ -235,10 +231,7 @@ const builtins: ToolRenderer[] = [
 		id: "recall",
 		icon: "search",
 		match: isLocalPrefix("recall_"),
-		label: (name) => {
-			const op = name.base.toLowerCase().replace(/^recall_/, "");
-			return op ? `Recall ${op}` : "Recall";
-		},
+		label: prefixLabel("recall_", "Recall"),
 		summary: recallSummary,
 		metric: recallMetric,
 		Component: RecallTool,
@@ -247,10 +240,7 @@ const builtins: ToolRenderer[] = [
 		id: "herder",
 		icon: "herder",
 		match: isLocalPrefix("herder_"),
-		label: (name) => {
-			const op = name.base.toLowerCase().replace(/^herder_/, "").replace(/_/g, " ");
-			return op ? `Herder ${op}` : "Herder";
-		},
+		label: prefixLabel("herder_", "Herder", true),
 		summary: herderSummary,
 		metric: herderMetric,
 		Component: HerderTool,
@@ -268,10 +258,7 @@ const builtins: ToolRenderer[] = [
 		id: "process",
 		icon: "terminal",
 		match: isLocalPrefix("process_"),
-		label: (name) => {
-			const op = name.base.toLowerCase().replace(/^process_/, "");
-			return op ? `Process ${op}` : "Process";
-		},
+		label: prefixLabel("process_", "Process"),
 		summary: processSummary,
 		metric: processMetric,
 		Component: ProcessTool,

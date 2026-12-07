@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { readLocal, writeLocal } from "../lib/storage";
 import type { TraceLlmRecord } from "../lib/types";
+import { Chevron } from "../session/tools/shared";
 import { formatPhase } from "./format";
 import { llmPhases } from "./kinds";
 import { callPerformance, formatTokenRate } from "./performance";
@@ -89,20 +90,7 @@ export function Ladder({ record }: { record: TraceLlmRecord }) {
 				className="-mx-1.5 inline-flex h-6 max-w-[calc(100%+0.75rem)] min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-[12px] text-muted hover:bg-hover hover:text-ink"
 				data-ladder-toggle=""
 			>
-				<svg
-					width="11"
-					height="11"
-					viewBox="0 0 16 16"
-					fill="none"
-					stroke="currentColor"
-					strokeWidth={1.4}
-					strokeLinecap="round"
-					strokeLinejoin="round"
-					aria-hidden="true"
-					className={`shrink-0 transition-transform duration-150${open ? " rotate-90" : ""}`}
-				>
-					<path d="M6 4.25 9.75 8 6 11.75" />
-				</svg>
+				<Chevron open={open} size={11} className="text-current" />
 				<span className="shrink-0 font-medium">Timing</span>
 				{!open && (
 					<span className="tnum min-w-0 truncate" data-ladder-summary="">

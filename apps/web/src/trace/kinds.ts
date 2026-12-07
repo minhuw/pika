@@ -260,21 +260,22 @@ export function indexSpawningCalls(records: readonly TraceRecord[]): SpawningCal
 	return { byCallId, byChildSessionId };
 }
 
-const spawningCallCache = new WeakMap<
-	readonly TraceRecord[],
-	{ length: number; first: TraceRecord | undefined; last: TraceRecord | undefined; index: SpawningCallIndex }
->();
-
-function cachedSpawningCallIndex(records: readonly TraceRecord[]): SpawningCallIndex {
-	const length = records.length;
-	const first = records[0];
-	const last = length > 0 ? records[length - 1] : undefined;
-	const cached = spawningCallCache.get(records);
-	if (cached && cached.length === length && cached.first === first && cached.last === last) return cached.index;
-	const index = indexSpawningCalls(records);
-	spawningCallCache.set(records, { length, first, last, index });
-	return index;
+/** Caches a derived index per array identity, invalidating if length or endpoints mutated. */
+export function createArrayIndexCache<T, R>(build: (items: readonly T[]) => R): (items: readonly T[]) => R {
+	const cache = new WeakMap<readonly T[], { length: number; first: T | undefined; last: T | undefined; value: R }>();
+	return (items) => {
+		const length = items.length;
+		const first = items[0];
+		const last = length > 0 ? items[length - 1] : undefined;
+		const cached = cache.get(items);
+		if (cached && cached.length === length && cached.first === first && cached.last === last) return cached.value;
+		const value = build(items);
+		cache.set(items, { length, first, last, value });
+		return value;
+	};
 }
+
+const cachedSpawningCallIndex = createArrayIndexCache(indexSpawningCalls);
 
 function lookupSpawningCall(index: SpawningCallIndex, child: TraceChild): TraceToolRecord | undefined {
 	const byCall = index.byCallId.get(child.parentToolCallId);

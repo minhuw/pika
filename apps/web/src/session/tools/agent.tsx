@@ -7,7 +7,7 @@ import { formatCount, formatDuration, totalTokens } from "../../lib/format";
 import { bareModelOf } from "../../lib/model";
 import { KindBullet } from "../../trace/parts";
 import { useSessionSlots, useSessionView } from "../context";
-import { argString, okResult, resultText, type ToolRenderProps } from "./shared";
+import { argString, okResult, PendingResult, resultText, type ToolRenderProps } from "./shared";
 
 /** The Subagents extension's `AgentDetails`, as far as the card uses it. */
 interface AgentDetails {
@@ -108,7 +108,7 @@ export function GenericTool({ call, result }: ToolRenderProps) {
 					<OutputBlock text={resultText(ok)} />
 				</div>
 			)}
-			{!result && <div className="mt-1 text-[13px] text-muted italic">No result recorded</div>}
+			{!result && <PendingResult />}
 		</div>
 	);
 }

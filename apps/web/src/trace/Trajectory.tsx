@@ -341,15 +341,20 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 		return () => clearTimeout(timer);
 	}, [highlightKey]);
 
+	const expandTurn = useCallback(
+		(turnIndex: number) => {
+			if (!turnExpanded(trace, turnOverrides, turnIndex)) setTurnOverrides((current) => new Map(current).set(turnIndex, true));
+		},
+		[trace, turnOverrides, setTurnOverrides],
+	);
+
 	const reveal = useCallback(
 		(record: TraceRecord, options: { highlight?: boolean; align?: "auto" | "center" } = {}) => {
 			const turn = record.turn ?? turnForSeq(trace, record.seq)?.index;
-			if (turn !== undefined && !filterActive(filter) && !range && !turnExpanded(trace, turnOverrides, turn)) {
-				setTurnOverrides((current) => new Map(current).set(turn, true));
-			}
+			if (turn !== undefined && !filterActive(filter) && !range) expandTurn(turn);
 			setPending({ key: recordKey(sessionId, record), ...options });
 		},
-		[trace, turnOverrides, setTurnOverrides, filter, range, sessionId],
+		[trace, expandTurn, filter, range, sessionId],
 	);
 
 	// On a wide screen the inspector is part of the first view, so the session opens with a record in it: the latest one
@@ -371,13 +376,13 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 		if (focusSeq === undefined || handledSeq.current === focusSeq) return;
 		handledSeq.current = focusSeq;
 		const turn = turnForSeq(trace, focusSeq);
-		if (turn && !turnExpanded(trace, turnOverrides, turn.index)) setTurnOverrides((current) => new Map(current).set(turn.index, true));
+		if (turn) expandTurn(turn.index);
 		// Filters would hide the target.
 		setFilter(NO_FILTER);
 		setRange(undefined);
 		setPendingSeq(focusSeq);
 		onFocusHandled?.();
-	}, [focusSeq, trace, turnOverrides, setTurnOverrides, setFilter, onFocusHandled]);
+	}, [focusSeq, trace, expandTurn, setFilter, onFocusHandled]);
 	useEffect(() => {
 		if (pendingSeq === undefined) return;
 		const index = rowForSeq(rows, pendingSeq);
@@ -418,7 +423,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 			else if (item.turnIndex !== undefined) {
 				const turn = turnsByIndex.get(item.turnIndex);
 				if (turn) {
-					if (!turnExpanded(trace, turnOverrides, turn.index)) setTurnOverrides((current) => new Map(current).set(turn.index, true));
+					expandTurn(turn.index);
 					setPending({ key: turnKey(sessionId, turn.index), align: "center" });
 				}
 			} else if (item.childId) {
@@ -426,7 +431,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 				if (parent) reveal(parent, { align: "center" });
 			}
 		},
-		[reveal, turnsByIndex, trace, turnOverrides, setTurnOverrides, sessionId],
+		[reveal, turnsByIndex, trace, expandTurn, sessionId],
 	);
 
 	// Replay over the gap-folded axis; positions do not depend on the canvas width.
@@ -683,19 +688,10 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 
 	const onSplitterKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
 		const step = event.shiftKey ? 5 : 2;
-		if (event.key === "ArrowLeft") {
-			event.preventDefault();
-			setLedgerShare(ledgerShare - step);
-		} else if (event.key === "ArrowRight") {
-			event.preventDefault();
-			setLedgerShare(ledgerShare + step);
-		} else if (event.key === "Home") {
-			event.preventDefault();
-			setLedgerShare(SPLIT_MIN);
-		} else if (event.key === "End") {
-			event.preventDefault();
-			setLedgerShare(SPLIT_MAX);
-		}
+		const next = { ArrowLeft: ledgerShare - step, ArrowRight: ledgerShare + step, Home: SPLIT_MIN, End: SPLIT_MAX }[event.key];
+		if (next === undefined) return;
+		event.preventDefault();
+		setLedgerShare(next);
 	};
 
 	return (

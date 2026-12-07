@@ -45,52 +45,68 @@ function firstNonEmptyLine(text: string | undefined, max = 96): string | undefin
 	return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max - 1)}…`;
 }
 
+type Tone = "default" | "muted" | "blue" | "green" | "yellow" | "red";
+const TONE_CLASS: Record<Tone, string> = {
+	default: "text-ink",
+	muted: "text-muted",
+	blue: "text-blue",
+	green: "text-green",
+	yellow: "text-yellow",
+	red: "text-red",
+};
+
+const STATUS_TONE: Record<string, Exclude<Tone, "default">> = {
+	delivered: "green", ready: "green", completed: "green", done: "green", approved: "green", passed: "green", online: "green",
+	error: "red", failed: "red", rejected: "red", expired: "red", aborted: "red", blocked: "red", stuck: "red",
+	waiting: "yellow", queued: "yellow", declined: "yellow", pending: "yellow",
+	running: "blue", starting: "blue", busy: "blue", active: "blue", doing: "blue",
+};
+
+function recordsOf(value: unknown): Record<string, unknown>[] {
+	return Array.isArray(value) ? value.map(asRecord).filter((v): v is Record<string, unknown> => Boolean(v)) : [];
+}
+
+function joinParts(...parts: (string | undefined)[]): string | undefined {
+	return parts.filter(Boolean).join(" ") || undefined;
+}
+
 function MetaRow({ children, className }: { children: ReactNode; className?: string }) {
 	return <div className={cx("flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[12px] text-muted", className)}>{children}</div>;
 }
 
-function MetaField({
-	label,
-	value,
-	mono = false,
-	tone = "default",
-}: {
-	label?: string;
-	value: ReactNode;
-	mono?: boolean;
-	tone?: "default" | "muted" | "blue" | "green" | "yellow" | "red";
-}) {
-	const toneClass =
-		tone === "blue"
-			? "text-blue"
-			: tone === "green"
-				? "text-green"
-				: tone === "yellow"
-					? "text-yellow"
-					: tone === "red"
-						? "text-red"
-						: tone === "muted"
-							? "text-muted"
-							: "text-ink";
+function MetaField({ label, value, mono = false, tone = "default" }: { label?: string; value: ReactNode; mono?: boolean; tone?: Tone }) {
 	return (
 		<span className="inline-flex min-w-0 items-baseline gap-1.5">
 			{label && <span className="shrink-0 text-[11px] text-subtle">{label}</span>}
-			<span className={cx("min-w-0 break-all", mono && "font-mono", toneClass)}>{value}</span>
+			<span className={cx("min-w-0 break-all", mono && "font-mono", TONE_CLASS[tone])}>{value}</span>
 		</span>
 	);
 }
 
-function statusTone(status: string | undefined): "green" | "red" | "yellow" | "blue" | "muted" {
-	const s = (status ?? "").toLowerCase();
-	if (s === "delivered" || s === "ready" || s === "completed" || s === "done" || s === "approved" || s === "passed" || s === "online") {
-		return "green";
-	}
-	if (s === "error" || s === "failed" || s === "rejected" || s === "expired" || s === "aborted" || s === "blocked" || s === "stuck") {
-		return "red";
-	}
-	if (s === "waiting" || s === "queued" || s === "declined" || s === "pending") return "yellow";
-	if (s === "running" || s === "starting" || s === "busy" || s === "active" || s === "doing") return "blue";
-	return "muted";
+function statusTone(status: string | undefined): Exclude<Tone, "default"> {
+	return STATUS_TONE[(status ?? "").toLowerCase()] ?? "muted";
+}
+
+function StatusMetric({ value, allowBlue = false }: { value: string; allowBlue?: boolean }) {
+	const tone = statusTone(value);
+	const cls = tone === "muted" || (tone === "blue" && !allowBlue) ? "text-subtle" : TONE_CLASS[tone];
+	return <span className={cls}>{value}</span>;
+}
+
+function CountMetric({ count, singular, plural = `${singular}s` }: { count: number; singular: string; plural?: string }) {
+	return <span className="text-subtle tnum">{formatCount(count)} {count === 1 ? singular : plural}</span>;
+}
+
+function TrailingStatus({ value }: { value: string }) {
+	return <span className="ml-auto font-mono text-[11px]"><MetaField value={value} tone={statusTone(value)} /></span>;
+}
+
+function ResultOutput({ result, ok, output, plain = false, allowEmpty = false }: {
+	result?: ToolResultMessage; ok?: ToolResultMessage; output: string; plain?: boolean; allowEmpty?: boolean;
+}) {
+	if (!ok) return !result ? <PendingResult /> : null;
+	if (!output && !allowEmpty) return null;
+	return plain ? <div className="text-[12px] text-muted">{output}</div> : <OutputBlock text={output} />;
 }
 
 // =========================================================================
@@ -171,19 +187,8 @@ function countFffResults(call: ToolCall, result: ToolResultMessage | undefined):
 	const find = isFffFindName(call.name);
 	if (details) {
 		const explicit =
-			typeof details.totalMatches === "number"
-				? details.totalMatches
-				: typeof details.matchCount === "number"
-					? details.matchCount
-					: typeof details.totalFiles === "number"
-						? details.totalFiles
-						: typeof details.count === "number"
-							? details.count
-							: Array.isArray(details.matches)
-								? details.matches.length
-								: Array.isArray(details.files)
-									? details.files.length
-									: undefined;
+			[details.totalMatches, details.matchCount, details.totalFiles, details.count].find((v): v is number => typeof v === "number") ??
+			(Array.isArray(details.matches) ? details.matches.length : Array.isArray(details.files) ? details.files.length : undefined);
 		if (explicit !== undefined) return { count: explicit, unit: find ? "file" : "hit" };
 	}
 	const text = resultText(result).trim();
@@ -208,12 +213,20 @@ function countFffResults(call: ToolCall, result: ToolResultMessage | undefined):
 
 export function fffMetric(call: ToolCall, result?: ToolResultMessage): ReactNode {
 	const counted = countFffResults(call, result);
-	if (!counted) return null;
-	const word = counted.count === 1 ? counted.unit : `${counted.unit}s`;
+	return counted ? <CountMetric count={counted.count} singular={counted.unit} /> : null;
+}
+
+function FffList<T>({ items, label, text, renderRow }: { items: T[]; label: string; text: string; renderRow: (item: T, idx: number) => ReactNode }) {
+	const maxRows = 30;
 	return (
-		<span className="text-subtle tnum">
-			{formatCount(counted.count)} {word}
-		</span>
+		<div className="border-t border-line/70">
+			{items.slice(0, maxRows).map(renderRow)}
+			{items.length > maxRows && (
+				<Toggle className="mt-1.5 text-[12px]" label={<span className="text-muted tnum">Full output ({formatCount(items.length)} {label})</span>}>
+					<OutputBlock text={text} />
+				</Toggle>
+			)}
+		</div>
 	);
 }
 
@@ -231,7 +244,6 @@ export function FffSearchTool({ call, result }: ToolRenderProps) {
 	const counted = countFffResults(call, ok);
 	const grepHits = ok && !find ? parseGrepHits(text) : [];
 	const findPaths = ok && find ? parseFindPaths(text) : [];
-	const maxRows = 30;
 
 	return (
 		<div className="space-y-2" data-extension-tool="fff">
@@ -255,43 +267,29 @@ export function FffSearchTool({ call, result }: ToolRenderProps) {
 
 			{ok ? (
 				grepHits.length > 0 ? (
-					<div className="border-t border-line/70">
-						{grepHits.slice(0, maxRows).map((hit, idx) => (
-							<div
-								key={`${hit.path}:${hit.line ?? idx}:${idx}`}
-								className="flex min-w-0 items-baseline gap-2 border-b border-line/50 py-1 font-mono text-[12px]"
-								data-fff-hit=""
-							>
+					<FffList
+						items={grepHits}
+						label="matches"
+						text={text}
+						renderRow={(hit, idx) => (
+							<div key={`${hit.path}:${hit.line ?? idx}:${idx}`} className="flex min-w-0 items-baseline gap-2 border-b border-line/50 py-1 font-mono text-[12px]" data-fff-hit="">
 								<span className="shrink-0 text-muted">{hit.path}</span>
 								{hit.line && <span className="shrink-0 text-[11px] text-subtle tnum">:{hit.line}</span>}
 								<span className="min-w-0 flex-1 truncate text-ink">{hit.content}</span>
 							</div>
-						))}
-						{grepHits.length > maxRows && (
-							<Toggle
-								className="mt-1.5 text-[12px]"
-								label={<span className="text-muted tnum">Full output ({formatCount(grepHits.length)} matches)</span>}
-							>
-								<OutputBlock text={text} />
-							</Toggle>
 						)}
-					</div>
+					/>
 				) : findPaths.length > 0 ? (
-					<div className="border-t border-line/70">
-						{findPaths.slice(0, maxRows).map((item, idx) => (
+					<FffList
+						items={findPaths}
+						label="files"
+						text={text}
+						renderRow={(item, idx) => (
 							<div key={`${item}:${idx}`} className="truncate border-b border-line/50 py-1 font-mono text-[12px] text-ink" data-fff-path="">
 								{item}
 							</div>
-						))}
-						{findPaths.length > maxRows && (
-							<Toggle
-								className="mt-1.5 text-[12px]"
-								label={<span className="text-muted tnum">Full output ({formatCount(findPaths.length)} files)</span>}
-							>
-								<OutputBlock text={text} />
-							</Toggle>
 						)}
-					</div>
+					/>
 				) : (
 					<OutputBlock text={text} />
 				)
@@ -352,32 +350,12 @@ export function relayMetric(call: ToolCall, result?: ToolResultMessage): ReactNo
 	if (!result) return null;
 	if (result.isError) return <span className="text-red">error</span>;
 	const details = asRecord(result.details);
-	if (Array.isArray(details?.sessions)) {
-		return <span className="text-subtle tnum">{formatCount(details.sessions.length)} online</span>;
-	}
-	if (Array.isArray(details?.rooms)) {
-		const n = details.rooms.length;
-		return (
-			<span className="text-subtle tnum">
-				{formatCount(n)} {n === 1 ? "room" : "rooms"}
-			</span>
-		);
-	}
+	if (Array.isArray(details?.sessions)) return <span className="text-subtle tnum">{formatCount(details.sessions.length)} online</span>;
+	if (Array.isArray(details?.rooms)) return <CountMetric count={details.rooms.length} singular="room" />;
 	const detailObj = asRecord(details?.detail);
-	if (Array.isArray(detailObj?.messages)) {
-		const n = detailObj.messages.length;
-		return (
-			<span className="text-subtle tnum">
-				{formatCount(n)} {n === 1 ? "msg" : "msgs"}
-			</span>
-		);
-	}
+	if (Array.isArray(detailObj?.messages)) return <CountMetric count={detailObj.messages.length} singular="msg" />;
 	const status = relayDeliveryState(result);
-	if (status) {
-		const tone = statusTone(status);
-		const cls = tone === "green" ? "text-green" : tone === "red" ? "text-red" : tone === "yellow" ? "text-yellow" : "text-subtle";
-		return <span className={cls}>{status}</span>;
-	}
+	if (status) return <StatusMetric value={status} />;
 	const base = call.name.toLowerCase();
 	if (base === "relay_join") return <span className="text-green">joined</span>;
 	if (base === "relay_leave") return <span className="text-subtle">left</span>;
@@ -398,12 +376,9 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 	const ok = okResult(result);
 	const details = asRecord(ok?.details);
 	const delivery = relayDeliveryState(ok);
-	const sessions = Array.isArray(details?.sessions) ? details.sessions.map(asRecord).filter((v): v is Record<string, unknown> => Boolean(v)) : [];
-	const rooms = Array.isArray(details?.rooms) ? details.rooms.map(asRecord).filter((v): v is Record<string, unknown> => Boolean(v)) : [];
-	const detailObj = asRecord(details?.detail);
-	const detailMessages = Array.isArray(detailObj?.messages)
-		? detailObj.messages.map(asRecord).filter((v): v is Record<string, unknown> => Boolean(v))
-		: [];
+	const sessions = recordsOf(details?.sessions);
+	const rooms = recordsOf(details?.rooms);
+	const detailMessages = recordsOf(asRecord(details?.detail)?.messages);
 	const output = resultText(ok).trim();
 
 	return (
@@ -418,11 +393,7 @@ export function RelayTool({ call, result }: ToolRenderProps) {
 				{filterProject && <MetaField label="Project" value={filterProject} mono tone="muted" />}
 				{filterDevice && <MetaField label="Device" value={filterDevice} mono tone="muted" />}
 				{filterQuery && <MetaField label="Query" value={filterQuery} mono tone="muted" />}
-				{delivery && (
-					<span className="ml-auto font-mono text-[11px]">
-						<MetaField value={delivery} tone={statusTone(delivery)} />
-					</span>
-				)}
+				{delivery && <TrailingStatus value={delivery} />}
 			</MetaRow>
 
 			{bodyText && (
@@ -508,19 +479,11 @@ export function memoryMetric(call: ToolCall, result?: ToolResultMessage): ReactN
 	if (result.isError) return <span className="text-red">error</span>;
 	const details = asRecord(result.details);
 	const note = asRecord(details?.note);
-	if (typeof note?.revision === "number") {
-		return <span className="text-subtle tnum">rev {note.revision}</span>;
-	}
-	if (Array.isArray(details?.noteIds)) {
-		const n = details.noteIds.length;
-		return (
-			<span className="text-subtle tnum">
-				{formatCount(n)} {n === 1 ? "note" : "notes"}
-			</span>
-		);
-	}
-	if (call.name.toLowerCase() === "memory_save") return <span className="text-green">saved</span>;
-	if (call.name.toLowerCase() === "memory_forget") return <span className="text-subtle">forgot</span>;
+	if (typeof note?.revision === "number") return <span className="text-subtle tnum">rev {note.revision}</span>;
+	if (Array.isArray(details?.noteIds)) return <CountMetric count={details.noteIds.length} singular="note" />;
+	const base = call.name.toLowerCase();
+	if (base === "memory_save") return <span className="text-green">saved</span>;
+	if (base === "memory_forget") return <span className="text-subtle">forgot</span>;
 	return null;
 }
 
@@ -624,30 +587,9 @@ export function recallMetric(_call: ToolCall, result?: ToolResultMessage): React
 	if (!result) return null;
 	if (result.isError) return <span className="text-red">error</span>;
 	const details = asRecord(result.details);
-	if (Array.isArray(details?.sessionIds)) {
-		const n = details.sessionIds.length;
-		return (
-			<span className="text-subtle tnum">
-				{formatCount(n)} {n === 1 ? "session" : "sessions"}
-			</span>
-		);
-	}
-	if (Array.isArray(details?.runIds)) {
-		const n = details.runIds.length;
-		return (
-			<span className="text-subtle tnum">
-				{formatCount(n)} {n === 1 ? "run" : "runs"}
-			</span>
-		);
-	}
-	if (Array.isArray(details?.turns)) {
-		const n = details.turns.length;
-		return (
-			<span className="text-subtle tnum">
-				{formatCount(n)} {n === 1 ? "turn" : "turns"}
-			</span>
-		);
-	}
+	if (Array.isArray(details?.sessionIds)) return <CountMetric count={details.sessionIds.length} singular="session" />;
+	if (Array.isArray(details?.runIds)) return <CountMetric count={details.runIds.length} singular="run" />;
+	if (Array.isArray(details?.turns)) return <CountMetric count={details.turns.length} singular="turn" />;
 	return null;
 }
 
@@ -729,11 +671,7 @@ export function herderMetric(_call: ToolCall, result?: ToolResultMessage): React
 	if (details?.approved === true) return <span className="text-green">approved</span>;
 	if (details?.approved === false) return <span className="text-yellow">pending</span>;
 	if (details?.aborted === true) return <span className="text-red">aborted</span>;
-	if (typeof details?.status === "string" && details.status) {
-		const tone = statusTone(details.status);
-		const cls = tone === "green" ? "text-green" : tone === "red" ? "text-red" : tone === "yellow" ? "text-yellow" : tone === "blue" ? "text-blue" : "text-subtle";
-		return <span className={cls}>{details.status}</span>;
-	}
+	if (typeof details?.status === "string" && details.status) return <StatusMetric value={details.status} allowBlue />;
 	return null;
 }
 
@@ -771,7 +709,7 @@ export function HerderTool({ call, result }: ToolRenderProps) {
 				<div className="border-l border-line pl-3 text-[13px] whitespace-pre-wrap text-ink">{prompt}</div>
 			)}
 			{script && <CodeBlock code={script} language="typescript" />}
-			{ok ? output ? <OutputBlock text={output} /> : null : !result && <PendingResult />}
+			<ResultOutput result={result} ok={ok} output={output} />
 		</div>
 	);
 }
@@ -818,7 +756,7 @@ export function CouncilTool({ call, result }: ToolRenderProps) {
 				<MetaField label="Depth" value={`${rounds} ${rounds === 1 ? "round" : "rounds"}`} tone="muted" />
 				{paths.length > 0 && <MetaField label="Paths" value={paths.join(", ")} mono tone="muted" />}
 			</MetaRow>
-			{ok ? output ? <OutputBlock text={output} /> : null : !result && <PendingResult />}
+			<ResultOutput result={result} ok={ok} output={output} />
 		</div>
 	);
 }
@@ -831,14 +769,11 @@ export function processSummary(call: ToolCall): string | undefined {
 	const base = call.name.toLowerCase();
 	const name = argString(call, "name");
 	const command = firstNonEmptyLine(argString(call, "command"), 64);
-	if (base === "process_start") {
-		if (name && command) return `${name} ${command}`;
-		return command ?? name;
-	}
+	if (base === "process_start") return joinParts(name, command);
 	if (base === "process_wait") {
 		const until = argString(call, "until");
 		const pattern = argString(call, "pattern");
-		return [name, until ? `until ${until}` : undefined, pattern ? `/${pattern}/` : undefined].filter(Boolean).join(" ") || undefined;
+		return joinParts(name, until ? `until ${until}` : undefined, pattern ? `/${pattern}/` : undefined);
 	}
 	if (base === "process_logs") {
 		const filter = argString(call, "filter");
@@ -853,22 +788,9 @@ export function processMetric(_call: ToolCall, result?: ToolResultMessage): Reac
 	if (result.isError) return <span className="text-red">error</span>;
 	const details = asRecord(result.details);
 	const proc = asRecord(details?.process);
-	if (typeof proc?.status === "string" && proc.status) {
-		const tone = statusTone(proc.status);
-		const cls = tone === "green" ? "text-green" : tone === "red" ? "text-red" : tone === "yellow" ? "text-yellow" : tone === "blue" ? "text-blue" : "text-subtle";
-		return <span className={cls}>{proc.status}</span>;
-	}
-	if (Array.isArray(details?.processes)) {
-		const n = details.processes.length;
-		return (
-			<span className="text-subtle tnum">
-				{formatCount(n)} {n === 1 ? "proc" : "procs"}
-			</span>
-		);
-	}
-	if (typeof details?.outcome === "string") {
-		return <span className="text-subtle">{details.outcome}</span>;
-	}
+	if (typeof proc?.status === "string" && proc.status) return <StatusMetric value={proc.status} allowBlue />;
+	if (Array.isArray(details?.processes)) return <CountMetric count={details.processes.length} singular="proc" />;
+	if (typeof details?.outcome === "string") return <span className="text-subtle">{details.outcome}</span>;
 	return null;
 }
 
@@ -886,9 +808,7 @@ export function ProcessTool({ call, result }: ToolRenderProps) {
 	const procStatus = typeof proc?.status === "string" ? proc.status : undefined;
 	const procPid = typeof proc?.pid === "number" ? proc.pid : undefined;
 	const procUrls = Array.isArray(proc?.urls) ? proc.urls.filter((u): u is string => typeof u === "string") : [];
-	const processList = Array.isArray(details?.processes)
-		? details.processes.map(asRecord).filter((v): v is Record<string, unknown> => Boolean(v))
-		: [];
+	const processList = recordsOf(details?.processes);
 	const output = resultText(ok).trim();
 
 	return (
@@ -901,11 +821,7 @@ export function ProcessTool({ call, result }: ToolRenderProps) {
 				{pattern && <MetaField label="Pattern" value={pattern} mono tone="muted" />}
 				{cwd && <MetaField label="Cwd" value={cwd} mono tone="muted" />}
 				{procPid !== undefined && <MetaField label="PID" value={procPid} mono tone="muted" />}
-				{procStatus && (
-					<span className="ml-auto font-mono text-[11px]">
-						<MetaField value={procStatus} tone={statusTone(procStatus)} />
-					</span>
-				)}
+				{procStatus && <TrailingStatus value={procStatus} />}
 			</MetaRow>
 
 			{command && <CodeBlock code={command} language="bash" wrap />}
@@ -1006,18 +922,13 @@ export function AutomationTool({ call, result }: ToolRenderProps) {
 // =========================================================================
 
 export function goalSummary(call: ToolCall): string | undefined {
-	const state = argString(call, "state");
-	const reason = firstNonEmptyLine(argString(call, "reason"), 72);
-	return state && reason ? `${state} ${reason}` : (reason ?? state);
+	return joinParts(argString(call, "state"), firstNonEmptyLine(argString(call, "reason"), 72));
 }
 
 export function goalMetric(call: ToolCall, result?: ToolResultMessage): ReactNode {
 	if (result?.isError) return <span className="text-red">error</span>;
 	const state = argString(call, "state");
-	if (!state) return null;
-	const tone = statusTone(state);
-	const cls = tone === "green" ? "text-green" : tone === "red" ? "text-red" : tone === "yellow" ? "text-yellow" : "text-subtle";
-	return <span className={cls}>{state}</span>;
+	return state ? <StatusMetric value={state} /> : null;
 }
 
 export function GoalTool({ call, result }: ToolRenderProps) {
@@ -1028,20 +939,15 @@ export function GoalTool({ call, result }: ToolRenderProps) {
 
 	return (
 		<div className="space-y-2" data-extension-tool="goal">
-			<MetaRow>
-				{state && <MetaField label="State" value={state} mono tone={statusTone(state)} />}
-			</MetaRow>
+			<MetaRow>{state && <MetaField label="State" value={state} mono tone={statusTone(state)} />}</MetaRow>
 			{reason && <div className="border-l border-line pl-3 text-[13px] whitespace-pre-wrap text-ink">{reason}</div>}
-			{ok ? output ? <div className="text-[12px] text-muted">{output}</div> : null : !result && <PendingResult />}
+			<ResultOutput result={result} ok={ok} output={output} plain />
 		</div>
 	);
 }
 
 export function scratchSummary(call: ToolCall): string | undefined {
-	const action = argString(call, "action");
-	const name = argString(call, "name");
-	const purpose = firstNonEmptyLine(argString(call, "purpose"), 56);
-	return [action, name, purpose].filter(Boolean).join(" ") || undefined;
+	return joinParts(argString(call, "action"), argString(call, "name"), firstNonEmptyLine(argString(call, "purpose"), 56));
 }
 
 export function ScratchTool({ call, result }: ToolRenderProps) {
@@ -1060,22 +966,16 @@ export function ScratchTool({ call, result }: ToolRenderProps) {
 				{ttlHours !== undefined && <MetaField label="TTL" value={`${ttlHours}h`} mono tone="muted" />}
 			</MetaRow>
 			{purpose && <div className="text-[12px] text-muted">{purpose}</div>}
-			{ok ? output ? <OutputBlock text={output} /> : null : !result && <PendingResult />}
+			<ResultOutput result={result} ok={ok} output={output} />
 		</div>
 	);
 }
 
 export function selfdriveSummary(call: ToolCall): string | undefined {
-	const base = call.name.toLowerCase();
-	if (base === "selfdrive_next") {
-		const action = argString(call, "action");
-		const reason = firstNonEmptyLine(argString(call, "reason"), 64);
-		return [action, reason].filter(Boolean).join(" ") || undefined;
+	if (call.name.toLowerCase() === "selfdrive_next") {
+		return joinParts(argString(call, "action"), firstNonEmptyLine(argString(call, "reason"), 64));
 	}
-	const id = argString(call, "id");
-	const status = argString(call, "status");
-	const title = firstNonEmptyLine(argString(call, "title"), 64);
-	return [id, status, title].filter(Boolean).join(" ") || undefined;
+	return joinParts(argString(call, "id"), argString(call, "status"), firstNonEmptyLine(argString(call, "title"), 64));
 }
 
 export function SelfdriveTool({ call, result }: ToolRenderProps) {
@@ -1098,16 +998,13 @@ export function SelfdriveTool({ call, result }: ToolRenderProps) {
 			</MetaRow>
 			{title && <div className="text-[13px] font-medium text-ink">{title}</div>}
 			{reason && <div className="border-l border-line pl-3 text-[12px] whitespace-pre-wrap text-muted">{reason}</div>}
-			{ok ? output ? <div className="text-[12px] text-muted">{output}</div> : null : !result && <PendingResult />}
+			<ResultOutput result={result} ok={ok} output={output} plain />
 		</div>
 	);
 }
 
 export function swarmBoardSummary(call: ToolCall): string | undefined {
-	const action = argString(call, "action");
-	const id = argString(call, "id", "cardId");
-	const title = firstNonEmptyLine(argString(call, "title"), 64);
-	return [action, id, title].filter(Boolean).join(" ") || undefined;
+	return joinParts(argString(call, "action"), argString(call, "id", "cardId"), firstNonEmptyLine(argString(call, "title"), 64));
 }
 
 export function SwarmBoardTool({ call, result }: ToolRenderProps) {
@@ -1128,7 +1025,7 @@ export function SwarmBoardTool({ call, result }: ToolRenderProps) {
 			</MetaRow>
 			{title && <div className="text-[13px] font-medium text-ink">{title}</div>}
 			{note && <div className="text-[12px] text-muted">{note}</div>}
-			{ok ? output ? <OutputBlock text={output} /> : null : !result && <PendingResult />}
+			<ResultOutput result={result} ok={ok} output={output} />
 		</div>
 	);
 }

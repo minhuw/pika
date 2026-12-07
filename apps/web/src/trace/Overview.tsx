@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { drawGlyph, type GlyphName } from "../components/glyphs";
 import { TicketBadge } from "../components/Ticket";
 import { cx } from "../components/ui";
@@ -32,7 +32,7 @@ import {
 } from "./axis";
 import { formatClockTime, formatElapsed, formatGap, formatPhase, formatSpan, formatTick, plainLine } from "./format";
 import { childRanPast, hasProviderTiming, recordDuration, recordKey, recordName, recordSpan, recordSummary, spawningCall, turnStart, type Family } from "./kinds";
-import { KindBadge, KindBullet } from "./parts";
+import { KindBadge, KindBullet, useElementWidth } from "./parts";
 
 const FAMILY_VARS: Record<Family | "turn" | "error" | "thinking", string> = {
 	user: "--color-k-user",
@@ -208,20 +208,19 @@ export function hitTestIndex(index: OverviewHitIndex, x: number, y: number, slop
 	return best;
 }
 
-/** Lightweight subscription channel so external hover updates repaint the overlay without re-rendering parents. */
-export interface HoverChannel {
-	get(): string | undefined;
-	set(key: string | undefined): void;
+interface ValueStore<T> {
+	get(): T;
+	set(next: T): void;
 	subscribe(listener: () => void): () => void;
 }
 
-export function createHoverChannel(): HoverChannel {
-	let current: string | undefined;
+function createValueStore<T>(initial: T, equals: (a: T, b: T) => boolean = Object.is): ValueStore<T> {
+	let current = initial;
 	const listeners = new Set<() => void>();
 	return {
 		get: () => current,
 		set(next) {
-			if (current === next) return;
+			if (equals(current, next)) return;
 			current = next;
 			for (const listener of listeners) listener();
 		},
@@ -232,6 +231,13 @@ export function createHoverChannel(): HoverChannel {
 			};
 		},
 	};
+}
+
+/** Lightweight subscription channel so external hover updates repaint the overlay without re-rendering parents. */
+export type HoverChannel = ValueStore<string | undefined>;
+
+export function createHoverChannel(): HoverChannel {
+	return createValueStore<string | undefined>(undefined);
 }
 
 interface HoverState {
@@ -240,48 +246,18 @@ interface HoverState {
 	y: number;
 }
 
-interface HoverStore {
-	get(): HoverState | undefined;
-	set(next: HoverState | undefined): void;
-	subscribe(listener: () => void): () => void;
-}
+type HoverStore = ValueStore<HoverState | undefined>;
 
 function createHoverStore(): HoverStore {
-	let current: HoverState | undefined;
-	const listeners = new Set<() => void>();
-	return {
-		get: () => current,
-		set(next) {
-			if (current === next) return;
-			if (current && next && current.item === next.item && current.x === next.x && current.y === next.y) return;
-			current = next;
-			for (const listener of listeners) listener();
-		},
-		subscribe(listener) {
-			listeners.add(listener);
-			return () => {
-				listeners.delete(listener);
-			};
-		},
-	};
+	return createValueStore<HoverState | undefined>(
+		undefined,
+		(a, b) => a === b || Boolean(a && b && a.item === b.item && a.x === b.x && a.y === b.y),
+	);
 }
 
-function useWidth(ref: React.RefObject<HTMLElement | null>): number {
-	const [width, setWidth] = useState(0);
-	useLayoutEffect(() => {
-		const element = ref.current;
-		if (!element) return;
-		const measure = () => setWidth(Math.floor(element.getBoundingClientRect().width) || element.clientWidth || 800);
-		measure();
-		if (typeof ResizeObserver === "undefined") return;
-		const observer = new ResizeObserver(measure);
-		observer.observe(element);
-		return () => observer.disconnect();
-	}, [ref]);
-	return width;
-}
-
-function sizeCanvas(canvas: HTMLCanvasElement, width: number, height: number): number {
+function prepareCanvas(canvas: HTMLCanvasElement | null, width: number, height: number): CanvasRenderingContext2D | null {
+	const ctx = context2d(canvas);
+	if (!canvas || !ctx || width <= 0) return null;
 	const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
 	const w = Math.round(width * dpr);
 	const h = Math.round(height * dpr);
@@ -291,7 +267,8 @@ function sizeCanvas(canvas: HTMLCanvasElement, width: number, height: number): n
 	}
 	canvas.style.width = `${width}px`;
 	canvas.style.height = `${height}px`;
-	return dpr;
+	ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+	return ctx;
 }
 
 /** A round bullet with its glyph, the strip map's mark for compactions and branch lines. */
@@ -829,7 +806,7 @@ export function Overview({
 	const baseRef = useRef<HTMLCanvasElement>(null);
 	const overlayRef = useRef<HTMLCanvasElement>(null);
 	const navigatorRef = useRef<HTMLCanvasElement>(null);
-	const width = useWidth(plotRef);
+	const width = useElementWidth(plotRef, 0, 800, true);
 	const { palette, fontVersion } = usePaintState();
 	// The provider row only once some model call has its first token timed; older sessions keep the layout they had.
 	const timed = useMemo(() => hasProviderTiming(trace), [trace]);
@@ -898,14 +875,11 @@ export function Overview({
 	overlayState.current = { width, height, palette, selected, lanes, byKey, hoverChannel };
 
 	const paintOverlay = useCallback(() => {
-		const canvas = overlayRef.current;
-		const ctx = context2d(canvas);
 		const { width, height, palette, selected, lanes, byKey, hoverChannel } = overlayState.current;
-		if (!canvas || !ctx || width <= 0) return;
+		const ctx = prepareCanvas(overlayRef.current, width, height);
+		if (!ctx) return;
 		const externalKey = hoverChannel?.get();
 		const hovered = hoverStore.get()?.item ?? (externalKey ? byKey.get(externalKey) : undefined);
-		const dpr = sizeCanvas(canvas, width, height);
-		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		drawOverlay(ctx, width, height, palette, hovered, selected, lanes);
 	}, [hoverStore]);
 
@@ -1008,21 +982,14 @@ export function Overview({
 	}, [playhead]);
 
 	useEffect(() => {
-		const canvas = baseRef.current;
-		const ctx = context2d(canvas);
-		if (!canvas || !ctx || width <= 0) return;
-		const dpr = sizeCanvas(canvas, width, height);
-		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-		drawBase(ctx, items, trace, scale, lanes, palette, height);
+		const ctx = prepareCanvas(baseRef.current, width, height);
+		if (ctx) drawBase(ctx, items, trace, scale, lanes, palette, height);
 	}, [items, trace, scale, lanes, height, width, palette, fontVersion]);
 
 	useEffect(() => {
-		const canvas = navigatorRef.current;
-		const ctx = context2d(canvas);
-		if (!zoomed || !canvas || !ctx || width <= 0) return;
-		const dpr = sizeCanvas(canvas, width, NAVIGATOR_HEIGHT);
-		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-		drawNavigator(ctx, trace, fullScale, NAVIGATOR_HEIGHT, palette);
+		if (!zoomed) return;
+		const ctx = prepareCanvas(navigatorRef.current, width, NAVIGATOR_HEIGHT);
+		if (ctx) drawNavigator(ctx, trace, fullScale, NAVIGATOR_HEIGHT, palette);
 	}, [zoomed, trace, fullScale, width, palette]);
 
 	useEffect(() => {
@@ -1364,6 +1331,8 @@ function OverviewTooltip({ item, x, y, width, origin, trace }: { item: OverviewI
 	const record = item.record;
 	const turn = item.turnIndex !== undefined ? trace.turns.find((candidate) => candidate.index === item.turnIndex) : undefined;
 	const child = item.childId ? trace.children.find((candidate) => candidate.sessionId === item.childId) : undefined;
+	const childTicket = child ? traceTicket(child) : undefined;
+	const ranPast = child ? childRanPast(spawningCall(trace, child), child) : undefined;
 	return (
 		<div
 			role="tooltip"
@@ -1422,16 +1391,16 @@ function OverviewTooltip({ item, x, y, width, origin, trace }: { item: OverviewI
 							<KindBullet family="agent" />
 						)}
 						<span className="shrink-0 font-medium">{child?.kind === "herder-step" ? "Herder step" : "Subagent"}</span>
-						<TicketBadge ticket={traceTicket(child)} />
+						<TicketBadge ticket={childTicket} />
 						{child?.agentType && <span className="min-w-0 truncate text-muted">{child.agentType}</span>}
 					</div>
-					{(traceTicket(child)?.title ?? child?.description) && (
-						<div className="mt-1 line-clamp-2 text-muted">{traceTicket(child)?.title ?? child?.description}</div>
+					{(childTicket?.title ?? child?.description) && (
+						<div className="mt-1 line-clamp-2 text-muted">{childTicket?.title ?? child?.description}</div>
 					)}
 					<div className="tnum mt-1 text-muted">{formatSpan((item.end ?? item.start) - item.start)}</div>
-					{child && childRanPast(spawningCall(trace, child), child) !== undefined && (
+					{ranPast !== undefined && (
 						<div className="tnum text-muted" data-tooltip-ran-past="">
-							{backgroundLabel(childRanPast(spawningCall(trace, child), child)!)}
+							{backgroundLabel(ranPast)}
 						</div>
 					)}
 				</>

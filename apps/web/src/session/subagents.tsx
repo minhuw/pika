@@ -4,7 +4,7 @@ import { PikaLink as Link } from "../components/PikaLink";
 import { CodeBlock } from "../components/code";
 import { Icon } from "../components/icons";
 import { Markdown } from "../components/Markdown";
-import { cx, Pill, Toggle } from "../components/ui";
+import { Pill, Toggle } from "../components/ui";
 import { useApi } from "../lib/api";
 import { formatDuration, plural } from "../lib/format";
 import { childLabel } from "../lib/labels";
@@ -13,7 +13,7 @@ import { useViewState } from "../lib/viewState";
 import { KindBullet } from "../trace/parts";
 import { SessionViewContext, useSessionView, type SessionViewContextValue } from "./context";
 import { registerToolRenderer } from "./tools/registry";
-import { argString, okResult, resultText, type ToolRenderProps } from "./tools/shared";
+import { argString, Chevron, okResult, resultText, type ToolRenderProps } from "./tools/shared";
 import { TurnList } from "./TurnList";
 
 const MAX_DEPTH = 8;
@@ -94,20 +94,7 @@ function InlineToggle({ child, label }: { child: ChildSession; label: ReactNode 
 				onClick={() => setOpen(!open)}
 				className="-mx-1 flex w-[calc(100%+0.5rem)] min-w-0 items-center gap-1.5 rounded-sm px-1 py-0.5 text-left text-[13px] text-muted hover:bg-hover hover:text-ink"
 			>
-				<svg
-					width={14}
-					height={14}
-					viewBox="0 0 16 16"
-					fill="none"
-					stroke="currentColor"
-					strokeWidth="1.4"
-					strokeLinecap="round"
-					strokeLinejoin="round"
-					aria-hidden="true"
-					className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
-				>
-					<path d="M6 4.25 9.75 8 6 11.75" />
-				</svg>
+				<Chevron open={open} />
 				{label}
 			</button>
 			{open && <InlineSession child={child} />}

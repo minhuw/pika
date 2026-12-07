@@ -7,7 +7,7 @@ import { Icon } from "../components/icons";
 import { ReportTag, TicketBadge } from "../components/Ticket";
 import { cx, Skeleton } from "../components/ui";
 import { backgroundLabel, reportKindLabel, TICKET_CREATE_TOOL, traceTicket, turnReports } from "../lib/tickets";
-import { costStep, formatCount, formatCost, plural } from "../lib/format";
+import { costStep, formatCount, formatCost, plural, totalTokens } from "../lib/format";
 import type { TraceChild, TraceRecord, TraceTurn } from "../lib/types";
 import type { Interval } from "./axis";
 import { useLoadedEntry } from "./data";
@@ -35,7 +35,7 @@ import {
 } from "./kinds";
 import { filterActive, type LedgerFilter, type LedgerRow } from "./rows";
 import { callPerformance, formatTokenRate } from "./performance";
-import { callIn, Chip, CostDot, diffStatOf, DiffStat, KindBadge, KindBullet, PathChip, RunningDot, WaterfallBar } from "./parts";
+import { callIn, Chip, CostDot, diffStatOf, DiffStat, failedShellExitLabel, KindBadge, KindBullet, PathChip, RunningDot, useElementWidth, WaterfallBar } from "./parts";
 
 export const ROW_HEIGHT = 30;
 
@@ -191,12 +191,24 @@ function Status({ record, sessionId, running }: { record: TraceRecord; sessionId
 	}
 	if (family === "shell") {
 		if (!record.isError) return <Chip tone="muted">exit 0</Chip>;
-		const text = JSON.stringify(resultEntry?.raw.message ?? "");
-		const code = /Command exited with code (-?\d+)/.exec(text)?.[1];
-		return <span className="tnum text-[12px] font-normal text-red">{code !== undefined ? `exit ${code}` : "failed"}</span>;
+		return <span className="tnum text-[12px] font-normal text-red">{failedShellExitLabel(resultEntry)}</span>;
 	}
 	if (record.isError) return <span className="text-[12px] font-normal text-red">error</span>;
 	return null;
+}
+
+function OpenSessionLink({ sessionId, title }: { sessionId: string; title?: string }) {
+	return (
+		<Link
+			to={`/s/${encodeURIComponent(sessionId)}`}
+			onClick={(event) => event.stopPropagation()}
+			className="ml-auto hidden shrink-0 items-center gap-1 rounded-sm px-1 text-[12px] font-normal text-ink underline decoration-ink/30 underline-offset-[3px] group-hover:flex hover:decoration-ink"
+			title={title}
+		>
+			<Icon name="external" size={12} />
+			Open as page
+		</Link>
+	);
 }
 
 function Rails({ depth }: { depth: number }) {
@@ -323,17 +335,7 @@ const RecordRow = memo(function RecordRow({
 					</span>
 				)}
 				{subagent && row.children.length > 1 && <Chip tone="muted">{row.children.length} agents</Chip>}
-				{subagent && firstChild && row.children.length === 1 && (
-					<Link
-						to={`/s/${encodeURIComponent(firstChild.sessionId)}`}
-						onClick={(event) => event.stopPropagation()}
-						className="ml-auto hidden shrink-0 items-center gap-1 rounded-sm px-1 text-[12px] font-normal text-ink underline decoration-ink/30 underline-offset-[3px] group-hover:flex hover:decoration-ink"
-						title="Open the subagent's session as a page"
-					>
-						<Icon name="external" size={12} />
-						Open as page
-					</Link>
-				)}
+				{subagent && firstChild && row.children.length === 1 && <OpenSessionLink sessionId={firstChild.sessionId} title="Open the subagent's session as a page" />}
 			</span>
 			{columns.waterfall && (
 				<span className="h-full px-1">
@@ -384,7 +386,7 @@ const ChildRow = memo(function ChildRow({
 	onToggle: (key: string) => void;
 }) {
 	const { child, depth } = row;
-	const tokens = child.tokens.input + child.tokens.output + child.tokens.cacheRead + child.tokens.cacheWrite;
+	const tokens = totalTokens(child.tokens);
 	const ticket = traceTicket(child);
 	const childCostStep = costStep(child.cost, "session");
 	return (
@@ -419,14 +421,7 @@ const ChildRow = memo(function ChildRow({
 						<Chip tone="muted">{backgroundLabel(row.ranPastMs)}</Chip>
 					</span>
 				)}
-				<Link
-					to={`/s/${encodeURIComponent(child.sessionId)}`}
-					onClick={(event) => event.stopPropagation()}
-					className="ml-auto hidden shrink-0 items-center gap-1 rounded-sm px-1 text-[12px] font-normal text-ink underline decoration-ink/30 underline-offset-[3px] group-hover:flex hover:decoration-ink"
-				>
-					<Icon name="external" size={12} />
-					Open as page
-				</Link>
+				<OpenSessionLink sessionId={child.sessionId} />
 			</span>
 			{columns.waterfall && <span />}
 			<Num className="text-ink">{formatSpan(spanBetween(child.startedAt, child.lastAt))}</Num>
@@ -457,7 +452,7 @@ const TurnRow = memo(function TurnRow({
 }) {
 	const { turn } = row;
 	const start = turnStart(turn);
-	const tokens = turn.tokens.input + turn.tokens.output + turn.tokens.cacheRead + turn.tokens.cacheWrite;
+	const tokens = totalTokens(turn.tokens);
 	const firstLine = plainLine(turn.userText);
 	const records = turn.modelCalls + turn.toolCalls;
 	const reports = turnReports(turn);
@@ -817,16 +812,7 @@ export const Ledger = memo(forwardRef<LedgerHandle, LedgerProps>(function Ledger
 	"use no memo";
 	const { rows, live, recordCount, freshKeys, startAtTail, selectedKey, highlightKey, replayKey, onSelect, onHover, onToggleTurn, onToggleExpand, onViewport } = props;
 	const [pane, setPane] = useState<HTMLDivElement | null>(null);
-	const [width, setWidth] = useState(900);
-	useLayoutEffect(() => {
-		if (!pane) return;
-		const measure = () => setWidth(pane.clientWidth || pane.getBoundingClientRect().width || 900);
-		measure();
-		if (typeof ResizeObserver === "undefined") return;
-		const observer = new ResizeObserver(measure);
-		observer.observe(pane);
-		return () => observer.disconnect();
-	}, [pane]);
+	const width = useElementWidth(pane, 900, 900);
 	const columns = useMemo(() => columnsFor(width), [width]);
 
 	// Each turn row's index and where it starts in the pane; rows have fixed heights, so this is their layout.

@@ -7,6 +7,7 @@ import type { SessionTrace } from "../lib/types";
 import type { Interval } from "./axis";
 import { buildBreakdown, type Breakdown, type BreakdownFamily, type BreakdownItem, type SubagentMode } from "./breakdown";
 import { MAX_DESCENDANTS, useDescendantTraces } from "./data";
+import { Chevron } from "../session/tools/shared";
 import { formatSpan } from "./format";
 import { FAMILY_CLASSES, FAMILY_LABELS, toolGlyph } from "./kinds";
 import { KindBullet, RunningDot } from "./parts";
@@ -155,20 +156,7 @@ export const TimeBreakdown = memo(function TimeBreakdown({
 						className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-[12px] text-muted hover:bg-hover hover:text-ink"
 						data-breakdown-details-toggle=""
 					>
-						<svg
-							width="11"
-							height="11"
-							viewBox="0 0 16 16"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth={1.4}
-							strokeLinecap="round"
-							strokeLinejoin="round"
-							aria-hidden="true"
-							className={cx("shrink-0 transition-transform duration-150", open && "rotate-90")}
-						>
-							<path d="M6 4.25 9.75 8 6 11.75" />
-						</svg>
+						<Chevron open={open} size={11} className="text-current" />
 						By model and tool
 					</button>
 				</div>

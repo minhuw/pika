@@ -10,7 +10,7 @@ import { Callout, cx, ErrorState, SkeletonLines, Toggle } from "../components/ui
 import { traceTicket, turnReports } from "../lib/tickets";
 import { ContextView } from "../context/ContextDrawer";
 import { useApi } from "../lib/api";
-import { formatCount, formatDateTime, plural } from "../lib/format";
+import { formatCount, formatDateTime, plural, totalTokens, type CostScale } from "../lib/format";
 import { bareModelOf } from "../lib/model";
 import type { AssistantMessage, ContentBlock, Entry, SessionTrace, ToolResultMessage, TraceChild, TraceRecord, TraceTurn } from "../lib/types";
 import { SessionSlotsContext, SessionViewContext, useSessionView } from "../session/context";
@@ -40,7 +40,7 @@ import {
 } from "./kinds";
 import { useLoadedEntry } from "./data";
 import { Ladder } from "./Ladder";
-import { callIn, Chip, CostDot, DiffStat, diffStatOf, Gauge, KindBullet, PathChip, RunningDot, Tag } from "./parts";
+import { callIn, Chip, CostDot, DiffStat, diffStatOf, failedShellExitLabel, Gauge, KindBullet, PathChip, RunningDot, Tag } from "./parts";
 
 export type InspectorTab = "rendered" | "input" | "output" | "context" | "raw";
 
@@ -304,9 +304,24 @@ function useExitLabel(target: InspectorTarget): string | undefined {
 	const record = target.kind === "record" ? target.record : undefined;
 	const shell = record?.kind === "tool" && record.isError && toolFamily(toolName(record)) === "shell";
 	const result = useLoadedEntry(target.kind === "record" ? target.sessionId : "", shell ? record.resultSeq : undefined);
-	if (!shell) return undefined;
-	const code = /Command exited with code (-?\d+)/.exec(JSON.stringify(result?.raw.message ?? ""))?.[1];
-	return code !== undefined ? `exit ${code}` : "failed";
+	return shell ? failedShellExitLabel(result) : undefined;
+}
+
+function DurationStatus({ ms }: { ms: number | undefined }) {
+	return (
+		<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
+			{formatSpan(ms)}
+		</span>
+	);
+}
+
+function CostTag({ cost, scale }: { cost: number; scale: CostScale }) {
+	if (cost <= 0) return null;
+	return (
+		<Tag lead={<CostDot cost={cost} scale={scale} />} title="Cost">
+			{formatFineCost(cost)}
+		</Tag>
+	);
 }
 
 interface HeaderParts {
@@ -367,11 +382,7 @@ function buildHeaderParts({
 				<RunningDot /> running
 			</span>
 		) : (
-			duration !== undefined && (
-				<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
-					{formatSpan(duration)}
-				</span>
-			)
+			duration !== undefined && <DurationStatus ms={duration} />
 		);
 		tags = (
 			<Tags>
@@ -394,11 +405,7 @@ function buildHeaderParts({
 								{Math.round(hit * 100)}% cached
 							</Tag>
 						)}
-						{record.cost > 0 && (
-							<Tag lead={<CostDot cost={record.cost} scale="record" />} title="Cost">
-								{formatFineCost(record.cost)}
-							</Tag>
-						)}
+						<CostTag cost={record.cost} scale="record" />
 						{record.stopReason && <Tag title="Stop reason">{record.stopReason}</Tag>}
 					</>
 				)}
@@ -428,11 +435,7 @@ function buildHeaderParts({
 			(child.agentType ?? "subagent")
 		);
 		summary = <div className="text-[13px] text-ink/80">{ticket?.title ?? child.description ?? child.title}</div>;
-		status = (
-			<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
-				{formatSpan(spanBetween(child.startedAt, child.lastAt))}
-			</span>
-		);
+		status = <DurationStatus ms={spanBetween(child.startedAt, child.lastAt)} />;
 		tags = (
 			<Tags>
 				<Tag tone="agent" data-kind-tag="agent">
@@ -442,13 +445,9 @@ function buildHeaderParts({
 					{formatClockTime(child.startedAt)}
 				</Tag>
 				<Tag lead={<Icon name="tokens" size={12} />} title="Tokens">
-					{formatCount(child.tokens.input + child.tokens.output + child.tokens.cacheRead + child.tokens.cacheWrite)}
+					{formatCount(totalTokens(child.tokens))}
 				</Tag>
-				{child.cost > 0 && (
-					<Tag lead={<CostDot cost={child.cost} scale="session" />} title="Cost">
-						{formatFineCost(child.cost)}
-					</Tag>
-				)}
+				<CostTag cost={child.cost} scale="session" />
 				<Tag>{plural(child.entryCount, "entry", "entries")}</Tag>
 			</Tags>
 		);
@@ -459,11 +458,7 @@ function buildHeaderParts({
 		bullet = <KindBullet family="user" glyph={start.glyph} size={18} />;
 		name = start.label;
 		if (reports.length) summary = <ReportList reports={reports} />;
-		status = (
-			<span className="tnum shrink-0 text-[12.5px] font-medium text-muted" title="Duration">
-				{formatSpan(turn.durationMs)}
-			</span>
-		);
+		status = <DurationStatus ms={turn.durationMs} />;
 		tags = (
 			<Tags>
 				<Tag tone="user" data-kind-tag="user">
@@ -473,11 +468,7 @@ function buildHeaderParts({
 				<Tag>
 					{plural(turn.modelCalls, "model call")} · {plural(turn.toolCalls, "tool call")}
 				</Tag>
-				{turn.cost > 0 && (
-					<Tag lead={<CostDot cost={turn.cost} scale="session" />} title="Cost">
-						{formatFineCost(turn.cost)}
-					</Tag>
-				)}
+				<CostTag cost={turn.cost} scale="session" />
 				{turn.toolErrors > 0 && <Tag tone="error">{plural(turn.toolErrors, "error")}</Tag>}
 			</Tags>
 		);

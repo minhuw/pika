@@ -8,17 +8,16 @@ import { useApi } from "../lib/api";
 import { messageReports, REPORT_TYPE, reportsLabel } from "../lib/tickets";
 import { costStep, formatCount, formatTime } from "../lib/format";
 import { bareModelOf } from "../lib/model";
-import { classifyImageContent } from "../lib/safe-image";
 import { useViewState } from "../lib/viewState";
 import { formatFineCost, formatSpan } from "../trace/format";
 import { firstStringArg, recordBadge, showsToolName } from "../trace/kinds";
 import { CostDot, KindBadge } from "../trace/parts";
 import type { Entry, ToolCall, ToolResultMessage } from "../lib/types";
 import { useSessionSlots, useSessionView } from "./context";
-import { contentImages, contentText, type TimelineItem } from "./timeline";
+import { contentText, type TimelineItem } from "./timeline";
 import { BashOutput, parseBashOutput } from "./tools/bash";
 import { findToolRenderer } from "./tools/registry";
-import { ToolErrorCallout } from "./tools/shared";
+import { Chevron, ContentImages, ToolErrorCallout } from "./tools/shared";
 
 function toolDuration(result?: ToolResultMessage, resultEntry?: Entry, callEntry?: Entry): number | undefined {
 	const explicit = (result as { durationMs?: unknown } | undefined)?.durationMs;
@@ -75,20 +74,7 @@ export function ToolView({
 					{duration !== undefined && <span className="tnum text-[12px] text-muted">{formatSpan(duration)}</span>}
 					{error && <Pill tone="red">error</Pill>}
 					{!result && <Pill>no result</Pill>}
-					<svg
-						width={14}
-						height={14}
-						viewBox="0 0 16 16"
-						fill="none"
-						stroke="currentColor"
-						strokeWidth="1.4"
-						strokeLinecap="round"
-						strokeLinejoin="round"
-						aria-hidden="true"
-						className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
-					>
-						<path d="M6 4.25 9.75 8 6 11.75" />
-					</svg>
+					<Chevron open={open} />
 				</span>
 			</button>
 			{open && (
@@ -186,54 +172,6 @@ function TruncatedNote({ entry }: { entry: Entry }) {
 	);
 }
 
-function Images({ content }: { content: unknown }) {
-	const images = contentImages(content);
-	if (images.length === 0) return null;
-	return (
-		<div className="mt-2 flex flex-wrap gap-2">
-			{images.map((image, index) => {
-				const classified = classifyImageContent(image);
-				if (classified.kind === "allowed") {
-					return (
-						<img
-							key={index}
-							src={classified.src}
-							alt={`Image ${index + 1}`}
-							referrerPolicy="no-referrer"
-							className="max-h-80 max-w-full rounded-sm border border-line"
-						/>
-					);
-				}
-				if (classified.kind === "external") {
-					return (
-						<a
-							key={index}
-							href={classified.href}
-							target="_blank"
-							rel="noopener noreferrer"
-							data-blocked-external-image=""
-							className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-[12px] text-muted underline decoration-ink/30 underline-offset-[3px] hover:text-ink hover:decoration-ink"
-						>
-							[External image: Image {index + 1}]
-						</a>
-					);
-				}
-				const mime = typeof image.mimeType === "string" && image.mimeType.trim() ? image.mimeType.trim() : "unsupported type";
-				const detail = classified.reason === "disallowed-mime" ? ` (${mime})` : "";
-				return (
-					<div
-						key={index}
-						data-blocked-image=""
-						className="inline-flex items-center rounded-sm border border-line bg-soft px-2.5 py-1.5 text-[12px] text-muted"
-					>
-						Blocked image{detail}
-					</div>
-				);
-			})}
-		</div>
-	);
-}
-
 /** One row of an expanded turn's timeline. */
 export function TimelineItemView({ item, highlighted = false }: { item: TimelineItem; highlighted?: boolean }) {
 	switch (item.kind) {
@@ -282,7 +220,7 @@ export function TimelineItemView({ item, highlighted = false }: { item: Timeline
 						<Icon name="user" size={13} /> User
 					</div>
 					<Markdown text={contentText(item.content)} />
-					<Images content={item.content} />
+					<ContentImages content={item.content} />
 				</div>
 			);
 		case "bash-execution": {

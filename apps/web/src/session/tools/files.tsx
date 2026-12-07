@@ -3,7 +3,7 @@ import { CodeBlock, OutputBlock } from "../../components/code";
 import { cx, Toggle } from "../../components/ui";
 import { unifiedDiff, type DiffLine } from "../../lib/diff";
 import { languageForPath } from "../../lib/highlight";
-import { args, argNumber, argString, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
+import { args, argNumber, argString, lineCount, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
 
 export function toolPath(call: ToolRenderProps["call"]): string | undefined {
 	return argString(call, "path", "file_path", "filePath");
@@ -60,6 +60,18 @@ export function editPairs(call: ToolRenderProps["call"]): EditPair[] {
 	const oldText = argString(call, "oldText", "old_string");
 	const newText = argString(call, "newText", "new_string");
 	return oldText !== undefined || newText !== undefined ? [{ oldText: oldText ?? "", newText: newText ?? "" }] : [];
+}
+
+export function countEditDiff(pairs: readonly EditPair[]): { added: number; removed: number } {
+	let added = 0;
+	let removed = 0;
+	for (const pair of pairs) {
+		for (const line of unifiedDiff(pair.oldText, pair.newText)) {
+			if (line.kind === "add") added += 1;
+			else if (line.kind === "del") removed += 1;
+		}
+	}
+	return { added, removed };
 }
 
 const DIFF_STYLE: Record<DiffLine["kind"], { sign: string; row: string; gutter: string; code: string }> = {
@@ -137,7 +149,7 @@ export function EditTool({ call, result }: ToolRenderProps) {
 export function WriteTool({ call, result }: ToolRenderProps) {
 	const path = toolPath(call);
 	const content = argString(call, "content") ?? "";
-	const lines = content === "" ? 0 : content.split("\n").length - (content.endsWith("\n") ? 1 : 0);
+	const lines = lineCount(content);
 	const ok = okResult(result);
 	return (
 		<div>
