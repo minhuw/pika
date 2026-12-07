@@ -23,12 +23,12 @@ Every session datum has **one primary home**. Never duplicate live status, mode,
 
 | Datum | Primary Home | Secondary / On-Demand Home | Forbidden Duplication |
 | --- | --- | --- | --- |
-| **Thread Title & Run Status** | Top Chrome Strip (`Chrome.tsx`, borderless inline glyph + label) | Left Sidebar row glyph | Never repeat `Status` inside the right Inspector rail |
+| **Thread Title & Run Status** | Top Chrome Strip (`Chrome.tsx`, borderless inline glyph + label) | Left Sidebar row glyph | Never repeat `Status` inside the right Inspector card |
 | **Worktree / Node Place** | Top Chrome Strip (`Chrome.tsx`, borderless ghost trigger) | Draft thread header | Never repeat cwd/branch in composer toolbar |
-| **Active Model, Effort, Tier & Mode (`Interactive` / `Selfdrive`)** | Bottom `ComposerDock` borderless toolbar | Model Picker popover | Never repeat `Mode` inside the right Inspector rail |
+| **Active Model, Effort, Tier & Mode (`Interactive` / `Selfdrive`)** | Bottom `ComposerDock` borderless toolbar | Model Picker popover | Never repeat `Mode` inside the right Inspector card |
 | **Context Window % & Telemetry (`tok/s`, `TTFT`, cost, tools)** | Bottom `ComposerDock` quiet micro context ring (`%`) | On-demand `.surface-popover` Telemetry & Context card | Never mount a permanent gaming HUD strip above the prompt or repeat `Context` in the Inspector |
-| **Changed Files** | Right Docked Inspector rail (`Changes` section) when open; otherwise compact `ComposerDock` review strip when closed | Code Mode Left Sidebar (`Changes`) | Never show `ChangesReviewBar` in `ComposerDock` while the right Inspector rail is open |
-| **Active Operational Entities (Chatrooms, Subagents, Council, Tasks/Herder/Processes)** | Right Docked Inspector rail (`FloatingHighlightsCard`, closed by default; quiet activity dot on `[◨]` toggle when active) | Read-only `DescendantInspector` on row click | Never float as a shadowed white island over the transcript |
+| **Changed Files** | Floating Right Inspector card (`Changes` section) when open; otherwise compact `ComposerDock` review strip when closed | Code Mode Left Sidebar (`Changes`) | Never show `ChangesReviewBar` in `ComposerDock` while the right Inspector card is open |
+| **Active Operational Entities (Chatrooms, Subagents, Council, Tasks/Herder/Processes)** | Floating Right Inspector card (`FloatingHighlightsCard`, compact top-right frosted card sized to content, closed by default; quiet activity dot on `[◨]` toggle when active) | Read-only `DescendantInspector` on row click | Never stretch full-height as a heavy side rail or repeat session Overview rows |
 
 ---
 
@@ -63,7 +63,7 @@ One unified token set in `apps/web/src/styles.css` (`@theme` and `[data-theme="d
 
 | Level | Semantic Role | Light (`:root`) | Dark (`[data-theme="dark"]`) |
 | --- | --- | --- | --- |
-| `shell` (`--color-sidebar` / `--ws-shell`) | Recessed app chrome, Activity Rail, left sidebar, docked right Inspector rail | `#f5f5f3` | `#141413` |
+| `shell` (`--color-sidebar` / `--ws-shell`) | Recessed app chrome, Activity Rail, contextual left sidebar | `#f5f5f3` | `#141413` |
 | `card` (`--color-soft` / `--ws-card`) | Secondary recessed fills, subtle table headers, settled rows | `#fbfbfa` | `#1b1b19` |
 | `canvas` (`--color-page` / `--ws-inset`) | Main document sheet, thread stream, editor canvas | `#ffffff` | `#171715` |
 | `raised` (`--color-raised` / `--ws-pill`) | Composer container, inputs, secondary buttons, active sidebar pill | `#ffffff` | `#242421` |
@@ -103,10 +103,10 @@ Corner radii scale proportionally with container size to preserve optical concen
 
 | Tier | Token | Value | Usage |
 | --- | --- | --- | --- |
-| `pane` | — | `0px` | Split panes, main canvas sheet, left sidebar, docked right Inspector rail |
+| `pane` | — | `0px` | Split panes, main canvas sheet, left sidebar |
 | `xs` | `--radius-xs` | `4px` | Status badges, `kbd` keys, inline code chips, mini icon controls |
 | `sm` | `--radius-sm` | `6px` | Buttons, inputs, search bars, sidebar nav rows, inspector rows, menu items, toolbar ghost controls |
-| `md` | `--radius-md` | `12px` | Composer container (`.surface-composer`), embedded cards |
+| `md` | `--radius-md` | `12px` | Composer container (`.surface-composer`), floating right Inspector card (`.surface-inspector`), embedded cards |
 | `lg` | `--radius-lg` | `14px` | Floating overlays (`.surface-popover`), Model Picker, dialogs, context popovers |
 | `pill` | `9999px` | `9999px` | Live status dots, circular send/stop buttons, floating `Jump to bottom` chip |
 
@@ -126,14 +126,14 @@ Borders belong exclusively to `border` (`1px solid var(--color-line-strong)` or 
 
 - **`.surface-composer`**: `rounded-[var(--radius-md)]` (`12px`), `1px solid var(--color-line-strong)`, `bg-raised`, `shadow-[var(--shadow-composer)]`, crisp `focus-within` ink hairline (`25%`).
 - **`.surface-popover`**: `rounded-[var(--radius-lg)]` (`14px`), `1px solid var(--color-menu-line)`, `bg-float`, `shadow-[var(--shadow-popover)]`.
-- **`.surface-inspector`**: flush symmetrical docked right panel (`border-l border-line bg-sidebar`, matching the left sidebar).
+- **`.surface-inspector`**: compact floating top-right panel (`rounded-[var(--radius-md)]` `12px`, single `1px solid var(--color-menu-line)`, frosted `bg-float` with `backdrop-filter: blur(12px)`, ambient `var(--shadow-float)`).
 
 ### Control Heights & Shell Geometry
 
 - **Control heights:** `compact` `24px` (`h-6`), `standard` `28px` (`h-7`), `prominent` `32px` (`h-8`).
 - **Far-Left Activity Rail:** `56px` wide, `40×40px` mode buttons, `20px` icons (`1.65px` stroke).
 - **Contextual Left Sidebar:** `272px` default width (`220–420px` resizable), recessed `bg-sidebar`, `border-r border-line`.
-- **Docked Right Session Inspector Rail:** `256px` width (`w-[256px] shrink-0 surface-inspector`), closed by default (`highlightsOpen: false`), toggled via `[◨]` in the top strip.
+- **Floating Right Session Inspector Card:** `256px` width (`w-[256px] surface-inspector`, `top-3 right-3`, auto-height capped to `calc(100% - 24px)` of the transcript viewport so it never collides with `ComposerDock` or shifts prose), closed by default (`highlightsOpen: false`), toggled via `[◨]` in the top strip.
 - **Top Chrome Strip:** `44px` height (`h-11`), hairline `border-b border-line`, unified `rounded-[6px]` `h-7` ghost controls, borderless inline status indicator.
 - **Icons & Motion:** Linear stroke `1.5px` in standard UI (`1.65px` on Activity Rail); `120ms` micro-interactions, `180ms` panel collapse/expand; respect `prefers-reduced-motion`.
 

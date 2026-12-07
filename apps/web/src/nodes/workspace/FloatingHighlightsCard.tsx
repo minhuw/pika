@@ -1,11 +1,11 @@
 /**
- * Symmetrical docked right Session Inspector rail for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`).
+ * Floating right Session Inspector card for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`).
  *
- * Flush hairline-divided recessed panel (`w-[256px] shrink-0 surface-inspector`, matching the left sidebar):
+ * Compact top-right frosted floating panel (`w-[256px] surface-inspector`, auto-height capped to transcript viewport):
  * - Zero duplicated session Overview (`Mode / Status / Context` live once in top strip & composer ring).
  * - Operational sections only when populated: Chatrooms, Subagents, Council, Tasks (Herder runs + processes), Changes.
- * - Serene minimal empty state when explicitly opened with nothing active.
- * - Strict 5-step type scale (`11 / 12 / 13px`) and proportional `6px` row hover radius.
+ * - Serene compact empty state when explicitly opened with nothing active.
+ * - Strict 5-step type scale (`11 / 12 / 13px`), single 1px border (`--color-menu-line`), and ambient `--shadow-float`.
  */
 
 import { type ReactNode, useState } from "react";
@@ -430,13 +430,13 @@ export function FloatingHighlightsCard({
 		<aside
 			aria-label="Session inspector"
 			data-floating-highlights=""
-			data-inspector-rail=""
+			data-inspector-floating=""
 			className={cx(
-				"flex h-full w-[256px] shrink-0 flex-col surface-inspector text-[12px] text-ink select-none",
+				"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] w-[256px] flex-col overflow-hidden surface-inspector text-[12px] text-ink select-none",
 				className,
 			)}
 		>
-			<div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
+			<div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
 				<span className="font-sans text-[12px] font-medium tracking-[-0.005em] text-muted">Inspector</span>
 				<button
 					type="button"
@@ -452,7 +452,7 @@ export function FloatingHighlightsCard({
 
 			<div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
 				{!hasAnySection && (
-					<div className="px-4 py-8" data-highlights-empty="">
+					<div className="px-3.5 py-5" data-highlights-empty="">
 						<p className="font-sans text-[12px] font-medium text-muted">Nothing active</p>
 						<p className="mt-1 font-sans text-[11px] leading-[1.45] text-subtle">
 							Changed files, subagents, tasks, and chatrooms appear here while this session works.

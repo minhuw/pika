@@ -377,7 +377,7 @@ describe("PikaArchiveView", () => {
 });
 
 describe("FloatingHighlightsCard", () => {
-	it("returns null when closed and renders a serene docked empty state when explicitly opened with nothing active", () => {
+	it("returns null when closed and renders a serene floating empty state when explicitly opened with nothing active", () => {
 		const onClose = vi.fn();
 		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} modeLabel="Interactive" runState="idle" />);
 		expect(container.querySelector("[data-floating-highlights]")).toBeNull();
@@ -395,18 +395,20 @@ describe("FloatingHighlightsCard", () => {
 				changedFiles={[]}
 			/>,
 		);
-		const rail = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
-		expect(rail).not.toBeNull();
-		expect(rail.className).toContain("w-[256px]");
-		expect(rail.className).toContain("surface-inspector");
+		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		expect(card).not.toBeNull();
+		expect(card.className).toContain("w-[256px]");
+		expect(card.className).toContain("surface-inspector");
+		expect(card.className).toContain("absolute");
+		expect(card.className).not.toContain("h-full");
 		// Redundant Overview section is permanently retired; only empty state renders when no operational items exist.
-		expect(rail.querySelector('[data-highlights-section="overview"]')).toBeNull();
-		expect(rail.querySelector("[data-highlights-empty]")).not.toBeNull();
-		fireEvent.click(rail.querySelector<HTMLButtonElement>("[data-highlights-close]")!);
+		expect(card.querySelector('[data-highlights-section="overview"]')).toBeNull();
+		expect(card.querySelector("[data-highlights-empty]")).not.toBeNull();
+		fireEvent.click(card.querySelector<HTMLButtonElement>("[data-highlights-close]")!);
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders only non-empty operational sections inside the symmetrical docked rail with quiet headings, no Overview duplication, and clickable changed files", () => {
+	it("renders only non-empty operational sections inside the compact floating card with quiet headings, no Overview duplication, and clickable changed files", () => {
 		const onClose = vi.fn();
 		const onSelectChangedFile = vi.fn();
 
@@ -439,6 +441,8 @@ describe("FloatingHighlightsCard", () => {
 		expect(card).not.toBeNull();
 		expect(card.className).toContain("w-[256px]");
 		expect(card.className).toContain("surface-inspector");
+		expect(card.className).toContain("absolute");
+		expect(card.className).not.toContain("h-full");
 		expect(card.querySelector('[data-highlights-section="overview"]')).toBeNull();
 		expect(card.querySelector("[data-highlights-empty]")).toBeNull();
 

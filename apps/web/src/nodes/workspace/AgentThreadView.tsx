@@ -2295,12 +2295,17 @@ export function AgentThreadTranscriptBody({
 			)}
 
 			<div className="relative flex min-h-0 flex-1">
-				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+				<div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
 					<div
 						ref={scrollRef}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
-							compact ? "px-3 py-3" : "px-5 py-4",
+							compact
+								? "px-3 py-3"
+								: cx(
+										"py-4 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]",
+										effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5",
+									),
 						)}
 						data-agent-stream=""
 					>
@@ -2718,42 +2723,62 @@ export function AgentThreadView({
 			aria-label={agentLabel(agent)}
 		>
 			<div className="flex min-h-0 min-w-0 flex-1 flex-col">
-				<AgentThreadTranscriptBody
-					node={node}
-					nodeName={nodeName}
-					home={home}
-					agent={agent}
-					thread={thread}
-					connected={connected}
-					changedFileItems={changedFileItems}
-					onSelectChangedFile={onSelectChangedFile}
-					highlightsOpen={effectiveHighlightsOpen}
-					onCloseHighlights={handleCloseHighlights}
-					onAttach={onAttach}
-					onDetach={onDetach}
-					onLoadMore={onLoadMore}
-					onReadEntry={onReadEntry}
-					onCommand={onCommand}
-					onRespond={onRespond}
-					onStop={onStop}
-					onStopTask={onStopTask}
-					onArchive={onArchive}
-					onDelete={onDelete}
-					onOpenBrowser={onOpenBrowser}
-					onOpenShell={onOpenShell}
-					chatrooms={chatrooms}
-					onSelectChatroom={onSelectChatroom}
-					telemetry={resolvedTelemetry}
-					streamSource={streamSource}
-					mutationMeta={effectiveMutationMeta}
-					visibleOptimisticPrompts={visibleOptimisticPrompts}
-					scrollPinTrigger={scrollPinTrigger}
-					{...(mountKey ? { mountKey } : {})}
-					compact={compact}
-					hideHeader={hideHeader}
-					renderInspector={false}
-					onCommandError={setCommandError}
-				/>
+				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+					<AgentThreadTranscriptBody
+						node={node}
+						nodeName={nodeName}
+						home={home}
+						agent={agent}
+						thread={thread}
+						connected={connected}
+						changedFileItems={changedFileItems}
+						onSelectChangedFile={onSelectChangedFile}
+						highlightsOpen={effectiveHighlightsOpen}
+						onCloseHighlights={handleCloseHighlights}
+						onAttach={onAttach}
+						onDetach={onDetach}
+						onLoadMore={onLoadMore}
+						onReadEntry={onReadEntry}
+						onCommand={onCommand}
+						onRespond={onRespond}
+						onStop={onStop}
+						onStopTask={onStopTask}
+						onArchive={onArchive}
+						onDelete={onDelete}
+						onOpenBrowser={onOpenBrowser}
+						onOpenShell={onOpenShell}
+						chatrooms={chatrooms}
+						onSelectChatroom={onSelectChatroom}
+						telemetry={resolvedTelemetry}
+						streamSource={streamSource}
+						mutationMeta={effectiveMutationMeta}
+						visibleOptimisticPrompts={visibleOptimisticPrompts}
+						scrollPinTrigger={scrollPinTrigger}
+						{...(mountKey ? { mountKey } : {})}
+						compact={compact}
+						hideHeader={hideHeader}
+						renderInspector={false}
+						onCommandError={setCommandError}
+					/>
+					{!compact && (
+						<FloatingHighlightsCard
+							open={effectiveHighlightsOpen}
+							onClose={handleCloseHighlights}
+							subagentsTelemetry={thread?.subagentsTelemetry}
+							herderRuns={thread?.herderRuns}
+							councils={thread?.councils}
+							processes={thread?.processes}
+							changedFiles={changedFileItems}
+							onSelectChangedFile={onSelectChangedFile}
+							onSelectDescendant={setInspectedDescendant}
+							{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+							mutationMeta={effectiveMutationMeta}
+							{...highlightsHudProps}
+							connected={connected}
+							className="max-lg:hidden"
+						/>
+					)}
+				</div>
 
 				<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
 					{commandError && (
@@ -2814,24 +2839,6 @@ export function AgentThreadView({
 				</div>
 			</div>
 
-			{!compact && (
-				<FloatingHighlightsCard
-					open={effectiveHighlightsOpen}
-					onClose={handleCloseHighlights}
-					subagentsTelemetry={thread?.subagentsTelemetry}
-					herderRuns={thread?.herderRuns}
-					councils={thread?.councils}
-					processes={thread?.processes}
-					changedFiles={changedFileItems}
-					onSelectChangedFile={onSelectChangedFile}
-					onSelectDescendant={setInspectedDescendant}
-					{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
-					mutationMeta={effectiveMutationMeta}
-					{...highlightsHudProps}
-					connected={connected}
-					className="max-lg:hidden"
-				/>
-			)}
 			{inspectedDescendant && (
 				<LiveDescendantInspector
 					selection={inspectedDescendant}

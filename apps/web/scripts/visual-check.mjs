@@ -55,7 +55,7 @@ const SHOTS = [
 		readySelector: "[data-hud-telemetry-popover][data-open='true']",
 	},
 	{
-		file: "06-inspector-docked-light.png",
+		file: "06-inspector-floating-light.png",
 		width: 1440,
 		height: 900,
 		query: "preset=messy&theme=light&state=inspector",

@@ -746,6 +746,24 @@ export function ThreadTabShell({
 							renderInspector={false}
 							onCommandError={setCommandError}
 						/>
+						{!compact && (
+							<FloatingHighlightsCard
+								open={effectiveHighlightsOpen}
+								onClose={handleCloseHighlights}
+								subagentsTelemetry={thread?.subagentsTelemetry}
+								herderRuns={thread?.herderRuns}
+								councils={thread?.councils}
+								processes={thread?.processes}
+								changedFiles={changedFileItems}
+								onSelectChangedFile={onSelectChangedFile}
+								onSelectDescendant={setInspectedDescendant}
+								{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+								mutationMeta={effectiveMutationMeta}
+								{...highlightsHudProps}
+								connected={connected}
+								className="max-lg:hidden"
+							/>
+						)}
 					</div>
 				) : (
 					<div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">
@@ -839,24 +857,6 @@ export function ThreadTabShell({
 				)}
 				</div>
 
-				{!isDraft && agent && !compact && (
-					<FloatingHighlightsCard
-						open={effectiveHighlightsOpen}
-						onClose={handleCloseHighlights}
-						subagentsTelemetry={thread?.subagentsTelemetry}
-						herderRuns={thread?.herderRuns}
-						councils={thread?.councils}
-						processes={thread?.processes}
-						changedFiles={changedFileItems}
-						onSelectChangedFile={onSelectChangedFile}
-						onSelectDescendant={setInspectedDescendant}
-						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
-						mutationMeta={effectiveMutationMeta}
-						{...highlightsHudProps}
-						connected={connected}
-						className="max-lg:hidden"
-					/>
-				)}
 				{!isDraft && agent && inspectedDescendant && (
 					<LiveDescendantInspector
 						selection={inspectedDescendant}
