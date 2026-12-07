@@ -116,14 +116,17 @@ export function preservePrependScrollAnchor(el: HTMLElement | null, before: Scro
 
 /**
  * Preserves scroll position across upward `loadMore` pagination in `useLayoutEffect` (before paint).
- * Tracks the leading entry ID and entry count with zero render-time ref reads/writes.
+ * Tracks the leading entry ID, entry count, and optional `threadKey` (so switching between cached
+ * threads resets the baseline cleanly without firing a false prepend adjustment) with zero render-time ref reads/writes.
  */
 export function useLoadMoreScrollAnchor(
 	scrollRef: RefObject<HTMLElement | null>,
 	leadingKey: string | number | null | undefined,
 	itemCount: number,
+	threadKey?: string | null,
 ): void {
 	const prevRef = useRef<{
+		threadKey: string | null | undefined;
 		leadingKey: string | number | null | undefined;
 		itemCount: number;
 		scrollHeight: number;
@@ -137,8 +140,9 @@ export function useLoadMoreScrollAnchor(
 			return;
 		}
 		const prev = prevRef.current;
+		const sameThread = prev !== null && prev.threadKey === threadKey;
 		if (
-			prev &&
+			sameThread &&
 			leadingKey !== null &&
 			leadingKey !== undefined &&
 			prev.leadingKey !== null &&
@@ -149,12 +153,13 @@ export function useLoadMoreScrollAnchor(
 			preservePrependScrollAnchor(el, { scrollHeight: prev.scrollHeight, scrollTop: prev.scrollTop });
 		}
 		prevRef.current = {
+			threadKey,
 			leadingKey,
 			itemCount,
 			scrollHeight: el.scrollHeight,
 			scrollTop: el.scrollTop,
 		};
-	}, [itemCount, leadingKey, scrollRef]);
+	}, [itemCount, leadingKey, scrollRef, threadKey]);
 
 	useEffect(() => {
 		const el = scrollRef.current;

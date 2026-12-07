@@ -999,7 +999,7 @@ export class NodesClient {
 				...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
 				herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : current.herderRuns,
 				...(extras.councils !== undefined ? { councils: extras.councils } : {}),
-				processes: extras.processes.length > 0 ? extras.processes : current.processes,
+				processes: extras.hasProcesses ? extras.processes : current.processes,
 				...(runState !== "interrupted" ? { hostExit: undefined } : {}),
 				...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
 			};
@@ -2136,7 +2136,7 @@ export class NodesClient {
 				...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
 				herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : thread.herderRuns,
 				...(extras.councils !== undefined ? { councils: extras.councils } : {}),
-				processes: extras.processes.length > 0 ? extras.processes : thread.processes,
+				processes: extras.hasProcesses ? extras.processes : thread.processes,
 			};
 		};
 

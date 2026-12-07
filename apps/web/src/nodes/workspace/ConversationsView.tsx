@@ -646,7 +646,11 @@ export function ConversationCanvas({
 
 	const showLoadingMore = useDelayedPending(loadingMore);
 	const showUpdatingTool = useDelayedPending(updatingTool !== null, { showDelayMs: 350, minHoldMs: 300 });
-	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length);
+	const anchorThreadKey =
+		activeNodeId && activeAgentId
+			? `${activeNodeId}:${activeAgentId}:${thread?.sessionId ?? active?.agent.sessionId ?? ""}`
+			: null;
+	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length, anchorThreadKey);
 	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
 		scrollRef,
 		contentRef,
@@ -654,14 +658,14 @@ export function ConversationCanvas({
 		enabled: Boolean(activeNodeId && activeAgentId),
 	});
 
-	const prevTranscriptCountRef = useRef<number>(0);
+	const prevTranscriptRef = useRef<{ key: string | null; count: number }>({ key: null, count: 0 });
 	useEffect(() => {
 		const nextCount = grouped.length + visibleOptimisticPrompts.length + pendingRequests.length;
-		if (nextCount > prevTranscriptCountRef.current) {
+		if (prevTranscriptRef.current.key === anchorThreadKey && nextCount > prevTranscriptRef.current.count) {
 			onContentMutate();
 		}
-		prevTranscriptCountRef.current = nextCount;
-	}, [grouped.length, onContentMutate, pendingRequests.length, visibleOptimisticPrompts.length]);
+		prevTranscriptRef.current = { key: anchorThreadKey, count: nextCount };
+	}, [anchorThreadKey, grouped.length, onContentMutate, pendingRequests.length, visibleOptimisticPrompts.length]);
 
 	const runState = thread?.runState ?? active?.agent.runState ?? "idle";
 	const running = active !== undefined && (runState === "running" || runState === "waiting_approval" || runState === "queued");

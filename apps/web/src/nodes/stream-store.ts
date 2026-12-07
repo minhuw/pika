@@ -25,6 +25,8 @@ export interface AgentStreamSnapshot {
 	readonly herderRuns: Readonly<Record<string, Record<string, unknown>>>;
 	readonly councils?: Readonly<Record<string, Record<string, unknown>>>;
 	readonly processes: readonly Record<string, unknown>[];
+	/** True once `setProcesses` has delivered an authoritative `processes_state` (including empty `[]`). */
+	readonly hasProcesses: boolean;
 	/** Maps persisted `entry.id` -> live `messageId` or optimistic prompt id for zero-flicker DOM handoff. */
 	readonly handoffKeys: ReadonlyMap<string, string>;
 }
@@ -41,6 +43,7 @@ export const EMPTY_AGENT_STREAM_SNAPSHOT: AgentStreamSnapshot = Object.freeze({
 	bashExecutions: EMPTY_BASH,
 	herderRuns: EMPTY_HERDER,
 	processes: EMPTY_PROCESSES,
+	hasProcesses: false,
 	handoffKeys: EMPTY_HANDOFF_KEYS,
 });
 
@@ -78,6 +81,7 @@ interface AgentStreamBucket {
 	herderRuns: Record<string, Record<string, unknown>>;
 	councils?: Record<string, Record<string, unknown>>;
 	processes: Record<string, unknown>[];
+	hasProcesses: boolean;
 	handoffKeys: Map<string, string>;
 	lastClearedMessageId?: string;
 	messagesDirty: boolean;
@@ -169,6 +173,7 @@ function createBucket(node: string, agentId: string): AgentStreamBucket {
 		bashById: new Map(),
 		herderRuns: {},
 		processes: [],
+		hasProcesses: false,
 		handoffKeys: new Map(),
 		messagesDirty: false,
 		bashDirty: false,
@@ -219,6 +224,7 @@ function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
 		herderRuns,
 		...(councils !== undefined ? { councils } : {}),
 		processes,
+		hasProcesses: bucket.hasProcesses,
 		handoffKeys,
 	});
 	bucket.snapshot = next;
@@ -432,6 +438,7 @@ export class AgentStreamStore {
 		const key = streamKey(node, agentId);
 		const bucket = this.#bucket(key, node, agentId);
 		bucket.processes = processes;
+		bucket.hasProcesses = true;
 		bucket.metaDirty = true;
 		this.#markDirty(key);
 	}
@@ -565,16 +572,18 @@ export class AgentStreamStore {
 		herderRuns: Record<string, Record<string, unknown>>;
 		councils?: Record<string, Record<string, unknown>>;
 		processes: Record<string, unknown>[];
+		hasProcesses: boolean;
 	} {
 		const bucket = this.#buckets.get(streamKey(node, agentId));
 		if (!bucket) {
-			return { herderRuns: {}, processes: [] };
+			return { herderRuns: {}, processes: [], hasProcesses: false };
 		}
 		return {
 			...(bucket.subagentsTelemetry !== undefined ? { subagentsTelemetry: bucket.subagentsTelemetry } : {}),
 			herderRuns: { ...bucket.herderRuns },
 			...(bucket.councils !== undefined ? { councils: { ...bucket.councils } } : {}),
 			processes: [...bucket.processes],
+			hasProcesses: bucket.hasProcesses,
 		};
 	}
 

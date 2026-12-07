@@ -419,7 +419,7 @@ export function FloatingHighlightsCard({
 	const subagentsTelemetry = stream?.subagentsTelemetry ?? propSubagentsTelemetry;
 	const herderRuns = stream && Object.keys(stream.herderRuns).length > 0 ? stream.herderRuns : propHerderRuns;
 	const councils = stream?.councils ?? propCouncils;
-	const processes = stream && stream.processes.length > 0 ? stream.processes : propProcesses;
+	const processes = stream?.hasProcesses ? stream.processes : propProcesses;
 
 	const cleanModeLabel = modeLabel?.trim() ? sanitize(modeLabel.trim()) : "";
 	const cleanRunState = runState?.trim() ? sanitize(runState.trim()) : "";

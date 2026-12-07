@@ -669,6 +669,22 @@ export function hasVisibleTranscriptItems(items: readonly TranscriptGroupItem[])
 }
 
 /**
+ * Collects all disclosure identity keys for a `WorklogBlock` (`block.id` plus every mapped live
+ * `handoffKey` for its folded entries) so expanding a live worklog stays open even if a later merged
+ * entry introduces a `handoffKey`, and collapsing clears every alias atomically.
+ */
+export function collectWorklogKeys(block: WorklogBlock, handoffKeys?: ReadonlyMap<string, string>): string[] {
+	const keys = [block.id];
+	if (handoffKeys && handoffKeys.size > 0) {
+		for (const entryId of block.entryIds) {
+			const liveKey = handoffKeys.get(entryId);
+			if (liveKey && !keys.includes(liveKey)) keys.push(liveKey);
+		}
+	}
+	return keys;
+}
+
+/**
  * Resolves a stable turn key for a settled `WorklogBlock` using `handoffKeys` so a user who expanded
  * `StreamingThinkingBlock` during live streaming keeps the settled `WorklogGroupView` expanded seamlessly.
  */

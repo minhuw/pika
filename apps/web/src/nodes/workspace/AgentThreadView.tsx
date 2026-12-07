@@ -49,9 +49,9 @@ import type { SurfaceContextChip } from "./surfaceContext";
 import { useDelayedPending } from "./useDelayedPending";
 import { useLoadMoreScrollAnchor, useStickyScroll } from "./useStickyScroll";
 import {
+	collectWorklogKeys,
 	groupTranscriptEntries,
 	hasVisibleTranscriptItems,
-	resolveWorklogTurnKey,
 	StreamingBashBlock,
 	StreamingThinkingBlock,
 	WorklogGroupView,
@@ -978,14 +978,27 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	const [expandedWorklogKeys, setExpandedWorklogKeys] = useState<ReadonlySet<string>>(() => new Set());
 	const [expandedLiveThinkingKeys, setExpandedLiveThinkingKeys] = useState<ReadonlySet<string>>(() => new Set());
 
-	const handleToggleWorklogExpanded = useCallback((turnKey: string, next: boolean) => {
+	const handleToggleWorklogExpanded = useCallback((encodedKeys: string, next: boolean) => {
+		const keys = encodedKeys.split("\0").filter(Boolean);
+		if (keys.length === 0) return;
 		setExpandedWorklogKeys((prev) => {
-			if (prev.has(turnKey) === next) return prev;
+			const alreadyMatches = next ? keys.every((k) => prev.has(k)) : keys.every((k) => !prev.has(k));
+			if (alreadyMatches) return prev;
 			const copy = new Set(prev);
-			if (next) copy.add(turnKey);
-			else copy.delete(turnKey);
+			for (const key of keys) {
+				if (next) copy.add(key);
+				else copy.delete(key);
+			}
 			return copy;
 		});
+		if (!next) {
+			setExpandedLiveThinkingKeys((prev) => {
+				if (keys.every((k) => !prev.has(k))) return prev;
+				const copy = new Set(prev);
+				for (const key of keys) copy.delete(key);
+				return copy;
+			});
+		}
 	}, []);
 
 	const handleToggleLiveThinking = useCallback((turnKey: string, next: boolean) => {
@@ -1056,16 +1069,18 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		const item = grouped[index]!;
 		const isLastGroup = index === lastGroupIndex;
 		if (item.kind === "worklog") {
-			const turnKey = resolveWorklogTurnKey(item, handoffKeys);
+			const worklogKeys = collectWorklogKeys(item, handoffKeys);
+			const isExpanded = worklogKeys.some((key) => expandedWorklogKeys.has(key));
+			const hasExpandedLiveThinking = worklogKeys.some((key) => expandedLiveThinkingKeys.has(key));
 			nodes.push(
 				<WorklogGroupView
 					key={item.id}
 					block={item}
 					isLive={running && isLastGroup}
-					expanded={expandedWorklogKeys.has(turnKey)}
-					turnKey={turnKey}
+					expanded={isExpanded}
+					turnKey={worklogKeys.join("\0")}
 					onToggleExpanded={handleToggleWorklogExpanded}
-					defaultThinkingExpanded={expandedLiveThinkingKeys.has(turnKey)}
+					defaultThinkingExpanded={hasExpandedLiveThinking}
 					{...(connected ? { onFork, onNavigateTree } : {})}
 				/>,
 			);
@@ -1589,7 +1604,8 @@ export function AgentThreadView({
 	}, [optimisticPrompts.length, visibleOptimisticPrompts]);
 
 	const showLoadingMore = useDelayedPending(loadingMore);
-	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length);
+	const anchorThreadKey = agentId ? `${node}:${agentId}:${thread?.sessionId ?? agent?.sessionId ?? ""}` : null;
+	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length, anchorThreadKey);
 	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
 		scrollRef,
 		contentRef,
@@ -1597,14 +1613,14 @@ export function AgentThreadView({
 		enabled: Boolean(agentId),
 	});
 
-	const prevTranscriptCountRef = useRef<number>(0);
+	const prevTranscriptRef = useRef<{ key: string | null; count: number }>({ key: null, count: 0 });
 	useEffect(() => {
 		const nextCount = grouped.length + visibleOptimisticPrompts.length + pendingRequests.length;
-		if (nextCount > prevTranscriptCountRef.current) {
+		if (prevTranscriptRef.current.key === anchorThreadKey && nextCount > prevTranscriptRef.current.count) {
 			onContentMutate();
 		}
-		prevTranscriptCountRef.current = nextCount;
-	}, [grouped.length, onContentMutate, pendingRequests.length, visibleOptimisticPrompts.length]);
+		prevTranscriptRef.current = { key: anchorThreadKey, count: nextCount };
+	}, [anchorThreadKey, grouped.length, onContentMutate, pendingRequests.length, visibleOptimisticPrompts.length]);
 
 	const runCmd = useCallback(
 		async (command: AgentCommand) => {

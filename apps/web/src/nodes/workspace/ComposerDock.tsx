@@ -82,6 +82,21 @@ function LiveToolStatsPopover({
 	return <ToolStatsPopover toolStats={telemetry?.toolStats} turns={telemetry?.turns} onClose={onClose} />;
 }
 
+function LiveCompactContextUsageMeter({
+	fallbackUsage,
+	onCompact,
+	disabled,
+}: {
+	fallbackUsage?: HarnessContextUsage;
+	onCompact?: () => void;
+	disabled: boolean;
+}) {
+	const stream = useOptionalTargetAgentStream();
+	const usage = stream?.contextUsage ?? fallbackUsage;
+	if (!usage) return null;
+	return <ContextUsageMeter usage={usage} onCompact={onCompact} disabled={disabled} />;
+}
+
 export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
 export type { AgentTelemetrySnapshot, ServiceTier } from "./hud/types";
 
@@ -1514,7 +1529,7 @@ export function ComposerDock({
 					</div>
 
 					<div className="ml-auto flex items-center gap-1.5">
-						{compact && contextUsage && <ContextUsageMeter usage={contextUsage} onCompact={onCompact} disabled={disabled} />}
+						{compact && <LiveCompactContextUsageMeter fallbackUsage={contextUsage} onCompact={onCompact} disabled={disabled} />}
 
 						{showDeliverySelector && (
 							<DropdownMenu>

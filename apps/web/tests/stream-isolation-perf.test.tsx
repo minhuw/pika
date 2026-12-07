@@ -257,8 +257,21 @@ function WorkspaceRootHarness({
 	);
 }
 
-function AgentHandoffHarness({ client }: { client: NodesClient }) {
+function AgentHandoffHarness({
+	client,
+	compact = false,
+	highlightsOpen,
+	onParentRender,
+}: {
+	client: NodesClient;
+	compact?: boolean;
+	highlightsOpen?: boolean;
+	onParentRender?: () => void;
+}) {
 	const snap = useSyncExternalStore(client.subscribe, client.getSnapshot);
+	useEffect(() => {
+		onParentRender?.();
+	});
 	const nodeView = snap.nodes[0];
 	const agent = nodeView?.agents?.[0];
 	const thread = agent ? nodeView?.agentThreads?.get(agent.agentId) : undefined;
@@ -271,6 +284,8 @@ function AgentHandoffHarness({ client }: { client: NodesClient }) {
 				agent={agent}
 				thread={thread}
 				connected={nodeView?.link.kind === "ready"}
+				compact={compact}
+				{...(highlightsOpen !== undefined ? { highlightsOpen } : {})}
 				onAttach={(id) => void client.attachAgent("n1", id)}
 				onDetach={(id) => client.detachAgent("n1", id)}
 				onCommand={async () => {}}
@@ -307,15 +322,17 @@ function ConversationHandoffHarness({ client }: { client: NodesClient }) {
 
 function LoadMoreAnchorHarness({
 	ids,
+	threadKey,
 	getHeight,
 	onElement,
 }: {
 	ids: string[];
+	threadKey?: string | null;
 	getHeight: () => number;
 	onElement: (el: HTMLDivElement | null) => void;
 }) {
 	const scrollRef = useRef<HTMLDivElement>(null);
-	useLoadMoreScrollAnchor(scrollRef, ids[0] ?? null, ids.length);
+	useLoadMoreScrollAnchor(scrollRef, ids[0] ?? null, ids.length, threadKey);
 	return (
 		<div
 			ref={(el) => {
@@ -871,5 +888,272 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 
 		fireEvent.click(hud.container.querySelector("[data-dev-latency-close]")!);
 		expect(hud.container.querySelector("[data-dev-latency-hud]")).toBeNull();
+	});
+
+	it("clears stale processes in FloatingHighlightsCard and thread.processes when processes_state: [] arrives after a structural event", async () => {
+		const initialAgent = makeAgent({ agentId: "ag-proc-1", leafId: "proc-u1" });
+		const initialEntries: AgentAttachEntry[] = [makeEntry("proc-u1", "user", "Run background server", null)];
+		const { fake, client } = await createConnectedClient(initialAgent, initialEntries);
+
+		const { container, unmount } = render(<AgentHandoffHarness client={client} highlightsOpen />);
+		await waitFor(() => expect(container.querySelector("[data-entry-id='proc-u1']")).not.toBeNull());
+
+		// 1. Live processes_state adds a running process.
+		await fake.send({
+			type: "agent.event",
+			agentId: initialAgent.agentId,
+			generation: initialAgent.generation,
+			seq: 1,
+			event: {
+				type: "processes_state",
+				agentId: initialAgent.agentId,
+				processes: [{ id: "proc-dev", name: "vite dev", status: "running" }],
+			},
+		} as NodeMessage);
+		await waitFor(() => expect(container.querySelector("[data-highlights-process='proc-dev']")).not.toBeNull());
+
+		// 2. Structural entry_appended mirrors processes into thread.processes.
+		await fake.send({
+			type: "agent.event",
+			agentId: initialAgent.agentId,
+			generation: initialAgent.generation,
+			seq: 2,
+			event: {
+				type: "entry_appended",
+				agentId: initialAgent.agentId,
+				entry: makeEntry("proc-a1", "assistant", "Started vite dev.", "proc-u1"),
+			},
+		} as NodeMessage);
+		await waitFor(() =>
+			expect(client.getSnapshot().nodes[0]?.agentThreads?.get(initialAgent.agentId)?.processes).toHaveLength(1),
+		);
+
+		// 3. Subsequent processes_state: [] must immediately clear FloatingHighlightsCard Tasks AND update thread.processes on next structural event!
+		await fake.send({
+			type: "agent.event",
+			agentId: initialAgent.agentId,
+			generation: initialAgent.generation,
+			seq: 3,
+			event: {
+				type: "processes_state",
+				agentId: initialAgent.agentId,
+				processes: [],
+			},
+		} as NodeMessage);
+		await waitFor(() => expect(container.querySelector("[data-highlights-process='proc-dev']")).toBeNull());
+		expect(container.querySelector("[data-highlights-section='tasks']")).toBeNull();
+		expect(client.getAgentStreamSnapshot("n1", initialAgent.agentId).hasProcesses).toBe(true);
+		expect(client.getAgentStreamSnapshot("n1", initialAgent.agentId).processes).toEqual([]);
+
+		// 4. Subsequent structural event preserves cleared [] instead of resurrecting stale thread.processes.
+		await fake.send({
+			type: "agent.event",
+			agentId: initialAgent.agentId,
+			generation: initialAgent.generation,
+			seq: 4,
+			event: {
+				type: "entry_appended",
+				agentId: initialAgent.agentId,
+				entry: makeEntry("proc-a2", "assistant", "Stopped vite dev.", "proc-a1"),
+			},
+		} as NodeMessage);
+		await waitFor(() => expect(container.querySelector("[data-entry-id='proc-a2']")).not.toBeNull());
+		expect(client.getSnapshot().nodes[0]?.agentThreads?.get(initialAgent.agentId)?.processes).toEqual([]);
+		expect(container.querySelector("[data-highlights-process='proc-dev']")).toBeNull();
+
+		unmount();
+		client.dispose();
+		await act(() => settle(10));
+	});
+
+	it("useLoadMoreScrollAnchor resets baseline without misfiring prepend adjustment across thread switches", () => {
+		let anchorHeight = 400;
+		let anchorEl: HTMLDivElement | null = null;
+		const view = render(
+			<LoadMoreAnchorHarness
+				ids={["eA1", "eA2"]}
+				threadKey="n1:ag-short:sess-A"
+				getHeight={() => anchorHeight}
+				onElement={(el) => {
+					anchorEl = el;
+				}}
+			/>,
+		);
+		anchorEl!.scrollTop = 20;
+		fireEvent.scroll(anchorEl!);
+
+		// Switch to a different cached thread with a new leading key, more entries, and taller scrollHeight (+800px).
+		anchorHeight = 1200;
+		view.rerender(
+			<LoadMoreAnchorHarness
+				ids={["eB1", "eB2", "eB3", "eB4", "eB5", "eB6", "eB7", "eB8", "eB9", "eB10"]}
+				threadKey="n1:ag-long:sess-B"
+				getHeight={() => anchorHeight}
+				onElement={(el) => {
+					anchorEl = el;
+				}}
+			/>,
+		);
+		// Must NOT apply a bogus +800px prepend adjustment across thread switch!
+		expect(anchorEl!.scrollTop).toBe(20);
+
+		// Prepending earlier entries on the SAME threadKey still preserves scroll anchor by exact +delta.
+		anchorEl!.scrollTop = 50;
+		fireEvent.scroll(anchorEl!);
+		anchorHeight = 1550;
+		view.rerender(
+			<LoadMoreAnchorHarness
+				ids={["eB0", "eB1", "eB2", "eB3", "eB4", "eB5", "eB6", "eB7", "eB8", "eB9", "eB10"]}
+				threadKey="n1:ag-long:sess-B"
+				getHeight={() => anchorHeight}
+				onElement={(el) => {
+					anchorEl = el;
+				}}
+			/>,
+		);
+		expect(anchorEl!.scrollTop).toBe(400);
+	});
+
+	it("updates compact ContextUsageMeter live from AgentStreamStore with 0 parent re-renders", async () => {
+		const initialAgent = makeAgent({
+			agentId: "ag-compact-ctx",
+			leafId: "c-u1",
+			contextUsage: { tokens: 20_000, contextWindow: 200_000, percent: 10 },
+		});
+		const initialEntries: AgentAttachEntry[] = [makeEntry("c-u1", "user", "Compact companion prompt", null)];
+		const { fake, client } = await createConnectedClient(initialAgent, initialEntries);
+
+		let parentRenders = 0;
+		const { container, unmount } = render(
+			<AgentHandoffHarness
+				client={client}
+				compact
+				highlightsOpen={false}
+				onParentRender={() => {
+					parentRenders += 1;
+				}}
+			/>,
+		);
+		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")).not.toBeNull());
+		await act(() => settle(25));
+
+		expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("10%");
+		const baselineParentRenders = parentRenders;
+
+		// Telemetry/contextUsage-only agent.status tick bypasses root #emit().
+		await fake.send({
+			type: "agent.status",
+			agent: {
+				...initialAgent,
+				updatedAt: 1_700_000_005_000,
+				contextUsage: { tokens: 128_000, contextWindow: 200_000, percent: 64 },
+			},
+		} as NodeMessage);
+
+		await waitFor(() => expect(container.querySelector("[data-context-usage-meter]")?.textContent).toContain("64%"));
+		expect(parentRenders - baselineParentRenders).toBe(0);
+
+		unmount();
+		client.dispose();
+		await act(() => settle(10));
+	});
+
+	it("keeps an expanded live WorklogGroupView open when a later merged entry introduces a handoffKey, and clears all aliases on collapse", async () => {
+		const initialAgent = makeAgent({ agentId: "ag-merge-wl", leafId: "wl-e1" });
+		const initialEntries: AgentAttachEntry[] = [
+			makeEntry("wl-u1", "user", "Run two tool steps", null),
+			{
+				type: "message",
+				id: "wl-e1",
+				parentId: "wl-u1",
+				timestamp: "2026-12-07T10:00:01.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "README.md" } }],
+				},
+			},
+		];
+		const { fake, client } = await createConnectedClient(initialAgent, initialEntries);
+
+		const { container, unmount } = render(<AgentHandoffHarness client={client} />);
+		await waitFor(() => expect(container.querySelector("[data-worklog-group]")).not.toBeNull());
+
+		// 1. User expands live WorklogGroupView formed from attached disk entry `wl-e1` (no handoffKey yet -> keyed by `item.id`).
+		const worklog = container.querySelector<HTMLElement>("[data-worklog-group]")!;
+		expect(worklog.dataset.worklogExpanded).toBe("false");
+		fireEvent.click(worklog.querySelector("[data-worklog-summary]")!);
+		expect(worklog.dataset.worklogExpanded).toBe("true");
+
+		// 2. A subsequent live streaming turn produces `wl-e2` (with handoffKey `"msg-step-2"`) that merges into the SAME WorklogBlock (`worklog:wl-e1`).
+		await fake.send({
+			type: "agent.event",
+			agentId: initialAgent.agentId,
+			generation: initialAgent.generation,
+			seq: 1,
+			event: {
+				type: "entry_appended",
+				agentId: initialAgent.agentId,
+				entry: {
+					type: "message",
+					id: "wl-tr1",
+					parentId: "wl-e1",
+					timestamp: "2026-12-07T10:00:02.000Z",
+					message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", isError: false, content: [{ type: "text", text: "ok" }] },
+				},
+			},
+		} as NodeMessage);
+		await fake.send({
+			type: "agent.event",
+			agentId: initialAgent.agentId,
+			generation: initialAgent.generation,
+			seq: 2,
+			event: {
+				type: "message_update",
+				agentId: initialAgent.agentId,
+				messageId: "msg-step-2",
+				contentIndex: 0,
+				kind: "thinking_delta",
+				delta: "Planning second tool call.",
+			},
+		} as NodeMessage);
+		await waitFor(() => expect(container.querySelector("[data-agent-streaming='msg-step-2']")).not.toBeNull());
+
+		await fake.send({
+			type: "agent.event",
+			agentId: initialAgent.agentId,
+			generation: initialAgent.generation,
+			seq: 3,
+			event: {
+				type: "entry_appended",
+				agentId: initialAgent.agentId,
+				entry: {
+					type: "message",
+					id: "wl-e2",
+					parentId: "wl-tr1",
+					timestamp: "2026-12-07T10:00:03.000Z",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "Planning second tool call." },
+							{ type: "toolCall", id: "tc-2", name: "bash", arguments: { command: "echo hi" } },
+						],
+					},
+				},
+			},
+		} as NodeMessage);
+
+		// Worklog now contains both tool steps + thinking and has handoffKey("wl-e2") === "msg-step-2", yet MUST stay expanded!
+		await waitFor(() => expect(container.querySelector("[data-worklog-summary]")?.textContent).toContain("2 tools"));
+		expect(client.getAgentStreamSnapshot("n1", initialAgent.agentId).handoffKeys.get("wl-e2")).toBe("msg-step-2");
+		const mergedWorklog = container.querySelector<HTMLElement>("[data-worklog-group]")!;
+		expect(mergedWorklog.dataset.worklogExpanded).toBe("true");
+
+		// 3. Collapsing clears all key aliases so it stays cleanly collapsed.
+		fireEvent.click(mergedWorklog.querySelector("[data-worklog-summary]")!);
+		expect(mergedWorklog.dataset.worklogExpanded).toBe("false");
+
+		unmount();
+		client.dispose();
+		await act(() => settle(10));
 	});
 });
