@@ -44,17 +44,18 @@ Two-voice desktop typography: **SF Pro Text / SF Pro Display** for UI chrome (pl
 | **Code, Paths, Branches, Terminal** | `--font-mono` | `"Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace` |
 | **Brand Wordmark** | `--font-brand` | `"Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif` |
 
-### Strict Type Scale (5 steps)
+### Strict Integer Type Scale (6 steps)
 
 | Step | Size | Line Height | Usage |
 | --- | --- | --- | --- |
-| `micro` | `11px` | `1.35` | Metadata, badges, counts, timestamps, `kbd` hints, secondary tags |
-| `chrome` | `12px` | `1.4` | Sidebar items, toolbar labels, menus, compact controls, inspector headings |
-| `body` | `13px` | `1.45` | Default UI body, buttons, inputs, inspector rows, top-strip thread title |
-| `title` | `14px` | `1.35` | Reading prose, composer textarea, dialog titles, section headings |
-| `display` | `16px+` | `1.25` | Top-level page titles and empty-state headers |
+| `micro` | `11px` | `1.35` | Badges, counts, timestamps, shortcut `kbd` hints, diff counters |
+| `meta` | `12px` | `1.4` | Section headers (`Projects`, `Chatrooms`, `Changes`, `Inspector`), top-strip status/branch, `Thought` disclosures, `59 files changed / Review`, quiet `4%` ring |
+| `ui` | `13px` | `1.45` | Native macOS desktop UI chrome (`SF Pro Text`): sidebar rows (`New thread`, `Active fleet`, threads), search inputs, primary composer toolbar controls (`Grok 4.7`, `High`, `Interactive`), inspector item rows, buttons |
+| `title` | `14px` | `1.35` | Chrome anchor titles (`Agents`, `Conversations`, top-strip thread title, dialog titles) |
+| `reading` | `15px` | `1.62` | Primary reading content (`Google Sans`): assistant prose, user prompt bubbles (`1.52` lh), composer prompt textarea (`1.55` lh); paired with `0.86em` (`~13px`) inline code chips |
+| `display` | `16px+` | `1.25` | Markdown headings (`h1–h3`), top-level page titles, and empty-state headers |
 
-**Zero off-scale micro sizes:** Never introduce `9px`, `9.5px`, `10.5px`, `11.5px`, `12.5px`, or `13.5px` in redesigned workspace components (ratchet-enforced by `tests/design-system-gate.test.ts`). Use `tabular-nums` (`tnum`) on all counts, durations, costs, and timestamps.
+**Zero off-scale micro sizes:** Never introduce `9px`, `9.5px`, `10px`, `10.5px`, `11.5px`, `12.5px`, or `13.5px` in redesigned workspace components (ratchet-enforced by `tests/design-system-gate.test.ts`). Use `tabular-nums` (`tnum`) exclusively on counts, durations, costs, and timestamps.
 
 ---
 

@@ -899,7 +899,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 		<div
 			className={cx(
 				"group/entry space-y-1.5 font-reading text-ink",
-				compact ? "text-[13px] leading-[1.52]" : "text-[14px] leading-[1.6]",
+				compact ? "text-[13px] leading-[1.52]" : "text-[15px] leading-[1.62]",
 			)}
 			data-assistant-surface={surfaceId}
 			{...(streaming
@@ -1036,7 +1036,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 			<div
 				className={cx(
 					"w-fit max-w-[82%] rounded-[10px] border border-line/70 bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 font-reading text-ink",
-					compact ? "text-[13px] leading-[1.48]" : "text-[14px] leading-[1.52]",
+					compact ? "text-[13px] leading-[1.48]" : "text-[15px] leading-[1.52]",
 				)}
 			>
 				{text && <p className="whitespace-pre-wrap break-words">{text}</p>}

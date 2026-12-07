@@ -251,7 +251,7 @@ function ConversationToolPill({
 			onClick={onClick}
 			{...tip(description)}
 			className={cx(
-				"relative inline-flex h-[26px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[11.5px] transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
+				"relative inline-flex h-[26px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[12px] transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
 				enabled
 					? "bg-[var(--ws-active,var(--color-soft))] font-medium text-ink ring-1 ring-inset ring-[var(--ws-line,var(--color-line-strong))]"
 					: "text-subtle hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
@@ -398,11 +398,11 @@ export function ConversationsSidebar({
 					className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 pr-8 text-left ws-nav-row"
 				>
 					<StatusGlyph mark={mark} size={11} />
-					<span className={cx("min-w-0 flex-1 truncate text-[12.5px]", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
+					<span className={cx("min-w-0 flex-1 truncate text-[13px]", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
 						{title}
 					</span>
 					{multiNode && (
-						<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle group-focus-within:hidden group-hover:hidden">
+						<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle group-focus-within:hidden group-hover:hidden">
 							{item.node.info.name}
 						</span>
 					)}
@@ -457,7 +457,7 @@ export function ConversationsSidebar({
 				data-conversations-header=""
 				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				<h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink">Conversations</h2>
+				<h2 className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink">Conversations</h2>
 				{onCollapse && (
 					<button
 						type="button"
@@ -500,7 +500,7 @@ export function ConversationsSidebar({
 					<p
 						role="status"
 						data-conversation-no-nodes=""
-						className="px-1.5 py-1 text-[11.5px] text-subtle"
+						className="px-1.5 py-1 text-[12px] text-subtle"
 					>
 						Connect a node to start a conversation.
 					</p>
@@ -516,7 +516,7 @@ export function ConversationsSidebar({
 						aria-label="Search conversations"
 						spellCheck={false}
 						data-conversations-search=""
-						className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-7 text-[12px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
+						className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-7 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
 					/>
 				</div>
 			</div>
@@ -1292,11 +1292,11 @@ export function ConversationCanvas({
 			<header className="flex h-10 shrink-0 items-center justify-between gap-2 px-5">
 				<div className="flex min-w-0 items-center gap-2">
 					{active && <StatusGlyph mark={agentMark({ ...active.agent, runState })} size={11} />}
-					<h1 className="truncate text-[13px] font-medium text-ink" data-conversation-title="">
+					<h1 className="truncate text-[14px] font-semibold text-ink" data-conversation-title="">
 						{title}
 					</h1>
 					{active && nodes.length > 1 && (
-						<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10.5px] text-subtle">
+						<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle">
 							{active.node.info.name}
 						</span>
 					)}
@@ -1304,14 +1304,14 @@ export function ConversationCanvas({
 
 				<div className="flex shrink-0 items-center gap-1.5">
 					{!active && capableNodes.length > 1 && (
-						<label className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
+						<label className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
 							<span>Node</span>
 							<select
 								value={effectiveNodeId}
 								onChange={(event) => setDraftNodeId(event.target.value)}
 								aria-label="Conversation node"
 								data-conversation-node-select=""
-								className="h-6 rounded-[6px] border border-line bg-page px-2 text-[11.5px] text-ink outline-none focus-visible:border-accent"
+								className="h-6 rounded-[6px] border border-line bg-page px-2 text-[12px] text-ink outline-none focus-visible:border-accent"
 							>
 								{capableNodes.map((n) => (
 									<option key={n.info.id} value={n.info.id}>
@@ -1374,7 +1374,7 @@ export function ConversationCanvas({
 				<div className="shrink-0 px-5 pb-2" data-conversation-interrupted="">
 					<div className="mx-auto w-full max-w-[760px]">
 						<Callout tone="red" title="Conversation worker exited unexpectedly">
-							<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+							<div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
 								<span>Send a message or click Continue to resume.</span>
 								<button
 									type="button"
@@ -1421,9 +1421,9 @@ export function ConversationCanvas({
 									{legacyOnly && (
 										<div className="mt-5 w-full max-w-[460px] text-left" data-conversation-capability-callout="">
 											<Callout title="Update pika-node to enable Conversations">
-												<p className="text-[12.5px] leading-[1.5]">
+												<p className="text-[13px] leading-[1.5]">
 													Connected node{connectedNodes.length === 1 ? "" : "s"} ({connectedNodes.map((n) => n.info.name).join(", ")}) do not advertise the{" "}
-													<code className="font-mono text-[11.5px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[11.5px]">pika-node</code> to create repo-less Conversations.
+													<code className="font-mono text-[12px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[12px]">pika-node</code> to create repo-less Conversations.
 												</p>
 											</Callout>
 										</div>
@@ -1595,7 +1595,7 @@ export function ConversationCanvas({
 						}
 						aria-label="Conversation message"
 						data-conversation-input=""
-						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent font-reading text-[14px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
+						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent font-reading text-[15px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
 					/>
 
 					<div className="mt-1.5 flex min-h-[34px] flex-wrap items-center justify-between gap-2 pt-1">

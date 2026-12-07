@@ -10,7 +10,10 @@ const workspaceCssPath = path.join(repoRoot, "apps", "web", "src", "nodes", "chr
 const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/FloatingHighlightsCard.tsx",
 	"apps/web/src/nodes/chrome/Chrome.tsx",
+	"apps/web/src/nodes/workspace/AgentRail.tsx",
 	"apps/web/src/nodes/workspace/ComposerDock.tsx",
+	"apps/web/src/nodes/workspace/ModeStatusPill.tsx",
+	"apps/web/src/nodes/workspace/ConversationsView.tsx",
 	"apps/web/src/nodes/workspace/hud/HudBezel.tsx",
 	"apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
 	"apps/web/src/nodes/workspace/hud/ModelCatalogChart.tsx",
@@ -19,7 +22,7 @@ const GUARDED_WORKSPACE_FILES = [
 ] as const;
 
 const RING_STROKE_RE = /\b0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+1px\b/i;
-const OFF_SCALE_FONT_RE = /\btext-\[(?:9|9\.5|10\.5|11\.5|12\.5|13\.5)px\]/g;
+const OFF_SCALE_FONT_RE = /\btext-\[(?:9|9\.5|10|10\.5|11\.5|12\.5|13\.5)px\]/g;
 
 interface CssVarViolation {
 	file: string;
@@ -112,7 +115,7 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", () =
 
 		expect(
 			violations,
-			`Off-scale micro font sizes violate the 5-step type scale (11 / 12 / 13 / 14 / 16px+):\n${violations
+			`Off-scale micro font sizes violate the integer type scale (11 / 12 / 13 / 14 / 15 / 16px+):\n${violations
 				.map((v) => `  ${v.file}:${v.line} -> ${v.token}`)
 				.join("\n")}`,
 		).toEqual([]);

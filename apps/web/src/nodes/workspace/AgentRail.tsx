@@ -1080,7 +1080,7 @@ export function AgentRail(props: AgentRailProps) {
 				{...(props.darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
 				{props.header ?? (
-					<span className="truncate text-[13px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
+					<span className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
 						Agents
 					</span>
 				)}
@@ -1141,7 +1141,7 @@ export function AgentRail(props: AgentRailProps) {
 						<input
 							ref={filterField}
 							type="search"
-							className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-8 text-[12px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
+							className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-8 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
 							placeholder={filterShortcut ? `Search threads, projects, machines…` : "Search…"}
 							aria-label="Filter threads"
 							value={filter}
@@ -1176,7 +1176,7 @@ export function AgentRail(props: AgentRailProps) {
 						data-rail-filter-toggle=""
 						onClick={openFilter}
 						{...tip("Search threads, projects & machines", "rail.filter")}
-						className="flex h-[28px] w-full items-center gap-2 rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-left text-[12px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+						className="flex h-[28px] w-full items-center gap-2 rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-left text-[13px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
 					>
 						<svg
 							width="13.5"
@@ -1205,7 +1205,7 @@ export function AgentRail(props: AgentRailProps) {
 					{props.onNewThread && (
 						<button
 							type="button"
-							className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:opacity-45"
+							className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[13px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:opacity-45"
 							disabled={props.canNewThread === false}
 							onClick={props.onNewThread}
 							{...tip("New thread", "agent.new")}
@@ -1233,7 +1233,7 @@ export function AgentRail(props: AgentRailProps) {
 					{props.onOpenActiveFleet && (
 						<button
 							type="button"
-							className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] font-medium text-muted transition-colors duration-[120ms] ws-nav-row hover:text-ink"
+							className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[13px] font-medium text-muted transition-colors duration-[120ms] ws-nav-row hover:text-ink"
 							onClick={props.onOpenActiveFleet}
 							{...tip("Open live agent overview")}
 							data-open-active-fleet=""
@@ -1523,7 +1523,7 @@ function RunningCountPill({ count }: { count: number }) {
 	if (count <= 0) return null;
 	return (
 		<span
-			className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-soft px-1.5 py-0.5 text-[10px] font-medium text-blue tnum"
+			className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-soft px-1.5 py-0.5 text-[11px] font-medium text-blue tnum"
 			data-running-count={count}
 		>
 			<span className="size-1.5 rounded-full bg-blue-glyph" aria-hidden="true" />
@@ -1779,7 +1779,7 @@ function PinnedNeedsYou(props: ViewProps) {
 		>
 			<div className="flex items-center justify-between gap-2 px-2 pt-0.5 pb-1">
 				<span className="text-[11px] font-semibold tracking-tight text-yellow">Needs you</span>
-				<span className="rounded-full bg-yellow-soft px-1.5 py-0.2 text-[10.5px] font-semibold text-yellow tnum">
+				<span className="rounded-full bg-yellow-soft px-1.5 py-0.2 text-[11px] font-semibold text-yellow tnum">
 					{keys.length}
 				</span>
 			</div>
@@ -1812,9 +1812,9 @@ function PinnedNeedsYou(props: ViewProps) {
 								data-pinned-needs-row={rowId}
 							>
 								<ThreadGlyph mark={mark} />
-								<span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{label}</span>
+								<span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{label}</span>
 								{tag && (
-									<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle">
+									<span className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle">
 										{tag}
 									</span>
 								)}
@@ -1932,7 +1932,7 @@ function WorkspaceGroupView(props: ViewProps) {
 												onOpenWorkspaceChatroom(workspace);
 											}}
 											{...tip(`Open ${workspace.roomName}`)}
-											className="inline-flex h-[22px] max-w-[104px] items-center gap-1 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 font-mono text-[10.5px] text-muted transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+											className="inline-flex h-[22px] max-w-[104px] items-center gap-1 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 font-mono text-[11px] text-muted transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
 										>
 											<ChatroomGlyph />
 											<span className="truncate">{workspace.roomName}</span>
@@ -1997,7 +1997,7 @@ function WorkspaceGroupView(props: ViewProps) {
 									})}
 								</ul>
 							) : (
-								<p className="px-3 py-2 text-[11.5px] text-subtle" data-workspace-empty={workspace.id}>
+								<p className="px-3 py-2 text-[12px] text-subtle" data-workspace-empty={workspace.id}>
 									No agents assigned
 								</p>
 							))}
@@ -2115,7 +2115,7 @@ function MachineGroupView(props: ViewProps) {
 								<div className="flex shrink-0 items-center gap-0.5">
 									<span
 										className={cx(
-											"rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+											"rounded-full px-1.5 py-0.5 text-[11px] font-medium",
 											ops && "group-focus-within:hidden group-hover:hidden",
 											online
 												? "bg-green-soft text-green"
@@ -2188,14 +2188,14 @@ function MachineGroupView(props: ViewProps) {
 								)}
 								{hasDesktopRtc && (
 									<span
-										className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[10px] font-medium text-muted"
+										className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[11px] font-medium text-muted"
 										data-machine-cap="rtc"
 									>
 										Desktop
 									</span>
 								)}
 								{version && !view.info.host && (
-									<span className="font-mono text-[10.5px] opacity-80">v{sanitize(version)}</span>
+									<span className="font-mono text-[11px] opacity-80">v{sanitize(version)}</span>
 								)}
 							</div>
 						</div>
@@ -2218,7 +2218,7 @@ function MachineGroupView(props: ViewProps) {
 									})}
 								</ul>
 							) : (
-								<p className="px-3 py-2 text-[11.5px] text-subtle">No active agents</p>
+								<p className="px-3 py-2 text-[12px] text-subtle">No active agents</p>
 							))}
 					</section>
 				);
@@ -2298,7 +2298,7 @@ function DirectoryGroupView(props: ViewProps) {
 										{open && running > 0 ? (
 											<RunningCountPill count={running} />
 										) : (
-											open && <span className="text-[10.5px] text-subtle tnum">{group.agents.length}</span>
+											open && <span className="text-[11px] text-subtle tnum">{group.agents.length}</span>
 										)}
 									</span>
 									<span className="pointer-events-none flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
@@ -2450,7 +2450,7 @@ function WorktreeMarkers({ worktree }: { worktree: RailWorktree }) {
 	return (
 		<>
 			{marks.map((mark) => (
-				<span key={mark} className="ml-1.5 text-[10.5px] text-subtle" {...tip(MARK_TIPS[mark])} data-worktree-mark={mark}>
+				<span key={mark} className="ml-1.5 text-[11px] text-subtle" {...tip(MARK_TIPS[mark])} data-worktree-mark={mark}>
 					{mark}
 				</span>
 			))}
@@ -2756,7 +2756,7 @@ function CanonicalProjectBlock(
 							{group.displayName}
 						</span>
 						{group.qualifier && (
-							<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
+							<span className="shrink-0 truncate text-[11px] text-subtle" data-project-qualifier="">
 								{group.qualifier}
 							</span>
 						)}
@@ -2790,7 +2790,7 @@ function CanonicalProjectBlock(
 					)}
 					{totalWorktrees > 1 && <span className="tnum">{totalWorktrees} worktrees</span>}
 					{group.nodeIds.length > 1 ? (
-						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[10px] font-medium text-muted tnum">
+						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[11px] font-medium text-muted tnum">
 							{group.nodeIds.length} machines
 						</span>
 					) : (
@@ -2927,7 +2927,7 @@ function ProjectBlock(
 								{headingLabel}
 							</span>
 							{qualifier && (
-								<span className="shrink-0 truncate text-[10.5px] text-subtle" data-project-qualifier="">
+								<span className="shrink-0 truncate text-[11px] text-subtle" data-project-qualifier="">
 									{qualifier}
 								</span>
 							)}
@@ -2987,7 +2987,7 @@ function ProjectBlock(
 						project.checkouts.length > 1 && <span className="tnum">{project.checkouts.length} checkouts</span>
 					)}
 					{nodeLabel && (
-						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[10px] font-medium text-muted">
+						<span className="rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[11px] font-medium text-muted">
 							{nodeLabel}
 						</span>
 					)}
@@ -3040,7 +3040,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 						<button
 							type="button"
 							className={cx(
-								"flex h-6 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11.5px] text-subtle ws-nav-row",
+								"flex h-6 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] text-subtle ws-nav-row",
 								ops && "group-hover:pr-8 group-focus-within:pr-8",
 							)}
 							{...tip(checkout.path)}
@@ -3178,7 +3178,7 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 					aria-current={active ? "true" : undefined}
 					aria-expanded={open}
 					data-active={active ? "true" : undefined}
-					className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left text-[12.5px] outline-none focus-visible:outline-2 focus-visible:outline-accent"
+					className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[5px] py-0.5 text-left text-[13px] outline-none focus-visible:outline-2 focus-visible:outline-accent"
 					{...tip("Threads outside listed repositories")}
 					onClick={() => fold(`${node}\n${OTHER}`)}
 					{...(ops ? menuEvents((at) => onOtherMenu(node, at)) : {})}
@@ -3363,7 +3363,7 @@ function AgentRow({
 				<ThreadGlyph mark={mark} unread={unread} />
 				<span
 					className={cx(
-						"min-w-0 flex-1 truncate text-[12.5px]",
+						"min-w-0 flex-1 truncate text-[13px]",
 						current || unread ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink",
 						renaming === key && ops && "invisible",
 					)}
@@ -3373,7 +3373,7 @@ function AgentRow({
 				</span>
 				{showNodeBadge && (
 					<span
-						className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle group-focus-within:hidden group-hover:hidden"
+						className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle group-focus-within:hidden group-hover:hidden"
 						data-agent-node-badge={node.info.id}
 					>
 						{node.info.name}
@@ -3381,7 +3381,7 @@ function AgentRow({
 				)}
 				{!showNodeBadge && secondaryTag && (
 					<span
-						className="max-w-[76px] shrink-0 truncate rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[10px] text-subtle group-focus-within:hidden group-hover:hidden"
+						className="max-w-[76px] shrink-0 truncate rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle group-focus-within:hidden group-hover:hidden"
 						data-agent-project-tag=""
 					>
 						{secondaryTag}
@@ -3546,7 +3546,7 @@ export function railAgents(
 export function InboxBadge({ badge }: { badge: { kind: "attention" | "working"; count: number } | undefined }) {
 	if (!badge) return null;
 	return (
-		<span className="inline-flex items-center gap-1 text-[11.5px] tnum" data-inbox-badge={badge.kind}>
+		<span className="inline-flex items-center gap-1 text-[12px] tnum" data-inbox-badge={badge.kind}>
 			<StatusGlyph mark={badge.kind === "attention" ? "waiting" : "working"} size={11} />
 			<span className={badge.kind === "attention" ? "font-medium text-yellow" : "text-muted"}>{badge.count}</span>
 		</span>

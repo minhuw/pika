@@ -168,7 +168,7 @@ export function ModeStatusPill({
 							: "Interactive mode — asks before guarded approvals"
 					}
 					className={cx(
-						"relative inline-flex h-[26px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[12px] ws-ghost outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+						"relative inline-flex h-[28px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[13px] ws-ghost outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 						isSelfdrive && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 					)}
 				>
@@ -212,7 +212,7 @@ export function ModeStatusPill({
 					{extraModes.length > 0 && (
 						<>
 							<DropdownMenuSeparator />
-							<div className="px-2 py-1 text-[11.5px] text-subtle">
+							<div className="px-2 py-1 text-[11px] text-subtle">
 								Active modes: {extraModes.map((m) => runtimeModeMeta(m).label).join(", ")}
 							</div>
 						</>

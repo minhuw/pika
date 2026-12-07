@@ -417,7 +417,7 @@ export function ChangesReviewBar({
 					type="button"
 					disabled={disabled}
 					onClick={onReviewChanges}
-					className="inline-flex h-[24px] items-center rounded-[6px] px-2 text-[11px] font-medium ws-ghost disabled:opacity-45"
+					className="inline-flex h-[24px] items-center rounded-[6px] px-2 text-[12px] font-medium ws-ghost disabled:opacity-45"
 					data-composer-review-changes=""
 				>
 					Review
@@ -1523,7 +1523,7 @@ export function ComposerDock({
 					data-agent-composer=""
 					className={cx(
 						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
-						compact ? "min-h-[40px] px-3 pt-2.5 pb-1 text-[13px] leading-[1.5]" : "min-h-[46px] px-4 pt-3 pb-1.5 text-[14px] leading-[1.55]",
+						compact ? "min-h-[40px] px-3 pt-2.5 pb-1 text-[13px] leading-[1.5]" : "min-h-[46px] px-4 pt-3 pb-1.5 text-[15px] leading-[1.55]",
 					)}
 				/>
 
@@ -1572,7 +1572,7 @@ export function ComposerDock({
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
 								className={cx(
-									"relative inline-flex h-[28px] max-w-[240px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+									"relative inline-flex h-[28px] max-w-[248px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[13px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 									modelPickerOpen && "bg-hover",
 									modelId?.trim() ? "font-medium text-ink" : "text-muted hover:text-ink",
 								)}
@@ -1587,11 +1587,11 @@ export function ComposerDock({
 								<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
 									<MakerLogo maker={activeMaker} size={14} />
 								</span>
-								<span className="hud-model-title truncate text-[12px] font-medium text-ink">
+								<span className="hud-model-title truncate text-[13px] font-medium text-ink">
 									{activeCleanModel.title}
 								</span>
 								{!compact && activeCleanModel.contextTag && (
-									<span className="shrink-0 font-mono text-[11px] font-normal text-subtle tnum" data-model-trigger-context="">
+									<span className="shrink-0 font-mono text-[12px] font-normal text-subtle tnum" data-model-trigger-context="">
 										{activeCleanModel.contextTag}
 									</span>
 								)}
@@ -1627,7 +1627,7 @@ export function ComposerDock({
 									data-thinking-level={thinking ?? "medium"}
 									data-tip="Thinking effort"
 									data-tip-keys="⌘⇧E"
-									className="inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
+									className="inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] text-muted transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
 								>
 									<EffortBars bars={thinkingBarCount(thinking)} />
 									<span className="truncate">{thinkingDisplayLabel(thinking)}</span>
@@ -1666,7 +1666,7 @@ export function ComposerDock({
 										data-hud-tier-pill=""
 										data-service-tier={effectiveTierForModel}
 										className={cx(
-											"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+											"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 											effectiveTierForModel === "fast"
 												? "bg-yellow-soft text-yellow hover:opacity-85"
 												: "bg-green-soft text-green hover:opacity-85",
@@ -1709,7 +1709,7 @@ export function ComposerDock({
 									data-hud-tier-pill=""
 									data-service-tier={effectiveTierForModel}
 									className={cx(
-										"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+										"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 										effectiveTierForModel === "fast"
 											? "bg-yellow-soft text-yellow hover:opacity-85"
 											: "bg-green-soft text-green hover:opacity-85",

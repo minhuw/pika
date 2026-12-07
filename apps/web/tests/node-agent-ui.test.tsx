@@ -272,8 +272,8 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		const fullColumn = document.querySelector<HTMLElement>("[data-agent-stream] > div")!;
 		expect(fullColumn.className).toContain("max-w-[780px]");
 		const fullAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
-		expect(fullAssistant.className).toContain("text-[14px]");
-		expect(fullAssistant.className).toContain("leading-[1.58]");
+		expect(fullAssistant.className).toContain("text-[15px]");
+		expect(fullAssistant.className).toContain("leading-[1.62]");
 
 		rerender(
 			<AgentThreadView

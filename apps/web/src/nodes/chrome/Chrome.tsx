@@ -249,14 +249,14 @@ export function WorkspaceTopStrip({
 							<div className="flex min-w-0 items-center gap-2">
 								{title && (
 									<span
-										className="min-w-0 truncate font-sans text-[13px] font-medium tracking-[-0.01em] text-ink"
+										className="min-w-0 truncate font-sans text-[14px] font-semibold tracking-[-0.014em] text-ink"
 										data-workspace-title=""
 									>
 										{title}
 									</span>
 								)}
 								{statusBadge && (
-									<span className="inline-flex h-7 shrink-0 items-center px-0.5 text-muted [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[11px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none">
+									<span className="inline-flex h-7 shrink-0 items-center px-0.5 text-muted [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[12px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none">
 										{statusBadge}
 									</span>
 								)}
@@ -281,7 +281,7 @@ export function WorkspaceTopStrip({
 							>
 								<BranchGlyph />
 								<span className="min-w-0 truncate">{place.label}</span>
-								{place.detail && <span className="shrink-0 text-[11px] text-subtle max-md:hidden">{place.detail}</span>}
+								{place.detail && <span className="shrink-0 text-[12px] text-subtle max-md:hidden">{place.detail}</span>}
 								{place.onOpen && <ChevronDownGlyph />}
 							</button>
 						)}

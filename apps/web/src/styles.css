@@ -541,7 +541,7 @@
 
 	.code-chip {
 		font-family: var(--font-mono);
-		font-size: 0.865em;
+		font-size: 0.86em;
 		padding: 0.12em 0.38em;
 		border-radius: var(--radius-xs);
 		border: 1px solid color-mix(in srgb, var(--color-line) 80%, transparent);
@@ -554,7 +554,7 @@
 		font-family: var(--font-reading);
 		overflow-wrap: break-word;
 		word-break: normal;
-		line-height: 1.6;
+		line-height: 1.62;
 		letter-spacing: -0.004em;
 		font-variant-numeric: proportional-nums;
 	}
