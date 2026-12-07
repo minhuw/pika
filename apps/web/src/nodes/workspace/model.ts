@@ -46,6 +46,8 @@ export interface AgentTab {
 	/** `agent:<agentId>` */
 	id: string;
 	agentId: string;
+	/** Optional stable React mount key preserved across `draft -> pending:<nonce> -> realId` transitions (0-unmount FLIP handoff). */
+	mountKey?: string;
 	pinned: boolean;
 }
 
@@ -72,6 +74,8 @@ export interface DraftTab {
 	id: string;
 	/** Optional initial directory path (e.g. the place from which New Agent was triggered). */
 	initialCwd?: string;
+	/** Optional stable React mount key preserved when promoted to a speculative/live `AgentTab`. */
+	mountKey?: string;
 	pinned: boolean;
 }
 
@@ -120,7 +124,13 @@ export function createWorkspace(groupId = newId("g")): Workspace {
 export const terminalTab = (terminalId: string, id = newId("term:")): TerminalTab => ({ kind: "terminal", id, panes: paneLeaf(terminalId), focused: terminalId, pinned: false });
 export const fileTab = (path: string, preview = false): FileTab => ({ kind: "file", id: fileTabId(path), path, preview, pinned: false });
 export const diffTab = (path: string, mode: DiffMode, from?: string): DiffTab => ({ kind: "diff", id: diffTabId(path, mode), path, mode, ...(from ? { from } : {}), pinned: false });
-export const agentTab = (agentId: string): AgentTab => ({ kind: "agent", id: agentTabId(agentId), agentId, pinned: false });
+export const agentTab = (agentId: string, mountKey?: string): AgentTab => ({
+	kind: "agent",
+	id: agentTabId(agentId),
+	agentId,
+	...(mountKey ? { mountKey } : {}),
+	pinned: false,
+});
 export const browserTab = (agentId: string): BrowserTabSpec => ({ kind: "browser", id: browserTabId(agentId), agentId, pinned: false });
 export const desktopTab = (nodeId: string, displayId?: string): DesktopTabSpec => ({
 	kind: "desktop",
@@ -129,10 +139,11 @@ export const desktopTab = (nodeId: string, displayId?: string): DesktopTabSpec =
 	...(displayId ? { displayId } : {}),
 	pinned: false,
 });
-export const draftTab = (initialCwd?: string, id = newId("draft:")): DraftTab => ({
+export const draftTab = (initialCwd?: string, id = newId("draft:"), mountKey?: string): DraftTab => ({
 	kind: "draft",
 	id,
 	...(initialCwd ? { initialCwd } : {}),
+	...(mountKey ? { mountKey } : {}),
 	pinned: false,
 });
 
@@ -423,16 +434,25 @@ export function dropTabs(ws: Workspace, drop: (tab: WorkspaceTab) => boolean): W
 
 /**
  * Replaces `tabId` in place with `replacement` (without collapsing its group or remembering the replaced tab).
+ * Preserves active-tab focus semantics: only activates `replacement` if `options.activate` is true or `tabId`
+ * was the group's active tab (so background promotion never yanks the user away from another tab).
  * Falls back to adding `replacement` in the active group when `tabId` is no longer present.
  */
-export function replaceTab(ws: Workspace, tabId: string, replacement: WorkspaceTab): Workspace {
+export function replaceTab(
+	ws: Workspace,
+	tabId: string,
+	replacement: WorkspaceTab,
+	options: { activate?: boolean } = {},
+): Workspace {
 	const group = groupOf(ws, tabId);
-	if (!group) return addTab(ws, replacement);
-	if (tabId === replacement.id) return activate(ws, replacement.id);
+	if (!group) return addTab(ws, replacement, { activate: options.activate ?? true });
+	const wasActiveInGroup = group.activeTabId === tabId;
+	const shouldActivate = options.activate ?? wasActiveInGroup;
+	if (tabId === replacement.id) return shouldActivate ? activate(ws, replacement.id) : ws;
 	const index = group.tabOrder.indexOf(tabId);
-	const withReplacement = addTab(ws, replacement, { groupId: group.id, index, activate: true });
+	const withReplacement = addTab(ws, replacement, { groupId: group.id, index, activate: shouldActivate });
 	const withoutOld = closeTab(withReplacement, tabId, { forget: true });
-	return activate(withoutOld, replacement.id);
+	return shouldActivate ? activate(withoutOld, replacement.id) : withoutOld;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -445,9 +465,16 @@ export interface StoredWorkspace {
 	activeGroupId: string;
 }
 
-/** What is kept: the layout and its tabs, transient tabs (diffs, desktop, drafts) dropped, the closed list not kept at all. */
+/** What is kept: the layout and its tabs, transient tabs (diffs, desktop, drafts, speculative pending agents) dropped, the closed list not kept at all. */
 export function storeWorkspace(ws: Workspace): StoredWorkspace {
-	const kept = dropTabs(ws, (tab) => tab.kind === "diff" || tab.kind === "desktop" || tab.kind === "draft");
+	const kept = dropTabs(
+		ws,
+		(tab) =>
+			tab.kind === "diff" ||
+			tab.kind === "desktop" ||
+			tab.kind === "draft" ||
+			(tab.kind === "agent" && tab.agentId.startsWith("pending:")),
+	);
 	return { root: kept.root, groups: groupOrder(kept), tabs: Object.values(kept.tabs), activeGroupId: kept.activeGroupId };
 }
 

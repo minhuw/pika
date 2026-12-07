@@ -13,7 +13,17 @@ import {
 import { useCopyFeedback } from "../../lib/clipboard";
 import { classifyImageContent } from "../../lib/safe-image";
 import { NodeRequestError } from "../channel";
-import { agentLabel, homePath, type AgentThreadState, type StreamingBashState, type StreamingMessageState } from "../client";
+import {
+	agentLabel,
+	homePath,
+	isSpeculativeAgentId,
+	reconcileOptimisticPromptsWithEntries,
+	type AgentThreadState,
+	type OptimisticUserPrompt,
+	type SpeculativePhase,
+	type StreamingBashState,
+	type StreamingMessageState,
+} from "../client";
 import {
 	sanitize,
 	type AgentAttachEntry,
@@ -128,6 +138,10 @@ export interface AgentThreadViewProps {
 	compact?: boolean;
 	/** Hide the internal thread header when embedded in a Workspace tab whose strip renders agent actions. */
 	hideHeader?: boolean;
+	/** Stable mount key carried across `draft -> pending:<nonce> -> realId` so transcript regions never remount. */
+	mountKey?: string;
+	/** True when `onCommand` writes optimistic prompts into `NodesClient` (`AgentThreadState.optimisticPrompts`). */
+	storeOwnedOptimistic?: boolean;
 }
 
 /** Non-sticky SWR file list loader (`file-list-cache.ts`); retained under legacy export name for callers. */
@@ -920,6 +934,74 @@ export const AssistantProseView = memo(function AssistantProseView({
 	);
 });
 
+export interface UserPromptBubbleProps {
+	/** Stable identity key (`handoffKeys.get(entryId) ?? entryId` or live `optPrompt.id`). */
+	surfaceId: string;
+	/** Persisted session entry ID once settled (undefined while optimistic). */
+	entryId?: string;
+	text: string;
+	imageCount: number;
+	optimistic: boolean;
+	surface?: "agent" | "conversation";
+	connected: boolean;
+	compact?: boolean;
+	onFork?: (entryId: string) => void;
+	onNavigateTree?: (targetId: string) => void;
+}
+
+/**
+ * Shared user prompt bubble across optimistic (`t = 0ms`) and persisted `SessionEntry` states.
+ * Keeping the exact same component type + `handoffKeys` key prevents DOM unmount/remount and
+ * ensures `pika-bubble-morph` never replays when persisted `entry_appended` reconciles.
+ */
+export const UserPromptBubble = memo(function UserPromptBubble({
+	surfaceId,
+	entryId,
+	text,
+	imageCount,
+	optimistic,
+	surface = "agent",
+	connected,
+	compact = false,
+	onFork,
+	onNavigateTree,
+}: UserPromptBubbleProps) {
+	return (
+		<div
+			className={cx(
+				"group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
+				compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
+				optimistic && "pika-bubble-morph",
+			)}
+			data-user-surface={surfaceId}
+			data-agent-user-prompt=""
+			{...(optimistic
+				? surface === "conversation"
+					? { "data-conversation-optimistic-prompt": surfaceId }
+					: { "data-agent-optimistic-prompt": surfaceId }
+				: entryId
+					? { "data-entry-id": entryId }
+					: {})}
+		>
+			{text && <p className="whitespace-pre-wrap">{text}</p>}
+			{imageCount > 0 && (
+				<p className={cx("mt-1 text-muted", optimistic ? "text-[12px]" : "text-[11.5px]")}>
+					{imageCount} attached image(s)
+				</p>
+			)}
+			{!optimistic && entryId && onFork && onNavigateTree && (
+				<EntryActionBar
+					entryId={entryId}
+					copyTextValue={text || undefined}
+					connected={connected}
+					onFork={onFork}
+					onNavigateTree={onNavigateTree}
+				/>
+			)}
+		</div>
+	);
+});
+
 export const SessionEntryView = memo(function SessionEntryView({
 	entry,
 	loadedContent,
@@ -984,24 +1066,17 @@ export const SessionEntryView = memo(function SessionEntryView({
 	if (role === "user") {
 		const { text, images } = extractTextFromContent(msg?.content);
 		return (
-			<div
-				className={cx(
-					"group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
-					compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
-				)}
-				data-agent-user-prompt=""
-				data-entry-id={rec.id}
-			>
-				{text && <p className="whitespace-pre-wrap">{text}</p>}
-				{images.length > 0 && <p className="mt-1 text-[11.5px] text-muted">{images.length} attached image(s)</p>}
-				<EntryActionBar
-					entryId={rec.id}
-					copyTextValue={text || undefined}
-					connected={connected}
-					onFork={onFork}
-					onNavigateTree={onNavigateTree}
-				/>
-			</div>
+			<UserPromptBubble
+				surfaceId={rec.id}
+				entryId={rec.id}
+				text={text}
+				imageCount={images.length}
+				optimistic={false}
+				connected={connected}
+				compact={compact}
+				onFork={onFork}
+				onNavigateTree={onNavigateTree}
+			/>
 		);
 	}
 
@@ -1095,9 +1170,25 @@ export interface AgentLiveStreamRegionProps {
 	pendingRequests?: readonly PendingAgentUIRequest[];
 	/** Persistent resolved approval records rendered chronologically at their `anchorEntryId` slot. */
 	resolvedApprovals?: readonly ResolvedApprovalRecord[];
+	/** Optional active speculative phase driving staged status via `useDelayedPending`. */
+	speculativePhase?: SpeculativePhase;
 	/** Optional rollback info from `AgentMutationMeta.lastRollback` for approval lane errors. */
 	lastRollback?: AgentMutationMeta["lastRollback"];
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
+}
+
+function speculativeStatusLabel(phase: SpeculativePhase, surface: "agent" | "conversation"): string {
+	switch (phase) {
+		case "creating_worktree":
+			return "Creating worktree…";
+		case "spawning":
+			return surface === "conversation" ? "Starting conversation…" : "Starting agent…";
+		case "attaching":
+		case "hydrating":
+			return "Hydrating session…";
+		case "queued":
+			return "Queued (worker pool busy)…";
+	}
 }
 
 interface ApprovalRenderItem {
@@ -1140,6 +1231,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	onStreamMutate,
 	pendingRequests = [],
 	resolvedApprovals = [],
+	speculativePhase,
 	lastRollback,
 	onRespond,
 }: AgentLiveStreamRegionProps) {
@@ -1260,8 +1352,23 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		visibleOptimisticPrompts.length === 0 &&
 		liveStreamingMessages.length === 0 &&
 		liveBashExecutions.length === 0 &&
-		resolvedApprovals.length === 0;
+		resolvedApprovals.length === 0 &&
+		speculativePhase === undefined;
 	const showAttaching = useDelayedPending(attaching && isEmpty);
+	const hasPendingWork =
+		(visibleOptimisticPrompts.length > 0 || speculativePhase !== undefined) &&
+		liveStreamingMessages.length === 0 &&
+		liveBashExecutions.length === 0;
+	const showSpeculativeStatus = useDelayedPending(hasPendingWork && speculativePhase !== undefined, {
+		showDelayMs: 200,
+		minHoldMs: 300,
+	});
+	const showPendingStatus = hasPendingWork && (speculativePhase !== undefined ? showSpeculativeStatus : true);
+	const pendingStatusText = speculativePhase
+		? speculativeStatusLabel(speculativePhase, surface)
+		: visibleOptimisticPrompts.some((p) => p.waking)
+			? pendingWakingLabel
+			: pendingThinkingLabel;
 
 	const renderApproval = (item: ApprovalRenderItem) => {
 		const respondLane = `agent:${agentId}:respond:${item.requestId}`;
@@ -1346,19 +1453,40 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 			);
 		} else {
 			const entryKey = handoffKeys.get(item.entry.id) ?? item.entry.id;
-			nodes.push(
-				<SessionEntryView
-					key={entryKey}
-					entry={item.entry}
-					loadedContent={loadedEntries?.[item.entry.id]}
-					loadingEntry={loadingEntries.has(item.entry.id)}
-					connected={connected}
-					compact={compact}
-					{...(onReadEntry ? { onReadEntry } : {})}
-					onFork={onFork}
-					onNavigateTree={onNavigateTree}
-				/>,
-			);
+			const userRecord = !isOversizedStub(item.entry) ? (item.entry as SessionEntryRecord) : undefined;
+			const userMsg = userRecord ? asRecord(userRecord.message) : undefined;
+			if (userRecord && userMsg?.role === "user") {
+				const { text, images } = extractTextFromContent(userMsg.content);
+				nodes.push(
+					<UserPromptBubble
+						key={entryKey}
+						surfaceId={entryKey}
+						entryId={userRecord.id}
+						text={text}
+						imageCount={images.length}
+						optimistic={false}
+						surface={surface}
+						connected={connected}
+						compact={compact}
+						onFork={onFork}
+						onNavigateTree={onNavigateTree}
+					/>,
+				);
+			} else {
+				nodes.push(
+					<SessionEntryView
+						key={entryKey}
+						entry={item.entry}
+						loadedContent={loadedEntries?.[item.entry.id]}
+						loadingEntry={loadingEntries.has(item.entry.id)}
+						connected={connected}
+						compact={compact}
+						{...(onReadEntry ? { onReadEntry } : {})}
+						onFork={onFork}
+						onNavigateTree={onNavigateTree}
+					/>,
+				);
+			}
 		}
 		const anchoredHere = anchoredApprovals.get(index);
 		if (anchoredHere) {
@@ -1370,34 +1498,31 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 
 	for (const prompt of visibleOptimisticPrompts) {
 		nodes.push(
-			<div
+			<UserPromptBubble
 				key={prompt.id}
-				className={cx(
-					"pika-bubble-morph ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
-					compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
-				)}
-				data-agent-user-prompt=""
-				{...(surface === "conversation"
-					? { "data-conversation-optimistic-prompt": prompt.id }
-					: { "data-agent-optimistic-prompt": prompt.id })}
-			>
-				<p className="whitespace-pre-wrap">{prompt.text}</p>
-				{prompt.imageCount > 0 && <p className="mt-1 text-[12px] text-muted">{prompt.imageCount} attached image(s)</p>}
-			</div>,
+				surfaceId={prompt.id}
+				text={prompt.text}
+				imageCount={prompt.imageCount}
+				optimistic={true}
+				surface={surface}
+				connected={connected}
+				compact={compact}
+			/>,
 		);
 	}
 
-	if (visibleOptimisticPrompts.length > 0 && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0) {
+	if (showPendingStatus) {
 		nodes.push(
 			<div
 				key="__pending-status__"
 				className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle"
+				{...(speculativePhase ? { "data-speculative-phase": speculativePhase } : {})}
 				{...(surface === "conversation"
 					? { "data-conversation-pending-status": "" }
 					: { "data-agent-pending-status": "" })}
 			>
 				<StatusGlyph mark="working" size={11} />
-				<span>{visibleOptimisticPrompts.some((p) => p.waking) ? pendingWakingLabel : pendingThinkingLabel}</span>
+				<span>{pendingStatusText}</span>
 			</div>,
 		);
 	}
@@ -1660,18 +1785,7 @@ export function AgentOverflowMenu({
 // Main `AgentThreadView`
 // =========================================================================
 
-export interface OptimisticUserPrompt {
-	id: string;
-	agentId: string;
-	text: string;
-	imageCount: number;
-	/** ID of the last entry present at submit time (`null` when transcript was empty). Immune to `loadMore` prepends. */
-	baselineLastEntryId: string | null;
-	/** Legacy fallback when a test constructs a prompt with entry count only. */
-	baselineEntryCount?: number;
-	waking: boolean;
-	settled: boolean;
-}
+export type { OptimisticUserPrompt };
 
 /**
  * Reconciles pending optimistic user prompt bubbles against newly arrived `SessionEntry` records so
@@ -1683,94 +1797,63 @@ export function filterUnmatchedOptimisticPrompts(
 	agentId: string | undefined,
 	entries: readonly AgentAttachEntry[],
 ): OptimisticUserPrompt[] {
-	if (!agentId || prompts.length === 0) return [];
-	const forAgent = prompts.filter((p) => p.agentId === agentId);
-	if (forAgent.length === 0) return [];
-
-	const entryIndexById = new Map<string, number>();
-	for (let i = 0; i < entries.length; i++) {
-		const entry = entries[i];
-		if (entry) entryIndexById.set(entry.id, i);
-	}
-
-	const startIndexOf = (prompt: OptimisticUserPrompt): number => {
-		if (prompt.baselineLastEntryId !== null) {
-			const anchorIdx = entryIndexById.get(prompt.baselineLastEntryId);
-			if (anchorIdx !== undefined) return anchorIdx + 1;
-			return 0;
-		}
-		if (prompt.baselineEntryCount !== undefined && entries.length >= prompt.baselineEntryCount) {
-			return prompt.baselineEntryCount;
-		}
-		return 0;
-	};
-
-	const startIndices = forAgent.map(startIndexOf);
-	const minStart = Math.min(...startIndices);
-	const newUserEntries: Array<{ idx: number; text: string }> = [];
-	const newAssistantIndices: number[] = [];
-
-	for (let i = minStart; i < entries.length; i++) {
-		const entry = entries[i];
-		if (!entry || isOversizedStub(entry)) continue;
-		const rec = entry as SessionEntryRecord;
-		const msg = asRecord(rec.message);
-		if (msg?.role === "user") {
-			const { text } = extractTextFromContent(msg.content);
-			newUserEntries.push({ idx: i, text: text.trim() });
-		} else if (msg?.role === "assistant") {
-			newAssistantIndices.push(i);
-		}
-	}
-
-	const consumed = new Array<boolean>(newUserEntries.length).fill(false);
-	const remaining: OptimisticUserPrompt[] = [];
-
-	for (let pIdx = 0; pIdx < forAgent.length; pIdx++) {
-		const p = forAgent[pIdx]!;
-		const minIdx = startIndices[pIdx]!;
-		const target = p.text.trim();
-		const exactIdx = newUserEntries.findIndex(
-			(item, pos) => !consumed[pos] && item.idx >= minIdx && item.text === target,
-		);
-		if (exactIdx >= 0) {
-			consumed[exactIdx] = true;
-			continue;
-		}
-		if (p.settled) {
-			const fallbackUserIdx = newUserEntries.findIndex((item, pos) => !consumed[pos] && item.idx >= minIdx);
-			if (fallbackUserIdx >= 0) {
-				consumed[fallbackUserIdx] = true;
-				continue;
-			}
-			if (newAssistantIndices.some((idx) => idx >= minIdx)) {
-				continue;
-			}
-		}
-		remaining.push(p);
-	}
-
-	return remaining;
+	return reconcileOptimisticPromptsWithEntries(prompts, agentId, entries).remaining;
 }
 
-export function AgentThreadView({
+export interface AgentThreadTranscriptBodyProps {
+	node: string;
+	nodeName: string;
+	home: string;
+	agent: AgentInfo;
+	thread?: AgentThreadState;
+	connected: boolean;
+	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	onSelectChangedFile?: (path: string) => void;
+	highlightsOpen?: boolean;
+	onCloseHighlights?: () => void;
+	onAttach: (agentId: string) => void;
+	onDetach: (agentId: string) => void;
+	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
+	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
+	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
+	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
+	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
+	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	onArchive?: (agentId: string, archived: boolean) => Promise<void>;
+	onDelete?: (agent: AgentInfo) => void;
+	onOpenBrowser?: (agentId: string) => void;
+	onOpenShell?: () => void;
+	chatrooms?: HighlightsChatroomsProp;
+	onSelectChatroom?: (room: string) => void;
+	telemetry?: ComposerTelemetryProp;
+	streamSource?: AgentStreamSource | null;
+	mutationMeta?: AgentMutationMeta;
+	/** Combined store-owned or standalone fallback optimistic prompts for this agent. */
+	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
+	/** Monotonic counter incremented when the composer submits a prompt to force-pin sticky scroll. */
+	scrollPinTrigger?: number;
+	/** Stable key preserved across `draft -> pending:<nonce> -> realId` so the stream leaf never remounts. */
+	mountKey?: string;
+	compact?: boolean;
+	hideHeader?: boolean;
+	onCommandError?: (message: string | undefined) => void;
+}
+
+/**
+ * Shared transcript region (header, interrupted banner, FloatingHighlightsCard, scrollable
+ * `AgentLiveStreamRegion`, JumpToBottomChip, and LiveDescendantInspector) used by both
+ * standalone `AgentThreadView` and unified 0-unmount `ThreadTabShell`.
+ */
+export function AgentThreadTranscriptBody({
 	node,
-	nodeName,
 	home,
 	agent,
 	thread,
 	connected,
-	clientRole,
-	providers = [],
-	filePaths,
-	files,
-	changedFiles,
 	changedFileItems,
 	onSelectChangedFile,
 	highlightsOpen,
 	onCloseHighlights,
-	onReviewChanges,
-	onConnectProvider,
 	onAttach,
 	onDetach,
 	onLoadMore,
@@ -1783,64 +1866,51 @@ export function AgentThreadView({
 	onDelete,
 	onOpenBrowser,
 	onOpenShell,
-	surfaceChips,
-	onDismissSurfaceChip,
-	telemetry,
-	serviceTier,
-	onChangeServiceTier,
 	chatrooms,
 	onSelectChatroom,
+	telemetry,
 	streamSource,
-	availableCommands,
 	mutationMeta,
+	visibleOptimisticPrompts,
+	scrollPinTrigger = 0,
+	mountKey,
 	compact = false,
 	hideHeader = false,
-}: AgentThreadViewProps) {
+	onCommandError,
+}: AgentThreadTranscriptBodyProps) {
 	const hudCtx = useHudTelemetry();
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
-	const agentId = agent?.agentId;
-	const agentCwd = agent?.cwd;
+	const agentId = agent.agentId;
+	const isSpeculative = isSpeculativeAgentId(agentId);
+
 	const attachAgent = useEffectEvent((_targetNode: string, id: string) => onAttach(id));
 	const detachAgent = useEffectEvent((_targetNode: string, id: string) => onDetach(id));
 	useEffect(() => {
-		if (!connected || !agentId) return;
+		if (!connected || !agentId || isSpeculativeAgentId(agentId)) return;
 		attachAgent(node, agentId);
 		return () => detachAgent(node, agentId);
 	}, [agentId, connected, node]);
 
-	const [sending, setSending] = useState(false);
 	const [loadingMore, setLoadingMore] = useState(false);
 	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
-	const [commandError, setCommandError] = useState<string>();
-	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
-	const [optimisticPrompts, setOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
-	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: readonly string[] } | null>(null);
-	const [loadingFiles, setLoadingFiles] = useState(false);
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(true);
 	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const contentRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
-	const configSeqRef = useRef(0);
 
 	useEffect(() => {
 		if (prevAgentIdRef.current !== agentId) {
+			const prevWasSpec = isSpeculativeAgentId(prevAgentIdRef.current);
 			prevAgentIdRef.current = agentId;
-			setSending(false);
-			setCommandError(undefined);
-			setOptimisticPrompts([]);
-			setInspectedDescendant(null);
-			setModelPrefs(loadModelPreferences());
+			if (!prevWasSpec) {
+				setInspectedDescendant(null);
+			}
 		}
 	}, [agentId]);
 
-	const streamTarget = useMemo(
-		() => (resolvedStreamSource && agentId ? { source: resolvedStreamSource, node, agentId } : null),
-		[agentId, node, resolvedStreamSource],
-	);
-
 	const modeLabel = useMemo(() => {
-		const modes = (agent?.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
+		const modes = (agent.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
 		const labels: string[] = [modes.includes("selfdrive") ? "Selfdrive" : "Interactive"];
 		for (const mode of modes) {
 			if (mode === "selfdrive" || mode === "interactive") continue;
@@ -1848,86 +1918,40 @@ export function AgentThreadView({
 			if (!labels.includes(pretty)) labels.push(pretty);
 		}
 		return labels.join(" · ");
-	}, [agent?.sessionModes]);
-
-	const normalizedAgentCwd = useMemo(
-		() => (agentCwd ? normalizeFileListRoot(agentCwd, home) : ""),
-		[agentCwd, home],
-	);
-
-	// Lazily load file paths via non-sticky SWR `file-list-cache.ts` (expands `~` via `home`, never poisons on error).
-	useEffect(() => {
-		if (filePaths !== undefined || !connected || !files || !normalizedAgentCwd) {
-			setLoadingFiles(false);
-			return;
-		}
-		let cancelled = false;
-		const cached = sharedFileListCache.peek(files, normalizedAgentCwd, { home });
-		if (cached) {
-			setLoadedFiles({ cwd: normalizedAgentCwd, paths: cached.paths });
-			setLoadingFiles(false);
-		} else {
-			setLoadingFiles(true);
-		}
-		void loadFilePathsSWR(files, normalizedAgentCwd, {
-			home,
-			onUpdate: (freshPaths) => {
-				if (!cancelled) {
-					setLoadedFiles({ cwd: normalizedAgentCwd, paths: freshPaths });
-					setLoadingFiles(false);
-				}
-			},
-		}).then((paths) => {
-			if (!cancelled) {
-				setLoadedFiles({ cwd: normalizedAgentCwd, paths });
-				setLoadingFiles(false);
-			}
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [connected, filePaths, files, home, normalizedAgentCwd]);
+	}, [agent.sessionModes]);
 
 	const entries = thread?.entries ?? [];
 	const fallbackStreamingMessages = thread?.streamingMessages ?? [];
 	const fallbackBashExecutions = thread?.bashExecutions ?? [];
 	const notices = thread?.notices ?? [];
-	const pendingRequests = useMemo(() => agent?.pendingRequests ?? [], [agent?.pendingRequests]);
+	const pendingRequests = useMemo(() => agent.pendingRequests ?? [], [agent.pendingRequests]);
 	const resolvedApprovals = useMemo(() => thread?.resolvedApprovals ?? [], [thread?.resolvedApprovals]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
-	const visibleOptimisticPrompts = useMemo(
-		() => filterUnmatchedOptimisticPrompts(optimisticPrompts, agentId, entries),
-		[optimisticPrompts, agentId, entries],
-	);
-	const resolvedCommands = useMemo(
-		() =>
-			availableCommands && availableCommands.length > 0
-				? availableCommands
-				: resolveSlashCommands("agent", thread?.availableCommands ?? thread?.lastKnownCommands),
-		[availableCommands, thread?.availableCommands, thread?.lastKnownCommands],
-	);
-	const recentFilePaths = useMemo(
-		() => changedFileItems?.map((item) => item.path),
-		[changedFileItems],
-	);
 
-	useEffect(() => {
-		if (optimisticPrompts.length === 0) return;
-		if (visibleOptimisticPrompts.length < optimisticPrompts.length) {
-			setOptimisticPrompts(visibleOptimisticPrompts);
-		}
-	}, [optimisticPrompts.length, visibleOptimisticPrompts]);
+	const stableRegionKey = mountKey
+		? `${node}:${mountKey}`
+		: thread?.speculativeNonce
+			? `${node}:spec:${thread.speculativeNonce}`
+			: `${node}:${agentId}`;
 
 	const showLoadingMore = useDelayedPending(loadingMore);
-	const anchorThreadKey = agentId ? `${node}:${agentId}:${thread?.sessionId ?? agent?.sessionId ?? ""}` : null;
+	const anchorThreadKey = `${stableRegionKey}:${thread?.sessionId ?? agent.sessionId ?? ""}`;
 	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length, anchorThreadKey);
 	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
 		scrollRef,
 		contentRef,
-		threadKey: agentId ? `${node}:${agentId}` : null,
-		enabled: Boolean(agentId),
+		threadKey: stableRegionKey,
+		enabled: true,
 	});
+
+	const prevPinTriggerRef = useRef(scrollPinTrigger);
+	useEffect(() => {
+		if (scrollPinTrigger !== prevPinTriggerRef.current) {
+			prevPinTriggerRef.current = scrollPinTrigger;
+			onContentMutate({ forcePin: true });
+		}
+	}, [onContentMutate, scrollPinTrigger]);
 
 	const prevTranscriptRef = useRef<{ key: string | null; count: number }>({ key: null, count: 0 });
 	useEffect(() => {
@@ -1947,15 +1971,14 @@ export function AgentThreadView({
 
 	const runCmd = useCallback(
 		async (command: AgentCommand) => {
-			if (!agentId) return;
-			setCommandError(undefined);
+			onCommandError?.(undefined);
 			try {
 				await onCommand(agentId, command);
 			} catch (failure) {
-				setCommandError(failure instanceof Error ? failure.message : String(failure));
+				onCommandError?.(failure instanceof Error ? failure.message : String(failure));
 			}
 		},
-		[agentId, onCommand],
+		[agentId, onCommand, onCommandError],
 	);
 
 	const handleForkEntry = useCallback(
@@ -1974,7 +1997,7 @@ export function AgentThreadView({
 
 	const handleReadEntry = useCallback(
 		async (entryId: string) => {
-			if (!agentId || !onReadEntry) return;
+			if (!onReadEntry) return;
 			let alreadyLoading = false;
 			setLoadingEntries((prev) => {
 				if (prev.has(entryId)) {
@@ -1987,7 +2010,7 @@ export function AgentThreadView({
 			try {
 				await onReadEntry(agentId, entryId);
 			} catch (failure) {
-				setCommandError(failure instanceof Error ? failure.message : String(failure));
+				onCommandError?.(failure instanceof Error ? failure.message : String(failure));
 			} finally {
 				setLoadingEntries((prev) => {
 					const next = new Set(prev);
@@ -1996,7 +2019,7 @@ export function AgentThreadView({
 				});
 			}
 		},
-		[agentId, onReadEntry],
+		[agentId, onCommandError, onReadEntry],
 	);
 
 	const handleReadEntryAction = useMemo(
@@ -2009,135 +2032,51 @@ export function AgentThreadView({
 	}, [onContentMutate]);
 
 	const handleRespondApproval = useCallback(
-		(requestId: string, response: AgentUIResponse) => {
-			if (!agentId) return Promise.resolve();
-			return onRespond(agentId, requestId, response);
-		},
+		(requestId: string, response: AgentUIResponse) => onRespond(agentId, requestId, response),
 		[agentId, onRespond],
 	);
-
-	if (!agent) {
-		return (
-			<div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">
-				Agent session is not available on {nodeName}.
-			</div>
-		);
-	}
-
-	const runState = thread?.runState ?? agent.runState;
-	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
-	const interrupted = runState === "interrupted" || Boolean(thread?.hostExit);
-	const attaching =
-		connected &&
-		runState !== "hibernated" &&
-		(thread === undefined || thread.hydrationState === "loading");
-	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
-	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
-	const displayProvider = agent.provider;
-	const displayModelId = agent.model;
-	const activeThinking = isThinkingLevel(agent.thinking) ? agent.thinking : undefined;
-	const resolvedFilePaths = filePaths ?? (loadedFiles?.cwd === normalizedAgentCwd ? loadedFiles.paths : []);
-
-	const agentHudMeta = agent as AgentInfo & {
-		telemetry?: ComposerTelemetryProp;
-		serviceTier?: ComposerServiceTierProp;
-	};
-	const threadHudMeta = thread as
-		| (AgentThreadState & {
-				telemetry?: ComposerTelemetryProp;
-				serviceTier?: ComposerServiceTierProp;
-		  })
-		| undefined;
-	const resolvedTelemetry = telemetry ?? hudCtx?.telemetry ?? threadHudMeta?.telemetry ?? agentHudMeta.telemetry;
-	const resolvedServiceTier =
-		serviceTier ??
-		hudCtx?.serviceTier ??
-		(isServiceTier(threadHudMeta?.serviceTier) ? threadHudMeta.serviceTier : undefined) ??
-		(isServiceTier(agentHudMeta.serviceTier) ? agentHudMeta.serviceTier : undefined);
-	const resolvedOnChangeServiceTier = onChangeServiceTier ?? hudCtx?.onChangeServiceTier;
-
-	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
-		const currentTier = resolvedServiceTier ?? "standard";
-		const includeTier = nextServiceTier !== undefined && nextServiceTier !== currentTier;
-		setModelPrefs((current) =>
-			saveLastSelection(
-				{
-					provider: nextProvider,
-					modelId: nextModelId,
-					...(includeTier ? { serviceTier: nextServiceTier } : {}),
-				},
-				current,
-			),
-		);
-		void runCmd({
-			type: "set_model",
-			provider: nextProvider,
-			modelId: nextModelId,
-			...(includeTier ? { serviceTier: nextServiceTier } : {}),
-		});
-	};
-
-	const handleSelectThinking = (level: AgentThinkingLevel) => {
-		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
-		void runCmd({ type: "set_thinking_level", level });
-	};
-
-	const handleToggleSelfdrive = () => {
-		void runCmd({ type: "prompt", message: "/selfdrive" });
-	};
-
-	const handleComposerSubmit = async (payload: ComposerSubmitPayload) => {
-		const attachedImages = payload.images.length > 0 ? payload.images : undefined;
-		const command: AgentCommand = running
-			? { type: payload.delivery, message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) }
-			: { type: "prompt", message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) };
-		const isSlashCommand = payload.message.trim().startsWith("/");
-		const optId = isSlashCommand ? undefined : `opt-${Date.now()}-${++configSeqRef.current}`;
-		if (optId) {
-			setOptimisticPrompts((prev) => [
-				...prev,
-				{
-					id: optId,
-					agentId: agent.agentId,
-					text: payload.message,
-					imageCount: payload.images.length,
-					baselineLastEntryId: entries.at(-1)?.id ?? null,
-					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued",
-					settled: false,
-				},
-			]);
-			onContentMutate({ forcePin: true });
-		}
-		setSending(true);
-		setCommandError(undefined);
-		try {
-			await onCommand(agent.agentId, command);
-			if (optId) {
-				setOptimisticPrompts((prev) => prev.map((item) => (item.id === optId ? { ...item, settled: true } : item)));
-			}
-		} catch (failure) {
-			if (optId) {
-				setOptimisticPrompts((prev) => prev.filter((item) => item.id !== optId));
-			}
-			setCommandError(failure instanceof Error ? failure.message : String(failure));
-			throw failure;
-		} finally {
-			setSending(false);
-		}
-	};
 
 	const handleLoadMore = async () => {
 		if (!onLoadMore || !entries[0] || loadingMore) return;
 		setLoadingMore(true);
-		setCommandError(undefined);
+		onCommandError?.(undefined);
 		try {
-			await onLoadMore(agent.agentId, entries[0].id);
+			await onLoadMore(agentId, entries[0].id);
 		} catch (failure) {
-			setCommandError(failure instanceof Error ? failure.message : String(failure));
+			onCommandError?.(failure instanceof Error ? failure.message : String(failure));
 		} finally {
 			setLoadingMore(false);
 		}
 	};
+
+	const runState = thread?.runState ?? agent.runState;
+	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
+	const interrupted = !isSpeculative && (runState === "interrupted" || Boolean(thread?.hostExit));
+	const attaching =
+		connected &&
+		!isSpeculative &&
+		runState !== "hibernated" &&
+		thread?.speculativePhase === undefined &&
+		(thread === undefined || thread.hydrationState === "loading");
+	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
+	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
+
+	const agentHudMeta = agent as AgentInfo & { telemetry?: ComposerTelemetryProp };
+	const threadHudMeta = thread as (AgentThreadState & { telemetry?: ComposerTelemetryProp }) | undefined;
+	const resolvedTelemetry = telemetry ?? hudCtx?.telemetry ?? threadHudMeta?.telemetry ?? agentHudMeta.telemetry;
+	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
+	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const resolvedChatrooms =
+		chatrooms ??
+		hudCtx?.chatrooms ??
+		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
+			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
+			: undefined);
+	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
+	const highlightsHudProps = {
+		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
+		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
+	} as unknown as Partial<FloatingHighlightsCardProps>;
 
 	const mark = agentMark({ ...agent, runState });
 	const statusLabel: Record<typeof runState, string> = {
@@ -2159,33 +2098,8 @@ export function AgentThreadView({
 		queued: "text-blue",
 	};
 
-	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
-	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
-	const resolvedChatrooms =
-		chatrooms ??
-		hudCtx?.chatrooms ??
-		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
-			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
-			: undefined);
-	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
-	const composerHudProps = {
-		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
-		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
-		...(resolvedOnChangeServiceTier ? { onChangeServiceTier: resolvedOnChangeServiceTier } : {}),
-	} as unknown as Partial<ComposerDockProps>;
-	const highlightsHudProps = {
-		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
-		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
-	} as unknown as Partial<FloatingHighlightsCardProps>;
-
 	return (
-		<AgentStreamTargetProvider value={streamTarget}>
-		<div
-			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
-			data-agent-thread={agent.agentId}
-			data-agent-status={runState}
-			aria-label={agentLabel(agent)}
-		>
+		<>
 			{!hideHeader && (
 				<header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-[var(--ws-inset,var(--color-page))] px-4 text-[12.5px]">
 					<div className="flex min-w-0 flex-1 items-center gap-2">
@@ -2201,59 +2115,61 @@ export function AgentThreadView({
 						</span>
 					</div>
 
-					<div className="ml-auto flex shrink-0 items-center gap-1">
-						{onOpenBrowser && (
-							<button
-								type="button"
-								disabled={!connected}
-								onClick={() => onOpenBrowser(agent.agentId)}
-								className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
-								data-tip="Open BrowserTab for this agent"
-								data-open-browser-tab=""
-							>
-								<Icon name="globe" size={13} />
-								Browser
-							</button>
-						)}
-						{onOpenShell && (
-							<button
-								type="button"
-								disabled={!connected}
-								onClick={onOpenShell}
-								className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
-								data-tip="Open auxiliary ShellTab"
-								data-open-shell-tab=""
-							>
-								<Icon name="terminal" size={13} />
-								Shell
-							</button>
-						)}
-						<AgentOverflowMenu
-							agent={agent}
-							home={home}
-							connected={connected}
-							running={running}
-							compacting={compacting}
-							onCommand={async (id, command) => {
-								setCommandError(undefined);
-								await onCommand(id, command);
-							}}
-							onStop={async (id, signal) => {
-								setCommandError(undefined);
-								await onStop(id, signal);
-							}}
-							{...(onArchive
-								? {
-										onArchive: async (id, archived) => {
-											setCommandError(undefined);
-											await onArchive(id, archived);
-										},
-									}
-								: {})}
-							{...(onDelete ? { onDelete } : {})}
-							onError={(failure) => setCommandError(failure instanceof Error ? failure.message : String(failure))}
-						/>
-					</div>
+					{!isSpeculative && (
+						<div className="ml-auto flex shrink-0 items-center gap-1">
+							{onOpenBrowser && (
+								<button
+									type="button"
+									disabled={!connected}
+									onClick={() => onOpenBrowser(agent.agentId)}
+									className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
+									data-tip="Open BrowserTab for this agent"
+									data-open-browser-tab=""
+								>
+									<Icon name="globe" size={13} />
+									Browser
+								</button>
+							)}
+							{onOpenShell && (
+								<button
+									type="button"
+									disabled={!connected}
+									onClick={onOpenShell}
+									className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45"
+									data-tip="Open auxiliary ShellTab"
+									data-open-shell-tab=""
+								>
+									<Icon name="terminal" size={13} />
+									Shell
+								</button>
+							)}
+							<AgentOverflowMenu
+								agent={agent}
+								home={home}
+								connected={connected}
+								running={running}
+								compacting={compacting}
+								onCommand={async (id, command) => {
+									onCommandError?.(undefined);
+									await onCommand(id, command);
+								}}
+								onStop={async (id, signal) => {
+									onCommandError?.(undefined);
+									await onStop(id, signal);
+								}}
+								{...(onArchive
+									? {
+											onArchive: async (id, archived) => {
+												onCommandError?.(undefined);
+												await onArchive(id, archived);
+											},
+										}
+									: {})}
+								{...(onDelete ? { onDelete } : {})}
+								onError={(failure) => onCommandError?.(failure instanceof Error ? failure.message : String(failure))}
+							/>
+						</div>
+					)}
 				</header>
 			)}
 
@@ -2270,7 +2186,7 @@ export function AgentThreadView({
 								</span>
 								<button
 									type="button"
-									disabled={!connected || sending}
+									disabled={!connected}
 									onClick={() => void runCmd({ type: "prompt", message: "Continue" })}
 									className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}
 									data-agent-continue=""
@@ -2331,7 +2247,7 @@ export function AgentThreadView({
 							)}
 
 							<AgentLiveStreamRegion
-								key={`${node}:${agent.agentId}`}
+								key={stableRegionKey}
 								streamSource={resolvedStreamSource}
 								node={node}
 								agentId={agent.agentId}
@@ -2360,6 +2276,7 @@ export function AgentThreadView({
 								onStreamMutate={handleStreamMutate}
 								pendingRequests={pendingRequests}
 								resolvedApprovals={resolvedApprovals}
+								{...(thread?.speculativePhase ? { speculativePhase: thread.speculativePhase } : {})}
 								lastRollback={effectiveMutationMeta.lastRollback}
 								onRespond={handleRespondApproval}
 							/>
@@ -2385,6 +2302,331 @@ export function AgentThreadView({
 					/>
 				)}
 			</div>
+		</>
+	);
+}
+
+export function AgentThreadView({
+	node,
+	nodeName,
+	home,
+	agent,
+	thread,
+	connected,
+	clientRole,
+	providers = [],
+	filePaths,
+	files,
+	changedFiles,
+	changedFileItems,
+	onSelectChangedFile,
+	highlightsOpen,
+	onCloseHighlights,
+	onReviewChanges,
+	onConnectProvider,
+	onAttach,
+	onDetach,
+	onLoadMore,
+	onReadEntry,
+	onCommand,
+	onRespond,
+	onStop,
+	onStopTask,
+	onArchive,
+	onDelete,
+	onOpenBrowser,
+	onOpenShell,
+	surfaceChips,
+	onDismissSurfaceChip,
+	telemetry,
+	serviceTier,
+	onChangeServiceTier,
+	chatrooms,
+	onSelectChatroom,
+	streamSource,
+	availableCommands,
+	mutationMeta,
+	compact = false,
+	hideHeader = false,
+	mountKey,
+	storeOwnedOptimistic = false,
+}: AgentThreadViewProps) {
+	const hudCtx = useHudTelemetry();
+	const resolvedStreamSource = useAgentStreamSource(streamSource);
+	const agentId = agent?.agentId;
+	const agentCwd = agent?.cwd;
+
+	const [commandError, setCommandError] = useState<string>();
+	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
+	const [localOptimisticPrompts, setLocalOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
+	const [draftText, setDraftText] = useState("");
+	const [draftImages, setDraftImages] = useState<AgentImage[]>([]);
+	const [scrollPinTrigger, setScrollPinTrigger] = useState(0);
+	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: readonly string[] } | null>(null);
+	const [loadingFiles, setLoadingFiles] = useState(false);
+	const prevAgentIdRef = useRef(agentId);
+	const configSeqRef = useRef(0);
+
+	useEffect(() => {
+		if (prevAgentIdRef.current !== agentId) {
+			const prevWasSpec = isSpeculativeAgentId(prevAgentIdRef.current);
+			prevAgentIdRef.current = agentId;
+			if (!prevWasSpec) {
+				setCommandError(undefined);
+				setLocalOptimisticPrompts([]);
+				setDraftText("");
+				setDraftImages([]);
+				setModelPrefs(loadModelPreferences());
+			}
+		}
+	}, [agentId]);
+
+	const streamTarget = useMemo(
+		() => (resolvedStreamSource && agentId ? { source: resolvedStreamSource, node, agentId } : null),
+		[agentId, node, resolvedStreamSource],
+	);
+
+	const normalizedAgentCwd = useMemo(
+		() => (agentCwd ? normalizeFileListRoot(agentCwd, home) : ""),
+		[agentCwd, home],
+	);
+
+	// Lazily load file paths via non-sticky SWR `file-list-cache.ts` (expands `~` via `home`, never poisons on error).
+	useEffect(() => {
+		if (filePaths !== undefined || !connected || !files || !normalizedAgentCwd) {
+			setLoadingFiles(false);
+			return;
+		}
+		let cancelled = false;
+		const cached = sharedFileListCache.peek(files, normalizedAgentCwd, { home });
+		if (cached) {
+			setLoadedFiles({ cwd: normalizedAgentCwd, paths: cached.paths });
+			setLoadingFiles(false);
+		} else {
+			setLoadingFiles(true);
+		}
+		void loadFilePathsSWR(files, normalizedAgentCwd, {
+			home,
+			onUpdate: (freshPaths) => {
+				if (!cancelled) {
+					setLoadedFiles({ cwd: normalizedAgentCwd, paths: freshPaths });
+					setLoadingFiles(false);
+				}
+			},
+		}).then((paths) => {
+			if (!cancelled) {
+				setLoadedFiles({ cwd: normalizedAgentCwd, paths });
+				setLoadingFiles(false);
+			}
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [connected, filePaths, files, home, normalizedAgentCwd]);
+
+	const entries = thread?.entries ?? [];
+	const usesStoreOptimistic = thread?.optimisticPrompts !== undefined || storeOwnedOptimistic;
+	const activeOptimisticSource = usesStoreOptimistic ? (thread?.optimisticPrompts ?? []) : localOptimisticPrompts;
+	const visibleOptimisticPrompts = useMemo(
+		() => filterUnmatchedOptimisticPrompts(activeOptimisticSource, agentId, entries),
+		[activeOptimisticSource, agentId, entries],
+	);
+	const resolvedCommands = useMemo(
+		() =>
+			availableCommands && availableCommands.length > 0
+				? availableCommands
+				: resolveSlashCommands("agent", thread?.availableCommands ?? thread?.lastKnownCommands),
+		[availableCommands, thread?.availableCommands, thread?.lastKnownCommands],
+	);
+	const recentFilePaths = useMemo(
+		() => changedFileItems?.map((item) => item.path),
+		[changedFileItems],
+	);
+
+	useEffect(() => {
+		if (usesStoreOptimistic || localOptimisticPrompts.length === 0) return;
+		if (visibleOptimisticPrompts.length < localOptimisticPrompts.length) {
+			setLocalOptimisticPrompts(visibleOptimisticPrompts);
+		}
+	}, [localOptimisticPrompts.length, usesStoreOptimistic, visibleOptimisticPrompts]);
+
+	const runCmd = useCallback(
+		async (command: AgentCommand) => {
+			if (!agentId) return;
+			setCommandError(undefined);
+			try {
+				await onCommand(agentId, command);
+			} catch (failure) {
+				setCommandError(failure instanceof Error ? failure.message : String(failure));
+			}
+		},
+		[agentId, onCommand],
+	);
+
+	if (!agent) {
+		return (
+			<div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">
+				Agent session is not available on {nodeName}.
+			</div>
+		);
+	}
+
+	const runState = thread?.runState ?? agent.runState;
+	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
+	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
+	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
+	const displayProvider = agent.provider;
+	const displayModelId = agent.model;
+	const activeThinking = isThinkingLevel(agent.thinking) ? agent.thinking : undefined;
+	const resolvedFilePaths = filePaths ?? (loadedFiles?.cwd === normalizedAgentCwd ? loadedFiles.paths : []);
+
+	const agentHudMeta = agent as AgentInfo & {
+		telemetry?: ComposerTelemetryProp;
+		serviceTier?: ComposerServiceTierProp;
+	};
+	const threadHudMeta = thread as
+		| (AgentThreadState & {
+				telemetry?: ComposerTelemetryProp;
+				serviceTier?: ComposerServiceTierProp;
+		  })
+		| undefined;
+	const resolvedTelemetry = telemetry ?? hudCtx?.telemetry ?? threadHudMeta?.telemetry ?? agentHudMeta.telemetry;
+	const resolvedServiceTier =
+		serviceTier ??
+		hudCtx?.serviceTier ??
+		(isServiceTier(threadHudMeta?.serviceTier) ? threadHudMeta.serviceTier : undefined) ??
+		(isServiceTier(agentHudMeta.serviceTier) ? agentHudMeta.serviceTier : undefined);
+	const resolvedOnChangeServiceTier = onChangeServiceTier ?? hudCtx?.onChangeServiceTier;
+
+	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
+		const currentTier = resolvedServiceTier ?? "standard";
+		const includeTier = nextServiceTier !== undefined && nextServiceTier !== currentTier;
+		setModelPrefs((current) =>
+			saveLastSelection(
+				{
+					provider: nextProvider,
+					modelId: nextModelId,
+					...(includeTier ? { serviceTier: nextServiceTier } : {}),
+				},
+				current,
+			),
+		);
+		void runCmd({
+			type: "set_model",
+			provider: nextProvider,
+			modelId: nextModelId,
+			...(includeTier ? { serviceTier: nextServiceTier } : {}),
+		});
+	};
+
+	const handleSelectThinking = (level: AgentThinkingLevel) => {
+		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
+		void runCmd({ type: "set_thinking_level", level });
+	};
+
+	const handleToggleSelfdrive = () => {
+		void runCmd({ type: "prompt", message: "/selfdrive" });
+	};
+
+	// Non-blocking follow-up submission: captures prompt into store-owned (or standalone fallback)
+	// `optimisticPrompts` at t=0ms, clears the composer, and keeps ComposerDock unlocked across 1–4s wakes.
+	const handleComposerSubmit = (payload: ComposerSubmitPayload) => {
+		const rawDraft = draftText;
+		const prevImages = [...draftImages];
+		const attachedImages = payload.images.length > 0 ? payload.images : undefined;
+		const command: AgentCommand = running
+			? { type: payload.delivery, message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) }
+			: { type: "prompt", message: payload.message, ...(attachedImages ? { images: attachedImages } : {}) };
+		const isSlashCommand = payload.message.trim().startsWith("/");
+		const localOptId = !usesStoreOptimistic && !isSlashCommand ? `opt-${Date.now()}-${++configSeqRef.current}` : undefined;
+		if (localOptId) {
+			setLocalOptimisticPrompts((prev) => [
+				...prev,
+				{
+					id: localOptId,
+					agentId: agent.agentId,
+					text: payload.message,
+					imageCount: payload.images.length,
+					baselineLastEntryId: entries.at(-1)?.id ?? null,
+					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued",
+					settled: false,
+				},
+			]);
+		}
+		if (!isSlashCommand) {
+			setScrollPinTrigger((n) => n + 1);
+		}
+		setDraftText("");
+		setDraftImages([]);
+		setCommandError(undefined);
+
+		void onCommand(agent.agentId, command)
+			.then(() => {
+				if (localOptId) {
+					setLocalOptimisticPrompts((prev) => prev.map((item) => (item.id === localOptId ? { ...item, settled: true } : item)));
+				}
+			})
+			.catch((failure) => {
+				if (localOptId) {
+					setLocalOptimisticPrompts((prev) => prev.filter((item) => item.id !== localOptId));
+				}
+				setDraftText((cur) => (cur === "" ? rawDraft : cur));
+				if (prevImages.length > 0) {
+					setDraftImages((cur) => (cur.length === 0 ? prevImages : cur));
+				}
+				setCommandError(failure instanceof Error ? failure.message : String(failure));
+			});
+	};
+
+	const composerHudProps = {
+		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
+		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
+		...(resolvedOnChangeServiceTier ? { onChangeServiceTier: resolvedOnChangeServiceTier } : {}),
+	} as unknown as Partial<ComposerDockProps>;
+
+	return (
+		<AgentStreamTargetProvider value={streamTarget}>
+		<div
+			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
+			data-agent-thread={agent.agentId}
+			data-agent-status={runState}
+			aria-label={agentLabel(agent)}
+		>
+			<AgentThreadTranscriptBody
+				node={node}
+				nodeName={nodeName}
+				home={home}
+				agent={agent}
+				thread={thread}
+				connected={connected}
+				changedFileItems={changedFileItems}
+				onSelectChangedFile={onSelectChangedFile}
+				highlightsOpen={highlightsOpen}
+				onCloseHighlights={onCloseHighlights}
+				onAttach={onAttach}
+				onDetach={onDetach}
+				onLoadMore={onLoadMore}
+				onReadEntry={onReadEntry}
+				onCommand={onCommand}
+				onRespond={onRespond}
+				onStop={onStop}
+				onStopTask={onStopTask}
+				onArchive={onArchive}
+				onDelete={onDelete}
+				onOpenBrowser={onOpenBrowser}
+				onOpenShell={onOpenShell}
+				chatrooms={chatrooms}
+				onSelectChatroom={onSelectChatroom}
+				telemetry={resolvedTelemetry}
+				streamSource={streamSource}
+				mutationMeta={effectiveMutationMeta}
+				visibleOptimisticPrompts={visibleOptimisticPrompts}
+				scrollPinTrigger={scrollPinTrigger}
+				{...(mountKey ? { mountKey } : {})}
+				compact={compact}
+				hideHeader={hideHeader}
+				onCommandError={setCommandError}
+			/>
 
 			<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
 				{commandError && (
@@ -2395,7 +2637,10 @@ export function AgentThreadView({
 					</div>
 				)}
 				<ComposerDock
-					key={agent.agentId}
+					value={draftText}
+					onValueChange={setDraftText}
+					images={draftImages}
+					onImagesChange={setDraftImages}
 					providers={providers}
 					provider={displayProvider}
 					modelId={displayModelId}
@@ -2420,7 +2665,6 @@ export function AgentThreadView({
 					availableCommands={resolvedCommands}
 					slashCommandKind="agent"
 					running={running}
-					sending={sending}
 					disabled={!connected}
 					onSubmit={handleComposerSubmit}
 					onAbort={() => void runCmd({ type: "abort" })}

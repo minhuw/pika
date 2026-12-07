@@ -24,7 +24,7 @@ import { ApiContext } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
 import type { Theme } from "../../lib/theme";
 import type { NodeChannel } from "../channel";
-import { agentLabel, paneLabel, type AgentThreadState } from "../client";
+import { agentLabel, isSpeculativeAgentId, paneLabel, type AgentThreadState } from "../client";
 import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
@@ -41,10 +41,11 @@ import { TerminalSplitView } from "../panes/TerminalSplitView";
 import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "../panes/slot-contract";
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContext";
-import { AgentOverflowMenu, AgentThreadView } from "./AgentThreadView";
+import { AgentOverflowMenu } from "./AgentThreadView";
 import type { HarnessChangedFileSummary, HarnessSlashCommand } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
-import { DraftThreadView, type DraftThreadSubmitParams } from "./DraftThreadView";
+import type { DraftThreadSubmitParams } from "./DraftThreadView";
+import { ThreadTabShell } from "./ThreadTabShell";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
 import { isServiceTier, type AgentChatroomSummary, type AgentTelemetrySnapshot, type ServiceTier } from "./hud/types";
@@ -53,7 +54,7 @@ import type { HarnessModelProvider } from "./modelPreferences";
 import type { ReviewComment } from "./reviewComments";
 import { dropZone, TAB_STRIP_HEIGHT, zonePreview, type Box, type DropZone } from "./drop-zone";
 import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
-import { activeTab, groupOf, tabTerminals, type AgentTab, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
+import { activeTab, groupOf, tabTerminals, type AgentTab, type DraftTab, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
 import { agentMark, paneMark, StatusGlyph, strongestMark } from "./status";
 
 export interface WorkspaceActions {
@@ -137,6 +138,8 @@ export interface WorkspaceViewProps {
 	agentActions?: AgentThreadActions;
 	/** Optional isolated stream store source (`NodesClient`); falls back to enclosing `AgentStreamProvider` / `WorkspaceRuntime`. */
 	streamSource?: AgentStreamSource | null;
+	/** True when `agentActions.command` persists optimistic prompts in `NodesClient` (`AgentThreadState.optimisticPrompts`). */
+	storeOwnedOptimistic?: boolean;
 	editors: EditorStore;
 	editorSnapshot: EditorSnapshot;
 	/** Every editor key open on the node, for Monaco's models. */
@@ -528,38 +531,45 @@ type TolerantHudCarrier = {
 	serviceTier?: unknown;
 };
 
-function AgentTabBody({
+function ThreadTabShellBody({
 	tab,
 	view,
-	agent,
-	thread,
 }: {
-	tab: AgentTab;
+	tab: AgentTab | DraftTab;
 	view: WorkspaceViewProps;
-	agent?: AgentInfo;
-	thread?: AgentThreadState;
 }) {
+	const isDraft = tab.kind === "draft";
+	const agentId = !isDraft ? tab.agentId : undefined;
+	const agent = agentId ? view.agents?.get(agentId) : undefined;
+	const thread = agentId ? view.agentThreads?.get(agentId) : undefined;
+	const mountKey = tab.mountKey ?? tab.id;
 	const agentCarrier = agent as (AgentInfo & TolerantHudCarrier) | undefined;
 	const threadCarrier = thread as (AgentThreadState & TolerantHudCarrier) | undefined;
 
-	const telemetry = threadCarrier?.telemetry ?? agentCarrier?.telemetry;
-	const serviceTier = isServiceTier(threadCarrier?.serviceTier)
-		? threadCarrier.serviceTier
-		: isServiceTier(agentCarrier?.serviceTier)
-			? agentCarrier.serviceTier
-			: undefined;
+	const telemetry = !isDraft ? (threadCarrier?.telemetry ?? agentCarrier?.telemetry) : undefined;
+	const serviceTier = !isDraft
+		? isServiceTier(threadCarrier?.serviceTier)
+			? threadCarrier.serviceTier
+			: isServiceTier(agentCarrier?.serviceTier)
+				? agentCarrier.serviceTier
+				: undefined
+		: undefined;
 	const chatrooms = view.chatrooms ?? telemetry?.chatrooms;
-	const mutationMeta = view.agentMutationMeta?.get(tab.agentId);
+	const mutationMeta = agentId ? view.agentMutationMeta?.get(agentId) : undefined;
 	const availableCommands = useMemo(
-		() => resolveSlashCommands("agent", thread?.availableCommands ?? thread?.lastKnownCommands, view.learnedCommands),
-		[thread?.availableCommands, thread?.lastKnownCommands, view.learnedCommands],
+		() =>
+			isDraft
+				? resolveSlashCommands("agent", undefined, view.learnedCommands)
+				: resolveSlashCommands("agent", thread?.availableCommands ?? thread?.lastKnownCommands, view.learnedCommands),
+		[isDraft, thread?.availableCommands, thread?.lastKnownCommands, view.learnedCommands],
 	);
 
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
+			if (!agentId || isSpeculativeAgentId(agentId)) return;
 			if (view.onChangeServiceTier) {
 				try {
-					void Promise.resolve(view.onChangeServiceTier(tab.agentId, tier)).catch((err) => {
+					void Promise.resolve(view.onChangeServiceTier(agentId, tier)).catch((err) => {
 						view.agentActions?.onError?.(err);
 					});
 				} catch (err) {
@@ -573,7 +583,7 @@ function AgentTabBody({
 				| undefined;
 			if (ch?.state?.kind === "ready" && typeof ch.request === "function") {
 				try {
-					void Promise.resolve(ch.request("agent.set_service_tier", { agentId: tab.agentId, serviceTier: tier })).catch(() => {
+					void Promise.resolve(ch.request("agent.set_service_tier", { agentId, serviceTier: tier })).catch(() => {
 						// Graceful degradation for older pika-node builds without `agent.set_service_tier`.
 					});
 				} catch {
@@ -581,7 +591,7 @@ function AgentTabBody({
 				}
 			}
 		},
-		[tab.agentId, view.agentActions, view.channel, view.onChangeServiceTier],
+		[agentId, view.agentActions, view.channel, view.onChangeServiceTier],
 	);
 
 	const hudContextValue = useMemo(
@@ -598,17 +608,24 @@ function AgentTabBody({
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
 			<HudTelemetryContext.Provider value={hudContextValue}>
-				<AgentThreadView
-					key={tab.id}
+				<ThreadTabShell
+					mode={isDraft ? "draft" : "agent"}
+					mountKey={mountKey}
 					node={view.node}
 					nodeName={view.nodeName}
 					home={view.home}
-					agent={agent}
-					thread={thread}
 					connected={Boolean(view.agentConnected)}
 					clientRole={view.clientRole}
 					providers={view.modelProviders}
 					files={view.files}
+					checkouts={view.checkouts ?? []}
+					activeWorktreePath={(isDraft ? tab.initialCwd : undefined) ?? view.activeWorktreePath}
+					{...(view.listFolders ? { listFolders: view.listFolders } : {})}
+					{...(view.onPickNative ? { onPickNative: view.onPickNative } : {})}
+					onOpenSpawnDialog={view.onOpenSpawnDialog}
+					onSubmitDraft={(params) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve())}
+					agent={agent}
+					thread={thread}
 					changedFiles={view.changedFiles}
 					changedFileItems={view.changedFileItems}
 					onSelectChangedFile={view.onSelectChangedFile}
@@ -622,7 +639,9 @@ function AgentTabBody({
 					{...(chatrooms !== undefined ? { chatrooms } : {})}
 					{...(view.onSelectChatroom ? { onSelectChatroom: view.onSelectChatroom } : {})}
 					availableCommands={availableCommands}
+					learnedCommands={view.learnedCommands}
 					{...(mutationMeta ? { mutationMeta } : {})}
+					storeOwnedOptimistic={Boolean(view.storeOwnedOptimistic)}
 					onAttach={(id) => view.agentActions?.attach(id)}
 					onDetach={(id) => view.agentActions?.detach(id)}
 					{...(view.agentActions?.loadMore ? { onLoadMore: view.agentActions.loadMore } : {})}
@@ -664,34 +683,8 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 			</div>
 		);
 	}
-	if (tab.kind === "agent") {
-		const agent = view.agents?.get(tab.agentId);
-		const thread = view.agentThreads?.get(tab.agentId);
-		return <AgentTabBody tab={tab} view={view} agent={agent} thread={thread} />;
-	}
-	if (tab.kind === "draft") {
-		return (
-			<div className="flex min-h-0 min-w-0 flex-1" data-tab-body={tab.id}>
-				<DraftThreadView
-					key={tab.id}
-					nodeId={view.node}
-					nodeName={view.nodeName}
-					home={view.home}
-					checkouts={view.checkouts ?? []}
-					activeWorktreePath={tab.initialCwd ?? view.activeWorktreePath}
-					providers={view.modelProviders}
-					files={view.files}
-					{...(view.listFolders ? { listFolders: view.listFolders } : {})}
-					{...(view.onPickNative ? { onPickNative: view.onPickNative } : {})}
-					availableCommands={resolveSlashCommands("agent", undefined, view.learnedCommands)}
-					canManageProviders={view.clientRole === "admin"}
-					onConnectProvider={view.onConnectProvider}
-					onOpenSpawnDialog={view.onOpenSpawnDialog}
-					connected={Boolean(view.agentConnected)}
-					onSubmitDraft={(params) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve())}
-				/>
-			</div>
-		);
+	if (tab.kind === "agent" || tab.kind === "draft") {
+		return <ThreadTabShellBody key={tab.mountKey ?? tab.id} tab={tab} view={view} />;
 	}
 	if (tab.kind === "browser") {
 		const agent = view.agents?.get(tab.agentId);
@@ -787,7 +780,9 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 				})}
 			</div>
 			{active?.kind === "terminal" && <TerminalActions tab={active} view={view} />}
-			{active?.kind === "agent" && (view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
+			{active?.kind === "agent" && !isSpeculativeAgentId(active.agentId) && (view.majorMode === undefined || multi) && (
+				<AgentActions tab={active} view={view} />
+			)}
 			{/* An empty group says the same in its body, with a labelled button: one offer, not two. */}
 			{group.tabOrder.length > 0 && (
 				<button
@@ -825,6 +820,7 @@ const STRIP_ICON_BUTTON =
 
 /** The active agent tab's actions, at the strip's right end before the group's "+"; mirrors TerminalActions so agent tabs never add a third bar. */
 function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }) {
+	if (isSpeculativeAgentId(tab.agentId)) return null;
 	const agent = view.agents?.get(tab.agentId);
 	if (!agent) return null;
 	const thread = view.agentThreads?.get(tab.agentId);

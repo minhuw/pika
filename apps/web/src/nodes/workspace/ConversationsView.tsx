@@ -12,7 +12,7 @@ import { copyText } from "../../lib/clipboard";
 import { SidebarGlyph } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
-import { agentLabel, isConversationAgent, nodeSupportsConversation, type AgentThreadState, type NodeView } from "../client";
+import { agentLabel, isConversationAgent, isSpeculativeAgentId, nodeSupportsConversation, type AgentThreadState, type NodeView } from "../client";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
 	sanitize,
@@ -33,6 +33,7 @@ import {
 	AgentLiveStreamRegion,
 	filterUnmatchedOptimisticPrompts,
 	JumpToBottomChip,
+	UserPromptBubble,
 	type OptimisticUserPrompt,
 } from "./AgentThreadView";
 import { detectAutocompleteTrigger, filterSlashCommands } from "./ComposerDock";
@@ -304,7 +305,7 @@ export function ConversationsSidebar({
 	const schedulePrefetch = useCallback(
 		(nodeId: string, agentId: string, connected: boolean) => {
 			cancelPrefetch();
-			if (!onPrefetchAgent || !connected) return;
+			if (!onPrefetchAgent || !connected || isSpeculativeAgentId(agentId)) return;
 			prefetchTimerRef.current = setTimeout(() => {
 				prefetchTimerRef.current = null;
 				onPrefetchAgent(nodeId, agentId);
@@ -353,6 +354,7 @@ export function ConversationsSidebar({
 
 	const renderRow = (item: ConversationEntry) => {
 		const active = !isDraft && item.key === selectedKey;
+		const isSpeculative = isSpeculativeAgentId(item.agent.agentId);
 		const title = agentLabel(item.agent);
 		const mark = agentMark(item.agent);
 		const ts = item.agent.updatedAt ?? item.agent.createdAt;
@@ -362,6 +364,7 @@ export function ConversationsSidebar({
 				className="group relative"
 				data-conversation-item={item.agent.agentId}
 				onContextMenu={(event) => {
+					if (isSpeculative) return;
 					event.preventDefault();
 					event.stopPropagation();
 					openConversationMenu(item, menuAtPointer(event).anchor);
@@ -378,7 +381,7 @@ export function ConversationsSidebar({
 					onFocus={() => schedulePrefetch(item.node.info.id, item.agent.agentId, item.node.link.kind === "ready")}
 					onBlur={cancelPrefetch}
 					onKeyDown={(event) => {
-						if (!isMenuKey(event)) return;
+						if (isSpeculative || !isMenuKey(event)) return;
 						event.preventDefault();
 						event.stopPropagation();
 						openConversationMenu(item, menuBelow(event.currentTarget).anchor);
@@ -400,7 +403,7 @@ export function ConversationsSidebar({
 						</span>
 					)}
 				</button>
-				{(onTogglePin || onArchive || onDelete) && (
+				{!isSpeculative && (onTogglePin || onArchive || onDelete) && (
 					<div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
 						<DropdownMenu modal={false}>
 							<DropdownMenuTrigger
@@ -609,6 +612,8 @@ export interface ConversationCanvasProps {
 	onDelete?: (nodeId: string, agent: AgentInfo) => void;
 	/** Optional isolated stream store source (`NodesClient`); falls back to `AgentStreamContext` / `WorkspaceRuntime` / static `thread` props. */
 	streamSource?: AgentStreamSource | null;
+	/** True when `onCommand` persists optimistic prompts in `NodesClient` (`AgentThreadState.optimisticPrompts`). */
+	storeOwnedOptimistic?: boolean;
 }
 
 export function ConversationCanvas({
@@ -638,6 +643,7 @@ export function ConversationCanvas({
 	onArchive,
 	onDelete,
 	streamSource,
+	storeOwnedOptimistic = false,
 }: ConversationCanvasProps) {
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
@@ -657,10 +663,10 @@ export function ConversationCanvas({
 	const [caret, setCaret] = useState(0);
 	const [autocompleteIndex, setAutocompleteIndex] = useState(0);
 	const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
-	const [sending, setSending] = useState(false);
 	const [loadingMore, setLoadingMore] = useState(false);
 	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
-	const [optimisticPrompts, setOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
+	const [localOptimisticPrompts, setLocalOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
+	const [draftPending, setDraftPending] = useState<{ id: string; text: string } | null>(null);
 	const [error, setError] = useState<string>();
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const contentRef = useRef<HTMLDivElement>(null);
@@ -668,6 +674,7 @@ export function ConversationCanvas({
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const composingRef = useRef(false);
 	const configSeqRef = useRef(0);
+	const prevActiveIdRef = useRef<string | undefined>(active?.agent.agentId);
 	const slashListId = useId();
 
 	// Keep draft target node synced to an available capable node.
@@ -683,7 +690,9 @@ export function ConversationCanvas({
 
 	const activeNodeId = active?.node.info.id;
 	const activeAgentId = active?.agent.agentId;
+	const isSpeculativeActive = Boolean(activeAgentId && isSpeculativeAgentId(activeAgentId));
 	const activeConnected = active ? active.node.link.kind === "ready" : capableNodes.length > 0;
+	const usesStoreOptimistic = thread?.optimisticPrompts !== undefined || storeOwnedOptimistic;
 	const effectiveNodeId = active
 		? active.node.info.id
 		: capableNodes.some((n) => n.info.id === draftNodeId)
@@ -705,15 +714,48 @@ export function ConversationCanvas({
 	const attachConversation = useEffectEvent((nodeId: string, agentId: string) => onAttach(nodeId, agentId));
 	const detachConversation = useEffectEvent((nodeId: string, agentId: string) => onDetach(nodeId, agentId));
 	useEffect(() => {
-		if (!activeNodeId || !activeAgentId || !activeConnected) return;
+		if (!activeNodeId || !activeAgentId || !activeConnected || isSpeculativeActive) return;
 		attachConversation(activeNodeId, activeAgentId);
 		return () => detachConversation(activeNodeId, activeAgentId);
-	}, [activeNodeId, activeAgentId, activeConnected]);
+	}, [activeNodeId, activeAgentId, activeConnected, isSpeculativeActive]);
 
 	useEffect(() => {
-		setError(undefined);
-		setOptimisticPrompts([]);
-	}, [activeNodeId, activeAgentId]);
+		const prevId = prevActiveIdRef.current;
+		prevActiveIdRef.current = activeAgentId;
+		const prevWasSpec = isSpeculativeAgentId(prevId);
+		if (!prevWasSpec) {
+			setError(undefined);
+		}
+		if (activeAgentId) {
+			setDraftPending((pending) => {
+				if (!pending) return null;
+				if (!usesStoreOptimistic) {
+					setLocalOptimisticPrompts((prev) =>
+						prev.some((item) => item.id === pending.id)
+							? prev
+							: [
+									...prev,
+									{
+										id: pending.id,
+										agentId: activeAgentId,
+										text: pending.text,
+										imageCount: 0,
+										baselineLastEntryId: null,
+										waking: true,
+										settled: true,
+									},
+								],
+					);
+				}
+				return null;
+			});
+			if (!prevWasSpec && prevId !== undefined) {
+				setLocalOptimisticPrompts([]);
+			}
+		} else {
+			setLocalOptimisticPrompts([]);
+		}
+	}, [activeNodeId, activeAgentId, usesStoreOptimistic]);
 
 	const entries = thread?.entries ?? [];
 	const fallbackStreamingMessages = thread?.streamingMessages ?? [];
@@ -723,9 +765,10 @@ export function ConversationCanvas({
 	const resolvedApprovals = useMemo(() => thread?.resolvedApprovals ?? [], [thread?.resolvedApprovals]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
+	const activeOptimisticSource = usesStoreOptimistic ? (thread?.optimisticPrompts ?? []) : localOptimisticPrompts;
 	const visibleOptimisticPrompts = useMemo(
-		() => filterUnmatchedOptimisticPrompts(optimisticPrompts, activeAgentId, entries),
-		[optimisticPrompts, activeAgentId, entries],
+		() => filterUnmatchedOptimisticPrompts(activeOptimisticSource, activeAgentId, entries),
+		[activeOptimisticSource, activeAgentId, entries],
 	);
 
 	const effectiveNode = useMemo(
@@ -790,23 +833,31 @@ export function ConversationCanvas({
 	};
 
 	useEffect(() => {
-		if (optimisticPrompts.length === 0) return;
-		if (visibleOptimisticPrompts.length < optimisticPrompts.length) {
-			setOptimisticPrompts(visibleOptimisticPrompts);
+		if (usesStoreOptimistic || localOptimisticPrompts.length === 0) return;
+		if (visibleOptimisticPrompts.length < localOptimisticPrompts.length) {
+			setLocalOptimisticPrompts(visibleOptimisticPrompts);
 		}
-	}, [optimisticPrompts.length, visibleOptimisticPrompts]);
+	}, [localOptimisticPrompts.length, usesStoreOptimistic, visibleOptimisticPrompts]);
 
 	const showLoadingMore = useDelayedPending(loadingMore);
+	const showDraftPendingStatus = useDelayedPending(Boolean(!active && draftPending), { showDelayMs: 200, minHoldMs: 300 });
+	const stableConversationKey = active
+		? thread?.speculativeNonce
+			? `${active.node.info.id}:spec:${thread.speculativeNonce}`
+			: `${active.node.info.id}:${active.agent.agentId}`
+		: null;
 	const anchorThreadKey =
 		activeNodeId && activeAgentId
-			? `${activeNodeId}:${activeAgentId}:${thread?.sessionId ?? active?.agent.sessionId ?? ""}`
+			? thread?.speculativeNonce
+				? `${activeNodeId}:spec:${thread.speculativeNonce}`
+				: `${activeNodeId}:${activeAgentId}:${thread?.sessionId ?? active?.agent.sessionId ?? ""}`
 			: null;
 	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length, anchorThreadKey);
 	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
 		scrollRef,
 		contentRef,
-		threadKey: activeNodeId && activeAgentId ? `${activeNodeId}:${activeAgentId}` : null,
-		enabled: Boolean(activeNodeId && activeAgentId),
+		threadKey: stableConversationKey,
+		enabled: Boolean(stableConversationKey),
 	});
 
 	const prevTranscriptRef = useRef<{ key: string | null; count: number }>({ key: null, count: 0 });
@@ -831,6 +882,8 @@ export function ConversationCanvas({
 	const attaching = Boolean(
 		active &&
 			activeConnected &&
+			!isSpeculativeActive &&
+			thread?.speculativePhase === undefined &&
 			runState !== "hibernated" &&
 			(thread === undefined || thread.hydrationState === "loading"),
 	);
@@ -960,12 +1013,18 @@ export function ConversationCanvas({
 
 	const handleSubmit = async () => {
 		const trimmed = message.trim();
-		if (!trimmed || sending) return;
+		if (!trimmed) return;
 		setError(undefined);
 		if (!active) {
+			if (draftPending) return;
 			const targetNode = effectiveNodeId;
 			if (!targetNode) return;
-			setSending(true);
+			const draftOptId = `cdraft-${Date.now()}-${++configSeqRef.current}`;
+			// Clear immediately at t = 0ms and render speculative bubble + delayed status until live thread mounts.
+			setMessage("");
+			setCaret(0);
+			setDismissedTriggerKey(null);
+			setDraftPending({ id: draftOptId, text: trimmed });
 			try {
 				await onSpawnConversation(targetNode, {
 					message: trimmed,
@@ -975,53 +1034,57 @@ export function ConversationCanvas({
 					...(draftServiceTier ? { serviceTier: draftServiceTier } : {}),
 					conversationTools: draftTools,
 				});
-				setMessage("");
 			} catch (failure) {
+				setDraftPending(null);
+				setMessage((cur) => (cur === "" ? trimmed : cur));
 				setError(failure instanceof Error ? failure.message : String(failure));
-			} finally {
-				setSending(false);
+				queueMicrotask(() => textareaRef.current?.focus());
 			}
 			return;
 		}
 
 		if (!activeConnected) return;
 		const isSlashCommand = trimmed.startsWith("/");
-		const optId = isSlashCommand ? undefined : `copt-${Date.now()}-${++configSeqRef.current}`;
-		if (optId) {
-			setOptimisticPrompts((prev) => [
+		const localOptId =
+			!usesStoreOptimistic && !isSlashCommand ? `copt-${Date.now()}-${++configSeqRef.current}` : undefined;
+		if (localOptId) {
+			setLocalOptimisticPrompts((prev) => [
 				...prev,
 				{
-					id: optId,
+					id: localOptId,
 					agentId: active.agent.agentId,
 					text: trimmed,
 					imageCount: 0,
 					baselineLastEntryId: entries.at(-1)?.id ?? null,
-					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued",
+					waking:
+						runState === "hibernated" ||
+						runState === "interrupted" ||
+						runState === "queued" ||
+						thread?.speculativePhase !== undefined,
 					settled: false,
 				},
 			]);
+		}
+		if (!isSlashCommand) {
 			onContentMutate({ forcePin: true });
 		}
 		setMessage("");
 		setCaret(0);
 		setDismissedTriggerKey(null);
-		setSending(true);
 		try {
 			await onCommand(active.node.info.id, active.agent.agentId, {
 				type: running ? "steer" : "prompt",
 				message: trimmed,
 			});
-			if (optId) {
-				setOptimisticPrompts((prev) => prev.map((item) => (item.id === optId ? { ...item, settled: true } : item)));
+			if (localOptId) {
+				setLocalOptimisticPrompts((prev) => prev.map((item) => (item.id === localOptId ? { ...item, settled: true } : item)));
 			}
 		} catch (failure) {
-			if (optId) {
-				setOptimisticPrompts((prev) => prev.filter((item) => item.id !== optId));
+			if (localOptId) {
+				setLocalOptimisticPrompts((prev) => prev.filter((item) => item.id !== localOptId));
 			}
 			setMessage((cur) => (cur === "" ? trimmed : cur));
 			setError(failure instanceof Error ? failure.message : String(failure));
-		} finally {
-			setSending(false);
 		}
 	};
 
@@ -1110,8 +1173,8 @@ export function ConversationCanvas({
 		[handleReadEntry, onReadEntry],
 	);
 
-	const canSend = Boolean(message.trim()) && !sending && (active ? activeConnected : capableNodes.length > 0);
-	const title = active ? agentLabel(active.agent) : "New Conversation";
+	const canSend = Boolean(message.trim()) && (active ? activeConnected : capableNodes.length > 0 && !draftPending);
+	const title = active ? agentLabel(active.agent) : draftPending ? draftPending.text.slice(0, 72) : "New Conversation";
 
 	return (
 		<div
@@ -1153,7 +1216,7 @@ export function ConversationCanvas({
 						</label>
 					)}
 
-					{active && (
+					{active && !isSpeculativeActive && (
 						<DropdownMenu modal={false}>
 							<DropdownMenuTrigger
 								type="button"
@@ -1209,7 +1272,7 @@ export function ConversationCanvas({
 								<span>Send a message or click Continue to resume.</span>
 								<button
 									type="button"
-									disabled={!activeConnected || sending}
+									disabled={!activeConnected}
 									onClick={() => void runActiveCmd({ type: "prompt", message: "Continue" })}
 									className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}
 								>
@@ -1225,22 +1288,42 @@ export function ConversationCanvas({
 				<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text" data-conversation-stream="">
 					<div ref={contentRef} className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
 						{!active ? (
-							<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
-								<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
-								<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
-									General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
-								</p>
-								{legacyOnly && (
-									<div className="mt-5 w-full max-w-[460px] text-left" data-conversation-capability-callout="">
-										<Callout title="Update pika-node to enable Conversations">
-											<p className="text-[12.5px] leading-[1.5]">
-												Connected node{connectedNodes.length === 1 ? "" : "s"} ({connectedNodes.map((n) => n.info.name).join(", ")}) do not advertise the{" "}
-												<code className="font-mono text-[11.5px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[11.5px]">pika-node</code> to create repo-less Conversations.
-											</p>
-										</Callout>
-									</div>
-								)}
-							</div>
+							draftPending ? (
+								<div className="flex flex-col gap-5" data-conversation-speculative-draft="">
+									<UserPromptBubble
+										key={draftPending.id}
+										surfaceId={draftPending.id}
+										text={draftPending.text}
+										imageCount={0}
+										optimistic
+										surface="conversation"
+										connected={activeConnected}
+									/>
+									{showDraftPendingStatus && (
+										<div className="flex items-center gap-2 text-[12px] text-subtle" data-conversation-pending-status="">
+											<WorkingRing size={11} />
+											<span>Starting conversation…</span>
+										</div>
+									)}
+								</div>
+							) : (
+								<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
+									<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
+									<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
+										General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
+									</p>
+									{legacyOnly && (
+										<div className="mt-5 w-full max-w-[460px] text-left" data-conversation-capability-callout="">
+											<Callout title="Update pika-node to enable Conversations">
+												<p className="text-[12.5px] leading-[1.5]">
+													Connected node{connectedNodes.length === 1 ? "" : "s"} ({connectedNodes.map((n) => n.info.name).join(", ")}) do not advertise the{" "}
+													<code className="font-mono text-[11.5px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[11.5px]">pika-node</code> to create repo-less Conversations.
+												</p>
+											</Callout>
+										</div>
+									)}
+								</div>
+							)
 						) : (
 							<>
 								{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
@@ -1258,7 +1341,7 @@ export function ConversationCanvas({
 								)}
 
 								<AgentLiveStreamRegion
-									key={`${active.node.info.id}:${active.agent.agentId}`}
+									key={stableConversationKey ?? `${active.node.info.id}:${active.agent.agentId}`}
 									streamSource={resolvedStreamSource}
 									node={active.node.info.id}
 									agentId={active.agent.agentId}
@@ -1273,6 +1356,7 @@ export function ConversationCanvas({
 									running={running}
 									connected={activeConnected}
 									attaching={attaching}
+									speculativePhase={thread?.speculativePhase}
 									emptyMessage={
 										runState === "hibernated"
 											? "This conversation is hibernated. Send a message below to wake it."

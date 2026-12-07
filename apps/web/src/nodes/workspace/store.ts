@@ -11,6 +11,7 @@ import {
 	createWorkspace,
 	draftTab,
 	focusPane,
+	groupOf,
 	pruneAgents,
 	pruneTerminals,
 	removeTerminal,
@@ -237,7 +238,7 @@ export class NodeWorkspaces {
 			changed = true;
 		}
 		for (const { agentId, place, exited } of [...agents].reverse()) {
-			if (this.#knownAgents.has(agentId) || exited) continue;
+			if (this.#knownAgents.has(agentId) || exited || agentId.startsWith("pending:")) continue;
 			this.#knownAgents.add(agentId);
 			this.#layouts.set(place, addTab(this.layout(place), agentTab(agentId), { activate: false }));
 			changed = true;
@@ -280,26 +281,181 @@ export class NodeWorkspaces {
 		return tab;
 	}
 
-	/** Replaces a submitted Draft Thread tab with the newly spawned `agentId`, moving across places if a new worktree was selected. */
-	replaceDraftWithAgent(draftPlace: string, draftTabId: string, targetPlace: string, agentId: string): void {
+	/**
+	 * Replaces a submitted Draft Thread tab (or pending speculative Agent tab) with `agentId`,
+	 * preserving `mountKey` for 0-unmount `<ThreadTabShell>` transitions and respecting active-tab
+	 * focus (never yanking the user away if they switched tabs while spawning).
+	 */
+	replaceDraftWithAgent(
+		draftPlace: string,
+		draftTabId: string,
+		targetPlace: string,
+		agentId: string,
+		options: { activate?: boolean; mountKey?: string; focus?: boolean } = {},
+	): { found: boolean; wasActive: boolean } {
 		this.#knownAgents.add(agentId);
 		const tabId = agentTabId(agentId);
+		const sourceLayout = this.#layouts.get(draftPlace);
+		const sourceTab = sourceLayout?.tabs[draftTabId];
+		const sourceGroup = sourceLayout ? groupOf(sourceLayout, draftTabId) : undefined;
+		const wasActiveInGroup = Boolean(sourceGroup && sourceGroup.activeTabId === draftTabId);
+		const wasActive = Boolean(
+			sourceLayout &&
+				sourceGroup &&
+				this.#active === draftPlace &&
+				sourceLayout.activeGroupId === sourceGroup.id &&
+				wasActiveInGroup,
+		);
+		const stableMountKey =
+			options.mountKey ??
+			(sourceTab && (sourceTab.kind === "draft" || sourceTab.kind === "agent")
+				? (sourceTab.mountKey ?? sourceTab.id)
+				: draftTabId);
+		const shouldActivate = options.activate ?? (sourceTab ? wasActive : true);
+		const shouldFocus = options.focus ?? shouldActivate;
+
 		const elsewhere = this.placeOfAgent(agentId);
 		if (elsewhere && elsewhere !== targetPlace) {
 			this.#layouts.set(elsewhere, closeTab(this.#layouts.get(elsewhere)!, tabId, { forget: true }));
 		}
+
+		const nextAgentTab = agentTab(agentId, stableMountKey);
 		if (draftPlace === targetPlace) {
-			this.#layouts.set(targetPlace, replaceTab(this.layout(targetPlace), draftTabId, agentTab(agentId)));
+			const current = this.layout(targetPlace);
+			const nextWs = sourceTab
+				? replaceTab(current, draftTabId, nextAgentTab, { activate: options.activate ?? wasActiveInGroup })
+				: addTab(current, nextAgentTab, { activate: shouldActivate });
+			this.#layouts.set(targetPlace, nextWs);
 		} else {
-			if (this.#layouts.get(draftPlace)?.tabs[draftTabId]) {
-				this.#layouts.set(draftPlace, closeTab(this.#layouts.get(draftPlace)!, draftTabId, { forget: true }));
+			if (sourceLayout?.tabs[draftTabId]) {
+				this.#layouts.set(draftPlace, closeTab(sourceLayout, draftTabId, { forget: true }));
 			}
-			const existing = tabOfAgent(this.layout(targetPlace), agentId);
-			this.#layouts.set(targetPlace, existing ? activate(this.layout(targetPlace), existing.id) : addTab(this.layout(targetPlace), agentTab(agentId)));
+			const targetLayout = this.layout(targetPlace);
+			const existing = tabOfAgent(targetLayout, agentId);
+			if (existing) {
+				const upgraded: Workspace =
+					existing.mountKey === stableMountKey
+						? targetLayout
+						: {
+								...targetLayout,
+								tabs: { ...targetLayout.tabs, [existing.id]: { ...existing, mountKey: stableMountKey } },
+							};
+				this.#layouts.set(targetPlace, shouldActivate ? activate(upgraded, existing.id) : upgraded);
+			} else {
+				this.#layouts.set(targetPlace, addTab(targetLayout, nextAgentTab, { activate: shouldActivate }));
+			}
 		}
-		this.#active = targetPlace;
-		this.#focus = { serial: ++this.#serial, place: targetPlace, tabId };
+
+		if (shouldActivate) {
+			this.#active = targetPlace;
+		}
+		if (shouldFocus) {
+			this.#focus = { serial: ++this.#serial, place: targetPlace, tabId };
+		}
 		this.#commit();
+		return { found: Boolean(sourceTab), wasActive };
+	}
+
+	/**
+	 * Atomically promotes a speculative `pending:<nonce>` AgentTab to `realAgentId`, preserving its
+	 * `mountKey` and active-tab status. If the user closed the pending tab mid-spawn, marks `realAgentId`
+	 * known without resurrecting a closed tab (`found: false`). If the user switched to another tab or place
+	 * mid-spawn, promotes silently in place (`wasActive: false`) without yanking focus.
+	 */
+	promoteAgentTab(
+		pendingAgentId: string,
+		realAgentId: string,
+		targetPlace?: string,
+	): { found: boolean; wasActive: boolean; place?: string } {
+		this.#knownAgents.add(realAgentId);
+		const currentPlace = this.placeOfAgent(pendingAgentId);
+		if (!currentPlace) {
+			this.#knownAgents.delete(pendingAgentId);
+			return { found: false, wasActive: false };
+		}
+		const currentLayout = this.#layouts.get(currentPlace)!;
+		const pendingTabId = agentTabId(pendingAgentId);
+		const pendingTab = currentLayout.tabs[pendingTabId];
+		const group = groupOf(currentLayout, pendingTabId);
+		const wasActiveInGroup = Boolean(group && group.activeTabId === pendingTabId);
+		const wasActive = Boolean(
+			group &&
+				this.#active === currentPlace &&
+				currentLayout.activeGroupId === group.id &&
+				wasActiveInGroup,
+		);
+		const stableMountKey =
+			pendingTab?.kind === "agent" ? (pendingTab.mountKey ?? pendingTab.id) : pendingTabId;
+		const destPlace = targetPlace ?? currentPlace;
+
+		const realTabId = agentTabId(realAgentId);
+		const elsewhere = this.placeOfAgent(realAgentId);
+		if (elsewhere && elsewhere !== destPlace) {
+			this.#layouts.set(elsewhere, closeTab(this.#layouts.get(elsewhere)!, realTabId, { forget: true }));
+		}
+
+		const promotedTab = agentTab(realAgentId, stableMountKey);
+		if (currentPlace === destPlace) {
+			this.#layouts.set(
+				destPlace,
+				replaceTab(this.layout(destPlace), pendingTabId, promotedTab, { activate: wasActiveInGroup }),
+			);
+		} else {
+			this.#layouts.set(currentPlace, closeTab(currentLayout, pendingTabId, { forget: true }));
+			const destLayout = this.layout(destPlace);
+			const existing = tabOfAgent(destLayout, realAgentId);
+			if (existing) {
+				const upgraded: Workspace = {
+					...destLayout,
+					tabs: { ...destLayout.tabs, [existing.id]: { ...existing, mountKey: stableMountKey } },
+				};
+				this.#layouts.set(destPlace, wasActive ? activate(upgraded, existing.id) : upgraded);
+			} else {
+				this.#layouts.set(destPlace, addTab(destLayout, promotedTab, { activate: wasActive }));
+			}
+			if (wasActive) {
+				this.#active = destPlace;
+			}
+		}
+
+		this.#knownAgents.delete(pendingAgentId);
+		this.#commit();
+		return { found: true, wasActive, place: destPlace };
+	}
+
+	/**
+	 * Smoothly reverts a failed speculative `pending:<nonce>` AgentTab back into its original `DraftTab`
+	 * preserving `mountKey` so `<ThreadTabShell>` never unmounts and restores user input/focus cleanly.
+	 */
+	revertPendingAgentToDraft(
+		pendingAgentId: string,
+		restoredDraft: DraftTab,
+	): { found: boolean; wasActive: boolean; place?: string } {
+		this.#knownAgents.delete(pendingAgentId);
+		const currentPlace = this.placeOfAgent(pendingAgentId);
+		if (!currentPlace) return { found: false, wasActive: false };
+		const currentLayout = this.#layouts.get(currentPlace)!;
+		const pendingTabId = agentTabId(pendingAgentId);
+		const pendingTab = currentLayout.tabs[pendingTabId];
+		const group = groupOf(currentLayout, pendingTabId);
+		const wasActiveInGroup = Boolean(group && group.activeTabId === pendingTabId);
+		const wasActive = Boolean(
+			group &&
+				this.#active === currentPlace &&
+				currentLayout.activeGroupId === group.id &&
+				wasActiveInGroup,
+		);
+		const stableMountKey =
+			pendingTab?.kind === "agent"
+				? (pendingTab.mountKey ?? restoredDraft.mountKey ?? restoredDraft.id)
+				: (restoredDraft.mountKey ?? restoredDraft.id);
+		const nextDraft: DraftTab = { ...restoredDraft, mountKey: stableMountKey };
+		this.#layouts.set(
+			currentPlace,
+			replaceTab(currentLayout, pendingTabId, nextDraft, { activate: wasActiveInGroup }),
+		);
+		this.#commit();
+		return { found: true, wasActive, place: currentPlace };
 	}
 
 	/**
