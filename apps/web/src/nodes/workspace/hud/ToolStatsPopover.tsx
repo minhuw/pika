@@ -1,4 +1,7 @@
+import { X } from "lucide-react";
 import { useMemo } from "react";
+import { UI_ICON_STROKE } from "../../../components/icons";
+import { cx } from "../../../components/ui";
 import { sanitize } from "../../contract";
 import { fmtDurationMs, type AgentToolStatsTelemetry, type AgentTurnTelemetry } from "./types";
 
@@ -7,6 +10,9 @@ export interface ToolStatsPopoverProps {
 	turns?: readonly AgentTurnTelemetry[];
 	onSelectHotspot?: (callId: string) => void;
 	onClose: () => void;
+	onMouseEnter?: () => void;
+	onMouseLeave?: () => void;
+	className?: string;
 }
 
 function toolAccentVar(name: string, isError?: boolean): string {
@@ -24,7 +30,15 @@ function toolAccentVar(name: string, isError?: boolean): string {
 	return "var(--color-subtle)";
 }
 
-export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }: ToolStatsPopoverProps) {
+export function ToolStatsPopover({
+	toolStats,
+	turns,
+	onSelectHotspot,
+	onClose,
+	onMouseEnter,
+	onMouseLeave,
+	className,
+}: ToolStatsPopoverProps) {
 	const totalCalls = toolStats?.totalCalls ?? 0;
 	const totalDurationMs = toolStats?.totalDurationMs ?? 0;
 	const byTool = toolStats?.byTool ?? [];
@@ -59,11 +73,16 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 
 	return (
 		<div
-			role="dialog"
-			aria-label="Tool Execution and Latency"
-			data-hud-tools-popover=""
-			className="surface-popover hud-pop absolute right-0 bottom-[calc(100%+10px)] z-30 w-full max-w-[480px] rounded-[14px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+			onMouseEnter={onMouseEnter}
+			onMouseLeave={onMouseLeave}
+			className={cx("absolute right-0 bottom-full z-40 w-[min(480px,calc(100vw-24px))] pb-2", className)}
 		>
+			<div
+				role="dialog"
+				aria-label="Tool Execution and Latency"
+				data-hud-tools-popover=""
+				className="surface-popover hud-pop w-full rounded-[14px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+			>
 			<div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
 				<div className="flex items-center gap-2">
 					<span className="text-[13px] font-semibold text-ink">Tool Execution &amp; Latency</span>
@@ -80,7 +99,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 					data-close-tool-stats=""
 					className="flex size-6 items-center justify-center rounded-[6px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 				>
-					✕
+					<X size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 				</button>
 			</div>
 
@@ -201,6 +220,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 					)}
 				</>
 			)}
+			</div>
 		</div>
 	);
 }

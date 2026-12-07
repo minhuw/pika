@@ -13,6 +13,10 @@ import {
 	HUD_UPWARD_TRAVEL_GRACE_MS,
 } from "../src/nodes/workspace/ComposerDock";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
+import {
+	HUD_STRIP_HOVER_OPEN_DELAY_MS,
+	HUD_STRIP_LEAVE_CLOSE_DELAY_MS,
+} from "../src/nodes/workspace/hud/HudBezel";
 import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
 import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
@@ -187,13 +191,15 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const telemetryPopover = container.querySelector<HTMLElement>("[data-hud-telemetry-popover]")!;
 		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
 
-		// Clicking the integrated Context bar opens the on-demand Telemetry & Context card without accidentally compacting.
+		// Clicking the integrated Context bar opens its focused Context Breakdown card without accidentally compacting.
 		fireEvent.click(telemetryTrigger);
 		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("true");
 		expect(telemetryPopover.getAttribute("data-open")).toBe("true");
+		expect(container.querySelector("[data-hud-token-popover]")?.getAttribute("data-open")).toBe("false");
+		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
 		expect(onCompact).not.toHaveBeenCalled();
 
-		// Context Memory Map + breakdown + headroom are revealed on demand.
+		// Context Memory Map + breakdown + headroom live exclusively in the Context card.
 		const ctxCard = telemetryPopover.querySelector<HTMLElement>("[data-hud-context-breakdown]")!;
 		expect(ctxCard.textContent).toContain("Context");
 		expect(ctxCard.textContent).toContain("System");
@@ -204,22 +210,32 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expect(ctxCard.textContent).toContain("96.3k / 250k");
 		expect(ctxCard.textContent).toContain("153.7k free");
 
-		// Token & Cost breakdowns switch cleanly on demand inside the card (or via top strip Cost trigger).
-		const tokCard = telemetryPopover.querySelector("[data-hud-token-breakdown]")!;
-		expect(tokCard.textContent).toContain("Token Breakdown");
-		expect(tokCard.textContent).toContain("Cached Read");
-		expect(tokCard.textContent).toContain("Cached Write");
-		expect(tokCard.textContent).toContain("75% cached");
+		// Token Breakdown and Cost Breakdown are separate split popovers (mutually exclusive with Context).
+		fireEvent.click(bezel.querySelector("[data-hud-tokens-trigger]")!);
+		const tokPopover = container.querySelector<HTMLElement>("[data-hud-token-popover]")!;
+		expect(tokPopover.getAttribute("data-open")).toBe("true");
+		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
+		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
+		expect(tokPopover.textContent).toContain("Token Breakdown");
+		expect(tokPopover.textContent).toContain("Cached Read");
+		expect(tokPopover.textContent).toContain("Cached Write");
+		expect(tokPopover.textContent).toContain("75% cached");
+		expect(tokPopover.textContent).toContain("82.6k tokens");
 
 		fireEvent.click(bezel.querySelector("[data-hud-cost-trigger]")!);
-		const costCard = telemetryPopover.querySelector("[data-hud-cost-breakdown]")!;
-		expect(costCard.textContent).toContain("Cost Breakdown");
-		expect(costCard.textContent).toContain("Fast");
-		expect(costCard.textContent).toContain("Cache Savings");
-		expect(costCard.textContent).toContain("-$0.42");
-		expect(costCard.textContent).toContain("Session Total");
+		const costPopover = container.querySelector<HTMLElement>("[data-hud-cost-popover]")!;
+		expect(costPopover.getAttribute("data-open")).toBe("true");
+		expect(tokPopover.getAttribute("data-open")).toBe("false");
+		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
+		expect(costPopover.textContent).toContain("Cost Breakdown");
+		expect(costPopover.textContent).toContain("Fast");
+		expect(costPopover.textContent).toContain("Cache Savings");
+		expect(costPopover.textContent).toContain("-$0.42");
+		expect(costPopover.textContent).toContain("Session Total");
 
-		// Clicking Compact inside the Telemetry card invokes onCompact and closes the popover.
+		// Clicking Compact inside the Context card invokes onCompact and closes the popover.
+		fireEvent.click(telemetryTrigger);
+		expect(telemetryPopover.getAttribute("data-open")).toBe("true");
 		const compactBtn = telemetryPopover.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
 		expect(compactBtn.textContent).toContain("Compact");
 		expect(compactBtn.getAttribute("data-context-usage-meter")).toBe("");
@@ -270,6 +286,97 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		// Escape closes open HUD popover cleanly.
 		fireEvent.keyDown(container.querySelector("[data-composer-dock]")!, { key: "Escape" });
 		expect(container.querySelector("[data-hud-tools-popover]")).toBeNull();
+	});
+
+	it("opens Performance Waterfall, Context, Tools, Token, and Cost split cards on hover, switches seamlessly, pins on click, and suppresses hover while ModelPicker is open", () => {
+		vi.useFakeTimers();
+
+		const { container } = render(
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				thinking="high"
+				serviceTier="fast"
+				telemetry={SAMPLE_TELEMETRY}
+				onCompact={() => {}}
+				onSelectModel={() => {}}
+				onThinkingChange={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+
+		const wfTrigger = container.querySelector<HTMLButtonElement>("[data-hud-wf-trigger]")!;
+		const ctxTrigger = container.querySelector<HTMLButtonElement>("[data-hud-telemetry-trigger]")!;
+		const toolsTrigger = container.querySelector<HTMLButtonElement>("[data-hud-tools-trigger]")!;
+		const tokensTrigger = container.querySelector<HTMLButtonElement>("[data-hud-tokens-trigger]")!;
+		const costTrigger = container.querySelector<HTMLButtonElement>("[data-hud-cost-trigger]")!;
+
+		// 1. Hovering Performance opens Live Turn Waterfall after the hover-intent delay.
+		fireEvent.mouseEnter(wfTrigger);
+		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
+		act(() => {
+			vi.advanceTimersByTime(HUD_STRIP_HOVER_OPEN_DELAY_MS + 10);
+		});
+		expect(container.querySelector("[data-hud-waterfall-popover]")).not.toBeNull();
+
+		// 2. Gliding across sibling triggers while in hover-peek switches instantaneously (0ms) and stays mutually exclusive.
+		fireEvent.mouseEnter(ctxTrigger);
+		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
+		expect(container.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).toBe("true");
+
+		fireEvent.mouseEnter(toolsTrigger);
+		expect(container.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).toBe("false");
+		expect(container.querySelector("[data-hud-tools-popover]")).not.toBeNull();
+
+		fireEvent.mouseEnter(tokensTrigger);
+		expect(container.querySelector("[data-hud-tools-popover]")).toBeNull();
+		expect(container.querySelector("[data-hud-token-popover]")?.getAttribute("data-open")).toBe("true");
+		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
+
+		fireEvent.mouseEnter(costTrigger);
+		expect(container.querySelector("[data-hud-token-popover]")?.getAttribute("data-open")).toBe("false");
+		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("true");
+
+		// 3. Moving pointer up into the Cost popover cancels close and keeps it open; leaving closes after grace delay.
+		fireEvent.mouseLeave(costTrigger, { clientY: 100 });
+		fireEvent.mouseEnter(container.querySelector("[data-hud-cost-popover]")!.parentElement!);
+		act(() => {
+			vi.advanceTimersByTime(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 200);
+		});
+		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("true");
+
+		fireEvent.mouseLeave(container.querySelector("[data-hud-cost-popover]")!.parentElement!, { clientY: 0 });
+		act(() => {
+			vi.advanceTimersByTime(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 20);
+		});
+		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
+
+		// 4. Clicking a hover-opened trigger pins it (does NOT flash closed) and keeps it open after mouseLeave.
+		fireEvent.mouseEnter(wfTrigger);
+		act(() => {
+			vi.advanceTimersByTime(HUD_STRIP_HOVER_OPEN_DELAY_MS + 10);
+		});
+		expect(container.querySelector("[data-hud-waterfall-popover]")).not.toBeNull();
+		fireEvent.click(wfTrigger);
+		fireEvent.mouseLeave(wfTrigger, { clientY: 500 });
+		act(() => {
+			vi.advanceTimersByTime(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 200);
+		});
+		expect(container.querySelector("[data-hud-waterfall-popover]")).not.toBeNull();
+		// Clicking again unpins and closes.
+		fireEvent.click(wfTrigger);
+		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
+
+		// 5. While ModelPicker is open, hovering across the top telemetry strip is suppressed so upward travel never hijacks it.
+		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
+		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		fireEvent.mouseEnter(wfTrigger);
+		act(() => {
+			vi.advanceTimersByTime(HUD_STRIP_HOVER_OPEN_DELAY_MS + 100);
+		});
+		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
+		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 	});
 
 	it("cleans messy gateway model names like 'Grok 4.7 @ 500k', renders compact single-column picker for unmatched models, and expands benchmarks only for catalog-matched models", () => {

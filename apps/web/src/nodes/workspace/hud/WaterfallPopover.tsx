@@ -1,9 +1,15 @@
+import { X } from "lucide-react";
 import { useMemo, useState } from "react";
+import { UI_ICON_STROKE } from "../../../components/icons";
+import { cx } from "../../../components/ui";
 import { fmtCost, fmtDurationMs, fmtTok, type AgentTurnTelemetry } from "./types";
 
 export interface WaterfallPopoverProps {
 	turns?: readonly AgentTurnTelemetry[];
 	onClose: () => void;
+	onMouseEnter?: () => void;
+	onMouseLeave?: () => void;
+	className?: string;
 }
 
 function buildTurnDetail(turn: AgentTurnTelemetry): string {
@@ -28,7 +34,7 @@ function buildTurnDetail(turn: AgentTurnTelemetry): string {
 	return parts.join("  ");
 }
 
-export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
+export function WaterfallPopover({ turns, onClose, onMouseEnter, onMouseLeave, className }: WaterfallPopoverProps) {
 	const list = turns ?? [];
 	const [hoveredId, setHoveredId] = useState<string | null>(null);
 
@@ -57,11 +63,16 @@ export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
 
 	return (
 		<div
-			role="dialog"
-			aria-label="Live Turn Waterfall"
-			data-hud-waterfall-popover=""
-			className="surface-popover hud-pop absolute bottom-[calc(100%+10px)] left-0 z-30 w-full max-w-[540px] rounded-[14px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+			onMouseEnter={onMouseEnter}
+			onMouseLeave={onMouseLeave}
+			className={cx("absolute bottom-full left-0 z-40 w-[min(540px,calc(100vw-24px))] pb-2", className)}
 		>
+			<div
+				role="dialog"
+				aria-label="Live Turn Waterfall"
+				data-hud-waterfall-popover=""
+				className="surface-popover hud-pop w-full rounded-[14px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+			>
 			<div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
 				<div className="flex items-center gap-2">
 					<span className="text-[13px] font-semibold text-ink">Live Turn Waterfall</span>
@@ -76,7 +87,7 @@ export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
 					data-close-waterfall=""
 					className="flex size-6 items-center justify-center rounded-[6px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 				>
-					✕
+					<X size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 				</button>
 			</div>
 
@@ -159,6 +170,7 @@ export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
 					</div>
 				</>
 			)}
+			</div>
 		</div>
 	);
 }

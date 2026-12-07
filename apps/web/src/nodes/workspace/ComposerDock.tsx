@@ -33,11 +33,10 @@ import { rankPaths } from "../fuzzy";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
 import { useOptionalTargetAgentStream } from "./AgentStreamContext";
-import { ContextTelemetryTrigger } from "./hud/HudBezel";
+import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
 import { EffortBars, inferMaker, MakerLogo, ServiceTierIcon } from "./hud/modelIcons";
-import { ToolStatsPopover } from "./hud/ToolStatsPopover";
 import {
 	SERVICE_TIERS,
 	thinkingBarCount,
@@ -47,7 +46,6 @@ import {
 	type AgentTelemetrySnapshot,
 	type ServiceTier,
 } from "./hud/types";
-import { WaterfallPopover } from "./hud/WaterfallPopover";
 import { ModeStatusPill } from "./ModeStatusPill";
 import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
@@ -63,30 +61,6 @@ import { useDelayedPending } from "./useDelayedPending";
 
 function supportsCssFieldSizing(): boolean {
 	return typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
-}
-
-function LiveWaterfallPopover({
-	fallbackTelemetry,
-	onClose,
-}: {
-	fallbackTelemetry?: AgentTelemetrySnapshot;
-	onClose: () => void;
-}) {
-	const stream = useOptionalTargetAgentStream();
-	const telemetry = stream?.telemetry ?? fallbackTelemetry;
-	return <WaterfallPopover turns={telemetry?.turns} onClose={onClose} />;
-}
-
-function LiveToolStatsPopover({
-	fallbackTelemetry,
-	onClose,
-}: {
-	fallbackTelemetry?: AgentTelemetrySnapshot;
-	onClose: () => void;
-}) {
-	const stream = useOptionalTargetAgentStream();
-	const telemetry = stream?.telemetry ?? fallbackTelemetry;
-	return <ToolStatsPopover toolStats={telemetry?.toolStats} turns={telemetry?.turns} onClose={onClose} />;
 }
 
 function LiveCompactContextUsageMeter({
@@ -139,7 +113,7 @@ export type AutocompleteTrigger =
 	| { kind: "file"; query: string; start: number; end: number }
 	| { kind: "slash"; query: string; start: number; end: number };
 
-type ActiveHudPopover = "model" | "telemetry" | "waterfall" | "tools" | null;
+type ActiveHudPopover = "model" | HudStripPopover;
 
 const MAX_AUTOCOMPLETE_ITEMS = 10;
 const MAX_TEXTAREA_HEIGHT_PX = 192; // max-h-48
@@ -646,11 +620,9 @@ export function ComposerDock({
 	const autocompleteListId = useId();
 
 	const modelPickerOpen = activePopover === "model";
-	const telemetryOpen = activePopover === "telemetry";
-	const waterfallOpen = activePopover === "waterfall";
-	const toolStatsOpen = activePopover === "tools";
+	const stripPopover: HudStripPopover = activePopover !== null && activePopover !== "model" ? activePopover : null;
 
-	const catalog = useModelCatalog(modelPickerOpen || telemetryOpen || Boolean(telemetry?.usage));
+	const catalog = useModelCatalog(modelPickerOpen || stripPopover !== null || Boolean(telemetry?.usage));
 
 	const cancelModelOpenTimer = useCallback(() => {
 		if (modelOpenTimerRef.current !== null) {
@@ -1187,13 +1159,7 @@ export function ComposerDock({
 				<ChangesReviewBar changedFiles={changedFiles} onReviewChanges={onReviewChanges} disabled={disabled} />
 			)}
 
-			{/* Mutually-exclusive HUD Popovers anchored cleanly above the HUD frame */}
-			{!compact && waterfallOpen && (
-				<LiveWaterfallPopover fallbackTelemetry={telemetry} onClose={() => setActivePopover(null)} />
-			)}
-			{!compact && toolStatsOpen && (
-				<LiveToolStatsPopover fallbackTelemetry={telemetry} onClose={() => setActivePopover(null)} />
-			)}
+			{/* Model Picker popover anchored cleanly above the HUD frame (top-strip popovers live flush on HudBezel) */}
 			<ModelPickerPopover
 				providers={providers}
 				provider={provider}
@@ -1357,24 +1323,13 @@ export function ComposerDock({
 						chartEffort={chartEffort}
 						running={running}
 						disabled={disabled}
-						open={telemetryOpen}
-						onOpenChange={(next) => {
+						activePopover={stripPopover}
+						onActivePopoverChange={(next) => {
 							cancelModelOpenTimer();
 							cancelModelCloseTimer();
-							setActivePopover(next ? "telemetry" : null);
+							setActivePopover(next);
 						}}
-						waterfallOpen={waterfallOpen}
-						onToggleWaterfall={() => {
-							cancelModelOpenTimer();
-							cancelModelCloseTimer();
-							setActivePopover((cur) => (cur === "waterfall" ? null : "waterfall"));
-						}}
-						toolStatsOpen={toolStatsOpen}
-						onToggleToolStats={() => {
-							cancelModelOpenTimer();
-							cancelModelCloseTimer();
-							setActivePopover((cur) => (cur === "tools" ? null : "tools"));
-						}}
+						suppressHover={modelPickerOpen || effortMenuOpen || autocompleteOpen}
 					/>
 				)}
 

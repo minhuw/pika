@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../../components/ui";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
 import { formatContextWindow } from "../modelPreferences";
 import { WorkingRing } from "../status";
 import { modelMetrics, type ModelCatalogEntry } from "./modelCatalogClient";
-import { CompactCompressIcon, CubeTokensIcon, ReceiptCostIcon, ServiceTierIcon, WaterfallIcon, WrenchToolIcon } from "./modelIcons";
+import { CompactCompressIcon, CubeTokensIcon, ReceiptCostIcon, ServiceTierIcon, WrenchToolIcon } from "./modelIcons";
+import { ToolStatsPopover } from "./ToolStatsPopover";
 import {
 	fmtCost,
 	fmtDurationMs,
@@ -15,6 +16,13 @@ import {
 	type ChartEffort,
 	type ServiceTier,
 } from "./types";
+import { WaterfallPopover } from "./WaterfallPopover";
+
+export type HudStripPopover = "waterfall" | "context" | "tools" | "tokens" | "cost" | null;
+
+export const HUD_STRIP_HOVER_OPEN_DELAY_MS = 90;
+export const HUD_STRIP_UPWARD_GRACE_MS = 280;
+export const HUD_STRIP_LEAVE_CLOSE_DELAY_MS = 160;
 
 export interface HudBezelProps {
 	telemetry?: AgentTelemetrySnapshot;
@@ -28,13 +36,20 @@ export interface HudBezelProps {
 	chartEffort?: ChartEffort;
 	running?: boolean;
 	disabled?: boolean;
-	/** Optional controlled open state for mutual exclusion with sibling composer popovers. */
+	/** Unified controlled active strip popover for mutual exclusion with sibling composer popovers. */
+	activePopover?: HudStripPopover;
+	onActivePopoverChange?: (next: HudStripPopover) => void;
+	/** Suppresses hover-open while a bottom composer popover (e.g. ModelPicker) is open so upward cursor travel never hijacks it. */
+	suppressHover?: boolean;
+	/** Optional callback invoked when clicking a tool hotspot inside ToolStatsPopover. */
+	onSelectHotspot?: (callId: string) => void;
+	/** Legacy/standalone props preserved for direct callers and unit tests. */
 	open?: boolean;
 	onOpenChange?: (open: boolean) => void;
-	waterfallOpen: boolean;
-	onToggleWaterfall: () => void;
-	toolStatsOpen: boolean;
-	onToggleToolStats: () => void;
+	waterfallOpen?: boolean;
+	onToggleWaterfall?: () => void;
+	toolStatsOpen?: boolean;
+	onToggleToolStats?: () => void;
 }
 
 export type ContextTelemetryTriggerProps = HudBezelProps;
@@ -66,11 +81,13 @@ function buildSparklinePoints(samples: readonly number[] | undefined): { points:
 /**
  * Integrated top telemetry status strip inside `.surface-composer` (`docs/specs/DESIGN_SYSTEM.md`).
  *
- * Single-layer hairline top band (`h-[30px]`, `border-b border-line/70`, `bg-soft/45`, `rounded-t-[11px]`):
- * - Left: live sparkline, `tok/s`, and `TTFT` (clicks toggle `LiveWaterfallPopover`).
- * - Center: 5-segment micro context meter + tabular `%` (clicks open the Context & Token/Cost Breakdown `.surface-popover`).
- * - Right: tool count + latency (`LiveToolStatsPopover`), session tokens, and cost (open Breakdown directly on their tab).
- * - Zero double borders, zero separate outer bezel box, zero duplication with bottom composer controls.
+ * Single-layer hairline top band (`h-[30px]`, `border-b border-line/70`, `bg-soft/45`, `rounded-t-[11px]`) with
+ * five dedicated, mutually-exclusive hover-to-peek + click-to-pin popovers anchored flush above the strip:
+ * - Left: sparkline, `tok/s`, and `TTFT` -> Live Turn Waterfall (`WaterfallPopover`)
+ * - Center: 5-segment micro context meter + `%` -> Context Breakdown & Compact action
+ * - Right: tool calls + latency -> Tool Execution & Latency (`ToolStatsPopover`)
+ * - Right: session tokens -> dedicated Token Breakdown card
+ * - Right: session cost -> dedicated Cost Breakdown card
  */
 export function ContextTelemetryTrigger({
 	telemetry: propTelemetry,
@@ -83,38 +100,127 @@ export function ContextTelemetryTrigger({
 	chartEffort = "high",
 	running = false,
 	disabled = false,
-	open: controlledOpen,
-	onOpenChange,
-	waterfallOpen,
-	onToggleWaterfall,
-	toolStatsOpen,
-	onToggleToolStats,
+	activePopover: controlledActivePopover,
+	onActivePopoverChange,
+	suppressHover = false,
+	onSelectHotspot,
+	open: legacyOpen,
+	onOpenChange: legacyOnOpenChange,
+	waterfallOpen: legacyWaterfallOpen,
+	onToggleWaterfall: legacyOnToggleWaterfall,
+	toolStatsOpen: legacyToolStatsOpen,
+	onToggleToolStats: legacyOnToggleToolStats,
 }: ContextTelemetryTriggerProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
 	const telemetry = stream?.telemetry ?? propTelemetry;
 	const contextUsage = stream?.contextUsage ?? propContextUsage;
-	const [localOpen, setLocalOpen] = useState(false);
-	const isOpen = controlledOpen ?? localOpen;
-	const [detailTab, setDetailTab] = useState<"tokens" | "cost">("tokens");
+
+	const [localActive, setLocalActive] = useState<HudStripPopover>(null);
+	const isControlledUnified = controlledActivePopover !== undefined;
+
+	const activePanel: HudStripPopover = isControlledUnified
+		? controlledActivePopover
+		: legacyWaterfallOpen
+			? "waterfall"
+			: legacyToolStatsOpen
+				? "tools"
+				: legacyOpen !== undefined
+					? legacyOpen
+						? (localActive === "tokens" || localActive === "cost" ? localActive : "context")
+						: null
+					: localActive;
+
+	const pinnedRef = useRef(false);
+	const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const wrapRef = useRef<HTMLDivElement>(null);
 
-	const setOpen = useCallback(
-		(next: boolean) => {
-			if (controlledOpen === undefined) setLocalOpen(next);
-			onOpenChange?.(next);
-		},
-		[controlledOpen, onOpenChange],
-	);
+	const cancelOpenTimer = useCallback(() => {
+		if (openTimerRef.current !== null) {
+			clearTimeout(openTimerRef.current);
+			openTimerRef.current = null;
+		}
+	}, []);
+
+	const cancelCloseTimer = useCallback(() => {
+		if (closeTimerRef.current !== null) {
+			clearTimeout(closeTimerRef.current);
+			closeTimerRef.current = null;
+		}
+	}, []);
 
 	useEffect(() => {
-		if (!isOpen) return;
+		return () => {
+			cancelOpenTimer();
+			cancelCloseTimer();
+		};
+	}, [cancelCloseTimer, cancelOpenTimer]);
+
+	// Reset pin state whenever all strip popovers are dismissed (including external Escape / outside click).
+	useEffect(() => {
+		if (activePanel === null) {
+			pinnedRef.current = false;
+		}
+	}, [activePanel]);
+
+	// Cancel pending hover-open timers if bottom composer popovers take over.
+	useEffect(() => {
+		if (suppressHover) {
+			cancelOpenTimer();
+		}
+	}, [cancelOpenTimer, suppressHover]);
+
+	const setActivePanel = useCallback(
+		(next: HudStripPopover) => {
+			if (isControlledUnified) {
+				onActivePopoverChange?.(next);
+				return;
+			}
+			setLocalActive(next);
+			if (next === "waterfall") {
+				if (!legacyWaterfallOpen) legacyOnToggleWaterfall?.();
+				legacyOnOpenChange?.(false);
+			} else if (next === "tools") {
+				if (!legacyToolStatsOpen) legacyOnToggleToolStats?.();
+				legacyOnOpenChange?.(false);
+			} else if (next === "context" || next === "tokens" || next === "cost") {
+				if (legacyWaterfallOpen) legacyOnToggleWaterfall?.();
+				if (legacyToolStatsOpen) legacyOnToggleToolStats?.();
+				legacyOnOpenChange?.(true);
+			} else {
+				if (legacyWaterfallOpen) legacyOnToggleWaterfall?.();
+				if (legacyToolStatsOpen) legacyOnToggleToolStats?.();
+				legacyOnOpenChange?.(false);
+			}
+		},
+		[
+			isControlledUnified,
+			legacyOnOpenChange,
+			legacyOnToggleToolStats,
+			legacyOnToggleWaterfall,
+			legacyToolStatsOpen,
+			legacyWaterfallOpen,
+			onActivePopoverChange,
+		],
+	);
+
+	const closePopover = useCallback(() => {
+		cancelOpenTimer();
+		cancelCloseTimer();
+		pinnedRef.current = false;
+		setActivePanel(null);
+	}, [cancelCloseTimer, cancelOpenTimer, setActivePanel]);
+
+	// Close on outside click or Escape when used standalone (ComposerDock also handles this globally).
+	useEffect(() => {
+		if (activePanel === null) return;
 		const onPointerDown = (event: MouseEvent) => {
 			if (!wrapRef.current?.contains(event.target as Node)) {
-				setOpen(false);
+				closePopover();
 			}
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === "Escape") setOpen(false);
+			if (event.key === "Escape") closePopover();
 		};
 		document.addEventListener("mousedown", onPointerDown);
 		document.addEventListener("keydown", onKeyDown);
@@ -122,7 +228,96 @@ export function ContextTelemetryTrigger({
 			document.removeEventListener("mousedown", onPointerDown);
 			document.removeEventListener("keydown", onKeyDown);
 		};
-	}, [isOpen, setOpen]);
+	}, [activePanel, closePopover]);
+
+	const scheduleClose = useCallback(
+		(delayMs: number) => {
+			cancelCloseTimer();
+			closeTimerRef.current = setTimeout(() => {
+				closeTimerRef.current = null;
+				if (!pinnedRef.current) {
+					setActivePanel(null);
+				}
+			}, delayMs);
+		},
+		[cancelCloseTimer, setActivePanel],
+	);
+
+	const handleTriggerEnter = useCallback(
+		(panel: Exclude<HudStripPopover, null>) => {
+			if (suppressHover) return;
+			cancelCloseTimer();
+			// Don't hijack an explicitly click-pinned card when passing over sibling triggers.
+			if (pinnedRef.current && activePanel !== null) return;
+			if (activePanel === panel) {
+				cancelOpenTimer();
+				return;
+			}
+			cancelOpenTimer();
+			if (activePanel !== null) {
+				// Already in hover-peek mode: switch instantaneously across adjacent status strip sections.
+				pinnedRef.current = false;
+				setActivePanel(panel);
+				return;
+			}
+			openTimerRef.current = setTimeout(() => {
+				openTimerRef.current = null;
+				pinnedRef.current = false;
+				setActivePanel(panel);
+			}, HUD_STRIP_HOVER_OPEN_DELAY_MS);
+		},
+		[activePanel, cancelCloseTimer, cancelOpenTimer, setActivePanel, suppressHover],
+	);
+
+	const handleTriggerLeave = useCallback(
+		(event: ReactMouseEvent<HTMLButtonElement>) => {
+			cancelOpenTimer();
+			if (activePanel === null || pinnedRef.current) return;
+			const rect = event.currentTarget.getBoundingClientRect();
+			const movingUp = rect.height > 0 && event.clientY <= rect.top + 4;
+			scheduleClose(movingUp ? HUD_STRIP_UPWARD_GRACE_MS : HUD_STRIP_LEAVE_CLOSE_DELAY_MS);
+		},
+		[activePanel, cancelOpenTimer, scheduleClose],
+	);
+
+	const handlePopoverEnter = useCallback(() => {
+		cancelCloseTimer();
+		cancelOpenTimer();
+	}, [cancelCloseTimer, cancelOpenTimer]);
+
+	const handlePopoverLeave = useCallback(
+		(event?: ReactMouseEvent<HTMLDivElement>) => {
+			if (activePanel === null || pinnedRef.current) return;
+			if (event) {
+				const rect = event.currentTarget.getBoundingClientRect();
+				const movingDown = rect.height > 0 && event.clientY >= rect.bottom - 4;
+				scheduleClose(movingDown ? HUD_STRIP_UPWARD_GRACE_MS : HUD_STRIP_LEAVE_CLOSE_DELAY_MS);
+				return;
+			}
+			scheduleClose(HUD_STRIP_LEAVE_CLOSE_DELAY_MS);
+		},
+		[activePanel, scheduleClose],
+	);
+
+	const handleTriggerClick = useCallback(
+		(panel: Exclude<HudStripPopover, null>) => {
+			cancelOpenTimer();
+			cancelCloseTimer();
+			if (activePanel === panel) {
+				if (!pinnedRef.current) {
+					// Clicking a hover-opened card pins it open instead of flashing closed.
+					pinnedRef.current = true;
+				} else {
+					pinnedRef.current = false;
+					setActivePanel(null);
+				}
+				return;
+			}
+			pinnedRef.current = true;
+			setActivePanel(panel);
+		},
+		[activePanel, cancelCloseTimer, cancelOpenTimer, setActivePanel],
+	);
 
 	const spark = useMemo(() => buildSparklinePoints(telemetry?.sparkline), [telemetry?.sparkline]);
 	const liveTps =
@@ -282,14 +477,11 @@ export function ContextTelemetryTrigger({
 				? "text-yellow"
 				: "text-muted";
 
-	const toggleBreakdownTab = (tab: "tokens" | "cost") => {
-		if (isOpen && detailTab === tab) {
-			setOpen(false);
-		} else {
-			setDetailTab(tab);
-			setOpen(true);
-		}
-	};
+	const waterfallOpen = activePanel === "waterfall";
+	const contextOpen = activePanel === "context";
+	const toolStatsOpen = activePanel === "tools";
+	const tokensOpen = activePanel === "tokens";
+	const costOpen = activePanel === "cost";
 
 	return (
 		<div
@@ -298,13 +490,13 @@ export function ContextTelemetryTrigger({
 			data-hud-telemetry-wrap=""
 			className="relative flex h-[30px] items-center justify-between gap-2 rounded-t-[11px] border-b border-line/70 bg-soft/45 px-2.5 font-sans text-[11px] text-muted select-none"
 		>
-			{/* 1. Left: Live Sparkline, tok/s & TTFT -> Waterfall */}
+			{/* 1. Left: Live Performance (Sparkline, tok/s & TTFT) -> Hover / Click Live Turn Waterfall */}
 			<button
 				type="button"
-				onClick={() => {
-					setOpen(false);
-					onToggleWaterfall();
-				}}
+				onMouseEnter={() => handleTriggerEnter("waterfall")}
+				onMouseLeave={handleTriggerLeave}
+				onClick={() => handleTriggerClick("waterfall")}
+				aria-haspopup="dialog"
 				aria-label="Inspect live turn waterfall"
 				aria-expanded={waterfallOpen}
 				data-hud-wf-trigger=""
@@ -348,26 +540,29 @@ export function ContextTelemetryTrigger({
 
 			<span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />
 
-			{/* 2. Center: Micro 5-Segment Context Bar -> Telemetry & Context Breakdown Popover */}
+			{/* 2. Center: Micro 5-Segment Context Bar -> Hover / Click Context Breakdown */}
 			<button
 				type="button"
-				onClick={() => setOpen(!isOpen)}
+				onMouseEnter={() => handleTriggerEnter("context")}
+				onMouseLeave={handleTriggerLeave}
+				onClick={() => handleTriggerClick("context")}
 				aria-haspopup="dialog"
-				aria-expanded={isOpen}
+				aria-expanded={contextOpen}
 				aria-busy={compacting || undefined}
 				aria-label={
 					compacting
 						? "Compacting context…"
 						: contextMap.hasData
-							? `Context ${contextMap.pct}% used — open telemetry and context details`
-							: "Open telemetry and context details"
+							? `Context ${contextMap.pct}% used — hover or click for context breakdown`
+							: "Inspect context usage details"
 				}
 				data-hud-telemetry-trigger=""
+				data-hud-context-map=""
 				data-hud-compacting={compacting ? "true" : undefined}
 				className={cx(
 					"inline-flex h-[22px] min-w-0 flex-1 items-center justify-center gap-2 rounded-[5px] px-1.5 transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
 					severityTone,
-					isOpen && "bg-hover text-ink",
+					contextOpen && "bg-hover text-ink",
 				)}
 			>
 				{compacting ? (
@@ -397,14 +592,14 @@ export function ContextTelemetryTrigger({
 
 			<span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />
 
-			{/* 3. Right: Tool Stats, Session Tokens & Cost */}
+			{/* 3. Right: Tool Stats | Session Tokens | Session Cost (each with its own split hover popover) */}
 			<div className="flex shrink-0 items-center gap-0.5">
 				<button
 					type="button"
-					onClick={() => {
-						setOpen(false);
-						onToggleToolStats();
-					}}
+					onMouseEnter={() => handleTriggerEnter("tools")}
+					onMouseLeave={handleTriggerLeave}
+					onClick={() => handleTriggerClick("tools")}
+					aria-haspopup="dialog"
 					aria-label="Inspect tool call count and execution latency"
 					aria-expanded={toolStatsOpen}
 					data-hud-tools-trigger=""
@@ -431,13 +626,16 @@ export function ContextTelemetryTrigger({
 
 				<button
 					type="button"
-					onClick={() => toggleBreakdownTab("tokens")}
-					aria-pressed={isOpen && detailTab === "tokens"}
+					onMouseEnter={() => handleTriggerEnter("tokens")}
+					onMouseLeave={handleTriggerLeave}
+					onClick={() => handleTriggerClick("tokens")}
+					aria-haspopup="dialog"
+					aria-expanded={tokensOpen}
 					aria-label="Inspect session token breakdown"
 					data-hud-tokens-trigger=""
 					className={cx(
 						"inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 font-mono text-[11px] text-muted transition-colors duration-[120ms] tnum outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-						isOpen && detailTab === "tokens" && "bg-hover text-ink",
+						tokensOpen && "bg-hover text-ink",
 					)}
 				>
 					<CubeTokensIcon size={11} />
@@ -448,13 +646,16 @@ export function ContextTelemetryTrigger({
 
 				<button
 					type="button"
-					onClick={() => toggleBreakdownTab("cost")}
-					aria-pressed={isOpen && detailTab === "cost"}
+					onMouseEnter={() => handleTriggerEnter("cost")}
+					onMouseLeave={handleTriggerLeave}
+					onClick={() => handleTriggerClick("cost")}
+					aria-haspopup="dialog"
+					aria-expanded={costOpen}
 					aria-label="Inspect session cost breakdown"
 					data-hud-cost-trigger=""
 					className={cx(
 						"inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 font-mono text-[11px] text-muted transition-colors duration-[120ms] tnum outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-						isOpen && detailTab === "cost" && "bg-hover text-ink",
+						costOpen && "bg-hover text-ink",
 					)}
 				>
 					<ReceiptCostIcon size={11} />
@@ -464,21 +665,33 @@ export function ContextTelemetryTrigger({
 				</button>
 			</div>
 
-			{/* On-Demand Context, Token & Cost Breakdown Popover */}
+			{/* Popover 1: Live Turn Waterfall (anchored flush above left performance meter) */}
+			{waterfallOpen && (
+				<WaterfallPopover
+					turns={telemetry?.turns}
+					onClose={closePopover}
+					onMouseEnter={handlePopoverEnter}
+					onMouseLeave={() => handlePopoverLeave()}
+				/>
+			)}
+
+			{/* Popover 2: Context Breakdown & Compact Action (centered directly above Context bar) */}
 			<div
+				onMouseEnter={handlePopoverEnter}
+				onMouseLeave={handlePopoverLeave}
 				className={cx(
-					"absolute right-0 bottom-full z-40 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
-					isOpen ? "visible pointer-events-auto translate-y-0 opacity-100" : "invisible pointer-events-none translate-y-1 opacity-0",
+					"absolute bottom-full left-1/2 z-40 -translate-x-1/2 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
+					contextOpen ? "visible pointer-events-auto translate-y-0 opacity-100" : "invisible pointer-events-none translate-y-1 opacity-0",
 				)}
 			>
 				<div
 					role="dialog"
-					aria-label="Session telemetry and context"
+					aria-label="Context window breakdown"
 					data-hud-telemetry-popover=""
-					data-open={isOpen ? "true" : "false"}
-					className="surface-popover w-[316px] max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+					data-hud-context-popover=""
+					data-open={contextOpen ? "true" : "false"}
+					className="surface-popover w-[296px] max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
 				>
-					{/* 1. Context Memory Map + Compact Action */}
 					<div data-hud-context-breakdown="">
 						<div className="flex items-center justify-between gap-2">
 							<div className="flex min-w-0 items-center gap-1.5">
@@ -505,7 +718,7 @@ export function ContextTelemetryTrigger({
 									aria-busy={compacting || undefined}
 									onClick={() => {
 										if (compacting) return;
-										setOpen(false);
+										closePopover();
 										onCompact();
 									}}
 									aria-label={compacting ? "Compacting context…" : `Compact context (${contextMap.pct}% used)`}
@@ -568,7 +781,7 @@ export function ContextTelemetryTrigger({
 									})}
 								</div>
 
-								<div className="mt-2 flex items-center justify-between text-[11px] tnum">
+								<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-[11px] tnum">
 									<span className="font-mono text-subtle">
 										{fmtTok(contextMap.used)} / {formatContextWindow(contextMap.window) ?? fmtTok(contextMap.window)}
 									</span>
@@ -583,130 +796,177 @@ export function ContextTelemetryTrigger({
 								</div>
 							</>
 						) : (
-							<div className="mt-2 rounded-[6px] bg-soft px-2.5 py-2 text-[11px] text-subtle">
+							<div className="mt-2.5 rounded-[6px] bg-soft px-2.5 py-2 text-[11px] text-subtle">
 								No context window usage recorded yet.
 							</div>
 						)}
 					</div>
+				</div>
+			</div>
 
-					{/* 2. Session Token & Cost Breakdown Tabs + Waterfall shortcut */}
-					<div className="mt-3 border-t border-line pt-3">
-						<div className="flex items-center justify-between gap-2">
-							<div className="flex items-center gap-1">
-								<button
-									type="button"
-									onClick={() => setDetailTab("tokens")}
-									aria-pressed={detailTab === "tokens"}
-									className={cx(
-										"inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2 text-[11px] transition-colors",
-										detailTab === "tokens" ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
-									)}
-								>
-									<CubeTokensIcon size={11} />
-									<span>Tokens</span>
-								</button>
-								<button
-									type="button"
-									onClick={() => setDetailTab("cost")}
-									aria-pressed={detailTab === "cost"}
-									className={cx(
-										"inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2 text-[11px] transition-colors",
-										detailTab === "cost" ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
-									)}
-								>
-									<ReceiptCostIcon size={11} />
-									<span>Cost</span>
-								</button>
-							</div>
-							<button
-								type="button"
-								onClick={() => {
-									setOpen(false);
-									onToggleWaterfall();
-								}}
-								className="inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
-							>
-								<WaterfallIcon size={11} />
-								<span>Waterfall</span>
-							</button>
-						</div>
+			{/* Popover 3: Tool Execution & Latency (anchored flush above right tools button) */}
+			{toolStatsOpen && (
+				<ToolStatsPopover
+					toolStats={telemetry?.toolStats}
+					turns={telemetry?.turns}
+					onSelectHotspot={onSelectHotspot}
+					onClose={closePopover}
+					onMouseEnter={handlePopoverEnter}
+					onMouseLeave={() => handlePopoverLeave()}
+				/>
+			)}
 
+			{/* Popover 4: Dedicated Split Token Breakdown Card (anchored flush above right Tokens button) */}
+			<div
+				onMouseEnter={handlePopoverEnter}
+				onMouseLeave={handlePopoverLeave}
+				className={cx(
+					"absolute right-0 bottom-full z-40 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
+					tokensOpen ? "visible pointer-events-auto translate-y-0 opacity-100" : "invisible pointer-events-none translate-y-1 opacity-0",
+				)}
+			>
+				<div
+					role="dialog"
+					aria-label="Session token breakdown"
+					data-hud-token-popover=""
+					data-hud-token-breakdown=""
+					data-open={tokensOpen ? "true" : "false"}
+					className="surface-popover w-[264px] max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+				>
+					<div className="flex items-center justify-between gap-2">
+						<span className="text-[13px] font-semibold text-ink">Token Breakdown</span>
 						{usageStats && (
-							<div className="mt-2.5">
-								{/* Token Breakdown panel */}
-								<div data-hud-token-breakdown="" className={cx(detailTab !== "tokens" && "hidden")}>
-									<div className="flex items-center justify-between text-[11px]">
-										<span className="text-subtle">Token Breakdown</span>
-										<span className="font-mono font-medium text-green tnum">{usageStats.cacheHitPct}% cached</span>
-									</div>
-									<div className="mt-1.5 space-y-0.5 text-[11px] tnum">
-										{usageStats.tokenRows.map((row) => {
-											const pct = usageStats.totalTok > 0 ? Math.round((row.val / usageStats.totalTok) * 100) : 0;
-											return (
-												<div key={row.label} className="flex items-center justify-between py-0.5">
-													<span className="inline-flex items-center gap-2 text-muted">
-														<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: row.color }} />
-														<span>{row.label}</span>
-													</span>
-													<span className="inline-flex items-baseline gap-2.5 font-mono">
-														<span className="font-medium text-ink">{fmtTok(row.val)}</span>
-														<span className="w-7 text-right text-subtle">{pct}%</span>
-													</span>
-												</div>
-											);
-										})}
-									</div>
-								</div>
-
-								{/* Cost Breakdown panel */}
-								<div data-hud-cost-breakdown="" className={cx(detailTab !== "cost" && "hidden")}>
-									{usageStats.totalCost !== undefined ? (
-										<>
-											<div className="flex items-center justify-between text-[11px]">
-												<span className="text-subtle">Cost Breakdown</span>
-												<span className="inline-flex items-center gap-1 text-muted">
-													<ServiceTierIcon tier={usageStats.resolvedTier} size={11} />
-													<span>{TIER_META[usageStats.resolvedTier].name}</span>
-												</span>
-											</div>
-											<div className="mt-1.5 space-y-0.5 text-[11px] tnum">
-												{usageStats.costRows.map((row) => {
-													const pct =
-														usageStats.totalCost && usageStats.totalCost > 0
-															? Math.round((row.cost / usageStats.totalCost) * 100)
-															: 0;
-													return (
-														<div key={row.label} className="flex items-center justify-between py-0.5">
-															<span className="inline-flex items-center gap-2 text-muted">
-																<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: row.color }} />
-																<span>{row.label}</span>
-															</span>
-															<span className="inline-flex items-baseline gap-2.5 font-mono">
-																<span className="text-subtle">{pct}%</span>
-																<span className="w-12 text-right font-medium text-ink">{fmtCost(row.cost)}</span>
-															</span>
-														</div>
-													);
-												})}
-											</div>
-											<div className="mt-1.5 flex items-center justify-between border-t border-line pt-1.5 text-[11px] tnum">
-												<span className="text-subtle">Cache Savings</span>
-												<span className="font-mono font-medium text-green">-{fmtCost(usageStats.cacheSaved)}</span>
-											</div>
-											<div className="mt-1 flex items-center justify-between text-[11px] tnum">
-												<span className="text-subtle">Session Total</span>
-												<span className="font-mono font-semibold text-ink">{fmtCost(usageStats.totalCost)}</span>
-											</div>
-										</>
-									) : (
-										<div className="rounded-[6px] bg-soft px-2.5 py-2 text-center text-[11px] text-subtle">
-											No session cost recorded yet.
-										</div>
-									)}
-								</div>
-							</div>
+							<span className="font-mono text-[11px] font-medium text-green tnum">{usageStats.cacheHitPct}% cached</span>
 						)}
 					</div>
+
+					{usageStats ? (
+						<>
+							<div className="mt-2.5 flex h-[6px] w-full gap-[1.5px] overflow-hidden rounded-full bg-soft">
+								{usageStats.tokenRows.map((row) => {
+									if (row.val <= 0 || usageStats.totalTok <= 0) return null;
+									const pct = Math.max(2, (row.val / usageStats.totalTok) * 100);
+									return (
+										<div
+											key={row.label}
+											className="h-full rounded-full"
+											style={{ width: `${pct.toFixed(1)}%`, background: row.color }}
+										/>
+									);
+								})}
+							</div>
+
+							<div className="mt-2 space-y-0.5 text-[12px] tnum">
+								{usageStats.tokenRows.map((row) => {
+									const pct = usageStats.totalTok > 0 ? Math.round((row.val / usageStats.totalTok) * 100) : 0;
+									return (
+										<div key={row.label} className="flex items-center justify-between py-0.5">
+											<span className="inline-flex items-center gap-2 text-muted">
+												<span className="inline-block h-2.5 w-[2.5px] rounded-full" style={{ background: row.color }} />
+												<span>{row.label}</span>
+											</span>
+											<span className="inline-flex items-baseline gap-2.5 font-mono text-[11px]">
+												<span className="font-medium text-ink">{fmtTok(row.val)}</span>
+												<span className="w-7 text-right text-subtle">{pct}%</span>
+											</span>
+										</div>
+									);
+								})}
+							</div>
+
+							<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-[11px] tnum">
+								<span className="text-subtle">Session Total</span>
+								<span className="font-mono font-semibold text-ink">{fmtTok(usageStats.totalTok)} tokens</span>
+							</div>
+						</>
+					) : (
+						<div className="mt-2.5 rounded-[6px] bg-soft px-2.5 py-2 text-center text-[11px] text-subtle">
+							No token usage recorded yet.
+						</div>
+					)}
+				</div>
+			</div>
+
+			{/* Popover 5: Dedicated Split Cost Breakdown Card (anchored flush above right Cost button) */}
+			<div
+				onMouseEnter={handlePopoverEnter}
+				onMouseLeave={handlePopoverLeave}
+				className={cx(
+					"absolute right-0 bottom-full z-40 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
+					costOpen ? "visible pointer-events-auto translate-y-0 opacity-100" : "invisible pointer-events-none translate-y-1 opacity-0",
+				)}
+			>
+				<div
+					role="dialog"
+					aria-label="Session cost breakdown"
+					data-hud-cost-popover=""
+					data-hud-cost-breakdown=""
+					data-open={costOpen ? "true" : "false"}
+					className="surface-popover w-[268px] max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+				>
+					<div className="flex items-center justify-between gap-2">
+						<span className="text-[13px] font-semibold text-ink">Cost Breakdown</span>
+						{usageStats && (
+							<span className="inline-flex items-center gap-1 text-[11px] text-muted">
+								<ServiceTierIcon tier={usageStats.resolvedTier} size={11} />
+								<span>{TIER_META[usageStats.resolvedTier].name}</span>
+							</span>
+						)}
+					</div>
+
+					{usageStats && usageStats.totalCost !== undefined ? (
+						<>
+							<div className="mt-2.5 flex h-[6px] w-full gap-[1.5px] overflow-hidden rounded-full bg-soft">
+								{usageStats.costRows.map((row) => {
+									if (row.cost <= 0 || !usageStats.totalCost || usageStats.totalCost <= 0) return null;
+									const pct = Math.max(2, (row.cost / usageStats.totalCost) * 100);
+									return (
+										<div
+											key={row.label}
+											className="h-full rounded-full"
+											style={{ width: `${pct.toFixed(1)}%`, background: row.color }}
+										/>
+									);
+								})}
+							</div>
+
+							<div className="mt-2 space-y-0.5 text-[12px] tnum">
+								{usageStats.costRows.map((row) => {
+									const pct =
+										usageStats.totalCost && usageStats.totalCost > 0
+											? Math.round((row.cost / usageStats.totalCost) * 100)
+											: 0;
+									return (
+										<div key={row.label} className="flex items-center justify-between py-0.5">
+											<span className="inline-flex items-center gap-2 text-muted">
+												<span className="inline-block h-2.5 w-[2.5px] rounded-full" style={{ background: row.color }} />
+												<span>{row.label}</span>
+											</span>
+											<span className="inline-flex items-baseline gap-2.5 font-mono text-[11px]">
+												<span className="text-subtle">{pct}%</span>
+												<span className="w-12 text-right font-medium text-ink">{fmtCost(row.cost)}</span>
+											</span>
+										</div>
+									);
+								})}
+							</div>
+
+							<div className="mt-2.5 space-y-1 border-t border-line pt-2 text-[11px] tnum">
+								<div className="flex items-center justify-between">
+									<span className="text-subtle">Cache Savings</span>
+									<span className="font-mono font-medium text-green">-{fmtCost(usageStats.cacheSaved)}</span>
+								</div>
+								<div className="flex items-center justify-between">
+									<span className="text-subtle">Session Total</span>
+									<span className="font-mono font-semibold text-ink">{fmtCost(usageStats.totalCost)}</span>
+								</div>
+							</div>
+						</>
+					) : (
+						<div className="mt-2.5 rounded-[6px] bg-soft px-2.5 py-2 text-center text-[11px] text-subtle">
+							No session cost recorded yet.
+						</div>
+					)}
 				</div>
 			</div>
 		</div>
