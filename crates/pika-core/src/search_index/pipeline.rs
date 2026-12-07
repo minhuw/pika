@@ -16,7 +16,7 @@ use crate::search_seam::{DocKey, SearchKind};
 use crate::tokenizer::{ParsedQuery, QueryToken, Token, parsed_query_matches_tokens, tokenize};
 use crate::traits::{Clock, MetaRead, Objects, SqlVal, ZstdCodec, assert_bind_limit};
 use crate::util::{base64_decode, base64url_encode, escape_html, format_iso_ms};
-use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys};
+use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
 
 use super::codec::{
     DocMeta, PdcDoc, PdcReader, PixReader, PostingBlock, SkipEntry, TermMeta, decode_all_postings,
@@ -35,6 +35,13 @@ pub const RECENCY_SECS: f64 = 30.0 * 86_400.0;
 pub const MAX_TREE_DEPTH: usize = 32;
 
 const CURSOR_PREFIX: &str = "cur:";
+const HIDDEN_FILTER_SQL: &str = " AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid) \
+     AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)";
+
+#[inline]
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| !s.is_empty())
+}
 
 #[inline]
 pub fn is_search_busy(err: &CoreError) -> bool {
@@ -126,33 +133,26 @@ pub fn decode_cursor(raw: &str) -> CoreResult<DocKey> {
 }
 
 pub fn parse_search_request(params: &SearchRequestParams<'_>) -> CoreResult<SearchRequest> {
-    let sort = match params.sort.filter(|s| !s.is_empty()) {
+    let sort = match non_empty(params.sort) {
         None | Some("newest") => SortOrder::Newest,
         Some("relevance") => SortOrder::Relevance,
         Some(_) => return Err(CoreError::BadRequest("sort must be newest or relevance".into())),
     };
-    let group = match params.group.filter(|s| !s.is_empty()) {
+    let group = match non_empty(params.group) {
         None | Some("entry") => GroupMode::Entry,
         Some("session") => GroupMode::Session,
         Some(_) => return Err(CoreError::BadRequest("group must be entry or session".into())),
     };
-    let exclude = params
-        .exclude
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let exclude = non_empty(params.exclude).map(str::to_owned);
     if exclude.is_some() && group != GroupMode::Session {
         return Err(CoreError::BadRequest("exclude needs group=session".into()));
     }
-    let prefix = match params.prefix.filter(|s| !s.is_empty()) {
+    let prefix = match non_empty(params.prefix) {
         None | Some("false") | Some("0") => false,
         Some("true") | Some("1") => true,
         Some(_) => return Err(CoreError::BadRequest("prefix must be true or false".into())),
     };
-    let cursor = params
-        .cursor
-        .filter(|s| !s.is_empty())
-        .map(decode_cursor)
-        .transpose()?;
+    let cursor = non_empty(params.cursor).map(decode_cursor).transpose()?;
     if cursor.is_some() {
         if sort == SortOrder::Relevance {
             return Err(CoreError::BadRequest("sort=relevance returns one page".into()));
@@ -178,12 +178,9 @@ pub fn parse_search_request(params: &SearchRequestParams<'_>) -> CoreResult<Sear
         sort,
         group,
         exclude,
-        device: params.device.filter(|s| !s.is_empty()).map(str::to_owned),
-        project: params.project.filter(|s| !s.is_empty()).map(str::to_owned),
-        project_key: params
-            .project_key
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        device: non_empty(params.device).map(str::to_owned),
+        project: non_empty(params.project).map(str::to_owned),
+        project_key: non_empty(params.project_key).map(str::to_owned),
         limit,
         cursor,
         scope: params.scope,
@@ -413,26 +410,18 @@ pub fn begin_search(
         let mut sql =
             String::from("SELECT s.sid, s.project, s.project_key FROM sessions s WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
-        let mut idx = 1;
-        if let Some(dev) = &req.device {
-            sql.push_str(&format!(" AND s.device = ?{idx}"));
-            params.push(SqlVal::Text(dev.clone()));
-            idx += 1;
-        }
-        if let Some(proj) = &req.project {
-            sql.push_str(&format!(" AND s.project = ?{idx}"));
-            params.push(SqlVal::Text(proj.clone()));
-            idx += 1;
-        }
-        if let Some(pk) = &req.project_key {
-            sql.push_str(&format!(" AND s.project_key = ?{idx}"));
-            params.push(SqlVal::Text(pk.clone()));
+        for (col, val) in [
+            ("device", &req.device),
+            ("project", &req.project),
+            ("project_key", &req.project_key),
+        ] {
+            if let Some(v) = val {
+                params.push(SqlVal::Text(v.clone()));
+                sql.push_str(&format!(" AND s.{col} = ?{}", params.len()));
+            }
         }
         if req.exclude_hidden || req.scope == ReadScope::Public {
-            sql.push_str(
-                " AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid) \
-                  AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)",
-            );
+            sql.push_str(HIDDEN_FILTER_SQL);
         }
         assert_bind_limit(&params)?;
         for row in r.query(&sql, &params)? {
@@ -658,6 +647,19 @@ fn token_matches_query_token(qt: &QueryToken, term: &[u8]) -> bool {
     }
 }
 
+#[inline]
+fn match_clause_at(
+    clause: &crate::tokenizer::QueryClause,
+    tokens: &[Token],
+    start: usize,
+) -> bool {
+    let base_pos = tokens[start].pos;
+    clause.tokens.iter().enumerate().all(|(j, qt)| {
+        tokens[start + j].pos == base_pos + j as u32
+            && token_matches_query_token(qt, &tokens[start + j].term)
+    })
+}
+
 /// Counts occurrences of `clause` inside pre-tokenized `tokens` (ordered by `pos` ascending).
 fn match_clause_in_tokens(clause: &crate::tokenizer::QueryClause, tokens: &[Token]) -> u32 {
     if clause.is_unsatisfiable || clause.tokens.is_empty() {
@@ -676,21 +678,22 @@ fn match_clause_in_tokens(clause: &crate::tokenizer::QueryClause, tokens: &[Toke
     }
     let mut hits = 0u32;
     for start in 0..=(tokens.len() - m) {
-        let base_pos = tokens[start].pos;
-        let mut ok = true;
-        for j in 0..m {
-            if tokens[start + j].pos != base_pos + j as u32
-                || !token_matches_query_token(&clause.tokens[j], &tokens[start + j].term)
-            {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
+        if match_clause_at(clause, tokens, start) {
             hits = hits.saturating_add(1);
         }
     }
     hits
+}
+
+#[inline]
+fn validate_term_meta(tm: &TermMeta, post_end: u64, msg: &str) -> CoreResult<()> {
+    if tm.post_range.start > tm.post_range.end
+        || tm.ppos_range.start > tm.ppos_range.end
+        || tm.post_range.end > post_end
+    {
+        return Err(CoreError::BadRequest(msg.into()));
+    }
+    Ok(())
 }
 
 /// Evaluates one `QueryToken` against `.pix` dictionary & postings (NEVER touching `.ppos`).
@@ -718,12 +721,7 @@ async fn eval_split_query_token<O: Objects>(
         let Some(tm) = pix.lookup_term(objs, &qt.term).await? else {
             return Ok(None);
         };
-        if tm.post_range.start > tm.post_range.end
-            || tm.ppos_range.start > tm.ppos_range.end
-            || tm.post_range.end > pix.footer.post_end
-        {
-            return Err(CoreError::BadRequest("corrupt TermMeta range".into()));
-        }
+        validate_term_meta(&tm, pix.footer.post_end, "corrupt TermMeta range")?;
         let bytes = objs
             .get_range(&pix.pix_key, tm.post_range.start, tm.post_range.end)
             .await?;
@@ -754,14 +752,7 @@ async fn eval_split_query_token<O: Objects>(
     let mut min_start = u64::MAX;
     let mut max_end = 0u64;
     for (_, tm) in &term_list {
-        if tm.post_range.start > tm.post_range.end
-            || tm.ppos_range.start > tm.ppos_range.end
-            || tm.post_range.end > pix.footer.post_end
-        {
-            return Err(CoreError::BadRequest(
-                "corrupt prefix TermMeta range".into(),
-            ));
-        }
+        validate_term_meta(tm, pix.footer.post_end, "corrupt prefix TermMeta range")?;
         min_start = min_start.min(tm.post_range.start);
         max_end = max_end.max(tm.post_range.end);
     }
@@ -1033,6 +1024,104 @@ fn intersect_sorted_ords(mut lists: Vec<Vec<u32>>) -> Vec<u32> {
     common
 }
 
+async fn load_phrase_clause_states<O: Objects>(
+    objs: &O,
+    pix: &PixReader,
+    clause: &crate::tokenizer::QueryClause,
+) -> CoreResult<Option<(Vec<u32>, Vec<Vec<PhraseTermState>>)>> {
+    let mut token_ords: Vec<Vec<u32>> = Vec::with_capacity(clause.tokens.len());
+    let mut states: Vec<Vec<PhraseTermState>> = Vec::with_capacity(clause.tokens.len());
+    for qt in &clause.tokens {
+        let Some(m) = eval_split_query_token(objs, pix, qt, true).await? else {
+            return Ok(None);
+        };
+        token_ords.push(m.postings.into_iter().map(|(o, _)| o).collect());
+        let term_states = m
+            .raw_slices
+            .into_iter()
+            .map(PhraseTermState::from_raw)
+            .collect::<CoreResult<Vec<_>>>()?;
+        states.push(term_states);
+    }
+    let cand_ords = intersect_sorted_ords(token_ords);
+    if cand_ords.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((cand_ords, states)))
+}
+
+struct SplitLiveFilter<'a> {
+    allowed_sids: &'a RoaringBitmap,
+    dead_upto: &'a HashMap<u32, u32>,
+    dead_docs: &'a BTreeSet<(u32, u32, u16)>,
+    all_sids_allowed: bool,
+    no_tombstones: bool,
+    all_live_fast: bool,
+}
+
+impl<'a> SplitLiveFilter<'a> {
+    fn new(
+        seg: &IndexSegmentInfo,
+        allowed_sids: &'a RoaringBitmap,
+        dead_upto: &'a HashMap<u32, u32>,
+        dead_docs: &'a BTreeSet<(u32, u32, u16)>,
+    ) -> Self {
+        let all_sids_allowed = seg.sid_bitmap.is_subset(allowed_sids);
+        let no_tombstones = dead_upto.is_empty() && dead_docs.is_empty();
+        Self {
+            allowed_sids,
+            dead_upto,
+            dead_docs,
+            all_sids_allowed,
+            no_tombstones,
+            all_live_fast: all_sids_allowed && no_tombstones,
+        }
+    }
+
+    #[inline]
+    fn is_live(&self, m: &DocMeta) -> bool {
+        (self.all_sids_allowed || self.allowed_sids.contains(m.sid))
+            && (self.no_tombstones
+                || !is_doc_dead(m.sid, m.seq, m.part, self.dead_upto, self.dead_docs))
+    }
+
+    async fn check_live<O: Objects>(
+        &self,
+        objs: &O,
+        pix: &mut PixReader,
+        cache: &mut HashMap<u32, Option<DocMeta>>,
+        use_cache: bool,
+        ord: u32,
+    ) -> CoreResult<bool> {
+        if use_cache && let Some(cached) = cache.get(&ord) {
+            return Ok(cached.is_some());
+        }
+        let m = pix.get_doc_meta(objs, ord).await?;
+        let ok = self.is_live(&m);
+        if use_cache {
+            cache.insert(ord, ok.then_some(m));
+        }
+        Ok(ok)
+    }
+
+    async fn fetch_live_meta<O: Objects>(
+        &self,
+        objs: &O,
+        pix: &mut PixReader,
+        cache: &HashMap<u32, Option<DocMeta>>,
+        ord: u32,
+    ) -> CoreResult<Option<DocMeta>> {
+        if let Some(cached) = cache.get(&ord) {
+            return Ok(*cached);
+        }
+        let m = pix.get_doc_meta(objs, ord).await?;
+        if !self.all_live_fast && !self.is_live(&m) {
+            return Ok(None);
+        }
+        Ok(Some(m))
+    }
+}
+
 /// Fast path for `SortOrder::Newest` + `GroupMode::Entry` on a single split:
 /// - Intersects `.pix` `local_ord`s across ALL clauses first (zero `.ppos` I/O on non-intersecting docs)
 /// - Walks ascending `local_ord` (= strictly descending `DocKey`), checking `allowed_sids`,
@@ -1072,24 +1161,11 @@ async fn eval_split_all_clauses_newest<O: Objects>(
             };
             clause_ord_lists.push(m.postings.into_iter().map(|(o, _)| o).collect());
         } else {
-            let mut token_ords: Vec<Vec<u32>> = Vec::with_capacity(clause.tokens.len());
-            let mut states_for_clause: Vec<Vec<PhraseTermState>> =
-                Vec::with_capacity(clause.tokens.len());
-            for qt in &clause.tokens {
-                let Some(m) = eval_split_query_token(objs, &pix, qt, true).await? else {
-                    return Ok((Vec::new(), false));
-                };
-                token_ords.push(m.postings.into_iter().map(|(o, _)| o).collect());
-                let mut term_states = Vec::with_capacity(m.raw_slices.len());
-                for raw in m.raw_slices {
-                    term_states.push(PhraseTermState::from_raw(raw)?);
-                }
-                states_for_clause.push(term_states);
-            }
-            let cand_ords = intersect_sorted_ords(token_ords);
-            if cand_ords.is_empty() {
+            let Some((cand_ords, states_for_clause)) =
+                load_phrase_clause_states(objs, &pix, clause).await?
+            else {
                 return Ok((Vec::new(), false));
-            }
+            };
             clause_ord_lists.push(cand_ords);
             phrase_clauses.push(states_for_clause);
         }
@@ -1118,18 +1194,13 @@ async fn eval_split_all_clauses_newest<O: Objects>(
         start_idx = lo;
     }
 
-    let seg_all_sids_allowed = seg.sid_bitmap.is_subset(allowed_sids);
-    let seg_no_tombstones = dead_upto.is_empty() && dead_docs.is_empty();
-
+    let live = SplitLiveFilter::new(seg, allowed_sids, dead_upto, dead_docs);
     let mut matches = Vec::with_capacity(max_needed.min(common_ords.len().saturating_sub(start_idx)));
     let mut stopped_early = false;
 
     'ords: for &ord in &common_ords[start_idx..] {
         let meta = pix.get_doc_meta(objs, ord).await?;
-        if !seg_all_sids_allowed && !allowed_sids.contains(meta.sid) {
-            continue;
-        }
-        if !seg_no_tombstones && is_doc_dead(meta.sid, meta.seq, meta.part, dead_upto, dead_docs) {
+        if !live.is_live(&meta) {
             continue;
         }
         let key = meta.doc_key();
@@ -1175,15 +1246,12 @@ async fn eval_split_all_clauses<O: Objects>(
 ) -> CoreResult<(Vec<u64>, Vec<(u32, DocMeta, Vec<u32>)>)> {
     let (pix_key, ppos_key, _) = index_triplet_keys(uid, &seg.id);
     let mut pix = PixReader::open(objs, &pix_key).await?;
-
-    let seg_all_sids_allowed = seg.sid_bitmap.is_subset(allowed_sids);
-    let seg_no_tombstones = dead_upto.is_empty() && dead_docs.is_empty();
-    let all_live_fast = seg_all_sids_allowed && seg_no_tombstones;
+    let live = SplitLiveFilter::new(seg, allowed_sids, dead_upto, dead_docs);
 
     let mut per_clause_postings: Vec<Vec<(u32, u32)>> = Vec::with_capacity(q.clauses.len());
     let mut per_clause_live_df = vec![0u64; q.clauses.len()];
     let mut live_cache: HashMap<u32, Option<DocMeta>> = HashMap::new();
-    let use_live_cache = q.clauses.len() > 1 && !all_live_fast;
+    let use_live_cache = q.clauses.len() > 1 && !live.all_live_fast;
 
     for (ci, clause) in q.clauses.iter().enumerate() {
         if clause.is_unsatisfiable || clause.tokens.is_empty() {
@@ -1197,87 +1265,37 @@ async fn eval_split_all_clauses<O: Objects>(
                 None => Vec::new(),
             };
             if need_idf {
-                if all_live_fast {
-                    per_clause_live_df[ci] = postings.len() as u64;
+                per_clause_live_df[ci] = if live.all_live_fast {
+                    postings.len() as u64
                 } else {
                     let mut df = 0u64;
                     for &(ord, _) in &postings {
-                        let ok = if use_live_cache {
-                            if let Some(cached) = live_cache.get(&ord) {
-                                cached.is_some()
-                            } else {
-                                let m = pix.get_doc_meta(objs, ord).await?;
-                                let ok = (seg_all_sids_allowed || allowed_sids.contains(m.sid))
-                                    && (seg_no_tombstones
-                                        || !is_doc_dead(
-                                            m.sid, m.seq, m.part, dead_upto, dead_docs,
-                                        ));
-                                live_cache.insert(ord, ok.then_some(m));
-                                ok
-                            }
-                        } else {
-                            let m = pix.get_doc_meta(objs, ord).await?;
-                            (seg_all_sids_allowed || allowed_sids.contains(m.sid))
-                                && (seg_no_tombstones
-                                    || !is_doc_dead(m.sid, m.seq, m.part, dead_upto, dead_docs))
-                        };
-                        if ok {
+                        if live
+                            .check_live(objs, &mut pix, &mut live_cache, use_live_cache, ord)
+                            .await?
+                        {
                             df += 1;
                         }
                     }
-                    per_clause_live_df[ci] = df;
-                }
+                    df
+                };
             }
             per_clause_postings.push(postings);
         } else {
-            let mut token_ords: Vec<Vec<u32>> = Vec::with_capacity(clause.tokens.len());
-            let mut phrase_states: Vec<Vec<PhraseTermState>> =
-                Vec::with_capacity(clause.tokens.len());
-            let mut empty_tok = false;
-            for qt in &clause.tokens {
-                let Some(m) = eval_split_query_token(objs, &pix, qt, true).await? else {
-                    empty_tok = true;
-                    break;
-                };
-                token_ords.push(m.postings.into_iter().map(|(o, _)| o).collect());
-                let mut term_states = Vec::with_capacity(m.raw_slices.len());
-                for raw in m.raw_slices {
-                    term_states.push(PhraseTermState::from_raw(raw)?);
-                }
-                phrase_states.push(term_states);
-            }
-            if empty_tok {
+            let Some((cand_ords, mut phrase_states)) =
+                load_phrase_clause_states(objs, &pix, clause).await?
+            else {
                 per_clause_postings.push(Vec::new());
                 continue;
-            }
-            let cand_ords = intersect_sorted_ords(token_ords);
-            if cand_ords.is_empty() {
-                per_clause_postings.push(Vec::new());
-                continue;
-            }
+            };
             let mut results = Vec::new();
             for ord in cand_ords {
-                if !all_live_fast {
-                    let ok = if use_live_cache {
-                        if let Some(cached) = live_cache.get(&ord) {
-                            cached.is_some()
-                        } else {
-                            let m = pix.get_doc_meta(objs, ord).await?;
-                            let ok = (seg_all_sids_allowed || allowed_sids.contains(m.sid))
-                                && (seg_no_tombstones
-                                    || !is_doc_dead(m.sid, m.seq, m.part, dead_upto, dead_docs));
-                            live_cache.insert(ord, ok.then_some(m));
-                            ok
-                        }
-                    } else {
-                        let m = pix.get_doc_meta(objs, ord).await?;
-                        (seg_all_sids_allowed || allowed_sids.contains(m.sid))
-                            && (seg_no_tombstones
-                                || !is_doc_dead(m.sid, m.seq, m.part, dead_upto, dead_docs))
-                    };
-                    if !ok {
-                        continue;
-                    }
+                if !live.all_live_fast
+                    && !live
+                        .check_live(objs, &mut pix, &mut live_cache, use_live_cache, ord)
+                        .await?
+                {
+                    continue;
                 }
                 let tf = phrase_clause_tf_for_ord(objs, &ppos_key, &mut phrase_states, ord).await?;
                 if tf > 0 {
@@ -1302,21 +1320,9 @@ async fn eval_split_all_clauses<O: Objects>(
 
     let mut matches = Vec::new();
     if per_clause_postings.len() == 1 {
-        let plist = &per_clause_postings[0];
-        for &(ord, tf) in plist {
-            let meta = if let Some(cached) = live_cache.get(&ord) {
-                let Some(m) = cached else { continue };
-                *m
-            } else {
-                let m = pix.get_doc_meta(objs, ord).await?;
-                if !all_live_fast
-                    && !((seg_all_sids_allowed || allowed_sids.contains(m.sid))
-                        && (seg_no_tombstones
-                            || !is_doc_dead(m.sid, m.seq, m.part, dead_upto, dead_docs)))
-                {
-                    continue;
-                }
-                m
+        for &(ord, tf) in &per_clause_postings[0] {
+            let Some(meta) = live.fetch_live_meta(objs, &mut pix, &live_cache, ord).await? else {
+                continue;
             };
             if let Some(mk) = min_kept_key
                 && meta.doc_key() < mk
@@ -1358,19 +1364,8 @@ async fn eval_split_all_clauses<O: Objects>(
 
     matches.reserve(common.len().min(RELEVANCE_WINDOW));
     for (ord, tfs) in common {
-        let meta = if let Some(cached) = live_cache.get(&ord) {
-            let Some(m) = cached else { continue };
-            *m
-        } else {
-            let m = pix.get_doc_meta(objs, ord).await?;
-            if !all_live_fast
-                && !((seg_all_sids_allowed || allowed_sids.contains(m.sid))
-                    && (seg_no_tombstones
-                        || !is_doc_dead(m.sid, m.seq, m.part, dead_upto, dead_docs)))
-            {
-                continue;
-            }
-            m
+        let Some(meta) = live.fetch_live_meta(objs, &mut pix, &live_cache, ord).await? else {
+            continue;
         };
         if let Some(mk) = min_kept_key
             && meta.doc_key() < mk
@@ -2067,23 +2062,13 @@ fn preload_parents(
             for &sid in chunk {
                 parent_map.entry(sid).or_insert(None);
             }
-            let sql = if filter_hidden {
-                format!(
-                    "SELECT c.sid, s.sid, s.project, s.project_key FROM sessions c
-                     JOIN sessions s ON s.id = c.parent_session_id
-                     WHERE c.sid IN ({})
-                       AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
-                       AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)",
-                    placeholders(1, chunk.len())
-                )
-            } else {
-                format!(
-                    "SELECT c.sid, s.sid, s.project, s.project_key FROM sessions c
-                     JOIN sessions s ON s.id = c.parent_session_id
-                     WHERE c.sid IN ({})",
-                    placeholders(1, chunk.len())
-                )
-            };
+            let hidden = if filter_hidden { HIDDEN_FILTER_SQL } else { "" };
+            let sql = format!(
+                "SELECT c.sid, s.sid, s.project, s.project_key FROM sessions c
+                 JOIN sessions s ON s.id = c.parent_session_id
+                 WHERE c.sid IN ({}){hidden}",
+                placeholders(1, chunk.len())
+            );
             let params: Vec<SqlVal> = chunk.iter().map(|&s| SqlVal::Int(i64::from(s))).collect();
             assert_bind_limit(&params)?;
             for row in r.query(&sql, &params)? {
@@ -2158,18 +2143,13 @@ fn root_of(
         if path.len() > MAX_TREE_DEPTH {
             break current;
         }
-        let sql = if filter_hidden {
+        let hidden = if filter_hidden { HIDDEN_FILTER_SQL } else { "" };
+        let sql = format!(
             "SELECT s.sid, s.project, s.project_key FROM sessions c
              JOIN sessions s ON s.id = c.parent_session_id
-             WHERE c.sid = ?1
-               AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
-               AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)"
-        } else {
-            "SELECT s.sid, s.project, s.project_key FROM sessions c
-             JOIN sessions s ON s.id = c.parent_session_id
-             WHERE c.sid = ?1"
-        };
-        let Some(row) = r.query_opt(sql, &[SqlVal::Int(i64::from(current))])? else {
+             WHERE c.sid = ?1{hidden}"
+        );
+        let Some(row) = r.query_opt(&sql, sql_params![current])? else {
             break current;
         };
         let up_sid = row.get_u32(0)?;
@@ -2300,20 +2280,11 @@ pub fn resolve_groups(
     }
 
     if let Some(exclude_id) = &plan.req.exclude {
-        let row = if filter_hidden {
-            r.query_opt(
-                "SELECT s.sid, s.project, s.project_key FROM sessions s
-                 WHERE s.id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = s.sid)
-                   AND NOT EXISTS (SELECT 1 FROM hidden_sessions hs WHERE hs.id = s.id)",
-                &[SqlVal::Text(exclude_id.clone())],
-            )?
-        } else {
-            r.query_opt(
-                "SELECT s.sid, s.project, s.project_key FROM sessions s WHERE s.id = ?1",
-                &[SqlVal::Text(exclude_id.clone())],
-            )?
-        };
+        let hidden = if filter_hidden { HIDDEN_FILTER_SQL } else { "" };
+        let sql = format!(
+            "SELECT s.sid, s.project, s.project_key FROM sessions s WHERE s.id = ?1{hidden}"
+        );
+        let row = r.query_opt(&sql, sql_params![exclude_id.as_str()])?;
         if let Some(row) = row {
             let ex_sid = row.get_u32(0)?;
             let allowed_ex = match &published {
@@ -2418,17 +2389,8 @@ pub fn build_snippet(
             continue;
         }
         for i in 0..=(tokens.len() - m) {
-            let base = tokens[i].pos;
-            let mut ok = true;
-            for j in 0..m {
-                if tokens[i + j].pos != base + j as u32
-                    || !token_matches_query_token(&clause.tokens[j], &tokens[i + j].term)
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
+            if match_clause_at(clause, tokens, i) {
+                let base = tokens[i].pos;
                 instances.push((pi, base, base + (m as u32) - 1));
             }
         }
@@ -2690,6 +2652,26 @@ pub fn finalize_search(
     }
 }
 
+#[inline]
+fn downcast_core_err(e: anyhow::Error) -> CoreError {
+    e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
+}
+
+fn should_retry_missing_index_obj<M: crate::traits::Meta>(
+    meta: &M,
+    plan_rev: u64,
+    attempts: usize,
+    err: &CoreError,
+) -> bool {
+    attempts < 4
+        && matches!(err, CoreError::ServiceUnavailable(msg) if msg.starts_with("search index object missing:"))
+        && meta
+            .read(|r| catalog::get_u64_setting(r, SETTING_CATALOG_REV))
+            .ok()
+            .flatten()
+            .is_some_and(|cur| cur != plan_rev)
+}
+
 /// Convenience end-to-end search runner implementing:
 /// - Single `catalog_rev` retry from `begin_search` (`RFC-001` §1.2.4)
 /// - `sort=newest` stale-`rules_ver` `.pdc` drop backfill loop bounded by `cfg.max_pdc_fetches`
@@ -2735,54 +2717,31 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
         let res = 'backfill: loop {
             let mut plan = meta
                 .read(|r| Ok(begin_search(r, cfg, clock, uid, &req, Some(&q))?))
-                .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
+                .map_err(downcast_core_err)?;
             plan.max_pdc_fetches = cfg.max_pdc_fetches.saturating_sub(total_pdc_fetches);
             let window = match idx.collect(&plan, &q).await {
                 Ok(w) => w,
-                Err(CoreError::ServiceUnavailable(ref msg))
-                    if attempts < 4 && msg.starts_with("search index object missing:") =>
-                {
-                    let rev_changed = meta
-                        .read(|r| catalog::get_u64_setting(r, SETTING_CATALOG_REV))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|cur| cur != plan.catalog_rev);
-                    if rev_changed {
-                        continue 'retry;
-                    }
-                    return Err(CoreError::ServiceUnavailable(msg.clone()));
+                Err(e) if should_retry_missing_index_obj(meta, plan.catalog_rev, attempts, &e) => {
+                    continue 'retry;
                 }
                 Err(e) => return Err(e),
             };
             let (groups, mut picks) = match meta
                 .read(|r| Ok(resolve_groups(r, &plan, &window)?))
-                .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))
+                .map_err(downcast_core_err)
             {
                 Ok(v) => v,
-                Err(CoreError::Conflict(_)) if attempts < 4 => {
-                    continue 'retry;
-                }
+                Err(CoreError::Conflict(_)) if attempts < 4 => continue 'retry,
                 Err(e) => return Err(e),
             };
             if let ProjectionPlan::Entries { ref mut limit, .. } = picks {
-                let remaining = base_req.limit.saturating_sub(acc_entries.len());
-                *limit = remaining;
+                *limit = base_req.limit.saturating_sub(acc_entries.len());
             }
             let (projected, round_fetches) = match idx.project_with_fetches(&plan, &q, &picks).await
             {
                 Ok(v) => v,
-                Err(CoreError::ServiceUnavailable(ref msg))
-                    if attempts < 4 && msg.starts_with("search index object missing:") =>
-                {
-                    let rev_changed = meta
-                        .read(|r| catalog::get_u64_setting(r, SETTING_CATALOG_REV))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|cur| cur != plan.catalog_rev);
-                    if rev_changed {
-                        continue 'retry;
-                    }
-                    return Err(CoreError::ServiceUnavailable(msg.clone()));
+                Err(e) if should_retry_missing_index_obj(meta, plan.catalog_rev, attempts, &e) => {
+                    continue 'retry;
                 }
                 Err(e) => return Err(e),
             };
@@ -2817,9 +2776,7 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
                     if !missing_sids.is_empty() {
                         let extra = meta
                             .read(|r| Ok(load_session_metas(r, &missing_sids)?))
-                            .map_err(|e| {
-                                e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
-                            })?;
+                            .map_err(downcast_core_err)?;
                         final_groups.session_meta.extend(extra);
                     }
                     let final_has_more = has_more || acc_entries.len() > base_req.limit;

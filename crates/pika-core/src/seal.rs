@@ -168,6 +168,77 @@ fn split_inline_lines<'a>(
     Ok(out)
 }
 
+fn get_or_insert_tool_call<'a>(
+    map: &'a mut BTreeMap<String, PdxToolCall>,
+    order: &mut Vec<String>,
+    call_id: &str,
+) -> &'a mut PdxToolCall {
+    map.entry(call_id.to_owned()).or_insert_with(|| {
+        order.push(call_id.to_owned());
+        PdxToolCall {
+            call_id: call_id.to_owned(),
+            name: None,
+            arguments: None,
+            turn: None,
+            call_seq: None,
+            result_seq: None,
+            is_error: None,
+            started_at: None,
+            ended_at: None,
+            duration_ms: None,
+            output_size: None,
+        }
+    })
+}
+
+fn record_usage_event(
+    usage_events: &mut Vec<PdxUsageEvent>,
+    cur_turn: &mut Option<PdxTurn>,
+    ev: PdxUsageEvent,
+) {
+    if let Some(turn) = cur_turn {
+        for (slot, val) in turn.tokens.iter_mut().zip(ev.tokens) {
+            *slot += val;
+        }
+        turn.recorded_cost += ev.recorded_cost;
+    }
+    usage_events.push(ev);
+}
+
+fn record_upload_intent(
+    meta: &impl Meta,
+    key: &str,
+    upload_id: &str,
+    expires_at: i64,
+) -> CoreResult<()> {
+    meta.tx(|tx| {
+        catalog::insert_object_intents(
+            tx,
+            &[ObjectIntentRow {
+                key: key.to_owned(),
+                upload_id: Some(upload_id.to_owned()),
+                expires_at,
+            }],
+        )
+    })?;
+    Ok(())
+}
+
+fn rehydrate_if_needed(
+    stream_kind: PdxStreamKind,
+    raw: &[u8],
+    fact: &mut TailLineFacts,
+    cfg: &EngineConfig,
+) -> CoreResult<()> {
+    if fact.rehydrate_from_raw {
+        let raw_str = std::str::from_utf8(raw).map_err(|e| {
+            CoreError::BadRequest(format!("non-utf8 line during seal rehydrate: {e}"))
+        })?;
+        rehydrate_line_facts_for_pdx(stream_kind, raw_str, fact, cfg);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pdx_from_facts(
     stream_kind: PdxStreamKind,
@@ -227,25 +298,30 @@ fn build_pdx_from_facts(
                 });
             }
             LineFactPayload::Session(sf) => {
-                match sf {
-                    SessionLineFact::User { user_text, .. } => {
+                let mut open_new_turn =
+                    |text: &str,
+                     start_custom_type: Option<String>,
+                     turn_start_is_user: bool,
+                     only_if_idle: bool| {
+                        if only_if_idle && run_progress.is_in_progress(cur_turn.is_some()) {
+                            return;
+                        }
                         if let Some(prev) = cur_turn.take()
                             && !cur_turn_from_prev
                         {
                             turns.push(prev);
                         }
                         cur_turn_from_prev = false;
-                        let spill = (user_text.len() > 2048).then_some(PdxSpillRef {
-                            seq: f.seq,
-                            offset: f.offset,
-                            len: f.wire_len,
-                        });
                         cur_turn = Some(PdxTurn {
                             idx: next_turn_idx,
                             start_seq: f.seq,
                             end_seq: f.seq,
-                            user_text: user_text.clone(),
-                            user_text_spill: spill,
+                            user_text: text.to_owned(),
+                            user_text_spill: (text.len() > 2048).then_some(PdxSpillRef {
+                                seq: f.seq,
+                                offset: f.offset,
+                                len: f.wire_len,
+                            }),
                             at: f.ts,
                             duration_ms: 0,
                             model_calls: 0,
@@ -255,60 +331,26 @@ fn build_pdx_from_facts(
                             recorded_cost: 0.0,
                             final_text: None,
                             final_text_spill: None,
-                            start_custom_type: None,
+                            start_custom_type,
                         });
                         next_turn_idx = next_turn_idx.saturating_add(1);
                         run_progress = RunProgressState {
-                            turn_start_is_user: true,
-                            has_model_call: false,
-                            last_stop_reason: None,
-                            last_has_tool_calls: false,
-                            recovery_after_last_call: false,
+                            turn_start_is_user,
+                            ..RunProgressState::default()
                         };
+                    };
+                let fallback_at = || if last_at != 0 { Some(last_at) } else { started_at };
+
+                match sf {
+                    SessionLineFact::User { user_text, .. } => {
+                        open_new_turn(user_text, None, true, false);
                     }
                     SessionLineFact::CustomMessage {
                         display: true,
                         custom_type,
                         text,
                     } => {
-                        if !run_progress.is_in_progress(cur_turn.is_some()) {
-                            if let Some(prev) = cur_turn.take()
-                                && !cur_turn_from_prev
-                            {
-                                turns.push(prev);
-                            }
-                            cur_turn_from_prev = false;
-                            let spill = (text.len() > 2048).then_some(PdxSpillRef {
-                                seq: f.seq,
-                                offset: f.offset,
-                                len: f.wire_len,
-                            });
-                            cur_turn = Some(PdxTurn {
-                                idx: next_turn_idx,
-                                start_seq: f.seq,
-                                end_seq: f.seq,
-                                user_text: text.clone(),
-                                user_text_spill: spill,
-                                at: f.ts,
-                                duration_ms: 0,
-                                model_calls: 0,
-                                tool_calls: 0,
-                                tool_errors: 0,
-                                tokens: [0; 4],
-                                recorded_cost: 0.0,
-                                final_text: None,
-                                final_text_spill: None,
-                                start_custom_type: custom_type.clone(),
-                            });
-                            next_turn_idx = next_turn_idx.saturating_add(1);
-                            run_progress = RunProgressState {
-                                turn_start_is_user: false,
-                                has_model_call: false,
-                                last_stop_reason: None,
-                                last_has_tool_calls: false,
-                                recovery_after_last_call: false,
-                            };
-                        }
+                        open_new_turn(text, custom_type.clone(), false, true);
                     }
                     SessionLineFact::Assistant {
                         entry_id,
@@ -332,22 +374,20 @@ fn build_pdx_from_facts(
                         tool_calls,
                         ..
                     } => {
-                        let effective_at = at.or_else(|| {
-                            if last_at != 0 {
-                                Some(last_at)
-                            } else {
-                                started_at
-                            }
-                        });
+                        let effective_at = at.or_else(fallback_at);
                         let turn_idx = cur_turn.as_ref().map(|t| t.idx);
-                        usage_events.push(PdxUsageEvent {
-                            seq: f.seq,
-                            at: effective_at,
-                            requests: 1,
-                            tokens: *tokens,
-                            recorded_cost: *recorded_cost,
-                            pricing_state: *pricing_state,
-                        });
+                        record_usage_event(
+                            &mut usage_events,
+                            &mut cur_turn,
+                            PdxUsageEvent {
+                                seq: f.seq,
+                                at: effective_at,
+                                requests: 1,
+                                tokens: *tokens,
+                                recorded_cost: *recorded_cost,
+                                pricing_state: *pricing_state,
+                            },
+                        );
                         let mc_idx = model_calls.len();
                         model_calls.push(PdxModelCall {
                             seq: f.seq,
@@ -392,22 +432,11 @@ fn build_pdx_from_facts(
                                     summary_160: summary,
                                 });
                             }
-                            let entry = tool_calls_map.entry(tc.call_id.clone()).or_insert_with(|| {
-                                tool_call_order.push(tc.call_id.clone());
-                                PdxToolCall {
-                                    call_id: tc.call_id.clone(),
-                                    name: None,
-                                    arguments: None,
-                                    turn: None,
-                                    call_seq: None,
-                                    result_seq: None,
-                                    is_error: None,
-                                    started_at: None,
-                                    ended_at: None,
-                                    duration_ms: None,
-                                    output_size: None,
-                                }
-                            });
+                            let entry = get_or_insert_tool_call(
+                                &mut tool_calls_map,
+                                &mut tool_call_order,
+                                &tc.call_id,
+                            );
                             entry.name = tc.name.clone();
                             entry.arguments = tc.arguments.clone();
                             entry.turn = turn_idx;
@@ -422,10 +451,6 @@ fn build_pdx_from_facts(
                             turn.tool_calls = turn
                                 .tool_calls
                                 .saturating_add(u32::try_from(tool_calls.len()).unwrap_or(u32::MAX));
-                            for (slot, val) in turn.tokens.iter_mut().zip(*tokens) {
-                                *slot += val;
-                            }
-                            turn.recorded_cost += *recorded_cost;
                             if let Some(ft) = final_text {
                                 if ft.len() > 2048 {
                                     turn.final_text = None;
@@ -454,22 +479,15 @@ fn build_pdx_from_facts(
                         ..
                     } => {
                         let turn_idx = cur_turn.as_ref().map(|t| t.idx);
-                        let entry = tool_calls_map.entry(call_id.clone()).or_insert_with(|| {
-                            tool_call_order.push(call_id.clone());
-                            PdxToolCall {
-                                call_id: call_id.clone(),
-                                name: tool_name.clone(),
-                                arguments: None,
-                                turn: turn_idx,
-                                call_seq: None,
-                                result_seq: None,
-                                is_error: None,
-                                started_at: None,
-                                ended_at: None,
-                                duration_ms: None,
-                                output_size: None,
-                            }
-                        });
+                        let existed = tool_calls_map.contains_key(call_id);
+                        let entry = get_or_insert_tool_call(
+                            &mut tool_calls_map,
+                            &mut tool_call_order,
+                            call_id,
+                        );
+                        if !existed {
+                            entry.turn = turn_idx;
+                        }
                         if entry.name.is_none() {
                             entry.name = tool_name.clone();
                         }
@@ -493,50 +511,36 @@ fn build_pdx_from_facts(
                     | SessionLineFact::BranchSummary {
                         usage: Some((requests, tokens, recorded_cost, pricing_state)),
                     } => {
-                        let at = f.ts.or(if last_at != 0 {
-                            Some(last_at)
-                        } else {
-                            started_at
-                        });
-                        usage_events.push(PdxUsageEvent {
-                            seq: f.seq,
-                            at,
-                            requests: *requests,
-                            tokens: *tokens,
-                            recorded_cost: *recorded_cost,
-                            pricing_state: *pricing_state,
-                        });
-                        if let Some(turn) = &mut cur_turn {
-                            for (slot, val) in turn.tokens.iter_mut().zip(*tokens) {
-                                *slot += val;
-                            }
-                            turn.recorded_cost += *recorded_cost;
-                        }
+                        record_usage_event(
+                            &mut usage_events,
+                            &mut cur_turn,
+                            PdxUsageEvent {
+                                seq: f.seq,
+                                at: f.ts.or_else(fallback_at),
+                                requests: *requests,
+                                tokens: *tokens,
+                                recorded_cost: *recorded_cost,
+                                pricing_state: *pricing_state,
+                            },
+                        );
                     }
                     SessionLineFact::Compaction {
                         usage,
                         tokens_before,
                     } => {
                         if let Some((requests, tokens, recorded_cost, pricing_state)) = usage {
-                            let at = f.ts.or(if last_at != 0 {
-                                Some(last_at)
-                            } else {
-                                started_at
-                            });
-                            usage_events.push(PdxUsageEvent {
-                                seq: f.seq,
-                                at,
-                                requests: *requests,
-                                tokens: *tokens,
-                                recorded_cost: *recorded_cost,
-                                pricing_state: *pricing_state,
-                            });
-                            if let Some(turn) = &mut cur_turn {
-                                for (slot, val) in turn.tokens.iter_mut().zip(*tokens) {
-                                    *slot += val;
-                                }
-                                turn.recorded_cost += *recorded_cost;
-                            }
+                            record_usage_event(
+                                &mut usage_events,
+                                &mut cur_turn,
+                                PdxUsageEvent {
+                                    seq: f.seq,
+                                    at: f.ts.or_else(fallback_at),
+                                    requests: *requests,
+                                    tokens: *tokens,
+                                    recorded_cost: *recorded_cost,
+                                    pricing_state: *pricing_state,
+                                },
+                            );
                         }
                         owner_trace.compaction_tokens.push(PdxCompactionTokens {
                             seq: f.seq,
@@ -837,17 +841,7 @@ pub async fn seal_stream_with_budget(
         expected_sealed_seq_u32,
     );
     let mut on_pjl_upload_id = |upload_id: &str| -> CoreResult<()> {
-        meta.tx(|tx| {
-            catalog::insert_object_intents(
-                tx,
-                &[ObjectIntentRow {
-                    key: pjl_key.clone(),
-                    upload_id: Some(upload_id.to_owned()),
-                    expires_at,
-                }],
-            )
-        })?;
-        Ok(())
+        record_upload_intent(meta, &pjl_key, upload_id, expires_at)
     };
 
     let mut all_facts: Vec<TailLineFacts> = Vec::with_capacity(acc_lines);
@@ -855,129 +849,109 @@ pub async fn seal_stream_with_budget(
     let mut cur_off = expected_sealed_len_u64;
     let mut total_sealed_lines = 0usize;
 
-    for tc in slice_chunks {
-        let tc_start = u64::try_from(tc.start_off)?;
-        let tc_end = u64::try_from(tc.end_off)?;
-        if tc_start != cur_off || tc_end < tc_start {
-            let _ = pjl_writer.abort(objs).await;
-            return Err(CoreError::Conflict(format!(
-                "tail_chunk seq {} bounds {tc_start}..{tc_end} invalid for expected {cur_off}",
-                tc.chunk_seq
-            )));
-        }
-        let expected_idx = decode_line_index(&tc.line_index)?;
-        let mut tc_facts = decode_tail_facts(&tc.facts)?;
-        if tc_facts.len() != expected_idx.len() {
-            let _ = pjl_writer.abort(objs).await;
-            return Err(CoreError::Internal(anyhow!(
-                "tail_chunk {} facts count {} != line_index count {}",
-                tc.chunk_seq,
-                tc_facts.len(),
-                expected_idx.len()
-            )));
-        }
-
-        if let Some(inline) = &tc.inline_bytes {
-            if u64::try_from(inline.len())? != tc_end - tc_start {
-                let _ = pjl_writer.abort(objs).await;
+    let stream_res: CoreResult<bool> = async {
+        for tc in slice_chunks {
+            let tc_start = u64::try_from(tc.start_off)?;
+            let tc_end = u64::try_from(tc.end_off)?;
+            if tc_start != cur_off || tc_end < tc_start {
                 return Err(CoreError::Conflict(format!(
-                    "tail_chunk seq {} inline length {} != {}",
-                    tc.chunk_seq,
-                    inline.len(),
-                    tc_end - tc_start
+                    "tail_chunk seq {} bounds {tc_start}..{tc_end} invalid for expected {cur_off}",
+                    tc.chunk_seq
                 )));
             }
-            let line_slices = match split_inline_lines(inline, &expected_idx) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = pjl_writer.abort(objs).await;
-                    return Err(e);
-                }
-            };
-            for (raw, fact) in line_slices.into_iter().zip(tc_facts.iter_mut()) {
-                if fact.rehydrate_from_raw {
-                    let raw_str = std::str::from_utf8(raw).map_err(|e| {
-                        CoreError::BadRequest(format!("non-utf8 line during seal rehydrate: {e}"))
-                    })?;
-                    rehydrate_line_facts_for_pdx(stream_kind, raw_str, fact, cfg);
-                }
-                pjl_writer
-                    .push_line(objs, codec, raw, &mut on_pjl_upload_id)
-                    .await?;
-                total_sealed_lines += 1;
-            }
-        } else if let Some(stg_key) = &tc.staged_object {
-            retired_staged.push(stg_key.clone());
-            let mut cursor = match PjlFrameCursor::open(objs, stg_key.clone()).await {
-                Ok(c) => c.with_offset_range(tc_start, tc_end),
-                Err(CoreError::NotFound(_)) => {
-                    let _ = pjl_writer.abort(objs).await;
-                    return Ok(SealOutcome::RetryConcurrent);
-                }
-                Err(e) => {
-                    let _ = pjl_writer.abort(objs).await;
-                    return Err(e);
-                }
-            };
-            let mut line_in_chunk = 0usize;
-            while let Some(frame) = match cursor.next_frame(objs, codec).await {
-                Ok(f) => f,
-                Err(CoreError::NotFound(_)) => {
-                    let _ = pjl_writer.abort(objs).await;
-                    return Ok(SealOutcome::RetryConcurrent);
-                }
-                Err(e) => {
-                    let _ = pjl_writer.abort(objs).await;
-                    return Err(e);
-                }
-            } {
-                for (_seq, _off, raw) in frame.iter() {
-                    let Some(exp) = expected_idx.get(line_in_chunk) else {
-                        let _ = pjl_writer.abort(objs).await;
-                        return Err(CoreError::Conflict(format!(
-                            "staged object {stg_key} yielded more lines than expected {}",
-                            expected_idx.len()
-                        )));
-                    };
-                    if raw.len() != exp.line_len as usize || sha256_128(raw) != exp.sha256_128 {
-                        let _ = pjl_writer.abort(objs).await;
-                        return Err(CoreError::Conflict(format!(
-                            "staged object {stg_key} checksum mismatch"
-                        )));
-                    }
-                    let fact = &mut tc_facts[line_in_chunk];
-                    if fact.rehydrate_from_raw {
-                        let raw_str = std::str::from_utf8(raw).map_err(|e| {
-                            CoreError::BadRequest(format!(
-                                "non-utf8 line during seal rehydrate: {e}"
-                            ))
-                        })?;
-                        rehydrate_line_facts_for_pdx(stream_kind, raw_str, fact, cfg);
-                    }
-                    pjl_writer
-                        .push_line(objs, codec, raw, &mut on_pjl_upload_id)
-                        .await?;
-                    line_in_chunk += 1;
-                    total_sealed_lines += 1;
-                }
-            }
-            if line_in_chunk != expected_idx.len() {
-                let _ = pjl_writer.abort(objs).await;
-                return Err(CoreError::Conflict(format!(
-                    "staged object {stg_key} line count {line_in_chunk} != expected {}",
+            let expected_idx = decode_line_index(&tc.line_index)?;
+            let mut tc_facts = decode_tail_facts(&tc.facts)?;
+            if tc_facts.len() != expected_idx.len() {
+                return Err(CoreError::Internal(anyhow!(
+                    "tail_chunk {} facts count {} != line_index count {}",
+                    tc.chunk_seq,
+                    tc_facts.len(),
                     expected_idx.len()
                 )));
             }
-        } else {
-            let _ = pjl_writer.abort(objs).await;
-            return Err(CoreError::Internal(anyhow!(
-                "tail_chunk {} has neither inline_bytes nor staged_object",
-                tc.chunk_seq
-            )));
-        }
 
-        all_facts.extend(tc_facts);
-        cur_off = tc_end;
+            if let Some(inline) = &tc.inline_bytes {
+                if u64::try_from(inline.len())? != tc_end - tc_start {
+                    return Err(CoreError::Conflict(format!(
+                        "tail_chunk seq {} inline length {} != {}",
+                        tc.chunk_seq,
+                        inline.len(),
+                        tc_end - tc_start
+                    )));
+                }
+                for (raw, fact) in split_inline_lines(inline, &expected_idx)?
+                    .into_iter()
+                    .zip(tc_facts.iter_mut())
+                {
+                    rehydrate_if_needed(stream_kind, raw, fact, cfg)?;
+                    pjl_writer
+                        .push_line(objs, codec, raw, &mut on_pjl_upload_id)
+                        .await?;
+                    total_sealed_lines += 1;
+                }
+            } else if let Some(stg_key) = &tc.staged_object {
+                retired_staged.push(stg_key.clone());
+                let mut cursor = match PjlFrameCursor::open(objs, stg_key.clone()).await {
+                    Ok(c) => c.with_offset_range(tc_start, tc_end),
+                    Err(CoreError::NotFound(_)) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                let mut line_in_chunk = 0usize;
+                while let Some(frame) = match cursor.next_frame(objs, codec).await {
+                    Ok(f) => f,
+                    Err(CoreError::NotFound(_)) => return Ok(true),
+                    Err(e) => return Err(e),
+                } {
+                    for (_seq, _off, raw) in frame.iter() {
+                        let Some(exp) = expected_idx.get(line_in_chunk) else {
+                            return Err(CoreError::Conflict(format!(
+                                "staged object {stg_key} yielded more lines than expected {}",
+                                expected_idx.len()
+                            )));
+                        };
+                        if raw.len() != exp.line_len as usize || sha256_128(raw) != exp.sha256_128 {
+                            return Err(CoreError::Conflict(format!(
+                                "staged object {stg_key} checksum mismatch"
+                            )));
+                        }
+                        rehydrate_if_needed(stream_kind, raw, &mut tc_facts[line_in_chunk], cfg)?;
+                        pjl_writer
+                            .push_line(objs, codec, raw, &mut on_pjl_upload_id)
+                            .await?;
+                        line_in_chunk += 1;
+                        total_sealed_lines += 1;
+                    }
+                }
+                if line_in_chunk != expected_idx.len() {
+                    return Err(CoreError::Conflict(format!(
+                        "staged object {stg_key} line count {line_in_chunk} != expected {}",
+                        expected_idx.len()
+                    )));
+                }
+            } else {
+                return Err(CoreError::Internal(anyhow!(
+                    "tail_chunk {} has neither inline_bytes nor staged_object",
+                    tc.chunk_seq
+                )));
+            }
+
+            all_facts.extend(tc_facts);
+            cur_off = tc_end;
+        }
+        Ok(false)
+    }
+    .await;
+
+    match stream_res {
+        Ok(false) => {}
+        Ok(true) => {
+            let _ = pjl_writer.abort(objs).await;
+            return Ok(SealOutcome::RetryConcurrent);
+        }
+        Err(e) => {
+            let _ = pjl_writer.abort(objs).await;
+            return Err(e);
+        }
     }
 
     let end_off_u64 = cur_off;
@@ -1009,17 +983,7 @@ pub async fn seal_stream_with_budget(
 
     let mut pdx_writer = BufferedObjectWriter::new(pdx_key.clone(), pool);
     let mut on_pdx_upload_id = |upload_id: &str| -> CoreResult<()> {
-        meta.tx(|tx| {
-            catalog::insert_object_intents(
-                tx,
-                &[ObjectIntentRow {
-                    key: pdx_key.clone(),
-                    upload_id: Some(upload_id.to_owned()),
-                    expires_at,
-                }],
-            )
-        })?;
-        Ok(())
+        record_upload_intent(meta, &pdx_key, upload_id, expires_at)
     };
     pdx_writer
         .write(objs, &pdx_raw, &mut on_pdx_upload_id)
@@ -1116,7 +1080,7 @@ mod tests {
     use crate::traits::test_support::{
         FixedClock, MemoryObjects, RealZstd, RusqliteMeta, SeqIdGen,
     };
-    use crate::traits::{ObjResult, ObjectListPage};
+    use crate::traits::ObjResult;
 
     struct RacingSealObjects<'a> {
         inner: &'a MemoryObjects,
@@ -1126,9 +1090,18 @@ mod tests {
     }
 
     impl Objects for RacingSealObjects<'_> {
-        async fn head_size(&self, key: &str) -> ObjResult<u64> {
-            self.inner.head_size(key).await
-        }
+        crate::delegate_objects_methods!(
+            head_size,
+            put_multipart,
+            create_multipart,
+            upload_multipart_part,
+            complete_multipart,
+            abort_multipart,
+            get_range,
+            get_stream,
+            delete_batch,
+            list_page,
+        );
         async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
             self.inner.put(key, data).await?;
             if !self.raced.get() && key.ends_with(".pdx") {
@@ -1149,58 +1122,6 @@ mod tests {
                 });
             }
             Ok(())
-        }
-        async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-        where
-            I: IntoIterator<Item = Vec<u8>>,
-        {
-            self.inner.put_multipart(key, parts).await
-        }
-        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
-            self.inner.create_multipart(key).await
-        }
-        async fn upload_multipart_part(
-            &self,
-            key: &str,
-            upload_id: &str,
-            part_number: u16,
-            data: &[u8],
-        ) -> ObjResult<crate::traits::MultipartUploadedPart> {
-            self.inner
-                .upload_multipart_part(key, upload_id, part_number, data)
-                .await
-        }
-        async fn complete_multipart(
-            &self,
-            key: &str,
-            upload_id: &str,
-            parts: &[crate::traits::MultipartUploadedPart],
-        ) -> ObjResult<()> {
-            self.inner.complete_multipart(key, upload_id, parts).await
-        }
-        async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
-            self.inner.abort_multipart(key, upload_id).await
-        }
-        async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
-            self.inner.get_range(key, start, end_exclusive).await
-        }
-        async fn get_stream(
-            &self,
-            key: &str,
-            on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
-        ) -> ObjResult<()> {
-            self.inner.get_stream(key, on_chunk).await
-        }
-        async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
-            self.inner.delete_batch(keys).await
-        }
-        async fn list_page(
-            &self,
-            prefix: &str,
-            cursor: Option<&str>,
-            limit: usize,
-        ) -> ObjResult<ObjectListPage> {
-            self.inner.list_page(prefix, cursor, limit).await
         }
     }
 

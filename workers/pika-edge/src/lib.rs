@@ -48,24 +48,23 @@ fn env_opt_str(env: &worker::Env, name: &str) -> Option<String> {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn env_bool_default_false(env: &worker::Env, name: &str) -> bool {
+    env_opt_str(env, name).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     let mut cfg = auth::WorkerConfig::default();
     if let Ok(v) = env.var("PIKA_BASE_PATH") {
         cfg.base_path = ui::normalize_base(&v.to_string());
     }
-    if let Ok(v) = env.var("PIKA_SINGLE_USER") {
-        let s = v.to_string();
-        if !s.trim().is_empty() {
-            cfg.single_user = s.trim().to_owned();
-        }
+    if let Some(s) = env_opt_str(env, "PIKA_SINGLE_USER") {
+        cfg.single_user = s;
     }
-    if let Ok(v) = env.secret("PIKA_AUTH_PASSWORD_HASH") {
-        let s = v.to_string();
-        if !s.is_empty() {
-            cfg.password_hash = Some(s);
-            cfg.auth_mode = auth::AuthMode::Password;
-        }
-    } else if let Ok(v) = env.secret("PIKA_AUTH_PASSWORD") {
+    if let Ok(v) = env
+        .secret("PIKA_AUTH_PASSWORD_HASH")
+        .or_else(|_| env.secret("PIKA_AUTH_PASSWORD"))
+    {
         let s = v.to_string();
         if !s.is_empty() {
             cfg.password_hash = Some(s);
@@ -81,35 +80,19 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
         cfg.cookie_secure = auth::CookieSecure::from_env_str(&v.to_string());
     }
     cfg.nodes_enabled = env_bool_default_true(env, "PIKA_NODES_ENABLED");
-    if let Ok(v) = env.var("PIKA_NODES_INSECURE") {
-        cfg.nodes_insecure = matches!(
-            v.to_string().trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        );
-    }
+    cfg.nodes_insecure = env_bool_default_false(env, "PIKA_NODES_INSECURE");
     cfg.relay_enabled = env_bool_default_true(env, "PIKA_RELAY_ENABLED");
     cfg.agent_enabled = env_bool_default_true(env, "PIKA_AGENT_ENABLED");
     cfg.public_enabled = env_bool_default_true(env, "PIKA_PUBLIC_ENABLED");
     cfg.turn_key_id = env_opt_str(env, "PIKA_TURN_KEY_ID");
     cfg.turn_api_token = env_opt_str(env, "PIKA_TURN_API_TOKEN");
     cfg.turn_urls = env_opt_str(env, "PIKA_TURN_URLS")
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
+        .map(|raw| raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
         .unwrap_or_default();
     cfg.turn_secret = env_opt_str(env, "PIKA_TURN_SECRET");
     cfg.tail_ingest_secret = env_opt_str(env, "PIKA_TAIL_INGEST_SECRET");
     cfg.vault_key = env_opt_str(env, "PIKA_VAULT_KEY");
-    cfg.telemetry_net_usd_enabled = env_opt_str(env, "PIKA_TELEMETRY_NET_USD").is_some_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    });
+    cfg.telemetry_net_usd_enabled = env_bool_default_false(env, "PIKA_TELEMETRY_NET_USD");
     cfg
 }
 
@@ -298,6 +281,135 @@ mod entrypoints {
         streamed_response(status, headers, bytes)
     }
 
+    fn json_val(status: u16, req_id: &str, val: &impl Serialize) -> Result<Response> {
+        json_stream_response(status, vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())], val)
+    }
+
+    fn json_err(status: u16, req_id: &str, err: &str) -> Result<Response> {
+        json_val(status, req_id, &json!({ "error": err }))
+    }
+
+    fn owner_timing_hdr(
+        scope: ReadScope,
+        r2_collect_ms: f64,
+        r2_project_ms: Option<f64>,
+    ) -> Option<(String, String)> {
+        (scope == ReadScope::Owner).then(|| {
+            let st = ServerTimingMetrics {
+                peak_kb: (current_heap_bytes() / 1024) as u64,
+                wasm_mb: wasm_memory_mb(),
+                r2_collect_ms: Some(r2_collect_ms),
+                r2_project_ms,
+                ..ServerTimingMetrics::default()
+            };
+            ("server-timing".to_owned(), st.format_header(true))
+        })
+    }
+
+    fn owner_json_ok(
+        scope: ReadScope,
+        req_id: &str,
+        r2_collect_ms: f64,
+        r2_project_ms: Option<f64>,
+        val: &impl Serialize,
+    ) -> Result<Response> {
+        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
+        if let Some(st) = owner_timing_hdr(scope, r2_collect_ms, r2_project_ms) {
+            hdrs.push(st);
+        }
+        json_stream_response(200, hdrs, val)
+    }
+
+    fn decode_gzip_err(err: BodyDecodeError) -> (u16, &'static str) {
+        match err {
+            BodyDecodeError::TooLarge { .. } => (413, "payload_too_large"),
+            BodyDecodeError::InvalidGzip(_) => (400, "invalid_gzip"),
+        }
+    }
+
+    fn is_gzip_req(req: &Request) -> Result<bool> {
+        Ok(req
+            .headers()
+            .get("content-encoding")?
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip")))
+    }
+
+    async fn auth_node_rpc(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        authorization: Option<String>,
+        require_read_access: bool,
+    ) -> std::result::Result<AuthNodeResp, (u16, String)> {
+        call_do_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/auth-node",
+            &AuthNodeReq { authorization, require_read_access },
+            16 * 1024,
+        )
+        .await
+    }
+
+    async fn auth_owner_rpc(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        authorization: Option<String>,
+        cookie: Option<String>,
+    ) -> std::result::Result<AuthOwnerResp, (u16, String)> {
+        call_do_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/auth-owner",
+            &AuthOwnerReq { authorization, cookie },
+            16 * 1024,
+        )
+        .await
+    }
+
+    async fn register_intents_rpc(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        intents: Vec<ObjectIntentDto>,
+        max_resp_bytes: usize,
+    ) {
+        if !intents.is_empty() {
+            let _ = call_do_rpc::<_, serde_json::Value>(
+                stub,
+                uid,
+                req_id,
+                "/__internal/register-intents",
+                &RegisterIntentsReq { intents },
+                max_resp_bytes,
+            )
+            .await;
+        }
+    }
+
+    async fn fetch_inline_tail_chunk(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        stream_id: i64,
+        start_off: u64,
+    ) -> Option<Vec<u8>> {
+        let resp = call_do_rpc::<_, ReadTailChunkResp>(
+            stub,
+            uid,
+            req_id,
+            "/__internal/read-tail-chunk",
+            &ReadTailChunkReq { stream_id, start_off },
+            512 * 1024,
+        )
+        .await
+        .ok()?;
+        base64_decode(resp.inline_bytes_b64.as_deref()?)
+    }
+
     fn mem_pool_busy_stream_response(req_id: &str) -> Result<Response> {
         json_stream_response(
             503,
@@ -375,57 +487,31 @@ mod entrypoints {
         uid: &str,
         req_id: &str,
     ) -> Result<Response> {
-        let auth_hdr = req.headers().get("authorization")?;
-        let _node: AuthNodeResp = match call_do_rpc(
-            stub,
-            uid,
-            req_id,
-            "/__internal/auth-node",
-            &AuthNodeReq {
-                authorization: auth_hdr,
-                require_read_access: false,
-            },
-            16 * 1024,
-        )
-        .await
+        if let Err((status, _)) =
+            auth_node_rpc(stub, uid, req_id, req.headers().get("authorization")?, false).await
         {
-            Ok(n) => n,
-            Err((status, _)) => {
-                return json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": "unauthorized" }),
-                );
-            }
-        };
+            return json_err(status, req_id, "unauthorized");
+        }
 
-        let permit_opt = EDGE_CAPS.with(|c| {
+        let Some((_permit, r2_sem)) = EDGE_CAPS.with(|c| {
             c.try_acquire(MemOpClass::EdgeIngestPrepare)
                 .ok()
                 .map(|p| (p, c.r2_fetch.clone()))
-        });
-        let Some((_permit, r2_sem)) = permit_opt else {
+        }) else {
             return mem_pool_busy_stream_response(req_id);
         };
 
-        let bucket = env.bucket("PIKA_OBJECTS")?;
-        let objs = R2Objects::new(bucket, r2_sem);
-        let clock = WasmClock;
-        let id_gen = WasmIdGen::default();
-        let engine_cfg = EngineConfig::default();
-        let now_ms = clock.now_ms();
-        let key = staging_key(uid, &id_gen.next_ulid(now_ms));
-        let is_gzip = req
-            .headers()
-            .get("content-encoding")?
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, r2_sem);
+        let now_ms = WasmClock.now_ms();
+        let key = staging_key(uid, &WasmIdGen::default().next_ulid(now_ms));
+        let is_gzip = is_gzip_req(&req)?;
 
         let slab_pool = pika_core::object_writer::SlabPool::new(2);
         let mut writer = BufferedObjectWriter::new(key.clone(), &slab_pool);
         let mut hasher = StreamingSha256::new();
         let mut raw_bytes = 0usize;
         let pending_intents: RefCell<Vec<ObjectIntentDto>> = RefCell::new(Vec::new());
-        let expires_at = now_ms.saturating_add(engine_cfg.intent_ttl_ms);
+        let expires_at = now_ms.saturating_add(EngineConfig::default().intent_ttl_ms);
 
         let key_for_cb = key.clone();
         let mut on_upload_id = |upload_id: &str| {
@@ -438,156 +524,84 @@ mod entrypoints {
         };
 
         let Ok(mut stream) = req.stream() else {
-            return json_stream_response(
-                400,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": "empty_body" }),
-            );
+            return json_err(400, req_id, "empty_body");
         };
 
-        if is_gzip {
-            let mut dec = ChunkedGzipDecoder::new(MAX_STAGE_LINE_RAW_BYTES);
-            while let Some(chunk_res) = stream.next().await {
-                let Ok(part) = chunk_res else {
-                    let _ = writer.abort(&objs).await;
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "stream_read_error" }),
-                    );
-                };
-                for slice in part.chunks(256 * 1024) {
-                    let decoded = match dec.feed_chunk(slice) {
-                        Ok(d) => d,
-                        Err(BodyDecodeError::TooLarge { .. }) => {
-                            let _ = writer.abort(&objs).await;
-                            return json_stream_response(
-                                413,
-                                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                                &json!({ "error": "payload_too_large" }),
-                            );
-                        }
-                        Err(BodyDecodeError::InvalidGzip(_)) => {
-                            let _ = writer.abort(&objs).await;
-                            return json_stream_response(
-                                400,
-                                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                                &json!({ "error": "invalid_gzip" }),
-                            );
-                        }
-                    };
-                    if !decoded.is_empty() {
-                        hasher.update(&decoded);
-                        raw_bytes = raw_bytes.saturating_add(decoded.len());
-                        if let Err(err) = writer.write(&objs, &decoded, &mut on_upload_id).await {
-                            let _ = writer.abort(&objs).await;
-                            return json_stream_response(
-                                err.http_status(),
-                                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                                &json!({ "error": "stage_failed", "message": err.to_string() }),
-                            );
-                        }
-                    }
-                }
-            }
-            let tail = match dec.finish() {
-                Ok((_, t)) => t,
-                Err(BodyDecodeError::TooLarge { .. }) => {
-                    let _ = writer.abort(&objs).await;
-                    return json_stream_response(
-                        413,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "payload_too_large" }),
-                    );
-                }
-                Err(BodyDecodeError::InvalidGzip(_)) => {
-                    let _ = writer.abort(&objs).await;
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "invalid_gzip" }),
-                    );
-                }
+        let mut gzip_dec = is_gzip.then(|| ChunkedGzipDecoder::new(MAX_STAGE_LINE_RAW_BYTES));
+        let mut stage_err: Option<(u16, String, Option<String>)> = None;
+
+        'stream: while let Some(chunk_res) = stream.next().await {
+            let Ok(part) = chunk_res else {
+                stage_err = Some((400, "stream_read_error".to_owned(), None));
+                break;
             };
-            if !tail.is_empty() {
-                hasher.update(&tail);
-                raw_bytes = raw_bytes.saturating_add(tail.len());
-                if let Err(err) = writer.write(&objs, &tail, &mut on_upload_id).await {
-                    let _ = writer.abort(&objs).await;
-                    return json_stream_response(
-                        err.http_status(),
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "stage_failed", "message": err.to_string() }),
-                    );
-                }
-            }
-        } else {
-            while let Some(chunk_res) = stream.next().await {
-                let Ok(part) = chunk_res else {
-                    let _ = writer.abort(&objs).await;
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "stream_read_error" }),
-                    );
-                };
-                for slice in part.chunks(256 * 1024) {
+            for slice in part.chunks(256 * 1024) {
+                let decoded_buf;
+                let data: &[u8] = if let Some(ref mut dec) = gzip_dec {
+                    match dec.feed_chunk(slice) {
+                        Ok(d) => {
+                            decoded_buf = d;
+                            &decoded_buf
+                        }
+                        Err(e) => {
+                            let (st, code) = decode_gzip_err(e);
+                            stage_err = Some((st, code.to_owned(), None));
+                            break 'stream;
+                        }
+                    }
+                } else {
                     if raw_bytes.saturating_add(slice.len()) > MAX_STAGE_LINE_RAW_BYTES {
-                        let _ = writer.abort(&objs).await;
-                        return json_stream_response(
-                            413,
-                            vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                            &json!({ "error": "payload_too_large" }),
-                        );
+                        stage_err = Some((413, "payload_too_large".to_owned(), None));
+                        break 'stream;
                     }
-                    hasher.update(slice);
-                    raw_bytes = raw_bytes.saturating_add(slice.len());
-                    if let Err(err) = writer.write(&objs, slice, &mut on_upload_id).await {
-                        let _ = writer.abort(&objs).await;
-                        return json_stream_response(
-                            err.http_status(),
-                            vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                            &json!({ "error": "stage_failed", "message": err.to_string() }),
-                        );
+                    slice
+                };
+                if !data.is_empty() {
+                    hasher.update(data);
+                    raw_bytes = raw_bytes.saturating_add(data.len());
+                    if let Err(err) = writer.write(&objs, data, &mut on_upload_id).await {
+                        stage_err = Some((err.http_status(), "stage_failed".to_owned(), Some(err.to_string())));
+                        break 'stream;
                     }
                 }
             }
+        }
+        if stage_err.is_none()
+            && let Some(dec) = gzip_dec
+        {
+            match dec.finish() {
+                Ok((_, tail)) if !tail.is_empty() => {
+                    hasher.update(&tail);
+                    raw_bytes = raw_bytes.saturating_add(tail.len());
+                    if let Err(err) = writer.write(&objs, &tail, &mut on_upload_id).await {
+                        stage_err = Some((err.http_status(), "stage_failed".to_owned(), Some(err.to_string())));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let (st, code) = decode_gzip_err(e);
+                    stage_err = Some((st, code.to_owned(), None));
+                }
+            }
+        }
+        if let Some((status, code, msg)) = stage_err {
+            let _ = writer.abort(&objs).await;
+            let body = match msg {
+                Some(m) => json!({ "error": code, "message": m }),
+                None => json!({ "error": code }),
+            };
+            return json_val(status, req_id, &body);
         }
 
         let mut intents = pending_intents.into_inner();
-        intents.push(ObjectIntentDto {
-            key: key.clone(),
-            upload_id: None,
-            expires_at,
-        });
-        let _ = call_do_rpc::<_, serde_json::Value>(
-            stub,
-            uid,
-            req_id,
-            "/__internal/register-intents",
-            &RegisterIntentsReq { intents },
-            16 * 1024,
-        )
-        .await;
+        intents.push(ObjectIntentDto { key: key.clone(), upload_id: None, expires_at });
+        register_intents_rpc(stub, uid, req_id, intents, 16 * 1024).await;
 
         if let Err(err) = writer.finish(&objs).await {
-            return json_stream_response(
-                err.http_status(),
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": "stage_failed", "message": err.to_string() }),
-            );
+            return json_val(err.http_status(), req_id, &json!({ "error": "stage_failed", "message": err.to_string() }));
         }
 
-        let sha256 = hasher.finish_hex();
-        json_stream_response(
-            200,
-            vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-            &json!({
-                "stagedKey": key,
-                "rawBytes": raw_bytes,
-                "sha256": sha256,
-            }),
-        )
+        json_val(200, req_id, &json!({ "stagedKey": key, "rawBytes": raw_bytes, "sha256": hasher.finish_hex() }))
     }
 
     async fn handle_edge_ingest_batch(
@@ -597,165 +611,79 @@ mod entrypoints {
         uid: &str,
         req_id: &str,
     ) -> Result<Response> {
-        let auth_hdr = req.headers().get("authorization")?;
-        let node: AuthNodeResp = match call_do_rpc(
-            stub,
-            uid,
-            req_id,
-            "/__internal/auth-node",
-            &AuthNodeReq {
-                authorization: auth_hdr,
-                require_read_access: false,
-            },
-            16 * 1024,
-        )
-        .await
-        {
+        let node = match auth_node_rpc(stub, uid, req_id, req.headers().get("authorization")?, false).await {
             Ok(n) => n,
-            Err((status, _)) => {
-                return json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": "unauthorized" }),
-                );
-            }
+            Err((status, _)) => return json_err(status, req_id, "unauthorized"),
         };
 
-        let permit_opt = EDGE_CAPS.with(|c| {
+        let Some((_permit, r2_sem)) = EDGE_CAPS.with(|c| {
             c.try_acquire(MemOpClass::EdgeIngestPrepare)
                 .ok()
                 .map(|p| (p, c.r2_fetch.clone()))
-        });
-        let Some((_permit, r2_sem)) = permit_opt else {
+        }) else {
             return mem_pool_busy_stream_response(req_id);
         };
 
-        let is_gzip = req
-            .headers()
-            .get("content-encoding")?
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        let is_gzip = is_gzip_req(&req)?;
 
         // RFC-007 §3.1.2: Stream <= 256 KiB chunks through byte-by-byte 8 MiB raw cap!
         let Ok(mut stream) = req.stream() else {
-            return json_stream_response(
-                400,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": "empty_body" }),
-            );
+            return json_err(400, req_id, "empty_body");
         };
         let mut raw_body = Vec::new();
-        if is_gzip {
-            let mut dec = ChunkedGzipDecoder::new(MAX_BATCH_RAW_BYTES);
-            while let Some(chunk_res) = stream.next().await {
-                let Ok(part) = chunk_res else {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "stream_read_error" }),
-                    );
-                };
+        let mut gzip_dec = is_gzip.then(|| ChunkedGzipDecoder::new(MAX_BATCH_RAW_BYTES));
+        while let Some(chunk_res) = stream.next().await {
+            let Ok(part) = chunk_res else {
+                return json_err(400, req_id, "stream_read_error");
+            };
+            if let Some(ref mut dec) = gzip_dec {
                 for slice in part.chunks(256 * 1024) {
                     match dec.feed_chunk(slice) {
                         Ok(d) => raw_body.extend_from_slice(&d),
-                        Err(BodyDecodeError::TooLarge { .. }) => {
-                            return json_stream_response(
-                                413,
-                                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                                &json!({ "error": "payload_too_large" }),
-                            );
-                        }
-                        Err(BodyDecodeError::InvalidGzip(_)) => {
-                            return json_stream_response(
-                                400,
-                                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                                &json!({ "error": "invalid_gzip" }),
-                            );
+                        Err(e) => {
+                            let (st, code) = decode_gzip_err(e);
+                            return json_err(st, req_id, code);
                         }
                     }
                 }
-            }
-            match dec.finish() {
-                Ok((_, tail)) => raw_body.extend_from_slice(&tail),
-                Err(BodyDecodeError::TooLarge { .. }) => {
-                    return json_stream_response(
-                        413,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "payload_too_large" }),
-                    );
-                }
-                Err(BodyDecodeError::InvalidGzip(_)) => {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "invalid_gzip" }),
-                    );
-                }
-            }
-        } else {
-            while let Some(chunk_res) = stream.next().await {
-                let Ok(part) = chunk_res else {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "stream_read_error" }),
-                    );
-                };
+            } else {
                 if raw_body.len().saturating_add(part.len()) > MAX_BATCH_RAW_BYTES {
-                    return json_stream_response(
-                        413,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "payload_too_large" }),
-                    );
+                    return json_err(413, req_id, "payload_too_large");
                 }
                 raw_body.extend_from_slice(&part);
             }
         }
-
-        let wire: WireIngestBatch = match serde_json::from_slice(&raw_body) {
-            Ok(w) => w,
-            Err(_) => {
-                return json_stream_response(
-                    400,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": "invalid_json" }),
-                );
+        if let Some(dec) = gzip_dec {
+            match dec.finish() {
+                Ok((_, tail)) => raw_body.extend_from_slice(&tail),
+                Err(e) => {
+                    let (st, code) = decode_gzip_err(e);
+                    return json_err(st, req_id, code);
+                }
             }
+        }
+
+        let Ok(wire) = serde_json::from_slice::<WireIngestBatch>(&raw_body) else {
+            return json_err(400, req_id, "invalid_json");
         };
 
-        let bucket = env.bucket("PIKA_OBJECTS")?;
-        let objs = R2Objects::new(bucket, r2_sem);
+        let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, r2_sem);
         let prefix = format!("u/{uid}/staging/");
         let mut streams = Vec::with_capacity(wire.streams.len());
         for s in wire.streams {
             let mut lines = s.lines;
             for sr in s.staged_lines {
                 if !sr.staged_key.starts_with(&prefix) || sr.raw_bytes > MAX_STAGE_LINE_RAW_BYTES {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "invalid_staged_line" }),
-                    );
+                    return json_err(400, req_id, "invalid_staged_line");
                 }
                 let Ok(bytes) = objs.get_all(&sr.staged_key).await else {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "missing_staged_line" }),
-                    );
+                    return json_err(400, req_id, "missing_staged_line");
                 };
                 if bytes.len() != sr.raw_bytes || sha256_hex(&bytes) != sr.sha256 {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "staged_line_mismatch" }),
-                    );
+                    return json_err(400, req_id, "staged_line_mismatch");
                 }
                 let Ok(text) = String::from_utf8(bytes) else {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "invalid_utf8" }),
-                    );
+                    return json_err(400, req_id, "invalid_utf8");
                 };
                 lines.push(text);
             }
@@ -786,118 +714,48 @@ mod entrypoints {
             doc_keys: batch.documents.iter().map(|d| d.key.clone()).collect(),
         };
         let heads_resp: IngestHeadsResp = match call_do_rpc(
-            stub,
-            uid,
-            req_id,
-            "/__internal/ingest-heads",
-            &heads_req,
-            256 * 1024,
+            stub, uid, req_id, "/__internal/ingest-heads", &heads_req, 256 * 1024,
         )
         .await
         {
             Ok(h) => h,
-            Err((status, msg)) => {
-                return json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": msg }),
-                );
-            }
+            Err((status, msg)) => return json_err(status, req_id, &msg),
         };
         let heads_meta = IngestHeadsMeta::from_response(heads_resp);
         let prepared = match pika_core::ingest::prepare_batch(
-            &engine_cfg,
-            uid,
-            &heads_meta,
-            &objs,
-            &codec,
-            &clock,
-            &id_gen,
-            &batch,
+            &engine_cfg, uid, &heads_meta, &objs, &codec, &clock, &id_gen, &batch,
         )
         .await
         {
             Ok(pika_core::ingest::PrepareOutcome::Prepared(pb)) => pb,
             Ok(pika_core::ingest::PrepareOutcome::Conflict { key, length }) => {
-                return json_stream_response(
-                    409,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": "conflict", "key": key, "length": length }),
-                );
+                return json_val(409, req_id, &json!({ "error": "conflict", "key": key, "length": length }));
             }
             Ok(pika_core::ingest::PrepareOutcome::Gap { key, length }) => {
-                return json_stream_response(
-                    409,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": "gap", "key": key, "length": length }),
-                );
+                return json_val(409, req_id, &json!({ "error": "gap", "key": key, "length": length }));
             }
-            Err(e) => {
-                return json_stream_response(
-                    e.http_status(),
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": e.to_string() }),
-                );
-            }
+            Err(e) => return json_err(e.http_status(), req_id, &e.to_string()),
         };
 
-        let captured_intents = heads_meta.take_captured_intents();
-        if !captured_intents.is_empty() {
-            let _ = call_do_rpc::<_, serde_json::Value>(
-                stub,
-                uid,
-                req_id,
-                "/__internal/register-intents",
-                &RegisterIntentsReq {
-                    intents: captured_intents,
-                },
-                16 * 1024,
-            )
-            .await;
-        }
+        register_intents_rpc(stub, uid, req_id, heads_meta.take_captured_intents(), 16 * 1024).await;
 
         let commit_rpc = CommitBatchRpc::from_prepared(
-            uid.to_owned(),
-            node.node_id,
-            node.name,
-            Some(req_id.to_owned()),
-            prepared,
+            uid.to_owned(), node.node_id, node.name, Some(req_id.to_owned()), prepared,
         );
         match call_do_rpc::<_, CommitBatchRpcResp>(
-            stub,
-            uid,
-            req_id,
-            "/__internal/commit-batch",
-            &commit_rpc,
-            DO_MAX_COMMIT_BATCH_BYTES,
+            stub, uid, req_id, "/__internal/commit-batch", &commit_rpc, DO_MAX_COMMIT_BATCH_BYTES,
         )
         .await
         {
-            Ok(CommitBatchRpcResp::Committed { response }) => json_stream_response(
-                200,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &response,
-            ),
-            Ok(CommitBatchRpcResp::Conflict { key, length }) => json_stream_response(
-                409,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": "conflict", "key": key, "length": length }),
-            ),
-            Ok(CommitBatchRpcResp::Gap { key, length }) => json_stream_response(
-                409,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": "gap", "key": key, "length": length }),
-            ),
-            Ok(CommitBatchRpcResp::Reprepare) => json_stream_response(
-                409,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": "reprepare" }),
-            ),
-            Err((status, msg)) => json_stream_response(
-                status,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": msg }),
-            ),
+            Ok(CommitBatchRpcResp::Committed { response }) => json_val(200, req_id, &response),
+            Ok(CommitBatchRpcResp::Conflict { key, length }) => {
+                json_val(409, req_id, &json!({ "error": "conflict", "key": key, "length": length }))
+            }
+            Ok(CommitBatchRpcResp::Gap { key, length }) => {
+                json_val(409, req_id, &json!({ "error": "gap", "key": key, "length": length }))
+            }
+            Ok(CommitBatchRpcResp::Reprepare) => json_err(409, req_id, "reprepare"),
+            Err((status, msg)) => json_err(status, req_id, &msg),
         }
     }
 
@@ -911,27 +769,10 @@ mod entrypoints {
         session_id: &str,
     ) -> Result<Response> {
         // Owner routes require cookie/pko_ check via DO control auth first when not Public.
-        if scope == ReadScope::Agent {
-            let auth_hdr = req.headers().get("authorization")?;
-            if let Err((status, _)) = call_do_rpc::<_, AuthNodeResp>(
-                stub,
-                uid,
-                req_id,
-                "/__internal/auth-node",
-                &AuthNodeReq {
-                    authorization: auth_hdr,
-                    require_read_access: true,
-                },
-                16 * 1024,
-            )
-            .await
-            {
-                return json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": "forbidden" }),
-                );
-            }
+        if scope == ReadScope::Agent
+            && let Err((status, _)) = auth_node_rpc(stub, uid, req_id, req.headers().get("authorization")?, true).await
+        {
+            return json_err(status, req_id, "forbidden");
         }
 
         let pin_resp: ReadPinRpcResp = match call_do_rpc(
@@ -939,113 +780,51 @@ mod entrypoints {
             uid,
             req_id,
             "/__internal/read-pin",
-            &ReadPinRpcReq {
-                stream_key: session_stream_key(session_id),
-                scope,
-            },
+            &ReadPinRpcReq { stream_key: session_stream_key(session_id), scope },
             256 * 1024,
         )
         .await
         {
             Ok(r) => r,
-            Err((status, msg)) => {
-                return json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": msg }),
-                );
-            }
+            Err((status, msg)) => return json_err(status, req_id, &msg),
         };
 
         let pin = match pin_resp.pin.into_pin() {
             Ok(p) => p,
-            Err(e) => {
-                return json_stream_response(
-                    e.http_status(),
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": e.to_string() }),
-                );
-            }
+            Err(e) => return json_err(e.http_status(), req_id, &e.to_string()),
         };
 
-        let mut chunks = HashMap::new();
-        if pin.inline_tail.is_none() {
-            for tc in &pin.tail_chunks {
-                if tc.staged_object.is_none()
-                    && let Ok(resp) = call_do_rpc::<_, ReadTailChunkResp>(
-                        stub,
-                        uid,
-                        req_id,
-                        "/__internal/read-tail-chunk",
-                        &ReadTailChunkReq {
-                            stream_id: pin.stream_id,
-                            start_off: tc.start_off,
-                        },
-                        512 * 1024,
-                    )
-                    .await
-                    && let Some(b64) = resp.inline_bytes_b64
-                    && let Some(bytes) = base64_decode(&b64)
-                {
-                    chunks.insert((pin.stream_id, tc.start_off as i64), bytes);
-                }
-            }
-        }
-
-        let r2_sem = EDGE_CAPS.with(|c| c.r2_fetch.clone());
-        let bucket = env.bucket("PIKA_OBJECTS")?;
-        let objs = R2Objects::new(bucket, r2_sem);
+        let tail_cache = fetch_tail_chunks_for_pin(stub, uid, req_id, &pin).await;
+        let caps = EDGE_CAPS.with(Clone::clone);
+        let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, caps.r2_fetch.clone());
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
-        let tail_cache = TailChunkCacheMeta { chunks };
 
         let t0 = clock.now_ms();
         let mut out_buf = Vec::new();
-        let caps = EDGE_CAPS.with(Clone::clone);
         if let Err(e) = worker_stream_session_ndjson(
-            &pin,
-            &tail_cache,
-            &objs,
-            &codec,
-            &clock,
-            &caps,
-            None,
-            &mut out_buf,
+            &pin, &tail_cache, &objs, &codec, &clock, &caps, None, &mut out_buf,
         )
         .await
         {
             if matches!(e, pika_core::CoreError::MemPoolBusy(_)) {
                 return mem_pool_busy_stream_response(req_id);
             }
-            return json_stream_response(
-                e.http_status(),
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": e.to_string() }),
-            );
+            return json_err(e.http_status(), req_id, &e.to_string());
         }
-        let r2_ms = clock.now_ms().saturating_sub(t0) as f64;
         let mut headers = vec![
-            (
-                "content-type".to_owned(),
-                "application/x-ndjson; charset=utf-8".to_owned(),
-            ),
+            ("content-type".to_owned(), "application/x-ndjson; charset=utf-8".to_owned()),
             ("cache-control".to_owned(), "no-store".to_owned()),
             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
         ];
-        if scope == ReadScope::Owner {
-            let st = ServerTimingMetrics {
-                peak_kb: (current_heap_bytes() / 1024) as u64,
-                wasm_mb: wasm_memory_mb(),
-                r2_collect_ms: Some(r2_ms),
-                ..ServerTimingMetrics::default()
-            };
-            headers.push(("server-timing".to_owned(), st.format_header(true)));
+        if let Some(st) = owner_timing_hdr(scope, clock.now_ms().saturating_sub(t0) as f64, None) {
+            headers.push(st);
         }
         streamed_response(200, headers, out_buf)
     }
 
     async fn handle_edge_search(
-        req: &Request,
+        _req: &Request,
         env: &Env,
         stub: &Stub,
         uid: &str,
@@ -1079,52 +858,24 @@ mod entrypoints {
         .await
         {
             Ok(p) => p,
-            Err((status, msg)) => {
-                return json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": msg }),
-                );
-            }
+            Err((status, msg)) => return json_err(status, req_id, &msg),
         };
 
         let Some(plan) = plan_opt else {
-            return json_stream_response(
-                200,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "items": [], "nextCursor": null }),
-            );
+            return json_val(200, req_id, &json!({ "items": [], "nextCursor": null }));
         };
 
-        let r2_sem = EDGE_CAPS.with(|c| c.r2_fetch.clone());
-        let bucket = env.bucket("PIKA_OBJECTS")?;
-        let objs = R2Objects::new(bucket, r2_sem);
+        let caps = EDGE_CAPS.with(Clone::clone);
+        let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, caps.r2_fetch.clone());
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
-        let caps = EDGE_CAPS.with(Clone::clone);
 
         match worker_execute_compact_search(&plan, &objs, &codec, &clock, &caps).await {
             Ok((val, r2_collect_ms, r2_project_ms)) => {
-                let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
-                if scope == ReadScope::Owner {
-                    let st = ServerTimingMetrics {
-                        peak_kb: (current_heap_bytes() / 1024) as u64,
-                        wasm_mb: wasm_memory_mb(),
-                        r2_collect_ms: Some(r2_collect_ms),
-                        r2_project_ms: Some(r2_project_ms),
-                        ..ServerTimingMetrics::default()
-                    };
-                    hdrs.push(("server-timing".to_owned(), st.format_header(true)));
-                }
-                let _ = req;
-                json_stream_response(200, hdrs, &val)
+                owner_json_ok(scope, req_id, r2_collect_ms, Some(r2_project_ms), &val)
             }
             Err(pika_core::CoreError::MemPoolBusy(_)) => mem_pool_busy_stream_response(req_id),
-            Err(e) => json_stream_response(
-                e.http_status(),
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": e.to_string() }),
-            ),
+            Err(e) => json_err(e.http_status(), req_id, &e.to_string()),
         }
     }
 
@@ -1153,20 +904,8 @@ mod entrypoints {
         if pin.inline_tail.is_none() {
             for tc in &pin.tail_chunks {
                 if tc.staged_object.is_none()
-                    && let Ok(resp) = call_do_rpc::<_, ReadTailChunkResp>(
-                        stub,
-                        uid,
-                        req_id,
-                        "/__internal/read-tail-chunk",
-                        &ReadTailChunkReq {
-                            stream_id: pin.stream_id,
-                            start_off: tc.start_off,
-                        },
-                        512 * 1024,
-                    )
-                    .await
-                    && let Some(b64) = resp.inline_bytes_b64
-                    && let Some(bytes) = base64_decode(&b64)
+                    && let Some(bytes) =
+                        fetch_inline_tail_chunk(stub, uid, req_id, pin.stream_id, tc.start_off).await
                 {
                     chunks.insert((pin.stream_id, tc.start_off as i64), bytes);
                 }
@@ -1255,11 +994,7 @@ mod entrypoints {
                             if let Ok(seq) = parts[0].parse::<i64>() {
                                 Some(BulkRoute::EntryRaw(sid_raw, seq))
                             } else {
-                                return Ok(Some(json_stream_response(
-                                    400,
-                                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                                    &json!({ "error": "bad_request" }),
-                                )?));
+                                return Ok(Some(json_err(400, req_id, "bad_request")?));
                             }
                         } else if parts.len() == 3 && parts[1] == "image" {
                             if let (Ok(seq), Ok(idx)) =
@@ -1267,11 +1002,7 @@ mod entrypoints {
                             {
                                 Some(BulkRoute::EntryImage(sid_raw, seq, idx))
                             } else {
-                                return Ok(Some(json_stream_response(
-                                    400,
-                                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                                    &json!({ "error": "bad_request" }),
-                                )?));
+                                return Ok(Some(json_err(400, req_id, "bad_request")?));
                             }
                         } else {
                             None
@@ -1292,71 +1023,36 @@ mod entrypoints {
         match scope {
             ReadScope::Public => {
                 if !cfg.public_enabled {
-                    return Ok(Some(json_stream_response(
-                        404,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "not_found" }),
-                    )?));
+                    return Ok(Some(json_err(404, req_id, "not_found")?));
                 }
             }
             ReadScope::Agent => {
                 if !cfg.agent_enabled {
-                    return Ok(Some(json_stream_response(
-                        404,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "not_found" }),
-                    )?));
+                    return Ok(Some(json_err(404, req_id, "not_found")?));
                 }
-                let auth_hdr = req.headers().get("authorization")?;
-                if let Err((status, msg)) = call_do_rpc::<_, AuthNodeResp>(
-                    stub,
-                    uid,
-                    req_id,
-                    "/__internal/auth-node",
-                    &AuthNodeReq {
-                        authorization: auth_hdr,
-                        require_read_access: true,
-                    },
-                    16 * 1024,
-                )
-                .await
+                if let Err((status, msg)) =
+                    auth_node_rpc(stub, uid, req_id, req.headers().get("authorization")?, true).await
                 {
-                    return Ok(Some(json_stream_response(
-                        status,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": msg }),
-                    )?));
+                    return Ok(Some(json_err(status, req_id, &msg)?));
                 }
             }
             ReadScope::Owner => {
-                let auth_hdr = req.headers().get("authorization")?;
-                let cookie_hdr = req.headers().get("cookie")?;
-                if let Err((status, msg)) = call_do_rpc::<_, AuthOwnerResp>(
+                if let Err((status, msg)) = auth_owner_rpc(
                     stub,
                     uid,
                     req_id,
-                    "/__internal/auth-owner",
-                    &AuthOwnerReq {
-                        authorization: auth_hdr,
-                        cookie: cookie_hdr,
-                    },
-                    16 * 1024,
+                    req.headers().get("authorization")?,
+                    req.headers().get("cookie")?,
                 )
                 .await
                 {
-                    return Ok(Some(json_stream_response(
-                        status,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": msg }),
-                    )?));
+                    return Ok(Some(json_err(status, req_id, &msg)?));
                 }
             }
         }
 
         if matches!(route, BulkRoute::Search) {
-            return Ok(Some(
-                handle_edge_search(req, env, stub, uid, req_id, scope, query).await?,
-            ));
+            return Ok(Some(handle_edge_search(req, env, stub, uid, req_id, scope, query).await?));
         }
 
         let sid_raw = match route {
@@ -1372,9 +1068,7 @@ mod entrypoints {
         let sid = pct_decode_segment(sid_raw);
 
         if matches!(route, BulkRoute::Export(_)) {
-            return Ok(Some(
-                handle_edge_session_export(req, env, stub, uid, req_id, scope, &sid).await?,
-            ));
+            return Ok(Some(handle_edge_session_export(req, env, stub, uid, req_id, scope, &sid).await?));
         }
 
         // Acquire compact < 128 KiB session read plan from PikaDO (zero R2 access in DO).
@@ -1393,55 +1087,29 @@ mod entrypoints {
         .await
         {
             Ok(p) => p,
-            Err((status, msg)) => {
-                return Ok(Some(json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": msg }),
-                )?));
-            }
+            Err((status, msg)) => return Ok(Some(json_err(status, req_id, &msg)?)),
         };
 
         let updates_summary = plan_resp.updates_summary.clone();
         let trace_plan = match plan_resp.into_trace_plan() {
             Ok(p) => p,
-            Err(e) => {
-                return Ok(Some(json_stream_response(
-                    e.http_status(),
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": e.to_string() }),
-                )?));
-            }
+            Err(e) => return Ok(Some(json_err(e.http_status(), req_id, &e.to_string())?)),
         };
 
         let tail_cache = fetch_tail_chunks_for_pin(stub, uid, req_id, &trace_plan.pin).await;
         let caps = EDGE_CAPS.with(Clone::clone);
-        let bucket = env.bucket("PIKA_OBJECTS")?;
-        let objs = R2Objects::new(bucket, caps.r2_fetch.clone());
+        let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, caps.r2_fetch.clone());
         let engine_cfg = EngineConfig::default();
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
         let qp = parse_query_map(query);
         let t0 = clock.now_ms();
-
-        let owner_timing_hdr = |r2_ms: f64| -> Option<(String, String)> {
-            (scope == ReadScope::Owner).then(|| {
-                let st = ServerTimingMetrics {
-                    peak_kb: (current_heap_bytes() / 1024) as u64,
-                    wasm_mb: wasm_memory_mb(),
-                    r2_collect_ms: Some(r2_ms),
-                    ..ServerTimingMetrics::default()
-                };
-                ("server-timing".to_owned(), st.format_header(true))
-            })
-        };
+        let elapsed_ms = || clock.now_ms().saturating_sub(t0) as f64;
+        let omit_memory = scope != ReadScope::Owner
+            || qp.get("omit_memory").is_some_and(|v| matches!(v.as_str(), "1" | "true"));
 
         let resp = match route {
             BulkRoute::Entries(_) => {
-                let omit_memory = scope != ReadScope::Owner
-                    || qp
-                        .get("omit_memory")
-                        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
                 let q = EntriesQuery {
                     from: qp.get("from").and_then(|s| s.parse().ok()),
                     after: qp.get("after").and_then(|s| s.parse().ok()),
@@ -1449,69 +1117,34 @@ mod entrypoints {
                     limit: qp.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200),
                     omit_memory,
                 };
-                let mount_base =
-                    crate::ui::user_mount_base(&cfg.base_path, uid, explicit_user_mount);
+                let mount_base = crate::ui::user_mount_base(&cfg.base_path, uid, explicit_user_mount);
                 let img_prefix = match scope {
                     ReadScope::Owner => Some(format!("{mount_base}/api/v1/sessions/{sid_raw}/entries")),
-                    ReadScope::Public => {
-                        Some(format!("{mount_base}/api/public/v1/sessions/{sid_raw}/entries"))
-                    }
+                    ReadScope::Public => Some(format!("{mount_base}/api/public/v1/sessions/{sid_raw}/entries")),
                     ReadScope::Agent => None,
                 };
                 match handle_session_entries_with_pin(
-                    &engine_cfg,
-                    &trace_plan.pin,
-                    &tail_cache,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &caps,
-                    scope,
-                    q,
-                    img_prefix.as_deref(),
+                    &engine_cfg, &trace_plan.pin, &tail_cache, &objs, &codec, &clock, &caps, scope, q, img_prefix.as_deref(),
                 )
                 .await
                 {
-                    Ok(val) => {
-                        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
-                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
-                        {
-                            hdrs.push(st);
-                        }
-                        json_stream_response(200, hdrs, &val)?
-                    }
+                    Ok(val) => owner_json_ok(scope, req_id, elapsed_ms(), None, &val)?,
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
             BulkRoute::EntryRaw(_, seq) => {
-                let omit_memory = scope != ReadScope::Owner
-                    || qp
-                        .get("omit_memory")
-                        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
                 match handle_session_raw_with_pin(
-                    &trace_plan.pin,
-                    &tail_cache,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &caps,
-                    scope,
-                    seq,
-                    omit_memory,
+                    &trace_plan.pin, &tail_cache, &objs, &codec, &clock, &caps, scope, seq, omit_memory,
                 )
                 .await
                 {
                     Ok(line) => {
                         let mut hdrs = vec![
-                            (
-                                "content-type".to_owned(),
-                                "application/json; charset=utf-8".to_owned(),
-                            ),
+                            ("content-type".to_owned(), "application/json; charset=utf-8".to_owned()),
                             ("x-content-type-options".to_owned(), "nosniff".to_owned()),
                             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
                         ];
-                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
-                        {
+                        if let Some(st) = owner_timing_hdr(scope, elapsed_ms(), None) {
                             hdrs.push(st);
                         }
                         streamed_response(200, hdrs, line.into_bytes())?
@@ -1520,21 +1153,9 @@ mod entrypoints {
                 }
             }
             BulkRoute::EntryImage(_, seq, idx) => {
-                let cache_ctl = if scope == ReadScope::Owner {
-                    "private, max-age=86400"
-                } else {
-                    "public, max-age=86400"
-                };
+                let cache_ctl = if scope == ReadScope::Owner { "private, max-age=86400" } else { "public, max-age=86400" };
                 match handle_session_image_with_pin(
-                    &trace_plan.pin,
-                    &tail_cache,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &caps,
-                    scope,
-                    Some(seq),
-                    idx,
+                    &trace_plan.pin, &tail_cache, &objs, &codec, &clock, &caps, scope, Some(seq), idx,
                 )
                 .await
                 {
@@ -1544,10 +1165,7 @@ mod entrypoints {
                             ("content-type".to_owned(), mime),
                             ("cache-control".to_owned(), cache_ctl.to_owned()),
                             ("x-content-type-options".to_owned(), "nosniff".to_owned()),
-                            (
-                                "content-security-policy".to_owned(),
-                                "default-src 'none'; sandbox".to_owned(),
-                            ),
+                            ("content-security-policy".to_owned(), "default-src 'none'; sandbox".to_owned()),
                             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
                         ],
                         bytes,
@@ -1563,37 +1181,15 @@ mod entrypoints {
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(-1);
                 let Some(us) = updates_summary else {
-                    return Ok(Some(json_stream_response(
-                        404,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                        &json!({ "error": "not_found" }),
-                    )?));
+                    return Ok(Some(json_err(404, req_id, "not_found")?));
                 };
                 match handle_session_updates_with_pin(
-                    &engine_cfg,
-                    trace_plan.pin,
-                    &trace_plan.priced_chunks,
-                    &tail_cache,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &caps,
-                    scope,
-                    since_seq,
-                    us.last_seq,
-                    us.last_at,
-                    us.summary,
+                    &engine_cfg, trace_plan.pin, &trace_plan.priced_chunks, &tail_cache, &objs,
+                    &codec, &clock, &caps, scope, since_seq, us.last_seq, us.last_at, us.summary,
                 )
                 .await
                 {
-                    Ok(val) => {
-                        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
-                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
-                        {
-                            hdrs.push(st);
-                        }
-                        json_stream_response(200, hdrs, &val)?
-                    }
+                    Ok(val) => owner_json_ok(scope, req_id, elapsed_ms(), None, &val)?,
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
@@ -1603,27 +1199,12 @@ mod entrypoints {
                     cursor: qp.get("cursor").cloned(),
                 };
                 match handle_session_turns_with_pin(
-                    &engine_cfg,
-                    trace_plan.pin,
-                    &trace_plan.priced_chunks,
-                    &tail_cache,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &caps,
-                    scope,
-                    q,
+                    &engine_cfg, trace_plan.pin, &trace_plan.priced_chunks, &tail_cache, &objs,
+                    &codec, &clock, &caps, scope, q,
                 )
                 .await
                 {
-                    Ok(page) => {
-                        let mut hdrs = vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())];
-                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
-                        {
-                            hdrs.push(st);
-                        }
-                        json_stream_response(200, hdrs, &page)?
-                    }
+                    Ok(page) => owner_json_ok(scope, req_id, elapsed_ms(), None, &page)?,
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
@@ -1631,17 +1212,8 @@ mod entrypoints {
                 let inm = req.headers().get("if-none-match")?;
                 let ae = req.headers().get("accept-encoding")?;
                 match handle_session_trace_with_plan(
-                    &engine_cfg,
-                    trace_plan,
-                    &tail_cache,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &caps,
-                    &sid,
-                    scope,
-                    inm.as_deref(),
-                    ae.as_deref(),
+                    &engine_cfg, trace_plan, &tail_cache, &objs, &codec, &clock, &caps, &sid,
+                    scope, inm.as_deref(), ae.as_deref(),
                 )
                 .await
                 {
@@ -1650,22 +1222,11 @@ mod entrypoints {
                             ("content-type".to_owned(), "application/json".to_owned()),
                             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
                         ];
-                        if let Some(et) = tr.etag {
-                            hdrs.push(("etag".to_owned(), et));
-                        }
-                        if let Some(cc) = tr.cache_control {
-                            hdrs.push(("cache-control".to_owned(), cc.to_owned()));
-                        }
-                        if tr.vary_accept_encoding {
-                            hdrs.push(("vary".to_owned(), "Accept-Encoding".to_owned()));
-                        }
-                        if tr.gzip_encoded {
-                            hdrs.push(("content-encoding".to_owned(), "gzip".to_owned()));
-                        }
-                        if let Some(st) = owner_timing_hdr(clock.now_ms().saturating_sub(t0) as f64)
-                        {
-                            hdrs.push(st);
-                        }
+                        if let Some(et) = tr.etag { hdrs.push(("etag".to_owned(), et)); }
+                        if let Some(cc) = tr.cache_control { hdrs.push(("cache-control".to_owned(), cc.to_owned())); }
+                        if tr.vary_accept_encoding { hdrs.push(("vary".to_owned(), "Accept-Encoding".to_owned())); }
+                        if tr.gzip_encoded { hdrs.push(("content-encoding".to_owned(), "gzip".to_owned())); }
+                        if let Some(st) = owner_timing_hdr(scope, elapsed_ms(), None) { hdrs.push(st); }
                         streamed_response(tr.status, hdrs, tr.body)?
                     }
                     Err(e) => map_edge_read_err(e, req_id)?,
@@ -1753,33 +1314,14 @@ mod entrypoints {
         let auth_hdr = req.headers().get("authorization")?;
         let bearer_opt = pika_backend::auth::parse_bearer_token(auth_hdr.as_deref());
         if bearer_opt.is_some_and(|b| b.starts_with("pkn_")) {
-            return json_stream_response(
-                403,
-                vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                &json!({ "error": "forbidden" }),
-            );
+            return json_err(403, req_id, "forbidden");
         }
         if cfg.auth_mode == pika_backend::auth::AuthMode::Password || bearer_opt.is_some() {
-            let cookie_hdr = req.headers().get("cookie")?;
             let stub = env.durable_object("PIKA_DO")?.get_by_name(uid)?;
-            if let Err((status, msg)) = call_do_rpc::<_, AuthOwnerResp>(
-                &stub,
-                uid,
-                req_id,
-                "/__internal/auth-owner",
-                &AuthOwnerReq {
-                    authorization: auth_hdr,
-                    cookie: cookie_hdr,
-                },
-                16 * 1024,
-            )
-            .await
+            if let Err((status, msg)) =
+                auth_owner_rpc(&stub, uid, req_id, auth_hdr, req.headers().get("cookie")?).await
             {
-                return json_stream_response(
-                    status,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id.to_owned())],
-                    &json!({ "error": msg }),
-                );
+                return json_err(status, req_id, &msg);
             }
         }
 
@@ -1907,31 +1449,14 @@ mod entrypoints {
         let id_gen = WasmIdGen::default();
         let req_id = resolve_req_id(req.headers().get(HEADER_REQ_ID)?.as_deref(), &id_gen);
 
-        let resolved = match resolve_worker_request(&path, &query, &cfg.base_path, &cfg.single_user)
-        {
+        let resolved = match resolve_worker_request(&path, &query, &cfg.base_path, &cfg.single_user) {
             Ok(r) => r,
-            Err(RouteError::InvalidUid) => {
-                return json_stream_response(
-                    400,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id)],
-                    &json!({ "error": "invalid_uid" }),
-                );
-            }
-            Err(RouteError::NotFound) => {
-                return json_stream_response(
-                    404,
-                    vec![(HEADER_REQ_ID.to_owned(), req_id)],
-                    &json!({ "error": "not_found" }),
-                );
-            }
+            Err(RouteError::InvalidUid) => return json_err(400, &req_id, "invalid_uid"),
+            Err(RouteError::NotFound) => return json_err(404, &req_id, "not_found"),
         };
 
         if is_internal_route(&resolved.rel_path) && !is_tail_ingest_route(&resolved.rel_path) {
-            return json_stream_response(
-                404,
-                vec![(HEADER_REQ_ID.to_owned(), req_id)],
-                &json!({ "error": "not_found" }),
-            );
+            return json_err(404, &req_id, "not_found");
         }
 
         let method_str = req.method().to_string();
@@ -2024,20 +1549,8 @@ mod entrypoints {
         if !matches!(req.method(), Method::Get | Method::Head) {
             let body = match read_req_stream_capped(&mut req, DO_MAX_CONTROL_RPC_BYTES).await {
                 Ok(b) => b,
-                Err(413) => {
-                    return json_stream_response(
-                        413,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id)],
-                        &json!({ "error": "payload_too_large" }),
-                    );
-                }
-                Err(_) => {
-                    return json_stream_response(
-                        400,
-                        vec![(HEADER_REQ_ID.to_owned(), req_id)],
-                        &json!({ "error": "bad_request" }),
-                    );
-                }
+                Err(413) => return json_err(413, &req_id, "payload_too_large"),
+                Err(_) => return json_err(400, &req_id, "bad_request"),
             };
             if !body.is_empty() {
                 let u8arr = js_sys::Uint8Array::from(body.as_slice());
@@ -2061,224 +1574,85 @@ mod entrypoints {
 
         for msg in batch.messages()? {
             let job = msg.body();
-            let uid = match validate_uid(job.uid()) {
-                Ok(u) => u.to_owned(),
-                Err(_) => {
-                    msg.ack();
-                    continue;
-                }
+            let Ok(uid) = validate_uid(job.uid()).map(str::to_owned) else {
+                msg.ack();
+                continue;
             };
             let req_id = resolve_req_id(job.req_id(), &id_gen);
             let stub = namespace.get_by_name(&uid)?;
 
             // RFC-007 §3.1.3: Atomically increment durable `attempt_count` in PikaDO BEFORE
             // touching R2; attempt 2 halves fan-in/slice budgets; attempt 3 quarantines target.
-            let begin: JobBeginRpcResp = match call_do_rpc(
-                &stub,
-                &uid,
-                &req_id,
-                "/__internal/job-begin",
-                job,
-                1024 * 1024,
+            let Ok(begin) = call_do_rpc::<_, JobBeginRpcResp>(
+                &stub, &uid, &req_id, "/__internal/job-begin", job, 1024 * 1024,
             )
             .await
-            {
-                Ok(b) => b,
-                Err(_) => {
-                    msg.retry();
-                    continue;
-                }
-            };
-
-            let commit_req_opt: Option<JobCommitRpcReq> = match begin {
-                JobBeginRpcResp::Quarantined { .. } | JobBeginRpcResp::CompletedInDo { .. } => {
-                    msg.ack();
-                    continue;
-                }
-                JobBeginRpcResp::SweepGc {
-                    expired_intents,
-                    due,
-                    ..
-                } => match worker_execute_sweep_gc(&objs, &caps, expired_intents, due).await {
-                    Ok((_stats, succeeded_retired_ids)) => Some(JobCommitRpcReq::SweepGc {
-                        uid: uid.clone(),
-                        succeeded_retired_ids,
-                    }),
-                    Err(_) => {
-                        msg.retry();
-                        continue;
-                    }
-                },
-                JobBeginRpcResp::Seal {
-                    halved,
-                    stream,
-                    tail_chunks,
-                    prev_seg,
-                    ..
-                } => {
-                    if let Some(sr) = stream {
-                        let mut tc_pairs = Vec::with_capacity(tail_chunks.len());
-                        for tc in tail_chunks {
-                            let inline = if tc.inline_present && tc.staged_object.is_none() {
-                                if let Ok(r) = call_do_rpc::<_, ReadTailChunkResp>(
-                                    &stub,
-                                    &uid,
-                                    &req_id,
-                                    "/__internal/read-tail-chunk",
-                                    &ReadTailChunkReq {
-                                        stream_id: tc.stream_id,
-                                        start_off: tc.start_off as u64,
-                                    },
-                                    512 * 1024,
-                                )
-                                .await
-                                {
-                                    r.inline_bytes_b64.as_deref().and_then(base64_decode)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            tc_pairs.push((tc, inline));
-                        }
-                        match worker_execute_seal(
-                            &engine_cfg,
-                            &uid,
-                            sr,
-                            tc_pairs,
-                            prev_seg,
-                            &objs,
-                            &codec,
-                            &clock,
-                            &id_gen,
-                            &caps,
-                            halved,
-                        )
-                        .await
-                        {
-                            Ok((intents, commit_opt)) => {
-                                if !intents.is_empty() {
-                                    let _ = call_do_rpc::<_, serde_json::Value>(
-                                        &stub,
-                                        &uid,
-                                        &req_id,
-                                        "/__internal/register-intents",
-                                        &RegisterIntentsReq { intents },
-                                        64 * 1024,
-                                    )
-                                    .await;
-                                }
-                                commit_opt
-                            }
-                            Err(_) => {
-                                msg.retry();
-                                continue;
-                            }
-                        }
-                    } else {
-                        Some(JobCommitRpcReq::CompleteOnly { job: job.clone() })
-                    }
-                }
-                JobBeginRpcResp::FlushHot {
-                    start_hot_seq,
-                    lease_gen,
-                    max_docs,
-                    rows,
-                    has_more,
-                    ..
-                } => match worker_execute_flush_hot(
-                    &engine_cfg,
-                    &uid,
-                    start_hot_seq,
-                    lease_gen,
-                    max_docs,
-                    rows,
-                    has_more,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &id_gen,
-                    &caps,
-                )
-                .await
-                {
-                    Ok((intents, commit_opt)) => {
-                        if !intents.is_empty() {
-                            let _ = call_do_rpc::<_, serde_json::Value>(
-                                &stub,
-                                &uid,
-                                &req_id,
-                                "/__internal/register-intents",
-                                &RegisterIntentsReq { intents },
-                                64 * 1024,
-                            )
-                            .await;
-                        }
-                        commit_opt
-                    }
-                    Err(_) => {
-                        msg.retry();
-                        continue;
-                    }
-                },
-                JobBeginRpcResp::CompactSplits {
-                    lease_gen,
-                    merge_input_ids,
-                    segments,
-                    dead_upto,
-                    dead_doc,
-                    has_more_groups,
-                    ..
-                } => match worker_execute_compact_splits(
-                    &engine_cfg,
-                    &uid,
-                    lease_gen,
-                    merge_input_ids,
-                    segments,
-                    dead_upto,
-                    dead_doc,
-                    has_more_groups,
-                    &objs,
-                    &codec,
-                    &clock,
-                    &id_gen,
-                    &caps,
-                )
-                .await
-                {
-                    Ok((intents, commit_opt)) => {
-                        if !intents.is_empty() {
-                            let _ = call_do_rpc::<_, serde_json::Value>(
-                                &stub,
-                                &uid,
-                                &req_id,
-                                "/__internal/register-intents",
-                                &RegisterIntentsReq { intents },
-                                64 * 1024,
-                            )
-                            .await;
-                        }
-                        commit_opt
-                    }
-                    Err(_) => {
-                        msg.retry();
-                        continue;
-                    }
-                },
-            };
-
-            let Some(commit_req) = commit_req_opt else {
+            else {
                 msg.retry();
                 continue;
             };
+
+            let job_out: std::result::Result<(Vec<ObjectIntentDto>, Option<JobCommitRpcReq>), ()> =
+                match begin {
+                    JobBeginRpcResp::Quarantined { .. } | JobBeginRpcResp::CompletedInDo { .. } => {
+                        msg.ack();
+                        continue;
+                    }
+                    JobBeginRpcResp::SweepGc { expired_intents, due, .. } => {
+                        worker_execute_sweep_gc(&objs, &caps, expired_intents, due)
+                            .await
+                            .map(|(_, ids)| {
+                                (Vec::new(), Some(JobCommitRpcReq::SweepGc { uid: uid.clone(), succeeded_retired_ids: ids }))
+                            })
+                            .map_err(|_| ())
+                    }
+                    JobBeginRpcResp::Seal { halved, stream, tail_chunks, prev_seg, .. } => {
+                        if let Some(sr) = stream {
+                            let mut tc_pairs = Vec::with_capacity(tail_chunks.len());
+                            for tc in tail_chunks {
+                                let inline = if tc.inline_present && tc.staged_object.is_none() {
+                                    fetch_inline_tail_chunk(&stub, &uid, &req_id, tc.stream_id, tc.start_off as u64).await
+                                } else {
+                                    None
+                                };
+                                tc_pairs.push((tc, inline));
+                            }
+                            worker_execute_seal(
+                                &engine_cfg, &uid, sr, tc_pairs, prev_seg, &objs, &codec, &clock, &id_gen, &caps, halved,
+                            )
+                            .await
+                            .map_err(|_| ())
+                        } else {
+                            Ok((Vec::new(), Some(JobCommitRpcReq::CompleteOnly { job: job.clone() })))
+                        }
+                    }
+                    JobBeginRpcResp::FlushHot { start_hot_seq, lease_gen, max_docs, rows, has_more, .. } => {
+                        worker_execute_flush_hot(
+                            &engine_cfg, &uid, start_hot_seq, lease_gen, max_docs, rows, has_more,
+                            &objs, &codec, &clock, &id_gen, &caps,
+                        )
+                        .await
+                        .map_err(|_| ())
+                    }
+                    JobBeginRpcResp::CompactSplits {
+                        lease_gen, merge_input_ids, segments, dead_upto, dead_doc, has_more_groups, ..
+                    } => {
+                        worker_execute_compact_splits(
+                            &engine_cfg, &uid, lease_gen, merge_input_ids, segments, dead_upto,
+                            dead_doc, has_more_groups, &objs, &codec, &clock, &id_gen, &caps,
+                        )
+                        .await
+                        .map_err(|_| ())
+                    }
+                };
+
+            let Ok((intents, Some(commit_req))) = job_out else {
+                msg.retry();
+                continue;
+            };
+            register_intents_rpc(&stub, &uid, &req_id, intents, 64 * 1024).await;
             let commit = call_do_rpc::<_, serde_json::Value>(
-                &stub,
-                &uid,
-                &req_id,
-                "/__internal/job-commit",
-                &commit_req,
-                64 * 1024,
+                &stub, &uid, &req_id, "/__internal/job-commit", &commit_req, 64 * 1024,
             )
             .await;
             if commit.is_ok() {

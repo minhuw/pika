@@ -38,10 +38,49 @@ mod tests {
     use crate::search_seam::{DocKey, SearchDoc, SearchKind, add_search_docs};
     use crate::traits::test_support::{FixedClock, MemoryObjects, RealZstd, RusqliteMeta, SeqIdGen};
     use crate::traits::{
-        MIN_MULTIPART_PART_BYTES, Meta, ObjResult, ObjectListPage, Objects, put_object_bytes,
+        MIN_MULTIPART_PART_BYTES, Meta, ObjResult, Objects, put_object_bytes,
         validate_multipart_part_sizes,
     };
     use std::cell::RefCell;
+
+    fn test_session_row(
+        id: &str,
+        device: &str,
+        title: Option<&str>,
+        entry_count: i64,
+    ) -> SessionCatalogRow {
+        SessionCatalogRow {
+            sid: 1,
+            id: id.into(),
+            device: device.into(),
+            kind: "agent".into(),
+            project: Some("proj".into()),
+            project_key: None,
+            cwd: None,
+            name: None,
+            title: title.map(str::to_owned),
+            first_prompt: None,
+            version: Some(3),
+            header_parent: None,
+            started_at: Some(1_000),
+            last_at: 2_000,
+            entry_count,
+            turn_count: 1,
+            models_json: "[]".into(),
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.0,
+            parent_session_id: None,
+            is_child_link: false,
+            link: None,
+            child_count: 0,
+            herder_run_id: None,
+            repository: None,
+            price_gen: 0,
+        }
+    }
 
     #[derive(Default)]
     struct MultipartSpyObjects {
@@ -50,12 +89,17 @@ mod tests {
     }
 
     impl Objects for MultipartSpyObjects {
-        async fn head_size(&self, key: &str) -> ObjResult<u64> {
-            self.inner.head_size(key).await
-        }
-        async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
-            self.inner.put(key, data).await
-        }
+        crate::delegate_objects_methods!(
+            head_size,
+            put,
+            create_multipart,
+            upload_multipart_part,
+            abort_multipart,
+            get_range,
+            get_stream,
+            delete_batch,
+            list_page,
+        );
         async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
         where
             I: IntoIterator<Item = Vec<u8>>,
@@ -67,20 +111,6 @@ mod tests {
                 .borrow_mut()
                 .push((key.to_owned(), sizes));
             self.inner.put_multipart(key, collected).await
-        }
-        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
-            self.inner.create_multipart(key).await
-        }
-        async fn upload_multipart_part(
-            &self,
-            key: &str,
-            upload_id: &str,
-            part_number: u16,
-            data: &[u8],
-        ) -> ObjResult<crate::traits::MultipartUploadedPart> {
-            self.inner
-                .upload_multipart_part(key, upload_id, part_number, data)
-                .await
         }
         async fn complete_multipart(
             &self,
@@ -94,30 +124,6 @@ mod tests {
                 .borrow_mut()
                 .push((key.to_owned(), sizes));
             self.inner.complete_multipart(key, upload_id, parts).await
-        }
-        async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
-            self.inner.abort_multipart(key, upload_id).await
-        }
-        async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
-            self.inner.get_range(key, start, end_exclusive).await
-        }
-        async fn get_stream(
-            &self,
-            key: &str,
-            on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
-        ) -> ObjResult<()> {
-            self.inner.get_stream(key, on_chunk).await
-        }
-        async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
-            self.inner.delete_batch(keys).await
-        }
-        async fn list_page(
-            &self,
-            prefix: &str,
-            cursor: Option<&str>,
-            limit: usize,
-        ) -> ObjResult<ObjectListPage> {
-            self.inner.list_page(prefix, cursor, limit).await
         }
     }
 
@@ -245,40 +251,7 @@ mod tests {
         let meta = RusqliteMeta::in_memory().unwrap();
         meta.tx(|tx| init_schema(tx)).unwrap();
         meta.tx(|tx| {
-            catalog::upsert_session(
-                tx,
-                &SessionCatalogRow {
-                    sid: 1,
-                    id: "s1".into(),
-                    device: "dev".into(),
-                    kind: "agent".into(),
-                    project: Some("proj".into()),
-                    project_key: None,
-                    cwd: None,
-                    name: None,
-                    title: Some("t".into()),
-                    first_prompt: None,
-                    version: Some(3),
-                    header_parent: None,
-                    started_at: Some(1000),
-                    last_at: 2000,
-                    entry_count: 5,
-                    turn_count: 1,
-                    models_json: "[]".into(),
-                    input: 0,
-                    output: 0,
-                    cache_read: 0,
-                    cache_write: 0,
-                    cost: 0.0,
-                    parent_session_id: None,
-                    is_child_link: false,
-                    link: None,
-                    child_count: 0,
-                    herder_run_id: None,
-                    repository: None,
-                    price_gen: 0,
-                },
-            )?;
+            catalog::upsert_session(tx, &test_session_row("s1", "dev", Some("t"), 5))?;
             let docs: Vec<SearchDoc> = (0..5u32)
                 .map(|seq| SearchDoc {
                     key: DocKey { at_ms: 1000 + i64::from(seq), sid: 1, seq, part: 0 },
@@ -352,40 +325,7 @@ mod tests {
         let id_gen = SeqIdGen::new();
 
         meta.tx(|tx| {
-            catalog::upsert_session(
-                tx,
-                &SessionCatalogRow {
-                    sid: 1,
-                    id: "s1".into(),
-                    device: "mac".into(),
-                    kind: "agent".into(),
-                    project: Some("proj".into()),
-                    project_key: None,
-                    cwd: None,
-                    name: None,
-                    title: Some("t".into()),
-                    first_prompt: None,
-                    version: Some(3),
-                    header_parent: None,
-                    started_at: Some(1_000),
-                    last_at: 2_000,
-                    entry_count: 1,
-                    turn_count: 1,
-                    models_json: "[]".into(),
-                    input: 0,
-                    output: 0,
-                    cache_read: 0,
-                    cache_write: 0,
-                    cost: 0.0,
-                    parent_session_id: None,
-                    is_child_link: false,
-                    link: None,
-                    child_count: 0,
-                    herder_run_id: None,
-                    repository: None,
-                    price_gen: 0,
-                },
-            )?;
+            catalog::upsert_session(tx, &test_session_row("s1", "mac", Some("t"), 1))?;
             let doc = SearchDoc {
                 key: DocKey {
                     at_ms: 1_000,
@@ -484,61 +424,18 @@ mod tests {
                 }
                 self.inner.head_size(key).await
             }
-            async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
-                self.inner.put(key, data).await
-            }
-            async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-            where
-                I: IntoIterator<Item = Vec<u8>>,
-            {
-                self.inner.put_multipart(key, parts).await
-            }
-            async fn create_multipart(&self, key: &str) -> ObjResult<String> {
-                self.inner.create_multipart(key).await
-            }
-            async fn upload_multipart_part(
-                &self,
-                key: &str,
-                upload_id: &str,
-                part_number: u16,
-                data: &[u8],
-            ) -> ObjResult<crate::traits::MultipartUploadedPart> {
-                self.inner
-                    .upload_multipart_part(key, upload_id, part_number, data)
-                    .await
-            }
-            async fn complete_multipart(
-                &self,
-                key: &str,
-                upload_id: &str,
-                parts: &[crate::traits::MultipartUploadedPart],
-            ) -> ObjResult<()> {
-                self.inner.complete_multipart(key, upload_id, parts).await
-            }
-            async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
-                self.inner.abort_multipart(key, upload_id).await
-            }
-            async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
-                self.inner.get_range(key, start, end_exclusive).await
-            }
-            async fn get_stream(
-                &self,
-                key: &str,
-                on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
-            ) -> ObjResult<()> {
-                self.inner.get_stream(key, on_chunk).await
-            }
-            async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
-                self.inner.delete_batch(keys).await
-            }
-            async fn list_page(
-                &self,
-                prefix: &str,
-                cursor: Option<&str>,
-                limit: usize,
-            ) -> ObjResult<ObjectListPage> {
-                self.inner.list_page(prefix, cursor, limit).await
-            }
+            crate::delegate_objects_methods!(
+                put,
+                put_multipart,
+                create_multipart,
+                upload_multipart_part,
+                complete_multipart,
+                abort_multipart,
+                get_range,
+                get_stream,
+                delete_batch,
+                list_page,
+            );
         }
 
         let cfg = EngineConfig::default();
@@ -550,40 +447,7 @@ mod tests {
         let id_gen = SeqIdGen::new();
 
         meta.tx(|tx| {
-            catalog::upsert_session(
-                tx,
-                &SessionCatalogRow {
-                    sid: 1,
-                    id: "s1".into(),
-                    device: "mac".into(),
-                    kind: "agent".into(),
-                    project: Some("proj".into()),
-                    project_key: None,
-                    cwd: None,
-                    name: None,
-                    title: None,
-                    first_prompt: None,
-                    version: Some(3),
-                    header_parent: None,
-                    started_at: Some(1_000),
-                    last_at: 2_000,
-                    entry_count: 1,
-                    turn_count: 1,
-                    models_json: "[]".into(),
-                    input: 0,
-                    output: 0,
-                    cache_read: 0,
-                    cache_write: 0,
-                    cost: 0.0,
-                    parent_session_id: None,
-                    is_child_link: false,
-                    link: None,
-                    child_count: 0,
-                    herder_run_id: None,
-                    repository: None,
-                    price_gen: 0,
-                },
-            )?;
+            catalog::upsert_session(tx, &test_session_row("s1", "mac", None, 1))?;
             add_search_docs(
                 tx,
                 &[SearchDoc {
@@ -646,40 +510,7 @@ mod tests {
         let id_gen = SeqIdGen::new();
 
         meta.tx(|tx| {
-            catalog::upsert_session(
-                tx,
-                &SessionCatalogRow {
-                    sid: 1,
-                    id: "s-dedup-merge".into(),
-                    device: "mac".into(),
-                    kind: "agent".into(),
-                    project: Some("proj".into()),
-                    project_key: None,
-                    cwd: None,
-                    name: None,
-                    title: None,
-                    first_prompt: None,
-                    version: Some(3),
-                    header_parent: None,
-                    started_at: Some(1_000),
-                    last_at: 2_000,
-                    entry_count: 2,
-                    turn_count: 1,
-                    models_json: "[]".into(),
-                    input: 0,
-                    output: 0,
-                    cache_read: 0,
-                    cache_write: 0,
-                    cost: 0.0,
-                    parent_session_id: None,
-                    is_child_link: false,
-                    link: None,
-                    child_count: 0,
-                    herder_run_id: None,
-                    repository: None,
-                    price_gen: 0,
-                },
-            )?;
+            catalog::upsert_session(tx, &test_session_row("s-dedup-merge", "mac", None, 2))?;
             // Older segment has BOTH a higher max_key (at_ms=9000) and the shared DocKey (at_ms=1000)
             // with stale text, so list_index_segments (max_key DESC) puts the older segment first.
             add_search_docs(

@@ -40,10 +40,11 @@ use pika_core::search_index::pipeline::{
     SearchRequestParams, begin_search, build_snippet, parse_search_request,
 };
 use pika_core::search_seam::{DocDraft, DocKey, SearchKind};
+use pika_core::sql_params;
 use pika_core::traits::{
-    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, MultipartUploadedPart, ObjResult,
-    ObjectListPage, Objects, ObjectsError, QueryTag, SqlReadTagExt, SqlRow, SqlTxTagExt, SqlVal,
-    ZstdCodec,
+    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaReadExt, MetaTx,
+    MultipartUploadedPart, ObjResult, ObjectListPage, Objects, ObjectsError, QueryTag,
+    SqlReadTagExt, SqlRow, SqlTxTagExt, SqlVal, ZstdCodec,
 };
 use pika_core::util::{base64_decode, base64url_encode};
 use pika_core::{CoreError, CoreResult, EngineConfig, index_triplet_keys};
@@ -68,6 +69,35 @@ pub const DO_MAX_TAIL_CHUNK_RPC_BYTES: usize = 384 * 1024;
 pub const DO_MAX_PLAN_RPC_BYTES: usize = 128 * 1024;
 /// Hard SQLite `LIMIT` ceiling for all DO internal RPC queries (`RFC-007`).
 pub const DO_MAX_SQL_LIMIT: usize = 500;
+
+macro_rules! impl_bi_from {
+    ($a:ty, $b:ty { $($field:ident),* $(,)? }) => {
+        impl From<$a> for $b {
+            fn from(v: $a) -> Self {
+                Self { $($field: v.$field),* }
+            }
+        }
+        impl From<$b> for $a {
+            fn from(v: $b) -> Self {
+                Self { $($field: v.$field),* }
+            }
+        }
+    };
+}
+
+fn decode_b64_bytes(b64: &str, err_msg: &str) -> CoreResult<Vec<u8>> {
+    base64_decode(b64).ok_or_else(|| CoreError::BadRequest(err_msg.into()))
+}
+
+fn decode_b64_array<const N: usize>(
+    b64: &str,
+    err_b64: &str,
+    err_len: &str,
+) -> CoreResult<[u8; N]> {
+    decode_b64_bytes(b64, err_b64)?
+        .try_into()
+        .map_err(|_| CoreError::BadRequest(err_len.into()))
+}
 
 /// Zero-I/O `Objects` implementation held by `PikaDO` so the Durable Object can NEVER perform R2 I/O.
 #[derive(Clone, Copy, Debug, Default)]
@@ -234,25 +264,7 @@ pub struct ObjectIntentDto {
     pub expires_at: i64,
 }
 
-impl From<ObjectIntentRow> for ObjectIntentDto {
-    fn from(r: ObjectIntentRow) -> Self {
-        Self {
-            key: r.key,
-            upload_id: r.upload_id,
-            expires_at: r.expires_at,
-        }
-    }
-}
-
-impl From<ObjectIntentDto> for ObjectIntentRow {
-    fn from(d: ObjectIntentDto) -> Self {
-        Self {
-            key: d.key,
-            upload_id: d.upload_id,
-            expires_at: d.expires_at,
-        }
-    }
-}
+impl_bi_from!(ObjectIntentRow, ObjectIntentDto { key, upload_id, expires_at });
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -290,35 +302,23 @@ pub struct SegmentDto {
     pub pdx_bytes: u64,
 }
 
-impl From<SegmentRow> for SegmentDto {
-    fn from(s: SegmentRow) -> Self {
-        Self {
-            stream_id: s.stream_id,
-            start_off: s.start_off,
-            end_off: s.end_off,
-            start_seq: s.start_seq,
-            end_seq: s.end_seq,
-            object: s.object,
-            sidecar: s.sidecar,
-            pjl_bytes: s.pjl_bytes,
-            pdx_bytes: s.pdx_bytes,
-        }
-    }
-}
+impl_bi_from!(SegmentRow, SegmentDto {
+    stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes,
+});
 
-impl From<SegmentDto> for SegmentRow {
-    fn from(d: SegmentDto) -> Self {
-        Self {
-            stream_id: d.stream_id,
-            start_off: d.start_off,
-            end_off: d.end_off,
-            start_seq: d.start_seq,
-            end_seq: d.end_seq,
-            object: d.object,
-            sidecar: d.sidecar,
-            pjl_bytes: d.pjl_bytes,
-            pdx_bytes: d.pdx_bytes,
-        }
+impl SegmentDto {
+    fn to_sql_row(&self) -> SqlRow {
+        SqlRow(vec![
+            SqlVal::Int(self.stream_id),
+            SqlVal::Int(self.start_off),
+            SqlVal::Int(self.end_off),
+            SqlVal::Int(self.start_seq),
+            SqlVal::Int(self.end_seq),
+            SqlVal::Text(self.object.clone()),
+            SqlVal::Text(self.sidecar.clone()),
+            SqlVal::Int(i64::try_from(self.pjl_bytes).unwrap_or(0)),
+            SqlVal::Int(i64::try_from(self.pdx_bytes).unwrap_or(0)),
+        ])
     }
 }
 
@@ -337,6 +337,22 @@ pub struct TailChunkMetaDto {
     pub facts_b64: String,
 }
 
+impl From<catalog::TailChunkRow> for TailChunkMetaDto {
+    fn from(tc: catalog::TailChunkRow) -> Self {
+        Self {
+            stream_id: tc.stream_id,
+            chunk_seq: tc.chunk_seq,
+            start_off: tc.start_off,
+            end_off: tc.end_off,
+            staged_object: tc.staged_object,
+            staged_bytes: tc.staged_bytes,
+            inline_present: tc.inline_bytes.is_some(),
+            line_index_b64: base64url_encode(&tc.line_index),
+            facts_b64: base64url_encode(&tc.facts),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamHeadDto {
@@ -353,6 +369,26 @@ pub struct StreamHeadDto {
     pub fold_b64: Option<String>,
     pub attempt_count: i64,
     pub quarantined_at: Option<i64>,
+}
+
+impl StreamHeadDto {
+    fn to_sql_row(&self, fold_bytes: Option<Vec<u8>>, fold_off: i64) -> SqlRow {
+        SqlRow(vec![
+            SqlVal::Int(self.id),
+            SqlVal::Text(self.key.clone()),
+            SqlVal::Text(self.kind.clone()),
+            SqlVal::Text(self.device.clone()),
+            SqlVal::Int(self.length),
+            SqlVal::Int(self.sealed_len),
+            SqlVal::Int(self.line_count),
+            SqlVal::Int(self.sealed_seq),
+            self.meta.clone().into(),
+            fold_bytes.into(),
+            SqlVal::Int(fold_off),
+            SqlVal::Int(self.attempt_count),
+            self.quarantined_at.into(),
+        ])
+    }
 }
 
 impl From<StreamRow> for StreamHeadDto {
@@ -417,17 +453,7 @@ pub fn do_ingest_heads<M: Meta>(meta: &M, req: &IngestHeadsReq) -> CoreResult<In
                 let tcs: Vec<TailChunkMetaDto> = catalog::list_tail_chunks(&rt, sr.id)?
                     .into_iter()
                     .take(DO_MAX_SQL_LIMIT)
-                    .map(|tc| TailChunkMetaDto {
-                        stream_id: tc.stream_id,
-                        chunk_seq: tc.chunk_seq,
-                        start_off: tc.start_off,
-                        end_off: tc.end_off,
-                        staged_object: tc.staged_object,
-                        staged_bytes: tc.staged_bytes,
-                        inline_present: tc.inline_bytes.is_some(),
-                        line_index_b64: base64url_encode(&tc.line_index),
-                        facts_b64: base64url_encode(&tc.facts),
-                    })
+                    .map(Into::into)
                     .collect();
                 (segs, tcs)
             } else {
@@ -443,11 +469,11 @@ pub fn do_ingest_heads<M: Meta>(meta: &M, req: &IngestHeadsReq) -> CoreResult<In
         }
         let mut existing_docs = BTreeMap::new();
         for dk in doc_keys.iter().take(DO_MAX_SQL_LIMIT) {
-            if let Some(row) = rt.query_opt(
+            if let Some(sha) = rt.query_scalar::<String>(
                 "SELECT sha256 FROM documents WHERE key = ?1 LIMIT 1",
-                &[SqlVal::Text(dk.clone())],
+                sql_params!(dk),
             )? {
-                existing_docs.insert(dk.clone(), row.get_str(0)?.to_owned());
+                existing_docs.insert(dk.clone(), sha);
             }
         }
         Ok(IngestHeadsResp {
@@ -579,6 +605,17 @@ fn pdx_kind_from_u8(v: u8) -> CoreResult<PdxStreamKind> {
     }
 }
 
+impl_bi_from!(ExtractedToolCall, ExtractedToolCallDto {
+    call_id, name, arguments, part, is_memory,
+});
+impl_bi_from!(PreparedDocument, PreparedDocumentDto {
+    key, kind, run_id, inline_content, object_key, object_bytes, sha256,
+});
+impl_bi_from!(VerifiedSealedOverlap, VerifiedSealedOverlapDto {
+    stream_key, sealed_len, segment_objects,
+});
+impl_bi_from!(PinnedTailChunk, PinnedTailChunkDto { start_off, end_off, staged_object });
+
 impl CommitBatchRpc {
     pub fn from_prepared(
         uid: String,
@@ -611,13 +648,7 @@ impl CommitBatchRpc {
                             assistant_tool_calls: l
                                 .assistant_tool_calls
                                 .into_iter()
-                                .map(|c| ExtractedToolCallDto {
-                                    call_id: c.call_id,
-                                    name: c.name,
-                                    arguments: c.arguments,
-                                    part: c.part,
-                                    is_memory: c.is_memory,
-                                })
+                                .map(Into::into)
                                 .collect(),
                             doc_drafts: l
                                 .doc_drafts
@@ -658,28 +689,8 @@ impl CommitBatchRpc {
                         .collect(),
                 })
                 .collect(),
-            documents: pb
-                .documents
-                .into_iter()
-                .map(|d| PreparedDocumentDto {
-                    key: d.key,
-                    kind: d.kind,
-                    run_id: d.run_id,
-                    inline_content: d.inline_content,
-                    object_key: d.object_key,
-                    object_bytes: d.object_bytes,
-                    sha256: d.sha256,
-                })
-                .collect(),
-            verified_overlaps: pb
-                .verified_overlaps
-                .into_iter()
-                .map(|v| VerifiedSealedOverlapDto {
-                    stream_key: v.stream_key,
-                    sealed_len: v.sealed_len,
-                    segment_objects: v.segment_objects,
-                })
-                .collect(),
+            documents: pb.documents.into_iter().map(Into::into).collect(),
+            verified_overlaps: pb.verified_overlaps.into_iter().map(Into::into).collect(),
             staged_intent_keys: pb.staged_intent_keys,
             tool_call_part_overflows: pb.tool_call_part_overflows,
         }
@@ -690,55 +701,49 @@ impl CommitBatchRpc {
         for s in self.streams {
             let mut lines = Vec::with_capacity(s.lines.len());
             for l in s.lines {
-                let mut drafts = Vec::with_capacity(l.doc_drafts.len());
-                for d in l.doc_drafts {
-                    drafts.push(DocDraft {
-                        part: d.part,
-                        call_id: d.call_id,
-                        kind: search_kind_from_u8(d.kind)?,
-                        entry_id: d.entry_id,
-                        ts_ms: d.ts_ms,
-                        text_xxh3: d.text_xxh3,
-                        scrubbed_text: d.scrubbed_text,
-                    });
-                }
+                let drafts = l
+                    .doc_drafts
+                    .into_iter()
+                    .map(|d| {
+                        Ok(DocDraft {
+                            part: d.part,
+                            call_id: d.call_id,
+                            kind: search_kind_from_u8(d.kind)?,
+                            entry_id: d.entry_id,
+                            ts_ms: d.ts_ms,
+                            text_xxh3: d.text_xxh3,
+                            scrubbed_text: d.scrubbed_text,
+                        })
+                    })
+                    .collect::<CoreResult<Vec<_>>>()?;
                 lines.push(ExtractedLine {
                     facts: l.facts,
-                    assistant_tool_calls: l
-                        .assistant_tool_calls
-                        .into_iter()
-                        .map(|c| ExtractedToolCall {
-                            call_id: c.call_id,
-                            name: c.name,
-                            arguments: c.arguments,
-                            part: c.part,
-                            is_memory: c.is_memory,
-                        })
-                        .collect(),
+                    assistant_tool_calls: l.assistant_tool_calls.into_iter().map(Into::into).collect(),
                     doc_drafts: drafts,
                     tool_call_part_overflows: l.tool_call_part_overflows,
                 });
             }
             let mut chunks = Vec::with_capacity(s.chunks.len());
             for c in s.chunks {
-                let inline_bytes = match c.inline_bytes_b64 {
-                    Some(b64) => Some(base64_decode(&b64).ok_or_else(|| {
-                        CoreError::BadRequest("invalid inline_bytes b64".into())
-                    })?),
-                    None => None,
-                };
-                let mut line_entries = Vec::with_capacity(c.line_entries.len());
-                for e in c.line_entries {
-                    let dec = base64_decode(&e.sha256_128_b64)
-                        .ok_or_else(|| CoreError::BadRequest("invalid sha256_128 b64".into()))?;
-                    let arr: [u8; 16] = dec
-                        .try_into()
-                        .map_err(|_| CoreError::BadRequest("sha256_128 must be 16 bytes".into()))?;
-                    line_entries.push(LineIndexEntry {
-                        line_len: e.line_len,
-                        sha256_128: arr,
-                    });
-                }
+                let inline_bytes = c
+                    .inline_bytes_b64
+                    .as_deref()
+                    .map(|b| decode_b64_bytes(b, "invalid inline_bytes b64"))
+                    .transpose()?;
+                let line_entries = c
+                    .line_entries
+                    .into_iter()
+                    .map(|e| {
+                        Ok(LineIndexEntry {
+                            line_len: e.line_len,
+                            sha256_128: decode_b64_array(
+                                &e.sha256_128_b64,
+                                "invalid sha256_128 b64",
+                                "sha256_128 must be 16 bytes",
+                            )?,
+                        })
+                    })
+                    .collect::<CoreResult<Vec<_>>>()?;
                 chunks.push(PreparedChunk {
                     start_off: c.start_off,
                     end_off: c.end_off,
@@ -764,28 +769,8 @@ impl CommitBatchRpc {
         }
         Ok(PreparedBatch {
             streams,
-            documents: self
-                .documents
-                .into_iter()
-                .map(|d| PreparedDocument {
-                    key: d.key,
-                    kind: d.kind,
-                    run_id: d.run_id,
-                    inline_content: d.inline_content,
-                    object_key: d.object_key,
-                    object_bytes: d.object_bytes,
-                    sha256: d.sha256,
-                })
-                .collect(),
-            verified_overlaps: self
-                .verified_overlaps
-                .into_iter()
-                .map(|v| VerifiedSealedOverlap {
-                    stream_key: v.stream_key,
-                    sealed_len: v.sealed_len,
-                    segment_objects: v.segment_objects,
-                })
-                .collect(),
+            documents: self.documents.into_iter().map(Into::into).collect(),
+            verified_overlaps: self.verified_overlaps.into_iter().map(Into::into).collect(),
             staged_intent_keys: self.staged_intent_keys,
             tool_call_part_overflows: self.tool_call_part_overflows,
         })
@@ -930,26 +915,17 @@ impl ReadPinDto {
             snapshot_end_off: pin.snapshot_end_off,
             segments: pin.segments.into_iter().map(Into::into).collect(),
             inline_tail_b64,
-            tail_chunks: pin
-                .tail_chunks
-                .into_iter()
-                .map(|c| PinnedTailChunkDto {
-                    start_off: c.start_off,
-                    end_off: c.end_off,
-                    staged_object: c.staged_object,
-                })
-                .collect(),
+            tail_chunks: pin.tail_chunks.into_iter().map(Into::into).collect(),
             memory_calls: pin.memory_calls.into_iter().collect(),
         }
     }
 
     pub fn into_pin(self) -> CoreResult<ReadPin> {
-        let inline_tail = match self.inline_tail_b64 {
-            Some(b64) => Some(base64_decode(&b64).ok_or_else(|| {
-                CoreError::BadRequest("invalid ReadPin inline_tail b64".into())
-            })?),
-            None => None,
-        };
+        let inline_tail = self
+            .inline_tail_b64
+            .as_deref()
+            .map(|b| decode_b64_bytes(b, "invalid ReadPin inline_tail b64"))
+            .transpose()?;
         Ok(ReadPin {
             sid: self.sid,
             stream_id: self.stream_id,
@@ -961,15 +937,7 @@ impl ReadPinDto {
             snapshot_end_off: self.snapshot_end_off,
             segments: self.segments.into_iter().map(Into::into).collect(),
             inline_tail,
-            tail_chunks: self
-                .tail_chunks
-                .into_iter()
-                .map(|c| PinnedTailChunk {
-                    start_off: c.start_off,
-                    end_off: c.end_off,
-                    staged_object: c.staged_object,
-                })
-                .collect(),
+            tail_chunks: self.tail_chunks.into_iter().map(Into::into).collect(),
             memory_calls: self.memory_calls.into_iter().collect(),
         })
     }
@@ -1001,11 +969,10 @@ pub fn do_acquire_read_pin<M: Meta>(
             let rt = r.tagged(QueryTag::TraceMeta);
             let pin = acquire_read_pin(&rt, engine_cfg, &req.stream_key, req.scope, now_ms)?;
             let device_name = if let Some(sr) = catalog::get_stream_by_id(&rt, pin.stream_id)? {
-                rt.query_opt(
+                rt.query_scalar::<String>(
                     "SELECT name FROM nodes WHERE id = ?1 LIMIT 1",
-                    &[SqlVal::Text(sr.device.clone())],
+                    sql_params!(&sr.device),
                 )?
-                .and_then(|row| row.get_str(0).ok().map(str::to_owned))
                 .or(Some(sr.device))
             } else {
                 None
@@ -1160,7 +1127,7 @@ pub fn do_read_tail_chunk<M: Meta>(
              FROM tail_chunks
              WHERE stream_id = ?1 AND start_off = ?2
              LIMIT 1",
-            &[SqlVal::Int(stream_id), SqlVal::Int(start_off_i64)],
+            sql_params!(stream_id, start_off_i64),
         )?
         else {
             return Ok(None);
@@ -1499,6 +1466,36 @@ pub fn do_search_plan<M: Meta>(
     Ok(Some(plan_dto))
 }
 
+fn build_search_hit_item(
+    sm: &SearchSessionBriefDto,
+    seq: u32,
+    kind: &str,
+    entry_id: Option<&str>,
+    ts_ms: i64,
+    text: &str,
+    parsed_q: Option<&pika_core::tokenizer::ParsedQuery>,
+) -> Value {
+    let snippet = match parsed_q {
+        Some(pq) => {
+            let toks = pika_core::tokenizer::tokenize(text);
+            build_snippet(text, &toks, pq, 32)
+        }
+        None => text.chars().take(180).collect(),
+    };
+    json!({
+        "sessionId": sm.id,
+        "title": sm.title,
+        "project": sm.project,
+        "device": sm.device,
+        "deviceName": sm.device_name,
+        "seq": seq,
+        "kind": kind,
+        "entryId": entry_id,
+        "ts": ts_ms,
+        "snippet": snippet,
+    })
+}
+
 /// Executes `ObjectSearchIndex` R2 Range reads (`PixReader` + `PdcReader`) inside `EdgeWorker`
 /// (outside `PikaDO`), returning `(json_payload, r2_collect_ms, r2_project_ms)`.
 pub async fn worker_execute_compact_search<O: Objects, Z: ZstdCodec>(
@@ -1522,41 +1519,29 @@ pub async fn worker_execute_compact_search<O: Objects, Z: ZstdCodec>(
     let t0 = clock.now_ms();
     // 1. Hot docs from DO plan (zero R2 cost)
     for h in &plan.hot_docs {
-        if !allowed.contains(&h.sid) {
-            continue;
-        }
-        if dead_upto.get(&h.sid).is_some_and(|&d| h.seq <= d) {
+        if !allowed.contains(&h.sid)
+            || dead_upto.get(&h.sid).is_some_and(|&d| h.seq <= d)
+        {
             continue;
         }
         let lower = h.text.to_ascii_lowercase();
-        if !plan.terms.iter().all(|t| lower.contains(&t.to_ascii_lowercase())) {
-            continue;
-        }
-        if !seen_keys.insert((h.sid, h.seq, h.part)) {
+        if !plan.terms.iter().all(|t| lower.contains(&t.to_ascii_lowercase()))
+            || !seen_keys.insert((h.sid, h.seq, h.part))
+        {
             continue;
         }
         let Some(sm) = session_map.get(&h.sid) else {
             continue;
         };
-        let snippet = match parsed_q.as_ref() {
-            Some(pq) => {
-                let toks = pika_core::tokenizer::tokenize(&h.text);
-                build_snippet(&h.text, &toks, pq, 32)
-            }
-            None => h.text.chars().take(180).collect(),
-        };
-        items.push(json!({
-            "sessionId": sm.id,
-            "title": sm.title,
-            "project": sm.project,
-            "device": sm.device,
-            "deviceName": sm.device_name,
-            "seq": h.seq,
-            "kind": h.kind,
-            "entryId": h.entry_id,
-            "ts": h.ts_ms,
-            "snippet": snippet,
-        }));
+        items.push(build_search_hit_item(
+            sm,
+            h.seq,
+            &h.kind,
+            h.entry_id.as_deref(),
+            h.ts_ms,
+            &h.text,
+            parsed_q.as_ref(),
+        ));
         if items.len() >= plan.limit {
             break;
         }
@@ -1596,13 +1581,10 @@ pub async fn worker_execute_compact_search<O: Objects, Z: ZstdCodec>(
                         continue;
                     };
                     let dk = dm.doc_key();
-                    if !allowed.contains(&dk.sid) {
-                        continue;
-                    }
-                    if dead_upto.get(&dk.sid).is_some_and(|&d| dk.seq <= d) {
-                        continue;
-                    }
-                    if !seen_keys.insert((dk.sid, dk.seq, dk.part)) {
+                    if !allowed.contains(&dk.sid)
+                        || dead_upto.get(&dk.sid).is_some_and(|&d| dk.seq <= d)
+                        || !seen_keys.insert((dk.sid, dk.seq, dk.part))
+                    {
                         continue;
                     }
                     split_picks.push((
@@ -1633,49 +1615,29 @@ pub async fn worker_execute_compact_search<O: Objects, Z: ZstdCodec>(
         let Ok(pdc) = PdcReader::open(objs, &pdc_key).await else {
             continue;
         };
-        let block_ids: Vec<u32> = picks
-            .iter()
-            .map(|(b, _, _)| *b)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let block_ids: BTreeSet<u32> = picks.iter().map(|(b, _, _)| *b).collect();
         let mut frames: HashMap<u32, Vec<pika_core::search_index::codec::PdcDoc>> = HashMap::new();
         for blk in block_ids {
             if let Ok(decoded) = pdc.read_frames(objs, codec, blk, blk).await {
-                for (b, docs) in decoded {
-                    frames.insert(b, docs);
-                }
+                frames.extend(decoded);
             }
         }
         for (block, slot, dk) in picks {
-            let Some(docs) = frames.get(&block) else {
-                continue;
-            };
-            let Some(doc) = docs.get(slot as usize) else {
+            let Some(doc) = frames.get(&block).and_then(|docs| docs.get(slot as usize)) else {
                 continue;
             };
             let Some(sm) = session_map.get(&dk.sid) else {
                 continue;
             };
-            let snippet = match parsed_q.as_ref() {
-                Some(pq) => {
-                    let toks = pika_core::tokenizer::tokenize(&doc.text);
-                    build_snippet(&doc.text, &toks, pq, 32)
-                }
-                None => doc.text.chars().take(180).collect(),
-            };
-            items.push(json!({
-                "sessionId": sm.id,
-                "title": sm.title,
-                "project": sm.project,
-                "device": sm.device,
-                "deviceName": sm.device_name,
-                "seq": dk.seq,
-                "kind": doc.kind.as_str(),
-                "entryId": doc.entry_id,
-                "ts": dk.at_ms,
-                "snippet": snippet,
-            }));
+            items.push(build_search_hit_item(
+                sm,
+                dk.seq,
+                doc.kind.as_str(),
+                doc.entry_id.as_deref(),
+                dk.at_ms,
+                &doc.text,
+                parsed_q.as_ref(),
+            ));
             if items.len() >= plan.limit {
                 break;
             }
@@ -1684,10 +1646,7 @@ pub async fn worker_execute_compact_search<O: Objects, Z: ZstdCodec>(
     let r2_project_ms = clock.now_ms().saturating_sub(t1) as f64;
 
     Ok((
-        json!({
-            "items": items,
-            "nextCursor": Value::Null,
-        }),
+        json!({ "items": items, "nextCursor": Value::Null }),
         r2_collect_ms,
         r2_project_ms,
     ))
@@ -1757,29 +1716,25 @@ impl From<IndexSegmentRow> for IndexSegmentRowDto {
 
 impl IndexSegmentRowDto {
     pub fn into_row(self) -> CoreResult<IndexSegmentRow> {
-        let min_key_vec = base64_decode(&self.min_key_b64)
-            .ok_or_else(|| CoreError::BadRequest("invalid index_segment min_key_b64".into()))?;
-        let min_key: [u8; 18] = min_key_vec
-            .try_into()
-            .map_err(|_| CoreError::BadRequest("invalid index_segment min_key len".into()))?;
-        let max_key_vec = base64_decode(&self.max_key_b64)
-            .ok_or_else(|| CoreError::BadRequest("invalid index_segment max_key_b64".into()))?;
-        let max_key: [u8; 18] = max_key_vec
-            .try_into()
-            .map_err(|_| CoreError::BadRequest("invalid index_segment max_key len".into()))?;
-        let sid_bitmap = base64_decode(&self.sid_bitmap_b64)
-            .ok_or_else(|| CoreError::BadRequest("invalid index_segment sid_bitmap_b64".into()))?;
         Ok(IndexSegmentRow {
             id: self.id,
             byte_size: self.byte_size,
             pix_bytes: self.pix_bytes,
             ppos_bytes: self.ppos_bytes,
             pdc_bytes: self.pdc_bytes,
-            min_key,
-            max_key,
+            min_key: decode_b64_array(
+                &self.min_key_b64,
+                "invalid index_segment min_key_b64",
+                "invalid index_segment min_key len",
+            )?,
+            max_key: decode_b64_array(
+                &self.max_key_b64,
+                "invalid index_segment max_key_b64",
+                "invalid index_segment max_key len",
+            )?,
             docs: self.docs,
             tokens: self.tokens,
-            sid_bitmap,
+            sid_bitmap: decode_b64_bytes(&self.sid_bitmap_b64, "invalid index_segment sid_bitmap_b64")?,
             rules_ver: self.rules_ver,
             built_gen: self.built_gen,
         })
@@ -1801,39 +1756,9 @@ pub struct SearchHotRowDto {
     pub text: String,
 }
 
-impl From<SearchHotRow> for SearchHotRowDto {
-    fn from(r: SearchHotRow) -> Self {
-        Self {
-            hot_seq: r.hot_seq,
-            sid: r.sid,
-            seq: r.seq,
-            part: r.part,
-            at_ms: r.at_ms,
-            kind: r.kind,
-            entry_id: r.entry_id,
-            rules_ver: r.rules_ver,
-            text_xxh3: r.text_xxh3,
-            text: r.text,
-        }
-    }
-}
-
-impl From<SearchHotRowDto> for SearchHotRow {
-    fn from(r: SearchHotRowDto) -> Self {
-        Self {
-            hot_seq: r.hot_seq,
-            sid: r.sid,
-            seq: r.seq,
-            part: r.part,
-            at_ms: r.at_ms,
-            kind: r.kind,
-            entry_id: r.entry_id,
-            rules_ver: r.rules_ver,
-            text_xxh3: r.text_xxh3,
-            text: r.text,
-        }
-    }
-}
+impl_bi_from!(SearchHotRow, SearchHotRowDto {
+    hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text,
+});
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1976,17 +1901,7 @@ pub fn do_job_begin<M: Meta>(
                         let tcs: Vec<TailChunkMetaDto> = catalog::list_tail_chunks(&rt, sid)?
                             .into_iter()
                             .take(DO_MAX_SQL_LIMIT)
-                            .map(|tc| TailChunkMetaDto {
-                                stream_id: tc.stream_id,
-                                chunk_seq: tc.chunk_seq,
-                                start_off: tc.start_off,
-                                end_off: tc.end_off,
-                                staged_object: tc.staged_object,
-                                staged_bytes: tc.staged_bytes,
-                                inline_present: tc.inline_bytes.is_some(),
-                                line_index_b64: base64url_encode(&tc.line_index),
-                                facts_b64: base64url_encode(&tc.facts),
-                            })
+                            .map(Into::into)
                             .collect();
                         let prev = if sr.sealed_len > 0 {
                             catalog::list_segments_covering(
@@ -2040,12 +1955,10 @@ pub fn do_job_begin<M: Meta>(
                             catalog::list_search_hot_after(&rt, start_seq, byte_budget, max_docs)?;
                         let last_seq = hot_rows.last().map(|r| r.hot_seq).unwrap_or(start_seq);
                         let more = !hot_rows.is_empty()
-                            && rt
-                                .query_opt(
-                                    "SELECT 1 FROM search_hot WHERE hot_seq > ?1 LIMIT 1",
-                                    &[SqlVal::Int(last_seq)],
-                                )?
-                                .is_some();
+                            && rt.exists(
+                                "SELECT 1 FROM search_hot WHERE hot_seq > ?1 LIMIT 1",
+                                sql_params!(last_seq),
+                            )?;
                         Ok((
                             rev,
                             start_seq,
@@ -2246,16 +2159,13 @@ pub fn do_job_commit<M: Meta>(
                     let seg: SegmentRow = seg_dto.clone().into();
                     catalog::insert_segment(&mut t, &seg)?;
                     for k in [&seg.object, &seg.sidecar] {
-                        t.execute(
-                            "DELETE FROM object_intents WHERE key = ?1",
-                            &[SqlVal::Text(k.clone())],
-                        )?;
+                        t.execute("DELETE FROM object_intents WHERE key = ?1", sql_params!(k))?;
                     }
                 }
                 for chunk_seq in &sealed_chunk_seqs {
                     t.execute(
                         "DELETE FROM tail_chunks WHERE stream_id = ?1 AND chunk_seq = ?2",
-                        &[SqlVal::Int(stream_id), SqlVal::Int(*chunk_seq)],
+                        sql_params!(stream_id, *chunk_seq),
                     )?;
                 }
                 for key in &retired_staged_keys {
@@ -2267,11 +2177,7 @@ pub fn do_job_commit<M: Meta>(
                          sealed_seq = MAX(sealed_seq, ?3),
                          attempt_count = 0
                      WHERE id = ?1",
-                    &[
-                        SqlVal::Int(stream_id),
-                        SqlVal::Int(sealed_len),
-                        SqlVal::Int(sealed_seq),
-                    ],
+                    sql_params!(stream_id, sealed_len, sealed_seq),
                 )?;
                 Ok(())
             })
@@ -2495,116 +2401,182 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
 // QueueWorker R2-to-R2 Execution (`Seal`, `FlushHot`, `CompactSplits`)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct IntentStore {
+    live: std::cell::RefCell<BTreeMap<String, i64>>,
+    captured: std::cell::RefCell<Vec<ObjectIntentDto>>,
+}
+
+impl IntentStore {
+    fn count_unexpired(&self, params: &[SqlVal]) -> SqlRow {
+        let now_ms = match params.first() {
+            Some(SqlVal::Int(v)) => *v,
+            _ => 0,
+        };
+        let intents = self.live.borrow();
+        let cnt = params
+            .iter()
+            .skip(1)
+            .filter(|p| matches!(p, SqlVal::Text(k) if intents.get(k).is_some_and(|exp| *exp > now_ms)))
+            .count();
+        SqlRow(vec![SqlVal::Int(cnt as i64)])
+    }
+
+    fn insert_from_params(&self, params: &[SqlVal]) -> usize {
+        let mut map = self.live.borrow_mut();
+        let mut list = self.captured.borrow_mut();
+        for chunk in params.as_chunks::<3>().0 {
+            if let (SqlVal::Text(key), up_val, SqlVal::Int(exp)) = (&chunk[0], &chunk[1], &chunk[2]) {
+                let upload_id = match up_val {
+                    SqlVal::Text(s) => Some(s.clone()),
+                    _ => None,
+                };
+                map.insert(key.clone(), *exp);
+                list.push(ObjectIntentDto {
+                    key: key.clone(),
+                    upload_id,
+                    expires_at: *exp,
+                });
+            }
+        }
+        params.len() / 3
+    }
+
+    fn delete_from_params(&self, params: &[SqlVal]) -> usize {
+        let mut map = self.live.borrow_mut();
+        params
+            .iter()
+            .filter(|p| matches!(p, SqlVal::Text(k) if map.remove(k).is_some()))
+            .count()
+    }
+
+    fn take_captured(&self) -> Vec<ObjectIntentDto> {
+        std::mem::take(&mut *self.captured.borrow_mut())
+    }
+}
+
+fn parse_index_segment_params(params: &[SqlVal]) -> Option<IndexSegmentRowDto> {
+    if params.len() < 12 {
+        return None;
+    }
+    if let (
+        SqlVal::Text(id),
+        SqlVal::Int(byte_size),
+        SqlVal::Int(pix_bytes),
+        SqlVal::Int(ppos_bytes),
+        SqlVal::Int(pdc_bytes),
+        SqlVal::Blob(min_key),
+        SqlVal::Blob(max_key),
+        SqlVal::Int(docs),
+        SqlVal::Int(tokens),
+        SqlVal::Blob(sid_bitmap),
+        SqlVal::Int(rules_ver),
+        SqlVal::Int(built_gen),
+    ) = (
+        &params[0], &params[1], &params[2], &params[3], &params[4], &params[5], &params[6],
+        &params[7], &params[8], &params[9], &params[10], &params[11],
+    ) {
+        Some(IndexSegmentRowDto {
+            id: id.clone(),
+            byte_size: (*byte_size).max(0) as u64,
+            pix_bytes: (*pix_bytes).max(0) as u64,
+            ppos_bytes: (*ppos_bytes).max(0) as u64,
+            pdc_bytes: (*pdc_bytes).max(0) as u64,
+            min_key_b64: base64url_encode(min_key),
+            max_key_b64: base64url_encode(max_key),
+            docs: (*docs).max(0) as u32,
+            tokens: (*tokens).max(0) as u64,
+            sid_bitmap_b64: base64url_encode(sid_bitmap),
+            rules_ver: (*rules_ver).max(0) as u32,
+            built_gen: (*built_gen).max(0) as u64,
+        })
+    } else {
+        None
+    }
+}
+
+macro_rules! impl_in_memory_meta {
+    ($Meta:ident => $Tx:ident) => {
+        impl Meta for $Meta {
+            fn read<F, R>(&self, f: F) -> anyhow::Result<R>
+            where
+                F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
+            {
+                f(self)
+            }
+
+            fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
+            where
+                F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
+            {
+                let mut tx = $Tx { parent: self };
+                f(&mut tx)
+            }
+        }
+
+        struct $Tx<'a> {
+            parent: &'a $Meta,
+        }
+
+        impl MetaRead for $Tx<'_> {
+            fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
+                self.parent.query(sql, params)
+            }
+
+            fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
+                self.parent.query_opt(sql, params)
+            }
+        }
+    };
+}
+
 struct SealQueueMeta {
     stream: StreamHeadDto,
     tail_chunks: Vec<(TailChunkMetaDto, Option<Vec<u8>>)>,
     prev_seg: Option<SegmentDto>,
-    intents: std::cell::RefCell<BTreeMap<String, (Option<String>, i64)>>,
-    captured_intents: std::cell::RefCell<Vec<ObjectIntentDto>>,
+    intents: IntentStore,
     captured_segment: std::cell::RefCell<Option<SegmentDto>>,
     captured_retired_staged: std::cell::RefCell<Vec<String>>,
     captured_max_chunk_seq: std::cell::RefCell<Option<i64>>,
     captured_sealed: std::cell::RefCell<Option<(i64, i64)>>,
 }
 
-impl Meta for SealQueueMeta {
-    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
-    {
-        f(self)
-    }
-
-    fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
-    {
-        let mut tx = SealQueueMetaTx { parent: self };
-        f(&mut tx)
-    }
-}
+impl_in_memory_meta!(SealQueueMeta => SealQueueMetaTx);
 
 impl MetaRead for SealQueueMeta {
     fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
         if sql.contains("FROM streams WHERE id = ?1") {
-            let fold_bytes = self
-                .stream
-                .fold_b64
-                .as_deref()
-                .and_then(base64_decode);
-            return Ok(vec![SqlRow(vec![
-                SqlVal::Int(self.stream.id),
-                SqlVal::Text(self.stream.key.clone()),
-                SqlVal::Text(self.stream.kind.clone()),
-                SqlVal::Text(self.stream.device.clone()),
-                SqlVal::Int(self.stream.length),
-                SqlVal::Int(self.stream.sealed_len),
-                SqlVal::Int(self.stream.line_count),
-                SqlVal::Int(self.stream.sealed_seq),
-                self.stream.meta.clone().into(),
-                fold_bytes.into(),
-                SqlVal::Int(self.stream.sealed_len),
-                SqlVal::Int(self.stream.attempt_count),
-                self.stream.quarantined_at.into(),
-            ])]);
+            let fold_bytes = self.stream.fold_b64.as_deref().and_then(base64_decode);
+            return Ok(vec![self.stream.to_sql_row(fold_bytes, self.stream.sealed_len)]);
         }
         if sql.contains("MAX(chunk_seq)") && sql.contains("FROM tail_chunks") {
             let max_seq = self.tail_chunks.iter().map(|(tc, _)| tc.chunk_seq).max();
             return Ok(vec![SqlRow(vec![max_seq.into()])]);
         }
         if sql.contains("FROM tail_chunks") {
-            let mut out = Vec::with_capacity(self.tail_chunks.len());
-            for (tc, inline) in &self.tail_chunks {
-                let line_idx = base64_decode(&tc.line_index_b64).unwrap_or_default();
-                let facts = base64_decode(&tc.facts_b64).unwrap_or_default();
-                out.push(SqlRow(vec![
-                    SqlVal::Int(tc.stream_id),
-                    SqlVal::Int(tc.chunk_seq),
-                    SqlVal::Int(tc.start_off),
-                    SqlVal::Int(tc.end_off),
-                    inline.clone().into(),
-                    tc.staged_object.clone().into(),
-                    SqlVal::Int(i64::try_from(tc.staged_bytes).unwrap_or(0)),
-                    SqlVal::Blob(line_idx),
-                    SqlVal::Blob(facts),
-                ]));
-            }
-            return Ok(out);
+            return Ok(self
+                .tail_chunks
+                .iter()
+                .map(|(tc, inline)| {
+                    SqlRow(vec![
+                        SqlVal::Int(tc.stream_id),
+                        SqlVal::Int(tc.chunk_seq),
+                        SqlVal::Int(tc.start_off),
+                        SqlVal::Int(tc.end_off),
+                        inline.clone().into(),
+                        tc.staged_object.clone().into(),
+                        SqlVal::Int(i64::try_from(tc.staged_bytes).unwrap_or(0)),
+                        SqlVal::Blob(base64_decode(&tc.line_index_b64).unwrap_or_default()),
+                        SqlVal::Blob(base64_decode(&tc.facts_b64).unwrap_or_default()),
+                    ])
+                })
+                .collect());
         }
         if sql.contains("FROM segments") {
-            if let Some(ref seg) = self.prev_seg {
-                return Ok(vec![SqlRow(vec![
-                    SqlVal::Int(seg.stream_id),
-                    SqlVal::Int(seg.start_off),
-                    SqlVal::Int(seg.end_off),
-                    SqlVal::Int(seg.start_seq),
-                    SqlVal::Int(seg.end_seq),
-                    SqlVal::Text(seg.object.clone()),
-                    SqlVal::Text(seg.sidecar.clone()),
-                    SqlVal::Int(i64::try_from(seg.pjl_bytes).unwrap_or(0)),
-                    SqlVal::Int(i64::try_from(seg.pdx_bytes).unwrap_or(0)),
-                ])]);
-            }
-            return Ok(Vec::new());
+            return Ok(self.prev_seg.iter().map(SegmentDto::to_sql_row).collect());
         }
         if sql.contains("COUNT(*)") && sql.contains("FROM object_intents") {
-            let now_ms = match params.first() {
-                Some(SqlVal::Int(v)) => *v,
-                _ => 0,
-            };
-            let intents = self.intents.borrow();
-            let cnt = params
-                .iter()
-                .skip(1)
-                .filter(|p| {
-                    if let SqlVal::Text(k) = p {
-                        intents.get(k).is_some_and(|(_, exp)| *exp > now_ms)
-                    } else {
-                        false
-                    }
-                })
-                .count();
-            return Ok(vec![SqlRow(vec![SqlVal::Int(cnt as i64)])]);
+            return Ok(vec![self.intents.count_unexpired(params)]);
         }
         Ok(Vec::new())
     }
@@ -2614,54 +2586,13 @@ impl MetaRead for SealQueueMeta {
     }
 }
 
-struct SealQueueMetaTx<'a> {
-    parent: &'a SealQueueMeta,
-}
-
-impl MetaRead for SealQueueMetaTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
-        self.parent.query(sql, params)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
-        self.parent.query_opt(sql, params)
-    }
-}
-
 impl MetaTx for SealQueueMetaTx<'_> {
     fn execute(&mut self, sql: &str, params: &[SqlVal]) -> anyhow::Result<usize> {
         if sql.contains("INTO object_intents") {
-            let mut map = self.parent.intents.borrow_mut();
-            let mut list = self.parent.captured_intents.borrow_mut();
-            for chunk in params.as_chunks::<3>().0 {
-                if let (SqlVal::Text(key), up_val, SqlVal::Int(exp)) =
-                    (&chunk[0], &chunk[1], &chunk[2])
-                {
-                    let upload_id = match up_val {
-                        SqlVal::Text(s) => Some(s.clone()),
-                        _ => None,
-                    };
-                    map.insert(key.clone(), (upload_id.clone(), *exp));
-                    list.push(ObjectIntentDto {
-                        key: key.clone(),
-                        upload_id,
-                        expires_at: *exp,
-                    });
-                }
-            }
-            return Ok(params.len() / 3);
+            return Ok(self.parent.intents.insert_from_params(params));
         }
         if sql.contains("DELETE FROM object_intents") {
-            let mut map = self.parent.intents.borrow_mut();
-            let mut removed = 0usize;
-            for p in params {
-                if let SqlVal::Text(k) = p
-                    && map.remove(k).is_some()
-                {
-                    removed += 1;
-                }
-            }
-            return Ok(removed);
+            return Ok(self.parent.intents.delete_from_params(params));
         }
         if sql.contains("INTO segments") && params.len() >= 9 {
             if let (
@@ -2700,10 +2631,7 @@ impl MetaTx for SealQueueMetaTx<'_> {
         }
         if sql.contains("INTO retired_objects") {
             if let Some(SqlVal::Text(k)) = params.first() {
-                self.parent
-                    .captured_retired_staged
-                    .borrow_mut()
-                    .push(k.clone());
+                self.parent.captured_retired_staged.borrow_mut().push(k.clone());
             }
             return Ok(1);
         }
@@ -2739,16 +2667,8 @@ pub async fn worker_execute_seal<O: Objects>(
 ) -> CoreResult<(Vec<ObjectIntentDto>, Option<JobCommitRpcReq>)> {
     let _permit = caps.try_acquire(MemOpClass::QueueSealSlice)?;
     let stream_id = stream.id;
-    let max_bytes = if halved {
-        (MAX_SEAL_SLICE_BYTES / 2).max(1)
-    } else {
-        MAX_SEAL_SLICE_BYTES
-    };
-    let max_lines = if halved {
-        (MAX_SEAL_SLICE_LINES / 2).max(1)
-    } else {
-        MAX_SEAL_SLICE_LINES
-    };
+    let max_bytes = if halved { (MAX_SEAL_SLICE_BYTES / 2).max(1) } else { MAX_SEAL_SLICE_BYTES };
+    let max_lines = if halved { (MAX_SEAL_SLICE_LINES / 2).max(1) } else { MAX_SEAL_SLICE_LINES };
     // Prevent double-halving inside seal_stream_with_budget when we already pass halved budget.
     let mut adj_stream = stream;
     if halved && adj_stream.attempt_count >= 2 {
@@ -2759,8 +2679,7 @@ pub async fn worker_execute_seal<O: Objects>(
         stream: adj_stream,
         tail_chunks,
         prev_seg,
-        intents: std::cell::RefCell::new(BTreeMap::new()),
-        captured_intents: std::cell::RefCell::new(Vec::new()),
+        intents: IntentStore::default(),
         captured_segment: std::cell::RefCell::new(None),
         captured_retired_staged: std::cell::RefCell::new(Vec::new()),
         captured_max_chunk_seq: std::cell::RefCell::new(None),
@@ -2770,22 +2689,11 @@ pub async fn worker_execute_seal<O: Objects>(
         engine_cfg, uid, stream_id, &seal_meta, objs, codec, clock, id_gen, max_bytes, max_lines,
     )
     .await?;
-    let intents = std::mem::take(&mut *seal_meta.captured_intents.borrow_mut());
+    let intents = seal_meta.intents.take_captured();
     match outcome {
-        SealOutcome::Sealed {
-            end_off,
-            end_seq,
-            has_more,
-            ..
-        } => {
-            let max_cseq = seal_meta
-                .captured_max_chunk_seq
-                .borrow()
-                .unwrap_or(i64::MIN);
-            let sealed_chunk_seqs: Vec<i64> = chunk_seqs_all
-                .into_iter()
-                .filter(|&s| s <= max_cseq)
-                .collect();
+        SealOutcome::Sealed { end_off, end_seq, has_more, .. } => {
+            let max_cseq = seal_meta.captured_max_chunk_seq.borrow().unwrap_or(i64::MIN);
+            let sealed_chunk_seqs = chunk_seqs_all.into_iter().filter(|&s| s <= max_cseq).collect();
             let seg = seal_meta.captured_segment.borrow_mut().take();
             let retired_staged_keys =
                 std::mem::take(&mut *seal_meta.captured_retired_staged.borrow_mut());
@@ -2806,11 +2714,7 @@ pub async fn worker_execute_seal<O: Objects>(
         SealOutcome::NothingToSeal => Ok((
             intents,
             Some(JobCommitRpcReq::CompleteOnly {
-                job: JobMessage::Seal {
-                    uid: uid.to_owned(),
-                    stream_id,
-                    req_id: None,
-                },
+                job: JobMessage::Seal { uid: uid.to_owned(), stream_id, req_id: None },
             }),
         )),
         SealOutcome::RetryConcurrent => Ok((intents, None)),
@@ -2824,53 +2728,41 @@ struct FlushHotQueueMeta {
     lease_gen: u64,
     rows: Vec<SearchHotRow>,
     lease: FlushLeaseSlot,
-    intents: std::cell::RefCell<BTreeMap<String, i64>>,
-    captured_intents: std::cell::RefCell<Vec<ObjectIntentDto>>,
+    intents: IntentStore,
     captured_segment: std::cell::RefCell<Option<IndexSegmentRowDto>>,
     captured_max_hot_seq: std::cell::RefCell<Option<i64>>,
 }
 
-impl Meta for FlushHotQueueMeta {
-    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
-    {
-        f(self)
-    }
-
-    fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
-    {
-        let mut tx = FlushHotQueueMetaTx { parent: self };
-        f(&mut tx)
-    }
-}
+impl_in_memory_meta!(FlushHotQueueMeta => FlushHotQueueMetaTx);
 
 impl MetaRead for FlushHotQueueMeta {
     fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
         if sql.contains("FROM settings WHERE key = ?1")
             && let Some(SqlVal::Text(k)) = params.first()
         {
-            if k == catalog::SETTING_FLUSHED_HOT_SEQ {
-                let bytes = (self.start_hot_seq.max(0) as u64).to_le_bytes().to_vec();
-                return Ok(vec![SqlRow(vec![SqlVal::Blob(bytes)])]);
-            }
-            if k == catalog::SETTING_TOMBSTONE_GEN {
-                let bytes = self.lease_gen.to_le_bytes().to_vec();
-                return Ok(vec![SqlRow(vec![SqlVal::Blob(bytes)])]);
-            }
-            return Ok(Vec::new());
+            let v = if k == catalog::SETTING_FLUSHED_HOT_SEQ {
+                Some(self.start_hot_seq.max(0) as u64)
+            } else if k == catalog::SETTING_TOMBSTONE_GEN {
+                Some(self.lease_gen)
+            } else {
+                None
+            };
+            return Ok(v
+                .map(|n| SqlRow(vec![SqlVal::Blob(n.to_le_bytes().to_vec())]))
+                .into_iter()
+                .collect());
         }
         if sql.contains("FROM search_hot") {
             let after_seq = match params.first() {
                 Some(SqlVal::Int(v)) => *v,
                 _ => -1,
             };
-            let mut out = Vec::new();
-            for r in &self.rows {
-                if r.hot_seq > after_seq {
-                    out.push(SqlRow(vec![
+            return Ok(self
+                .rows
+                .iter()
+                .filter(|r| r.hot_seq > after_seq)
+                .map(|r| {
+                    SqlRow(vec![
                         SqlVal::Int(r.hot_seq),
                         SqlVal::Int(i64::from(r.sid)),
                         SqlVal::Int(i64::from(r.seq)),
@@ -2881,10 +2773,9 @@ impl MetaRead for FlushHotQueueMeta {
                         SqlVal::Int(i64::from(r.rules_ver)),
                         SqlVal::Blob(r.text_xxh3.to_le_bytes().to_vec()),
                         SqlVal::Text(r.text.clone()),
-                    ]));
-                }
-            }
-            return Ok(out);
+                    ])
+                })
+                .collect());
         }
         if sql.contains("FROM flush_leases") {
             let lease = self.lease.borrow();
@@ -2907,49 +2798,16 @@ impl MetaRead for FlushHotQueueMeta {
                 }
                 return Ok(Vec::new());
             }
-            if lease.is_some() {
-                return Ok(vec![SqlRow(vec![SqlVal::Int(1)])]);
-            }
-            return Ok(Vec::new());
+            return Ok(lease.as_ref().map(|_| SqlRow(vec![SqlVal::Int(1)])).into_iter().collect());
         }
         if sql.contains("COUNT(*)") && sql.contains("FROM object_intents") {
-            let now_ms = match params.first() {
-                Some(SqlVal::Int(v)) => *v,
-                _ => 0,
-            };
-            let intents = self.intents.borrow();
-            let cnt = params
-                .iter()
-                .skip(1)
-                .filter(|p| {
-                    if let SqlVal::Text(k) = p {
-                        intents.get(k).is_some_and(|exp| *exp > now_ms)
-                    } else {
-                        false
-                    }
-                })
-                .count();
-            return Ok(vec![SqlRow(vec![SqlVal::Int(cnt as i64)])]);
+            return Ok(vec![self.intents.count_unexpired(params)]);
         }
         Ok(Vec::new())
     }
 
     fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
         Ok(self.query(sql, params)?.into_iter().next())
-    }
-}
-
-struct FlushHotQueueMetaTx<'a> {
-    parent: &'a FlushHotQueueMeta,
-}
-
-impl MetaRead for FlushHotQueueMetaTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
-        self.parent.query(sql, params)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
-        self.parent.query_opt(sql, params)
     }
 }
 
@@ -2975,72 +2833,15 @@ impl MetaTx for FlushHotQueueMetaTx<'_> {
             return Ok(1);
         }
         if sql.contains("INTO object_intents") {
-            let mut map = self.parent.intents.borrow_mut();
-            let mut list = self.parent.captured_intents.borrow_mut();
-            for chunk in params.as_chunks::<3>().0 {
-                if let (SqlVal::Text(key), up_val, SqlVal::Int(exp)) =
-                    (&chunk[0], &chunk[1], &chunk[2])
-                {
-                    let upload_id = match up_val {
-                        SqlVal::Text(s) => Some(s.clone()),
-                        _ => None,
-                    };
-                    map.insert(key.clone(), *exp);
-                    list.push(ObjectIntentDto {
-                        key: key.clone(),
-                        upload_id,
-                        expires_at: *exp,
-                    });
-                }
-            }
-            return Ok(params.len() / 3);
+            return Ok(self.parent.intents.insert_from_params(params));
         }
         if sql.contains("DELETE FROM object_intents") {
-            let mut map = self.parent.intents.borrow_mut();
-            let mut removed = 0usize;
-            for p in params {
-                if let SqlVal::Text(k) = p
-                    && map.remove(k).is_some()
-                {
-                    removed += 1;
-                }
-            }
-            return Ok(removed);
+            return Ok(self.parent.intents.delete_from_params(params));
         }
-        if sql.contains("INTO index_segments") && params.len() >= 12 {
-            if let (
-                SqlVal::Text(id),
-                SqlVal::Int(byte_size),
-                SqlVal::Int(pix_bytes),
-                SqlVal::Int(ppos_bytes),
-                SqlVal::Int(pdc_bytes),
-                SqlVal::Blob(min_key),
-                SqlVal::Blob(max_key),
-                SqlVal::Int(docs),
-                SqlVal::Int(tokens),
-                SqlVal::Blob(sid_bitmap),
-                SqlVal::Int(rules_ver),
-                SqlVal::Int(built_gen),
-            ) = (
-                &params[0], &params[1], &params[2], &params[3], &params[4], &params[5], &params[6],
-                &params[7], &params[8], &params[9], &params[10], &params[11],
-            ) {
-                *self.parent.captured_segment.borrow_mut() = Some(IndexSegmentRowDto {
-                    id: id.clone(),
-                    byte_size: (*byte_size).max(0) as u64,
-                    pix_bytes: (*pix_bytes).max(0) as u64,
-                    ppos_bytes: (*ppos_bytes).max(0) as u64,
-                    pdc_bytes: (*pdc_bytes).max(0) as u64,
-                    min_key_b64: base64url_encode(min_key),
-                    max_key_b64: base64url_encode(max_key),
-                    docs: (*docs).max(0) as u32,
-                    tokens: (*tokens).max(0) as u64,
-                    sid_bitmap_b64: base64url_encode(sid_bitmap),
-                    rules_ver: (*rules_ver).max(0) as u32,
-                    built_gen: (*built_gen).max(0) as u64,
-                });
-            }
-            return Ok(1);
+        if sql.contains("INTO index_segments")
+            && let Some(dto) = parse_index_segment_params(params)
+        {
+            *self.parent.captured_segment.borrow_mut() = Some(dto);
         }
         Ok(1)
     }
@@ -3068,17 +2869,15 @@ pub async fn worker_execute_flush_hot<O: Objects>(
     caps: &IsolateCaps,
 ) -> CoreResult<(Vec<ObjectIntentDto>, Option<JobCommitRpcReq>)> {
     let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
+    let complete_only = || JobCommitRpcReq::CompleteOnly {
+        job: JobMessage::FlushHot {
+            uid: uid.to_owned(),
+            force_all: false,
+            req_id: None,
+        },
+    };
     if rows.is_empty() {
-        return Ok((
-            Vec::new(),
-            Some(JobCommitRpcReq::CompleteOnly {
-                job: JobMessage::FlushHot {
-                    uid: uid.to_owned(),
-                    force_all: false,
-                    req_id: None,
-                },
-            }),
-        ));
+        return Ok((Vec::new(), Some(complete_only())));
     }
     let mut cfg = engine_cfg.clone();
     cfg.max_split_docs = max_docs.max(1);
@@ -3089,14 +2888,13 @@ pub async fn worker_execute_flush_hot<O: Objects>(
         lease_gen,
         rows: hot_rows,
         lease: std::cell::RefCell::new(None),
-        intents: std::cell::RefCell::new(BTreeMap::new()),
-        captured_intents: std::cell::RefCell::new(Vec::new()),
+        intents: IntentStore::default(),
         captured_segment: std::cell::RefCell::new(None),
         captured_max_hot_seq: std::cell::RefCell::new(None),
     };
     let built =
         flush_search_hot(&cfg, &flush_meta, objs, codec, clock, id_gen, uid, true).await?;
-    let intents = std::mem::take(&mut *flush_meta.captured_intents.borrow_mut());
+    let intents = flush_meta.intents.take_captured();
     if built.is_some()
         && let Some(segment) = flush_meta.captured_segment.borrow_mut().take()
     {
@@ -3115,16 +2913,7 @@ pub async fn worker_execute_flush_hot<O: Objects>(
             }),
         ));
     }
-    Ok((
-        intents,
-        Some(JobCommitRpcReq::CompleteOnly {
-            job: JobMessage::FlushHot {
-                uid: uid.to_owned(),
-                force_all: false,
-                req_id: None,
-            },
-        }),
-    ))
+    Ok((intents, Some(complete_only())))
 }
 
 struct CompactQueueMeta {
@@ -3133,38 +2922,21 @@ struct CompactQueueMeta {
     dead_upto: Vec<(u32, u32)>,
     dead_doc: Vec<(u32, u32, u16)>,
     lease: std::cell::RefCell<Option<(String, String, u64, i64)>>,
-    intents: std::cell::RefCell<BTreeMap<String, i64>>,
-    captured_intents: std::cell::RefCell<Vec<ObjectIntentDto>>,
+    intents: IntentStore,
     captured_segment: std::cell::RefCell<Option<IndexSegmentRowDto>>,
 }
 
-impl Meta for CompactQueueMeta {
-    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
-    {
-        f(self)
-    }
-
-    fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
-    {
-        let mut tx = CompactQueueMetaTx { parent: self };
-        f(&mut tx)
-    }
-}
+impl_in_memory_meta!(CompactQueueMeta => CompactQueueMetaTx);
 
 impl MetaRead for CompactQueueMeta {
     fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
         if sql.contains("FROM settings WHERE key = ?1")
             && let Some(SqlVal::Text(k)) = params.first()
         {
-            if k == catalog::SETTING_TOMBSTONE_GEN {
-                let bytes = self.lease_gen.to_le_bytes().to_vec();
-                return Ok(vec![SqlRow(vec![SqlVal::Blob(bytes)])]);
-            }
-            return Ok(Vec::new());
+            return Ok((k == catalog::SETTING_TOMBSTONE_GEN)
+                .then(|| SqlRow(vec![SqlVal::Blob(self.lease_gen.to_le_bytes().to_vec())]))
+                .into_iter()
+                .collect());
         }
         if sql.contains("COUNT(*)") && sql.contains("FROM index_segments") {
             let wanted: BTreeSet<&str> = params
@@ -3174,32 +2946,30 @@ impl MetaRead for CompactQueueMeta {
                     _ => None,
                 })
                 .collect();
-            let cnt = self
-                .segments
-                .iter()
-                .filter(|s| wanted.contains(s.id.as_str()))
-                .count();
+            let cnt = self.segments.iter().filter(|s| wanted.contains(s.id.as_str())).count();
             return Ok(vec![SqlRow(vec![SqlVal::Int(cnt as i64)])]);
         }
         if sql.contains("FROM index_segments") {
-            let mut out = Vec::with_capacity(self.segments.len());
-            for s in &self.segments {
-                out.push(SqlRow(vec![
-                    SqlVal::Text(s.id.clone()),
-                    SqlVal::Int(i64::try_from(s.byte_size).unwrap_or(0)),
-                    SqlVal::Int(i64::try_from(s.pix_bytes).unwrap_or(0)),
-                    SqlVal::Int(i64::try_from(s.ppos_bytes).unwrap_or(0)),
-                    SqlVal::Int(i64::try_from(s.pdc_bytes).unwrap_or(0)),
-                    SqlVal::Blob(s.min_key.to_vec()),
-                    SqlVal::Blob(s.max_key.to_vec()),
-                    SqlVal::Int(i64::from(s.docs)),
-                    SqlVal::Int(i64::try_from(s.tokens).unwrap_or(0)),
-                    SqlVal::Blob(s.sid_bitmap.clone()),
-                    SqlVal::Int(i64::from(s.rules_ver)),
-                    SqlVal::Int(i64::try_from(s.built_gen).unwrap_or(0)),
-                ]));
-            }
-            return Ok(out);
+            return Ok(self
+                .segments
+                .iter()
+                .map(|s| {
+                    SqlRow(vec![
+                        SqlVal::Text(s.id.clone()),
+                        SqlVal::Int(i64::try_from(s.byte_size).unwrap_or(0)),
+                        SqlVal::Int(i64::try_from(s.pix_bytes).unwrap_or(0)),
+                        SqlVal::Int(i64::try_from(s.ppos_bytes).unwrap_or(0)),
+                        SqlVal::Int(i64::try_from(s.pdc_bytes).unwrap_or(0)),
+                        SqlVal::Blob(s.min_key.to_vec()),
+                        SqlVal::Blob(s.max_key.to_vec()),
+                        SqlVal::Int(i64::from(s.docs)),
+                        SqlVal::Int(i64::try_from(s.tokens).unwrap_or(0)),
+                        SqlVal::Blob(s.sid_bitmap.clone()),
+                        SqlVal::Int(i64::from(s.rules_ver)),
+                        SqlVal::Int(i64::try_from(s.built_gen).unwrap_or(0)),
+                    ])
+                })
+                .collect());
         }
         if sql.contains("FROM index_dead_upto") {
             return Ok(self
@@ -3232,65 +3002,33 @@ impl MetaRead for CompactQueueMeta {
         }
         if sql.contains("FROM flush_leases") {
             let lease = self.lease.borrow();
-            if sql.contains("WHERE lease_id = ?1") {
-                if let (Some(SqlVal::Text(want)), Some((lid, ids_json, lgen, exp))) =
+            if sql.contains("WHERE lease_id = ?1")
+                && let (Some(SqlVal::Text(want)), Some((lid, ids_json, lgen, exp))) =
                     (params.first(), lease.as_ref())
-                    && want == lid
-                {
-                    return Ok(vec![SqlRow(vec![
-                        SqlVal::Text(lid.clone()),
-                        SqlVal::Text("merge".to_owned()),
-                        SqlVal::Null,
-                        SqlVal::Null,
-                        SqlVal::Text(ids_json.clone()),
-                        SqlVal::Int(*lgen as i64),
-                        SqlVal::Int(*exp),
-                        SqlVal::Int(0),
-                        SqlVal::Null,
-                    ])]);
-                }
-                return Ok(Vec::new());
+                && want == lid
+            {
+                return Ok(vec![SqlRow(vec![
+                    SqlVal::Text(lid.clone()),
+                    SqlVal::Text("merge".to_owned()),
+                    SqlVal::Null,
+                    SqlVal::Null,
+                    SqlVal::Text(ids_json.clone()),
+                    SqlVal::Int(*lgen as i64),
+                    SqlVal::Int(*exp),
+                    SqlVal::Int(0),
+                    SqlVal::Null,
+                ])]);
             }
             return Ok(Vec::new());
         }
         if sql.contains("COUNT(*)") && sql.contains("FROM object_intents") {
-            let now_ms = match params.first() {
-                Some(SqlVal::Int(v)) => *v,
-                _ => 0,
-            };
-            let intents = self.intents.borrow();
-            let cnt = params
-                .iter()
-                .skip(1)
-                .filter(|p| {
-                    if let SqlVal::Text(k) = p {
-                        intents.get(k).is_some_and(|exp| *exp > now_ms)
-                    } else {
-                        false
-                    }
-                })
-                .count();
-            return Ok(vec![SqlRow(vec![SqlVal::Int(cnt as i64)])]);
+            return Ok(vec![self.intents.count_unexpired(params)]);
         }
         Ok(Vec::new())
     }
 
     fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
         Ok(self.query(sql, params)?.into_iter().next())
-    }
-}
-
-struct CompactQueueMetaTx<'a> {
-    parent: &'a CompactQueueMeta,
-}
-
-impl MetaRead for CompactQueueMetaTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
-        self.parent.query(sql, params)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
-        self.parent.query_opt(sql, params)
     }
 }
 
@@ -3310,72 +3048,15 @@ impl MetaTx for CompactQueueMetaTx<'_> {
             return Ok(1);
         }
         if sql.contains("INTO object_intents") {
-            let mut map = self.parent.intents.borrow_mut();
-            let mut list = self.parent.captured_intents.borrow_mut();
-            for chunk in params.as_chunks::<3>().0 {
-                if let (SqlVal::Text(key), up_val, SqlVal::Int(exp)) =
-                    (&chunk[0], &chunk[1], &chunk[2])
-                {
-                    let upload_id = match up_val {
-                        SqlVal::Text(s) => Some(s.clone()),
-                        _ => None,
-                    };
-                    map.insert(key.clone(), *exp);
-                    list.push(ObjectIntentDto {
-                        key: key.clone(),
-                        upload_id,
-                        expires_at: *exp,
-                    });
-                }
-            }
-            return Ok(params.len() / 3);
+            return Ok(self.parent.intents.insert_from_params(params));
         }
         if sql.contains("DELETE FROM object_intents") {
-            let mut map = self.parent.intents.borrow_mut();
-            let mut removed = 0usize;
-            for p in params {
-                if let SqlVal::Text(k) = p
-                    && map.remove(k).is_some()
-                {
-                    removed += 1;
-                }
-            }
-            return Ok(removed);
+            return Ok(self.parent.intents.delete_from_params(params));
         }
-        if sql.contains("INTO index_segments") && params.len() >= 12 {
-            if let (
-                SqlVal::Text(id),
-                SqlVal::Int(byte_size),
-                SqlVal::Int(pix_bytes),
-                SqlVal::Int(ppos_bytes),
-                SqlVal::Int(pdc_bytes),
-                SqlVal::Blob(min_key),
-                SqlVal::Blob(max_key),
-                SqlVal::Int(docs),
-                SqlVal::Int(tokens),
-                SqlVal::Blob(sid_bitmap),
-                SqlVal::Int(rules_ver),
-                SqlVal::Int(built_gen),
-            ) = (
-                &params[0], &params[1], &params[2], &params[3], &params[4], &params[5], &params[6],
-                &params[7], &params[8], &params[9], &params[10], &params[11],
-            ) {
-                *self.parent.captured_segment.borrow_mut() = Some(IndexSegmentRowDto {
-                    id: id.clone(),
-                    byte_size: (*byte_size).max(0) as u64,
-                    pix_bytes: (*pix_bytes).max(0) as u64,
-                    ppos_bytes: (*ppos_bytes).max(0) as u64,
-                    pdc_bytes: (*pdc_bytes).max(0) as u64,
-                    min_key_b64: base64url_encode(min_key),
-                    max_key_b64: base64url_encode(max_key),
-                    docs: (*docs).max(0) as u32,
-                    tokens: (*tokens).max(0) as u64,
-                    sid_bitmap_b64: base64url_encode(sid_bitmap),
-                    rules_ver: (*rules_ver).max(0) as u32,
-                    built_gen: (*built_gen).max(0) as u64,
-                });
-            }
-            return Ok(1);
+        if sql.contains("INTO index_segments")
+            && let Some(dto) = parse_index_segment_params(params)
+        {
+            *self.parent.captured_segment.borrow_mut() = Some(dto);
         }
         Ok(1)
     }
@@ -3404,43 +3085,30 @@ pub async fn worker_execute_compact_splits<O: Objects>(
     caps: &IsolateCaps,
 ) -> CoreResult<(Vec<ObjectIntentDto>, Option<JobCommitRpcReq>)> {
     let _permit = caps.try_acquire(MemOpClass::QueueCompactSplits)?;
+    let complete_only = || JobCommitRpcReq::CompleteOnly {
+        job: JobMessage::CompactSplits { uid: uid.to_owned(), req_id: None },
+    };
     if merge_input_ids.is_empty() {
-        return Ok((
-            Vec::new(),
-            Some(JobCommitRpcReq::CompleteOnly {
-                job: JobMessage::CompactSplits {
-                    uid: uid.to_owned(),
-                    req_id: None,
-                },
-            }),
-        ));
+        return Ok((Vec::new(), Some(complete_only())));
     }
-    let mut seg_rows = Vec::with_capacity(segments.len());
-    for s in segments {
-        seg_rows.push(s.into_row()?);
-    }
+    let seg_rows = segments
+        .into_iter()
+        .map(IndexSegmentRowDto::into_row)
+        .collect::<CoreResult<Vec<_>>>()?;
     let compact_meta = CompactQueueMeta {
         lease_gen,
         segments: seg_rows,
         dead_upto,
         dead_doc,
         lease: std::cell::RefCell::new(None),
-        intents: std::cell::RefCell::new(BTreeMap::new()),
-        captured_intents: std::cell::RefCell::new(Vec::new()),
+        intents: IntentStore::default(),
         captured_segment: std::cell::RefCell::new(None),
     };
     let merged = merge_index_segments(
-        engine_cfg,
-        &compact_meta,
-        objs,
-        codec,
-        clock,
-        id_gen,
-        uid,
-        &merge_input_ids,
+        engine_cfg, &compact_meta, objs, codec, clock, id_gen, uid, &merge_input_ids,
     )
     .await?;
-    let intents = std::mem::take(&mut *compact_meta.captured_intents.borrow_mut());
+    let intents = compact_meta.intents.take_captured();
     if merged.is_some()
         && let Some(merged_segment) = compact_meta.captured_segment.borrow_mut().take()
     {
@@ -3454,15 +3122,7 @@ pub async fn worker_execute_compact_splits<O: Objects>(
             }),
         ));
     }
-    Ok((
-        intents,
-        Some(JobCommitRpcReq::CompleteOnly {
-            job: JobMessage::CompactSplits {
-                uid: uid.to_owned(),
-                req_id: None,
-            },
-        }),
-    ))
+    Ok((intents, Some(complete_only())))
 }
 
 /// Checks whether a request targets a bulk read route handled via streaming R2 in `EdgeWorker`.
@@ -3554,7 +3214,7 @@ pub struct IngestHeadsMeta {
     by_key: HashMap<String, IngestStreamHeadSnapshot>,
     by_id: HashMap<i64, String>,
     existing_docs: BTreeMap<String, String>,
-    captured_intents: std::cell::RefCell<Vec<ObjectIntentDto>>,
+    intents: IntentStore,
 }
 
 impl IngestHeadsMeta {
@@ -3571,88 +3231,46 @@ impl IngestHeadsMeta {
             by_key,
             by_id,
             existing_docs: resp.existing_docs,
-            captured_intents: std::cell::RefCell::new(Vec::new()),
+            intents: IntentStore::default(),
         }
     }
 
     pub fn take_captured_intents(&self) -> Vec<ObjectIntentDto> {
-        std::mem::take(&mut *self.captured_intents.borrow_mut())
+        self.intents.take_captured()
     }
 }
 
-impl Meta for IngestHeadsMeta {
-    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
-    {
-        f(self)
-    }
-
-    fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
-    {
-        let mut tx = IngestHeadsMetaTx { parent: self };
-        f(&mut tx)
-    }
-}
+impl_in_memory_meta!(IngestHeadsMeta => IngestHeadsMetaTx);
 
 impl MetaRead for IngestHeadsMeta {
     fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
         if sql.contains("FROM deleted_streams")
             && let Some(SqlVal::Text(key)) = params.first()
         {
-            if self.by_key.get(key).is_some_and(|s| s.deleted) {
-                return Ok(vec![SqlRow(vec![SqlVal::Int(1)])]);
-            }
-            return Ok(Vec::new());
+            return Ok(self
+                .by_key
+                .get(key)
+                .is_some_and(|s| s.deleted)
+                .then(|| SqlRow(vec![SqlVal::Int(1)]))
+                .into_iter()
+                .collect());
         }
         if sql.contains("FROM streams WHERE key = ?1")
             && let Some(SqlVal::Text(key)) = params.first()
         {
-            if let Some(Some(st)) = self.by_key.get(key).map(|s| &s.stream) {
-                return Ok(vec![SqlRow(vec![
-                    SqlVal::Int(st.id),
-                    SqlVal::Text(st.key.clone()),
-                    SqlVal::Text(st.kind.clone()),
-                    SqlVal::Text(st.device.clone()),
-                    SqlVal::Int(st.length),
-                    SqlVal::Int(st.sealed_len),
-                    SqlVal::Int(st.line_count),
-                    SqlVal::Int(st.sealed_seq),
-                    st.meta.clone().into(),
-                    SqlVal::Null,
-                    SqlVal::Int(0),
-                    SqlVal::Int(st.attempt_count),
-                    st.quarantined_at.into(),
-                ])]);
-            }
-            return Ok(Vec::new());
+            return Ok(self
+                .by_key
+                .get(key)
+                .and_then(|s| s.stream.as_ref())
+                .map(|st| st.to_sql_row(None, 0))
+                .into_iter()
+                .collect());
         }
         if sql.contains("FROM segments")
             && let Some(SqlVal::Int(sid)) = params.first()
+            && let Some(snap) = self.by_id.get(sid).and_then(|k| self.by_key.get(k))
         {
-            let Some(key) = self.by_id.get(sid) else {
-                return Ok(Vec::new());
-            };
-            let Some(snap) = self.by_key.get(key) else {
-                return Ok(Vec::new());
-            };
-            let mut out = Vec::new();
-            for seg in &snap.segments {
-                out.push(SqlRow(vec![
-                    SqlVal::Int(seg.stream_id),
-                    SqlVal::Int(seg.start_off),
-                    SqlVal::Int(seg.end_off),
-                    SqlVal::Int(seg.start_seq),
-                    SqlVal::Int(seg.end_seq),
-                    SqlVal::Text(seg.object.clone()),
-                    SqlVal::Text(seg.sidecar.clone()),
-                    SqlVal::Int(i64::try_from(seg.pjl_bytes).unwrap_or(0)),
-                    SqlVal::Int(i64::try_from(seg.pdx_bytes).unwrap_or(0)),
-                ]));
-            }
-            return Ok(out);
+            return Ok(snap.segments.iter().map(SegmentDto::to_sql_row).collect());
         }
         if sql.contains("FROM documents")
             && let Some(SqlVal::Text(dk)) = params.first()
@@ -3668,40 +3286,10 @@ impl MetaRead for IngestHeadsMeta {
     }
 }
 
-struct IngestHeadsMetaTx<'a> {
-    parent: &'a IngestHeadsMeta,
-}
-
-impl MetaRead for IngestHeadsMetaTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
-        self.parent.query(sql, params)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
-        self.parent.query_opt(sql, params)
-    }
-}
-
 impl MetaTx for IngestHeadsMetaTx<'_> {
     fn execute(&mut self, sql: &str, params: &[SqlVal]) -> anyhow::Result<usize> {
         if sql.contains("INTO object_intents") {
-            let mut intents = self.parent.captured_intents.borrow_mut();
-            for chunk in params.as_chunks::<3>().0 {
-                if let (SqlVal::Text(key), upload_id_val, SqlVal::Int(expires_at)) =
-                    (&chunk[0], &chunk[1], &chunk[2])
-                {
-                    let upload_id = match upload_id_val {
-                        SqlVal::Text(s) => Some(s.clone()),
-                        _ => None,
-                    };
-                    intents.push(ObjectIntentDto {
-                        key: key.clone(),
-                        upload_id,
-                        expires_at: *expires_at,
-                    });
-                }
-            }
-            return Ok(params.len() / 3);
+            return Ok(self.parent.intents.insert_from_params(params));
         }
         Ok(0)
     }

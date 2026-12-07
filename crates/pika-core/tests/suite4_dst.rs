@@ -14,6 +14,8 @@
 //! - `PIKA_DST_SEEDS` : comma-separated u64 seeds OR integer seed count
 //! - `PIKA_DST_STEPS` : override step count per seed
 
+mod common;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -22,10 +24,9 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use anyhow::{Result, anyhow};
-use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, Transaction};
 use serde_json::{Value as JsonVal, json};
 
+use common::{RealZstd, RusqliteMeta, assistant_line, session_batch, session_link_line, user_line};
 use pika_core::catalog::{self, ObjectIntentRow};
 use pika_core::fold::{extract_line, refresh_hidden_and_dream};
 use pika_core::gc::{
@@ -48,8 +49,8 @@ use pika_core::search_index::{
 use pika_core::search_seam::{DocKey, Retraction, SearchKind, retract_search};
 use pika_core::tokenizer::{parse_search_query, parsed_query_matches_text};
 use pika_core::traits::{
-    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, ObjResult, ObjectListPage,
-    Objects, SqlRow, SqlVal, ZstdCodec, assert_bind_limit, validate_multipart_part_sizes,
+    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, ObjResult, ObjectListPage, Objects,
+    SqlVal, validate_multipart_part_sizes,
 };
 use pika_core::util::{format_iso_ms, sha256_hex};
 use pika_core::{CoreError, CoreResult, EngineConfig, ObjectsError, index_triplet_keys};
@@ -235,87 +236,65 @@ impl TraceLog {
 }
 
 // ============================================================================
-// 2. Real RusqliteMeta, RealZstd, Bounded SkewClock, Deterministic SimIdGen
+// 2. DST RusqliteMeta Initializer, Bounded SkewClock, Deterministic SimIdGen
 // ============================================================================
 
-struct RusqliteMeta {
-    conn: RefCell<Connection>,
+fn init_dst_meta() -> Result<RusqliteMeta> {
+    let meta = RusqliteMeta::in_memory_initialized()?;
+    // Test-only trigger: permanently records every committed `object_intents.key`
+    // (rolled back automatically if the enclosing SQLite tx aborts).
+    meta.tx(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _dst_intent_history (key TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TRIGGER IF NOT EXISTS _dst_track_intent
+             AFTER INSERT ON object_intents BEGIN
+                 INSERT OR IGNORE INTO _dst_intent_history (key) VALUES (NEW.key);
+             END;",
+        )
+    })?;
+    Ok(meta)
 }
 
-impl RusqliteMeta {
-    fn in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-        let meta = Self {
-            conn: RefCell::new(conn),
+fn snapshot_storage_tables(meta: &RusqliteMeta) -> StorageDbSnapshot {
+    meta.read(|r| {
+        let dump = |sql: &str| -> Result<Vec<Vec<SqlVal>>> {
+            Ok(r.query(sql, &[])?.into_iter().map(|row| row.0).collect())
         };
-        meta.tx(|tx| {
-            catalog::init_schema(tx)?;
-            // Test-only trigger: permanently records every committed `object_intents.key`
-            // (rolled back automatically if the enclosing SQLite tx aborts). Used by
-            // `SimObjects::put` to distinguish genuine late-completing PUTs (intent committed
-            // then expired & swept while the worker stalled) from a real bug uploading an
-            // object without ever registering `object_intents`.
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS _dst_intent_history (key TEXT PRIMARY KEY) WITHOUT ROWID;
-                 CREATE TRIGGER IF NOT EXISTS _dst_track_intent
-                 AFTER INSERT ON object_intents BEGIN
-                     INSERT OR IGNORE INTO _dst_intent_history (key) VALUES (NEW.key);
-                 END;",
-            )?;
-            Ok(())
-        })?;
-        Ok(meta)
-    }
-
-    fn snapshot_storage_tables(&self) -> StorageDbSnapshot {
-        self.read(|r| {
-            let dump = |sql: &str| -> Result<Vec<Vec<SqlVal>>> {
-                Ok(r.query(sql, &[])?.into_iter().map(|row| row.0).collect())
-            };
-            Ok(StorageDbSnapshot {
-                streams: dump(
-                    "SELECT id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off \
-                     FROM streams ORDER BY id",
-                )?,
-                tail_chunks: dump(
-                    "SELECT stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, line_index, facts \
-                     FROM tail_chunks ORDER BY stream_id, chunk_seq",
-                )?,
-                segments: dump(
-                    "SELECT stream_id, start_off, end_off, start_seq, end_seq, object, sidecar \
-                     FROM segments ORDER BY stream_id, start_off",
-                )?,
-                documents: dump(
-                    "SELECT key, kind, run_id, device, inline_content, object_key, sha256, updated_at \
-                     FROM documents ORDER BY key",
-                )?,
-                object_intents: dump(
-                    "SELECT key, upload_id, expires_at FROM object_intents ORDER BY key",
-                )?,
-                retired_objects: dump(
-                    "SELECT id, key_or_prefix, upload_id, is_prefix, delete_after \
-                     FROM retired_objects ORDER BY id",
-                )?,
-                deleted_streams: dump(
-                    "SELECT key, deleted_at FROM deleted_streams ORDER BY key",
-                )?,
-                sessions: dump(
-                    "SELECT sid, id, project, parent_session_id, entry_count, child_count \
-                     FROM sessions ORDER BY sid",
-                )?,
-                herder_runs: dump(
-                    "SELECT rid, run_id, repo, event_count FROM herder_runs ORDER BY rid",
-                )?,
-                search_hot: dump(
-                    "SELECT hot_seq, sid, seq, part, at_ms, kind, text FROM search_hot ORDER BY hot_seq",
-                )?,
-                catalog_rev: catalog::get_u64_setting(r, catalog::SETTING_CATALOG_REV)?
-                    .unwrap_or(0),
-            })
+        Ok(StorageDbSnapshot {
+            streams: dump(
+                "SELECT id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off \
+                 FROM streams ORDER BY id",
+            )?,
+            tail_chunks: dump(
+                "SELECT stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, line_index, facts \
+                 FROM tail_chunks ORDER BY stream_id, chunk_seq",
+            )?,
+            segments: dump(
+                "SELECT stream_id, start_off, end_off, start_seq, end_seq, object, sidecar \
+                 FROM segments ORDER BY stream_id, start_off",
+            )?,
+            documents: dump(
+                "SELECT key, kind, run_id, device, inline_content, object_key, sha256, updated_at \
+                 FROM documents ORDER BY key",
+            )?,
+            object_intents: dump("SELECT key, upload_id, expires_at FROM object_intents ORDER BY key")?,
+            retired_objects: dump(
+                "SELECT id, key_or_prefix, upload_id, is_prefix, delete_after \
+                 FROM retired_objects ORDER BY id",
+            )?,
+            deleted_streams: dump("SELECT key, deleted_at FROM deleted_streams ORDER BY key")?,
+            sessions: dump(
+                "SELECT sid, id, project, parent_session_id, entry_count, child_count \
+                 FROM sessions ORDER BY sid",
+            )?,
+            herder_runs: dump("SELECT rid, run_id, repo, event_count FROM herder_runs ORDER BY rid")?,
+            search_hot: dump(
+                "SELECT hot_seq, sid, seq, part, at_ms, kind, text FROM search_hot ORDER BY hot_seq",
+            )?,
+            catalog_rev: catalog::get_u64_setting(r, catalog::SETTING_CATALOG_REV)?.unwrap_or(0),
         })
-        .expect("snapshot_storage_tables failed")
-    }
+    })
+    .expect("snapshot_storage_tables failed")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,137 +310,6 @@ struct StorageDbSnapshot {
     herder_runs: Vec<Vec<SqlVal>>,
     search_hot: Vec<Vec<SqlVal>>,
     catalog_rev: u64,
-}
-
-fn to_sqlite_val(v: &SqlVal) -> Value {
-    match v {
-        SqlVal::Null => Value::Null,
-        SqlVal::Int(i) => Value::Integer(*i),
-        SqlVal::Real(f) => Value::Real(*f),
-        SqlVal::Text(s) => Value::Text(s.clone()),
-        SqlVal::Blob(b) => Value::Blob(b.clone()),
-    }
-}
-
-fn from_sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SqlRow> {
-    let count = row.as_ref().column_count();
-    let mut vals = Vec::with_capacity(count);
-    for i in 0..count {
-        let v = match row.get_ref(i)? {
-            ValueRef::Null => SqlVal::Null,
-            ValueRef::Integer(n) => SqlVal::Int(n),
-            ValueRef::Real(f) => SqlVal::Real(f),
-            ValueRef::Text(bytes) => SqlVal::Text(
-                std::str::from_utf8(bytes)
-                    .map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            i,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?
-                    .to_owned(),
-            ),
-            ValueRef::Blob(bytes) => SqlVal::Blob(bytes.to_vec()),
-        };
-        vals.push(v);
-    }
-    Ok(SqlRow(vals))
-}
-
-struct RusqliteRead<'a>(&'a Connection);
-
-impl MetaRead for RusqliteRead<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
-    }
-}
-
-struct RusqliteTx<'a>(Transaction<'a>);
-
-impl MetaRead for RusqliteTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
-    }
-}
-
-impl MetaTx for RusqliteTx<'_> {
-    fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
-        assert_bind_limit(params)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        Ok(self.0.execute(sql, rusqlite::params_from_iter(bound.iter()))?)
-    }
-
-    fn execute_batch(&mut self, sql: &str) -> Result<()> {
-        Ok(self.0.execute_batch(sql)?)
-    }
-}
-
-impl Meta for RusqliteMeta {
-    fn read<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> Result<R>,
-    {
-        let conn = self.conn.borrow();
-        f(&RusqliteRead(&conn))
-    }
-
-    fn tx<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> Result<R>,
-    {
-        let mut conn = self.conn.borrow_mut();
-        let mut tx = RusqliteTx(conn.transaction()?);
-        let out = f(&mut tx)?;
-        tx.0.commit()?;
-        Ok(out)
-    }
-}
-
-struct RealZstd;
-
-impl ZstdCodec for RealZstd {
-    fn compress(&self, raw: &[u8], level: i32) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(raw, level)?)
-    }
-
-    fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>> {
-        Ok(zstd::stream::decode_all(frame)?)
-    }
 }
 
 /// Shared monotonic simulation clock with bounded per-actor clock skew.
@@ -691,6 +539,21 @@ impl SimObjects {
         }
     }
 
+    fn is_key_covered_by_gc(r: &dyn MetaRead, key: &str) -> Result<bool> {
+        let p = [SqlVal::Text(key.to_owned())];
+        if r.query_opt("SELECT 1 FROM object_intents WHERE key = ?1", &p)?.is_some()
+            || r.query_opt("SELECT 1 FROM retired_objects WHERE is_prefix = 0 AND key_or_prefix = ?1", &p)?.is_some()
+        {
+            return Ok(true);
+        }
+        for row in r.query("SELECT key_or_prefix FROM retired_objects WHERE is_prefix = 1", &[])? {
+            if key.starts_with(row.get_str(0)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Checks whether `key` is covered by `object_intents` or `retired_objects`, or was
     /// previously registered in `object_intents` (`_dst_intent_history`) and already swept.
     /// Panics immediately if `pika-core` attempts to PUT a key without ever registering an intent!
@@ -698,38 +561,11 @@ impl SimObjects {
         let (covered, ever_had_intent) = self
             .meta
             .read(|r| {
-                let in_intent = r
-                    .query_opt(
-                        "SELECT 1 FROM object_intents WHERE key = ?1",
-                        &[SqlVal::Text(key.to_owned())],
-                    )?
-                    .is_some();
-                if in_intent {
+                if Self::is_key_covered_by_gc(r, key)? {
                     return Ok((true, true));
-                }
-                let exact_retired = r
-                    .query_opt(
-                        "SELECT 1 FROM retired_objects WHERE is_prefix = 0 AND key_or_prefix = ?1",
-                        &[SqlVal::Text(key.to_owned())],
-                    )?
-                    .is_some();
-                if exact_retired {
-                    return Ok((true, true));
-                }
-                let prefixes = r.query(
-                    "SELECT key_or_prefix FROM retired_objects WHERE is_prefix = 1",
-                    &[],
-                )?;
-                for row in prefixes {
-                    if key.starts_with(row.get_str(0)?) {
-                        return Ok((true, true));
-                    }
                 }
                 let had_intent = r
-                    .query_opt(
-                        "SELECT 1 FROM _dst_intent_history WHERE key = ?1",
-                        &[SqlVal::Text(key.to_owned())],
-                    )?
+                    .query_opt("SELECT 1 FROM _dst_intent_history WHERE key = ?1", &[SqlVal::Text(key.to_owned())])?
                     .is_some();
                 Ok((false, had_intent))
             })
@@ -883,36 +719,7 @@ impl SimObjects {
         );
 
         let covered_by_gc = meta
-            .read(|r| {
-                let in_intent = r
-                    .query_opt(
-                        "SELECT 1 FROM object_intents WHERE key = ?1",
-                        &[SqlVal::Text(delayed.key.clone())],
-                    )?
-                    .is_some();
-                if in_intent {
-                    return Ok(true);
-                }
-                let exact_retired = r
-                    .query_opt(
-                        "SELECT 1 FROM retired_objects WHERE is_prefix = 0 AND key_or_prefix = ?1",
-                        &[SqlVal::Text(delayed.key.clone())],
-                    )?
-                    .is_some();
-                if exact_retired {
-                    return Ok(true);
-                }
-                let prefixes = r.query(
-                    "SELECT key_or_prefix FROM retired_objects WHERE is_prefix = 1",
-                    &[],
-                )?;
-                for row in prefixes {
-                    if delayed.key.starts_with(row.get_str(0)?) {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
+            .read(|r| Self::is_key_covered_by_gc(r, &delayed.key))
             .expect("late-PUT GC coverage query failed");
 
         let mut inner = self.inner.borrow_mut();
@@ -930,6 +737,66 @@ impl SimObjects {
             inner.stats.late_put_orphans_created += 1;
         }
         Some((delayed.key, became_orphan, delayed.origin))
+    }
+    async fn finish_put(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        is_multipart: bool,
+        origin: &'static str,
+        op_label: &'static str,
+    ) -> ObjResult<()> {
+        let mut guard = PutCancelGuard {
+            objs: self,
+            key: key.to_owned(),
+            data: Some(data),
+        };
+        self.maybe_yield().await;
+
+        {
+            let mut inner = self.inner.borrow_mut();
+            if is_multipart {
+                inner.stats.put_multiparts += 1;
+            } else {
+                inner.stats.puts += 1;
+            }
+            if inner.faults_enabled {
+                let delay_pct = inner.profile.delayed_put_pct;
+                let trans_pct = inner.profile.transient_pct;
+                if delay_pct > 0 && inner.rng.chance(delay_pct, 100) {
+                    let payload = guard.data.take().unwrap();
+                    inner.fault_counter += 1;
+                    inner.stats.stashed_delayed_puts += 1;
+                    inner.delayed_puts.push(DelayedPut {
+                        key: key.to_owned(),
+                        data: payload,
+                        origin,
+                    });
+                    return Err(ObjectsError::Transient(anyhow!(
+                        "injected timed-out {op_label} on {key}"
+                    )));
+                }
+                if trans_pct > 0 && inner.rng.chance(trans_pct, 100) {
+                    let _ = guard.data.take();
+                    inner.fault_counter += 1;
+                    inner.stats.injected_transients += 1;
+                    return Err(ObjectsError::Transient(anyhow!(
+                        "injected clean transient {op_label} failure on {key}"
+                    )));
+                }
+            }
+            let payload = guard.data.take().unwrap();
+            inner.map.insert(key.to_owned(), payload);
+        }
+        let already_missed = self.inner.borrow().gc_deleted_while_absent.contains(key);
+        if !self.check_put_intent_coverage(key) || already_missed {
+            let mut inner = self.inner.borrow_mut();
+            inner.known_late_put_orphans.insert(key.to_owned());
+            inner.stats.late_put_orphans_created += 1;
+        }
+        // Post-write yield: cancelling here simulates crash AFTER upload BEFORE Meta::tx commit!
+        self.maybe_yield().await;
+        Ok(())
     }
 }
 
@@ -962,55 +829,7 @@ impl Objects for SimObjects {
     }
 
     async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
-        let mut guard = PutCancelGuard {
-            objs: self,
-            key: key.to_owned(),
-            data: Some(data),
-        };
-        self.maybe_yield().await;
-
-        {
-            let mut inner = self.inner.borrow_mut();
-            inner.stats.puts += 1;
-            if inner.faults_enabled {
-                let delay_pct = inner.profile.delayed_put_pct;
-                let trans_pct = inner.profile.transient_pct;
-                if delay_pct > 0 && inner.rng.chance(delay_pct, 100) {
-                    let payload = guard.data.take().unwrap();
-                    inner.fault_counter += 1;
-                    inner.stats.stashed_delayed_puts += 1;
-                    inner.delayed_puts.push(DelayedPut {
-                        key: key.to_owned(),
-                        data: payload,
-                        origin: "timeout-put",
-                    });
-                    return Err(ObjectsError::Transient(anyhow!(
-                        "injected timed-out PUT (delayed in flight) on {key}"
-                    )));
-                }
-                if trans_pct > 0 && inner.rng.chance(trans_pct, 100) {
-                    let _ = guard.data.take();
-                    inner.fault_counter += 1;
-                    inner.stats.injected_transients += 1;
-                    return Err(ObjectsError::Transient(anyhow!(
-                        "injected clean transient PUT failure on {key}"
-                    )));
-                }
-            }
-            let payload = guard.data.take().unwrap();
-            inner.map.insert(key.to_owned(), payload);
-        }
-        let already_missed = self.inner.borrow().gc_deleted_while_absent.contains(key);
-        if !self.check_put_intent_coverage(key) || already_missed {
-            // Worker stalled past `intent_ttl_ms` + `sweep_gc` delete while in-flight PUT landed late!
-            let mut inner = self.inner.borrow_mut();
-            inner.known_late_put_orphans.insert(key.to_owned());
-            inner.stats.late_put_orphans_created += 1;
-        }
-
-        // Post-write yield: cancelling here simulates crash AFTER upload BEFORE Meta::tx commit!
-        self.maybe_yield().await;
-        Ok(())
+        self.finish_put(key, data, false, "timeout-put", "PUT").await
     }
 
     async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
@@ -1024,54 +843,7 @@ impl Objects for SimObjects {
         for part in collected {
             combined.extend_from_slice(&part);
         }
-
-        let mut guard = PutCancelGuard {
-            objs: self,
-            key: key.to_owned(),
-            data: Some(combined),
-        };
-        self.maybe_yield().await;
-
-        {
-            let mut inner = self.inner.borrow_mut();
-            inner.stats.put_multiparts += 1;
-            if inner.faults_enabled {
-                let delay_pct = inner.profile.delayed_put_pct;
-                let trans_pct = inner.profile.transient_pct;
-                if delay_pct > 0 && inner.rng.chance(delay_pct, 100) {
-                    let payload = guard.data.take().unwrap();
-                    inner.fault_counter += 1;
-                    inner.stats.stashed_delayed_puts += 1;
-                    inner.delayed_puts.push(DelayedPut {
-                        key: key.to_owned(),
-                        data: payload,
-                        origin: "timeout-multipart",
-                    });
-                    return Err(ObjectsError::Transient(anyhow!(
-                        "injected timed-out put_multipart on {key}"
-                    )));
-                }
-                if trans_pct > 0 && inner.rng.chance(trans_pct, 100) {
-                    let _ = guard.data.take();
-                    inner.fault_counter += 1;
-                    inner.stats.injected_transients += 1;
-                    return Err(ObjectsError::Transient(anyhow!(
-                        "injected clean transient put_multipart failure on {key}"
-                    )));
-                }
-            }
-            let payload = guard.data.take().unwrap();
-            inner.map.insert(key.to_owned(), payload);
-        }
-        let already_missed = self.inner.borrow().gc_deleted_while_absent.contains(key);
-        if !self.check_put_intent_coverage(key) || already_missed {
-            let mut inner = self.inner.borrow_mut();
-            inner.known_late_put_orphans.insert(key.to_owned());
-            inner.stats.late_put_orphans_created += 1;
-        }
-
-        self.maybe_yield().await;
-        Ok(())
+        self.finish_put(key, combined, true, "timeout-multipart", "put_multipart").await
     }
 
     async fn create_multipart(&self, key: &str) -> ObjResult<String> {
@@ -1141,51 +913,7 @@ impl Objects for SimObjects {
             }
             combined
         };
-        let mut guard = PutCancelGuard {
-            objs: self,
-            key: key.to_owned(),
-            data: Some(combined),
-        };
-        self.maybe_yield().await;
-        {
-            let mut inner = self.inner.borrow_mut();
-            inner.stats.put_multiparts += 1;
-            if inner.faults_enabled {
-                let delay_pct = inner.profile.delayed_put_pct;
-                let trans_pct = inner.profile.transient_pct;
-                if delay_pct > 0 && inner.rng.chance(delay_pct, 100) {
-                    let payload = guard.data.take().unwrap();
-                    inner.fault_counter += 1;
-                    inner.stats.stashed_delayed_puts += 1;
-                    inner.delayed_puts.push(DelayedPut {
-                        key: key.to_owned(),
-                        data: payload,
-                        origin: "timeout-multipart",
-                    });
-                    return Err(ObjectsError::Transient(anyhow!(
-                        "injected timed-out complete_multipart on {key}"
-                    )));
-                }
-                if trans_pct > 0 && inner.rng.chance(trans_pct, 100) {
-                    let _ = guard.data.take();
-                    inner.fault_counter += 1;
-                    inner.stats.injected_transients += 1;
-                    return Err(ObjectsError::Transient(anyhow!(
-                        "injected clean transient complete_multipart failure on {key}"
-                    )));
-                }
-            }
-            let payload = guard.data.take().unwrap();
-            inner.map.insert(key.to_owned(), payload);
-        }
-        let already_missed = self.inner.borrow().gc_deleted_while_absent.contains(key);
-        if !self.check_put_intent_coverage(key) || already_missed {
-            let mut inner = self.inner.borrow_mut();
-            inner.known_late_put_orphans.insert(key.to_owned());
-            inner.stats.late_put_orphans_created += 1;
-        }
-        self.maybe_yield().await;
-        Ok(())
+        self.finish_put(key, combined, true, "timeout-multipart", "complete_multipart").await
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
@@ -1820,51 +1548,29 @@ fn make_session_header(id: &str, project: &str, parent: Option<&str>, ts_ms: i64
     .to_string()
 }
 
-fn make_user_line(id: &str, text: &str, ts_ms: i64) -> String {
-    json!({
-        "type": "message",
-        "id": id,
-        "timestamp": format_iso_ms(ts_ms),
-        "message": {
-            "role": "user",
-            "content": [{"type": "text", "text": text}],
-        }
-    })
-    .to_string()
+fn mk_sb(
+    key: String,
+    kind: impl Into<String>,
+    offset: u64,
+    lines: Vec<String>,
+    meta: Option<JsonVal>,
+) -> StreamBatch {
+    StreamBatch {
+        key,
+        kind: kind.into(),
+        offset,
+        lines,
+        path: None,
+        meta,
+    }
 }
 
-fn make_assistant_line(
-    id: &str,
-    text: &str,
-    calls: Vec<(&str, &str, JsonVal)>,
-    ts_ms: i64,
-) -> String {
-    let mut content = Vec::new();
-    if !text.is_empty() {
-        content.push(json!({"type": "text", "text": text}));
-    }
-    for (cid, name, args) in calls {
-        content.push(json!({
-            "type": "toolCall",
-            "id": cid,
-            "name": name,
-            "arguments": args,
-        }));
-    }
-    json!({
-        "type": "message",
-        "id": id,
-        "timestamp": format_iso_ms(ts_ms),
-        "message": {
-            "role": "assistant",
-            "provider": "test-prov",
-            "model": "gpt-dst",
-            "stopReason": "stop",
-            "usage": {"input": 100, "output": 50, "cacheRead": 0, "cacheWrite": 0},
-            "content": content,
-        }
-    })
-    .to_string()
+fn make_user_line(id: &str, text: &str, ts_ms: i64) -> String {
+    user_line(id, text, &format_iso_ms(ts_ms))
+}
+
+fn make_assistant_line(id: &str, text: &str, calls: Vec<(&str, &str, JsonVal)>, ts_ms: i64) -> String {
+    assistant_line(id, "gpt-dst", "stop", text, calls, None, &format_iso_ms(ts_ms))
 }
 
 fn make_tool_result_line(
@@ -1876,22 +1582,13 @@ fn make_tool_result_line(
     ts_ms: i64,
 ) -> String {
     let mut msg = json!({
-        "role": "toolResult",
-        "toolCallId": call_id,
-        "toolName": tool_name,
-        "isError": false,
+        "role": "toolResult", "toolCallId": call_id, "toolName": tool_name, "isError": false,
         "content": [{"type": "text", "text": text}],
     });
     if nested_mem {
         msg["nestedCalls"] = json!({"calls": [{"name": "memory_read"}]});
     }
-    json!({
-        "type": "message",
-        "id": id,
-        "timestamp": format_iso_ms(ts_ms),
-        "message": msg,
-    })
-    .to_string()
+    json!({"type": "message", "id": id, "timestamp": format_iso_ms(ts_ms), "message": msg}).to_string()
 }
 
 fn make_session_link_line(
@@ -1902,44 +1599,22 @@ fn make_session_link_line(
     ts_ms: i64,
 ) -> String {
     let mut data = serde_json::Map::new();
-    if let Some(p) = parent_session_id {
-        data.insert("parentSessionId".into(), json!(p));
-    }
-    if let Some(at) = agent_type {
-        data.insert("agentType".into(), json!(at));
-    }
-    if let Some(hr) = herder_run_id {
-        data.insert("herder".into(), json!({"runId": hr, "stepKey": "s1"}));
-    }
+    if let Some(p) = parent_session_id { data.insert("parentSessionId".into(), json!(p)); }
+    if let Some(at) = agent_type { data.insert("agentType".into(), json!(at)); }
+    if let Some(hr) = herder_run_id { data.insert("herder".into(), json!({"runId": hr, "stepKey": "s1"})); }
     json!({
-        "type": "custom",
-        "id": id,
-        "customType": "pi-extensions.session-link",
-        "timestamp": format_iso_ms(ts_ms),
-        "data": JsonVal::Object(data),
+        "type": "custom", "id": id, "customType": "pi-extensions.session-link",
+        "timestamp": format_iso_ms(ts_ms), "data": JsonVal::Object(data),
     })
     .to_string()
 }
 
 fn make_session_info_line(id: &str, name: &str, ts_ms: i64) -> String {
-    json!({
-        "type": "session_info",
-        "id": id,
-        "name": name,
-        "timestamp": format_iso_ms(ts_ms),
-    })
-    .to_string()
+    json!({"type": "session_info", "id": id, "name": name, "timestamp": format_iso_ms(ts_ms)}).to_string()
 }
 
 fn make_herder_line(t: &str, run_id: &str, repo: &str, payload: &str, ts_ms: i64) -> String {
-    json!({
-        "t": t,
-        "runId": run_id,
-        "repo": format!("/work/{repo}"),
-        "title": payload,
-        "at": ts_ms,
-    })
-    .to_string()
+    json!({"t": t, "runId": run_id, "repo": format!("/work/{repo}"), "title": payload, "at": ts_ms}).to_string()
 }
 
 fn lines_to_wire_bytes(lines: &[PjlLine]) -> Vec<u8> {
@@ -2075,7 +1750,7 @@ impl StorageSim {
         explicit_skews: Option<[i64; 5]>,
     ) -> Self {
         let cfg = Rc::new(dst_storage_config());
-        let meta = Rc::new(RusqliteMeta::in_memory().expect("init RusqliteMeta"));
+        let meta = Rc::new(init_dst_meta().expect("init RusqliteMeta"));
         let mut rng = SplitMix64::new(seed);
         let objs = Rc::new(SimObjects::new(rng.next_u64(), profile, Rc::clone(&meta)));
         let codec = Rc::new(RealZstd);
@@ -2187,14 +1862,7 @@ impl StorageSim {
                     let ts = self.next_ts();
                     let payload = self.make_payload(20, 140);
                     let line = make_herder_line("run.started", &run_id, &proj, &payload, ts);
-                    streams.push(StreamBatch {
-                        key: key.clone(),
-                        kind: "herder-journal".into(),
-                        offset: 0,
-                        lines: vec![line],
-                        path: None,
-                        meta: Some(json!({"repo": proj})),
-                    });
+                    streams.push(mk_sb(key.clone(), "herder-journal", 0, vec![line], Some(json!({"repo": proj}))));
                     desc.push(format!("new({key})"));
                 } else {
                     let name = format!("s{}", self.next_session_num);
@@ -2210,18 +1878,10 @@ impl StorageSim {
                                 .iter()
                                 .filter_map(|k| k.strip_prefix("session:").map(str::to_owned))
                                 .collect();
-                            if !dead_sessions.is_empty() {
-                                Some(self.rng.choose(&dead_sessions).clone())
-                            } else {
-                                None
-                            }
+                            (!dead_sessions.is_empty()).then(|| self.rng.choose(&dead_sessions).clone())
                         } else if !live_keys.is_empty() && self.rng.chance(1, 3) {
                             let live_sessions = self.oracle.live_session_names();
-                            if !live_sessions.is_empty() {
-                                Some(self.rng.choose(&live_sessions).clone())
-                            } else {
-                                None
-                            }
+                            (!live_sessions.is_empty()).then(|| self.rng.choose(&live_sessions).clone())
                         } else {
                             None
                         };
@@ -2234,14 +1894,7 @@ impl StorageSim {
                         self.make_payload(180, 300) // staged (> 240B)
                     };
                     let u1 = make_user_line(&format!("u-{}", self.next_line_num), &body, ts1);
-                    streams.push(StreamBatch {
-                        key: key.clone(),
-                        kind: "session".into(),
-                        offset: 0,
-                        lines: vec![hdr, u1],
-                        path: None,
-                        meta: Some(json!({"project": proj})),
-                    });
+                    streams.push(mk_sb(key.clone(), "session", 0, vec![hdr, u1], Some(json!({"project": proj}))));
                     desc.push(format!("new({key},p={parent:?})"));
                 }
             } else if !dead_keys.is_empty() && self.rng.chance(1, 10) {
@@ -2250,11 +1903,7 @@ impl StorageSim {
                 if !used_keys.insert(dead_key.clone()) {
                     continue;
                 }
-                let kind = if dead_key.starts_with("session:") {
-                    "session"
-                } else {
-                    "herder-journal"
-                };
+                let kind = if dead_key.starts_with("session:") { "session" } else { "herder-journal" };
                 let ts = self.next_ts();
                 let payload = self.make_payload(220, 320); // force staged chunk to test unused retirement!
                 let line = if kind == "session" {
@@ -2262,14 +1911,7 @@ impl StorageSim {
                 } else {
                     make_herder_line("step.started", "dead", "proj-a", &payload, ts)
                 };
-                streams.push(StreamBatch {
-                    key: dead_key.clone(),
-                    kind: kind.into(),
-                    offset: 0,
-                    lines: vec![line],
-                    path: None,
-                    meta: None,
-                });
+                streams.push(mk_sb(dead_key.clone(), kind, 0, vec![line], None));
                 desc.push(format!("dead_append({dead_key})"));
             } else if !live_keys.is_empty() {
                 let skey = self.rng.choose(&live_keys).clone();
@@ -2279,116 +1921,55 @@ impl StorageSim {
                 let snap = self.oracle.streams.get(&skey).unwrap().clone();
                 let mode = self.rng.gen_range(100);
                 let sb = if mode < 48 {
-                    // Normal append: mix of small inline lines (building > max_inline_tail_bytes)
-                    // and oversized staged batches (> max_stream_inline_bytes).
                     let force_stage = self.rng.chance(2, 5);
                     let n_lines = 1 + self.rng.gen_range(3);
                     let mut lines = Vec::with_capacity(n_lines);
                     for _ in 0..n_lines {
                         let ts = self.next_ts();
-                        let text = if force_stage {
-                            self.make_payload(120, 260)
+                        let text = if force_stage { self.make_payload(120, 260) } else { self.make_payload(15, 55) };
+                        lines.push(if snap.kind == "session" {
+                            make_user_line(&format!("e-{}", self.next_line_num), &text, ts)
                         } else {
-                            self.make_payload(15, 55)
-                        };
-                        if snap.kind == "session" {
-                            lines.push(make_user_line(&format!("e-{}", self.next_line_num), &text, ts));
-                        } else {
-                            lines.push(make_herder_line(
-                                "step.completed",
-                                &snap.name,
-                                &snap.project,
-                                &text,
-                                ts,
-                            ));
-                        }
+                            make_herder_line("step.completed", &snap.name, &snap.project, &text, ts)
+                        });
                     }
                     let off = snap.length();
                     desc.push(format!("append({skey}@{off}x{n_lines})"));
-                    StreamBatch {
-                        key: skey,
-                        kind: snap.kind,
-                        offset: off,
-                        lines,
-                        path: None,
-                        meta: None,
-                    }
+                    mk_sb(skey, snap.kind, off, lines, None)
                 } else if mode < 66 && !snap.lines.is_empty() {
-                    // Exact overlapping identical retry (0 new lines).
                     let start_idx = self.rng.gen_range(snap.lines.len());
                     let end_idx = start_idx + 1 + self.rng.gen_range(snap.lines.len() - start_idx);
                     desc.push(format!("retry_exact({skey}[{start_idx}..{end_idx}])"));
-                    StreamBatch {
-                        key: skey,
-                        kind: snap.kind,
-                        offset: snap.line_offsets[start_idx],
-                        lines: snap.lines[start_idx..end_idx].to_vec(),
-                        path: None,
-                        meta: None,
-                    }
+                    mk_sb(skey, snap.kind, snap.line_offsets[start_idx], snap.lines[start_idx..end_idx].to_vec(), None)
                 } else if mode < 84 && !snap.lines.is_empty() {
-                    // Partial overlap + new extending lines (exercises overlap slicing of inline & staged!).
                     let start_idx = self.rng.gen_range(snap.lines.len());
                     let mut lines = snap.lines[start_idx..].to_vec();
                     let extra = 1 + self.rng.gen_range(2);
                     let force_stage = self.rng.chance(1, 2);
                     for _ in 0..extra {
                         let ts = self.next_ts();
-                        let text = if force_stage {
-                            self.make_payload(140, 240)
+                        let text = if force_stage { self.make_payload(140, 240) } else { self.make_payload(15, 50) };
+                        lines.push(if snap.kind == "session" {
+                            make_user_line(&format!("ex-{}", self.next_line_num), &text, ts)
                         } else {
-                            self.make_payload(15, 50)
-                        };
-                        if snap.kind == "session" {
-                            lines.push(make_user_line(&format!("ex-{}", self.next_line_num), &text, ts));
-                        } else {
-                            lines.push(make_herder_line(
-                                "step.started",
-                                &snap.name,
-                                &snap.project,
-                                &text,
-                                ts,
-                            ));
-                        }
+                            make_herder_line("step.started", &snap.name, &snap.project, &text, ts)
+                        });
                     }
                     desc.push(format!("overlap_ext({skey}[{start_idx}..]+{extra})"));
-                    StreamBatch {
-                        key: skey,
-                        kind: snap.kind,
-                        offset: snap.line_offsets[start_idx],
-                        lines,
-                        path: None,
-                        meta: None,
-                    }
+                    mk_sb(skey, snap.kind, snap.line_offsets[start_idx], lines, None)
                 } else if mode < 92 && !snap.lines.is_empty() {
-                    // Conflicting retry (mutated byte or mid-line offset -> Conflict, zero partial writes).
                     let start_idx = self.rng.gen_range(snap.lines.len());
                     if self.rng.chance(1, 2) {
                         let mut bad = snap.lines[start_idx].clone();
                         bad.push_str(" /*CORRUPT*/");
                         desc.push(format!("conflict_bytes({skey}@{start_idx})"));
-                        StreamBatch {
-                            key: skey,
-                            kind: snap.kind,
-                            offset: snap.line_offsets[start_idx],
-                            lines: vec![bad],
-                            path: None,
-                            meta: None,
-                        }
+                        mk_sb(skey, snap.kind, snap.line_offsets[start_idx], vec![bad], None)
                     } else {
                         let mid_off = snap.line_offsets[start_idx] + 3;
                         desc.push(format!("conflict_mid({skey}@{mid_off})"));
-                        StreamBatch {
-                            key: skey,
-                            kind: snap.kind,
-                            offset: mid_off,
-                            lines: vec![snap.lines[start_idx].clone()],
-                            path: None,
-                            meta: None,
-                        }
+                        mk_sb(skey, snap.kind, mid_off, vec![snap.lines[start_idx].clone()], None)
                     }
                 } else {
-                    // Gapped offset -> Gap, zero partial writes.
                     let gap_off = snap.length() + 17;
                     let ts = self.next_ts();
                     let line = if snap.kind == "session" {
@@ -2397,14 +1978,7 @@ impl StorageSim {
                         make_herder_line("step.failed", &snap.name, &snap.project, "gap", ts)
                     };
                     desc.push(format!("gap({skey}@{gap_off})"));
-                    StreamBatch {
-                        key: skey,
-                        kind: snap.kind,
-                        offset: gap_off,
-                        lines: vec![line],
-                        path: None,
-                        meta: None,
-                    }
+                    mk_sb(skey, snap.kind, gap_off, vec![line], None)
                 };
                 streams.push(sb);
             }
@@ -2660,8 +2234,32 @@ impl StorageSim {
         });
     }
 
+    fn assert_no_db_mutation(&self, step: usize, before: &StorageDbSnapshot, label: &str) {
+        if *before != snapshot_storage_tables(&self.meta) {
+            self.trace.fail(step, &format!("PARTIAL WRITE on {label}: DB state changed after rollback!"));
+        }
+    }
+
+    fn ingest_sync(&mut self, step: usize, batch: Batch, label: &str) {
+        self.spawn_prepare(step, batch, label);
+        self.step_task(step, 0);
+        let prep = self.prepared_queue.pop().unwrap();
+        self.commit_prepared(step, prep);
+        self.verify_invariants(step);
+    }
+
+    fn drain_tasks(&mut self, step: &mut usize, verify: bool) {
+        while !self.tasks.is_empty() {
+            *step += 1;
+            self.step_task(*step, 0);
+            if verify {
+                self.verify_invariants(*step);
+            }
+        }
+    }
+
     fn commit_prepared(&mut self, step: usize, entry: PreparedBatchEntry) {
-        let before = self.meta.snapshot_storage_tables();
+        let before = snapshot_storage_tables(&self.meta);
         let now_ms = self.do_clock.now_ms();
         let outcome = commit_batch_tx(
             self.meta.as_ref(),
@@ -2677,72 +2275,35 @@ impl StorageSim {
             Ok(CommitOutcome::Committed(resp)) => {
                 let before_dead = self.oracle.deleted_keys.len();
                 let expected_lens = self.oracle.apply_committed_batch(&entry.batch);
-                let new_dead = self.oracle.deleted_keys.len() - before_dead;
-                if new_dead > 0 {
-                    self.cov.orphan_sessions_auto_deleted += new_dead;
-                }
+                self.cov.orphan_sessions_auto_deleted += self.oracle.deleted_keys.len() - before_dead;
                 for (k, exp_len) in expected_lens {
                     let got = resp.streams.get(&k).map(|s| s.length);
                     if got != Some(exp_len) {
-                        self.trace.fail(
-                            step,
-                            &format!(
-                                "commit_batch_tx response length mismatch for {k}: got {got:?}, expected {exp_len}"
-                            ),
-                        );
+                        self.trace.fail(step, &format!(
+                            "commit_batch_tx response length mismatch for {k}: got {got:?}, expected {exp_len}"
+                        ));
                     }
                 }
                 self.cov.batches_committed += 1;
-                self.trace.record(
-                    step,
-                    format!("commit -> Committed({} streams)", resp.streams.len()),
-                );
+                self.trace.record(step, format!("commit -> Committed({} streams)", resp.streams.len()));
             }
             Ok(CommitOutcome::Conflict { key, length }) => {
-                let after = self.meta.snapshot_storage_tables();
-                if before != after {
-                    self.trace.fail(
-                        step,
-                        &format!(
-                            "PARTIAL WRITE on Conflict({key}@{length}): DB state changed after rollback!"
-                        ),
-                    );
-                }
+                self.assert_no_db_mutation(step, &before, &format!("Conflict({key}@{length})"));
                 self.cov.batches_conflict += 1;
-                self.trace
-                    .record(step, format!("commit -> Conflict({key}@{length}) [0 mutations]"));
+                self.trace.record(step, format!("commit -> Conflict({key}@{length}) [0 mutations]"));
             }
             Ok(CommitOutcome::Gap { key, length }) => {
-                let after = self.meta.snapshot_storage_tables();
-                if before != after {
-                    self.trace.fail(
-                        step,
-                        &format!(
-                            "PARTIAL WRITE on Gap({key}@{length}): DB state changed after rollback!"
-                        ),
-                    );
-                }
+                self.assert_no_db_mutation(step, &before, &format!("Gap({key}@{length})"));
                 self.cov.batches_gap += 1;
-                self.trace
-                    .record(step, format!("commit -> Gap({key}@{length}) [0 mutations]"));
+                self.trace.record(step, format!("commit -> Gap({key}@{length}) [0 mutations]"));
             }
             Ok(CommitOutcome::Reprepare) => {
-                let after = self.meta.snapshot_storage_tables();
-                if before != after {
-                    self.trace.fail(
-                        step,
-                        "PARTIAL WRITE on Reprepare: DB state changed!",
-                    );
-                }
+                self.assert_no_db_mutation(step, &before, "Reprepare");
                 self.cov.batches_reprepare += 1;
-                self.trace
-                    .record(step, "commit -> Reprepare [0 mutations]");
+                self.trace.record(step, "commit -> Reprepare [0 mutations]");
             }
             Err(e) => {
-                self.trace.fail(
-                    step,
-                    &format!("unexpected CoreError from commit_batch_tx on valid-kind batch: {e}"),
-                );
+                self.trace.fail(step, &format!("unexpected CoreError from commit_batch_tx on valid-kind batch: {e}"));
             }
         }
     }
@@ -3982,7 +3543,7 @@ struct SearchSim {
 impl SearchSim {
     fn new(test_name: &'static str, seed: u64, total_steps: usize, profile: FaultProfile) -> Self {
         let cfg = Rc::new(dst_search_config());
-        let meta = Rc::new(RusqliteMeta::in_memory().expect("init RusqliteMeta"));
+        let meta = Rc::new(init_dst_meta().expect("init RusqliteMeta"));
         let mut rng = SplitMix64::new(seed);
         let objs = Rc::new(SimObjects::new(rng.next_u64(), profile, Rc::clone(&meta)));
         let codec = Rc::new(RealZstd);
@@ -4138,11 +3699,36 @@ impl SearchSim {
             sess.sid = Some(sid_u32);
         }
 
+        let push_drafts = |staged_docs: &mut Vec<OracleSearchDoc>,
+                           drafts: &[pika_core::search_seam::DocDraft],
+                           doc_at: i64,
+                           cur_seq: u32,
+                           skip_tc_parts: Option<&BTreeSet<u16>>| {
+            for d in drafts {
+                if d.kind == SearchKind::ToolCall
+                    && skip_tc_parts.is_some_and(|s| s.contains(&d.part))
+                {
+                    continue;
+                }
+                staged_docs.push(OracleSearchDoc {
+                    key: DocKey {
+                        at_ms: d.ts_ms.unwrap_or(doc_at),
+                        sid: sid_u32,
+                        seq: cur_seq,
+                        part: d.part,
+                    },
+                    text: d.scrubbed_text.clone(),
+                    dead: false,
+                });
+            }
+        };
+
         for raw_line in &lines {
             let ext = extract_line(PdxStreamKind::Session, cur_seq, cur_off, raw_line, &self.cfg);
             if let Some(ts) = ext.facts.ts {
                 last_at = last_at.max(ts);
             }
+            let doc_at = ext.facts.ts.unwrap_or(last_at);
             let parsed: JsonVal = serde_json::from_str(raw_line).unwrap();
             match parsed.get("type").and_then(JsonVal::as_str) {
                 Some("session") => {
@@ -4156,132 +3742,66 @@ impl SearchSim {
                     }
                     if self.oracle.has_dream_ancestor_or_self(session_id) {
                         staged_docs.retain(|d| d.key.seq > cur_seq);
-                        retractions.push(Retraction::UpTo {
-                            sid: sid_u32,
-                            seq: cur_seq,
-                        });
+                        retractions.push(Retraction::UpTo { sid: sid_u32, seq: cur_seq });
                         in_dream = true;
                     }
                 }
-                Some("message") => {
-                    let role = parsed["message"]["role"].as_str();
-                    match role {
-                        Some("assistant") => {
-                            let mut pre_marked_parts: BTreeSet<u16> = BTreeSet::new();
-                            {
-                                let sess = self.oracle.sessions.get_mut(session_id).unwrap();
-                                for tc in &ext.assistant_tool_calls {
-                                    let entry = sess
-                                        .tool_calls
-                                        .entry(tc.call_id.clone())
-                                        .or_default();
-                                    let already_mem = entry.is_memory;
-                                    if (tc.is_memory || already_mem)
-                                        && let Some(p) = tc.part
-                                    {
-                                        pre_marked_parts.insert(p);
-                                        if already_mem && !tc.is_memory {
-                                            self.cov.pre_assistant_memory_skips += 1;
-                                        }
-                                    }
-                                    entry.call_seq = Some(cur_seq);
-                                    entry.part = tc.part;
-                                    entry.is_memory = tc.is_memory || already_mem;
-                                }
-                            }
-                            if !in_dream {
-                                let doc_at = ext.facts.ts.unwrap_or(last_at);
-                                for d in &ext.doc_drafts {
-                                    if d.kind == SearchKind::ToolCall
-                                        && pre_marked_parts.contains(&d.part)
-                                    {
-                                        continue;
-                                    }
-                                    staged_docs.push(OracleSearchDoc {
-                                        key: DocKey {
-                                            at_ms: d.ts_ms.unwrap_or(doc_at),
-                                            sid: sid_u32,
-                                            seq: cur_seq,
-                                            part: d.part,
-                                        },
-                                        text: d.scrubbed_text.clone(),
-                                        dead: false,
-                                    });
-                                }
-                            }
-                        }
-                        Some("toolResult") => {
-                            let call_id = parsed["message"]["toolCallId"].as_str();
-                            let is_nested_mem = parsed["message"].get("nestedCalls").is_some();
-                            if let Some(cid) = call_id {
-                                let sess = self.oracle.sessions.get_mut(session_id).unwrap();
-                                let prev = sess.tool_calls.get(cid).cloned();
-                                let entry = sess.tool_calls.entry(cid.to_owned()).or_default();
-                                if is_nested_mem {
-                                    entry.is_memory = true;
-                                }
-                                if is_nested_mem
-                                    && let Some(p) = prev
-                                    && let (Some(cseq), Some(part)) = (p.call_seq, p.part)
+                Some("message") => match parsed["message"]["role"].as_str() {
+                    Some("assistant") => {
+                        let mut pre_marked_parts: BTreeSet<u16> = BTreeSet::new();
+                        {
+                            let sess = self.oracle.sessions.get_mut(session_id).unwrap();
+                            for tc in &ext.assistant_tool_calls {
+                                let entry = sess.tool_calls.entry(tc.call_id.clone()).or_default();
+                                let already_mem = entry.is_memory;
+                                if (tc.is_memory || already_mem)
+                                    && let Some(p) = tc.part
                                 {
-                                    retractions.push(Retraction::Doc {
-                                        sid: sid_u32,
-                                        seq: cseq,
-                                        part,
-                                    });
-                                    self.cov.nested_memory_retractions += 1;
+                                    pre_marked_parts.insert(p);
+                                    if already_mem && !tc.is_memory {
+                                        self.cov.pre_assistant_memory_skips += 1;
+                                    }
                                 }
-                            }
-                            if !in_dream {
-                                let doc_at = ext.facts.ts.unwrap_or(last_at);
-                                for d in &ext.doc_drafts {
-                                    staged_docs.push(OracleSearchDoc {
-                                        key: DocKey {
-                                            at_ms: d.ts_ms.unwrap_or(doc_at),
-                                            sid: sid_u32,
-                                            seq: cur_seq,
-                                            part: d.part,
-                                        },
-                                        text: d.scrubbed_text.clone(),
-                                        dead: false,
-                                    });
-                                }
+                                entry.call_seq = Some(cur_seq);
+                                entry.part = tc.part;
+                                entry.is_memory = tc.is_memory || already_mem;
                             }
                         }
-                        _ => {
-                            if !in_dream {
-                                let doc_at = ext.facts.ts.unwrap_or(last_at);
-                                for d in &ext.doc_drafts {
-                                    staged_docs.push(OracleSearchDoc {
-                                        key: DocKey {
-                                            at_ms: d.ts_ms.unwrap_or(doc_at),
-                                            sid: sid_u32,
-                                            seq: cur_seq,
-                                            part: d.part,
-                                        },
-                                        text: d.scrubbed_text.clone(),
-                                        dead: false,
-                                    });
-                                }
-                            }
+                        if !in_dream {
+                            push_drafts(&mut staged_docs, &ext.doc_drafts, doc_at, cur_seq, Some(&pre_marked_parts));
                         }
                     }
-                }
+                    Some("toolResult") => {
+                        let call_id = parsed["message"]["toolCallId"].as_str();
+                        let is_nested_mem = parsed["message"].get("nestedCalls").is_some();
+                        if let Some(cid) = call_id {
+                            let sess = self.oracle.sessions.get_mut(session_id).unwrap();
+                            let prev = sess.tool_calls.get(cid).cloned();
+                            let entry = sess.tool_calls.entry(cid.to_owned()).or_default();
+                            if is_nested_mem {
+                                entry.is_memory = true;
+                            }
+                            if is_nested_mem
+                                && let Some(p) = prev
+                                && let (Some(cseq), Some(part)) = (p.call_seq, p.part)
+                            {
+                                retractions.push(Retraction::Doc { sid: sid_u32, seq: cseq, part });
+                                self.cov.nested_memory_retractions += 1;
+                            }
+                        }
+                        if !in_dream {
+                            push_drafts(&mut staged_docs, &ext.doc_drafts, doc_at, cur_seq, None);
+                        }
+                    }
+                    _ => {
+                        if !in_dream {
+                            push_drafts(&mut staged_docs, &ext.doc_drafts, doc_at, cur_seq, None);
+                        }
+                    }
+                },
                 Some("session_info") => {
                     if !in_dream {
-                        let doc_at = ext.facts.ts.unwrap_or(last_at);
-                        for d in &ext.doc_drafts {
-                            staged_docs.push(OracleSearchDoc {
-                                key: DocKey {
-                                    at_ms: d.ts_ms.unwrap_or(doc_at),
-                                    sid: sid_u32,
-                                    seq: cur_seq,
-                                    part: d.part,
-                                },
-                                text: d.scrubbed_text.clone(),
-                                dead: false,
-                            });
-                        }
+                        push_drafts(&mut staged_docs, &ext.doc_drafts, doc_at, cur_seq, None);
                     }
                 }
                 Some("custom")
@@ -5177,8 +4697,33 @@ impl SearchSim {
         }
     }
 
-    fn verify_flat_newest_query(&self, step: usize, q: &str, prefix: bool, scope: SearchReadScope) {
+    fn exec_search(&self, step: usize, params: &SearchRequestParams<'_>, ctx: &str) -> SearchResults {
         let check_clock = self.clock.actor(0);
+        run_to_ready(run_search(&self.cfg, self.meta.as_ref(), self.objs.as_ref(), self.codec.as_ref(), &check_clock, UID, params))
+            .unwrap_or_else(|e| self.trace.fail(step, &format!("run_search({ctx}) failed: {e}")))
+    }
+
+    fn check_live_unique(&self, step: usize, seen: &mut BTreeSet<(u32, u32, u16)>, k: (u32, u32, u16), ctx: &str) {
+        if self.oracle.ever_dead.contains(&k) {
+            self.trace.fail(step, &format!("DEAD DOC LEAK in {ctx}: {k:?}"));
+        }
+        if !seen.insert(k) {
+            self.trace.fail(step, &format!("DUPLICATE DOC in {ctx}: {k:?}"));
+        }
+    }
+
+    fn drain_tasks(&mut self, step: &mut usize) {
+        while !self.tasks.is_empty() {
+            *step += 1;
+            self.step_task(*step, 0);
+        }
+    }
+
+    fn purge_tombstones(&self) -> usize {
+        self.meta.tx(|tx| Ok(purge_eligible_tombstones(tx, self.do_clock.now_ms())?)).unwrap()
+    }
+
+    fn verify_flat_newest_query(&self, step: usize, q: &str, prefix: bool, scope: SearchReadScope) {
         let mut cursor: Option<String> = None;
         let mut actual_keys: Vec<DocKey> = Vec::new();
         let mut seen: BTreeSet<(u32, u32, u16)> = BTreeSet::new();
@@ -5186,257 +4731,90 @@ impl SearchSim {
 
         for page_num in 0..64 {
             let params = SearchRequestParams {
-                q: Some(q),
-                prefix: Some(if prefix { "true" } else { "false" }),
-                sort: Some("newest"),
-                group: Some("entry"),
-                limit: Some(7), // small page size exercises cursor pagination across hot + splits!
-                cursor: cursor.as_deref(),
-                scope,
-                ..Default::default()
+                q: Some(q), prefix: Some(if prefix { "true" } else { "false" }),
+                sort: Some("newest"), group: Some("entry"), limit: Some(7),
+                cursor: cursor.as_deref(), scope, ..Default::default()
             };
-            let res = run_to_ready(run_search(
-                &self.cfg,
-                self.meta.as_ref(),
-                self.objs.as_ref(),
-                self.codec.as_ref(),
-                &check_clock,
-                UID,
-                &params,
-            ))
-            .unwrap_or_else(|e| {
-                self.trace.fail(
-                    step,
-                    &format!("run_search(q={q:?}, page={page_num}, scope={scope:?}) failed: {e}"),
-                )
-            });
-
-            let SearchResults::Entries(page) = res else {
+            let SearchResults::Entries(page) = self.exec_search(step, &params, &format!("q={q:?}, page={page_num}, scope={scope:?}")) else {
                 self.trace.fail(step, "expected SearchResults::Entries");
             };
             for hit in &page.items {
-                let k_tuple = (hit.key.sid, hit.key.seq, hit.key.part);
-                if self.oracle.ever_dead.contains(&k_tuple) {
-                    self.trace.fail(
-                        step,
-                        &format!(
-                            "DEAD DOC RESURRECTION / LEAK on q={q:?} ({scope:?}): {k_tuple:?} appeared in search results!"
-                        ),
-                    );
-                }
-                if !seen.insert(k_tuple) {
-                    self.trace.fail(
-                        step,
-                        &format!(
-                            "DUPLICATE DOC KEY on q={q:?} ({scope:?}): {k_tuple:?} appeared twice!"
-                        ),
-                    );
-                }
+                self.check_live_unique(step, &mut seen, (hit.key.sid, hit.key.seq, hit.key.part), &format!("flat q={q:?} ({scope:?})"));
                 let be = hit.key.to_be_bytes();
-                if let Some(prev) = prev_be
-                    && be >= prev
-                {
-                    self.trace.fail(
-                        step,
-                        &format!(
-                            "NON-DESCENDING ORDER on q={q:?}: {:?} not < previous",
-                            hit.key
-                        ),
-                    );
+                if prev_be.is_some_and(|prev| be >= prev) {
+                    self.trace.fail(step, &format!("NON-DESCENDING ORDER on q={q:?}: {:?} not < previous", hit.key));
                 }
                 prev_be = Some(be);
                 actual_keys.push(hit.key);
             }
-            if page.next_cursor.is_none() {
-                break;
-            }
+            if page.next_cursor.is_none() { break; }
             cursor = page.next_cursor;
         }
 
-        let expected_keys = self.oracle.visible_matching_docs(q, prefix, scope);
-        let actual_tuples: BTreeSet<(u32, u32, u16)> =
-            actual_keys.iter().map(|k| (k.sid, k.seq, k.part)).collect();
-        let expected_tuples: BTreeSet<(u32, u32, u16)> = expected_keys
-            .iter()
-            .map(|k| (k.sid, k.seq, k.part))
-            .collect();
+        let actual_tuples: BTreeSet<_> = actual_keys.iter().map(|k| (k.sid, k.seq, k.part)).collect();
+        let expected_tuples: BTreeSet<_> = self.oracle.visible_matching_docs(q, prefix, scope).iter().map(|k| (k.sid, k.seq, k.part)).collect();
         if actual_tuples != expected_tuples {
             let extra: Vec<_> = actual_tuples.difference(&expected_tuples).copied().collect();
             let missing: Vec<_> = expected_tuples.difference(&actual_tuples).copied().collect();
-            self.trace.fail(
-                step,
-                &format!(
-                    "SEARCH VISIBILITY MISMATCH on q={q:?} (prefix={prefix}, scope={scope:?}): extra={extra:?}, missing={missing:?}"
-                ),
-            );
+            self.trace.fail(step, &format!(
+                "SEARCH VISIBILITY MISMATCH on q={q:?} (prefix={prefix}, scope={scope:?}): extra={extra:?}, missing={missing:?}"
+            ));
         }
     }
 
-    fn verify_grouped_query(
-        &self,
-        step: usize,
-        q: &str,
-        prefix: bool,
-        scope: SearchReadScope,
-        exclude: Option<&str>,
-    ) {
-        let check_clock = self.clock.actor(0);
+    fn verify_grouped_query(&self, step: usize, q: &str, prefix: bool, scope: SearchReadScope, exclude: Option<&str>) {
         let params = SearchRequestParams {
-            q: Some(q),
-            prefix: Some(if prefix { "true" } else { "false" }),
-            sort: Some("newest"),
-            group: Some("session"),
-            exclude,
-            limit: Some(100),
-            scope,
-            ..Default::default()
+            q: Some(q), prefix: Some(if prefix { "true" } else { "false" }),
+            sort: Some("newest"), group: Some("session"), exclude, limit: Some(100), scope, ..Default::default()
         };
-        let res = run_to_ready(run_search(
-            &self.cfg,
-            self.meta.as_ref(),
-            self.objs.as_ref(),
-            self.codec.as_ref(),
-            &check_clock,
-            UID,
-            &params,
-        ))
-        .unwrap_or_else(|e| {
-            self.trace.fail(
-                step,
-                &format!("run_search group=session q={q:?} ({scope:?}) failed: {e}"),
-            )
-        });
-        let SearchResults::Sessions(page) = res else {
+        let SearchResults::Sessions(page) = self.exec_search(step, &params, &format!("group=session q={q:?} ({scope:?})")) else {
             self.trace.fail(step, "expected SearchResults::Sessions");
         };
 
         let expected = self.oracle.visible_groups(q, prefix, scope, exclude);
-        let mut seen_roots = BTreeSet::new();
-        let mut seen_hits = BTreeSet::new();
+        let (mut seen_roots, mut seen_hits) = (BTreeSet::new(), BTreeSet::new());
         for g in &page.items {
             if !seen_roots.insert(g.session_id.clone()) {
-                self.trace.fail(
-                    step,
-                    &format!("DUPLICATE GROUP ROOT {} on q={q:?}", g.session_id),
-                );
+                self.trace.fail(step, &format!("DUPLICATE GROUP ROOT {} on q={q:?}", g.session_id));
             }
             let Some(exp_docs) = expected.get(&g.session_id) else {
-                self.trace.fail(
-                    step,
-                    &format!(
-                        "UNEXPECTED GROUP ROOT {} on q={q:?} (scope={scope:?}, exclude={exclude:?})",
-                        g.session_id
-                    ),
-                );
+                self.trace.fail(step, &format!("UNEXPECTED GROUP ROOT {} on q={q:?} (scope={scope:?}, exclude={exclude:?})", g.session_id));
             };
             if g.matches as usize != exp_docs.len() {
-                self.trace.fail(
-                    step,
-                    &format!(
-                        "GROUP MATCH COUNT MISMATCH for {} on q={q:?}: got {}, expected {}",
-                        g.session_id,
-                        g.matches,
-                        exp_docs.len()
-                    ),
-                );
+                self.trace.fail(step, &format!("GROUP MATCH COUNT MISMATCH for {} on q={q:?}: got {}, expected {}", g.session_id, g.matches, exp_docs.len()));
             }
-            let exp_top: Vec<(u32, u32, u16)> = exp_docs
-                .iter()
-                .take(GROUP_HITS)
-                .map(|k| (k.sid, k.seq, k.part))
-                .collect();
-            let got_top: Vec<(u32, u32, u16)> = g
-                .hits
-                .iter()
-                .map(|h| (h.key.sid, h.key.seq, h.key.part))
-                .collect();
-            for k in &got_top {
-                if self.oracle.ever_dead.contains(k) {
-                    self.trace.fail(
-                        step,
-                        &format!("DEAD DOC IN GROUPED RESULT on q={q:?}: {k:?}"),
-                    );
-                }
-                if !seen_hits.insert(*k) {
-                    self.trace.fail(
-                        step,
-                        &format!("DUPLICATE DOC IN GROUPED RESULT on q={q:?}: {k:?}"),
-                    );
-                }
+            let exp_top: Vec<_> = exp_docs.iter().take(GROUP_HITS).map(|k| (k.sid, k.seq, k.part)).collect();
+            let got_top: Vec<_> = g.hits.iter().map(|h| (h.key.sid, h.key.seq, h.key.part)).collect();
+            for &k in &got_top {
+                self.check_live_unique(step, &mut seen_hits, k, &format!("grouped q={q:?}"));
             }
             if got_top != exp_top {
-                self.trace.fail(
-                    step,
-                    &format!(
-                        "GROUP TOP HITS MISMATCH for {} on q={q:?}: got {got_top:?}, expected {exp_top:?}",
-                        g.session_id
-                    ),
-                );
+                self.trace.fail(step, &format!("GROUP TOP HITS MISMATCH for {} on q={q:?}: got {got_top:?}, expected {exp_top:?}", g.session_id));
             }
         }
         let expected_roots: BTreeSet<String> = expected.keys().cloned().collect();
         if seen_roots != expected_roots {
-            self.trace.fail(
-                step,
-                &format!(
-                    "GROUP ROOT SET MISMATCH on q={q:?} ({scope:?}): got {seen_roots:?}, expected {expected_roots:?}"
-                ),
-            );
+            self.trace.fail(step, &format!("GROUP ROOT SET MISMATCH on q={q:?} ({scope:?}): got {seen_roots:?}, expected {expected_roots:?}"));
         }
     }
 
     fn verify_relevance_query(&self, step: usize, q: &str, prefix: bool, scope: SearchReadScope) {
-        let check_clock = self.clock.actor(0);
         let params = SearchRequestParams {
-            q: Some(q),
-            prefix: Some(if prefix { "true" } else { "false" }),
-            sort: Some("relevance"),
-            group: Some("entry"),
-            limit: Some(100),
-            scope,
-            ..Default::default()
+            q: Some(q), prefix: Some(if prefix { "true" } else { "false" }),
+            sort: Some("relevance"), group: Some("entry"), limit: Some(100), scope, ..Default::default()
         };
-        let res = run_to_ready(run_search(
-            &self.cfg,
-            self.meta.as_ref(),
-            self.objs.as_ref(),
-            self.codec.as_ref(),
-            &check_clock,
-            UID,
-            &params,
-        ))
-        .unwrap_or_else(|e| {
-            self.trace.fail(
-                step,
-                &format!("run_search sort=relevance q={q:?} failed: {e}"),
-            )
-        });
-        let SearchResults::Entries(page) = res else {
+        let SearchResults::Entries(page) = self.exec_search(step, &params, &format!("sort=relevance q={q:?}")) else {
             self.trace.fail(step, "expected Entries for relevance");
         };
         let expected = self.oracle.visible_matching_docs(q, prefix, scope);
         let mut actual_set = BTreeSet::new();
         for h in &page.items {
-            let t = (h.key.sid, h.key.seq, h.key.part);
-            if self.oracle.ever_dead.contains(&t) {
-                self.trace
-                    .fail(step, &format!("DEAD DOC IN RELEVANCE SEARCH q={q:?}: {t:?}"));
-            }
-            if !actual_set.insert(t) {
-                self.trace
-                    .fail(step, &format!("DUPLICATE DOC IN RELEVANCE SEARCH q={q:?}: {t:?}"));
-            }
+            self.check_live_unique(step, &mut actual_set, (h.key.sid, h.key.seq, h.key.part), &format!("relevance q={q:?}"));
         }
         if expected.len() <= 100 {
-            let exp_set: BTreeSet<(u32, u32, u16)> =
-                expected.iter().map(|k| (k.sid, k.seq, k.part)).collect();
+            let exp_set: BTreeSet<_> = expected.iter().map(|k| (k.sid, k.seq, k.part)).collect();
             if actual_set != exp_set {
-                self.trace.fail(
-                    step,
-                    &format!(
-                        "RELEVANCE SEARCH SET MISMATCH on q={q:?}: got {actual_set:?}, expected {exp_set:?}"
-                    ),
-                );
+                self.trace.fail(step, &format!("RELEVANCE SEARCH SET MISMATCH on q={q:?}: got {actual_set:?}, expected {exp_set:?}"));
             }
         }
     }
@@ -5733,51 +5111,20 @@ fn dst_storage_targeted_races_and_late_puts() {
     let hdr = make_session_header("s0", "proj-a", None, sim.next_ts());
     let b0 = Batch {
         client: None,
-        streams: vec![StreamBatch {
-            key: "session:s0".into(),
-            kind: "session".into(),
-            offset: 0,
-            lines: vec![hdr],
-            path: None,
-            meta: Some(json!({"project": "proj-a"})),
-        }],
+        streams: vec![mk_sb("session:s0".into(), "session", 0, vec![hdr], Some(json!({"project": "proj-a"})))],
         documents: vec![DocumentBatch {
-            key: "doc:ovf".into(),
-            kind: "md".into(),
-            run_id: None,
-            content: "X".repeat(220), // overflow (> 160B)
-            sha256: None,
+            key: "doc:ovf".into(), kind: "md".into(), run_id: None, content: "X".repeat(220), sha256: None,
         }],
     };
     sim.objs.set_modes(false, false);
-    sim.spawn_prepare(step, b0, "init-s0");
-    sim.step_task(step, 0);
-    let prep0 = sim.prepared_queue.pop().unwrap();
-    sim.commit_prepared(step, prep0);
-    sim.verify_invariants(step);
+    sim.ingest_sync(step, b0, "init-s0");
 
     // Append 3 small inline batches (~160B each <= 240B) so total inline tail >= 320B!
     for i in 1..=3 {
         step += 1;
         let off = sim.oracle.streams["session:s0"].length();
         let line = make_user_line(&format!("u{i}"), &"B".repeat(55), sim.next_ts());
-        let b = Batch {
-            client: None,
-            streams: vec![StreamBatch {
-                key: "session:s0".into(),
-                kind: "session".into(),
-                offset: off,
-                lines: vec![line],
-                path: None,
-                meta: None,
-            }],
-            documents: vec![],
-        };
-        sim.spawn_prepare(step, b, "inline-grow");
-        sim.step_task(step, 0);
-        let p = sim.prepared_queue.pop().unwrap();
-        sim.commit_prepared(step, p);
-        sim.verify_invariants(step);
+        sim.ingest_sync(step, session_batch("session:s0", off, vec![line], None), "inline-grow");
     }
 
     // Acquire deferred ReadPin on s0 (must be large-inline-tail: inline_tail == None, staged == None).
@@ -5792,262 +5139,123 @@ fn dst_storage_targeted_races_and_late_puts() {
     sim.spawn_seal(step, "session:s0".into());
     sim.spawn_seal(step, "session:s0".into());
     assert_eq!(sim.cov.dual_seal_launches, 1);
-    // Interleave polls round-robin until both seals finish.
-    while !sim.tasks.is_empty() {
-        step += 1;
-        sim.step_task(step, 0);
-        sim.verify_invariants(step);
-    }
+    sim.drain_tasks(&mut step, true);
     assert_eq!(sim.cov.seals_succeeded, 1, "exactly one dual seal must win");
-    assert_eq!(
-        sim.cov.seals_retry_concurrent, 1,
-        "losing dual seal must return RetryConcurrent"
-    );
+    assert_eq!(sim.cov.seals_retry_concurrent, 1, "losing dual seal must return RetryConcurrent");
 
-    // 3. Now execute Pass 2 of `large_inline_pin` (whose tail_chunks were just sealed away!)
-    //    -> MUST fall back to newly sealed `.pjl` and return 100% exact pinned bytes!
+    // 3. Pass 2 of `large_inline_pin` (whose tail_chunks were just sealed away!) -> newly sealed `.pjl`.
     step += 1;
     sim.spawn_read_pin_pass2(step, large_inline_pin);
-    while !sim.tasks.is_empty() {
-        step += 1;
-        sim.step_task(step, 0);
-    }
+    sim.drain_tasks(&mut step, false);
     assert_eq!(sim.cov.pins_pass2_ok, 1);
 
-    // 4. Dual concurrent `prepare_batch` (staged chunks > 240B) with overlapping offsets + drop-cancel
-    //    generating a late-completing PUT!
+    // 4. Dual concurrent staged `prepare_batch` + drop-cancel generating a late-completing PUT!
     step += 1;
     let off_s0 = sim.oracle.streams["session:s0"].length();
     let staged_line = make_user_line("u-stg", &"S".repeat(260), sim.next_ts());
-    let b_stg_1 = Batch {
-        client: None,
-        streams: vec![StreamBatch {
-            key: "session:s0".into(),
-            kind: "session".into(),
-            offset: off_s0,
-            lines: vec![staged_line.clone()],
-            path: None,
-            meta: None,
-        }],
-        documents: vec![],
-    };
-    let b_stg_2 = Batch {
-        client: None,
-        streams: vec![StreamBatch {
-            key: "session:s0".into(),
-            kind: "session".into(),
-            offset: off_s0,
-            lines: vec![
-                staged_line,
-                make_user_line("u-stg2", &"T".repeat(260), sim.next_ts()),
-            ],
-            path: None,
-            meta: None,
-        }],
-        documents: vec![],
-    };
-    // Enable cancel_stash_pct=100 so dropping a paused PUT creates a late-completing PUT.
+    let b_stg_1 = session_batch("session:s0", off_s0, vec![staged_line.clone()], None);
+    let b_stg_2 = session_batch("session:s0", off_s0, vec![staged_line, make_user_line("u-stg2", &"T".repeat(260), sim.next_ts())], None);
     sim.objs.set_modes(true, true);
-    // Spawn a 3rd prepare that we will crash-drop mid-PUT to guarantee a late-completing PUT!
-    let b_crash = Batch {
-        client: None,
-        streams: vec![StreamBatch {
-            key: "session:s0".into(),
-            kind: "session".into(),
-            offset: off_s0,
-            lines: vec![make_user_line("u-crash", &"C".repeat(280), sim.next_ts())],
-            path: None,
-            meta: None,
-        }],
-        documents: vec![],
-    };
+    let b_crash = session_batch("session:s0", off_s0, vec![make_user_line("u-crash", &"C".repeat(280), sim.next_ts())], None);
     sim.spawn_prepare(step, b_crash, "crash-late-put");
-    // Poll once -> enters `put` and pauses at pre-write `YieldOnce` with `PutCancelGuard` armed!
     step += 1;
     sim.step_task(step, 0);
     assert_eq!(sim.tasks.len(), 1, "prepare should be paused at put .await");
-    let crashed = sim.tasks.pop().unwrap();
-    drop(crashed);
-    assert_eq!(
-        sim.objs.delayed_put_count(),
-        1,
-        "dropping paused PUT must stash a delayed late-completing PUT"
-    );
+    drop(sim.tasks.pop().unwrap());
+    assert_eq!(sim.objs.delayed_put_count(), 1, "dropping paused PUT must stash a delayed late-completing PUT");
 
     // Run dual concurrent staged prepares cleanly, then commit both (second overlaps first!).
     sim.objs.set_modes(true, false);
     sim.spawn_prepare(step, b_stg_1, "dual-stg-1");
     sim.spawn_prepare(step, b_stg_2, "dual-stg-2");
     assert!(sim.cov.dual_ingest_launches >= 1);
-    while !sim.tasks.is_empty() {
-        step += 1;
-        sim.step_task(step, 0);
-    }
+    sim.drain_tasks(&mut step, false);
     assert_eq!(sim.prepared_queue.len(), 2);
-    let p1 = sim.prepared_queue.remove(0);
-    let p2 = sim.prepared_queue.remove(0);
-    step += 1;
-    sim.commit_prepared(step, p1);
-    sim.verify_invariants(step);
-    step += 1;
-    sim.commit_prepared(step, p2);
-    sim.verify_invariants(step);
+    for _ in 0..2 {
+        let p = sim.prepared_queue.remove(0);
+        step += 1;
+        sim.commit_prepared(step, p);
+        sim.verify_invariants(step);
+    }
 
-    // 5. Acquire TWO staged ReadPins on s0:
-    //    - Pin A starts Pass 2 within deadline, pauses mid-Pass-2 while `seal_stream` seals s0
-    //      and the retired staged object disappears from object storage while Pin A is STILL
-    //      within `pin_deadline_ms` -> Pin A resumes and MUST fall back to newly sealed `.pjl`
-    //      with 100% byte-exact data!
-    //    - Pin B tests Pass 2 on a deleted stream within deadline -> exact bytes OR 404 (never 503!).
+    // 5. Two staged ReadPins: Pin A staged->sealed fallback within deadline; Pin B deleted stream -> bytes or 404.
     step += 1;
     sim.acquire_deferred_pin(step, "session:s0");
     assert_eq!(sim.cov.pins_staged, 1);
     let staged_pin_a = sim.deferred_pins.pop().unwrap();
     let pin_a_deadline = staged_pin_a.pin.pin_deadline_ms;
-    let staged_obj_key = staged_pin_a
-        .pin
-        .tail_chunks
-        .iter()
-        .find_map(|c| c.staged_object.clone())
-        .expect("staged_pin_a must reference a staged_object");
+    let staged_obj_key = staged_pin_a.pin.tail_chunks.iter().find_map(|c| c.staged_object.clone()).expect("staged_pin_a must reference a staged_object");
 
-    // Start Pin A Pass 2 BEFORE seal (passes deadline check), pause mid-Pass-2.
     sim.objs.set_modes(true, false);
     sim.spawn_read_pin_pass2(step, staged_pin_a);
     sim.step_task(step, 0);
     assert_eq!(sim.tasks.len(), 1, "Pin A must be paused mid-Pass-2");
 
-    // Seal s0 cleanly WITHOUT advancing past `pin_deadline_ms` (retiring `staged_obj_key`),
-    // and remove the retired `staged_obj_key` from `SimObjects` to force Pass 2's NotFound ->
-    // newly-sealed `.pjl` fallback strictly within `pin_deadline_ms`!
     sim.objs.set_modes(false, false);
     sim.spawn_seal(step, "session:s0".into());
     let seal_idx = sim.tasks.len() - 1;
     sim.step_task(step, seal_idx);
-    assert!(
-        sim.objs.remove_retired_key(&staged_obj_key),
-        "retired staged_obj_key must exist before simulated removal"
-    );
-    assert!(
-        sim.reader_clock.now_ms() <= pin_a_deadline,
-        "Pin A must remain strictly within pin_deadline_ms during fallback"
-    );
+    assert!(sim.objs.remove_retired_key(&staged_obj_key), "retired staged_obj_key must exist before simulated removal");
+    assert!(sim.reader_clock.now_ms() <= pin_a_deadline, "Pin A must remain strictly within pin_deadline_ms during fallback");
 
-    // Resume Pin A -> hits NotFound on `staged_obj_key`, falls back to sealed `.pjl`, succeeds byte-exact!
-    while !sim.tasks.is_empty() {
-        step += 1;
-        sim.step_task(step, 0);
-    }
+    sim.drain_tasks(&mut step, false);
     assert_eq!(sim.cov.pins_pass2_ok, 2, "Pin A staged->sealed fallback must succeed");
 
     // Acquire fresh Pin B on s0, then delete s0 while Pin B is within `pin_deadline_ms`.
     step += 1;
     sim.acquire_deferred_pin(step, "session:s0");
     let staged_pin_b = sim.deferred_pins.pop().unwrap();
-    let del_now = sim.do_clock.now_ms();
-    let del_out = sim
-        .meta
-        .tx(|tx| Ok(delete_session_tx(tx, &sim.cfg, UID, "s0", del_now)?))
-        .unwrap();
+    let del_out = sim.meta.tx(|tx| Ok(delete_session_tx(tx, &sim.cfg, UID, "s0", sim.do_clock.now_ms())?)).unwrap();
     assert_eq!(del_out.unwrap().deleted_sessions, 1);
     sim.oracle.delete_session("s0");
     sim.verify_invariants(step);
 
-    // Pass 2 on deleted stream within deadline -> MUST return exact pinned bytes OR 404 (never 503!).
     step += 1;
     sim.spawn_read_pin_pass2(step, staged_pin_b);
     sim.step_task(step, 0);
     assert!(sim.cov.pins_pass2_ok + sim.cov.pins_pass2_deleted_404 >= 3);
 
-    // 6. Test `delete_orphans_tx` automatic cascade: ingest a new owned child session `s_orphan`
-    // carrying `pi-extensions.session-link` whose parent is deleted `s0`!
+    // 6. `delete_orphans_tx` automatic cascade on child session `s_orphan` referencing deleted `s0`.
     step += 1;
     let orphan_link_ts = format_iso_ms(sim.next_ts());
-    let b_orphan = Batch {
-        client: None,
-        streams: vec![StreamBatch {
-            key: "session:s_orphan".into(),
-            kind: "session".into(),
-            offset: 0,
-            lines: vec![
-                make_session_header("s_orphan", "proj-a", Some("s0"), sim.next_ts()),
-                json!({
-                    "type": "custom",
-                    "customType": "pi-extensions.session-link",
-                    "id": "lnk-o",
-                    "timestamp": orphan_link_ts,
-                    "data": { "kind": "subagent", "parentSessionId": "s0", "agentType": "worker" }
-                })
-                .to_string(),
-                make_user_line("uo", &"O".repeat(260), sim.next_ts()),
-            ],
-            path: None,
-            meta: Some(json!({"project": "proj-a"})),
-        }],
-        documents: vec![],
-    };
-    sim.spawn_prepare(step, b_orphan, "orphan-child");
-    sim.step_task(step, 0);
-    let p_orp = sim.prepared_queue.pop().unwrap();
-    sim.commit_prepared(step, p_orp);
+    let b_orphan = session_batch(
+        "session:s_orphan",
+        0,
+        vec![
+            make_session_header("s_orphan", "proj-a", Some("s0"), sim.next_ts()),
+            session_link_line("lnk-o", "s0", "worker", &orphan_link_ts),
+            make_user_line("uo", &"O".repeat(260), sim.next_ts()),
+        ],
+        Some(json!({"project": "proj-a"})),
+    );
+    sim.ingest_sync(step, b_orphan, "orphan-child");
     assert!(sim.oracle.is_deleted_key("session:s_orphan"));
     assert_eq!(sim.cov.orphan_sessions_auto_deleted, 1);
-    sim.verify_invariants(step);
 
-    // Also call `delete_orphans_tx` directly (idempotent no-op when no live orphans exist).
-    let direct_orp = sim
-        .meta
-        .tx(|tx| {
-            Ok(delete_orphans_tx(
-                tx,
-                &sim.cfg,
-                UID,
-                &["s_orphan"],
-                sim.do_clock.now_ms(),
-            )?)
-        })
-        .unwrap();
+    let direct_orp = sim.meta.tx(|tx| Ok(delete_orphans_tx(tx, &sim.cfg, UID, &["s_orphan"], sim.do_clock.now_ms())?)).unwrap();
     assert!(direct_orp.is_none());
 
-    // 7. Inject a crashed multipart intent + test partial `delete_batch` failure during `sweep_gc`,
-    //    then complete quiescent drain + late PUT!
+    // 7. Crashed multipart intent + partial `delete_batch` failure during `sweep_gc` + quiescent drain.
     step += 1;
     let mp_key = pika_core::staging_key(UID, &sim.id_gen.next_ulid(sim.do_clock.now_ms()));
     sim.meta
-        .tx(|tx| {
-            catalog::insert_object_intents(
-                tx,
-                &[ObjectIntentRow {
-                    key: mp_key.clone(),
-                    upload_id: Some("up-targeted-1".into()),
-                    expires_at: sim.do_clock.now_ms() + sim.cfg.intent_ttl_ms,
-                }],
-            )
-        })
+        .tx(|tx| catalog::insert_object_intents(tx, &[ObjectIntentRow {
+            key: mp_key.clone(), upload_id: Some("up-targeted-1".into()), expires_at: sim.do_clock.now_ms() + sim.cfg.intent_ttl_ms,
+        }]))
         .unwrap();
-    sim.clock
-        .advance(sim.cfg.intent_ttl_ms + sim.cfg.grace_delete_ms + DST_MAX_SKEW_MS * 4 + 10);
-    sim.objs.set_modes(false, true); // partial_delete_pct = 100!
+    sim.clock.advance(sim.cfg.intent_ttl_ms + sim.cfg.grace_delete_ms + DST_MAX_SKEW_MS * 4 + 10);
+    sim.objs.set_modes(false, true);
     sim.spawn_gc(step);
     sim.step_task(step, 0);
-    assert!(
-        sim.objs.stats().injected_partial_deletes >= 1,
-        "expected injected partial delete_batch failure"
-    );
+    assert!(sim.objs.stats().injected_partial_deletes >= 1, "expected injected partial delete_batch failure");
     assert_eq!(sim.cov.gc_sweeps_err, 1);
-    // `retired_objects` must NOT be prematurely cleared after partial delete failure!
     assert!(count_table(sim.meta.as_ref(), "retired_objects") > 0);
 
-    // Quiescent drain finishes sweeping, aborts the multipart upload, delivers the late-completing
-    // PUT AFTER sweep_gc, tracks it as a known late-PUT orphan, and verifies zero leaks!
     sim.quiescent_drain(step + 1);
     assert_eq!(sim.cov.late_puts_delivered, 1);
     assert_eq!(sim.cov.late_put_orphans, 1);
     assert!(
-        sim.objs
-            .aborted_uploads()
-            .iter()
-            .any(|(k, u)| k == &mp_key && u == "up-targeted-1"),
+        sim.objs.aborted_uploads().iter().any(|(k, u)| k == &mp_key && u == "up-targeted-1"),
         "sweep_gc must abort expired multipart upload intent"
     );
 }
@@ -6162,136 +5370,73 @@ fn dst_search_targeted_flush_merge_dream_and_tombstone_races() {
     assert_eq!(sim.cov.flushes_ok, 1);
     sim.verify_invariants(step, false);
 
-    // Now wake zombie Flush #1 -> MUST fail with Conflict (CAS fence)!
-    step += 1;
-    while !sim.tasks.is_empty() {
-        sim.step_task(step, 0);
-    }
-    assert_eq!(
-        sim.cov.flushes_conflict, 1,
-        "zombie expired-lease flush must fail with Conflict"
-    );
+    // Wake zombie Flush #1 -> MUST fail with Conflict (CAS fence)!
+    sim.drain_tasks(&mut step);
+    assert_eq!(sim.cov.flushes_conflict, 1, "zombie expired-lease flush must fail with Conflict");
     sim.verify_invariants(step, true);
 
-    // 4. Late `nested_memory` `toolResult` retracts ALREADY-FLUSHED `tc-live` via `Retraction::Doc`!
-    //    Also verify `purge_eligible_tombstones` refuses to purge while the older flushed segment still references `p`!
+    // 4. Late `nested_memory` `toolResult` retracts ALREADY-FLUSHED `tc-live` via `Retraction::Doc`.
     step += 1;
-    let tr_mem = make_tool_result_line(
-        "tr-mem",
-        "tc-live",
-        "custom_agent",
-        "common nested_secret",
-        true,
-        sim.next_ts(),
-    );
+    let tr_mem = make_tool_result_line("tr-mem", "tc-live", "custom_agent", "common nested_secret", true, sim.next_ts());
     sim.ingest_session_lines(step, &p_id, vec![tr_mem]);
     assert_eq!(sim.cov.nested_memory_retractions, 1);
-    let purged_early = sim
-        .meta
-        .tx(|tx| Ok(purge_eligible_tombstones(tx, sim.do_clock.now_ms())?))
-        .unwrap();
-    assert_eq!(
-        purged_early, 0,
-        "purge_eligible_tombstones must NOT purge dead_doc while older built_gen segment references sid"
-    );
+    assert_eq!(sim.purge_tombstones(), 0, "purge_eligible_tombstones must NOT purge dead_doc while older built_gen segment references sid");
     sim.verify_invariants(step, true);
 
-    // 5. Enter `session_dream` on parent `p` -> cascades to child `c` via `refresh_hidden_and_dream`!
-    //    ALL existing docs of `p` and `c` (now in flushed segment!) are immediately invisible!
+    // 5. Enter `session_dream` on parent `p` -> cascades to child `c` via `refresh_hidden_and_dream`.
     step += 1;
     sim.toggle_dream_via_link(step, &p_id);
     assert_eq!(sim.cov.dream_enters, 1);
     sim.verify_invariants(step, true);
 
-    // 6. **100%-dead merge**: the single flushed segment now has 100% dead docs!
-    //    Merging it MUST drop all docs, delete the segment with 0 replacement splits, and purge tombstones!
+    // 6. 100%-dead merge drops all docs, deletes the segment with 0 replacement splits, and purges tombstones.
     step += 1;
     let segs_before = sim.meta.read(catalog::list_index_segments).unwrap();
     assert_eq!(segs_before.len(), 1);
     let dead_seg_id = segs_before[0].id.clone();
 
-    // Launch dual racing merge on the same 100%-dead segment!
     sim.objs.set_modes(true, false);
     sim.spawn_merge(step, vec![dead_seg_id.clone()]);
-    sim.step_task(step, 0); // pauses reading .pix
+    sim.step_task(step, 0);
     sim.spawn_merge(step, vec![dead_seg_id]);
     let idx_m2 = sim.tasks.len() - 1;
-    sim.step_task(step, idx_m2); // lease busy -> None
+    sim.step_task(step, idx_m2);
     assert_eq!(sim.cov.dual_merge_launches, 1);
 
-    // Complete merge #1 -> 100%-dead swap to 0 splits!
     sim.objs.set_modes(false, false);
-    while !sim.tasks.is_empty() {
-        step += 1;
-        sim.step_task(step, 0);
+    sim.drain_tasks(&mut step);
+    for (tbl, msg) in [
+        ("index_segments", "100%-dead merge must produce 0 replacement index_segments"),
+        ("index_dead_upto", "tombstones must purge to 0 once 100%-dead split is dropped"),
+        ("index_dead_doc", "dead_doc must purge to 0 once 100%-dead split is dropped"),
+    ] {
+        assert_eq!(count_table(sim.meta.as_ref(), tbl), 0, "{msg}");
     }
-    assert_eq!(
-        count_table(sim.meta.as_ref(), "index_segments"),
-        0,
-        "100%-dead merge must produce 0 replacement index_segments"
-    );
-    assert_eq!(
-        count_table(sim.meta.as_ref(), "index_dead_upto"),
-        0,
-        "tombstones must purge to 0 once 100%-dead split is dropped"
-    );
-    assert_eq!(
-        count_table(sim.meta.as_ref(), "index_dead_doc"),
-        0,
-        "dead_doc must purge to 0 once 100%-dead split is dropped"
-    );
     sim.verify_invariants(step, true);
 
-    // 7. Unlink parent `p` from dream -> `p` and `c` leave `session_dream`; past docs stay dead FOREVER
-    //    (zero resurrection even with 0 tombstones!), while NEW post-unlink docs ARE indexed & searchable!
+    // 7. Unlink parent `p` from dream -> past docs stay dead FOREVER; new post-unlink docs ARE indexed.
     step += 1;
     sim.toggle_dream_via_link(step, &p_id);
     assert_eq!(sim.cov.dream_unlinks, 1);
     step += 1;
     let ts_post = sim.next_ts();
-    sim.ingest_session_lines(
-        step,
-        &c_id,
-        vec![make_user_line(
-            "c-post",
-            "common 数据库 alpha bravo post_unlink_child",
-            ts_post,
-        )],
-    );
+    sim.ingest_session_lines(step, &c_id, vec![make_user_line("c-post", "common 数据库 alpha bravo post_unlink_child", ts_post)]);
     sim.verify_invariants(step, true);
 
-    // 8. Zombie-flush-after-retract-and-tombstone-purge safety test:
-    //    Create a hot doc `z_doc`, start a flush (acquires `lease_gen = G`, reads `z_doc`, pauses
-    //    at `put(.pix)`), retract `z_doc` (bumps `tombstone_gen = G + 1` & deletes from `search_hot`),
-    //    advance past `flush_lease_ttl_ms`, run `purge_eligible_tombstones` (deletes expired lease &
-    //    purges tombstone `G + 1` to 0 rows!), then wake zombie flush -> MUST fail with Conflict so
-    //    `z_doc` NEVER resurrects!
+    // 8. Zombie-flush-after-retract-and-tombstone-purge safety test.
     step += 1;
     let z_sess = sim.create_new_session(step, None, "proj-pub".into());
     let z_sid = sim.oracle.sessions[&z_sess].sid.unwrap();
     let z_seq = sim.oracle.sessions[&z_sess].next_seq;
     let z_ts = sim.next_ts();
-    sim.ingest_session_lines(
-        step,
-        &z_sess,
-        vec![make_user_line(
-            "z-hot",
-            "common zombie_retracted_never_resurrect",
-            z_ts,
-        )],
-    );
+    sim.ingest_session_lines(step, &z_sess, vec![make_user_line("z-hot", "common zombie_retracted_never_resurrect", z_ts)]);
     sim.objs.set_modes(true, false);
     sim.spawn_flush(step, true);
-    sim.step_task(step, 0); // pauses at put(.pix) with `z_doc` inside its snapshot!
+    sim.step_task(step, 0);
     assert_eq!(sim.tasks.len(), 1);
 
-    // Retract `z_doc` while flush is paused.
     step += 1;
-    let z_ret = Retraction::Doc {
-        sid: z_sid,
-        seq: z_seq,
-        part: 0,
-    };
+    let z_ret = Retraction::Doc { sid: z_sid, seq: z_seq, part: 0 };
     sim.meta
         .tx(|tx| {
             retract_search(tx, z_ret, sim.do_clock.now_ms())?;
@@ -6301,57 +5446,27 @@ fn dst_search_targeted_flush_merge_dream_and_tombstone_races() {
         .unwrap();
     sim.oracle.apply_retraction(z_ret);
 
-    // While flush lease is still open (`lease_gen < z_ret.dead_gen`), `purge_eligible_tombstones`
-    // MUST NOT purge `z_ret` from `index_dead_doc`!
-    let _ = sim
-        .meta
-        .tx(|tx| Ok(purge_eligible_tombstones(tx, sim.do_clock.now_ms())?))
-        .unwrap();
-    assert_eq!(
-        count_table(sim.meta.as_ref(), "index_dead_doc"),
-        1,
-        "z_ret dead_doc must NOT be purged while older flush lease is open"
-    );
+    let _ = sim.purge_tombstones();
+    assert_eq!(count_table(sim.meta.as_ref(), "index_dead_doc"), 1, "z_ret dead_doc must NOT be purged while older flush lease is open");
 
-    // Advance past `flush_lease_ttl_ms`, purge expired lease + purge `z_ret` to 0 rows!
-    sim.clock
-        .advance(sim.cfg.flush_lease_ttl_ms + DST_MAX_SKEW_MS * 4 + 10);
-    let purged_after_exp = sim
-        .meta
-        .tx(|tx| Ok(purge_eligible_tombstones(tx, sim.do_clock.now_ms())?))
-        .unwrap();
-    assert!(purged_after_exp >= 1, "expired lease should allow tombstone purge");
+    sim.clock.advance(sim.cfg.flush_lease_ttl_ms + DST_MAX_SKEW_MS * 4 + 10);
+    assert!(sim.purge_tombstones() >= 1, "expired lease should allow tombstone purge");
     assert_eq!(count_table(sim.meta.as_ref(), "index_dead_doc"), 0);
 
-    // Wake zombie flush -> MUST fail with Conflict (CAS fence), so `z_doc` NEVER resurrects!
     let prev_conflicts = sim.cov.flushes_conflict;
     sim.objs.set_modes(false, false);
-    while !sim.tasks.is_empty() {
-        step += 1;
-        sim.step_task(step, 0);
-    }
-    assert_eq!(
-        sim.cov.flushes_conflict,
-        prev_conflicts + 1,
-        "zombie flush after tombstone purge MUST fail CAS fence"
-    );
+    sim.drain_tasks(&mut step);
+    assert_eq!(sim.cov.flushes_conflict, prev_conflicts + 1, "zombie flush after tombstone purge MUST fail CAS fence");
     sim.verify_invariants(step, true);
 
-    // 9. Also exercise a crash-cancelled flush producing a late-completing `.pix` PUT,
-    //    then full quiescent drain!
+    // 9. Crash-cancelled flush producing a late-completing `.pix` PUT, then full quiescent drain.
     step += 1;
     sim.objs.set_modes(true, true);
     sim.spawn_flush(step, true);
-    sim.step_task(step, 0); // pauses at put(.pix)
-    let dropped_flush = sim.tasks.pop().unwrap();
-    drop(dropped_flush);
-    assert!(
-        sim.objs.delayed_put_count() >= 1,
-        "dropped flush must stash a late-completing index PUT"
-    );
+    sim.step_task(step, 0);
+    drop(sim.tasks.pop().unwrap());
+    assert!(sim.objs.delayed_put_count() >= 1, "dropped flush must stash a late-completing index PUT");
 
-    // Run quiescent drain (expires crashed flush lease, flushes hot, rewrites & purges tombstones,
-    // reclaims retired triplets, delivers late PUT, and verifies zero dead-doc resurrection!).
     sim.quiescent_drain(step + 1);
     assert!(sim.cov.late_puts_delivered >= 1);
     assert!(sim.cov.late_put_orphans >= 1);

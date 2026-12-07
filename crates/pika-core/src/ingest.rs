@@ -4,9 +4,7 @@ use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::catalog::{
-    self, DocumentCatalogRow, ObjectIntentRow, TailChunkRow, TailLineInput, chunk_params,
-};
+use crate::catalog::{self, DocumentCatalogRow, ObjectIntentRow, TailChunkRow, TailLineInput};
 use crate::fold::{
     self, ExtractedLine, FoldState, TailLineFacts, encode_tail_facts, extract_line,
     fold_herder_lines, fold_session_lines,
@@ -19,9 +17,9 @@ use crate::pjl::{
 };
 use crate::pricing::PriceTable;
 use crate::reprice;
-use crate::traits::{Clock, IdGen, Meta, MetaTx, Objects, ZstdCodec, put_object_bytes};
+use crate::traits::{Clock, IdGen, Meta, MetaReadExt, MetaTx, Objects, ZstdCodec, put_object_bytes};
 use crate::util::sha256_hex;
-use crate::{CoreError, CoreResult, EngineConfig, overflow_key, staging_key, validate_uid};
+use crate::{CoreError, CoreResult, EngineConfig, overflow_key, sql_params, staging_key, validate_uid};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,6 +155,42 @@ pub fn document_run(d: &DocumentBatch) -> Option<String> {
             .and_then(|rest| rest.split_once(':'))
             .map(|(run, _)| run.to_owned())
     })
+}
+
+fn new_fold_state(kind: PdxStreamKind, name: String, device: String) -> FoldState {
+    match kind {
+        PdxStreamKind::Session => FoldState::new_session(name, device),
+        PdxStreamKind::HerderJournal => FoldState::new_herder(name, device),
+    }
+}
+
+fn retire_chunk_objects(chunks: &[PreparedChunk], retired: &mut Vec<String>) {
+    retired.extend(chunks.iter().filter_map(|c| c.staged_object.clone()));
+}
+
+fn stage_object_upload(
+    pending_intents: &mut Vec<ObjectIntentRow>,
+    staged_intent_keys: &mut Vec<String>,
+    pending_uploads: &mut Vec<(String, Vec<u8>)>,
+    key: String,
+    expires_at: i64,
+    bytes: Vec<u8>,
+) -> String {
+    pending_intents.push(ObjectIntentRow {
+        key: key.clone(),
+        upload_id: None,
+        expires_at,
+    });
+    staged_intent_keys.push(key.clone());
+    pending_uploads.push((key.clone(), bytes));
+    key
+}
+
+fn is_overlap_covered(prepared: &PreparedBatch, stream_key: &str, sealed_len: u64) -> bool {
+    prepared
+        .verified_overlaps
+        .iter()
+        .any(|v| v.stream_key == stream_key && v.sealed_len == sealed_len)
 }
 
 /// Phase 1 (`prepare_batch`): validates limits/syntax, runs CPU-only `extract_line`, checks
@@ -517,7 +551,6 @@ pub async fn prepare_batch(
                 let needs_stage = stream_force_stage || pc.needs_staging;
                 if needs_stage {
                     let ulid = id_gen.next_ulid(now_ms);
-                    let stg_key = staging_key(uid, &ulid);
                     let raw_slices: Vec<&[u8]> = s.lines[line_cursor..end_cursor]
                         .iter()
                         .map(String::as_bytes)
@@ -529,13 +562,14 @@ pub async fn prepare_batch(
                         &raw_slices,
                     )?;
                     let staged_bytes = u64::try_from(pjl_bytes.len())?;
-                    pending_intents.push(ObjectIntentRow {
-                        key: stg_key.clone(),
-                        upload_id: None,
+                    let stg_key = stage_object_upload(
+                        &mut pending_intents,
+                        &mut staged_intent_keys,
+                        &mut pending_uploads,
+                        staging_key(uid, &ulid),
                         expires_at,
-                    });
-                    staged_intent_keys.push(stg_key.clone());
-                    pending_uploads.push((stg_key.clone(), pjl_bytes));
+                        pjl_bytes,
+                    );
                     chunks.push(PreparedChunk {
                         start_off: pc.start_off,
                         end_off: pc.end_off,
@@ -586,15 +620,15 @@ pub async fn prepare_batch(
             .unwrap_or_else(|| sha256_hex(d.content.as_bytes()));
         if !dead && d.content.len() > cfg.max_document_inline_bytes {
             let ulid = id_gen.next_ulid(now_ms);
-            let ovf_key = overflow_key(uid, &ulid);
             let object_bytes = u64::try_from(d.content.len())?;
-            pending_intents.push(ObjectIntentRow {
-                key: ovf_key.clone(),
-                upload_id: None,
+            let ovf_key = stage_object_upload(
+                &mut pending_intents,
+                &mut staged_intent_keys,
+                &mut pending_uploads,
+                overflow_key(uid, &ulid),
                 expires_at,
-            });
-            staged_intent_keys.push(ovf_key.clone());
-            pending_uploads.push((ovf_key.clone(), d.content.as_bytes().to_vec()));
+                d.content.as_bytes().to_vec(),
+            );
             prepared_docs.push(PreparedDocument {
                 key: d.key.clone(),
                 kind: d.kind.clone(),
@@ -779,14 +813,9 @@ pub fn commit_batch(
         }
         if let Some(sr) = catalog::get_stream_by_key(tx, &stream.key)? {
             let sealed_len = u64::try_from(sr.sealed_len).unwrap_or(0);
-            if stream.offset < sealed_len {
-                let covered = prepared
-                    .verified_overlaps
-                    .iter()
-                    .any(|v| v.stream_key == stream.key && v.sealed_len == sealed_len);
-                if !covered {
-                    return Ok(CommitOutcome::Reprepare);
-                }
+            if stream.offset < sealed_len && !is_overlap_covered(prepared, &stream.key, sealed_len)
+            {
+                return Ok(CommitOutcome::Reprepare);
             }
         }
     }
@@ -803,11 +832,7 @@ pub fn commit_batch(
     // 4. Process all streams in wire order.
     for stream in &prepared.streams {
         if dead.contains(&stream.key) {
-            for c in &stream.chunks {
-                if let Some(k) = &c.staged_object {
-                    retired_unused.push(k.clone());
-                }
-            }
+            retire_chunk_objects(&stream.chunks, &mut retired_unused);
             response
                 .streams
                 .entry(stream.key.clone())
@@ -830,14 +855,7 @@ pub fn commit_batch(
                 let meta_changed = stream.meta_json.is_some() && stream.meta_json != row.meta;
                 let fold = match &row.fold {
                     Some(bytes) => FoldState::decode(bytes)?,
-                    None => match stream.stream_kind {
-                        PdxStreamKind::Session => {
-                            FoldState::new_session(stream.name.clone(), row.device.clone())
-                        }
-                        PdxStreamKind::HerderJournal => {
-                            FoldState::new_herder(stream.name.clone(), row.device.clone())
-                        }
-                    },
+                    None => new_fold_state(stream.stream_kind, stream.name.clone(), row.device.clone()),
                 };
                 (row, fold, meta_changed)
             }
@@ -855,14 +873,7 @@ pub fn commit_batch(
                     device,
                     stream.meta_json.as_deref(),
                 )?;
-                let mut fold = match stream.stream_kind {
-                    PdxStreamKind::Session => {
-                        FoldState::new_session(stream.name.clone(), device.to_owned())
-                    }
-                    PdxStreamKind::HerderJournal => {
-                        FoldState::new_herder(stream.name.clone(), device.to_owned())
-                    }
-                };
+                let mut fold = new_fold_state(stream.stream_kind, stream.name.clone(), device.to_owned());
                 // Create initial catalog row (`sessions` or `herder_runs`)
                 match &mut fold {
                     FoldState::Session(sf) => {
@@ -892,14 +903,11 @@ pub fn commit_batch(
                 length: cur_len,
             });
         }
-        if stream.offset < sealed_len && !stream.lines.is_empty() {
-            let covered = prepared
-                .verified_overlaps
-                .iter()
-                .any(|v| v.stream_key == stream.key && v.sealed_len == sealed_len);
-            if !covered {
-                return Ok(CommitOutcome::Reprepare);
-            }
+        if stream.offset < sealed_len
+            && !stream.lines.is_empty()
+            && !is_overlap_covered(prepared, &stream.key, sealed_len)
+        {
+            return Ok(CommitOutcome::Reprepare);
         }
 
         let new_start_idx = match verify_tail_overlap(tx, sr.id, sealed_len, cur_len, stream)? {
@@ -1060,11 +1068,7 @@ pub fn commit_batch(
             );
         } else {
             // Zero new lines appended.
-            for c in &stream.chunks {
-                if let Some(k) = &c.staged_object {
-                    retired_unused.push(k.clone());
-                }
-            }
+            retire_chunk_objects(&stream.chunks, &mut retired_unused);
             if meta_changed {
                 fold::refresh_stream_meta(tx, sr.id, effective_meta, &mut fold)?;
                 let fold_bytes = fold.encode_bounded()?;
@@ -1103,11 +1107,12 @@ pub fn commit_batch(
         // Check if existing document already has identical sha256 so an unused staged overflow key
         // gets retired cleanly.
         let same_sha = tx
-            .query_opt(
+            .query_scalar::<String>(
                 "SELECT sha256 FROM documents WHERE key = ?1",
-                &[crate::traits::SqlVal::Text(d.key.clone())],
+                sql_params![d.key.as_str()],
             )?
-            .is_some_and(|r| r.get_str(0).ok() == Some(d.sha256.as_str()));
+            .as_deref()
+            == Some(d.sha256.as_str());
         if same_sha {
             if let Some(k) = &d.object_key {
                 retired_unused.push(k.clone());
@@ -1171,26 +1176,19 @@ pub fn commit_batch(
 
     // 8. Bump catalog_rev.
     catalog::bump_catalog_rev(tx)?;
-
-    let _ = chunk_params::<String>; // ensure chunk_params remains used/clean
-    let _ = BTreeSet::<String>::new();
     Ok(CommitOutcome::Committed(response))
 }
 
 #[derive(Debug)]
 enum RollbackOutcome {
-    Conflict { key: String, length: u64 },
-    Gap { key: String, length: u64 },
-    Reprepare,
+    Outcome(CommitOutcome),
     Error(CoreError),
 }
 
 impl std::fmt::Display for RollbackOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Conflict { key, length } => write!(f, "conflict in {key} at {length}"),
-            Self::Gap { key, length } => write!(f, "gap in {key} at {length}"),
-            Self::Reprepare => write!(f, "reprepare required"),
+            Self::Outcome(outcome) => write!(f, "rollback outcome: {outcome:?}"),
             Self::Error(err) => write!(f, "{err}"),
         }
     }
@@ -1214,25 +1212,15 @@ pub fn commit_batch_tx(
 ) -> CoreResult<CommitOutcome> {
     let res = meta.tx(|tx| {
         match commit_batch(tx, cfg, uid, device, now_ms, prices, codec, prepared) {
-            Ok(CommitOutcome::Conflict { key, length }) => {
-                Err(anyhow::Error::new(RollbackOutcome::Conflict { key, length }))
-            }
-            Ok(CommitOutcome::Gap { key, length }) => {
-                Err(anyhow::Error::new(RollbackOutcome::Gap { key, length }))
-            }
-            Ok(CommitOutcome::Reprepare) => Err(anyhow::Error::new(RollbackOutcome::Reprepare)),
-            Ok(other) => Ok(other),
+            Ok(outcome @ CommitOutcome::Committed(_)) => Ok(outcome),
+            Ok(rollback) => Err(anyhow::Error::new(RollbackOutcome::Outcome(rollback))),
             Err(e) => Err(anyhow::Error::new(RollbackOutcome::Error(e))),
         }
     });
     match res {
         Ok(outcome) => Ok(outcome),
         Err(err) => match err.downcast::<RollbackOutcome>() {
-            Ok(RollbackOutcome::Conflict { key, length }) => {
-                Ok(CommitOutcome::Conflict { key, length })
-            }
-            Ok(RollbackOutcome::Gap { key, length }) => Ok(CommitOutcome::Gap { key, length }),
-            Ok(RollbackOutcome::Reprepare) => Ok(CommitOutcome::Reprepare),
+            Ok(RollbackOutcome::Outcome(outcome)) => Ok(outcome),
             Ok(RollbackOutcome::Error(e)) => Err(e),
             Err(other) => Err(CoreError::Internal(other)),
         },

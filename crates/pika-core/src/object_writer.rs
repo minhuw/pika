@@ -145,13 +145,25 @@ impl BufferedObjectWriter {
         self.upload_id.is_some()
     }
 
+    async fn upload_slab_part<O: Objects>(&mut self, objs: &O, upload_id: &str) -> CoreResult<()> {
+        let part_number = u16::try_from(self.parts.len() + 1).map_err(|_| {
+            CoreError::PayloadTooLarge("multipart upload exceeded u16 part count".to_owned())
+        })?;
+        let slab = self.slab.as_mut().expect("slab present");
+        let receipt = objs
+            .upload_multipart_part(&self.key, upload_id, part_number, slab.as_slice())
+            .await?;
+        self.parts.push(receipt);
+        slab.clear();
+        Ok(())
+    }
+
     async fn flush_slab_part<O, F>(&mut self, objs: &O, on_upload_id: &mut F) -> CoreResult<()>
     where
         O: Objects,
         F: FnMut(&str) -> CoreResult<()>,
     {
-        let slab_len = self.slab.as_ref().map_or(0, |s| s.len());
-        if slab_len == 0 {
+        if self.slab.as_ref().is_none_or(|s| s.is_empty()) {
             return Ok(());
         }
         if self.upload_id.is_none() {
@@ -162,17 +174,8 @@ impl BufferedObjectWriter {
             }
             self.upload_id = Some(uid);
         }
-        let part_number = u16::try_from(self.parts.len() + 1).map_err(|_| {
-            CoreError::PayloadTooLarge("multipart upload exceeded u16 part count".to_owned())
-        })?;
-        let upload_id = self.upload_id.as_deref().expect("upload_id initialized");
-        let slab = self.slab.as_mut().expect("slab present");
-        let receipt = objs
-            .upload_multipart_part(&self.key, upload_id, part_number, slab.as_slice())
-            .await?;
-        self.parts.push(receipt);
-        slab.clear();
-        Ok(())
+        let upload_id = self.upload_id.clone().expect("upload_id initialized");
+        self.upload_slab_part(objs, &upload_id).await
     }
 
     /// Appends `data` to the stream, flushing uniform `5 MiB` multipart parts whenever the slab
@@ -226,15 +229,7 @@ impl BufferedObjectWriter {
 
         if let Some(upload_id) = self.upload_id.take() {
             if self.slab.as_ref().is_some_and(|s| !s.is_empty()) {
-                let part_number = u16::try_from(self.parts.len() + 1).map_err(|_| {
-                    CoreError::PayloadTooLarge("multipart upload exceeded u16 part count".to_owned())
-                })?;
-                let slab = self.slab.as_mut().expect("slab present");
-                let receipt = objs
-                    .upload_multipart_part(&self.key, &upload_id, part_number, slab.as_slice())
-                    .await?;
-                self.parts.push(receipt);
-                slab.clear();
+                self.upload_slab_part(objs, &upload_id).await?;
             }
             // Return slab to pool BEFORE completing the upload.
             self.slab.take();

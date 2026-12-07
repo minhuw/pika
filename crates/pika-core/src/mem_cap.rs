@@ -183,6 +183,19 @@ fn apply_global_delta(delta: isize) {
 }
 
 #[inline]
+fn notify_task_stack(st: &LocalAllocState, delta: isize) {
+    let depth = st.task_depth.get();
+    for i in 0..depth {
+        let ptr = st.task_stack[i].get();
+        if !ptr.is_null() {
+            // SAFETY: pointer is registered by active TaskMemGuard on this thread's stack
+            // and removed before the owning Arc drops.
+            unsafe { (*ptr).record_delta(delta) };
+        }
+    }
+}
+
+#[inline]
 fn record_alloc_delta(delta: isize) {
     if delta == 0 {
         return;
@@ -195,15 +208,7 @@ fn record_alloc_delta(delta: isize) {
                 if st.in_hook.replace(true) {
                     return;
                 }
-                let depth = st.task_depth.get();
-                for i in 0..depth {
-                    let ptr = st.task_stack[i].get();
-                    if !ptr.is_null() {
-                        // SAFETY: pointer is registered by active TaskMemGuard on this thread's stack
-                        // and removed before the owning Arc drops.
-                        unsafe { (*ptr).record_delta(delta) };
-                    }
-                }
+                notify_task_stack(st, delta);
                 st.in_hook.set(false);
             });
         }
@@ -223,15 +228,7 @@ fn record_alloc_delta(delta: isize) {
                 st.pending_delta.set(pending);
             }
             if TASK_TRACKING_ACTIVE.load(Ordering::Relaxed) > 0 {
-                let depth = st.task_depth.get();
-                for i in 0..depth {
-                    let ptr = st.task_stack[i].get();
-                    if !ptr.is_null() {
-                        // SAFETY: pointer is registered by active TaskMemGuard on this thread's stack
-                        // and removed before the owning Arc drops.
-                        unsafe { (*ptr).record_delta(delta) };
-                    }
-                }
+                notify_task_stack(st, delta);
             }
             st.in_hook.set(false);
         });
@@ -450,19 +447,17 @@ pub fn measure_mem_cap_sync<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, tracker.peak_bytes())
 }
 
-/// 1-byte-exact CI helper (`RFC-007` §3.4.1): runs `fut` under task-scoped [`CapAlloc`] tracking
-/// and panics if peak heap usage exceeds `permit_bytes` by even `1` byte.
-///
-/// Requires [`CapAlloc`] to be installed as `#[global_allocator]` in the test binary.
-pub async fn assert_mem_cap<F: Future>(permit_bytes: usize, fut: F) -> F::Output {
+fn ensure_cap_alloc_installed(fn_name: &str) {
     // Force a tiny check allocation if nothing has allocated yet so CAP_ALLOC_INSTALLED is set.
     let probe = Box::new(0u8);
     drop(probe);
     assert!(
         is_cap_alloc_installed(),
-        "assert_mem_cap requires #[global_allocator] static ALLOC: pika_core::mem_cap::CapAlloc = CapAlloc::new();"
+        "{fn_name} requires #[global_allocator] static ALLOC: pika_core::mem_cap::CapAlloc = CapAlloc::new();"
     );
-    let (out, peak_bytes) = measure_mem_cap(fut).await;
+}
+
+fn check_mem_cap_peak(permit_bytes: usize, peak_bytes: usize) {
     if peak_bytes > permit_bytes {
         let excess = peak_bytes - permit_bytes;
         #[cfg(not(target_arch = "wasm32"))]
@@ -473,28 +468,24 @@ pub async fn assert_mem_cap<F: Future>(permit_bytes: usize, fut: F) -> F::Output
             "CapAlloc permit exceeded by {excess} B: peak {peak_bytes} B > permit {permit_bytes} B\n{bt}"
         );
     }
+}
+
+/// 1-byte-exact CI helper (`RFC-007` §3.4.1): runs `fut` under task-scoped [`CapAlloc`] tracking
+/// and panics if peak heap usage exceeds `permit_bytes` by even `1` byte.
+///
+/// Requires [`CapAlloc`] to be installed as `#[global_allocator]` in the test binary.
+pub async fn assert_mem_cap<F: Future>(permit_bytes: usize, fut: F) -> F::Output {
+    ensure_cap_alloc_installed("assert_mem_cap");
+    let (out, peak_bytes) = measure_mem_cap(fut).await;
+    check_mem_cap_peak(permit_bytes, peak_bytes);
     out
 }
 
 /// Synchronous counterpart to [`assert_mem_cap`].
 pub fn assert_mem_cap_sync<T>(permit_bytes: usize, f: impl FnOnce() -> T) -> T {
-    let probe = Box::new(0u8);
-    drop(probe);
-    assert!(
-        is_cap_alloc_installed(),
-        "assert_mem_cap_sync requires #[global_allocator] static ALLOC: pika_core::mem_cap::CapAlloc = CapAlloc::new();"
-    );
+    ensure_cap_alloc_installed("assert_mem_cap_sync");
     let (out, peak_bytes) = measure_mem_cap_sync(f);
-    if peak_bytes > permit_bytes {
-        let excess = peak_bytes - permit_bytes;
-        #[cfg(not(target_arch = "wasm32"))]
-        let bt = std::backtrace::Backtrace::capture();
-        #[cfg(target_arch = "wasm32")]
-        let bt = "wasm32 (backtrace unavailable)";
-        panic!(
-            "CapAlloc permit exceeded by {excess} B: peak {peak_bytes} B > permit {permit_bytes} B\n{bt}"
-        );
-    }
+    check_mem_cap_peak(permit_bytes, peak_bytes);
     out
 }
 

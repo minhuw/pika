@@ -3,6 +3,7 @@ use anyhow::{Result, bail};
 use crate::catalog::{
     SETTING_TOMBSTONE_GEN, assert_row_bound, bump_u64_setting, chunk_params, tuple_placeholders,
 };
+use crate::sql_params;
 use crate::traits::{MetaTx, SqlVal, assert_bind_limit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -155,16 +156,11 @@ pub fn retract_search(tx: &mut dyn MetaTx, r: Retraction, now_ms: i64) -> Result
                      upto_seq = MAX(index_dead_upto.upto_seq, excluded.upto_seq),
                      gen = excluded.gen,
                      at = MIN(index_dead_upto.at, excluded.at)",
-                &[
-                    SqlVal::Int(i64::from(sid)),
-                    SqlVal::Int(i64::from(seq)),
-                    SqlVal::Int(gen_i64),
-                    SqlVal::Int(now_ms),
-                ],
+                sql_params![sid, seq, gen_i64, now_ms],
             )?;
             tx.execute(
                 "DELETE FROM search_hot WHERE sid = ?1 AND seq <= ?2",
-                &[SqlVal::Int(i64::from(sid)), SqlVal::Int(i64::from(seq))],
+                sql_params![sid, seq],
             )?;
         }
         Retraction::Doc { sid, seq, part } => {
@@ -174,21 +170,11 @@ pub fn retract_search(tx: &mut dyn MetaTx, r: Retraction, now_ms: i64) -> Result
                  ON CONFLICT(sid, seq, part) DO UPDATE SET
                      gen = excluded.gen,
                      at = MIN(index_dead_doc.at, excluded.at)",
-                &[
-                    SqlVal::Int(i64::from(sid)),
-                    SqlVal::Int(i64::from(seq)),
-                    SqlVal::Int(i64::from(part)),
-                    SqlVal::Int(gen_i64),
-                    SqlVal::Int(now_ms),
-                ],
+                sql_params![sid, seq, part, gen_i64, now_ms],
             )?;
             tx.execute(
                 "DELETE FROM search_hot WHERE sid = ?1 AND seq = ?2 AND part = ?3",
-                &[
-                    SqlVal::Int(i64::from(sid)),
-                    SqlVal::Int(i64::from(seq)),
-                    SqlVal::Int(i64::from(part)),
-                ],
+                sql_params![sid, seq, part],
             )?;
         }
     }

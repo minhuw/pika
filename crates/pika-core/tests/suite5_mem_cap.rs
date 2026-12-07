@@ -5,7 +5,8 @@
 //! [`DiskObjects`] store (matching real R2 / filesystem external object storage without hiding
 //! any `pika-core` allocations).
 
-use std::cell::{Cell, RefCell};
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -14,14 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, Transaction};
+use common::{ManualClock, RealZstd, RusqliteMeta, SeqIdGen, session_batch};
 
 use pika_core::catalog::{
-    self, SegmentRow, SessionCatalogRow, init_schema, list_index_segments, list_segments,
+    self, SegmentRow, SessionCatalogRow, list_index_segments, list_segments,
 };
 use pika_core::fold::extract_line;
-use pika_core::ingest::{Batch, PrepareOutcome, StreamBatch, commit_batch_tx, prepare_batch};
+use pika_core::ingest::{PrepareOutcome, commit_batch_tx, prepare_batch};
 use pika_core::mem_cap::{
     CapAlloc, IsolateMemoryPool, IsolateRole, MemOpClass, PERMIT_EDGE_INGEST_PREPARE,
     PERMIT_EDGE_PAGED_READ, PERMIT_EDGE_PUBLIC_TWO_PASS_READ, PERMIT_QUEUE_COMPACT_SPLITS,
@@ -47,9 +47,8 @@ use pika_core::telemetry::{
     insert_telemetry_anomaly, load_hourly_buckets,
 };
 use pika_core::traits::{
-    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, MultipartUploadedPart, ObjResult,
-    ObjectListPage, Objects, QueryTag, SqlRow, SqlRowCounts, SqlVal, ZstdCodec, assert_bind_limit,
-    validate_multipart_part_sizes,
+    Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MultipartUploadedPart, ObjResult, ObjectListPage,
+    Objects, QueryTag, SqlRowCounts, validate_multipart_part_sizes,
 };
 use pika_core::{
     CoreError, DEFAULT_MAX_SPLIT_DOCS, EngineConfig, ObjectsError, StreamBucket, index_triplet_keys,
@@ -66,190 +65,15 @@ fn suite_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-// ============================================================================
-// Self-contained test adapters (rusqlite + RealZstd + Clock/IdGen + DiskObjects)
-// ============================================================================
-
-struct RusqliteMeta {
-    conn: RefCell<Connection>,
+fn io_transient(e: io::Error) -> ObjectsError {
+    ObjectsError::Transient(e.into())
 }
 
-impl RusqliteMeta {
-    fn in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-        Ok(Self {
-            conn: RefCell::new(conn),
-        })
-    }
-
-    fn sqlite_db_bytes(&self) -> Result<usize> {
-        let conn = self.conn.borrow();
-        let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
-        let page_size: i64 = conn.query_row("PRAGMA page_size;", [], |r| r.get(0))?;
-        Ok(usize::try_from(page_count * page_size)?)
-    }
-}
-
-fn to_sqlite_val(v: &SqlVal) -> Value {
-    match v {
-        SqlVal::Null => Value::Null,
-        SqlVal::Int(i) => Value::Integer(*i),
-        SqlVal::Real(f) => Value::Real(*f),
-        SqlVal::Text(s) => Value::Text(s.clone()),
-        SqlVal::Blob(b) => Value::Blob(b.clone()),
-    }
-}
-
-fn from_sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SqlRow> {
-    let count = row.as_ref().column_count();
-    let mut vals = Vec::with_capacity(count);
-    for i in 0..count {
-        let v = match row.get_ref(i)? {
-            ValueRef::Null => SqlVal::Null,
-            ValueRef::Integer(n) => SqlVal::Int(n),
-            ValueRef::Real(f) => SqlVal::Real(f),
-            ValueRef::Text(bytes) => SqlVal::Text(
-                std::str::from_utf8(bytes)
-                    .map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            i,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?
-                    .to_owned(),
-            ),
-            ValueRef::Blob(bytes) => SqlVal::Blob(bytes.to_vec()),
-        };
-        vals.push(v);
-    }
-    Ok(SqlRow(vals))
-}
-
-struct RusqliteRead<'a>(&'a Connection);
-
-impl MetaRead for RusqliteRead<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
-    }
-}
-
-struct RusqliteTx<'a>(Transaction<'a>);
-
-impl MetaRead for RusqliteTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
-    }
-}
-
-impl MetaTx for RusqliteTx<'_> {
-    fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
-        assert_bind_limit(params)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        Ok(self.0.execute(sql, rusqlite::params_from_iter(bound.iter()))?)
-    }
-
-    fn execute_batch(&mut self, sql: &str) -> Result<()> {
-        Ok(self.0.execute_batch(sql)?)
-    }
-}
-
-impl Meta for RusqliteMeta {
-    fn read<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> Result<R>,
-    {
-        let conn = self.conn.borrow();
-        let r = RusqliteRead(&conn);
-        f(&r)
-    }
-
-    fn tx<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> Result<R>,
-    {
-        let mut conn = self.conn.borrow_mut();
-        let tx = conn.transaction()?;
-        let out = {
-            let mut wrap = RusqliteTx(tx);
-            let res = f(&mut wrap)?;
-            wrap.0.commit()?;
-            res
-        };
-        Ok(out)
-    }
-}
-
-struct FixedClock(i64);
-impl Clock for FixedClock {
-    fn now_ms(&self) -> i64 {
-        self.0
-    }
-}
-
-struct SeqIdGen(Cell<u64>);
-impl SeqIdGen {
-    fn new() -> Self {
-        Self(Cell::new(1))
-    }
-}
-impl IdGen for SeqIdGen {
-    fn next_ulid(&self, _now_ms: i64) -> String {
-        let n = self.0.get();
-        self.0.set(n + 1);
-        format!("01TESTSUITE5{:014}", n)
-    }
-
-    fn random_u128(&self) -> u128 {
-        let n = self.0.get();
-        self.0.set(n + 1);
-        u128::from(n)
-    }
-}
-
-struct RealZstd;
-impl ZstdCodec for RealZstd {
-    fn compress(&self, input: &[u8], level: i32) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(input, level)?)
-    }
-
-    fn decompress(&self, input: &[u8]) -> Result<Vec<u8>> {
-        Ok(zstd::stream::decode_all(input)?)
+fn io_open_err(key: &str, e: io::Error) -> ObjectsError {
+    if e.kind() == io::ErrorKind::NotFound {
+        ObjectsError::NotFound(key.to_owned())
+    } else {
+        ObjectsError::Transient(e.into())
     }
 }
 
@@ -313,29 +137,20 @@ impl Drop for DiskObjects {
 
 fn ensure_parent(path: &Path) -> ObjResult<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| ObjectsError::Transient(e.into()))?;
+        fs::create_dir_all(parent).map_err(io_transient)?;
     }
     Ok(())
 }
 
 impl Objects for DiskObjects {
     async fn head_size(&self, key: &str) -> ObjResult<u64> {
-        let path = self.key_path(key);
-        let meta = fs::metadata(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                ObjectsError::NotFound(key.to_owned())
-            } else {
-                ObjectsError::Transient(e.into())
-            }
-        })?;
-        Ok(meta.len())
+        Ok(fs::metadata(self.key_path(key)).map_err(|e| io_open_err(key, e))?.len())
     }
 
     async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
         let path = self.key_path(key);
         ensure_parent(&path)?;
-        fs::write(&path, &data).map_err(|e| ObjectsError::Transient(e.into()))?;
-        Ok(())
+        fs::write(&path, &data).map_err(io_transient)
     }
 
     async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
@@ -347,10 +162,9 @@ impl Objects for DiskObjects {
         validate_multipart_part_sizes(&sizes)?;
         let path = self.key_path(key);
         ensure_parent(&path)?;
-        let mut file = File::create(&path).map_err(|e| ObjectsError::Transient(e.into()))?;
+        let mut file = File::create(&path).map_err(io_transient)?;
         for part in collected {
-            file.write_all(&part)
-                .map_err(|e| ObjectsError::Transient(e.into()))?;
+            file.write_all(&part).map_err(io_transient)?;
         }
         Ok(())
     }
@@ -362,7 +176,7 @@ impl Objects for DiskObjects {
             format!("disk-mp-{}", *n)
         };
         let dir = self.mp_dir(&id);
-        fs::create_dir_all(&dir).map_err(|e| ObjectsError::Transient(e.into()))?;
+        fs::create_dir_all(&dir).map_err(io_transient)?;
         self.multiparts
             .lock()
             .unwrap()
@@ -390,7 +204,7 @@ impl Objects for DiskObjects {
             parts.insert(part_number, data.len());
             dir.join(format!("part-{part_number:05}"))
         };
-        fs::write(&part_path, data).map_err(|e| ObjectsError::Transient(e.into()))?;
+        fs::write(&part_path, data).map_err(io_transient)?;
         Ok(MultipartUploadedPart {
             part_number,
             etag: format!("etag-{part_number}"),
@@ -424,20 +238,16 @@ impl Objects for DiskObjects {
             .truncate(true)
             .write(true)
             .open(&dst)
-            .map_err(|e| ObjectsError::Transient(e.into()))?;
+            .map_err(io_transient)?;
         let mut copy_buf = vec![0u8; 64 * 1024];
         for p in parts {
-            let ppath = dir.join(format!("part-{:05}", p.part_number));
-            let mut f = File::open(&ppath).map_err(|e| ObjectsError::Transient(e.into()))?;
+            let mut f = File::open(dir.join(format!("part-{:05}", p.part_number))).map_err(io_transient)?;
             loop {
-                let n = f
-                    .read(&mut copy_buf)
-                    .map_err(|e| ObjectsError::Transient(e.into()))?;
+                let n = f.read(&mut copy_buf).map_err(io_transient)?;
                 if n == 0 {
                     break;
                 }
-                out.write_all(&copy_buf[..n])
-                    .map_err(|e| ObjectsError::Transient(e.into()))?;
+                out.write_all(&copy_buf[..n]).map_err(io_transient)?;
             }
         }
         let _ = fs::remove_dir_all(&dir);
@@ -452,18 +262,8 @@ impl Objects for DiskObjects {
     }
 
     async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
-        let path = self.key_path(key);
-        let mut f = File::open(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                ObjectsError::NotFound(key.to_owned())
-            } else {
-                ObjectsError::Transient(e.into())
-            }
-        })?;
-        let file_len = f
-            .metadata()
-            .map_err(|e| ObjectsError::Transient(e.into()))?
-            .len();
+        let mut f = File::open(self.key_path(key)).map_err(|e| io_open_err(key, e))?;
+        let file_len = f.metadata().map_err(io_transient)?.len();
         let end = end_exclusive.min(file_len);
         if start > end || start > file_len {
             return Err(ObjectsError::InvalidInput(format!(
@@ -472,11 +272,9 @@ impl Objects for DiskObjects {
         }
         let len = usize::try_from(end - start)
             .map_err(|_| ObjectsError::InvalidInput("range overflow".into()))?;
-        f.seek(SeekFrom::Start(start))
-            .map_err(|e| ObjectsError::Transient(e.into()))?;
+        f.seek(SeekFrom::Start(start)).map_err(io_transient)?;
         let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)
-            .map_err(|e| ObjectsError::Transient(e.into()))?;
+        f.read_exact(&mut buf).map_err(io_transient)?;
         Ok(buf)
     }
 
@@ -485,19 +283,10 @@ impl Objects for DiskObjects {
         key: &str,
         on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
     ) -> ObjResult<()> {
-        let path = self.key_path(key);
-        let mut f = File::open(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                ObjectsError::NotFound(key.to_owned())
-            } else {
-                ObjectsError::Transient(e.into())
-            }
-        })?;
+        let mut f = File::open(self.key_path(key)).map_err(|e| io_open_err(key, e))?;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| ObjectsError::Transient(e.into()))?;
+            let n = f.read(&mut buf).map_err(io_transient)?;
             if n == 0 {
                 break;
             }
@@ -529,15 +318,8 @@ impl Objects for DiskObjects {
             .collect();
         let take = limit.max(1);
         let page: Vec<String> = keys.iter().take(take).cloned().collect();
-        let next_cursor = if keys.len() > take {
-            page.last().cloned()
-        } else {
-            None
-        };
-        Ok(ObjectListPage {
-            keys: page,
-            next_cursor,
-        })
+        let next_cursor = (keys.len() > take).then(|| page.last().cloned()).flatten();
+        Ok(ObjectListPage { keys: page, next_cursor })
     }
 }
 
@@ -582,8 +364,7 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
     let _guard = suite_lock().lock().await;
     SlabPool::global().clear();
 
-    let meta = RusqliteMeta::in_memory().unwrap();
-    meta.tx(|tx| init_schema(tx)).unwrap();
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
     let objs = DiskObjects::new("274mb");
     let codec = RealZstd;
 
@@ -681,7 +462,7 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
         tail_chunks: Vec::new(),
         memory_calls: BTreeSet::new(),
     };
-    let clock = FixedClock(1_700_000_000_000);
+    let clock = ManualClock::new(1_700_000_000_000);
     SlabPool::global().clear();
 
     // (A) Stream all 10,565 lines (~274.7 MB) via PjlFrameCursor under <= 8 MiB!
@@ -916,11 +697,10 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
     let _guard = suite_lock().lock().await;
     SlabPool::global().clear();
 
-    let meta = RusqliteMeta::in_memory().unwrap();
-    meta.tx(|tx| init_schema(tx)).unwrap();
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
     let objs = DiskObjects::new("seal-64mb");
     let codec = RealZstd;
-    let clock = FixedClock(1_700_000_000_000);
+    let clock = ManualClock::new(1_700_000_000_000);
     let id_gen = SeqIdGen::new();
     let cfg = EngineConfig::default();
 
@@ -933,61 +713,72 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
 
     let base_prefix = r#"{"type":"message","id":"m0000","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"assistant","content":""#;
     let suffix = r#""}}"#;
-    let pad_len = TARGET_LINE_BYTES - base_prefix.len() - suffix.len() - 1;
-    let pad = "a".repeat(pad_len);
-
+    let pad = "a".repeat(TARGET_LINE_BYTES - base_prefix.len() - suffix.len() - 1);
     let prices = PriceTable::default();
     let mut cur_off = 0u64;
     let mut cur_seq = 0u32;
-    for chunk_idx in 0..CHUNKS {
-        let start_off = cur_off;
-        let mut lines = Vec::with_capacity(LINES_PER_CHUNK as usize);
-        for _ in 0..LINES_PER_CHUNK {
-            let line = format!(
-                r#"{{"type":"message","id":"m{cur_seq:04}","timestamp":"2026-01-01T00:00:00.000Z","message":{{"role":"assistant","content":"{pad}"}}}}"#
-            );
-            assert_eq!(line.len() + 1, TARGET_LINE_BYTES);
-            cur_off += (line.len() + 1) as u64;
-            cur_seq += 1;
-            lines.push(line);
-        }
-        let batch = Batch {
-            client: None,
-            streams: vec![StreamBatch {
-                key: stream_key.into(),
-                kind: "session".into(),
-                offset: start_off,
-                lines,
-                path: None,
-                meta: None,
-            }],
-            documents: Vec::new(),
-        };
-        let prepared = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &batch)
-            .await
-            .unwrap();
-        let PrepareOutcome::Prepared(prep) = prepared else {
-            panic!("expected Prepared on chunk {chunk_idx}");
-        };
-        commit_batch_tx(
-            &meta,
-            &cfg,
-            "default",
-            "node-1",
-            clock.now_ms(),
-            &prices,
-            &codec,
-            &prep,
-        )
-        .unwrap();
+
+    struct StageCtx<'a> {
+        cfg: &'a EngineConfig,
+        meta: &'a RusqliteMeta,
+        objs: &'a DiskObjects,
+        codec: &'a RealZstd,
+        clock: &'a ManualClock,
+        id_gen: &'a SeqIdGen,
+        prices: &'a PriceTable,
+        stream_key: &'a str,
+        pad: &'a str,
     }
+    impl StageCtx<'_> {
+        async fn stage(
+            &self,
+            id_prefix: char,
+            ts: &str,
+            chunks: u32,
+            cur_off: &mut u64,
+            cur_seq: &mut u32,
+            assert_exact_len: bool,
+        ) {
+            for chunk_idx in 0..chunks {
+                let start_off = *cur_off;
+                let mut lines = Vec::with_capacity(LINES_PER_CHUNK as usize);
+                for _ in 0..LINES_PER_CHUNK {
+                    let line = format!(
+                        r#"{{"type":"message","id":"{id_prefix}{:04}","timestamp":"{ts}","message":{{"role":"assistant","content":"{}"}}}}"#,
+                        *cur_seq, self.pad
+                    );
+                    if assert_exact_len {
+                        assert_eq!(line.len() + 1, TARGET_LINE_BYTES);
+                    }
+                    *cur_off += (line.len() + 1) as u64;
+                    *cur_seq += 1;
+                    lines.push(line);
+                }
+                let batch = session_batch(self.stream_key, start_off, lines, None);
+                let PrepareOutcome::Prepared(prep) = prepare_batch(
+                    self.cfg, "default", self.meta, self.objs, self.codec, self.clock, self.id_gen, &batch,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected Prepared on chunk {chunk_idx}");
+                };
+                commit_batch_tx(
+                    self.meta, self.cfg, "default", "node-1", self.clock.now_ms(), self.prices, self.codec, &prep,
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    let sctx = StageCtx {
+        cfg: &cfg, meta: &meta, objs: &objs, codec: &codec, clock: &clock,
+        id_gen: &id_gen, prices: &prices, stream_key, pad: &pad,
+    };
+    sctx.stage('m', "2026-01-01T00:00:00.000Z", CHUNKS, &mut cur_off, &mut cur_seq, true).await;
     assert_eq!(cur_off, 4 * MAX_SEAL_SLICE_BYTES as u64);
 
-    let stream_id = meta
-        .read(|r| catalog::get_stream_by_key(r, stream_key))
-        .unwrap()
-        .unwrap()
-        .id;
+    let stream_id = meta.stream(stream_key).id;
 
     // Seal all 64 MiB: must complete in exactly 4 x 16 MiB slices, each <= 48 MiB!
     SlabPool::global().clear();
@@ -995,21 +786,12 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
     loop {
         let outcome = assert_mem_cap(
             PERMIT_QUEUE_SEAL_SLICE,
-            seal_stream(
-                &cfg, "default", stream_id, &meta, &objs, &codec, &clock, &id_gen,
-            ),
+            seal_stream(&cfg, "default", stream_id, &meta, &objs, &codec, &clock, &id_gen),
         )
         .await
         .unwrap();
         match outcome {
-            SealOutcome::Sealed {
-                has_more,
-                pjl_bytes,
-                pdx_bytes,
-                pjl_key,
-                pdx_key,
-                ..
-            } => {
+            SealOutcome::Sealed { has_more, pjl_bytes, pdx_bytes, pjl_key, pdx_key, .. } => {
                 slices += 1;
                 assert!(pjl_bytes > 0 && pdx_bytes > 0);
                 assert_eq!(objs.head_size(&pjl_key).await.unwrap(), pjl_bytes);
@@ -1026,20 +808,15 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
     }
     assert_eq!(slices, 4);
 
-    let after = seal_stream(
-        &cfg, "default", stream_id, &meta, &objs, &codec, &clock, &id_gen,
-    )
-    .await
-    .unwrap();
+    let after = seal_stream(&cfg, "default", stream_id, &meta, &objs, &codec, &clock, &id_gen)
+        .await
+        .unwrap();
     assert!(matches!(after, SealOutcome::NothingToSeal));
 
     let segs = meta.read(|r| list_segments(r, stream_id)).unwrap();
     assert_eq!(segs.len(), 4);
     for seg in &segs {
-        assert_eq!(
-            (seg.end_off - seg.start_off) as usize,
-            MAX_SEAL_SLICE_BYTES
-        );
+        assert_eq!((seg.end_off - seg.start_off) as usize, MAX_SEAL_SLICE_BYTES);
         assert_eq!(objs.head_size(&seg.object).await.unwrap(), seg.pjl_bytes);
         assert_eq!(objs.head_size(&seg.sidecar).await.unwrap(), seg.pdx_bytes);
     }
@@ -1047,47 +824,7 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
     // Verify RFC-007 §3.1.3 poison-job half-split (attempt_count == 2 -> 8 MiB slice)
     // and 3-strike quarantine (attempt_count >= 3 -> skipped).
     let poison_start_off = cur_off;
-    for extra in 0..4u32 {
-        let start_off = cur_off;
-        let mut lines = Vec::with_capacity(LINES_PER_CHUNK as usize);
-        for _ in 0..LINES_PER_CHUNK {
-            let line = format!(
-                r#"{{"type":"message","id":"p{cur_seq:04}","timestamp":"2026-01-01T00:01:00.000Z","message":{{"role":"assistant","content":"{pad}"}}}}"#
-            );
-            cur_off += (line.len() + 1) as u64;
-            cur_seq += 1;
-            lines.push(line);
-        }
-        let batch = Batch {
-            client: None,
-            streams: vec![StreamBatch {
-                key: stream_key.into(),
-                kind: "session".into(),
-                offset: start_off,
-                lines,
-                path: None,
-                meta: None,
-            }],
-            documents: Vec::new(),
-        };
-        let prepared = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &batch)
-            .await
-            .unwrap();
-        let PrepareOutcome::Prepared(prep) = prepared else {
-            panic!("expected Prepared on poison chunk {extra}");
-        };
-        commit_batch_tx(
-            &meta,
-            &cfg,
-            "default",
-            "node-1",
-            clock.now_ms(),
-            &prices,
-            &codec,
-            &prep,
-        )
-        .unwrap();
-    }
+    sctx.stage('p', "2026-01-01T00:01:00.000Z", 4, &mut cur_off, &mut cur_seq, false).await;
 
     // Record 2 attempts -> strike 2 halves slice budget to 8 MiB!
     meta.tx(|tx| {
@@ -1148,11 +885,10 @@ async fn four_split_100k_doc_merge_index_segments_under_64mib() {
     let _guard = suite_lock().lock().await;
     assert_eq!(DEFAULT_MAX_SPLIT_DOCS, 100_000);
 
-    let meta = RusqliteMeta::in_memory().unwrap();
-    meta.tx(|tx| init_schema(tx)).unwrap();
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
     let objs = DiskObjects::new("merge-100k");
     let codec = RealZstd;
-    let clock = FixedClock(1_700_000_000_000);
+    let clock = ManualClock::new(1_700_000_000_000);
     let id_gen = SeqIdGen::new();
     let cfg = EngineConfig::default();
 
@@ -1343,8 +1079,7 @@ async fn isolate_memory_pool_sheds_20_concurrent_requests_and_telemetry_fits_bud
     assert_eq!(pool.in_use_bytes(), 0);
 
     // RFC-006: 2,160 full HourlyBucket rows < 4.5 MiB SQLite bytes + anomaly allowlist/rate-limit.
-    let meta = RusqliteMeta::in_memory().unwrap();
-    meta.tx(|tx| init_schema(tx)).unwrap();
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
     let codec = RealZstd;
     let mut limiter = AnomalyRateLimiter::new();
     let base_hour = 490_000i64;
@@ -1447,12 +1182,5 @@ async fn isolate_memory_pool_sheds_20_concurrent_requests_and_telemetry_fits_bud
     })
     .unwrap();
 
-    let count: i64 = meta
-        .read(|r| {
-            r.query_opt("SELECT COUNT(*) FROM telemetry_anomalies", &[])?
-                .unwrap()
-                .get_i64(0)
-        })
-        .unwrap();
-    assert_eq!(count as usize, TELEMETRY_ANOMALIES_MAX_ROWS);
+    assert_eq!(meta.query_i64("SELECT COUNT(*) FROM telemetry_anomalies", &[]) as usize, TELEMETRY_ANOMALIES_MAX_ROWS);
 }

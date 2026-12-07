@@ -263,6 +263,109 @@ pub fn index_triplet_keys(uid: &str, ulid: &str) -> (String, String, String) {
 }
 
 #[cfg(test)]
+macro_rules! delegate_objects_method {
+    (head_size) => {
+        async fn head_size(&self, key: &str) -> crate::traits::ObjResult<u64> {
+            self.inner.head_size(key).await
+        }
+    };
+    (put) => {
+        async fn put(&self, key: &str, data: Vec<u8>) -> crate::traits::ObjResult<()> {
+            self.inner.put(key, data).await
+        }
+    };
+    (put_multipart) => {
+        async fn put_multipart<I>(&self, key: &str, parts: I) -> crate::traits::ObjResult<()>
+        where
+            I: IntoIterator<Item = Vec<u8>>,
+        {
+            self.inner.put_multipart(key, parts).await
+        }
+    };
+    (create_multipart) => {
+        async fn create_multipart(&self, key: &str) -> crate::traits::ObjResult<String> {
+            self.inner.create_multipart(key).await
+        }
+    };
+    (upload_multipart_part) => {
+        async fn upload_multipart_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u16,
+            data: &[u8],
+        ) -> crate::traits::ObjResult<crate::traits::MultipartUploadedPart> {
+            self.inner
+                .upload_multipart_part(key, upload_id, part_number, data)
+                .await
+        }
+    };
+    (complete_multipart) => {
+        async fn complete_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[crate::traits::MultipartUploadedPart],
+        ) -> crate::traits::ObjResult<()> {
+            self.inner.complete_multipart(key, upload_id, parts).await
+        }
+    };
+    (abort_multipart) => {
+        async fn abort_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+        ) -> crate::traits::ObjResult<()> {
+            self.inner.abort_multipart(key, upload_id).await
+        }
+    };
+    (get_range) => {
+        async fn get_range(
+            &self,
+            key: &str,
+            start: u64,
+            end_exclusive: u64,
+        ) -> crate::traits::ObjResult<Vec<u8>> {
+            self.inner.get_range(key, start, end_exclusive).await
+        }
+    };
+    (get_stream) => {
+        async fn get_stream(
+            &self,
+            key: &str,
+            on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> crate::traits::ObjResult<()> {
+            self.inner.get_stream(key, on_chunk).await
+        }
+    };
+    (delete_batch) => {
+        async fn delete_batch(&self, keys: &[String]) -> crate::traits::ObjResult<()> {
+            self.inner.delete_batch(keys).await
+        }
+    };
+    (list_page) => {
+        async fn list_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> crate::traits::ObjResult<crate::traits::ObjectListPage> {
+            self.inner.list_page(prefix, cursor, limit).await
+        }
+    };
+}
+
+#[cfg(test)]
+macro_rules! delegate_objects_methods {
+    ($($method:ident),* $(,)?) => {
+        $(crate::delegate_objects_method!($method);)*
+    };
+}
+
+#[cfg(test)]
+pub(crate) use {delegate_objects_method, delegate_objects_methods};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

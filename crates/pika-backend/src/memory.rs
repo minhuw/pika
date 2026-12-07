@@ -6,8 +6,9 @@ use pika_core::memory_search::{
     TIERS, USER_SCOPE_KEY, normalize_repository, project_scope_with_key, search_memory,
 };
 use pika_core::redact::{scrub_cut_text, scrub_text};
-use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaTx, SqlRow, SqlVal};
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, RowCursor, SqlRow, SqlVal};
 use pika_core::util::{self, format_iso_ms};
+use pika_core::{decode_sql_row, sql_params};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
@@ -161,6 +162,18 @@ pub struct Overfull {
     pub bytes: usize,
     pub lines: usize,
     pub project: Option<MemoryScope>,
+}
+
+fn to_json_value<T: Serialize>(val: &T) -> Result<Value, MemoryError> {
+    serde_json::to_value(val).map_err(|e| MemoryError::from_err(e.into()))
+}
+
+fn scope_from_cursor(c: &mut RowCursor<'_>) -> anyhow::Result<MemoryScope> {
+    Ok(MemoryScope {
+        key: c.take()?,
+        kind: c.take()?,
+        label: c.take()?,
+    })
 }
 
 fn map_core_err(e: pika_core::CoreError) -> MemoryError {
@@ -524,20 +537,16 @@ fn stored_scope(r: &dyn MetaRead, scope: MemoryScope) -> anyhow::Result<MemorySc
     } else {
         scope.key.clone()
     };
-    let row = r.query_opt(
-        "SELECT label FROM memory_scopes WHERE key = ?1",
-        &[SqlVal::Text(resolved_key.clone())],
-    )?;
-    Ok(match row {
-        Some(row) => MemoryScope {
-            key: resolved_key,
-            label: row.get_str(0)?.to_owned(),
-            ..scope
-        },
-        None => MemoryScope {
-            key: resolved_key,
-            ..scope
-        },
+    let label = r
+        .query_scalar::<String>(
+            "SELECT label FROM memory_scopes WHERE key = ?1",
+            sql_params!(&resolved_key),
+        )?
+        .unwrap_or(scope.label);
+    Ok(MemoryScope {
+        key: resolved_key,
+        label,
+        ..scope
     })
 }
 
@@ -589,91 +598,63 @@ const NOTE_SELECT: &str = "SELECT n.id, n.category, n.title, n.hook, n.body, n.p
 const INDEX_ORDER: &str = "ORDER BY CASE n.category WHEN 'user' THEN 0 WHEN 'feedback' THEN 1
     WHEN 'project' THEN 2 WHEN 'reference' THEN 3 ELSE 4 END, n.category, n.created_at, n.id";
 
-fn sources_column(text: &str) -> Vec<MemorySource> {
-    serde_json::from_str(text).unwrap_or_default()
-}
-
 fn note_from_row(r: &SqlRow) -> anyhow::Result<MemoryNote> {
-    Ok(MemoryNote {
-        id: r.get_str(0)?.to_owned(),
-        category: r.get_str(1)?.to_owned(),
-        title: r.get_str(2)?.to_owned(),
-        hook: r.get_str(3)?.to_owned(),
-        body: r.get_str(4)?.to_owned(),
-        provenance: r.get_str(5)?.to_owned(),
-        revision: r.get_i64(6)?,
-        created_at: r.get_i64(7)?,
-        updated_at: r.get_i64(8)?,
-        deleted_at: r.get_opt_i64(9)?,
-        device_id: r.get_opt_str(10)?.map(str::to_owned),
-        session_id: r.get_opt_str(11)?.map(str::to_owned),
-        scope: MemoryScope {
-            key: r.get_str(12)?.to_owned(),
-            kind: r.get_str(13)?.to_owned(),
-            label: r.get_str(14)?.to_owned(),
-        },
-        sources: sources_column(r.get_str(15)?),
-        last_used_at: r.get_opt_i64(16)?,
-        tier: r.get_str(17)?.to_owned(),
+    decode_sql_row!(r => MemoryNote {
+        id,
+        category,
+        title,
+        hook,
+        body,
+        provenance,
+        revision,
+        created_at,
+        updated_at,
+        deleted_at,
+        device_id,
+        session_id,
+        scope: scope_from_cursor,
+        sources: RowCursor::json_or_default,
+        last_used_at,
+        tier,
     })
 }
 
 fn get_note(r: &dyn MetaRead, id: &str) -> anyhow::Result<Option<MemoryNote>> {
     let sql = format!("{NOTE_SELECT} WHERE n.id = ?1");
-    r.query_opt(&sql, &[SqlVal::Text(id.to_owned())])?
-        .map(|row| note_from_row(&row))
-        .transpose()
+    r.query_opt_map(&sql, sql_params!(id), note_from_row)
+}
+
+fn scope_notes(r: &dyn MetaRead, key: &str, pinned_only: bool) -> anyhow::Result<Vec<MemoryNote>> {
+    let tier_cond = if pinned_only { " AND n.tier = 'pinned'" } else { "" };
+    let sql = format!("{NOTE_SELECT} WHERE n.scope_key = ?1 AND n.deleted_at IS NULL{tier_cond} {INDEX_ORDER}");
+    r.query_map(&sql, sql_params!(key), note_from_row)
 }
 
 fn live_notes(r: &dyn MetaRead, key: &str) -> anyhow::Result<Vec<MemoryNote>> {
-    let sql = format!("{NOTE_SELECT} WHERE n.scope_key = ?1 AND n.deleted_at IS NULL {INDEX_ORDER}");
-    r.query(&sql, &[SqlVal::Text(key.to_owned())])?
-        .into_iter()
-        .map(|row| note_from_row(&row))
-        .collect()
+    scope_notes(r, key, false)
 }
 
 fn pinned_notes(r: &dyn MetaRead, key: &str) -> anyhow::Result<Vec<MemoryNote>> {
-    let sql = format!(
-        "{NOTE_SELECT} WHERE n.scope_key = ?1 AND n.deleted_at IS NULL AND n.tier = 'pinned' {INDEX_ORDER}"
-    );
-    r.query(&sql, &[SqlVal::Text(key.to_owned())])?
-        .into_iter()
-        .map(|row| note_from_row(&row))
-        .collect()
+    scope_notes(r, key, true)
 }
 
 fn archival_count(r: &dyn MetaRead, key: &str) -> anyhow::Result<usize> {
-    let row = r
-        .query_opt(
-            "SELECT COUNT(*) FROM memory_notes WHERE scope_key = ?1 AND deleted_at IS NULL AND tier = 'archival'",
-            &[SqlVal::Text(key.to_owned())],
-        )?
-        .ok_or_else(|| anyhow::anyhow!("COUNT(*) returned no row"))?;
-    Ok(row.get_i64(0)?.max(0) as usize)
+    let count = r.query_count(
+        "SELECT COUNT(*) FROM memory_notes WHERE scope_key = ?1 AND deleted_at IS NULL AND tier = 'archival'",
+        sql_params!(key),
+    )?;
+    Ok(count.max(0) as usize)
 }
 
-fn groups_all(
+fn load_groups(
     r: &dyn MetaRead,
     scopes: Vec<MemoryScope>,
+    pinned_only: bool,
 ) -> anyhow::Result<Vec<(MemoryScope, Vec<MemoryNote>)>> {
     scopes
         .into_iter()
         .map(|scope| {
-            let notes = live_notes(r, &scope.key)?;
-            Ok((scope, notes))
-        })
-        .collect()
-}
-
-fn pinned_groups(
-    r: &dyn MetaRead,
-    scopes: Vec<MemoryScope>,
-) -> anyhow::Result<Vec<(MemoryScope, Vec<MemoryNote>)>> {
-    scopes
-        .into_iter()
-        .map(|scope| {
-            let notes = pinned_notes(r, &scope.key)?;
+            let notes = scope_notes(r, &scope.key, pinned_only)?;
             Ok((scope, notes))
         })
         .collect()
@@ -781,31 +762,28 @@ fn validate_fields(
     })
 }
 
-fn new_note_id(tx: &dyn MetaRead, id_gen: &dyn IdGen) -> anyhow::Result<String> {
+fn unique_hex_id(
+    tx: &dyn MetaRead,
+    id_gen: &dyn IdGen,
+    table: &str,
+    byte_offset: usize,
+) -> anyhow::Result<String> {
+    let sql = format!("SELECT 1 FROM {table} WHERE id = ?1");
     loop {
         let bytes = id_gen.random_u128().to_be_bytes();
-        let id = hex::encode(&bytes[10..16]);
-        if tx
-            .query_opt(
-                "SELECT 1 FROM memory_notes WHERE id = ?1",
-                &[SqlVal::Text(id.clone())],
-            )?
-            .is_none()
-        {
+        let id = hex::encode(&bytes[byte_offset..16]);
+        if !tx.exists(&sql, sql_params!(&id))? {
             return Ok(id);
         }
     }
 }
 
+fn new_note_id(tx: &dyn MetaRead, id_gen: &dyn IdGen) -> anyhow::Result<String> {
+    unique_hex_id(tx, id_gen, "memory_notes", 10)
+}
+
 fn new_dream_id(tx: &dyn MetaRead, id_gen: &dyn IdGen, table: &str) -> anyhow::Result<String> {
-    loop {
-        let bytes = id_gen.random_u128().to_be_bytes();
-        let id = hex::encode(&bytes[8..16]);
-        let sql = format!("SELECT 1 FROM {table} WHERE id = ?1");
-        if tx.query_opt(&sql, &[SqlVal::Text(id.clone())])?.is_none() {
-            return Ok(id);
-        }
-    }
+    unique_hex_id(tx, id_gen, table, 8)
 }
 
 struct Author<'a> {
@@ -827,58 +805,53 @@ fn record_note(
     tx.execute(
         "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
          ON CONFLICT (key) DO UPDATE SET updated_at = excluded.updated_at",
-        &[
-            SqlVal::Text(note.scope.key.clone()),
-            SqlVal::Text(note.scope.kind.clone()),
-            SqlVal::Text(note.scope.label.clone()),
-            SqlVal::Int(note.updated_at),
-        ],
+        sql_params!(&note.scope.key, &note.scope.kind, &note.scope.label, note.updated_at),
     )?;
     let sources_json = serde_json::to_string(&note.sources)?;
     tx.execute(
         "INSERT OR REPLACE INTO memory_notes
          (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, deleted_at, device_id, session_id, sources, last_used_at, tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        &[
-            SqlVal::Text(note.id.clone()),
-            SqlVal::Text(note.scope.key.clone()),
-            SqlVal::Text(note.category.clone()),
-            SqlVal::Text(note.title.clone()),
-            SqlVal::Text(note.hook.clone()),
-            SqlVal::Text(note.body.clone()),
-            SqlVal::Text(note.provenance.clone()),
-            SqlVal::Int(note.revision),
-            SqlVal::Int(note.created_at),
-            SqlVal::Int(note.updated_at),
-            note.deleted_at.into(),
-            note.device_id.clone().into(),
-            note.session_id.clone().into(),
-            SqlVal::Text(sources_json.clone()),
-            note.last_used_at.into(),
-            SqlVal::Text(note.tier.clone()),
-        ],
+        sql_params!(
+            &note.id,
+            &note.scope.key,
+            &note.category,
+            &note.title,
+            &note.hook,
+            &note.body,
+            &note.provenance,
+            note.revision,
+            note.created_at,
+            note.updated_at,
+            note.deleted_at,
+            note.device_id.as_deref(),
+            note.session_id.as_deref(),
+            &sources_json,
+            note.last_used_at,
+            &note.tier,
+        ),
     )?;
     tx.execute(
         "INSERT INTO memory_revisions
          (note_id, revision, action, category, title, hook, body, at, device_id, session_id, reason, provenance, sources, batch_id, tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        &[
-            SqlVal::Text(note.id.clone()),
-            SqlVal::Int(note.revision),
-            SqlVal::Text(action.to_owned()),
-            SqlVal::Text(note.category.clone()),
-            SqlVal::Text(note.title.clone()),
-            SqlVal::Text(note.hook.clone()),
-            SqlVal::Text(note.body.clone()),
-            SqlVal::Int(note.updated_at),
-            note.device_id.clone().into(),
-            note.session_id.clone().into(),
-            author.reason.clone().into(),
-            SqlVal::Text(note.provenance.clone()),
-            SqlVal::Text(sources_json),
-            author.batch_id.map(str::to_owned).into(),
-            SqlVal::Text(note.tier.clone()),
-        ],
+        sql_params!(
+            &note.id,
+            note.revision,
+            action,
+            &note.category,
+            &note.title,
+            &note.hook,
+            &note.body,
+            note.updated_at,
+            note.device_id.as_deref(),
+            note.session_id.as_deref(),
+            author.reason.as_deref(),
+            &note.provenance,
+            &sources_json,
+            author.batch_id,
+            &note.tier,
+        ),
     )?;
     Ok(())
 }
@@ -936,36 +909,28 @@ impl Budget {
     }
 
     fn check(&self, r: &dyn MetaRead) -> anyhow::Result<()> {
-        let user = scope_part_size(r, &MemoryScope::user())?;
-        if user.overgrown(self.user) {
-            return Err(MemoryError::memory_full(&Overfull {
-                bytes: user.bytes,
-                lines: user.lines,
-                project: None,
-            })
-            .into());
-        }
+        let user_scope = MemoryScope::user();
+        let checks = [
+            (&user_scope, self.user, self.user_archival, None),
+        ];
+        let mut all_checks: Vec<(&MemoryScope, Size, usize, Option<MemoryScope>)> = checks.to_vec();
         if let Some(project) = &self.project {
-            let own = scope_part_size(r, project)?;
-            if own.overgrown(self.own) {
+            all_checks.push((project, self.own, self.own_archival, Some(project.clone())));
+        }
+        for &(scope, before, _, ref overfull_proj) in &all_checks {
+            let now_sz = scope_part_size(r, scope)?;
+            if now_sz.overgrown(before) {
                 return Err(MemoryError::memory_full(&Overfull {
-                    bytes: own.bytes,
-                    lines: own.lines,
-                    project: Some(project.clone()),
+                    bytes: now_sz.bytes,
+                    lines: now_sz.lines,
+                    project: overfull_proj.clone(),
                 })
                 .into());
             }
         }
-        let user_archival = archival_count(r, USER_SCOPE_KEY)?;
-        if user_archival > MAX_ARCHIVAL_NOTES_PER_SCOPE && user_archival > self.user_archival {
-            return Err(MemoryError::bad_request(format!(
-                "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
-            ))
-            .into());
-        }
-        if let Some(project) = &self.project {
-            let own_archival = archival_count(r, &project.key)?;
-            if own_archival > MAX_ARCHIVAL_NOTES_PER_SCOPE && own_archival > self.own_archival {
+        for &(scope, _, before_archival, _) in &all_checks {
+            let cur = archival_count(r, &scope.key)?;
+            if cur > MAX_ARCHIVAL_NOTES_PER_SCOPE && cur > before_archival {
                 return Err(MemoryError::bad_request(format!(
                     "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
                 ))
@@ -981,7 +946,7 @@ fn written_response(
     note: MemoryNote,
     project: Option<MemoryScope>,
 ) -> anyhow::Result<Written> {
-    let groups = pinned_groups(tx, request_scopes(tx, project)?)?;
+    let groups = load_groups(tx, request_scopes(tx, project)?, true)?;
     let index = Index::new(&groups);
     let scope_size = groups
         .iter()
@@ -1135,7 +1100,7 @@ pub fn handle_view_memory_with_key<M: Meta>(
             let scopes = request_scopes(r, project_opt)?;
             let (notes, index, archival_counts) = match mode {
                 ViewMode::Full => {
-                    let groups = groups_all(r, scopes.clone())?;
+                    let groups = load_groups(r, scopes.clone(), false)?;
                     let index = Index::new(&groups);
                     let mut counts = ArchivalCounts::default();
                     for (scope, scope_notes) in &groups {
@@ -1146,14 +1111,10 @@ pub fn handle_view_memory_with_key<M: Meta>(
                             counts.project = count;
                         }
                     }
-                    (
-                        groups.into_iter().flat_map(|(_, notes)| notes).collect(),
-                        index,
-                        counts,
-                    )
+                    (groups.into_iter().flat_map(|(_, notes)| notes).collect(), index, counts)
                 }
                 ViewMode::Index => {
-                    let groups = pinned_groups(r, scopes.clone())?;
+                    let groups = load_groups(r, scopes.clone(), true)?;
                     let index = Index::new(&groups);
                     let mut counts = ArchivalCounts::default();
                     for scope in &scopes {
@@ -1178,7 +1139,7 @@ pub fn handle_view_memory_with_key<M: Meta>(
             })
         })
         .map_err(MemoryError::from_err)?;
-    serde_json::to_value(&view).map_err(|e| MemoryError::from_err(e.into()))
+    to_json_value(&view)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1237,7 +1198,7 @@ pub fn handle_search_memory_with_key<M: Meta>(
         .read(|r| Ok(search_memory(r, device_id, &q)))
         .map_err(MemoryError::from_err)?
         .map_err(map_core_err)?;
-    serde_json::to_value(&res).map_err(|e| MemoryError::from_err(e.into()))
+    to_json_value(&res)
 }
 
 pub fn handle_save_note<M: Meta>(
@@ -1302,7 +1263,7 @@ pub fn handle_save_note<M: Meta>(
             written_response(tx, note, project)
         })
         .map_err(MemoryError::from_tx)?;
-    serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into()))
+    to_json_value(&written)
 }
 
 pub fn handle_forget_note<M: Meta>(
@@ -1341,7 +1302,7 @@ pub fn handle_forget_note<M: Meta>(
             written_response(tx, note, project)
         })
         .map_err(MemoryError::from_tx)?;
-    serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into()))
+    to_json_value(&written)
 }
 
 pub fn handle_owner_delete_note<M: Meta>(
@@ -1383,7 +1344,7 @@ pub fn handle_owner_delete_note<M: Meta>(
             written_response(tx, note, project)
         })
         .map_err(MemoryError::from_tx)?;
-    serde_json::to_value(&written).map_err(|e| MemoryError::from_err(e.into()))
+    to_json_value(&written)
 }
 
 pub fn handle_used_notes<M: Meta>(
@@ -1441,29 +1402,23 @@ const LEASE_SELECT: &str = "SELECT l.id, l.mode, l.device_id, l.session_id, l.gr
     FROM memory_dream_leases l JOIN memory_scopes s ON s.key = l.scope_key";
 
 fn lease_from_row(r: &SqlRow) -> anyhow::Result<Lease> {
-    Ok(Lease {
-        id: r.get_str(0)?.to_owned(),
-        mode: r.get_str(1)?.to_owned(),
-        device_id: r.get_str(2)?.to_owned(),
-        session_id: r.get_opt_str(3)?.map(str::to_owned),
-        granted_at: r.get_i64(4)?,
-        expires_at: r.get_i64(5)?,
-        released_at: r.get_opt_i64(6)?,
-        outcome: r.get_opt_str(7)?.map(str::to_owned),
-        sessions: serde_json::from_str(r.get_str(8)?).unwrap_or_default(),
-        scope: MemoryScope {
-            key: r.get_str(9)?.to_owned(),
-            kind: r.get_str(10)?.to_owned(),
-            label: r.get_str(11)?.to_owned(),
-        },
+    decode_sql_row!(r => Lease {
+        id,
+        mode,
+        device_id,
+        session_id,
+        granted_at,
+        expires_at,
+        released_at,
+        outcome,
+        sessions: RowCursor::json_or_default,
+        scope: scope_from_cursor,
     })
 }
 
 fn load_lease(r: &dyn MetaRead, id: &str) -> anyhow::Result<Option<Lease>> {
     let sql = format!("{LEASE_SELECT} WHERE l.id = ?1");
-    r.query_opt(&sql, &[SqlVal::Text(id.to_owned())])?
-        .map(|row| lease_from_row(&row))
-        .transpose()
+    r.query_opt_map(&sql, sql_params!(id), lease_from_row)
 }
 
 fn held_lease(r: &dyn MetaRead, device: &str, id: &str, now: i64) -> anyhow::Result<Lease> {
@@ -1636,21 +1591,21 @@ pub fn handle_acquire_dream_lease<M: Meta>(
         .tx(|tx| {
             let scope = stored_scope(tx, scope_raw)?;
             let busy: Option<i64> = tx
-                .query_opt(
+                .query_scalar(
                     "SELECT MAX(expires_at) FROM memory_dream_leases WHERE scope_key = ?1 AND released_at IS NULL AND expires_at > ?2",
-                    &[SqlVal::Text(scope.key.clone()), SqlVal::Int(now)],
+                    sql_params!(&scope.key, now),
                 )?
-                .and_then(|r| r.get_opt_i64(0).ok().flatten());
+                .flatten();
             if let Some(expires_at) = busy {
                 return Err(MemoryError::dream_busy(expires_at).into());
             }
             if auto {
                 let completed: Option<i64> = tx
-                    .query_opt(
+                    .query_scalar(
                         "SELECT MAX(released_at) FROM memory_dream_leases WHERE scope_key = ?1 AND outcome = 'completed'",
-                        &[SqlVal::Text(scope.key.clone())],
+                        sql_params!(&scope.key),
                     )?
-                    .and_then(|r| r.get_opt_i64(0).ok().flatten());
+                    .flatten();
                 if let Some(retry_at) = completed
                     .map(|at| at + AUTO_COOLDOWN_MS)
                     .filter(|retry_at| now < *retry_at)
@@ -1658,16 +1613,12 @@ pub fn handle_acquire_dream_lease<M: Meta>(
                     return Err(MemoryError::dream_not_due("cooldown", Some(retry_at)).into());
                 }
                 let today = now - now.rem_euclid(DAY_MS);
-                let granted = tx
-                    .query_opt(
-                        "SELECT COUNT(*) FROM memory_dream_leases l
-                         WHERE l.scope_key = ?1 AND l.mode = 'auto' AND l.granted_at >= ?2
-                           AND (l.outcome IS NOT 'aborted' OR EXISTS (SELECT 1 FROM memory_dream_batches b WHERE b.lease_id = l.id))",
-                        &[SqlVal::Text(scope.key.clone()), SqlVal::Int(today)],
-                    )?
-                    .map(|r| r.get_i64(0))
-                    .transpose()?
-                    .unwrap_or(0);
+                let granted = tx.query_count(
+                    "SELECT COUNT(*) FROM memory_dream_leases l
+                     WHERE l.scope_key = ?1 AND l.mode = 'auto' AND l.granted_at >= ?2
+                       AND (l.outcome IS NOT 'aborted' OR EXISTS (SELECT 1 FROM memory_dream_batches b WHERE b.lease_id = l.id))",
+                    sql_params!(&scope.key, today),
+                )?;
                 if granted >= AUTO_DAILY_LIMIT {
                     return Err(MemoryError::dream_not_due("quota", Some(today + DAY_MS)).into());
                 }
@@ -1679,21 +1630,12 @@ pub fn handle_acquire_dream_lease<M: Meta>(
             tx.execute(
                 "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
                  ON CONFLICT (key) DO NOTHING",
-                &[
-                    SqlVal::Text(scope.key.clone()),
-                    SqlVal::Text(scope.kind.clone()),
-                    SqlVal::Text(scope.label.clone()),
-                    SqlVal::Int(now),
-                ],
+                sql_params!(&scope.key, &scope.kind, &scope.label, now),
             )?;
             let lease_id = new_dream_id(tx, id_gen, "memory_dream_leases")?;
             let leased_sessions: Vec<Leased> = sessions
                 .iter()
-                .map(|s| Leased {
-                    id: s.id.clone(),
-                    from_seq: s.from_seq,
-                    to_seq: s.to_seq,
-                })
+                .map(|s| Leased { id: s.id.clone(), from_seq: s.from_seq, to_seq: s.to_seq })
                 .collect();
             let lease = Lease {
                 id: lease_id,
@@ -1711,21 +1653,21 @@ pub fn handle_acquire_dream_lease<M: Meta>(
             tx.execute(
                 "INSERT INTO memory_dream_leases (id, scope_key, mode, device_id, session_id, granted_at, expires_at, sessions)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                &[
-                    SqlVal::Text(lease.id.clone()),
-                    SqlVal::Text(lease.scope.key.clone()),
-                    SqlVal::Text(lease.mode.clone()),
-                    SqlVal::Text(lease.device_id.clone()),
-                    lease.session_id.clone().into(),
-                    SqlVal::Int(lease.granted_at),
-                    SqlVal::Int(lease.expires_at),
-                    SqlVal::Text(sessions_json),
-                ],
+                sql_params!(
+                    &lease.id,
+                    &lease.scope.key,
+                    &lease.mode,
+                    &lease.device_id,
+                    lease.session_id.as_deref(),
+                    lease.granted_at,
+                    lease.expires_at,
+                    &sessions_json,
+                ),
             )?;
             Ok(Granted { lease, sessions })
         })
         .map_err(MemoryError::from_tx)?;
-    serde_json::to_value(&granted).map_err(|e| MemoryError::from_err(e.into()))
+    to_json_value(&granted)
 }
 
 pub fn handle_renew_dream_lease<M: Meta>(
@@ -1814,32 +1756,26 @@ const BATCH_SELECT: &str = "SELECT b.id, b.lease_id, b.mode, b.at, b.device_id, 
     FROM memory_dream_batches b JOIN memory_scopes s ON s.key = b.scope_key";
 
 fn batch_from_row(r: &SqlRow) -> anyhow::Result<Batch> {
-    Ok(Batch {
-        id: r.get_str(0)?.to_owned(),
-        lease_id: r.get_str(1)?.to_owned(),
-        mode: r.get_str(2)?.to_owned(),
-        at: r.get_i64(3)?,
-        device_id: r.get_str(4)?.to_owned(),
-        session_id: r.get_opt_str(5)?.map(str::to_owned),
-        dream_session_id: r.get_opt_str(6)?.map(str::to_owned),
-        summary: r.get_opt_str(7)?.map(str::to_owned),
-        sessions: serde_json::from_str(r.get_str(8)?).unwrap_or_default(),
-        changes: serde_json::from_str(r.get_str(9)?).unwrap_or_default(),
-        reverted_at: r.get_opt_i64(10)?,
-        scope: MemoryScope {
-            key: r.get_str(11)?.to_owned(),
-            kind: r.get_str(12)?.to_owned(),
-            label: r.get_str(13)?.to_owned(),
-        },
-        commit_id: r.get_opt_str(14)?.map(str::to_owned),
+    decode_sql_row!(r => Batch {
+        id,
+        lease_id,
+        mode,
+        at,
+        device_id,
+        session_id,
+        dream_session_id,
+        summary,
+        sessions: RowCursor::json_or_default,
+        changes: RowCursor::json_or_default,
+        reverted_at,
+        scope: scope_from_cursor,
+        commit_id,
     })
 }
 
 fn load_batch(r: &dyn MetaRead, id: &str) -> anyhow::Result<Option<Batch>> {
     let sql = format!("{BATCH_SELECT} WHERE b.id = ?1");
-    r.query_opt(&sql, &[SqlVal::Text(id.to_owned())])?
-        .map(|row| batch_from_row(&row))
-        .transpose()
+    r.query_opt_map(&sql, sql_params!(id), batch_from_row)
 }
 
 fn committed_batch(
@@ -1851,16 +1787,7 @@ fn committed_batch(
     let sql = format!(
         "{BATCH_SELECT} WHERE b.lease_id = ?1 AND b.commit_id = ?2 AND b.device_id = ?3"
     );
-    r.query_opt(
-        &sql,
-        &[
-            SqlVal::Text(lease_id.to_owned()),
-            SqlVal::Text(commit_id.to_owned()),
-            SqlVal::Text(device.to_owned()),
-        ],
-    )?
-    .map(|row| batch_from_row(&row))
-    .transpose()
+    r.query_opt_map(&sql, sql_params!(lease_id, commit_id, device), batch_from_row)
 }
 
 fn check_sources(
@@ -1964,9 +1891,10 @@ pub fn handle_commit_dream_lease<M: Meta>(
             if let Some(cid) = &commit_id
                 && let Some(batch) = committed_batch(tx, device_id, lease_id, cid)?
             {
-                let index = Index::new(&pinned_groups(
+                let index = Index::new(&load_groups(
                     tx,
                     request_scopes(tx, Some(batch.scope.clone()))?,
+                    true,
                 )?);
                 return Ok(Committed { batch, index });
             }
@@ -2108,20 +2036,15 @@ pub fn handle_commit_dream_lease<M: Meta>(
             }
 
             budget.check(tx)?;
-            let index = Index::new(&pinned_groups(
+            let index = Index::new(&load_groups(
                 tx,
                 request_scopes(tx, Some(project.clone()))?,
+                true,
             )?);
 
             let mut kept = Vec::new();
             for leased in sessions {
-                if tx
-                    .query_opt(
-                        "SELECT 1 FROM sessions WHERE id = ?1",
-                        &[SqlVal::Text(leased.id.clone())],
-                    )?
-                    .is_some()
-                {
+                if tx.exists("SELECT 1 FROM sessions WHERE id = ?1", sql_params!(&leased.id))? {
                     kept.push(leased);
                 }
             }
@@ -2129,11 +2052,7 @@ pub fn handle_commit_dream_lease<M: Meta>(
                 tx.execute(
                     "INSERT INTO memory_checkpoints (scope_key, session_id, seq) VALUES (?1, ?2, ?3)
                      ON CONFLICT (scope_key, session_id) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                    &[
-                        SqlVal::Text(project.key.clone()),
-                        SqlVal::Text(leased.id.clone()),
-                        SqlVal::Int(leased.to_seq),
-                    ],
+                    sql_params!(&project.key, &leased.id, leased.to_seq),
                 )?;
             }
 
@@ -2158,26 +2077,26 @@ pub fn handle_commit_dream_lease<M: Meta>(
                 "INSERT INTO memory_dream_batches
                  (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes, commit_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                &[
-                    SqlVal::Text(batch.id.clone()),
-                    SqlVal::Text(batch.lease_id.clone()),
-                    SqlVal::Text(batch.scope.key.clone()),
-                    SqlVal::Text(batch.mode.clone()),
-                    SqlVal::Int(batch.at),
-                    SqlVal::Text(batch.device_id.clone()),
-                    batch.session_id.clone().into(),
-                    batch.dream_session_id.clone().into(),
-                    batch.summary.clone().into(),
-                    SqlVal::Text(sessions_json),
-                    SqlVal::Text(changes_json),
-                    batch.commit_id.clone().into(),
-                ],
+                sql_params!(
+                    &batch.id,
+                    &batch.lease_id,
+                    &batch.scope.key,
+                    &batch.mode,
+                    batch.at,
+                    &batch.device_id,
+                    batch.session_id.as_deref(),
+                    batch.dream_session_id.as_deref(),
+                    batch.summary.as_deref(),
+                    &sessions_json,
+                    &changes_json,
+                    batch.commit_id.as_deref(),
+                ),
             )?;
             Ok(Committed { batch, index })
         })
         .map_err(MemoryError::from_tx)?;
 
-    serde_json::to_value(&committed).map_err(|e| MemoryError::from_err(e.into()))
+    to_json_value(&committed)
 }
 
 // =========================================================================
@@ -2226,12 +2145,7 @@ pub fn handle_owner_scopes<M: Meta>(meta: &M) -> Result<Value, MemoryError> {
 pub fn handle_owner_scope_notes<M: Meta>(meta: &M, key: &str) -> Result<Value, MemoryError> {
     let notes = meta
         .read(|r| {
-            if r.query_opt(
-                "SELECT 1 FROM memory_scopes WHERE key = ?1",
-                &[SqlVal::Text(key.to_owned())],
-            )?
-            .is_none()
-            {
+            if !r.exists("SELECT 1 FROM memory_scopes WHERE key = ?1", sql_params!(key))? {
                 return Ok(None);
             }
             live_notes(r, key).map(Some)
@@ -2247,32 +2161,29 @@ pub fn handle_list_revisions<M: Meta>(meta: &M, note_id: &str) -> Result<Value, 
             if get_note(r, note_id)?.is_none() {
                 return Ok(None);
             }
-            let rows = r.query(
+            let revs = r.query_map(
                 "SELECT revision, action, category, title, hook, body, at, device_id, session_id, reason, provenance, sources, batch_id, tier
                  FROM memory_revisions WHERE note_id = ?1 ORDER BY revision ASC",
-                &[SqlVal::Text(note_id.to_owned())],
-            )?;
-            let revs: Vec<Revision> = rows
-                .iter()
-                .map(|row| {
-                    Ok(Revision {
-                        revision: row.get_i64(0)?,
-                        action: row.get_str(1)?.to_owned(),
-                        category: row.get_str(2)?.to_owned(),
-                        title: row.get_str(3)?.to_owned(),
-                        hook: row.get_str(4)?.to_owned(),
-                        body: row.get_str(5)?.to_owned(),
-                        at: row.get_i64(6)?,
-                        device_id: row.get_opt_str(7)?.map(str::to_owned),
-                        session_id: row.get_opt_str(8)?.map(str::to_owned),
-                        reason: row.get_opt_str(9)?.map(str::to_owned),
-                        provenance: row.get_str(10)?.to_owned(),
-                        sources: sources_column(row.get_str(11)?),
-                        batch_id: row.get_opt_str(12)?.map(str::to_owned),
-                        tier: row.get_str(13)?.to_owned(),
+                sql_params!(note_id),
+                |row| {
+                    decode_sql_row!(row => Revision {
+                        revision,
+                        action,
+                        category,
+                        title,
+                        hook,
+                        body,
+                        at,
+                        device_id,
+                        session_id,
+                        reason,
+                        provenance,
+                        sources: RowCursor::json_or_default,
+                        batch_id,
+                        tier,
                     })
-                })
-                .collect::<anyhow::Result<_>>()?;
+                },
+            )?;
             Ok(Some(revs))
         })
         .map_err(MemoryError::from_err)?
@@ -2283,23 +2194,13 @@ pub fn handle_list_revisions<M: Meta>(meta: &M, note_id: &str) -> Result<Value, 
 pub fn handle_list_batches<M: Meta>(meta: &M, scope_key: &str) -> Result<Value, MemoryError> {
     let batches = meta
         .read(|r| {
-            if r.query_opt(
-                "SELECT 1 FROM memory_scopes WHERE key = ?1",
-                &[SqlVal::Text(scope_key.to_owned())],
-            )?
-            .is_none()
-            {
+            if !r.exists("SELECT 1 FROM memory_scopes WHERE key = ?1", sql_params!(scope_key))? {
                 return Ok(None);
             }
             let sql = format!(
                 "{BATCH_SELECT} WHERE b.scope_key = ?1 ORDER BY b.at DESC, b.id DESC"
             );
-            let rows = r.query(&sql, &[SqlVal::Text(scope_key.to_owned())])?;
-            let list = rows
-                .iter()
-                .map(batch_from_row)
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok(Some(list))
+            r.query_map(&sql, sql_params!(scope_key), batch_from_row).map(Some)
         })
         .map_err(MemoryError::from_err)?
         .ok_or_else(MemoryError::not_found)?;

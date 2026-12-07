@@ -7,7 +7,8 @@ use pika_core::catalog::{
     upsert_ws_rate_limit,
 };
 use pika_core::memory_search::normalize_repository;
-use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaTx, SqlRow, SqlVal};
+use pika_core::sql_params;
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal};
 use pika_core::util::{
     self, base64url_encode, cut_bytes as cut_utf8_bytes, format_iso_ms, sha256_hex, valid_project,
 };
@@ -51,6 +52,98 @@ fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
 
 fn default_transport_version() -> u8 {
     1
+}
+
+fn val_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| val.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn val_str_cap(val: &Value, keys: &[&str], max_chars: usize) -> Option<String> {
+    val_str(val, keys).map(|s| s.chars().take(max_chars).collect())
+}
+
+fn val_bool(val: &Value, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| val.get(*k).and_then(Value::as_bool))
+}
+
+fn val_str_list(val: &Value, arr_key: &str, single_keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.get(arr_key).and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(s) = val_str(val, single_keys) {
+        out.push(s.to_owned());
+    }
+    out
+}
+
+fn set_opt<T: Serialize>(obj: &mut Value, key: &str, val: Option<T>) {
+    if let Some(v) = val {
+        obj[key] = json!(v);
+    }
+}
+
+fn send_json(transport: &dyn WsTransport, conn_id: &str, val: &Value) -> bool {
+    transport.send_text(conn_id, &val.to_string())
+}
+
+fn send_unsupported_msg(transport: &dyn WsTransport, conn_id: &str, msg_type: &str) {
+    send_json(
+        transport,
+        conn_id,
+        &json!({ "type": "error", "code": "unsupported_message_type", "message_type": msg_type }),
+    );
+}
+
+fn send_sent_rejected(
+    transport: &dyn WsTransport,
+    conn_id: &str,
+    client_id: Option<&str>,
+    reason: &str,
+) {
+    if let Some(cid) = client_id {
+        send_json(
+            transport,
+            conn_id,
+            &json!({ "type": "sent", "clientId": cid, "status": "rejected", "reason": reason }),
+        );
+    }
+}
+
+fn broadcast_relay_conns(transport: &dyn WsTransport, exclude_conn: &str, frame: &str) {
+    for (cid, other) in transport.list_conns() {
+        if cid != exclude_conn
+            && matches!(other.kind, WsKind::RelayNode | WsKind::RelayBrowser)
+            && other.hello_done
+        {
+            transport.send_text(&cid, frame);
+        }
+    }
+}
+
+fn slugify_ascii(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    out.trim_matches('-').to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,18 +355,10 @@ fn build_nodes_list_json<M: Meta>(
                 "readAccess": read_access,
                 "legacyDeviceIds": legacy_device_ids,
             });
-            if let Some(h) = host {
-                obj["host"] = json!(h);
-            }
-            if let Some(pk) = public_key {
-                obj["publicKey"] = json!(pk);
-            }
-            if let Some(ca) = connected_at {
-                obj["connectedAt"] = json!(ca);
-            }
-            if let Some(ls) = last_seen_at {
-                obj["lastSeenAt"] = json!(ls);
-            }
+            set_opt(&mut obj, "host", host);
+            set_opt(&mut obj, "publicKey", public_key);
+            set_opt(&mut obj, "connectedAt", connected_at);
+            set_opt(&mut obj, "lastSeenAt", last_seen_at);
             out.push((name.to_ascii_lowercase(), id, obj));
         }
         Ok(out)
@@ -405,56 +490,31 @@ fn refresh_ws_last_seen_db<M: Meta>(
     prev_last_seen: i64,
     force: bool,
 ) -> anyhow::Result<()> {
-    if !att.hello_done {
+    if !att.hello_done || (!force && now - prev_last_seen < LAST_SEEN_REFRESH_MS) {
         return Ok(());
     }
-    if !force && now - prev_last_seen < LAST_SEEN_REFRESH_MS {
-        return Ok(());
-    }
-    let cid = att.conn_id.clone();
-    let sid = att.session_id.clone();
-    let nid = att.node_id.clone();
-    let kind = att.kind;
     meta.tx(|tx| {
-        match kind {
+        match att.kind {
             WsKind::RelayNode | WsKind::RelayBrowser => {
-                if let Some(ref s) = sid {
-                    tx.execute(
-                        "UPDATE relay_online SET last_seen_at = ?1 WHERE session_id = ?2",
-                        &[SqlVal::Int(now), SqlVal::Text(s.clone())],
-                    )?;
+                if let Some(ref s) = att.session_id {
+                    tx.execute("UPDATE relay_online SET last_seen_at = ?1 WHERE session_id = ?2", sql_params!(now, s))?;
                 } else {
-                    tx.execute(
-                        "UPDATE relay_online SET last_seen_at = ?1 WHERE conn_id = ?2",
-                        &[SqlVal::Int(now), SqlVal::Text(cid.clone())],
-                    )?;
+                    tx.execute("UPDATE relay_online SET last_seen_at = ?1 WHERE conn_id = ?2", sql_params!(now, &att.conn_id))?;
                 }
-                if kind == WsKind::RelayNode
-                    && let Some(ref n) = nid
+                if att.kind == WsKind::RelayNode
+                    && let Some(ref n) = att.node_id
                 {
-                    tx.execute(
-                        "UPDATE nodes SET last_seen_at = ?1 WHERE id = ?2",
-                        &[SqlVal::Int(now), SqlVal::Text(n.clone())],
-                    )?;
+                    tx.execute("UPDATE nodes SET last_seen_at = ?1 WHERE id = ?2", sql_params!(now, n))?;
                 }
             }
             WsKind::NodeAgent => {
-                if let Some(ref n) = nid {
-                    tx.execute(
-                        "UPDATE nodes SET last_seen_at = ?1 WHERE id = ?2",
-                        &[SqlVal::Int(now), SqlVal::Text(n.clone())],
-                    )?;
+                if let Some(ref n) = att.node_id {
+                    tx.execute("UPDATE nodes SET last_seen_at = ?1 WHERE id = ?2", sql_params!(now, n))?;
                 }
-                tx.execute(
-                    "UPDATE node_channels SET last_seen_at = ?1 WHERE node_conn_id = ?2",
-                    &[SqlVal::Int(now), SqlVal::Text(cid.clone())],
-                )?;
+                tx.execute("UPDATE node_channels SET last_seen_at = ?1 WHERE node_conn_id = ?2", sql_params!(now, &att.conn_id))?;
             }
             WsKind::NodeBrowser => {
-                tx.execute(
-                    "UPDATE node_channels SET last_seen_at = ?1 WHERE client_conn_id = ?2",
-                    &[SqlVal::Int(now), SqlVal::Text(cid.clone())],
-                )?;
+                tx.execute("UPDATE node_channels SET last_seen_at = ?1 WHERE client_conn_id = ?2", sql_params!(now, &att.conn_id))?;
             }
         }
         Ok(())
@@ -469,40 +529,22 @@ pub fn on_ws_close<M: Meta>(
     let was_node_agent = transport
         .get_attachment(conn_id)
         .is_some_and(|a| a.kind == WsKind::NodeAgent);
-    let cid = conn_id.to_owned();
     let orphaned_channels = meta.tx(|tx| {
-        tx.execute(
-            "DELETE FROM relay_online WHERE conn_id = ?1",
-            &[SqlVal::Text(cid.clone())],
-        )?;
-        let rows = tx.query(
+        tx.execute("DELETE FROM relay_online WHERE conn_id = ?1", sql_params!(conn_id))?;
+        let peers = tx.query_map(
             "SELECT channel, node_conn_id, client_conn_id FROM node_channels WHERE node_conn_id = ?1 OR client_conn_id = ?1",
-            &[SqlVal::Text(cid.clone())],
+            sql_params!(conn_id),
+            |r| {
+                let mut c = r.cursor();
+                let (ch_id, n_cid, c_cid): (String, String, String) = (c.take()?, c.take()?, c.take()?);
+                Ok(if n_cid == conn_id { (ch_id, c_cid, "node_offline") } else { (ch_id, n_cid, "client_gone") })
+            },
         )?;
-        let mut peers = Vec::new();
-        for r in rows {
-            let ch_id = r.get_str(0)?.to_owned();
-            let n_cid = r.get_str(1)?.to_owned();
-            let c_cid = r.get_str(2)?.to_owned();
-            let (peer, code) = if n_cid == cid {
-                (c_cid, "node_offline")
-            } else {
-                (n_cid, "client_gone")
-            };
-            peers.push((ch_id, peer, code));
-        }
-        delete_node_channels_for_conn(tx, &cid)?;
+        delete_node_channels_for_conn(tx, conn_id)?;
         Ok(peers)
     })?;
-
     for (ch_id, peer_cid, code) in orphaned_channels {
-        let msg = json!({
-            "type": "close",
-            "channel": ch_id,
-            "code": code,
-        })
-        .to_string();
-        transport.send_text(&peer_cid, &msg);
+        send_json(transport, &peer_cid, &json!({ "type": "close", "channel": ch_id, "code": code }));
     }
     if was_node_agent {
         broadcast_nodes_to_browsers_excluding(meta, transport, Some(conn_id));
@@ -581,6 +623,326 @@ pub fn on_ws_message<M: Meta>(
     }
 }
 
+struct MailboxRow {
+    id: String,
+    room: Option<String>,
+    mentions_json: String,
+    from_json: String,
+    text: String,
+    urgent: bool,
+    reply_to: Option<String>,
+    hops: i64,
+    sent_at: i64,
+}
+
+fn load_mailbox_rows_tx(
+    tx: &dyn MetaRead,
+    sid: &str,
+    cutoff: i64,
+    limit: Option<usize>,
+) -> anyhow::Result<Vec<MailboxRow>> {
+    let sql = match limit {
+        Some(n) => format!(
+            "SELECT id, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at \
+             FROM relay_mailbox WHERE session_id = ?1 AND sent_at > ?2 ORDER BY seq ASC LIMIT {n}"
+        ),
+        None => "SELECT id, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at \
+                 FROM relay_mailbox WHERE session_id = ?1 AND sent_at > ?2 ORDER BY seq ASC"
+            .to_owned(),
+    };
+    tx.query_map(&sql, sql_params!(sid, cutoff), |r| {
+        let mut c = r.cursor();
+        Ok(MailboxRow {
+            id: c.take()?,
+            room: c.take()?,
+            mentions_json: c.take()?,
+            from_json: c.take()?,
+            text: c.take()?,
+            urgent: c.take()?,
+            reply_to: c.take()?,
+            hops: c.take()?,
+            sent_at: c.take()?,
+        })
+    })
+}
+
+fn send_mailbox_item(transport: &dyn WsTransport, conn_id: &str, to_sid: Option<&str>, item: MailboxRow) {
+    let from_val =
+        serde_json::from_str::<Value>(&item.from_json).unwrap_or(Value::String(item.from_json));
+    let mentions: Vec<String> = serde_json::from_str(&item.mentions_json).unwrap_or_default();
+    let mut msg = json!({
+        "type": "message",
+        "id": item.id,
+        "from": from_val,
+        "text": item.text,
+        "urgent": item.urgent,
+        "hops": item.hops,
+        "sentAt": item.sent_at,
+    });
+    if let Some(tsid) = to_sid {
+        msg["toSessionId"] = json!(tsid);
+        msg["messageId"] = json!(item.id);
+    }
+    set_opt(&mut msg, "room", item.room);
+    if !mentions.is_empty() {
+        msg["mentions"] = json!(mentions);
+    }
+    set_opt(&mut msg, "replyTo", item.reply_to);
+    send_json(transport, conn_id, &msg);
+}
+
+fn update_node_hello_tx<M: Meta>(
+    meta: &M,
+    nid: &str,
+    now: i64,
+    host: Option<&str>,
+    public_key: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    meta.tx(|tx| {
+        let Some(name): Option<String> =
+            tx.query_scalar("SELECT name FROM nodes WHERE id = ?1", sql_params!(nid))?
+        else {
+            return Ok(None);
+        };
+        if public_key.is_some() {
+            tx.execute(
+                "UPDATE nodes SET last_seen_at = ?1, last_host = COALESCE(?2, last_host), public_key = COALESCE(?3, public_key) WHERE id = ?4",
+                sql_params!(now, host, public_key, nid),
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE nodes SET last_seen_at = ?1, last_host = COALESCE(?2, last_host) WHERE id = ?3",
+                sql_params!(now, host, nid),
+            )?;
+        }
+        Ok(Some(name))
+    })
+}
+
+fn replace_node_sockets<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    conn_id: &str,
+    nid: &str,
+    kind: WsKind,
+) {
+    for (other_cid, mut other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
+        if other_cid != conn_id && other_att.kind == kind {
+            other_att.hello_done = false;
+            transport.update_attachment(&other_cid, &other_att);
+            transport.close_conn(&other_cid, WS_CLOSE_GONE, "replaced_by_new_connection");
+            let _ = on_ws_close(meta, transport, &other_cid);
+        }
+    }
+}
+
+fn handle_relay_ack<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    msg_id: &str,
+    session_id: Option<&str>,
+    now: i64,
+    include_message_id: bool,
+) -> anyhow::Result<()> {
+    let ack_info = meta.tx(|tx| {
+        let mb_deleted = if let Some(sid) = session_id {
+            tx.execute(
+                "DELETE FROM relay_mailbox WHERE id = ?1 AND session_id = ?2",
+                sql_params!(msg_id, sid),
+            )?
+        } else {
+            tx.execute("DELETE FROM relay_mailbox WHERE id = ?1", sql_params!(msg_id))?
+        };
+        let ev_updated = tx.execute(
+            "UPDATE relay_events SET status = 'delivered', delivered_at = ?1 WHERE id = ?2 AND status = 'queued'",
+            sql_params!(now, msg_id),
+        )?;
+        if mb_deleted == 0 && ev_updated == 0 {
+            return Ok(None);
+        }
+        let Some(r) = tx.query_opt(
+            "SELECT from_json, to_json FROM relay_events WHERE id = ?1",
+            sql_params!(msg_id),
+        )? else {
+            return Ok(None);
+        };
+        let from_val: Value = serde_json::from_str(r.get_str(0)?).unwrap_or(Value::Null);
+        let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
+        let sender_conns = if let Some(s_sid) = val_str(&from_val, &["sessionId", "session_id"]) {
+            tx.query_col::<String>(
+                "SELECT conn_id FROM relay_online WHERE session_id = ?1 LIMIT 64",
+                sql_params!(s_sid),
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(Some((sender_conns, to_val)))
+    })?;
+    if let Some((sender_conns, to_val)) = ack_info {
+        let mut frame = json!({
+            "type": "status",
+            "id": msg_id,
+            "status": "delivered",
+            "to": to_val,
+            "at": now,
+        });
+        if include_message_id {
+            frame["messageId"] = json!(msg_id);
+        }
+        let text = frame.to_string();
+        for scid in sender_conns {
+            transport.send_text(&scid, &text);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_relay_event_tx(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    now: i64,
+    from_json: &str,
+    to_json: &str,
+    room: Option<&str>,
+    mentions_json: &str,
+    status: &str,
+    reason: Option<&str>,
+    delivered_at: Option<i64>,
+    urgent: bool,
+    reply_to: Option<&str>,
+    hops: i64,
+    text: &str,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        sql_params!(
+            id, now, from_json, to_json, room, mentions_json, status, reason, delivered_at,
+            i64::from(urgent), reply_to, hops, text,
+        ),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_relay_mailbox_tx(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    session_id: &str,
+    from_json: &str,
+    to_json: &str,
+    room: Option<&str>,
+    mentions_json: &str,
+    text: &str,
+    urgent: bool,
+    reply_to: Option<&str>,
+    hops: i64,
+    sent_at: i64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT INTO relay_mailbox (id, session_id, owner, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at) \
+         VALUES (?1, ?2, 'owner', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        sql_params!(
+            id, session_id, from_json, to_json, room, mentions_json, text,
+            i64::from(urgent), reply_to, hops, sent_at,
+        ),
+    )?;
+    Ok(())
+}
+
+fn room_kind_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<Option<String>> {
+    tx.query_scalar("SELECT kind FROM relay_rooms WHERE name = ?1", sql_params!(room))
+}
+
+fn room_rep_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<Option<String>> {
+    Ok(tx
+        .query_scalar::<Option<String>>(
+            "SELECT representative FROM relay_rooms WHERE name = ?1",
+            sql_params!(room),
+        )?
+        .flatten())
+}
+
+fn delete_room_cascade_tx(tx: &mut dyn MetaTx, room: &str) -> anyhow::Result<usize> {
+    tx.execute("DELETE FROM relay_room_messages WHERE room = ?1", sql_params!(room))?;
+    tx.execute("DELETE FROM relay_room_members WHERE room = ?1", sql_params!(room))?;
+    tx.execute("DELETE FROM relay_rooms WHERE name = ?1", sql_params!(room))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_room_member_tx(
+    tx: &mut dyn MetaTx,
+    room: &str,
+    session_id: &str,
+    device: Option<&str>,
+    name: Option<&str>,
+    title: Option<&str>,
+    project: Option<&str>,
+    model: Option<&str>,
+    cwd: Option<&str>,
+    now: i64,
+    update_on_conflict: bool,
+) -> anyhow::Result<()> {
+    let sql = if update_on_conflict {
+        "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT(room, session_id) DO UPDATE SET \
+         device = COALESCE(excluded.device, relay_room_members.device), \
+         name = COALESCE(excluded.name, relay_room_members.name), \
+         title = COALESCE(excluded.title, relay_room_members.title), \
+         project = COALESCE(excluded.project, relay_room_members.project), \
+         model = COALESCE(excluded.model, relay_room_members.model), \
+         cwd = COALESCE(excluded.cwd, relay_room_members.cwd)"
+    } else {
+        "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT(room, session_id) DO NOTHING"
+    };
+    tx.execute(
+        sql,
+        sql_params!(room, session_id, device, name, title, project, model, cwd, now),
+    )?;
+    Ok(())
+}
+
+fn collect_room_rep_conns_tx(
+    tx: &dyn MetaRead,
+    room: &str,
+    extra_sid: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let mut conns: BTreeSet<String> = tx
+        .query_col::<String>(
+            "SELECT o.conn_id FROM relay_room_members m \
+             JOIN relay_online o ON o.session_id = m.session_id \
+             WHERE m.room = ?1",
+            sql_params!(room),
+        )?
+        .into_iter()
+        .collect();
+    if let Some(sid) = extra_sid
+        && let Some(cid) = tx.query_scalar::<String>(
+            "SELECT conn_id FROM relay_online WHERE session_id = ?1",
+            sql_params!(sid),
+        )?
+    {
+        conns.insert(cid);
+    }
+    Ok(conns.into_iter().collect())
+}
+
+fn detach_session_from_rooms_tx(tx: &mut dyn MetaTx, sid: &str) -> anyhow::Result<()> {
+    tx.execute(
+        "UPDATE relay_rooms SET representative = NULL WHERE representative = ?1",
+        sql_params!(sid),
+    )?;
+    tx.execute(
+        "DELETE FROM relay_room_members WHERE session_id = ?1",
+        sql_params!(sid),
+    )?;
+    Ok(())
+}
+
 fn handle_ws_hello<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
@@ -595,38 +957,12 @@ fn handle_ws_hello<M: Meta>(
                 transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
                 return Ok(());
             };
-            let host = val
-                .get("host")
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(255).collect::<String>());
-            let nid_c = nid.clone();
-            let node_name_opt = meta.tx(|tx| {
-                let Some(row) = tx.query_opt(
-                    "SELECT name FROM nodes WHERE id = ?1",
-                    &[SqlVal::Text(nid_c.clone())],
-                )?
-                else {
-                    return Ok(None);
-                };
-                let name = row.get_str(0)?.to_owned();
-                tx.execute(
-                    "UPDATE nodes SET last_seen_at = ?1, last_host = COALESCE(?2, last_host) WHERE id = ?3",
-                    &[SqlVal::Int(now), host.clone().into(), SqlVal::Text(nid_c)],
-                )?;
-                Ok(Some(name))
-            })?;
-            let Some(node_name) = node_name_opt else {
+            let host = val.get("host").and_then(Value::as_str).map(|s| s.chars().take(255).collect::<String>());
+            let Some(node_name) = update_node_hello_tx(meta, nid, now, host.as_deref(), None)? else {
                 transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
                 return Ok(());
             };
-            for (other_cid, mut other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
-                if other_cid != conn_id && other_att.kind == WsKind::RelayNode {
-                    other_att.hello_done = false;
-                    transport.update_attachment(&other_cid, &other_att);
-                    transport.close_conn(&other_cid, WS_CLOSE_GONE, "replaced_by_new_connection");
-                    let _ = on_ws_close(meta, transport, &other_cid);
-                }
-            }
+            replace_node_sockets(meta, transport, conn_id, nid, WsKind::RelayNode);
             att.hello_done = true;
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
@@ -713,17 +1049,13 @@ fn handle_ws_hello<M: Meta>(
 
             let (dev_display_name, mailbox_items) = meta.tx(|tx| {
                 let dev_disp = tx
-                    .query_opt(
-                        "SELECT name FROM nodes WHERE id = ?1",
-                        &[SqlVal::Text(dev_name.clone())],
-                    )?
-                    .and_then(|r| r.get_str(0).ok().map(str::to_owned))
+                    .query_scalar::<String>("SELECT name FROM nodes WHERE id = ?1", sql_params!(&dev_name))?
                     .unwrap_or_else(|| dev_name.clone());
 
                 if let Some(ref sid) = sid_c {
                     if let Some(row) = tx.query_opt(
                         "SELECT conn_id, device FROM relay_online WHERE session_id = ?1",
-                        &[SqlVal::Text(sid.clone())],
+                        sql_params!(sid),
                     )? {
                         let old_cid = row.get_str(0)?.to_owned();
                         let old_dev = row.get_str(1)?.to_owned();
@@ -735,12 +1067,7 @@ fn handle_ws_hello<M: Meta>(
                             old_conn_to_replace = Some(old_cid);
                         }
                     }
-                    if let Some(row) = tx.query_opt(
-                        "SELECT device FROM sessions WHERE id = ?1",
-                        &[SqlVal::Text(sid.clone())],
-                    )? {
-                        let _owner_dev = row.get_str(0)?;
-                    }
+                    let _ = tx.query_opt("SELECT device FROM sessions WHERE id = ?1", sql_params!(sid))?;
 
                     upsert_relay_online(
                         tx,
@@ -772,27 +1099,7 @@ fn handle_ws_hello<M: Meta>(
                             seq: now as u64,
                         },
                     )?;
-                    let cutoff = now - MAILBOX_TTL_MS;
-                    let mb_rows = tx.query(
-                        "SELECT id, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at \
-                         FROM relay_mailbox WHERE session_id = ?1 AND sent_at > ?2 ORDER BY seq ASC",
-                        &[SqlVal::Text(sid.clone()), SqlVal::Int(cutoff)],
-                    )?;
-                    let mut delivered = Vec::with_capacity(mb_rows.len());
-                    for r in mb_rows {
-                        delivered.push((
-                            r.get_str(0)?.to_owned(),
-                            r.get_opt_str(1)?.map(str::to_owned),
-                            r.get_str(2)?.to_owned(),
-                            r.get_str(3)?.to_owned(),
-                            r.get_str(4)?.to_owned(),
-                            r.get_bool(5)?,
-                            r.get_opt_str(6)?.map(str::to_owned),
-                            r.get_i64(7)?,
-                            r.get_i64(8)?,
-                        ));
-                    }
-                    return Ok((dev_disp, delivered));
+                    return Ok((dev_disp, load_mailbox_rows_tx(tx, sid, now - MAILBOX_TTL_MS, None)?));
                 }
                 Ok((dev_disp, Vec::new()))
             })?;
@@ -805,49 +1112,26 @@ fn handle_ws_hello<M: Meta>(
                 transport.close_conn(&old_cid, WS_CLOSE_GONE, "replaced_by_new_connection");
             }
 
-            let welcome = json!({
-                "type": "welcome",
-                "device": dev_name,
-                "deviceName": dev_display_name,
-                "serverVersion": env!("CARGO_PKG_VERSION"),
-                "limits": {
-                    "ttlSeconds": 300,
-                    "heartbeatSeconds": 20,
-                    "maxTextBytes": 32768,
-                },
-                "conn_id": conn_id,
-                "session_id": att.session_id,
-                "ts": now,
-            })
-            .to_string();
-            transport.send_text(conn_id, &welcome);
-
-            for (mid, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at) in
-                mailbox_items
-            {
-                let from_val =
-                    serde_json::from_str::<Value>(&from_json).unwrap_or(Value::String(from_json));
-                let mentions: Vec<String> =
-                    serde_json::from_str(&mentions_json).unwrap_or_default();
-                let mut msg = json!({
-                    "type": "message",
-                    "id": mid,
-                    "from": from_val,
-                    "text": text,
-                    "urgent": urgent,
-                    "hops": hops,
-                    "sentAt": sent_at,
-                });
-                if let Some(rm) = room {
-                    msg["room"] = json!(rm);
-                }
-                if !mentions.is_empty() {
-                    msg["mentions"] = json!(mentions);
-                }
-                if let Some(rt) = reply_to {
-                    msg["replyTo"] = json!(rt);
-                }
-                transport.send_text(conn_id, &msg.to_string());
+            send_json(
+                transport,
+                conn_id,
+                &json!({
+                    "type": "welcome",
+                    "device": dev_name,
+                    "deviceName": dev_display_name,
+                    "serverVersion": env!("CARGO_PKG_VERSION"),
+                    "limits": {
+                        "ttlSeconds": 300,
+                        "heartbeatSeconds": 20,
+                        "maxTextBytes": 32768,
+                    },
+                    "conn_id": conn_id,
+                    "session_id": att.session_id,
+                    "ts": now,
+                }),
+            );
+            for item in mailbox_items {
+                send_mailbox_item(transport, conn_id, None, item);
             }
         }
         WsKind::NodeAgent => {
@@ -855,71 +1139,35 @@ fn handle_ws_hello<M: Meta>(
                 transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
                 return Ok(());
             };
-            let host = val
-                .get("host")
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(255).collect::<String>());
-            let public_key = val
-                .get("publicKey")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-
-            let nid_c = nid.clone();
-            let node_name_opt = meta.tx(|tx| {
-                let Some(row) = tx.query_opt(
-                    "SELECT name FROM nodes WHERE id = ?1",
-                    &[SqlVal::Text(nid_c.clone())],
-                )?
-                else {
-                    return Ok(None);
-                };
-                let name = row.get_str(0)?.to_owned();
-                tx.execute(
-                    "UPDATE nodes SET last_seen_at = ?1, last_host = COALESCE(?2, last_host), public_key = COALESCE(?3, public_key) WHERE id = ?4",
-                    &[
-                        SqlVal::Int(now),
-                        host.clone().into(),
-                        public_key.clone().into(),
-                        SqlVal::Text(nid_c.clone()),
-                    ],
-                )?;
-                Ok(Some(name))
-            })?;
-
-            let Some(node_name) = node_name_opt else {
+            let host = val.get("host").and_then(Value::as_str).map(|s| s.chars().take(255).collect::<String>());
+            let public_key = val.get("publicKey").and_then(Value::as_str);
+            let Some(node_name) = update_node_hello_tx(meta, nid, now, host.as_deref(), public_key)? else {
                 transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
                 return Ok(());
             };
-
             // Enforce single active socket per node id. Mark replaced sockets `hello_done = false`
             // immediately so Cloudflare DO hibernation queries never select a closing socket.
-            for (other_cid, mut other_att) in transport.list_conns_with_tag(&format!("node:{nid}")) {
-                if other_cid != conn_id && other_att.kind == WsKind::NodeAgent {
-                    other_att.hello_done = false;
-                    transport.update_attachment(&other_cid, &other_att);
-                    transport.close_conn(&other_cid, WS_CLOSE_GONE, "replaced_by_new_connection");
-                    let _ = on_ws_close(meta, transport, &other_cid);
-                }
-            }
-
+            replace_node_sockets(meta, transport, conn_id, nid, WsKind::NodeAgent);
             att.hello_done = true;
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
 
-            let welcome = json!({
-                "type": "welcome",
-                "node": nid,
-                "nodeName": node_name,
-                "serverVersion": env!("CARGO_PKG_VERSION"),
-                "transportVersion": att.transport_version,
-                "limits": {
-                    "heartbeatSeconds": 20,
-                    "maxFrameBytes": NODE_MAX_FRAME_BYTES,
-                    "maxChannels": 64,
-                },
-            })
-            .to_string();
-            transport.send_text(conn_id, &welcome);
+            send_json(
+                transport,
+                conn_id,
+                &json!({
+                    "type": "welcome",
+                    "node": nid,
+                    "nodeName": node_name,
+                    "serverVersion": env!("CARGO_PKG_VERSION"),
+                    "transportVersion": att.transport_version,
+                    "limits": {
+                        "heartbeatSeconds": 20,
+                        "maxFrameBytes": NODE_MAX_FRAME_BYTES,
+                        "maxChannels": 64,
+                    },
+                }),
+            );
 
             // RFC-004 §3.3.2: drain queued offline deletes for this node on connect.
             if let Ok(pending) = meta.read(|r| list_pending_node_deletes(r, nid, 500))
@@ -927,25 +1175,22 @@ fn handle_ws_hello<M: Meta>(
             {
                 let session_ids: Vec<String> =
                     pending.into_iter().map(|p| p.root_session_id).collect();
-                let frame = json!({
-                    "type": "pending_deletes",
-                    "sessionIds": session_ids,
-                })
-                .to_string();
-                transport.send_text(conn_id, &frame);
+                send_json(
+                    transport,
+                    conn_id,
+                    &json!({ "type": "pending_deletes", "sessionIds": session_ids }),
+                );
             }
 
             // Notify node of current encrypted Magpie settings revision so offline/new nodes auto-sync.
             if let Ok(rev) = crate::vault::current_magpie_revision(meta)
                 && rev > 0
             {
-                let frame = json!({
-                    "type": "settings_sync",
-                    "scope": "magpie",
-                    "revision": rev,
-                })
-                .to_string();
-                transport.send_text(conn_id, &frame);
+                send_json(
+                    transport,
+                    conn_id,
+                    &json!({ "type": "settings_sync", "scope": "magpie", "revision": rev }),
+                );
             }
 
             broadcast_nodes_to_browsers(meta, transport);
@@ -979,32 +1224,13 @@ fn record_rejected_relay_event<M: Meta>(
     text: &str,
 ) -> anyhow::Result<()> {
     let ev_id = id_gen.next_ulid(now);
-    let text_cut = cut_utf8_bytes(text, 32 * 1024).to_owned();
-    let from_c = from_json.to_owned();
-    let to_c = to_json.to_owned();
-    let room_c = room.map(str::to_owned);
-    let reason_c = reason.to_owned();
-    let reply_c = reply_to.map(str::to_owned);
+    let text_cut = cut_utf8_bytes(text, 32 * 1024);
     meta.tx(|tx| {
-        tx.execute(
-            "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) \
-             VALUES (?1, ?2, ?3, ?4, ?5, '[]', 'rejected', ?6, NULL, ?7, ?8, ?9, ?10)",
-            &[
-                SqlVal::Text(ev_id),
-                SqlVal::Int(now),
-                SqlVal::Text(from_c),
-                SqlVal::Text(to_c),
-                room_c.into(),
-                SqlVal::Text(reason_c),
-                SqlVal::Int(i64::from(urgent)),
-                reply_c.into(),
-                SqlVal::Int(hops),
-                SqlVal::Text(text_cut),
-            ],
-        )?;
-        Ok(())
-    })?;
-    Ok(())
+        insert_relay_event_tx(
+            tx, &ev_id, now, from_json, to_json, room, "[]", "rejected", Some(reason), None,
+            urgent, reply_to, hops, text_cut,
+        )
+    })
 }
 
 /// Handles multiplexed Relay v2 frames on `/api/relay/v2/connect` (`Bearer pkn_`, `RFC-004` §3.2.4):
@@ -1031,27 +1257,8 @@ fn handle_relay_v2_ws_frame<M: Meta>(
 
     match msg_type {
         "hello" => {
-            let host = val
-                .get("host")
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(255).collect::<String>());
-            let nid_c = node_id.clone();
-            let node_name_opt = meta.tx(|tx| {
-                let Some(row) = tx.query_opt(
-                    "SELECT name FROM nodes WHERE id = ?1",
-                    &[SqlVal::Text(nid_c.clone())],
-                )?
-                else {
-                    return Ok(None);
-                };
-                let name = row.get_str(0)?.to_owned();
-                tx.execute(
-                    "UPDATE nodes SET last_seen_at = ?1, last_host = COALESCE(?2, last_host) WHERE id = ?3",
-                    &[SqlVal::Int(now), host.clone().into(), SqlVal::Text(nid_c)],
-                )?;
-                Ok(Some(name))
-            })?;
-            let Some(node_name) = node_name_opt else {
+            let host = val.get("host").and_then(Value::as_str).map(|s| s.chars().take(255).collect::<String>());
+            let Some(node_name) = update_node_hello_tx(meta, node_id, now, host.as_deref(), None)? else {
                 transport.close_conn(&att.conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
                 return Ok(());
             };
@@ -1067,10 +1274,7 @@ fn handle_relay_v2_ws_frame<M: Meta>(
             } else if val.get("sessionId").is_some() || val.get("session_id").is_some() {
                 vec![val]
             } else {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({"type":"error","code":"invalid_session_upsert"}).to_string(),
-                );
+                send_json(transport, &att.conn_id, &json!({"type":"error","code":"invalid_session_upsert"}));
                 return Ok(());
             };
 
@@ -1079,34 +1283,27 @@ fn handle_relay_v2_ws_frame<M: Meta>(
             let th = token_hash.clone();
 
             let (upserted_count, total_count, pending_msgs, rejected_limit) = meta.tx(|tx| {
-                let node_row = tx.query_opt(
+                let Some(node_row) = tx.query_opt(
                     "SELECT name, legacy_device_ids_json, COALESCE(last_host, 'localhost') FROM nodes WHERE id = ?1",
-                    &[SqlVal::Text(nid.clone())],
-                )?;
-                let Some(node_row) = node_row else {
+                    sql_params!(&nid),
+                )? else {
                     return Ok((0usize, 0usize, Vec::new(), Some("node_revoked")));
                 };
                 let legacy_ids: Vec<String> =
                     serde_json::from_str(node_row.get_str(1)?).unwrap_or_default();
                 let default_host = node_row.get_str(2)?.to_owned();
 
-                let existing_rows = tx.query(
-                    "SELECT session_id FROM relay_online WHERE conn_id = ?1 LIMIT 600",
-                    &[SqlVal::Text(cid.clone())],
-                )?;
-                let mut existing_sids: HashSet<String> = existing_rows
+                let mut existing_sids: HashSet<String> = tx
+                    .query_col::<String>(
+                        "SELECT session_id FROM relay_online WHERE conn_id = ?1 LIMIT 600",
+                        sql_params!(&cid),
+                    )?
                     .into_iter()
-                    .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
                     .collect();
 
                 let mut upserted_sids = Vec::with_capacity(entries.len());
                 for item in &entries {
-                    let Some(sid) = item
-                        .get("sessionId")
-                        .or_else(|| item.get("session_id"))
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
+                    let Some(sid) = val_str(item, &["sessionId", "session_id", "id"])
                         .filter(|s| valid_session_id(s))
                     else {
                         continue;
@@ -1124,69 +1321,27 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                     }
 
                     // Verify ownership (node_id OR adopted legacy_device_ids).
-                    if let Some(srow) = tx.query_opt(
+                    if let Some(owner_dev) = tx.query_scalar::<String>(
                         "SELECT device FROM sessions WHERE id = ?1",
-                        &[SqlVal::Text(sid.to_owned())],
-                    )? {
-                        let owner_dev = srow.get_str(0)?;
-                        if !owner_dev.is_empty()
-                            && owner_dev != nid
-                            && !legacy_ids.iter().any(|l| l == owner_dev)
-                        {
-                            continue;
-                        }
+                        sql_params!(sid),
+                    )? && !owner_dev.is_empty()
+                        && owner_dev != nid
+                        && !legacy_ids.iter().any(|l| l == &owner_dev)
+                    {
+                        continue;
                     }
 
-                    let name = item
-                        .get("name")
-                        .or_else(|| item.get("label"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().chars().take(200).collect::<String>())
-                        .filter(|s| !s.is_empty());
-                    let title = item
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().chars().take(200).collect::<String>())
-                        .filter(|s| !s.is_empty());
-                    let cwd = item
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(1024)
-                        .collect::<String>();
-                    let project = item
-                        .get("project")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(255)
-                        .collect::<String>();
-                    let host = item
-                        .get("host")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.chars().take(255).collect::<String>())
-                        .unwrap_or_else(|| default_host.clone());
-                    let model = item
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().chars().take(200).collect::<String>())
-                        .filter(|s| !s.is_empty());
-                    let busy = item
-                        .get("busy")
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| {
-                            item.get("state").and_then(Value::as_str) == Some("busy")
-                                || item.get("runState").and_then(Value::as_str) == Some("running")
-                        });
-                    let pi_version = item
-                        .get("piVersion")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    let name = val_str_cap(item, &["name", "label"], 200);
+                    let title = val_str_cap(item, &["title"], 200);
+                    let cwd = val_str_cap(item, &["cwd"], 1024).unwrap_or_default();
+                    let project = val_str_cap(item, &["project"], 255).unwrap_or_default();
+                    let host = val_str_cap(item, &["host"], 255).unwrap_or_else(|| default_host.clone());
+                    let model = val_str_cap(item, &["model"], 200);
+                    let busy = item.get("busy").and_then(Value::as_bool).unwrap_or_else(|| {
+                        item.get("state").and_then(Value::as_str) == Some("busy")
+                            || item.get("runState").and_then(Value::as_str) == Some("running")
+                    });
+                    let pi_version = item.get("piVersion").and_then(Value::as_str).map(str::to_owned);
 
                     upsert_relay_online(
                         tx,
@@ -1226,37 +1381,22 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                         for r_val in rooms {
                             if let Some(raw_r) = r_val.as_str() {
                                 let rname = normalize_room_name(raw_r);
-                                if valid_room_name(rname) {
-                                    let room_kind = tx
-                                        .query_opt(
-                                            "SELECT kind FROM relay_rooms WHERE name = ?1",
-                                            &[SqlVal::Text(rname.to_owned())],
-                                        )?
-                                        .and_then(|r| r.get_str(0).ok().map(str::to_owned));
-                                    if room_kind.as_deref() == Some("custom") {
-                                        tx.execute(
-                                            "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at)
-                                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                                             ON CONFLICT(room, session_id) DO UPDATE SET
-                                                 device = excluded.device,
-                                                 name = COALESCE(excluded.name, relay_room_members.name),
-                                                 title = COALESCE(excluded.title, relay_room_members.title),
-                                                 project = COALESCE(excluded.project, relay_room_members.project),
-                                                 model = COALESCE(excluded.model, relay_room_members.model),
-                                                 cwd = COALESCE(excluded.cwd, relay_room_members.cwd)",
-                                            &[
-                                                SqlVal::Text(rname.to_owned()),
-                                                SqlVal::Text(sid.to_owned()),
-                                                SqlVal::Text(nid.clone()),
-                                                name.clone().into(),
-                                                title.clone().into(),
-                                                (!project.is_empty()).then_some(project.clone()).into(),
-                                                model.clone().into(),
-                                                (!cwd.is_empty()).then_some(cwd.clone()).into(),
-                                                SqlVal::Int(now),
-                                            ],
-                                        )?;
-                                    }
+                                if valid_room_name(rname)
+                                    && room_kind_tx(tx, rname)?.as_deref() == Some("custom")
+                                {
+                                    upsert_room_member_tx(
+                                        tx,
+                                        rname,
+                                        sid,
+                                        Some(&nid),
+                                        name.as_deref(),
+                                        title.as_deref(),
+                                        (!project.is_empty()).then_some(project.as_str()),
+                                        model.as_deref(),
+                                        (!cwd.is_empty()).then_some(cwd.as_str()),
+                                        now,
+                                        true,
+                                    )?;
                                 }
                             }
                         }
@@ -1270,27 +1410,8 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 let cutoff = now - MAILBOX_TTL_MS;
                 let mut msgs = Vec::new();
                 for sid in &upserted_sids {
-                    let mb_rows = tx.query(
-                        "SELECT id, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at
-                         FROM relay_mailbox
-                         WHERE session_id = ?1 AND sent_at > ?2
-                         ORDER BY seq ASC
-                         LIMIT 100",
-                        &[SqlVal::Text(sid.clone()), SqlVal::Int(cutoff)],
-                    )?;
-                    for r in mb_rows {
-                        msgs.push((
-                            sid.clone(),
-                            r.get_str(0)?.to_owned(),
-                            r.get_opt_str(1)?.map(str::to_owned),
-                            r.get_str(2)?.to_owned(),
-                            r.get_str(3)?.to_owned(),
-                            r.get_str(4)?.to_owned(),
-                            r.get_bool(5)?,
-                            r.get_opt_str(6)?.map(str::to_owned),
-                            r.get_i64(7)?,
-                            r.get_i64(8)?,
-                        ));
+                    for item in load_mailbox_rows_tx(tx, sid, cutoff, Some(100))? {
+                        msgs.push((sid.clone(), item));
                     }
                 }
                 Ok((upserted_sids.len(), existing_sids.len(), msgs, None))
@@ -1300,72 +1421,26 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 if err_code == "node_revoked" {
                     transport.close_conn(&att.conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
                 } else {
-                    transport.send_text(
+                    send_json(
+                        transport,
                         &att.conn_id,
-                        &json!({"type":"error","code":err_code,"maxSessions":RELAY_MAX_CATALOG_SESSIONS}).to_string(),
+                        &json!({"type":"error","code":err_code,"maxSessions":RELAY_MAX_CATALOG_SESSIONS}),
                     );
                 }
                 return Ok(());
             }
 
-            transport.send_text(
+            send_json(
+                transport,
                 &att.conn_id,
-                &json!({
-                    "type": "session.upsert.ok",
-                    "count": upserted_count,
-                    "total": total_count,
-                })
-                .to_string(),
+                &json!({"type":"session.upsert.ok","count":upserted_count,"total":total_count}),
             );
-
-            for (to_sid, mid, room, mentions_json, from_json, text, urgent, reply_to, hops, sent_at)
-                in pending_msgs
-            {
-                let from_val =
-                    serde_json::from_str::<Value>(&from_json).unwrap_or(Value::String(from_json));
-                let mentions: Vec<String> =
-                    serde_json::from_str(&mentions_json).unwrap_or_default();
-                let mut msg = json!({
-                    "type": "message",
-                    "toSessionId": to_sid,
-                    "messageId": mid,
-                    "id": mid,
-                    "from": from_val,
-                    "text": text,
-                    "urgent": urgent,
-                    "hops": hops,
-                    "sentAt": sent_at,
-                });
-                if let Some(rm) = room {
-                    msg["room"] = json!(rm);
-                }
-                if !mentions.is_empty() {
-                    msg["mentions"] = json!(mentions);
-                }
-                if let Some(rt) = reply_to {
-                    msg["replyTo"] = json!(rt);
-                }
-                transport.send_text(&att.conn_id, &msg.to_string());
+            for (to_sid, item) in pending_msgs {
+                send_mailbox_item(transport, &att.conn_id, Some(&to_sid), item);
             }
         }
         "session.remove" => {
-            let mut sids: Vec<String> = Vec::new();
-            if let Some(arr) = val.get("sessionIds").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        sids.push(s.to_owned());
-                    }
-                }
-            }
-            if let Some(s) = val
-                .get("sessionId")
-                .or_else(|| val.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sids.push(s.to_owned());
-            }
+            let sids = val_str_list(val, "sessionIds", &["sessionId", "session_id"]);
             let cid = att.conn_id.clone();
             let nid = node_id.clone();
             let removed = meta.tx(|tx| {
@@ -1373,7 +1448,7 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 for sid in &sids {
                     let del = tx.execute(
                         "DELETE FROM relay_online WHERE session_id = ?1 AND conn_id = ?2",
-                        &[SqlVal::Text(sid.clone()), SqlVal::Text(cid.clone())],
+                        sql_params!(sid, &cid),
                     )?;
                     if del > 0 {
                         n += del;
@@ -1390,90 +1465,14 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 }
                 Ok(n)
             })?;
-            transport.send_text(
-                &att.conn_id,
-                &json!({"type":"session.remove.ok","count":removed}).to_string(),
-            );
+            send_json(transport, &att.conn_id, &json!({"type":"session.remove.ok","count":removed}));
         }
         "ack" => {
-            let Some(msg_id) = val
-                .get("messageId")
-                .or_else(|| val.get("id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(msg_id) = val_str(val, &["messageId", "id"]) else {
                 return Ok(());
             };
-            let session_id = val
-                .get("sessionId")
-                .or_else(|| val.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let mid_c = msg_id.to_owned();
-            let sid_c = session_id.clone();
-            let ack_info = meta.tx(|tx| {
-                let mb_deleted = if let Some(ref sid) = sid_c {
-                    tx.execute(
-                        "DELETE FROM relay_mailbox WHERE id = ?1 AND session_id = ?2",
-                        &[SqlVal::Text(mid_c.clone()), SqlVal::Text(sid.clone())],
-                    )?
-                } else {
-                    tx.execute(
-                        "DELETE FROM relay_mailbox WHERE id = ?1",
-                        &[SqlVal::Text(mid_c.clone())],
-                    )?
-                };
-                let ev_updated = tx.execute(
-                    "UPDATE relay_events SET status = 'delivered', delivered_at = ?1 WHERE id = ?2 AND status = 'queued'",
-                    &[SqlVal::Int(now), SqlVal::Text(mid_c.clone())],
-                )?;
-                if mb_deleted == 0 && ev_updated == 0 {
-                    return Ok(None);
-                }
-                let Some(r) = tx.query_opt(
-                    "SELECT from_json, to_json FROM relay_events WHERE id = ?1",
-                    &[SqlVal::Text(mid_c)],
-                )? else {
-                    return Ok(None);
-                };
-                let from_val: Value =
-                    serde_json::from_str(r.get_str(0)?).unwrap_or(Value::Null);
-                let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
-                let sender_sid = from_val
-                    .get("sessionId")
-                    .or_else(|| from_val.get("session_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let sender_conns = if let Some(ref s_sid) = sender_sid {
-                    tx.query(
-                        "SELECT conn_id FROM relay_online WHERE session_id = ?1 LIMIT 64",
-                        &[SqlVal::Text(s_sid.clone())],
-                    )?
-                    .into_iter()
-                    .filter_map(|cr| cr.get_str(0).ok().map(str::to_owned))
-                    .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                Ok(Some((sender_conns, to_val)))
-            })?;
-            if let Some((sender_conns, to_val)) = ack_info {
-                let status_frame = json!({
-                    "type": "status",
-                    "id": msg_id,
-                    "messageId": msg_id,
-                    "status": "delivered",
-                    "to": to_val,
-                    "at": now,
-                })
-                .to_string();
-                for scid in sender_conns {
-                    transport.send_text(&scid, &status_frame);
-                }
-            }
+            let session_id = val_str(val, &["sessionId", "session_id"]);
+            handle_relay_ack(meta, transport, msg_id, session_id, now, true)?;
         }
         "agent.upsert" => {
             let nid = node_id.clone();
@@ -1498,56 +1497,26 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 });
                 Ok(Some((agent_res, rooms, assignment)))
             })?;
-            match outcome {
-                Some((agent_res, rooms, assignment)) => {
-                    transport.send_text(
-                        &att.conn_id,
-                        &json!({
-                            "type": "agent.upsert.ok",
-                            "agentId": agent_res.agent_id,
-                            "workspaceId": agent_res.workspace_id,
-                            "projectKey": agent_res.project_key,
-                            "rooms": rooms,
-                            "assignments": [assignment],
-                        })
-                        .to_string(),
-                    );
-                }
-                None => {
-                    transport.send_text(
-                        &att.conn_id,
-                        &json!({
-                            "type": "agent.upsert.ok",
-                            "skipped": true,
-                            "assignments": [],
-                        })
-                        .to_string(),
-                    );
-                }
-            }
+            let resp = match outcome {
+                Some((agent_res, rooms, assignment)) => json!({
+                    "type": "agent.upsert.ok",
+                    "agentId": agent_res.agent_id,
+                    "workspaceId": agent_res.workspace_id,
+                    "projectKey": agent_res.project_key,
+                    "rooms": rooms,
+                    "assignments": [assignment],
+                }),
+                None => json!({ "type": "agent.upsert.ok", "skipped": true, "assignments": [] }),
+            };
+            send_json(transport, &att.conn_id, &resp);
         }
         "agent.remove" => {
-            let nid = node_id.clone();
-            let agent_id_opt = val
-                .get("agentId")
-                .or_else(|| val.get("agent_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let removed = if let Some(aid) = agent_id_opt {
-                meta.tx(|tx| remove_node_agent_tx(tx, &nid, &aid, now))?
+            let removed = if let Some(aid) = val_str(val, &["agentId", "agent_id"]) {
+                meta.tx(|tx| remove_node_agent_tx(tx, node_id, aid, now))?
             } else {
                 false
             };
-            transport.send_text(
-                &att.conn_id,
-                &json!({
-                    "type": "agent.remove.ok",
-                    "removed": removed,
-                })
-                .to_string(),
-            );
+            send_json(transport, &att.conn_id, &json!({ "type": "agent.remove.ok", "removed": removed }));
         }
         "agent.sync" => {
             let agents_arr: Vec<Value> = val
@@ -1555,15 +1524,12 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let prune_missing = val
-                .get("pruneMissing")
-                .or_else(|| val.get("prune_missing"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let prune_missing = val_bool(val, &["pruneMissing", "prune_missing"]).unwrap_or(false);
             if agents_arr.len() > RELAY_MAX_CATALOG_SESSIONS {
-                transport.send_text(
+                send_json(
+                    transport,
                     &att.conn_id,
-                    &json!({"type":"error","code":"too_many_agents","maxAgents":RELAY_MAX_CATALOG_SESSIONS}).to_string(),
+                    &json!({"type":"error","code":"too_many_agents","maxAgents":RELAY_MAX_CATALOG_SESSIONS}),
                 );
                 return Ok(());
             }
@@ -1575,21 +1541,15 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 for item in &agents_arr {
                     if let Some(res) = reconcile_node_agent_tx(tx, &nid, item, now)? {
                         seen_agent_ids.insert(res.agent_id.clone());
-                        for pk in &res.affected_project_keys {
-                            affected_pks.insert(pk.clone());
-                        }
+                        affected_pks.extend(res.affected_project_keys.iter().cloned());
                         reconciled.push(res);
                     }
                 }
                 if prune_missing {
-                    let existing_ids: Vec<String> = tx
-                        .query(
-                            "SELECT agent_id FROM node_agents WHERE node_id = ?1",
-                            &[SqlVal::Text(nid.clone())],
-                        )?
-                        .into_iter()
-                        .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-                        .collect();
+                    let existing_ids = tx.query_col::<String>(
+                        "SELECT agent_id FROM node_agents WHERE node_id = ?1",
+                        sql_params!(&nid),
+                    )?;
                     for aid in existing_ids {
                         if !seen_agent_ids.contains(&aid) {
                             let _ = remove_node_agent_tx(tx, &nid, &aid, now)?;
@@ -1604,9 +1564,7 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                 for res in reconciled {
                     let rooms =
                         list_agent_rooms_tx(tx, res.current_session_id.as_deref(), res.archived)?;
-                    for rm in &rooms {
-                        room_names.insert(rm.clone());
-                    }
+                    room_names.extend(rooms.iter().cloned());
                     assignments.push(json!({
                         "agentId": res.agent_id,
                         "workspaceId": res.workspace_id,
@@ -1620,133 +1578,66 @@ fn handle_relay_v2_ws_frame<M: Meta>(
                     if let Some(rrow) = tx.query_opt(
                         "SELECT name, topic, representative, created_at, updated_at, next_seq, kind, workspace_id, project_key, archived_at \
                          FROM relay_rooms WHERE name = ?1",
-                        &[SqlVal::Text(rname)],
+                        sql_params!(&rname),
                     )? {
-                        let summary = build_room_summary_from_row_tx(tx, &rrow, &dev_names)?;
-                        rooms_out.push(summary);
+                        rooms_out.push(build_room_summary_from_row_tx(tx, &rrow, &dev_names)?);
                     }
                 }
                 Ok((assignments, rooms_out))
             })?;
-            transport.send_text(
+            send_json(
+                transport,
                 &att.conn_id,
-                &json!({
-                    "type": "agent.sync.ok",
-                    "assignments": assignments,
-                    "rooms": rooms_payload,
-                })
-                .to_string(),
+                &json!({ "type": "agent.sync.ok", "assignments": assignments, "rooms": rooms_payload }),
             );
         }
-        "room.join" => {
-            let room_raw = val.get("room").and_then(Value::as_str).unwrap_or("");
-            let rname = normalize_room_name(room_raw).to_owned();
-            let sid = val
-                .get("sessionId")
-                .or_else(|| val.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if valid_room_name(&rname) && valid_session_id(sid) {
-                let nid = node_id.clone();
-                let sid_c = sid.to_owned();
+        "room.join" | "room.leave" => {
+            let rname = normalize_room_name(val.get("room").and_then(Value::as_str).unwrap_or("")).to_owned();
+            let sid = val_str(val, &["sessionId", "session_id"]).unwrap_or("");
+            let valid = if msg_type == "room.join" {
+                valid_room_name(&rname) && valid_session_id(sid)
+            } else {
+                !rname.is_empty() && !sid.is_empty()
+            };
+            if valid {
                 meta.tx(|tx| {
                     // RFC-008 §4.2.1: silently ignore managed rooms (`workspace` / `project`).
-                    let room_kind = tx
-                        .query_opt(
-                            "SELECT kind FROM relay_rooms WHERE name = ?1",
-                            &[SqlVal::Text(rname.clone())],
-                        )?
-                        .and_then(|r| r.get_str(0).ok().map(str::to_owned));
-                    if room_kind.as_deref() == Some("custom") {
-                        let cwd_opt = tx
-                            .query_opt(
-                                "SELECT NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
-                                &[SqlVal::Text(sid_c.clone())],
-                            )?
-                            .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
-                        tx.execute(
-                            "INSERT OR IGNORE INTO relay_room_members (room, session_id, device, cwd, joined_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            &[
-                                SqlVal::Text(rname.clone()),
-                                SqlVal::Text(sid_c),
-                                SqlVal::Text(nid),
-                                cwd_opt.into(),
-                                SqlVal::Int(now),
-                            ],
-                        )?;
+                    if room_kind_tx(tx, &rname)?.as_deref() == Some("custom") {
+                        if msg_type == "room.join" {
+                            let cwd_opt = tx
+                                .query_scalar::<Option<String>>(
+                                    "SELECT NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
+                                    sql_params!(sid),
+                                )?
+                                .flatten();
+                            tx.execute(
+                                "INSERT OR IGNORE INTO relay_room_members (room, session_id, device, cwd, joined_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                sql_params!(&rname, sid, node_id, cwd_opt.as_deref(), now),
+                            )?;
+                        } else {
+                            tx.execute(
+                                "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+                                sql_params!(&rname, sid),
+                            )?;
+                        }
                     }
                     Ok(())
                 })?;
             }
         }
-        "room.leave" => {
-            let room_raw = val.get("room").and_then(Value::as_str).unwrap_or("");
-            let rname = normalize_room_name(room_raw).to_owned();
-            let sid = val
-                .get("sessionId")
-                .or_else(|| val.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !rname.is_empty() && !sid.is_empty() {
-                let sid_c = sid.to_owned();
-                meta.tx(|tx| {
-                    // RFC-008 §4.2.1: silently ignore managed rooms (`workspace` / `project`).
-                    let room_kind = tx
-                        .query_opt(
-                            "SELECT kind FROM relay_rooms WHERE name = ?1",
-                            &[SqlVal::Text(rname.clone())],
-                        )?
-                        .and_then(|r| r.get_str(0).ok().map(str::to_owned));
-                    if room_kind.as_deref() == Some("custom") {
-                        tx.execute(
-                            "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                            &[SqlVal::Text(rname), SqlVal::Text(sid_c)],
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        "send" => {
-            let from_sid = val
-                .get("fromSessionId")
-                .or_else(|| val.get("from_session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+        "send" | "board_update" | "state" => {
+            let keys: &[&str] = if msg_type == "send" {
+                &["fromSessionId", "from_session_id"]
+            } else {
+                &["sessionId", "session_id"]
+            };
             let mut virtual_att = att.clone();
             virtual_att.device_id = Some(node_id.clone());
-            virtual_att.session_id = from_sid;
+            virtual_att.session_id = val_str(val, keys).map(str::to_owned);
             return handle_relay_ws_frame(meta, transport, id_gen, &virtual_att, msg_type, val, now);
         }
-        "board_update" | "state" => {
-            let sid = val
-                .get("sessionId")
-                .or_else(|| val.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let mut virtual_att = att.clone();
-            virtual_att.device_id = Some(node_id.clone());
-            virtual_att.session_id = sid;
-            return handle_relay_ws_frame(meta, transport, id_gen, &virtual_att, msg_type, val, now);
-        }
-        _ => {
-            transport.send_text(
-                &att.conn_id,
-                &json!({
-                    "type": "error",
-                    "code": "unsupported_message_type",
-                    "message_type": msg_type,
-                })
-                .to_string(),
-            );
-        }
+        _ => send_unsupported_msg(transport, &att.conn_id, msg_type),
     }
     Ok(())
 }
@@ -1789,104 +1680,27 @@ fn handle_relay_ws_frame<M: Meta>(
             else {
                 return Ok(());
             };
-            let mid = msg_id.to_owned();
-            let sid_filter = att.session_id.clone();
-            let ack_info = meta.tx(|tx| {
-                let mb_deleted = if let Some(ref sid) = sid_filter {
-                    tx.execute(
-                        "DELETE FROM relay_mailbox WHERE id = ?1 AND session_id = ?2",
-                        &[SqlVal::Text(mid.clone()), SqlVal::Text(sid.clone())],
-                    )?
-                } else {
-                    tx.execute(
-                        "DELETE FROM relay_mailbox WHERE id = ?1",
-                        &[SqlVal::Text(mid.clone())],
-                    )?
-                };
-                let ev_updated = tx.execute(
-                    "UPDATE relay_events SET status = 'delivered', delivered_at = ?1 WHERE id = ?2 AND status = 'queued'",
-                    &[SqlVal::Int(now), SqlVal::Text(mid.clone())],
-                )?;
-                if mb_deleted == 0 && ev_updated == 0 {
-                    return Ok(None);
-                }
-                let ev_row = tx.query_opt(
-                    "SELECT from_json, to_json FROM relay_events WHERE id = ?1",
-                    &[SqlVal::Text(mid.clone())],
-                )?;
-                let Some(r) = ev_row else {
-                    return Ok(None);
-                };
-                let from_json = r.get_str(0)?.to_owned();
-                let to_json = r.get_str(1)?.to_owned();
-                let from_val: Value = serde_json::from_str(&from_json).unwrap_or(Value::Null);
-                let to_val: Value = serde_json::from_str(&to_json).unwrap_or(Value::Null);
-                let sender_sid = from_val
-                    .get("sessionId")
-                    .or_else(|| from_val.get("session_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let sender_conns = if let Some(ref s_sid) = sender_sid {
-                    tx.query(
-                        "SELECT conn_id FROM relay_online WHERE session_id = ?1",
-                        &[SqlVal::Text(s_sid.clone())],
-                    )?
-                    .into_iter()
-                    .filter_map(|cr| cr.get_str(0).ok().map(str::to_owned))
-                    .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                Ok(Some((sender_conns, to_val)))
-            })?;
-
-            if let Some((sender_conns, to_val)) = ack_info {
-                let status_frame = json!({
-                    "type": "status",
-                    "id": msg_id,
-                    "status": "delivered",
-                    "to": to_val,
-                    "at": now,
-                })
-                .to_string();
-                for scid in sender_conns {
-                    transport.send_text(&scid, &status_frame);
-                }
-            }
+            handle_relay_ack(meta, transport, msg_id, att.session_id.as_deref(), now, false)?;
         }
         "state" => {
             let Some(ref sid) = att.session_id else {
                 return Ok(());
             };
-            let sid_c = sid.clone();
-            let busy_upd = val
-                .get("state")
-                .and_then(Value::as_str)
-                .map(|s| s == "busy");
-            let name_upd = val.get("name").and_then(Value::as_str).map(str::to_owned);
-            let title_upd = val.get("title").and_then(Value::as_str).map(str::to_owned);
-            let model_upd = val.get("model").and_then(Value::as_str).map(str::to_owned);
+            let busy_upd = val.get("state").and_then(Value::as_str).map(|s| s == "busy");
+            let name_upd = val.get("name").and_then(Value::as_str);
+            let title_upd = val.get("title").and_then(Value::as_str);
+            let model_upd = val.get("model").and_then(Value::as_str);
             meta.tx(|tx| {
                 if let Some(b) = busy_upd {
                     tx.execute(
                         "UPDATE relay_online SET busy = ?1, state_since = ?2, last_seen_at = ?2 WHERE session_id = ?3",
-                        &[
-                            SqlVal::Int(i64::from(b)),
-                            SqlVal::Int(now),
-                            SqlVal::Text(sid_c.clone()),
-                        ],
+                        sql_params!(i64::from(b), now, sid),
                     )?;
                 }
                 if name_upd.is_some() || title_upd.is_some() || model_upd.is_some() {
                     tx.execute(
                         "UPDATE relay_online SET name = COALESCE(?1, name), title = COALESCE(?2, title), model = COALESCE(?3, model), last_seen_at = ?4 WHERE session_id = ?5",
-                        &[
-                            name_upd.into(),
-                            title_upd.into(),
-                            model_upd.into(),
-                            SqlVal::Int(now),
-                            SqlVal::Text(sid_c.clone()),
-                        ],
+                        sql_params!(name_upd, title_upd, model_upd, now, sid),
                     )?;
                 }
                 Ok(())
@@ -1894,40 +1708,33 @@ fn handle_relay_ws_frame<M: Meta>(
         }
         "send" | "relay" | "message" => {
             let client_id = val.get("clientId").and_then(Value::as_str).map(str::to_owned);
-            let target_sid = val
-                .get("toSessionId")
-                .or_else(|| val.get("to"))
-                .or_else(|| val.get("to_session_id"))
-                .or_else(|| val.get("target_session_id"))
-                .and_then(Value::as_str)
+            let target_sid = ["toSessionId", "to", "to_session_id", "target_session_id"]
+                .iter()
+                .find_map(|k| val.get(*k).and_then(Value::as_str))
                 .map(str::to_owned);
-            let room_name = val
-                .get("room")
-                .or_else(|| val.get("room_id"))
-                .and_then(Value::as_str)
+            let room_name = ["room", "room_id"]
+                .iter()
+                .find_map(|k| val.get(*k).and_then(Value::as_str))
                 .map(str::to_owned);
             let urgent = val.get("urgent").and_then(Value::as_bool).unwrap_or(false);
             let reply_to = val.get("replyTo").and_then(Value::as_str).map(str::to_owned);
             let hops = val.get("hops").and_then(Value::as_i64).unwrap_or(1);
-            let text_opt = val.get("text").and_then(Value::as_str).map(str::to_owned);
             let payload_val = val.get("payload").cloned().unwrap_or_else(|| val.clone());
-            let text_str = text_opt
-                .clone()
+            let text_str = val
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
                 .unwrap_or_else(|| payload_val.to_string());
 
             let sender_meta = meta.read(|tx| {
                 let dev_id = att.device_id.clone().unwrap_or_else(|| "web".to_owned());
                 let dev_name = tx
-                    .query_opt(
-                        "SELECT name FROM nodes WHERE id = ?1",
-                        &[SqlVal::Text(dev_id.clone())],
-                    )?
-                    .and_then(|r| r.get_str(0).ok().map(str::to_owned))
+                    .query_scalar::<String>("SELECT name FROM nodes WHERE id = ?1", sql_params!(&dev_id))?
                     .unwrap_or_else(|| dev_id.clone());
                 let online_row = if let Some(ref sid) = att.session_id {
                     tx.query_opt(
                         "SELECT name, title, project FROM relay_online WHERE session_id = ?1",
-                        &[SqlVal::Text(sid.clone())],
+                        sql_params!(sid),
                     )?
                     .map(|r| {
                         (
@@ -1950,17 +1757,9 @@ fn handle_relay_ws_frame<M: Meta>(
                     "deviceName": sender_meta.1,
                 });
                 if let Some((n, t, p)) = sender_meta.2 {
-                    if let Some(nv) = n {
-                        f["name"] = json!(nv);
-                    }
-                    if let Some(tv) = t {
-                        f["title"] = json!(tv);
-                    }
-                    if let Some(pv) = p
-                        && !pv.is_empty()
-                    {
-                        f["project"] = json!(pv);
-                    }
+                    set_opt(&mut f, "name", n);
+                    set_opt(&mut f, "title", t);
+                    set_opt(&mut f, "project", p.filter(|s| !s.is_empty()));
                 }
                 f
             } else {
@@ -1984,24 +1783,10 @@ fn handle_relay_ws_frame<M: Meta>(
 
             if text_str.len() > 32 * 1024 {
                 record_rejected_relay_event(
-                    meta,
-                    id_gen,
-                    now,
-                    &from_json,
-                    &reject_to_json,
-                    reject_room_opt.as_deref(),
-                    "too_large",
-                    urgent,
-                    reply_to.as_deref(),
-                    hops,
-                    &text_str,
+                    meta, id_gen, now, &from_json, &reject_to_json, reject_room_opt.as_deref(),
+                    "too_large", urgent, reply_to.as_deref(), hops, &text_str,
                 )?;
-                if let Some(ref cid) = client_id {
-                    transport.send_text(
-                        &att.conn_id,
-                        &json!({"type":"sent","clientId":cid,"status":"rejected","reason":"too_large"}).to_string(),
-                    );
-                }
+                send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "too_large");
                 return Ok(());
             }
 
@@ -2009,24 +1794,10 @@ fn handle_relay_ws_frame<M: Meta>(
                 && att.session_id.as_deref() == Some(t.as_str())
             {
                 record_rejected_relay_event(
-                    meta,
-                    id_gen,
-                    now,
-                    &from_json,
-                    &reject_to_json,
-                    None,
-                    "self",
-                    urgent,
-                    reply_to.as_deref(),
-                    hops,
-                    &text_str,
+                    meta, id_gen, now, &from_json, &reject_to_json, None, "self", urgent,
+                    reply_to.as_deref(), hops, &text_str,
                 )?;
-                if let Some(ref cid) = client_id {
-                    transport.send_text(
-                        &att.conn_id,
-                        &json!({"type":"sent","clientId":cid,"status":"rejected","reason":"self"}).to_string(),
-                    );
-                }
+                send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "self");
                 return Ok(());
             }
 
@@ -2036,24 +1807,11 @@ fn handle_relay_ws_frame<M: Meta>(
                 let room_to_json = room_to_val.to_string();
                 if !valid_room_name(&rname) {
                     record_rejected_relay_event(
-                        meta,
-                        id_gen,
-                        now,
-                        &from_json,
-                        &room_to_json,
-                        (!rname.is_empty()).then_some(rname.as_str()),
-                        "invalid",
-                        urgent,
-                        reply_to.as_deref(),
-                        hops,
-                        &text_str,
+                        meta, id_gen, now, &from_json, &room_to_json,
+                        (!rname.is_empty()).then_some(rname.as_str()), "invalid", urgent,
+                        reply_to.as_deref(), hops, &text_str,
                     )?;
-                    if let Some(ref cid) = client_id {
-                        transport.send_text(
-                            &att.conn_id,
-                            &json!({"type":"sent","clientId":cid,"status":"rejected","reason":"invalid"}).to_string(),
-                        );
-                    }
+                    send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "invalid");
                     return Ok(());
                 }
 
@@ -2070,14 +1828,8 @@ fn handle_relay_ws_frame<M: Meta>(
                     })
                     .unwrap_or_default();
                 let mut tokens = Vec::new();
-                for token in explicit_mentions
-                    .into_iter()
-                    .chain(extract_mentions(&text_str))
-                {
-                    if !tokens
-                        .iter()
-                        .any(|t: &String| t.eq_ignore_ascii_case(&token))
-                    {
+                for token in explicit_mentions.into_iter().chain(extract_mentions(&text_str)) {
+                    if !tokens.iter().any(|t: &String| t.eq_ignore_ascii_case(&token)) {
                         tokens.push(token);
                     }
                 }
@@ -2093,44 +1845,19 @@ fn handle_relay_ws_frame<M: Meta>(
                     now,
                 };
                 match deliver_room_message(
-                    meta,
-                    transport,
-                    id_gen,
-                    &rname,
-                    &room_to_json,
-                    att.session_id.as_deref(),
-                    true,
-                    &tokens,
-                    &spec,
+                    meta, transport, id_gen, &rname, &room_to_json, att.session_id.as_deref(),
+                    true, &tokens, &spec,
                 )? {
                     RoomSendOutcome::UnknownRoom => {
-                        if let Some(ref cid) = client_id {
-                            transport.send_text(
-                                &att.conn_id,
-                                &json!({"type":"sent","clientId":cid,"status":"rejected","reason":"unknown_room"}).to_string(),
-                            );
-                        }
+                        send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "unknown_room");
                     }
                     RoomSendOutcome::NotMember => {
-                        if let Some(ref cid) = client_id {
-                            transport.send_text(
-                                &att.conn_id,
-                                &json!({"type":"sent","clientId":cid,"status":"rejected","reason":"not_member"}).to_string(),
-                            );
-                        }
+                        send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "not_member");
                     }
                     RoomSendOutcome::RoomArchived => {
-                        if let Some(ref cid) = client_id {
-                            transport.send_text(
-                                &att.conn_id,
-                                &json!({"type":"sent","clientId":cid,"status":"rejected","reason":"room_archived"}).to_string(),
-                            );
-                        }
+                        send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "room_archived");
                     }
-                    RoomSendOutcome::Delivered {
-                        notified,
-                        unmatched,
-                    } => {
+                    RoomSendOutcome::Delivered { notified, unmatched } => {
                         if let Some(ref cid) = client_id {
                             let mut sent_frame = json!({
                                 "type": "sent",
@@ -2144,7 +1871,7 @@ fn handle_relay_ws_frame<M: Meta>(
                             if !unmatched.is_empty() {
                                 sent_frame["unmatched"] = json!(unmatched);
                             }
-                            transport.send_text(&att.conn_id, &sent_frame.to_string());
+                            send_json(transport, &att.conn_id, &sent_frame);
                         }
                     }
                 }
@@ -2166,16 +1893,13 @@ fn handle_relay_ws_frame<M: Meta>(
                     now,
                 };
                 deliver_direct_message(
-                    meta,
-                    transport,
-                    &target,
-                    &to_json,
+                    meta, transport, &target, &to_json,
                     (att.kind != WsKind::RelayNode).then_some(att.conn_id.as_str()),
-                    val.get("payload").map(|_| &payload_val),
-                    &spec,
+                    val.get("payload").map(|_| &payload_val), &spec,
                 )?;
                 if let Some(ref cid) = client_id {
-                    transport.send_text(
+                    send_json(
+                        transport,
                         &att.conn_id,
                         &json!({
                             "type": "sent",
@@ -2183,8 +1907,7 @@ fn handle_relay_ws_frame<M: Meta>(
                             "id": msg_id,
                             "status": "queued",
                             "to": to_val,
-                        })
-                        .to_string(),
+                        }),
                     );
                 }
             } else {
@@ -2198,59 +1921,33 @@ fn handle_relay_ws_frame<M: Meta>(
                     "sentAt": now,
                 })
                 .to_string();
-                for (cid, other) in transport.list_conns() {
-                    if cid != att.conn_id
-                        && matches!(other.kind, WsKind::RelayNode | WsKind::RelayBrowser)
-                        && other.hello_done
-                    {
-                        transport.send_text(&cid, &out_frame);
-                    }
-                }
+                broadcast_relay_conns(transport, &att.conn_id, &out_frame);
             }
         }
         "board_update" => {
             let sid_key = att
                 .session_id
                 .clone()
-                .or_else(|| {
-                    val.get("session_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+                .or_else(|| val.get("session_id").and_then(Value::as_str).map(str::to_owned))
                 .unwrap_or_else(|| "default".to_owned());
             let dev_name = att.device_id.clone().unwrap_or_else(|| "owner".to_owned());
-            let cards_json = val
-                .get("cards")
-                .or_else(|| val.get("data"))
-                .unwrap_or(val)
-                .to_string();
+            let data = val.get("cards").or_else(|| val.get("data")).unwrap_or(val);
+            let cards_json = data.to_string();
             meta.tx(|tx| {
                 tx.execute(
                     "INSERT INTO relay_boards (session_id, device, updated_at, received_at, cards_json) VALUES (?1, ?2, ?3, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET cards_json = excluded.cards_json, updated_at = excluded.updated_at, received_at = excluded.received_at",
-                    &[
-                        SqlVal::Text(sid_key),
-                        SqlVal::Text(dev_name),
-                        SqlVal::Int(now),
-                        SqlVal::Text(cards_json),
-                    ],
+                    sql_params!(&sid_key, &dev_name, now, &cards_json),
                 )?;
                 Ok(())
             })?;
             let bcast = json!({
                 "type": "board_update",
                 "from_session_id": att.session_id,
-                "data": val.get("cards").or_else(|| val.get("data")).unwrap_or(val),
+                "data": data,
                 "ts": now,
             })
             .to_string();
-            for (cid, other) in transport.list_conns() {
-                if cid != att.conn_id
-                    && matches!(other.kind, WsKind::RelayNode | WsKind::RelayBrowser)
-                    && other.hello_done
-                {
-                    transport.send_text(&cid, &bcast);
-                }
-            }
+            broadcast_relay_conns(transport, &att.conn_id, &bcast);
         }
         "room.join" | "room.leave" | "room.create" | "room.delete" | "room_join"
         | "room_leave" | "room_create" | "room_delete" => {
@@ -2261,62 +1958,22 @@ fn handle_relay_ws_frame<M: Meta>(
                 .unwrap_or("");
             let rname = normalize_room_name(raw_room).to_owned();
             let room_kind = if !rname.is_empty() {
-                meta.read(|tx| {
-                    Ok(tx
-                        .query_opt(
-                            "SELECT kind FROM relay_rooms WHERE name = ?1",
-                            &[SqlVal::Text(rname.clone())],
-                        )?
-                        .and_then(|r| r.get_str(0).ok().map(str::to_owned)))
-                })?
+                meta.read(|tx| room_kind_tx(tx, &rname))?
             } else {
                 None
             };
             if room_kind.as_deref().is_some_and(is_managed_room_kind) {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({
-                        "type": "error",
-                        "code": "managed_room",
-                        "room": rname,
-                    })
-                    .to_string(),
-                );
+                send_json(transport, &att.conn_id, &json!({ "type": "error", "code": "managed_room", "room": rname }));
             } else if room_kind.is_none()
                 && is_reserved_room_prefix(&rname)
-                && matches!(
-                    msg_type,
-                    "room.join" | "room.create" | "room_join" | "room_create"
-                )
+                && matches!(msg_type, "room.join" | "room.create" | "room_join" | "room_create")
             {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({
-                        "type": "error",
-                        "code": "reserved_room_prefix",
-                        "room": rname,
-                    })
-                    .to_string(),
-                );
+                send_json(transport, &att.conn_id, &json!({ "type": "error", "code": "reserved_room_prefix", "room": rname }));
             } else {
-                let err_frame = json!({
-                    "type": "error",
-                    "code": "unsupported_message_type",
-                    "message_type": msg_type,
-                })
-                .to_string();
-                transport.send_text(&att.conn_id, &err_frame);
+                send_unsupported_msg(transport, &att.conn_id, msg_type);
             }
         }
-        _ => {
-            let err_frame = json!({
-                "type": "error",
-                "code": "unsupported_message_type",
-                "message_type": msg_type,
-            })
-            .to_string();
-            transport.send_text(&att.conn_id, &err_frame);
-        }
+        _ => send_unsupported_msg(transport, &att.conn_id, msg_type),
     }
     Ok(())
 }
@@ -2342,51 +1999,30 @@ fn handle_node_ws_frame<M: Meta>(
                 now,
                 NODE_OPEN_RATE_PER_MIN,
             )? {
-                transport.close_conn(
-                    &att.conn_id,
-                    WS_CLOSE_RATE_LIMITED,
-                    "node_open_rate_limited",
-                );
+                transport.close_conn(&att.conn_id, WS_CLOSE_RATE_LIMITED, "node_open_rate_limited");
                 return Ok(());
             }
             let req_ref = val.get("ref").cloned().unwrap_or(Value::Null);
+            let refuse = |code: &str| {
+                send_json(transport, &att.conn_id, &json!({ "type": "refused", "ref": req_ref, "code": code }));
+            };
             let Some(node_id) = val.get("node").and_then(Value::as_str).map(str::to_owned) else {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({"type":"refused","ref":req_ref,"code":"unknown_node"}).to_string(),
-                );
+                refuse("unknown_node");
                 return Ok(());
             };
 
             let (node_active, client_open_count) = meta.read(|tx| {
-                let exists = tx
-                    .query_opt(
-                        "SELECT 1 FROM nodes WHERE id = ?1",
-                        &[SqlVal::Text(node_id.clone())],
-                    )?
-                    .is_some();
-                let count = tx
-                    .query_opt(
-                        "SELECT COUNT(*) FROM node_channels WHERE client_conn_id = ?1",
-                        &[SqlVal::Text(att.conn_id.clone())],
-                    )?
-                    .and_then(|r| r.get_i64(0).ok())
-                    .unwrap_or(0);
-                Ok((exists, count))
+                Ok((
+                    tx.exists("SELECT 1 FROM nodes WHERE id = ?1", sql_params!(&node_id))?,
+                    tx.query_count("SELECT COUNT(*) FROM node_channels WHERE client_conn_id = ?1", sql_params!(&att.conn_id))?,
+                ))
             })?;
             if !node_active {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({"type":"refused","ref":req_ref,"code":"unknown_node"}).to_string(),
-                );
+                refuse("unknown_node");
                 return Ok(());
             }
             if client_open_count as usize >= NODE_MAX_CHANNELS {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({"type":"refused","ref":req_ref,"code":"too_many_channels"})
-                        .to_string(),
-                );
+                refuse("too_many_channels");
                 return Ok(());
             }
 
@@ -2399,17 +2035,13 @@ fn handle_node_ws_frame<M: Meta>(
             // reconnect never steals channel opens.
             agent_conns.sort_by_key(|a| std::cmp::Reverse(a.1.accepted_at_ms));
             if agent_conns.is_empty() {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({"type":"refused","ref":req_ref,"code":"node_offline"}).to_string(),
-                );
+                refuse("node_offline");
                 return Ok(());
             }
 
             let mut ch_bytes = [0u8; 16];
             random_bytes(id_gen, &mut ch_bytes);
             let channel_id = base64url_encode(&ch_bytes);
-
             let client_session_short: String = att
                 .owner_session_hash
                 .as_deref()
@@ -2418,13 +2050,10 @@ fn handle_node_ws_frame<M: Meta>(
                 .chars()
                 .take(12)
                 .collect();
-
             let open_frame = json!({
                 "type": "open",
                 "channel": channel_id,
-                "client": {
-                    "session": client_session_short,
-                }
+                "client": { "session": client_session_short },
             })
             .to_string();
 
@@ -2447,27 +2076,17 @@ fn handle_node_ws_frame<M: Meta>(
                     delivered = true;
                     break;
                 }
-                let ch_c = channel_id.clone();
-                let _ = meta.tx(|tx| delete_node_channel(tx, &ch_c));
+                let _ = meta.tx(|tx| delete_node_channel(tx, &channel_id));
             }
 
             if !delivered {
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({"type":"refused","ref":req_ref,"code":"node_offline"}).to_string(),
-                );
+                refuse("node_offline");
                 return Ok(());
             }
-
-            transport.send_text(
+            send_json(
+                transport,
                 &att.conn_id,
-                &json!({
-                    "type": "opened",
-                    "ref": req_ref,
-                    "channel": channel_id,
-                    "node": node_id,
-                })
-                .to_string(),
+                &json!({ "type": "opened", "ref": req_ref, "channel": channel_id, "node": node_id }),
             );
         }
         "frame" => {
@@ -2482,8 +2101,7 @@ fn handle_node_ws_frame<M: Meta>(
                 transport.close_conn(&att.conn_id, WS_CLOSE_BAD_FRAME, "invalid_body");
                 return Ok(());
             }
-            let ch_opt = meta.read(|tx| get_node_channel(tx, channel_id))?;
-            let Some(ch) = ch_opt else {
+            let Some(ch) = meta.read(|tx| get_node_channel(tx, channel_id))? else {
                 return Ok(());
             };
             let (target, peer_gone_code) = if att.conn_id == ch.client_conn_id {
@@ -2494,55 +2112,31 @@ fn handle_node_ws_frame<M: Meta>(
                 transport.close_conn(&att.conn_id, WS_CLOSE_FORBIDDEN, "not_channel_participant");
                 return Ok(());
             };
-            let ch_c = channel_id.to_owned();
             let _ = meta.tx(|tx| {
-                tx.execute(
-                    "UPDATE node_channels SET last_seen_at = ?1 WHERE channel = ?2",
-                    &[SqlVal::Int(now), SqlVal::Text(ch_c)],
-                )?;
+                tx.execute("UPDATE node_channels SET last_seen_at = ?1 WHERE channel = ?2", sql_params!(now, channel_id))?;
                 Ok(())
             });
-            let sent = transport.send_text(
-                &target,
-                &json!({
-                    "type": "frame",
-                    "channel": channel_id,
-                    "body": body,
-                })
-                .to_string(),
-            );
-            if !sent {
-                let ch_c = channel_id.to_owned();
-                let _ = meta.tx(|tx| delete_node_channel(tx, &ch_c));
-                transport.send_text(
-                    &att.conn_id,
-                    &json!({
-                        "type": "close",
-                        "channel": channel_id,
-                        "code": peer_gone_code,
-                    })
-                    .to_string(),
-                );
+            if !send_json(transport, &target, &json!({ "type": "frame", "channel": channel_id, "body": body })) {
+                let _ = meta.tx(|tx| delete_node_channel(tx, channel_id));
+                send_json(transport, &att.conn_id, &json!({ "type": "close", "channel": channel_id, "code": peer_gone_code }));
             }
         }
         "close" => {
             let Some(channel_id) = val.get("channel").and_then(Value::as_str) else {
                 return Ok(());
             };
-            let ch_opt = meta.read(|tx| get_node_channel(tx, channel_id))?;
-            let Some(ch) = ch_opt else {
+            let Some(ch) = meta.read(|tx| get_node_channel(tx, channel_id))? else {
                 return Ok(());
             };
             let target = if att.conn_id == ch.client_conn_id {
-                ch.node_conn_id.clone()
+                ch.node_conn_id
             } else if att.conn_id == ch.node_conn_id {
-                ch.client_conn_id.clone()
+                ch.client_conn_id
             } else {
                 transport.close_conn(&att.conn_id, WS_CLOSE_FORBIDDEN, "not_channel_participant");
                 return Ok(());
             };
-            let ch_c = channel_id.to_owned();
-            meta.tx(|tx| delete_node_channel(tx, &ch_c))?;
+            meta.tx(|tx| delete_node_channel(tx, channel_id))?;
             transport.send_text(&target, &val.to_string());
         }
         "pending_deletes_ack" | "pending_delete_ack" => {
@@ -2552,38 +2146,17 @@ fn handle_node_ws_frame<M: Meta>(
             let Some(ref node_id) = att.node_id else {
                 return Ok(());
             };
-            let mut sids: Vec<String> = Vec::new();
-            if let Some(arr) = val.get("sessionIds").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        sids.push(s.to_owned());
-                    }
-                }
-            }
-            if let Some(s) = val
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sids.push(s.to_owned());
-            }
+            let sids = val_str_list(val, "sessionIds", &["sessionId"]);
             if !sids.is_empty() {
-                let nid = node_id.clone();
                 meta.tx(|tx| {
                     for sid in &sids {
-                        delete_pending_node_delete(tx, &nid, sid)?;
+                        delete_pending_node_delete(tx, node_id, sid)?;
                     }
                     Ok(())
                 })?;
             }
         }
-        _ => {
-            transport.send_text(
-                &att.conn_id,
-                &json!({"type":"error","code":"unsupported_message_type","message_type":msg_type}).to_string(),
-            );
-        }
+        _ => send_unsupported_msg(transport, &att.conn_id, msg_type),
     }
     Ok(())
 }
@@ -2639,52 +2212,20 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
         // Check out-of-process revocation (e.g. CLI `pika node revoke`).
         let revoked = match att.kind {
             WsKind::NodeAgent | WsKind::RelayNode => att.token_hash.as_deref().is_some_and(|h| {
-                let h = h.to_owned();
-                meta.read(|r| {
-                    Ok(r.query_opt(
-                        "SELECT 1 FROM nodes WHERE token_hash = ?1",
-                        &[SqlVal::Text(h)],
-                    )?
-                    .is_none())
-                })
-                .unwrap_or(false)
+                !meta.read(|r| r.exists("SELECT 1 FROM nodes WHERE token_hash = ?1", sql_params!(h))).unwrap_or(true)
             }),
             WsKind::NodeBrowser | WsKind::RelayBrowser => {
                 if let Some(h) = att.owner_token_hash.as_deref() {
-                    let h = h.to_owned();
-                    meta.read(|r| {
-                        Ok(r.query_opt(
-                            "SELECT 1 FROM owner_tokens WHERE token_hash = ?1",
-                            &[SqlVal::Text(h)],
-                        )?
-                        .is_none())
-                    })
-                    .unwrap_or(false)
+                    !meta.read(|r| r.exists("SELECT 1 FROM owner_tokens WHERE token_hash = ?1", sql_params!(h))).unwrap_or(true)
                 } else if let Some(sh) = att.owner_session_hash.as_deref() {
-                    let sh = sh.to_owned();
-                    meta.read(|r| {
-                        Ok(r.query_opt(
-                            "SELECT 1 FROM auth_sessions WHERE id_hash = ?1 AND expires_at > ?2",
-                            &[SqlVal::Text(sh), SqlVal::Int(now_ms)],
-                        )?
-                        .is_none())
-                    })
-                    .unwrap_or(false)
+                    !meta.read(|r| r.exists("SELECT 1 FROM auth_sessions WHERE id_hash = ?1 AND expires_at > ?2", sql_params!(sh, now_ms))).unwrap_or(true)
                 } else {
                     false
                 }
             }
         };
         if revoked {
-            close_alarm_conn(
-                meta,
-                transport,
-                &cid,
-                att.kind,
-                WS_CLOSE_UNAUTHORIZED,
-                "revoked",
-                &mut node_agent_closed,
-            );
+            close_alarm_conn(meta, transport, &cid, att.kind, WS_CLOSE_UNAUTHORIZED, "revoked", &mut node_agent_closed);
             continue;
         }
 
@@ -2695,21 +2236,12 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
         }
 
         if now_ms - att.last_seen_ms >= dead_after_ms {
-            close_alarm_conn(
-                meta,
-                transport,
-                &cid,
-                att.kind,
-                WS_CLOSE_GOING_AWAY,
-                "heartbeat_timeout",
-                &mut node_agent_closed,
-            );
+            close_alarm_conn(meta, transport, &cid, att.kind, WS_CLOSE_GOING_AWAY, "heartbeat_timeout", &mut node_agent_closed);
             continue;
         }
         v1_alive_count += 1;
         if now_ms - att.last_seen_ms >= heartbeat_ms {
-            let ping = json!({ "type": "ping", "at": now_ms, "ts": now_ms }).to_string();
-            transport.send_text(&cid, &ping);
+            send_json(transport, &cid, &json!({ "type": "ping", "at": now_ms, "ts": now_ms }));
         }
     }
 
@@ -2764,101 +2296,54 @@ fn deliver_room_message<M: Meta>(
     msg: &RelayMessageSpec<'_>,
 ) -> anyhow::Result<RoomSendOutcome> {
     let tx_outcome = meta.tx(|tx| {
+        let reject = |tx: &mut dyn MetaTx, reason: &str, outcome: RoomSendOutcome| -> anyhow::Result<Result<ResolvedMentions, RoomSendOutcome>> {
+            if record_reject_events {
+                insert_relay_event_tx(
+                    tx, msg.msg_id, msg.now, msg.from_json, to_json, Some(room), "[]", "rejected",
+                    Some(reason), None, msg.urgent, msg.reply_to, msg.hops, msg.text,
+                )?;
+            }
+            Ok(Err(outcome))
+        };
         let Some(rrow) = tx.query_opt(
             "SELECT next_seq, archived_at FROM relay_rooms WHERE name = ?1",
-            &[SqlVal::Text(room.to_owned())],
-        )?
-        else {
-            if record_reject_events {
-                tx.execute(
-                    "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, '[]', 'rejected', 'unknown_room', NULL, ?6, ?7, ?8, ?9)",
-                    &[
-                        SqlVal::Text(msg.msg_id.to_owned()),
-                        SqlVal::Int(msg.now),
-                        SqlVal::Text(msg.from_json.to_owned()),
-                        SqlVal::Text(to_json.to_owned()),
-                        SqlVal::Text(room.to_owned()),
-                        SqlVal::Int(i64::from(msg.urgent)),
-                        msg.reply_to.map(str::to_owned).into(),
-                        SqlVal::Int(msg.hops),
-                        SqlVal::Text(msg.text.to_owned()),
-                    ],
-                )?;
-            }
-            return Ok(Err(RoomSendOutcome::UnknownRoom));
+            sql_params!(room),
+        )? else {
+            return reject(tx, "unknown_room", RoomSendOutcome::UnknownRoom);
         };
         let seq = rrow.get_i64(0)?;
-        let archived_at = rrow.get_opt_i64(1)?;
-        if archived_at.is_some() {
-            if record_reject_events {
-                tx.execute(
-                    "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, '[]', 'rejected', 'room_archived', NULL, ?6, ?7, ?8, ?9)",
-                    &[
-                        SqlVal::Text(msg.msg_id.to_owned()),
-                        SqlVal::Int(msg.now),
-                        SqlVal::Text(msg.from_json.to_owned()),
-                        SqlVal::Text(to_json.to_owned()),
-                        SqlVal::Text(room.to_owned()),
-                        SqlVal::Int(i64::from(msg.urgent)),
-                        msg.reply_to.map(str::to_owned).into(),
-                        SqlVal::Int(msg.hops),
-                        SqlVal::Text(msg.text.to_owned()),
-                    ],
-                )?;
-            }
-            return Ok(Err(RoomSendOutcome::RoomArchived));
+        if rrow.get_opt_i64(1)?.is_some() {
+            return reject(tx, "room_archived", RoomSendOutcome::RoomArchived);
         }
-        if let Some(s) = sender_sid {
-            let member = tx
-                .query_opt(
-                    "SELECT 1 FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                    &[SqlVal::Text(room.to_owned()), SqlVal::Text(s.to_owned())],
-                )?
-                .is_some();
-            if !member {
-                if record_reject_events {
-                    tx.execute(
-                        "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, '[]', 'rejected', 'not_member', NULL, ?6, ?7, ?8, ?9)",
-                        &[
-                            SqlVal::Text(msg.msg_id.to_owned()),
-                            SqlVal::Int(msg.now),
-                            SqlVal::Text(msg.from_json.to_owned()),
-                            SqlVal::Text(to_json.to_owned()),
-                            SqlVal::Text(room.to_owned()),
-                            SqlVal::Int(i64::from(msg.urgent)),
-                            msg.reply_to.map(str::to_owned).into(),
-                            SqlVal::Int(msg.hops),
-                            SqlVal::Text(msg.text.to_owned()),
-                        ],
-                    )?;
-                }
-                return Ok(Err(RoomSendOutcome::NotMember));
-            }
+        if let Some(s) = sender_sid
+            && !tx.exists(
+                "SELECT 1 FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+                sql_params!(room, s),
+            )?
+        {
+            return reject(tx, "not_member", RoomSendOutcome::NotMember);
         }
 
         let dev_names = load_device_names(tx)?;
-        let m_rows = tx.query(
+        let members = tx.query_map(
             "SELECT m.session_id, COALESCE(o.device, m.device), COALESCE(o.name, m.name), \
              COALESCE(o.title, m.title), COALESCE(o.project, m.project), o.conn_id \
              FROM relay_room_members m \
              LEFT JOIN relay_online o ON o.session_id = m.session_id \
              WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
-            &[SqlVal::Text(room.to_owned())],
+            sql_params!(room),
+            |mr| {
+                let mut c = mr.cursor();
+                Ok(RoomMemberCandidate {
+                    session_id: c.take()?,
+                    device: c.take()?,
+                    name: c.take()?,
+                    title: c.take()?,
+                    project: c.take()?,
+                    conn_id: c.take()?,
+                })
+            },
         )?;
-        let mut members = Vec::with_capacity(m_rows.len());
-        for mr in m_rows {
-            members.push(RoomMemberCandidate {
-                session_id: mr.get_str(0)?.to_owned(),
-                device: mr.get_opt_str(1)?.map(str::to_owned),
-                name: mr.get_opt_str(2)?.map(str::to_owned),
-                title: mr.get_opt_str(3)?.map(str::to_owned),
-                project: mr.get_opt_str(4)?.map(str::to_owned),
-                conn_id: mr.get_opt_str(5)?.map(str::to_owned),
-            });
-        }
         let resolved = resolve_room_mentions(tokens, &members, sender_sid, &dev_names);
         let mentions_json =
             serde_json::to_string(&resolved.resolved_ids).unwrap_or_else(|_| "[]".to_owned());
@@ -2867,43 +2352,18 @@ fn deliver_room_message<M: Meta>(
 
         tx.execute(
             "UPDATE relay_rooms SET next_seq = ?1, updated_at = ?2 WHERE name = ?3",
-            &[
-                SqlVal::Int(seq + 1),
-                SqlVal::Int(msg.now),
-                SqlVal::Text(room.to_owned()),
-            ],
+            sql_params!(seq + 1, msg.now, room),
         )?;
         tx.execute(
             "INSERT INTO relay_room_messages (room, seq, id, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            &[
-                SqlVal::Text(room.to_owned()),
-                SqlVal::Int(seq),
-                SqlVal::Text(msg.msg_id.to_owned()),
-                SqlVal::Text(msg.from_json.to_owned()),
-                SqlVal::Text(msg.text.to_owned()),
-                SqlVal::Text(mentions_json.clone()),
-                SqlVal::Text(notified_json),
-                SqlVal::Int(i64::from(msg.urgent)),
-                msg.reply_to.map(str::to_owned).into(),
-                SqlVal::Int(msg.hops),
-                SqlVal::Int(msg.now),
-            ],
+            sql_params!(
+                room, seq, msg.msg_id, msg.from_json, msg.text, &mentions_json, &notified_json,
+                i64::from(msg.urgent), msg.reply_to, msg.hops, msg.now,
+            ),
         )?;
-        tx.execute(
-            "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'delivered', NULL, ?2, ?7, ?8, ?9, ?10)",
-            &[
-                SqlVal::Text(msg.msg_id.to_owned()),
-                SqlVal::Int(msg.now),
-                SqlVal::Text(msg.from_json.to_owned()),
-                SqlVal::Text(to_json.to_owned()),
-                SqlVal::Text(room.to_owned()),
-                SqlVal::Text(mentions_json),
-                SqlVal::Int(i64::from(msg.urgent)),
-                msg.reply_to.map(str::to_owned).into(),
-                SqlVal::Int(msg.hops),
-                SqlVal::Text(msg.text.to_owned()),
-            ],
+        insert_relay_event_tx(
+            tx, msg.msg_id, msg.now, msg.from_json, to_json, Some(room), &mentions_json,
+            "delivered", None, Some(msg.now), msg.urgent, msg.reply_to, msg.hops, msg.text,
         )?;
         Ok(Ok(resolved))
     })?;
@@ -2924,42 +2384,18 @@ fn deliver_room_message<M: Meta>(
             for (msid, mcid) in &resolved.online_conns {
                 let mb_id = id_gen.next_ulid(msg.now);
                 let mb_to = json!({ "sessionId": msid }).to_string();
-                tx.execute(
-                    "INSERT INTO relay_mailbox (id, session_id, owner, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at) VALUES (?1, ?2, 'owner', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    &[
-                        SqlVal::Text(mb_id.clone()),
-                        SqlVal::Text(msid.clone()),
-                        SqlVal::Text(msg.from_json.to_owned()),
-                        SqlVal::Text(mb_to),
-                        SqlVal::Text(room.to_owned()),
-                        SqlVal::Text(mentions_json.clone()),
-                        SqlVal::Text(msg.text.to_owned()),
-                        SqlVal::Int(i64::from(msg.urgent)),
-                        msg.reply_to.map(str::to_owned).into(),
-                        SqlVal::Int(msg.hops),
-                        SqlVal::Int(msg.now),
-                    ],
+                insert_relay_mailbox_tx(
+                    tx, &mb_id, msid, msg.from_json, &mb_to, Some(room), &mentions_json,
+                    msg.text, msg.urgent, msg.reply_to, msg.hops, msg.now,
                 )?;
                 online_envelopes.push((msid.clone(), mcid.clone(), mb_id));
             }
             for msid in &resolved.offline_sessions {
                 let mb_id = id_gen.next_ulid(msg.now);
                 let mb_to = json!({ "sessionId": msid }).to_string();
-                tx.execute(
-                    "INSERT INTO relay_mailbox (id, session_id, owner, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at) VALUES (?1, ?2, 'owner', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    &[
-                        SqlVal::Text(mb_id),
-                        SqlVal::Text(msid.clone()),
-                        SqlVal::Text(msg.from_json.to_owned()),
-                        SqlVal::Text(mb_to),
-                        SqlVal::Text(room.to_owned()),
-                        SqlVal::Text(mentions_json.clone()),
-                        SqlVal::Text(msg.text.to_owned()),
-                        SqlVal::Int(i64::from(msg.urgent)),
-                        msg.reply_to.map(str::to_owned).into(),
-                        SqlVal::Int(msg.hops),
-                        SqlVal::Int(msg.now),
-                    ],
+                insert_relay_mailbox_tx(
+                    tx, &mb_id, msid, msg.from_json, &mb_to, Some(room), &mentions_json,
+                    msg.text, msg.urgent, msg.reply_to, msg.hops, msg.now,
                 )?;
             }
             Ok(())
@@ -2981,10 +2417,8 @@ fn deliver_room_message<M: Meta>(
             if !resolved.resolved_ids.is_empty() {
                 push_frame["mentions"] = json!(resolved.resolved_ids);
             }
-            if let Some(rt) = msg.reply_to {
-                push_frame["replyTo"] = json!(rt);
-            }
-            transport.send_text(&mcid, &push_frame.to_string());
+            set_opt(&mut push_frame, "replyTo", msg.reply_to);
+            send_json(transport, &mcid, &push_frame);
         }
     }
 
@@ -3004,41 +2438,18 @@ fn deliver_direct_message<M: Meta>(
     msg: &RelayMessageSpec<'_>,
 ) -> anyhow::Result<()> {
     let targets = meta.tx(|tx| {
-        tx.execute(
-            "INSERT INTO relay_events (id, at, from_json, to_json, room, mentions_json, status, reason, delivered_at, urgent, reply_to, hops, text) VALUES (?1, ?2, ?3, ?4, NULL, '[]', 'queued', NULL, NULL, ?5, ?6, ?7, ?8)",
-            &[
-                SqlVal::Text(msg.msg_id.to_owned()),
-                SqlVal::Int(msg.now),
-                SqlVal::Text(msg.from_json.to_owned()),
-                SqlVal::Text(to_json.to_owned()),
-                SqlVal::Int(i64::from(msg.urgent)),
-                msg.reply_to.map(str::to_owned).into(),
-                SqlVal::Int(msg.hops),
-                SqlVal::Text(msg.text.to_owned()),
-            ],
+        insert_relay_event_tx(
+            tx, msg.msg_id, msg.now, msg.from_json, to_json, None, "[]", "queued", None, None,
+            msg.urgent, msg.reply_to, msg.hops, msg.text,
         )?;
-        tx.execute(
-            "INSERT INTO relay_mailbox (id, session_id, owner, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at) VALUES (?1, ?2, 'owner', ?3, ?4, NULL, '[]', ?5, ?6, ?7, ?8, ?9)",
-            &[
-                SqlVal::Text(msg.msg_id.to_owned()),
-                SqlVal::Text(target.to_owned()),
-                SqlVal::Text(msg.from_json.to_owned()),
-                SqlVal::Text(to_json.to_owned()),
-                SqlVal::Text(msg.text.to_owned()),
-                SqlVal::Int(i64::from(msg.urgent)),
-                msg.reply_to.map(str::to_owned).into(),
-                SqlVal::Int(msg.hops),
-                SqlVal::Int(msg.now),
-            ],
+        insert_relay_mailbox_tx(
+            tx, msg.msg_id, target, msg.from_json, to_json, None, "[]", msg.text, msg.urgent,
+            msg.reply_to, msg.hops, msg.now,
         )?;
-        let rows = tx.query(
+        tx.query_col::<String>(
             "SELECT conn_id FROM relay_online WHERE session_id = ?1",
-            &[SqlVal::Text(target.to_owned())],
-        )?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-            .collect::<Vec<_>>())
+            sql_params!(target),
+        )
     })?;
 
     let mut out_frame = json!({
@@ -3052,12 +2463,8 @@ fn deliver_direct_message<M: Meta>(
         "hops": msg.hops,
         "sentAt": msg.now,
     });
-    if let Some(rt) = msg.reply_to {
-        out_frame["replyTo"] = json!(rt);
-    }
-    if let Some(p) = payload {
-        out_frame["payload"] = p.clone();
-    }
+    set_opt(&mut out_frame, "replyTo", msg.reply_to);
+    set_opt(&mut out_frame, "payload", payload);
     let out_str = out_frame.to_string();
     for tcid in targets {
         if skip_conn_id != Some(tcid.as_str()) {
@@ -3148,21 +2555,7 @@ pub fn valid_workspace_slug(slug: &str) -> bool {
 }
 
 pub fn normalize_workspace_slug(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !out.is_empty() && !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 48 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_owned();
+    let trimmed = slugify_ascii(raw, 48);
     if valid_workspace_slug(&trimmed) {
         trimmed
     } else {
@@ -3179,28 +2572,10 @@ fn normalize_project_room_slug(project_name: Option<&str>, project_key: &str) ->
             if let Some(url) = project_key.strip_prefix("repo:") {
                 util::repository_label(url)
             } else {
-                project_key
-                    .rsplit([':', '/'])
-                    .next()
-                    .unwrap_or("project")
-                    .to_owned()
+                project_key.rsplit([':', '/']).next().unwrap_or("project").to_owned()
             }
         });
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !out.is_empty() && !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 42 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_owned();
+    let trimmed = slugify_ascii(&raw, 42);
     if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
         "project".to_owned()
     } else {
@@ -3221,12 +2596,7 @@ fn allocate_managed_room_name(
     let clean_slug: String = slug.chars().take(max_base_len).collect();
     let base = format!("{prefix}{}", clean_slug.trim_end_matches('-'));
     if valid_room_name(&base)
-        && tx
-            .query_opt(
-                "SELECT 1 FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(base.clone())],
-            )?
-            .is_none()
+        && !tx.exists("SELECT 1 FROM relay_rooms WHERE name = ?1", sql_params!(&base))?
     {
         return Ok(base);
     }
@@ -3235,24 +2605,14 @@ fn allocate_managed_room_name(
         let suffix_len = if attempt < 16 { 4 } else { 8 };
         let suffix = &hash[..suffix_len];
         let keep = 64usize.saturating_sub(prefix.len() + 1 + suffix_len);
-        let trunc_slug: String = clean_slug
-            .chars()
-            .take(keep)
-            .collect::<String>()
-            .trim_end_matches('-')
-            .to_owned();
+        let trunc_slug: String = clean_slug.chars().take(keep).collect::<String>().trim_end_matches('-').to_owned();
         let candidate = if trunc_slug.is_empty() {
             format!("{prefix}{suffix}")
         } else {
             format!("{prefix}{trunc_slug}-{suffix}")
         };
         if valid_room_name(&candidate)
-            && tx
-                .query_opt(
-                    "SELECT 1 FROM relay_rooms WHERE name = ?1",
-                    &[SqlVal::Text(candidate.clone())],
-                )?
-                .is_none()
+            && !tx.exists("SELECT 1 FROM relay_rooms WHERE name = ?1", sql_params!(&candidate))?
         {
             return Ok(candidate);
         }
@@ -3387,20 +2747,11 @@ fn resolve_room_mentions(
             let mut target = json!({ "sessionId": member.session_id });
             if let Some(ref d) = member.device {
                 target["device"] = json!(d);
-                let dname = dev_names.get(d).map(String::as_str).unwrap_or(d.as_str());
-                target["deviceName"] = json!(dname);
+                target["deviceName"] = json!(dev_names.get(d).map(String::as_str).unwrap_or(d.as_str()));
             }
-            if let Some(ref n) = member.name {
-                target["name"] = json!(n);
-            }
-            if let Some(ref t) = member.title {
-                target["title"] = json!(t);
-            }
-            if let Some(ref p) = member.project
-                && !p.is_empty()
-            {
-                target["project"] = json!(p);
-            }
+            set_opt(&mut target, "name", member.name.as_deref());
+            set_opt(&mut target, "title", member.title.as_deref());
+            set_opt(&mut target, "project", member.project.as_deref().filter(|p| !p.is_empty()));
             notified_targets.push(target);
             if let Some(ref cid) = member.conn_id {
                 online_conns.push((member.session_id.clone(), cid.clone()));
@@ -3500,22 +2851,18 @@ pub fn valid_deck_key(key: &str) -> bool {
         .is_some_and(|(project, node)| valid_project(project) && valid_node_id(node))
 }
 
+fn parse_json_arr(s: Option<&str>) -> Value {
+    s.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| json!([]))
+}
+
 fn parse_online_session_row(r: &SqlRow) -> anyhow::Result<Value> {
-    let session_id = r.get_str(0)?.to_owned();
-    let device = r.get_str(1)?.to_owned();
-    let device_name = r.get_str(2)?.to_owned();
-    let host = r.get_str(3)?.to_owned();
-    let name = r.get_opt_str(4)?.map(str::to_owned);
-    let title = r.get_opt_str(5)?.map(str::to_owned);
-    let cwd = r.get_str(6)?.to_owned();
-    let project = r.get_str(7)?.to_owned();
-    let model = r.get_opt_str(8)?.map(str::to_owned);
-    let busy = r.get_i64(9).unwrap_or(0) != 0;
-    let pi_version = r.get_opt_str(10)?.map(str::to_owned);
-    let connected_at = r.get_i64(11)?;
-    let state_since = r.get_i64(12)?;
-    let last_seen_at = r.get_i64(13)?;
-    let recorded = r.get_i64(14).unwrap_or(0) != 0;
+    let mut c = r.cursor();
+    let (session_id, device, device_name, host) = (c.str()?, c.str()?, c.str()?, c.str()?);
+    let (name, title, cwd, project, model) = (c.opt_str()?, c.opt_str()?, c.str()?, c.str()?, c.opt_str()?);
+    let busy = c.take::<Option<i64>>()?.unwrap_or(0) != 0;
+    let pi_version = c.opt_str()?;
+    let (connected_at, state_since, last_seen_at) = (c.take::<i64>()?, c.take::<i64>()?, c.take::<i64>()?);
+    let recorded = c.take::<Option<i64>>()?.unwrap_or(0) != 0;
 
     let mut obj = json!({
         "id": session_id,
@@ -3530,36 +2877,21 @@ fn parse_online_session_row(r: &SqlRow) -> anyhow::Result<Value> {
         "lastSeenAt": format_iso_ms(last_seen_at),
         "recorded": recorded,
     });
-    if let Some(v) = name {
-        obj["name"] = json!(v);
-    }
-    if let Some(v) = title {
-        obj["title"] = json!(v);
-    }
-    if let Some(v) = model {
-        obj["model"] = json!(v);
-    }
-    if let Some(v) = pi_version {
-        obj["piVersion"] = json!(v);
-    }
+    set_opt(&mut obj, "name", name);
+    set_opt(&mut obj, "title", title);
+    set_opt(&mut obj, "model", model);
+    set_opt(&mut obj, "piVersion", pi_version);
     Ok(obj)
 }
 
 fn parse_room_member_row(r: &SqlRow) -> anyhow::Result<Value> {
-    let session_id = r.get_str(0)?.to_owned();
-    let device = r.get_opt_str(1)?.map(str::to_owned);
-    let device_name = r.get_opt_str(2)?.map(str::to_owned);
-    let name = r.get_opt_str(3)?.map(str::to_owned);
-    let title = r.get_opt_str(4)?.map(str::to_owned);
-    let project = r.get_opt_str(5)?.map(str::to_owned);
-    let model = r.get_opt_str(6)?.map(str::to_owned);
-    let joined_at = r.get_i64(7)?;
-    let busy_opt = r.get_opt_i64(8)?;
-    let cwd = r
-        .get_opt_str(9)?
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let online = busy_opt.is_some();
+    let mut c = r.cursor();
+    let session_id = c.str()?;
+    let (device, device_name, name, title, project, model) =
+        (c.opt_str()?, c.opt_str()?, c.opt_str()?, c.opt_str()?, c.opt_str()?, c.opt_str()?);
+    let joined_at: i64 = c.take()?;
+    let busy_opt: Option<i64> = c.take()?;
+    let cwd = c.opt_str()?.filter(|s| !s.is_empty());
     let state = match busy_opt {
         Some(busy) if busy != 0 => "busy",
         Some(_) => "idle",
@@ -3569,28 +2901,18 @@ fn parse_room_member_row(r: &SqlRow) -> anyhow::Result<Value> {
     let mut obj = json!({
         "sessionId": session_id,
         "state": state,
-        "online": online,
+        "online": busy_opt.is_some(),
         "joinedAt": format_iso_ms(joined_at),
     });
     if let Some(v) = device {
-        obj["device"] = json!(v.clone());
+        obj["device"] = json!(v);
         obj["deviceName"] = json!(device_name.unwrap_or(v));
     }
-    if let Some(v) = name {
-        obj["name"] = json!(v);
-    }
-    if let Some(v) = title {
-        obj["title"] = json!(v);
-    }
-    if let Some(v) = project {
-        obj["project"] = json!(v);
-    }
-    if let Some(v) = model {
-        obj["model"] = json!(v);
-    }
-    if let Some(v) = cwd {
-        obj["cwd"] = json!(v);
-    }
+    set_opt(&mut obj, "name", name);
+    set_opt(&mut obj, "title", title);
+    set_opt(&mut obj, "project", project);
+    set_opt(&mut obj, "model", model);
+    set_opt(&mut obj, "cwd", cwd);
     Ok(obj)
 }
 
@@ -3599,27 +2921,18 @@ fn parse_room_message_row(
     room_name: &str,
     dev_names: &BTreeMap<String, String>,
 ) -> anyhow::Result<Value> {
-    let id = r.get_str(0)?.to_owned();
-    let seq = r.get_i64(1)?;
-    let mut from_val: Value = r
-        .get_opt_str(2)?
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
+    let mut c = r.cursor();
+    let (id, seq) = (c.str()?, c.take::<i64>()?);
+    let mut from_val: Value = c.opt_json_or_default()?;
     enrich_device_name(&mut from_val, dev_names);
-    let text = r.get_str(3)?.to_owned();
-    let mentions: Value = r
-        .get_opt_str(4)?
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!([]));
-    let mut notified: Value = r
-        .get_opt_str(5)?
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!([]));
+    let text = c.str()?;
+    let mentions = parse_json_arr(c.opt_str()?);
+    let mut notified = parse_json_arr(c.opt_str()?);
     enrich_targets_array(&mut notified, dev_names);
-    let urgent = r.get_i64(6).unwrap_or(0) != 0;
-    let reply_to = r.get_opt_str(7)?.map(str::to_owned);
-    let hops = r.get_i64(8).unwrap_or(0);
-    let at = r.get_i64(9)?;
+    let urgent = c.take::<Option<i64>>()?.unwrap_or(0) != 0;
+    let reply_to = c.opt_str()?;
+    let hops = c.take::<Option<i64>>()?.unwrap_or(0);
+    let at: i64 = c.take()?;
     let mut msg = json!({
         "id": id,
         "seq": seq,
@@ -3632,22 +2945,15 @@ fn parse_room_message_row(
         "hops": hops,
         "at": format_iso_ms(at),
     });
-    if let Some(rt) = reply_to {
-        msg["replyTo"] = json!(rt);
-    }
+    set_opt(&mut msg, "replyTo", reply_to);
     Ok(msg)
 }
 
 fn parse_board_row(r: &SqlRow, include_online: bool) -> anyhow::Result<Value> {
-    let session_id = r.get_str(0)?.to_owned();
-    let device = r.get_str(1)?.to_owned();
-    let device_name = r.get_str(2)?.to_owned();
-    let updated_at = r.get_i64(3)?;
-    let received_at = r.get_i64(4)?;
-    let mut cards: Value = r
-        .get_opt_str(5)?
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(json!([]));
+    let mut c = r.cursor();
+    let (session_id, device, device_name) = (c.str()?, c.str()?, c.str()?);
+    let (updated_at, received_at) = (c.take::<i64>()?, c.take::<i64>()?);
+    let mut cards = parse_json_arr(c.opt_str()?);
     if let Some(arr) = cards.as_array_mut() {
         for card in arr {
             if let Some(obj) = card.as_object_mut() {
@@ -3662,10 +2968,9 @@ fn parse_board_row(r: &SqlRow, include_online: bool) -> anyhow::Result<Value> {
             }
         }
     }
-    let name = r.get_opt_str(6)?.map(str::to_owned);
-    let title = r.get_opt_str(7)?.map(str::to_owned);
-    let project = r.get_opt_str(8)?.filter(|s| !s.is_empty()).map(str::to_owned);
-    let online = r.get_i64(9).unwrap_or(0) != 0;
+    let (name, title) = (c.opt_str()?, c.opt_str()?);
+    let project = c.opt_str()?.filter(|s| !s.is_empty());
+    let online = c.take::<Option<i64>>()?.unwrap_or(0) != 0;
 
     let mut obj = json!({
         "sessionId": session_id,
@@ -3675,15 +2980,9 @@ fn parse_board_row(r: &SqlRow, include_online: bool) -> anyhow::Result<Value> {
         "receivedAt": format_iso_ms(received_at),
         "cards": cards,
     });
-    if let Some(v) = name {
-        obj["name"] = json!(v);
-    }
-    if let Some(v) = title {
-        obj["title"] = json!(v);
-    }
-    if let Some(v) = project {
-        obj["project"] = json!(v);
-    }
+    set_opt(&mut obj, "name", name);
+    set_opt(&mut obj, "title", title);
+    set_opt(&mut obj, "project", project);
     if include_online {
         obj["online"] = json!(online);
     }
@@ -3692,7 +2991,7 @@ fn parse_board_row(r: &SqlRow, include_online: bool) -> anyhow::Result<Value> {
 
 pub fn http_relay_sessions<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
     meta.read(|tx| {
-        let rows = tx.query(
+        let items = tx.query_map(
             "SELECT o.session_id, o.device, COALESCE(d.name, o.device), \
                     o.host, o.name, o.title, o.cwd, o.project, o.model, o.busy, o.pi_version, \
                     o.connected_at, o.state_since, o.last_seen_at, \
@@ -3701,40 +3000,20 @@ pub fn http_relay_sessions<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
              LEFT JOIN nodes d ON d.id = o.device \
              ORDER BY LOWER(COALESCE(d.name, o.device)) ASC, o.device ASC, o.connected_at DESC, o.session_id ASC LIMIT 500",
             &[],
+            parse_online_session_row,
         )?;
-        let mut items = Vec::with_capacity(rows.len());
-        for r in rows {
-            items.push(parse_online_session_row(&r)?);
-        }
         Ok(json!({ "items": items }))
     })
     .map_err(HubHttpError::from_err)
 }
 
 pub fn http_relay_remembered<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
-    meta.read(|tx| {
-        let rows = list_relay_remembered(tx)?;
-        Ok(json!({ "items": rows }))
-    })
-    .map_err(HubHttpError::from_err)
+    meta.read(|tx| Ok(json!({ "items": list_relay_remembered(tx)? })))
+        .map_err(HubHttpError::from_err)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_room_summary_tx(
-    tx: &dyn MetaRead,
-    rname: &str,
-    topic: Option<String>,
-    representative: Option<String>,
-    created_at: i64,
-    updated_at: i64,
-    next_seq: i64,
-    kind: &str,
-    workspace_id: Option<String>,
-    project_key: Option<String>,
-    archived_at: Option<i64>,
-    dev_names: &BTreeMap<String, String>,
-) -> anyhow::Result<Value> {
-    let m_rows = tx.query(
+fn query_room_members_json_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<Vec<Value>> {
+    tx.query_map(
         "SELECT m.session_id, COALESCE(o.device, m.device), \
          COALESCE(d.name, COALESCE(o.device, m.device)), \
          COALESCE(o.name, m.name), COALESCE(o.title, m.title), \
@@ -3744,50 +3023,74 @@ fn build_room_summary_tx(
          LEFT JOIN relay_online o ON o.session_id = m.session_id \
          LEFT JOIN nodes d ON d.id = COALESCE(o.device, m.device) \
          WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
-        &[SqlVal::Text(rname.to_owned())],
-    )?;
-    let mut members = Vec::with_capacity(m_rows.len());
-    for mr in m_rows {
-        members.push(parse_room_member_row(&mr)?);
-    }
+        sql_params!(room),
+        parse_room_member_row,
+    )
+}
 
-    let last_msg = tx
-        .query_opt(
-            "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
-             FROM relay_room_messages WHERE room = ?1 ORDER BY seq DESC LIMIT 1",
-            &[SqlVal::Text(rname.to_owned())],
-        )?
-        .map(|mr| parse_room_message_row(&mr, rname, dev_names))
-        .transpose()?;
+struct SessionMetaLookup {
+    device: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+    project: Option<String>,
+    model: Option<String>,
+    cwd: Option<String>,
+}
 
-    let message_count = (next_seq - 1).max(0);
-    let mut obj = json!({
-        "name": rname,
-        "kind": kind,
-        "createdAt": format_iso_ms(created_at),
-        "updatedAt": format_iso_ms(updated_at),
-        "messageCount": message_count,
-        "members": members,
-    });
-    if let Some(t) = topic {
-        obj["topic"] = json!(t);
+fn lookup_online_or_session_tx(
+    tx: &dyn MetaRead,
+    sid: &str,
+    merge_session_fallback: bool,
+) -> anyhow::Result<Option<SessionMetaLookup>> {
+    if let Some(orow) = tx.query_opt(
+        "SELECT device, name, title, project, model, NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
+        sql_params!(sid),
+    )? {
+        let mut c = orow.cursor();
+        let mut meta = SessionMetaLookup {
+            device: c.take()?,
+            name: c.take()?,
+            title: c.take()?,
+            project: c.take()?,
+            model: c.take()?,
+            cwd: c.take()?,
+        };
+        if merge_session_fallback
+            && (meta.title.is_none() || meta.project.is_none() || meta.cwd.is_none())
+            && let Some(srow) = tx.query_opt(
+                "SELECT title, project, NULLIF(cwd, '') FROM sessions WHERE id = ?1",
+                sql_params!(sid),
+            )?
+        {
+            let mut sc = srow.cursor();
+            let (st, sp, scwd): (Option<String>, Option<String>, Option<String>) = (sc.take()?, sc.take()?, sc.take()?);
+            if meta.title.is_none() {
+                meta.title = st;
+            }
+            if meta.project.is_none() {
+                meta.project = sp;
+            }
+            if meta.cwd.is_none() {
+                meta.cwd = scwd;
+            }
+        }
+        return Ok(Some(meta));
     }
-    if let Some(rep) = representative {
-        obj["representative"] = json!(rep);
+    if let Some(srow) = tx.query_opt(
+        "SELECT device, title, project, NULLIF(cwd, '') FROM sessions WHERE id = ?1",
+        sql_params!(sid),
+    )? {
+        let mut sc = srow.cursor();
+        return Ok(Some(SessionMetaLookup {
+            device: sc.take()?,
+            name: None,
+            title: sc.take()?,
+            project: sc.take()?,
+            model: None,
+            cwd: sc.take()?,
+        }));
     }
-    if let Some(wid) = workspace_id {
-        obj["workspaceId"] = json!(wid);
-    }
-    if let Some(pk) = project_key {
-        obj["projectKey"] = json!(pk);
-    }
-    if let Some(arch) = archived_at {
-        obj["archivedAt"] = json!(format_iso_ms(arch));
-    }
-    if let Some(last) = last_msg {
-        obj["lastMessage"] = last;
-    }
-    Ok(obj)
+    Ok(None)
 }
 
 fn build_room_summary_from_row_tx(
@@ -3795,30 +3098,36 @@ fn build_room_summary_from_row_tx(
     r: &SqlRow,
     dev_names: &BTreeMap<String, String>,
 ) -> anyhow::Result<Value> {
-    let name = r.get_str(0)?.to_owned();
-    let topic = r.get_opt_str(1)?.map(str::to_owned);
-    let representative = r.get_opt_str(2)?.map(str::to_owned);
-    let created_at = r.get_i64(3)?;
-    let updated_at = r.get_i64(4)?;
-    let next_seq = r.get_i64(5).unwrap_or(1);
-    let kind = r.get_opt_str(6)?.unwrap_or("custom").to_owned();
-    let workspace_id = r.get_opt_str(7)?.map(str::to_owned);
-    let project_key = r.get_opt_str(8)?.map(str::to_owned);
-    let archived_at = r.get_opt_i64(9)?;
-    build_room_summary_tx(
-        tx,
-        &name,
-        topic,
-        representative,
-        created_at,
-        updated_at,
-        next_seq,
-        &kind,
-        workspace_id,
-        project_key,
-        archived_at,
-        dev_names,
-    )
+    let mut c = r.cursor();
+    let (rname, topic, representative) = (c.str()?, c.opt_str()?, c.opt_str()?);
+    let (created_at, updated_at) = (c.take::<i64>()?, c.take::<i64>()?);
+    let next_seq = c.take::<Option<i64>>()?.unwrap_or(1);
+    let kind = c.opt_str()?.unwrap_or("custom");
+    let (workspace_id, project_key, archived_at) = (c.opt_str()?, c.opt_str()?, c.take::<Option<i64>>()?);
+
+    let members = query_room_members_json_tx(tx, rname)?;
+    let last_msg = tx.query_opt_map(
+        "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
+         FROM relay_room_messages WHERE room = ?1 ORDER BY seq DESC LIMIT 1",
+        sql_params!(rname),
+        |mr| parse_room_message_row(mr, rname, dev_names),
+    )?;
+
+    let mut obj = json!({
+        "name": rname,
+        "kind": kind,
+        "createdAt": format_iso_ms(created_at),
+        "updatedAt": format_iso_ms(updated_at),
+        "messageCount": (next_seq - 1).max(0),
+        "members": members,
+    });
+    set_opt(&mut obj, "topic", topic);
+    set_opt(&mut obj, "representative", representative);
+    set_opt(&mut obj, "workspaceId", workspace_id);
+    set_opt(&mut obj, "projectKey", project_key);
+    set_opt(&mut obj, "archivedAt", archived_at.map(format_iso_ms));
+    set_opt(&mut obj, "lastMessage", last_msg);
+    Ok(obj)
 }
 
 pub fn http_relay_rooms_list<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
@@ -3831,21 +3140,13 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
 ) -> Result<Value, HubHttpError> {
     meta.read(|tx| {
         let dev_names = load_device_names(tx)?;
-        let sql = if include_archived {
+        let where_clause = if include_archived { "" } else { "WHERE r.archived_at IS NULL " };
+        let sql = format!(
             "SELECT r.name, r.topic, r.representative, r.created_at, r.updated_at, r.next_seq, \
                     r.kind, r.workspace_id, r.project_key, r.archived_at \
-             FROM relay_rooms r ORDER BY r.updated_at DESC, r.name ASC LIMIT 600"
-        } else {
-            "SELECT r.name, r.topic, r.representative, r.created_at, r.updated_at, r.next_seq, \
-                    r.kind, r.workspace_id, r.project_key, r.archived_at \
-             FROM relay_rooms r WHERE r.archived_at IS NULL \
-             ORDER BY r.updated_at DESC, r.name ASC LIMIT 600"
-        };
-        let rows = tx.query(sql, &[])?;
-        let mut items = Vec::with_capacity(rows.len());
-        for r in rows {
-            items.push(build_room_summary_from_row_tx(tx, &r, &dev_names)?);
-        }
+             FROM relay_rooms r {where_clause}ORDER BY r.updated_at DESC, r.name ASC LIMIT 600"
+        );
+        let items = tx.query_map(&sql, &[], |r| build_room_summary_from_row_tx(tx, r, &dev_names))?;
         Ok(json!({ "items": items }))
     })
     .map_err(HubHttpError::from_err)
@@ -3861,7 +3162,7 @@ fn read_room_detail_tx(
     let Some(room_row) = tx.query_opt(
         "SELECT name, topic, representative, created_at, updated_at, next_seq, kind, workspace_id, project_key, archived_at \
          FROM relay_rooms WHERE name = ?1",
-        &[SqlVal::Text(name.to_owned())],
+        sql_params!(name),
     )?
     else {
         return Ok(None);
@@ -3875,21 +3176,15 @@ fn read_room_detail_tx(
     let msg_rows = tx.query(
         "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
          FROM relay_room_messages WHERE room = ?1 AND seq > ?2 ORDER BY seq DESC LIMIT ?3",
-        &[
-            SqlVal::Text(rname.clone()),
-            SqlVal::Int(after_i64),
-            SqlVal::Int(clamped_limit),
-        ],
+        sql_params!(&rname, after_i64, clamped_limit),
     )?;
-    let mut messages = Vec::with_capacity(msg_rows.len());
-    for mr in msg_rows.into_iter().rev() {
-        messages.push(parse_room_message_row(&mr, &rname, &dev_names)?);
-    }
+    let messages: Vec<Value> = msg_rows
+        .iter()
+        .rev()
+        .map(|mr| parse_room_message_row(mr, &rname, &dev_names))
+        .collect::<anyhow::Result<_>>()?;
 
-    Ok(Some(json!({
-        "room": room_summary,
-        "messages": messages,
-    })))
+    Ok(Some(json!({ "room": room_summary, "messages": messages })))
 }
 
 fn deserialize_present_opt_str<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -3941,103 +3236,44 @@ pub fn http_relay_room_create<M: Meta>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let now = clock.now_ms();
-    let clean_c = clean.clone();
-    let members = input.members;
     meta.tx(|tx| -> anyhow::Result<Result<Value, HubHttpError>> {
-        let existing_kind = tx
-            .query_opt(
-                "SELECT kind FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(clean_c.clone())],
-            )?
-            .and_then(|r| r.get_str(0).ok().map(str::to_owned));
+        let existing_kind = room_kind_tx(tx, &clean)?;
         let room_exists = existing_kind.is_some();
         if let Some(ref kind) = existing_kind {
             if is_managed_room_kind(kind) {
                 return Ok(Err(HubHttpError::new(403, "managed_room")));
             }
         } else {
-            if is_reserved_room_prefix(&clean_c) {
+            if is_reserved_room_prefix(&clean) {
                 return Ok(Err(HubHttpError::new(400, "reserved_room_prefix")));
             }
-            let room_count = tx
-                .query_opt(
-                    "SELECT COUNT(*) FROM relay_rooms WHERE kind = 'custom'",
-                    &[],
-                )?
-                .map(|r| r.get_i64(0))
-                .transpose()?
-                .unwrap_or(0);
-            if room_count >= MAX_ROOMS_PER_KIND {
+            if tx.query_count("SELECT COUNT(*) FROM relay_rooms WHERE kind = 'custom'", &[])? >= MAX_ROOMS_PER_KIND {
                 return Ok(Err(HubHttpError::new(429, "mailbox_full")));
             }
         }
 
         let existing_members: HashSet<String> = if room_exists {
-            tx.query(
-                "SELECT session_id FROM relay_room_members WHERE room = ?1",
-                &[SqlVal::Text(clean_c.clone())],
-            )?
-            .into_iter()
-            .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-            .collect()
+            tx.query_col::<String>("SELECT session_id FROM relay_room_members WHERE room = ?1", sql_params!(&clean))?
+                .into_iter()
+                .collect()
         } else {
             HashSet::new()
         };
 
-        struct ResolvedMemberRow {
-            session_id: String,
-            device: Option<String>,
-            name: Option<String>,
-            title: Option<String>,
-            project: Option<String>,
-            model: Option<String>,
-            cwd: Option<String>,
-        }
-        let mut resolved_members: Vec<ResolvedMemberRow> = Vec::new();
+        let mut resolved_members: Vec<(String, SessionMetaLookup)> = Vec::new();
         let mut new_member_ids = HashSet::new();
-
-        for sid in &members {
+        for sid in &input.members {
             let s = sid.trim();
             if s.is_empty() {
                 continue;
             }
             let already_member = existing_members.contains(s);
-            let online = tx.query_opt(
-                "SELECT device, name, title, project, model, NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
-                &[SqlVal::Text(s.to_owned())],
-            )?;
-            if let Some(orow) = online {
+            if let Some(found) = lookup_online_or_session_tx(tx, s, false)? {
                 if !already_member {
                     new_member_ids.insert(s.to_owned());
                 }
-                resolved_members.push(ResolvedMemberRow {
-                    session_id: s.to_owned(),
-                    device: orow.get_opt_str(0)?.map(str::to_owned),
-                    name: orow.get_opt_str(1)?.map(str::to_owned),
-                    title: orow.get_opt_str(2)?.map(str::to_owned),
-                    project: orow.get_opt_str(3)?.map(str::to_owned),
-                    model: orow.get_opt_str(4)?.map(str::to_owned),
-                    cwd: orow.get_opt_str(5)?.map(str::to_owned),
-                });
-            } else if let Some(srow) = tx.query_opt(
-                "SELECT device, title, project, NULLIF(cwd, '') FROM sessions WHERE id = ?1",
-                &[SqlVal::Text(s.to_owned())],
-            )? {
-                if !already_member {
-                    new_member_ids.insert(s.to_owned());
-                }
-                resolved_members.push(ResolvedMemberRow {
-                    session_id: s.to_owned(),
-                    device: srow.get_opt_str(0)?.map(str::to_owned),
-                    name: None,
-                    title: srow.get_opt_str(1)?.map(str::to_owned),
-                    project: srow.get_opt_str(2)?.map(str::to_owned),
-                    model: None,
-                    cwd: srow.get_opt_str(3)?.map(str::to_owned),
-                });
-            } else if already_member {
-                // Already a member of this room; keep existing row untouched
-            } else {
+                resolved_members.push((s.to_owned(), found));
+            } else if !already_member {
                 return Ok(Err(HubHttpError::new(400, "unknown_session")));
             }
         }
@@ -4053,38 +3289,18 @@ pub fn http_relay_room_create<M: Meta>(
              ON CONFLICT(name) DO UPDATE SET \
              representative = COALESCE(excluded.representative, relay_rooms.representative), \
              updated_at = excluded.updated_at",
-            &[
-                SqlVal::Text(clean_c.clone()),
-                initial_topic.into(),
-                SqlVal::Int(now),
-                representative.into(),
-            ],
+            sql_params!(&clean, initial_topic, now, representative.as_deref()),
         )?;
         if let Some(new_topic) = topic_update {
-            tx.execute(
-                "UPDATE relay_rooms SET topic = ?1 WHERE name = ?2",
-                &[new_topic.into(), SqlVal::Text(clean_c.clone())],
+            tx.execute("UPDATE relay_rooms SET topic = ?1 WHERE name = ?2", sql_params!(new_topic, &clean))?;
+        }
+        for (sid, m) in resolved_members {
+            upsert_room_member_tx(
+                tx, &clean, &sid, m.device.as_deref(), m.name.as_deref(), m.title.as_deref(),
+                m.project.as_deref(), m.model.as_deref(), m.cwd.as_deref(), now, false,
             )?;
         }
-        for m in resolved_members {
-            tx.execute(
-                "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-                 ON CONFLICT(room, session_id) DO NOTHING",
-                &[
-                    SqlVal::Text(clean_c.clone()),
-                    SqlVal::Text(m.session_id),
-                    m.device.into(),
-                    m.name.into(),
-                    m.title.into(),
-                    m.project.into(),
-                    m.model.into(),
-                    m.cwd.into(),
-                    SqlVal::Int(now),
-                ],
-            )?;
-        }
-        match read_room_detail_tx(tx, &clean_c, 200, 0)? {
+        match read_room_detail_tx(tx, &clean, 200, 0)? {
             Some(v) => Ok(Ok(v)),
             None => Ok(Err(HubHttpError::new(500, "internal_error"))),
         }
@@ -4112,14 +3328,8 @@ fn announce_room_representative(
     if conn_ids.is_empty() {
         return;
     }
-    let mut frame = json!({
-        "type": "room",
-        "room": room,
-        "at": format_iso_ms(now_ms),
-    });
-    if let Some(rep) = representative {
-        frame["representative"] = json!(rep);
-    }
+    let mut frame = json!({ "type": "room", "room": room, "at": format_iso_ms(now_ms) });
+    set_opt(&mut frame, "representative", representative);
     let text = frame.to_string();
     for cid in conn_ids {
         transport.send_text(cid, &text);
@@ -4134,24 +3344,15 @@ pub fn http_relay_room_delete<M: Meta>(
 ) -> Result<bool, HubHttpError> {
     let clean = normalize_room_name(name).to_owned();
     let now = clock.now_ms();
-    struct RoomDeleteTxOutcome {
-        deleted: bool,
-        had_rep: bool,
-        notify_conns: Vec<String>,
-    }
-    let res = meta
-        .tx(|tx| -> anyhow::Result<Result<RoomDeleteTxOutcome, HubHttpError>> {
-            let clean_c = clean.clone();
-            let room_row = tx.query_opt(
+    type DeleteRoomOutcome = Result<(bool, bool, Vec<String>), HubHttpError>;
+    let (deleted, had_rep, notify_conns) = meta
+        .tx(|tx| -> anyhow::Result<DeleteRoomOutcome> {
+            let Some(room_row) = tx.query_opt(
                 "SELECT kind, representative FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(clean_c.clone())],
-            )?;
-            let Some(room_row) = room_row else {
-                return Ok(Ok(RoomDeleteTxOutcome {
-                    deleted: false,
-                    had_rep: false,
-                    notify_conns: Vec::new(),
-                }));
+                sql_params!(&clean),
+            )?
+            else {
+                return Ok(Ok((false, false, Vec::new())));
             };
             let kind = room_row.get_opt_str(0)?.unwrap_or("custom");
             if is_managed_room_kind(kind) {
@@ -4159,52 +3360,14 @@ pub fn http_relay_room_delete<M: Meta>(
             }
             let rep_opt = room_row.get_opt_str(1)?.map(str::to_owned);
             let notify_conns = if let Some(ref rep) = rep_opt {
-                let mut conns: BTreeSet<String> = tx
-                    .query(
-                        "SELECT o.conn_id FROM relay_room_members m \
-                         JOIN relay_online o ON o.session_id = m.session_id \
-                         WHERE m.room = ?1",
-                        &[SqlVal::Text(clean_c.clone())],
-                    )?
-                    .into_iter()
-                    .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-                    .collect();
-                if let Some(rep_row) = tx.query_opt(
-                    "SELECT conn_id FROM relay_online WHERE session_id = ?1",
-                    &[SqlVal::Text(rep.clone())],
-                )? && let Ok(cid) = rep_row.get_str(0)
-                {
-                    conns.insert(cid.to_owned());
-                }
-                conns.into_iter().collect::<Vec<_>>()
+                collect_room_rep_conns_tx(tx, &clean, Some(rep))?
             } else {
                 Vec::new()
             };
-
-            tx.execute(
-                "DELETE FROM relay_room_messages WHERE room = ?1",
-                &[SqlVal::Text(clean_c.clone())],
-            )?;
-            tx.execute(
-                "DELETE FROM relay_room_members WHERE room = ?1",
-                &[SqlVal::Text(clean_c.clone())],
-            )?;
-            let n = tx.execute(
-                "DELETE FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(clean_c)],
-            )?;
-            Ok(Ok(RoomDeleteTxOutcome {
-                deleted: n > 0,
-                had_rep: rep_opt.is_some(),
-                notify_conns,
-            }))
+            let n = delete_room_cascade_tx(tx, &clean)?;
+            Ok(Ok((n > 0, rep_opt.is_some(), notify_conns)))
         })
-        .map_err(HubHttpError::from_err)?;
-    let RoomDeleteTxOutcome {
-        deleted,
-        had_rep,
-        notify_conns,
-    } = res?;
+        .map_err(HubHttpError::from_err)??;
     if deleted && had_rep {
         announce_room_representative(transport, &clean, None, &notify_conns, now);
     }
@@ -4215,34 +3378,12 @@ pub fn http_relay_room_members_list<M: Meta>(
     meta: &M,
     name: &str,
 ) -> Result<Option<Value>, HubHttpError> {
-    let clean = normalize_room_name(name).to_owned();
+    let clean = normalize_room_name(name);
     meta.read(|tx| {
-        let exists = tx
-            .query_opt(
-                "SELECT 1 FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(clean.clone())],
-            )?
-            .is_some();
-        if !exists {
+        if !tx.exists("SELECT 1 FROM relay_rooms WHERE name = ?1", sql_params!(clean))? {
             return Ok(None);
         }
-        let rows = tx.query(
-            "SELECT m.session_id, COALESCE(o.device, m.device), \
-             COALESCE(d.name, COALESCE(o.device, m.device)), \
-             COALESCE(o.name, m.name), COALESCE(o.title, m.title), \
-             COALESCE(o.project, m.project), COALESCE(o.model, m.model), \
-             m.joined_at, o.busy, COALESCE(NULLIF(o.cwd, ''), NULLIF(m.cwd, '')) \
-             FROM relay_room_members m \
-             LEFT JOIN relay_online o ON o.session_id = m.session_id \
-             LEFT JOIN nodes d ON d.id = COALESCE(o.device, m.device) \
-             WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
-            &[SqlVal::Text(clean)],
-        )?;
-        let mut items = Vec::with_capacity(rows.len());
-        for r in rows {
-            items.push(parse_room_member_row(&r)?);
-        }
-        Ok(Some(json!({ "items": items })))
+        Ok(Some(json!({ "items": query_room_members_json_tx(tx, clean)? })))
     })
     .map_err(HubHttpError::from_err)
 }
@@ -4279,40 +3420,31 @@ fn resolve_session_owner_tx(
     member_device: Option<&str>,
     now_ms: i64,
 ) -> anyhow::Result<Option<String>> {
-    if let Some(row) = tx.query_opt(
-        "SELECT device FROM sessions WHERE id = ?1",
-        &[SqlVal::Text(sid.to_owned())],
-    )? && let Some(dev) = row.get_opt_str(0)?
-        && !dev.is_empty()
+    if let Some(dev) = tx
+        .query_scalar::<Option<String>>("SELECT device FROM sessions WHERE id = ?1", sql_params!(sid))?
+        .flatten()
+        .filter(|d| !d.is_empty())
     {
-        return Ok(Some(dev.to_owned()));
+        return Ok(Some(dev));
     }
-    if let Some(mdev) = member_device
-        && !mdev.is_empty()
-    {
+    if let Some(mdev) = member_device.filter(|d| !d.is_empty()) {
         return Ok(Some(mdev.to_owned()));
     }
-    if let Some(row) = tx.query_opt(
-        "SELECT device FROM relay_online WHERE session_id = ?1",
-        &[SqlVal::Text(sid.to_owned())],
-    )? && let Some(dev) = row.get_opt_str(0)?
-        && !dev.is_empty()
+    if let Some(dev) = tx
+        .query_scalar::<Option<String>>("SELECT device FROM relay_online WHERE session_id = ?1", sql_params!(sid))?
+        .flatten()
+        .filter(|d| !d.is_empty())
     {
-        return Ok(Some(dev.to_owned()));
+        return Ok(Some(dev));
     }
     if let Some(row) = tx.query_opt(
         "SELECT device, until_ms FROM relay_remembered WHERE session_id = ?1",
-        &[SqlVal::Text(sid.to_owned())],
+        sql_params!(sid),
     )? {
         let dev = row.get_str(0)?.to_owned();
-        let until_ms = row.get_i64(1)?;
-        let has_mailbox = tx
-            .query_opt(
-                "SELECT 1 FROM relay_mailbox WHERE session_id = ?1 LIMIT 1",
-                &[SqlVal::Text(sid.to_owned())],
-            )?
-            .is_some();
-        if until_ms > now_ms || has_mailbox {
+        if row.get_i64(1)? > now_ms
+            || tx.exists("SELECT 1 FROM relay_mailbox WHERE session_id = ?1 LIMIT 1", sql_params!(sid))?
+        {
             return Ok(Some(dev));
         }
     }
@@ -4329,328 +3461,172 @@ fn apply_room_member_inner<M: Meta>(
     topic: Option<String>,
 ) -> Result<Value, HubHttpError> {
     let clean_room = normalize_room_name(room).to_owned();
-    if !valid_room_name(&clean_room) {
-        return Err(HubHttpError::new(400, "invalid"));
-    }
     let sid = input.session_id.trim().to_owned();
-    if !valid_session_id(&sid) {
+    if !valid_room_name(&clean_room) || !valid_session_id(&sid) {
         return Err(HubHttpError::new(400, "invalid"));
     }
     let parsed_action = match input.action.as_deref().map(str::trim) {
-        None => WorkerRoomAction::Join,
-        Some("add") | Some("join") => WorkerRoomAction::Join,
-        Some("remove") | Some("leave") => WorkerRoomAction::Leave,
+        None | Some("add" | "join") => WorkerRoomAction::Join,
+        Some("remove" | "leave") => WorkerRoomAction::Leave,
         Some("represent") => WorkerRoomAction::Represent,
         Some("unrepresent") => WorkerRoomAction::Unrepresent,
-        Some(_) => {
-            return Err(HubHttpError::new(400, "invalid"));
-        }
+        Some(_) => return Err(HubHttpError::new(400, "invalid")),
     };
     let clean_topic = topic
         .map(|t| t.trim().chars().take(200).collect::<String>())
         .filter(|t| !t.is_empty());
     let now = clock.now_ms();
-    let acting_dev = acting_device.map(str::to_owned);
 
-    struct RoomMemberTxOutcome {
-        detail: Value,
-        rep_changed: Option<Option<String>>,
-        notify_conns: Vec<String>,
-    }
+    type MemberApplyOutcome = Result<(Value, Option<Option<String>>, Vec<String>), HubHttpError>;
+    let (detail, rep_changed, notify_conns) = meta
+        .tx(|tx| -> anyhow::Result<MemberApplyOutcome> {
+            let member_row = tx.query_opt(
+                "SELECT device FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+                sql_params!(&clean_room, &sid),
+            )?;
+            let already_member = member_row.is_some();
+            let member_device = member_row.and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
 
-    let result = meta
-        .tx(|tx| -> anyhow::Result<Result<RoomMemberTxOutcome, HubHttpError>> {
-                let member_row = tx.query_opt(
-                    "SELECT device FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                    &[SqlVal::Text(clean_room.clone()), SqlVal::Text(sid.clone())],
-                )?;
-                let already_member = member_row.is_some();
-                let member_device = member_row
-                    .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
-
-                if let Some(ref dev) = acting_dev {
-                    match resolve_session_owner_tx(tx, &sid, member_device.as_deref(), now)? {
-                        None => {
-                            return Ok(Err(HubHttpError::new(400, "unknown_session")));
-                        }
-                        Some(owner) if &owner != dev => {
-                            return Ok(Err(HubHttpError::new(403, "not_owner")));
-                        }
-                        Some(_) => {}
-                    }
+            if let Some(dev) = acting_device {
+                match resolve_session_owner_tx(tx, &sid, member_device.as_deref(), now)? {
+                    None => return Ok(Err(HubHttpError::new(400, "unknown_session"))),
+                    Some(owner) if owner != dev => return Ok(Err(HubHttpError::new(403, "not_owner"))),
+                    Some(_) => {}
                 }
+            }
 
-                let room_row = tx.query_opt(
-                    "SELECT representative, kind, archived_at FROM relay_rooms WHERE name = ?1",
-                    &[SqlVal::Text(clean_room.clone())],
-                )?;
-                let previous_rep = room_row
-                    .as_ref()
-                    .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
-                let existing_kind = room_row
-                    .as_ref()
-                    .and_then(|r| r.get_opt_str(1).ok().flatten().map(str::to_owned));
-                let existing_archived_at = room_row
-                    .as_ref()
-                    .and_then(|r| r.get_opt_i64(2).ok().flatten());
-                let is_managed = existing_kind.as_deref().is_some_and(is_managed_room_kind);
+            let room_row = tx.query_opt(
+                "SELECT representative, kind, archived_at FROM relay_rooms WHERE name = ?1",
+                sql_params!(&clean_room),
+            )?;
+            let previous_rep = room_row.as_ref().and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
+            let is_managed = room_row
+                .as_ref()
+                .and_then(|r| r.get_opt_str(1).ok().flatten())
+                .is_some_and(is_managed_room_kind);
+            let existing_archived = room_row.as_ref().and_then(|r| r.get_opt_i64(2).ok().flatten()).is_some();
 
-                // RFC-008 §4.2.1: managed rooms (`workspace` / `project`) reject HTTP join/leave
-                // mutations with `403 managed_room`, while allowing `represent`/`unrepresent` by
-                // current members on active managed rooms.
-                if is_managed {
-                    match parsed_action {
-                        WorkerRoomAction::Join | WorkerRoomAction::Leave => {
-                            return Ok(Err(HubHttpError::new(403, "managed_room")));
+            // RFC-008 §4.2.1: managed rooms (`workspace` / `project`) reject HTTP join/leave
+            // mutations with `403 managed_room`, while allowing `represent`/`unrepresent` by
+            // current members on active managed rooms.
+            if is_managed
+                && (matches!(parsed_action, WorkerRoomAction::Join | WorkerRoomAction::Leave)
+                    || !already_member
+                    || existing_archived)
+            {
+                return Ok(Err(HubHttpError::new(403, "managed_room")));
+            }
+
+            match parsed_action {
+                WorkerRoomAction::Join | WorkerRoomAction::Represent => {
+                    if room_row.is_none() {
+                        if is_reserved_room_prefix(&clean_room) {
+                            return Ok(Err(HubHttpError::new(400, "reserved_room_prefix")));
                         }
-                        WorkerRoomAction::Represent | WorkerRoomAction::Unrepresent => {
-                            if !already_member || existing_archived_at.is_some() {
-                                return Ok(Err(HubHttpError::new(403, "managed_room")));
-                            }
+                        if tx.query_count("SELECT COUNT(*) FROM relay_rooms WHERE kind = 'custom'", &[])? >= MAX_ROOMS_PER_KIND {
+                            return Ok(Err(HubHttpError::new(429, "mailbox_full")));
                         }
                     }
-                }
 
-                match parsed_action {
-                    WorkerRoomAction::Join | WorkerRoomAction::Represent => {
-                        if room_row.is_none() {
-                            if is_reserved_room_prefix(&clean_room) {
-                                return Ok(Err(HubHttpError::new(400, "reserved_room_prefix")));
-                            }
-                            let room_count = tx
-                                .query_opt(
-                                    "SELECT COUNT(*) FROM relay_rooms WHERE kind = 'custom'",
-                                    &[],
-                                )?
-                                .map(|r| r.get_i64(0))
-                                .transpose()?
-                                .unwrap_or(0);
-                            if room_count >= MAX_ROOMS_PER_KIND {
-                                return Ok(Err(HubHttpError::new(429, "mailbox_full")));
-                            }
-                        }
-
-                        let online = tx.query_opt(
-                            "SELECT device, name, title, project, model, NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
-                            &[SqlVal::Text(sid.clone())],
-                        )?;
-                        let session_row = if online.is_none() {
-                            tx.query_opt(
-                                "SELECT device, title, project, NULLIF(cwd, '') FROM sessions WHERE id = ?1",
-                                &[SqlVal::Text(sid.clone())],
-                            )?
-                        } else {
-                            None
-                        };
-                        let remembered_owner = if online.is_none()
-                            && session_row.is_none()
-                            && !already_member
-                        {
-                            resolve_session_owner_tx(tx, &sid, member_device.as_deref(), now)?
-                        } else {
-                            None
-                        };
-
-                        if online.is_none()
-                            && session_row.is_none()
-                            && !already_member
-                            && remembered_owner.is_none()
-                        {
-                            return Ok(Err(HubHttpError::new(400, "unknown_session")));
-                        }
-
-                        if !already_member && room_row.is_some() {
-                            let mem_count = tx
-                                .query_opt(
-                                    "SELECT COUNT(*) FROM relay_room_members WHERE room = ?1",
-                                    &[SqlVal::Text(clean_room.clone())],
-                                )?
-                                .map(|r| r.get_i64(0))
-                                .transpose()?
-                                .unwrap_or(0);
-                            if mem_count >= 200 {
-                                return Ok(Err(HubHttpError::new(429, "room_full")));
-                            }
-                        }
-
-                        let (dev, name, title, project, model, cwd) = if let Some(orow) = online {
-                            (
-                                orow.get_opt_str(0)?.map(str::to_owned).or(input.device),
-                                orow.get_opt_str(1)?.map(str::to_owned).or(input.name),
-                                orow.get_opt_str(2)?.map(str::to_owned).or(input.title),
-                                orow.get_opt_str(3)?.map(str::to_owned).or(input.project),
-                                orow.get_opt_str(4)?.map(str::to_owned).or(input.model),
-                                orow.get_opt_str(5)?.map(str::to_owned),
-                            )
-                        } else if let Some(srow) = session_row {
-                            (
-                                srow.get_opt_str(0)?.map(str::to_owned).or(input.device),
-                                input.name,
-                                srow.get_opt_str(1)?.map(str::to_owned).or(input.title),
-                                srow.get_opt_str(2)?.map(str::to_owned).or(input.project),
-                                input.model,
-                                srow.get_opt_str(3)?.map(str::to_owned),
-                            )
-                        } else {
-                            (
-                                input.device.or(remembered_owner),
-                                input.name,
-                                input.title,
-                                input.project,
-                                input.model,
-                                None,
-                            )
-                        };
-
-                        if room_row.is_none() {
-                            tx.execute(
-                                "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind) \
-                                 VALUES (?1, ?2, ?3, ?3, NULL, 1, 'custom')",
-                                &[
-                                    SqlVal::Text(clean_room.clone()),
-                                    clean_topic.clone().into(),
-                                    SqlVal::Int(now),
-                                ],
-                            )?;
-                        } else if let Some(ref t) = clean_topic
-                            && !is_managed
-                        {
-                            tx.execute(
-                                "UPDATE relay_rooms SET topic = ?1 WHERE name = ?2",
-                                &[SqlVal::Text(t.clone()), SqlVal::Text(clean_room.clone())],
-                            )?;
-                        }
-
-                        if !is_managed {
-                            tx.execute(
-                                "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at) \
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-                                 ON CONFLICT(room, session_id) DO UPDATE SET \
-                                 device = COALESCE(excluded.device, relay_room_members.device), \
-                                 name = COALESCE(excluded.name, relay_room_members.name), \
-                                 title = COALESCE(excluded.title, relay_room_members.title), \
-                                 project = COALESCE(excluded.project, relay_room_members.project), \
-                                 model = COALESCE(excluded.model, relay_room_members.model), \
-                                 cwd = COALESCE(excluded.cwd, relay_room_members.cwd)",
-                                &[
-                                    SqlVal::Text(clean_room.clone()),
-                                    SqlVal::Text(sid.clone()),
-                                    dev.into(),
-                                    name.into(),
-                                    title.into(),
-                                    project.into(),
-                                    model.into(),
-                                    cwd.into(),
-                                    SqlVal::Int(now),
-                                ],
-                            )?;
-                        }
-                        if parsed_action == WorkerRoomAction::Represent {
-                            tx.execute(
-                                "UPDATE relay_rooms SET representative = ?1, updated_at = ?2 WHERE name = ?3",
-                                &[
-                                    SqlVal::Text(sid.clone()),
-                                    SqlVal::Int(now),
-                                    SqlVal::Text(clean_room.clone()),
-                                ],
-                            )?;
-                        } else {
-                            tx.execute(
-                                "UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2",
-                                &[SqlVal::Int(now), SqlVal::Text(clean_room.clone())],
-                            )?;
-                        }
+                    let lookup = lookup_online_or_session_tx(tx, &sid, false)?;
+                    let remembered_owner = if lookup.is_none() && !already_member {
+                        resolve_session_owner_tx(tx, &sid, member_device.as_deref(), now)?
+                    } else {
+                        None
+                    };
+                    if lookup.is_none() && !already_member && remembered_owner.is_none() {
+                        return Ok(Err(HubHttpError::new(400, "unknown_session")));
                     }
-                    WorkerRoomAction::Leave => {
-                        if room_row.is_none() {
-                            return Ok(Err(HubHttpError::new(400, "invalid")));
-                        }
-                        if previous_rep.as_deref() == Some(sid.as_str()) {
-                            tx.execute(
-                                "UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2",
-                                &[SqlVal::Int(now), SqlVal::Text(clean_room.clone())],
-                            )?;
-                        } else {
-                            tx.execute(
-                                "UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2",
-                                &[SqlVal::Int(now), SqlVal::Text(clean_room.clone())],
-                            )?;
-                        }
-                        tx.execute(
-                            "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                            &[SqlVal::Text(clean_room.clone()), SqlVal::Text(sid.clone())],
-                        )?;
-                    }
-                    WorkerRoomAction::Unrepresent => {
-                        if room_row.is_none() {
-                            return Ok(Err(HubHttpError::new(400, "invalid")));
-                        }
-                        if previous_rep.as_deref() == Some(sid.as_str()) {
-                            tx.execute(
-                                "UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2",
-                                &[SqlVal::Int(now), SqlVal::Text(clean_room.clone())],
-                            )?;
-                        }
-                    }
-                }
-
-                let current_rep = tx
-                    .query_opt(
-                        "SELECT representative FROM relay_rooms WHERE name = ?1",
-                        &[SqlVal::Text(clean_room.clone())],
-                    )?
-                    .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
-                let (rep_changed, notify_conns) = if current_rep != previous_rep {
-                    let mut conns: BTreeSet<String> = tx
-                        .query(
-                            "SELECT o.conn_id FROM relay_room_members m \
-                             JOIN relay_online o ON o.session_id = m.session_id \
-                             WHERE m.room = ?1",
-                            &[SqlVal::Text(clean_room.clone())],
-                        )?
-                        .into_iter()
-                        .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-                        .collect();
-                    if let Some(ref prev) = previous_rep
-                        && let Some(prev_row) = tx.query_opt(
-                            "SELECT conn_id FROM relay_online WHERE session_id = ?1",
-                            &[SqlVal::Text(prev.clone())],
-                        )?
-                        && let Ok(cid) = prev_row.get_str(0)
+                    if !already_member
+                        && room_row.is_some()
+                        && tx.query_count("SELECT COUNT(*) FROM relay_room_members WHERE room = ?1", sql_params!(&clean_room))? >= 200
                     {
-                        conns.insert(cid.to_owned());
+                        return Ok(Err(HubHttpError::new(429, "room_full")));
                     }
-                    (Some(current_rep), conns.into_iter().collect::<Vec<_>>())
-                } else {
-                    (None, Vec::new())
-                };
 
-                let detail = read_room_detail_tx(tx, &clean_room, 200, 0)?;
-                let Some(detail) = detail else {
-                    return Ok(Err(HubHttpError::new(500, "internal_error")));
-                };
-                Ok(Ok(RoomMemberTxOutcome {
-                    detail,
-                    rep_changed,
-                    notify_conns,
-                }))
-            },
-        )
-        .map_err(HubHttpError::from_err)?;
+                    let (dev, name, title, project, model, cwd) = match lookup {
+                        Some(m) => (
+                            m.device.or(input.device),
+                            m.name.or(input.name),
+                            m.title.or(input.title),
+                            m.project.or(input.project),
+                            m.model.or(input.model),
+                            m.cwd,
+                        ),
+                        None => (
+                            input.device.or(remembered_owner),
+                            input.name,
+                            input.title,
+                            input.project,
+                            input.model,
+                            None,
+                        ),
+                    };
 
-    let RoomMemberTxOutcome {
-        detail,
-        rep_changed,
-        notify_conns,
-    } = result?;
+                    if room_row.is_none() {
+                        tx.execute(
+                            "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind) \
+                             VALUES (?1, ?2, ?3, ?3, NULL, 1, 'custom')",
+                            sql_params!(&clean_room, clean_topic.as_deref(), now),
+                        )?;
+                    } else if let Some(ref t) = clean_topic
+                        && !is_managed
+                    {
+                        tx.execute("UPDATE relay_rooms SET topic = ?1 WHERE name = ?2", sql_params!(t, &clean_room))?;
+                    }
+                    if !is_managed {
+                        upsert_room_member_tx(
+                            tx, &clean_room, &sid, dev.as_deref(), name.as_deref(), title.as_deref(),
+                            project.as_deref(), model.as_deref(), cwd.as_deref(), now, true,
+                        )?;
+                    }
+                    if parsed_action == WorkerRoomAction::Represent {
+                        tx.execute(
+                            "UPDATE relay_rooms SET representative = ?1, updated_at = ?2 WHERE name = ?3",
+                            sql_params!(&sid, now, &clean_room),
+                        )?;
+                    } else {
+                        tx.execute("UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2", sql_params!(now, &clean_room))?;
+                    }
+                }
+                WorkerRoomAction::Leave => {
+                    if room_row.is_none() {
+                        return Ok(Err(HubHttpError::new(400, "invalid")));
+                    }
+                    if previous_rep.as_deref() == Some(sid.as_str()) {
+                        tx.execute("UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2", sql_params!(now, &clean_room))?;
+                    } else {
+                        tx.execute("UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2", sql_params!(now, &clean_room))?;
+                    }
+                    tx.execute("DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2", sql_params!(&clean_room, &sid))?;
+                }
+                WorkerRoomAction::Unrepresent => {
+                    if room_row.is_none() {
+                        return Ok(Err(HubHttpError::new(400, "invalid")));
+                    }
+                    if previous_rep.as_deref() == Some(sid.as_str()) {
+                        tx.execute("UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2", sql_params!(now, &clean_room))?;
+                    }
+                }
+            }
+
+            let current_rep = room_rep_tx(tx, &clean_room)?;
+            let (rep_changed, notify_conns) = if current_rep != previous_rep {
+                let conns = collect_room_rep_conns_tx(tx, &clean_room, previous_rep.as_deref())?;
+                (Some(current_rep), conns)
+            } else {
+                (None, Vec::new())
+            };
+
+            let Some(detail) = read_room_detail_tx(tx, &clean_room, 200, 0)? else {
+                return Ok(Err(HubHttpError::new(500, "internal_error")));
+            };
+            Ok(Ok((detail, rep_changed, notify_conns)))
+        })
+        .map_err(HubHttpError::from_err)??;
+
     if let Some(new_rep) = rep_changed {
-        announce_room_representative(
-            transport,
-            &clean_room,
-            new_rep.as_deref(),
-            &notify_conns,
-            now,
-        );
+        announce_room_representative(transport, &clean_room, new_rep.as_deref(), &notify_conns, now);
     }
     Ok(detail)
 }
@@ -4675,32 +3651,19 @@ pub fn http_relay_device_room_action<M: Meta>(
     let Some(obj) = body.as_object() else {
         return Err(HubHttpError::new(400, "invalid"));
     };
-    let Some(room) = obj
-        .get("room")
-        .or_else(|| obj.get("name"))
-        .and_then(Value::as_str)
-    else {
+    let opt_str_field = |key: &str| match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(HubHttpError::new(400, "invalid")),
+    };
+    let Some(room) = obj.get("room").or_else(|| obj.get("name")).and_then(Value::as_str) else {
         return Err(HubHttpError::new(400, "invalid"));
     };
     let Some(session_id) = obj.get("sessionId").and_then(Value::as_str) else {
         return Err(HubHttpError::new(400, "invalid"));
     };
-    let action = match obj.get("action") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(HubHttpError::new(400, "invalid"));
-        }
-    };
-    let topic = match obj.get("topic") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(HubHttpError::new(400, "invalid"));
-        }
-    };
     let input = RoomMemberActionInput {
-        action,
+        action: opt_str_field("action")?,
         session_id: session_id.to_owned(),
         device: None,
         name: None,
@@ -4708,15 +3671,7 @@ pub fn http_relay_device_room_action<M: Meta>(
         project: None,
         model: None,
     };
-    apply_room_member_inner(
-        meta,
-        transport,
-        clock,
-        room,
-        input,
-        Some(device_id),
-        topic,
-    )
+    apply_room_member_inner(meta, transport, clock, room, input, Some(device_id), opt_str_field("topic")?)
 }
 
 #[derive(Debug, Clone)]
@@ -4881,77 +3836,33 @@ pub fn http_relay_put_board<M: Meta>(
         message: None,
     })?;
     let now = clock.now_ms();
-    let sid_c = session_id.to_owned();
-    let dev_c = device_id.to_owned();
 
     meta.tx(|tx| -> anyhow::Result<Result<Value, BoardPutError>> {
-        match resolve_session_owner_tx(tx, &sid_c, None, now)? {
-            None => {
-                return Ok(Err(BoardPutError {
-                    status: 400,
-                    error: "unknown_session",
-                    message: None,
-                }));
-            }
-            Some(owner) if owner != dev_c => {
-                return Ok(Err(BoardPutError {
-                    status: 403,
-                    error: "not_owner",
-                    message: None,
-                }));
-            }
+        match resolve_session_owner_tx(tx, session_id, None, now)? {
+            None => return Ok(Err(BoardPutError { status: 400, error: "unknown_session", message: None })),
+            Some(owner) if owner != device_id => return Ok(Err(BoardPutError { status: 403, error: "not_owner", message: None })),
             Some(_) => {}
         }
-        let stored = tx
-            .query_opt(
-                "SELECT updated_at FROM relay_boards WHERE session_id = ?1",
-                &[SqlVal::Text(sid_c.clone())],
-            )?
-            .map(|r| r.get_i64(0))
-            .transpose()?;
+        let stored = tx.query_scalar::<i64>("SELECT updated_at FROM relay_boards WHERE session_id = ?1", sql_params!(session_id))?;
         if let Some(prev_at) = stored.filter(|prev| *prev > updated_at) {
-            return Ok(Ok(json!({
-                "sessionId": sid_c,
-                "status": "stale",
-                "updatedAt": format_iso_ms(prev_at),
-            })));
+            return Ok(Ok(json!({ "sessionId": session_id, "status": "stale", "updatedAt": format_iso_ms(prev_at) })));
         }
         tx.execute(
-            "INSERT OR REPLACE INTO relay_boards (session_id, device, updated_at, received_at, cards_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            &[
-                SqlVal::Text(sid_c.clone()),
-                SqlVal::Text(dev_c),
-                SqlVal::Int(updated_at),
-                SqlVal::Int(now),
-                SqlVal::Text(cards_json),
-            ],
+            "INSERT OR REPLACE INTO relay_boards (session_id, device, updated_at, received_at, cards_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            sql_params!(session_id, device_id, updated_at, now, &cards_json),
         )?;
-        Ok(Ok(json!({
-            "sessionId": sid_c,
-            "status": "stored",
-            "updatedAt": format_iso_ms(updated_at),
-        })))
+        Ok(Ok(json!({ "sessionId": session_id, "status": "stored", "updatedAt": format_iso_ms(updated_at) })))
     })
-    .map_err(|_| BoardPutError {
-        status: 500,
-        error: "internal_error",
-        message: None,
-    })?
+    .map_err(|_| BoardPutError { status: 500, error: "internal_error", message: None })?
 }
 
 pub fn http_relay_room_boards<M: Meta>(meta: &M, name: &str) -> Result<Option<Value>, HubHttpError> {
-    let clean = normalize_room_name(name).to_owned();
+    let clean = normalize_room_name(name);
     meta.read(|tx| {
-        let Some(room_row) = tx.query_opt(
-            "SELECT name FROM relay_rooms WHERE name = ?1",
-            &[SqlVal::Text(clean.clone())],
-        )?
-        else {
+        let Some(rname) = tx.query_scalar::<String>("SELECT name FROM relay_rooms WHERE name = ?1", sql_params!(clean))? else {
             return Ok(None);
         };
-        let rname = room_row.get_str(0)?.to_owned();
-        let rows = tx.query(
+        let items = tx.query_map(
             "SELECT b.session_id, b.device, COALESCE(d.name, b.device), \
              b.updated_at, b.received_at, b.cards_json, \
              COALESCE(o.name, m.name), COALESCE(o.title, COALESCE(s.title, m.title)), \
@@ -4963,12 +3874,9 @@ pub fn http_relay_room_boards<M: Meta>(meta: &M, name: &str) -> Result<Option<Va
              LEFT JOIN sessions s ON s.id = b.session_id \
              LEFT JOIN nodes d ON d.id = b.device \
              WHERE m.room = ?1 ORDER BY b.updated_at DESC",
-            &[SqlVal::Text(rname.clone())],
+            sql_params!(&rname),
+            |r| parse_board_row(r, true),
         )?;
-        let mut items = Vec::with_capacity(rows.len());
-        for r in rows {
-            items.push(parse_board_row(&r, true)?);
-        }
         Ok(Some(json!({ "room": rname, "items": items })))
     })
     .map_err(HubHttpError::from_err)
@@ -4979,7 +3887,7 @@ pub fn http_relay_board_detail<M: Meta>(
     session_id: &str,
 ) -> Result<Option<Value>, HubHttpError> {
     meta.read(|tx| {
-        let row = tx.query_opt(
+        tx.query_opt_map(
             "SELECT b.session_id, b.device, COALESCE(d.name, b.device), \
              b.updated_at, b.received_at, b.cards_json, \
              o.name, COALESCE(o.title, s.title), COALESCE(o.project, s.project), \
@@ -4989,9 +3897,9 @@ pub fn http_relay_board_detail<M: Meta>(
              LEFT JOIN sessions s ON s.id = b.session_id \
              LEFT JOIN nodes d ON d.id = b.device \
              WHERE b.session_id = ?1",
-            &[SqlVal::Text(session_id.to_owned())],
-        )?;
-        row.map(|r| parse_board_row(&r, false)).transpose()
+            sql_params!(session_id),
+            |r| parse_board_row(r, false),
+        )
     })
     .map_err(HubHttpError::from_err)
 }
@@ -5001,8 +3909,8 @@ pub fn http_relay_events<M: Meta>(
     limit: usize,
     session_filter: Option<&str>,
 ) -> Result<Value, HubHttpError> {
-    let clamped = limit.clamp(1, 500) as i64;
-    let sess = session_filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let clamped = limit.clamp(1, 500);
+    let sess = session_filter.map(str::trim).filter(|s| !s.is_empty());
     meta.read(|tx| {
         let dev_names = load_device_names(tx)?;
         let rows = tx.query(
@@ -5012,37 +3920,25 @@ pub fn http_relay_events<M: Meta>(
         )?;
         let mut items = Vec::new();
         for r in rows {
-            let id = r.get_str(0)?.to_owned();
-            let at = r.get_i64(1)?;
-            let mut from_val: Value = r
-                .get_opt_str(2)?
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
+            let mut c = r.cursor();
+            let (id, at) = (c.str()?, c.take::<i64>()?);
+            let mut from_val: Value = c.opt_json_or_default()?;
             enrich_device_name(&mut from_val, &dev_names);
-            let mut to_val: Value = r
-                .get_opt_str(3)?
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
+            let mut to_val: Value = c.opt_json_or_default()?;
             enrich_device_name(&mut to_val, &dev_names);
-            let room = r.get_opt_str(4)?.map(str::to_owned);
-            let mentions: Value = r
-                .get_opt_str(5)?
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| json!([]));
-            let status = r.get_str(6)?.to_owned();
-            let reason = r.get_opt_str(7)?.map(str::to_owned);
-            let delivered_at = r.get_opt_i64(8)?;
-            let urgent = r.get_i64(9).unwrap_or(0) != 0;
-            let reply_to = r.get_opt_str(10)?.map(str::to_owned);
-            let hops = r.get_i64(11).unwrap_or(0);
-            let text = r.get_str(12)?.to_owned();
+            let room = c.opt_str()?;
+            let mentions = parse_json_arr(c.opt_str()?);
+            let (status, reason, delivered_at) = (c.str()?, c.opt_str()?, c.take::<Option<i64>>()?);
+            let urgent = c.take::<Option<i64>>()?.unwrap_or(0) != 0;
+            let reply_to = c.opt_str()?;
+            let hops = c.take::<Option<i64>>()?.unwrap_or(0);
+            let text = c.str()?;
 
-            if let Some(ref sf) = sess {
-                let from_match = from_val.get("sessionId").and_then(Value::as_str) == Some(sf.as_str());
-                let to_match = to_val.get("sessionId").and_then(Value::as_str) == Some(sf.as_str());
-                if !from_match && !to_match {
-                    continue;
-                }
+            if let Some(sf) = sess
+                && from_val.get("sessionId").and_then(Value::as_str) != Some(sf)
+                && to_val.get("sessionId").and_then(Value::as_str) != Some(sf)
+            {
+                continue;
             }
 
             let mut ev = json!({
@@ -5056,20 +3952,12 @@ pub fn http_relay_events<M: Meta>(
                 "hops": hops,
                 "text": text,
             });
-            if let Some(rm) = room {
-                ev["room"] = json!(rm);
-            }
-            if let Some(rsn) = reason {
-                ev["reason"] = json!(rsn);
-            }
-            if let Some(dat) = delivered_at {
-                ev["deliveredAt"] = json!(format_iso_ms(dat));
-            }
-            if let Some(rt) = reply_to {
-                ev["replyTo"] = json!(rt);
-            }
+            set_opt(&mut ev, "room", room);
+            set_opt(&mut ev, "reason", reason);
+            set_opt(&mut ev, "deliveredAt", delivered_at.map(format_iso_ms));
+            set_opt(&mut ev, "replyTo", reply_to);
             items.push(ev);
-            if items.len() >= clamped as usize {
+            if items.len() >= clamped {
                 break;
             }
         }
@@ -5315,18 +4203,11 @@ pub fn http_deck_project_create<M: Meta>(
         None => None,
     };
     let now = clock.now_ms();
-    let key_c = key.clone();
-    let name_c = name.clone();
     meta.tx(|tx| {
         tx.execute(
             "INSERT INTO deck_projects (key, name, collapsed, updated_at) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(key) DO UPDATE SET name = excluded.name, collapsed = excluded.collapsed, updated_at = excluded.updated_at",
-            &[
-                SqlVal::Text(key_c),
-                name_c.into(),
-                SqlVal::Int(i64::from(input.collapsed)),
-                SqlVal::Int(now),
-            ],
+            sql_params!(&key, name.as_deref(), i64::from(input.collapsed), now),
         )?;
         Ok(())
     })
@@ -5355,42 +4236,28 @@ pub fn http_deck_project_patch<M: Meta>(
         None => None,
         Some(Value::Null) => Some(None),
         Some(Value::String(s)) if valid_project(s) => Some(Some(s.clone())),
-        Some(_) => {
-            return Err(HubHttpError::new(400, "invalid"));
-        }
+        Some(_) => return Err(HubHttpError::new(400, "invalid")),
     };
     let collapsed_upd: Option<bool> = match obj.get("collapsed") {
         None => None,
         Some(Value::Bool(b)) => Some(*b),
-        Some(_) => {
-            return Err(HubHttpError::new(400, "invalid"));
-        }
+        Some(_) => return Err(HubHttpError::new(400, "invalid")),
     };
     let now = clock.now_ms();
-    let key_c = key.to_owned();
     meta.tx(|tx| {
         tx.execute(
             "INSERT INTO deck_projects (key, name, collapsed, updated_at) VALUES (?1, NULL, 0, ?2) \
              ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at",
-            &[SqlVal::Text(key_c.clone()), SqlVal::Int(now)],
+            sql_params!(key, now),
         )?;
         if let Some(ref name_val) = name_upd {
-            tx.execute(
-                "UPDATE deck_projects SET name = ?1 WHERE key = ?2",
-                &[name_val.clone().into(), SqlVal::Text(key_c.clone())],
-            )?;
+            tx.execute("UPDATE deck_projects SET name = ?1 WHERE key = ?2", sql_params!(name_val.as_deref(), key))?;
         }
         if let Some(c) = collapsed_upd {
-            tx.execute(
-                "UPDATE deck_projects SET collapsed = ?1 WHERE key = ?2",
-                &[SqlVal::Int(i64::from(c)), SqlVal::Text(key_c.clone())],
-            )?;
+            tx.execute("UPDATE deck_projects SET collapsed = ?1 WHERE key = ?2", sql_params!(i64::from(c), key))?;
         }
         let row = tx
-            .query_opt(
-                "SELECT key, name, collapsed, updated_at FROM deck_projects WHERE key = ?1",
-                &[SqlVal::Text(key_c)],
-            )?
+            .query_opt("SELECT key, name, collapsed, updated_at FROM deck_projects WHERE key = ?1", sql_params!(key))?
             .ok_or_else(|| anyhow::anyhow!("missing deck_projects row after upsert"))?;
         Ok(json!({
             "key": row.get_str(0)?,
@@ -5407,12 +4274,7 @@ pub fn http_deck_project_delete<M: Meta>(meta: &M, key: &str) -> Result<bool, Hu
         return Err(HubHttpError::new(400, "invalid"));
     }
     let n = meta
-        .tx(|tx| {
-            tx.execute(
-                "DELETE FROM deck_projects WHERE key = ?1",
-                &[SqlVal::Text(key.to_owned())],
-            )
-        })
+        .tx(|tx| tx.execute("DELETE FROM deck_projects WHERE key = ?1", sql_params!(key)))
         .map_err(HubHttpError::from_err)?;
     Ok(n > 0)
 }
@@ -5427,11 +4289,9 @@ pub fn authenticate_node<M: Meta>(
 ) -> anyhow::Result<Option<(String, String)>> {
     let hash = sha256_hex(token.as_bytes());
     meta.read(|tx| {
-        let row = tx.query_opt(
-            "SELECT id FROM nodes WHERE token_hash = ?1",
-            &[SqlVal::Text(hash.clone())],
-        )?;
-        Ok(row.and_then(|r| r.get_str(0).ok().map(|id| (id.to_owned(), hash.clone()))))
+        Ok(tx
+            .query_scalar::<String>("SELECT id FROM nodes WHERE token_hash = ?1", sql_params!(&hash))?
+            .map(|id| (id, hash.clone())))
     })
 }
 
@@ -5451,30 +4311,18 @@ pub fn http_node_create<M: Meta>(
     hostname: Option<&str>,
 ) -> Result<Value, HubHttpError> {
     let clean = label.trim();
-    let final_label: String = if clean.is_empty() { "Node" } else { clean }
-        .chars()
-        .take(64)
-        .collect();
+    let final_label: String = if clean.is_empty() { "Node" } else { clean }.chars().take(64).collect();
     let now = clock.now_ms();
     let id = crate::auth::uuid_v4(id_gen);
     let mut tok_bytes = [0u8; 32];
     random_bytes(id_gen, &mut tok_bytes);
     let raw_token = format!("pkn_{}", base64url_encode(&tok_bytes));
     let tok_hash = sha256_hex(raw_token.as_bytes());
-    let id_c = id.clone();
-    let label_c = final_label.clone();
-    let host_c = hostname.map(str::to_owned);
 
     meta.tx(|tx| {
         tx.execute(
             "INSERT INTO nodes (id, name, token_hash, created_at, last_seen_at, last_host) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-            &[
-                SqlVal::Text(id_c),
-                SqlVal::Text(label_c),
-                SqlVal::Text(tok_hash),
-                SqlVal::Int(now),
-                host_c.into(),
-            ],
+            sql_params!(&id, &final_label, &tok_hash, now, hostname),
         )?;
         Ok(())
     })
@@ -5496,19 +4344,10 @@ pub fn http_node_rename<M: Meta>(
     let Some(valid) = crate::auth::validate_node_name(name) else {
         return Err(HubHttpError::new(400, "invalid_name"));
     };
-    let clean = valid.to_owned();
-    let nid = node_id.to_owned();
-    let clean_c = clean.clone();
     let updated = meta
-        .tx(|tx| {
-            let n = tx.execute(
-                "UPDATE nodes SET name = ?1 WHERE id = ?2",
-                &[SqlVal::Text(clean_c), SqlVal::Text(nid)],
-            )?;
-            Ok(n > 0)
-        })
+        .tx(|tx| Ok(tx.execute("UPDATE nodes SET name = ?1 WHERE id = ?2", sql_params!(valid, node_id))? > 0))
         .map_err(HubHttpError::from_err)?;
-    Ok(updated.then_some(clean))
+    Ok(updated.then(|| valid.to_owned()))
 }
 
 pub fn http_node_delete<M: Meta>(
@@ -5524,57 +4363,23 @@ pub fn http_node_delete_at<M: Meta>(
     now_ms: i64,
 ) -> Result<Option<String>, HubHttpError> {
     meta.tx(|tx| {
-        let Some(r) = tx.query_opt(
-            "SELECT token_hash FROM nodes WHERE id = ?1",
-            &[SqlVal::Text(node_id.to_owned())],
-        )?
-        else {
+        let Some(hash) = tx.query_scalar::<String>("SELECT token_hash FROM nodes WHERE id = ?1", sql_params!(node_id))? else {
             return Ok(None);
         };
-        let hash = r.get_str(0)?.to_owned();
-
-        let affected_pks: Vec<String> = tx
-            .query(
-                "SELECT DISTINCT project_key FROM node_agents WHERE node_id = ?1 AND project_key IS NOT NULL",
-                &[SqlVal::Text(node_id.to_owned())],
-            )?
-            .into_iter()
-            .filter_map(|row| row.get_opt_str(0).ok().flatten().map(str::to_owned))
-            .collect();
-        let node_sids: Vec<String> = tx
-            .query(
-                "SELECT session_id FROM agent_sessions WHERE node_id = ?1",
-                &[SqlVal::Text(node_id.to_owned())],
-            )?
-            .into_iter()
-            .filter_map(|row| row.get_str(0).ok().map(str::to_owned))
-            .collect();
+        let affected_pks = tx.query_col::<String>(
+            "SELECT DISTINCT project_key FROM node_agents WHERE node_id = ?1 AND project_key IS NOT NULL",
+            sql_params!(node_id),
+        )?;
+        let node_sids = tx.query_col::<String>("SELECT session_id FROM agent_sessions WHERE node_id = ?1", sql_params!(node_id))?;
         for sid in &node_sids {
-            tx.execute(
-                "UPDATE relay_rooms SET representative = NULL WHERE representative = ?1",
-                &[SqlVal::Text(sid.clone())],
-            )?;
-            tx.execute(
-                "DELETE FROM relay_room_members WHERE session_id = ?1",
-                &[SqlVal::Text(sid.clone())],
-            )?;
+            detach_session_from_rooms_tx(tx, sid)?;
         }
-        tx.execute(
-            "DELETE FROM agent_sessions WHERE node_id = ?1",
-            &[SqlVal::Text(node_id.to_owned())],
-        )?;
-        tx.execute(
-            "DELETE FROM node_agents WHERE node_id = ?1",
-            &[SqlVal::Text(node_id.to_owned())],
-        )?;
+        tx.execute("DELETE FROM agent_sessions WHERE node_id = ?1", sql_params!(node_id))?;
+        tx.execute("DELETE FROM node_agents WHERE node_id = ?1", sql_params!(node_id))?;
         for pk in &affected_pks {
             reconcile_project_room_tx(tx, pk, now_ms)?;
         }
-
-        tx.execute(
-            "DELETE FROM nodes WHERE id = ?1",
-            &[SqlVal::Text(node_id.to_owned())],
-        )?;
+        tx.execute("DELETE FROM nodes WHERE id = ?1", sql_params!(node_id))?;
         Ok(Some(hash))
     })
     .map_err(HubHttpError::from_err)
@@ -5604,69 +4409,27 @@ fn upsert_managed_room_member_tx(
     cwd: Option<&str>,
     now_ms: i64,
 ) -> anyhow::Result<()> {
-    let online = tx.query_opt(
-        "SELECT name, title, project, model, NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
-        &[SqlVal::Text(session_id.to_owned())],
-    )?;
-    let (mut name, mut title, mut project, model, mut eff_cwd) = if let Some(orow) = online {
-        (
-            orow.get_opt_str(0)?.map(str::to_owned),
-            orow.get_opt_str(1)?.map(str::to_owned),
-            orow.get_opt_str(2)?.map(str::to_owned),
-            orow.get_opt_str(3)?.map(str::to_owned),
-            orow.get_opt_str(4)?.map(str::to_owned),
-        )
-    } else {
-        (None, None, None, None, None)
+    let found = lookup_online_or_session_tx(tx, session_id, true)?;
+    let (name, title, project, model, eff_cwd) = match found {
+        Some(m) => (
+            m.name.or_else(|| agent_name.map(str::to_owned)),
+            m.title,
+            m.project.or_else(|| project_name.map(str::to_owned)),
+            m.model,
+            m.cwd.or_else(|| cwd.filter(|s| !s.is_empty()).map(str::to_owned)),
+        ),
+        None => (
+            agent_name.map(str::to_owned),
+            None,
+            project_name.map(str::to_owned),
+            None,
+            cwd.filter(|s| !s.is_empty()).map(str::to_owned),
+        ),
     };
-    if (title.is_none() || project.is_none() || eff_cwd.is_none())
-        && let Some(srow) = tx.query_opt(
-            "SELECT title, project, NULLIF(cwd, '') FROM sessions WHERE id = ?1",
-            &[SqlVal::Text(session_id.to_owned())],
-        )?
-    {
-        if title.is_none() {
-            title = srow.get_opt_str(0)?.map(str::to_owned);
-        }
-        if project.is_none() {
-            project = srow.get_opt_str(1)?.map(str::to_owned);
-        }
-        if eff_cwd.is_none() {
-            eff_cwd = srow.get_opt_str(2)?.map(str::to_owned);
-        }
-    }
-    if name.is_none() {
-        name = agent_name.map(str::to_owned);
-    }
-    if project.is_none() {
-        project = project_name.map(str::to_owned);
-    }
-    if eff_cwd.is_none() {
-        eff_cwd = cwd.filter(|s| !s.is_empty()).map(str::to_owned);
-    }
-    tx.execute(
-        "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-         ON CONFLICT(room, session_id) DO UPDATE SET \
-         device = COALESCE(excluded.device, relay_room_members.device), \
-         name = COALESCE(excluded.name, relay_room_members.name), \
-         title = COALESCE(excluded.title, relay_room_members.title), \
-         project = COALESCE(excluded.project, relay_room_members.project), \
-         model = COALESCE(excluded.model, relay_room_members.model), \
-         cwd = COALESCE(excluded.cwd, relay_room_members.cwd)",
-        &[
-            SqlVal::Text(room_name.to_owned()),
-            SqlVal::Text(session_id.to_owned()),
-            SqlVal::Text(node_id.to_owned()),
-            name.into(),
-            title.into(),
-            project.into(),
-            model.into(),
-            eff_cwd.into(),
-            SqlVal::Int(now_ms),
-        ],
-    )?;
-    Ok(())
+    upsert_room_member_tx(
+        tx, room_name, session_id, Some(node_id), name.as_deref(), title.as_deref(),
+        project.as_deref(), model.as_deref(), eff_cwd.as_deref(), now_ms, true,
+    )
 }
 
 fn list_agent_rooms_tx(
@@ -5680,18 +4443,13 @@ fn list_agent_rooms_tx(
     let Some(sid) = current_session_id.filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
     };
-    let rows = tx.query(
+    tx.query_col::<String>(
         "SELECT m.room FROM relay_room_members m \
          JOIN relay_rooms r ON r.name = m.room \
          WHERE m.session_id = ?1 AND r.archived_at IS NULL \
          ORDER BY m.room ASC",
-        &[SqlVal::Text(sid.to_owned())],
-    )?;
-    let mut rooms = Vec::with_capacity(rows.len());
-    for r in rows {
-        rooms.push(r.get_str(0)?.to_owned());
-    }
-    Ok(rooms)
+        sql_params!(sid),
+    )
 }
 
 fn push_workspace_sync_to_node(
@@ -5732,31 +4490,28 @@ fn reconcile_project_room_tx(
         project_name: Option<String>,
         cwd: Option<String>,
     }
-    let active_rows = tx.query(
+    let active_agents = tx.query_map(
         "SELECT node_id, current_session_id, name, project_name, cwd \
          FROM node_agents \
          WHERE kind = 'agent' AND archived = 0 AND project_key = ?1 \
          ORDER BY updated_at DESC, node_id ASC, agent_id ASC",
-        &[SqlVal::Text(project_key.to_owned())],
+        sql_params!(project_key),
+        |r| {
+            let mut c = r.cursor();
+            Ok(ActiveAgentRow {
+                node_id: c.take()?,
+                current_session_id: c.take::<Option<String>>()?.filter(|s| !s.is_empty()),
+                name: c.take()?,
+                project_name: c.take()?,
+                cwd: c.take()?,
+            })
+        },
     )?;
-    let mut active_agents = Vec::with_capacity(active_rows.len());
-    for r in active_rows {
-        active_agents.push(ActiveAgentRow {
-            node_id: r.get_str(0)?.to_owned(),
-            current_session_id: r
-                .get_opt_str(1)?
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            name: r.get_opt_str(2)?.map(str::to_owned),
-            project_name: r.get_opt_str(3)?.map(str::to_owned),
-            cwd: r.get_opt_str(4)?.map(str::to_owned),
-        });
-    }
 
     let existing = tx.query_opt(
         "SELECT name, next_seq, archived_at, representative \
          FROM relay_rooms WHERE kind = 'project' AND project_key = ?1",
-        &[SqlVal::Text(project_key.to_owned())],
+        sql_params!(project_key),
     )?;
 
     let active_count = active_agents.len();
@@ -5767,201 +4522,98 @@ fn reconcile_project_room_tx(
         let room_name = row.get_str(0)?.to_owned();
         let next_seq = row.get_i64(1).unwrap_or(1);
         let has_messages = next_seq > 1
-            || tx
-                .query_opt(
-                    "SELECT 1 FROM relay_room_messages WHERE room = ?1 LIMIT 1",
-                    &[SqlVal::Text(room_name.clone())],
-                )?
-                .is_some();
-        tx.execute(
-            "DELETE FROM relay_room_members WHERE room = ?1",
-            &[SqlVal::Text(room_name.clone())],
-        )?;
+            || tx.exists("SELECT 1 FROM relay_room_messages WHERE room = ?1 LIMIT 1", sql_params!(&room_name))?;
+        tx.execute("DELETE FROM relay_room_members WHERE room = ?1", sql_params!(&room_name))?;
         if !has_messages {
-            tx.execute(
-                "DELETE FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(room_name)],
-            )?;
+            tx.execute("DELETE FROM relay_rooms WHERE name = ?1", sql_params!(&room_name))?;
         } else {
             tx.execute(
                 "UPDATE relay_rooms \
                  SET archived_at = COALESCE(archived_at, ?1), representative = NULL, updated_at = ?1 \
                  WHERE name = ?2",
-                &[SqlVal::Int(now_ms), SqlVal::Text(room_name)],
+                sql_params!(now_ms, &room_name),
             )?;
         }
         return Ok(());
     }
 
-    if active_count == 1 {
+    let (room_name, touch_updated) = if active_count == 1 {
         let Some(row) = existing else {
             // Lazy `>= 2` threshold not met; do not create a new `#proj-*` room.
             return Ok(());
         };
-        let room_name = row.get_str(0)?.to_owned();
-        let archived_at = row.get_opt_i64(2)?;
-        let rep = row.get_opt_str(3)?.map(str::to_owned);
-        if archived_at.is_some() {
+        if row.get_opt_i64(2)?.is_some() {
             // Stay archived until `>= 2` active peers exist again.
             return Ok(());
         }
-        let agent = &active_agents[0];
-        let desired_sid = agent.current_session_id.as_deref();
-        let old_members: Vec<String> = tx
-            .query(
-                "SELECT session_id FROM relay_room_members WHERE room = ?1",
-                &[SqlVal::Text(room_name.clone())],
-            )?
-            .into_iter()
-            .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-            .collect();
-        for sid in old_members {
-            if desired_sid != Some(sid.as_str()) {
+        (row.get_str(0)?.to_owned(), true)
+    } else {
+        // `active_count >= 2`: create (or unarchive) the `#proj-<slug>` room and sync members.
+        let name = match existing {
+            Some(row) => {
+                let name = row.get_str(0)?.to_owned();
                 tx.execute(
-                    "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                    &[SqlVal::Text(room_name.clone()), SqlVal::Text(sid.clone())],
+                    "UPDATE relay_rooms SET archived_at = NULL, updated_at = ?1 WHERE name = ?2",
+                    sql_params!(now_ms, &name),
                 )?;
-                if rep.as_deref() == Some(sid.as_str()) {
-                    tx.execute(
-                        "UPDATE relay_rooms SET representative = NULL WHERE name = ?1",
-                        &[SqlVal::Text(room_name.clone())],
-                    )?;
-                }
+                name
             }
-        }
-        if let Some(sid) = desired_sid {
-            upsert_managed_room_member_tx(
-                tx,
-                &room_name,
-                &agent.node_id,
-                sid,
-                agent.name.as_deref(),
-                agent.project_name.as_deref(),
-                agent.cwd.as_deref(),
-                now_ms,
-            )?;
-        }
-        tx.execute(
-            "UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2",
-            &[SqlVal::Int(now_ms), SqlVal::Text(room_name)],
-        )?;
-        return Ok(());
-    }
-
-    // `active_count >= 2`: create (or unarchive) the `#proj-<slug>` room and sync members.
-    let room_name = match existing {
-        Some(row) => {
-            let name = row.get_str(0)?.to_owned();
-            tx.execute(
-                "UPDATE relay_rooms SET archived_at = NULL, updated_at = ?1 WHERE name = ?2",
-                &[SqlVal::Int(now_ms), SqlVal::Text(name.clone())],
-            )?;
-            name
-        }
-        None => {
-            let proj_count = tx
-                .query_opt(
-                    "SELECT COUNT(*) FROM relay_rooms WHERE kind = 'project'",
-                    &[],
-                )?
-                .map(|r| r.get_i64(0))
-                .transpose()?
-                .unwrap_or(0);
-            if proj_count >= MAX_ROOMS_PER_KIND {
-                // Evict oldest archived empty project room in the same transaction (LRU pool).
-                let evict_opt = tx
-                    .query_opt(
+            None => {
+                if tx.query_count("SELECT COUNT(*) FROM relay_rooms WHERE kind = 'project'", &[])? >= MAX_ROOMS_PER_KIND {
+                    // Evict oldest archived empty project room in the same transaction (LRU pool).
+                    let Some(evict_name) = tx.query_scalar::<String>(
                         "SELECT name FROM relay_rooms \
                          WHERE kind = 'project' AND archived_at IS NOT NULL \
-                         ORDER BY archived_at ASC, updated_at ASC, name ASC \
-                         LIMIT 1",
+                         ORDER BY archived_at ASC, updated_at ASC, name ASC LIMIT 1",
                         &[],
                     )?
-                    .and_then(|r| r.get_str(0).ok().map(str::to_owned));
-                let Some(evict_name) = evict_opt else {
-                    // All 200 project rooms are actively occupied: skip ambient creation cleanly
-                    // without failing agent spawn or blocking Workspaces.
-                    return Ok(());
-                };
+                    else {
+                        // All 200 project rooms are actively occupied: skip ambient creation cleanly
+                        // without failing agent spawn or blocking Workspaces.
+                        return Ok(());
+                    };
+                    delete_room_cascade_tx(tx, &evict_name)?;
+                }
+                let display_name = active_agents.iter().find_map(|a| a.project_name.as_deref());
+                let slug = normalize_project_room_slug(display_name, project_key);
+                let allocated = allocate_managed_room_name(tx, "proj-", &slug, project_key)?;
+                let topic = display_name.map(|d| format!("Project {d}"));
                 tx.execute(
-                    "DELETE FROM relay_room_messages WHERE room = ?1",
-                    &[SqlVal::Text(evict_name.clone())],
+                    "INSERT INTO relay_rooms \
+                     (name, topic, created_at, updated_at, representative, next_seq, kind, workspace_id, project_key, archived_at) \
+                     VALUES (?1, ?2, ?3, ?3, NULL, 1, 'project', NULL, ?4, NULL)",
+                    sql_params!(&allocated, topic.as_deref(), now_ms, project_key),
                 )?;
-                tx.execute(
-                    "DELETE FROM relay_room_members WHERE room = ?1",
-                    &[SqlVal::Text(evict_name.clone())],
-                )?;
-                tx.execute(
-                    "DELETE FROM relay_rooms WHERE name = ?1",
-                    &[SqlVal::Text(evict_name)],
-                )?;
+                allocated
             }
-            let display_name = active_agents
-                .iter()
-                .find_map(|a| a.project_name.as_deref());
-            let slug = normalize_project_room_slug(display_name, project_key);
-            let allocated = allocate_managed_room_name(tx, "proj-", &slug, project_key)?;
-            let topic = display_name.map(|d| format!("Project {d}"));
-            tx.execute(
-                "INSERT INTO relay_rooms \
-                 (name, topic, created_at, updated_at, representative, next_seq, kind, workspace_id, project_key, archived_at) \
-                 VALUES (?1, ?2, ?3, ?3, NULL, 1, 'project', NULL, ?4, NULL)",
-                &[
-                    SqlVal::Text(allocated.clone()),
-                    topic.into(),
-                    SqlVal::Int(now_ms),
-                    SqlVal::Text(project_key.to_owned()),
-                ],
-            )?;
-            allocated
-        }
+        };
+        (name, false)
     };
 
-    let desired_sids: HashSet<String> = active_agents
+    let desired_sids: HashSet<&str> = active_agents
         .iter()
-        .filter_map(|a| a.current_session_id.clone())
+        .filter_map(|a| a.current_session_id.as_deref())
         .collect();
-    let existing_members: Vec<String> = tx
-        .query(
-            "SELECT session_id FROM relay_room_members WHERE room = ?1",
-            &[SqlVal::Text(room_name.clone())],
-        )?
-        .into_iter()
-        .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-        .collect();
-    let current_rep = tx
-        .query_opt(
-            "SELECT representative FROM relay_rooms WHERE name = ?1",
-            &[SqlVal::Text(room_name.clone())],
-        )?
-        .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
+    let existing_members = tx.query_col::<String>("SELECT session_id FROM relay_room_members WHERE room = ?1", sql_params!(&room_name))?;
+    let current_rep = room_rep_tx(tx, &room_name)?;
     for sid in existing_members {
-        if !desired_sids.contains(&sid) {
-            tx.execute(
-                "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                &[SqlVal::Text(room_name.clone()), SqlVal::Text(sid.clone())],
-            )?;
+        if !desired_sids.contains(sid.as_str()) {
+            tx.execute("DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2", sql_params!(&room_name, &sid))?;
             if current_rep.as_deref() == Some(sid.as_str()) {
-                tx.execute(
-                    "UPDATE relay_rooms SET representative = NULL WHERE name = ?1",
-                    &[SqlVal::Text(room_name.clone())],
-                )?;
+                tx.execute("UPDATE relay_rooms SET representative = NULL WHERE name = ?1", sql_params!(&room_name))?;
             }
         }
     }
     for agent in &active_agents {
         if let Some(ref sid) = agent.current_session_id {
             upsert_managed_room_member_tx(
-                tx,
-                &room_name,
-                &agent.node_id,
-                sid,
-                agent.name.as_deref(),
-                agent.project_name.as_deref(),
-                agent.cwd.as_deref(),
-                now_ms,
+                tx, &room_name, &agent.node_id, sid, agent.name.as_deref(),
+                agent.project_name.as_deref(), agent.cwd.as_deref(), now_ms,
             )?;
         }
+    }
+    if touch_updated {
+        tx.execute("UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2", sql_params!(now_ms, &room_name))?;
     }
     Ok(())
 }
@@ -5972,97 +4624,42 @@ fn reconcile_node_agent_tx(
     item: &Value,
     now_ms: i64,
 ) -> anyhow::Result<Option<ReconciledAgent>> {
-    let Some(agent_id) = item
-        .get("agentId")
-        .or_else(|| item.get("agent_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-    else {
+    let Some(agent_id) = val_str(item, &["agentId", "agent_id"]).filter(|s| s.len() <= 128) else {
         return Ok(None);
     };
-    let is_child_flag = item
-        .get("isChildLink")
-        .or_else(|| item.get("is_child_link"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if is_child_flag {
+    if val_bool(item, &["isChildLink", "is_child_link"]).unwrap_or(false) {
         return Ok(None);
     }
 
-    let current_session_id = item
-        .get("currentSessionId")
-        .or_else(|| item.get("current_session_id"))
-        .or_else(|| item.get("sessionId"))
-        .or_else(|| item.get("session_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let current_session_id = val_str(item, &["currentSessionId", "current_session_id", "sessionId", "session_id"])
         .filter(|s| valid_session_id(s))
         .map(str::to_owned);
 
     // Owned child sessions (`sessions.is_child_link = 1`) are NEVER inserted into `node_agents`.
-    if let Some(ref cur_sid) = current_session_id {
-        let is_child_db = tx
-            .query_opt(
-                "SELECT is_child_link FROM sessions WHERE id = ?1",
-                &[SqlVal::Text(cur_sid.clone())],
-            )?
-            .and_then(|r| r.get_bool(0).ok())
-            .unwrap_or(false);
-        if is_child_db {
-            return Ok(None);
-        }
+    if let Some(ref cur_sid) = current_session_id
+        && tx.query_scalar::<bool>("SELECT is_child_link FROM sessions WHERE id = ?1", sql_params!(cur_sid))?.unwrap_or(false)
+    {
+        return Ok(None);
     }
 
     let kind = match item.get("kind").and_then(Value::as_str).map(str::trim) {
-        None | Some("") | Some("agent") => "agent",
+        None | Some("" | "agent") => "agent",
         Some("conversation") => "conversation",
         Some(_) => return Ok(None),
     };
-    let archived = item
-        .get("archived")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let name = item
-        .get("name")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().chars().take(200).collect::<String>())
-        .filter(|s| !s.is_empty());
+    let archived = val_bool(item, &["archived"]).unwrap_or(false);
+    let name = val_str_cap(item, &["name"], 200);
 
     let (project_key, project_name, project_root, cwd) = if kind == "conversation" {
         (None, None, None, None)
     } else {
-        let raw_root = item
-            .get("projectRoot")
-            .or_else(|| item.get("project_root"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(util::canonicalize_project_root);
-        let raw_cwd = item
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(1024).collect::<String>());
-        let raw_pname = item
-            .get("projectName")
-            .or_else(|| item.get("project_name"))
-            .or_else(|| item.get("project"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().chars().take(255).collect::<String>())
-            .filter(|s| !s.is_empty());
-        let raw_pk = item
-            .get("projectKey")
-            .or_else(|| item.get("project_key"))
-            .and_then(Value::as_str)
-            .map(str::trim)
+        let raw_root = val_str(item, &["projectRoot", "project_root"]).map(util::canonicalize_project_root);
+        let raw_cwd = val_str_cap(item, &["cwd"], 1024);
+        let raw_pname = val_str_cap(item, &["projectName", "project_name", "project"], 255);
+        let raw_pk = val_str(item, &["projectKey", "project_key"])
             .filter(|s| util::valid_project_key(s))
             .map(str::to_owned)
-            .or_else(|| {
-                let root_src = raw_root.as_deref().or(raw_cwd.as_deref())?;
-                Some(util::local_project_key(node_id, root_src))
-            });
+            .or_else(|| Some(util::local_project_key(node_id, raw_root.as_deref().or(raw_cwd.as_deref())?)));
         let resolved_pk = match raw_pk {
             Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
             None => None,
@@ -6073,15 +4670,11 @@ fn reconcile_node_agent_tx(
     // Load previous state so `workspace_id` remains strictly server-authoritative.
     let existing = tx.query_opt(
         "SELECT workspace_id, project_key FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
-        &[SqlVal::Text(node_id.to_owned()), SqlVal::Text(agent_id.to_owned())],
+        sql_params!(node_id, agent_id),
     )?;
     let (server_workspace_id, old_project_key) = match existing {
         Some(r) => (
-            if kind == "conversation" {
-                None
-            } else {
-                r.get_opt_str(0)?.map(str::to_owned)
-            },
+            if kind == "conversation" { None } else { r.get_opt_str(0)?.map(str::to_owned) },
             r.get_opt_str(1)?.map(str::to_owned),
         ),
         None => (None, None),
@@ -6102,90 +4695,54 @@ fn reconcile_node_agent_tx(
              archived = excluded.archived, \
              current_session_id = COALESCE(excluded.current_session_id, node_agents.current_session_id), \
              updated_at = excluded.updated_at",
-        &[
-            SqlVal::Text(node_id.to_owned()),
-            SqlVal::Text(agent_id.to_owned()),
-            SqlVal::Text(kind.to_owned()),
-            server_workspace_id.clone().into(),
-            project_key.clone().into(),
-            project_name.clone().into(),
-            project_root.into(),
-            cwd.clone().into(),
-            name.clone().into(),
-            SqlVal::Int(i64::from(archived)),
-            current_session_id.clone().into(),
-            SqlVal::Int(now_ms),
-        ],
+        sql_params!(
+            node_id, agent_id, kind, server_workspace_id.as_deref(), project_key.as_deref(),
+            project_name.as_deref(), project_root.as_deref(), cwd.as_deref(), name.as_deref(),
+            i64::from(archived), current_session_id.as_deref(), now_ms,
+        ),
     )?;
 
     // Idempotently backfill full `sessionIds[]` + `currentSessionId` into `agent_sessions`.
-    let mut all_sids: BTreeSet<String> = BTreeSet::new();
-    if let Some(arr) = item
+    let mut all_sids: BTreeSet<String> = item
         .get("sessionIds")
         .or_else(|| item.get("session_ids"))
         .and_then(Value::as_array)
-    {
-        for v in arr {
-            if let Some(s) = v.as_str().map(str::trim).filter(|s| valid_session_id(s)) {
-                all_sids.insert(s.to_owned());
-            }
-        }
-    }
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| valid_session_id(s)).map(str::to_owned))
+        .collect();
     if let Some(ref cur) = current_session_id {
         all_sids.insert(cur.clone());
     }
     for sid in &all_sids {
         tx.execute(
             "INSERT INTO agent_sessions (session_id, node_id, agent_id, linked_at) \
-             VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(session_id) DO NOTHING",
-            &[
-                SqlVal::Text(sid.clone()),
-                SqlVal::Text(node_id.to_owned()),
-                SqlVal::Text(agent_id.to_owned()),
-                SqlVal::Int(now_ms),
-            ],
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id) DO NOTHING",
+            sql_params!(sid, node_id, agent_id, now_ms),
         )?;
     }
 
     // Re-read authoritative `current_session_id` and full `agent_sessions` set for this agent.
     let effective_cur_sid = tx
-        .query_opt(
+        .query_scalar::<Option<String>>(
             "SELECT current_session_id FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
-            &[SqlVal::Text(node_id.to_owned()), SqlVal::Text(agent_id.to_owned())],
+            sql_params!(node_id, agent_id),
         )?
-        .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
-    let linked_sids: Vec<String> = tx
-        .query(
-            "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-            &[SqlVal::Text(node_id.to_owned()), SqlVal::Text(agent_id.to_owned())],
-        )?
-        .into_iter()
-        .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
-        .collect();
+        .flatten();
+    let linked_sids = tx.query_col::<String>(
+        "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
+        sql_params!(node_id, agent_id),
+    )?;
 
     // Synchronize server-authoritative `#ws-*` room membership on rotation / archive / unarchive.
     if let Some(ref ws_id) = server_workspace_id
-        && let Some(ws_row) = tx.query_opt(
-            "SELECT room_name FROM workspaces WHERE id = ?1",
-            &[SqlVal::Text(ws_id.clone())],
-        )?
+        && let Some(ws_room) = tx.query_scalar::<String>("SELECT room_name FROM workspaces WHERE id = ?1", sql_params!(ws_id))?
     {
-        let ws_room = ws_row.get_str(0)?.to_owned();
-        let rep = tx
-            .query_opt(
-                "SELECT representative FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(ws_room.clone())],
-            )?
-            .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
+        let rep = room_rep_tx(tx, &ws_room)?;
         let mut rep_removed = false;
         for sid in &linked_sids {
-            let keep = !archived && effective_cur_sid.as_deref() == Some(sid.as_str());
-            if !keep {
-                tx.execute(
-                    "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                    &[SqlVal::Text(ws_room.clone()), SqlVal::Text(sid.clone())],
-                )?;
+            if archived || effective_cur_sid.as_deref() != Some(sid.as_str()) {
+                tx.execute("DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2", sql_params!(&ws_room, sid))?;
                 if rep.as_deref() == Some(sid.as_str()) {
                     rep_removed = true;
                 }
@@ -6195,30 +4752,14 @@ fn reconcile_node_agent_tx(
             && let Some(ref cur_sid) = effective_cur_sid
         {
             upsert_managed_room_member_tx(
-                tx,
-                &ws_room,
-                node_id,
-                cur_sid,
-                name.as_deref(),
-                project_name.as_deref(),
-                cwd.as_deref(),
-                now_ms,
+                tx, &ws_room, node_id, cur_sid, name.as_deref(),
+                project_name.as_deref(), cwd.as_deref(), now_ms,
             )?;
             if rep_removed {
-                tx.execute(
-                    "UPDATE relay_rooms SET representative = ?1, updated_at = ?2 WHERE name = ?3",
-                    &[
-                        SqlVal::Text(cur_sid.clone()),
-                        SqlVal::Int(now_ms),
-                        SqlVal::Text(ws_room.clone()),
-                    ],
-                )?;
+                tx.execute("UPDATE relay_rooms SET representative = ?1, updated_at = ?2 WHERE name = ?3", sql_params!(cur_sid, now_ms, &ws_room))?;
             }
         } else if rep_removed {
-            tx.execute(
-                "UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2",
-                &[SqlVal::Int(now_ms), SqlVal::Text(ws_room.clone())],
-            )?;
+            tx.execute("UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2", sql_params!(now_ms, &ws_room))?;
         }
     }
 
@@ -6250,55 +4791,24 @@ fn remove_node_agent_tx(
 ) -> anyhow::Result<bool> {
     let Some(row) = tx.query_opt(
         "SELECT project_key, current_session_id FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
-        &[
-            SqlVal::Text(node_id.to_owned()),
-            SqlVal::Text(agent_id.to_owned()),
-        ],
+        sql_params!(node_id, agent_id),
     )?
     else {
         return Ok(false);
     };
     let project_key = row.get_opt_str(0)?.map(str::to_owned);
-    let cur_sid = row.get_opt_str(1)?.map(str::to_owned);
-
     let mut sids: BTreeSet<String> = tx
-        .query(
-            "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-            &[
-                SqlVal::Text(node_id.to_owned()),
-                SqlVal::Text(agent_id.to_owned()),
-            ],
-        )?
+        .query_col::<String>("SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2", sql_params!(node_id, agent_id))?
         .into_iter()
-        .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
         .collect();
-    if let Some(cs) = cur_sid {
+    if let Some(cs) = row.get_opt_str(1)?.map(str::to_owned) {
         sids.insert(cs);
     }
     for sid in &sids {
-        tx.execute(
-            "UPDATE relay_rooms SET representative = NULL WHERE representative = ?1",
-            &[SqlVal::Text(sid.clone())],
-        )?;
-        tx.execute(
-            "DELETE FROM relay_room_members WHERE session_id = ?1",
-            &[SqlVal::Text(sid.clone())],
-        )?;
+        detach_session_from_rooms_tx(tx, sid)?;
     }
-    tx.execute(
-        "DELETE FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-        &[
-            SqlVal::Text(node_id.to_owned()),
-            SqlVal::Text(agent_id.to_owned()),
-        ],
-    )?;
-    tx.execute(
-        "DELETE FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
-        &[
-            SqlVal::Text(node_id.to_owned()),
-            SqlVal::Text(agent_id.to_owned()),
-        ],
-    )?;
+    tx.execute("DELETE FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2", sql_params!(node_id, agent_id))?;
+    tx.execute("DELETE FROM node_agents WHERE node_id = ?1 AND agent_id = ?2", sql_params!(node_id, agent_id))?;
     if let Some(pk) = project_key {
         reconcile_project_room_tx(tx, &pk, now_ms)?;
     }
@@ -6343,22 +4853,11 @@ fn build_workspace_json_tx(
     created_at: i64,
     updated_at: i64,
 ) -> anyhow::Result<Value> {
-    let member_count = tx
-        .query_opt(
-            "SELECT COUNT(*) FROM node_agents WHERE workspace_id = ?1 AND kind = 'agent' AND archived = 0",
-            &[SqlVal::Text(id.to_owned())],
-        )?
-        .map(|r| r.get_i64(0))
-        .transpose()?
-        .unwrap_or(0);
-    let unread_count = tx
-        .query_opt(
-            "SELECT COUNT(*) FROM relay_mailbox WHERE room = ?1",
-            &[SqlVal::Text(room_name.to_owned())],
-        )?
-        .map(|r| r.get_i64(0))
-        .transpose()?
-        .unwrap_or(0);
+    let member_count = tx.query_count(
+        "SELECT COUNT(*) FROM node_agents WHERE workspace_id = ?1 AND kind = 'agent' AND archived = 0",
+        sql_params!(id),
+    )?;
+    let unread_count = tx.query_count("SELECT COUNT(*) FROM relay_mailbox WHERE room = ?1", sql_params!(room_name))?;
     Ok(json!({
         "id": id,
         "slug": slug,
@@ -6373,23 +4872,12 @@ fn build_workspace_json_tx(
 
 pub fn http_workspaces_list<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
     meta.read(|tx| {
-        let rows = tx.query(
+        let items = tx.query_map(
             "SELECT id, slug, name, room_name, created_at, updated_at \
              FROM workspaces ORDER BY created_at ASC, id ASC LIMIT 200",
             &[],
+            |r| build_workspace_json_tx(tx, r.get_str(0)?, r.get_str(1)?, r.get_str(2)?, r.get_str(3)?, r.get_i64(4)?, r.get_i64(5)?),
         )?;
-        let mut items = Vec::with_capacity(rows.len());
-        for r in rows {
-            items.push(build_workspace_json_tx(
-                tx,
-                r.get_str(0)?,
-                r.get_str(1)?,
-                r.get_str(2)?,
-                r.get_str(3)?,
-                r.get_i64(4)?,
-                r.get_i64(5)?,
-            )?);
-        }
         Ok(json!({ "items": items }))
     })
     .map_err(HubHttpError::from_err)
@@ -6416,26 +4904,12 @@ pub fn http_workspace_create<M: Meta>(
 
     meta.tx(|tx| -> anyhow::Result<Result<Value, HubHttpError>> {
         // Independent 200-room quota strictly for `kind = 'workspace'`.
-        let ws_count = tx
-            .query_opt(
-                "SELECT COUNT(*) FROM relay_rooms WHERE kind = 'workspace'",
-                &[],
-            )?
-            .map(|r| r.get_i64(0))
-            .transpose()?
-            .unwrap_or(0);
-        if ws_count >= MAX_ROOMS_PER_KIND {
+        if tx.query_count("SELECT COUNT(*) FROM relay_rooms WHERE kind = 'workspace'", &[])? >= MAX_ROOMS_PER_KIND {
             return Ok(Err(HubHttpError::new(429, "workspace_limit_reached")));
         }
 
         // Ensure `workspaces.slug` is unique.
-        let slug = if tx
-            .query_opt(
-                "SELECT 1 FROM workspaces WHERE slug = ?1",
-                &[SqlVal::Text(base_slug.clone())],
-            )?
-            .is_none()
-        {
+        let slug = if !tx.exists("SELECT 1 FROM workspaces WHERE slug = ?1", sql_params!(&base_slug))? {
             base_slug.clone()
         } else if explicit_slug.is_some() {
             return Ok(Err(HubHttpError::new(409, "workspace_slug_exists")));
@@ -6443,21 +4917,9 @@ pub fn http_workspace_create<M: Meta>(
             let mut chosen = None;
             for attempt in 0u32..64 {
                 let suffix = &util::sha256_16(format!("{base_slug}:{id}:{attempt}").as_bytes())[..4];
-                let keep = 48usize.saturating_sub(5);
-                let trunc: String = base_slug
-                    .chars()
-                    .take(keep)
-                    .collect::<String>()
-                    .trim_end_matches('-')
-                    .to_owned();
+                let trunc: String = base_slug.chars().take(43).collect::<String>().trim_end_matches('-').to_owned();
                 let cand = format!("{trunc}-{suffix}");
-                if tx
-                    .query_opt(
-                        "SELECT 1 FROM workspaces WHERE slug = ?1",
-                        &[SqlVal::Text(cand.clone())],
-                    )?
-                    .is_none()
-                {
+                if !tx.exists("SELECT 1 FROM workspaces WHERE slug = ?1", sql_params!(&cand))? {
                     chosen = Some(cand);
                     break;
                 }
@@ -6472,31 +4934,17 @@ pub fn http_workspace_create<M: Meta>(
         let room_name = allocate_managed_room_name(tx, "ws-", &slug, &id)?;
 
         tx.execute(
-            "INSERT INTO workspaces (id, slug, name, room_name, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            &[
-                SqlVal::Text(id.clone()),
-                SqlVal::Text(slug.clone()),
-                SqlVal::Text(name.clone()),
-                SqlVal::Text(room_name.clone()),
-                SqlVal::Int(now),
-            ],
+            "INSERT INTO workspaces (id, slug, name, room_name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            sql_params!(&id, &slug, &name, &room_name, now),
         )?;
         tx.execute(
             "INSERT INTO relay_rooms \
              (name, topic, created_at, updated_at, representative, next_seq, kind, workspace_id, project_key, archived_at) \
              VALUES (?1, ?2, ?3, ?3, NULL, 1, 'workspace', ?4, NULL, NULL)",
-            &[
-                SqlVal::Text(room_name.clone()),
-                SqlVal::Text(name.clone()),
-                SqlVal::Int(now),
-                SqlVal::Text(id.clone()),
-            ],
+            sql_params!(&room_name, &name, now, &id),
         )?;
 
-        Ok(Ok(build_workspace_json_tx(
-            tx, &id, &slug, &name, &room_name, now, now,
-        )?))
+        Ok(Ok(build_workspace_json_tx(tx, &id, &slug, &name, &room_name, now, now)?))
     })
     .map_err(HubHttpError::from_err)?
 }
@@ -6510,36 +4958,15 @@ pub fn http_workspace_patch<M: Meta>(
     let name = validate_workspace_name(&input.name)?;
     let now = clock.now_ms();
     meta.tx(|tx| -> anyhow::Result<Result<Value, HubHttpError>> {
-        let Some(row) = tx.query_opt(
-            "SELECT slug, room_name, created_at FROM workspaces WHERE id = ?1",
-            &[SqlVal::Text(id.to_owned())],
-        )?
-        else {
+        let Some(row) = tx.query_opt("SELECT slug, room_name, created_at FROM workspaces WHERE id = ?1", sql_params!(id))? else {
             return Ok(Err(HubHttpError::new(404, "not_found")));
         };
-        let slug = row.get_str(0)?.to_owned();
-        let room_name = row.get_str(1)?.to_owned();
-        let created_at = row.get_i64(2)?;
+        let mut c = row.cursor();
+        let (slug, room_name, created_at) = (c.str()?, c.str()?, c.take::<i64>()?);
         // `room_name` and `slug` remain strictly immutable.
-        tx.execute(
-            "UPDATE workspaces SET name = ?1, updated_at = ?2 WHERE id = ?3",
-            &[
-                SqlVal::Text(name.clone()),
-                SqlVal::Int(now),
-                SqlVal::Text(id.to_owned()),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE relay_rooms SET topic = ?1, updated_at = ?2 WHERE name = ?3",
-            &[
-                SqlVal::Text(name.clone()),
-                SqlVal::Int(now),
-                SqlVal::Text(room_name.clone()),
-            ],
-        )?;
-        Ok(Ok(build_workspace_json_tx(
-            tx, id, &slug, &name, &room_name, created_at, now,
-        )?))
+        tx.execute("UPDATE workspaces SET name = ?1, updated_at = ?2 WHERE id = ?3", sql_params!(&name, now, id))?;
+        tx.execute("UPDATE relay_rooms SET topic = ?1, updated_at = ?2 WHERE name = ?3", sql_params!(&name, now, room_name))?;
+        Ok(Ok(build_workspace_json_tx(tx, id, slug, &name, room_name, created_at, now)?))
     })
     .map_err(HubHttpError::from_err)?
 }
@@ -6551,66 +4978,27 @@ pub fn http_workspace_delete<M: Meta>(
     id: &str,
 ) -> Result<bool, HubHttpError> {
     let now = clock.now_ms();
-    struct WorkspaceSyncTarget {
-        node_id: String,
-        agent_id: String,
-        rooms: Vec<String>,
-    }
+    type WsSyncList = Vec<(String, String, Vec<String>)>;
     let syncs = meta
-        .tx(|tx| -> anyhow::Result<Option<Vec<WorkspaceSyncTarget>>> {
-            let Some(row) = tx.query_opt(
-                "SELECT room_name FROM workspaces WHERE id = ?1",
-                &[SqlVal::Text(id.to_owned())],
-            )?
-            else {
+        .tx(|tx| -> anyhow::Result<Option<WsSyncList>> {
+            let Some(room_name) = tx.query_scalar::<String>("SELECT room_name FROM workspaces WHERE id = ?1", sql_params!(id))? else {
                 return Ok(None);
             };
-            let room_name = row.get_str(0)?.to_owned();
-
-            let affected = tx.query(
+            let affected_agents = tx.query_map(
                 "SELECT node_id, agent_id, current_session_id, archived FROM node_agents WHERE workspace_id = ?1",
-                &[SqlVal::Text(id.to_owned())],
+                sql_params!(id),
+                |ar| {
+                    let mut c = ar.cursor();
+                    Ok((c.take::<String>()?, c.take::<String>()?, c.take::<Option<String>>()?, c.take::<bool>()?))
+                },
             )?;
-            let mut affected_agents: Vec<(String, String, Option<String>, bool)> =
-                Vec::with_capacity(affected.len());
-            for ar in affected {
-                affected_agents.push((
-                    ar.get_str(0)?.to_owned(),
-                    ar.get_str(1)?.to_owned(),
-                    ar.get_opt_str(2)?.map(str::to_owned),
-                    ar.get_bool(3)?,
-                ));
-            }
-
-            tx.execute(
-                "UPDATE node_agents SET workspace_id = NULL, updated_at = ?1 WHERE workspace_id = ?2",
-                &[SqlVal::Int(now), SqlVal::Text(id.to_owned())],
-            )?;
-            tx.execute(
-                "DELETE FROM relay_room_messages WHERE room = ?1",
-                &[SqlVal::Text(room_name.clone())],
-            )?;
-            tx.execute(
-                "DELETE FROM relay_room_members WHERE room = ?1",
-                &[SqlVal::Text(room_name.clone())],
-            )?;
-            tx.execute(
-                "DELETE FROM relay_rooms WHERE name = ?1",
-                &[SqlVal::Text(room_name)],
-            )?;
-            tx.execute(
-                "DELETE FROM workspaces WHERE id = ?1",
-                &[SqlVal::Text(id.to_owned())],
-            )?;
+            tx.execute("UPDATE node_agents SET workspace_id = NULL, updated_at = ?1 WHERE workspace_id = ?2", sql_params!(now, id))?;
+            delete_room_cascade_tx(tx, &room_name)?;
+            tx.execute("DELETE FROM workspaces WHERE id = ?1", sql_params!(id))?;
 
             let mut out = Vec::with_capacity(affected_agents.len());
             for (nid, aid, cur_sid, archived) in affected_agents {
-                let rooms = list_agent_rooms_tx(tx, cur_sid.as_deref(), archived)?;
-                out.push(WorkspaceSyncTarget {
-                    node_id: nid,
-                    agent_id: aid,
-                    rooms,
-                });
+                out.push((nid, aid, list_agent_rooms_tx(tx, cur_sid.as_deref(), archived)?));
             }
             Ok(Some(out))
         })
@@ -6619,14 +5007,8 @@ pub fn http_workspace_delete<M: Meta>(
     let Some(syncs) = syncs else {
         return Ok(false);
     };
-    for target in syncs {
-        push_workspace_sync_to_node(
-            transport,
-            &target.node_id,
-            &target.agent_id,
-            None,
-            &target.rooms,
-        );
+    for (nid, aid, rooms) in syncs {
+        push_workspace_sync_to_node(transport, &nid, &aid, None, &rooms);
     }
     Ok(true)
 }
@@ -6651,150 +5033,90 @@ pub fn http_workspace_assign_agent<M: Meta>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let outcome = meta
+    let rooms = meta
         .tx(|tx| -> anyhow::Result<Result<Vec<String>, HubHttpError>> {
             let Some(arow) = tx.query_opt(
                 "SELECT kind, workspace_id, archived, current_session_id, name, project_name, cwd \
                  FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
-                &[
-                    SqlVal::Text(node_id.to_owned()),
-                    SqlVal::Text(agent_id.to_owned()),
-                ],
+                sql_params!(node_id, agent_id),
             )?
             else {
                 return Ok(Err(HubHttpError::new(404, "not_found")));
             };
-            let kind = arow.get_str(0)?.to_owned();
-            if kind != "agent" {
+            let mut c = arow.cursor();
+            if c.str()? != "agent" {
                 return Ok(Err(HubHttpError::new(400, "invalid_agent_kind")));
             }
-            let old_ws_id = arow.get_opt_str(1)?.map(str::to_owned);
-            let archived = arow.get_bool(2)?;
-            let current_session_id = arow
-                .get_opt_str(3)?
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let agent_name = arow.get_opt_str(4)?.map(str::to_owned);
-            let project_name = arow.get_opt_str(5)?.map(str::to_owned);
-            let cwd = arow.get_opt_str(6)?.map(str::to_owned);
+            let (old_ws_id, archived) = (c.opt_str()?, c.take::<bool>()?);
+            let current_session_id = c.opt_str()?.filter(|s| !s.is_empty());
+            let (agent_name, project_name, cwd) = (c.opt_str()?, c.opt_str()?, c.opt_str()?);
 
             let new_room_name = if let Some(ref wid) = new_ws_id {
-                let Some(wrow) = tx.query_opt(
-                    "SELECT room_name FROM workspaces WHERE id = ?1",
-                    &[SqlVal::Text(wid.clone())],
-                )?
-                else {
+                let Some(rn) = tx.query_scalar::<String>("SELECT room_name FROM workspaces WHERE id = ?1", sql_params!(wid))? else {
                     return Ok(Err(HubHttpError::new(404, "workspace_not_found")));
                 };
-                Some(wrow.get_str(0)?.to_owned())
+                Some(rn)
             } else {
                 None
             };
-
-            let old_room_name = if old_ws_id != new_ws_id
-                && let Some(ref owid) = old_ws_id
+            let old_room_name = if old_ws_id != new_ws_id.as_deref()
+                && let Some(owid) = old_ws_id
             {
-                tx.query_opt(
-                    "SELECT room_name FROM workspaces WHERE id = ?1",
-                    &[SqlVal::Text(owid.clone())],
-                )?
-                .and_then(|r| r.get_str(0).ok().map(str::to_owned))
+                tx.query_scalar::<String>("SELECT room_name FROM workspaces WHERE id = ?1", sql_params!(owid))?
             } else {
                 None
             };
 
             tx.execute(
                 "UPDATE node_agents SET workspace_id = ?1, updated_at = ?2 WHERE node_id = ?3 AND agent_id = ?4",
-                &[
-                    new_ws_id.clone().into(),
-                    SqlVal::Int(now),
-                    SqlVal::Text(node_id.to_owned()),
-                    SqlVal::Text(agent_id.to_owned()),
-                ],
+                sql_params!(new_ws_id.as_deref(), now, node_id, agent_id),
             )?;
 
             let mut all_sids: BTreeSet<String> = tx
-                .query(
-                    "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-                    &[
-                        SqlVal::Text(node_id.to_owned()),
-                        SqlVal::Text(agent_id.to_owned()),
-                    ],
-                )?
+                .query_col::<String>("SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2", sql_params!(node_id, agent_id))?
                 .into_iter()
-                .filter_map(|r| r.get_str(0).ok().map(str::to_owned))
                 .collect();
-            if let Some(ref cur) = current_session_id {
-                all_sids.insert(cur.clone());
+            if let Some(cur) = current_session_id {
+                all_sids.insert(cur.to_owned());
             }
 
             if let Some(ref old_r) = old_room_name {
-                let old_rep = tx
-                    .query_opt(
-                        "SELECT representative FROM relay_rooms WHERE name = ?1",
-                        &[SqlVal::Text(old_r.clone())],
-                    )?
-                    .and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
+                let old_rep = room_rep_tx(tx, old_r)?;
                 let mut clear_rep = false;
                 for sid in &all_sids {
-                    tx.execute(
-                        "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                        &[SqlVal::Text(old_r.clone()), SqlVal::Text(sid.clone())],
-                    )?;
+                    tx.execute("DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2", sql_params!(old_r, sid))?;
                     if old_rep.as_deref() == Some(sid.as_str()) {
                         clear_rep = true;
                     }
                 }
                 if clear_rep {
-                    tx.execute(
-                        "UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2",
-                        &[SqlVal::Int(now), SqlVal::Text(old_r.clone())],
-                    )?;
+                    tx.execute("UPDATE relay_rooms SET representative = NULL, updated_at = ?1 WHERE name = ?2", sql_params!(now, old_r))?;
                 } else {
-                    tx.execute(
-                        "UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2",
-                        &[SqlVal::Int(now), SqlVal::Text(old_r.clone())],
-                    )?;
+                    tx.execute("UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2", sql_params!(now, old_r))?;
                 }
             }
 
             if let Some(ref new_r) = new_room_name {
                 for sid in &all_sids {
-                    if current_session_id.as_deref() != Some(sid.as_str()) || archived {
-                        tx.execute(
-                            "DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
-                            &[SqlVal::Text(new_r.clone()), SqlVal::Text(sid.clone())],
-                        )?;
+                    if current_session_id != Some(sid.as_str()) || archived {
+                        tx.execute("DELETE FROM relay_room_members WHERE room = ?1 AND session_id = ?2", sql_params!(new_r, sid))?;
                     }
                 }
                 if !archived
-                    && let Some(ref cur_sid) = current_session_id
+                    && let Some(cur_sid) = current_session_id
                 {
                     upsert_managed_room_member_tx(
-                        tx,
-                        new_r,
-                        node_id,
-                        cur_sid,
-                        agent_name.as_deref(),
-                        project_name.as_deref(),
-                        cwd.as_deref(),
-                        now,
+                        tx, new_r, node_id, cur_sid, agent_name, project_name, cwd, now,
                     )?;
                 }
-                tx.execute(
-                    "UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2",
-                    &[SqlVal::Int(now), SqlVal::Text(new_r.clone())],
-                )?;
+                tx.execute("UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2", sql_params!(now, new_r))?;
             }
 
-            let rooms = list_agent_rooms_tx(tx, current_session_id.as_deref(), archived)?;
-            Ok(Ok(rooms))
+            Ok(Ok(list_agent_rooms_tx(tx, current_session_id, archived)?))
         })
-        .map_err(HubHttpError::from_err)?;
+        .map_err(HubHttpError::from_err)??;
 
-    let rooms = outcome?;
     push_workspace_sync_to_node(transport, node_id, agent_id, new_ws_id.as_deref(), &rooms);
-
     Ok(json!({
         "nodeId": node_id,
         "agentId": agent_id,
@@ -6820,21 +5142,17 @@ pub fn http_agents_list<M: Meta>(
              FROM node_agents WHERE 1=1",
         );
         let mut params: Vec<SqlVal> = Vec::new();
-        let mut idx = 1usize;
         if let Some(k) = kind.filter(|s| !s.is_empty() && *s != "all") {
-            sql.push_str(&format!(" AND kind = ?{idx}"));
-            params.push(SqlVal::Text(k.to_owned()));
-            idx += 1;
+            sql.push_str(&format!(" AND kind = ?{}", params.len() + 1));
+            params.push(k.into());
         }
         if let Some(wid) = workspace_id.filter(|s| !s.is_empty()) {
-            sql.push_str(&format!(" AND workspace_id = ?{idx}"));
-            params.push(SqlVal::Text(wid.to_owned()));
+            sql.push_str(&format!(" AND workspace_id = ?{}", params.len() + 1));
+            params.push(wid.into());
         }
         sql.push_str(" ORDER BY updated_at DESC, node_id ASC, agent_id ASC LIMIT 500");
-        let rows = tx.query(&sql, &params)?;
-        let mut items = Vec::with_capacity(rows.len());
-        for r in rows {
-            items.push(json!({
+        let items = tx.query_map(&sql, &params, |r| {
+            Ok(json!({
                 "nodeId": r.get_str(0)?,
                 "agentId": r.get_str(1)?,
                 "kind": r.get_str(2)?,
@@ -6847,8 +5165,8 @@ pub fn http_agents_list<M: Meta>(
                 "archived": r.get_bool(9)?,
                 "currentSessionId": r.get_opt_str(10)?,
                 "updatedAt": format_iso_ms(r.get_i64(11)?),
-            }));
-        }
+            }))
+        })?;
         Ok(json!({ "items": items }))
     })
     .map_err(HubHttpError::from_err)

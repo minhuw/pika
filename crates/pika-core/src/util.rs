@@ -216,9 +216,7 @@ pub fn worktree_project(path: &str) -> Option<&str> {
 /// If `path` is inside a managed `.git/(superagent|herder)/worktrees/<name>` worktree,
 /// returns the main checkout root path prefix before `/.git/...`.
 pub fn worktree_root(path: &str) -> Option<&str> {
-    if worktree_project(path).is_none() {
-        return None;
-    }
+    worktree_project(path)?;
     // Locate the rightmost `/.git/(superagent|herder)/worktrees/` (or Windows backslash equivalent).
     for marker in [
         "/.git/superagent/worktrees/",

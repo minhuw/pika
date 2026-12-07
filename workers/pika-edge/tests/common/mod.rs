@@ -1,20 +1,44 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Result, anyhow};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use pika_backend::crypto::test_p256_keypair_and_sign;
+use pika_backend::handlers::{
+    DispatchEffects, HandlerContext, HttpRequest, HttpResponse, handle_http_request_with_ctx,
+};
+use pika_backend::nodes_v2::NoopTurnHttpClient;
+use pika_backend::telemetry_api::TelemetryState;
 use pika_core::catalog;
+use pika_core::mem_cap::IsolateRole;
+use pika_core::pricing::PriceTable;
 use pika_core::traits::{
     Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, MultipartUploadedPart,
-    ObjectListPage, Objects, SqlRow, SqlVal, ZstdCodec, assert_bind_limit,
-    validate_multipart_part_sizes,
+    ObjectListPage, Objects, QueryTag, QueryTagCounters, SqlRow, SqlRowCounts, SqlVal, ZstdCodec,
+    assert_bind_limit, validate_multipart_part_sizes,
 };
-use pika_core::{ObjResult, ObjectsError};
-use rusqlite::types::{Value, ValueRef};
+use pika_core::util::base64url_encode;
+use pika_core::{EngineConfig, ObjResult, ObjectsError};
+use pika_edge::auth::{AuthMode, WorkerConfig, hash_password_pbkdf2};
+use pika_edge::durable_object::run_alarm_tick;
+use pika_edge::jobs::{JobMessage, JobRunOutcome, run_job};
+use pika_edge::platform::IsolateCaps;
+use pika_edge::ui::{MapUiAssets, UiAssetStore};
+use pika_edge::ws_hub::{WsAttachment, WsTransport, on_alarm_ws, on_ws_message};
+use pika_edge::{RouteError, resolve_worker_request};
+use rusqlite::types::{Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, Transaction};
+use serde_json::{Value, json};
+
+// =========================================================================
+// SQLite Meta Adapter
+// =========================================================================
 
 pub struct SqliteTestMeta {
     conn: Mutex<Connection>,
@@ -22,22 +46,17 @@ pub struct SqliteTestMeta {
 }
 
 impl SqliteTestMeta {
-    pub fn in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
+    fn from_conn(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            schema_ready: AtomicBool::new(false),
-        })
+        Ok(Self { conn: Mutex::new(conn), schema_ready: AtomicBool::new(false) })
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::from_conn(Connection::open_in_memory()?)
     }
 
     pub fn open_file(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            schema_ready: AtomicBool::new(false),
-        })
+        Self::from_conn(Connection::open(path)?)
     }
 
     fn ensure_schema(&self, conn: &mut Connection) -> Result<()> {
@@ -51,102 +70,76 @@ impl SqliteTestMeta {
     }
 }
 
-fn to_sqlite_val(v: &SqlVal) -> Value {
+fn to_sqlite_val(v: &SqlVal) -> SqliteValue {
     match v {
-        SqlVal::Null => Value::Null,
-        SqlVal::Int(i) => Value::Integer(*i),
-        SqlVal::Real(f) => Value::Real(*f),
-        SqlVal::Text(s) => Value::Text(s.clone()),
-        SqlVal::Blob(b) => Value::Blob(b.clone()),
+        SqlVal::Null => SqliteValue::Null,
+        SqlVal::Int(i) => SqliteValue::Integer(*i),
+        SqlVal::Real(f) => SqliteValue::Real(*f),
+        SqlVal::Text(s) => SqliteValue::Text(s.clone()),
+        SqlVal::Blob(b) => SqliteValue::Blob(b.clone()),
     }
 }
 
 fn from_sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SqlRow> {
-    let count = row.as_ref().column_count();
-    let mut vals = Vec::with_capacity(count);
-    for i in 0..count {
-        let v = match row.get_ref(i)? {
-            ValueRef::Null => SqlVal::Null,
-            ValueRef::Integer(n) => SqlVal::Int(n),
-            ValueRef::Real(f) => SqlVal::Real(f),
-            ValueRef::Text(bytes) => {
-                let s = std::str::from_utf8(bytes).map_err(|e| {
+    (0..row.as_ref().column_count())
+        .map(|i| match row.get_ref(i)? {
+            ValueRef::Null => Ok(SqlVal::Null),
+            ValueRef::Integer(n) => Ok(SqlVal::Int(n)),
+            ValueRef::Real(f) => Ok(SqlVal::Real(f)),
+            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                .map(|s| SqlVal::Text(s.to_owned()))
+                .map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         i,
                         rusqlite::types::Type::Text,
                         Box::new(e),
                     )
-                })?;
-                SqlVal::Text(s.to_owned())
-            }
-            ValueRef::Blob(bytes) => SqlVal::Blob(bytes.to_vec()),
-        };
-        vals.push(v);
-    }
-    Ok(SqlRow(vals))
+                }),
+            ValueRef::Blob(bytes) => Ok(SqlVal::Blob(bytes.to_vec())),
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map(SqlRow)
+}
+
+fn sqlite_query(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
+    assert_bind_limit(params)?;
+    let mut stmt = conn.prepare(sql)?;
+    let bound: Vec<SqliteValue> = params.iter().map(to_sqlite_val).collect();
+    Ok(stmt
+        .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn sqlite_query_opt(conn: &Connection, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
+    assert_bind_limit(params)?;
+    let mut stmt = conn.prepare(sql)?;
+    let bound: Vec<SqliteValue> = params.iter().map(to_sqlite_val).collect();
+    let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
+    rows.next().transpose().map_err(Into::into)
 }
 
 struct SqliteRead<'a>(&'a Connection);
-
-impl MetaRead for SqliteRead<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
-    }
-}
-
 struct SqliteTx<'a>(Transaction<'a>);
 
-impl MetaRead for SqliteTx<'_> {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
+impl MetaRead for SqliteRead<'_> {
+    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> { sqlite_query(self.0, sql, params) }
+    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> { sqlite_query_opt(self.0, sql, params) }
+}
 
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-        assert_bind_limit(params)?;
-        let mut stmt = self.0.prepare(sql)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let mut rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
-    }
+impl MetaRead for SqliteTx<'_> {
+    fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> { sqlite_query(&self.0, sql, params) }
+    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> { sqlite_query_opt(&self.0, sql, params) }
 }
 
 impl MetaTx for SqliteTx<'_> {
     fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
         assert_bind_limit(params)?;
-        let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-        let count = self.0.execute(sql, rusqlite::params_from_iter(bound.iter()))?;
-        Ok(count)
+        let bound: Vec<SqliteValue> = params.iter().map(to_sqlite_val).collect();
+        Ok(self.0.execute(sql, rusqlite::params_from_iter(bound.iter()))?)
     }
 
     fn execute_batch(&mut self, sql: &str) -> Result<()> {
-        self.0.execute_batch(sql)?;
-        Ok(())
+        Ok(self.0.execute_batch(sql)?)
     }
 }
 
@@ -173,6 +166,10 @@ impl Meta for SqliteTestMeta {
     }
 }
 
+// =========================================================================
+// In-Memory Objects Adapter
+// =========================================================================
+
 #[derive(Default)]
 pub struct MemoryObjectsState {
     pub objects: BTreeMap<String, Vec<u8>>,
@@ -192,128 +189,67 @@ pub struct MemoryTestObjects {
 }
 
 impl MemoryTestObjects {
-    pub fn contains(&self, key: &str) -> bool {
-        self.state
-            .lock()
-            .expect("MemoryTestObjects mutex poisoned")
-            .objects
-            .contains_key(key)
+    fn lock(&self) -> MutexGuard<'_, MemoryObjectsState> {
+        self.state.lock().expect("MemoryTestObjects mutex poisoned")
     }
 
-    pub fn insert(&self, key: impl Into<String>, data: Vec<u8>) {
-        self.state
-            .lock()
-            .expect("MemoryTestObjects mutex poisoned")
-            .objects
-            .insert(key.into(), data);
-    }
-
-    pub fn get_bytes(&self, key: &str) -> Option<Vec<u8>> {
-        self.state
-            .lock()
-            .expect("MemoryTestObjects mutex poisoned")
-            .objects
-            .get(key)
-            .cloned()
-    }
-
-    pub fn len(&self) -> usize {
-        self.state
-            .lock()
-            .expect("MemoryTestObjects mutex poisoned")
-            .objects
-            .len()
-    }
+    pub fn contains(&self, key: &str) -> bool { self.lock().objects.contains_key(key) }
+    pub fn insert(&self, key: impl Into<String>, data: Vec<u8>) { self.lock().objects.insert(key.into(), data); }
+    pub fn get_bytes(&self, key: &str) -> Option<Vec<u8>> { self.lock().objects.get(key).cloned() }
+    pub fn len(&self) -> usize { self.lock().objects.len() }
 }
 
 impl Objects for MemoryTestObjects {
     async fn head_size(&self, key: &str) -> ObjResult<u64> {
-        let st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-        st.objects
-            .get(key)
-            .map(|v| v.len() as u64)
-            .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))
+        self.lock().objects.get(key).map(|v| v.len() as u64).ok_or_else(|| ObjectsError::NotFound(key.to_owned()))
     }
 
     async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-        if st.fail_next_put {
-            st.fail_next_put = false;
+        let mut st = self.lock();
+        if std::mem::take(&mut st.fail_next_put) {
             return Err(ObjectsError::Transient(anyhow!("injected put failure")));
         }
         st.objects.insert(key.to_owned(), data);
         Ok(())
     }
 
-    async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-    where
-        I: IntoIterator<Item = Vec<u8>>,
-    {
+    async fn put_multipart<I: IntoIterator<Item = Vec<u8>>>(&self, key: &str, parts: I) -> ObjResult<()> {
         let parts: Vec<Vec<u8>> = parts.into_iter().collect();
         let sizes: Vec<usize> = parts.iter().map(Vec::len).collect();
         validate_multipart_part_sizes(&sizes)?;
-        let mut combined = Vec::with_capacity(sizes.iter().sum());
-        for p in parts {
-            combined.extend_from_slice(&p);
-        }
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
+        let combined: Vec<u8> = parts.into_iter().flatten().collect();
+        let mut st = self.lock();
         st.multipart_calls.push((key.to_owned(), sizes));
-        if st.fail_next_put {
-            st.fail_next_put = false;
-            return Err(ObjectsError::Transient(anyhow!(
-                "injected multipart put failure"
-            )));
+        if std::mem::take(&mut st.fail_next_put) {
+            return Err(ObjectsError::Transient(anyhow!("injected multipart put failure")));
         }
         st.objects.insert(key.to_owned(), combined);
         Ok(())
     }
 
     async fn create_multipart(&self, _key: &str) -> ObjResult<String> {
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
+        let mut st = self.lock();
         st.next_upload_seq += 1;
         let id = format!("upload-{}", st.next_upload_seq);
         st.multiparts.insert(id.clone(), BTreeMap::new());
         Ok(id)
     }
 
-    async fn upload_multipart_part(
-        &self,
-        _key: &str,
-        upload_id: &str,
-        part_number: u16,
-        data: &[u8],
-    ) -> ObjResult<MultipartUploadedPart> {
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-        let parts = st
-            .multiparts
-            .get_mut(upload_id)
-            .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+    async fn upload_multipart_part(&self, _key: &str, upload_id: &str, part_number: u16, data: &[u8]) -> ObjResult<MultipartUploadedPart> {
+        let mut st = self.lock();
+        let parts = st.multiparts.get_mut(upload_id).ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
         parts.insert(part_number, data.to_vec());
-        Ok(MultipartUploadedPart {
-            part_number,
-            etag: format!("etag-{part_number}"),
-            size: data.len(),
-        })
+        Ok(MultipartUploadedPart { part_number, etag: format!("etag-{part_number}"), size: data.len() })
     }
 
-    async fn complete_multipart(
-        &self,
-        key: &str,
-        upload_id: &str,
-        parts: &[MultipartUploadedPart],
-    ) -> ObjResult<()> {
+    async fn complete_multipart(&self, key: &str, upload_id: &str, parts: &[MultipartUploadedPart]) -> ObjResult<()> {
         let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
         validate_multipart_part_sizes(&sizes)?;
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-        let map = st
-            .multiparts
-            .remove(upload_id)
-            .ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
+        let mut st = self.lock();
+        let map = st.multiparts.remove(upload_id).ok_or_else(|| ObjectsError::NotFound(upload_id.to_owned()))?;
         let mut combined = Vec::new();
         for p in parts {
-            let data = map
-                .get(&p.part_number)
-                .ok_or_else(|| ObjectsError::NotFound(format!("part {}", p.part_number)))?;
+            let data = map.get(&p.part_number).ok_or_else(|| ObjectsError::NotFound(format!("part {}", p.part_number)))?;
             combined.extend_from_slice(data);
         }
         st.multipart_calls.push((key.to_owned(), sizes));
@@ -322,48 +258,28 @@ impl Objects for MemoryTestObjects {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
+        let mut st = self.lock();
         st.multiparts.remove(upload_id);
-        st.aborted_multiparts
-            .push((key.to_owned(), upload_id.to_owned()));
+        st.aborted_multiparts.push((key.to_owned(), upload_id.to_owned()));
         Ok(())
     }
 
     async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
         if start > end_exclusive {
-            return Err(ObjectsError::InvalidInput(format!(
-                "invalid range {start}..{end_exclusive}"
-            )));
+            return Err(ObjectsError::InvalidInput(format!("invalid range {start}..{end_exclusive}")));
         }
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-        st.range_get_calls
-            .push((key.to_owned(), start, end_exclusive));
-        let bytes = st
-            .objects
-            .get(key)
-            .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
+        let mut st = self.lock();
+        st.range_get_calls.push((key.to_owned(), start, end_exclusive));
+        let bytes = st.objects.get(key).ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         let len = bytes.len() as u64;
         if start > len {
-            return Err(ObjectsError::InvalidInput(format!(
-                "range start {start} > len {len}"
-            )));
+            return Err(ObjectsError::InvalidInput(format!("range start {start} > len {len}")));
         }
-        let clamped_end = end_exclusive.min(len);
-        Ok(bytes[start as usize..clamped_end as usize].to_vec())
+        Ok(bytes[start as usize..end_exclusive.min(len) as usize].to_vec())
     }
 
-    async fn get_stream(
-        &self,
-        key: &str,
-        on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
-    ) -> ObjResult<()> {
-        let bytes = {
-            let st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-            st.objects
-                .get(key)
-                .cloned()
-                .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?
-        };
+    async fn get_stream(&self, key: &str, on_chunk: &mut impl FnMut(&[u8]) -> Result<()>) -> ObjResult<()> {
+        let bytes = self.lock().objects.get(key).cloned().ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         for chunk in bytes.chunks(16 * 1024) {
             on_chunk(chunk).map_err(ObjectsError::Transient)?;
         }
@@ -377,12 +293,9 @@ impl Objects for MemoryTestObjects {
                 keys.len()
             )));
         }
-        let mut st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-        if st.fail_next_delete {
-            st.fail_next_delete = false;
-            return Err(ObjectsError::Transient(anyhow!(
-                "injected delete_batch failure"
-            )));
+        let mut st = self.lock();
+        if std::mem::take(&mut st.fail_next_delete) {
+            return Err(ObjectsError::Transient(anyhow!("injected delete_batch failure")));
         }
         st.delete_batch_calls.push(keys.to_vec());
         for k in keys {
@@ -391,20 +304,12 @@ impl Objects for MemoryTestObjects {
         Ok(())
     }
 
-    async fn list_page(
-        &self,
-        prefix: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> ObjResult<ObjectListPage> {
+    async fn list_page(&self, prefix: &str, cursor: Option<&str>, limit: usize) -> ObjResult<ObjectListPage> {
         if limit == 0 {
-            return Ok(ObjectListPage {
-                keys: Vec::new(),
-                next_cursor: None,
-            });
+            return Ok(ObjectListPage { keys: Vec::new(), next_cursor: None });
         }
-        let st = self.state.lock().expect("MemoryTestObjects mutex poisoned");
-        let mut matched: Vec<String> = st
+        let mut matched: Vec<String> = self
+            .lock()
             .objects
             .keys()
             .filter(|k| k.starts_with(prefix) && cursor.is_none_or(|c| k.as_str() > c))
@@ -415,63 +320,502 @@ impl Objects for MemoryTestObjects {
         if has_more {
             matched.truncate(limit);
         }
-        let next_cursor = if has_more {
-            matched.last().cloned()
-        } else {
-            None
-        };
-        Ok(ObjectListPage {
-            keys: matched,
-            next_cursor,
-        })
+        let next_cursor = has_more.then(|| matched.last().cloned()).flatten();
+        Ok(ObjectListPage { keys: matched, next_cursor })
     }
 }
+
+// =========================================================================
+// Codec, Clock, & ID Generator
+// =========================================================================
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealZstd;
 
 impl ZstdCodec for RealZstd {
-    fn compress(&self, raw: &[u8], level: i32) -> Result<Vec<u8>> {
-        Ok(zstd::bulk::compress(raw, level)?)
-    }
-
-    fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>> {
-        Ok(zstd::stream::decode_all(frame)?)
-    }
+    fn compress(&self, raw: &[u8], level: i32) -> Result<Vec<u8>> { Ok(zstd::bulk::compress(raw, level)?) }
+    fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>> { Ok(zstd::stream::decode_all(frame)?) }
 }
 
 pub struct ManualClock(pub AtomicI64);
 
 impl ManualClock {
-    pub fn new(now_ms: i64) -> Self {
-        Self(AtomicI64::new(now_ms))
-    }
-
-    pub fn set(&self, now_ms: i64) {
-        self.0.store(now_ms, Ordering::SeqCst);
-    }
-
-    pub fn advance(&self, delta_ms: i64) -> i64 {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms
-    }
+    pub fn new(now_ms: i64) -> Self { Self(AtomicI64::new(now_ms)) }
+    pub fn set(&self, now_ms: i64) { self.0.store(now_ms, Ordering::SeqCst); }
+    pub fn advance(&self, delta_ms: i64) -> i64 { self.0.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms }
 }
 
 impl Clock for ManualClock {
-    fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
+    fn now_ms(&self) -> i64 { self.0.load(Ordering::SeqCst) }
 }
 
 pub struct SeqIdGen(pub AtomicU64);
 
 impl SeqIdGen {
-    pub fn new() -> Self {
-        Self(AtomicU64::new(1))
-    }
+    pub fn new() -> Self { Self(AtomicU64::new(1)) }
 }
 
 impl IdGen for SeqIdGen {
-    fn random_u128(&self) -> u128 {
-        u128::from(self.0.fetch_add(1, Ordering::SeqCst))
+    fn random_u128(&self) -> u128 { u128::from(self.0.fetch_add(1, Ordering::SeqCst)) }
+}
+
+// =========================================================================
+// Simulated Cloudflare DO Hibernation WebSocket Transport
+// =========================================================================
+
+#[derive(Debug, Clone)]
+pub struct SimConn {
+    pub att: WsAttachment,
+    pub tags: Vec<String>,
+    pub inbox: Vec<String>,
+    pub closed: Option<(u16, String)>,
+}
+
+/// Simulates Cloudflare DO WebSocket Hibernation (`State::get_websockets` + serialized attachments).
+#[derive(Clone, Default)]
+pub struct TestWsTransport {
+    conns: Arc<Mutex<BTreeMap<String, SimConn>>>,
+}
+
+impl TestWsTransport {
+    pub fn new() -> Self { Self::default() }
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, SimConn>> { self.conns.lock().unwrap() }
+
+    pub fn accept(&self, att: WsAttachment, tags: Vec<String>) -> String {
+        let cid = att.conn_id.clone();
+        self.lock().insert(cid.clone(), SimConn { att, tags, inbox: Vec::new(), closed: None });
+        cid
     }
+
+    /// Simulates Durable Object eviction + hibernation wake: drops all non-serialized in-memory
+    /// data while keeping ONLY CF tags and serialized `< 2 KiB` attachments for live sockets.
+    pub fn simulate_hibernation_wake(&self) -> Self {
+        type SnapRow = (Vec<u8>, Vec<String>, Vec<String>, Option<(u16, String)>);
+        let snap: Vec<SnapRow> = self
+            .lock()
+            .values()
+            .filter(|c| c.closed.is_none())
+            .map(|c| {
+                let raw = serde_json::to_vec(&c.att).expect("serialize attachment");
+                assert!(raw.len() < 2048, "attachment exceeded 2 KiB: {}", raw.len());
+                (raw, c.tags.clone(), c.inbox.clone(), c.closed.clone())
+            })
+            .collect();
+
+        let next = Self::new();
+        {
+            let mut map = next.lock();
+            for (raw, tags, inbox, closed) in snap {
+                let att: WsAttachment = serde_json::from_slice(&raw).expect("deserialize attachment");
+                map.insert(att.conn_id.clone(), SimConn { att, tags, inbox, closed });
+            }
+        }
+        next
+    }
+
+    pub fn take_inbox(&self, conn_id: &str) -> Vec<String> {
+        self.lock().get_mut(conn_id).map(|c| std::mem::take(&mut c.inbox)).unwrap_or_default()
+    }
+
+    pub fn take_inbox_json(&self, conn_id: &str) -> Vec<Value> {
+        self.take_inbox(conn_id).into_iter().filter_map(|s| serde_json::from_str::<Value>(&s).ok()).collect()
+    }
+
+    pub fn closed_state(&self, conn_id: &str) -> Option<(u16, String)> {
+        self.lock().get(conn_id).and_then(|c| c.closed.clone())
+    }
+}
+
+impl WsTransport for TestWsTransport {
+    fn send_text(&self, conn_id: &str, text: &str) -> bool {
+        if let Some(c) = self.lock().get_mut(conn_id)
+            && c.closed.is_none()
+        {
+            c.inbox.push(text.to_owned());
+            return true;
+        }
+        false
+    }
+
+    fn close_conn(&self, conn_id: &str, code: u16, reason: &str) -> bool {
+        if let Some(c) = self.lock().get_mut(conn_id)
+            && c.closed.is_none()
+        {
+            c.closed = Some((code, reason.to_owned()));
+            return true;
+        }
+        false
+    }
+
+    fn update_attachment(&self, conn_id: &str, att: &WsAttachment) {
+        if let Some(c) = self.lock().get_mut(conn_id) {
+            c.att = att.clone();
+        }
+    }
+
+    fn get_attachment(&self, conn_id: &str) -> Option<WsAttachment> {
+        self.lock().get(conn_id).filter(|c| c.closed.is_none()).map(|c| c.att.clone())
+    }
+
+    fn list_conns(&self) -> Vec<(String, WsAttachment)> {
+        self.lock().iter().filter(|(_, c)| c.closed.is_none()).map(|(k, c)| (k.clone(), c.att.clone())).collect()
+    }
+
+    fn list_conns_with_tag(&self, tag: &str) -> Vec<(String, WsAttachment)> {
+        self.lock()
+            .iter()
+            .filter(|(_, c)| c.closed.is_none() && c.tags.iter().any(|t| t == tag))
+            .map(|(k, c)| (k.clone(), c.att.clone()))
+            .collect()
+    }
+}
+
+// =========================================================================
+// Unified Worker Test Harness
+// =========================================================================
+
+pub struct WorkerHarness {
+    pub worker_cfg: WorkerConfig,
+    pub engine_cfg: EngineConfig,
+    pub meta: SqliteTestMeta,
+    pub objs: MemoryTestObjects,
+    pub codec: RealZstd,
+    pub clock: ManualClock,
+    pub id_gen: SeqIdGen,
+    pub sems: IsolateCaps,
+    pub prices: PriceTable,
+    pub ws: TestWsTransport,
+    pub assets: MapUiAssets,
+    pub queued: Vec<(JobMessage, Option<u64>)>,
+    pub telemetry: TelemetryState,
+    pub is_wasm: bool,
+    pub db_size_bytes: Option<u64>,
+    use_assets: bool,
+    use_ctx: bool,
+}
+
+impl WorkerHarness {
+    pub fn new(worker_cfg: WorkerConfig) -> Self {
+        let mut assets = MapUiAssets::new();
+        assets.insert(
+            "index.html",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><head><title>pika</title><script type="module" src="assets/index.js"></script><link rel="stylesheet" href="assets/index.css"></head><body><div id="root"></div></body></html>"#.to_vec(),
+        );
+        assets.insert("assets/index.js", "application/javascript; charset=utf-8", b"export const ok = true;".to_vec());
+        Self {
+            worker_cfg,
+            engine_cfg: EngineConfig::default(),
+            meta: SqliteTestMeta::in_memory().expect("sqlite in-memory"),
+            objs: MemoryTestObjects::default(),
+            codec: RealZstd,
+            clock: ManualClock::new(1_700_000_000_000),
+            id_gen: SeqIdGen::new(),
+            sems: IsolateCaps::default(),
+            prices: PriceTable::default(),
+            ws: TestWsTransport::new(),
+            assets,
+            queued: Vec::new(),
+            telemetry: TelemetryState::new(),
+            is_wasm: true,
+            db_size_bytes: None,
+            use_assets: true,
+            use_ctx: false,
+        }
+    }
+
+    pub fn none_auth() -> Self {
+        Self::new(WorkerConfig { auth_mode: AuthMode::None, ..Default::default() })
+    }
+
+    pub fn adv(worker_cfg: WorkerConfig) -> Self {
+        Self {
+            clock: ManualClock::new(1_760_000_000_000),
+            sems: IsolateCaps::for_role(IsolateRole::EdgeWorker),
+            assets: MapUiAssets::new(),
+            db_size_bytes: Some(256 * 1024 * 1024),
+            use_assets: false,
+            use_ctx: true,
+            ..Self::new(worker_cfg)
+        }
+    }
+
+    pub fn adv_none() -> Self {
+        Self::adv(WorkerConfig { auth_mode: AuthMode::None, ..Default::default() })
+    }
+
+    pub fn rfc008() -> Self {
+        Self {
+            clock: ManualClock::new(1_720_000_000_000),
+            assets: MapUiAssets::new(),
+            ..Self::new(WorkerConfig {
+                auth_mode: AuthMode::None,
+                nodes_enabled: true,
+                relay_enabled: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    pub async fn call(&mut self, full_path: &str, method: &str, headers: Vec<(&str, &str)>, body: Vec<u8>) -> HttpResponse {
+        let (path_only, query) = full_path.split_once('?').unwrap_or((full_path, ""));
+        let resolved = match resolve_worker_request(path_only, query, &self.worker_cfg.base_path, &self.worker_cfg.single_user) {
+            Ok(r) => r,
+            Err(RouteError::InvalidUid) => return HttpResponse::json(400, &json!({ "error": "invalid_uid" })),
+            Err(RouteError::NotFound) => return HttpResponse::json(404, &json!({ "error": "not_found" })),
+        };
+        let req = HttpRequest {
+            method: method.to_owned(),
+            rel_path: resolved.rel_path,
+            query: query.to_owned(),
+            headers: headers.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+            body,
+            url_scheme: "https".to_owned(),
+            explicit_user_mount: resolved.explicit_user_mount,
+            peer_ip: None,
+        };
+        let ui: Option<&dyn UiAssetStore> = self.use_assets.then_some(&self.assets as &dyn UiAssetStore);
+        let counters = QueryTagCounters::new();
+        let turn_client = NoopTurnHttpClient;
+        let ctx = if self.use_ctx {
+            counters.record(Some(QueryTag::TraceMeta), SqlRowCounts { rows_read: 7, rows_written: 1, vm_steps: 42, fullscan_steps: 0 });
+            HandlerContext {
+                telemetry: Some(&self.telemetry),
+                turn_client: &turn_client,
+                is_wasm: self.is_wasm,
+                db_size_bytes: self.db_size_bytes,
+                query_counters: Some(&counters),
+                sql_dur_ms: (!self.is_wasm).then_some(1.25),
+                model_catalog: None,
+            }
+        } else {
+            HandlerContext::default()
+        };
+        let (resp, mut effects): (HttpResponse, DispatchEffects) = handle_http_request_with_ctx(
+            &self.worker_cfg, &self.engine_cfg, &self.meta, &self.objs, &self.codec, &self.clock,
+            &self.id_gen, &self.sems, &self.prices, &self.ws, ui, &ctx, &resolved.uid, &req,
+        )
+        .await;
+        if let Some(ref plan) = resp.ws_accept {
+            let cid = plan.attachment.conn_id.clone();
+            self.ws.accept(plan.attachment.clone(), plan.tags.clone());
+            for frame in &plan.initial_frames {
+                self.ws.send_text(&cid, frame);
+            }
+        }
+        self.queued.append(&mut effects.queued_jobs);
+        resp
+    }
+
+    pub async fn get(&mut self, path: &str) -> HttpResponse { self.call(path, "GET", vec![], vec![]).await }
+    pub async fn get_hdrs(&mut self, path: &str, headers: Vec<(&str, &str)>) -> HttpResponse { self.call(path, "GET", headers, vec![]).await }
+    pub async fn get_auth(&mut self, path: &str, auth: &str) -> HttpResponse { self.get_hdrs(path, vec![("authorization", auth)]).await }
+    pub async fn get_cookie(&mut self, path: &str, cookie: &str) -> HttpResponse { self.get_hdrs(path, vec![("cookie", cookie)]).await }
+    pub async fn delete(&mut self, path: &str) -> HttpResponse { self.call(path, "DELETE", vec![], vec![]).await }
+    pub async fn delete_hdrs(&mut self, path: &str, headers: Vec<(&str, &str)>) -> HttpResponse { self.call(path, "DELETE", headers, vec![]).await }
+
+    pub async fn req_json(&mut self, method: &str, path: &str, mut headers: Vec<(&str, &str)>, body: Value) -> HttpResponse {
+        headers.push(("content-type", "application/json"));
+        self.call(path, method, headers, body.to_string().into_bytes()).await
+    }
+
+    pub async fn post_json(&mut self, path: &str, headers: Vec<(&str, &str)>, body: Value) -> HttpResponse { self.req_json("POST", path, headers, body).await }
+    pub async fn put_json(&mut self, path: &str, headers: Vec<(&str, &str)>, body: Value) -> HttpResponse { self.req_json("PUT", path, headers, body).await }
+    pub async fn patch_json(&mut self, path: &str, headers: Vec<(&str, &str)>, body: Value) -> HttpResponse { self.req_json("PATCH", path, headers, body).await }
+
+    pub async fn login_cookie(&mut self, password: &str) -> String {
+        let resp = self.post_json("/api/v1/login", vec![], json!({ "password": password })).await;
+        assert_eq!(resp.status, 200, "login failed: {}", body_str(&resp));
+        extract_cookie_pair(&resp)
+    }
+
+    pub async fn create_node(&mut self, name: &str, read_access: bool, cookie: Option<&str>) -> (String, String) {
+        let hdrs = cookie.map(cookie_origin_hdrs).unwrap_or_default();
+        let resp = self.post_json("/api/v1/nodes", hdrs.clone(), json!({ "name": name })).await;
+        assert_eq!(resp.status, 201, "create_node {name}: {}", body_str(&resp));
+        let j = json_body(&resp);
+        let (id, tok) = (j["id"].as_str().unwrap().to_owned(), j["token"].as_str().unwrap().to_owned());
+        assert!(tok.starts_with("pkn_"), "expected pkn_ token, got {tok}");
+        if read_access {
+            let patch = self.patch_json(&format!("/api/v1/nodes/{id}"), hdrs, json!({ "readAccess": true })).await;
+            assert_eq!(patch.status, 200, "patch readAccess {name}: {}", body_str(&patch));
+        }
+        (id, tok)
+    }
+
+    pub async fn mint_pko(&mut self, name: &str, cookie: Option<&str>) -> (String, String) {
+        let hdrs = cookie.map(cookie_origin_hdrs).unwrap_or_default();
+        let resp = self.post_json("/api/v1/auth/clients", hdrs, json!({ "name": name })).await;
+        assert_eq!(resp.status, 201, "mint_pko {name}: {}", body_str(&resp));
+        let j = json_body(&resp);
+        (j["id"].as_str().unwrap().to_owned(), j["token"].as_str().unwrap().to_owned())
+    }
+
+    pub async fn ws_connect(&mut self, path: &str, auth: &str) -> String {
+        let resp = self
+            .get_hdrs(path, vec![("authorization", auth), ("upgrade", "websocket"), ("connection", "upgrade")])
+            .await;
+        assert_eq!(resp.status, 101, "ws_connect {path}: {}", body_str(&resp));
+        resp.ws_accept.as_ref().unwrap().attachment.conn_id.clone()
+    }
+
+    pub async fn connect_relay_v2(&mut self, node_token: &str) -> String {
+        let cid = self.ws_connect("/api/relay/v2/connect", &format!("Bearer {node_token}")).await;
+        assert_eq!(self.ws.take_inbox_json(&cid)[0]["type"], "welcome");
+        cid
+    }
+
+    pub fn send_ws_raw(&self, conn_id: &str, text: &str) {
+        on_ws_message(&self.meta, &self.ws, &self.clock, &self.id_gen, conn_id, text).unwrap();
+    }
+
+    pub fn send_ws(&self, conn_id: &str, frame: Value) -> Vec<Value> {
+        self.send_ws_raw(conn_id, &frame.to_string());
+        self.ws.take_inbox_json(conn_id)
+    }
+
+    pub async fn ingest_batch(&mut self, auth: &str, body: Value) -> HttpResponse {
+        self.post_json("/api/ingest/v1/batch", vec![("authorization", auth)], body).await
+    }
+
+    pub async fn ingest_session(
+        &mut self,
+        node_token: &str,
+        sid: &str,
+        cwd: &str,
+        parent: Option<&str>,
+        meta_obj: Option<Value>,
+        extra_lines: Vec<String>,
+    ) {
+        let mut hdr = json!({"type": "session", "id": sid, "timestamp": "2026-06-01T10:00:00Z", "cwd": cwd});
+        if let Some(p) = parent {
+            hdr["parentSession"] = json!(p);
+        }
+        let mut lines = vec![hdr.to_string()];
+        lines.extend(extra_lines);
+        lines.push(user_msg(&format!("m-{sid}"), "2026-06-01T10:00:01Z", format!("hello {sid}")));
+        let mut stream = json!({"key": format!("session:{sid}"), "kind": "session", "offset": 0, "lines": lines});
+        if let Some(m) = meta_obj {
+            stream["meta"] = m;
+        }
+        let resp = self.ingest_batch(&format!("Bearer {node_token}"), json!({ "streams": [stream] })).await;
+        assert_eq!(resp.status, 200, "ingest {sid}: {}", body_str(&resp));
+    }
+
+    pub async fn ingest_simple(
+        &mut self,
+        auth: &str,
+        sid: &str,
+        cwd: &str,
+        ts: &str,
+        msg_text: &str,
+        meta_obj: Option<Value>,
+    ) -> HttpResponse {
+        let mut stream = json!({
+            "key": format!("session:{sid}"), "kind": "session", "offset": 0,
+            "lines": [session_hdr(sid, ts, cwd), user_msg("m1", ts, msg_text)],
+        });
+        if let Some(m) = meta_obj {
+            stream["meta"] = m;
+        }
+        self.ingest_batch(auth, json!({ "streams": [stream] })).await
+    }
+
+    pub async fn run_job_now(&self, job: &JobMessage) -> JobRunOutcome {
+        run_job(&self.engine_cfg, &self.meta, &self.objs, &self.codec, &self.clock, &self.id_gen, &self.sems, &self.prices, job)
+            .await
+            .expect("run job")
+    }
+
+    pub async fn drain_immediate_jobs(&mut self) {
+        let jobs = std::mem::take(&mut self.queued);
+        let mut delayed = Vec::new();
+        for (job, delay) in jobs {
+            if delay.is_some() {
+                delayed.push((job, delay));
+            } else {
+                let _ = self.run_job_now(&job).await;
+            }
+        }
+        self.queued = delayed;
+    }
+
+    pub async fn run_alarm(&mut self, uid: &str) {
+        on_alarm_ws(&self.meta, &self.ws, self.clock.now_ms()).expect("ws alarm");
+        let _ = run_alarm_tick(&self.engine_cfg, &self.meta, &self.objs, &self.codec, &self.clock, &self.id_gen, &self.sems, &self.prices, uid)
+            .await
+            .expect("alarm tick");
+    }
+
+    pub fn query_i64(&self, sql: &str, params: &[SqlVal]) -> i64 {
+        self.meta.read(|r| r.query_opt(sql, params)?.unwrap().get_i64(0)).unwrap()
+    }
+
+    pub fn query_opt_str(&self, sql: &str, params: &[SqlVal]) -> Option<String> {
+        self.meta
+            .read(|r| Ok(r.query_opt(sql, params)?.and_then(|row| row.get_opt_str(0).ok().flatten().map(str::to_owned))))
+            .unwrap()
+    }
+
+    pub fn exec(&self, sql: &str, params: &[SqlVal]) {
+        self.meta.tx(|tx| tx.execute(sql, params)).unwrap();
+    }
+}
+
+// =========================================================================
+// Shared Free Helpers
+// =========================================================================
+
+pub fn body_str(resp: &HttpResponse) -> String {
+    String::from_utf8_lossy(&resp.body).into_owned()
+}
+
+pub fn json_body(resp: &HttpResponse) -> Value {
+    serde_json::from_slice(&resp.body)
+        .unwrap_or_else(|e| panic!("invalid json body ({e}): status={} body={}", resp.status, body_str(resp)))
+}
+
+pub fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+}
+
+pub fn extract_cookie_pair(resp: &HttpResponse) -> String {
+    resp.header("set-cookie").expect("set-cookie header").split(';').next().unwrap().trim().to_owned()
+}
+
+pub fn cookie_origin_hdrs(cookie: &str) -> Vec<(&str, &str)> {
+    vec![("cookie", cookie), ("host", "pika.example"), ("origin", "https://pika.example")]
+}
+
+pub fn pbkdf2_hash(password: &str) -> String {
+    hash_password_pbkdf2(password, &SeqIdGen::new(), 100)
+}
+
+pub fn session_hdr(id: &str, ts: &str, cwd: &str) -> String {
+    json!({"type": "session", "id": id, "timestamp": ts, "cwd": cwd}).to_string()
+}
+
+pub fn user_msg(id: &str, ts: &str, content: impl Into<Value>) -> String {
+    json!({"type": "message", "id": id, "timestamp": ts, "message": { "role": "user", "content": content.into() }}).to_string()
+}
+
+pub fn make_session_lines(session_id: &str, at_iso: &str) -> Vec<String> {
+    vec![
+        json!({"type": "session", "version": 3, "id": session_id, "timestamp": at_iso, "cwd": "/tmp/work"}).to_string(),
+        user_msg("m1", at_iso, json!([{ "type": "text", "text": "alpha beta cloudflare worker test" }])),
+    ]
+}
+
+pub fn sign_node_join(priv_k: &[u8; 32], nonce_k: &[u8; 32], ticket: &str) -> (String, [u8; 64], String) {
+    let (spki_bytes, _) = test_p256_keypair_and_sign(priv_k, nonce_k, b"init");
+    let spki_b64 = base64url_encode(&spki_bytes);
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"pika-node/1 join");
+    msg.extend_from_slice(ticket.as_bytes());
+    msg.extend_from_slice(spki_b64.as_bytes());
+    let (_, sig_bytes) = test_p256_keypair_and_sign(priv_k, nonce_k, &msg);
+    let sig_b64 = base64url_encode(&sig_bytes);
+    (spki_b64, sig_bytes, sig_b64)
 }

@@ -19,53 +19,30 @@ pub enum SqlVal {
     Blob(Vec<u8>),
 }
 
-impl From<i64> for SqlVal {
-    fn from(v: i64) -> Self {
-        Self::Int(v)
-    }
+macro_rules! impl_sql_val_from {
+    ($($ty:ty => $conv:expr),* $(,)?) => {
+        $(impl From<$ty> for SqlVal {
+            fn from(v: $ty) -> Self {
+                ($conv)(v)
+            }
+        })*
+    };
 }
 
-impl From<i32> for SqlVal {
-    fn from(v: i32) -> Self {
-        Self::Int(i64::from(v))
-    }
-}
-
-impl From<u32> for SqlVal {
-    fn from(v: u32) -> Self {
-        Self::Int(i64::from(v))
-    }
-}
-
-impl From<bool> for SqlVal {
-    fn from(v: bool) -> Self {
-        Self::Int(i64::from(v))
-    }
-}
-
-impl From<f64> for SqlVal {
-    fn from(v: f64) -> Self {
-        Self::Real(v)
-    }
-}
-
-impl From<String> for SqlVal {
-    fn from(v: String) -> Self {
-        Self::Text(v)
-    }
-}
-
-impl From<&str> for SqlVal {
-    fn from(v: &str) -> Self {
-        Self::Text(v.to_owned())
-    }
-}
-
-impl From<Vec<u8>> for SqlVal {
-    fn from(v: Vec<u8>) -> Self {
-        Self::Blob(v)
-    }
-}
+impl_sql_val_from!(
+    i64 => Self::Int,
+    i32 => |v: i32| Self::Int(i64::from(v)),
+    u16 => |v: u16| Self::Int(i64::from(v)),
+    u32 => |v: u32| Self::Int(i64::from(v)),
+    bool => |v: bool| Self::Int(i64::from(v)),
+    f64 => Self::Real,
+    String => Self::Text,
+    &String => |v: &String| Self::Text(v.clone()),
+    &str => |v: &str| Self::Text(v.to_owned()),
+    Vec<u8> => Self::Blob,
+    &Vec<u8> => |v: &Vec<u8>| Self::Blob(v.clone()),
+    &[u8] => |v: &[u8]| Self::Blob(v.to_vec()),
+);
 
 impl<T: Into<SqlVal>> From<Option<T>> for SqlVal {
     fn from(v: Option<T>) -> Self {
@@ -183,6 +160,154 @@ impl SqlRow {
             other => bail!("column {idx}: expected BLOB or NULL, got {other:?}"),
         }
     }
+
+    #[inline]
+    pub fn col<T: FromSqlCol>(&self, idx: usize) -> Result<T> {
+        T::from_sql_col(self, idx)
+    }
+
+    #[inline]
+    pub fn cursor(&self) -> RowCursor<'_> {
+        RowCursor { row: self, idx: 0 }
+    }
+}
+
+pub trait FromSqlCol: Sized {
+    fn from_sql_col(row: &SqlRow, idx: usize) -> Result<Self>;
+}
+
+macro_rules! impl_from_sql_col {
+    ($($ty:ty => $f:expr),* $(,)?) => {
+        $(impl FromSqlCol for $ty {
+            #[inline]
+            fn from_sql_col(row: &SqlRow, idx: usize) -> Result<Self> {
+                ($f)(row, idx)
+            }
+        })*
+    };
+}
+
+impl_from_sql_col!(
+    i64 => SqlRow::get_i64,
+    Option<i64> => SqlRow::get_opt_i64,
+    u8 => |r: &SqlRow, i| {
+        let v = r.get_i64(i)?;
+        u8::try_from(v).with_context(|| format!("column {i}: negative or overflowing u8 {v}"))
+    },
+    u16 => |r: &SqlRow, i| {
+        let v = r.get_i64(i)?;
+        u16::try_from(v).with_context(|| format!("column {i}: negative or overflowing u16 {v}"))
+    },
+    Option<u16> => |r: &SqlRow, i| {
+        r.get_opt_i64(i)?
+            .map(|v| u16::try_from(v).with_context(|| format!("column {i}: negative or overflowing u16 {v}")))
+            .transpose()
+    },
+    u32 => SqlRow::get_u32,
+    Option<u32> => SqlRow::get_opt_u32,
+    u64 => SqlRow::get_u64,
+    Option<u64> => SqlRow::get_opt_u64,
+    bool => SqlRow::get_bool,
+    Option<bool> => |r: &SqlRow, i| Ok(r.get_opt_i64(i)?.map(|v| v != 0)),
+    f64 => SqlRow::get_f64,
+    Option<f64> => SqlRow::get_opt_f64,
+    String => |r: &SqlRow, i| Ok(r.get_str(i)?.to_owned()),
+    Option<String> => |r: &SqlRow, i| Ok(r.get_opt_str(i)?.map(str::to_owned)),
+    Vec<u8> => |r: &SqlRow, i| Ok(r.get_blob(i)?.to_vec()),
+    Option<Vec<u8>> => |r: &SqlRow, i| Ok(r.get_opt_blob(i)?.map(<[u8]>::to_vec)),
+);
+
+pub struct RowCursor<'a> {
+    row: &'a SqlRow,
+    idx: usize,
+}
+
+impl<'a> RowCursor<'a> {
+    #[inline]
+    pub fn take<T: FromSqlCol>(&mut self) -> Result<T> {
+        let idx = self.idx;
+        self.idx += 1;
+        T::from_sql_col(self.row, idx)
+    }
+
+    #[inline]
+    pub fn skip(&mut self, n: usize) {
+        self.idx += n;
+    }
+
+    #[inline]
+    pub fn str(&mut self) -> Result<&'a str> {
+        let idx = self.idx;
+        self.idx += 1;
+        self.row.get_str(idx)
+    }
+
+    #[inline]
+    pub fn opt_str(&mut self) -> Result<Option<&'a str>> {
+        let idx = self.idx;
+        self.idx += 1;
+        self.row.get_opt_str(idx)
+    }
+
+    #[inline]
+    pub fn blob(&mut self) -> Result<&'a [u8]> {
+        let idx = self.idx;
+        self.idx += 1;
+        self.row.get_blob(idx)
+    }
+
+    #[inline]
+    pub fn opt_blob(&mut self) -> Result<Option<&'a [u8]>> {
+        let idx = self.idx;
+        self.idx += 1;
+        self.row.get_opt_blob(idx)
+    }
+
+    #[inline]
+    pub fn json_or_default<T: serde::de::DeserializeOwned + Default>(&mut self) -> Result<T> {
+        Ok(serde_json::from_str(self.str()?).unwrap_or_default())
+    }
+
+    #[inline]
+    pub fn opt_json_or_default<T: serde::de::DeserializeOwned + Default>(&mut self) -> Result<T> {
+        Ok(self
+            .opt_str()?
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default())
+    }
+
+    #[inline]
+    pub fn map<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        f(self)
+    }
+}
+
+#[macro_export]
+macro_rules! sql_params {
+    ($($e:expr),* $(,)?) => {
+        &[$($crate::traits::SqlVal::from($e)),*]
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __decode_sql_field {
+    ($c:ident) => {
+        $c.take()?
+    };
+    ($c:ident, $e:expr) => {
+        $c.map($e)?
+    };
+}
+
+#[macro_export]
+macro_rules! decode_sql_row {
+    ($row:expr => $($Struct:ident)::+ { $($field:ident $(: $expr:expr)?),* $(,)? }) => {{
+        let mut _c = $row.cursor();
+        Ok($($Struct)::+ {
+            $($field: $crate::__decode_sql_field!(_c $(, $expr)?),)*
+        })
+    }};
 }
 
 pub fn assert_bind_limit(params: &[SqlVal]) -> Result<()> {
@@ -535,6 +660,45 @@ pub trait SqlTxTagExt: MetaTx {
 }
 
 impl<T: MetaTx + ?Sized> SqlTxTagExt for T {}
+
+pub trait MetaReadExt: MetaRead {
+    fn query_map<T>(
+        &self,
+        sql: &str,
+        params: &[SqlVal],
+        mut f: impl FnMut(&SqlRow) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        self.query(sql, params)?.iter().map(&mut f).collect()
+    }
+
+    fn query_opt_map<T>(
+        &self,
+        sql: &str,
+        params: &[SqlVal],
+        f: impl FnOnce(&SqlRow) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.query_opt(sql, params)?.as_ref().map(f).transpose()
+    }
+
+    fn query_scalar<T: FromSqlCol>(&self, sql: &str, params: &[SqlVal]) -> Result<Option<T>> {
+        self.query_opt_map(sql, params, |r| r.col(0))
+    }
+
+    fn query_col<T: FromSqlCol>(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<T>> {
+        self.query_map(sql, params, |r| r.col(0))
+    }
+
+    fn exists(&self, sql: &str, params: &[SqlVal]) -> Result<bool> {
+        Ok(self.query_opt(sql, params)?.is_some())
+    }
+
+    fn query_count(&self, sql: &str, params: &[SqlVal]) -> Result<i64> {
+        self.query_scalar(sql, params)?
+            .ok_or_else(|| anyhow::anyhow!("COUNT(*) returned no row"))
+    }
+}
+
+impl<R: MetaRead + ?Sized> MetaReadExt for R {}
 
 pub trait Meta {
     fn read<F, R>(&self, f: F) -> Result<R>

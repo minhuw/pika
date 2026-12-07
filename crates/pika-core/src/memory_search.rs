@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::catalog;
 use crate::tokenizer::{split_search_phrases, tokenize_terms};
-use crate::traits::{MetaRead, SqlVal};
+use crate::traits::{MetaRead, MetaReadExt};
 use crate::util::{
     basename, format_iso_ms, is_canonical_project_key, is_legacy_local_project_key,
     local_project_key, valid_project, valid_project_key,
 };
 pub use crate::util::{normalize_repository, repository_label};
-use crate::{CoreError, CoreResult};
+use crate::{CoreError, CoreResult, sql_params};
 
 pub const CATEGORIES: [&str; 4] = ["user", "feedback", "project", "reference"];
 pub const TIERS: [&str; 2] = ["pinned", "archival"];
@@ -244,15 +244,12 @@ pub fn validate_memory_query<'a>(
 }
 
 fn stored_scope(r: &dyn MetaRead, scope: MemoryScope) -> CoreResult<MemoryScope> {
-    let row = r.query_opt(
+    let label = r.query_scalar::<String>(
         "SELECT label FROM memory_scopes WHERE key = ?1",
-        &[SqlVal::Text(scope.key.clone())],
+        sql_params![scope.key.as_str()],
     )?;
-    Ok(match row {
-        Some(row) => MemoryScope {
-            label: row.get_str(0)?.to_owned(),
-            ..scope
-        },
+    Ok(match label {
+        Some(label) => MemoryScope { label, ..scope },
         None => scope,
     })
 }
@@ -299,15 +296,15 @@ pub fn load_memory_search_inputs_with_key(
             let legacy_key = format!("local:{orig_label}@{device}");
             let legacy_resolved = catalog::resolve_project_key_rebind(r, &legacy_key)?;
             if legacy_resolved != primary_key
-                && let Some(row) = r.query_opt(
+                && let Some(label) = r.query_scalar::<String>(
                     "SELECT label FROM memory_scopes WHERE key = ?1",
-                    &[SqlVal::Text(legacy_resolved.clone())],
+                    sql_params![legacy_resolved.as_str()],
                 )?
             {
                 scopes.push(MemoryScope {
                     key: legacy_resolved,
                     kind: "project".to_owned(),
-                    label: row.get_str(0)?.to_owned(),
+                    label,
                 });
             }
         }
@@ -318,31 +315,29 @@ pub fn load_memory_search_inputs_with_key(
     );
     let mut notes = Vec::new();
     for scope in &scopes {
-        let rows = r.query(&sql, &[SqlVal::Text(scope.key.clone())])?;
-        for row in rows {
-            let sources_str = row.get_str(15)?;
-            let sources: Vec<MemorySource> = serde_json::from_str(sources_str).unwrap_or_default();
+        for row in r.query(&sql, sql_params![scope.key.as_str()])? {
+            let mut c = row.cursor();
             notes.push(MemoryNote {
-                id: row.get_str(0)?.to_owned(),
-                category: row.get_str(1)?.to_owned(),
-                title: row.get_str(2)?.to_owned(),
-                hook: row.get_str(3)?.to_owned(),
-                body: row.get_str(4)?.to_owned(),
-                provenance: row.get_str(5)?.to_owned(),
-                revision: row.get_i64(6)?,
-                created_at: row.get_i64(7)?,
-                updated_at: row.get_i64(8)?,
-                deleted_at: row.get_opt_i64(9)?,
-                device_id: row.get_opt_str(10)?.map(str::to_owned),
-                session_id: row.get_opt_str(11)?.map(str::to_owned),
+                id: c.take()?,
+                category: c.take()?,
+                title: c.take()?,
+                hook: c.take()?,
+                body: c.take()?,
+                provenance: c.take()?,
+                revision: c.take()?,
+                created_at: c.take()?,
+                updated_at: c.take()?,
+                deleted_at: c.take()?,
+                device_id: c.take()?,
+                session_id: c.take()?,
                 scope: MemoryScope {
-                    key: row.get_str(12)?.to_owned(),
-                    kind: row.get_str(13)?.to_owned(),
-                    label: row.get_str(14)?.to_owned(),
+                    key: c.take()?,
+                    kind: c.take()?,
+                    label: c.take()?,
                 },
-                sources,
-                last_used_at: row.get_opt_i64(16)?,
-                tier: row.get_str(17)?.to_owned(),
+                sources: c.json_or_default()?,
+                last_used_at: c.take()?,
+                tier: c.take()?,
             });
         }
     }

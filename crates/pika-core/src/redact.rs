@@ -73,14 +73,18 @@ pub const REDACTED: &str = "[REDACTED]";
 /// would turn up all over ordinary text; 8 is what the assignment rule asks of a value.
 pub const MIN_KNOWN: usize = 8;
 
-/// Scrubs one text on its own: borrowed back unchanged, with nothing allocated, when nothing is found.
-pub fn scrub_text(s: &str) -> Cow<'_, str> {
+fn scrub_text_inner(s: &str, cut: bool) -> Cow<'_, str> {
     let mut known = Known::default();
-    let spans = find(s, &mut known);
+    let spans = discover(s, &mut known, 0, cut, false);
     match apply(s, &spans, &known) {
         Some(out) => Cow::Owned(out),
         None => Cow::Borrowed(s),
     }
+}
+
+/// Scrubs one text on its own: borrowed back unchanged, with nothing allocated, when nothing is found.
+pub fn scrub_text(s: &str) -> Cow<'_, str> {
+    scrub_text_inner(s, false)
 }
 
 /// Scrubs text that pika stored cut at its end: a title cut from the first prompt, a turn's reply, a search document
@@ -88,12 +92,7 @@ pub fn scrub_text(s: &str) -> Cow<'_, str> {
 /// start becomes the marker of its kind too (see [`cut_tail`]). Everything else is scrubbed as [`scrub_text`] does;
 /// ordinary text at the end is kept.
 pub fn scrub_cut_text(s: &str) -> Cow<'_, str> {
-    let mut known = Known::default();
-    let spans = discover(s, &mut known, 0, true, false);
-    match apply(s, &spans, &known) {
-        Some(out) => Cow::Owned(out),
-        None => Cow::Borrowed(s),
-    }
+    scrub_text_inner(s, true)
 }
 
 /// Scrubs one piece of session content (an entry's raw line, a tool call's arguments) in a scope of its own.
@@ -824,12 +823,7 @@ fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, fragment: bool)
                 out.spans.push(Span { start: leaf.start + 1, end: content_end, kind: if leaf.complete { "" } else { "SECRET" } });
             }
         } else {
-            out.spans.extend(child.spans.into_iter().map(|f| Span {
-                start: offsets[f.start], end: offsets[f.end], kind: f.kind,
-            }));
-            out.encoded.extend(child.encoded.into_iter().map(|e| Encoded {
-                text: e.text, offsets: e.offsets.into_iter().map(|i| offsets[i]).collect(),
-            }));
+            append_remapped_child(&mut out, child, &offsets);
             out.encoded.push(Encoded { text: leaf.text, offsets });
         }
     }
@@ -839,18 +833,22 @@ fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, fragment: bool)
         // Unescaped strings were already scanned with their original context above.
         if s[leaf.start..leaf.end].contains('\\') {
             let child = discover(&leaf.text, known, depth + 1, false, false);
-            out.spans.extend(child.spans.into_iter().map(|f| Span {
-                start: offsets[f.start], end: offsets[f.end], kind: f.kind,
-            }));
-            out.encoded.extend(child.encoded.into_iter().map(|e| Encoded {
-                text: e.text, offsets: e.offsets.into_iter().map(|i| offsets[i]).collect(),
-            }));
+            append_remapped_child(&mut out, child, &offsets);
         }
         out.encoded.push(Encoded { text: leaf.text, offsets });
     }
     out.spans = first_and_longest(out.spans);
     // A leaf reaching EOF already handled its decoded tail (including image/reference protection).
     if cut && last != s.len() { with_cut_tail(s, out) } else { out }
+}
+
+fn append_remapped_child(out: &mut Discovery, child: Discovery, offsets: &[usize]) {
+    out.spans.extend(child.spans.into_iter().map(|f| Span {
+        start: offsets[f.start], end: offsets[f.end], kind: f.kind,
+    }));
+    out.encoded.extend(child.encoded.into_iter().map(|e| Encoded {
+        text: e.text, offsets: e.offsets.into_iter().map(|i| offsets[i]).collect(),
+    }));
 }
 
 fn discover_plain(s: &str, start: usize, end: usize, known: &mut Known, out: &mut Discovery, cut: bool) {
@@ -1453,34 +1451,38 @@ impl Known {
     }
 }
 
-/// `s` with the rules' finds and every known value in it replaced; `None` when nothing is.
-fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String> {
-    let mut found = rules.spans.clone();
+fn append_known_echoes(
+    text: &str,
+    rule_spans: &[Span],
+    known: &Known,
+    offsets: Option<&[usize]>,
+    found: &mut Vec<Span>,
+) {
     let protected = |a, b| {
-        let at = rules.spans.partition_point(|f| f.end <= a);
-        rules.spans[at..].iter().take_while(|f| f.start < b).any(|f| f.kind == KEEP_SPAN)
+        let at = rule_spans.partition_point(|f| f.end <= a);
+        rule_spans[at..]
+            .iter()
+            .take_while(|f| f.start < b)
+            .any(|f| f.kind == KEEP_SPAN)
     };
-    let mut echoes = |text: &str, offsets: Option<&[usize]>| {
-        for (v, kind) in &known.entries {
-            for (i, _) in text.match_indices(v.as_str()) {
-                let end = i + v.len();
-                let (a, b) = offsets.map_or((i, end), |map| (map[i], map[end]));
-                if stands_alone(text.as_bytes(), i, end) && !protected(a, b) {
-                    found.push(Span { start: a, end: b, kind });
-                }
+    for (v, kind) in &known.entries {
+        for (i, _) in text.match_indices(v.as_str()) {
+            let end = i + v.len();
+            let (a, b) = offsets.map_or((i, end), |map| (map[i], map[end]));
+            if stands_alone(text.as_bytes(), i, end) && !protected(a, b) {
+                found.push(Span { start: a, end: b, kind });
             }
         }
-    };
-    echoes(s, None);
-    for encoded in &rules.encoded {
-        echoes(&encoded.text, Some(&encoded.offsets));
     }
-    if !found.iter().any(|f| f.kind != KEEP_SPAN) {
-        return None;
-    }
-    let mut out = String::with_capacity(s.len());
+}
+
+fn render_redacted_spans(s: &str, end: usize, spans: &[Span]) -> String {
+    let mut out = String::with_capacity(end);
     let mut last = 0;
-    for f in first_and_longest(found) {
+    for f in spans {
+        if f.start >= end {
+            break;
+        }
         out.push_str(&s[last..f.start]);
         if f.kind == KEEP_SPAN {
             out.push_str(&s[f.start..f.end]);
@@ -1493,8 +1495,21 @@ fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String> {
         }
         last = f.end;
     }
-    out.push_str(&s[last..]);
-    Some(out)
+    out.push_str(&s[last..end]);
+    out
+}
+
+/// `s` with the rules' finds and every known value in it replaced; `None` when nothing is.
+fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String> {
+    let mut found = rules.spans.clone();
+    append_known_echoes(s, &rules.spans, known, None, &mut found);
+    for encoded in &rules.encoded {
+        append_known_echoes(&encoded.text, &rules.spans, known, Some(&encoded.offsets), &mut found);
+    }
+    if !found.iter().any(|f| f.kind != KEEP_SPAN) {
+        return None;
+    }
+    Some(render_redacted_spans(s, s.len(), &first_and_longest(found)))
 }
 
 /// Says `s[a..b]`, a known value, is the value itself and not a piece of a longer word: no letter or digit against
@@ -1733,16 +1748,15 @@ const SOURCE_EXT: &[&str] = &[
     "tf", "ipynb",
 ];
 
-/// Says the name before the value at `s[a]` is a file's, or a path's last part, not a field's: token.go:L643-669,
-/// skills/secret-scanner:…
-fn file_field(s: &[u8], a: usize) -> bool {
+/// The `(start, end)` of the identifier immediately before `:` or `=` preceding `s[at]`.
+fn field_name_before(s: &[u8], at: usize) -> Option<(usize, usize)> {
     let space = |c: u8| b" \t\"'\\".contains(&c);
-    let mut i = a;
+    let mut i = at;
     while i > 0 && space(s[i - 1]) {
         i -= 1;
     }
     if i == 0 || s[i - 1] != b':' && s[i - 1] != b'=' {
-        return false;
+        return None;
     }
     i -= 1;
     while i > 0 && space(s[i - 1]) {
@@ -1752,13 +1766,19 @@ fn file_field(s: &[u8], a: usize) -> bool {
     while i > 0 && (s[i - 1].is_ascii_alphanumeric() || b"_.-".contains(&s[i - 1])) {
         i -= 1;
     }
-    let name = &s[i..end];
-    if name.is_empty() {
+    (i < end).then_some((i, end))
+}
+
+/// Says the name before the value at `s[a]` is a file's, or a path's last part, not a field's: token.go:L643-669,
+/// skills/secret-scanner:…
+fn file_field(s: &[u8], a: usize) -> bool {
+    let Some((i, end)) = field_name_before(s, a) else {
         return false;
-    }
+    };
     if i > 0 && (s[i - 1] == b'/' || s[i - 1] == b'\\') {
         return true; // a path's last part
     }
+    let name = &s[i..end];
     match name.iter().rposition(|&c| c == b'.') {
         Some(dot) if dot > 0 => {
             let ext = name[dot + 1..].to_ascii_lowercase();
@@ -2007,23 +2027,10 @@ fn key_phrase(s: &[u8], at: usize) -> bool {
 
 /// The words of the name of the field whose value starts at `s[at]`, none where no field's name is before it.
 fn field_words(s: &[u8], at: usize) -> Vec<String> {
-    let space = |c: u8| b" \t\"'\\".contains(&c);
-    let mut i = at;
-    while i > 0 && space(s[i - 1]) {
-        i -= 1;
+    match field_name_before(s, at) {
+        Some((j, i)) => name_words(&s[j..i]),
+        None => Vec::new(),
     }
-    if i == 0 || s[i - 1] != b':' && s[i - 1] != b'=' {
-        return Vec::new();
-    }
-    i -= 1;
-    while i > 0 && space(s[i - 1]) {
-        i -= 1;
-    }
-    let mut j = i;
-    while j > 0 && (s[j - 1].is_ascii_alphanumeric() || b"_.-".contains(&s[j - 1])) {
-        j -= 1;
-    }
-    name_words(&s[j..i])
 }
 
 /// A field's name's words in lower case: next_page_token, nextPageToken and X-Next-Page-Token are next, page, token.
@@ -2054,6 +2061,30 @@ fn name_words(name: &[u8]) -> Vec<String> {
 
 // ---- Non-DOM streaming JSON scanner & windowed redactor (> 2 MiB lines, RFC-007 §3.2.2) ----------------------
 
+fn parse_u16_hex(bytes: &[u8]) -> Option<u16> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|h| u16::from_str_radix(h, 16).ok())
+}
+
+/// Decodes a `\uXXXX` (and optional trailing surrogate `\uYYYY`) given `code` after the first 6 bytes
+/// have already been consumed from `pos`.
+fn decode_surrogate_char(raw_inner: &[u8], pos: &mut usize, code: u16) -> char {
+    if (0xD800..=0xDBFF).contains(&code)
+        && *pos + 6 <= raw_inner.len()
+        && raw_inner[*pos] == b'\\'
+        && raw_inner[*pos + 1] == b'u'
+        && let Some(low) = parse_u16_hex(&raw_inner[*pos + 2..*pos + 6])
+        && (0xDC00..=0xDFFF).contains(&low)
+    {
+        *pos += 6;
+        let combined = 0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+        char::from_u32(combined).unwrap_or('\u{FFFD}')
+    } else {
+        char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}')
+    }
+}
+
 /// Decodes JSON string escapes from `raw_inner[*pos..]` (the bytes inside `"..."`) into `out`
 /// until `out.len() >= target_len` or `*pos == raw_inner.len()`, stopping on a clean escape /
 /// UTF-8 scalar boundary with zero extra heap allocation.
@@ -2066,10 +2097,8 @@ pub(crate) fn decode_json_string_chunk(
     let len = raw_inner.len();
     while *pos < len && out.len() < target_len {
         let start = *pos;
-        // Fast scan for next backslash.
         let mut scan = start;
-        let max_plain = target_len.saturating_sub(out.len());
-        let scan_limit = len.min(start.saturating_add(max_plain));
+        let scan_limit = len.min(start.saturating_add(target_len.saturating_sub(out.len())));
         while scan < scan_limit && raw_inner[scan] != b'\\' {
             scan += 1;
         }
@@ -2080,19 +2109,16 @@ pub(crate) fn decode_json_string_chunk(
                 end -= 1;
             }
             if end > start && end < len && (raw_inner[end] & 0xC0) == 0x80 {
-                // `end - 1` is the leading byte of a multi-byte char crossing `scan_limit`.
                 end -= 1;
             }
             if end > start {
-                if let Ok(s) = std::str::from_utf8(&raw_inner[start..end]) {
-                    out.push_str(s);
-                } else {
-                    out.push_str(&String::from_utf8_lossy(&raw_inner[start..end]));
+                match std::str::from_utf8(&raw_inner[start..end]) {
+                    Ok(s) => out.push_str(s),
+                    Err(_) => out.push_str(&String::from_utf8_lossy(&raw_inner[start..end])),
                 }
                 *pos = end;
                 continue;
             }
-            // If a single multi-byte char didn't fit in `max_plain`, decode one char anyway so we make progress.
             if let Ok(rest) = std::str::from_utf8(&raw_inner[start..len.min(start + 4)])
                 && let Some(ch) = rest.chars().next()
             {
@@ -2105,133 +2131,67 @@ pub(crate) fn decode_json_string_chunk(
             continue;
         }
 
-        // Handle escape starting at `*pos` (`raw_inner[*pos] == b'\\'`).
         if *pos + 1 >= len {
             *pos = len;
             break;
         }
         let esc = raw_inner[*pos + 1];
-        match esc {
-            b'"' => {
-                out.push('"');
+        if esc == b'u' && *pos + 6 <= len {
+            if let Some(code) = parse_u16_hex(&raw_inner[*pos + 2..*pos + 6]) {
+                *pos += 6;
+                out.push(decode_surrogate_char(raw_inner, pos, code));
+            } else {
+                out.push('\u{FFFD}');
                 *pos += 2;
             }
-            b'\\' => {
-                out.push('\\');
-                *pos += 2;
-            }
-            b'/' => {
-                out.push('/');
-                *pos += 2;
-            }
-            b'b' => {
-                out.push('\u{0008}');
-                *pos += 2;
-            }
-            b'f' => {
-                out.push('\u{000C}');
-                *pos += 2;
-            }
-            b'n' => {
-                out.push('\n');
-                *pos += 2;
-            }
-            b'r' => {
-                out.push('\r');
-                *pos += 2;
-            }
-            b't' => {
-                out.push('\t');
-                *pos += 2;
-            }
-            b'u' if *pos + 6 <= len => {
-                let hex = std::str::from_utf8(&raw_inner[*pos + 2..*pos + 6]).ok();
-                if let Some(code) = hex.and_then(|h| u16::from_str_radix(h, 16).ok()) {
-                    *pos += 6;
-                    if (0xD800..=0xDBFF).contains(&code)
-                        && *pos + 6 <= len
-                        && raw_inner[*pos] == b'\\'
-                        && raw_inner[*pos + 1] == b'u'
-                        && let Some(low) = std::str::from_utf8(&raw_inner[*pos + 2..*pos + 6])
-                            .ok()
-                            .and_then(|h| u16::from_str_radix(h, 16).ok())
-                        && (0xDC00..=0xDFFF).contains(&low)
-                    {
-                        *pos += 6;
-                        let combined = 0x10000
-                            + ((u32::from(code) - 0xD800) << 10)
-                            + (u32::from(low) - 0xDC00);
-                        out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
-                    } else if let Some(ch) = char::from_u32(u32::from(code)) {
-                        out.push(ch);
-                    } else {
-                        out.push('\u{FFFD}');
-                    }
-                } else {
-                    out.push('\u{FFFD}');
-                    *pos += 2;
-                }
-            }
-            _ => {
-                out.push(esc as char);
-                *pos += 2;
-            }
+        } else {
+            let ch = match esc {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'/' => '/',
+                b'b' => '\u{0008}',
+                b'f' => '\u{000C}',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                other => other as char,
+            };
+            out.push(ch);
+            *pos += 2;
         }
     }
 }
 
 /// Counts the exact decoded UTF-8 byte length of a JSON string (inside quotes) in `O(1)` RAM.
 pub(crate) fn json_string_decoded_len(raw_inner: &[u8]) -> usize {
-    let mut pos = 0usize;
-    let len = raw_inner.len();
-    let mut total = 0usize;
+    let (mut pos, len, mut total) = (0usize, raw_inner.len(), 0usize);
     while pos < len {
         let start = pos;
         while pos < len && raw_inner[pos] != b'\\' {
             pos += 1;
         }
         total += pos - start;
-        if pos >= len {
-            break;
-        }
         if pos + 1 >= len {
             break;
         }
-        match raw_inner[pos + 1] {
-            b'u' if pos + 6 <= len => {
-                let code = std::str::from_utf8(&raw_inner[pos + 2..pos + 6])
-                    .ok()
-                    .and_then(|h| u16::from_str_radix(h, 16).ok());
-                pos += 6;
-                match code {
-                    Some(hi)
-                        if (0xD800..=0xDBFF).contains(&hi)
-                            && pos + 6 <= len
-                            && raw_inner[pos] == b'\\'
-                            && raw_inner[pos + 1] == b'u'
-                            && std::str::from_utf8(&raw_inner[pos + 2..pos + 6])
-                                .ok()
-                                .and_then(|h| u16::from_str_radix(h, 16).ok())
-                                .is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo)) =>
-                    {
-                        pos += 6;
-                        total += 4;
-                    }
-                    Some(c) => {
-                        total += char::from_u32(u32::from(c))
-                            .unwrap_or('\u{FFFD}')
-                            .len_utf8();
-                    }
-                    None => total += 3,
-                }
-            }
-            _ => {
-                total += 1;
-                pos += 2;
-            }
+        if raw_inner[pos + 1] == b'u' && pos + 6 <= len {
+            let code = parse_u16_hex(&raw_inner[pos + 2..pos + 6]);
+            pos += 6;
+            total += match code {
+                Some(c) => decode_surrogate_char(raw_inner, &mut pos, c).len_utf8(),
+                None => 3,
+            };
+        } else {
+            total += 1;
+            pos += 2;
         }
     }
     total
+}
+
+#[inline]
+fn write_bytes(out: &mut impl Write, bytes: &[u8]) -> CoreResult<()> {
+    out.write_all(bytes).map_err(|e| CoreError::Internal(e.into()))
 }
 
 fn write_json_escaped(s: &str, out: &mut impl Write) -> CoreResult<()> {
@@ -2250,23 +2210,25 @@ fn write_json_escaped(s: &str, out: &mut impl Write) -> CoreResult<()> {
             _ => continue,
         };
         if i > last {
-            out.write_all(&bytes[last..i])
-                .map_err(|e| CoreError::Internal(e.into()))?;
+            write_bytes(out, &bytes[last..i])?;
         }
         if let Some(e) = esc {
-            out.write_all(e).map_err(|e| CoreError::Internal(e.into()))?;
+            write_bytes(out, e)?;
         } else {
-            let hex = format!("\\u{:04x}", b);
-            out.write_all(hex.as_bytes())
-                .map_err(|e| CoreError::Internal(e.into()))?;
+            write_bytes(out, format!("\\u{b:04x}").as_bytes())?;
         }
         last = i + 1;
     }
     if last < bytes.len() {
-        out.write_all(&bytes[last..])
-            .map_err(|e| CoreError::Internal(e.into()))?;
+        write_bytes(out, &bytes[last..])?;
     }
     Ok(())
+}
+
+fn write_json_quoted(s: &str, out: &mut impl Write) -> CoreResult<()> {
+    write_bytes(out, b"\"")?;
+    write_json_escaped(s, out)?;
+    write_bytes(out, b"\"")
 }
 
 fn discover_text_windowed(s: &str, known: &mut Known) -> CoreResult<()> {
@@ -2304,21 +2266,7 @@ fn redact_window_prefix(buf: &str, target_commit: usize, known: &Known) -> (usiz
     discover_plain(buf, 0, buf.len(), &mut scratch, &mut rules, false);
 
     let mut found = rules.spans.clone();
-    let protected = |a, b| {
-        let at = rules.spans.partition_point(|f| f.end <= a);
-        rules.spans[at..]
-            .iter()
-            .take_while(|f| f.start < b)
-            .any(|f| f.kind == KEEP_SPAN)
-    };
-    for (v, kind) in &known.entries {
-        for (i, _) in buf.match_indices(v.as_str()) {
-            let end = i + v.len();
-            if stands_alone(buf.as_bytes(), i, end) && !protected(i, end) {
-                found.push(Span { start: i, end, kind });
-            }
-        }
-    }
+    append_known_echoes(buf, &rules.spans, known, None, &mut found);
     let merged = first_and_longest(found);
 
     let mut commit_end = target_commit.min(buf.len());
@@ -2331,26 +2279,7 @@ fn redact_window_prefix(buf: &str, target_commit: usize, known: &Known) -> (usiz
         }
     }
 
-    let mut out = String::with_capacity(commit_end);
-    let mut last = 0usize;
-    for f in merged {
-        if f.start >= commit_end {
-            break;
-        }
-        out.push_str(&buf[last..f.start]);
-        if f.kind == KEEP_SPAN {
-            out.push_str(&buf[f.start..f.end]);
-        } else if f.kind.is_empty() {
-            out.push_str(REDACTED);
-        } else {
-            out.push_str("[REDACTED:");
-            out.push_str(f.kind);
-            out.push(']');
-        }
-        last = f.end;
-    }
-    out.push_str(&buf[last..commit_end]);
-    (commit_end, out)
+    (commit_end, render_redacted_spans(buf, commit_end, &merged))
 }
 
 fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> CoreResult<()> {
@@ -2358,8 +2287,7 @@ fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> 
     let mut buf = String::with_capacity(STREAM_STRING_WINDOW_BYTES + STREAM_STRING_OVERLAP_BYTES);
     while pos < s.len() || !buf.is_empty() {
         if pos < s.len() && buf.len() < STREAM_STRING_WINDOW_BYTES {
-            let need = STREAM_STRING_WINDOW_BYTES - buf.len();
-            let mut take_end = (pos + need).min(s.len());
+            let mut take_end = (pos + (STREAM_STRING_WINDOW_BYTES - buf.len())).min(s.len());
             while take_end < s.len() && !s.is_char_boundary(take_end) {
                 take_end += 1;
             }
@@ -2368,15 +2296,13 @@ fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> 
         }
         if pos >= s.len() {
             let (_, redacted) = redact_window_prefix(&buf, buf.len(), known);
-            out.write_all(redacted.as_bytes())
-                .map_err(|e| CoreError::Internal(e.into()))?;
+            write_bytes(out, redacted.as_bytes())?;
             buf.clear();
             break;
         }
         let target = buf.len().saturating_sub(STREAM_STRING_OVERLAP_BYTES);
         let (committed, redacted) = redact_window_prefix(&buf, target, known);
-        out.write_all(redacted.as_bytes())
-            .map_err(|e| CoreError::Internal(e.into()))?;
+        write_bytes(out, redacted.as_bytes())?;
         buf.drain(..committed);
     }
     Ok(())
@@ -2605,64 +2531,41 @@ fn stream_scrub_json_value(
             let start = *pos;
             let end = json_end(s, start);
             *pos = end;
-            if image && key == "data" {
-                out.write_all(&s.as_bytes()[start..end])
-                    .map_err(|e| CoreError::Internal(e.into()))?;
-                return Ok(());
-            }
+            let raw_token = &s.as_bytes()[start..end];
             let raw_inner = &s.as_bytes()[start + 1..end.saturating_sub(1)];
-            if raw_inner.starts_with(b"data:image/") && data_url(&s[start + 1..end.saturating_sub(1)]) {
-                out.write_all(&s.as_bytes()[start..end])
-                    .map_err(|e| CoreError::Internal(e.into()))?;
-                return Ok(());
+            if (image && key == "data")
+                || (raw_inner.starts_with(b"data:image/") && data_url(&s[start + 1..end.saturating_sub(1)]))
+            {
+                return write_bytes(out, raw_token);
             }
             if raw_inner.len() <= STREAM_SMALL_STRING_BYTES {
                 scratch.clear();
                 let mut p = 0usize;
                 decode_json_string_chunk(raw_inner, &mut p, scratch, usize::MAX);
                 if is_marker(scratch) || contextual_identifier(key, scratch) {
-                    out.write_all(&s.as_bytes()[start..end])
-                        .map_err(|e| CoreError::Internal(e.into()))?;
-                    return Ok(());
+                    return write_bytes(out, raw_token);
                 }
                 let mut dummy = Known::default();
-                if secret_field(key, scratch) {
-                    let found = find(scratch, &mut dummy);
-                    if field_reference(scratch) && !found.redacts() {
-                        out.write_all(&s.as_bytes()[start..end])
-                            .map_err(|e| CoreError::Internal(e.into()))?;
-                    } else {
-                        out.write_all(b"\"[REDACTED]\"")
-                            .map_err(|e| CoreError::Internal(e.into()))?;
-                    }
-                    return Ok(());
-                }
                 let found = find(scratch, &mut dummy);
-                if let Some(replaced) = apply(scratch, &found, known) {
-                    out.write_all(b"\"")
-                        .map_err(|e| CoreError::Internal(e.into()))?;
-                    write_json_escaped(&replaced, out)?;
-                    out.write_all(b"\"")
-                        .map_err(|e| CoreError::Internal(e.into()))?;
-                } else {
-                    out.write_all(&s.as_bytes()[start..end])
-                        .map_err(|e| CoreError::Internal(e.into()))?;
+                if secret_field(key, scratch) {
+                    if field_reference(scratch) && !found.redacts() {
+                        return write_bytes(out, raw_token);
+                    }
+                    return write_bytes(out, b"\"[REDACTED]\"");
                 }
-                Ok(())
+                if let Some(replaced) = apply(scratch, &found, known) {
+                    write_json_quoted(&replaced, out)
+                } else {
+                    write_bytes(out, raw_token)
+                }
             } else {
                 // Huge string (> 256 KiB): stream 64 KiB overlapping windows directly into `out`.
-                out.write_all(b"\"")
-                    .map_err(|e| CoreError::Internal(e.into()))?;
+                write_bytes(out, b"\"")?;
                 let mut p = 0usize;
                 scratch.clear();
                 while p < raw_inner.len() || !scratch.is_empty() {
                     if p < raw_inner.len() && scratch.len() < STREAM_STRING_WINDOW_BYTES {
-                        decode_json_string_chunk(
-                            raw_inner,
-                            &mut p,
-                            scratch,
-                            STREAM_STRING_WINDOW_BYTES,
-                        );
+                        decode_json_string_chunk(raw_inner, &mut p, scratch, STREAM_STRING_WINDOW_BYTES);
                     }
                     if p >= raw_inner.len() {
                         let (_, redacted) = redact_window_prefix(scratch, scratch.len(), known);
@@ -2675,23 +2578,19 @@ fn stream_scrub_json_value(
                     write_json_escaped(&redacted, out)?;
                     scratch.drain(..committed);
                 }
-                out.write_all(b"\"")
-                    .map_err(|e| CoreError::Internal(e.into()))?;
-                Ok(())
+                write_bytes(out, b"\"")
             }
         }
+        b'{' | b'[' if depth >= 32 => {
+            let end = json_end(s, *pos);
+            write_bytes(out, &s.as_bytes()[*pos..end])?;
+            *pos = end;
+            Ok(())
+        }
         b'{' => {
-            if depth >= 32 {
-                let end = json_end(s, *pos);
-                out.write_all(&s.as_bytes()[*pos..end])
-                    .map_err(|e| CoreError::Internal(e.into()))?;
-                *pos = end;
-                return Ok(());
-            }
             let is_img = is_image_object_slice(s, *pos);
             *pos += 1;
-            out.write_all(b"{")
-                .map_err(|e| CoreError::Internal(e.into()))?;
+            write_bytes(out, b"{")?;
             let mut key_buf = String::new();
             let mut first_field = true;
             loop {
@@ -2699,14 +2598,11 @@ fn stream_scrub_json_value(
                 match s.as_bytes().get(*pos) {
                     Some(&b'}') => {
                         *pos += 1;
-                        out.write_all(b"}")
-                            .map_err(|e| CoreError::Internal(e.into()))?;
-                        return Ok(());
+                        return write_bytes(out, b"}");
                     }
                     Some(&b'"') => {
                         if !first_field {
-                            out.write_all(b",")
-                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            write_bytes(out, b",")?;
                         }
                         first_field = false;
                         let k_start = *pos;
@@ -2719,90 +2615,45 @@ fn stream_scrub_json_value(
                         let mut dummy = Known::default();
                         let k_found = find(&key_buf, &mut dummy);
                         if let Some(k_redacted) = apply(&key_buf, &k_found, known) {
-                            out.write_all(b"\"")
-                                .map_err(|e| CoreError::Internal(e.into()))?;
-                            write_json_escaped(&k_redacted, out)?;
-                            out.write_all(b"\"")
-                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            write_json_quoted(&k_redacted, out)?;
                         } else {
-                            out.write_all(&s.as_bytes()[k_start..k_end])
-                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            write_bytes(out, &s.as_bytes()[k_start..k_end])?;
                         }
                         json_blanks(s, pos);
                         if s.as_bytes().get(*pos) == Some(&b':') {
                             *pos += 1;
-                            out.write_all(b":")
-                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            write_bytes(out, b":")?;
                         } else {
-                            out.write_all(b"}")
-                                .map_err(|e| CoreError::Internal(e.into()))?;
-                            return Ok(());
+                            return write_bytes(out, b"}");
                         }
-                        stream_scrub_json_value(
-                            s,
-                            pos,
-                            &key_buf,
-                            is_img,
-                            depth + 1,
-                            known,
-                            scratch,
-                            out,
-                        )?;
+                        stream_scrub_json_value(s, pos, &key_buf, is_img, depth + 1, known, scratch, out)?;
                         json_blanks(s, pos);
                         if s.as_bytes().get(*pos) == Some(&b',') {
                             *pos += 1;
                         }
                     }
-                    _ => {
-                        out.write_all(b"}")
-                            .map_err(|e| CoreError::Internal(e.into()))?;
-                        return Ok(());
-                    }
+                    _ => return write_bytes(out, b"}"),
                 }
             }
         }
         b'[' => {
-            if depth >= 32 {
-                let end = json_end(s, *pos);
-                out.write_all(&s.as_bytes()[*pos..end])
-                    .map_err(|e| CoreError::Internal(e.into()))?;
-                *pos = end;
-                return Ok(());
-            }
             *pos += 1;
-            out.write_all(b"[")
-                .map_err(|e| CoreError::Internal(e.into()))?;
+            write_bytes(out, b"[")?;
             let mut first_elem = true;
             loop {
                 json_blanks(s, pos);
                 match s.as_bytes().get(*pos) {
                     Some(&b']') => {
                         *pos += 1;
-                        out.write_all(b"]")
-                            .map_err(|e| CoreError::Internal(e.into()))?;
-                        return Ok(());
+                        return write_bytes(out, b"]");
                     }
-                    None => {
-                        out.write_all(b"]")
-                            .map_err(|e| CoreError::Internal(e.into()))?;
-                        return Ok(());
-                    }
+                    None => return write_bytes(out, b"]"),
                     _ => {
                         if !first_elem {
-                            out.write_all(b",")
-                                .map_err(|e| CoreError::Internal(e.into()))?;
+                            write_bytes(out, b",")?;
                         }
                         first_elem = false;
-                        stream_scrub_json_value(
-                            s,
-                            pos,
-                            key,
-                            image,
-                            depth + 1,
-                            known,
-                            scratch,
-                            out,
-                        )?;
+                        stream_scrub_json_value(s, pos, key, image, depth + 1, known, scratch, out)?;
                         json_blanks(s, pos);
                         if s.as_bytes().get(*pos) == Some(&b',') {
                             *pos += 1;
@@ -2816,9 +2667,7 @@ fn stream_scrub_json_value(
             while s.as_bytes().get(*pos).is_some_and(|c| !b",]} \t\r\n".contains(c)) {
                 *pos += 1;
             }
-            out.write_all(&s.as_bytes()[start..*pos])
-                .map_err(|e| CoreError::Internal(e.into()))?;
-            Ok(())
+            write_bytes(out, &s.as_bytes()[start..*pos])
         }
     }
 }
@@ -2830,15 +2679,10 @@ fn stream_scrub_json_line_into(line: &str, known: &Known, out: &mut impl Write) 
         let mut scratch = String::with_capacity(STREAM_STRING_WINDOW_BYTES + 256);
         stream_scrub_json_value(line, &mut pos, "", false, 0, known, &mut scratch, out)
     } else {
-        out.write_all(b"\"")
-            .map_err(|e| CoreError::Internal(e.into()))?;
         let mut buf = Vec::new();
         scrub_large_plain_text_into(line, known, &mut buf)?;
         let text = String::from_utf8(buf).map_err(|e| CoreError::Internal(e.into()))?;
-        write_json_escaped(&text, out)?;
-        out.write_all(b"\"")
-            .map_err(|e| CoreError::Internal(e.into()))?;
-        Ok(())
+        write_json_quoted(&text, out)
     }
 }
 

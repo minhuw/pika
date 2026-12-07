@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::anyhow;
@@ -12,9 +13,9 @@ use crate::fold::{
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
 use crate::redact::{Scope, scrub_content, scrub_text};
 use crate::seal::tool_summary_from_value;
-use crate::traits::{Clock, Meta, MetaRead, Objects, SqlVal, ZstdCodec};
+use crate::traits::{Clock, Meta, MetaRead, Objects, ZstdCodec};
 use crate::util::{cut_chars, parse_json_lenient};
-use crate::{CoreError, CoreResult, EngineConfig, ObjectsError};
+use crate::{CoreError, CoreResult, EngineConfig, sql_params};
 
 pub const OMITTED_RESULT: &str = "[memory tool result omitted]";
 pub const OMITTED_SECTION: &str = "[memory omitted]";
@@ -55,16 +56,13 @@ pub struct ReadPin {
     pub memory_calls: BTreeSet<String>,
 }
 
-fn segments_cover_range(segs: &[SegmentRow], start: u64, end: u64) -> bool {
+fn spans_cover_range(spans: impl IntoIterator<Item = (i64, i64)>, start: u64, end: u64) -> bool {
     if end <= start {
         return true;
     }
     let mut covered = start;
-    for seg in segs {
-        let Ok(s) = u64::try_from(seg.start_off) else {
-            return false;
-        };
-        let Ok(e) = u64::try_from(seg.end_off) else {
+    for (s_i64, e_i64) in spans {
+        let (Ok(s), Ok(e)) = (u64::try_from(s_i64), u64::try_from(e_i64)) else {
             return false;
         };
         if e <= covered {
@@ -81,30 +79,17 @@ fn segments_cover_range(segs: &[SegmentRow], start: u64, end: u64) -> bool {
     covered >= end
 }
 
-fn tail_chunks_cover_range(rows: &[catalog::TailChunkRow], start: u64, end: u64) -> bool {
-    if end <= start {
-        return true;
+fn segments_cover_range(segs: &[SegmentRow], start: u64, end: u64) -> bool {
+    spans_cover_range(segs.iter().map(|s| (s.start_off, s.end_off)), start, end)
+}
+
+pub(crate) fn check_pin_deadline(clock: &dyn Clock, pin_deadline_ms: i64) -> CoreResult<()> {
+    if clock.now_ms() > pin_deadline_ms {
+        return Err(CoreError::ServiceUnavailable(
+            "read pin expired past deadline".to_owned(),
+        ));
     }
-    let mut covered = start;
-    for tc in rows {
-        let Ok(s) = u64::try_from(tc.start_off) else {
-            return false;
-        };
-        let Ok(e) = u64::try_from(tc.end_off) else {
-            return false;
-        };
-        if e <= covered {
-            continue;
-        }
-        if s > covered {
-            return false;
-        }
-        covered = covered.max(e);
-        if covered >= end {
-            return true;
-        }
-    }
-    covered >= end
+    Ok(())
 }
 
 /// Pass 1 (`MetaRead` snapshot): checks tombstones & public visibility, acquires `ReadPin`
@@ -135,19 +120,12 @@ pub fn acquire_read_pin(
         let row = r.query_opt(
             "SELECT project, project_key, EXISTS(SELECT 1 FROM session_hidden WHERE sid = ?1)
              FROM sessions WHERE sid = ?1",
-            &[SqlVal::Int(sr.id)],
+            sql_params![sr.id],
         )?;
         let visible = match row {
             Some(r) => {
-                let project = r.get_opt_str(0)?.map(str::to_owned);
-                let project_key = r.get_opt_str(1)?.map(str::to_owned);
-                let hidden = r.get_bool(2)?;
-                !hidden
-                    && catalog::is_session_published(
-                        &published,
-                        project_key.as_deref(),
-                        project.as_deref(),
-                    )
+                !r.get_bool(2)?
+                    && catalog::is_session_published(&published, r.get_opt_str(1)?, r.get_opt_str(0)?)
             }
             None => false,
         };
@@ -170,7 +148,11 @@ pub fn acquire_read_pin(
 
     let tail_rows = if snapshot_end_off > sealed_len {
         let rows = catalog::list_tail_chunks_range(r, sr.id, sr.sealed_len, sr.length)?;
-        if !tail_chunks_cover_range(&rows, sealed_len, snapshot_end_off) {
+        if !spans_cover_range(
+            rows.iter().map(|tc| (tc.start_off, tc.end_off)),
+            sealed_len,
+            snapshot_end_off,
+        ) {
             return Err(CoreError::ServiceUnavailable(format!(
                 "stream {stream_key} tail_chunks do not cover [{sealed_len}, {snapshot_end_off})"
             )));
@@ -247,38 +229,130 @@ fn parse_inline_tail_lines(
     req_end: u64,
 ) -> CoreResult<Vec<PjlLine>> {
     let mut out = Vec::new();
-    let mut cur = 0usize;
-    let mut seq = tail_base_seq;
-    let mut abs_off = tail_base_off;
-    while cur < bytes.len() {
-        let Some(nl_rel) = bytes[cur..].iter().position(|&b| b == b'\n') else {
-            return Err(CoreError::Conflict(
-                "inline tail missing newline delimiter".to_owned(),
-            ));
-        };
-        let line_bytes = &bytes[cur..cur + nl_rel];
-        let wire_len = u64::try_from(line_bytes.len() + 1)?;
-        let line_end = abs_off + wire_len;
-        if line_end > req_start && abs_off < req_end {
+    crate::pjl_cursor::stream_inline_tail_lines(
+        bytes,
+        tail_base_off,
+        tail_base_seq,
+        None,
+        Some((req_start, req_end)),
+        &mut |seq, offset, line_bytes| {
             out.push(PjlLine {
                 seq,
-                offset: abs_off,
+                offset,
                 bytes: line_bytes.to_vec(),
             });
-        }
-        abs_off = line_end;
-        seq = seq.saturating_add(1);
-        cur += nl_rel + 1;
-    }
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
-async fn map_object_miss(meta: &impl Meta, stream_key: &str, msg: String) -> CoreError {
+pub(crate) async fn map_object_miss(meta: &impl Meta, stream_key: &str, msg: String) -> CoreError {
     match meta.read(|r| catalog::is_stream_deleted(r, stream_key)) {
         Ok(true) => CoreError::NotFound(format!("stream {stream_key} deleted")),
         Ok(false) => CoreError::ServiceUnavailable(format!("object missing: {msg}")),
         Err(e) => CoreError::Internal(e),
     }
+}
+
+pub(crate) async fn load_segment_footer<'a>(
+    meta: &impl Meta,
+    objs: &impl Objects,
+    stream_key: &str,
+    seg_object: &str,
+    footers: Option<&'a HashMap<String, PjlFooter>>,
+) -> CoreResult<Cow<'a, PjlFooter>> {
+    if let Some(cached) = footers.and_then(|f| f.get(seg_object)) {
+        return Ok(Cow::Borrowed(cached));
+    }
+    let res: CoreResult<PjlFooter> = async {
+        let size = objs.head_size(seg_object).await?;
+        fetch_pjl_footer(objs, seg_object, size).await
+    }
+    .await;
+    match res {
+        Ok(f) => Ok(Cow::Owned(f)),
+        Err(CoreError::NotFound(m)) => Err(map_object_miss(meta, stream_key, m).await),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn load_sealed_fallback(
+    meta: &impl Meta,
+    pin: &ReadPin,
+    c_start: u64,
+    c_end: u64,
+) -> CoreResult<Vec<SegmentRow>> {
+    meta.read(|r| {
+        if catalog::is_stream_deleted(r, &pin.stream_key)? {
+            return Ok(Err(CoreError::NotFound(format!(
+                "stream {} deleted",
+                pin.stream_key
+            ))));
+        }
+        let segs = catalog::list_segments_covering(
+            r,
+            pin.stream_id,
+            i64::try_from(c_start)?,
+            i64::try_from(c_end)?,
+        )?;
+        Ok(Ok(segs))
+    })?
+}
+
+pub(crate) enum InlineChunkSnap {
+    Inline { bytes: Vec<u8>, prior_lines: u32 },
+    Deleted,
+    MissingStream,
+    Sealed(Vec<SegmentRow>),
+}
+
+pub(crate) fn snapshot_inline_chunk(
+    meta: &impl Meta,
+    pin: &ReadPin,
+    chunk: &PinnedTailChunk,
+    c_start: u64,
+    c_end: u64,
+) -> CoreResult<InlineChunkSnap> {
+    Ok(meta.read(|r| {
+        if catalog::is_stream_deleted(r, &pin.stream_key)? {
+            return Ok(InlineChunkSnap::Deleted);
+        }
+        let rows = catalog::list_tail_chunks_range(
+            r,
+            pin.stream_id,
+            i64::try_from(chunk.start_off)?,
+            i64::try_from(chunk.end_off)?,
+        )?;
+        let tc_opt = rows.into_iter().find(|tc| {
+            u64::try_from(tc.start_off).ok() == Some(chunk.start_off)
+                && u64::try_from(tc.end_off).ok() == Some(chunk.end_off)
+                && tc.inline_bytes.is_some()
+        });
+        if let Some(tc) = tc_opt {
+            let Some(sr) = catalog::get_stream_by_id(r, pin.stream_id)? else {
+                return Ok(InlineChunkSnap::MissingStream);
+            };
+            let earlier =
+                catalog::list_tail_chunks_range(r, pin.stream_id, sr.sealed_len, tc.start_off)?;
+            let mut count = u32::try_from(sr.sealed_seq).unwrap_or(0);
+            for e in earlier {
+                count = count.saturating_add(u32::try_from(e.line_index.len() / 20).unwrap_or(0));
+            }
+            Ok(InlineChunkSnap::Inline {
+                bytes: tc.inline_bytes.unwrap(),
+                prior_lines: count,
+            })
+        } else {
+            let segs = catalog::list_segments_covering(
+                r,
+                pin.stream_id,
+                i64::try_from(c_start)?,
+                i64::try_from(c_end)?,
+            )?;
+            Ok(InlineChunkSnap::Sealed(segs))
+        }
+    })?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -309,32 +383,9 @@ async fn read_from_segments(
         if seg_end <= req_start || seg_start >= req_end {
             continue;
         }
-        if clock.now_ms() > pin_deadline_ms {
-            return Err(CoreError::ServiceUnavailable(
-                "read pin expired past deadline".to_owned(),
-            ));
-        }
-        let owned_footer;
-        let footer = if let Some(cached) = footers.and_then(|f| f.get(&seg.object)) {
-            cached
-        } else {
-            let size = match objs.head_size(&seg.object).await {
-                Ok(s) => s,
-                Err(ObjectsError::NotFound(m)) => {
-                    return Err(map_object_miss(meta, stream_key, m).await);
-                }
-                Err(e) => return Err(CoreError::from(e)),
-            };
-            owned_footer = match fetch_pjl_footer(objs, &seg.object, size).await {
-                Ok(f) => f,
-                Err(CoreError::NotFound(m)) => {
-                    return Err(map_object_miss(meta, stream_key, m).await);
-                }
-                Err(e) => return Err(e),
-            };
-            &owned_footer
-        };
-        let lines = match read_pjl_range(codec, objs, &seg.object, footer, req_start, req_end).await
+        check_pin_deadline(clock, pin_deadline_ms)?;
+        let footer = load_segment_footer(meta, objs, stream_key, &seg.object, footers).await?;
+        let lines = match read_pjl_range(codec, objs, &seg.object, &footer, req_start, req_end).await
         {
             Ok(l) => l,
             Err(CoreError::NotFound(m)) => {
@@ -385,11 +436,7 @@ pub async fn read_pinned_lines_with_footers(
     req_end_off: u64,
     footers: Option<&HashMap<String, PjlFooter>>,
 ) -> CoreResult<Vec<PjlLine>> {
-    if clock.now_ms() > pin.pin_deadline_ms {
-        return Err(CoreError::ServiceUnavailable(
-            "read pin expired past deadline".to_owned(),
-        ));
-    }
+    check_pin_deadline(clock, pin.pin_deadline_ms)?;
 
     let req_end = req_end_off.min(pin.snapshot_end_off);
     if req_end <= req_start_off {
@@ -439,33 +486,11 @@ pub async fn read_pinned_lines_with_footers(
         if chunk.end_off <= tail_req_start || chunk.start_off >= req_end {
             continue;
         }
-        if clock.now_ms() > pin.pin_deadline_ms {
-            return Err(CoreError::ServiceUnavailable(
-                "read pin expired past deadline".to_owned(),
-            ));
-        }
+        check_pin_deadline(clock, pin.pin_deadline_ms)?;
         let c_start = tail_req_start.max(chunk.start_off);
         let c_end = req_end.min(chunk.end_off);
 
-        let fallback_to_sealed = |c_start: u64, c_end: u64| {
-            meta.read(|r| {
-                if catalog::is_stream_deleted(r, &pin.stream_key)? {
-                    return Ok(Err(CoreError::NotFound(format!(
-                        "stream {} deleted",
-                        pin.stream_key
-                    ))));
-                }
-                let segs = catalog::list_segments_covering(
-                    r,
-                    pin.stream_id,
-                    i64::try_from(c_start)?,
-                    i64::try_from(c_end)?,
-                )?;
-                Ok(Ok(segs))
-            })
-        };
-
-        if let Some(stg_key) = &chunk.staged_object {
+        let sealed_fallback = if let Some(stg_key) = &chunk.staged_object {
             let staged_res: CoreResult<Vec<PjlLine>> = async {
                 let size = objs.head_size(stg_key).await?;
                 let footer = fetch_pjl_footer(objs, stg_key, size).await?;
@@ -474,103 +499,30 @@ pub async fn read_pinned_lines_with_footers(
             .await;
 
             match staged_res {
-                Ok(lines) => out.extend(lines),
-                Err(CoreError::NotFound(_)) => {
-                    let segs = match fallback_to_sealed(c_start, c_end)? {
-                        Ok(s) => s,
-                        Err(not_found) => return Err(not_found),
-                    };
-                    if !segments_cover_range(&segs, c_start, c_end) {
-                        return Err(CoreError::ServiceUnavailable(format!(
-                            "staged object {stg_key} missing and sealed segments do not cover [{c_start}, {c_end})"
-                        )));
-                    }
-                    let lines = read_from_segments(
-                        meta,
-                        objs,
-                        codec,
-                        clock,
-                        pin.pin_deadline_ms,
-                        &pin.stream_key,
-                        &segs,
-                        c_start,
-                        c_end,
-                        footers,
-                    )
-                    .await?;
+                Ok(lines) => {
                     out.extend(lines);
+                    None
                 }
+                Err(CoreError::NotFound(_)) => Some((
+                    load_sealed_fallback(meta, pin, c_start, c_end)?,
+                    format!("staged object {stg_key}"),
+                )),
                 Err(e) => return Err(e),
             }
         } else {
             // Inline chunk when total tail >= 512 KiB: fetch chunk + prior_lines (or sealed
             // fallback segments) in a single MetaRead snapshot so concurrent `seal_stream`
             // cannot skew `sealed_seq` relative to `tail_chunks`.
-            enum InlineChunkSnap {
-                Inline {
-                    bytes: Vec<u8>,
-                    prior_lines: u32,
-                },
-                Deleted,
-                MissingStream,
-                Sealed(Vec<SegmentRow>),
-            }
-
-            let snap = meta.read(|r| {
-                if catalog::is_stream_deleted(r, &pin.stream_key)? {
-                    return Ok(InlineChunkSnap::Deleted);
-                }
-                let rows = catalog::list_tail_chunks_range(
-                    r,
-                    pin.stream_id,
-                    i64::try_from(chunk.start_off)?,
-                    i64::try_from(chunk.end_off)?,
-                )?;
-                let tc_opt = rows.into_iter().find(|tc| {
-                    u64::try_from(tc.start_off).ok() == Some(chunk.start_off)
-                        && u64::try_from(tc.end_off).ok() == Some(chunk.end_off)
-                        && tc.inline_bytes.is_some()
-                });
-                if let Some(tc) = tc_opt {
-                    let Some(sr) = catalog::get_stream_by_id(r, pin.stream_id)? else {
-                        return Ok(InlineChunkSnap::MissingStream);
-                    };
-                    let (cur_sealed_len, cur_sealed_seq) = (sr.sealed_len, sr.sealed_seq);
-                    let earlier = catalog::list_tail_chunks_range(
-                        r,
-                        pin.stream_id,
-                        cur_sealed_len,
-                        tc.start_off,
-                    )?;
-                    let mut count = u32::try_from(cur_sealed_seq).unwrap_or(0);
-                    for e in earlier {
-                        count = count.saturating_add(u32::try_from(e.line_index.len() / 20).unwrap_or(0));
-                    }
-                    Ok(InlineChunkSnap::Inline {
-                        bytes: tc.inline_bytes.unwrap(),
-                        prior_lines: count,
-                    })
-                } else {
-                    let segs = catalog::list_segments_covering(
-                        r,
-                        pin.stream_id,
-                        i64::try_from(c_start)?,
-                        i64::try_from(c_end)?,
-                    )?;
-                    Ok(InlineChunkSnap::Sealed(segs))
-                }
-            })?;
-
-            match snap {
+            match snapshot_inline_chunk(meta, pin, chunk, c_start, c_end)? {
                 InlineChunkSnap::Inline { bytes, prior_lines } => {
-                    let lines = parse_inline_tail_lines(
+                    out.extend(parse_inline_tail_lines(
                         &bytes,
                         chunk.start_off,
                         prior_lines,
                         c_start,
                         c_end,
-                    )?;
-                    out.extend(lines);
+                    )?);
+                    None
                 }
                 InlineChunkSnap::Deleted => {
                     return Err(CoreError::NotFound(format!(
@@ -584,29 +536,34 @@ pub async fn read_pinned_lines_with_footers(
                         pin.stream_key
                     )));
                 }
-                InlineChunkSnap::Sealed(segs) => {
-                    if !segments_cover_range(&segs, c_start, c_end) {
-                        return Err(CoreError::ServiceUnavailable(format!(
-                            "inline tail chunk [{}, {}) missing and sealed segments do not cover [{c_start}, {c_end})",
-                            chunk.start_off, chunk.end_off
-                        )));
-                    }
-                    let lines = read_from_segments(
-                        meta,
-                        objs,
-                        codec,
-                        clock,
-                        pin.pin_deadline_ms,
-                        &pin.stream_key,
-                        &segs,
-                        c_start,
-                        c_end,
-                        footers,
-                    )
-                    .await?;
-                    out.extend(lines);
-                }
+                InlineChunkSnap::Sealed(segs) => Some((
+                    segs,
+                    format!("inline tail chunk [{}, {})", chunk.start_off, chunk.end_off),
+                )),
             }
+        };
+
+        if let Some((segs, what)) = sealed_fallback {
+            if !segments_cover_range(&segs, c_start, c_end) {
+                return Err(CoreError::ServiceUnavailable(format!(
+                    "{what} missing and sealed segments do not cover [{c_start}, {c_end})"
+                )));
+            }
+            out.extend(
+                read_from_segments(
+                    meta,
+                    objs,
+                    codec,
+                    clock,
+                    pin.pin_deadline_ms,
+                    &pin.stream_key,
+                    &segs,
+                    c_start,
+                    c_end,
+                    footers,
+                )
+                .await?,
+            );
         }
     }
 
@@ -660,6 +617,19 @@ fn omit_section(message: &mut Map<String, Value>) {
     }
     for content in strings.into_iter().filter(|c| c.contains(&text)) {
         *content = content.replace(&text, OMITTED_SECTION);
+    }
+}
+
+fn omit_nested_calls(nc: &mut Value) {
+    for call in nc
+        .get_mut("calls")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if call["name"].as_str().is_some_and(is_memory_tool) {
+            *call = omitted_call(call, &["id", "name", "status", "durationMs"]);
+        }
     }
 }
 
@@ -725,19 +695,7 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                             let had_other = d.keys().any(|k| k != "nestedCalls");
                             d.remove("nestedCalls").map(|nc| (nc, had_other))
                         }) {
-                            for call in nc
-                                .get_mut("calls")
-                                .and_then(Value::as_array_mut)
-                                .into_iter()
-                                .flatten()
-                            {
-                                if call["name"].as_str().is_some_and(is_memory_tool) {
-                                    *call = omitted_call(
-                                        call,
-                                        &["id", "name", "status", "durationMs"],
-                                    );
-                                }
-                            }
+                            omit_nested_calls(&mut nc);
                             let mut new_details = serde_json::Map::new();
                             if had_other {
                                 new_details.insert("omitted".into(), json!("memory"));
@@ -748,13 +706,8 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                             *details = omitted_marker();
                         }
                     }
-                    let calls = message
-                        .get_mut("nestedCalls")
-                        .and_then(|n| n.get_mut("calls"));
-                    for call in calls.and_then(Value::as_array_mut).into_iter().flatten() {
-                        if call["name"].as_str().is_some_and(is_memory_tool) {
-                            *call = omitted_call(call, &["id", "name", "status", "durationMs"]);
-                        }
+                    if let Some(nc) = message.get_mut("nestedCalls") {
+                        omit_nested_calls(nc);
                     }
                 }
                 _ => {}

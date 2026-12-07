@@ -28,6 +28,70 @@ fn downcast_core_err(err: anyhow::Error) -> CoreError {
     err.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
 }
 
+fn insert_triplet_intents(meta: &impl Meta, keys: &[&str; 3], expires_at: i64) -> CoreResult<()> {
+    meta.tx(|tx| {
+        let rows: Vec<ObjectIntentRow> = keys
+            .iter()
+            .map(|&k| ObjectIntentRow {
+                key: k.to_owned(),
+                upload_id: None,
+                expires_at,
+            })
+            .collect();
+        catalog::insert_object_intents(tx, &rows)
+    })?;
+    Ok(())
+}
+
+fn record_upload_intent(
+    meta: &impl Meta,
+    key: &str,
+    upload_id: &str,
+    expires_at: i64,
+) -> CoreResult<()> {
+    meta.tx(|tx| {
+        catalog::insert_object_intents(
+            tx,
+            &[ObjectIntentRow {
+                key: key.to_owned(),
+                upload_id: Some(upload_id.to_owned()),
+                expires_at,
+            }],
+        )
+    })?;
+    Ok(())
+}
+
+fn verify_merge_fence(
+    tx: &mut dyn MetaTx,
+    lease_id: &str,
+    unique_ids: &[String],
+    commit_now: i64,
+) -> anyhow::Result<()> {
+    let lease_ok = catalog::get_flush_lease(tx, lease_id)?
+        .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
+    if !lease_ok || catalog::count_index_segments_by_ids(tx, unique_ids)? != unique_ids.len() {
+        let _ = catalog::delete_flush_lease(tx, lease_id);
+        return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
+    }
+    Ok(())
+}
+
+fn retire_segment_triplets(
+    tx: &mut dyn MetaTx,
+    uid: &str,
+    ids: &[String],
+    delete_after: i64,
+) -> anyhow::Result<()> {
+    for old_id in ids {
+        let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
+        for k in [pix_k, ppos_k, pdc_k] {
+            catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexSegmentInfo {
     pub id: String,
@@ -466,28 +530,7 @@ pub async fn flush_search_hot(
         let (pix_key, ppos_key, pdc_key) = index_triplet_keys(uid, &split_ulid);
         let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
 
-        meta.tx(|tx| {
-            catalog::insert_object_intents(
-                tx,
-                &[
-                    ObjectIntentRow {
-                        key: pix_key.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                    ObjectIntentRow {
-                        key: ppos_key.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                    ObjectIntentRow {
-                        key: pdc_key.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                ],
-            )
-        })?;
+        insert_triplet_intents(meta, &[&pix_key, &ppos_key, &pdc_key], intent_exp)?;
 
         let pix_bytes = u64::try_from(built.pix_bytes.len())?;
         let ppos_bytes = u64::try_from(built.ppos_bytes.len())?;
@@ -591,27 +634,21 @@ impl SequentialRangeReader {
         }
         let cur_end = self.buf_start + self.buf.len() as u64;
         if !(start >= self.buf_start && end <= cur_end) {
+            let want_end = end.max(
+                start
+                    .saturating_add(MERGE_READ_CHUNK_BYTES as u64)
+                    .min(self.total_end),
+            );
             if start >= self.buf_start && start < cur_end {
-                let drop_n = (start - self.buf_start) as usize;
-                self.buf.drain(..drop_n);
+                self.buf.drain(..(start - self.buf_start) as usize);
                 self.buf_start = start;
                 let have_end = self.buf_start + self.buf.len() as u64;
-                let want_end = end.max(
-                    start
-                        .saturating_add(MERGE_READ_CHUNK_BYTES as u64)
-                        .min(self.total_end),
-                );
                 if want_end > have_end {
                     let more = objs.get_range(&self.key, have_end, want_end).await?;
                     self.buf.extend_from_slice(&more);
                 }
             } else {
                 self.buf_start = start;
-                let want_end = end.max(
-                    start
-                        .saturating_add(MERGE_READ_CHUNK_BYTES as u64)
-                        .min(self.total_end),
-                );
                 self.buf = objs.get_range(&self.key, start, want_end).await?;
             }
         }
@@ -833,47 +870,14 @@ async fn merge_index_segments_inner(
 
         let (out_pix, out_ppos, out_pdc) = index_triplet_keys(uid, &out_ulid);
         let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
-        meta.tx(|tx| {
-            catalog::insert_object_intents(
-                tx,
-                &[
-                    ObjectIntentRow {
-                        key: out_pix.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                    ObjectIntentRow {
-                        key: out_ppos.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                    ObjectIntentRow {
-                        key: out_pdc.clone(),
-                        upload_id: None,
-                        expires_at: intent_exp,
-                    },
-                ],
-            )
-        })?;
+        insert_triplet_intents(meta, &[&out_pix, &out_ppos, &out_pdc], intent_exp)?;
 
         let pool = SlabPool::global();
         let mut pdc_writer = StreamingPdcWriter::new(
             codec,
             BufferedObjectWriter::new(out_pdc.clone(), pool),
         );
-        let mut on_pdc_upload_id = |upload_id: &str| -> CoreResult<()> {
-            meta.tx(|tx| {
-                catalog::insert_object_intents(
-                    tx,
-                    &[ObjectIntentRow {
-                        key: out_pdc.clone(),
-                        upload_id: Some(upload_id.to_owned()),
-                        expires_at: intent_exp,
-                    }],
-                )
-            })?;
-            Ok(())
-        };
+        let mut on_pdc_upload_id = |uid_str: &str| record_upload_intent(meta, &out_pdc, uid_str, intent_exp);
 
         let mut new_metas: Vec<DocMeta> = Vec::new();
         let mut new_bitmap = RoaringBitmap::new();
@@ -977,26 +981,14 @@ async fn merge_index_segments_inner(
             let delete_after = commit_now + cfg.grace_delete_ms;
             let purged = meta
                 .tx(|tx| -> anyhow::Result<usize> {
-                    let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
-                        .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
-                    if !lease_ok
-                        || catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len()
-                    {
-                        let _ = catalog::delete_flush_lease(tx, &lease_id);
-                        return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
-                    }
+                    verify_merge_fence(tx, &lease_id, &unique_ids, commit_now)?;
                     let _ = catalog::consume_unexpired_intents(
                         tx,
                         &[out_pix.clone(), out_ppos.clone(), out_pdc.clone()],
                         commit_now,
                     );
                     catalog::delete_index_segments(tx, &unique_ids)?;
-                    for old_id in &unique_ids {
-                        let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
-                        for k in [pix_k, ppos_k, pdc_k] {
-                            catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
-                        }
-                    }
+                    retire_segment_triplets(tx, uid, &unique_ids, delete_after)?;
                     catalog::delete_flush_lease(tx, &lease_id)?;
                     catalog::bump_catalog_rev(tx)?;
                     Ok(purge_eligible_tombstones(tx, commit_now)?)
@@ -1063,32 +1055,8 @@ async fn merge_index_segments_inner(
 
         let mut pix_writer = BufferedObjectWriter::new(out_pix.clone(), pool);
         let mut ppos_writer = BufferedObjectWriter::new(out_ppos.clone(), pool);
-        let mut on_pix_upload_id = |upload_id: &str| -> CoreResult<()> {
-            meta.tx(|tx| {
-                catalog::insert_object_intents(
-                    tx,
-                    &[ObjectIntentRow {
-                        key: out_pix.clone(),
-                        upload_id: Some(upload_id.to_owned()),
-                        expires_at: intent_exp,
-                    }],
-                )
-            })?;
-            Ok(())
-        };
-        let mut on_ppos_upload_id = |upload_id: &str| -> CoreResult<()> {
-            meta.tx(|tx| {
-                catalog::insert_object_intents(
-                    tx,
-                    &[ObjectIntentRow {
-                        key: out_ppos.clone(),
-                        upload_id: Some(upload_id.to_owned()),
-                        expires_at: intent_exp,
-                    }],
-                )
-            })?;
-            Ok(())
-        };
+        let mut on_pix_upload_id = |uid_str: &str| record_upload_intent(meta, &out_pix, uid_str, intent_exp);
+        let mut on_ppos_upload_id = |uid_str: &str| record_upload_intent(meta, &out_ppos, uid_str, intent_exp);
 
         let mut dict_builder = Dictionary::<TermMetaSSTable>::builder(Vec::new())
             .map_err(|e| CoreError::Internal(e.into()))?;
@@ -1326,14 +1294,7 @@ async fn merge_index_segments_inner(
 
         let (info, purged) = meta
             .tx(|tx| -> anyhow::Result<(IndexSegmentInfo, usize)> {
-                let lease_ok = catalog::get_flush_lease(tx, &lease_id)?
-                    .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
-                if !lease_ok
-                    || catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len()
-                {
-                    let _ = catalog::delete_flush_lease(tx, &lease_id);
-                    return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
-                }
+                verify_merge_fence(tx, &lease_id, &unique_ids, commit_now)?;
                 let intents_ok = catalog::consume_unexpired_intents(
                     tx,
                     &[out_pix.clone(), out_ppos.clone(), out_pdc.clone()],
@@ -1345,12 +1306,7 @@ async fn merge_index_segments_inner(
                 }
                 catalog::delete_index_segments(tx, &unique_ids)?;
                 catalog::insert_index_segment(tx, &out_row)?;
-                for old_id in &unique_ids {
-                    let (pix_k, ppos_k, pdc_k) = index_triplet_keys(uid, old_id);
-                    for k in [pix_k, ppos_k, pdc_k] {
-                        catalog::insert_retired_object(tx, &k, None, false, delete_after)?;
-                    }
-                }
+                retire_segment_triplets(tx, uid, &unique_ids, delete_after)?;
                 catalog::delete_flush_lease(tx, &lease_id)?;
                 catalog::bump_catalog_rev(tx)?;
                 let purged = purge_eligible_tombstones(tx, commit_now)?;

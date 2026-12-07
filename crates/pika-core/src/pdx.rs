@@ -401,23 +401,7 @@ impl BinWriter {
         self.0.push(v);
     }
 
-    fn write_bool(&mut self, v: bool) {
-        self.write_u8(u8::from(v));
-    }
-
     fn write_u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn write_u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn write_i64(&mut self, v: i64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn write_f64(&mut self, v: f64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -427,57 +411,6 @@ impl BinWriter {
         self.write_u32(len);
         self.0.extend_from_slice(s.as_bytes());
         Ok(())
-    }
-
-    fn write_opt_str(&mut self, s: Option<&str>) -> CoreResult<()> {
-        match s {
-            Some(v) => {
-                self.write_u8(1);
-                self.write_str(v)?;
-            }
-            None => self.write_u8(0),
-        }
-        Ok(())
-    }
-
-    fn write_opt_u32(&mut self, v: Option<u32>) {
-        match v {
-            Some(n) => {
-                self.write_u8(1);
-                self.write_u32(n);
-            }
-            None => self.write_u8(0),
-        }
-    }
-
-    fn write_opt_i64(&mut self, v: Option<i64>) {
-        match v {
-            Some(n) => {
-                self.write_u8(1);
-                self.write_i64(n);
-            }
-            None => self.write_u8(0),
-        }
-    }
-
-    fn write_opt_f64(&mut self, v: Option<f64>) {
-        match v {
-            Some(n) => {
-                self.write_u8(1);
-                self.write_f64(n);
-            }
-            None => self.write_u8(0),
-        }
-    }
-
-    fn write_opt_bool(&mut self, v: Option<bool>) {
-        match v {
-            Some(b) => {
-                self.write_u8(1);
-                self.write_bool(b);
-            }
-            None => self.write_u8(0),
-        }
     }
 
     fn write_vec_len(&mut self, len: usize) -> CoreResult<()> {
@@ -523,763 +456,476 @@ impl<'a> BinReader<'a> {
         Ok(())
     }
 
-    fn read_u8(&mut self) -> CoreResult<u8> {
-        Ok(self.take(1)?[0])
+    fn read_len(&mut self) -> CoreResult<usize> {
+        let n = u32::decode(self)?;
+        usize::try_from(n).map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))
     }
+}
 
-    fn read_bool(&mut self) -> CoreResult<bool> {
-        match self.read_u8()? {
+trait BinEncode {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()>;
+}
+
+trait BinDecode: Sized {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self>;
+}
+
+impl BinEncode for u8 {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        w.write_u8(*self);
+        Ok(())
+    }
+}
+impl BinDecode for u8 {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        Ok(r.take(1)?[0])
+    }
+}
+
+impl BinEncode for bool {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        w.write_u8(u8::from(*self));
+        Ok(())
+    }
+}
+impl BinDecode for bool {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        match u8::decode(r)? {
             0 => Ok(false),
             1 => Ok(true),
             other => Err(CoreError::BadRequest(format!("invalid bool tag {other}"))),
         }
     }
+}
 
-    fn read_u32(&mut self) -> CoreResult<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+macro_rules! impl_le_codec {
+    ($($ty:ty => $size:literal),* $(,)?) => {
+        $(
+            impl BinEncode for $ty {
+                fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+                    w.0.extend_from_slice(&self.to_le_bytes());
+                    Ok(())
+                }
+            }
+            impl BinDecode for $ty {
+                fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+                    Ok(<$ty>::from_le_bytes(r.take($size)?.try_into().unwrap()))
+                }
+            }
+        )*
+    };
+}
+
+impl_le_codec!(u32 => 4, u64 => 8, i64 => 8, f64 => 8);
+
+impl BinEncode for String {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        w.write_str(self)
     }
-
-    fn read_len(&mut self) -> CoreResult<usize> {
-        let n = self.read_u32()?;
-        usize::try_from(n).map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))
-    }
-
-    fn read_u64(&mut self) -> CoreResult<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn read_i64(&mut self) -> CoreResult<i64> {
-        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn read_f64(&mut self) -> CoreResult<f64> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn read_str(&mut self) -> CoreResult<String> {
-        let len = self.read_len()?;
-        let bytes = self.take(len)?;
+}
+impl BinDecode for String {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        let len = r.read_len()?;
+        let bytes = r.take(len)?;
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|e| CoreError::BadRequest(format!("invalid utf8 in pdx: {e}")))
     }
+}
 
-    fn read_opt<T>(&mut self, mut f: impl FnMut(&mut Self) -> CoreResult<T>) -> CoreResult<Option<T>> {
-        match self.read_u8()? {
+impl BinEncode for [i64; 4] {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        for v in self {
+            v.encode(w)?;
+        }
+        Ok(())
+    }
+}
+impl BinDecode for [i64; 4] {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        Ok([i64::decode(r)?, i64::decode(r)?, i64::decode(r)?, i64::decode(r)?])
+    }
+}
+
+impl<T: BinEncode> BinEncode for Option<T> {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        match self {
+            Some(v) => {
+                w.write_u8(1);
+                v.encode(w)
+            }
+            None => {
+                w.write_u8(0);
+                Ok(())
+            }
+        }
+    }
+}
+impl<T: BinDecode> BinDecode for Option<T> {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        match u8::decode(r)? {
             0 => Ok(None),
-            1 => Ok(Some(f(self)?)),
+            1 => Ok(Some(T::decode(r)?)),
             other => Err(CoreError::BadRequest(format!("invalid option tag {other}"))),
         }
     }
 }
 
-fn write_spill_ref(w: &mut BinWriter, s: Option<PdxSpillRef>) {
-    match s {
-        Some(spill) => {
-            w.write_u8(1);
-            w.write_u32(spill.seq);
-            w.write_u64(spill.offset);
-            w.write_u32(spill.len);
+impl<T: BinEncode> BinEncode for [T] {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        w.write_vec_len(self.len())?;
+        for item in self {
+            item.encode(w)?;
         }
-        None => w.write_u8(0),
+        Ok(())
+    }
+}
+impl<T: BinEncode> BinEncode for Vec<T> {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        self.as_slice().encode(w)
+    }
+}
+impl<T: BinDecode> BinDecode for Vec<T> {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        let n = r.read_len()?;
+        let mut items = Vec::with_capacity(n.min(r.remaining()));
+        for _ in 0..n {
+            items.push(T::decode(r)?);
+        }
+        Ok(items)
     }
 }
 
-fn read_spill_ref(r: &mut BinReader<'_>) -> CoreResult<Option<PdxSpillRef>> {
-    r.read_opt(|r| {
-        Ok(PdxSpillRef {
-            seq: r.read_u32()?,
-            offset: r.read_u64()?,
-            len: r.read_u32()?,
+macro_rules! pdx_codec {
+    ($ty:ident { $($field:ident),* $(,)? }) => {
+        impl BinEncode for $ty {
+            fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+                $(self.$field.encode(w)?;)*
+                Ok(())
+            }
+        }
+        impl BinDecode for $ty {
+            fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+                Ok(Self { $($field: BinDecode::decode(r)?,)* })
+            }
+        }
+    };
+}
+
+pdx_codec!(PdxSpillRef { seq, offset, len });
+pdx_codec!(PdxEntryMeta {
+    seq, offset, entry_id, parent_id, entry_type, role, custom_type, ts, tool_call_ids, turn,
+});
+pdx_codec!(PdxTurn {
+    idx, start_seq, end_seq, user_text, user_text_spill, at, duration_ms, model_calls, tool_calls,
+    tool_errors, tokens, recorded_cost, final_text, final_text_spill, start_custom_type,
+});
+pdx_codec!(PdxModelCall {
+    seq, entry_id, turn, ts, at, provider, model, api, stop_reason, tokens, total_tokens,
+    recorded_cost, pricing_state, response_id, error_message, request_id, timing,
+});
+pdx_codec!(PdxToolCall {
+    call_id, name, arguments, turn, call_seq, result_seq, is_error, started_at, ended_at,
+    duration_ms, output_size,
+});
+pdx_codec!(PdxUsageEvent { seq, at, requests, tokens, recorded_cost, pricing_state });
+pdx_codec!(PdxHerderEvent { seq, offset, t, at });
+pdx_codec!(PdxSpokesmanRewrite {
+    seq, target_entry_id, original_text, rewritten_text, original_model, spokesman_model,
+});
+pdx_codec!(PdxContextSnapshotPtr { seq, offset, hash });
+pdx_codec!(PdxAssistantFact { seq, summary_160, thinking, duration_ms });
+pdx_codec!(PdxCompactionTokens { seq, tokens_before });
+pdx_codec!(PdxToolSummary { call_id, summary_160 });
+pdx_codec!(PdxOwnerTraceSummaries { assistant_facts, compaction_tokens, tool_summaries });
+pdx_codec!(RunProgressState {
+    turn_start_is_user, has_model_call, last_stop_reason, last_has_tool_calls,
+    recovery_after_last_call,
+});
+pdx_codec!(LastLlmTiming {
+    seq, entry_id, at, ts, model, output, outcome, applied_ttft_ms, applied_rate_output,
+    applied_rate_elapsed, applied_rate_calls,
+});
+pdx_codec!(HerderStepCheckpoint {
+    key, id, task, role, label, phase, status, attempts, launch, session_id, session_file,
+    commit_sha, error, started_at, ended_at, first_seq,
+});
+
+impl BinEncode for SessionFoldCheckpoint {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        self.session_id.encode(w)?;
+        self.device.encode(w)?;
+        self.project.encode(w)?;
+        self.cwd.encode(w)?;
+        self.name.encode(w)?;
+        self.title.encode(w)?;
+        self.first_prompt.encode(w)?;
+        self.version.encode(w)?;
+        self.header_parent.encode(w)?;
+        self.started_at.encode(w)?;
+        self.last_at.encode(w)?;
+        self.entry_count.encode(w)?;
+        self.turn_count.encode(w)?;
+        self.models.encode(w)?;
+        self.tokens.encode(w)?;
+        self.recorded_cost.encode(w)?;
+        self.parent_session_id.encode(w)?;
+        self.link.encode(w)?;
+        self.child_count.encode(w)?;
+        self.herder_run_id.encode(w)?;
+        self.repository.encode(w)?;
+        self.open_turn.encode(w)?;
+        self.run_in_progress.encode(w)?;
+        self.run_progress.encode(w)?;
+        self.last_llm_timing.encode(w)?;
+        self.kind.encode(w)?;
+        self.project_key.encode(w)?;
+        self.is_child_link.encode(w)?;
+        self.entry_kind.encode(w)?;
+        Ok(())
+    }
+}
+
+impl BinDecode for SessionFoldCheckpoint {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        let session_id = BinDecode::decode(r)?;
+        let device = BinDecode::decode(r)?;
+        let project = BinDecode::decode(r)?;
+        let cwd = BinDecode::decode(r)?;
+        let name = BinDecode::decode(r)?;
+        let title = BinDecode::decode(r)?;
+        let first_prompt = BinDecode::decode(r)?;
+        let version = BinDecode::decode(r)?;
+        let header_parent = BinDecode::decode(r)?;
+        let started_at = BinDecode::decode(r)?;
+        let last_at = BinDecode::decode(r)?;
+        let entry_count = BinDecode::decode(r)?;
+        let turn_count = BinDecode::decode(r)?;
+        let models = BinDecode::decode(r)?;
+        let tokens = BinDecode::decode(r)?;
+        let recorded_cost = BinDecode::decode(r)?;
+        let parent_session_id = BinDecode::decode(r)?;
+        let link: Option<String> = BinDecode::decode(r)?;
+        let child_count = BinDecode::decode(r)?;
+        let herder_run_id = BinDecode::decode(r)?;
+        let repository = BinDecode::decode(r)?;
+        let open_turn = BinDecode::decode(r)?;
+        let run_in_progress = BinDecode::decode(r)?;
+        let run_progress = BinDecode::decode(r)?;
+        let last_llm_timing = BinDecode::decode(r)?;
+        let (kind, project_key, is_child_link, entry_kind) = if r.remaining() > 0 {
+            (
+                BinDecode::decode(r)?,
+                BinDecode::decode(r)?,
+                BinDecode::decode(r)?,
+                BinDecode::decode(r)?,
+            )
+        } else {
+            ("agent".to_owned(), None, link.is_some(), None)
+        };
+        Ok(Self {
+            session_id,
+            device,
+            kind,
+            project,
+            project_key,
+            is_child_link,
+            entry_kind,
+            cwd,
+            name,
+            title,
+            first_prompt,
+            version,
+            header_parent,
+            started_at,
+            last_at,
+            entry_count,
+            turn_count,
+            models,
+            tokens,
+            recorded_cost,
+            parent_session_id,
+            link,
+            child_count,
+            herder_run_id,
+            repository,
+            open_turn,
+            run_in_progress,
+            run_progress,
+            last_llm_timing,
         })
-    })
-}
-
-fn write_turn(w: &mut BinWriter, t: &PdxTurn) -> CoreResult<()> {
-    w.write_u32(t.idx);
-    w.write_u32(t.start_seq);
-    w.write_u32(t.end_seq);
-    w.write_str(&t.user_text)?;
-    write_spill_ref(w, t.user_text_spill);
-    w.write_opt_i64(t.at);
-    w.write_i64(t.duration_ms);
-    w.write_u32(t.model_calls);
-    w.write_u32(t.tool_calls);
-    w.write_u32(t.tool_errors);
-    for tok in t.tokens {
-        w.write_i64(tok);
     }
-    w.write_f64(t.recorded_cost);
-    w.write_opt_str(t.final_text.as_deref())?;
-    write_spill_ref(w, t.final_text_spill);
-    w.write_opt_str(t.start_custom_type.as_deref())?;
-    Ok(())
 }
 
-fn read_turn(r: &mut BinReader<'_>) -> CoreResult<PdxTurn> {
-    let idx = r.read_u32()?;
-    let start_seq = r.read_u32()?;
-    let end_seq = r.read_u32()?;
-    let user_text = r.read_str()?;
-    let user_text_spill = read_spill_ref(r)?;
-    let at = r.read_opt(BinReader::read_i64)?;
-    let duration_ms = r.read_i64()?;
-    let model_calls = r.read_u32()?;
-    let tool_calls = r.read_u32()?;
-    let tool_errors = r.read_u32()?;
-    let tokens = [r.read_i64()?, r.read_i64()?, r.read_i64()?, r.read_i64()?];
-    let recorded_cost = r.read_f64()?;
-    let final_text = r.read_opt(BinReader::read_str)?;
-    let final_text_spill = read_spill_ref(r)?;
-    let start_custom_type = r.read_opt(BinReader::read_str)?;
-    Ok(PdxTurn {
-        idx,
-        start_seq,
-        end_seq,
-        user_text,
-        user_text_spill,
-        at,
-        duration_ms,
-        model_calls,
-        tool_calls,
-        tool_errors,
-        tokens,
-        recorded_cost,
-        final_text,
-        final_text_spill,
-        start_custom_type,
-    })
+impl BinEncode for HerderFoldCheckpoint {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        self.run_id.encode(w)?;
+        self.device.encode(w)?;
+        self.repo.encode(w)?;
+        self.repo_path.encode(w)?;
+        self.title.encode(w)?;
+        self.base.encode(w)?;
+        self.session_id.encode(w)?;
+        self.status.encode(w)?;
+        self.verdict.encode(w)?;
+        self.goal_sha256.encode(w)?;
+        self.plan_sha256.encode(w)?;
+        self.goal_approved.encode(w)?;
+        self.delivered.encode(w)?;
+        self.finished_status.encode(w)?;
+        self.started_at.encode(w)?;
+        self.last_at.encode(w)?;
+        self.event_count.encode(w)?;
+        self.step_count.encode(w)?;
+        self.open_steps.encode(w)?;
+        self.project_key.encode(w)?;
+        Ok(())
+    }
+}
+
+impl BinDecode for HerderFoldCheckpoint {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        let run_id = BinDecode::decode(r)?;
+        let device = BinDecode::decode(r)?;
+        let repo = BinDecode::decode(r)?;
+        let repo_path = BinDecode::decode(r)?;
+        let title = BinDecode::decode(r)?;
+        let base = BinDecode::decode(r)?;
+        let session_id = BinDecode::decode(r)?;
+        let status = BinDecode::decode(r)?;
+        let verdict = BinDecode::decode(r)?;
+        let goal_sha256 = BinDecode::decode(r)?;
+        let plan_sha256 = BinDecode::decode(r)?;
+        let goal_approved = BinDecode::decode(r)?;
+        let delivered = BinDecode::decode(r)?;
+        let finished_status = BinDecode::decode(r)?;
+        let started_at = BinDecode::decode(r)?;
+        let last_at = BinDecode::decode(r)?;
+        let event_count = BinDecode::decode(r)?;
+        let step_count = BinDecode::decode(r)?;
+        let open_steps = BinDecode::decode(r)?;
+        let project_key = if r.remaining() > 0 {
+            BinDecode::decode(r)?
+        } else {
+            None
+        };
+        Ok(Self {
+            run_id,
+            device,
+            repo,
+            project_key,
+            repo_path,
+            title,
+            base,
+            session_id,
+            status,
+            verdict,
+            goal_sha256,
+            plan_sha256,
+            goal_approved,
+            delivered,
+            finished_status,
+            started_at,
+            last_at,
+            event_count,
+            step_count,
+            open_steps,
+        })
+    }
+}
+
+impl BinEncode for PdxFoldCheckpoint {
+    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+        match self {
+            Self::Session(s) => {
+                w.write_u8(0);
+                s.encode(w)
+            }
+            Self::Herder(h) => {
+                w.write_u8(1);
+                h.encode(w)
+            }
+        }
+    }
+}
+
+impl BinDecode for PdxFoldCheckpoint {
+    fn decode(r: &mut BinReader<'_>) -> CoreResult<Self> {
+        match u8::decode(r)? {
+            0 => Ok(Self::Session(BinDecode::decode(r)?)),
+            1 => Ok(Self::Herder(BinDecode::decode(r)?)),
+            other => Err(CoreError::BadRequest(format!(
+                "unknown fold checkpoint kind {other}"
+            ))),
+        }
+    }
+}
+
+fn encode_bin<T: BinEncode + ?Sized>(val: &T) -> CoreResult<Vec<u8>> {
+    let mut w = BinWriter::new();
+    val.encode(&mut w)?;
+    Ok(w.0)
 }
 
 pub fn encode_section_payload(section: &PdxSection) -> CoreResult<Vec<u8>> {
-    let mut w = BinWriter::new();
     match section {
-        PdxSection::Entries(items) => {
-            w.write_vec_len(items.len())?;
-            for e in items {
-                w.write_u32(e.seq);
-                w.write_u64(e.offset);
-                w.write_opt_str(e.entry_id.as_deref())?;
-                w.write_opt_str(e.parent_id.as_deref())?;
-                w.write_str(&e.entry_type)?;
-                w.write_opt_str(e.role.as_deref())?;
-                w.write_opt_str(e.custom_type.as_deref())?;
-                w.write_opt_i64(e.ts);
-                w.write_vec_len(e.tool_call_ids.len())?;
-                for id in &e.tool_call_ids {
-                    w.write_str(id)?;
-                }
-                w.write_opt_u32(e.turn);
-            }
-        }
-        PdxSection::Turns(items) => {
-            w.write_vec_len(items.len())?;
-            for t in items {
-                write_turn(&mut w, t)?;
-            }
-        }
-        PdxSection::ModelCalls(items) => {
-            w.write_vec_len(items.len())?;
-            for m in items {
-                w.write_u32(m.seq);
-                w.write_opt_str(m.entry_id.as_deref())?;
-                w.write_opt_u32(m.turn);
-                w.write_opt_i64(m.ts);
-                w.write_opt_i64(m.at);
-                w.write_opt_str(m.provider.as_deref())?;
-                w.write_opt_str(m.model.as_deref())?;
-                w.write_opt_str(m.api.as_deref())?;
-                w.write_opt_str(m.stop_reason.as_deref())?;
-                for tok in m.tokens {
-                    w.write_i64(tok);
-                }
-                w.write_i64(m.total_tokens);
-                w.write_f64(m.recorded_cost);
-                w.write_u8(m.pricing_state);
-                w.write_opt_str(m.response_id.as_deref())?;
-                w.write_opt_str(m.error_message.as_deref())?;
-                w.write_opt_str(m.request_id.as_deref())?;
-                w.write_opt_str(m.timing.as_deref())?;
-            }
-        }
-        PdxSection::ToolCalls(items) => {
-            w.write_vec_len(items.len())?;
-            for tc in items {
-                w.write_str(&tc.call_id)?;
-                w.write_opt_str(tc.name.as_deref())?;
-                w.write_opt_str(tc.arguments.as_deref())?;
-                w.write_opt_u32(tc.turn);
-                w.write_opt_u32(tc.call_seq);
-                w.write_opt_u32(tc.result_seq);
-                w.write_opt_bool(tc.is_error);
-                w.write_opt_i64(tc.started_at);
-                w.write_opt_i64(tc.ended_at);
-                w.write_opt_i64(tc.duration_ms);
-                w.write_opt_i64(tc.output_size);
-            }
-        }
-        PdxSection::UsageEvents(items) => {
-            w.write_vec_len(items.len())?;
-            for u in items {
-                w.write_u32(u.seq);
-                w.write_opt_i64(u.at);
-                w.write_i64(u.requests);
-                for tok in u.tokens {
-                    w.write_i64(tok);
-                }
-                w.write_f64(u.recorded_cost);
-                w.write_u8(u.pricing_state);
-            }
-        }
-        PdxSection::HerderEvents(items) => {
-            w.write_vec_len(items.len())?;
-            for h in items {
-                w.write_u32(h.seq);
-                w.write_u64(h.offset);
-                w.write_opt_str(h.t.as_deref())?;
-                w.write_opt_i64(h.at);
-            }
-        }
-        PdxSection::SpokesmanRewrites(items) => {
-            w.write_vec_len(items.len())?;
-            for s in items {
-                w.write_u32(s.seq);
-                w.write_str(&s.target_entry_id)?;
-                w.write_str(&s.original_text)?;
-                w.write_str(&s.rewritten_text)?;
-                w.write_opt_str(s.original_model.as_deref())?;
-                w.write_opt_str(s.spokesman_model.as_deref())?;
-            }
-        }
-        PdxSection::ContextSnapshots(items) => {
-            w.write_vec_len(items.len())?;
-            for c in items {
-                w.write_u32(c.seq);
-                w.write_u64(c.offset);
-                w.write_str(&c.hash)?;
-            }
-        }
-        PdxSection::OwnerTraceSummaries(sum) => {
-            w.write_vec_len(sum.assistant_facts.len())?;
-            for a in &sum.assistant_facts {
-                w.write_u32(a.seq);
-                w.write_opt_str(a.summary_160.as_deref())?;
-                w.write_bool(a.thinking);
-                w.write_opt_f64(a.duration_ms);
-            }
-            w.write_vec_len(sum.compaction_tokens.len())?;
-            for c in &sum.compaction_tokens {
-                w.write_u32(c.seq);
-                w.write_opt_i64(c.tokens_before);
-            }
-            w.write_vec_len(sum.tool_summaries.len())?;
-            for t in &sum.tool_summaries {
-                w.write_str(&t.call_id)?;
-                w.write_str(&t.summary_160)?;
-            }
-        }
-        PdxSection::FoldCheckpoint(cp) => match cp {
-            PdxFoldCheckpoint::Session(s) => {
-                w.write_u8(0);
-                w.write_str(&s.session_id)?;
-                w.write_str(&s.device)?;
-                w.write_opt_str(s.project.as_deref())?;
-                w.write_opt_str(s.cwd.as_deref())?;
-                w.write_opt_str(s.name.as_deref())?;
-                w.write_opt_str(s.title.as_deref())?;
-                w.write_opt_str(s.first_prompt.as_deref())?;
-                w.write_opt_i64(s.version);
-                w.write_opt_str(s.header_parent.as_deref())?;
-                w.write_opt_i64(s.started_at);
-                w.write_i64(s.last_at);
-                w.write_u32(s.entry_count);
-                w.write_u32(s.turn_count);
-                w.write_vec_len(s.models.len())?;
-                for m in &s.models {
-                    w.write_str(m)?;
-                }
-                for tok in s.tokens {
-                    w.write_i64(tok);
-                }
-                w.write_f64(s.recorded_cost);
-                w.write_opt_str(s.parent_session_id.as_deref())?;
-                w.write_opt_str(s.link.as_deref())?;
-                w.write_u32(s.child_count);
-                w.write_opt_str(s.herder_run_id.as_deref())?;
-                w.write_opt_str(s.repository.as_deref())?;
-                match &s.open_turn {
-                    Some(t) => {
-                        w.write_u8(1);
-                        write_turn(&mut w, t)?;
-                    }
-                    None => w.write_u8(0),
-                }
-                w.write_bool(s.run_in_progress);
-                w.write_bool(s.run_progress.turn_start_is_user);
-                w.write_bool(s.run_progress.has_model_call);
-                w.write_opt_str(s.run_progress.last_stop_reason.as_deref())?;
-                w.write_bool(s.run_progress.last_has_tool_calls);
-                w.write_bool(s.run_progress.recovery_after_last_call);
-                match &s.last_llm_timing {
-                    Some(l) => {
-                        w.write_u8(1);
-                        w.write_u32(l.seq);
-                        w.write_opt_str(l.entry_id.as_deref())?;
-                        w.write_opt_i64(l.at);
-                        w.write_opt_i64(l.ts);
-                        w.write_opt_str(l.model.as_deref())?;
-                        w.write_i64(l.output);
-                        w.write_u8(l.outcome);
-                        w.write_opt_f64(l.applied_ttft_ms);
-                        w.write_f64(l.applied_rate_output);
-                        w.write_f64(l.applied_rate_elapsed);
-                        w.write_i64(l.applied_rate_calls);
-                    }
-                    None => w.write_u8(0),
-                }
-                w.write_str(&s.kind)?;
-                w.write_opt_str(s.project_key.as_deref())?;
-                w.write_bool(s.is_child_link);
-                w.write_opt_str(s.entry_kind.as_deref())?;
-            }
-            PdxFoldCheckpoint::Herder(h) => {
-                w.write_u8(1);
-                w.write_str(&h.run_id)?;
-                w.write_str(&h.device)?;
-                w.write_opt_str(h.repo.as_deref())?;
-                w.write_opt_str(h.repo_path.as_deref())?;
-                w.write_opt_str(h.title.as_deref())?;
-                w.write_opt_str(h.base.as_deref())?;
-                w.write_opt_str(h.session_id.as_deref())?;
-                w.write_str(&h.status)?;
-                w.write_opt_str(h.verdict.as_deref())?;
-                w.write_opt_str(h.goal_sha256.as_deref())?;
-                w.write_opt_str(h.plan_sha256.as_deref())?;
-                w.write_bool(h.goal_approved);
-                w.write_bool(h.delivered);
-                w.write_opt_str(h.finished_status.as_deref())?;
-                w.write_opt_i64(h.started_at);
-                w.write_i64(h.last_at);
-                w.write_u32(h.event_count);
-                w.write_u32(h.step_count);
-                w.write_vec_len(h.open_steps.len())?;
-                for st in &h.open_steps {
-                    w.write_str(&st.key)?;
-                    w.write_opt_str(st.id.as_deref())?;
-                    w.write_opt_str(st.task.as_deref())?;
-                    w.write_opt_str(st.role.as_deref())?;
-                    w.write_opt_str(st.label.as_deref())?;
-                    w.write_opt_str(st.phase.as_deref())?;
-                    w.write_str(&st.status)?;
-                    w.write_i64(st.attempts);
-                    w.write_opt_i64(st.launch);
-                    w.write_opt_str(st.session_id.as_deref())?;
-                    w.write_opt_str(st.session_file.as_deref())?;
-                    w.write_opt_str(st.commit_sha.as_deref())?;
-                    w.write_opt_str(st.error.as_deref())?;
-                    w.write_opt_i64(st.started_at);
-                    w.write_opt_i64(st.ended_at);
-                    w.write_u32(st.first_seq);
-                }
-                w.write_opt_str(h.project_key.as_deref())?;
-            }
-        },
+        PdxSection::Entries(v) => encode_bin(v),
+        PdxSection::Turns(v) => encode_bin(v),
+        PdxSection::ModelCalls(v) => encode_bin(v),
+        PdxSection::ToolCalls(v) => encode_bin(v),
+        PdxSection::UsageEvents(v) => encode_bin(v),
+        PdxSection::HerderEvents(v) => encode_bin(v),
+        PdxSection::SpokesmanRewrites(v) => encode_bin(v),
+        PdxSection::ContextSnapshots(v) => encode_bin(v),
+        PdxSection::OwnerTraceSummaries(v) => encode_bin(v),
+        PdxSection::FoldCheckpoint(v) => encode_bin(v),
     }
-    Ok(w.0)
 }
 
 pub fn decode_section_payload(tag: SectionTag, raw: &[u8]) -> CoreResult<PdxSection> {
     let mut r = BinReader::new(raw);
     let out = match tag {
-        SectionTag::Entries => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                let seq = r.read_u32()?;
-                let offset = r.read_u64()?;
-                let entry_id = r.read_opt(BinReader::read_str)?;
-                let parent_id = r.read_opt(BinReader::read_str)?;
-                let entry_type = r.read_str()?;
-                let role = r.read_opt(BinReader::read_str)?;
-                let custom_type = r.read_opt(BinReader::read_str)?;
-                let ts = r.read_opt(BinReader::read_i64)?;
-                let tc_len = r.read_len()?;
-                let mut tool_call_ids = Vec::with_capacity(tc_len.min(r.remaining()));
-                for _ in 0..tc_len {
-                    tool_call_ids.push(r.read_str()?);
-                }
-                let turn = r.read_opt(BinReader::read_u32)?;
-                items.push(PdxEntryMeta {
-                    seq,
-                    offset,
-                    entry_id,
-                    parent_id,
-                    entry_type,
-                    role,
-                    custom_type,
-                    ts,
-                    tool_call_ids,
-                    turn,
-                });
-            }
-            PdxSection::Entries(items)
-        }
-        SectionTag::Turns => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                items.push(read_turn(&mut r)?);
-            }
-            PdxSection::Turns(items)
-        }
-        SectionTag::ModelCalls => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                items.push(PdxModelCall {
-                    seq: r.read_u32()?,
-                    entry_id: r.read_opt(BinReader::read_str)?,
-                    turn: r.read_opt(BinReader::read_u32)?,
-                    ts: r.read_opt(BinReader::read_i64)?,
-                    at: r.read_opt(BinReader::read_i64)?,
-                    provider: r.read_opt(BinReader::read_str)?,
-                    model: r.read_opt(BinReader::read_str)?,
-                    api: r.read_opt(BinReader::read_str)?,
-                    stop_reason: r.read_opt(BinReader::read_str)?,
-                    tokens: [r.read_i64()?, r.read_i64()?, r.read_i64()?, r.read_i64()?],
-                    total_tokens: r.read_i64()?,
-                    recorded_cost: r.read_f64()?,
-                    pricing_state: r.read_u8()?,
-                    response_id: r.read_opt(BinReader::read_str)?,
-                    error_message: r.read_opt(BinReader::read_str)?,
-                    request_id: r.read_opt(BinReader::read_str)?,
-                    timing: r.read_opt(BinReader::read_str)?,
-                });
-            }
-            PdxSection::ModelCalls(items)
-        }
-        SectionTag::ToolCalls => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                items.push(PdxToolCall {
-                    call_id: r.read_str()?,
-                    name: r.read_opt(BinReader::read_str)?,
-                    arguments: r.read_opt(BinReader::read_str)?,
-                    turn: r.read_opt(BinReader::read_u32)?,
-                    call_seq: r.read_opt(BinReader::read_u32)?,
-                    result_seq: r.read_opt(BinReader::read_u32)?,
-                    is_error: r.read_opt(BinReader::read_bool)?,
-                    started_at: r.read_opt(BinReader::read_i64)?,
-                    ended_at: r.read_opt(BinReader::read_i64)?,
-                    duration_ms: r.read_opt(BinReader::read_i64)?,
-                    output_size: r.read_opt(BinReader::read_i64)?,
-                });
-            }
-            PdxSection::ToolCalls(items)
-        }
-        SectionTag::UsageEvents => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                items.push(PdxUsageEvent {
-                    seq: r.read_u32()?,
-                    at: r.read_opt(BinReader::read_i64)?,
-                    requests: r.read_i64()?,
-                    tokens: [r.read_i64()?, r.read_i64()?, r.read_i64()?, r.read_i64()?],
-                    recorded_cost: r.read_f64()?,
-                    pricing_state: r.read_u8()?,
-                });
-            }
-            PdxSection::UsageEvents(items)
-        }
-        SectionTag::HerderEvents => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                items.push(PdxHerderEvent {
-                    seq: r.read_u32()?,
-                    offset: r.read_u64()?,
-                    t: r.read_opt(BinReader::read_str)?,
-                    at: r.read_opt(BinReader::read_i64)?,
-                });
-            }
-            PdxSection::HerderEvents(items)
-        }
-        SectionTag::SpokesmanRewrites => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                items.push(PdxSpokesmanRewrite {
-                    seq: r.read_u32()?,
-                    target_entry_id: r.read_str()?,
-                    original_text: r.read_str()?,
-                    rewritten_text: r.read_str()?,
-                    original_model: r.read_opt(BinReader::read_str)?,
-                    spokesman_model: r.read_opt(BinReader::read_str)?,
-                });
-            }
-            PdxSection::SpokesmanRewrites(items)
-        }
-        SectionTag::ContextSnapshots => {
-            let n = r.read_len()?;
-            let mut items = Vec::with_capacity(n.min(r.remaining()));
-            for _ in 0..n {
-                items.push(PdxContextSnapshotPtr {
-                    seq: r.read_u32()?,
-                    offset: r.read_u64()?,
-                    hash: r.read_str()?,
-                });
-            }
-            PdxSection::ContextSnapshots(items)
-        }
+        SectionTag::Entries => PdxSection::Entries(BinDecode::decode(&mut r)?),
+        SectionTag::Turns => PdxSection::Turns(BinDecode::decode(&mut r)?),
+        SectionTag::ModelCalls => PdxSection::ModelCalls(BinDecode::decode(&mut r)?),
+        SectionTag::ToolCalls => PdxSection::ToolCalls(BinDecode::decode(&mut r)?),
+        SectionTag::UsageEvents => PdxSection::UsageEvents(BinDecode::decode(&mut r)?),
+        SectionTag::HerderEvents => PdxSection::HerderEvents(BinDecode::decode(&mut r)?),
+        SectionTag::SpokesmanRewrites => PdxSection::SpokesmanRewrites(BinDecode::decode(&mut r)?),
+        SectionTag::ContextSnapshots => PdxSection::ContextSnapshots(BinDecode::decode(&mut r)?),
         SectionTag::OwnerTraceSummaries => {
-            let af_n = r.read_len()?;
-            let mut assistant_facts = Vec::with_capacity(af_n.min(r.remaining()));
-            for _ in 0..af_n {
-                assistant_facts.push(PdxAssistantFact {
-                    seq: r.read_u32()?,
-                    summary_160: r.read_opt(BinReader::read_str)?,
-                    thinking: r.read_bool()?,
-                    duration_ms: r.read_opt(BinReader::read_f64)?,
-                });
-            }
-            let ct_n = r.read_len()?;
-            let mut compaction_tokens = Vec::with_capacity(ct_n.min(r.remaining()));
-            for _ in 0..ct_n {
-                compaction_tokens.push(PdxCompactionTokens {
-                    seq: r.read_u32()?,
-                    tokens_before: r.read_opt(BinReader::read_i64)?,
-                });
-            }
-            let ts_n = r.read_len()?;
-            let mut tool_summaries = Vec::with_capacity(ts_n.min(r.remaining()));
-            for _ in 0..ts_n {
-                tool_summaries.push(PdxToolSummary {
-                    call_id: r.read_str()?,
-                    summary_160: r.read_str()?,
-                });
-            }
-            PdxSection::OwnerTraceSummaries(PdxOwnerTraceSummaries {
-                assistant_facts,
-                compaction_tokens,
-                tool_summaries,
-            })
+            PdxSection::OwnerTraceSummaries(BinDecode::decode(&mut r)?)
         }
-        SectionTag::FoldCheckpoint => {
-            let kind = r.read_u8()?;
-            let cp = match kind {
-                0 => {
-                    let session_id = r.read_str()?;
-                    let device = r.read_str()?;
-                    let project = r.read_opt(BinReader::read_str)?;
-                    let cwd = r.read_opt(BinReader::read_str)?;
-                    let name = r.read_opt(BinReader::read_str)?;
-                    let title = r.read_opt(BinReader::read_str)?;
-                    let first_prompt = r.read_opt(BinReader::read_str)?;
-                    let version = r.read_opt(BinReader::read_i64)?;
-                    let header_parent = r.read_opt(BinReader::read_str)?;
-                    let started_at = r.read_opt(BinReader::read_i64)?;
-                    let last_at = r.read_i64()?;
-                    let entry_count = r.read_u32()?;
-                    let turn_count = r.read_u32()?;
-                    let m_n = r.read_len()?;
-                    let mut models = Vec::with_capacity(m_n.min(r.remaining()));
-                    for _ in 0..m_n {
-                        models.push(r.read_str()?);
-                    }
-                    let tokens = [r.read_i64()?, r.read_i64()?, r.read_i64()?, r.read_i64()?];
-                    let recorded_cost = r.read_f64()?;
-                    let parent_session_id = r.read_opt(BinReader::read_str)?;
-                    let link = r.read_opt(BinReader::read_str)?;
-                    let child_count = r.read_u32()?;
-                    let herder_run_id = r.read_opt(BinReader::read_str)?;
-                    let repository = r.read_opt(BinReader::read_str)?;
-                    let open_turn = r.read_opt(read_turn)?;
-                    let run_in_progress = r.read_bool()?;
-                    let run_progress = RunProgressState {
-                        turn_start_is_user: r.read_bool()?,
-                        has_model_call: r.read_bool()?,
-                        last_stop_reason: r.read_opt(BinReader::read_str)?,
-                        last_has_tool_calls: r.read_bool()?,
-                        recovery_after_last_call: r.read_bool()?,
-                    };
-                    let last_llm_timing = r.read_opt(|r| {
-                        Ok(LastLlmTiming {
-                            seq: r.read_u32()?,
-                            entry_id: r.read_opt(BinReader::read_str)?,
-                            at: r.read_opt(BinReader::read_i64)?,
-                            ts: r.read_opt(BinReader::read_i64)?,
-                            model: r.read_opt(BinReader::read_str)?,
-                            output: r.read_i64()?,
-                            outcome: r.read_u8()?,
-                            applied_ttft_ms: r.read_opt(BinReader::read_f64)?,
-                            applied_rate_output: r.read_f64()?,
-                            applied_rate_elapsed: r.read_f64()?,
-                            applied_rate_calls: r.read_i64()?,
-                        })
-                    })?;
-                    let (kind, project_key, is_child_link, entry_kind) = if r.remaining() > 0 {
-                        (
-                            r.read_str()?,
-                            r.read_opt(BinReader::read_str)?,
-                            r.read_bool()?,
-                            r.read_opt(BinReader::read_str)?,
-                        )
-                    } else {
-                        ("agent".to_owned(), None, link.is_some(), None)
-                    };
-                    PdxFoldCheckpoint::Session(SessionFoldCheckpoint {
-                        session_id,
-                        device,
-                        kind,
-                        project,
-                        project_key,
-                        is_child_link,
-                        entry_kind,
-                        cwd,
-                        name,
-                        title,
-                        first_prompt,
-                        version,
-                        header_parent,
-                        started_at,
-                        last_at,
-                        entry_count,
-                        turn_count,
-                        models,
-                        tokens,
-                        recorded_cost,
-                        parent_session_id,
-                        link,
-                        child_count,
-                        herder_run_id,
-                        repository,
-                        open_turn,
-                        run_in_progress,
-                        run_progress,
-                        last_llm_timing,
-                    })
-                }
-                1 => {
-                    let run_id = r.read_str()?;
-                    let device = r.read_str()?;
-                    let repo = r.read_opt(BinReader::read_str)?;
-                    let repo_path = r.read_opt(BinReader::read_str)?;
-                    let title = r.read_opt(BinReader::read_str)?;
-                    let base = r.read_opt(BinReader::read_str)?;
-                    let session_id = r.read_opt(BinReader::read_str)?;
-                    let status = r.read_str()?;
-                    let verdict = r.read_opt(BinReader::read_str)?;
-                    let goal_sha256 = r.read_opt(BinReader::read_str)?;
-                    let plan_sha256 = r.read_opt(BinReader::read_str)?;
-                    let goal_approved = r.read_bool()?;
-                    let delivered = r.read_bool()?;
-                    let finished_status = r.read_opt(BinReader::read_str)?;
-                    let started_at = r.read_opt(BinReader::read_i64)?;
-                    let last_at = r.read_i64()?;
-                    let event_count = r.read_u32()?;
-                    let step_count = r.read_u32()?;
-                    let s_n = r.read_len()?;
-                    let mut open_steps = Vec::with_capacity(s_n.min(r.remaining()));
-                    for _ in 0..s_n {
-                        open_steps.push(HerderStepCheckpoint {
-                            key: r.read_str()?,
-                            id: r.read_opt(BinReader::read_str)?,
-                            task: r.read_opt(BinReader::read_str)?,
-                            role: r.read_opt(BinReader::read_str)?,
-                            label: r.read_opt(BinReader::read_str)?,
-                            phase: r.read_opt(BinReader::read_str)?,
-                            status: r.read_str()?,
-                            attempts: r.read_i64()?,
-                            launch: r.read_opt(BinReader::read_i64)?,
-                            session_id: r.read_opt(BinReader::read_str)?,
-                            session_file: r.read_opt(BinReader::read_str)?,
-                            commit_sha: r.read_opt(BinReader::read_str)?,
-                            error: r.read_opt(BinReader::read_str)?,
-                            started_at: r.read_opt(BinReader::read_i64)?,
-                            ended_at: r.read_opt(BinReader::read_i64)?,
-                            first_seq: r.read_u32()?,
-                        });
-                    }
-                    let project_key = if r.remaining() > 0 {
-                        r.read_opt(BinReader::read_str)?
-                    } else {
-                        None
-                    };
-                    PdxFoldCheckpoint::Herder(HerderFoldCheckpoint {
-                        run_id,
-                        device,
-                        repo,
-                        project_key,
-                        repo_path,
-                        title,
-                        base,
-                        session_id,
-                        status,
-                        verdict,
-                        goal_sha256,
-                        plan_sha256,
-                        goal_approved,
-                        delivered,
-                        finished_status,
-                        started_at,
-                        last_at,
-                        event_count,
-                        step_count,
-                        open_steps,
-                    })
-                }
-                other => {
-                    return Err(CoreError::BadRequest(format!(
-                        "unknown fold checkpoint kind {other}"
-                    )));
-                }
-            };
-            PdxSection::FoldCheckpoint(cp)
-        }
+        SectionTag::FoldCheckpoint => PdxSection::FoldCheckpoint(BinDecode::decode(&mut r)?),
     };
     r.finish()?;
     Ok(out)
 }
 
 pub fn encode_pdx(codec: &dyn ZstdCodec, pdx: &PdxFile) -> CoreResult<Vec<u8>> {
-    let sections = [
-        (SectionTag::Entries, PdxSection::Entries(pdx.entries.clone())),
-        (SectionTag::Turns, PdxSection::Turns(pdx.turns.clone())),
-        (SectionTag::ModelCalls, PdxSection::ModelCalls(pdx.model_calls.clone())),
-        (SectionTag::ToolCalls, PdxSection::ToolCalls(pdx.tool_calls.clone())),
-        (SectionTag::UsageEvents, PdxSection::UsageEvents(pdx.usage_events.clone())),
-        (SectionTag::HerderEvents, PdxSection::HerderEvents(pdx.herder_events.clone())),
-        (
-            SectionTag::SpokesmanRewrites,
-            PdxSection::SpokesmanRewrites(pdx.spokesman_rewrites.clone()),
-        ),
-        (
-            SectionTag::ContextSnapshots,
-            PdxSection::ContextSnapshots(pdx.context_snapshots.clone()),
-        ),
-        (
-            SectionTag::OwnerTraceSummaries,
-            PdxSection::OwnerTraceSummaries(pdx.owner_trace_summaries.clone()),
-        ),
-        (
-            SectionTag::FoldCheckpoint,
-            PdxSection::FoldCheckpoint(pdx.fold_checkpoint.clone()),
-        ),
+    let raw_sections: [(SectionTag, Vec<u8>); 10] = [
+        (SectionTag::Entries, encode_bin(&pdx.entries)?),
+        (SectionTag::Turns, encode_bin(&pdx.turns)?),
+        (SectionTag::ModelCalls, encode_bin(&pdx.model_calls)?),
+        (SectionTag::ToolCalls, encode_bin(&pdx.tool_calls)?),
+        (SectionTag::UsageEvents, encode_bin(&pdx.usage_events)?),
+        (SectionTag::HerderEvents, encode_bin(&pdx.herder_events)?),
+        (SectionTag::SpokesmanRewrites, encode_bin(&pdx.spokesman_rewrites)?),
+        (SectionTag::ContextSnapshots, encode_bin(&pdx.context_snapshots)?),
+        (SectionTag::OwnerTraceSummaries, encode_bin(&pdx.owner_trace_summaries)?),
+        (SectionTag::FoldCheckpoint, encode_bin(&pdx.fold_checkpoint)?),
     ];
 
-    let section_count = sections.len() as u16;
+    let section_count = raw_sections.len() as u16;
     let payload_start = PdxHeader::dir_end_offset(section_count) as u64;
     let mut cur_off = payload_start;
-    let mut dir = Vec::with_capacity(sections.len());
-    let mut blobs = Vec::with_capacity(sections.len());
+    let mut dir = Vec::with_capacity(raw_sections.len());
+    let mut blobs = Vec::with_capacity(raw_sections.len());
 
-    for (tag, sec) in &sections {
-        let raw = encode_section_payload(sec)?;
+    for (tag, raw) in &raw_sections {
         let raw_len = u32::try_from(raw.len())
             .map_err(|_| CoreError::PayloadTooLarge("pdx raw section exceeds u32".to_owned()))?;
-        let comp = codec.compress(&raw, PDX_ZSTD_LEVEL)?;
+        let comp = codec.compress(raw, PDX_ZSTD_LEVEL)?;
         let comp_len = u32::try_from(comp.len())
             .map_err(|_| CoreError::PayloadTooLarge("pdx compressed section exceeds u32".to_owned()))?;
         dir.push(PdxSectionDirEntry {
@@ -1403,6 +1049,19 @@ pub fn decode_pdx_section_slice(
     decode_section_payload(entry.tag, &raw)
 }
 
+fn section_slice<'a>(entry: &PdxSectionDirEntry, bytes: &'a [u8]) -> CoreResult<&'a [u8]> {
+    let start = usize::try_from(entry.comp_off)
+        .map_err(|_| CoreError::BadRequest("pdx comp_off overflow".to_owned()))?;
+    let comp_len = usize::try_from(entry.comp_len)
+        .map_err(|_| CoreError::BadRequest("pdx comp_len overflow".to_owned()))?;
+    let end = start
+        .checked_add(comp_len)
+        .ok_or_else(|| CoreError::BadRequest("pdx section end overflow".to_owned()))?;
+    bytes
+        .get(start..end)
+        .ok_or_else(|| CoreError::BadRequest("pdx section out of bounds".to_owned()))
+}
+
 pub fn decode_pdx_section_from_bytes(
     codec: &dyn ZstdCodec,
     header: &PdxHeader,
@@ -1412,22 +1071,10 @@ pub fn decode_pdx_section_from_bytes(
     let Some(entry) = header.section(tag) else {
         return Ok(None);
     };
-    let start = usize::try_from(entry.comp_off)
-        .map_err(|_| CoreError::BadRequest("pdx comp_off overflow".to_owned()))?;
-    let comp_len = usize::try_from(entry.comp_len)
-        .map_err(|_| CoreError::BadRequest("pdx comp_len overflow".to_owned()))?;
-    let end = start
-        .checked_add(comp_len)
-        .ok_or_else(|| CoreError::BadRequest("pdx section end overflow".to_owned()))?;
-    if end > pdx_bytes.len() {
-        return Err(CoreError::BadRequest(
-            "pdx object truncated before section end".to_owned(),
-        ));
-    }
     Ok(Some(decode_pdx_section_slice(
         codec,
         entry,
-        &pdx_bytes[start..end],
+        section_slice(entry, pdx_bytes)?,
     )?))
 }
 
@@ -1450,14 +1097,14 @@ pub async fn read_pdx_section(
 }
 
 pub fn encode_fold_checkpoint(cp: &PdxFoldCheckpoint) -> CoreResult<Vec<u8>> {
-    encode_section_payload(&PdxSection::FoldCheckpoint(cp.clone()))
+    encode_bin(cp)
 }
 
 pub fn decode_fold_checkpoint(raw: &[u8]) -> CoreResult<PdxFoldCheckpoint> {
-    match decode_section_payload(SectionTag::FoldCheckpoint, raw)? {
-        PdxSection::FoldCheckpoint(cp) => Ok(cp),
-        _ => unreachable!(),
-    }
+    let mut r = BinReader::new(raw);
+    let cp = PdxFoldCheckpoint::decode(&mut r)?;
+    r.finish()?;
+    Ok(cp)
 }
 
 pub fn decode_pdx(codec: &dyn ZstdCodec, bytes: &[u8]) -> CoreResult<PdxFile> {
@@ -1474,17 +1121,7 @@ pub fn decode_pdx(codec: &dyn ZstdCodec, bytes: &[u8]) -> CoreResult<PdxFile> {
     let mut fold_checkpoint = None;
 
     for dir_entry in &header.sections {
-        let start = usize::try_from(dir_entry.comp_off)
-            .map_err(|_| CoreError::BadRequest("pdx comp_off overflow".to_owned()))?;
-        let comp_len = usize::try_from(dir_entry.comp_len)
-            .map_err(|_| CoreError::BadRequest("pdx comp_len overflow".to_owned()))?;
-        let end = start
-            .checked_add(comp_len)
-            .ok_or_else(|| CoreError::BadRequest("pdx section end overflow".to_owned()))?;
-        if end > bytes.len() {
-            return Err(CoreError::BadRequest("pdx section out of bounds".to_owned()));
-        }
-        match decode_pdx_section_slice(codec, dir_entry, &bytes[start..end])? {
+        match decode_pdx_section_slice(codec, dir_entry, section_slice(dir_entry, bytes)?)? {
             PdxSection::Entries(v) => entries = Some(v),
             PdxSection::Turns(v) => turns = Some(v),
             PdxSection::ModelCalls(v) => model_calls = Some(v),

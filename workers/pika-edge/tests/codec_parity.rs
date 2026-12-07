@@ -3,8 +3,8 @@ mod common;
 use common::{MemoryTestObjects, RealZstd};
 use pika_core::fold::{PricedCallTuple, decode_priced_calls_chunk, pack_priced_calls_chunks};
 use pika_core::pdx::{
-    PdxEntryMeta, PdxFile, PdxFoldCheckpoint, PdxOwnerTraceSummaries, PdxStreamKind, RunProgressState,
-    SectionTag, SessionFoldCheckpoint, decode_pdx, decode_pdx_header, encode_pdx,
+    PdxEntryMeta, PdxFile, PdxFoldCheckpoint, PdxOwnerTraceSummaries, PdxStreamKind,
+    RunProgressState, SectionTag, SessionFoldCheckpoint, decode_pdx, decode_pdx_header, encode_pdx,
     read_pdx_section,
 };
 use pika_core::pjl::{encode_pjl, fetch_pjl_footer, read_pjl_range};
@@ -15,71 +15,93 @@ use pika_core::traits::{Objects, ZstdCodec};
 use pika_edge::zstd_codec::StructuredZstdCodec;
 
 fn pseudo_random_bytes(len: usize, mut seed: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    for _ in 0..len {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        out.push((seed >> 32) as u8);
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u8
+        })
+        .collect()
+}
+
+async fn assert_pjl_roundtrip<E: ZstdCodec, D: ZstdCodec>(
+    enc: &E,
+    dec: &D,
+    objs: &MemoryTestObjects,
+    key: &str,
+    lines: &[&[u8]],
+    total_raw: u64,
+) {
+    let pjl = encode_pjl(enc, 0, 0, lines).unwrap();
+    let pjl_len = pjl.len() as u64;
+    objs.put(key, pjl).await.unwrap();
+    let footer = fetch_pjl_footer(objs, key, pjl_len).await.unwrap();
+    let decoded = read_pjl_range(dec, objs, key, &footer, 0, total_raw).await.unwrap();
+    assert_eq!(decoded.len(), lines.len());
+    for (got, expected) in decoded.iter().zip(lines) {
+        assert_eq!(got.bytes.as_slice(), *expected);
     }
-    out
+}
+
+async fn assert_pdc_roundtrip<E: ZstdCodec, D: ZstdCodec>(
+    enc: &E,
+    dec: &D,
+    objs: &MemoryTestObjects,
+    key: &str,
+    expected_text: &str,
+) {
+    let docs = vec![SplitInputDoc {
+        key: DocKey { at_ms: 1_700_000_000_000, sid: 1, seq: 0, part: 0 },
+        kind: SearchKind::User,
+        entry_id: Some("e0".into()),
+        rules_ver: 15,
+        text: expected_text.into(),
+    }];
+    let triplet = write_split_triplet(enc, docs).unwrap();
+    objs.put(key, triplet.pdc_bytes).await.unwrap();
+    let reader = PdcReader::open(objs, key).await.unwrap();
+    let frames = reader.read_frames(objs, dec, 0, 0).await.unwrap();
+    assert_eq!(frames[0].1[0].text, expected_text);
 }
 
 #[test]
 fn bidirectional_zstd_parity_across_levels_and_sizes() {
-    let structured = StructuredZstdCodec;
-    let real = RealZstd;
-
-    let large_repetitive = b"{\"type\":\"message\",\"role\":\"assistant\",\"text\":\"hello world \"}"
-        .repeat(18_000); // > 1 MiB
+    let (structured, real) = (StructuredZstdCodec, RealZstd);
+    let large_rep =
+        b"{\"type\":\"message\",\"role\":\"assistant\",\"text\":\"hello world \"}".repeat(18_000);
     let random_buf = pseudo_random_bytes(131_072, 0xDEAD_BEEF_CAFE_BABE);
-    let payloads: Vec<&[u8]> = vec![
-        b"",
-        b"a",
-        b"hello zstd parity!",
-        &random_buf,
-        &large_repetitive,
-    ];
+    let payloads: [&[u8]; 5] = [b"", b"a", b"hello zstd parity!", &random_buf, &large_rep];
 
     for level in [-131_072, -5, 0, 1, 3, 7, 13, 19, 22] {
-        for payload in &payloads {
+        for payload in payloads {
             let s_comp = structured.compress(payload, level).unwrap();
-            let r_dec = real.decompress(&s_comp).unwrap();
-            assert_eq!(r_dec.as_slice(), *payload, "structured -> real level={level}");
-
+            assert_eq!(real.decompress(&s_comp).unwrap(), payload, "structured -> real level={level}");
             let r_comp = real.compress(payload, level).unwrap();
-            let s_dec = structured.decompress(&r_comp).unwrap();
-            assert_eq!(s_dec.as_slice(), *payload, "real -> structured level={level}");
+            assert_eq!(structured.decompress(&r_comp).unwrap(), payload, "real -> structured level={level}");
         }
     }
 }
 
 #[test]
 fn empty_multiframe_invalid_level_and_corrupt_checksum() {
-    let structured = StructuredZstdCodec;
-    let real = RealZstd;
+    let (structured, real) = (StructuredZstdCodec, RealZstd);
 
-    // Empty slice handling: StructuredZstdCodec returns Ok(Vec::new()) directly,
-    // and compressed empty frames roundtrip cleanly in both directions.
-    assert_eq!(structured.decompress(&[]).unwrap(), Vec::<u8>::new());
-    let empty_s = structured.compress(&[], 3).unwrap();
-    let empty_r = real.compress(&[], 3).unwrap();
-    assert_eq!(real.decompress(&empty_s).unwrap(), Vec::<u8>::new());
-    assert_eq!(structured.decompress(&empty_r).unwrap(), Vec::<u8>::new());
+    // Empty slice handling & bidirectional empty frame roundtrip
+    assert!(structured.decompress(&[]).unwrap().is_empty());
+    assert!(real.decompress(&structured.compress(&[], 3).unwrap()).unwrap().is_empty());
+    assert!(structured.decompress(&real.compress(&[], 3).unwrap()).unwrap().is_empty());
 
     // Invalid compression levels rejected
-    assert!(structured.compress(b"abc", 23).is_err());
-    assert!(structured.compress(b"abc", -131_073).is_err());
+    for lvl in [23, -131_073] {
+        assert!(structured.compress(b"abc", lvl).is_err());
+    }
 
-    // Concatenated multi-frame parity (including skippable frame)
+    // Concatenated multi-frame parity (including RFC 8878 skippable frame)
     let mut combined = structured.compress(b"frame-one-", 3).unwrap();
     combined.extend_from_slice(&real.compress(b"frame-two-", 3).unwrap());
-    // RFC 8878 skippable frame magic 0x184D2A50 + len 4 + 4 payload bytes
     combined.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
     combined.extend_from_slice(&4u32.to_le_bytes());
     combined.extend_from_slice(b"SKIP");
     combined.extend_from_slice(&structured.compress(b"frame-three", 1).unwrap());
-
     assert_eq!(structured.decompress(&combined).unwrap(), b"frame-one-frame-two-frame-three");
     assert_eq!(real.decompress(&combined).unwrap(), b"frame-one-frame-two-frame-three");
 
@@ -88,62 +110,29 @@ fn empty_multiframe_invalid_level_and_corrupt_checksum() {
     enc.include_checksum(true).unwrap();
     std::io::Write::write_all(&mut enc, b"checksum verification payload").unwrap();
     let mut frame = enc.finish().unwrap();
-    assert_eq!(
-        structured.decompress(&frame).unwrap(),
-        b"checksum verification payload"
-    );
-    let last = frame.len() - 1;
-    frame[last] ^= 0xFF;
-    assert!(
-        structured.decompress(&frame).is_err(),
-        "StructuredZstdCodec must verify content checksum"
-    );
+    assert_eq!(structured.decompress(&frame).unwrap(), b"checksum verification payload");
+    *frame.last_mut().unwrap() ^= 0xFF;
+    assert!(structured.decompress(&frame).is_err(), "StructuredZstdCodec must verify content checksum");
     assert!(real.decompress(&frame).is_err());
 }
 
 #[tokio::test]
 async fn pjl_cross_codec_parity_including_large_line_and_footer() {
-    let structured = StructuredZstdCodec;
-    let real = RealZstd;
-
-    let big_payload = "x".repeat(300_000);
-    let l0 = format!("{{\"id\":\"e0\",\"text\":\"{big_payload}\"}}");
-    let l1 = "{\"id\":\"e1\",\"text\":\"second\"}".to_owned();
-    let l2 = "{\"id\":\"e2\",\"text\":\"third\"}".to_owned();
-    let lines: Vec<&[u8]> = vec![l0.as_bytes(), l1.as_bytes(), l2.as_bytes()];
-
-    // Structured encodes -> Real decodes
-    let pjl_s = encode_pjl(&structured, 0, 0, &lines).unwrap();
-    let pjl_s_len = pjl_s.len() as u64;
-    let objs = MemoryTestObjects::default();
-    objs.put("seg.pjl", pjl_s).await.unwrap();
-    let footer = fetch_pjl_footer(&objs, "seg.pjl", pjl_s_len).await.unwrap();
+    let (structured, real) = (StructuredZstdCodec, RealZstd);
+    let l0 = format!("{{\"id\":\"e0\",\"text\":\"{}\"}}", "x".repeat(300_000));
+    let l1 = "{\"id\":\"e1\",\"text\":\"second\"}";
+    let l2 = "{\"id\":\"e2\",\"text\":\"third\"}";
+    let lines: [&[u8]; 3] = [l0.as_bytes(), l1.as_bytes(), l2.as_bytes()];
     let total_raw: u64 = lines.iter().map(|l| l.len() as u64 + 1).sum();
-    let decoded = read_pjl_range(&real, &objs, "seg.pjl", &footer, 0, total_raw)
-        .await
-        .unwrap();
-    assert_eq!(decoded.len(), 3);
-    assert_eq!(decoded[0].bytes, l0.as_bytes());
-    assert_eq!(decoded[2].bytes, l2.as_bytes());
+    let objs = MemoryTestObjects::default();
 
-    // Real encodes -> Structured decodes
-    let pjl_r = encode_pjl(&real, 0, 0, &lines).unwrap();
-    let pjl_r_len = pjl_r.len() as u64;
-    objs.put("seg_r.pjl", pjl_r).await.unwrap();
-    let footer_r = fetch_pjl_footer(&objs, "seg_r.pjl", pjl_r_len).await.unwrap();
-    let decoded_s = read_pjl_range(&structured, &objs, "seg_r.pjl", &footer_r, 0, total_raw)
-        .await
-        .unwrap();
-    assert_eq!(decoded_s.len(), 3);
-    assert_eq!(decoded_s[0].bytes, l0.as_bytes());
-    assert_eq!(decoded_s[1].bytes, l1.as_bytes());
+    assert_pjl_roundtrip(&structured, &real, &objs, "seg.pjl", &lines, total_raw).await;
+    assert_pjl_roundtrip(&real, &structured, &objs, "seg_r.pjl", &lines, total_raw).await;
 }
 
 #[tokio::test]
 async fn pdx_priced_calls_and_pdc_cross_codec_parity() {
-    let structured = StructuredZstdCodec;
-    let real = RealZstd;
-
+    let (structured, real) = (StructuredZstdCodec, RealZstd);
     let pdx = PdxFile {
         stream_kind: PdxStreamKind::Session,
         start_off: 0,
@@ -205,16 +194,13 @@ async fn pdx_priced_calls_and_pdc_cross_codec_parity() {
 
     let pdx_s = encode_pdx(&structured, &pdx).unwrap();
     assert_eq!(decode_pdx(&real, &pdx_s).unwrap(), pdx);
-
     let pdx_r = encode_pdx(&real, &pdx).unwrap();
     assert_eq!(decode_pdx(&structured, &pdx_r).unwrap(), pdx);
 
     let header = decode_pdx_header(&pdx_s).unwrap();
     let objs = MemoryTestObjects::default();
     objs.put("seg.pdx", pdx_s).await.unwrap();
-    let sec = read_pdx_section(&real, &objs, "seg.pdx", &header, SectionTag::Entries)
-        .await
-        .unwrap();
+    let sec = read_pdx_section(&real, &objs, "seg.pdx", &header, SectionTag::Entries).await.unwrap();
     assert!(matches!(sec, Some(pika_core::pdx::PdxSection::Entries(e)) if e.len() == 1));
 
     // session_priced_calls cross roundtrip
@@ -234,29 +220,6 @@ async fn pdx_priced_calls_and_pdc_cross_codec_parity() {
 
     // .pdc frames cross roundtrip
     let expected_text = "cloudflare worker structured zstd parity check";
-    let make_docs = || {
-        vec![SplitInputDoc {
-            key: DocKey {
-                at_ms: 1_700_000_000_000,
-                sid: 1,
-                seq: 0,
-                part: 0,
-            },
-            kind: SearchKind::User,
-            entry_id: Some("e0".into()),
-            rules_ver: 15,
-            text: expected_text.into(),
-        }]
-    };
-    let triplet_s = write_split_triplet(&structured, make_docs()).unwrap();
-    objs.put("split.pdc", triplet_s.pdc_bytes).await.unwrap();
-    let reader = PdcReader::open(&objs, "split.pdc").await.unwrap();
-    let frames = reader.read_frames(&objs, &real, 0, 0).await.unwrap();
-    assert_eq!(frames[0].1[0].text, expected_text);
-
-    let triplet_r = write_split_triplet(&real, make_docs()).unwrap();
-    objs.put("split_r.pdc", triplet_r.pdc_bytes).await.unwrap();
-    let reader_r = PdcReader::open(&objs, "split_r.pdc").await.unwrap();
-    let frames_s = reader_r.read_frames(&objs, &structured, 0, 0).await.unwrap();
-    assert_eq!(frames_s[0].1[0].text, expected_text);
+    assert_pdc_roundtrip(&structured, &real, &objs, "split.pdc", expected_text).await;
+    assert_pdc_roundtrip(&real, &structured, &objs, "split_r.pdc", expected_text).await;
 }

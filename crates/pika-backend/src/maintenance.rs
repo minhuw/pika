@@ -19,10 +19,11 @@ use pika_core::search_index::ops::{
     flush_search_hot, plan_size_tiered_merges, sweep_search_tombstones, tombstone_gc_status,
 };
 use pika_core::traits::{
-    Clock, IdGen, Meta, MetaTx, Objects, SqlVal, ZstdCodec, assert_bind_limit,
+    Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, SqlVal, ZstdCodec,
+    assert_bind_limit,
 };
 use pika_core::ws_state;
-use pika_core::{CoreError, CoreResult, EngineConfig, validate_uid};
+use pika_core::{CoreError, CoreResult, EngineConfig, sql_params, validate_uid};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -155,11 +156,86 @@ fn extract_index_segment_id(key: &str, uid: &str) -> Option<String> {
     Some(stem.to_owned())
 }
 
+fn read_u64_as_i64(r: &dyn MetaRead, key: &str) -> anyhow::Result<Option<i64>> {
+    Ok(catalog::get_u64_setting(r, key)?.and_then(|v| i64::try_from(v).ok()))
+}
+
+fn is_setting_set(r: &dyn MetaRead, key: &str) -> anyhow::Result<bool> {
+    Ok(catalog::get_u64_setting(r, key)?.is_some_and(|v| v > 0))
+}
+
+fn min_opt_i64(r: &dyn MetaRead, sql: &str) -> anyhow::Result<Option<i64>> {
+    r.query_opt(sql, &[])?
+        .map(|row| row.get_opt_i64(0))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn pending_seal_streams(r: &dyn MetaRead, limit: usize) -> anyhow::Result<Vec<i64>> {
+    r.query_col(
+        "SELECT DISTINCT tc.stream_id
+         FROM tail_chunks tc
+         JOIN streams s ON s.id = tc.stream_id
+         WHERE s.quarantined_at IS NULL
+         ORDER BY tc.stream_id ASC
+         LIMIT ?1",
+        sql_params!(i64::try_from(limit).unwrap_or(8)),
+    )
+}
+
+struct SearchHotState {
+    busy: bool,
+    last_write: Option<i64>,
+    count: usize,
+    bytes: usize,
+    max_at: Option<i64>,
+}
+
+fn read_search_hot_state(r: &dyn MetaRead) -> anyhow::Result<SearchHotState> {
+    let busy = is_setting_set(r, SETTING_SEARCH_BUSY_FLUSH)?;
+    let last_write = read_u64_as_i64(r, SETTING_LAST_HOT_WRITE_MS)?;
+    let row = r
+        .query_opt(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + 96), 0), MAX(at_ms) FROM search_hot",
+            &[],
+        )?
+        .expect("aggregate query returns one row");
+    Ok(SearchHotState {
+        busy,
+        last_write,
+        count: usize::try_from(row.get_i64(0)?.max(0)).unwrap_or(0),
+        bytes: usize::try_from(row.get_i64(1)?.max(0)).unwrap_or(0),
+        max_at: row.get_opt_i64(2)?,
+    })
+}
+
+fn decide_hot_flush(
+    cfg: &EngineConfig,
+    hot: &SearchHotState,
+    now_ms: i64,
+) -> (Option<bool>, Option<i64>) {
+    if hot.count == 0 {
+        return (None, None);
+    }
+    if hot.busy {
+        (Some(true), None)
+    } else if hot.bytes >= cfg.flush_hot_bytes {
+        (Some(false), None)
+    } else if let Some(ts) = hot.last_write.or(hot.max_at) {
+        if now_ms.saturating_sub(ts) >= IDLE_FLUSH_HOT_MS {
+            (Some(true), None)
+        } else {
+            (None, Some(ts.saturating_add(IDLE_FLUSH_HOT_MS)))
+        }
+    } else {
+        (None, None)
+    }
+}
+
 pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMaintenanceStats> {
-    let mailbox_cutoff = now_ms.saturating_sub(ws_state::RELAY_TTL_MS);
     let expired_mailbox = tx.execute(
         "DELETE FROM relay_mailbox WHERE sent_at <= ?1",
-        &[SqlVal::Int(mailbox_cutoff)],
+        sql_params!(now_ms.saturating_sub(ws_state::RELAY_TTL_MS)),
     )?;
 
     // Preserve `ws_state::remembered_owner` invariant: keep rows while queued mailbox items exist.
@@ -169,52 +245,34 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
            AND NOT EXISTS (
                SELECT 1 FROM relay_mailbox m WHERE m.session_id = relay_remembered.session_id
            )",
-        &[SqlVal::Int(now_ms)],
+        sql_params!(now_ms),
     )?;
 
-    let rate_cutoff = now_ms.saturating_sub(ws_state::RATE_WINDOW_MS);
     let expired_rate_limits = tx.execute(
         "DELETE FROM ws_rate_limits WHERE updated_at <= ?1",
-        &[SqlVal::Int(rate_cutoff)],
+        sql_params!(now_ms.saturating_sub(ws_state::RATE_WINDOW_MS)),
     )?;
 
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
-    let dead_relay_rows = tx.query(
+    let dead_relay_conns: Vec<String> = tx.query_col(
         "SELECT conn_id FROM relay_online WHERE last_seen_at <= ?1 ORDER BY conn_id ASC LIMIT 500",
-        &[SqlVal::Int(dead_cutoff)],
+        sql_params!(dead_cutoff),
     )?;
-    let dead_relay_conns = dead_relay_rows
-        .into_iter()
-        .map(|r| Ok(r.get_str(0)?.to_owned()))
-        .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let dead_node_rows = tx.query(
-        "SELECT node_conn_id, client_conn_id FROM node_channels WHERE last_seen_at <= ?1 ORDER BY channel ASC LIMIT 500",
-        &[SqlVal::Int(dead_cutoff)],
-    )?;
     let mut dead_node_set = BTreeSet::new();
-    for r in dead_node_rows {
-        let node_conn = r.get_str(0)?;
-        let client_conn = r.get_str(1)?;
-        if !node_conn.is_empty() {
-            dead_node_set.insert(node_conn.to_owned());
-        }
-        if !client_conn.is_empty() {
-            dead_node_set.insert(client_conn.to_owned());
+    for r in tx.query(
+        "SELECT node_conn_id, client_conn_id FROM node_channels WHERE last_seen_at <= ?1 ORDER BY channel ASC LIMIT 500",
+        sql_params!(dead_cutoff),
+    )? {
+        for col in [r.get_str(0)?, r.get_str(1)?] {
+            if !col.is_empty() {
+                dead_node_set.insert(col.to_owned());
+            }
         }
     }
-    let dead_node_conns: Vec<String> = dead_node_set.into_iter().collect();
 
-    let relay_count = tx
-        .query_opt("SELECT COUNT(*) FROM relay_online", &[])?
-        .map(|r| r.get_i64(0))
-        .transpose()?
-        .unwrap_or(0);
-    let node_count = tx
-        .query_opt("SELECT COUNT(*) FROM node_channels", &[])?
-        .map(|r| r.get_i64(0))
-        .transpose()?
-        .unwrap_or(0);
+    let relay_count = tx.query_count("SELECT COUNT(*) FROM relay_online", &[])?;
+    let node_count = tx.query_count("SELECT COUNT(*) FROM node_channels", &[])?;
     let active_ws_count = usize::try_from((relay_count + node_count).max(0)).unwrap_or(0);
 
     Ok(WsMaintenanceStats {
@@ -222,7 +280,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         expired_remembered,
         expired_rate_limits,
         dead_relay_conns,
-        dead_node_conns,
+        dead_node_conns: dead_node_set.into_iter().collect(),
         active_ws_count,
     })
 }
@@ -318,14 +376,10 @@ pub async fn reconcile_orphan_objects<M: Meta, O: Objects>(
                         }
                     }
 
-                    let retired_prefixes: Vec<String> = tx
-                        .query(
-                            "SELECT key_or_prefix FROM retired_objects WHERE is_prefix = 1",
-                            &[],
-                        )?
-                        .into_iter()
-                        .map(|r| Ok(r.get_str(0)?.to_owned()))
-                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let retired_prefixes: Vec<String> = tx.query_col(
+                        "SELECT key_or_prefix FROM retired_objects WHERE is_prefix = 1",
+                        &[],
+                    )?;
 
                     let mut count = 0usize;
                     for key in &candidates {
@@ -398,75 +452,32 @@ pub fn plan_alarm_jobs<M: Meta>(
     let (alert_over_22h, next_alarm_ms) = meta
         .read(|r| {
             // 1. Unsealed, non-quarantined streams
-            let seal_limit = i64::try_from(MAX_SEALS_PER_TICK).unwrap_or(8);
-            let pending_streams = r.query(
-                "SELECT DISTINCT tc.stream_id
-                 FROM tail_chunks tc
-                 JOIN streams s ON s.id = tc.stream_id
-                 WHERE s.quarantined_at IS NULL
-                 ORDER BY tc.stream_id ASC
-                 LIMIT ?1",
-                &[SqlVal::Int(seal_limit)],
-            )?;
-            for row in pending_streams {
+            for stream_id in pending_seal_streams(r, MAX_SEALS_PER_TICK)? {
                 jobs.push(JobMessage::Seal {
                     uid: uid.to_owned(),
-                    stream_id: row.get_i64(0)?,
+                    stream_id,
                     req_id: None,
                 });
             }
 
             // 2. SearchHot flush (unless quarantined)
-            let flush_quarantined = catalog::get_u64_setting(r, SETTING_FLUSH_HOT_QUARANTINED_AT)?
-                .is_some_and(|v| v > 0);
             let mut next_hot_flush: Option<i64> = None;
-            if !flush_quarantined {
-                let busy = catalog::get_u64_setting(r, SETTING_SEARCH_BUSY_FLUSH)?
-                    .is_some_and(|v| v != 0);
-                let last_write = catalog::get_u64_setting(r, SETTING_LAST_HOT_WRITE_MS)?
-                    .and_then(|v| i64::try_from(v).ok());
-                let row = r
-                    .query_opt(
-                        "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + 96), 0), MAX(at_ms) FROM search_hot",
-                        &[],
-                    )?
-                    .expect("aggregate query returns one row");
-                let count = usize::try_from(row.get_i64(0)?.max(0)).unwrap_or(0);
-                let bytes = usize::try_from(row.get_i64(1)?.max(0)).unwrap_or(0);
-                let max_at = row.get_opt_i64(2)?;
-                if count > 0 {
-                    let eff_ts = last_write.or(max_at);
-                    if busy {
-                        jobs.push(JobMessage::FlushHot {
-                            uid: uid.to_owned(),
-                            force_all: true,
-                            req_id: None,
-                        });
-                    } else if bytes >= cfg.flush_hot_bytes {
-                        jobs.push(JobMessage::FlushHot {
-                            uid: uid.to_owned(),
-                            force_all: false,
-                            req_id: None,
-                        });
-                    } else if let Some(ts) = eff_ts {
-                        if now_ms.saturating_sub(ts) >= IDLE_FLUSH_HOT_MS {
-                            jobs.push(JobMessage::FlushHot {
-                                uid: uid.to_owned(),
-                                force_all: true,
-                                req_id: None,
-                            });
-                        } else {
-                            next_hot_flush = Some(ts.saturating_add(IDLE_FLUSH_HOT_MS));
-                        }
-                    }
+            if !is_setting_set(r, SETTING_FLUSH_HOT_QUARANTINED_AT)? {
+                let hot = read_search_hot_state(r)?;
+                let (force_mode, next_ts) = decide_hot_flush(cfg, &hot, now_ms);
+                if let Some(force_all) = force_mode {
+                    jobs.push(JobMessage::FlushHot {
+                        uid: uid.to_owned(),
+                        force_all,
+                        req_id: None,
+                    });
                 }
+                next_hot_flush = next_ts;
             }
 
             // 3. Compaction / tombstone GC (unless quarantined)
             let status = tombstone_gc_status(cfg, r, now_ms).map_err(anyhow::Error::new)?;
-            let compact_quarantined = catalog::get_u64_setting(r, SETTING_COMPACT_QUARANTINED_AT)?
-                .is_some_and(|v| v > 0);
-            if !compact_quarantined {
+            if !is_setting_set(r, SETTING_COMPACT_QUARANTINED_AT)? {
                 let tiers = plan_size_tiered_merges(cfg, r, now_ms).map_err(anyhow::Error::new)?;
                 if !tiers.is_empty() || status.dead_upto_count + status.dead_doc_count > 0 {
                     jobs.push(JobMessage::CompactSplits {
@@ -479,15 +490,10 @@ pub fn plan_alarm_jobs<M: Meta>(
             // 4. Reprice chunks
             let target_price_gen = catalog::get_u64_setting(r, SETTING_PRICE_GEN)?.unwrap_or(0);
             let target_i64 = i64::try_from(target_price_gen).unwrap_or(i64::MAX);
-            let has_unpriced = r
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
-                    &[SqlVal::Int(target_i64)],
-                )?
-                .map(|row| row.get_bool(0))
-                .transpose()?
-                .unwrap_or(false);
-            if has_unpriced {
+            if r.exists(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
+                sql_params!(target_i64),
+            )? {
                 jobs.push(JobMessage::RepriceChunk {
                     uid: uid.to_owned(),
                     target_price_gen,
@@ -496,44 +502,27 @@ pub fn plan_alarm_jobs<M: Meta>(
             }
 
             // 5. Sweep GC (including 30-day archived empty `#proj-*` rooms)
-            let due_intent = r
-                .query_opt(
-                    "SELECT MIN(expires_at) FROM object_intents",
-                    &[],
-                )?
-                .and_then(|row| row.get_opt_i64(0).ok().flatten());
-            let due_retired = r
-                .query_opt(
-                    "SELECT MIN(delete_after) FROM retired_objects",
-                    &[],
-                )?
-                .and_then(|row| row.get_opt_i64(0).ok().flatten());
-            let due_archived_room = r
-                .query_opt(
-                    "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
-                    &[],
-                )?
-                .and_then(|row| row.get_opt_i64(0).ok().flatten())
-                .map(|ts| ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
-            if due_intent.is_some_and(|t| t <= now_ms)
-                || due_retired.is_some_and(|t| t <= now_ms)
-                || due_archived_room.is_some_and(|t| t <= now_ms)
-            {
+            let due_intent = min_opt_i64(r, "SELECT MIN(expires_at) FROM object_intents")?;
+            let due_retired = min_opt_i64(r, "SELECT MIN(delete_after) FROM retired_objects")?;
+            let due_archived_room = min_opt_i64(
+                r,
+                "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
+            )?
+            .map(|ts| ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
+            let due_times = [due_intent, due_retired, due_archived_room];
+            if due_times.into_iter().flatten().any(|t| t <= now_ms) {
                 jobs.push(JobMessage::SweepGc {
                     uid: uid.to_owned(),
                     req_id: None,
                 });
             }
 
-            let mut next: Option<i64> = next_hot_flush;
-            for cand in [due_intent, due_retired, due_archived_room]
+            let next = due_times
                 .into_iter()
                 .flatten()
-            {
-                if cand > now_ms {
-                    next = Some(next.map_or(cand, |n| n.min(cand)));
-                }
-            }
+                .filter(|&t| t > now_ms)
+                .chain(next_hot_flush)
+                .min();
             Ok((status.alert_over_22h, next))
         })
         .map_err(downcast_core_err)?;
@@ -562,20 +551,8 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     let now_ms = clock.now_ms();
 
     // 1. Pending seals (skip quarantined streams; use durable attempt_count via run_job)
-    let seal_limit = i64::try_from(MAX_SEALS_PER_TICK + 1).unwrap_or(9);
-    let pending_streams: Vec<i64> = meta
-        .read(|r| {
-            let rows = r.query(
-                "SELECT DISTINCT tc.stream_id
-                 FROM tail_chunks tc
-                 JOIN streams s ON s.id = tc.stream_id
-                 WHERE s.quarantined_at IS NULL
-                 ORDER BY tc.stream_id ASC
-                 LIMIT ?1",
-                &[SqlVal::Int(seal_limit)],
-            )?;
-            rows.into_iter().map(|row| row.get_i64(0)).collect()
-        })
+    let pending_streams = meta
+        .read(|r| pending_seal_streams(r, MAX_SEALS_PER_TICK + 1))
         .map_err(downcast_core_err)?;
     let mut more_seals = pending_streams.len() > MAX_SEALS_PER_TICK;
     let mut seals_attempted = 0usize;
@@ -595,50 +572,19 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     }
 
     // 2. Pending SearchBusy / flush_hot
-    let (busy_flush, last_hot_write_ms, hot_count, hot_bytes, max_hot_at_ms) = meta
-        .read(|r| {
-            let busy = catalog::get_u64_setting(r, SETTING_SEARCH_BUSY_FLUSH)?
-                .is_some_and(|v| v != 0);
-            let last_write = catalog::get_u64_setting(r, SETTING_LAST_HOT_WRITE_MS)?
-                .and_then(|v| i64::try_from(v).ok());
-            let row = r
-                .query_opt(
-                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(text) + 96), 0), MAX(at_ms) FROM search_hot",
-                    &[],
-                )?
-                .expect("aggregate query returns one row");
-            let count = usize::try_from(row.get_i64(0)?.max(0)).unwrap_or(0);
-            let bytes = usize::try_from(row.get_i64(1)?.max(0)).unwrap_or(0);
-            let max_at = row.get_opt_i64(2)?;
-            Ok((busy, last_write, count, bytes, max_at))
-        })
-        .map_err(downcast_core_err)?;
+    let hot = meta.read(read_search_hot_state).map_err(downcast_core_err)?;
 
     let mut flushed_hot = false;
-    if hot_count > 0 {
-        let effective_hot_ts = last_hot_write_ms.or(max_hot_at_ms);
-        let force_mode = if busy_flush {
-            Some(true)
-        } else if hot_bytes >= cfg.flush_hot_bytes {
-            Some(false)
-        } else if effective_hot_ts.is_some_and(|ts| now_ms.saturating_sub(ts) >= IDLE_FLUSH_HOT_MS)
-        {
-            Some(true)
-        } else {
-            None
-        };
-
-        if let Some(force_all) = force_mode {
-            let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
-            let seg =
-                flush_search_hot(cfg, meta, objs, codec, clock, id_gen, uid, force_all).await?;
-            flushed_hot = seg.is_some();
-            if busy_flush {
-                meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_SEARCH_BUSY_FLUSH, 0))
-                    .map_err(downcast_core_err)?;
-            }
+    if let (Some(force_all), _) = decide_hot_flush(cfg, &hot, now_ms) {
+        let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
+        let seg =
+            flush_search_hot(cfg, meta, objs, codec, clock, id_gen, uid, force_all).await?;
+        flushed_hot = seg.is_some();
+        if hot.busy {
+            meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_SEARCH_BUSY_FLUSH, 0))
+                .map_err(downcast_core_err)?;
         }
-    } else if busy_flush {
+    } else if hot.count == 0 && hot.busy {
         meta.tx(|tx| catalog::set_u64_setting(tx, SETTING_SEARCH_BUSY_FLUSH, 0))
             .map_err(downcast_core_err)?;
     }
@@ -659,14 +605,10 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
                     "price_gen {target} exceeds i64::MAX"
                 )))
             })?;
-            let exists = r
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
-                    &[SqlVal::Int(target_i64)],
-                )?
-                .map(|row| row.get_bool(0))
-                .transpose()?
-                .unwrap_or(false);
+            let exists = r.exists(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
+                sql_params!(target_i64),
+            )?;
             Ok((target, exists))
         })
         .map_err(downcast_core_err)?;
@@ -687,31 +629,16 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     let archived_cutoff = now_ms.saturating_sub(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS);
     let has_due_gc = meta
         .read(|r| {
-            let due_intent = r
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM object_intents WHERE expires_at <= ?1)",
-                    &[SqlVal::Int(now_ms)],
-                )?
-                .map(|row| row.get_bool(0))
-                .transpose()?
-                .unwrap_or(false);
-            let due_retired = r
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE delete_after <= ?1)",
-                    &[SqlVal::Int(now_ms)],
-                )?
-                .map(|row| row.get_bool(0))
-                .transpose()?
-                .unwrap_or(false);
-            let due_archived_room = r
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1)",
-                    &[SqlVal::Int(archived_cutoff)],
-                )?
-                .map(|row| row.get_bool(0))
-                .transpose()?
-                .unwrap_or(false);
-            Ok(due_intent || due_retired || due_archived_room)
+            Ok(r.exists(
+                "SELECT EXISTS(SELECT 1 FROM object_intents WHERE expires_at <= ?1)",
+                sql_params!(now_ms),
+            )? || r.exists(
+                "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE delete_after <= ?1)",
+                sql_params!(now_ms),
+            )? || r.exists(
+                "SELECT EXISTS(SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1)",
+                sql_params!(archived_cutoff),
+            )?)
         })
         .map_err(downcast_core_err)?;
 
@@ -729,9 +656,8 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
             if cursor_active {
                 return Ok(true);
             }
-            let last_ms = catalog::get_u64_setting(r, SETTING_LAST_RECONCILE_MS)?
-                .and_then(|v| i64::try_from(v).ok());
-            Ok(last_ms.is_none_or(|ts| now_ms.saturating_sub(ts) >= DAILY_RECONCILE_MS))
+            Ok(read_u64_as_i64(r, SETTING_LAST_RECONCILE_MS)?
+                .is_none_or(|ts| now_ms.saturating_sub(ts) >= DAILY_RECONCILE_MS))
         })
         .map_err(downcast_core_err)?;
 
@@ -753,30 +679,19 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
         .read(|r| {
             let cursor_active = catalog::get_blob_setting(r, SETTING_RECONCILE_CURSOR)?
                 .is_some_and(|b| !b.is_empty());
-            let due_retired_now = r
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE delete_after <= ?1)",
-                    &[SqlVal::Int(now_ms)],
-                )?
-                .map(|row| row.get_bool(0))
-                .transpose()?
-                .unwrap_or(false);
-            let due_intent_now = r
-                .query_opt(
-                    "SELECT EXISTS(SELECT 1 FROM object_intents WHERE expires_at <= ?1)",
-                    &[SqlVal::Int(now_ms)],
-                )?
-                .map(|row| row.get_bool(0))
-                .transpose()?
-                .unwrap_or(false);
-
-            if more_seals
+            let due_now = more_seals
                 || compact_has_more
                 || repriced_has_more
                 || cursor_active
-                || due_retired_now
-                || due_intent_now
-            {
+                || r.exists(
+                    "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE delete_after <= ?1)",
+                    sql_params!(now_ms),
+                )?
+                || r.exists(
+                    "SELECT EXISTS(SELECT 1 FROM object_intents WHERE expires_at <= ?1)",
+                    sql_params!(now_ms),
+                )?;
+            if due_now {
                 return Ok(Some(now_ms.saturating_add(1_000)));
             }
 
@@ -786,49 +701,30 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
                 earliest = Some(earliest.map_or(clamped, |cur| cur.min(clamped)));
             };
 
-            if let Some(row) = r.query_opt("SELECT MIN(delete_after) FROM retired_objects", &[])?
-                && let Some(ts) = row.get_opt_i64(0)?
-            {
-                consider(ts);
-            }
-            if let Some(row) = r.query_opt("SELECT MIN(expires_at) FROM object_intents", &[])?
-                && let Some(ts) = row.get_opt_i64(0)?
-            {
-                consider(ts);
-            }
-            if let Some(row) = r.query_opt(
-                "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
-                &[],
-            )? && let Some(ts) = row.get_opt_i64(0)?
-            {
-                consider(ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
+            for (sql, offset) in [
+                ("SELECT MIN(delete_after) FROM retired_objects", 0),
+                ("SELECT MIN(expires_at) FROM object_intents", 0),
+                (
+                    "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
+                    pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS,
+                ),
+                ("SELECT MIN(at) FROM index_dead_upto", cfg.tombstone_rewrite_age_ms),
+                ("SELECT MIN(at) FROM index_dead_doc", cfg.tombstone_rewrite_age_ms),
+            ] {
+                if let Some(ts) = min_opt_i64(r, sql)? {
+                    consider(ts.saturating_add(offset));
+                }
             }
             if ws_pruned.active_ws_count > 0 {
                 consider(now_ms.saturating_add(ws_state::HEARTBEAT_MS));
             }
             if let Some(row) = r.query_opt("SELECT COUNT(*), MAX(at_ms) FROM search_hot", &[])?
                 && row.get_i64(0)? > 0
+                && let Some(ts) = read_u64_as_i64(r, SETTING_LAST_HOT_WRITE_MS)?.or(row.get_opt_i64(1)?)
             {
-                let last_write = catalog::get_u64_setting(r, SETTING_LAST_HOT_WRITE_MS)?
-                    .and_then(|v| i64::try_from(v).ok())
-                    .or(row.get_opt_i64(1)?);
-                if let Some(ts) = last_write {
-                    consider(ts.saturating_add(IDLE_FLUSH_HOT_MS));
-                }
+                consider(ts.saturating_add(IDLE_FLUSH_HOT_MS));
             }
-            if let Some(row) = r.query_opt("SELECT MIN(at) FROM index_dead_upto", &[])?
-                && let Some(ts) = row.get_opt_i64(0)?
-            {
-                consider(ts.saturating_add(cfg.tombstone_rewrite_age_ms));
-            }
-            if let Some(row) = r.query_opt("SELECT MIN(at) FROM index_dead_doc", &[])?
-                && let Some(ts) = row.get_opt_i64(0)?
-            {
-                consider(ts.saturating_add(cfg.tombstone_rewrite_age_ms));
-            }
-            if let Some(last_rec) = catalog::get_u64_setting(r, SETTING_LAST_RECONCILE_MS)?
-                .and_then(|v| i64::try_from(v).ok())
-            {
+            if let Some(last_rec) = read_u64_as_i64(r, SETTING_LAST_RECONCILE_MS)? {
                 consider(last_rec.saturating_add(DAILY_RECONCILE_MS));
             }
 
@@ -1029,24 +925,18 @@ pub async fn reindex_user<M: Meta, O: Objects>(
             )?;
         }
 
-        let all_session_ids: Vec<String> = tx
-            .query("SELECT id FROM sessions ORDER BY sid ASC", &[])?
-            .into_iter()
-            .map(|r| Ok(r.get_str(0)?.to_owned()))
-            .collect::<anyhow::Result<_>>()?;
+        let all_session_ids: Vec<String> =
+            tx.query_col("SELECT id FROM sessions ORDER BY sid ASC", &[])?;
         for sid_str in all_session_ids {
-            if hidden_root_ids.contains(&sid_str) {
-                refresh_hidden_and_dream(tx, &sid_str, now)?;
-            } else {
-                let is_dream = tx
+            if hidden_root_ids.contains(&sid_str)
+                || tx
                     .query_opt(
                         "SELECT 1 FROM session_links l JOIN sessions s USING (sid) WHERE s.id = ?1 AND l.agent_type = 'memory-dream'",
-                        &[SqlVal::Text(sid_str.clone())],
+                        sql_params!(sid_str.as_str()),
                     )?
-                    .is_some();
-                if is_dream {
-                    refresh_hidden_and_dream(tx, &sid_str, now)?;
-                }
+                    .is_some()
+            {
+                refresh_hidden_and_dream(tx, &sid_str, now)?;
             }
         }
         Ok(())

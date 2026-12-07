@@ -7,14 +7,17 @@
 
 use std::collections::HashMap;
 
-use crate::catalog::{self, SegmentRow};
+use crate::catalog::SegmentRow;
 use crate::pjl::{
     FrameDirEntry, PjlFooter, PjlLine, fetch_pjl_footer, plan_pjl_frames,
 };
-use crate::read_pin::ReadPin;
+use crate::read_pin::{
+    InlineChunkSnap, ReadPin, check_pin_deadline, load_sealed_fallback, load_segment_footer,
+    map_object_miss, snapshot_inline_chunk,
+};
 use crate::traits::{Clock, Meta, Objects, ZstdCodec};
 use crate::util::sha256_128;
-use crate::{CoreError, CoreResult, ObjectsError};
+use crate::{CoreError, CoreResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PjlFrameLineSpan {
@@ -67,7 +70,7 @@ impl PjlDecodedFrame {
 }
 
 /// Decodes and integrity-checks a single `.pjl` frame (newline delimiters + `sha256_128`).
-fn decode_single_frame(
+pub(crate) fn decode_single_frame(
     codec: &dyn ZstdCodec,
     footer: &PjlFooter,
     frame_idx: usize,
@@ -255,31 +258,20 @@ impl PjlFrameCursor {
         let mut lo = 0usize;
         let mut hi_excl = self.footer.frames.len();
 
-        if let Some((from_seq, to_seq)) = self.seq_bounds {
-            match plan_pjl_frames_by_seq(&self.footer, from_seq, to_seq) {
-                Some((a, b)) => {
-                    lo = lo.max(a);
-                    hi_excl = hi_excl.min(b + 1);
-                }
-                None => {
-                    self.next_frame_idx = 0;
-                    self.end_frame_exclusive = 0;
-                    return;
-                }
-            }
-        }
-        if let Some((start_off, end_off)) = self.off_bounds {
-            match plan_pjl_frames(&self.footer, start_off, end_off) {
-                Some((a, b)) => {
-                    lo = lo.max(a);
-                    hi_excl = hi_excl.min(b + 1);
-                }
-                None => {
-                    self.next_frame_idx = 0;
-                    self.end_frame_exclusive = 0;
-                    return;
-                }
-            }
+        let ranges = [
+            self.seq_bounds
+                .map(|(a, b)| plan_pjl_frames_by_seq(&self.footer, a, b)),
+            self.off_bounds
+                .map(|(a, b)| plan_pjl_frames(&self.footer, a, b)),
+        ];
+        for planned in ranges.into_iter().flatten() {
+            let Some((a, b)) = planned else {
+                self.next_frame_idx = 0;
+                self.end_frame_exclusive = 0;
+                return;
+            };
+            lo = lo.max(a);
+            hi_excl = hi_excl.min(b + 1);
         }
         if lo >= hi_excl {
             self.next_frame_idx = 0;
@@ -385,7 +377,7 @@ impl PjlFrameCursor {
     }
 }
 
-fn stream_inline_tail_lines<F>(
+pub(crate) fn stream_inline_tail_lines<F>(
     bytes: &[u8],
     tail_base_off: u64,
     tail_base_seq: u32,
@@ -418,14 +410,6 @@ where
         cur += nl_rel + 1;
     }
     Ok(())
-}
-
-async fn map_object_miss(meta: &impl Meta, stream_key: &str, msg: String) -> CoreError {
-    match meta.read(|r| catalog::is_stream_deleted(r, stream_key)) {
-        Ok(true) => CoreError::NotFound(format!("stream {stream_key} deleted")),
-        Ok(false) => CoreError::ServiceUnavailable(format!("object missing: {msg}")),
-        Err(e) => CoreError::Internal(e),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,30 +445,9 @@ where
         {
             continue;
         }
-        if clock.now_ms() > pin_deadline_ms {
-            return Err(CoreError::ServiceUnavailable(
-                "read pin expired past deadline".to_owned(),
-            ));
-        }
-
-        let footer = if let Some(cached) = footers.and_then(|f| f.get(&seg.object)) {
-            cached.clone()
-        } else {
-            let size = match objs.head_size(&seg.object).await {
-                Ok(s) => s,
-                Err(ObjectsError::NotFound(m)) => {
-                    return Err(map_object_miss(meta, stream_key, m).await);
-                }
-                Err(e) => return Err(CoreError::from(e)),
-            };
-            match fetch_pjl_footer(objs, &seg.object, size).await {
-                Ok(f) => f,
-                Err(CoreError::NotFound(m)) => {
-                    return Err(map_object_miss(meta, stream_key, m).await);
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        check_pin_deadline(clock, pin_deadline_ms)?;
+        let footer =
+            load_segment_footer(meta, objs, stream_key, &seg.object, footers).await?.into_owned();
 
         let mut cursor = PjlFrameCursor::from_footer(seg.object.clone(), footer);
         if let Some((lo, hi)) = seq_bounds {
@@ -500,11 +463,7 @@ where
             }
             Err(e) => return Err(e),
         } {
-            if clock.now_ms() > pin_deadline_ms {
-                return Err(CoreError::ServiceUnavailable(
-                    "read pin expired past deadline".to_owned(),
-                ));
-            }
+            check_pin_deadline(clock, pin_deadline_ms)?;
             for (seq, offset, bytes) in frame.iter() {
                 on_line(seq, offset, bytes)?;
             }
@@ -531,11 +490,7 @@ pub async fn stream_pinned_lines<F>(
 where
     F: FnMut(u32, u64, &[u8]) -> CoreResult<()>,
 {
-    if clock.now_ms() > pin.pin_deadline_ms {
-        return Err(CoreError::ServiceUnavailable(
-            "read pin expired past deadline".to_owned(),
-        ));
-    }
+    check_pin_deadline(clock, pin.pin_deadline_ms)?;
 
     let clamped_off = match off_bounds {
         Some((lo, hi)) => {
@@ -595,17 +550,12 @@ where
         if chunk.end_off <= t_lo || chunk.start_off >= t_hi {
             continue;
         }
-        if clock.now_ms() > pin.pin_deadline_ms {
-            return Err(CoreError::ServiceUnavailable(
-                "read pin expired past deadline".to_owned(),
-            ));
-        }
+        check_pin_deadline(clock, pin.pin_deadline_ms)?;
         let c_lo = t_lo.max(chunk.start_off);
         let c_hi = t_hi.min(chunk.end_off);
 
         if let Some(stg_key) = &chunk.staged_object {
-            let open_res = PjlFrameCursor::open(objs, stg_key.clone()).await;
-            match open_res {
+            match PjlFrameCursor::open(objs, stg_key.clone()).await {
                 Ok(mut cursor) => {
                     if let Some((lo, hi)) = seq_bounds {
                         cursor = cursor.with_seq_range(lo, hi);
@@ -614,22 +564,7 @@ where
                     cursor.for_each_line(objs, codec, &mut on_line).await?;
                 }
                 Err(CoreError::NotFound(_)) => {
-                    let segs = meta.read(|r| {
-                        if catalog::is_stream_deleted(r, &pin.stream_key)? {
-                            return Ok(Err(CoreError::NotFound(format!(
-                                "stream {} deleted",
-                                pin.stream_key
-                            ))));
-                        }
-                        let segs = catalog::list_segments_covering(
-                            r,
-                            pin.stream_id,
-                            i64::try_from(c_lo)?,
-                            i64::try_from(c_hi)?,
-                        )?;
-                        Ok(Ok(segs))
-                    })?;
-                    let segs = segs?;
+                    let segs = load_sealed_fallback(meta, pin, c_lo, c_hi)?;
                     stream_segments(
                         meta,
                         objs,
@@ -648,58 +583,7 @@ where
                 Err(e) => return Err(e),
             }
         } else {
-            enum InlineChunkSnap {
-                Inline { bytes: Vec<u8>, prior_lines: u32 },
-                Deleted,
-                MissingStream,
-                Sealed(Vec<SegmentRow>),
-            }
-            let snap = meta.read(|r| {
-                if catalog::is_stream_deleted(r, &pin.stream_key)? {
-                    return Ok(InlineChunkSnap::Deleted);
-                }
-                let rows = catalog::list_tail_chunks_range(
-                    r,
-                    pin.stream_id,
-                    i64::try_from(chunk.start_off)?,
-                    i64::try_from(chunk.end_off)?,
-                )?;
-                let tc_opt = rows.into_iter().find(|tc| {
-                    u64::try_from(tc.start_off).ok() == Some(chunk.start_off)
-                        && u64::try_from(tc.end_off).ok() == Some(chunk.end_off)
-                        && tc.inline_bytes.is_some()
-                });
-                if let Some(tc) = tc_opt {
-                    let Some(sr) = catalog::get_stream_by_id(r, pin.stream_id)? else {
-                        return Ok(InlineChunkSnap::MissingStream);
-                    };
-                    let earlier = catalog::list_tail_chunks_range(
-                        r,
-                        pin.stream_id,
-                        sr.sealed_len,
-                        tc.start_off,
-                    )?;
-                    let mut count = u32::try_from(sr.sealed_seq).unwrap_or(0);
-                    for e in earlier {
-                        count = count
-                            .saturating_add(u32::try_from(e.line_index.len() / 20).unwrap_or(0));
-                    }
-                    Ok(InlineChunkSnap::Inline {
-                        bytes: tc.inline_bytes.unwrap(),
-                        prior_lines: count,
-                    })
-                } else {
-                    let segs = catalog::list_segments_covering(
-                        r,
-                        pin.stream_id,
-                        i64::try_from(c_lo)?,
-                        i64::try_from(c_hi)?,
-                    )?;
-                    Ok(InlineChunkSnap::Sealed(segs))
-                }
-            })?;
-
-            match snap {
+            match snapshot_inline_chunk(meta, pin, chunk, c_lo, c_hi)? {
                 InlineChunkSnap::Inline { bytes, prior_lines } => {
                     stream_inline_tail_lines(
                         &bytes,

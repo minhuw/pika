@@ -198,6 +198,137 @@ pub struct PostingBlock {
     pub tfs: Vec<u32>,
 }
 
+fn init_posting_skip_table(pix: &mut Vec<u8>, df: u32) -> CoreResult<u32> {
+    if df == 0 {
+        return Err(CoreError::BadRequest("cannot write empty term postings".into()));
+    }
+    let skip_count = df.div_ceil(POSTINGS_BLOCK_DOCS as u32);
+    pix.extend_from_slice(&skip_count.to_le_bytes());
+    let skip_bytes = (skip_count as usize)
+        .checked_mul(SKIP_ENTRY_BYTES)
+        .ok_or_else(|| CoreError::BadRequest("skip table size overflow".into()))?;
+    pix.resize(pix.len() + skip_bytes, 0);
+    Ok(skip_count)
+}
+
+fn validate_posting_doc(
+    prev_ord: Option<u32>,
+    local_ord: u32,
+    positions: &[u32],
+) -> CoreResult<u32> {
+    if positions.is_empty() {
+        return Err(CoreError::BadRequest("posting doc must have >= 1 position".into()));
+    }
+    if let Some(prev) = prev_ord
+        && local_ord <= prev
+    {
+        return Err(CoreError::BadRequest(format!(
+            "non-increasing local_ord {local_ord} after {prev}"
+        )));
+    }
+    Ok(u32::try_from(positions.len())?)
+}
+
+fn bitpack_u64s(vals: impl IntoIterator<Item = u64>, bits: u8, out: &mut Vec<u8>) -> CoreResult<()> {
+    let mut packer = BitPacker::new();
+    for v in vals {
+        packer
+            .write(v, bits, out)
+            .map_err(|e| CoreError::Internal(e.into()))?;
+    }
+    packer.close(out).map_err(|e| CoreError::Internal(e.into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_posting_and_ppos_block<'a>(
+    pix: &mut Vec<u8>,
+    ppos_out: &mut Vec<u8>,
+    slot_off: usize,
+    post_block_rel_off: u32,
+    ppos_block_rel_off: u64,
+    prev_last_ord: Option<u32>,
+    buf_ords: &[u32],
+    buf_tfs: &[u32],
+    pos_slices: impl Fn() -> Vec<&'a [u32]>,
+) -> CoreResult<u32> {
+    let last_ord = *buf_ords.last().unwrap();
+    pix[slot_off..slot_off + 4].copy_from_slice(&last_ord.to_le_bytes());
+    pix[slot_off + 4..slot_off + 8].copy_from_slice(&post_block_rel_off.to_le_bytes());
+    pix[slot_off + 8..slot_off + 16].copy_from_slice(&ppos_block_rel_off.to_le_bytes());
+
+    let count = buf_ords.len();
+    let mut ord_deltas = Vec::with_capacity(count);
+    let mut max_ord_delta = 0u64;
+    let mut prev_expected = prev_last_ord.map_or(0, |p| p + 1);
+    for &ord in buf_ords {
+        let delta = u64::from(ord - prev_expected);
+        max_ord_delta = max_ord_delta.max(delta);
+        ord_deltas.push(delta);
+        prev_expected = ord + 1;
+    }
+
+    let mut tf_deltas = Vec::with_capacity(count);
+    let mut max_tf_delta = 0u64;
+    for &tf in buf_tfs {
+        let d = u64::from(tf - 1);
+        max_tf_delta = max_tf_delta.max(d);
+        tf_deltas.push(d);
+    }
+
+    let ord_bits = compute_num_bits(max_ord_delta);
+    let tf_bits = compute_num_bits(max_tf_delta);
+    pix.push((count - 1) as u8);
+    pix.push(ord_bits);
+    pix.push(tf_bits);
+    bitpack_u64s(ord_deltas, ord_bits, pix)?;
+    bitpack_u64s(tf_deltas, tf_bits, pix)?;
+
+    let slices = pos_slices();
+    let mut max_pos_val = 0u64;
+    for positions in &slices {
+        let mut prev = None::<u32>;
+        for &pos in *positions {
+            let val = match prev {
+                None => u64::from(pos),
+                Some(p) => {
+                    if pos <= p {
+                        return Err(CoreError::BadRequest(format!(
+                            "non-increasing token_pos {pos} after {p}"
+                        )));
+                    }
+                    u64::from(pos - p - 1)
+                }
+            };
+            max_pos_val = max_pos_val.max(val);
+            prev = Some(pos);
+        }
+    }
+    let max_tf_in_block = buf_tfs.iter().copied().max().unwrap_or(0);
+    let mut pos_bits = compute_num_bits(max_pos_val);
+    if pos_bits == 0 && max_tf_in_block > 1 {
+        pos_bits = 1;
+    }
+    ppos_out.push(pos_bits);
+    let mut pos_packer = BitPacker::new();
+    for positions in &slices {
+        let mut prev = None::<u32>;
+        for &pos in *positions {
+            let val = match prev {
+                None => u64::from(pos),
+                Some(p) => u64::from(pos - p - 1),
+            };
+            pos_packer
+                .write(val, pos_bits, ppos_out)
+                .map_err(|e| CoreError::Internal(e.into()))?;
+            prev = Some(pos);
+        }
+    }
+    pos_packer
+        .close(ppos_out)
+        .map_err(|e| CoreError::Internal(e.into()))?;
+    Ok(last_ord)
+}
+
 /// Streaming single-term posting + position writer (`O(1)` per-block RAM).
 pub struct TermPostingWriter<'a> {
     pix: &'a mut Vec<u8>,
@@ -217,17 +348,9 @@ pub struct TermPostingWriter<'a> {
 
 impl<'a> TermPostingWriter<'a> {
     pub fn begin(pix: &'a mut Vec<u8>, ppos: &'a mut Vec<u8>, df: u32) -> CoreResult<Self> {
-        if df == 0 {
-            return Err(CoreError::BadRequest("cannot write empty term postings".into()));
-        }
         let pix_term_start = u64::try_from(pix.len())?;
         let ppos_term_start = u64::try_from(ppos.len())?;
-        let skip_count = df.div_ceil(POSTINGS_BLOCK_DOCS as u32);
-        pix.extend_from_slice(&skip_count.to_le_bytes());
-        let skip_bytes = (skip_count as usize)
-            .checked_mul(SKIP_ENTRY_BYTES)
-            .ok_or_else(|| CoreError::BadRequest("skip table size overflow".into()))?;
-        pix.resize(pix.len() + skip_bytes, 0);
+        let skip_count = init_posting_skip_table(pix, df)?;
         let blocks_base_off = u64::try_from(pix.len())?;
         Ok(Self {
             pix,
@@ -247,17 +370,8 @@ impl<'a> TermPostingWriter<'a> {
     }
 
     pub fn push_doc(&mut self, local_ord: u32, positions: &[u32]) -> CoreResult<()> {
-        if positions.is_empty() {
-            return Err(CoreError::BadRequest("posting doc must have >= 1 position".into()));
-        }
-        if let Some(prev) = self.buf_ords.last().copied().or(self.prev_last_ord)
-            && local_ord <= prev
-        {
-            return Err(CoreError::BadRequest(format!(
-                "non-increasing local_ord {local_ord} after {prev}"
-            )));
-        }
-        let tf = u32::try_from(positions.len())?;
+        let prev = self.buf_ords.last().copied().or(self.prev_last_ord);
+        let tf = validate_posting_doc(prev, local_ord, positions)?;
         self.total_tf = self.total_tf.saturating_add(u64::from(tf));
         self.buf_ords.push(local_ord);
         self.buf_tfs.push(tf);
@@ -278,105 +392,18 @@ impl<'a> TermPostingWriter<'a> {
         }
         let post_block_rel_off = u32::try_from(self.pix.len() as u64 - self.blocks_base_off)?;
         let ppos_block_rel_off = self.ppos.len() as u64 - self.ppos_term_start;
-        let last_ord = *self.buf_ords.last().unwrap();
-
-        // Write skip entry at pre-reserved slot.
         let slot_off = self.pix_term_start as usize + 4 + skip_idx * SKIP_ENTRY_BYTES;
-        self.pix[slot_off..slot_off + 4].copy_from_slice(&last_ord.to_le_bytes());
-        self.pix[slot_off + 4..slot_off + 8].copy_from_slice(&post_block_rel_off.to_le_bytes());
-        self.pix[slot_off + 8..slot_off + 16].copy_from_slice(&ppos_block_rel_off.to_le_bytes());
-
-        // Compute ord deltas and tf-1.
-        let count = self.buf_ords.len();
-        let expected_min = self.prev_last_ord.map_or(0, |p| p + 1);
-        let mut ord_deltas = Vec::with_capacity(count);
-        let mut max_ord_delta = 0u64;
-        let mut prev_expected = expected_min;
-        for &ord in &self.buf_ords {
-            let delta = u64::from(ord - prev_expected);
-            max_ord_delta = max_ord_delta.max(delta);
-            ord_deltas.push(delta);
-            prev_expected = ord + 1;
-        }
-
-        let mut tf_deltas = Vec::with_capacity(count);
-        let mut max_tf_delta = 0u64;
-        for &tf in &self.buf_tfs {
-            let d = u64::from(tf - 1);
-            max_tf_delta = max_tf_delta.max(d);
-            tf_deltas.push(d);
-        }
-
-        let ord_bits = compute_num_bits(max_ord_delta);
-        let tf_bits = compute_num_bits(max_tf_delta);
-        self.pix.push((count - 1) as u8);
-        self.pix.push(ord_bits);
-        self.pix.push(tf_bits);
-
-        let mut packer = BitPacker::new();
-        for d in ord_deltas {
-            packer
-                .write(d, ord_bits, self.pix)
-                .map_err(|e| CoreError::Internal(e.into()))?;
-        }
-        packer
-            .close(self.pix)
-            .map_err(|e| CoreError::Internal(e.into()))?;
-
-        let mut tf_packer = BitPacker::new();
-        for d in tf_deltas {
-            tf_packer
-                .write(d, tf_bits, self.pix)
-                .map_err(|e| CoreError::Internal(e.into()))?;
-        }
-        tf_packer
-            .close(self.pix)
-            .map_err(|e| CoreError::Internal(e.into()))?;
-
-        // Write .ppos block: [pos_bits: u8] + BitPacked (pos[0], pos[i]-pos[i-1]-1...).
-        let mut max_pos_val = 0u64;
-        for positions in &self.buf_positions {
-            let mut prev = None::<u32>;
-            for &pos in positions {
-                let val = match prev {
-                    None => u64::from(pos),
-                    Some(p) => {
-                        if pos <= p {
-                            return Err(CoreError::BadRequest(format!(
-                                "non-increasing token_pos {pos} after {p}"
-                            )));
-                        }
-                        u64::from(pos - p - 1)
-                    }
-                };
-                max_pos_val = max_pos_val.max(val);
-                prev = Some(pos);
-            }
-        }
-        let max_tf_in_block = self.buf_tfs.iter().copied().max().unwrap_or(0);
-        let mut pos_bits = compute_num_bits(max_pos_val);
-        if pos_bits == 0 && max_tf_in_block > 1 {
-            pos_bits = 1;
-        }
-        self.ppos.push(pos_bits);
-        let mut pos_packer = BitPacker::new();
-        for positions in &self.buf_positions {
-            let mut prev = None::<u32>;
-            for &pos in positions {
-                let val = match prev {
-                    None => u64::from(pos),
-                    Some(p) => u64::from(pos - p - 1),
-                };
-                pos_packer
-                    .write(val, pos_bits, self.ppos)
-                    .map_err(|e| CoreError::Internal(e.into()))?;
-                prev = Some(pos);
-            }
-        }
-        pos_packer
-            .close(self.ppos)
-            .map_err(|e| CoreError::Internal(e.into()))?;
-
+        let last_ord = encode_posting_and_ppos_block(
+            self.pix,
+            self.ppos,
+            slot_off,
+            post_block_rel_off,
+            ppos_block_rel_off,
+            self.prev_last_ord,
+            &self.buf_ords,
+            &self.buf_tfs,
+            || self.buf_positions.iter().map(Vec::as_slice).collect(),
+        )?;
         self.prev_last_ord = Some(last_ord);
         self.skips_written += 1;
         self.buf_ords.clear();
@@ -393,13 +420,11 @@ impl<'a> TermPostingWriter<'a> {
                 self.skips_written, self.skip_count
             )));
         }
-        let post_end = u64::try_from(self.pix.len())?;
-        let ppos_end = u64::try_from(self.ppos.len())?;
         Ok(TermMeta {
             df: self.df,
             total_tf: self.total_tf,
-            post_range: self.pix_term_start..post_end,
-            ppos_range: self.ppos_term_start..ppos_end,
+            post_range: self.pix_term_start..u64::try_from(self.pix.len())?,
+            ppos_range: self.ppos_term_start..u64::try_from(self.ppos.len())?,
         })
     }
 }
@@ -432,19 +457,9 @@ impl<'a> StreamingTermPostingWriter<'a> {
         ppos_term_start: u64,
         df: u32,
     ) -> CoreResult<Self> {
-        if df == 0 {
-            return Err(CoreError::BadRequest(
-                "cannot write empty term postings".into(),
-            ));
-        }
         pix_buf.clear();
         ppos_blk_buf.clear();
-        let skip_count = df.div_ceil(POSTINGS_BLOCK_DOCS as u32);
-        pix_buf.extend_from_slice(&skip_count.to_le_bytes());
-        let skip_bytes = (skip_count as usize)
-            .checked_mul(SKIP_ENTRY_BYTES)
-            .ok_or_else(|| CoreError::BadRequest("skip table size overflow".into()))?;
-        pix_buf.resize(4 + skip_bytes, 0);
+        let skip_count = init_posting_skip_table(pix_buf, df)?;
         let blocks_base_local = pix_buf.len();
         Ok(Self {
             pix_buf,
@@ -476,27 +491,15 @@ impl<'a> StreamingTermPostingWriter<'a> {
         O: Objects,
         F: FnMut(&str) -> CoreResult<()>,
     {
-        if positions.is_empty() {
-            return Err(CoreError::BadRequest(
-                "posting doc must have >= 1 position".into(),
-            ));
-        }
-        if let Some(prev) = self.buf_ords.last().copied().or(self.prev_last_ord)
-            && local_ord <= prev
-        {
-            return Err(CoreError::BadRequest(format!(
-                "non-increasing local_ord {local_ord} after {prev}"
-            )));
-        }
-        let tf = u32::try_from(positions.len())?;
+        let prev = self.buf_ords.last().copied().or(self.prev_last_ord);
+        let tf = validate_posting_doc(prev, local_ord, positions)?;
         self.total_tf = self.total_tf.saturating_add(u64::from(tf));
         self.buf_ords.push(local_ord);
         self.buf_tfs.push(tf);
         self.buf_positions.extend_from_slice(positions);
         self.buf_pos_lens.push(positions.len());
         if self.buf_ords.len() == POSTINGS_BLOCK_DOCS {
-            self.flush_block(objs, ppos_writer, on_ppos_upload_id)
-                .await?;
+            self.flush_block(objs, ppos_writer, on_ppos_upload_id).await?;
         }
         Ok(())
     }
@@ -522,113 +525,30 @@ impl<'a> StreamingTermPostingWriter<'a> {
         }
         let post_block_rel_off = u32::try_from(self.pix_buf.len() - self.blocks_base_local)?;
         let ppos_block_rel_off = ppos_writer.bytes_written() - self.ppos_term_start;
-        let last_ord = *self.buf_ords.last().unwrap();
-
         let slot_off = 4 + skip_idx * SKIP_ENTRY_BYTES;
-        self.pix_buf[slot_off..slot_off + 4].copy_from_slice(&last_ord.to_le_bytes());
-        self.pix_buf[slot_off + 4..slot_off + 8].copy_from_slice(&post_block_rel_off.to_le_bytes());
-        self.pix_buf[slot_off + 8..slot_off + 16]
-            .copy_from_slice(&ppos_block_rel_off.to_le_bytes());
-
-        let count = self.buf_ords.len();
-        let expected_min = self.prev_last_ord.map_or(0, |p| p + 1);
-        let mut ord_deltas = Vec::with_capacity(count);
-        let mut max_ord_delta = 0u64;
-        let mut prev_expected = expected_min;
-        for &ord in &self.buf_ords {
-            let delta = u64::from(ord - prev_expected);
-            max_ord_delta = max_ord_delta.max(delta);
-            ord_deltas.push(delta);
-            prev_expected = ord + 1;
-        }
-
-        let mut tf_deltas = Vec::with_capacity(count);
-        let mut max_tf_delta = 0u64;
-        for &tf in &self.buf_tfs {
-            let d = u64::from(tf - 1);
-            max_tf_delta = max_tf_delta.max(d);
-            tf_deltas.push(d);
-        }
-
-        let ord_bits = compute_num_bits(max_ord_delta);
-        let tf_bits = compute_num_bits(max_tf_delta);
-        self.pix_buf.push((count - 1) as u8);
-        self.pix_buf.push(ord_bits);
-        self.pix_buf.push(tf_bits);
-
-        let mut packer = BitPacker::new();
-        for d in ord_deltas {
-            packer
-                .write(d, ord_bits, self.pix_buf)
-                .map_err(|e| CoreError::Internal(e.into()))?;
-        }
-        packer
-            .close(self.pix_buf)
-            .map_err(|e| CoreError::Internal(e.into()))?;
-
-        let mut tf_packer = BitPacker::new();
-        for d in tf_deltas {
-            tf_packer
-                .write(d, tf_bits, self.pix_buf)
-                .map_err(|e| CoreError::Internal(e.into()))?;
-        }
-        tf_packer
-            .close(self.pix_buf)
-            .map_err(|e| CoreError::Internal(e.into()))?;
-
-        // Encode .ppos block into scratch buffer and stream straight into ppos_writer.
-        let mut max_pos_val = 0u64;
-        let mut off = 0usize;
-        for &plen in &self.buf_pos_lens {
-            let positions = &self.buf_positions[off..off + plen];
-            off += plen;
-            let mut prev = None::<u32>;
-            for &pos in positions {
-                let val = match prev {
-                    None => u64::from(pos),
-                    Some(p) => {
-                        if pos <= p {
-                            return Err(CoreError::BadRequest(format!(
-                                "non-increasing token_pos {pos} after {p}"
-                            )));
-                        }
-                        u64::from(pos - p - 1)
-                    }
-                };
-                max_pos_val = max_pos_val.max(val);
-                prev = Some(pos);
-            }
-        }
-        let max_tf_in_block = self.buf_tfs.iter().copied().max().unwrap_or(0);
-        let mut pos_bits = compute_num_bits(max_pos_val);
-        if pos_bits == 0 && max_tf_in_block > 1 {
-            pos_bits = 1;
-        }
         self.ppos_blk_buf.clear();
-        self.ppos_blk_buf.push(pos_bits);
-        let mut pos_packer = BitPacker::new();
-        let mut off = 0usize;
-        for &plen in &self.buf_pos_lens {
-            let positions = &self.buf_positions[off..off + plen];
-            off += plen;
-            let mut prev = None::<u32>;
-            for &pos in positions {
-                let val = match prev {
-                    None => u64::from(pos),
-                    Some(p) => u64::from(pos - p - 1),
-                };
-                pos_packer
-                    .write(val, pos_bits, self.ppos_blk_buf)
-                    .map_err(|e| CoreError::Internal(e.into()))?;
-                prev = Some(pos);
-            }
-        }
-        pos_packer
-            .close(self.ppos_blk_buf)
-            .map_err(|e| CoreError::Internal(e.into()))?;
-        ppos_writer
-            .write(objs, self.ppos_blk_buf, on_ppos_upload_id)
-            .await?;
+        let last_ord = encode_posting_and_ppos_block(
+            self.pix_buf,
+            self.ppos_blk_buf,
+            slot_off,
+            post_block_rel_off,
+            ppos_block_rel_off,
+            self.prev_last_ord,
+            &self.buf_ords,
+            &self.buf_tfs,
+            || {
+                let mut off = 0usize;
+                self.buf_pos_lens
+                    .iter()
+                    .map(|&plen| {
+                        let s = &self.buf_positions[off..off + plen];
+                        off += plen;
+                        s
+                    })
+                    .collect()
+            },
+        )?;
+        ppos_writer.write(objs, self.ppos_blk_buf, on_ppos_upload_id).await?;
         self.ppos_blk_buf.clear();
 
         self.prev_last_ord = Some(last_ord);
@@ -653,25 +573,20 @@ impl<'a> StreamingTermPostingWriter<'a> {
         F1: FnMut(&str) -> CoreResult<()>,
         F2: FnMut(&str) -> CoreResult<()>,
     {
-        self.flush_block(objs, ppos_writer, on_ppos_upload_id)
-            .await?;
+        self.flush_block(objs, ppos_writer, on_ppos_upload_id).await?;
         if self.skips_written != self.skip_count {
             return Err(CoreError::BadRequest(format!(
                 "term postings wrote {} blocks != declared skip_count {}",
                 self.skips_written, self.skip_count
             )));
         }
-        pix_writer
-            .write(objs, self.pix_buf, on_pix_upload_id)
-            .await?;
+        pix_writer.write(objs, self.pix_buf, on_pix_upload_id).await?;
         self.pix_buf.clear();
-        let post_end = pix_writer.bytes_written();
-        let ppos_end = ppos_writer.bytes_written();
         Ok(TermMeta {
             df: self.df,
             total_tf: self.total_tf,
-            post_range: self.pix_term_start..post_end,
-            ppos_range: self.ppos_term_start..ppos_end,
+            post_range: self.pix_term_start..pix_writer.bytes_written(),
+            ppos_range: self.ppos_term_start..ppos_writer.bytes_written(),
         })
     }
 }
@@ -787,43 +702,25 @@ pub fn decode_all_postings(term_post_bytes: &[u8]) -> CoreResult<Vec<(u32, u32)>
     Ok(out)
 }
 
-/// Decodes the positions for a single doc at slot `doc_idx_in_block` (with `val_start = sum(tfs[..doc_idx_in_block])`
-/// and `tf = tfs[doc_idx_in_block]`) from a `.ppos` block slice.
-pub fn decode_ppos_doc(ppos_block_bytes: &[u8], val_start: usize, tf: u32) -> CoreResult<Vec<u32>> {
-    if ppos_block_bytes.is_empty() {
+fn parse_ppos_header(ppos_block_bytes: &[u8]) -> CoreResult<(u8, &[u8])> {
+    let Some((&pos_bits, data)) = ppos_block_bytes.split_first() else {
         return Err(CoreError::BadRequest("empty ppos block".into()));
-    }
-    let pos_bits = ppos_block_bytes[0];
+    };
     if pos_bits > 56 && pos_bits != 64 {
         return Err(CoreError::BadRequest("invalid ppos bit width".into()));
     }
-    if pos_bits == 0 && tf > 1 {
-        return Err(CoreError::BadRequest(
-            "invalid ppos bit width 0 for tf > 1".into(),
-        ));
-    }
-    let tf_usize = usize::try_from(tf)
-        .map_err(|_| CoreError::BadRequest("ppos tf overflows usize".into()))?;
-    if tf_usize > MAX_PPOS_BLOCK_VALS {
-        return Err(CoreError::BadRequest(
-            "ppos tf exceeds block limit".into(),
-        ));
-    }
-    let val_start_u32 = u32::try_from(val_start)
-        .map_err(|_| CoreError::BadRequest("ppos val_start overflows u32".into()))?;
-    let data = &ppos_block_bytes[1..];
-    let end_bit = u64::try_from(val_start)
-        .ok()
-        .and_then(|s| s.checked_add(u64::from(tf)))
-        .and_then(|n| n.checked_mul(u64::from(pos_bits)))
-        .ok_or_else(|| CoreError::BadRequest("ppos bit length overflow".into()))?;
-    if end_bit.div_ceil(8) > data.len() as u64 {
-        return Err(CoreError::BadRequest("truncated ppos block data".into()));
-    }
-    let unpacker = BitUnpacker::new(pos_bits);
-    let mut raw_vals = vec![0u64; tf_usize];
-    unpacker.get_range(val_start_u32, data, &mut raw_vals);
-    let mut positions = Vec::with_capacity(tf_usize);
+    Ok((pos_bits, data))
+}
+
+fn unpack_ppos_run(
+    unpacker: &BitUnpacker,
+    data: &[u8],
+    val_start: u32,
+    tf: usize,
+) -> CoreResult<Vec<u32>> {
+    let mut raw_vals = vec![0u64; tf];
+    unpacker.get_range(val_start, data, &mut raw_vals);
+    let mut positions = Vec::with_capacity(tf);
     let mut prev = None::<u32>;
     for v in raw_vals {
         let delta = u32::try_from(v)?;
@@ -840,32 +737,46 @@ pub fn decode_ppos_doc(ppos_block_bytes: &[u8], val_start: usize, tf: u32) -> Co
     Ok(positions)
 }
 
+/// Decodes the positions for a single doc at slot `doc_idx_in_block` (with `val_start = sum(tfs[..doc_idx_in_block])`
+/// and `tf = tfs[doc_idx_in_block]`) from a `.ppos` block slice.
+pub fn decode_ppos_doc(ppos_block_bytes: &[u8], val_start: usize, tf: u32) -> CoreResult<Vec<u32>> {
+    let (pos_bits, data) = parse_ppos_header(ppos_block_bytes)?;
+    if pos_bits == 0 && tf > 1 {
+        return Err(CoreError::BadRequest("invalid ppos bit width 0 for tf > 1".into()));
+    }
+    let tf_usize = usize::try_from(tf)
+        .map_err(|_| CoreError::BadRequest("ppos tf overflows usize".into()))?;
+    if tf_usize > MAX_PPOS_BLOCK_VALS {
+        return Err(CoreError::BadRequest("ppos tf exceeds block limit".into()));
+    }
+    let val_start_u32 = u32::try_from(val_start)
+        .map_err(|_| CoreError::BadRequest("ppos val_start overflows u32".into()))?;
+    let end_bit = u64::try_from(val_start)
+        .ok()
+        .and_then(|s| s.checked_add(u64::from(tf)))
+        .and_then(|n| n.checked_mul(u64::from(pos_bits)))
+        .ok_or_else(|| CoreError::BadRequest("ppos bit length overflow".into()))?;
+    if end_bit.div_ceil(8) > data.len() as u64 {
+        return Err(CoreError::BadRequest("truncated ppos block data".into()));
+    }
+    unpack_ppos_run(&BitUnpacker::new(pos_bits), data, val_start_u32, tf_usize)
+}
+
 /// Decodes all docs' positions in a `.ppos` block given `tfs` from the corresponding `.pix` block.
 pub fn decode_ppos_block(ppos_block_bytes: &[u8], tfs: &[u32]) -> CoreResult<Vec<Vec<u32>>> {
-    if ppos_block_bytes.is_empty() {
-        return Err(CoreError::BadRequest("empty ppos block".into()));
-    }
-    let pos_bits = ppos_block_bytes[0];
-    if pos_bits > 56 && pos_bits != 64 {
-        return Err(CoreError::BadRequest("invalid ppos bit width".into()));
-    }
+    let (pos_bits, data) = parse_ppos_header(ppos_block_bytes)?;
     let mut total_vals = 0u64;
     for &t in tfs {
         if pos_bits == 0 && t > 1 {
-            return Err(CoreError::BadRequest(
-                "invalid ppos bit width 0 for tf > 1".into(),
-            ));
+            return Err(CoreError::BadRequest("invalid ppos bit width 0 for tf > 1".into()));
         }
         total_vals = total_vals
             .checked_add(u64::from(t))
             .ok_or_else(|| CoreError::BadRequest("ppos total tf overflow".into()))?;
     }
     if total_vals > MAX_PPOS_BLOCK_VALS as u64 || (pos_bits == 0 && total_vals > 256) {
-        return Err(CoreError::BadRequest(
-            "ppos block total_vals exceeds limit".into(),
-        ));
+        return Err(CoreError::BadRequest("ppos block total_vals exceeds limit".into()));
     }
-    let data = &ppos_block_bytes[1..];
     let end_bit = total_vals
         .checked_mul(u64::from(pos_bits))
         .ok_or_else(|| CoreError::BadRequest("ppos bit length overflow".into()))?;
@@ -880,26 +791,10 @@ pub fn decode_ppos_block(ppos_block_bytes: &[u8], tfs: &[u32]) -> CoreResult<Vec
             .map_err(|_| CoreError::BadRequest("ppos index overflows u32".into()))?;
         let tf_usize = usize::try_from(tf)
             .map_err(|_| CoreError::BadRequest("ppos tf overflows usize".into()))?;
-        let mut raw_vals = vec![0u64; tf_usize];
-        unpacker.get_range(idx_u32, data, &mut raw_vals);
         idx = idx
             .checked_add(tf_usize)
             .ok_or_else(|| CoreError::BadRequest("ppos index overflow".into()))?;
-        let mut positions = Vec::with_capacity(tf_usize);
-        let mut prev = None::<u32>;
-        for v in raw_vals {
-            let delta = u32::try_from(v)?;
-            let pos = match prev {
-                None => delta,
-                Some(p) => p
-                    .checked_add(delta)
-                    .and_then(|x| x.checked_add(1))
-                    .ok_or_else(|| CoreError::BadRequest("ppos delta overflow".into()))?,
-            };
-            positions.push(pos);
-            prev = Some(pos);
-        }
-        out.push(positions);
+        out.push(unpack_ppos_run(&unpacker, data, idx_u32, tf_usize)?);
     }
     Ok(out)
 }
@@ -1484,58 +1379,31 @@ impl PdcDoc {
     }
 
     fn decode_from(bytes: &[u8], off: &mut usize) -> CoreResult<Self> {
-        let hdr_end = off
-            .checked_add(4)
-            .ok_or_else(|| CoreError::BadRequest("pdc doc header offset overflow".into()))?;
-        if bytes.len() < hdr_end {
-            return Err(CoreError::BadRequest("truncated pdc doc header".into()));
-        }
-        let part = u16::from_le_bytes(bytes[*off..*off + 2].try_into().unwrap());
-        let kind = SearchKind::from_u8(bytes[*off + 2])
+        let take = |off: &mut usize, n: usize, what: &str| -> CoreResult<&[u8]> {
+            let end = off
+                .checked_add(n)
+                .filter(|&e| e <= bytes.len())
+                .ok_or_else(|| CoreError::BadRequest(format!("truncated {what}")))?;
+            let s = &bytes[*off..end];
+            *off = end;
+            Ok(s)
+        };
+        let hdr = take(off, 4, "pdc doc header")?;
+        let part = u16::from_le_bytes(hdr[0..2].try_into().unwrap());
+        let kind = SearchKind::from_u8(hdr[2])
             .map_err(|e| CoreError::BadRequest(format!("invalid pdc kind: {e}")))?;
-        let has_eid = bytes[*off + 3];
-        *off = hdr_end;
-        let entry_id = if has_eid != 0 {
-            let eid_len_end = off
-                .checked_add(2)
-                .ok_or_else(|| CoreError::BadRequest("pdc entry_id len offset overflow".into()))?;
-            if bytes.len() < eid_len_end {
-                return Err(CoreError::BadRequest("truncated pdc entry_id len".into()));
-            }
-            let elen = usize::from(u16::from_le_bytes(bytes[*off..*off + 2].try_into().unwrap()));
-            *off = eid_len_end;
-            let eid_end = off
-                .checked_add(elen)
-                .ok_or_else(|| CoreError::BadRequest("pdc entry_id offset overflow".into()))?;
-            if bytes.len() < eid_end {
-                return Err(CoreError::BadRequest("truncated pdc entry_id".into()));
-            }
-            let s = std::str::from_utf8(&bytes[*off..eid_end])
-                .map_err(|e| CoreError::BadRequest(format!("invalid pdc entry_id utf8: {e}")))?
-                .to_owned();
-            *off = eid_end;
-            Some(s)
+        let entry_id = if hdr[3] != 0 {
+            let elen = usize::from(u16::from_le_bytes(take(off, 2, "pdc entry_id len")?.try_into().unwrap()));
+            let s = std::str::from_utf8(take(off, elen, "pdc entry_id")?)
+                .map_err(|e| CoreError::BadRequest(format!("invalid pdc entry_id utf8: {e}")))?;
+            Some(s.to_owned())
         } else {
             None
         };
-        let tlen_end = off
-            .checked_add(4)
-            .ok_or_else(|| CoreError::BadRequest("pdc text len offset overflow".into()))?;
-        if bytes.len() < tlen_end {
-            return Err(CoreError::BadRequest("truncated pdc text len".into()));
-        }
-        let tlen = usize::try_from(u32::from_le_bytes(bytes[*off..*off + 4].try_into().unwrap()))?;
-        *off = tlen_end;
-        let text_end = off
-            .checked_add(tlen)
-            .ok_or_else(|| CoreError::BadRequest("pdc text offset overflow".into()))?;
-        if bytes.len() < text_end {
-            return Err(CoreError::BadRequest("truncated pdc text".into()));
-        }
-        let text = std::str::from_utf8(&bytes[*off..text_end])
+        let tlen = usize::try_from(u32::from_le_bytes(take(off, 4, "pdc text len")?.try_into().unwrap()))?;
+        let text = std::str::from_utf8(take(off, tlen, "pdc text")?)
             .map_err(|e| CoreError::BadRequest(format!("invalid pdc text utf8: {e}")))?
             .to_owned();
-        *off = text_end;
         Ok(Self {
             part,
             kind,
@@ -1543,6 +1411,17 @@ impl PdcDoc {
             text,
         })
     }
+}
+
+fn append_pdc_trailer(frame_offsets: &[u64], footer_start: u64, out: &mut Vec<u8>) -> CoreResult<()> {
+    let frame_count = u32::try_from(frame_offsets.len().saturating_sub(1))?;
+    for off in frame_offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&footer_start.to_le_bytes());
+    out.extend_from_slice(&frame_count.to_le_bytes());
+    out.extend_from_slice(&PDC_MAGIC);
+    Ok(())
 }
 
 pub struct PdcWriter<'a> {
@@ -1602,13 +1481,7 @@ impl<'a> PdcWriter<'a> {
     pub fn finish(mut self) -> CoreResult<Vec<u8>> {
         self.flush_frame()?;
         let footer_start = u64::try_from(self.out.len())?;
-        let frame_count = u32::try_from(self.frame_offsets.len().saturating_sub(1))?;
-        for off in &self.frame_offsets {
-            self.out.extend_from_slice(&off.to_le_bytes());
-        }
-        self.out.extend_from_slice(&footer_start.to_le_bytes());
-        self.out.extend_from_slice(&frame_count.to_le_bytes());
-        self.out.extend_from_slice(&PDC_MAGIC);
+        append_pdc_trailer(&self.frame_offsets, footer_start, &mut self.out)?;
         Ok(self.out)
     }
 }
@@ -1695,14 +1568,8 @@ impl<'a> StreamingPdcWriter<'a> {
     {
         self.flush_frame(objs, on_upload_id).await?;
         let footer_start = self.writer.bytes_written();
-        let frame_count = u32::try_from(self.frame_offsets.len().saturating_sub(1))?;
         let mut trailer = Vec::with_capacity(self.frame_offsets.len() * 8 + PDC_TRAILER_LEN);
-        for off in &self.frame_offsets {
-            trailer.extend_from_slice(&off.to_le_bytes());
-        }
-        trailer.extend_from_slice(&footer_start.to_le_bytes());
-        trailer.extend_from_slice(&frame_count.to_le_bytes());
-        trailer.extend_from_slice(&PDC_MAGIC);
+        append_pdc_trailer(&self.frame_offsets, footer_start, &mut trailer)?;
         self.writer.write(objs, &trailer, on_upload_id).await?;
         drop(trailer);
         self.writer.finish(objs).await
@@ -1988,6 +1855,27 @@ pub fn write_split_triplet(
     })
 }
 
+fn extract_dict_index_rel_off(dict_buf: &[u8]) -> CoreResult<u64> {
+    if dict_buf.len() < 20 {
+        return Err(CoreError::Internal(anyhow::anyhow!(
+            "sstable output shorter than 20-byte trailer"
+        )));
+    }
+    Ok(u64::from_le_bytes(
+        dict_buf[dict_buf.len() - 20..dict_buf.len() - 12]
+            .try_into()
+            .unwrap(),
+    ))
+}
+
+fn encode_pix_footer_and_trailer(footer: &PixFooter, footer_start: u64) -> CoreResult<Vec<u8>> {
+    let mut out = footer.encode_with_trailer()?;
+    out.extend_from_slice(&footer_start.to_le_bytes());
+    out.extend_from_slice(&PIX_VERSION.to_le_bytes());
+    out.extend_from_slice(&PIX_TRAILER_MAGIC);
+    Ok(out)
+}
+
 /// Appends Section 2 (4,096-doc metadata pages), Section 3 (SSTable term dictionary), and
 /// Section 4 (.pix footer + 16-byte trailer) onto `pix_bytes` after Section 1 (postings).
 pub fn finalize_pix_after_postings(
@@ -2005,8 +1893,7 @@ pub fn finalize_pix_after_postings(
     let mut meta_page_offsets = Vec::new();
     for chunk in metas.chunks(META_PAGE_DOCS) {
         meta_page_offsets.push(u64::try_from(pix_bytes.len())?);
-        let page = encode_meta_page(chunk)?;
-        pix_bytes.extend_from_slice(&page);
+        pix_bytes.extend_from_slice(&encode_meta_page(chunk)?);
     }
     meta_page_offsets.push(u64::try_from(pix_bytes.len())?);
 
@@ -2014,21 +1901,11 @@ pub fn finalize_pix_after_postings(
     let mut builder = Dictionary::<TermMetaSSTable>::builder(Vec::new())
         .map_err(|e| CoreError::Internal(e.into()))?;
     for (term, tm) in dict_entries {
-        builder
-            .insert(term, tm)
-            .map_err(|e| CoreError::Internal(e.into()))?;
+        builder.insert(term, tm).map_err(|e| CoreError::Internal(e.into()))?;
     }
-    let dict_buf = builder
-        .finish()
-        .map_err(|e| CoreError::Internal(e.into()))?;
+    let dict_buf = builder.finish().map_err(|e| CoreError::Internal(e.into()))?;
     let dict_len = u64::try_from(dict_buf.len())?;
-    if dict_buf.len() < 20 {
-        return Err(CoreError::Internal(anyhow::anyhow!(
-            "sstable output shorter than 20-byte trailer"
-        )));
-    }
-    let dict_index_rel_off =
-        u64::from_le_bytes(dict_buf[dict_buf.len() - 20..dict_buf.len() - 12].try_into().unwrap());
+    let dict_index_rel_off = extract_dict_index_rel_off(&dict_buf)?;
     pix_bytes.extend_from_slice(&dict_buf);
 
     let footer_start = u64::try_from(pix_bytes.len())?;
@@ -2044,11 +1921,7 @@ pub fn finalize_pix_after_postings(
         dict_index_rel_off,
         meta_page_offsets,
     };
-    let footer_bytes = footer.encode_with_trailer()?;
-    pix_bytes.extend_from_slice(&footer_bytes);
-    pix_bytes.extend_from_slice(&footer_start.to_le_bytes());
-    pix_bytes.extend_from_slice(&PIX_VERSION.to_le_bytes());
-    pix_bytes.extend_from_slice(&PIX_TRAILER_MAGIC);
+    pix_bytes.extend_from_slice(&encode_pix_footer_and_trailer(&footer, footer_start)?);
     Ok(())
 }
 
@@ -2084,13 +1957,7 @@ where
 
     let dict_start = pix_writer.bytes_written();
     let dict_len = u64::try_from(dict_buf.len())?;
-    if dict_buf.len() < 20 {
-        return Err(CoreError::Internal(anyhow::anyhow!(
-            "sstable output shorter than 20-byte trailer"
-        )));
-    }
-    let dict_index_rel_off =
-        u64::from_le_bytes(dict_buf[dict_buf.len() - 20..dict_buf.len() - 12].try_into().unwrap());
+    let dict_index_rel_off = extract_dict_index_rel_off(&dict_buf)?;
     pix_writer.write(objs, &dict_buf, on_pix_upload_id).await?;
     drop(dict_buf);
 
@@ -2107,13 +1974,8 @@ where
         dict_index_rel_off,
         meta_page_offsets,
     };
-    let mut footer_tail = footer.encode_with_trailer()?;
-    footer_tail.extend_from_slice(&footer_start.to_le_bytes());
-    footer_tail.extend_from_slice(&PIX_VERSION.to_le_bytes());
-    footer_tail.extend_from_slice(&PIX_TRAILER_MAGIC);
-    pix_writer
-        .write(objs, &footer_tail, on_pix_upload_id)
-        .await?;
+    let footer_tail = encode_pix_footer_and_trailer(&footer, footer_start)?;
+    pix_writer.write(objs, &footer_tail, on_pix_upload_id).await?;
     drop(footer_tail);
 
     pix_writer.finish(objs).await
@@ -2161,24 +2023,14 @@ impl DictStreamCursor {
     /// Creates a block-aligned streaming cursor using `pix.dict.sstable_index` to walk SSTable
     /// blocks sequentially while coalescing reads into `<= 256 KiB` Range GETs.
     pub fn from_pix_reader(pix: &PixReader) -> CoreResult<Self> {
-        let dict_start = pix.footer.dict_start;
-        let dict_end = dict_start
-            .checked_add(pix.footer.dict_index_rel_off)
-            .ok_or_else(|| CoreError::BadRequest("pix dict_end overflow".into()))?;
-        let eof = pix.dict.num_terms() == 0 || dict_end <= dict_start;
-        Ok(Self {
-            pix_key: pix.pix_key.clone(),
-            dict: Some(pix.dict.clone()),
-            dict_start,
-            dict_end,
-            buf_start: 0,
-            buf: Vec::new(),
-            next_probe_key: Vec::new(),
-            last_block_end: 0,
-            eof,
-            reader: None,
-            current: None,
-        })
+        let mut cursor = Self::new(
+            pix.pix_key.clone(),
+            pix.footer.dict_start,
+            pix.footer.dict_index_rel_off,
+        )?;
+        cursor.eof |= pix.dict.num_terms() == 0;
+        cursor.dict = Some(pix.dict.clone());
+        Ok(cursor)
     }
 
     pub async fn advance(&mut self, objs: &impl Objects) -> CoreResult<Option<(Vec<u8>, TermMeta)>> {

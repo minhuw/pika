@@ -161,22 +161,10 @@ pub fn format_release_date(raw: &str) -> Option<String> {
         && month_str.len() == 2
         && let Ok(month) = month_str.parse::<u32>()
     {
-        let month_name = match month {
-            1 => Some("Jan"),
-            2 => Some("Feb"),
-            3 => Some("Mar"),
-            4 => Some("Apr"),
-            5 => Some("May"),
-            6 => Some("Jun"),
-            7 => Some("Jul"),
-            8 => Some("Aug"),
-            9 => Some("Sep"),
-            10 => Some("Oct"),
-            11 => Some("Nov"),
-            12 => Some("Dec"),
-            _ => None,
-        };
-        if let Some(mon) = month_name {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        if let Some(mon) = month.checked_sub(1).and_then(|i| MONTHS.get(i as usize)) {
             return Some(format!("{mon} {year_str}"));
         }
     }
@@ -399,7 +387,7 @@ pub fn merge_models_dev_into_catalog(
         let family_slug = normalize_slug(&entry.family_id);
         let name_slug = normalize_slug(&entry.name);
 
-        let mut best: Option<((bool, bool, u8, bool), &ModelsDevOverlay<'_>)> = None;
+        let mut best: Option<(_, &ModelsDevOverlay<'_>)> = None;
         for cand in &candidates {
             let quality = match_quality(entry, &family_slug, &name_slug, cand);
             if quality == 0 {

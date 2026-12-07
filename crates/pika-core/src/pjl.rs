@@ -4,7 +4,7 @@ use crate::catalog::SegmentRow;
 use crate::object_writer::BufferedObjectWriter;
 use crate::traits::{Objects, ZstdCodec};
 use crate::util::sha256_128;
-use crate::{CoreError, CoreResult, ObjectsError};
+use crate::{CoreError, CoreResult};
 
 pub const PJL_FRAME_TARGET_BYTES: usize = 256 * 1024;
 pub const PJL_MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -141,185 +141,7 @@ pub enum OverlapVerify {
     },
 }
 
-pub fn encode_pjl(
-    codec: &dyn ZstdCodec,
-    start_off: u64,
-    start_seq: u32,
-    lines: &[&[u8]],
-) -> CoreResult<Vec<u8>> {
-    let mut line_entries = Vec::with_capacity(lines.len());
-    let mut frames = Vec::new();
-    let mut out = Vec::new();
-
-    let mut pending_raw = Vec::new();
-    let mut pending_start_raw_off: u64 = 0;
-    let mut pending_start_line_idx: u32 = 0;
-    let mut pending_line_count: u32 = 0;
-    let mut total_raw_off: u64 = 0;
-
-    let flush_frame = |pending_raw: &mut Vec<u8>,
-                       pending_start_raw_off: u64,
-                       pending_start_line_idx: u32,
-                       pending_line_count: u32,
-                       out: &mut Vec<u8>,
-                       frames: &mut Vec<FrameDirEntry>|
-     -> CoreResult<()> {
-        if pending_raw.is_empty() {
-            return Ok(());
-        }
-        let comp_off = u64::try_from(out.len())
-            .map_err(|_| CoreError::Internal(anyhow!("pjl output offset overflow")))?;
-        let compressed = codec.compress(pending_raw, PJL_ZSTD_LEVEL)?;
-        let comp_len = u32::try_from(compressed.len())
-            .map_err(|_| CoreError::PayloadTooLarge("compressed pjl frame exceeds u32".to_owned()))?;
-        let raw_len = u32::try_from(pending_raw.len())
-            .map_err(|_| CoreError::PayloadTooLarge("raw pjl frame exceeds u32".to_owned()))?;
-        out.extend_from_slice(&compressed);
-        frames.push(FrameDirEntry {
-            comp_off,
-            comp_len,
-            raw_off: pending_start_raw_off,
-            raw_len,
-            start_line_idx: pending_start_line_idx,
-            line_count: pending_line_count,
-        });
-        pending_raw.clear();
-        Ok(())
-    };
-
-    for (idx, &line) in lines.iter().enumerate() {
-        let entry = LineIndexEntry::from_line(line)?;
-        line_entries.push(entry);
-        let wire_len = line
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| CoreError::PayloadTooLarge("line wire_len overflow".to_owned()))?;
-        let wire_len_u64 = u64::try_from(wire_len)
-            .map_err(|_| CoreError::PayloadTooLarge("line wire_len u64 overflow".to_owned()))?;
-
-        let projected_raw = pending_raw
-            .len()
-            .checked_add(wire_len)
-            .ok_or_else(|| CoreError::PayloadTooLarge("pjl frame raw len overflow".to_owned()))?;
-        if !pending_raw.is_empty() && projected_raw > PJL_FRAME_TARGET_BYTES {
-            flush_frame(
-                &mut pending_raw,
-                pending_start_raw_off,
-                pending_start_line_idx,
-                pending_line_count,
-                &mut out,
-                &mut frames,
-            )?;
-            pending_start_raw_off = total_raw_off;
-            pending_start_line_idx = u32::try_from(idx)
-                .map_err(|_| CoreError::PayloadTooLarge("line index exceeds u32".to_owned()))?;
-            pending_line_count = 0;
-        }
-
-        pending_raw.extend_from_slice(line);
-        pending_raw.push(b'\n');
-        pending_line_count = pending_line_count
-            .checked_add(1)
-            .ok_or_else(|| CoreError::PayloadTooLarge("frame line count exceeds u32".to_owned()))?;
-        total_raw_off = total_raw_off
-            .checked_add(wire_len_u64)
-            .ok_or_else(|| CoreError::PayloadTooLarge("pjl total_raw_off overflow".to_owned()))?;
-
-        if pending_raw.len() > PJL_FRAME_TARGET_BYTES {
-            flush_frame(
-                &mut pending_raw,
-                pending_start_raw_off,
-                pending_start_line_idx,
-                pending_line_count,
-                &mut out,
-                &mut frames,
-            )?;
-            pending_start_raw_off = total_raw_off;
-            pending_start_line_idx = idx
-                .checked_add(1)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| CoreError::PayloadTooLarge("line index exceeds u32".to_owned()))?;
-            pending_line_count = 0;
-        }
-    }
-
-    flush_frame(
-        &mut pending_raw,
-        pending_start_raw_off,
-        pending_start_line_idx,
-        pending_line_count,
-        &mut out,
-        &mut frames,
-    )?;
-
-    let end_off = start_off
-        .checked_add(total_raw_off)
-        .ok_or_else(|| CoreError::BadRequest("pjl end_off overflow".to_owned()))?;
-    let line_count = u32::try_from(line_entries.len())
-        .map_err(|_| CoreError::PayloadTooLarge("line count exceeds u32".to_owned()))?;
-    let frame_count = u32::try_from(frames.len())
-        .map_err(|_| CoreError::PayloadTooLarge("frame count exceeds u32".to_owned()))?;
-
-    let frames_bytes = frames
-        .len()
-        .checked_mul(PJL_FRAME_DIR_ENTRY_LEN)
-        .ok_or_else(|| CoreError::PayloadTooLarge("pjl frame directory size overflow".to_owned()))?;
-    let lines_bytes = line_entries
-        .len()
-        .checked_mul(PJL_LINE_INDEX_ENTRY_LEN)
-        .ok_or_else(|| CoreError::PayloadTooLarge("pjl line index size overflow".to_owned()))?;
-    let payload_len_usize = PJL_FOOTER_HEADER_LEN
-        .checked_add(frames_bytes)
-        .and_then(|n| n.checked_add(lines_bytes))
-        .and_then(|n| n.checked_add(PJL_TRAILER_LEN))
-        .ok_or_else(|| CoreError::PayloadTooLarge("pjl skippable footer size overflow".to_owned()))?;
-    let payload_len = u32::try_from(payload_len_usize)
-        .map_err(|_| CoreError::PayloadTooLarge("pjl skippable footer exceeds 4 GiB".to_owned()))?;
-    let total_skippable_len = payload_len
-        .checked_add(8)
-        .ok_or_else(|| CoreError::PayloadTooLarge("pjl skippable frame exceeds 4 GiB".to_owned()))?;
-
-    out.extend_from_slice(&RFC8878_SKIPPABLE_MAGIC.to_le_bytes());
-    out.extend_from_slice(&payload_len.to_le_bytes());
-
-    // 36-byte header
-    out.extend_from_slice(&PJL_FOOTER_MAGIC);
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&start_off.to_le_bytes());
-    out.extend_from_slice(&end_off.to_le_bytes());
-    out.extend_from_slice(&start_seq.to_le_bytes());
-    out.extend_from_slice(&line_count.to_le_bytes());
-    out.extend_from_slice(&frame_count.to_le_bytes());
-
-    // Frame directory (32 bytes each)
-    for f in &frames {
-        out.extend_from_slice(&f.comp_off.to_le_bytes());
-        out.extend_from_slice(&f.comp_len.to_le_bytes());
-        out.extend_from_slice(&f.raw_off.to_le_bytes());
-        out.extend_from_slice(&f.raw_len.to_le_bytes());
-        out.extend_from_slice(&f.start_line_idx.to_le_bytes());
-        out.extend_from_slice(&f.line_count.to_le_bytes());
-    }
-
-    // Line integrity table (20 bytes each)
-    for l in &line_entries {
-        out.extend_from_slice(&l.to_le_bytes());
-    }
-
-    // 12-byte tail trailer
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(&total_skippable_len.to_le_bytes());
-    out.extend_from_slice(&PJL_TRAILER_MAGIC);
-
-    Ok(out)
-}
-
-/// Streaming `.pjl` encoder backed by [`BufferedObjectWriter`] (`RFC-007` §3.2.1).
-/// Produces byte-for-byte identical `.pjl` objects to [`encode_pjl`] while keeping at most
-/// one `256 KiB` raw frame + one `5 MiB` reusable slab in memory.
-pub struct StreamingPjlWriter {
-    writer: BufferedObjectWriter,
+struct PjlFrameBuilder {
     start_off: u64,
     start_seq: u32,
     pending_raw: Vec<u8>,
@@ -331,10 +153,9 @@ pub struct StreamingPjlWriter {
     line_entries: Vec<LineIndexEntry>,
 }
 
-impl StreamingPjlWriter {
-    pub fn new(writer: BufferedObjectWriter, start_off: u64, start_seq: u32) -> Self {
+impl PjlFrameBuilder {
+    fn new(start_off: u64, start_seq: u32) -> Self {
         Self {
-            writer,
             start_off,
             start_seq,
             pending_raw: Vec::new(),
@@ -347,27 +168,19 @@ impl StreamingPjlWriter {
         }
     }
 
-    async fn flush_pending_frame<O, F>(
+    fn compress_pending(
         &mut self,
-        objs: &O,
         codec: &dyn ZstdCodec,
-        on_upload_id: &mut F,
-    ) -> CoreResult<()>
-    where
-        O: Objects,
-        F: FnMut(&str) -> CoreResult<()>,
-    {
+        comp_off: u64,
+    ) -> CoreResult<Option<Vec<u8>>> {
         if self.pending_raw.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let comp_off = self.writer.bytes_written();
         let compressed = codec.compress(&self.pending_raw, PJL_ZSTD_LEVEL)?;
         let comp_len = u32::try_from(compressed.len())
             .map_err(|_| CoreError::PayloadTooLarge("compressed pjl frame exceeds u32".to_owned()))?;
         let raw_len = u32::try_from(self.pending_raw.len())
             .map_err(|_| CoreError::PayloadTooLarge("raw pjl frame exceeds u32".to_owned()))?;
-        self.writer.write(objs, &compressed, on_upload_id).await?;
-        drop(compressed);
         self.frames.push(FrameDirEntry {
             comp_off,
             comp_len,
@@ -382,44 +195,37 @@ impl StreamingPjlWriter {
         } else {
             self.pending_raw.clear();
         }
+        Ok(Some(compressed))
+    }
+
+    fn reset_pending_cursor(&mut self, next_line_idx: usize) -> CoreResult<()> {
+        self.pending_start_raw_off = self.total_raw_off;
+        self.pending_start_line_idx = u32::try_from(next_line_idx)
+            .map_err(|_| CoreError::PayloadTooLarge("line index exceeds u32".to_owned()))?;
+        self.pending_line_count = 0;
         Ok(())
     }
 
-    pub async fn push_line<O, F>(
-        &mut self,
-        objs: &O,
-        codec: &dyn ZstdCodec,
-        line: &[u8],
-        on_upload_id: &mut F,
-    ) -> CoreResult<LineIndexEntry>
-    where
-        O: Objects,
-        F: FnMut(&str) -> CoreResult<()>,
-    {
+    fn prepare_line(&mut self, line: &[u8]) -> CoreResult<(usize, LineIndexEntry, u64, bool)> {
         let idx = self.line_entries.len();
         let entry = LineIndexEntry::from_line(line)?;
         self.line_entries.push(entry);
-
         let wire_len = line
             .len()
             .checked_add(1)
             .ok_or_else(|| CoreError::PayloadTooLarge("line wire_len overflow".to_owned()))?;
         let wire_len_u64 = u64::try_from(wire_len)
             .map_err(|_| CoreError::PayloadTooLarge("line wire_len u64 overflow".to_owned()))?;
-
         let projected_raw = self
             .pending_raw
             .len()
             .checked_add(wire_len)
             .ok_or_else(|| CoreError::PayloadTooLarge("pjl frame raw len overflow".to_owned()))?;
-        if !self.pending_raw.is_empty() && projected_raw > PJL_FRAME_TARGET_BYTES {
-            self.flush_pending_frame(objs, codec, on_upload_id).await?;
-            self.pending_start_raw_off = self.total_raw_off;
-            self.pending_start_line_idx = u32::try_from(idx)
-                .map_err(|_| CoreError::PayloadTooLarge("line index exceeds u32".to_owned()))?;
-            self.pending_line_count = 0;
-        }
+        let flush_before = !self.pending_raw.is_empty() && projected_raw > PJL_FRAME_TARGET_BYTES;
+        Ok((idx, entry, wire_len_u64, flush_before))
+    }
 
+    fn append_line(&mut self, line: &[u8], wire_len_u64: u64) -> CoreResult<bool> {
         self.pending_raw.extend_from_slice(line);
         self.pending_raw.push(b'\n');
         self.pending_line_count = self
@@ -430,32 +236,10 @@ impl StreamingPjlWriter {
             .total_raw_off
             .checked_add(wire_len_u64)
             .ok_or_else(|| CoreError::PayloadTooLarge("pjl total_raw_off overflow".to_owned()))?;
-
-        if self.pending_raw.len() > PJL_FRAME_TARGET_BYTES {
-            self.flush_pending_frame(objs, codec, on_upload_id).await?;
-            self.pending_start_raw_off = self.total_raw_off;
-            self.pending_start_line_idx = idx
-                .checked_add(1)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| CoreError::PayloadTooLarge("line index exceeds u32".to_owned()))?;
-            self.pending_line_count = 0;
-        }
-        Ok(entry)
+        Ok(self.pending_raw.len() > PJL_FRAME_TARGET_BYTES)
     }
 
-    pub async fn finish<O, F>(
-        mut self,
-        objs: &O,
-        codec: &dyn ZstdCodec,
-        on_upload_id: &mut F,
-    ) -> CoreResult<(u64, u64, u32)>
-    where
-        O: Objects,
-        F: FnMut(&str) -> CoreResult<()>,
-    {
-        self.flush_pending_frame(objs, codec, on_upload_id).await?;
-        self.pending_raw = Vec::new();
-
+    fn encode_footer(&self, out: &mut Vec<u8>) -> CoreResult<(u64, u32)> {
         let end_off = self
             .start_off
             .checked_add(self.total_raw_off)
@@ -490,32 +274,155 @@ impl StreamingPjlWriter {
             .checked_add(8)
             .ok_or_else(|| CoreError::PayloadTooLarge("pjl skippable frame exceeds 4 GiB".to_owned()))?;
 
-        let mut footer = Vec::with_capacity(8 + payload_len_usize);
-        footer.extend_from_slice(&RFC8878_SKIPPABLE_MAGIC.to_le_bytes());
-        footer.extend_from_slice(&payload_len.to_le_bytes());
-        footer.extend_from_slice(&PJL_FOOTER_MAGIC);
-        footer.extend_from_slice(&1u16.to_le_bytes());
-        footer.extend_from_slice(&0u16.to_le_bytes());
-        footer.extend_from_slice(&self.start_off.to_le_bytes());
-        footer.extend_from_slice(&end_off.to_le_bytes());
-        footer.extend_from_slice(&self.start_seq.to_le_bytes());
-        footer.extend_from_slice(&line_count.to_le_bytes());
-        footer.extend_from_slice(&frame_count.to_le_bytes());
-        for f in &self.frames {
-            footer.extend_from_slice(&f.comp_off.to_le_bytes());
-            footer.extend_from_slice(&f.comp_len.to_le_bytes());
-            footer.extend_from_slice(&f.raw_off.to_le_bytes());
-            footer.extend_from_slice(&f.raw_len.to_le_bytes());
-            footer.extend_from_slice(&f.start_line_idx.to_le_bytes());
-            footer.extend_from_slice(&f.line_count.to_le_bytes());
-        }
-        for l in &self.line_entries {
-            footer.extend_from_slice(&l.to_le_bytes());
-        }
-        footer.extend_from_slice(&payload_len.to_le_bytes());
-        footer.extend_from_slice(&total_skippable_len.to_le_bytes());
-        footer.extend_from_slice(&PJL_TRAILER_MAGIC);
+        out.reserve(8 + payload_len_usize);
+        out.extend_from_slice(&RFC8878_SKIPPABLE_MAGIC.to_le_bytes());
+        out.extend_from_slice(&payload_len.to_le_bytes());
 
+        // 36-byte header
+        out.extend_from_slice(&PJL_FOOTER_MAGIC);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.start_off.to_le_bytes());
+        out.extend_from_slice(&end_off.to_le_bytes());
+        out.extend_from_slice(&self.start_seq.to_le_bytes());
+        out.extend_from_slice(&line_count.to_le_bytes());
+        out.extend_from_slice(&frame_count.to_le_bytes());
+
+        // Frame directory (32 bytes each)
+        for f in &self.frames {
+            out.extend_from_slice(&f.comp_off.to_le_bytes());
+            out.extend_from_slice(&f.comp_len.to_le_bytes());
+            out.extend_from_slice(&f.raw_off.to_le_bytes());
+            out.extend_from_slice(&f.raw_len.to_le_bytes());
+            out.extend_from_slice(&f.start_line_idx.to_le_bytes());
+            out.extend_from_slice(&f.line_count.to_le_bytes());
+        }
+
+        // Line integrity table (20 bytes each)
+        for l in &self.line_entries {
+            out.extend_from_slice(&l.to_le_bytes());
+        }
+
+        // 12-byte tail trailer
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&total_skippable_len.to_le_bytes());
+        out.extend_from_slice(&PJL_TRAILER_MAGIC);
+        Ok((end_off, line_count))
+    }
+}
+
+pub fn encode_pjl(
+    codec: &dyn ZstdCodec,
+    start_off: u64,
+    start_seq: u32,
+    lines: &[&[u8]],
+) -> CoreResult<Vec<u8>> {
+    let mut state = PjlFrameBuilder::new(start_off, start_seq);
+    state.line_entries.reserve(lines.len());
+    let mut out = Vec::new();
+
+    let flush = |state: &mut PjlFrameBuilder, out: &mut Vec<u8>| -> CoreResult<()> {
+        let comp_off = u64::try_from(out.len())
+            .map_err(|_| CoreError::Internal(anyhow!("pjl output offset overflow")))?;
+        if let Some(compressed) = state.compress_pending(codec, comp_off)? {
+            out.extend_from_slice(&compressed);
+        }
+        Ok(())
+    };
+
+    for &line in lines {
+        let (idx, _, wire_len_u64, flush_before) = state.prepare_line(line)?;
+        if flush_before {
+            flush(&mut state, &mut out)?;
+            state.reset_pending_cursor(idx)?;
+        }
+        if state.append_line(line, wire_len_u64)? {
+            flush(&mut state, &mut out)?;
+            let next_idx = idx
+                .checked_add(1)
+                .ok_or_else(|| CoreError::PayloadTooLarge("line index exceeds u32".to_owned()))?;
+            state.reset_pending_cursor(next_idx)?;
+        }
+    }
+
+    flush(&mut state, &mut out)?;
+    state.encode_footer(&mut out)?;
+    Ok(out)
+}
+
+/// Streaming `.pjl` encoder backed by [`BufferedObjectWriter`] (`RFC-007` §3.2.1).
+/// Produces byte-for-byte identical `.pjl` objects to [`encode_pjl`] while keeping at most
+/// one `256 KiB` raw frame + one `5 MiB` reusable slab in memory.
+pub struct StreamingPjlWriter {
+    writer: BufferedObjectWriter,
+    state: PjlFrameBuilder,
+}
+
+impl StreamingPjlWriter {
+    pub fn new(writer: BufferedObjectWriter, start_off: u64, start_seq: u32) -> Self {
+        Self {
+            writer,
+            state: PjlFrameBuilder::new(start_off, start_seq),
+        }
+    }
+
+    async fn flush_pending_frame<O, F>(
+        &mut self,
+        objs: &O,
+        codec: &dyn ZstdCodec,
+        on_upload_id: &mut F,
+    ) -> CoreResult<()>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        let comp_off = self.writer.bytes_written();
+        if let Some(compressed) = self.state.compress_pending(codec, comp_off)? {
+            self.writer.write(objs, &compressed, on_upload_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn push_line<O, F>(
+        &mut self,
+        objs: &O,
+        codec: &dyn ZstdCodec,
+        line: &[u8],
+        on_upload_id: &mut F,
+    ) -> CoreResult<LineIndexEntry>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        let (idx, entry, wire_len_u64, flush_before) = self.state.prepare_line(line)?;
+        if flush_before {
+            self.flush_pending_frame(objs, codec, on_upload_id).await?;
+            self.state.reset_pending_cursor(idx)?;
+        }
+        if self.state.append_line(line, wire_len_u64)? {
+            self.flush_pending_frame(objs, codec, on_upload_id).await?;
+            let next_idx = idx
+                .checked_add(1)
+                .ok_or_else(|| CoreError::PayloadTooLarge("line index exceeds u32".to_owned()))?;
+            self.state.reset_pending_cursor(next_idx)?;
+        }
+        Ok(entry)
+    }
+
+    pub async fn finish<O, F>(
+        mut self,
+        objs: &O,
+        codec: &dyn ZstdCodec,
+        on_upload_id: &mut F,
+    ) -> CoreResult<(u64, u64, u32)>
+    where
+        O: Objects,
+        F: FnMut(&str) -> CoreResult<()>,
+    {
+        self.flush_pending_frame(objs, codec, on_upload_id).await?;
+        self.state.pending_raw = Vec::new();
+        let mut footer = Vec::new();
+        let (end_off, line_count) = self.state.encode_footer(&mut footer)?;
         self.writer.write(objs, &footer, on_upload_id).await?;
         drop(footer);
         let pjl_bytes = self.writer.finish(objs).await?;
@@ -787,7 +694,8 @@ pub fn decode_pjl_frame_range(
     }
     let base_comp_off = footer.frames[f_lo].comp_off;
     let mut out = Vec::new();
-    for frame in &footer.frames[f_lo..=f_hi] {
+    for f_idx in f_lo..=f_hi {
+        let frame = &footer.frames[f_idx];
         let rel_comp_start = usize::try_from(frame.comp_off - base_comp_off)
             .map_err(|_| CoreError::BadRequest("frame comp_off overflow".to_owned()))?;
         let comp_len = usize::try_from(frame.comp_len)
@@ -795,76 +703,16 @@ pub fn decode_pjl_frame_range(
         let rel_comp_end = rel_comp_start
             .checked_add(comp_len)
             .ok_or_else(|| CoreError::BadRequest("frame comp_end overflow".to_owned()))?;
-        if rel_comp_end > coalesced_bytes.len() {
-            return Err(CoreError::BadRequest(
-                "coalesced pjl slice shorter than frame directory".to_owned(),
-            ));
-        }
-        let raw_len = usize::try_from(frame.raw_len)
-            .map_err(|_| CoreError::BadRequest("frame raw_len exceeds usize".to_owned()))?;
-        let raw = codec.decompress(&coalesced_bytes[rel_comp_start..rel_comp_end])?;
-        if raw.len() != raw_len {
-            return Err(CoreError::Conflict(format!(
-                "pjl frame decompressed length {} != expected {}",
-                raw.len(),
-                frame.raw_len
-            )));
-        }
-
-        let mut cursor = 0usize;
-        let mut cur_abs_off = footer
-            .start_off
-            .checked_add(frame.raw_off)
-            .ok_or_else(|| CoreError::BadRequest("pjl cur_abs_off overflow".to_owned()))?;
-        let start_idx = usize::try_from(frame.start_line_idx)
-            .map_err(|_| CoreError::BadRequest("frame start_line_idx exceeds usize".to_owned()))?;
-        let line_count = usize::try_from(frame.line_count)
-            .map_err(|_| CoreError::BadRequest("frame line_count exceeds usize".to_owned()))?;
-        let end_idx = start_idx
-            .checked_add(line_count)
-            .filter(|&e| e <= footer.lines.len())
-            .ok_or_else(|| CoreError::BadRequest("pjl frame line range out of bounds".to_owned()))?;
-        for (offset_in_frame, entry) in footer.lines[start_idx..end_idx].iter().enumerate() {
-            let line_len = usize::try_from(entry.line_len)
-                .map_err(|_| CoreError::BadRequest("pjl line_len exceeds usize".to_owned()))?;
-            let line_end = cursor
-                .checked_add(line_len)
-                .ok_or_else(|| CoreError::Conflict("pjl line_end overflow".to_owned()))?;
-            let next_cursor = line_end
-                .checked_add(1)
-                .ok_or_else(|| CoreError::Conflict("pjl next_cursor overflow".to_owned()))?;
-            if next_cursor > raw.len() || raw[line_end] != b'\n' {
-                return Err(CoreError::Conflict(
-                    "pjl frame line delimiter mismatch".to_owned(),
-                ));
-            }
-            let line_idx_u32 = u32::try_from(start_idx + offset_in_frame)
-                .map_err(|_| CoreError::BadRequest("pjl line index exceeds u32".to_owned()))?;
-            let seq = footer
-                .start_seq
-                .checked_add(line_idx_u32)
-                .ok_or_else(|| CoreError::BadRequest("pjl seq overflow".to_owned()))?;
-            let line_bytes = &raw[cursor..line_end];
-            if sha256_128(line_bytes) != entry.sha256_128 {
-                return Err(CoreError::Conflict(format!(
-                    "pjl line {seq} sha256_128 checksum mismatch",
-                )));
-            }
+        let slice = coalesced_bytes.get(rel_comp_start..rel_comp_end).ok_or_else(|| {
+            CoreError::BadRequest("coalesced pjl slice shorter than frame directory".to_owned())
+        })?;
+        let decoded = crate::pjl_cursor::decode_single_frame(codec, footer, f_idx, slice, None, None)?;
+        for (seq, offset, bytes) in decoded.iter() {
             out.push(PjlLine {
                 seq,
-                offset: cur_abs_off,
-                bytes: line_bytes.to_vec(),
+                offset,
+                bytes: bytes.to_vec(),
             });
-            cursor = next_cursor;
-            let wire_len = u64::from(entry.line_len) + 1;
-            cur_abs_off = cur_abs_off
-                .checked_add(wire_len)
-                .ok_or_else(|| CoreError::BadRequest("pjl abs_off overflow".to_owned()))?;
-        }
-        if cursor != raw.len() {
-            return Err(CoreError::Conflict(
-                "pjl frame trailing bytes after lines".to_owned(),
-            ));
         }
     }
     Ok(out)
@@ -1036,20 +884,17 @@ pub async fn verify_segments_overlap(
             .map_err(|_| CoreError::Internal(anyhow!("negative segment start_off")))?;
         let seg_end = u64::try_from(seg.end_off)
             .map_err(|_| CoreError::Internal(anyhow!("negative segment end_off")))?;
-        let size = objs.head_size(&seg.object).await.map_err(|e| match e {
-            ObjectsError::NotFound(m) => {
+        let footer = async {
+            let size = objs.head_size(&seg.object).await?;
+            fetch_pjl_footer(objs, &seg.object, size).await
+        }
+        .await
+        .map_err(|e| match e {
+            CoreError::NotFound(m) => {
                 CoreError::ServiceUnavailable(format!("sealed segment object missing: {m}"))
             }
-            other => CoreError::from(other),
+            other => other,
         })?;
-        let footer = fetch_pjl_footer(objs, &seg.object, size)
-            .await
-            .map_err(|e| match e {
-                CoreError::NotFound(m) => {
-                    CoreError::ServiceUnavailable(format!("sealed segment object missing: {m}"))
-                }
-                other => other,
-            })?;
         if footer.start_off != seg_start || footer.end_off != seg_end {
             return Err(CoreError::Conflict(format!(
                 "sealed segment {} footer range [{}, {}) != catalog [{}, {})",

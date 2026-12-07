@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::traits::{MetaRead, MetaTx, QueryTag, SqlRowCounts, SqlVal, ZstdCodec};
-use crate::{CoreError, CoreResult};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, QueryTag, SqlRowCounts, ZstdCodec};
+use crate::{CoreError, CoreResult, sql_params};
 
 pub const HOUR_MS: i64 = 3_600_000;
 pub const TELEMETRY_FLUSH_INTERVAL_MS: i64 = 60_000;
@@ -250,6 +250,64 @@ fn read_varint(data: &mut &[u8]) -> CoreResult<u64> {
     ))
 }
 
+macro_rules! for_hourly_scalars {
+    ($cb:ident) => {
+        $cb!(
+            add: [
+                do_wakes_ws_client,
+                do_wakes_ws_node,
+                do_wakes_ws_relay,
+                do_wakes_http_ingest,
+                do_wakes_http_query,
+                do_wakes_alarm_gc,
+                do_wakes_alarm_ws,
+                do_active_wall_ms,
+                worker_cpu_ms,
+                queue_cpu_ms,
+                queue_batches_ok,
+                queue_retries,
+                mem_pool_shed_503_total
+            ],
+            max_u32: heap_peak_kb,
+            max_u16: wasm_mb,
+            max_u64: db_size_bytes,
+            add2: [
+                ws_frames_in_node,
+                ws_frames_in_client,
+                ws_frames_in_relay,
+                ws_frames_out_node,
+                ws_frames_out_client,
+                ws_frames_out_relay,
+                ws_bytes_in_node,
+                ws_bytes_in_client,
+                ws_bytes_in_relay,
+                ws_bytes_out_node,
+                ws_bytes_out_client,
+                ws_bytes_out_relay,
+                ws_drops_1008,
+                ws_drops_4429,
+                r2_class_a_ops,
+                r2_class_b_ops,
+                footer_cache_hits,
+                footer_cache_misses,
+                rtc_p2p_bytes,
+                rtc_turn_bytes,
+                flush_bytes_written,
+                merge_bytes_written
+            ],
+            hists: [
+                trace_owner_ms,
+                trace_public_ms,
+                search_total_ms,
+                search_collect_ms,
+                search_project_ms,
+                ingest_stage_r2_ms,
+                node_session_rehydrate_ms
+            ]
+        );
+    };
+}
+
 impl HourlyBucket {
     /// Cloudflare decimal `GB-s` (`128 MB / 1,000 MB = 0.128`).
     #[inline]
@@ -270,57 +328,24 @@ impl HourlyBucket {
         for (dst, src) in self.query_tags.iter_mut().zip(other.query_tags.iter()) {
             dst.merge(src);
         }
-        self.do_wakes_ws_client = self.do_wakes_ws_client.saturating_add(other.do_wakes_ws_client);
-        self.do_wakes_ws_node = self.do_wakes_ws_node.saturating_add(other.do_wakes_ws_node);
-        self.do_wakes_ws_relay = self.do_wakes_ws_relay.saturating_add(other.do_wakes_ws_relay);
-        self.do_wakes_http_ingest = self.do_wakes_http_ingest.saturating_add(other.do_wakes_http_ingest);
-        self.do_wakes_http_query = self.do_wakes_http_query.saturating_add(other.do_wakes_http_query);
-        self.do_wakes_alarm_gc = self.do_wakes_alarm_gc.saturating_add(other.do_wakes_alarm_gc);
-        self.do_wakes_alarm_ws = self.do_wakes_alarm_ws.saturating_add(other.do_wakes_alarm_ws);
-        self.do_active_wall_ms = self.do_active_wall_ms.saturating_add(other.do_active_wall_ms);
-
-        self.worker_cpu_ms = self.worker_cpu_ms.saturating_add(other.worker_cpu_ms);
-        self.queue_cpu_ms = self.queue_cpu_ms.saturating_add(other.queue_cpu_ms);
-        self.queue_batches_ok = self.queue_batches_ok.saturating_add(other.queue_batches_ok);
-        self.queue_retries = self.queue_retries.saturating_add(other.queue_retries);
-        self.mem_pool_shed_503_total = self
-            .mem_pool_shed_503_total
-            .saturating_add(other.mem_pool_shed_503_total);
-        self.heap_peak_kb = self.heap_peak_kb.max(other.heap_peak_kb);
-        self.wasm_mb = self.wasm_mb.max(other.wasm_mb);
-        self.db_size_bytes = self.db_size_bytes.max(other.db_size_bytes);
-
-        self.ws_frames_in_node = self.ws_frames_in_node.saturating_add(other.ws_frames_in_node);
-        self.ws_frames_in_client = self.ws_frames_in_client.saturating_add(other.ws_frames_in_client);
-        self.ws_frames_in_relay = self.ws_frames_in_relay.saturating_add(other.ws_frames_in_relay);
-        self.ws_frames_out_node = self.ws_frames_out_node.saturating_add(other.ws_frames_out_node);
-        self.ws_frames_out_client = self.ws_frames_out_client.saturating_add(other.ws_frames_out_client);
-        self.ws_frames_out_relay = self.ws_frames_out_relay.saturating_add(other.ws_frames_out_relay);
-        self.ws_bytes_in_node = self.ws_bytes_in_node.saturating_add(other.ws_bytes_in_node);
-        self.ws_bytes_in_client = self.ws_bytes_in_client.saturating_add(other.ws_bytes_in_client);
-        self.ws_bytes_in_relay = self.ws_bytes_in_relay.saturating_add(other.ws_bytes_in_relay);
-        self.ws_bytes_out_node = self.ws_bytes_out_node.saturating_add(other.ws_bytes_out_node);
-        self.ws_bytes_out_client = self.ws_bytes_out_client.saturating_add(other.ws_bytes_out_client);
-        self.ws_bytes_out_relay = self.ws_bytes_out_relay.saturating_add(other.ws_bytes_out_relay);
-        self.ws_drops_1008 = self.ws_drops_1008.saturating_add(other.ws_drops_1008);
-        self.ws_drops_4429 = self.ws_drops_4429.saturating_add(other.ws_drops_4429);
-        self.r2_class_a_ops = self.r2_class_a_ops.saturating_add(other.r2_class_a_ops);
-        self.r2_class_b_ops = self.r2_class_b_ops.saturating_add(other.r2_class_b_ops);
-        self.footer_cache_hits = self.footer_cache_hits.saturating_add(other.footer_cache_hits);
-        self.footer_cache_misses = self.footer_cache_misses.saturating_add(other.footer_cache_misses);
-        self.rtc_p2p_bytes = self.rtc_p2p_bytes.saturating_add(other.rtc_p2p_bytes);
-        self.rtc_turn_bytes = self.rtc_turn_bytes.saturating_add(other.rtc_turn_bytes);
-        self.flush_bytes_written = self.flush_bytes_written.saturating_add(other.flush_bytes_written);
-        self.merge_bytes_written = self.merge_bytes_written.saturating_add(other.merge_bytes_written);
-
-        self.trace_owner_ms.merge(&other.trace_owner_ms);
-        self.trace_public_ms.merge(&other.trace_public_ms);
-        self.search_total_ms.merge(&other.search_total_ms);
-        self.search_collect_ms.merge(&other.search_collect_ms);
-        self.search_project_ms.merge(&other.search_project_ms);
-        self.ingest_stage_r2_ms.merge(&other.ingest_stage_r2_ms);
-        self.node_session_rehydrate_ms
-            .merge(&other.node_session_rehydrate_ms);
+        macro_rules! do_merge {
+            (
+                add: [$($a:ident),*],
+                max_u32: $m32:ident,
+                max_u16: $m16:ident,
+                max_u64: $m64:ident,
+                add2: [$($b:ident),*],
+                hists: [$($h:ident),*]
+            ) => {
+                $(self.$a = self.$a.saturating_add(other.$a);)*
+                self.$m32 = self.$m32.max(other.$m32);
+                self.$m16 = self.$m16.max(other.$m16);
+                self.$m64 = self.$m64.max(other.$m64);
+                $(self.$b = self.$b.saturating_add(other.$b);)*
+                $(self.$h.merge(&other.$h);)*
+            };
+        }
+        for_hourly_scalars!(do_merge);
     }
 
     pub fn encode_binary(&self) -> Vec<u8> {
@@ -331,70 +356,37 @@ impl HourlyBucket {
             write_varint(qt.rows_written, &mut out);
             write_varint(qt.vm_steps, &mut out);
         }
-        for v in [
-            self.do_wakes_ws_client,
-            self.do_wakes_ws_node,
-            self.do_wakes_ws_relay,
-            self.do_wakes_http_ingest,
-            self.do_wakes_http_query,
-            self.do_wakes_alarm_gc,
-            self.do_wakes_alarm_ws,
-            self.do_active_wall_ms,
-            self.worker_cpu_ms,
-            self.queue_cpu_ms,
-            self.queue_batches_ok,
-            self.queue_retries,
-            self.mem_pool_shed_503_total,
-            u64::from(self.heap_peak_kb),
-            u64::from(self.wasm_mb),
-            self.db_size_bytes,
-            self.ws_frames_in_node,
-            self.ws_frames_in_client,
-            self.ws_frames_in_relay,
-            self.ws_frames_out_node,
-            self.ws_frames_out_client,
-            self.ws_frames_out_relay,
-            self.ws_bytes_in_node,
-            self.ws_bytes_in_client,
-            self.ws_bytes_in_relay,
-            self.ws_bytes_out_node,
-            self.ws_bytes_out_client,
-            self.ws_bytes_out_relay,
-            self.ws_drops_1008,
-            self.ws_drops_4429,
-            self.r2_class_a_ops,
-            self.r2_class_b_ops,
-            self.footer_cache_hits,
-            self.footer_cache_misses,
-            self.rtc_p2p_bytes,
-            self.rtc_turn_bytes,
-            self.flush_bytes_written,
-            self.merge_bytes_written,
-        ] {
-            write_varint(v, &mut out);
-        }
-        for hist in [
-            &self.trace_owner_ms,
-            &self.trace_public_ms,
-            &self.search_total_ms,
-            &self.search_collect_ms,
-            &self.search_project_ms,
-            &self.ingest_stage_r2_ms,
-            &self.node_session_rehydrate_ms,
-        ] {
-            let mut mask = 0u16;
-            for (i, &c) in hist.buckets.iter().enumerate() {
-                if c != 0 {
-                    mask |= 1u16 << i;
+        macro_rules! do_encode {
+            (
+                add: [$($a:ident),*],
+                max_u32: $m32:ident,
+                max_u16: $m16:ident,
+                max_u64: $m64:ident,
+                add2: [$($b:ident),*],
+                hists: [$($h:ident),*]
+            ) => {
+                $(write_varint(self.$a, &mut out);)*
+                write_varint(u64::from(self.$m32), &mut out);
+                write_varint(u64::from(self.$m16), &mut out);
+                write_varint(self.$m64, &mut out);
+                $(write_varint(self.$b, &mut out);)*
+                for hist in [$(&self.$h),*] {
+                    let mut mask = 0u16;
+                    for (i, &c) in hist.buckets.iter().enumerate() {
+                        if c != 0 {
+                            mask |= 1u16 << i;
+                        }
+                    }
+                    out.extend_from_slice(&mask.to_le_bytes());
+                    for (i, &c) in hist.buckets.iter().enumerate() {
+                        if (mask & (1u16 << i)) != 0 {
+                            write_varint(u64::from(c), &mut out);
+                        }
+                    }
                 }
-            }
-            out.extend_from_slice(&mask.to_le_bytes());
-            for (i, &c) in hist.buckets.iter().enumerate() {
-                if (mask & (1u16 << i)) != 0 {
-                    write_varint(u64::from(c), &mut out);
-                }
-            }
+            };
         }
+        for_hourly_scalars!(do_encode);
         out
     }
 
@@ -411,67 +403,37 @@ impl HourlyBucket {
             qt.rows_written = read_varint(&mut cur)?;
             qt.vm_steps = read_varint(&mut cur)?;
         }
-        bucket.do_wakes_ws_client = read_varint(&mut cur)?;
-        bucket.do_wakes_ws_node = read_varint(&mut cur)?;
-        bucket.do_wakes_ws_relay = read_varint(&mut cur)?;
-        bucket.do_wakes_http_ingest = read_varint(&mut cur)?;
-        bucket.do_wakes_http_query = read_varint(&mut cur)?;
-        bucket.do_wakes_alarm_gc = read_varint(&mut cur)?;
-        bucket.do_wakes_alarm_ws = read_varint(&mut cur)?;
-        bucket.do_active_wall_ms = read_varint(&mut cur)?;
-        bucket.worker_cpu_ms = read_varint(&mut cur)?;
-        bucket.queue_cpu_ms = read_varint(&mut cur)?;
-        bucket.queue_batches_ok = read_varint(&mut cur)?;
-        bucket.queue_retries = read_varint(&mut cur)?;
-        bucket.mem_pool_shed_503_total = read_varint(&mut cur)?;
-        bucket.heap_peak_kb = u32::try_from(read_varint(&mut cur)?)?;
-        bucket.wasm_mb = u16::try_from(read_varint(&mut cur)?)?;
-        bucket.db_size_bytes = read_varint(&mut cur)?;
-        bucket.ws_frames_in_node = read_varint(&mut cur)?;
-        bucket.ws_frames_in_client = read_varint(&mut cur)?;
-        bucket.ws_frames_in_relay = read_varint(&mut cur)?;
-        bucket.ws_frames_out_node = read_varint(&mut cur)?;
-        bucket.ws_frames_out_client = read_varint(&mut cur)?;
-        bucket.ws_frames_out_relay = read_varint(&mut cur)?;
-        bucket.ws_bytes_in_node = read_varint(&mut cur)?;
-        bucket.ws_bytes_in_client = read_varint(&mut cur)?;
-        bucket.ws_bytes_in_relay = read_varint(&mut cur)?;
-        bucket.ws_bytes_out_node = read_varint(&mut cur)?;
-        bucket.ws_bytes_out_client = read_varint(&mut cur)?;
-        bucket.ws_bytes_out_relay = read_varint(&mut cur)?;
-        bucket.ws_drops_1008 = read_varint(&mut cur)?;
-        bucket.ws_drops_4429 = read_varint(&mut cur)?;
-        bucket.r2_class_a_ops = read_varint(&mut cur)?;
-        bucket.r2_class_b_ops = read_varint(&mut cur)?;
-        bucket.footer_cache_hits = read_varint(&mut cur)?;
-        bucket.footer_cache_misses = read_varint(&mut cur)?;
-        bucket.rtc_p2p_bytes = read_varint(&mut cur)?;
-        bucket.rtc_turn_bytes = read_varint(&mut cur)?;
-        bucket.flush_bytes_written = read_varint(&mut cur)?;
-        bucket.merge_bytes_written = read_varint(&mut cur)?;
-
-        for hist in [
-            &mut bucket.trace_owner_ms,
-            &mut bucket.trace_public_ms,
-            &mut bucket.search_total_ms,
-            &mut bucket.search_collect_ms,
-            &mut bucket.search_project_ms,
-            &mut bucket.ingest_stage_r2_ms,
-            &mut bucket.node_session_rehydrate_ms,
-        ] {
-            if cur.len() < 2 {
-                return Err(CoreError::BadRequest(
-                    "truncated telemetry histogram mask".to_owned(),
-                ));
-            }
-            let mask = u16::from_le_bytes(cur[0..2].try_into().unwrap());
-            cur = &cur[2..];
-            for i in 0..LATENCY_BUCKETS {
-                if (mask & (1u16 << i)) != 0 {
-                    hist.buckets[i] = u32::try_from(read_varint(&mut cur)?)?;
+        macro_rules! do_decode {
+            (
+                add: [$($a:ident),*],
+                max_u32: $m32:ident,
+                max_u16: $m16:ident,
+                max_u64: $m64:ident,
+                add2: [$($b:ident),*],
+                hists: [$($h:ident),*]
+            ) => {
+                $(bucket.$a = read_varint(&mut cur)?;)*
+                bucket.$m32 = u32::try_from(read_varint(&mut cur)?)?;
+                bucket.$m16 = u16::try_from(read_varint(&mut cur)?)?;
+                bucket.$m64 = read_varint(&mut cur)?;
+                $(bucket.$b = read_varint(&mut cur)?;)*
+                for hist in [$(&mut bucket.$h),*] {
+                    if cur.len() < 2 {
+                        return Err(CoreError::BadRequest(
+                            "truncated telemetry histogram mask".to_owned(),
+                        ));
+                    }
+                    let mask = u16::from_le_bytes(cur[0..2].try_into().unwrap());
+                    cur = &cur[2..];
+                    for i in 0..LATENCY_BUCKETS {
+                        if (mask & (1u16 << i)) != 0 {
+                            hist.buckets[i] = u32::try_from(read_varint(&mut cur)?)?;
+                        }
+                    }
                 }
-            }
+            };
         }
+        for_hourly_scalars!(do_decode);
         if !cur.is_empty() {
             return Err(CoreError::BadRequest(
                 "trailing bytes in HourlyBucket payload".to_owned(),
@@ -622,19 +584,7 @@ impl AnomalyKind {
     }
 
     pub fn from_kind_str(s: &str) -> Option<Self> {
-        match s {
-            "slow_search" => Some(Self::SlowSearch),
-            "slow_trace" => Some(Self::SlowTrace),
-            "http_5xx" => Some(Self::Http5xx),
-            "search_busy" => Some(Self::SearchBusy),
-            "mem_watermark_96mb" => Some(Self::MemWatermark96mb),
-            "oom_128mb" => Some(Self::Oom128mb),
-            "cpu_exceeded" => Some(Self::CpuExceeded),
-            "queue_retry" => Some(Self::QueueRetry),
-            "job_quarantined" => Some(Self::JobQuarantined),
-            "gc_error" => Some(Self::GcError),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 }
 
@@ -785,12 +735,11 @@ pub fn flush_hourly_bucket_tx(
     hour_utc_val: i64,
     delta: &HourlyBucket,
 ) -> CoreResult<()> {
-    let existing = tx.query_opt(
+    let mut merged = match tx.query_scalar::<Vec<u8>>(
         "SELECT payload FROM telemetry_hourly WHERE hour_utc = ?1",
-        &[SqlVal::Int(hour_utc_val)],
-    )?;
-    let mut merged = match existing {
-        Some(row) => HourlyBucket::decode_zstd(codec, row.get_blob(0)?)?,
+        sql_params![hour_utc_val],
+    )? {
+        Some(blob) => HourlyBucket::decode_zstd(codec, &blob)?,
         None => HourlyBucket::default(),
     };
     merged.merge(delta);
@@ -798,7 +747,7 @@ pub fn flush_hourly_bucket_tx(
     tx.execute(
         "INSERT INTO telemetry_hourly (hour_utc, payload) VALUES (?1, ?2)
          ON CONFLICT(hour_utc) DO UPDATE SET payload = excluded.payload",
-        &[SqlVal::Int(hour_utc_val), SqlVal::Blob(payload)],
+        sql_params![hour_utc_val, payload],
     )?;
     prune_telemetry_hourly(tx, TELEMETRY_HOURLY_RETENTION_ROWS)?;
     Ok(())
@@ -817,27 +766,22 @@ pub fn load_hourly_buckets(
          WHERE hour_utc >= ?1
          ORDER BY hour_utc ASC
          LIMIT ?2",
-        &[SqlVal::Int(since_hour_utc), SqlVal::Int(lim)],
+        sql_params![since_hour_utc, lim],
     )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let h = row.get_i64(0)?;
-        let b = HourlyBucket::decode_zstd(codec, row.get_blob(1)?)?;
-        out.push((h, b));
-    }
-    Ok(out)
+    rows.into_iter()
+        .map(|row| Ok((row.get_i64(0)?, HourlyBucket::decode_zstd(codec, row.get_blob(1)?)?)))
+        .collect()
 }
 
 /// Retains at most `keep_rows` (default `2,160` = 90 days) most recent rows in `telemetry_hourly`.
 pub fn prune_telemetry_hourly(tx: &mut dyn MetaTx, keep_rows: usize) -> CoreResult<usize> {
-    let deleted = tx.execute(
+    Ok(tx.execute(
         "DELETE FROM telemetry_hourly
          WHERE hour_utc NOT IN (
              SELECT hour_utc FROM telemetry_hourly ORDER BY hour_utc DESC LIMIT ?1
          )",
-        &[SqlVal::Int(keep_rows as i64)],
-    )?;
-    Ok(deleted)
+        sql_params![keep_rows as i64],
+    )?)
 }
 
 /// Inserts an allowlisted anomaly row (`<= 512 B` JSON detail) and ring-prunes
@@ -853,12 +797,7 @@ pub fn insert_telemetry_anomaly(
     let detail_json = detail.to_bounded_json()?;
     tx.execute(
         "INSERT INTO telemetry_anomalies (at_ms, kind, entry, detail) VALUES (?1, ?2, ?3, ?4)",
-        &[
-            SqlVal::Int(at_ms),
-            SqlVal::Text(kind.as_str().to_owned()),
-            SqlVal::Text(entry.to_owned()),
-            SqlVal::Text(detail_json),
-        ],
+        sql_params![at_ms, kind.as_str(), entry, detail_json],
     )?;
     prune_telemetry_anomalies(tx, TELEMETRY_ANOMALIES_MAX_ROWS)?;
     Ok(())
@@ -885,14 +824,13 @@ pub fn record_rate_limited_anomaly(
 
 /// Retains at most `keep_rows` (default `200`) most recent rows in `telemetry_anomalies`.
 pub fn prune_telemetry_anomalies(tx: &mut dyn MetaTx, keep_rows: usize) -> CoreResult<usize> {
-    let deleted = tx.execute(
+    Ok(tx.execute(
         "DELETE FROM telemetry_anomalies
          WHERE seq NOT IN (
              SELECT seq FROM telemetry_anomalies ORDER BY seq DESC LIMIT ?1
          )",
-        &[SqlVal::Int(keep_rows as i64)],
-    )?;
-    Ok(deleted)
+        sql_params![keep_rows as i64],
+    )?)
 }
 
 /// Lists recent anomalies ordered newest-first (`limit` clamped to `<= 200`).
@@ -903,24 +841,22 @@ pub fn list_telemetry_anomalies(
     let lim = limit.clamp(1, TELEMETRY_ANOMALIES_MAX_ROWS) as i64;
     let rows = r.query(
         "SELECT seq, at_ms, kind, entry, detail FROM telemetry_anomalies ORDER BY seq DESC LIMIT ?1",
-        &[SqlVal::Int(lim)],
+        sql_params![lim],
     )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let kind_str = row.get_str(2)?;
-        let kind = AnomalyKind::from_kind_str(kind_str).ok_or_else(|| {
-            CoreError::BadRequest(format!("unknown anomaly kind in DB: {kind_str:?}"))
-        })?;
-        let detail = AnomalyDetail::from_json(row.get_str(4)?)?;
-        out.push(TelemetryAnomalyRow {
-            seq: row.get_i64(0)?,
-            at_ms: row.get_i64(1)?,
-            kind,
-            entry: row.get_str(3)?.to_owned(),
-            detail,
-        });
-    }
-    Ok(out)
+    rows.into_iter()
+        .map(|row| {
+            let mut c = row.cursor();
+            let seq = c.take()?;
+            let at_ms = c.take()?;
+            let kind_str = c.str()?;
+            let kind = AnomalyKind::from_kind_str(kind_str).ok_or_else(|| {
+                CoreError::BadRequest(format!("unknown anomaly kind in DB: {kind_str:?}"))
+            })?;
+            let entry = c.take()?;
+            let detail = AnomalyDetail::from_json(c.str()?)?;
+            Ok(TelemetryAnomalyRow { seq, at_ms, kind, entry, detail })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1045,7 +981,7 @@ mod tests {
                 assert!(payload.len() <= MAX_HOURLY_BUCKET_BYTES);
                 tx.execute(
                     "INSERT INTO telemetry_hourly (hour_utc, payload) VALUES (?1, ?2)",
-                    &[SqlVal::Int(h), SqlVal::Blob(payload)],
+                    sql_params![h, payload],
                 )?;
             }
             let pruned = prune_telemetry_hourly(tx, TELEMETRY_HOURLY_RETENTION_ROWS)?;

@@ -9,7 +9,7 @@ mod wasm_do {
         AuthError, IceServersResponse, TurnHttpClient, cloudflare_turn_url,
         parse_cloudflare_turn_response,
     };
-    use pika_backend::handlers::HandlerContext;
+    use pika_backend::handlers::{DispatchEffects, HandlerContext};
     use pika_backend::jobs::JobMessage;
     use pika_backend::platform::{
         DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES, IsolateCaps,
@@ -87,18 +87,15 @@ mod wasm_do {
             init.with_method(Method::Post)
                 .with_headers(headers)
                 .with_body(Some(JsValue::from_str(&payload)));
-            let req = Request::new_with_init(&url, &init)
-                .map_err(|_| AuthError::new(502, "turn_upstream_error"))?;
-            let mut resp = Fetch::Request(req)
-                .send()
-                .await
-                .map_err(|_| AuthError::new(502, "turn_upstream_error"))?;
+            let err = || AuthError::new(502, "turn_upstream_error");
+            let req = Request::new_with_init(&url, &init).map_err(|_| err())?;
+            let mut resp = Fetch::Request(req).send().await.map_err(|_| err())?;
             if !(200..300).contains(&resp.status_code()) {
-                return Err(AuthError::new(502, "turn_upstream_error"));
+                return Err(err());
             }
             let body = read_response_bounded(&mut resp, 64 * 1024)
                 .await
-                .map_err(|_| AuthError::new(502, "turn_upstream_error"))?;
+                .map_err(|_| err())?;
             parse_cloudflare_turn_response(&body)
         }
     }
@@ -166,6 +163,43 @@ mod wasm_do {
             vec![("content-type".to_owned(), "application/json".to_owned())],
             bytes,
         )
+    }
+
+    fn json_err(status: u16, error: impl Into<String>) -> Result<Response> {
+        json_response(status, &serde_json::json!({ "error": error.into() }))
+    }
+
+    fn body_read_err(code: u16) -> Result<Response> {
+        if code == 413 {
+            json_err(413, "payload_too_large")
+        } else {
+            json_err(400, "bad_request")
+        }
+    }
+
+    fn core_rpc<T: pika_backend::serde::Serialize>(res: pika_core::CoreResult<T>) -> Result<Response> {
+        match res {
+            Ok(resp) => json_response(200, &resp),
+            Err(e) => json_err(e.http_status(), e.to_string()),
+        }
+    }
+
+    macro_rules! parse_rpc {
+        ($body:expr) => {
+            match serde_json::from_slice($body) {
+                Ok(v) => v,
+                Err(_) => return json_err(400, "bad_request"),
+            }
+        };
+    }
+
+    macro_rules! status_rpc {
+        ($res:expr) => {
+            match $res {
+                Ok(resp) => json_response(200, &resp),
+                Err(e) => json_err(e.status, e.error),
+            }
+        };
     }
 
     #[durable_object]
@@ -264,6 +298,19 @@ mod wasm_do {
             let _ = self.telemetry.maybe_flush(&self.meta, &codec, now_ms);
         }
 
+        async fn flush_effects(&self, effects: DispatchEffects) {
+            if let Ok(queue) = self.env.queue("PIKA_JOBS") {
+                for (job, delay_secs) in effects.queued_jobs {
+                    if delay_secs.is_none() {
+                        let _ = queue.send(&job).await;
+                    }
+                }
+            }
+            if let Some(alarm_ms) = effects.schedule_alarm_ms {
+                let _ = self.schedule_alarm_at(alarm_ms).await;
+            }
+        }
+
         async fn handle_internal_rpc(
             &self,
             path: &str,
@@ -277,10 +324,7 @@ mod wasm_do {
             };
             let body = match read_request_bounded(req, max_bytes).await {
                 Ok(b) => b,
-                Err(413) => {
-                    return json_response(413, &serde_json::json!({ "error": "payload_too_large" }));
-                }
-                Err(_) => return json_response(400, &serde_json::json!({ "error": "bad_request" })),
+                Err(code) => return body_read_err(code),
             };
 
             let engine_cfg = EngineConfig::default();
@@ -290,71 +334,25 @@ mod wasm_do {
 
             match path {
                 "/__internal/auth-node" => {
-                    let parsed: AuthNodeReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
-                    match do_auth_node(meta, &parsed) {
-                        Ok(resp) => json_response(200, &resp),
-                        Err(e) => json_response(e.status, &serde_json::json!({ "error": e.error })),
-                    }
+                    let parsed: AuthNodeReq = parse_rpc!(&body);
+                    status_rpc!(do_auth_node(meta, &parsed))
                 }
                 "/__internal/auth-owner" => {
-                    let parsed: AuthOwnerReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
+                    let parsed: AuthOwnerReq = parse_rpc!(&body);
                     let worker_cfg = crate::worker_config_from_env(&self.env);
-                    match do_auth_owner(meta, &worker_cfg, &clock, &parsed) {
-                        Ok(resp) => json_response(200, &resp),
-                        Err(e) => json_response(e.status, &serde_json::json!({ "error": e.error })),
-                    }
+                    status_rpc!(do_auth_owner(meta, &worker_cfg, &clock, &parsed))
                 }
                 "/__internal/session-read-plan" => {
-                    let parsed: SessionReadPlanReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
-                    match do_session_read_plan(&engine_cfg, meta, &clock, &parsed) {
-                        Ok(resp) => json_response(200, &resp),
-                        Err(e) => json_response(e.status, &serde_json::json!({ "error": e.error })),
-                    }
+                    let parsed: SessionReadPlanReq = parse_rpc!(&body);
+                    status_rpc!(do_session_read_plan(&engine_cfg, meta, &clock, &parsed))
                 }
                 "/__internal/register-intents" => {
-                    let parsed: RegisterIntentsReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
-                    match do_register_intents(meta, parsed) {
-                        Ok(()) => json_response(200, &serde_json::json!({ "ok": true })),
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
-                    }
+                    let parsed: RegisterIntentsReq = parse_rpc!(&body);
+                    core_rpc(do_register_intents(meta, parsed).map(|()| serde_json::json!({ "ok": true })))
                 }
                 "/__internal/ingest-heads" => {
-                    let parsed: IngestHeadsReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
-                    match do_ingest_heads(meta, &parsed) {
-                        Ok(resp) => json_response(200, &resp),
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
-                    }
+                    let parsed: IngestHeadsReq = parse_rpc!(&body);
+                    core_rpc(do_ingest_heads(meta, &parsed))
                 }
                 "/__internal/commit-batch" => {
                     match do_commit_batch(
@@ -369,92 +367,34 @@ mod wasm_do {
                     .await
                     {
                         Ok((resp, effects)) => {
-                            if let Ok(queue) = self.env.queue("PIKA_JOBS") {
-                                for (job, delay_secs) in effects.queued_jobs {
-                                    if delay_secs.is_none() {
-                                        let _ = queue.send(&job).await;
-                                    }
-                                }
-                            }
-                            if let Some(alarm_ms) = effects.schedule_alarm_ms {
-                                let _ = self.schedule_alarm_at(alarm_ms).await;
-                            }
+                            self.flush_effects(effects).await;
                             json_response(200, &resp)
                         }
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
+                        Err(e) => json_err(e.http_status(), e.to_string()),
                     }
                 }
                 "/__internal/read-pin" => {
-                    let parsed: ReadPinRpcReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
-                    match do_acquire_read_pin(&engine_cfg, meta, &clock, &parsed) {
-                        Ok(resp) => json_response(200, &resp),
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
-                    }
+                    let parsed: ReadPinRpcReq = parse_rpc!(&body);
+                    core_rpc(do_acquire_read_pin(&engine_cfg, meta, &clock, &parsed))
                 }
                 "/__internal/read-tail-chunk" => {
-                    let parsed: ReadTailChunkReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
+                    let parsed: ReadTailChunkReq = parse_rpc!(&body);
                     match do_read_tail_chunk(meta, &parsed) {
                         Ok(Some(resp)) => json_response(200, &resp),
-                        Ok(None) => json_response(404, &serde_json::json!({ "error": "not_found" })),
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
+                        Ok(None) => json_err(404, "not_found"),
+                        Err(e) => json_err(e.http_status(), e.to_string()),
                     }
                 }
                 "/__internal/search-plan" => {
-                    let parsed: SearchPlanRpcReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
-                    match do_search_plan(&engine_cfg, meta, &clock, &parsed) {
-                        Ok(resp) => json_response(200, &resp),
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
-                    }
+                    let parsed: SearchPlanRpcReq = parse_rpc!(&body);
+                    core_rpc(do_search_plan(&engine_cfg, meta, &clock, &parsed))
                 }
                 "/__internal/job-begin" => {
-                    let job: JobMessage = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
-                    match do_job_begin(&engine_cfg, meta, &codec, &clock, &prices, &job) {
-                        Ok(resp) => json_response(200, &resp),
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
-                    }
+                    let job: JobMessage = parse_rpc!(&body);
+                    core_rpc(do_job_begin(&engine_cfg, meta, &codec, &clock, &prices, &job))
                 }
                 "/__internal/job-commit" => {
-                    let commit_req: JobCommitRpcReq = match serde_json::from_slice(&body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return json_response(400, &serde_json::json!({ "error": "bad_request" }));
-                        }
-                    };
+                    let commit_req: JobCommitRpcReq = parse_rpc!(&body);
                     match do_job_commit(&engine_cfg, meta, &clock, commit_req) {
                         Ok(resp) => {
                             if let Some(alarm_ms) = resp.followup_alarm_ms {
@@ -462,13 +402,10 @@ mod wasm_do {
                             }
                             json_response(200, &resp)
                         }
-                        Err(e) => json_response(
-                            e.http_status(),
-                            &serde_json::json!({ "error": e.to_string() }),
-                        ),
+                        Err(e) => json_err(e.http_status(), e.to_string()),
                     }
                 }
-                _ => json_response(404, &serde_json::json!({ "error": "not_found" })),
+                _ => json_err(404, "not_found"),
             }
         }
     }
@@ -572,7 +509,7 @@ mod wasm_do {
                     != Some(INTERNAL_JOB_HEADER_VALUE)
                 {
                     self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
-                    return json_response(404, &serde_json::json!({ "error": "not_found" }));
+                    return json_err(404, "not_found");
                 }
                 let trigger = if path == "/__internal/commit-batch" {
                     "ingest"
@@ -613,16 +550,9 @@ mod wasm_do {
             } else {
                 match read_request_bounded(&mut req, DO_MAX_CONTROL_RPC_BYTES).await {
                     Ok(b) => b,
-                    Err(413) => {
+                    Err(code) => {
                         self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
-                        return json_response(
-                            413,
-                            &serde_json::json!({ "error": "payload_too_large" }),
-                        );
-                    }
-                    Err(_) => {
-                        self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
-                        return json_response(400, &serde_json::json!({ "error": "bad_request" }));
+                        return body_read_err(code);
                     }
                 }
             };
@@ -673,16 +603,7 @@ mod wasm_do {
             )
             .await;
 
-            if let Ok(queue) = self.env.queue("PIKA_JOBS") {
-                for (job, delay_secs) in effects.queued_jobs {
-                    if delay_secs.is_none() {
-                        let _ = queue.send(&job).await;
-                    }
-                }
-            }
-            if let Some(alarm_ms) = effects.schedule_alarm_ms {
-                let _ = self.schedule_alarm_at(alarm_ms).await;
-            }
+            self.flush_effects(effects).await;
 
             self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
 

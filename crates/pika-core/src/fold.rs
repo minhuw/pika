@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 
 use anyhow::anyhow;
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -20,7 +20,8 @@ use crate::pricing::{ESTIMATED, RECORDED, UNPRICED, needs_price};
 use crate::redact::{self, Scope, scrub_text};
 use crate::requests::{self, MAX_TIME_MS};
 use crate::search_seam::{self, DocDraft, Retraction, SearchDoc, SearchKind};
-use crate::traits::{MetaRead, MetaTx, ZstdCodec};
+use crate::sql_params;
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, ZstdCodec};
 use crate::util::{
     bare_model, basename, canonicalize_project_root, cut_bytes, cut_chars,
     is_canonical_project_key, local_project_key, parse_iso_ms, parse_json_lenient,
@@ -76,16 +77,21 @@ pub fn is_memory_tool(name: &str) -> bool {
     MEMORY_TOOL_NAMES.contains(&name)
 }
 
+fn calls_contain_memory_tool(nested: &Value) -> bool {
+    nested
+        .get("calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|call| str_field(call, "name").is_some_and(is_memory_tool))
+}
+
 pub fn nested_memory(message: &Value) -> bool {
     message
         .get("details")
         .and_then(|d| d.get("nestedCalls"))
         .or_else(|| message.get("nestedCalls"))
-        .and_then(|nested| nested.get("calls"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|call| str_field(call, "name").is_some_and(is_memory_tool))
+        .is_some_and(calls_contain_memory_tool)
 }
 
 #[inline]
@@ -209,24 +215,29 @@ impl SessionDayAgg {
     pub const BYTE_LEN: usize = 17 * 8;
 
     pub fn encode(&self) -> Vec<u8> {
+        let words: [u64; 17] = [
+            self.requests as u64,
+            self.input as u64,
+            self.output as u64,
+            self.cache_read as u64,
+            self.cache_write as u64,
+            self.cost.to_bits(),
+            self.estimated_cost.to_bits(),
+            self.unpriced_requests as u64,
+            self.completed as u64,
+            self.failed as u64,
+            self.aborted as u64,
+            self.unknown as u64,
+            self.ttft_sum_ms.to_bits(),
+            self.ttft_calls as u64,
+            self.rate_output_sum.to_bits(),
+            self.rate_elapsed_sum_ms.to_bits(),
+            self.rate_calls as u64,
+        ];
         let mut out = Vec::with_capacity(Self::BYTE_LEN);
-        out.extend_from_slice(&self.requests.to_le_bytes());
-        out.extend_from_slice(&self.input.to_le_bytes());
-        out.extend_from_slice(&self.output.to_le_bytes());
-        out.extend_from_slice(&self.cache_read.to_le_bytes());
-        out.extend_from_slice(&self.cache_write.to_le_bytes());
-        out.extend_from_slice(&self.cost.to_le_bytes());
-        out.extend_from_slice(&self.estimated_cost.to_le_bytes());
-        out.extend_from_slice(&self.unpriced_requests.to_le_bytes());
-        out.extend_from_slice(&self.completed.to_le_bytes());
-        out.extend_from_slice(&self.failed.to_le_bytes());
-        out.extend_from_slice(&self.aborted.to_le_bytes());
-        out.extend_from_slice(&self.unknown.to_le_bytes());
-        out.extend_from_slice(&self.ttft_sum_ms.to_le_bytes());
-        out.extend_from_slice(&self.ttft_calls.to_le_bytes());
-        out.extend_from_slice(&self.rate_output_sum.to_le_bytes());
-        out.extend_from_slice(&self.rate_elapsed_sum_ms.to_le_bytes());
-        out.extend_from_slice(&self.rate_calls.to_le_bytes());
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
         out
     }
 
@@ -238,12 +249,9 @@ impl SessionDayAgg {
                 Self::BYTE_LEN
             )));
         }
-        let i = |idx: usize| -> i64 {
-            i64::from_le_bytes(bytes[idx * 8..(idx + 1) * 8].try_into().unwrap())
-        };
-        let f = |idx: usize| -> f64 {
-            f64::from_le_bytes(bytes[idx * 8..(idx + 1) * 8].try_into().unwrap())
-        };
+        let w = |idx: usize| u64::from_le_bytes(bytes[idx * 8..(idx + 1) * 8].try_into().unwrap());
+        let i = |idx: usize| w(idx) as i64;
+        let f = |idx: usize| f64::from_bits(w(idx));
         Ok(Self {
             requests: i(0),
             input: i(1),
@@ -263,6 +271,26 @@ impl SessionDayAgg {
             rate_elapsed_sum_ms: f(15),
             rate_calls: i(16),
         })
+    }
+
+    fn add_assign(&mut self, d: &Self) {
+        self.requests += d.requests;
+        self.input += d.input;
+        self.output += d.output;
+        self.cache_read += d.cache_read;
+        self.cache_write += d.cache_write;
+        self.cost += d.cost;
+        self.estimated_cost += d.estimated_cost;
+        self.unpriced_requests += d.unpriced_requests;
+        self.completed += d.completed;
+        self.failed += d.failed;
+        self.aborted += d.aborted;
+        self.unknown += d.unknown;
+        self.ttft_sum_ms += d.ttft_sum_ms;
+        self.ttft_calls += d.ttft_calls;
+        self.rate_output_sum += d.rate_output_sum;
+        self.rate_elapsed_sum_ms += d.rate_elapsed_sum_ms;
+        self.rate_calls += d.rate_calls;
     }
 }
 
@@ -375,29 +403,32 @@ pub fn decode_priced_call_tuples(raw: &[u8]) -> CoreResult<Vec<PricedCallTuple>>
         *pos = end;
         Ok(s)
     };
-    let count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+    let read_u32 = |pos: &mut usize| -> CoreResult<u32> {
+        Ok(u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()))
+    };
+    let read_i64 = |pos: &mut usize| -> CoreResult<i64> {
+        Ok(i64::from_le_bytes(take(pos, 8)?.try_into().unwrap()))
+    };
+    let count = read_u32(&mut pos)? as usize;
     let mut out = Vec::with_capacity(count.min(raw.len().saturating_sub(pos)));
     for _ in 0..count {
-        let seq = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
+        let seq = read_u32(&mut pos)?;
         let turn_idx = match take(&mut pos, 1)?[0] {
             0 => None,
-            1 => Some(u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap())),
+            1 => Some(read_u32(&mut pos)?),
             other => {
                 return Err(CoreError::BadRequest(format!(
                     "invalid turn_idx tag {other} in priced_calls"
                 )));
             }
         };
-        let day = i64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
+        let day = read_i64(&mut pos)?;
         let model = match take(&mut pos, 1)?[0] {
             0 => None,
             1 => {
-                let len = usize::try_from(u32::from_le_bytes(
-                    take(&mut pos, 4)?.try_into().unwrap(),
-                ))
-                .map_err(|_| CoreError::BadRequest("priced_calls model len overflow".to_owned()))?;
-                let bytes = take(&mut pos, len)?;
-                let s = std::str::from_utf8(bytes)
+                let len = usize::try_from(read_u32(&mut pos)?)
+                    .map_err(|_| CoreError::BadRequest("priced_calls model len overflow".to_owned()))?;
+                let s = std::str::from_utf8(take(&mut pos, len)?)
                     .map_err(|e| CoreError::BadRequest(format!("invalid utf8 model: {e}")))?;
                 Some(s.to_owned())
             }
@@ -407,10 +438,12 @@ pub fn decode_priced_call_tuples(raw: &[u8]) -> CoreResult<Vec<PricedCallTuple>>
                 )));
             }
         };
-        let mut tokens = [0i64; 4];
-        for slot in &mut tokens {
-            *slot = i64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
-        }
+        let tokens = [
+            read_i64(&mut pos)?,
+            read_i64(&mut pos)?,
+            read_i64(&mut pos)?,
+            read_i64(&mut pos)?,
+        ];
         let prev_cost = f64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
         let pricing_state = take(&mut pos, 1)?[0];
         out.push(PricedCallTuple {
@@ -424,9 +457,7 @@ pub fn decode_priced_call_tuples(raw: &[u8]) -> CoreResult<Vec<PricedCallTuple>>
         });
     }
     if pos != raw.len() {
-        return Err(CoreError::BadRequest(
-            "trailing bytes in priced_calls".to_owned(),
-        ));
+        return Err(CoreError::BadRequest("trailing bytes in priced_calls".to_owned()));
     }
     Ok(out)
 }
@@ -816,6 +847,174 @@ fn prepass_strip_images_in_content(content: &mut Value) {
     }
 }
 
+fn push_doc_draft(
+    drafts: &mut Vec<DocDraft>,
+    part: u16,
+    call_id: Option<String>,
+    kind: SearchKind,
+    entry_id: Option<&str>,
+    ts_ms: Option<i64>,
+    text: &str,
+) {
+    if let Some(scrubbed) = capped_search_text(text, kind) {
+        let hash = xxh3_64(scrubbed.as_bytes());
+        drafts.push(DocDraft {
+            part,
+            call_id,
+            kind,
+            entry_id: entry_id.map(str::to_owned),
+            ts_ms,
+            text_xxh3: hash,
+            scrubbed_text: scrubbed,
+        });
+    }
+}
+
+fn append_tool_args_doc(buf: &mut String, val: Value) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                buf.push('\n');
+                buf.push_str(&k);
+                buf.push_str(": ");
+                match v {
+                    Value::String(s) => buf.push_str(&s),
+                    other => buf.push_str(&other.to_string()),
+                }
+            }
+        }
+        Value::Null => {}
+        other => {
+            buf.push('\n');
+            buf.push_str(&other.to_string());
+        }
+    }
+}
+
+fn pricing_state_for(provider: Option<&str>, usage: &ParsedUsage) -> u8 {
+    if needs_price(
+        provider,
+        usage.input,
+        usage.output,
+        usage.cache_read,
+        usage.cache_write,
+        usage.cost,
+    ) {
+        UNPRICED as u8
+    } else {
+        RECORDED as u8
+    }
+}
+
+fn usage_tuple_opt(u: Option<ParsedUsage>) -> Option<(i64, [i64; 4], f64, u8)> {
+    u.map(|u| (0, [u.input, u.output, u.cache_read, u.cache_write], u.cost, RECORDED as u8))
+}
+
+fn build_user_fact(
+    text: &str,
+    truncated: bool,
+    entry_id: Option<&str>,
+    ts: Option<i64>,
+    doc_drafts: &mut Vec<DocDraft>,
+    rehydrate_from_raw: &mut bool,
+) -> SessionLineFact {
+    let trimmed = text.trim();
+    let first_prompt = (!trimmed.is_empty()).then(|| cut_chars(trimmed, TITLE_CHARS).to_owned());
+    let scrubbed = scrub_text(text);
+    push_doc_draft(doc_drafts, 0, None, SearchKind::User, entry_id, ts, &scrubbed);
+    let user_text = cut_chars(text, USER_TEXT_CHARS).to_owned();
+    if truncated || user_text.len() > FACTS_ARGUMENTS_INLINE_LIMIT {
+        *rehydrate_from_raw = true;
+    }
+    SessionLineFact::User {
+        ts,
+        user_text: if *rehydrate_from_raw {
+            cut_chars(&user_text, FOLD_TEXT_INLINE_LIMIT + 1).to_owned()
+        } else {
+            user_text
+        },
+        first_prompt,
+    }
+}
+
+fn extract_herder_line(
+    seq: u32,
+    offset: u64,
+    wire_len: u32,
+    get_str: impl Fn(&str, usize) -> Option<String>,
+    get_int: impl Fn(&str) -> Option<i64>,
+    get_time: impl Fn(&str) -> Option<i64>,
+) -> ExtractedLine {
+    let t = get_str("t", 128);
+    let at = get_time("at");
+    let step = match t.as_deref() {
+        Some(kind_str @ ("step.started" | "step.completed" | "step.failed")) => {
+            get_str("key", 512).map(|key| HerderStepFact {
+                kind: kind_str.to_owned(),
+                key,
+                id: get_str("id", 256),
+                task: get_str("task", 4096),
+                role: get_str("role", 128),
+                label: get_str("label", 512),
+                phase: get_str("phase", 128),
+                attempt: get_int("attempt"),
+                launch: get_int("launch"),
+                session_id: get_str("sessionId", 256),
+                session_file: get_str("sessionFile", 1024),
+                status: get_str("status", 128),
+                commit_sha: get_str("commit", 128),
+                error_class: get_str("errorClass", 256),
+                message: get_str("message", 4096),
+            })
+        }
+        _ => None,
+    };
+    let is_run_started = t.as_deref() == Some("run.started");
+    ExtractedLine {
+        facts: TailLineFacts {
+            seq,
+            offset,
+            wire_len,
+            entry_id: None,
+            parent_id: None,
+            entry_type: t.clone().unwrap_or_else(|| "invalid".to_owned()),
+            role: None,
+            custom_type: None,
+            ts: at,
+            tool_call_ids: Vec::new(),
+            rehydrate_from_raw: false,
+            payload: LineFactPayload::Herder(HerderLineFact {
+                t: t.clone(),
+                at,
+                title: is_run_started.then(|| get_str("title", 1024)).flatten(),
+                repo_path: is_run_started.then(|| get_str("repo", 1024)).flatten(),
+                base: is_run_started.then(|| get_str("base", 256)).flatten(),
+                session_id: is_run_started.then(|| get_str("sessionId", 256)).flatten(),
+                sha256: matches!(t.as_deref(), Some("goal.approved" | "plan.updated"))
+                    .then(|| get_str("sha256", 128))
+                    .flatten(),
+                verdict: (t.as_deref() == Some("verify.completed"))
+                    .then(|| get_str("verdict", 256))
+                    .flatten(),
+                finished_status: (t.as_deref() == Some("run.finished"))
+                    .then(|| get_str("status", 128))
+                    .flatten(),
+                step,
+            }),
+        },
+        assistant_tool_calls: Vec::new(),
+        doc_drafts: Vec::new(),
+        tool_call_part_overflows: 0,
+    }
+}
+
+fn cap_fact_text(s: &mut String) {
+    *s = cut_chars(s, FOLD_TEXT_INLINE_LIMIT + 1).to_owned();
+    if s.len() > 8192 {
+        *s = cut_chars(s, 200).to_owned();
+    }
+}
+
 fn extract_assistant_docs(
     _seq: u32,
     entry_id: Option<&str>,
@@ -850,58 +1049,26 @@ fn extract_assistant_docs(
     }
     scope.finish();
 
-    if let Some(scrubbed) = capped_search_text(&text, SearchKind::Assistant) {
-        let hash = xxh3_64(scrubbed.as_bytes());
-        drafts.push(DocDraft {
-            part: 0,
-            call_id: None,
-            kind: SearchKind::Assistant,
-            entry_id: entry_id.map(str::to_owned),
-            ts_ms: ts,
-            text_xxh3: hash,
-            scrubbed_text: scrubbed,
-        });
-    }
+    push_doc_draft(drafts, 0, None, SearchKind::Assistant, entry_id, ts, &text);
 
     for (idx, (call, block)) in arguments.into_iter().zip(calls).enumerate() {
-        let ordinal = idx + 1;
-        let Ok(part) = u16::try_from(ordinal) else {
+        let Ok(part) = u16::try_from(idx + 1) else {
             *overflows += 1;
             continue;
         };
         let Some((mut name, args)) = call else {
             continue;
         };
-        match args {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    name.push('\n');
-                    name.push_str(&key);
-                    name.push_str(": ");
-                    match value {
-                        Value::String(s) => name.push_str(&s),
-                        other => name.push_str(&other.to_string()),
-                    }
-                }
-            }
-            Value::Null => {}
-            other => {
-                name.push('\n');
-                name.push_str(&other.to_string());
-            }
-        }
-        if let Some(scrubbed) = capped_search_text(&name, SearchKind::ToolCall) {
-            let hash = xxh3_64(scrubbed.as_bytes());
-            drafts.push(DocDraft {
-                part,
-                call_id: string_field(block, "id"),
-                kind: SearchKind::ToolCall,
-                entry_id: entry_id.map(str::to_owned),
-                ts_ms: ts,
-                text_xxh3: hash,
-                scrubbed_text: scrubbed,
-            });
-        }
+        append_tool_args_doc(&mut name, args);
+        push_doc_draft(
+            drafts,
+            part,
+            string_field(block, "id"),
+            SearchKind::ToolCall,
+            entry_id,
+            ts,
+            &name,
+        );
     }
 }
 
@@ -934,36 +1101,13 @@ impl<'de> Deserialize<'de> for RawObjectFields<'de> {
     }
 }
 
-struct RawArrayItems<'a>(Vec<&'a RawValue>);
-
-impl<'de> Deserialize<'de> for RawArrayItems<'de> {
-    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ArrVisitor;
-        impl<'de> Visitor<'de> for ArrVisitor {
-            type Value = RawArrayItems<'de>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = seq.next_element::<&'de RawValue>()? {
-                    items.push(item);
-                }
-                Ok(RawArrayItems(items))
-            }
-        }
-        deserializer.deserialize_seq(ArrVisitor)
-    }
-}
-
 fn scan_raw_object(raw: &str) -> Option<Vec<(Cow<'_, str>, &RawValue)>> {
     let mut de = serde_json::Deserializer::from_str(raw);
     RawObjectFields::deserialize(&mut de).ok().map(|f| f.0)
 }
 
 fn scan_raw_array(raw: &str) -> Option<Vec<&RawValue>> {
-    let mut de = serde_json::Deserializer::from_str(raw);
-    RawArrayItems::deserialize(&mut de).ok().map(|a| a.0)
+    serde_json::from_str::<Vec<&RawValue>>(raw).ok()
 }
 
 fn raw_field<'a>(fields: &[(Cow<'a, str>, &'a RawValue)], key: &str) -> Option<&'a RawValue> {
@@ -1156,97 +1300,19 @@ fn extract_line_streaming_large(
 ) -> ExtractedLine {
     let wire_len = u32::try_from(raw_line.len().saturating_add(1)).unwrap_or(u32::MAX);
     let top = scan_raw_object(raw_line);
+    let fields = top.as_deref().unwrap_or(&[]);
 
-    match kind {
-        PdxStreamKind::HerderJournal => {
-            let fields = top.as_deref().unwrap_or(&[]);
-            let t = raw_string_field(fields, "t", 128);
-            let at = raw_time_field(fields, "at");
-            let step = match t.as_deref() {
-                Some(kind_str @ ("step.started" | "step.completed" | "step.failed")) => {
-                    raw_string_field(fields, "key", 512).map(|key| HerderStepFact {
-                        kind: kind_str.to_owned(),
-                        key,
-                        id: raw_string_field(fields, "id", 256),
-                        task: raw_string_field(fields, "task", 4096),
-                        role: raw_string_field(fields, "role", 128),
-                        label: raw_string_field(fields, "label", 512),
-                        phase: raw_string_field(fields, "phase", 128),
-                        attempt: raw_int_field(fields, "attempt"),
-                        launch: raw_int_field(fields, "launch"),
-                        session_id: raw_string_field(fields, "sessionId", 256),
-                        session_file: raw_string_field(fields, "sessionFile", 1024),
-                        status: raw_string_field(fields, "status", 128),
-                        commit_sha: raw_string_field(fields, "commit", 128),
-                        error_class: raw_string_field(fields, "errorClass", 256),
-                        message: raw_string_field(fields, "message", 4096),
-                    })
-                }
-                _ => None,
-            };
-            return ExtractedLine {
-                facts: TailLineFacts {
-                    seq,
-                    offset,
-                    wire_len,
-                    entry_id: None,
-                    parent_id: None,
-                    entry_type: t.clone().unwrap_or_else(|| "invalid".to_owned()),
-                    role: None,
-                    custom_type: None,
-                    ts: at,
-                    tool_call_ids: Vec::new(),
-                    rehydrate_from_raw: false,
-                    payload: LineFactPayload::Herder(HerderLineFact {
-                        t: t.clone(),
-                        at,
-                        title: if t.as_deref() == Some("run.started") {
-                            raw_string_field(fields, "title", 1024)
-                        } else {
-                            None
-                        },
-                        repo_path: if t.as_deref() == Some("run.started") {
-                            raw_string_field(fields, "repo", 1024)
-                        } else {
-                            None
-                        },
-                        base: if t.as_deref() == Some("run.started") {
-                            raw_string_field(fields, "base", 256)
-                        } else {
-                            None
-                        },
-                        session_id: if t.as_deref() == Some("run.started") {
-                            raw_string_field(fields, "sessionId", 256)
-                        } else {
-                            None
-                        },
-                        sha256: if matches!(t.as_deref(), Some("goal.approved" | "plan.updated")) {
-                            raw_string_field(fields, "sha256", 128)
-                        } else {
-                            None
-                        },
-                        verdict: if t.as_deref() == Some("verify.completed") {
-                            raw_string_field(fields, "verdict", 256)
-                        } else {
-                            None
-                        },
-                        finished_status: if t.as_deref() == Some("run.finished") {
-                            raw_string_field(fields, "status", 128)
-                        } else {
-                            None
-                        },
-                        step,
-                    }),
-                },
-                assistant_tool_calls: Vec::new(),
-                doc_drafts: Vec::new(),
-                tool_call_part_overflows: 0,
-            };
-        }
-        PdxStreamKind::Session => {}
+    if kind == PdxStreamKind::HerderJournal {
+        return extract_herder_line(
+            seq,
+            offset,
+            wire_len,
+            |k, max| raw_string_field(fields, k, max),
+            |k| raw_int_field(fields, k),
+            |k| raw_time_field(fields, k),
+        );
     }
 
-    let fields = top.as_deref().unwrap_or(&[]);
     let ty = if top.is_some() {
         raw_string_field(fields, "type", 128).unwrap_or_default()
     } else {
@@ -1262,6 +1328,12 @@ fn extract_line_streaming_large(
     let mut doc_drafts: Vec<DocDraft> = Vec::new();
     let mut tool_call_part_overflows = 0u64;
     let mut rehydrate_from_raw = false;
+
+    let raw_usage = |fs: &[(Cow<'_, str>, &RawValue)]| {
+        raw_field(fs, "usage")
+            .and_then(|v| raw_small_value(v, 4096))
+            .and_then(|v| ParsedUsage::parse(Some(&v)))
+    };
 
     let payload = match ty.as_str() {
         "session" => SessionLineFact::Header {
@@ -1281,54 +1353,19 @@ fn extract_line_streaming_large(
                         raw_field(&msg_fields, "content"),
                         RAW_EXTRACT_WINDOW_BYTES,
                     );
-                    let trimmed = cscan.text_window.trim();
-                    let first_prompt = (!trimmed.is_empty())
-                        .then(|| cut_chars(trimmed, TITLE_CHARS).to_owned());
-                    let scrubbed = scrub_text(&cscan.text_window);
-                    if let Some(doc_text) = capped_search_text(&scrubbed, SearchKind::User) {
-                        let hash = xxh3_64(doc_text.as_bytes());
-                        doc_drafts.push(DocDraft {
-                            part: 0,
-                            call_id: None,
-                            kind: SearchKind::User,
-                            entry_id: entry_id.clone(),
-                            ts_ms: ts,
-                            text_xxh3: hash,
-                            scrubbed_text: doc_text,
-                        });
-                    }
-                    let user_text = cut_chars(&cscan.text_window, USER_TEXT_CHARS).to_owned();
-                    if cscan.text_truncated || user_text.len() > FACTS_ARGUMENTS_INLINE_LIMIT {
-                        rehydrate_from_raw = true;
-                    }
-                    SessionLineFact::User {
+                    build_user_fact(
+                        &cscan.text_window,
+                        cscan.text_truncated,
+                        entry_id.as_deref(),
                         ts,
-                        user_text: if rehydrate_from_raw {
-                            cut_chars(&user_text, FOLD_TEXT_INLINE_LIMIT + 1).to_owned()
-                        } else {
-                            user_text
-                        },
-                        first_prompt,
-                    }
+                        &mut doc_drafts,
+                        &mut rehydrate_from_raw,
+                    )
                 }
                 Some("assistant") => {
-                    let usage_val = raw_field(&msg_fields, "usage")
-                        .and_then(|u| raw_small_value(u, 4096));
-                    let usage = ParsedUsage::parse(usage_val.as_ref()).unwrap_or_default();
+                    let usage = raw_usage(&msg_fields).unwrap_or_default();
                     let provider = raw_string_field(&msg_fields, "provider", 256);
-                    let unpriced = needs_price(
-                        provider.as_deref(),
-                        usage.input,
-                        usage.output,
-                        usage.cache_read,
-                        usage.cache_write,
-                        usage.cost,
-                    );
-                    let pricing_state = if unpriced {
-                        UNPRICED as u8
-                    } else {
-                        RECORDED as u8
-                    };
+                    let pricing_state = pricing_state_for(provider.as_deref(), &usage);
                     let model = raw_string_field(&msg_fields, "model", 256)
                         .map(|m| bare_model(&m).to_owned());
                     let api = raw_string_field(&msg_fields, "api", 256);
@@ -1410,29 +1447,10 @@ fn extract_line_streaming_large(
                                 let mut doc_buf = name.clone().unwrap_or_default();
                                 if let Some(a_raw) = args_raw {
                                     if let Some(val) = raw_small_value(a_raw, TOOL_CALL_BYTES * 2) {
-                                        match val {
-                                            Value::Object(map) => {
-                                                for (k, v) in map {
-                                                    doc_buf.push('\n');
-                                                    doc_buf.push_str(&k);
-                                                    doc_buf.push_str(": ");
-                                                    match v {
-                                                        Value::String(s) => doc_buf.push_str(&s),
-                                                        other => doc_buf.push_str(&other.to_string()),
-                                                    }
-                                                }
-                                            }
-                                            Value::Null => {}
-                                            other => {
-                                                doc_buf.push('\n');
-                                                doc_buf.push_str(&other.to_string());
-                                            }
-                                        }
+                                        append_tool_args_doc(&mut doc_buf, val);
                                     } else {
-                                        // Oversized arguments: bound doc text window to TOOL_CALL_BYTES.
                                         doc_buf.push('\n');
-                                        let slice_end = cut_bytes(a_raw.get(), TOOL_CALL_BYTES).len();
-                                        doc_buf.push_str(&a_raw.get()[..slice_end]);
+                                        doc_buf.push_str(cut_bytes(a_raw.get(), TOOL_CALL_BYTES));
                                     }
                                 }
                                 tool_doc_inputs.push((part_num, call_id, doc_buf));
@@ -1455,31 +1473,25 @@ fn extract_line_streaming_large(
                     }
                     scope.finish();
 
-                    if let Some(scrubbed) = capped_search_text(&text_for_doc, SearchKind::Assistant) {
-                        let hash = xxh3_64(scrubbed.as_bytes());
-                        doc_drafts.push(DocDraft {
-                            part: 0,
-                            call_id: None,
-                            kind: SearchKind::Assistant,
-                            entry_id: entry_id.clone(),
-                            ts_ms: ts,
-                            text_xxh3: hash,
-                            scrubbed_text: scrubbed,
-                        });
-                    }
+                    push_doc_draft(
+                        &mut doc_drafts,
+                        0,
+                        None,
+                        SearchKind::Assistant,
+                        entry_id.as_deref(),
+                        ts,
+                        &text_for_doc,
+                    );
                     for (part_num, call_id, doc_text) in tool_doc_inputs {
-                        if let Some(scrubbed) = capped_search_text(&doc_text, SearchKind::ToolCall) {
-                            let hash = xxh3_64(scrubbed.as_bytes());
-                            doc_drafts.push(DocDraft {
-                                part: part_num,
-                                call_id,
-                                kind: SearchKind::ToolCall,
-                                entry_id: entry_id.clone(),
-                                ts_ms: ts,
-                                text_xxh3: hash,
-                                scrubbed_text: scrubbed,
-                            });
-                        }
+                        push_doc_draft(
+                            &mut doc_drafts,
+                            part_num,
+                            call_id,
+                            SearchKind::ToolCall,
+                            entry_id.as_deref(),
+                            ts,
+                            &doc_text,
+                        );
                     }
 
                     let final_text = (!cscan.text_window.trim().is_empty()).then_some(
@@ -1531,43 +1543,24 @@ fn extract_line_streaming_large(
                     );
                     let is_nested_mem = raw_field(&msg_fields, "details")
                         .and_then(|d| raw_small_value(d, RAW_META_MAX_BYTES))
-                        .is_some_and(|d| {
-                            d.get("nestedCalls")
-                                .and_then(|nc| nc.get("calls"))
-                                .and_then(Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .any(|c| str_field(c, "name").is_some_and(is_memory_tool))
-                        })
+                        .is_some_and(|d| d.get("nestedCalls").is_some_and(calls_contain_memory_tool))
                         || raw_field(&msg_fields, "nestedCalls")
                             .and_then(|nc| raw_small_value(nc, RAW_META_MAX_BYTES))
-                            .is_some_and(|nc| {
-                                nc.get("calls")
-                                    .and_then(Value::as_array)
-                                    .into_iter()
-                                    .flatten()
-                                    .any(|c| str_field(c, "name").is_some_and(is_memory_tool))
-                            });
+                            .is_some_and(|nc| calls_contain_memory_tool(&nc));
                     if is_nested_mem {
                         custom_type = Some(MEMORY_CALLS_TYPE.to_owned());
                     }
-                    let is_own_mem = tool_name.as_deref().is_some_and(is_memory_tool);
-                    if !is_own_mem && !is_nested_mem {
+                    if !tool_name.as_deref().is_some_and(is_memory_tool) && !is_nested_mem {
                         let scrubbed = scrub_text(&cscan.text_window);
-                        if let Some(doc_text) =
-                            capped_search_text(&scrubbed, SearchKind::ToolResult)
-                        {
-                            let hash = xxh3_64(doc_text.as_bytes());
-                            doc_drafts.push(DocDraft {
-                                part: 0,
-                                call_id: None,
-                                kind: SearchKind::ToolResult,
-                                entry_id: entry_id.clone(),
-                                ts_ms: ts,
-                                text_xxh3: hash,
-                                scrubbed_text: doc_text,
-                            });
-                        }
+                        push_doc_draft(
+                            &mut doc_drafts,
+                            0,
+                            None,
+                            SearchKind::ToolResult,
+                            entry_id.as_deref(),
+                            ts,
+                            &scrubbed,
+                        );
                     }
                     SessionLineFact::ToolResult {
                         call_id,
@@ -1581,56 +1574,35 @@ fn extract_line_streaming_large(
                 _ => SessionLineFact::Other,
             }
         }
-        "usage" => {
-            let u = raw_field(fields, "usage")
-                .and_then(|v| raw_small_value(v, 4096))
-                .and_then(|v| ParsedUsage::parse(Some(&v)));
-            if let Some(u) = u {
-                SessionLineFact::UsageSummary {
-                    requests: 0,
-                    tokens: [u.input, u.output, u.cache_read, u.cache_write],
-                    recorded_cost: u.cost,
-                    pricing_state: RECORDED as u8,
-                }
-            } else {
-                SessionLineFact::Other
-            }
-        }
-        "compaction" => {
-            let usage = raw_field(fields, "usage")
-                .and_then(|v| raw_small_value(v, 4096))
-                .and_then(|v| ParsedUsage::parse(Some(&v)))
-                .map(|u| (0, [u.input, u.output, u.cache_read, u.cache_write], u.cost, RECORDED as u8));
-            let tokens_before = raw_int_field(fields, "tokensBefore");
-            SessionLineFact::Compaction {
-                usage,
-                tokens_before,
-            }
-        }
-        "branch_summary" => {
-            let usage = raw_field(fields, "usage")
-                .and_then(|v| raw_small_value(v, 4096))
-                .and_then(|v| ParsedUsage::parse(Some(&v)))
-                .map(|u| (0, [u.input, u.output, u.cache_read, u.cache_write], u.cost, RECORDED as u8));
-            SessionLineFact::BranchSummary { usage }
-        }
+        "usage" => match raw_usage(fields) {
+            Some(u) => SessionLineFact::UsageSummary {
+                requests: 0,
+                tokens: [u.input, u.output, u.cache_read, u.cache_write],
+                recorded_cost: u.cost,
+                pricing_state: RECORDED as u8,
+            },
+            None => SessionLineFact::Other,
+        },
+        "compaction" => SessionLineFact::Compaction {
+            usage: usage_tuple_opt(raw_usage(fields)),
+            tokens_before: raw_int_field(fields, "tokensBefore"),
+        },
+        "branch_summary" => SessionLineFact::BranchSummary {
+            usage: usage_tuple_opt(raw_usage(fields)),
+        },
         "context_edit" => SessionLineFact::ContextEdit,
         "session_info" => {
             let name = raw_string_field(fields, "name", 4096);
             if let Some(n) = &name {
-                let scrubbed = scrub_text(n);
-                if let Some(doc_text) = capped_search_text(&scrubbed, SearchKind::Title) {
-                    let hash = xxh3_64(doc_text.as_bytes());
-                    doc_drafts.push(DocDraft {
-                        part: 0,
-                        call_id: None,
-                        kind: SearchKind::Title,
-                        entry_id: entry_id.clone(),
-                        ts_ms: ts,
-                        text_xxh3: hash,
-                        scrubbed_text: doc_text,
-                    });
-                }
+                push_doc_draft(
+                    &mut doc_drafts,
+                    0,
+                    None,
+                    SearchKind::Title,
+                    entry_id.as_deref(),
+                    ts,
+                    &scrub_text(n),
+                );
             }
             SessionLineFact::SessionInfo { name }
         }
@@ -1650,34 +1622,28 @@ fn extract_line_streaming_large(
                         _ => SessionLineFact::Other,
                     }
                 }
-                Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE) => {
-                    let hash = raw_field(fields, "data")
-                        .and_then(|d| scan_raw_object(d.get()))
-                        .and_then(|df| raw_string_field(&df, "hash", 256));
-                    match hash {
-                        Some(h) => SessionLineFact::ContextSnapshot { hash: h },
-                        None => SessionLineFact::Other,
-                    }
-                }
+                Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE) => raw_field(fields, "data")
+                    .and_then(|d| scan_raw_object(d.get()))
+                    .and_then(|df| raw_string_field(&df, "hash", 256))
+                    .map_or(SessionLineFact::Other, |hash| SessionLineFact::ContextSnapshot { hash }),
                 Some(SPOKESMAN_CUSTOM_TYPE) => {
                     let df = raw_field(fields, "data")
                         .and_then(|d| scan_raw_object(d.get()))
                         .unwrap_or_default();
-                    let target = raw_string_field(&df, "targetEntryId", 256)
-                        .filter(|s| !s.is_empty());
-                    match target {
+                    let bare = |k| {
+                        raw_string_field(&df, k, 256)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| bare_model(&s).to_owned())
+                    };
+                    match raw_string_field(&df, "targetEntryId", 256).filter(|s| !s.is_empty()) {
                         Some(t) => {
                             rehydrate_from_raw = true;
                             SessionLineFact::SpokesmanRewrite {
                                 target_entry_id: t,
                                 original_text: String::new(),
                                 rewritten_text: String::new(),
-                                original_model: raw_string_field(&df, "originalModel", 256)
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(|s| bare_model(&s).to_owned()),
-                                spokesman_model: raw_string_field(&df, "spokesmanModel", 256)
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(|s| bare_model(&s).to_owned()),
+                                original_model: bare("originalModel"),
+                                spokesman_model: bare("spokesmanModel"),
                             }
                         }
                         None => SessionLineFact::Other,
@@ -1714,23 +1680,21 @@ fn extract_line_streaming_large(
         _ => SessionLineFact::Other,
     };
 
-    let facts = TailLineFacts {
-        seq,
-        offset,
-        wire_len,
-        entry_id,
-        parent_id,
-        entry_type: ty,
-        role,
-        custom_type,
-        ts,
-        tool_call_ids,
-        rehydrate_from_raw,
-        payload: LineFactPayload::Session(payload),
-    };
-
     ExtractedLine {
-        facts,
+        facts: TailLineFacts {
+            seq,
+            offset,
+            wire_len,
+            entry_id,
+            parent_id,
+            entry_type: ty,
+            role,
+            custom_type,
+            ts,
+            tool_call_ids,
+            rehydrate_from_raw,
+            payload: LineFactPayload::Session(payload),
+        },
         assistant_tool_calls,
         doc_drafts,
         tool_call_part_overflows,
@@ -1751,100 +1715,22 @@ pub fn extract_line(
     let parsed: Option<Value> = parse_json_lenient(raw_line).ok().filter(Value::is_object);
     let empty = Value::Null;
 
-    match kind {
-        PdxStreamKind::HerderJournal => {
-            let v = parsed.as_ref().unwrap_or(&empty);
-            let t = string_field(v, "t");
-            let at = time_field(v, "at");
-            let step = match t.as_deref() {
-                Some(kind_str @ ("step.started" | "step.completed" | "step.failed")) => {
-                    str_field(v, "key").map(|key| HerderStepFact {
-                        kind: kind_str.to_owned(),
-                        key: key.to_owned(),
-                        id: string_field(v, "id"),
-                        task: string_field(v, "task"),
-                        role: string_field(v, "role"),
-                        label: string_field(v, "label"),
-                        phase: string_field(v, "phase"),
-                        attempt: int_field(v, "attempt"),
-                        launch: int_field(v, "launch"),
-                        session_id: string_field(v, "sessionId"),
-                        session_file: string_field(v, "sessionFile"),
-                        status: string_field(v, "status"),
-                        commit_sha: string_field(v, "commit"),
-                        error_class: string_field(v, "errorClass"),
-                        message: string_field(v, "message"),
-                    })
-                }
-                _ => None,
-            };
-            return ExtractedLine {
-                facts: TailLineFacts {
-                    seq,
-                    offset,
-                    wire_len,
-                    entry_id: None,
-                    parent_id: None,
-                    entry_type: t.clone().unwrap_or_else(|| "invalid".to_owned()),
-                    role: None,
-                    custom_type: None,
-                    ts: at,
-                    tool_call_ids: Vec::new(),
-                    rehydrate_from_raw: false,
-                    payload: LineFactPayload::Herder(HerderLineFact {
-                        t: t.clone(),
-                        at,
-                        title: if t.as_deref() == Some("run.started") {
-                            string_field(v, "title")
-                        } else {
-                            None
-                        },
-                        repo_path: if t.as_deref() == Some("run.started") {
-                            string_field(v, "repo")
-                        } else {
-                            None
-                        },
-                        base: if t.as_deref() == Some("run.started") {
-                            string_field(v, "base")
-                        } else {
-                            None
-                        },
-                        session_id: if t.as_deref() == Some("run.started") {
-                            string_field(v, "sessionId")
-                        } else {
-                            None
-                        },
-                        sha256: if matches!(t.as_deref(), Some("goal.approved" | "plan.updated")) {
-                            string_field(v, "sha256")
-                        } else {
-                            None
-                        },
-                        verdict: if t.as_deref() == Some("verify.completed") {
-                            string_field(v, "verdict")
-                        } else {
-                            None
-                        },
-                        finished_status: if t.as_deref() == Some("run.finished") {
-                            string_field(v, "status")
-                        } else {
-                            None
-                        },
-                        step,
-                    }),
-                },
-                assistant_tool_calls: Vec::new(),
-                doc_drafts: Vec::new(),
-                tool_call_part_overflows: 0,
-            };
-        }
-        PdxStreamKind::Session => {}
+    if kind == PdxStreamKind::HerderJournal {
+        let v = parsed.as_ref().unwrap_or(&empty);
+        return extract_herder_line(
+            seq,
+            offset,
+            wire_len,
+            |k, _| string_field(v, k),
+            |k| int_field(v, k),
+            |k| time_field(v, k),
+        );
     }
 
     let mut v_mut = parsed;
-    let ty = if let Some(v) = v_mut.as_ref() {
-        str_field(v, "type").unwrap_or("").to_owned()
-    } else {
-        "invalid".to_owned()
+    let ty = match v_mut.as_ref() {
+        Some(v) => str_field(v, "type").unwrap_or("").to_owned(),
+        None => "invalid".to_owned(),
     };
     let v_ref = v_mut.as_ref().unwrap_or(&empty);
     let ts = time_field(v_ref, "timestamp");
@@ -1874,53 +1760,20 @@ pub fn extract_line(
                 Some("user") => {
                     let message = v_ref.get("message").unwrap_or(&empty);
                     let full_text = content_text(message.get("content"));
-                    let trimmed = full_text.trim();
-                    let first_prompt = (!trimmed.is_empty())
-                        .then(|| cut_chars(trimmed, TITLE_CHARS).to_owned());
-                    let scrubbed = scrub_text(&full_text);
-                    if let Some(doc_text) = capped_search_text(&scrubbed, SearchKind::User) {
-                        let hash = xxh3_64(doc_text.as_bytes());
-                        doc_drafts.push(DocDraft {
-                            part: 0,
-                            call_id: None,
-                            kind: SearchKind::User,
-                            entry_id: entry_id.clone(),
-                            ts_ms: ts,
-                            text_xxh3: hash,
-                            scrubbed_text: doc_text,
-                        });
-                    }
-                    let user_text = cut_chars(&full_text, USER_TEXT_CHARS).to_owned();
-                    if user_text.len() > FACTS_ARGUMENTS_INLINE_LIMIT {
-                        rehydrate_from_raw = true;
-                    }
-                    SessionLineFact::User {
+                    build_user_fact(
+                        &full_text,
+                        false,
+                        entry_id.as_deref(),
                         ts,
-                        user_text: if rehydrate_from_raw {
-                            cut_chars(&user_text, FOLD_TEXT_INLINE_LIMIT + 1).to_owned()
-                        } else {
-                            user_text
-                        },
-                        first_prompt,
-                    }
+                        &mut doc_drafts,
+                        &mut rehydrate_from_raw,
+                    )
                 }
                 Some("assistant") => {
                     let message = v_ref.get("message").unwrap_or(&empty);
                     let usage = ParsedUsage::parse(message.get("usage")).unwrap_or_default();
                     let provider = string_field(message, "provider");
-                    let unpriced = needs_price(
-                        provider.as_deref(),
-                        usage.input,
-                        usage.output,
-                        usage.cache_read,
-                        usage.cache_write,
-                        usage.cost,
-                    );
-                    let pricing_state = if unpriced {
-                        UNPRICED as u8
-                    } else {
-                        RECORDED as u8
-                    };
+                    let pricing_state = pricing_state_for(provider.as_deref(), &usage);
                     let model = str_field(message, "model").map(|m| bare_model(m).to_owned());
                     let api = string_field(message, "api");
                     let message_ts = int_field(message, "timestamp");
@@ -1970,8 +1823,7 @@ pub fn extract_line(
                         .filter(|b| str_field(b, "type") == Some("toolCall"))
                         .enumerate()
                     {
-                        let ordinal = idx + 1;
-                        let part = u16::try_from(ordinal).ok();
+                        let part = u16::try_from(idx + 1).ok();
                         let Some(call_id) = string_field(block, "id") else {
                             continue;
                         };
@@ -2077,8 +1929,7 @@ pub fn extract_line(
                     if is_nested_mem {
                         custom_type = Some(MEMORY_CALLS_TYPE.to_owned());
                     }
-                    let is_own_mem = tool_name.as_deref().is_some_and(is_memory_tool);
-                    if !is_own_mem && !is_nested_mem {
+                    if !tool_name.as_deref().is_some_and(is_memory_tool) && !is_nested_mem {
                         if raw_line.len() > config.large_line_extract_bytes
                             && let Some(msg_content) = v_mut
                                 .as_mut()
@@ -2091,22 +1942,17 @@ pub fn extract_line(
                             .as_ref()
                             .and_then(|root| root.get("message"))
                             .and_then(|m| m.get("content"));
-                        let text = content_text(msg_content);
-                        let scrubbed = scrub_text(&text);
-                        if let Some(doc_text) =
-                            capped_search_text(&scrubbed, SearchKind::ToolResult)
-                        {
-                            let hash = xxh3_64(doc_text.as_bytes());
-                            doc_drafts.push(DocDraft {
-                                part: 0,
-                                call_id: None,
-                                kind: SearchKind::ToolResult,
-                                entry_id: entry_id.clone(),
-                                ts_ms: ts,
-                                text_xxh3: hash,
-                                scrubbed_text: doc_text,
-                            });
-                        }
+                        let raw_text = content_text(msg_content);
+                        let scrubbed = scrub_text(&raw_text);
+                        push_doc_draft(
+                            &mut doc_drafts,
+                            0,
+                            None,
+                            SearchKind::ToolResult,
+                            entry_id.as_deref(),
+                            ts,
+                            &scrubbed,
+                        );
                     }
                     SessionLineFact::ToolResult {
                         call_id,
@@ -2120,51 +1966,37 @@ pub fn extract_line(
                 _ => SessionLineFact::Other,
             }
         }
-        "usage" => {
-            if let Some(u) = ParsedUsage::parse(v_ref.get("usage")) {
-                SessionLineFact::UsageSummary {
-                    requests: 0,
-                    tokens: [u.input, u.output, u.cache_read, u.cache_write],
-                    recorded_cost: u.cost,
-                    pricing_state: RECORDED as u8,
-                }
-            } else {
-                SessionLineFact::Other
-            }
-        }
-        "compaction" => {
-            let usage = ParsedUsage::parse(v_ref.get("usage"))
-                .map(|u| (0, [u.input, u.output, u.cache_read, u.cache_write], u.cost, RECORDED as u8));
-            let tokens_before = v_ref
+        "usage" => match ParsedUsage::parse(v_ref.get("usage")) {
+            Some(u) => SessionLineFact::UsageSummary {
+                requests: 0,
+                tokens: [u.input, u.output, u.cache_read, u.cache_write],
+                recorded_cost: u.cost,
+                pricing_state: RECORDED as u8,
+            },
+            None => SessionLineFact::Other,
+        },
+        "compaction" => SessionLineFact::Compaction {
+            usage: usage_tuple_opt(ParsedUsage::parse(v_ref.get("usage"))),
+            tokens_before: v_ref
                 .get("tokensBefore")
-                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)));
-            SessionLineFact::Compaction {
-                usage,
-                tokens_before,
-            }
-        }
-        "branch_summary" => {
-            let usage = ParsedUsage::parse(v_ref.get("usage"))
-                .map(|u| (0, [u.input, u.output, u.cache_read, u.cache_write], u.cost, RECORDED as u8));
-            SessionLineFact::BranchSummary { usage }
-        }
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+        },
+        "branch_summary" => SessionLineFact::BranchSummary {
+            usage: usage_tuple_opt(ParsedUsage::parse(v_ref.get("usage"))),
+        },
         "context_edit" => SessionLineFact::ContextEdit,
         "session_info" => {
             let name = string_field(v_ref, "name");
             if let Some(n) = &name {
-                let scrubbed = scrub_text(n);
-                if let Some(doc_text) = capped_search_text(&scrubbed, SearchKind::Title) {
-                    let hash = xxh3_64(doc_text.as_bytes());
-                    doc_drafts.push(DocDraft {
-                        part: 0,
-                        call_id: None,
-                        kind: SearchKind::Title,
-                        entry_id: entry_id.clone(),
-                        ts_ms: ts,
-                        text_xxh3: hash,
-                        scrubbed_text: doc_text,
-                    });
-                }
+                push_doc_draft(
+                    &mut doc_drafts,
+                    0,
+                    None,
+                    SearchKind::Title,
+                    entry_id.as_deref(),
+                    ts,
+                    &scrub_text(n),
+                );
             }
             SessionLineFact::SessionInfo { name }
         }
@@ -2173,8 +2005,7 @@ pub fn extract_line(
             let data = v_ref.get("data").unwrap_or(&empty);
             match custom_type.as_deref() {
                 Some(SESSION_KIND_CUSTOM_TYPE) => {
-                    let k = str_field(data, "kind").or_else(|| data.as_str());
-                    match k {
+                    match str_field(data, "kind").or_else(|| data.as_str()) {
                         Some(v @ ("agent" | "conversation")) => SessionLineFact::SessionKind {
                             kind: v.to_owned(),
                         },
@@ -2211,23 +2042,15 @@ pub fn extract_line(
                     let target = str_field(data, "targetEntryId")
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let timing_json = requests::timing(data);
-                    match (target, timing_json) {
+                    match (target, requests::timing(data)) {
                         (Some(target_entry_id), Some(timing_json)) => {
                             let parsed_t = serde_json::from_str::<Value>(&timing_json).ok();
-                            let sent_at = parsed_t
-                                .as_ref()
-                                .and_then(|o| o.get("sentAt"))
-                                .and_then(Value::as_i64);
-                            let first_token_at = parsed_t
-                                .as_ref()
-                                .and_then(|o| o.get("firstTokenAt"))
-                                .and_then(Value::as_i64);
+                            let t_i64 = |k| parsed_t.as_ref().and_then(|o| o.get(k)).and_then(Value::as_i64);
                             SessionLineFact::Timing {
                                 target_entry_id,
                                 timing_json,
-                                sent_at,
-                                first_token_at,
+                                sent_at: t_i64("sentAt"),
+                                first_token_at: t_i64("firstTokenAt"),
                             }
                         }
                         _ => SessionLineFact::Other,
@@ -2258,48 +2081,33 @@ pub fn extract_line(
                         None => SessionLineFact::Other,
                     }
                 }
-                Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE) => {
-                    if let Some(hash) = data.get("hash").and_then(Value::as_str) {
-                        SessionLineFact::ContextSnapshot {
-                            hash: hash.to_owned(),
-                        }
-                    } else {
-                        SessionLineFact::Other
-                    }
-                }
+                Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE) => str_field(data, "hash").map_or(
+                    SessionLineFact::Other,
+                    |h| SessionLineFact::ContextSnapshot { hash: h.to_owned() },
+                ),
                 Some(SPOKESMAN_CUSTOM_TYPE) => {
                     let target = data["targetEntryId"].as_str().filter(|s| !s.is_empty());
                     let orig = data["originalText"].as_str().filter(|s| !s.trim().is_empty());
                     let rewr = data["rewrittenText"].as_str().filter(|s| !s.trim().is_empty());
+                    let bare = |k: &str| {
+                        data[k]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| bare_model(s).to_owned())
+                    };
                     match (target, orig, rewr) {
                         (Some(t), Some(o), Some(r)) => {
-                            let om = data["originalModel"]
-                                .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|s| bare_model(s).to_owned());
-                            let sm = data["spokesmanModel"]
-                                .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|s| bare_model(s).to_owned());
-                            if o.len() > FACTS_REWRITE_INLINE_LIMIT
-                                || r.len() > FACTS_REWRITE_INLINE_LIMIT
-                            {
+                            let big = o.len() > FACTS_REWRITE_INLINE_LIMIT
+                                || r.len() > FACTS_REWRITE_INLINE_LIMIT;
+                            if big {
                                 rehydrate_from_raw = true;
-                                SessionLineFact::SpokesmanRewrite {
-                                    target_entry_id: t.to_owned(),
-                                    original_text: String::new(),
-                                    rewritten_text: String::new(),
-                                    original_model: om,
-                                    spokesman_model: sm,
-                                }
-                            } else {
-                                SessionLineFact::SpokesmanRewrite {
-                                    target_entry_id: t.to_owned(),
-                                    original_text: o.to_owned(),
-                                    rewritten_text: r.to_owned(),
-                                    original_model: om,
-                                    spokesman_model: sm,
-                                }
+                            }
+                            SessionLineFact::SpokesmanRewrite {
+                                target_entry_id: t.to_owned(),
+                                original_text: if big { String::new() } else { o.to_owned() },
+                                rewritten_text: if big { String::new() } else { r.to_owned() },
+                                original_model: bare("originalModel"),
+                                spokesman_model: bare("spokesmanModel"),
                             }
                         }
                         _ => SessionLineFact::Other,
@@ -2357,12 +2165,7 @@ pub fn extract_line(
         facts.tool_call_ids.clear();
         if let LineFactPayload::Session(ref mut sf) = facts.payload {
             match sf {
-                SessionLineFact::User { user_text, .. } => {
-                    *user_text = cut_chars(user_text, FOLD_TEXT_INLINE_LIMIT + 1).to_owned();
-                    if user_text.len() > 8192 {
-                        *user_text = cut_chars(user_text, 200).to_owned();
-                    }
-                }
+                SessionLineFact::User { user_text, .. } => cap_fact_text(user_text),
                 SessionLineFact::Assistant {
                     final_text,
                     error_message,
@@ -2371,10 +2174,7 @@ pub fn extract_line(
                     ..
                 } => {
                     if let Some(ft) = final_text {
-                        *ft = cut_chars(ft, FOLD_TEXT_INLINE_LIMIT + 1).to_owned();
-                        if ft.len() > 8192 {
-                            *ft = cut_chars(ft, 200).to_owned();
-                        }
+                        cap_fact_text(ft);
                     }
                     if let Some(em) = error_message
                         && em.len() > 4096
@@ -2384,12 +2184,7 @@ pub fn extract_line(
                     tool_calls.clear();
                     inner_ids.clear();
                 }
-                SessionLineFact::CustomMessage { text, .. } => {
-                    *text = cut_chars(text, FOLD_TEXT_INLINE_LIMIT + 1).to_owned();
-                    if text.len() > 8192 {
-                        *text = cut_chars(text, 200).to_owned();
-                    }
-                }
+                SessionLineFact::CustomMessage { text, .. } => cap_fact_text(text),
                 SessionLineFact::SpokesmanRewrite {
                     original_text,
                     rewritten_text,
@@ -2750,17 +2545,53 @@ impl FoldState {
     }
 }
 
-pub fn compute_session_kind(meta_json: Option<&str>, entry_kind: Option<&str>) -> &'static str {
-    if entry_kind == Some("conversation") {
-        return "conversation";
-    }
-    let meta: Value = meta_json
+fn parse_meta(meta_json: Option<&str>) -> Value {
+    meta_json
         .and_then(|m| serde_json::from_str(m).ok())
-        .unwrap_or(Value::Null);
-    if str_field(&meta, "kind") == Some("conversation") {
-        return "conversation";
+        .unwrap_or(Value::Null)
+}
+
+fn compute_project_key_common(
+    meta: &Value,
+    repo_key: Option<String>,
+    device: &str,
+    fallback_root: Option<&str>,
+    fallback_name: Option<&str>,
+) -> Option<String> {
+    if let Some(pk) = str_field(meta, "projectKey")
+        .or_else(|| str_field(meta, "project_key"))
+        .filter(|k| is_canonical_project_key(k))
+    {
+        return Some(pk.to_owned());
     }
-    "agent"
+    if let Some(rk) = repo_key {
+        return Some(rk);
+    }
+    if device.is_empty() {
+        return None;
+    }
+    if let Some(r) = str_field(meta, "projectRoot")
+        .or_else(|| str_field(meta, "project_root"))
+        .or(fallback_root)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(local_project_key(device, &canonicalize_project_root(r)));
+    }
+    fallback_name
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| local_project_key(device, p))
+}
+
+pub fn compute_session_kind(meta_json: Option<&str>, entry_kind: Option<&str>) -> &'static str {
+    if entry_kind == Some("conversation")
+        || str_field(&parse_meta(meta_json), "kind") == Some("conversation")
+    {
+        "conversation"
+    } else {
+        "agent"
+    }
 }
 
 pub fn compute_session_project(
@@ -2783,9 +2614,7 @@ pub fn compute_session_project_for_kind(
     if kind == "conversation" {
         return None;
     }
-    let meta: Value = meta_json
-        .and_then(|m| serde_json::from_str(m).ok())
-        .unwrap_or(Value::Null);
+    let meta = parse_meta(meta_json);
     let link: Option<Value> = link_json.and_then(|l| serde_json::from_str(l).ok());
     str_field(&meta, "project")
         .filter(|p| valid_project(p))
@@ -2801,10 +2630,7 @@ pub fn compute_session_project_for_kind(
 }
 
 pub fn compute_session_repository(meta_json: Option<&str>) -> Option<String> {
-    let meta: Value = meta_json
-        .and_then(|m| serde_json::from_str(m).ok())
-        .unwrap_or(Value::Null);
-    string_field(&meta, "repository").filter(|r| valid_repository(r))
+    string_field(&parse_meta(meta_json), "repository").filter(|r| valid_repository(r))
 }
 
 /// Computes canonical `project_key` for a session before applying `project_key_rebinds`:
@@ -2823,39 +2649,12 @@ pub fn compute_session_project_key(
     if kind == "conversation" {
         return None;
     }
-    let meta: Value = meta_json
-        .and_then(|m| serde_json::from_str(m).ok())
-        .unwrap_or(Value::Null);
-    if let Some(pk) = str_field(&meta, "projectKey")
-        .or_else(|| str_field(&meta, "project_key"))
-        .filter(|k| is_canonical_project_key(k))
-    {
-        return Some(pk.to_owned());
-    }
-    if let Some(rk) = repository.and_then(repo_project_key) {
-        return Some(rk);
-    }
-    if device.is_empty() {
-        return None;
-    }
-    let root = str_field(&meta, "projectRoot")
-        .or_else(|| str_field(&meta, "project_root"))
-        .or(cwd)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(r) = root {
-        return Some(local_project_key(device, &canonicalize_project_root(r)));
-    }
-    project
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(|p| local_project_key(device, p))
+    let meta = parse_meta(meta_json);
+    compute_project_key_common(&meta, repository.and_then(repo_project_key), device, cwd, project)
 }
 
 pub fn compute_herder_repo(meta_json: Option<&str>, repo_path: Option<&str>) -> Option<String> {
-    let meta: Value = meta_json
-        .and_then(|m| serde_json::from_str(m).ok())
-        .unwrap_or(Value::Null);
+    let meta = parse_meta(meta_json);
     str_field(&meta, "repo")
         .filter(|r| valid_project(r))
         .or_else(|| repo_path.map(basename))
@@ -2868,35 +2667,46 @@ pub fn compute_herder_project_key(
     repo_path: Option<&str>,
     repo: Option<&str>,
 ) -> Option<String> {
-    let meta: Value = meta_json
-        .and_then(|m| serde_json::from_str(m).ok())
-        .unwrap_or(Value::Null);
-    if let Some(pk) = str_field(&meta, "projectKey")
-        .or_else(|| str_field(&meta, "project_key"))
-        .filter(|k| is_canonical_project_key(k))
-    {
-        return Some(pk.to_owned());
-    }
-    if let Some(rk) = str_field(&meta, "repository")
+    let meta = parse_meta(meta_json);
+    let repo_key = str_field(&meta, "repository")
         .filter(|r| valid_repository(r))
-        .and_then(repo_project_key)
-    {
-        return Some(rk);
-    }
-    if device.is_empty() {
-        return None;
-    }
-    let root = str_field(&meta, "projectRoot")
-        .or_else(|| str_field(&meta, "project_root"))
-        .or(repo_path)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(r) = root {
-        return Some(local_project_key(device, &canonicalize_project_root(r)));
-    }
-    repo.map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(|r| local_project_key(device, r))
+        .and_then(repo_project_key);
+    compute_project_key_common(&meta, repo_key, device, repo_path, repo)
+}
+
+fn recompute_session_meta_fields(
+    tx: &dyn MetaRead,
+    meta_json: Option<&str>,
+    s: &mut SessionFoldCheckpoint,
+) -> CoreResult<()> {
+    s.kind = compute_session_kind(meta_json, s.entry_kind.as_deref()).to_owned();
+    s.project = compute_session_project_for_kind(&s.kind, meta_json, s.link.as_deref(), s.cwd.as_deref());
+    s.repository = (s.kind != "conversation")
+        .then(|| compute_session_repository(meta_json))
+        .flatten();
+    s.project_key = compute_session_project_key(
+        &s.kind,
+        meta_json,
+        s.repository.as_deref(),
+        &s.device,
+        s.cwd.as_deref(),
+        s.project.as_deref(),
+    )
+    .map(|k| catalog::resolve_project_key_rebind(tx, &k))
+    .transpose()?;
+    Ok(())
+}
+
+fn recompute_herder_meta_fields(
+    tx: &dyn MetaRead,
+    meta_json: Option<&str>,
+    h: &mut HerderFoldCheckpoint,
+) -> CoreResult<()> {
+    h.repo = compute_herder_repo(meta_json, h.repo_path.as_deref());
+    h.project_key = compute_herder_project_key(meta_json, &h.device, h.repo_path.as_deref(), h.repo.as_deref())
+        .map(|k| catalog::resolve_project_key_rebind(tx, &k))
+        .transpose()?;
+    Ok(())
 }
 
 fn dream_link_json(link_json: Option<&str>) -> bool {
@@ -2905,6 +2715,25 @@ fn dream_link_json(link_json: Option<&str>) -> bool {
         .and_then(|v| str_field(&v, "agentType").map(str::to_owned))
         .as_deref()
         == Some(MEMORY_DREAM_AGENT_TYPE)
+}
+
+fn session_node_info(tx: &dyn MetaRead, id: &str) -> CoreResult<Option<(i64, Option<String>)>> {
+    Ok(tx.query_opt_map(
+        "SELECT sid, parent_session_id FROM sessions WHERE id = ?1",
+        sql_params!(id),
+        |r| Ok((r.col(0)?, r.col(1)?)),
+    )?)
+}
+
+fn has_dream_link(tx: &dyn MetaRead, sid: i64) -> CoreResult<bool> {
+    Ok(tx.exists(
+        "SELECT 1 FROM session_links WHERE sid = ?1 AND agent_type = ?2",
+        sql_params!(sid, MEMORY_DREAM_AGENT_TYPE),
+    )?)
+}
+
+fn is_in_session_dream(tx: &dyn MetaRead, sid: i64) -> CoreResult<bool> {
+    Ok(tx.exists("SELECT 1 FROM session_dream WHERE sid = ?1", sql_params!(sid))?)
 }
 
 fn is_dream_or_dream_ancestor(
@@ -2923,31 +2752,10 @@ fn is_dream_or_dream_ancestor(
     };
     let mut seen = HashSet::new();
     while seen.insert(cur.clone()) {
-        let row = tx.query_opt(
-            "SELECT sid, parent_session_id FROM sessions WHERE id = ?1",
-            &[crate::traits::SqlVal::Text(cur.clone())],
-        )?;
-        let Some(r) = row else {
+        let Some((psid, next_parent)) = session_node_info(tx, &cur)? else {
             break;
         };
-        let psid = r.get_i64(0)?;
-        let next_parent = r.get_opt_str(1)?.map(str::to_owned);
-        let in_dream_tbl = tx
-            .query_opt(
-                "SELECT 1 FROM session_dream WHERE sid = ?1",
-                &[crate::traits::SqlVal::Int(psid)],
-            )?
-            .is_some();
-        let has_dream_link = tx
-            .query_opt(
-                "SELECT 1 FROM session_links WHERE sid = ?1 AND agent_type = ?2",
-                &[
-                    crate::traits::SqlVal::Int(psid),
-                    crate::traits::SqlVal::Text(MEMORY_DREAM_AGENT_TYPE.to_owned()),
-                ],
-            )?
-            .is_some();
-        if in_dream_tbl || has_dream_link {
+        if is_in_session_dream(tx, psid)? || has_dream_link(tx, psid)? {
             return Ok(true);
         }
         match next_parent {
@@ -2969,53 +2777,23 @@ pub fn refresh_hidden_and_dream(
     now_ms: i64,
 ) -> CoreResult<()> {
     let has_any = tx
-        .query_opt(
+        .query_scalar::<bool>(
             "SELECT EXISTS(SELECT 1 FROM hidden_sessions)
                  OR EXISTS(SELECT 1 FROM session_hidden)
                  OR EXISTS(SELECT 1 FROM session_dream)
                  OR EXISTS(SELECT 1 FROM session_links WHERE agent_type = ?1)",
-            &[crate::traits::SqlVal::Text(MEMORY_DREAM_AGENT_TYPE.to_owned())],
+            sql_params!(MEMORY_DREAM_AGENT_TYPE),
         )?
-        .map(|r| r.get_bool(0))
-        .transpose()?
         .unwrap_or(false);
     if !has_any {
         return Ok(());
     }
 
-    let node_info = |tx: &dyn MetaRead, id: &str| -> CoreResult<Option<(i64, Option<String>)>> {
-        let row = tx.query_opt(
-            "SELECT sid, parent_session_id FROM sessions WHERE id = ?1",
-            &[crate::traits::SqlVal::Text(id.to_owned())],
-        )?;
-        match row {
-            Some(r) => Ok(Some((r.get_i64(0)?, r.get_opt_str(1)?.map(str::to_owned)))),
-            None => Ok(None),
-        }
-    };
-
     let is_flagged = |tx: &dyn MetaRead, id: &str| -> CoreResult<bool> {
-        Ok(tx
-            .query_opt(
-                "SELECT 1 FROM hidden_sessions WHERE id = ?1",
-                &[crate::traits::SqlVal::Text(id.to_owned())],
-            )?
-            .is_some())
+        Ok(tx.exists("SELECT 1 FROM hidden_sessions WHERE id = ?1", sql_params!(id))?)
     };
 
-    let is_dream_link = |tx: &dyn MetaRead, sid: i64| -> CoreResult<bool> {
-        Ok(tx
-            .query_opt(
-                "SELECT 1 FROM session_links WHERE sid = ?1 AND agent_type = ?2",
-                &[
-                    crate::traits::SqlVal::Int(sid),
-                    crate::traits::SqlVal::Text(MEMORY_DREAM_AGENT_TYPE.to_owned()),
-                ],
-            )?
-            .is_some())
-    };
-
-    let Some((_, parent)) = node_info(tx, session_id)? else {
+    let Some((_, parent)) = session_node_info(tx, session_id)? else {
         return Ok(());
     };
 
@@ -3024,10 +2802,10 @@ pub fn refresh_hidden_and_dream(
     if let Some(mut cur) = parent.filter(|p| p != session_id) {
         let mut seen = HashSet::new();
         while seen.insert(cur.clone()) {
-            let Some((psid, next_parent)) = node_info(tx, &cur)? else {
+            let Some((psid, next_parent)) = session_node_info(tx, &cur)? else {
                 break;
             };
-            if is_dream_link(tx, psid)? {
+            if has_dream_link(tx, psid)? {
                 inherited_dream = true;
                 inherited_hidden = true;
                 break;
@@ -3048,66 +2826,50 @@ pub fn refresh_hidden_and_dream(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let Some((sid, _)) = node_info(tx, &id)? else {
+        let Some((sid, _)) = session_node_info(tx, &id)? else {
             continue;
         };
-        let in_dream = anc_dream || is_dream_link(tx, sid)?;
+        let in_dream = anc_dream || has_dream_link(tx, sid)?;
         let hidden = anc_hidden || in_dream || is_flagged(tx, &id)?;
 
-        if hidden {
-            tx.execute(
-                "INSERT OR IGNORE INTO session_hidden (sid) VALUES (?1)",
-                &[crate::traits::SqlVal::Int(sid)],
-            )?;
-        } else {
-            tx.execute(
-                "DELETE FROM session_hidden WHERE sid = ?1",
-                &[crate::traits::SqlVal::Int(sid)],
-            )?;
-        }
+        tx.execute(
+            if hidden {
+                "INSERT OR IGNORE INTO session_hidden (sid) VALUES (?1)"
+            } else {
+                "DELETE FROM session_hidden WHERE sid = ?1"
+            },
+            sql_params!(sid),
+        )?;
 
-        let was_dream = tx
-            .query_opt(
-                "SELECT 1 FROM session_dream WHERE sid = ?1",
-                &[crate::traits::SqlVal::Int(sid)],
-            )?
-            .is_some();
+        let was_dream = is_in_session_dream(tx, sid)?;
         if in_dream && !was_dream {
             tx.execute(
                 "INSERT OR IGNORE INTO session_dream (sid) VALUES (?1)",
-                &[crate::traits::SqlVal::Int(sid)],
+                sql_params!(sid),
             )?;
             let line_count = tx
-                .query_opt(
+                .query_scalar::<i64>(
                     "SELECT MAX(
                         COALESCE((SELECT line_count FROM streams WHERE id = ?1), 0),
                         COALESCE((SELECT entry_count FROM sessions WHERE sid = ?1), 0)
                      )",
-                    &[crate::traits::SqlVal::Int(sid)],
+                    sql_params!(sid),
                 )?
-                .map(|r| r.get_i64(0))
-                .transpose()?
                 .unwrap_or(0);
             if line_count > 0 {
                 let sid_u32 = u32::try_from(sid)
                     .map_err(|_| CoreError::Internal(anyhow!("sid {sid} exceeds u32")))?;
-                let last_seq = u32::try_from(line_count - 1).unwrap_or(u32::MAX - 1);
-                let safe_seq = last_seq.min(u32::MAX - 1);
+                let safe_seq = u32::try_from(line_count - 1).unwrap_or(u32::MAX - 1).min(u32::MAX - 1);
                 search_seam::retract_dream_upto(tx, sid_u32, safe_seq, now_ms)?;
             }
         } else if !in_dream && was_dream {
-            tx.execute(
-                "DELETE FROM session_dream WHERE sid = ?1",
-                &[crate::traits::SqlVal::Int(sid)],
-            )?;
+            tx.execute("DELETE FROM session_dream WHERE sid = ?1", sql_params!(sid))?;
         }
 
-        let children = tx.query(
+        for child_id in tx.query_col::<String>(
             "SELECT id FROM sessions WHERE parent_session_id = ?1",
-            &[crate::traits::SqlVal::Text(id)],
-        )?;
-        for child_row in children {
-            let child_id = child_row.get_str(0)?.to_owned();
+            sql_params!(&id),
+        )? {
             stack.push((child_id, hidden, in_dream));
         }
     }
@@ -3126,25 +2888,55 @@ fn apply_session_day_delta(
         Some(bytes) => SessionDayAgg::decode(&bytes)?,
         None => SessionDayAgg::default(),
     };
-    agg.requests += delta.requests;
-    agg.input += delta.input;
-    agg.output += delta.output;
-    agg.cache_read += delta.cache_read;
-    agg.cache_write += delta.cache_write;
-    agg.cost += delta.cost;
-    agg.estimated_cost += delta.estimated_cost;
-    agg.unpriced_requests += delta.unpriced_requests;
-    agg.completed += delta.completed;
-    agg.failed += delta.failed;
-    agg.aborted += delta.aborted;
-    agg.unknown += delta.unknown;
-    agg.ttft_sum_ms += delta.ttft_sum_ms;
-    agg.ttft_calls += delta.ttft_calls;
-    agg.rate_output_sum += delta.rate_output_sum;
-    agg.rate_elapsed_sum_ms += delta.rate_elapsed_sum_ms;
-    agg.rate_calls += delta.rate_calls;
+    agg.add_assign(delta);
     catalog::upsert_session_day_agg(tx, day, sid, bucket_kind, model, &agg.encode())?;
     Ok(())
+}
+
+fn apply_parent_and_dream_update(
+    tx: &mut dyn MetaTx,
+    fold: &mut SessionFoldCheckpoint,
+    sid_u32: u32,
+    seq: u32,
+    in_dream: &mut bool,
+    search_docs: &mut Vec<SearchDoc>,
+    retractions: &mut Vec<Retraction>,
+) -> CoreResult<()> {
+    fold_set_parent(tx, fold)?;
+    let now_in_dream = is_dream_or_dream_ancestor(tx, fold)?;
+    if now_in_dream || *in_dream {
+        if now_in_dream {
+            search_docs.retain(|d| d.key.seq > seq);
+        }
+        retractions.push(Retraction::UpTo {
+            sid: sid_u32,
+            seq: seq.min(u32::MAX - 1),
+        });
+        *in_dream = now_in_dream;
+    }
+    Ok(())
+}
+
+fn push_search_doc(
+    search_docs: &mut Vec<SearchDoc>,
+    d: &DocDraft,
+    sid_u32: u32,
+    seq: u32,
+    doc_at: i64,
+) {
+    search_docs.push(SearchDoc {
+        key: search_seam::DocKey {
+            at_ms: d.ts_ms.unwrap_or(doc_at),
+            sid: sid_u32,
+            seq,
+            part: d.part,
+        },
+        rules_ver: redact::RULES_VERSION,
+        kind: d.kind,
+        entry_id: d.entry_id.clone(),
+        text_xxh3: d.text_xxh3,
+        scrubbed_text: d.scrubbed_text.clone(),
+    });
 }
 
 /// Folds newly appended session lines inside `Meta::tx`.
@@ -3162,12 +2954,7 @@ pub fn fold_session_lines(
     let prev_parent = fold.parent_session_id.clone();
     let prev_recorded_cost = fold.recorded_cost;
     let was_dream_link = dream_link_json(fold.link.as_deref());
-    let mut in_dream = tx
-        .query_opt(
-            "SELECT 1 FROM session_dream WHERE sid = ?1",
-            &[crate::traits::SqlVal::Int(stream_id)],
-        )?
-        .is_some();
+    let mut in_dream = is_in_session_dream(tx, stream_id)?;
 
     let mut new_models: Vec<String> = Vec::new();
     let mut new_priced_calls: Vec<PricedCallTuple> = Vec::new();
@@ -3235,22 +3022,15 @@ pub fn fold_session_lines(
                         )?;
                     }
                 }
-                fold_set_parent(tx, fold)?;
-                let now_in_dream = is_dream_or_dream_ancestor(tx, fold)?;
-                if now_in_dream {
-                    search_docs.retain(|d| d.key.seq > seq);
-                    retractions.push(Retraction::UpTo {
-                        sid: sid_u32,
-                        seq: seq.min(u32::MAX - 1),
-                    });
-                    in_dream = true;
-                } else if in_dream {
-                    retractions.push(Retraction::UpTo {
-                        sid: sid_u32,
-                        seq: seq.min(u32::MAX - 1),
-                    });
-                    in_dream = false;
-                }
+                apply_parent_and_dream_update(
+                    tx,
+                    fold,
+                    sid_u32,
+                    seq,
+                    &mut in_dream,
+                    &mut search_docs,
+                    &mut retractions,
+                )?;
             }
             SessionLineFact::User {
                 user_text,
@@ -3435,19 +3215,7 @@ pub fn fold_session_lines(
                         {
                             continue;
                         }
-                        search_docs.push(SearchDoc {
-                            key: search_seam::DocKey {
-                                at_ms: d.ts_ms.unwrap_or(doc_at),
-                                sid: sid_u32,
-                                seq,
-                                part: d.part,
-                            },
-                            rules_ver: redact::RULES_VERSION,
-                            kind: d.kind,
-                            entry_id: d.entry_id.clone(),
-                            text_xxh3: d.text_xxh3,
-                            scrubbed_text: d.scrubbed_text.clone(),
-                        });
+                        push_search_doc(&mut search_docs, d, sid_u32, seq, doc_at);
                     }
                 }
             }
@@ -3604,22 +3372,15 @@ pub fn fold_session_lines(
                 fold.herder_run_id = herder_run_id.clone();
                 fold.link = Some(data_json.clone());
                 fold.is_child_link = true;
-                fold_set_parent(tx, fold)?;
-                let now_in_dream = is_dream_or_dream_ancestor(tx, fold)?;
-                if now_in_dream {
-                    search_docs.retain(|d| d.key.seq > seq);
-                    retractions.push(Retraction::UpTo {
-                        sid: sid_u32,
-                        seq: seq.min(u32::MAX - 1),
-                    });
-                    in_dream = true;
-                } else if in_dream {
-                    retractions.push(Retraction::UpTo {
-                        sid: sid_u32,
-                        seq: seq.min(u32::MAX - 1),
-                    });
-                    in_dream = false;
-                }
+                apply_parent_and_dream_update(
+                    tx,
+                    fold,
+                    sid_u32,
+                    seq,
+                    &mut in_dream,
+                    &mut search_docs,
+                    &mut retractions,
+                )?;
             }
             SessionLineFact::Timing {
                 target_entry_id,
@@ -3724,48 +3485,13 @@ pub fn fold_session_lines(
         if !in_dream && !matches!(sf, SessionLineFact::Assistant { .. }) {
             let doc_at = ts.unwrap_or(fold.last_at);
             for d in &line.doc_drafts {
-                search_docs.push(SearchDoc {
-                    key: search_seam::DocKey {
-                        at_ms: d.ts_ms.unwrap_or(doc_at),
-                        sid: sid_u32,
-                        seq,
-                        part: d.part,
-                    },
-                    rules_ver: redact::RULES_VERSION,
-                    kind: d.kind,
-                    entry_id: d.entry_id.clone(),
-                    text_xxh3: d.text_xxh3,
-                    scrubbed_text: d.scrubbed_text.clone(),
-                });
+                push_search_doc(&mut search_docs, d, sid_u32, seq, doc_at);
             }
         }
     }
 
     fold.run_in_progress = fold.run_progress.is_in_progress(fold.open_turn.is_some());
-    fold.kind = compute_session_kind(meta_json, fold.entry_kind.as_deref()).to_owned();
-    fold.project = compute_session_project_for_kind(
-        &fold.kind,
-        meta_json,
-        fold.link.as_deref(),
-        fold.cwd.as_deref(),
-    );
-    fold.repository = if fold.kind == "conversation" {
-        None
-    } else {
-        compute_session_repository(meta_json)
-    };
-    let raw_project_key = compute_session_project_key(
-        &fold.kind,
-        meta_json,
-        fold.repository.as_deref(),
-        &fold.device,
-        fold.cwd.as_deref(),
-        fold.project.as_deref(),
-    );
-    fold.project_key = match raw_project_key {
-        Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
-        None => None,
-    };
+    recompute_session_meta_fields(tx, meta_json, fold)?;
     fold.title = fold
         .name
         .clone()
@@ -3779,12 +3505,7 @@ pub fn fold_session_lines(
         catalog::get_u64_setting(tx, catalog::SETTING_PRICE_GEN)?.unwrap_or(0),
     )
     .unwrap_or(0);
-    let is_new_session = tx
-        .query_opt(
-            "SELECT 1 FROM sessions WHERE sid = ?1",
-            &[crate::traits::SqlVal::Int(stream_id)],
-        )?
-        .is_none();
+    let is_new_session = !tx.exists("SELECT 1 FROM sessions WHERE sid = ?1", sql_params!(stream_id))?;
     let recorded_cost_delta = fold.recorded_cost - prev_recorded_cost;
     catalog::upsert_session_with_cost_delta(
         tx,
@@ -3853,13 +3574,7 @@ pub fn fold_session_lines(
     }
 
     // Check latest dream state after refresh_hidden_and_dream before adding search docs.
-    let now_dream = tx
-        .query_opt(
-            "SELECT 1 FROM session_dream WHERE sid = ?1",
-            &[crate::traits::SqlVal::Int(stream_id)],
-        )?
-        .is_some();
-    if !now_dream && !search_docs.is_empty() {
+    if !is_in_session_dream(tx, stream_id)? && !search_docs.is_empty() {
         search_seam::add_search_docs(tx, &search_docs)?;
     }
     for r in retractions {
@@ -4150,17 +3865,7 @@ pub fn fold_herder_lines(
             }
             .to_owned()
         });
-    fold.repo = compute_herder_repo(meta_json, fold.repo_path.as_deref());
-    let raw_herder_key = compute_herder_project_key(
-        meta_json,
-        &fold.device,
-        fold.repo_path.as_deref(),
-        fold.repo.as_deref(),
-    );
-    fold.project_key = match raw_herder_key {
-        Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
-        None => None,
-    };
+    recompute_herder_meta_fields(tx, meta_json, fold)?;
 
     catalog::upsert_herder_run(
         tx,
@@ -4200,60 +3905,23 @@ pub fn refresh_stream_meta(
 ) -> CoreResult<()> {
     match fold {
         FoldState::Session(s) => {
-            s.kind = compute_session_kind(meta_json, s.entry_kind.as_deref()).to_owned();
-            s.project = compute_session_project_for_kind(
-                &s.kind,
-                meta_json,
-                s.link.as_deref(),
-                s.cwd.as_deref(),
-            );
-            s.repository = if s.kind == "conversation" {
-                None
-            } else {
-                compute_session_repository(meta_json)
-            };
-            let raw_pk = compute_session_project_key(
-                &s.kind,
-                meta_json,
-                s.repository.as_deref(),
-                &s.device,
-                s.cwd.as_deref(),
-                s.project.as_deref(),
-            );
-            s.project_key = match raw_pk {
-                Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
-                None => None,
-            };
+            recompute_session_meta_fields(tx, meta_json, s)?;
             tx.execute(
                 "UPDATE sessions SET kind = ?2, project = ?3, project_key = ?4, repository = ?5 WHERE sid = ?1",
-                &[
-                    crate::traits::SqlVal::Int(stream_id),
-                    crate::traits::SqlVal::Text(s.kind.clone()),
-                    s.project.clone().into(),
-                    s.project_key.clone().into(),
-                    s.repository.clone().into(),
-                ],
+                sql_params!(
+                    stream_id,
+                    &s.kind,
+                    s.project.as_deref(),
+                    s.project_key.as_deref(),
+                    s.repository.as_deref(),
+                ),
             )?;
         }
         FoldState::Herder(h) => {
-            h.repo = compute_herder_repo(meta_json, h.repo_path.as_deref());
-            let raw_pk = compute_herder_project_key(
-                meta_json,
-                &h.device,
-                h.repo_path.as_deref(),
-                h.repo.as_deref(),
-            );
-            h.project_key = match raw_pk {
-                Some(k) => Some(catalog::resolve_project_key_rebind(tx, &k)?),
-                None => None,
-            };
+            recompute_herder_meta_fields(tx, meta_json, h)?;
             tx.execute(
                 "UPDATE herder_runs SET repo = ?2, project_key = ?3 WHERE rid = ?1",
-                &[
-                    crate::traits::SqlVal::Int(stream_id),
-                    h.repo.clone().into(),
-                    h.project_key.clone().into(),
-                ],
+                sql_params!(stream_id, h.repo.as_deref(), h.project_key.as_deref()),
             )?;
         }
     }

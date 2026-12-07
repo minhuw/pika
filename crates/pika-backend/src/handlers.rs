@@ -15,7 +15,8 @@ use pika_core::model_catalog::if_none_match_matches;
 use pika_core::object_writer::BufferedObjectWriter;
 use pika_core::pricing::PriceTable;
 use pika_core::read_pin::ReadScope;
-use pika_core::traits::{Clock, IdGen, Meta, Objects, QueryTagCounters, SqlVal, ZstdCodec};
+use pika_core::sql_params;
+use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt, Objects, QueryTagCounters, SqlVal, ZstdCodec};
 use pika_core::util::{encode_path_segment, sha256_hex, valid_project, valid_project_key};
 use pika_core::{CoreError, EngineConfig, staging_key};
 use serde::{Deserialize, Serialize};
@@ -99,37 +100,18 @@ pub fn build_model_catalog_response(
     if_none_match: Option<&str>,
     is_head: bool,
 ) -> HttpResponse {
-    if if_none_match_matches(if_none_match, &snapshot.etag) {
-        return HttpResponse {
-            status: 304,
-            headers: vec![
-                ("etag".to_owned(), snapshot.etag.to_string()),
-                (
-                    "cache-control".to_owned(),
-                    MODEL_CATALOG_CACHE_CONTROL.to_owned(),
-                ),
-            ],
-            body: Vec::new(),
+    let base = if if_none_match_matches(if_none_match, &snapshot.etag) {
+        HttpResponse::empty(304)
+    } else {
+        HttpResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: if is_head { Vec::new() } else { (*snapshot.json_bytes).clone() },
             ws_accept: None,
-        };
-    }
-    HttpResponse {
-        status: 200,
-        headers: vec![
-            ("content-type".to_owned(), "application/json".to_owned()),
-            ("etag".to_owned(), snapshot.etag.to_string()),
-            (
-                "cache-control".to_owned(),
-                MODEL_CATALOG_CACHE_CONTROL.to_owned(),
-            ),
-        ],
-        body: if is_head {
-            Vec::new()
-        } else {
-            (*snapshot.json_bytes).clone()
-        },
-        ws_accept: None,
-    }
+        }
+    };
+    base.with_header("etag", snapshot.etag.to_string())
+        .with_header("cache-control", MODEL_CATALOG_CACHE_CONTROL)
 }
 
 #[derive(Debug, Clone)]
@@ -374,18 +356,120 @@ fn map_memory_err(e: MemoryError) -> HttpResponse {
     HttpResponse::json(e.status, &e.body)
 }
 
-#[allow(clippy::result_large_err)]
-fn parse_memory_json<T: serde::de::DeserializeOwned>(req: &HttpRequest) -> Result<T, HttpResponse> {
-    serde_json::from_slice(&req.body).map_err(|e| {
-        HttpResponse::json(
-            400,
-            &json!({ "error": "bad_request", "message": format!("invalid json: {e}") }),
-        )
-    })
-}
-
 fn map_hub_err(e: HubHttpError) -> HttpResponse {
     HttpResponse::err(e.status, e.error)
+}
+
+fn map_vault_err(e: crate::vault::VaultError) -> HttpResponse {
+    HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store()
+}
+
+fn map_body_decode_err(err: BodyDecodeError) -> HttpResponse {
+    match err {
+        BodyDecodeError::TooLarge { .. } => HttpResponse::err(413, "payload_too_large"),
+        BodyDecodeError::InvalidGzip(_) => HttpResponse::err(400, "invalid_gzip"),
+    }
+}
+
+fn ok_json<T: Serialize + ?Sized>(val: &T) -> HttpResponse {
+    HttpResponse::json(200, val)
+}
+
+fn resp_read<T: Serialize>(res: Result<T, ReadError>) -> HttpResponse {
+    res.map_or_else(map_read_err, |v| ok_json(&v))
+}
+
+fn resp_mem<T: Serialize>(res: Result<T, MemoryError>) -> HttpResponse {
+    res.map_or_else(map_memory_err, |v| ok_json(&v))
+}
+
+fn resp_hub<T: Serialize>(res: Result<T, HubHttpError>) -> HttpResponse {
+    res.map_or_else(map_hub_err, |v| ok_json(&v).with_no_store())
+}
+
+fn resp_hub_opt<T: Serialize>(res: Result<Option<T>, HubHttpError>, missing: &str) -> HttpResponse {
+    match res {
+        Ok(Some(v)) => ok_json(&v).with_no_store(),
+        Ok(None) => HttpResponse::err(404, missing),
+        Err(e) => map_hub_err(e),
+    }
+}
+
+fn resp_vault<T: Serialize>(res: Result<T, crate::vault::VaultError>) -> HttpResponse {
+    res.map_or_else(map_vault_err, |v| ok_json(&v).with_no_store())
+}
+
+fn redirect_302(loc: String) -> HttpResponse {
+    HttpResponse::empty(302)
+        .with_header("location", loc)
+        .with_no_store()
+}
+
+fn clear_cookie_hdr(req: &HttpRequest, cfg: &WorkerConfig, uid: &str) -> String {
+    let c_path = session_cookie_path(&cfg.base_path, uid, req.explicit_user_mount);
+    build_clear_session_cookie(&c_path, is_https(req, cfg))
+}
+
+fn qp_any<'a>(qp: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| qp.get(*k).map(String::as_str))
+}
+
+fn bad_request_msg(msg: &str) -> HttpResponse {
+    HttpResponse::json(400, &json!({ "error": "bad_request", "message": msg }))
+}
+
+fn stage_failed_resp(err: &CoreError) -> HttpResponse {
+    HttpResponse::json(
+        err.http_status(),
+        &json!({ "error": "stage_failed", "message": err.to_string() }),
+    )
+}
+
+fn conflict_gap_resp(code: &str, key: String, length: u64) -> HttpResponse {
+    HttpResponse::json(409, &json!({ "error": code, "key": key, "length": length }))
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_memory_json<T: serde::de::DeserializeOwned>(req: &HttpRequest) -> Result<T, HttpResponse> {
+    serde_json::from_slice(&req.body).map_err(|e| bad_request_msg(&format!("invalid json: {e}")))
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_json_or_default<T: serde::de::DeserializeOwned + Default>(
+    req: &HttpRequest,
+) -> Result<T, HttpResponse> {
+    if req.body.is_empty() {
+        Ok(T::default())
+    } else {
+        parse_json_body(req)
+    }
+}
+
+macro_rules! or_ret {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
+    };
+}
+
+macro_rules! or_ret_some {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(r) => return Some(r),
+        }
+    };
+}
+
+macro_rules! or_ret_eff {
+    ($e:expr, $eff:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(r) => return (r, $eff),
+        }
+    };
 }
 
 fn check_csrf(req: &HttpRequest, cfg: &WorkerConfig, uses_bearer: bool) -> Result<(), AuthError> {
@@ -632,45 +716,33 @@ async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         ) {
             return (HttpResponse::err(403, "forbidden").with_no_store(), effects);
         }
-        let payload: TailIngestPayload = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return (r, effects),
-        };
+        let payload: TailIngestPayload = or_ret_eff!(parse_json_body(req), effects);
         let fallback_telem = TelemetryState::new();
         let telem = ctx.telemetry.unwrap_or(&fallback_telem);
-        return match handle_tail_ingest(meta, codec, clock, telem, payload) {
-            Ok(val) => (HttpResponse::json(200, &val).with_no_store(), effects),
-            Err(e) => (
-                HttpResponse::json(
-                    e.http_status(),
-                    &json!({ "error": "tail_ingest_error", "message": e.to_string() }),
-                )
-                .with_no_store(),
-                effects,
+        let resp = match handle_tail_ingest(meta, codec, clock, telem, payload) {
+            Ok(val) => ok_json(&val),
+            Err(e) => HttpResponse::json(
+                e.http_status(),
+                &json!({ "error": "tail_ingest_error", "message": e.to_string() }),
             ),
         };
+        return (resp.with_no_store(), effects);
     }
 
     if method == "GET" && path == "/api/health" {
         let mut features = vec!["inline_timing_v1", "model_catalog"];
-        if worker_cfg.relay_enabled {
-            features.push("relay");
-        }
-        if worker_cfg.agent_enabled {
-            features.push("agent");
-        }
-        if worker_cfg.nodes_enabled {
-            features.push("nodes");
-        }
-        if worker_cfg.public_enabled {
-            features.push("public");
+        for (enabled, flag) in [
+            (worker_cfg.relay_enabled, "relay"),
+            (worker_cfg.agent_enabled, "agent"),
+            (worker_cfg.nodes_enabled, "nodes"),
+            (worker_cfg.public_enabled, "public"),
+        ] {
+            if enabled {
+                features.push(flag);
+            }
         }
         let mount_base = user_mount_base(&worker_cfg.base_path, uid, req.explicit_user_mount);
-        let base_path = if mount_base.is_empty() {
-            "/"
-        } else {
-            mount_base.as_str()
-        };
+        let base_path = if mount_base.is_empty() { "/" } else { mount_base.as_str() };
         let mut body = json!({
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
@@ -688,39 +760,20 @@ async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         {
             body["revision"] = json!(rev);
         }
-        return (HttpResponse::json(200, &body), effects);
+        return (ok_json(&body), effects);
     }
 
     if method == "PUT" && path == "/api/ingest/v1/stage-line" {
-        let resp = handle_stage_line_route(
-            engine_cfg,
-            meta,
-            objs,
-            clock,
-            id_gen,
-            caps,
-            uid,
-            req,
-        )
-        .await;
-        return (resp, effects);
+        return (
+            handle_stage_line_route(engine_cfg, meta, objs, clock, id_gen, caps, uid, req).await,
+            effects,
+        );
     }
 
     if method == "POST" && path == "/api/ingest/v1/batch" {
         let resp = handle_ingest_route(
-            worker_cfg,
-            engine_cfg,
-            meta,
-            objs,
-            codec,
-            clock,
-            id_gen,
-            caps,
-            prices,
-            uid,
-            req_id,
-            req,
-            &mut effects,
+            worker_cfg, engine_cfg, meta, objs, codec, clock, id_gen, caps, prices, uid, req_id,
+            req, &mut effects,
         )
         .await;
         return (resp, effects);
@@ -730,87 +783,67 @@ async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         if !worker_cfg.nodes_enabled {
             return (HttpResponse::err(404, "nodes_disabled"), effects);
         }
-        let body: JoinNodeRequest = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return (r, effects),
-        };
-        let resp = match redeem_join_ticket(meta, clock, id_gen, body) {
-            Ok(joined) => HttpResponse::json(200, &joined).with_no_store(),
-            Err(e) => map_auth_err(e).with_no_store(),
-        };
+        let body: JoinNodeRequest = or_ret_eff!(parse_json_body(req), effects);
+        let resp = redeem_join_ticket(meta, clock, id_gen, body)
+            .map_or_else(map_auth_err, |v| ok_json(&v))
+            .with_no_store();
         return (resp, effects);
     }
 
-    if method == "GET" && path == "/api/node-sync/v1/magpie" {
+    if (method == "GET" && path == "/api/node-sync/v1/magpie")
+        || (method == "POST" && path == "/api/node-sync/v1/magpie/ack")
+    {
         if !worker_cfg.nodes_enabled {
             return (HttpResponse::err(404, "nodes_disabled"), effects);
         }
-        let node = match authenticate_node_pkn(meta, req.header("authorization")) {
-            Ok(n) => n,
-            Err(e) => return (map_auth_err(e).with_no_store(), effects),
-        };
-        let resp = match crate::vault::get_node_magpie_payload(meta, worker_cfg, uid, &node.node_id) {
-            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
-        };
-        return (resp, effects);
-    }
-
-    if method == "POST" && path == "/api/node-sync/v1/magpie/ack" {
-        if !worker_cfg.nodes_enabled {
-            return (HttpResponse::err(404, "nodes_disabled"), effects);
-        }
-        let node = match authenticate_node_pkn(meta, req.header("authorization")) {
-            Ok(n) => n,
-            Err(e) => return (map_auth_err(e).with_no_store(), effects),
-        };
-        let body: crate::vault::MagpieNodeSyncAckRequest = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return (r.with_no_store(), effects),
-        };
-        let resp = match crate::vault::ack_node_magpie_sync(meta, clock, &node.node_id, body) {
-            Ok(()) => HttpResponse::json(200, &json!({ "ok": true })).with_no_store(),
-            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
+        let node = or_ret_eff!(
+            authenticate_node_pkn(meta, req.header("authorization"))
+                .map_err(|e| map_auth_err(e).with_no_store()),
+            effects
+        );
+        let resp = if method == "GET" {
+            resp_vault(crate::vault::get_node_magpie_payload(meta, worker_cfg, uid, &node.node_id))
+        } else {
+            let body: crate::vault::MagpieNodeSyncAckRequest =
+                or_ret_eff!(parse_json_body(req).map_err(HttpResponse::with_no_store), effects);
+            resp_vault(
+                crate::vault::ack_node_magpie_sync(meta, clock, &node.node_id, body)
+                    .map(|()| json!({ "ok": true })),
+            )
         };
         return (resp, effects);
     }
 
     if path == "/auth/client/authorize" {
-        let resp = handle_pkce_authorize_route(worker_cfg, meta, clock, id_gen, uid, req);
-        return (resp, effects);
+        return (
+            handle_pkce_authorize_route(worker_cfg, meta, clock, id_gen, uid, req),
+            effects,
+        );
     }
 
     if method == "POST" && path == "/api/v1/auth/clients/token" {
         if parse_bearer_token(req.header("authorization")).is_some() {
-            return (
-                match authenticate_owner(
-                    meta,
-                    worker_cfg,
-                    clock,
-                    req.header("authorization"),
-                    None,
-                    None,
-                ) {
-                    Ok(OwnerPrincipal::OwnerToken { .. }) => {
-                        HttpResponse::err(403, "forbidden").with_no_store()
-                    }
-                    Ok(_) => HttpResponse::err(401, "unauthorized").with_no_store(),
-                    Err(e) => map_auth_err(e).with_no_store(),
-                },
-                effects,
-            );
+            let resp = match authenticate_owner(
+                meta,
+                worker_cfg,
+                clock,
+                req.header("authorization"),
+                None,
+                None,
+            ) {
+                Ok(OwnerPrincipal::OwnerToken { .. }) => HttpResponse::err(403, "forbidden"),
+                Ok(_) => HttpResponse::err(401, "unauthorized"),
+                Err(e) => map_auth_err(e),
+            };
+            return (resp.with_no_store(), effects);
         }
         if let Err(e) = check_csrf(req, worker_cfg, true) {
             return (map_auth_err(e), effects);
         }
-        let body: PkceTokenExchangeRequest = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return (r, effects),
-        };
-        let resp = match exchange_pkce_code(meta, clock, id_gen, body) {
-            Ok(issued) => HttpResponse::json(200, &issued).with_no_store(),
-            Err(e) => map_auth_err(e).with_no_store(),
-        };
+        let body: PkceTokenExchangeRequest = or_ret_eff!(parse_json_body(req), effects);
+        let resp = exchange_pkce_code(meta, clock, id_gen, body)
+            .map_or_else(map_auth_err, |v| ok_json(&v))
+            .with_no_store();
         return (resp, effects);
     }
 
@@ -818,23 +851,17 @@ async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         if !worker_cfg.relay_enabled {
             return (HttpResponse::err(404, "relay_disabled"), effects);
         }
-        let resp = handle_relay_v2_ws_connect(meta, clock, id_gen, req, &mut effects);
-        return (resp, effects);
+        return (handle_relay_v2_ws_connect(meta, clock, id_gen, req, &mut effects), effects);
     }
     if path == "/api/node/v1/connect" {
-        let resp =
-            handle_node_agent_ws_connect(worker_cfg, meta, clock, id_gen, req, &mut effects);
-        return (resp, effects);
+        return (
+            handle_node_agent_ws_connect(worker_cfg, meta, clock, id_gen, req, &mut effects),
+            effects,
+        );
     }
     if path == "/api/v1/node/connect" {
         let resp = handle_node_browser_ws_connect(
-            worker_cfg,
-            meta,
-            ws_transport,
-            clock,
-            id_gen,
-            req,
-            &mut effects,
+            worker_cfg, meta, ws_transport, clock, id_gen, req, &mut effects,
         );
         return (resp, effects);
     }
@@ -1023,14 +1050,10 @@ async fn dispatch_http_inner<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                 "logged_out",
             );
         }
-        let c_path = session_cookie_path(&worker_cfg.base_path, uid, req.explicit_user_mount);
-        let clear = build_clear_session_cookie(&c_path, is_https(req, worker_cfg));
-        let resp = HttpResponse::json(
-            200,
-            &json!({ "authenticated": worker_cfg.auth_mode != AuthMode::Password }),
-        )
-        .with_header("set-cookie", clear)
-        .with_no_store();
+        let clear = clear_cookie_hdr(req, worker_cfg, uid);
+        let resp = ok_json(&json!({ "authenticated": worker_cfg.auth_mode != AuthMode::Password }))
+            .with_header("set-cookie", clear)
+            .with_no_store();
         return (resp, effects);
     }
 
@@ -1184,6 +1207,11 @@ async fn handle_stage_line_route<M: Meta, O: Objects>(
         .map_err(CoreError::Internal)
     };
 
+    let write_chunk = |hasher: &mut Sha256, raw_bytes: &mut usize, chunk: &[u8]| {
+        hasher.update(chunk);
+        *raw_bytes = raw_bytes.saturating_add(chunk.len());
+    };
+
     if is_gzip {
         let mut dec = crate::platform::ChunkedGzipDecoder::new(MAX_STAGE_LINE_RAW_BYTES);
         for part in req.body.chunks(256 * 1024) {
@@ -1191,23 +1219,14 @@ async fn handle_stage_line_route<M: Meta, O: Objects>(
                 Ok(c) => c,
                 Err(err) => {
                     let _ = writer.abort(objs).await;
-                    return match err {
-                        BodyDecodeError::TooLarge { .. } => {
-                            HttpResponse::err(413, "payload_too_large")
-                        }
-                        BodyDecodeError::InvalidGzip(_) => HttpResponse::err(400, "invalid_gzip"),
-                    };
+                    return map_body_decode_err(err);
                 }
             };
             if !chunk.is_empty() {
-                hasher.update(&chunk);
-                raw_bytes = raw_bytes.saturating_add(chunk.len());
+                write_chunk(&mut hasher, &mut raw_bytes, &chunk);
                 if let Err(err) = writer.write(objs, &chunk, &mut on_upload_id).await {
                     let _ = writer.abort(objs).await;
-                    return HttpResponse::json(
-                        err.http_status(),
-                        &json!({ "error": "stage_failed", "message": err.to_string() }),
-                    );
+                    return stage_failed_resp(&err);
                 }
             }
         }
@@ -1215,53 +1234,35 @@ async fn handle_stage_line_route<M: Meta, O: Objects>(
             Ok((_total, tail)) => tail,
             Err(err) => {
                 let _ = writer.abort(objs).await;
-                return match err {
-                    BodyDecodeError::TooLarge { .. } => HttpResponse::err(413, "payload_too_large"),
-                    BodyDecodeError::InvalidGzip(_) => HttpResponse::err(400, "invalid_gzip"),
-                };
+                return map_body_decode_err(err);
             }
         };
         if !tail.is_empty() {
-            hasher.update(&tail);
-            raw_bytes = raw_bytes.saturating_add(tail.len());
+            write_chunk(&mut hasher, &mut raw_bytes, &tail);
             if let Err(err) = writer.write(objs, &tail, &mut on_upload_id).await {
                 let _ = writer.abort(objs).await;
-                return HttpResponse::json(
-                    err.http_status(),
-                    &json!({ "error": "stage_failed", "message": err.to_string() }),
-                );
+                return stage_failed_resp(&err);
             }
         }
     } else {
         for chunk in req.body.chunks(256 * 1024) {
-            hasher.update(chunk);
-            raw_bytes = raw_bytes.saturating_add(chunk.len());
+            write_chunk(&mut hasher, &mut raw_bytes, chunk);
             if let Err(err) = writer.write(objs, chunk, &mut on_upload_id).await {
                 let _ = writer.abort(objs).await;
-                return HttpResponse::json(
-                    err.http_status(),
-                    &json!({ "error": "stage_failed", "message": err.to_string() }),
-                );
+                return stage_failed_resp(&err);
             }
         }
     }
 
     if let Err(err) = writer.finish(objs).await {
-        return HttpResponse::json(
-            err.http_status(),
-            &json!({ "error": "stage_failed", "message": err.to_string() }),
-        );
+        return stage_failed_resp(&err);
     }
 
-    let digest = hex::encode(hasher.finalize());
-    HttpResponse::json(
-        200,
-        &json!({
-            "stagedKey": key,
-            "rawBytes": raw_bytes,
-            "sha256": digest,
-        }),
-    )
+    ok_json(&json!({
+        "stagedKey": key,
+        "rawBytes": raw_bytes,
+        "sha256": hex::encode(hasher.finalize()),
+    }))
     .with_no_store()
 }
 
@@ -1312,13 +1313,7 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
     }
 
     let decoded_bytes = if is_gzip {
-        match decode_gzip_body(&req.body, raw_cap) {
-            Ok(b) => b,
-            Err(BodyDecodeError::TooLarge { .. }) => {
-                return HttpResponse::err(413, "payload_too_large");
-            }
-            Err(BodyDecodeError::InvalidGzip(_)) => return HttpResponse::err(400, "invalid_gzip"),
-        }
+        or_ret!(decode_gzip_body(&req.body, raw_cap).map_err(map_body_decode_err))
     } else {
         req.body.clone()
     };
@@ -1397,18 +1392,8 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
 
         let prepared = match prep {
             PrepareOutcome::Prepared(p) => p,
-            PrepareOutcome::Conflict { key, length } => {
-                return HttpResponse::json(
-                    409,
-                    &json!({ "error": "conflict", "key": key, "length": length }),
-                );
-            }
-            PrepareOutcome::Gap { key, length } => {
-                return HttpResponse::json(
-                    409,
-                    &json!({ "error": "gap", "key": key, "length": length }),
-                );
-            }
+            PrepareOutcome::Conflict { key, length } => return conflict_gap_resp("conflict", key, length),
+            PrepareOutcome::Gap { key, length } => return conflict_gap_resp("gap", key, length),
         };
 
         let now = clock.now_ms();
@@ -1433,18 +1418,8 @@ async fn handle_ingest_route<M: Meta, O: Objects>(
 
         match outcome {
             CommitOutcome::Reprepare => continue,
-            CommitOutcome::Conflict { key, length } => {
-                return HttpResponse::json(
-                    409,
-                    &json!({ "error": "conflict", "key": key, "length": length }),
-                );
-            }
-            CommitOutcome::Gap { key, length } => {
-                return HttpResponse::json(
-                    409,
-                    &json!({ "error": "gap", "key": key, "length": length }),
-                );
-            }
+            CommitOutcome::Conflict { key, length } => return conflict_gap_resp("conflict", key, length),
+            CommitOutcome::Gap { key, length } => return conflict_gap_resp("gap", key, length),
             CommitOutcome::Committed(resp) => {
                 let mut seal_ids = Vec::new();
                 let mut has_hot = false;
@@ -1527,16 +1502,7 @@ fn handle_pkce_authorize_route<M: Meta>(
                     format!("{mount_base}/auth/client/authorize?{}", req.query)
                 };
                 let encoded: String = form_urlencoded::byte_serialize(target.as_bytes()).collect();
-                let login_url = format!("{mount_base}/login?next={encoded}");
-                return HttpResponse {
-                    status: 302,
-                    headers: vec![
-                        ("location".to_owned(), login_url),
-                        ("cache-control".to_owned(), "no-store".to_owned()),
-                    ],
-                    body: Vec::new(),
-                    ws_accept: None,
-                };
+                return redirect_302(format!("{mount_base}/login?next={encoded}"));
             }
             return HttpResponse::err(401, "unauthorized").with_no_store();
         }
@@ -1544,23 +1510,16 @@ fn handle_pkce_authorize_route<M: Meta>(
 
     if req.method == "GET" {
         let q = req.query_params();
-        let params = match parse_authorize_params(&q) {
-            Ok(p) => p,
-            Err(e) => return map_auth_err(e).with_no_store(),
-        };
-        let csrf_token =
-            match generate_authorize_csrf_token(meta, clock, id_gen, uid, &principal, &params) {
-                Ok(t) => t,
-                Err(e) => return map_auth_err(e).with_no_store(),
-            };
+        let params = or_ret!(parse_authorize_params(&q).map_err(|e| map_auth_err(e).with_no_store()));
+        let csrf_token = or_ret!(
+            generate_authorize_csrf_token(meta, clock, id_gen, uid, &principal, &params)
+                .map_err(|e| map_auth_err(e).with_no_store())
+        );
         let html = render_pkce_authorize_html(&mount_base, uid, &params, &csrf_token);
         return HttpResponse {
             status: 200,
             headers: vec![
-                (
-                    "content-type".to_owned(),
-                    "text/html; charset=utf-8".to_owned(),
-                ),
+                ("content-type".to_owned(), "text/html; charset=utf-8".to_owned()),
                 ("content-security-policy".to_owned(), AUTHORIZE_CSP.to_owned()),
                 ("cache-control".to_owned(), "no-store".to_owned()),
             ],
@@ -1635,51 +1594,62 @@ fn handle_pkce_authorize_route<M: Meta>(
             return HttpResponse::err(415, "unsupported_media_type").with_no_store();
         };
 
-        let params = match parse_authorize_params(&param_map) {
-            Ok(p) => p,
-            Err(e) => return map_auth_err(e).with_no_store(),
-        };
-        let csrf_submitted = param_map
-            .get("csrf_token")
-            .or_else(|| param_map.get("_csrf"))
-            .or_else(|| param_map.get("csrf"))
-            .map(String::as_str);
-        if let Err(e) = verify_authorize_csrf_token(
-            meta,
-            clock,
-            uid,
-            &principal,
-            &params,
-            csrf_submitted,
-        ) {
+        let params = or_ret!(
+            parse_authorize_params(&param_map).map_err(|e| map_auth_err(e).with_no_store())
+        );
+        let csrf_submitted = qp_any(&param_map, &["csrf_token", "_csrf", "csrf"]);
+        if let Err(e) =
+            verify_authorize_csrf_token(meta, clock, uid, &principal, &params, csrf_submitted)
+        {
             return map_auth_err(e).with_no_store();
         }
         if !approved {
             return HttpResponse::err(403, "access_denied").with_no_store();
         }
-        let code = match issue_pkce_code(meta, clock, id_gen, &params) {
-            Ok(c) => c,
-            Err(e) => return map_auth_err(e).with_no_store(),
-        };
-        let loc =
-            build_callback_redirect_url(&params.redirect_uri, &code, params.state.as_deref());
-        return HttpResponse {
-            status: 302,
-            headers: vec![
-                ("location".to_owned(), loc),
-                ("cache-control".to_owned(), "no-store".to_owned()),
-            ],
-            body: Vec::new(),
-            ws_accept: None,
-        };
+        let code = or_ret!(
+            issue_pkce_code(meta, clock, id_gen, &params)
+                .map_err(|e| map_auth_err(e).with_no_store())
+        );
+        return redirect_302(build_callback_redirect_url(
+            &params.redirect_uri,
+            &code,
+            params.state.as_deref(),
+        ));
     }
 
     HttpResponse::err(405, "method_not_allowed").with_no_store()
 }
 
+fn new_ws_attachment(
+    conn_id: String,
+    kind: WsKind,
+    now: i64,
+    hello_done: bool,
+    transport_version: u8,
+) -> WsAttachment {
+    WsAttachment {
+        conn_id,
+        kind,
+        accepted_at_ms: now,
+        last_seen_ms: now,
+        hello_done,
+        device_id: None,
+        node_id: None,
+        session_id: None,
+        token_hash: None,
+        owner_token_hash: None,
+        owner_token_id: None,
+        owner_session_hash: None,
+        transport_version,
+    }
+}
+
 fn parse_transport_version(req: &HttpRequest, default_version: u8) -> u8 {
-    let qp = req.query_params();
-    match qp.get("v").and_then(|s| s.trim().parse::<u8>().ok()) {
+    match req
+        .query_params()
+        .get("v")
+        .and_then(|s| s.trim().parse::<u8>().ok())
+    {
         Some(v) if v >= 2 => 2,
         Some(1) => 1,
         _ => default_version,
@@ -1693,41 +1663,29 @@ fn handle_relay_v2_ws_connect<M: Meta>(
     req: &HttpRequest,
     effects: &mut DispatchEffects,
 ) -> HttpResponse {
-    let node = match authenticate_node_pkn(meta, req.header("authorization")) {
-        Ok(n) => n,
-        Err(e) => return map_auth_err(e),
-    };
+    let node = or_ret!(authenticate_node_pkn(meta, req.header("authorization")).map_err(map_auth_err));
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = clock.now_ms();
-    let conn_id = id_gen.next_ulid(now);
     // RFC-006 §5.1: `/api/relay/v2/connect` defaults to v2 client-initiated ping/pong.
     let transport_version = parse_transport_version(req, 2);
-    let att = WsAttachment {
-        conn_id,
-        kind: WsKind::RelayNode,
-        accepted_at_ms: now,
-        last_seen_ms: now,
-        hello_done: true,
-        device_id: None,
-        node_id: Some(node.node_id.clone()),
-        session_id: None,
-        token_hash: Some(node.token_hash),
-        owner_token_hash: None,
-        owner_token_id: None,
-        owner_session_hash: None,
+    let mut att = new_ws_attachment(
+        id_gen.next_ulid(now),
+        WsKind::RelayNode,
+        now,
+        true,
         transport_version,
-    };
+    );
+    att.node_id = Some(node.node_id.clone());
+    att.token_hash = Some(node.token_hash);
     if transport_version < 2 {
         effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
     }
-    let initial_frames = vec![build_relay_node_welcome(
-        &node.node_id,
-        &node.name,
-        transport_version,
-    )];
-    HttpResponse::ws_accept(att, initial_frames)
+    HttpResponse::ws_accept(
+        att,
+        vec![build_relay_node_welcome(&node.node_id, &node.name, transport_version)],
+    )
 }
 
 fn handle_node_agent_ws_connect<M: Meta>(
@@ -1745,31 +1703,20 @@ fn handle_node_agent_ws_connect<M: Meta>(
         .header("authorization")
         .map(str::to_owned)
         .or_else(|| req.header("x-pika-node-token").map(|t| format!("Bearer {t}")));
-    let node = match authenticate_node_pkn(meta, auth_header.as_deref()) {
-        Ok(n) => n,
-        Err(e) => return map_auth_err(e),
-    };
+    let node = or_ret!(authenticate_node_pkn(meta, auth_header.as_deref()).map_err(map_auth_err));
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = clock.now_ms();
-    let conn_id = id_gen.next_ulid(now);
-    let transport_version = parse_transport_version(req, 1);
-    let att = WsAttachment {
-        conn_id,
-        kind: WsKind::NodeAgent,
-        accepted_at_ms: now,
-        last_seen_ms: now,
-        hello_done: false,
-        device_id: None,
-        node_id: Some(node.node_id),
-        session_id: None,
-        token_hash: Some(node.token_hash),
-        owner_token_hash: None,
-        owner_token_id: None,
-        owner_session_hash: None,
-        transport_version,
-    };
+    let mut att = new_ws_attachment(
+        id_gen.next_ulid(now),
+        WsKind::NodeAgent,
+        now,
+        false,
+        parse_transport_version(req, 1),
+    );
+    att.node_id = Some(node.node_id);
+    att.token_hash = Some(node.token_hash);
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
     HttpResponse::ws_accept(att, Vec::new())
 }
@@ -1787,18 +1734,13 @@ fn handle_node_browser_ws_connect<M: Meta>(
         return HttpResponse::err(404, "nodes_disabled");
     }
     let auth_hdr = req.header("authorization");
-    let bearer_opt = parse_bearer_token(auth_hdr);
-
     // Valid Bearer pko_... bypasses Origin check and AuthMode::None insecure guard;
     // AuthMode::None without Bearer pko_ or PIKA_NODES_INSECURE returns 404 nodes_disabled.
-    let principal = if let Some(bearer) = bearer_opt {
+    let principal = if let Some(bearer) = parse_bearer_token(auth_hdr) {
         if !bearer.starts_with("pko_") {
             return HttpResponse::err(401, "unauthorized");
         }
-        match authenticate_owner(meta, worker_cfg, clock, auth_hdr, None, None) {
-            Ok(p) => p,
-            Err(e) => return map_auth_err(e),
-        }
+        or_ret!(authenticate_owner(meta, worker_cfg, clock, auth_hdr, None, None).map_err(map_auth_err))
     } else {
         if worker_cfg.auth_mode == AuthMode::None && !worker_cfg.nodes_insecure {
             return HttpResponse::err(404, "nodes_disabled");
@@ -1806,47 +1748,42 @@ fn handle_node_browser_ws_connect<M: Meta>(
         if req.header("origin").is_none() {
             return HttpResponse::err(403, "forbidden_origin");
         }
-        if let Err(e) = is_same_origin_or_public(
-            req.header("origin"),
-            req.header("referer"),
-            req.header("host"),
-            is_https(req, worker_cfg),
-            worker_cfg.public_origin.as_deref(),
-        ) {
-            return map_auth_err(e);
-        }
-        match authenticate_owner(meta, worker_cfg, clock, None, req.header("cookie"), None) {
-            Ok(p) => p,
-            Err(e) => return map_auth_err(e),
-        }
+        or_ret!(
+            is_same_origin_or_public(
+                req.header("origin"),
+                req.header("referer"),
+                req.header("host"),
+                is_https(req, worker_cfg),
+                worker_cfg.public_origin.as_deref(),
+            )
+            .map_err(map_auth_err)
+        );
+        or_ret!(
+            authenticate_owner(meta, worker_cfg, clock, None, req.header("cookie"), None)
+                .map_err(map_auth_err)
+        )
     };
 
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = clock.now_ms();
-    let conn_id = id_gen.next_ulid(now);
     let transport_version = parse_transport_version(req, 1);
-    let (owner_token_hash, owner_token_id, owner_session_hash) = match principal {
-        OwnerPrincipal::OwnerToken { id, token_hash, .. } => (Some(token_hash), Some(id), None),
-        OwnerPrincipal::Cookie { session_hash } => (None, None, Some(session_hash)),
-        _ => (None, None, None),
-    };
-    let att = WsAttachment {
-        conn_id,
-        kind: WsKind::NodeBrowser,
-        accepted_at_ms: now,
-        last_seen_ms: now,
-        hello_done: true,
-        device_id: None,
-        node_id: None,
-        session_id: None,
-        token_hash: None,
-        owner_token_hash,
-        owner_token_id,
-        owner_session_hash,
+    let mut att = new_ws_attachment(
+        id_gen.next_ulid(now),
+        WsKind::NodeBrowser,
+        now,
+        true,
         transport_version,
-    };
+    );
+    match principal {
+        OwnerPrincipal::OwnerToken { id, token_hash, .. } => {
+            att.owner_token_hash = Some(token_hash);
+            att.owner_token_id = Some(id);
+        }
+        OwnerPrincipal::Cookie { session_hash } => att.owner_session_hash = Some(session_hash),
+        _ => {}
+    }
     // RFC-006 §5.1: Only arm `alarm_ws` for legacy v1 sockets; `?v=2` sockets use CF auto-response.
     if transport_version < 2 {
         effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
@@ -1857,11 +1794,11 @@ fn handle_node_browser_ws_connect<M: Meta>(
 }
 
 #[allow(clippy::result_large_err)]
-fn parse_opt<T: std::str::FromStr>(
+fn parse_opt_any<T: std::str::FromStr>(
     qp: &BTreeMap<String, String>,
-    key: &str,
+    keys: &[&str],
 ) -> Result<Option<T>, HttpResponse> {
-    match qp.get(key) {
+    match qp_any(qp, keys) {
         None => Ok(None),
         Some(s) => s
             .trim()
@@ -1872,41 +1809,44 @@ fn parse_opt<T: std::str::FromStr>(
 }
 
 #[allow(clippy::result_large_err)]
+fn parse_exclude_unpublished(q: &BTreeMap<String, String>) -> Result<bool, HttpResponse> {
+    Ok(qp_any(q, &["excludeUnpublished", "exclude_unpublished"])
+        .filter(|v| !v.is_empty())
+        .map(|v| parse_bool_param("excludeUnpublished", v))
+        .transpose()
+        .map_err(map_read_err)?
+        .unwrap_or(false))
+}
+
+#[allow(clippy::result_large_err)]
 fn parse_session_list_query(req: &HttpRequest) -> Result<SessionListQuery, HttpResponse> {
     let q = req.query_params();
     let root = q
         .get("root")
         .map(|s| parse_bool_param("root", s))
         .transpose()
-        .map_err(map_read_err)?;
-    let from = q
-        .get("from")
-        .or_else(|| q.get("since"))
+        .map_err(map_read_err)?
+        .unwrap_or(false);
+    let from = qp_any(&q, &["from", "since"])
         .map(|s| parse_time_str("from", s))
         .transpose()
         .map_err(map_read_err)?;
-    let to = q
-        .get("to")
-        .or_else(|| q.get("until"))
+    let to = qp_any(&q, &["to", "until"])
         .map(|s| parse_time_str("to", s))
         .transpose()
         .map_err(map_read_err)?;
-    let limit = parse_opt(&q, "limit")?;
     Ok(SessionListQuery {
-        root: root.unwrap_or(false),
+        root,
         kind: q.get("kind").cloned(),
         project: q.get("project").cloned(),
-        project_key: q
-            .get("projectKey")
-            .or_else(|| q.get("project_key"))
-            .cloned(),
+        project_key: qp_any(&q, &["projectKey", "project_key"]).map(str::to_owned),
         repository: q.get("repository").cloned(),
         model: q.get("model").cloned(),
         device: q.get("device").cloned(),
         from,
         to,
         q: q.get("q").cloned(),
-        limit,
+        limit: parse_opt_any(&q, &["limit"])?,
         cursor: q.get("cursor").cloned(),
     })
 }
@@ -1917,27 +1857,15 @@ fn parse_entries_query(
     default_omit_memory: bool,
 ) -> Result<EntriesQuery, HttpResponse> {
     let q = req.query_params();
-    let omit_memory = match q.get("omit_memory").or_else(|| q.get("omitMemory")) {
+    let omit_memory = match qp_any(&q, &["omit_memory", "omitMemory"]) {
         None => default_omit_memory,
         Some(v) => parse_bool_param("omit_memory", v).map_err(map_read_err)?,
     };
-    let from = parse_opt(&q, "from")?;
-    let to = parse_opt(&q, "to")?;
-    let after = if let Some(v) = q.get("after").or_else(|| q.get("offset")) {
-        Some(
-            v.trim()
-                .parse::<usize>()
-                .map_err(|_| HttpResponse::err(400, "bad_request"))?,
-        )
-    } else {
-        None
-    };
-    let limit = parse_opt(&q, "limit")?.unwrap_or(200);
     Ok(EntriesQuery {
-        from,
-        to,
-        after,
-        limit,
+        from: parse_opt_any(&q, &["from"])?,
+        to: parse_opt_any(&q, &["to"])?,
+        after: parse_opt_any(&q, &["after", "offset"])?,
+        limit: parse_opt_any(&q, &["limit"])?.unwrap_or(200),
         omit_memory,
     })
 }
@@ -1945,40 +1873,22 @@ fn parse_entries_query(
 #[allow(clippy::result_large_err)]
 fn parse_statistics_query(req: &HttpRequest) -> Result<StatisticsQuery, HttpResponse> {
     let q = req.query_params();
-    let exclude_unpublished = q
-        .get("excludeUnpublished")
-        .or_else(|| q.get("exclude_unpublished"))
-        .map(String::as_str)
-        .filter(|v| !v.is_empty())
-        .map(|v| parse_bool_param("excludeUnpublished", v))
-        .transpose()
-        .map_err(map_read_err)?
-        .unwrap_or(false);
     Ok(StatisticsQuery {
         days: q.get("days").cloned(),
-        exclude_unpublished,
+        exclude_unpublished: parse_exclude_unpublished(&q)?,
     })
 }
 
 #[allow(clippy::result_large_err)]
 fn parse_usage_query(req: &HttpRequest) -> Result<UsageQuery, HttpResponse> {
     let q = req.query_params();
-    let exclude_unpublished = q
-        .get("excludeUnpublished")
-        .or_else(|| q.get("exclude_unpublished"))
-        .map(String::as_str)
-        .filter(|v| !v.is_empty())
-        .map(|v| parse_bool_param("excludeUnpublished", v))
-        .transpose()
-        .map_err(map_read_err)?
-        .unwrap_or(false);
     Ok(UsageQuery {
         days: q.get("days").cloned(),
         from: q.get("from").cloned(),
         to: q.get("to").cloned(),
         interval: q.get("interval").cloned(),
         by: q.get("by").cloned(),
-        exclude_unpublished,
+        exclude_unpublished: parse_exclude_unpublished(&q)?,
     })
 }
 
@@ -2001,123 +1911,85 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
         return None;
     }
 
-    if subpath == "/sessions" {
-        let q = match parse_session_list_query(req) {
-            Ok(v) => v,
-            Err(r) => return Some(r),
-        };
-        return Some(match handle_list_sessions(meta, scope, q) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        });
-    }
-    if subpath == "/facets" {
-        return Some(match handle_facets(meta, scope) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        });
-    }
-    if subpath == "/tree" {
-        let q = req.query_params();
-        let sid = q.get("session_id").map(String::as_str);
-        return Some(match handle_tree(meta, scope, sid) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        });
-    }
-    if subpath == "/statistics" {
-        let q = match parse_statistics_query(req) {
-            Ok(v) => v,
-            Err(r) => return Some(r),
-        };
-        return Some(match handle_statistics(meta, clock, scope, q) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        });
-    }
-    if subpath == "/usage" {
-        let q = match parse_usage_query(req) {
-            Ok(v) => v,
-            Err(r) => return Some(r),
-        };
-        return Some(match handle_usage(meta, clock, scope, q) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        });
-    }
-    if subpath == "/search" {
-        let qp = req.query_params();
-        let limit = match parse_opt(&qp, "limit") {
-            Ok(v) => v,
-            Err(r) => return Some(r),
-        };
-        let query = SearchQuery {
-            q: qp.get("q").cloned(),
-            prefix: qp.get("prefix").cloned(),
-            sort: qp.get("sort").cloned(),
-            group: qp.get("group").cloned(),
-            exclude: qp.get("exclude").cloned(),
-            device: qp.get("device").cloned(),
-            project: qp.get("project").cloned(),
-            project_key: qp
-                .get("projectKey")
-                .or_else(|| qp.get("project_key"))
-                .cloned(),
-            limit,
-            cursor: qp.get("cursor").cloned(),
-        };
-        return Some(
-            match handle_search(cfg, meta, objs, codec, clock, caps, uid, scope, query).await {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => {
-                    if e.busy_search {
-                        let now = clock.now_ms();
-                        let _ = meta.tx(|tx| Ok(request_search_busy_flush(tx)?));
-                        effects.queued_jobs.push((
-                            JobMessage::FlushHot {
-                                uid: uid.to_owned(),
-                                force_all: true,
-                                req_id: None,
-                            },
-                            None,
-                        ));
-                        effects.push_alarm(now);
+    match subpath {
+        "/sessions" => {
+            let q = or_ret_some!(parse_session_list_query(req));
+            return Some(resp_read(handle_list_sessions(meta, scope, q)));
+        }
+        "/facets" => return Some(resp_read(handle_facets(meta, scope))),
+        "/tree" => {
+            let q = req.query_params();
+            return Some(resp_read(handle_tree(
+                meta,
+                scope,
+                q.get("session_id").map(String::as_str),
+            )));
+        }
+        "/statistics" => {
+            let q = or_ret_some!(parse_statistics_query(req));
+            return Some(resp_read(handle_statistics(meta, clock, scope, q)));
+        }
+        "/usage" => {
+            let q = or_ret_some!(parse_usage_query(req));
+            return Some(resp_read(handle_usage(meta, clock, scope, q)));
+        }
+        "/search" => {
+            let qp = req.query_params();
+            let query = SearchQuery {
+                q: qp.get("q").cloned(),
+                prefix: qp.get("prefix").cloned(),
+                sort: qp.get("sort").cloned(),
+                group: qp.get("group").cloned(),
+                exclude: qp.get("exclude").cloned(),
+                device: qp.get("device").cloned(),
+                project: qp.get("project").cloned(),
+                project_key: qp_any(&qp, &["projectKey", "project_key"]).map(str::to_owned),
+                limit: or_ret_some!(parse_opt_any(&qp, &["limit"])),
+                cursor: qp.get("cursor").cloned(),
+            };
+            return Some(
+                match handle_search(cfg, meta, objs, codec, clock, caps, uid, scope, query).await {
+                    Ok(v) => ok_json(&v),
+                    Err(e) => {
+                        if e.busy_search {
+                            let now = clock.now_ms();
+                            let _ = meta.tx(|tx| Ok(request_search_busy_flush(tx)?));
+                            effects.queued_jobs.push((
+                                JobMessage::FlushHot {
+                                    uid: uid.to_owned(),
+                                    force_all: true,
+                                    req_id: None,
+                                },
+                                None,
+                            ));
+                            effects.push_alarm(now);
+                        }
+                        map_read_err(e)
                     }
-                    map_read_err(e)
-                }
-            },
-        );
+                },
+            );
+        }
+        "/herder/runs" if scope != ReadScope::Public => {
+            let qp = req.query_params();
+            let q = HerderListQuery {
+                limit: or_ret_some!(parse_opt_any(&qp, &["limit"])),
+                cursor: qp.get("cursor").cloned(),
+                repo: qp.get("repo").cloned(),
+            };
+            return Some(resp_read(handle_herder_runs(meta, scope, q)));
+        }
+        _ => {}
     }
-    if subpath == "/herder/runs" && scope != ReadScope::Public {
-        let qp = req.query_params();
-        let limit = match parse_opt(&qp, "limit") {
-            Ok(v) => v,
-            Err(r) => return Some(r),
-        };
-        let q = HerderListQuery {
-            limit,
-            cursor: qp.get("cursor").cloned(),
-            repo: qp.get("repo").cloned(),
-        };
-        return Some(match handle_herder_runs(meta, scope, q) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        });
-    }
+
     if let Some(run_id_raw) = subpath.strip_prefix("/herder/runs/")
         && scope != ReadScope::Public
         && !run_id_raw.is_empty()
         && !run_id_raw.contains('/')
     {
         let run_id = pct_decode(run_id_raw);
-        return Some(
-            match handle_herder_run_detail(cfg, meta, objs, codec, clock, caps, scope, &run_id)
-                .await
-            {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_read_err(e),
-            },
-        );
+        return Some(resp_read(
+            handle_herder_run_detail(cfg, meta, objs, codec, clock, caps, scope, &run_id).await,
+        ));
     }
 
     if let Some(rest) = subpath.strip_prefix("/sessions/") {
@@ -2127,25 +1999,11 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             return None;
         }
         let sid = pct_decode(sid_raw);
-        let tail = segs.next();
-        match tail {
-            None => {
-                return Some(match handle_get_session(meta, scope, &sid) {
-                    Ok(v) => HttpResponse::json(200, &v),
-                    Err(e) => map_read_err(e),
-                });
-            }
-            Some("tree") => {
-                return Some(match handle_tree(meta, scope, Some(&sid)) {
-                    Ok(v) => HttpResponse::json(200, &v),
-                    Err(e) => map_read_err(e),
-                });
-            }
+        match segs.next() {
+            None => return Some(resp_read(handle_get_session(meta, scope, &sid))),
+            Some("tree") => return Some(resp_read(handle_tree(meta, scope, Some(&sid)))),
             Some("entries") => {
-                let q = match parse_entries_query(req, scope != ReadScope::Owner) {
-                    Ok(v) => v,
-                    Err(r) => return Some(r),
-                };
+                let q = or_ret_some!(parse_entries_query(req, scope != ReadScope::Owner));
                 let img_ns = match scope {
                     ReadScope::Owner => Some("v1"),
                     ReadScope::Public => Some("public/v1"),
@@ -2157,49 +2015,28 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                         encode_path_segment(&sid)
                     )
                 });
-                return Some(
-                    match handle_session_entries(
-                        cfg,
-                        meta,
-                        objs,
-                        codec,
-                        clock,
-                        caps,
-                        &sid,
-                        scope,
-                        q,
+                return Some(resp_read(
+                    handle_session_entries(
+                        cfg, meta, objs, codec, clock, caps, &sid, scope, q,
                         image_prefix.as_deref(),
                     )
-                    .await
-                    {
-                        Ok(v) => HttpResponse::json(200, &v),
-                        Err(e) => map_read_err(e),
-                    },
-                );
+                    .await,
+                ));
             }
             Some(entry_sub) if entry_sub.starts_with("entries/") && scope != ReadScope::Agent => {
-                let sub = entry_sub.strip_prefix("entries/").unwrap_or("");
-                let parts: Vec<&str> = sub.split('/').collect();
+                let parts: Vec<&str> = entry_sub
+                    .strip_prefix("entries/")
+                    .unwrap_or("")
+                    .split('/')
+                    .collect();
                 if parts.len() == 2 && parts[1] == "raw" {
                     let Ok(seq) = parts[0].parse::<i64>() else {
                         return Some(HttpResponse::err(400, "bad_request"));
                     };
-                    let q = match parse_entries_query(req, scope != ReadScope::Owner) {
-                        Ok(v) => v,
-                        Err(r) => return Some(r),
-                    };
+                    let q = or_ret_some!(parse_entries_query(req, scope != ReadScope::Owner));
                     return Some(
                         match handle_session_raw(
-                            cfg,
-                            meta,
-                            objs,
-                            codec,
-                            clock,
-                            caps,
-                            &sid,
-                            scope,
-                            seq,
-                            q.omit_memory,
+                            cfg, meta, objs, codec, clock, caps, &sid, scope, seq, q.omit_memory,
                         )
                         .await
                         {
@@ -2220,10 +2057,8 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     );
                 }
                 if parts.len() == 3 && parts[1] == "image" {
-                    let Ok(seq) = parts[0].parse::<i64>() else {
-                        return Some(HttpResponse::err(400, "bad_request"));
-                    };
-                    let Ok(idx) = parts[2].parse::<usize>() else {
+                    let (Ok(seq), Ok(idx)) = (parts[0].parse::<i64>(), parts[2].parse::<usize>())
+                    else {
                         return Some(HttpResponse::err(400, "bad_request"));
                     };
                     let cache_ctl = if scope == ReadScope::Owner {
@@ -2233,16 +2068,7 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     };
                     return Some(
                         match handle_session_image(
-                            cfg,
-                            meta,
-                            objs,
-                            codec,
-                            clock,
-                            caps,
-                            &sid,
-                            scope,
-                            Some(seq),
-                            idx,
+                            cfg, meta, objs, codec, clock, caps, &sid, scope, Some(seq), idx,
                         )
                         .await
                         {
@@ -2267,43 +2093,26 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             }
             Some("updates") if scope != ReadScope::Agent => {
                 let qp = req.query_params();
-                let since_seq = qp
-                    .get("since")
-                    .or_else(|| qp.get("since_seq"))
-                    .or_else(|| qp.get("after"))
+                let since_seq = qp_any(&qp, &["since", "since_seq", "after"])
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(-1);
-                return Some(
-                    match handle_session_updates(
+                return Some(resp_read(
+                    handle_session_updates(
                         cfg, meta, objs, codec, clock, caps, &sid, scope, since_seq,
                     )
-                    .await
-                    {
-                        Ok(v) => HttpResponse::json(200, &v),
-                        Err(e) => map_read_err(e),
-                    },
-                );
+                    .await,
+                ));
             }
             Some("turns") => {
                 let qp = req.query_params();
-                let limit = match parse_opt(&qp, "limit") {
-                    Ok(v) => v,
-                    Err(r) => return Some(r),
-                };
                 let tq = TurnsQuery {
-                    limit,
+                    limit: or_ret_some!(parse_opt_any(&qp, &["limit"])),
                     cursor: qp.get("cursor").cloned(),
                 };
-                return Some(
-                    match handle_session_turns(
-                        cfg, meta, objs, codec, clock, caps, &sid, scope, tq,
-                    )
-                    .await
-                    {
-                        Ok(v) => HttpResponse::json(200, &v),
-                        Err(e) => map_read_err(e),
-                    },
-                );
+                return Some(resp_read(
+                    handle_session_turns(cfg, meta, objs, codec, clock, caps, &sid, scope, tq)
+                        .await,
+                ));
             }
             Some("trace") => {
                 return Some(
@@ -2322,31 +2131,28 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     .await
                     {
                         Ok(tr) => {
-                            let mut headers = Vec::new();
-                            if tr.status != 304 {
-                                headers.push((
-                                    "content-type".to_owned(),
-                                    "application/json".to_owned(),
-                                ));
-                            }
-                            if let Some(etag) = tr.etag {
-                                headers.push(("etag".to_owned(), etag));
-                            }
-                            if let Some(cc) = tr.cache_control {
-                                headers.push(("cache-control".to_owned(), cc.to_owned()));
-                            }
-                            if tr.gzip_encoded {
-                                headers.push(("content-encoding".to_owned(), "gzip".to_owned()));
-                            }
-                            if tr.vary_accept_encoding {
-                                headers.push(("vary".to_owned(), "accept-encoding".to_owned()));
-                            }
-                            HttpResponse {
+                            let mut resp = HttpResponse {
                                 status: tr.status,
-                                headers,
+                                headers: Vec::new(),
                                 body: tr.body,
                                 ws_accept: None,
+                            };
+                            if tr.status != 304 {
+                                resp = resp.with_header("content-type", "application/json");
                             }
+                            if let Some(etag) = tr.etag {
+                                resp = resp.with_header("etag", etag);
+                            }
+                            if let Some(cc) = tr.cache_control {
+                                resp = resp.with_header("cache-control", cc);
+                            }
+                            if tr.gzip_encoded {
+                                resp = resp.with_header("content-encoding", "gzip");
+                            }
+                            if tr.vary_accept_encoding {
+                                resp = resp.with_header("vary", "accept-encoding");
+                            }
+                            resp
                         }
                         Err(e) => map_read_err(e),
                     },
@@ -2354,10 +2160,8 @@ async fn dispatch_read_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             }
             Some("export") if scope != ReadScope::Agent => {
                 return Some(
-                    match handle_session_export(
-                        cfg, meta, objs, codec, clock, caps, &sid, scope,
-                    )
-                    .await
+                    match handle_session_export(cfg, meta, objs, codec, clock, caps, &sid, scope)
+                        .await
                     {
                         Ok(bytes) => HttpResponse {
                             status: 200,
@@ -2442,12 +2246,7 @@ async fn handle_public_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             req.header("user-agent"),
             body,
         ) {
-            Ok(()) => HttpResponse {
-                status: 204,
-                headers: Vec::new(),
-                body: Vec::new(),
-                ws_accept: None,
-            },
+            Ok(()) => HttpResponse::empty(204),
             Err(e) => map_read_err(e),
         };
     }
@@ -2590,29 +2389,17 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
             let mode = match qp.get("view").map(String::as_str) {
                 None | Some("") | Some("full") => ViewMode::Full,
                 Some("index") => ViewMode::Index,
-                Some(_) => {
-                    return HttpResponse::json(
-                        400,
-                        &json!({ "error": "bad_request", "message": "view must be full or index" }),
-                    );
-                }
+                Some(_) => return bad_request_msg("view must be full or index"),
             };
-            match handle_view_memory_with_key(
+            resp_mem(handle_view_memory_with_key(
                 meta,
                 &node.node_id,
-                qp.get("projectKey")
-                    .or_else(|| qp.get("project_key"))
-                    .map(String::as_str),
+                qp_any(&qp, &["projectKey", "project_key"]),
                 qp.get("project").map(String::as_str),
                 qp.get("repository").map(String::as_str),
-                qp.get("projectRoot")
-                    .or_else(|| qp.get("project_root"))
-                    .map(String::as_str),
+                qp_any(&qp, &["projectRoot", "project_root"]),
                 mode,
-            ) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            }
+            ))
         }
         ("GET", "/memory/search") => {
             let qp = req.query_params();
@@ -2621,44 +2408,26 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                 None => None,
                 Some(raw) => match raw.parse::<usize>() {
                     Ok(n) => Some(n),
-                    Err(_) => {
-                        return HttpResponse::json(
-                            400,
-                            &json!({ "error": "bad_request", "message": "limit must be 1 to 100" }),
-                        );
-                    }
+                    Err(_) => return bad_request_msg("limit must be 1 to 100"),
                 },
             };
-            match handle_search_memory_with_key(
+            resp_mem(handle_search_memory_with_key(
                 meta,
                 &node.node_id,
                 q,
                 qp.get("scope").map(String::as_str),
                 qp.get("category").map(String::as_str),
                 qp.get("tier").map(String::as_str),
-                qp.get("projectKey")
-                    .or_else(|| qp.get("project_key"))
-                    .map(String::as_str),
+                qp_any(&qp, &["projectKey", "project_key"]),
                 qp.get("repository").map(String::as_str),
                 qp.get("project").map(String::as_str),
-                qp.get("projectRoot")
-                    .or_else(|| qp.get("project_root"))
-                    .map(String::as_str),
+                qp_any(&qp, &["projectRoot", "project_root"]),
                 limit,
-            ) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            }
+            ))
         }
         ("POST", "/memory/notes") => {
-            let body: SaveNoteRequest = match parse_memory_json(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            match handle_save_note(meta, clock, id_gen, &node.node_id, "agent", body) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            }
+            let body: SaveNoteRequest = or_ret!(parse_memory_json(req));
+            resp_mem(handle_save_note(meta, clock, id_gen, &node.node_id, "agent", body))
         }
         ("POST", s) if s.starts_with("/memory/notes/") && s.ends_with("/forget") => {
             let nid = pct_decode(
@@ -2666,79 +2435,129 @@ async fn handle_agent_routes<M: Meta, O: Objects, Z: ZstdCodec>(
                     .and_then(|r| r.strip_suffix("/forget"))
                     .unwrap_or(""),
             );
-            let body: ForgetNoteRequest = match parse_memory_json(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            match handle_forget_note(meta, clock, &node.node_id, &nid, body) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            }
+            let body: ForgetNoteRequest = or_ret!(parse_memory_json(req));
+            resp_mem(handle_forget_note(meta, clock, &node.node_id, &nid, body))
         }
         ("POST", "/memory/used") => {
-            let body: UsedNotesRequest = match parse_memory_json(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            match handle_used_notes(meta, clock, &node.node_id, body) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            }
+            let body: UsedNotesRequest = or_ret!(parse_memory_json(req));
+            resp_mem(handle_used_notes(meta, clock, &node.node_id, body))
         }
         ("POST", "/memory/dream/lease") => {
-            let body: DreamLeaseRequest = match parse_memory_json(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            match handle_acquire_dream_lease(meta, clock, id_gen, &node.node_id, body) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            }
+            let body: DreamLeaseRequest = or_ret!(parse_memory_json(req));
+            resp_mem(handle_acquire_dream_lease(meta, clock, id_gen, &node.node_id, body))
         }
         ("POST", s) if s.starts_with("/memory/dream/") => {
             let rest = s.strip_prefix("/memory/dream/").unwrap_or("");
             let mut segs = rest.splitn(2, '/');
             let lease_id = pct_decode(segs.next().unwrap_or(""));
             match segs.next() {
-                Some("renew") => {
-                    match handle_renew_dream_lease(meta, clock, &node.node_id, &lease_id) {
-                        Ok(v) => HttpResponse::json(200, &v),
-                        Err(e) => map_memory_err(e),
-                    }
-                }
+                Some("renew") => resp_mem(handle_renew_dream_lease(meta, clock, &node.node_id, &lease_id)),
                 Some("commit") => {
-                    let body: DreamCommitRequest = match parse_memory_json(req) {
-                        Ok(v) => v,
-                        Err(r) => return r,
-                    };
-                    match handle_commit_dream_lease(
-                        meta,
-                        clock,
-                        id_gen,
-                        &node.node_id,
-                        &lease_id,
-                        body,
-                    ) {
-                        Ok(v) => HttpResponse::json(200, &v),
-                        Err(e) => map_memory_err(e),
-                    }
+                    let body: DreamCommitRequest = or_ret!(parse_memory_json(req));
+                    resp_mem(handle_commit_dream_lease(
+                        meta, clock, id_gen, &node.node_id, &lease_id, body,
+                    ))
                 }
                 Some("release") => {
-                    let body: DreamReleaseRequest = match parse_memory_json(req) {
-                        Ok(v) => v,
-                        Err(r) => return r,
-                    };
-                    match handle_release_dream_lease(meta, clock, &node.node_id, &lease_id, body)
-                    {
-                        Ok(v) => HttpResponse::json(200, &v),
-                        Err(e) => map_memory_err(e),
-                    }
+                    let body: DreamReleaseRequest = or_ret!(parse_memory_json(req));
+                    resp_mem(handle_release_dream_lease(meta, clock, &node.node_id, &lease_id, body))
                 }
                 _ => HttpResponse::err(404, "not_found"),
             }
         }
         _ => HttpResponse::err(404, "not_found"),
     }
+}
+
+fn revoke_owner_client_resp<M: Meta>(
+    meta: &M,
+    ws_transport: &dyn WsTransport,
+    id: &str,
+    override_hash: Option<&str>,
+) -> HttpResponse {
+    match revoke_owner_token(meta, id) {
+        Ok(Some(hash)) => {
+            let tag_hash = override_hash.unwrap_or(&hash);
+            close_conns_by_tag(
+                meta,
+                ws_transport,
+                &format!("otok:{tag_hash}"),
+                WS_CLOSE_UNAUTHORIZED,
+                "owner_token_revoked",
+            );
+            HttpResponse::empty(204).with_no_store()
+        }
+        Ok(None) => HttpResponse::err(404, "unknown_client"),
+        Err(e) => map_auth_err(e),
+    }
+}
+
+fn handle_magpie_write_resp<V: Serialize>(
+    ws_transport: &dyn WsTransport,
+    res: Result<(crate::vault::MagpieVaultRecord, V), crate::vault::VaultError>,
+) -> HttpResponse {
+    resp_vault(res.map(|(rec, view)| {
+        crate::ws_hub::broadcast_magpie_sync_to_nodes(ws_transport, rec.revision);
+        view
+    }))
+}
+
+fn preview_project_delete_resp<M: Meta>(meta: &M, target: &str) -> HttpResponse {
+    if !(valid_project(target) || valid_project_key(target)) {
+        return HttpResponse::err(400, "invalid_project");
+    }
+    match meta.read(|tx| plan_project_counts_read(tx, target)) {
+        Ok(Ok(Some((deleted_sessions, deleted_herder_runs, cross_project_children)))) => ok_json(
+            &json!({
+                "deletedSessions": deleted_sessions,
+                "deletedHerderRuns": deleted_herder_runs,
+                "crossProjectChildren": cross_project_children,
+            }),
+        ),
+        Ok(Ok(None)) => HttpResponse::err(404, "not_found"),
+        Ok(Err(candidates)) => HttpResponse::json(
+            409,
+            &json!({ "error": "ambiguous_project", "candidates": candidates }),
+        ),
+        Err(_) => HttpResponse::err(500, "internal_error"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_delete_gc<M: Meta>(
+    meta: &M,
+    ws_transport: &dyn WsTransport,
+    uid: &str,
+    close_session_ids: &[String],
+    close_reason: &str,
+    sweep_delay_secs: u64,
+    followup_sweep_at: i64,
+    deleted_sessions: u64,
+    deleted_herder_runs: u64,
+    effects: &mut DispatchEffects,
+) -> HttpResponse {
+    for sid in close_session_ids {
+        close_conns_by_tag(
+            meta,
+            ws_transport,
+            &format!("sess:{sid}"),
+            WS_CLOSE_GOING_AWAY,
+            close_reason,
+        );
+    }
+    effects.queued_jobs.push((
+        JobMessage::SweepGc { uid: uid.to_owned(), req_id: None },
+        Some(sweep_delay_secs),
+    ));
+    effects.queued_jobs.push((
+        JobMessage::CompactSplits { uid: uid.to_owned(), req_id: None },
+        None,
+    ));
+    effects.push_alarm(followup_sweep_at);
+    ok_json(&json!({
+        "deletedSessions": deleted_sessions,
+        "deletedHerderRuns": deleted_herder_runs,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2764,8 +2583,7 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
 
     if subpath == "/model-catalog" {
         if req.method != "GET" && req.method != "HEAD" {
-            return HttpResponse::err(405, "method_not_allowed")
-                .with_header("allow", "GET, HEAD");
+            return HttpResponse::err(405, "method_not_allowed").with_header("allow", "GET, HEAD");
         }
         let snapshot = ctx.model_catalog.map_or_else(
             || BundledModelCatalogProvider.snapshot(),
@@ -2778,78 +2596,51 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         );
     }
 
+    let cur_session_hash = match principal {
+        OwnerPrincipal::Cookie { session_hash } => Some(session_hash.as_str()),
+        _ => None,
+    };
+
     if req.method == "GET" && subpath == "/auth/sessions" {
-        let cur_sid = match principal {
-            OwnerPrincipal::Cookie { session_hash } => Some(session_hash.as_str()),
-            _ => None,
-        };
-        return match list_auth_sessions(meta, cur_sid, clock.now_ms()) {
-            Ok(list) => HttpResponse::json(200, &json!({ "items": list })).with_no_store(),
-            Err(e) => map_auth_err(e),
-        };
+        return list_auth_sessions(meta, cur_session_hash, clock.now_ms())
+            .map_or_else(map_auth_err, |list| ok_json(&json!({ "items": list })).with_no_store());
     }
     if req.method == "POST" && subpath == "/auth/sessions/revoke-all" {
-        match revoke_all_auth_sessions(meta, None) {
-            Ok(ids) => {
-                for sid in &ids {
-                    close_conns_by_tag(
-                        meta,
-                        ws_transport,
-                        &format!("osess:{sid}"),
-                        WS_CLOSE_UNAUTHORIZED,
-                        "session_revoked",
-                    );
-                }
-                let c_path =
-                    session_cookie_path(&worker_cfg.base_path, uid, req.explicit_user_mount);
-                let clear = build_clear_session_cookie(&c_path, is_https(req, worker_cfg));
-                return HttpResponse::json(200, &json!({}))
-                    .with_header("set-cookie", clear)
-                    .with_no_store();
-            }
-            Err(e) => return map_auth_err(e),
+        let ids = or_ret!(revoke_all_auth_sessions(meta, None).map_err(map_auth_err));
+        for sid in &ids {
+            close_conns_by_tag(
+                meta, ws_transport, &format!("osess:{sid}"), WS_CLOSE_UNAUTHORIZED, "session_revoked",
+            );
         }
+        return ok_json(&json!({}))
+            .with_header("set-cookie", clear_cookie_hdr(req, worker_cfg, uid))
+            .with_no_store();
     }
     if req.method == "DELETE" && subpath.starts_with("/auth/sessions/") {
         let sid = pct_decode(subpath.strip_prefix("/auth/sessions/").unwrap_or(""));
-        let cur_hash = match principal {
-            OwnerPrincipal::Cookie { session_hash } => Some(session_hash.as_str()),
-            _ => None,
-        };
-        match delete_auth_session(meta, &sid) {
-            Ok(hashes) if !hashes.is_empty() => {
-                let mut revoked_current = false;
-                for h in &hashes {
-                    if cur_hash == Some(h.as_str()) {
-                        revoked_current = true;
-                    }
-                    close_conns_by_tag(
-                        meta,
-                        ws_transport,
-                        &format!("osess:{h}"),
-                        WS_CLOSE_UNAUTHORIZED,
-                        "session_revoked",
-                    );
-                }
-                let mut resp = HttpResponse::empty(204).with_no_store();
-                if revoked_current {
-                    let c_path =
-                        session_cookie_path(&worker_cfg.base_path, uid, req.explicit_user_mount);
-                    let clear = build_clear_session_cookie(&c_path, is_https(req, worker_cfg));
-                    resp = resp.with_header("set-cookie", clear);
-                }
-                return resp;
-            }
-            Ok(_) => return HttpResponse::err(404, "unknown_session"),
-            Err(e) => return map_auth_err(e),
+        let hashes = or_ret!(delete_auth_session(meta, &sid).map_err(map_auth_err));
+        if hashes.is_empty() {
+            return HttpResponse::err(404, "unknown_session");
         }
+        let mut revoked_current = false;
+        for h in &hashes {
+            if cur_session_hash == Some(h.as_str()) {
+                revoked_current = true;
+            }
+            close_conns_by_tag(
+                meta, ws_transport, &format!("osess:{h}"), WS_CLOSE_UNAUTHORIZED, "session_revoked",
+            );
+        }
+        let mut resp = HttpResponse::empty(204).with_no_store();
+        if revoked_current {
+            resp = resp.with_header("set-cookie", clear_cookie_hdr(req, worker_cfg, uid));
+        }
+        return resp;
     }
 
     if req.method == "GET" && subpath == "/auth/clients" {
-        return match list_owner_tokens(meta) {
-            Ok(clients) => HttpResponse::json(200, &json!({ "items": clients })).with_no_store(),
-            Err(e) => map_auth_err(e),
-        };
+        return list_owner_tokens(meta)
+            .map_or_else(map_auth_err, |c| ok_json(&json!({ "items": c })).with_no_store());
     }
     if req.method == "POST" && subpath == "/auth/clients" {
         #[derive(Deserialize, Default)]
@@ -2859,58 +2650,22 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             #[serde(default)]
             label: Option<String>,
         }
-        let body: MintBody = if req.body.is_empty() {
-            MintBody::default()
-        } else {
-            match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            }
-        };
-        let label = body
-            .name
-            .or(body.label)
-            .unwrap_or_else(|| "Owner Token".to_owned());
-        return match mint_owner_token(meta, clock, id_gen, &label) {
-            Ok(issued) => HttpResponse::json(201, &json!(issued)).with_no_store(),
-            Err(e) => map_auth_err(e),
-        };
+        let body: MintBody = or_ret!(parse_json_or_default(req));
+        let label = body.name.or(body.label).unwrap_or_else(|| "Owner Token".to_owned());
+        return mint_owner_token(meta, clock, id_gen, &label).map_or_else(
+            map_auth_err,
+            |issued| HttpResponse::json(201, &issued).with_no_store(),
+        );
     }
     if req.method == "DELETE" && subpath == "/auth/clients/self" {
         let OwnerPrincipal::OwnerToken { id, token_hash, .. } = principal else {
             return HttpResponse::err(401, "unauthorized").with_no_store();
         };
-        match revoke_owner_token(meta, id) {
-            Ok(Some(_)) => {
-                close_conns_by_tag(
-                    meta,
-                    ws_transport,
-                    &format!("otok:{token_hash}"),
-                    WS_CLOSE_UNAUTHORIZED,
-                    "owner_token_revoked",
-                );
-                return HttpResponse::empty(204).with_no_store();
-            }
-            Ok(None) => return HttpResponse::err(404, "unknown_client"),
-            Err(e) => return map_auth_err(e),
-        }
+        return revoke_owner_client_resp(meta, ws_transport, id, Some(token_hash));
     }
     if req.method == "DELETE" && subpath.starts_with("/auth/clients/") {
         let id = pct_decode(subpath.strip_prefix("/auth/clients/").unwrap_or(""));
-        match revoke_owner_token(meta, &id) {
-            Ok(Some(hash)) => {
-                close_conns_by_tag(
-                    meta,
-                    ws_transport,
-                    &format!("otok:{hash}"),
-                    WS_CLOSE_UNAUTHORIZED,
-                    "owner_token_revoked",
-                );
-                return HttpResponse::empty(204).with_no_store();
-            }
-            Ok(None) => return HttpResponse::err(404, "unknown_client"),
-            Err(e) => return map_auth_err(e),
-        }
+        return revoke_owner_client_resp(meta, ws_transport, &id, None);
     }
 
     // RFC-006 §4.2: Owner-only telemetry endpoint (`cookie` / `Bearer pko_` only; `pkn_` rejected above).
@@ -2919,27 +2674,20 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         let days = match qp.get("days") {
             None => None,
             Some(s) => match s.trim().parse::<u32>() {
-                Ok(7) => Some(7),
-                Ok(30) => Some(30),
-                Ok(90) => Some(90),
+                Ok(d @ (7 | 30 | 90)) => Some(d),
                 _ => return HttpResponse::err(400, "invalid_days"),
             },
         };
         let fallback_tel = TelemetryState::new();
         let tel = ctx.telemetry.unwrap_or(&fallback_tel);
-        return match handle_get_telemetry(
-            meta,
-            codec,
-            clock,
-            tel,
-            days,
-            ctx.db_size_bytes,
-            ctx.is_wasm,
+        return handle_get_telemetry(
+            meta, codec, clock, tel, days, ctx.db_size_bytes, ctx.is_wasm,
             worker_cfg.telemetry_net_usd_enabled,
-        ) {
-            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-            Err(_) => HttpResponse::err(500, "internal_error"),
-        };
+        )
+        .map_or_else(
+            |_| HttpResponse::err(500, "internal_error"),
+            |v| ok_json(&v).with_no_store(),
+        );
     }
 
     // RFC-005 §3.2: Owner-only ephemeral ICE/TURN credentials (`30` mints/hour, `ttl = 3600 s`).
@@ -2958,24 +2706,20 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                 .generate_cloudflare_turn(key_id, api_token, RTC_ICE_TTL_SECS)
                 .await
         {
-            return HttpResponse::json(200, &resp).with_no_store();
+            return ok_json(&resp).with_no_store();
         }
-        if !worker_cfg.turn_urls.is_empty()
-            && let Some(secret) = worker_cfg.turn_secret.as_deref()
-            && !secret.is_empty()
+        let resp = if !worker_cfg.turn_urls.is_empty()
+            && let Some(secret) = worker_cfg.turn_secret.as_deref().filter(|s| !s.is_empty())
         {
-            let resp = build_coturn_ice_servers(&worker_cfg.turn_urls, secret, now_ms);
-            return HttpResponse::json(200, &resp).with_no_store();
-        }
-        let resp = build_stun_only_ice_servers();
-        return HttpResponse::json(200, &resp).with_no_store();
+            build_coturn_ice_servers(&worker_cfg.turn_urls, secret, now_ms)
+        } else {
+            build_stun_only_ice_servers()
+        };
+        return ok_json(&resp).with_no_store();
     }
 
     if req.method == "GET" && subpath == "/nodes" {
-        return match http_nodes_list(meta, ws_transport) {
-            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-            Err(e) => map_hub_err(e),
-        };
+        return resp_hub(http_nodes_list(meta, ws_transport));
     }
     if req.method == "POST" && subpath == "/nodes" {
         #[derive(Deserialize, Default)]
@@ -2987,44 +2731,24 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             #[serde(default)]
             hostname: Option<String>,
         }
-        let body: CreateNodeBody = if req.body.is_empty() {
-            CreateNodeBody::default()
-        } else {
-            match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            }
-        };
+        let body: CreateNodeBody = or_ret!(parse_json_or_default(req));
         let label = body.name.or(body.label).unwrap_or_else(|| "Node".to_owned());
-        return match http_node_create(
-            meta,
-            clock,
-            id_gen,
-            &label,
-            body.hostname.as_deref(),
-        ) {
-            Ok(v) => HttpResponse::json(201, &v).with_no_store(),
-            Err(e) => map_hub_err(e),
-        };
+        return http_node_create(meta, clock, id_gen, &label, body.hostname.as_deref()).map_or_else(
+            map_hub_err,
+            |v| HttpResponse::json(201, &v).with_no_store(),
+        );
     }
     // RFC-004 §3.2: Join tickets — strictly interactive cookie ONLY (`Bearer pko_` -> 403).
     if req.method == "POST" && subpath == "/nodes/join-tickets" {
-        let body: CreateJoinTicketRequest = if req.body.is_empty() {
-            CreateJoinTicketRequest::default()
-        } else {
-            match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            }
-        };
-        return match create_join_ticket(meta, clock, id_gen, principal, body) {
-            Ok(issued) => HttpResponse::json(201, &issued).with_no_store(),
-            Err(e) => map_auth_err(e).with_no_store(),
-        };
+        let body: CreateJoinTicketRequest = or_ret!(parse_json_or_default(req));
+        return create_join_ticket(meta, clock, id_gen, principal, body)
+            .map_or_else(map_auth_err, |v| HttpResponse::json(201, &v))
+            .with_no_store();
     }
     if req.method == "POST"
-        && let Some(rest) = subpath.strip_prefix("/nodes/")
-        && let Some(nid_raw) = rest.strip_suffix("/adopt-device")
+        && let Some(nid_raw) = subpath
+            .strip_prefix("/nodes/")
+            .and_then(|r| r.strip_suffix("/adopt-device"))
         && !nid_raw.is_empty()
         && !nid_raw.contains('/')
     {
@@ -3035,17 +2759,13 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             #[serde(alias = "legacy_device_id")]
             legacy_device_id: String,
         }
-        let body: AdoptDeviceBody = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        return match adopt_device(meta, &nid, &body.legacy_device_id) {
-            Ok(res) => {
+        let body: AdoptDeviceBody = or_ret!(parse_json_body(req));
+        return adopt_device(meta, &nid, &body.legacy_device_id)
+            .map_or_else(map_auth_err, |res| {
                 broadcast_nodes_to_browsers(meta, ws_transport);
-                HttpResponse::json(200, &res).with_no_store()
-            }
-            Err(e) => map_auth_err(e).with_no_store(),
-        };
+                ok_json(&res)
+            })
+            .with_no_store();
     }
     if req.method == "PATCH" && subpath.starts_with("/nodes/") {
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
@@ -3057,14 +2777,11 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             #[serde(default, alias = "read_access")]
             read_access: Option<bool>,
         }
-        let body: PatchNodeBody = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+        let body: PatchNodeBody = or_ret!(parse_json_body(req));
         return match patch_node(meta, &nid, body.name.as_deref(), body.read_access) {
             Ok(Some(res)) => {
                 broadcast_nodes_to_browsers(meta, ws_transport);
-                HttpResponse::json(200, &res).with_no_store()
+                ok_json(&res).with_no_store()
             }
             Ok(None) => HttpResponse::err(404, "unknown_node"),
             Err(e) => map_auth_err(e),
@@ -3076,20 +2793,9 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             Ok(Some(hash)) => {
                 // Atomically close BOTH `NodeSocket` (`node:<id>`) and `/api/relay/v2/connect`
                 // (`node:<id>` + `tok:<hash>`) with 4401.
-                close_conns_by_tag(
-                    meta,
-                    ws_transport,
-                    &format!("node:{nid}"),
-                    WS_CLOSE_UNAUTHORIZED,
-                    "node_revoked",
-                );
-                close_conns_by_tag(
-                    meta,
-                    ws_transport,
-                    &format!("tok:{hash}"),
-                    WS_CLOSE_UNAUTHORIZED,
-                    "node_revoked",
-                );
+                for tag in [format!("node:{nid}"), format!("tok:{hash}")] {
+                    close_conns_by_tag(meta, ws_transport, &tag, WS_CLOSE_UNAUTHORIZED, "node_revoked");
+                }
                 broadcast_nodes_to_browsers(meta, ws_transport);
                 HttpResponse::empty(204).with_no_store()
             }
@@ -3100,141 +2806,77 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
 
     let mount_base = user_mount_base(&worker_cfg.base_path, uid, req.explicit_user_mount);
     if let Some(resp) = dispatch_read_routes(
-        engine_cfg,
-        meta,
-        objs,
-        codec,
-        clock,
-        caps,
-        uid,
-        &mount_base,
-        ReadScope::Owner,
-        req,
-        subpath,
-        effects,
+        engine_cfg, meta, objs, codec, clock, caps, uid, &mount_base, ReadScope::Owner, req,
+        subpath, effects,
     )
     .await
     {
         return resp;
     }
 
-    if req.method == "GET" && subpath == "/extension-usage" {
-        let qp = req.query_params();
-        return match handle_extension_usage(meta, clock, qp.get("days").map(String::as_str)) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        };
-    }
-    if req.method == "GET" && subpath == "/visitor-origins" {
-        return match handle_visitor_origins(meta, clock) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        };
-    }
-    if req.method == "GET" && subpath == "/settings/magpie" {
-        return match crate::vault::get_magpie_settings_view(meta, ws_transport, worker_cfg) {
-            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
-        };
-    }
-    if req.method == "PUT" && subpath == "/settings/magpie" {
-        let body: crate::vault::PutMagpieSettingsRequest = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return r.with_no_store(),
-        };
-        return match crate::vault::put_magpie_settings(
-            meta,
-            clock,
-            ws_transport,
-            worker_cfg,
-            uid,
-            body,
-        ) {
-            Ok((rec, view)) => {
-                crate::ws_hub::broadcast_magpie_sync_to_nodes(ws_transport, rec.revision);
-                HttpResponse::json(200, &view).with_no_store()
-            }
-            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
-        };
-    }
-    if req.method == "DELETE" && subpath == "/settings/magpie" {
-        return match crate::vault::delete_magpie_settings(meta, clock, ws_transport, worker_cfg) {
-            Ok((rec, view)) => {
-                crate::ws_hub::broadcast_magpie_sync_to_nodes(ws_transport, rec.revision);
-                HttpResponse::json(200, &view).with_no_store()
-            }
-            Err(e) => HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store(),
-        };
-    }
-    if req.method == "GET" && subpath == "/settings/publishing" {
-        return match handle_get_publishing(meta) {
-            Ok(v) => HttpResponse::json(200, &json!(v)),
-            Err(e) => map_read_err(e),
-        };
-    }
-    if req.method == "PATCH" && subpath == "/settings/publishing" {
-        let body: PatchPublishingRequest = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        return match handle_patch_publishing(meta, body) {
-            Ok(v) => HttpResponse::json(200, &json!(v)),
-            Err(e) => map_read_err(e),
-        };
-    }
-    if req.method == "GET" && subpath == "/settings/publishing/conflicts" {
-        return match handle_get_publishing_conflicts(meta) {
-            Ok(v) => HttpResponse::json(200, &v),
-            Err(e) => map_read_err(e),
-        };
+    match (req.method.as_str(), subpath) {
+        ("GET", "/extension-usage") => {
+            let qp = req.query_params();
+            return resp_read(handle_extension_usage(meta, clock, qp.get("days").map(String::as_str)));
+        }
+        ("GET", "/visitor-origins") => return resp_read(handle_visitor_origins(meta, clock)),
+        ("GET", "/settings/magpie") => {
+            return resp_vault(crate::vault::get_magpie_settings_view(meta, ws_transport, worker_cfg));
+        }
+        ("PUT", "/settings/magpie") => {
+            let body: crate::vault::PutMagpieSettingsRequest =
+                or_ret!(parse_json_body(req).map_err(HttpResponse::with_no_store));
+            return handle_magpie_write_resp(
+                ws_transport,
+                crate::vault::put_magpie_settings(meta, clock, ws_transport, worker_cfg, uid, body),
+            );
+        }
+        ("DELETE", "/settings/magpie") => {
+            return handle_magpie_write_resp(
+                ws_transport,
+                crate::vault::delete_magpie_settings(meta, clock, ws_transport, worker_cfg),
+            );
+        }
+        ("GET", "/settings/publishing") => return resp_read(handle_get_publishing(meta)),
+        ("PATCH", "/settings/publishing") => {
+            let body: PatchPublishingRequest = or_ret!(parse_json_body(req));
+            return resp_read(handle_patch_publishing(meta, body));
+        }
+        ("GET", "/settings/publishing/conflicts") => {
+            return resp_read(handle_get_publishing_conflicts(meta));
+        }
+        _ => {}
     }
     if let Some(rest) = subpath.strip_prefix("/settings/publishing/conflicts/") {
         if let Some(name_raw) = rest.strip_suffix("/resolve")
             && req.method == "POST"
         {
-            let legacy_name = pct_decode(name_raw);
-            let body: ResolvePublishingConflictRequest = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match handle_resolve_publishing_conflict(meta, &legacy_name, body) {
-                Ok(v) => HttpResponse::json(200, &json!(v)),
-                Err(e) => map_read_err(e),
-            };
+            let body: ResolvePublishingConflictRequest = or_ret!(parse_json_body(req));
+            return resp_read(handle_resolve_publishing_conflict(meta, &pct_decode(name_raw), body));
         }
         if !rest.contains('/') && !rest.is_empty() && req.method == "DELETE" {
-            let legacy_name = pct_decode(rest);
-            return match handle_dismiss_publishing_conflict(meta, &legacy_name) {
-                Ok(v) => HttpResponse::json(200, &json!(v)),
-                Err(e) => map_read_err(e),
-            };
+            return resp_read(handle_dismiss_publishing_conflict(meta, &pct_decode(rest)));
         }
     }
 
     if let Some(rest) = subpath.strip_prefix("/sessions/") {
-        if let Some(sid_raw) = rest.strip_suffix("/deletion") {
+        if let Some(sid_raw) = rest.strip_suffix("/deletion")
+            && req.method == "GET"
+        {
             let sid = pct_decode(sid_raw);
-            if req.method == "GET" {
-                return match meta.read(|tx| plan_session_counts_read(tx, &sid)) {
-                    Ok(Some((deleted_sessions, deleted_herder_runs))) => HttpResponse::json(
-                        200,
-                        &json!({
-                            "deletedSessions": deleted_sessions,
-                            "deletedHerderRuns": deleted_herder_runs,
-                        }),
-                    ),
-                    Ok(None) => HttpResponse::err(404, "not_found"),
-                    Err(_) => HttpResponse::err(500, "internal_error"),
-                };
-            }
+            return match meta.read(|tx| plan_session_counts_read(tx, &sid)) {
+                Ok(Some((deleted_sessions, deleted_herder_runs))) => ok_json(&json!({
+                    "deletedSessions": deleted_sessions,
+                    "deletedHerderRuns": deleted_herder_runs,
+                })),
+                Ok(None) => HttpResponse::err(404, "not_found"),
+                Err(_) => HttpResponse::err(500, "internal_error"),
+            };
         }
         if !rest.contains('/') && !rest.is_empty() {
             let sid = pct_decode(rest);
             if req.method == "PATCH" {
-                let raw_body: Value = match parse_json_body(req) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
+                let raw_body: Value = or_ret!(parse_json_body(req));
                 let Some(hidden) = raw_body.get("hidden").and_then(Value::as_bool) else {
                     return HttpResponse::err(400, "invalid_body");
                 };
@@ -3245,38 +2887,26 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                 };
                 let now = clock.now_ms();
                 let updated = meta.tx(|tx| {
-                    let Some(r) = tx.query_opt(
-                        "SELECT sid FROM sessions WHERE id = ?1",
-                        &[SqlVal::Text(sid.clone())],
-                    )?
+                    let Some(s_num): Option<i64> =
+                        tx.query_scalar("SELECT sid FROM sessions WHERE id = ?1", sql_params!(&sid))?
                     else {
                         return Ok(false);
                     };
-                    let s_num = r.get_i64(0)?;
                     if let Some(ref t) = title {
-                        tx.execute(
-                            "UPDATE sessions SET title = ?1 WHERE id = ?2",
-                            &[SqlVal::Text(t.clone()), SqlVal::Text(sid.clone())],
-                        )?;
+                        tx.execute("UPDATE sessions SET title = ?1 WHERE id = ?2", sql_params!(t, &sid))?;
                     }
                     if hidden {
                         tx.execute(
                             "INSERT OR IGNORE INTO hidden_sessions (id, hidden_at) VALUES (?1, ?2)",
-                            &[SqlVal::Text(sid.clone()), SqlVal::Int(now)],
+                            sql_params!(&sid, now),
                         )?;
                         tx.execute(
                             "INSERT OR IGNORE INTO session_hidden (sid) VALUES (?1)",
-                            &[SqlVal::Int(s_num)],
+                            sql_params!(s_num),
                         )?;
                     } else {
-                        tx.execute(
-                            "DELETE FROM hidden_sessions WHERE id = ?1",
-                            &[SqlVal::Text(sid.clone())],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM session_hidden WHERE sid = ?1",
-                            &[SqlVal::Int(s_num)],
-                        )?;
+                        tx.execute("DELETE FROM hidden_sessions WHERE id = ?1", sql_params!(&sid))?;
+                        tx.execute("DELETE FROM session_hidden WHERE sid = ?1", sql_params!(s_num))?;
                     }
                     refresh_hidden_and_dream(tx, &sid, now)?;
                     Ok(true)
@@ -3284,16 +2914,10 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                 return match updated {
                     Ok(true) => {
                         effects.queued_jobs.push((
-                            JobMessage::CompactSplits {
-                                uid: uid.to_owned(),
-                                req_id: None,
-                            },
+                            JobMessage::CompactSplits { uid: uid.to_owned(), req_id: None },
                             None,
                         ));
-                        match handle_get_session(meta, ReadScope::Owner, &sid) {
-                            Ok(detail) => HttpResponse::json(200, &json!(detail.summary)),
-                            Err(e) => map_read_err(e),
-                        }
+                        resp_read(handle_get_session(meta, ReadScope::Owner, &sid).map(|d| d.summary))
                     }
                     Ok(false) => HttpResponse::err(404, "not_found"),
                     Err(_) => HttpResponse::err(500, "internal_error"),
@@ -3304,32 +2928,23 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                 let del_res = meta.tx(|tx| {
                     // RFC-004: collect owning node IDs across the recursive session-link closure
                     // before deleting rows so `pending_node_deletes` covers offline & online nodes.
-                    let mut owning_nodes: std::collections::BTreeSet<String> =
-                        std::collections::BTreeSet::new();
+                    let mut owning_nodes = std::collections::BTreeSet::new();
                     if let Some(plan) = plan_session(tx, &sid)? {
-                        let node_rows = tx.query(
-                            "SELECT id, legacy_device_ids_json FROM nodes LIMIT 500",
-                            &[],
-                        )?;
-                        let mut dev_to_node: BTreeMap<String, String> = BTreeMap::new();
-                        for nr in node_rows {
+                        let mut dev_to_node = BTreeMap::new();
+                        for nr in tx.query("SELECT id, legacy_device_ids_json FROM nodes LIMIT 500", &[])? {
                             let nid = nr.get_str(0)?.to_owned();
                             dev_to_node.insert(nid.clone(), nid.clone());
-                            let legacy: Vec<String> =
-                                serde_json::from_str(nr.get_str(1)?).unwrap_or_default();
-                            for lid in legacy {
+                            for lid in serde_json::from_str::<Vec<String>>(nr.get_str(1)?).unwrap_or_default() {
                                 dev_to_node.insert(lid, nid.clone());
                             }
                         }
                         for ps in &plan.sessions {
-                            if let Some(row) = tx.query_opt(
+                            if let Some(dev) = tx.query_scalar::<String>(
                                 "SELECT device FROM sessions WHERE id = ?1",
-                                &[SqlVal::Text(ps.clone())],
-                            )? {
-                                let dev = row.get_str(0)?;
-                                if let Some(nid) = dev_to_node.get(dev) {
-                                    owning_nodes.insert(nid.clone());
-                                }
+                                sql_params!(ps),
+                            )? && let Some(nid) = dev_to_node.get(&dev)
+                            {
+                                owning_nodes.insert(nid.clone());
                             }
                         }
                     }
@@ -3341,152 +2956,52 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                     }
                     Ok((outcome, owning_nodes.into_iter().collect::<Vec<_>>()))
                 });
-                match del_res {
+                return match del_res {
                     Ok((Some(outcome), owning_nodes)) => {
-                        for close_sid in &outcome.close_session_ids {
-                            close_conns_by_tag(
-                                meta,
-                                ws_transport,
-                                &format!("sess:{close_sid}"),
-                                WS_CLOSE_GOING_AWAY,
-                                "session_deleted",
-                            );
-                        }
                         for nid in &owning_nodes {
                             push_pending_node_deletes(ws_transport, nid, std::slice::from_ref(&sid));
                         }
-                        effects.queued_jobs.push((
-                            JobMessage::SweepGc {
-                                uid: uid.to_owned(),
-                                req_id: None,
-                            },
-                            Some(900),
-                        ));
-                        effects.queued_jobs.push((
-                            JobMessage::CompactSplits {
-                                uid: uid.to_owned(),
-                                req_id: None,
-                            },
-                            None,
-                        ));
-                        effects.push_alarm(outcome.followup_sweep_at);
-                        return HttpResponse::json(
-                            200,
-                            &json!({
-                                "deletedSessions": outcome.deleted_sessions,
-                                "deletedHerderRuns": outcome.deleted_herder_runs,
-                            }),
-                        );
+                        finish_delete_gc(
+                            meta, ws_transport, uid, &outcome.close_session_ids, "session_deleted",
+                            900, outcome.followup_sweep_at, outcome.deleted_sessions,
+                            outcome.deleted_herder_runs, effects,
+                        )
                     }
-                    Ok((None, _)) => return HttpResponse::err(404, "not_found"),
-                    Err(_) => return HttpResponse::err(500, "internal_error"),
-                }
+                    Ok((None, _)) => HttpResponse::err(404, "not_found"),
+                    Err(_) => HttpResponse::err(500, "internal_error"),
+                };
             }
         }
     }
 
     if req.method == "GET" && subpath == "/projects/adopt-candidates" {
-        return match handle_list_adopt_candidates(meta) {
-            Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-            Err(e) => map_read_err(e),
-        };
+        return handle_list_adopt_candidates(meta)
+            .map_or_else(map_read_err, |v| ok_json(&v).with_no_store());
     }
     if req.method == "POST" && subpath == "/projects/adopt-local" {
-        let body: AdoptLocalProjectRequest = match parse_json_body(req) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        return match handle_adopt_local_project(meta, clock, body) {
-            Ok(v) => HttpResponse::json(200, &json!(v)).with_no_store(),
-            Err(e) => map_read_err(e),
-        };
+        let body: AdoptLocalProjectRequest = or_ret!(parse_json_body(req));
+        return handle_adopt_local_project(meta, clock, body)
+            .map_or_else(map_read_err, |v| ok_json(&v).with_no_store());
     }
-    if req.method == "GET" && subpath == "/projects/deletion" {
+    if (req.method == "GET" && subpath == "/projects/deletion")
+        || (req.method == "DELETE" && subpath == "/projects")
+    {
         let qp = req.query_params();
-        let target = qp
-            .get("projectKey")
-            .or_else(|| qp.get("project_key"))
-            .or_else(|| qp.get("project"))
-            .map(String::as_str)
-            .unwrap_or("");
+        let target = qp_any(&qp, &["projectKey", "project_key", "project"]).unwrap_or("");
+        if req.method == "GET" {
+            return preview_project_delete_resp(meta, target);
+        }
         if !(valid_project(target) || valid_project_key(target)) {
             return HttpResponse::err(400, "invalid_project");
         }
-        return match meta.read(|tx| plan_project_counts_read(tx, target)) {
-            Ok(Ok(Some((deleted_sessions, deleted_herder_runs, cross_project_children)))) => {
-                HttpResponse::json(
-                    200,
-                    &json!({
-                        "deletedSessions": deleted_sessions,
-                        "deletedHerderRuns": deleted_herder_runs,
-                        "crossProjectChildren": cross_project_children,
-                    }),
-                )
-            }
-            Ok(Ok(None)) => HttpResponse::err(404, "not_found"),
-            Ok(Err(candidates)) => HttpResponse::json(
-                409,
-                &json!({
-                    "error": "ambiguous_project",
-                    "candidates": candidates,
-                }),
-            ),
-            Err(_) => HttpResponse::err(500, "internal_error"),
-        };
-    }
-    if req.method == "DELETE" && subpath == "/projects" {
-        let qp = req.query_params();
-        let target = qp
-            .get("projectKey")
-            .or_else(|| qp.get("project_key"))
-            .or_else(|| qp.get("project"))
-            .map(String::as_str)
-            .unwrap_or("");
-        if !(valid_project(target) || valid_project_key(target)) {
-            return HttpResponse::err(400, "invalid_project");
-        }
-        return execute_project_delete(
-            engine_cfg,
-            meta,
-            ws_transport,
-            clock,
-            uid,
-            target,
-            effects,
-        );
+        return execute_project_delete(engine_cfg, meta, ws_transport, clock, uid, target, effects);
     }
 
     if let Some(rest) = subpath.strip_prefix("/projects/") {
-        if let Some(proj_raw) = rest.strip_suffix("/deletion") {
-            let proj = pct_decode(proj_raw);
-            if req.method == "GET" {
-                if !(valid_project(&proj) || valid_project_key(&proj)) {
-                    return HttpResponse::err(400, "invalid_project");
-                }
-                return match meta.read(|tx| plan_project_counts_read(tx, &proj)) {
-                    Ok(Ok(Some((
-                        deleted_sessions,
-                        deleted_herder_runs,
-                        cross_project_children,
-                    )))) => HttpResponse::json(
-                        200,
-                        &json!({
-                            "deletedSessions": deleted_sessions,
-                            "deletedHerderRuns": deleted_herder_runs,
-                            "crossProjectChildren": cross_project_children,
-                        }),
-                    ),
-                    Ok(Ok(None)) => HttpResponse::err(404, "not_found"),
-                    Ok(Err(candidates)) => HttpResponse::json(
-                        409,
-                        &json!({
-                            "error": "ambiguous_project",
-                            "candidates": candidates,
-                        }),
-                    ),
-                    Err(_) => HttpResponse::err(500, "internal_error"),
-                };
-            }
+        if let Some(proj_raw) = rest.strip_suffix("/deletion")
+            && req.method == "GET"
+        {
+            return preview_project_delete_resp(meta, &pct_decode(proj_raw));
         }
         let allow_slash = rest.starts_with("repo:") || rest.starts_with("local:");
         if (!rest.contains('/') || allow_slash)
@@ -3498,54 +3013,26 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
             if !(valid_project(&proj) || valid_project_key(&proj)) {
                 return HttpResponse::err(400, "invalid_project");
             }
-            return execute_project_delete(
-                engine_cfg,
-                meta,
-                ws_transport,
-                clock,
-                uid,
-                &proj,
-                effects,
-            );
+            return execute_project_delete(engine_cfg, meta, ws_transport, clock, uid, &proj, effects);
         }
     }
 
     match (req.method.as_str(), subpath) {
-        ("GET", "/memory") => {
-            return match handle_owner_scopes(meta) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            };
-        }
+        ("GET", "/memory") => return resp_mem(handle_owner_scopes(meta)),
         ("GET", "/memory/notes") => {
             let qp = req.query_params();
             let Some(scope) = qp.get("scope") else {
-                return HttpResponse::json(
-                    400,
-                    &json!({ "error": "bad_request", "message": "scope is required" }),
-                );
+                return bad_request_msg("scope is required");
             };
-            return match handle_owner_scope_notes(meta, scope) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            };
+            return resp_mem(handle_owner_scope_notes(meta, scope));
         }
         ("POST", "/memory/notes") => {
-            let body: SaveNoteRequest = match parse_memory_json(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match handle_save_note(meta, clock, id_gen, "owner", "owner", body) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            };
+            let body: SaveNoteRequest = or_ret!(parse_memory_json(req));
+            return resp_mem(handle_save_note(meta, clock, id_gen, "owner", "owner", body));
         }
         ("DELETE", s) if s.starts_with("/memory/notes/") => {
             let nid = pct_decode(s.strip_prefix("/memory/notes/").unwrap_or(""));
-            return match handle_owner_delete_note(meta, clock, &nid) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            };
+            return resp_mem(handle_owner_delete_note(meta, clock, &nid));
         }
         ("GET", s) if s.starts_with("/memory/notes/") && s.ends_with("/revisions") => {
             let nid = pct_decode(
@@ -3553,40 +3040,25 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                     .and_then(|r| r.strip_suffix("/revisions"))
                     .unwrap_or(""),
             );
-            return match handle_list_revisions(meta, &nid) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            };
+            return resp_mem(handle_list_revisions(meta, &nid));
         }
         ("GET", "/memory/batches") => {
             let qp = req.query_params();
             let Some(scope) = qp.get("scope") else {
-                return HttpResponse::json(
-                    400,
-                    &json!({ "error": "bad_request", "message": "scope is required" }),
-                );
+                return bad_request_msg("scope is required");
             };
-            return match handle_list_batches(meta, scope) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            };
+            return resp_mem(handle_list_batches(meta, scope));
         }
         ("POST", s) if s.starts_with("/memory/batches/") && s.ends_with("/revert") => {
             if !req.body.is_empty() && serde_json::from_slice::<Value>(&req.body).is_err() {
-                return HttpResponse::json(
-                    400,
-                    &json!({ "error": "bad_request", "message": "invalid json" }),
-                );
+                return bad_request_msg("invalid json");
             }
             let bid = pct_decode(
                 s.strip_prefix("/memory/batches/")
                     .and_then(|r| r.strip_suffix("/revert"))
                     .unwrap_or(""),
             );
-            return match handle_revert_batch(meta, clock, &bid) {
-                Ok(v) => HttpResponse::json(200, &v),
-                Err(e) => map_memory_err(e),
-            };
+            return resp_mem(handle_revert_batch(meta, clock, &bid));
         }
         _ => {}
     }
@@ -3595,38 +3067,17 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         if let Some(name_raw) = rest.strip_suffix("/members") {
             let name = pct_decode(name_raw);
             if req.method == "GET" {
-                return match http_relay_room_members_list(meta, &name) {
-                    Ok(Some(v)) => HttpResponse::json(200, &v).with_no_store(),
-                    Ok(None) => HttpResponse::err(404, "unknown_room"),
-                    Err(e) => map_hub_err(e),
-                };
+                return resp_hub_opt(http_relay_room_members_list(meta, &name), "unknown_room");
             }
             if req.method == "POST" {
-                let body: RoomMemberActionInput = match parse_json_body(req) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-                return match http_relay_room_member_apply(
-                    meta,
-                    ws_transport,
-                    clock,
-                    &name,
-                    body,
-                ) {
-                    Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                    Err(e) => map_hub_err(e),
-                };
+                let body: RoomMemberActionInput = or_ret!(parse_json_body(req));
+                return resp_hub(http_relay_room_member_apply(meta, ws_transport, clock, &name, body));
             }
         }
-        if let Some(name_raw) = rest.strip_suffix("/boards") {
-            let name = pct_decode(name_raw);
-            if req.method == "GET" {
-                return match http_relay_room_boards(meta, &name) {
-                    Ok(Some(v)) => HttpResponse::json(200, &v).with_no_store(),
-                    Ok(None) => HttpResponse::err(404, "unknown_room"),
-                    Err(e) => map_hub_err(e),
-                };
-            }
+        if let Some(name_raw) = rest.strip_suffix("/boards")
+            && req.method == "GET"
+        {
+            return resp_hub_opt(http_relay_room_boards(meta, &pct_decode(name_raw)), "unknown_room");
         }
         if !rest.contains('/') && !rest.is_empty() {
             let name = pct_decode(rest);
@@ -3646,11 +3097,7 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
                         Err(_) => return HttpResponse::err(400, "invalid"),
                     },
                 };
-                return match http_relay_room_detail(meta, &name, limit, after) {
-                    Ok(Some(v)) => HttpResponse::json(200, &v).with_no_store(),
-                    Ok(None) => HttpResponse::err(404, "unknown_room"),
-                    Err(e) => map_hub_err(e),
-                };
+                return resp_hub_opt(http_relay_room_detail(meta, &name, limit, after), "unknown_room");
             }
             if req.method == "DELETE" {
                 return match http_relay_room_delete(meta, ws_transport, clock, &name) {
@@ -3667,215 +3114,101 @@ async fn handle_owner_routes<M: Meta, O: Objects, Z: ZstdCodec, T: TurnHttpClien
         && !sid_raw.is_empty()
         && req.method == "GET"
     {
-        let sid = pct_decode(sid_raw);
-        return match http_relay_board_detail(meta, &sid) {
-            Ok(Some(v)) => HttpResponse::json(200, &v).with_no_store(),
-            Ok(None) => HttpResponse::err(404, "board_not_found"),
-            Err(e) => map_hub_err(e),
-        };
+        return resp_hub_opt(http_relay_board_detail(meta, &pct_decode(sid_raw)), "board_not_found");
     }
 
     match (req.method.as_str(), subpath) {
-        ("GET", "/relay/sessions") => {
-            return match http_relay_sessions(meta) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
-        }
-        ("GET", "/relay/remembered") => {
-            return match http_relay_remembered(meta) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
-        }
+        ("GET", "/relay/sessions") => return resp_hub(http_relay_sessions(meta)),
+        ("GET", "/relay/remembered") => return resp_hub(http_relay_remembered(meta)),
         ("GET", "/relay/events") => {
             let qp = req.query_params();
-            let limit = qp
-                .get("limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(100);
-            let session = qp.get("session").map(String::as_str);
-            return match http_relay_events(meta, limit, session) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+            let limit = qp.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
+            return resp_hub(http_relay_events(meta, limit, qp.get("session").map(String::as_str)));
         }
         ("POST", "/relay/messages") => {
-            let body: PostRelayMessageInput = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match http_relay_post_message(meta, ws_transport, clock, id_gen, body) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+            let body: PostRelayMessageInput = or_ret!(parse_json_body(req));
+            return resp_hub(http_relay_post_message(meta, ws_transport, clock, id_gen, body));
         }
         ("GET", "/relay/rooms") => {
             let qp = req.query_params();
-            let include_archived = match qp
-                .get("includeArchived")
-                .or_else(|| qp.get("include_archived"))
-                .map(String::as_str)
-            {
+            let include_archived = match qp_any(&qp, &["includeArchived", "include_archived"]) {
                 None | Some("") => false,
-                Some(raw) => match parse_bool_param("includeArchived", raw) {
-                    Ok(v) => v,
-                    Err(e) => return map_read_err(e),
-                },
+                Some(raw) => or_ret!(parse_bool_param("includeArchived", raw).map_err(map_read_err)),
             };
-            return match http_relay_rooms_list_with_options(meta, include_archived) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+            return resp_hub(http_relay_rooms_list_with_options(meta, include_archived));
         }
         ("POST", "/relay/rooms") => {
-            let body: CreateRelayRoomInput = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match http_relay_room_create(meta, clock, body) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+            let body: CreateRelayRoomInput = or_ret!(parse_json_body(req));
+            return resp_hub(http_relay_room_create(meta, clock, body));
         }
-        ("GET", "/workspaces") => {
-            return match http_workspaces_list(meta) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
-        }
+        ("GET", "/workspaces") => return resp_hub(http_workspaces_list(meta)),
         ("POST", "/workspaces") => {
-            let body: WorkspaceCreateInput = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match http_workspace_create(meta, clock, id_gen, body) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+            let body: WorkspaceCreateInput = or_ret!(parse_json_body(req));
+            return resp_hub(http_workspace_create(meta, clock, id_gen, body));
         }
         ("PUT", s) if s.starts_with("/workspaces/agents/") => {
             let rest = s.strip_prefix("/workspaces/agents/").unwrap_or("");
             let mut segs = rest.splitn(3, '/');
-            let node_raw = segs.next().unwrap_or("");
-            let agent_raw = segs.next().unwrap_or("");
+            let (node_raw, agent_raw) = (segs.next().unwrap_or(""), segs.next().unwrap_or(""));
             if node_raw.is_empty() || agent_raw.is_empty() || segs.next().is_some() {
                 return HttpResponse::err(400, "invalid");
             }
-            let node_id = pct_decode(node_raw);
-            let agent_id = pct_decode(agent_raw);
-            let body: AssignAgentWorkspaceInput = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match http_workspace_assign_agent(
-                meta,
-                ws_transport,
-                clock,
-                &node_id,
-                &agent_id,
-                body,
-            ) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+            let body: AssignAgentWorkspaceInput = or_ret!(parse_json_body(req));
+            return resp_hub(http_workspace_assign_agent(
+                meta, ws_transport, clock, &pct_decode(node_raw), &pct_decode(agent_raw), body,
+            ));
         }
-        ("PATCH", s) if s.starts_with("/workspaces/") => {
+        ("PATCH" | "DELETE", s) if s.starts_with("/workspaces/") => {
             let id_raw = s.strip_prefix("/workspaces/").unwrap_or("");
             if id_raw.is_empty() || id_raw.contains('/') {
                 return HttpResponse::err(404, "not_found");
             }
             let id = pct_decode(id_raw);
-            let body: WorkspacePatchInput = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match http_workspace_patch(meta, clock, &id, body) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
-        }
-        ("DELETE", s) if s.starts_with("/workspaces/") => {
-            let id_raw = s.strip_prefix("/workspaces/").unwrap_or("");
-            if id_raw.is_empty() || id_raw.contains('/') {
-                return HttpResponse::err(404, "not_found");
-            }
-            let id = pct_decode(id_raw);
-            return match http_workspace_delete(meta, ws_transport, clock, &id) {
-                Ok(true) => HttpResponse::empty(204).with_no_store(),
-                Ok(false) => HttpResponse::err(404, "not_found"),
-                Err(e) => map_hub_err(e),
+            return if req.method == "PATCH" {
+                let body: WorkspacePatchInput = or_ret!(parse_json_body(req));
+                resp_hub(http_workspace_patch(meta, clock, &id, body))
+            } else {
+                match http_workspace_delete(meta, ws_transport, clock, &id) {
+                    Ok(true) => HttpResponse::empty(204).with_no_store(),
+                    Ok(false) => HttpResponse::err(404, "not_found"),
+                    Err(e) => map_hub_err(e),
+                }
             };
         }
         ("GET", "/agents") => {
             let qp = req.query_params();
-            return match http_agents_list(
+            return resp_hub(http_agents_list(
                 meta,
                 qp.get("kind").map(String::as_str),
-                qp.get("workspaceId")
-                    .or_else(|| qp.get("workspace_id"))
-                    .map(String::as_str),
-            ) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+                qp_any(&qp, &["workspaceId", "workspace_id"]),
+            ));
         }
-        ("POST", "/workspace/project-keys") | ("POST", "/deck/project-keys") => {
-            let body: Value = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match http_deck_project_keys(&body) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+        ("POST", "/workspace/project-keys" | "/deck/project-keys") => {
+            let body: Value = or_ret!(parse_json_body(req));
+            return resp_hub(http_deck_project_keys(&body));
         }
-        ("GET", "/workspace/projects") | ("GET", "/deck/projects") => {
-            return match http_deck_projects_list(meta) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+        ("GET", "/workspace/projects" | "/deck/projects") => {
+            return resp_hub(http_deck_projects_list(meta));
         }
-        ("POST", "/workspace/projects") | ("POST", "/deck/projects") => {
-            let body: DeckProjectInput = match parse_json_body(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            return match http_deck_project_create(meta, clock, body) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
+        ("POST", "/workspace/projects" | "/deck/projects") => {
+            let body: DeckProjectInput = or_ret!(parse_json_body(req));
+            return resp_hub(http_deck_project_create(meta, clock, body));
         }
-        ("PATCH", s)
+        ("PATCH" | "DELETE", s)
             if s.starts_with("/workspace/projects/") || s.starts_with("/deck/projects/") =>
         {
-            let raw_key = s
-                .strip_prefix("/workspace/projects/")
-                .or_else(|| s.strip_prefix("/deck/projects/"))
-                .unwrap_or("");
-            let key = pct_decode(raw_key);
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(_) => return HttpResponse::err(400, "invalid"),
-            };
-            return match http_deck_project_patch(meta, clock, &key, &body) {
-                Ok(v) => HttpResponse::json(200, &v).with_no_store(),
-                Err(e) => map_hub_err(e),
-            };
-        }
-        ("DELETE", s)
-            if s.starts_with("/workspace/projects/") || s.starts_with("/deck/projects/") =>
-        {
-            let raw_key = s
-                .strip_prefix("/workspace/projects/")
-                .or_else(|| s.strip_prefix("/deck/projects/"))
-                .unwrap_or("");
-            let key = pct_decode(raw_key);
-            return match http_deck_project_delete(meta, &key) {
-                Ok(deleted) => {
-                    HttpResponse::json(200, &json!({ "deleted": deleted })).with_no_store()
-                }
-                Err(e) => map_hub_err(e),
+            let key = pct_decode(
+                s.strip_prefix("/workspace/projects/")
+                    .or_else(|| s.strip_prefix("/deck/projects/"))
+                    .unwrap_or(""),
+            );
+            return if req.method == "PATCH" {
+                let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                    return HttpResponse::err(400, "invalid");
+                };
+                resp_hub(http_deck_project_patch(meta, clock, &key, &body))
+            } else {
+                resp_hub(http_deck_project_delete(meta, &key).map(|deleted| json!({ "deleted": deleted })))
             };
         }
         _ => {}
@@ -3894,49 +3227,16 @@ fn execute_project_delete<M: Meta>(
     effects: &mut DispatchEffects,
 ) -> HttpResponse {
     let now = clock.now_ms();
-    let del_res =
-        meta.tx(|tx| Ok(delete_project_by_name_or_key_tx(tx, engine_cfg, uid, target, now)?));
-    match del_res {
-        Ok(Ok(Some(outcome))) => {
-            for s in &outcome.close_session_ids {
-                close_conns_by_tag(
-                    meta,
-                    ws_transport,
-                    &format!("sess:{s}"),
-                    WS_CLOSE_GOING_AWAY,
-                    "project_deleted",
-                );
-            }
-            effects.queued_jobs.push((
-                JobMessage::SweepGc {
-                    uid: uid.to_owned(),
-                    req_id: None,
-                },
-                Some(1800),
-            ));
-            effects.queued_jobs.push((
-                JobMessage::CompactSplits {
-                    uid: uid.to_owned(),
-                    req_id: None,
-                },
-                None,
-            ));
-            effects.push_alarm(outcome.followup_sweep_at);
-            HttpResponse::json(
-                200,
-                &json!({
-                    "deletedSessions": outcome.deleted_sessions,
-                    "deletedHerderRuns": outcome.deleted_herder_runs,
-                }),
-            )
-        }
+    match meta.tx(|tx| Ok(delete_project_by_name_or_key_tx(tx, engine_cfg, uid, target, now)?)) {
+        Ok(Ok(Some(outcome))) => finish_delete_gc(
+            meta, ws_transport, uid, &outcome.close_session_ids, "project_deleted",
+            1800, outcome.followup_sweep_at, outcome.deleted_sessions,
+            outcome.deleted_herder_runs, effects,
+        ),
         Ok(Ok(None)) => HttpResponse::err(404, "not_found"),
         Ok(Err(candidates)) => HttpResponse::json(
             409,
-            &json!({
-                "error": "ambiguous_project",
-                "candidates": candidates,
-            }),
+            &json!({ "error": "ambiguous_project", "candidates": candidates }),
         ),
         Err(_) => HttpResponse::err(500, "internal_error"),
     }

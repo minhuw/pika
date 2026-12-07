@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{self, chunk_params, placeholders};
 use crate::search_seam::{self, Retraction};
 use crate::traits::{
-    Clock, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaTx, Objects, SqlVal, assert_bind_limit,
-    chunked_delete_batch,
+    Clock, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaReadExt, MetaTx, Objects, SqlVal,
+    assert_bind_limit, chunked_delete_batch,
 };
 use crate::util;
-use crate::{CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, stream_prefix};
+use crate::{
+    CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, sql_params, stream_prefix,
+};
 
 /// Archived empty `#proj-*` rooms with messages are retained read-only for 30 days before GC.
 pub const ARCHIVED_PROJECT_ROOM_TTL_MS: i64 = 30 * 86_400 * 1000;
@@ -124,9 +126,7 @@ pub async fn sweep_gc(
                     }
                 }
                 Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(CoreError::from(err));
-                    }
+                    first_err.get_or_insert_with(|| CoreError::from(err));
                 }
             }
             continue;
@@ -149,9 +149,7 @@ pub async fn sweep_gc(
                                 }
                                 Err(err) => {
                                     prefix_ok = false;
-                                    if first_err.is_none() {
-                                        first_err = Some(CoreError::from(err));
-                                    }
+                                    first_err.get_or_insert_with(|| CoreError::from(err));
                                     break;
                                 }
                             }
@@ -164,9 +162,7 @@ pub async fn sweep_gc(
                     Err(ObjectsError::NotFound(_)) => break,
                     Err(err) => {
                         prefix_ok = false;
-                        if first_err.is_none() {
-                            first_err = Some(CoreError::from(err));
-                        }
+                        first_err.get_or_insert_with(|| CoreError::from(err));
                         break;
                     }
                 }
@@ -227,25 +223,16 @@ fn with_descendants(
         }
         // RFC-008 §4.1.3: cascade strictly along `pi-extensions.session-link` edges
         // (`is_child_link = 1`), never across plain `/fork` (`is_child_link = 0`) edges.
-        let rows = r.query(
+        stack.extend(r.query_col::<String>(
             "SELECT id FROM sessions WHERE parent_session_id = ?1 AND is_child_link = 1",
-            &[SqlVal::Text(id)],
-        )?;
-        for row in rows {
-            stack.push(row.get_str(0)?.to_owned());
-        }
+            sql_params![id],
+        )?);
     }
     Ok(found)
 }
 
 pub fn plan_session(r: &dyn MetaRead, id: &str) -> CoreResult<Option<DeletePlan>> {
-    let recorded = r
-        .query_opt(
-            "SELECT sid FROM sessions WHERE id = ?1",
-            &[SqlVal::Text(id.to_owned())],
-        )?
-        .is_some();
-    if !recorded {
+    if !r.exists("SELECT 1 FROM sessions WHERE id = ?1", sql_params![id])? {
         return Ok(None);
     }
     Ok(Some(DeletePlan {
@@ -263,13 +250,12 @@ pub fn resolve_project_name(r: &dyn MetaRead, name: &str) -> CoreResult<ProjectN
     let mut keys: BTreeSet<String> = catalog::distinct_project_keys_for_name(r, name)?
         .into_iter()
         .collect();
-    for row in r.query(
+    for key in r.query_col::<String>(
         "SELECT DISTINCT key FROM memory_scopes WHERE kind = 'project' AND label = ?1",
-        &[SqlVal::Text(name.to_owned())],
+        sql_params![name],
     )? {
-        let key = row.get_str(0)?;
-        if util::is_canonical_project_key(key) {
-            keys.insert(key.to_owned());
+        if util::is_canonical_project_key(&key) {
+            keys.insert(key);
         }
     }
     match keys.len() {
@@ -339,60 +325,51 @@ fn collect_cross_project_children(
     Ok(out)
 }
 
-/// Plans deletion of a project strictly by canonical `project_key` (RFC-008 §4.1.3):
-/// - root sessions where `project_key = ?1` (excluding owned `is_child_link = 1` children of live sessions)
-/// - Herder runs where `project_key = ?1` and their step sessions
-/// - `memory_scopes WHERE kind = 'project' AND key = ?1`
-/// - cascades strictly along `is_child_link = 1` edges, surfacing `cross_project_children`.
-pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<DeletePlan> {
-    let mut roots: Vec<String> = r
-        .query(
-            "SELECT s.id FROM sessions s
-             WHERE s.project_key = ?1
-               AND (
-                   s.is_child_link = 0
-                   OR s.parent_session_id IS NULL
-                   OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id)
-               )",
-            &[SqlVal::Text(project_key.to_owned())],
-        )?
-        .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<CoreResult<Vec<_>>>()?;
+const ROOT_SESSION_FILTER: &str = " AND (s.is_child_link = 0 \
+    OR s.parent_session_id IS NULL \
+    OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id))";
 
-    let herder_runs: BTreeSet<String> = r
-        .query(
-            "SELECT run_id FROM herder_runs WHERE project_key = ?1",
-            &[SqlVal::Text(project_key.to_owned())],
-        )?
-        .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<CoreResult<BTreeSet<_>>>()?;
-
-    for run in &herder_runs {
-        let step_sessions = r.query(
+fn append_herder_step_sessions(
+    r: &dyn MetaRead,
+    herder_runs: &BTreeSet<String>,
+    roots: &mut Vec<String>,
+) -> CoreResult<()> {
+    for run in herder_runs {
+        roots.extend(r.query_col::<String>(
             "SELECT id FROM sessions WHERE herder_run_id = ?1
              UNION
              SELECT s.id FROM herder_steps t
              JOIN herder_runs r ON r.rid = t.rid
              JOIN sessions s ON s.id = t.session_id
              WHERE r.run_id = ?1",
-            &[SqlVal::Text(run.clone())],
-        )?;
-        for row in step_sessions {
-            roots.push(row.get_str(0)?.to_owned());
-        }
+            sql_params![run.as_str()],
+        )?);
     }
+    Ok(())
+}
 
-    let memory_scopes: Vec<String> = r
-        .query(
-            "SELECT key FROM memory_scopes WHERE kind = 'project' AND key = ?1",
-            &[SqlVal::Text(project_key.to_owned())],
+/// Plans deletion of a project strictly by canonical `project_key` (RFC-008 §4.1.3):
+/// - root sessions where `project_key = ?1` (excluding owned `is_child_link = 1` children of live sessions)
+/// - Herder runs where `project_key = ?1` and their step sessions
+/// - `memory_scopes WHERE kind = 'project' AND key = ?1`
+/// - cascades strictly along `is_child_link = 1` edges, surfacing `cross_project_children`.
+pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<DeletePlan> {
+    let mut roots = r.query_col::<String>(
+        &format!("SELECT s.id FROM sessions s WHERE s.project_key = ?1{ROOT_SESSION_FILTER}"),
+        sql_params![project_key],
+    )?;
+    let herder_runs: BTreeSet<String> = r
+        .query_col::<String>(
+            "SELECT run_id FROM herder_runs WHERE project_key = ?1",
+            sql_params![project_key],
         )?
         .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<CoreResult<Vec<_>>>()?;
-
+        .collect();
+    append_herder_step_sessions(r, &herder_runs, &mut roots)?;
+    let memory_scopes = r.query_col::<String>(
+        "SELECT key FROM memory_scopes WHERE kind = 'project' AND key = ?1",
+        sql_params![project_key],
+    )?;
     let sessions = with_descendants(r, roots)?;
     let cross_project_children = collect_cross_project_children(r, project_key, &sessions)?;
 
@@ -405,53 +382,25 @@ pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<De
 }
 
 fn plan_legacy_project_only(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
-    let mut roots: Vec<String> = r
-        .query(
-            "SELECT s.id FROM sessions s
-             WHERE s.project = ?1 AND s.project_key IS NULL
-               AND (
-                   s.is_child_link = 0
-                   OR s.parent_session_id IS NULL
-                   OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id)
-               )",
-            &[SqlVal::Text(project_name.to_owned())],
-        )?
-        .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<CoreResult<Vec<_>>>()?;
-
+    let mut roots = r.query_col::<String>(
+        &format!(
+            "SELECT s.id FROM sessions s WHERE s.project = ?1 AND s.project_key IS NULL{ROOT_SESSION_FILTER}"
+        ),
+        sql_params![project_name],
+    )?;
     let herder_runs: BTreeSet<String> = r
-        .query(
+        .query_col::<String>(
             "SELECT run_id FROM herder_runs WHERE repo = ?1 AND project_key IS NULL",
-            &[SqlVal::Text(project_name.to_owned())],
+            sql_params![project_name],
         )?
         .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<CoreResult<BTreeSet<_>>>()?;
-
-    for run in &herder_runs {
-        let step_sessions = r.query(
-            "SELECT id FROM sessions WHERE herder_run_id = ?1
-             UNION
-             SELECT s.id FROM herder_steps t
-             JOIN herder_runs r ON r.rid = t.rid
-             JOIN sessions s ON s.id = t.session_id
-             WHERE r.run_id = ?1",
-            &[SqlVal::Text(run.clone())],
-        )?;
-        for row in step_sessions {
-            roots.push(row.get_str(0)?.to_owned());
-        }
-    }
-
-    let memory_scopes: Vec<String> = r
-        .query(
+        .collect();
+    append_herder_step_sessions(r, &herder_runs, &mut roots)?;
+    let memory_scopes = r
+        .query_col::<String>(
             "SELECT key FROM memory_scopes WHERE kind = 'project' AND label = ?1",
-            &[SqlVal::Text(project_name.to_owned())],
+            sql_params![project_name],
         )?
-        .into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect::<CoreResult<Vec<_>>>()?
         .into_iter()
         .filter(|k| !util::is_canonical_project_key(k))
         .collect();
@@ -466,6 +415,7 @@ fn plan_legacy_project_only(r: &dyn MetaRead, project_name: &str) -> CoreResult<
 
 /// Plans deletion for either a canonical `project_key` or a legacy short project name.
 /// Returns `Ok(Err(candidates))` when a legacy short name resolves to `> 1` distinct `project_key`s.
+#[allow(clippy::type_complexity)]
 pub fn plan_project_by_name_or_key(
     r: &dyn MetaRead,
     target: &str,
@@ -553,6 +503,25 @@ fn delete_memory_scopes(tx: &mut dyn MetaTx, scope_keys: &[String]) -> CoreResul
     Ok(())
 }
 
+fn retire_stream_objects(
+    tx: &mut dyn MetaTx,
+    uid: &str,
+    bucket: StreamBucket,
+    stream_id: i64,
+    stream_id_u32: u32,
+    delete_after: i64,
+) -> CoreResult<()> {
+    for key in tx.query_col::<String>(
+        "SELECT staged_object FROM tail_chunks WHERE stream_id = ?1 AND staged_object IS NOT NULL",
+        sql_params![stream_id],
+    )? {
+        catalog::insert_retired_object(tx, &key, None, false, delete_after)?;
+    }
+    let prefix = stream_prefix(uid, bucket, stream_id_u32);
+    catalog::insert_retired_object(tx, &prefix, None, true, delete_after)?;
+    Ok(())
+}
+
 fn apply_delete_plan(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -567,11 +536,10 @@ fn apply_delete_plan(
     let mut close_session_ids: Vec<String> = Vec::with_capacity(plan.sessions.len());
 
     for id in &plan.sessions {
-        for row in tx.query(
+        for cid in tx.query_col::<String>(
             "SELECT id FROM sessions WHERE parent_session_id = ?1",
-            &[SqlVal::Text(id.clone())],
+            sql_params![id.as_str()],
         )? {
-            let cid = row.get_str(0)?.to_owned();
             if !plan.sessions.contains(&cid) {
                 surviving_children.insert(cid);
             }
@@ -583,33 +551,25 @@ fn apply_delete_plan(
         let skey = session_stream_key(id);
         tombstones.push(skey.clone());
 
-        let sid_from_stream = tx
-            .query_opt(
-                "SELECT id FROM streams WHERE key = ?1",
-                &[SqlVal::Text(skey)],
-            )?
-            .map(|r| r.get_i64(0))
-            .transpose()?;
-        let sid = match sid_from_stream {
+        let sid = match tx.query_scalar::<i64>(
+            "SELECT id FROM streams WHERE key = ?1",
+            sql_params![skey],
+        )? {
             Some(s) => Some(s),
-            None => tx
-                .query_opt(
-                    "SELECT sid FROM sessions WHERE id = ?1",
-                    &[SqlVal::Text(id.clone())],
-                )?
-                .map(|r| r.get_i64(0))
-                .transpose()?,
+            None => tx.query_scalar::<i64>(
+                "SELECT sid FROM sessions WHERE id = ?1",
+                sql_params![id.as_str()],
+            )?,
         };
 
         if let Some(sid) = sid {
             let sid_u32 = u32::try_from(sid)
                 .map_err(|_| CoreError::Internal(anyhow!("sid {sid} exceeds u32")))?;
-            if let Some(row) = tx.query_opt(
+            if let Some(Some(parent)) = tx.query_scalar::<Option<String>>(
                 "SELECT parent_session_id FROM sessions WHERE sid = ?1",
-                &[SqlVal::Int(sid)],
-            )? && let Some(parent) = row.get_opt_str(0)?
-            {
-                parents.insert(parent.to_owned());
+                sql_params![sid],
+            )? {
+                parents.insert(parent);
             }
 
             search_seam::retract_search(
@@ -621,17 +581,7 @@ fn apply_delete_plan(
                 now_ms,
             )?;
 
-            // Retire staged_objects from tail_chunks + full stream prefix.
-            let staged = tx.query(
-                "SELECT staged_object FROM tail_chunks WHERE stream_id = ?1 AND staged_object IS NOT NULL",
-                &[SqlVal::Int(sid)],
-            )?;
-            for row in staged {
-                let key = row.get_str(0)?;
-                catalog::insert_retired_object(tx, key, None, false, delete_after)?;
-            }
-            let prefix = stream_prefix(uid, StreamBucket::Session, sid_u32);
-            catalog::insert_retired_object(tx, &prefix, None, true, delete_after)?;
+            retire_stream_objects(tx, uid, StreamBucket::Session, sid, sid_u32, delete_after)?;
 
             for sql in [
                 "DELETE FROM session_models WHERE sid = ?1",
@@ -650,59 +600,38 @@ fn apply_delete_plan(
                 "DELETE FROM sessions WHERE sid = ?1",
                 "DELETE FROM streams WHERE id = ?1",
             ] {
-                tx.execute(sql, &[SqlVal::Int(sid)])?;
+                tx.execute(sql, sql_params![sid])?;
             }
         }
 
-        tx.execute(
+        for sql in [
             "DELETE FROM hidden_sessions WHERE id = ?1",
-            &[SqlVal::Text(id.clone())],
-        )?;
-        tx.execute(
             "DELETE FROM relay_boards WHERE session_id = ?1",
-            &[SqlVal::Text(id.clone())],
-        )?;
-        tx.execute(
             "DELETE FROM memory_checkpoints WHERE session_id = ?1",
-            &[SqlVal::Text(id.clone())],
-        )?;
+        ] {
+            tx.execute(sql, sql_params![id.as_str()])?;
+        }
     }
 
     for run in &plan.herder_runs {
         let rkey = herder_stream_key(run);
         tombstones.push(rkey.clone());
 
-        let rid_from_stream = tx
-            .query_opt(
-                "SELECT id FROM streams WHERE key = ?1",
-                &[SqlVal::Text(rkey.clone())],
-            )?
-            .map(|r| r.get_i64(0))
-            .transpose()?;
-        let rid = match rid_from_stream {
+        let rid = match tx.query_scalar::<i64>(
+            "SELECT id FROM streams WHERE key = ?1",
+            sql_params![rkey.as_str()],
+        )? {
             Some(r) => Some(r),
-            None => tx
-                .query_opt(
-                    "SELECT rid FROM herder_runs WHERE run_id = ?1",
-                    &[SqlVal::Text(run.clone())],
-                )?
-                .map(|r| r.get_i64(0))
-                .transpose()?,
+            None => tx.query_scalar::<i64>(
+                "SELECT rid FROM herder_runs WHERE run_id = ?1",
+                sql_params![run.as_str()],
+            )?,
         };
 
         if let Some(rid) = rid {
             let rid_u32 = u32::try_from(rid)
                 .map_err(|_| CoreError::Internal(anyhow!("rid {rid} exceeds u32")))?;
-            let staged = tx.query(
-                "SELECT staged_object FROM tail_chunks WHERE stream_id = ?1 AND staged_object IS NOT NULL",
-                &[SqlVal::Int(rid)],
-            )?;
-            for row in staged {
-                let key = row.get_str(0)?;
-                catalog::insert_retired_object(tx, key, None, false, delete_after)?;
-            }
-            let prefix = stream_prefix(uid, StreamBucket::Herder, rid_u32);
-            catalog::insert_retired_object(tx, &prefix, None, true, delete_after)?;
+            retire_stream_objects(tx, uid, StreamBucket::Herder, rid, rid_u32, delete_after)?;
 
             for sql in [
                 "DELETE FROM herder_steps WHERE rid = ?1",
@@ -711,31 +640,22 @@ fn apply_delete_plan(
                 "DELETE FROM segments WHERE stream_id = ?1",
                 "DELETE FROM streams WHERE id = ?1",
             ] {
-                tx.execute(sql, &[SqlVal::Int(rid)])?;
+                tx.execute(sql, sql_params![rid])?;
             }
         }
 
         let goal_key = format!("{rkey}:goal.md");
         let plan_key = format!("{rkey}:plan.md");
-        let doc_objs = tx.query(
+        let doc_params = sql_params![run.as_str(), goal_key.as_str(), plan_key.as_str()];
+        for obj_key in tx.query_col::<String>(
             "SELECT object_key FROM documents WHERE (run_id = ?1 OR key IN (?2, ?3)) AND object_key IS NOT NULL",
-            &[
-                SqlVal::Text(run.clone()),
-                SqlVal::Text(goal_key.clone()),
-                SqlVal::Text(plan_key.clone()),
-            ],
-        )?;
-        for row in doc_objs {
-            let obj_key = row.get_str(0)?;
-            catalog::insert_retired_object(tx, obj_key, None, false, delete_after)?;
+            doc_params,
+        )? {
+            catalog::insert_retired_object(tx, &obj_key, None, false, delete_after)?;
         }
         tx.execute(
             "DELETE FROM documents WHERE run_id = ?1 OR key IN (?2, ?3)",
-            &[
-                SqlVal::Text(run.clone()),
-                SqlVal::Text(goal_key),
-                SqlVal::Text(plan_key),
-            ],
+            doc_params,
         )?;
     }
 
@@ -776,16 +696,19 @@ pub fn delete_session_tx(
     Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
 }
 
-pub fn delete_project_by_key_tx(
+fn apply_project_delete_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
     uid: &str,
-    project_key: &str,
+    plan: &DeletePlan,
+    unpublish_keys: &[&str],
     now_ms: i64,
 ) -> CoreResult<Option<DeleteOutcome>> {
-    let plan = plan_project_by_key(tx, project_key)?;
     let mut published = catalog::get_published_projects(tx)?;
-    let was_published = published.remove(project_key);
+    let mut was_published = false;
+    for key in unpublish_keys {
+        was_published |= published.remove(*key);
+    }
     if was_published {
         catalog::set_published_projects(tx, &published)?;
     }
@@ -800,7 +723,18 @@ pub fn delete_project_by_key_tx(
             close_session_ids: Vec::new(),
         }));
     }
-    Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
+    Ok(Some(apply_delete_plan(tx, cfg, uid, plan, now_ms)?))
+}
+
+pub fn delete_project_by_key_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    project_key: &str,
+    now_ms: i64,
+) -> CoreResult<Option<DeleteOutcome>> {
+    let plan = plan_project_by_key(tx, project_key)?;
+    apply_project_delete_tx(tx, cfg, uid, &plan, &[project_key], now_ms)
 }
 
 pub fn delete_project_by_name_or_key_tx(
@@ -814,26 +748,11 @@ pub fn delete_project_by_name_or_key_tx(
         Ok(v) => v,
         Err(candidates) => return Ok(Err(candidates)),
     };
-    let mut published = catalog::get_published_projects(tx)?;
-    let mut was_published = published.remove(target);
+    let mut keys = vec![target];
     if let Some(ref k) = resolved_key {
-        was_published |= published.remove(k);
+        keys.push(k.as_str());
     }
-    if was_published {
-        catalog::set_published_projects(tx, &published)?;
-    }
-    if plan.is_empty() {
-        if was_published {
-            catalog::bump_catalog_rev(tx)?;
-        }
-        return Ok(Ok(was_published.then(|| DeleteOutcome {
-            deleted_sessions: 0,
-            deleted_herder_runs: 0,
-            followup_sweep_at: now_ms + cfg.followup_sweep_ms,
-            close_session_ids: Vec::new(),
-        })));
-    }
-    Ok(Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?)))
+    Ok(Ok(apply_project_delete_tx(tx, cfg, uid, &plan, &keys, now_ms)?))
 }
 
 pub fn delete_project_tx(
@@ -866,15 +785,13 @@ pub fn delete_orphans_tx(
         // session or reference a tombstoned `herder_run_id`. Plain `/fork` (`is_child_link = 0`)
         // sessions referencing a deleted ancestor remain intact as independent roots.
         let is_orphan = tx
-            .query_opt(
+            .query_scalar::<bool>(
                 "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND (
                     (s.is_child_link = 1 AND EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'session:' || s.parent_session_id))
                     OR EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'herder:' || s.herder_run_id)
                 ))",
-                &[SqlVal::Text(id.to_owned())],
+                sql_params![id],
             )?
-            .map(|r| r.get_bool(0))
-            .transpose()?
             .unwrap_or(false);
         if is_orphan {
             roots.push(id.to_owned());
@@ -897,7 +814,7 @@ mod tests {
     use super::*;
     use crate::catalog::init_schema;
     use crate::traits::test_support::{FixedClock, MemoryObjects, RusqliteMeta};
-    use crate::traits::{ObjResult, ObjectListPage};
+    use crate::traits::ObjResult;
 
     struct PartialFailDeleteObjects {
         inner: MemoryObjects,
@@ -905,53 +822,18 @@ mod tests {
     }
 
     impl Objects for PartialFailDeleteObjects {
-        async fn head_size(&self, key: &str) -> ObjResult<u64> {
-            self.inner.head_size(key).await
-        }
-        async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
-            self.inner.put(key, data).await
-        }
-        async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-        where
-            I: IntoIterator<Item = Vec<u8>>,
-        {
-            self.inner.put_multipart(key, parts).await
-        }
-        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
-            self.inner.create_multipart(key).await
-        }
-        async fn upload_multipart_part(
-            &self,
-            key: &str,
-            upload_id: &str,
-            part_number: u16,
-            data: &[u8],
-        ) -> ObjResult<crate::traits::MultipartUploadedPart> {
-            self.inner
-                .upload_multipart_part(key, upload_id, part_number, data)
-                .await
-        }
-        async fn complete_multipart(
-            &self,
-            key: &str,
-            upload_id: &str,
-            parts: &[crate::traits::MultipartUploadedPart],
-        ) -> ObjResult<()> {
-            self.inner.complete_multipart(key, upload_id, parts).await
-        }
-        async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
-            self.inner.abort_multipart(key, upload_id).await
-        }
-        async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
-            self.inner.get_range(key, start, end_exclusive).await
-        }
-        async fn get_stream(
-            &self,
-            key: &str,
-            on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
-        ) -> ObjResult<()> {
-            self.inner.get_stream(key, on_chunk).await
-        }
+        crate::delegate_objects_methods!(
+            head_size,
+            put,
+            put_multipart,
+            create_multipart,
+            upload_multipart_part,
+            complete_multipart,
+            abort_multipart,
+            get_range,
+            get_stream,
+            list_page,
+        );
         async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
             if self.fail_next_delete.replace(false) {
                 // Partially delete only the first key, then fail transiently.
@@ -961,14 +843,6 @@ mod tests {
                 return Err(ObjectsError::Transient(anyhow!("injected partial delete_batch")));
             }
             self.inner.delete_batch(keys).await
-        }
-        async fn list_page(
-            &self,
-            prefix: &str,
-            cursor: Option<&str>,
-            limit: usize,
-        ) -> ObjResult<ObjectListPage> {
-            self.inner.list_page(prefix, cursor, limit).await
         }
     }
 

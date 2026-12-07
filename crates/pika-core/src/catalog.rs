@@ -2,7 +2,21 @@ use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Result, bail};
 
-use crate::traits::{MAX_BIND_PARAMS, MetaRead, MetaTx, SqlVal, assert_bind_limit};
+use crate::sql_params;
+use crate::traits::{
+    MAX_BIND_PARAMS, MetaRead, MetaReadExt, MetaTx, RowCursor, SqlRow, SqlVal, assert_bind_limit,
+};
+
+macro_rules! decode_row {
+    ($row:expr => $Struct:ident { $($field:ident $(: $expr:expr)?),* $(,)? }) => {{
+        let mut _c = $row.cursor();
+        Ok($Struct {
+            $($field: decode_row!(@field _c $(, $expr)?),)*
+        })
+    }};
+    (@field $c:ident) => { $c.take()? };
+    (@field $c:ident, $e:expr) => { $c.map($e)? };
+}
 use crate::util::{
     canonicalize_project_root, is_canonical_project_key, local_project_key, repo_project_key,
 };
@@ -890,36 +904,52 @@ pub fn plan_tail_chunk_splits(
     let mut cur_facts = Vec::new();
     let mut cur_lines = 0usize;
 
+    let flush_inline = |chunks: &mut Vec<PlannedTailChunk>,
+                        cur_seq: &mut i64,
+                        cur_start_off: u64,
+                        cur_off: u64,
+                        cur_lines: &mut usize,
+                        cur_inline: &mut Vec<u8>,
+                        cur_line_index: &mut Vec<u8>,
+                        cur_facts: &mut Vec<u8>|
+     -> Result<()> {
+        if *cur_lines == 0 {
+            return Ok(());
+        }
+        assert_row_bound(
+            "tail_chunks",
+            estimated_tail_chunk_bytes(Some(cur_inline), None, cur_line_index, cur_facts),
+        )?;
+        chunks.push(PlannedTailChunk {
+            chunk_seq: *cur_seq,
+            start_off: cur_start_off,
+            end_off: cur_off,
+            line_count: *cur_lines,
+            inline_bytes: Some(std::mem::take(cur_inline)),
+            needs_staging: false,
+            line_index: std::mem::take(cur_line_index),
+            facts: std::mem::take(cur_facts),
+        });
+        *cur_seq += 1;
+        *cur_lines = 0;
+        Ok(())
+    };
+
     for line in lines {
         let line_wire_len = line.raw_line.len() + 1; // + '\n'
-        let single_inline_est = estimated_tail_chunk_bytes(
-            Some(&vec![0u8; line_wire_len]),
-            None,
-            &line.line_index_entry,
-            line.fact_bytes,
-        );
+        let single_inline_est = line_wire_len + line.line_index_entry.len() + line.fact_bytes.len() + 64;
 
         if single_inline_est > TAIL_CHUNK_SPLIT_THRESHOLD {
-            // Flush current inline chunk if non-empty.
-            if cur_lines > 0 {
-                assert_row_bound(
-                    "tail_chunks",
-                    estimated_tail_chunk_bytes(Some(&cur_inline), None, &cur_line_index, &cur_facts),
-                )?;
-                chunks.push(PlannedTailChunk {
-                    chunk_seq: cur_seq,
-                    start_off: cur_start_off,
-                    end_off: cur_off,
-                    line_count: cur_lines,
-                    inline_bytes: Some(std::mem::take(&mut cur_inline)),
-                    needs_staging: false,
-                    line_index: std::mem::take(&mut cur_line_index),
-                    facts: std::mem::take(&mut cur_facts),
-                });
-                cur_seq += 1;
-                cur_lines = 0;
-            }
-            // Dedicated staged chunk for oversized line.
+            flush_inline(
+                &mut chunks,
+                &mut cur_seq,
+                cur_start_off,
+                cur_off,
+                &mut cur_lines,
+                &mut cur_inline,
+                &mut cur_line_index,
+                &mut cur_facts,
+            )?;
             let staged_est = estimated_tail_chunk_bytes(
                 None,
                 Some("u/default/staging/01ZZZZZZZZZZZZZZZZZZZZZZZZ"),
@@ -944,31 +974,19 @@ pub fn plan_tail_chunk_splits(
             continue;
         }
 
-        let projected = cur_inline.len()
-            + line_wire_len
-            + cur_line_index.len()
-            + line.line_index_entry.len()
-            + cur_facts.len()
-            + line.fact_bytes.len()
-            + 64;
+        let projected = cur_inline.len() + cur_line_index.len() + cur_facts.len() + single_inline_est;
         if cur_lines > 0 && projected > TAIL_CHUNK_SPLIT_THRESHOLD {
-            assert_row_bound(
-                "tail_chunks",
-                estimated_tail_chunk_bytes(Some(&cur_inline), None, &cur_line_index, &cur_facts),
+            flush_inline(
+                &mut chunks,
+                &mut cur_seq,
+                cur_start_off,
+                cur_off,
+                &mut cur_lines,
+                &mut cur_inline,
+                &mut cur_line_index,
+                &mut cur_facts,
             )?;
-            chunks.push(PlannedTailChunk {
-                chunk_seq: cur_seq,
-                start_off: cur_start_off,
-                end_off: cur_off,
-                line_count: cur_lines,
-                inline_bytes: Some(std::mem::take(&mut cur_inline)),
-                needs_staging: false,
-                line_index: std::mem::take(&mut cur_line_index),
-                facts: std::mem::take(&mut cur_facts),
-            });
-            cur_seq += 1;
             cur_start_off = cur_off;
-            cur_lines = 0;
         }
 
         cur_inline.extend_from_slice(line.raw_line);
@@ -979,22 +997,16 @@ pub fn plan_tail_chunk_splits(
         cur_lines += 1;
     }
 
-    if cur_lines > 0 {
-        assert_row_bound(
-            "tail_chunks",
-            estimated_tail_chunk_bytes(Some(&cur_inline), None, &cur_line_index, &cur_facts),
-        )?;
-        chunks.push(PlannedTailChunk {
-            chunk_seq: cur_seq,
-            start_off: cur_start_off,
-            end_off: cur_off,
-            line_count: cur_lines,
-            inline_bytes: Some(cur_inline),
-            needs_staging: false,
-            line_index: cur_line_index,
-            facts: cur_facts,
-        });
-    }
+    flush_inline(
+        &mut chunks,
+        &mut cur_seq,
+        cur_start_off,
+        cur_off,
+        &mut cur_lines,
+        &mut cur_inline,
+        &mut cur_line_index,
+        &mut cur_facts,
+    )?;
 
     Ok(chunks)
 }
@@ -1010,8 +1022,7 @@ CREATE INDEX IF NOT EXISTS herder_runs_project_key ON herder_runs(project_key, l
 "#;
 
 fn table_has_column(tx: &dyn MetaRead, table: &str, col: &str) -> Result<bool> {
-    let rows = tx.query(&format!("PRAGMA table_info(\"{table}\")"), &[])?;
-    for row in rows {
+    for row in tx.query(&format!("PRAGMA table_info(\"{table}\")"), &[])? {
         if row.get_str(1)? == col {
             return Ok(true);
         }
@@ -1019,19 +1030,77 @@ fn table_has_column(tx: &dyn MetaRead, table: &str, col: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn ensure_column(tx: &mut dyn MetaTx, table: &str, col: &str, alter_sql: &str) -> Result<()> {
+fn ensure_column(tx: &mut dyn MetaTx, table: &str, col: &str, col_def: &str) -> Result<()> {
     if !table_has_column(tx, table, col)? {
-        tx.execute(alter_sql, &[])?;
+        tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"), &[])?;
     }
     Ok(())
 }
 
 fn sqlite_now_ms(tx: &dyn MetaRead) -> i64 {
-    tx.query_opt("SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000", &[])
+    tx.query_scalar::<Option<i64>>("SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000", &[])
         .ok()
         .flatten()
-        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .flatten()
         .unwrap_or(0)
+}
+
+fn dedup_strs(items: &[String]) -> Vec<&str> {
+    items
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn blob_fixed<const N: usize>(c: &mut RowCursor<'_>, what: &str) -> Result<[u8; N]> {
+    let b = c.blob()?;
+    b.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid {what} length {}", b.len()))
+}
+
+fn delete_in_chunks<T: Clone + Into<SqlVal>>(
+    tx: &mut dyn MetaTx,
+    sql_prefix: &str,
+    items: &[T],
+) -> Result<usize> {
+    let mut deleted = 0usize;
+    for chunk in chunk_params(items, 0, 1) {
+        let sql = format!("{sql_prefix} ({})", placeholders(1, chunk.len()));
+        let params: Vec<SqlVal> = chunk.iter().cloned().map(Into::into).collect();
+        assert_bind_limit(&params)?;
+        deleted += tx.execute(&sql, &params)?;
+    }
+    Ok(deleted)
+}
+
+fn record_poison_attempt(
+    tx: &mut dyn MetaTx,
+    table: &str,
+    pk_col: &str,
+    pk_val: SqlVal,
+    attempt_count: i64,
+    quarantined_at: Option<i64>,
+    now_ms: i64,
+) -> Result<PoisonJobAction> {
+    if quarantined_at.is_some() {
+        return Ok(PoisonJobAction::Quarantined);
+    }
+    let next_attempt = attempt_count.saturating_add(1);
+    if next_attempt >= 3 {
+        tx.execute(
+            &format!("UPDATE {table} SET attempt_count = ?2, quarantined_at = ?3 WHERE {pk_col} = ?1"),
+            sql_params!(pk_val, next_attempt, now_ms),
+        )?;
+        Ok(PoisonJobAction::Quarantined)
+    } else {
+        tx.execute(
+            &format!("UPDATE {table} SET attempt_count = ?2 WHERE {pk_col} = ?1"),
+            sql_params!(pk_val, next_attempt),
+        )?;
+        Ok(PoisonJobAction::from_attempt_count(next_attempt, None))
+    }
 }
 
 pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
@@ -1042,60 +1111,28 @@ pub fn init_schema_at(tx: &mut dyn MetaTx, now_ms: Option<i64>) -> Result<()> {
     tx.execute_batch(CATALOG_SCHEMA_SQL)?;
 
     // Idempotent RFC-008 column upgrades for existing pre-RFC-008 databases.
-    ensure_column(
-        tx,
-        "sessions",
-        "kind",
-        "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent', 'conversation'))",
-    )?;
-    ensure_column(
-        tx,
-        "sessions",
-        "project_key",
-        "ALTER TABLE sessions ADD COLUMN project_key TEXT",
-    )?;
-    ensure_column(
-        tx,
-        "sessions",
-        "is_child_link",
-        "ALTER TABLE sessions ADD COLUMN is_child_link INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        tx,
-        "herder_runs",
-        "project_key",
-        "ALTER TABLE herder_runs ADD COLUMN project_key TEXT",
-    )?;
-    ensure_column(
-        tx,
-        "relay_rooms",
-        "kind",
-        "ALTER TABLE relay_rooms ADD COLUMN kind TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('workspace', 'project', 'custom'))",
-    )?;
-    ensure_column(
-        tx,
-        "relay_rooms",
-        "workspace_id",
-        "ALTER TABLE relay_rooms ADD COLUMN workspace_id TEXT",
-    )?;
-    ensure_column(
-        tx,
-        "relay_rooms",
-        "project_key",
-        "ALTER TABLE relay_rooms ADD COLUMN project_key TEXT",
-    )?;
-    ensure_column(
-        tx,
-        "relay_rooms",
-        "archived_at",
-        "ALTER TABLE relay_rooms ADD COLUMN archived_at INTEGER",
-    )?;
-    ensure_column(
-        tx,
-        "relay_room_members",
-        "cwd",
-        "ALTER TABLE relay_room_members ADD COLUMN cwd TEXT",
-    )?;
+    const RFC008_COLUMNS: &[(&str, &str, &str)] = &[
+        (
+            "sessions",
+            "kind",
+            "TEXT NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent', 'conversation'))",
+        ),
+        ("sessions", "project_key", "TEXT"),
+        ("sessions", "is_child_link", "INTEGER NOT NULL DEFAULT 0"),
+        ("herder_runs", "project_key", "TEXT"),
+        (
+            "relay_rooms",
+            "kind",
+            "TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('workspace', 'project', 'custom'))",
+        ),
+        ("relay_rooms", "workspace_id", "TEXT"),
+        ("relay_rooms", "project_key", "TEXT"),
+        ("relay_rooms", "archived_at", "INTEGER"),
+        ("relay_room_members", "cwd", "TEXT"),
+    ];
+    for &(table, col, col_def) in RFC008_COLUMNS {
+        ensure_column(tx, table, col, col_def)?;
+    }
 
     tx.execute_batch(CATALOG_RFC008_INDEXES_SQL)?;
 
@@ -1104,19 +1141,13 @@ pub fn init_schema_at(tx: &mut dyn MetaTx, now_ms: Option<i64>) -> Result<()> {
         SETTING_TOMBSTONE_GEN,
         SETTING_CATALOG_REV,
         SETTING_PRICE_GEN,
+        SETTING_DERIVED_GENERATION,
     ] {
         tx.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
-            &[SqlVal::Text(key.to_owned()), SqlVal::Blob(0u64.to_be_bytes().to_vec())],
+            sql_params!(key, 0u64.to_be_bytes().as_slice()),
         )?;
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
-        &[
-            SqlVal::Text(SETTING_DERIVED_GENERATION.to_owned()),
-            SqlVal::Blob(vec![0u8; 8]),
-        ],
-    )?;
 
     let effective_now = now_ms.unwrap_or_else(|| sqlite_now_ms(tx));
     upgrade_rfc008_data_tx(tx, effective_now)?;
@@ -1137,18 +1168,19 @@ pub fn upgrade_rfc008_data_tx(tx: &mut dyn MetaTx, now_ms: i64) -> Result<()> {
     )?;
 
     // 2. Backfill `sessions.project_key` where missing on coding sessions.
-    let session_rows = tx.query(
+    for row in tx.query(
         "SELECT sid, device, project, cwd, repository FROM sessions
          WHERE project_key IS NULL AND kind != 'conversation'
            AND (repository IS NOT NULL OR cwd IS NOT NULL OR project IS NOT NULL)",
         &[],
-    )?;
-    for row in session_rows {
-        let sid = row.get_i64(0)?;
-        let device = row.get_str(1)?;
-        let project = row.get_opt_str(2)?;
-        let cwd = row.get_opt_str(3)?;
-        let repository = row.get_opt_str(4)?;
+    )? {
+        let (sid, device, project, cwd, repository) = (
+            row.get_i64(0)?,
+            row.get_str(1)?,
+            row.get_opt_str(2)?,
+            row.get_opt_str(3)?,
+            row.get_opt_str(4)?,
+        );
         let raw_key = repository
             .and_then(repo_project_key)
             .or_else(|| {
@@ -1164,22 +1196,23 @@ pub fn upgrade_rfc008_data_tx(tx: &mut dyn MetaTx, now_ms: i64) -> Result<()> {
             let resolved = resolve_project_key_rebind(tx, &k)?;
             tx.execute(
                 "UPDATE sessions SET project_key = ?2 WHERE sid = ?1",
-                &[SqlVal::Int(sid), SqlVal::Text(resolved)],
+                sql_params!(sid, resolved),
             )?;
         }
     }
 
     // 3. Backfill `herder_runs.project_key` where missing.
-    let herder_rows = tx.query(
+    for row in tx.query(
         "SELECT rid, device, repo, repo_path FROM herder_runs
          WHERE project_key IS NULL AND (repo_path IS NOT NULL OR repo IS NOT NULL)",
         &[],
-    )?;
-    for row in herder_rows {
-        let rid = row.get_i64(0)?;
-        let device = row.get_str(1)?;
-        let repo = row.get_opt_str(2)?;
-        let repo_path = row.get_opt_str(3)?;
+    )? {
+        let (rid, device, repo, repo_path) = (
+            row.get_i64(0)?,
+            row.get_str(1)?,
+            row.get_opt_str(2)?,
+            row.get_opt_str(3)?,
+        );
         let raw_key = repo_path
             .filter(|p| !p.trim().is_empty() && !device.is_empty())
             .map(|p| local_project_key(device, &canonicalize_project_root(p)))
@@ -1191,7 +1224,7 @@ pub fn upgrade_rfc008_data_tx(tx: &mut dyn MetaTx, now_ms: i64) -> Result<()> {
             let resolved = resolve_project_key_rebind(tx, &k)?;
             tx.execute(
                 "UPDATE herder_runs SET project_key = ?2 WHERE rid = ?1",
-                &[SqlVal::Int(rid), SqlVal::Text(resolved)],
+                sql_params!(rid, resolved),
             )?;
         }
     }
@@ -1202,21 +1235,14 @@ pub fn upgrade_rfc008_data_tx(tx: &mut dyn MetaTx, now_ms: i64) -> Result<()> {
 }
 
 pub fn get_blob_setting(r: &dyn MetaRead, key: &str) -> Result<Option<Vec<u8>>> {
-    let row = r.query_opt(
-        "SELECT value FROM settings WHERE key = ?1",
-        &[SqlVal::Text(key.to_owned())],
-    )?;
-    match row {
-        Some(r) => Ok(Some(r.get_blob(0)?.to_vec())),
-        None => Ok(None),
-    }
+    r.query_scalar("SELECT value FROM settings WHERE key = ?1", sql_params!(key))
 }
 
 pub fn set_blob_setting(tx: &mut dyn MetaTx, key: &str, val: &[u8]) -> Result<()> {
     tx.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        &[SqlVal::Text(key.to_owned()), SqlVal::Blob(val.to_vec())],
+        sql_params!(key, val),
     )?;
     Ok(())
 }
@@ -1286,40 +1312,29 @@ pub struct StreamRow {
     pub quarantined_at: Option<i64>,
 }
 
-fn stream_from_row(r: &crate::traits::SqlRow) -> Result<StreamRow> {
-    Ok(StreamRow {
-        id: r.get_i64(0)?,
-        key: r.get_str(1)?.to_owned(),
-        kind: r.get_str(2)?.to_owned(),
-        device: r.get_str(3)?.to_owned(),
-        length: r.get_i64(4)?,
-        sealed_len: r.get_i64(5)?,
-        line_count: r.get_i64(6)?,
-        sealed_seq: r.get_i64(7)?,
-        meta: r.get_opt_str(8)?.map(str::to_owned),
-        fold: r.get_opt_blob(9)?.map(<[u8]>::to_vec),
-        fold_off: r.get_i64(10)?,
-        attempt_count: r.get_i64(11)?,
-        quarantined_at: r.get_opt_i64(12)?,
+const STREAM_COLS: &str = "id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off, attempt_count, quarantined_at";
+
+fn stream_from_row(r: &SqlRow) -> Result<StreamRow> {
+    decode_row!(r => StreamRow {
+        id, key, kind, device, length, sealed_len, line_count, sealed_seq,
+        meta, fold, fold_off, attempt_count, quarantined_at,
     })
 }
 
 pub fn get_stream_by_key(r: &dyn MetaRead, key: &str) -> Result<Option<StreamRow>> {
-    let row = r.query_opt(
-        "SELECT id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off, attempt_count, quarantined_at
-         FROM streams WHERE key = ?1",
-        &[SqlVal::Text(key.to_owned())],
-    )?;
-    row.as_ref().map(stream_from_row).transpose()
+    r.query_opt_map(
+        &format!("SELECT {STREAM_COLS} FROM streams WHERE key = ?1"),
+        sql_params!(key),
+        stream_from_row,
+    )
 }
 
 pub fn get_stream_by_id(r: &dyn MetaRead, id: i64) -> Result<Option<StreamRow>> {
-    let row = r.query_opt(
-        "SELECT id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off, attempt_count, quarantined_at
-         FROM streams WHERE id = ?1",
-        &[SqlVal::Int(id)],
-    )?;
-    row.as_ref().map(stream_from_row).transpose()
+    r.query_opt_map(
+        &format!("SELECT {STREAM_COLS} FROM streams WHERE id = ?1"),
+        sql_params!(id),
+        stream_from_row,
+    )
 }
 
 pub fn insert_stream(
@@ -1329,20 +1344,14 @@ pub fn insert_stream(
     device: &str,
     meta: Option<&str>,
 ) -> Result<StreamRow> {
-    let row = tx
-        .query_opt(
-            "INSERT INTO streams (key, kind, device, meta)
-             VALUES (?1, ?2, ?3, ?4)
-             RETURNING id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off, attempt_count, quarantined_at",
-            &[
-                SqlVal::Text(key.to_owned()),
-                SqlVal::Text(kind.to_owned()),
-                SqlVal::Text(device.to_owned()),
-                meta.into(),
-            ],
-        )?
-        .ok_or_else(|| anyhow::anyhow!("INSERT INTO streams returned no row"))?;
-    stream_from_row(&row)
+    tx.query_opt_map(
+        &format!(
+            "INSERT INTO streams (key, kind, device, meta) VALUES (?1, ?2, ?3, ?4) RETURNING {STREAM_COLS}"
+        ),
+        sql_params!(key, kind, device, meta),
+        stream_from_row,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("INSERT INTO streams returned no row"))
 }
 
 /// Atomically increments durable `attempt_count` on `streams` before a `Seal` job runs
@@ -1356,33 +1365,21 @@ pub fn record_stream_seal_attempt(
     let Some(sr) = get_stream_by_id(tx, stream_id)? else {
         return Ok(PoisonJobAction::Quarantined);
     };
-    if sr.quarantined_at.is_some() {
-        return Ok(PoisonJobAction::Quarantined);
-    }
-    let next_attempt = sr.attempt_count.saturating_add(1);
-    if next_attempt >= 3 {
-        tx.execute(
-            "UPDATE streams SET attempt_count = ?2, quarantined_at = ?3 WHERE id = ?1",
-            &[
-                SqlVal::Int(stream_id),
-                SqlVal::Int(next_attempt),
-                SqlVal::Int(now_ms),
-            ],
-        )?;
-        Ok(PoisonJobAction::Quarantined)
-    } else {
-        tx.execute(
-            "UPDATE streams SET attempt_count = ?2 WHERE id = ?1",
-            &[SqlVal::Int(stream_id), SqlVal::Int(next_attempt)],
-        )?;
-        Ok(PoisonJobAction::from_attempt_count(next_attempt, None))
-    }
+    record_poison_attempt(
+        tx,
+        "streams",
+        "id",
+        stream_id.into(),
+        sr.attempt_count,
+        sr.quarantined_at,
+        now_ms,
+    )
 }
 
 pub fn reset_stream_seal_attempt(tx: &mut dyn MetaTx, stream_id: i64) -> Result<()> {
     tx.execute(
         "UPDATE streams SET attempt_count = 0, quarantined_at = NULL WHERE id = ?1",
-        &[SqlVal::Int(stream_id)],
+        sql_params!(stream_id),
     )?;
     Ok(())
 }
@@ -1390,7 +1387,7 @@ pub fn reset_stream_seal_attempt(tx: &mut dyn MetaTx, stream_id: i64) -> Result<
 pub fn quarantine_stream(tx: &mut dyn MetaTx, stream_id: i64, now_ms: i64) -> Result<()> {
     tx.execute(
         "UPDATE streams SET attempt_count = MAX(attempt_count, 3), quarantined_at = COALESCE(quarantined_at, ?2) WHERE id = ?1",
-        &[SqlVal::Int(stream_id), SqlVal::Int(now_ms)],
+        sql_params!(stream_id, now_ms),
     )?;
     Ok(())
 }
@@ -1408,13 +1405,7 @@ pub fn update_stream_head(
     }
     tx.execute(
         "UPDATE streams SET length = ?2, line_count = ?3, fold = ?4, fold_off = ?5 WHERE id = ?1",
-        &[
-            SqlVal::Int(id),
-            SqlVal::Int(length),
-            SqlVal::Int(line_count),
-            fold.map(<[u8]>::to_vec).into(),
-            SqlVal::Int(fold_off),
-        ],
+        sql_params!(id, length, line_count, fold, fold_off),
     )?;
     Ok(())
 }
@@ -1432,6 +1423,15 @@ pub struct TailChunkRow {
     pub facts: Vec<u8>,
 }
 
+const TAIL_CHUNK_COLS: &str =
+    "stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, staged_bytes, line_index, facts";
+
+fn tail_chunk_from_row(r: &SqlRow) -> Result<TailChunkRow> {
+    decode_row!(r => TailChunkRow {
+        stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, staged_bytes, line_index, facts,
+    })
+}
+
 pub fn insert_tail_chunk(tx: &mut dyn MetaTx, row: &TailChunkRow) -> Result<()> {
     let est = estimated_tail_chunk_bytes(
         row.inline_bytes.as_deref(),
@@ -1441,44 +1441,28 @@ pub fn insert_tail_chunk(tx: &mut dyn MetaTx, row: &TailChunkRow) -> Result<()> 
     );
     assert_row_bound("tail_chunks", est)?;
     tx.execute(
-        "INSERT INTO tail_chunks (stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, staged_bytes, line_index, facts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        &[
-            SqlVal::Int(row.stream_id),
-            SqlVal::Int(row.chunk_seq),
-            SqlVal::Int(row.start_off),
-            SqlVal::Int(row.end_off),
-            row.inline_bytes.clone().into(),
-            row.staged_object.clone().into(),
-            SqlVal::Int(i64::try_from(row.staged_bytes)?),
-            SqlVal::Blob(row.line_index.clone()),
-            SqlVal::Blob(row.facts.clone()),
-        ],
+        &format!("INSERT INTO tail_chunks ({TAIL_CHUNK_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        sql_params!(
+            row.stream_id,
+            row.chunk_seq,
+            row.start_off,
+            row.end_off,
+            row.inline_bytes.as_deref(),
+            row.staged_object.as_deref(),
+            i64::try_from(row.staged_bytes)?,
+            &row.line_index,
+            &row.facts,
+        ),
     )?;
     Ok(())
 }
 
 pub fn list_tail_chunks(r: &dyn MetaRead, stream_id: i64) -> Result<Vec<TailChunkRow>> {
-    let rows = r.query(
-        "SELECT stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, staged_bytes, line_index, facts
-         FROM tail_chunks WHERE stream_id = ?1 ORDER BY chunk_seq ASC",
-        &[SqlVal::Int(stream_id)],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(TailChunkRow {
-                stream_id: row.get_i64(0)?,
-                chunk_seq: row.get_i64(1)?,
-                start_off: row.get_i64(2)?,
-                end_off: row.get_i64(3)?,
-                inline_bytes: row.get_opt_blob(4)?.map(<[u8]>::to_vec),
-                staged_object: row.get_opt_str(5)?.map(str::to_owned),
-                staged_bytes: row.get_u64(6)?,
-                line_index: row.get_blob(7)?.to_vec(),
-                facts: row.get_blob(8)?.to_vec(),
-            })
-        })
-        .collect()
+    r.query_map(
+        &format!("SELECT {TAIL_CHUNK_COLS} FROM tail_chunks WHERE stream_id = ?1 ORDER BY chunk_seq ASC"),
+        sql_params!(stream_id),
+        tail_chunk_from_row,
+    )
 }
 
 pub fn delete_tail_chunks_upto(
@@ -1488,7 +1472,7 @@ pub fn delete_tail_chunks_upto(
 ) -> Result<usize> {
     tx.execute(
         "DELETE FROM tail_chunks WHERE stream_id = ?1 AND chunk_seq <= ?2",
-        &[SqlVal::Int(stream_id), SqlVal::Int(max_chunk_seq)],
+        sql_params!(stream_id, max_chunk_seq),
     )
 }
 
@@ -1505,46 +1489,39 @@ pub struct SegmentRow {
     pub pdx_bytes: u64,
 }
 
+const SEGMENT_COLS: &str =
+    "stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes";
+
+fn segment_from_row(r: &SqlRow) -> Result<SegmentRow> {
+    decode_row!(r => SegmentRow {
+        stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes,
+    })
+}
+
 pub fn insert_segment(tx: &mut dyn MetaTx, seg: &SegmentRow) -> Result<()> {
     tx.execute(
-        "INSERT INTO segments (stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        &[
-            SqlVal::Int(seg.stream_id),
-            SqlVal::Int(seg.start_off),
-            SqlVal::Int(seg.end_off),
-            SqlVal::Int(seg.start_seq),
-            SqlVal::Int(seg.end_seq),
-            SqlVal::Text(seg.object.clone()),
-            SqlVal::Text(seg.sidecar.clone()),
-            SqlVal::Int(i64::try_from(seg.pjl_bytes)?),
-            SqlVal::Int(i64::try_from(seg.pdx_bytes)?),
-        ],
+        &format!("INSERT INTO segments ({SEGMENT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        sql_params!(
+            seg.stream_id,
+            seg.start_off,
+            seg.end_off,
+            seg.start_seq,
+            seg.end_seq,
+            &seg.object,
+            &seg.sidecar,
+            i64::try_from(seg.pjl_bytes)?,
+            i64::try_from(seg.pdx_bytes)?,
+        ),
     )?;
     Ok(())
 }
 
 pub fn list_segments(r: &dyn MetaRead, stream_id: i64) -> Result<Vec<SegmentRow>> {
-    let rows = r.query(
-        "SELECT stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes
-         FROM segments WHERE stream_id = ?1 ORDER BY start_off ASC",
-        &[SqlVal::Int(stream_id)],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(SegmentRow {
-                stream_id: row.get_i64(0)?,
-                start_off: row.get_i64(1)?,
-                end_off: row.get_i64(2)?,
-                start_seq: row.get_i64(3)?,
-                end_seq: row.get_i64(4)?,
-                object: row.get_str(5)?.to_owned(),
-                sidecar: row.get_str(6)?.to_owned(),
-                pjl_bytes: row.get_u64(7)?,
-                pdx_bytes: row.get_u64(8)?,
-            })
-        })
-        .collect()
+    r.query_map(
+        &format!("SELECT {SEGMENT_COLS} FROM segments WHERE stream_id = ?1 ORDER BY start_off ASC"),
+        sql_params!(stream_id),
+        segment_from_row,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1562,9 +1539,9 @@ pub fn insert_object_intents(tx: &mut dyn MetaTx, intents: &[ObjectIntentRow]) -
         );
         let mut params = Vec::with_capacity(chunk.len() * 3);
         for item in chunk {
-            params.push(SqlVal::Text(item.key.clone()));
+            params.push(item.key.clone().into());
             params.push(item.upload_id.clone().into());
-            params.push(SqlVal::Int(item.expires_at));
+            params.push(item.expires_at.into());
         }
         assert_bind_limit(&params)?;
         tx.execute(&sql, &params)?;
@@ -1583,12 +1560,7 @@ pub fn consume_unexpired_intents(
     if keys.is_empty() {
         return Ok(true);
     }
-    let unique: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique = dedup_strs(keys);
     let mut valid_count = 0usize;
     for chunk in chunk_params(&unique, 1, 1) {
         let sql = format!(
@@ -1596,15 +1568,10 @@ pub fn consume_unexpired_intents(
             placeholders(2, chunk.len())
         );
         let mut params = Vec::with_capacity(1 + chunk.len());
-        params.push(SqlVal::Int(now_ms));
-        for &k in chunk {
-            params.push(SqlVal::Text(k.to_owned()));
-        }
+        params.push(now_ms.into());
+        params.extend(chunk.iter().map(|&k| SqlVal::from(k)));
         assert_bind_limit(&params)?;
-        let row = tx
-            .query_opt(&sql, &params)?
-            .ok_or_else(|| anyhow::anyhow!("COUNT(*) returned no row"))?;
-        valid_count += usize::try_from(row.get_i64(0)?)?;
+        valid_count += usize::try_from(tx.query_count(&sql, &params)?)?;
     }
     if valid_count != unique.len() {
         return Ok(false);
@@ -1616,10 +1583,8 @@ pub fn consume_unexpired_intents(
             placeholders(2, chunk.len())
         );
         let mut params = Vec::with_capacity(1 + chunk.len());
-        params.push(SqlVal::Int(now_ms));
-        for &k in chunk {
-            params.push(SqlVal::Text(k.to_owned()));
-        }
+        params.push(now_ms.into());
+        params.extend(chunk.iter().map(|&k| SqlVal::from(k)));
         assert_bind_limit(&params)?;
         deleted += tx.execute(&sql, &params)?;
     }
@@ -1639,7 +1604,7 @@ pub fn expire_intents_to_retired(
 ) -> Result<usize> {
     let expired = tx.query(
         "DELETE FROM object_intents WHERE expires_at <= ?1 RETURNING key, upload_id",
-        &[SqlVal::Int(now_ms)],
+        sql_params!(now_ms),
     )?;
     let count = expired.len();
     for chunk in chunk_params(&expired, 0, 4) {
@@ -1649,10 +1614,10 @@ pub fn expire_intents_to_retired(
         );
         let mut params = Vec::with_capacity(chunk.len() * 4);
         for row in chunk {
-            params.push(SqlVal::Text(row.get_str(0)?.to_owned()));
-            params.push(row.get_opt_str(1)?.map(str::to_owned).into());
-            params.push(SqlVal::Int(0));
-            params.push(SqlVal::Int(delete_after));
+            params.push(row.get_str(0)?.into());
+            params.push(row.get_opt_str(1)?.into());
+            params.push(0i64.into());
+            params.push(delete_after.into());
         }
         assert_bind_limit(&params)?;
         tx.execute(&sql, &params)?;
@@ -1676,19 +1641,12 @@ pub fn insert_retired_object(
     is_prefix: bool,
     delete_after: i64,
 ) -> Result<i64> {
-    let row = tx
-        .query_opt(
-            "INSERT INTO retired_objects (key_or_prefix, upload_id, is_prefix, delete_after)
-             VALUES (?1, ?2, ?3, ?4) RETURNING id",
-            &[
-                SqlVal::Text(key_or_prefix.to_owned()),
-                upload_id.into(),
-                SqlVal::Int(i64::from(is_prefix)),
-                SqlVal::Int(delete_after),
-            ],
-        )?
-        .ok_or_else(|| anyhow::anyhow!("INSERT INTO retired_objects returned no id"))?;
-    row.get_i64(0)
+    tx.query_scalar(
+        "INSERT INTO retired_objects (key_or_prefix, upload_id, is_prefix, delete_after)
+         VALUES (?1, ?2, ?3, ?4) RETURNING id",
+        sql_params!(key_or_prefix, upload_id, is_prefix, delete_after),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("INSERT INTO retired_objects returned no id"))
 }
 
 pub fn list_due_retired(
@@ -1696,36 +1654,16 @@ pub fn list_due_retired(
     now_ms: i64,
     limit: usize,
 ) -> Result<Vec<RetiredObjectRow>> {
-    let rows = r.query(
+    r.query_map(
         "SELECT id, key_or_prefix, upload_id, is_prefix, delete_after
          FROM retired_objects WHERE delete_after <= ?1 ORDER BY delete_after ASC, id ASC LIMIT ?2",
-        &[SqlVal::Int(now_ms), SqlVal::Int(limit as i64)],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(RetiredObjectRow {
-                id: row.get_i64(0)?,
-                key_or_prefix: row.get_str(1)?.to_owned(),
-                upload_id: row.get_opt_str(2)?.map(str::to_owned),
-                is_prefix: row.get_bool(3)?,
-                delete_after: row.get_i64(4)?,
-            })
-        })
-        .collect()
+        sql_params!(now_ms, limit as i64),
+        |row| decode_row!(row => RetiredObjectRow { id, key_or_prefix, upload_id, is_prefix, delete_after }),
+    )
 }
 
 pub fn delete_retired_ids(tx: &mut dyn MetaTx, ids: &[i64]) -> Result<usize> {
-    let mut deleted = 0usize;
-    for chunk in chunk_params(ids, 0, 1) {
-        let sql = format!(
-            "DELETE FROM retired_objects WHERE id IN ({})",
-            placeholders(1, chunk.len())
-        );
-        let params: Vec<SqlVal> = chunk.iter().map(|&id| SqlVal::Int(id)).collect();
-        assert_bind_limit(&params)?;
-        deleted += tx.execute(&sql, &params)?;
-    }
-    Ok(deleted)
+    delete_in_chunks(tx, "DELETE FROM retired_objects WHERE id IN", ids)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1742,42 +1680,29 @@ pub fn insert_owner_token(tx: &mut dyn MetaTx, row: &OwnerTokenRow) -> Result<()
     tx.execute(
         "INSERT INTO owner_tokens (id, name, token_hash, created_at, last_seen_at, last_ip)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        &[
-            SqlVal::Text(row.id.clone()),
-            SqlVal::Text(row.name.clone()),
-            SqlVal::Text(row.token_hash.clone()),
-            SqlVal::Int(row.created_at),
-            row.last_seen_at.into(),
-            row.last_ip.clone().into(),
-        ],
+        sql_params!(
+            &row.id,
+            &row.name,
+            &row.token_hash,
+            row.created_at,
+            row.last_seen_at,
+            row.last_ip.as_deref(),
+        ),
     )?;
     Ok(())
 }
 
 pub fn get_owner_token_by_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Option<OwnerTokenRow>> {
-    let row = r.query_opt(
+    r.query_opt_map(
         "SELECT id, name, token_hash, created_at, last_seen_at, last_ip
          FROM owner_tokens WHERE token_hash = ?1",
-        &[SqlVal::Text(token_hash.to_owned())],
-    )?;
-    row.map(|r| {
-        Ok(OwnerTokenRow {
-            id: r.get_str(0)?.to_owned(),
-            name: r.get_str(1)?.to_owned(),
-            token_hash: r.get_str(2)?.to_owned(),
-            created_at: r.get_i64(3)?,
-            last_seen_at: r.get_opt_i64(4)?,
-            last_ip: r.get_opt_str(5)?.map(str::to_owned),
-        })
-    })
-    .transpose()
+        sql_params!(token_hash),
+        |row| decode_row!(row => OwnerTokenRow { id, name, token_hash, created_at, last_seen_at, last_ip }),
+    )
 }
 
 pub fn delete_owner_token(tx: &mut dyn MetaTx, id: &str) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM owner_tokens WHERE id = ?1",
-        &[SqlVal::Text(id.to_owned())],
-    )
+    tx.execute("DELETE FROM owner_tokens WHERE id = ?1", sql_params!(id))
 }
 
 pub fn touch_owner_token(
@@ -1788,92 +1713,73 @@ pub fn touch_owner_token(
 ) -> Result<()> {
     tx.execute(
         "UPDATE owner_tokens SET last_seen_at = ?2, last_ip = COALESCE(?3, last_ip) WHERE id = ?1",
-        &[SqlVal::Text(id.to_owned()), SqlVal::Int(last_seen_at), last_ip.into()],
+        sql_params!(id, last_seen_at, last_ip),
     )?;
     Ok(())
 }
 
+const NODE_CHANNEL_COLS: &str =
+    "channel, node_id, node_conn_id, client_conn_id, owner_session_hash, owner_token_id, created_at, last_seen_at";
+
+fn node_channel_from_row(r: &SqlRow) -> Result<NodeChannelRow> {
+    decode_row!(r => NodeChannelRow {
+        channel, node_id, node_conn_id, client_conn_id,
+        owner_session_hash, owner_token_id, created_at, last_seen_at,
+    })
+}
+
 pub fn upsert_node_channel(tx: &mut dyn MetaTx, row: &NodeChannelRow) -> Result<()> {
     tx.execute(
-        "INSERT INTO node_channels
-            (channel, node_id, node_conn_id, client_conn_id, owner_session_hash, owner_token_id, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(channel) DO UPDATE SET
-            node_id = excluded.node_id,
-            node_conn_id = excluded.node_conn_id,
-            client_conn_id = excluded.client_conn_id,
-            owner_session_hash = excluded.owner_session_hash,
-            owner_token_id = excluded.owner_token_id,
-            last_seen_at = excluded.last_seen_at",
-        &[
-            SqlVal::Text(row.channel.clone()),
-            SqlVal::Text(row.node_id.clone()),
-            SqlVal::Text(row.node_conn_id.clone()),
-            SqlVal::Text(row.client_conn_id.clone()),
-            row.owner_session_hash.clone().into(),
-            row.owner_token_id.clone().into(),
-            SqlVal::Int(row.created_at),
-            SqlVal::Int(row.last_seen_at),
-        ],
+        &format!(
+            "INSERT INTO node_channels ({NODE_CHANNEL_COLS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(channel) DO UPDATE SET
+                node_id = excluded.node_id,
+                node_conn_id = excluded.node_conn_id,
+                client_conn_id = excluded.client_conn_id,
+                owner_session_hash = excluded.owner_session_hash,
+                owner_token_id = excluded.owner_token_id,
+                last_seen_at = excluded.last_seen_at"
+        ),
+        sql_params!(
+            &row.channel,
+            &row.node_id,
+            &row.node_conn_id,
+            &row.client_conn_id,
+            row.owner_session_hash.as_deref(),
+            row.owner_token_id.as_deref(),
+            row.created_at,
+            row.last_seen_at,
+        ),
     )?;
     Ok(())
 }
 
 pub fn get_node_channel(r: &dyn MetaRead, channel: &str) -> Result<Option<NodeChannelRow>> {
-    let row = r.query_opt(
-        "SELECT channel, node_id, node_conn_id, client_conn_id, owner_session_hash, owner_token_id, created_at, last_seen_at
-         FROM node_channels WHERE channel = ?1",
-        &[SqlVal::Text(channel.to_owned())],
-    )?;
-    row.map(|r| {
-        Ok(NodeChannelRow {
-            channel: r.get_str(0)?.to_owned(),
-            node_id: r.get_str(1)?.to_owned(),
-            node_conn_id: r.get_str(2)?.to_owned(),
-            client_conn_id: r.get_str(3)?.to_owned(),
-            owner_session_hash: r.get_opt_str(4)?.map(str::to_owned),
-            owner_token_id: r.get_opt_str(5)?.map(str::to_owned),
-            created_at: r.get_i64(6)?,
-            last_seen_at: r.get_i64(7)?,
-        })
-    })
-    .transpose()
+    r.query_opt_map(
+        &format!("SELECT {NODE_CHANNEL_COLS} FROM node_channels WHERE channel = ?1"),
+        sql_params!(channel),
+        node_channel_from_row,
+    )
 }
 
 pub fn delete_node_channel(tx: &mut dyn MetaTx, channel: &str) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM node_channels WHERE channel = ?1",
-        &[SqlVal::Text(channel.to_owned())],
-    )
+    tx.execute("DELETE FROM node_channels WHERE channel = ?1", sql_params!(channel))
 }
 
 pub fn delete_node_channels_for_conn(tx: &mut dyn MetaTx, conn_id: &str) -> Result<usize> {
     tx.execute(
         "DELETE FROM node_channels WHERE node_conn_id = ?1 OR client_conn_id = ?1",
-        &[SqlVal::Text(conn_id.to_owned())],
+        sql_params!(conn_id),
     )
 }
 
 pub fn channels_for_owner_token(r: &dyn MetaRead, owner_token_id: &str) -> Result<Vec<NodeChannelRow>> {
-    let rows = r.query(
-        "SELECT channel, node_id, node_conn_id, client_conn_id, owner_session_hash, owner_token_id, created_at, last_seen_at
-         FROM node_channels WHERE owner_token_id = ?1",
-        &[SqlVal::Text(owner_token_id.to_owned())],
-    )?;
-    rows.into_iter()
-        .map(|r| {
-            Ok(NodeChannelRow {
-                channel: r.get_str(0)?.to_owned(),
-                node_id: r.get_str(1)?.to_owned(),
-                node_conn_id: r.get_str(2)?.to_owned(),
-                client_conn_id: r.get_str(3)?.to_owned(),
-                owner_session_hash: r.get_opt_str(4)?.map(str::to_owned),
-                owner_token_id: r.get_opt_str(5)?.map(str::to_owned),
-                created_at: r.get_i64(6)?,
-                last_seen_at: r.get_i64(7)?,
-            })
-        })
-        .collect()
+    r.query_map(
+        &format!("SELECT {NODE_CHANNEL_COLS} FROM node_channels WHERE owner_token_id = ?1"),
+        sql_params!(owner_token_id),
+        node_channel_from_row,
+    )
 }
 
 pub fn upsert_relay_online(tx: &mut dyn MetaTx, row: &RelayOnlineRow) -> Result<()> {
@@ -1896,70 +1802,49 @@ pub fn upsert_relay_online(tx: &mut dyn MetaTx, row: &RelayOnlineRow) -> Result<
             relay_version = excluded.relay_version,
             state_since = excluded.state_since,
             last_seen_at = excluded.last_seen_at",
-        &[
-            SqlVal::Text(row.session_id.clone()),
-            SqlVal::Text(row.conn_id.clone()),
-            SqlVal::Text(row.device.clone()),
-            SqlVal::Text(row.token_hash.clone()),
-            SqlVal::Text(row.host.clone()),
-            row.name.clone().into(),
-            row.title.clone().into(),
-            SqlVal::Text(row.cwd.clone()),
-            SqlVal::Text(row.project.clone()),
-            row.model.clone().into(),
-            SqlVal::Int(i64::from(row.busy)),
-            row.pi_version.clone().into(),
-            SqlVal::Text(row.relay_version.clone()),
-            SqlVal::Int(row.connected_at),
-            SqlVal::Int(row.state_since),
-            SqlVal::Int(row.last_seen_at),
-        ],
+        sql_params!(
+            &row.session_id,
+            &row.conn_id,
+            &row.device,
+            &row.token_hash,
+            &row.host,
+            row.name.as_deref(),
+            row.title.as_deref(),
+            &row.cwd,
+            &row.project,
+            row.model.as_deref(),
+            row.busy,
+            row.pi_version.as_deref(),
+            &row.relay_version,
+            row.connected_at,
+            row.state_since,
+            row.last_seen_at,
+        ),
     )?;
     Ok(())
 }
 
 pub fn get_relay_online(r: &dyn MetaRead, session_id: &str) -> Result<Option<RelayOnlineRow>> {
-    let row = r.query_opt(
+    r.query_opt_map(
         "SELECT session_id, conn_id, device, token_hash, host, name, title, cwd, project, model, busy, pi_version, relay_version, connected_at, state_since, last_seen_at
          FROM relay_online WHERE session_id = ?1",
-        &[SqlVal::Text(session_id.to_owned())],
-    )?;
-    row.map(|r| {
-        Ok(RelayOnlineRow {
-            session_id: r.get_str(0)?.to_owned(),
-            conn_id: r.get_str(1)?.to_owned(),
-            device: r.get_str(2)?.to_owned(),
-            token_hash: r.get_str(3)?.to_owned(),
-            host: r.get_str(4)?.to_owned(),
-            name: r.get_opt_str(5)?.map(str::to_owned),
-            title: r.get_opt_str(6)?.map(str::to_owned),
-            cwd: r.get_str(7)?.to_owned(),
-            project: r.get_str(8)?.to_owned(),
-            model: r.get_opt_str(9)?.map(str::to_owned),
-            busy: r.get_bool(10)?,
-            pi_version: r.get_opt_str(11)?.map(str::to_owned),
-            relay_version: r.get_str(12)?.to_owned(),
-            connected_at: r.get_i64(13)?,
-            state_since: r.get_i64(14)?,
-            last_seen_at: r.get_i64(15)?,
-        })
-    })
-    .transpose()
-}
-
-pub fn delete_relay_online(tx: &mut dyn MetaTx, session_id: &str) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM relay_online WHERE session_id = ?1",
-        &[SqlVal::Text(session_id.to_owned())],
+        sql_params!(session_id),
+        |row| decode_row!(row => RelayOnlineRow {
+            session_id, conn_id, device, token_hash, host, name, title, cwd, project,
+            model, busy, pi_version, relay_version, connected_at, state_since, last_seen_at,
+        }),
     )
 }
 
+pub fn delete_relay_online(tx: &mut dyn MetaTx, session_id: &str) -> Result<usize> {
+    tx.execute("DELETE FROM relay_online WHERE session_id = ?1", sql_params!(session_id))
+}
+
 pub fn online_conns_for_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Vec<String>> {
-    let rows = r.query(
+    r.query_col(
         "SELECT conn_id FROM relay_online WHERE token_hash = ?1",
-        &[SqlVal::Text(token_hash.to_owned())],
-    )?;
-    rows.into_iter().map(|r| Ok(r.get_str(0)?.to_owned())).collect()
+        sql_params!(token_hash),
+    )
 }
 
 pub fn upsert_relay_remembered(tx: &mut dyn MetaTx, row: &OfflineOwnerRow) -> Result<()> {
@@ -1970,38 +1855,26 @@ pub fn upsert_relay_remembered(tx: &mut dyn MetaTx, row: &OfflineOwnerRow) -> Re
             device = excluded.device,
             until_ms = excluded.until_ms,
             seq = excluded.seq",
-        &[
-            SqlVal::Text(row.session_id.clone()),
-            SqlVal::Text(row.device.clone()),
-            SqlVal::Int(row.until_ms),
-            SqlVal::Int(row.seq as i64),
-        ],
+        sql_params!(&row.session_id, &row.device, row.until_ms, row.seq as i64),
     )?;
     Ok(())
 }
 
 pub fn list_relay_remembered(r: &dyn MetaRead) -> Result<Vec<OfflineOwnerRow>> {
-    let rows = r.query(
+    r.query_map(
         "SELECT session_id, device, until_ms, seq FROM relay_remembered ORDER BY seq ASC",
         &[],
-    )?;
-    rows.into_iter()
-        .map(|r| {
-            Ok(OfflineOwnerRow {
-                session_id: r.get_str(0)?.to_owned(),
-                device: r.get_str(1)?.to_owned(),
-                until_ms: r.get_i64(2)?,
-                seq: r.get_i64(3)?.max(0) as u64,
-            })
-        })
-        .collect()
+        |row| decode_row!(row => OfflineOwnerRow {
+            session_id,
+            device,
+            until_ms,
+            seq: |c| Ok(c.take::<i64>()?.max(0) as u64),
+        }),
+    )
 }
 
 pub fn prune_relay_remembered(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM relay_remembered WHERE until_ms <= ?1",
-        &[SqlVal::Int(now_ms)],
-    )
+    tx.execute("DELETE FROM relay_remembered WHERE until_ms <= ?1", sql_params!(now_ms))
 }
 
 pub fn upsert_ws_rate_limit(
@@ -2017,29 +1890,21 @@ pub fn upsert_ws_rate_limit(
          ON CONFLICT(scope_key) DO UPDATE SET
             window_json = excluded.window_json,
             updated_at = excluded.updated_at",
-        &[
-            SqlVal::Text(scope_key.to_owned()),
-            SqlVal::Text(window_json.to_owned()),
-            SqlVal::Int(updated_at),
-        ],
+        sql_params!(scope_key, window_json, updated_at),
     )?;
     Ok(())
 }
 
 pub fn get_ws_rate_limit(r: &dyn MetaRead, scope_key: &str) -> Result<Option<(String, i64)>> {
-    let row = r.query_opt(
+    r.query_opt_map(
         "SELECT window_json, updated_at FROM ws_rate_limits WHERE scope_key = ?1",
-        &[SqlVal::Text(scope_key.to_owned())],
-    )?;
-    row.map(|r| Ok((r.get_str(0)?.to_owned(), r.get_i64(1)?)))
-        .transpose()
+        sql_params!(scope_key),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
 }
 
 pub fn delete_ws_rate_limit(tx: &mut dyn MetaTx, scope_key: &str) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM ws_rate_limits WHERE scope_key = ?1",
-        &[SqlVal::Text(scope_key.to_owned())],
-    )
+    tx.execute("DELETE FROM ws_rate_limits WHERE scope_key = ?1", sql_params!(scope_key))
 }
 
 // ============================================================================
@@ -2093,14 +1958,14 @@ pub fn resolve_project_key_rebind(r: &dyn MetaRead, key: &str) -> Result<String>
         if !seen.insert(cur.clone()) {
             break;
         }
-        let Some(row) = r.query_opt(
+        let Some(next) = r.query_scalar::<String>(
             "SELECT to_key FROM project_key_rebinds WHERE from_key = ?1",
-            &[SqlVal::Text(cur.clone())],
+            sql_params!(&cur),
         )?
         else {
             break;
         };
-        cur = row.get_str(0)?.to_owned();
+        cur = next;
     }
     Ok(cur)
 }
@@ -2111,24 +1976,17 @@ pub fn upsert_project_key_rebind(
     to_key: &str,
     rebound_at: i64,
 ) -> Result<()> {
+    let params = sql_params!(from_key, to_key, rebound_at);
     tx.execute(
         "INSERT INTO project_key_rebinds (from_key, to_key, rebound_at)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(from_key) DO UPDATE SET to_key = excluded.to_key, rebound_at = excluded.rebound_at",
-        &[
-            SqlVal::Text(from_key.to_owned()),
-            SqlVal::Text(to_key.to_owned()),
-            SqlVal::Int(rebound_at),
-        ],
+        params,
     )?;
     // Flatten any existing chains pointing at `from_key` to point straight to `to_key`.
     tx.execute(
         "UPDATE project_key_rebinds SET to_key = ?2, rebound_at = ?3 WHERE to_key = ?1 AND from_key != ?2",
-        &[
-            SqlVal::Text(from_key.to_owned()),
-            SqlVal::Text(to_key.to_owned()),
-            SqlVal::Int(rebound_at),
-        ],
+        params,
     )?;
     Ok(())
 }
@@ -2140,45 +1998,35 @@ pub struct PublishedProjectConflictRow {
     pub detected_at: i64,
 }
 
+fn published_conflict_from_row(r: &SqlRow) -> Result<PublishedProjectConflictRow> {
+    decode_row!(r => PublishedProjectConflictRow {
+        legacy_name,
+        candidates: |c| c.json_or_default(),
+        detected_at,
+    })
+}
+
 pub fn list_published_project_conflicts(
     r: &dyn MetaRead,
 ) -> Result<Vec<PublishedProjectConflictRow>> {
-    let rows = r.query(
+    r.query_map(
         "SELECT legacy_name, candidates_json, detected_at
          FROM published_project_conflicts ORDER BY legacy_name ASC",
         &[],
-    )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let legacy_name = row.get_str(0)?.to_owned();
-        let candidates: Vec<String> = serde_json::from_str(row.get_str(1)?).unwrap_or_default();
-        let detected_at = row.get_i64(2)?;
-        out.push(PublishedProjectConflictRow {
-            legacy_name,
-            candidates,
-            detected_at,
-        });
-    }
-    Ok(out)
+        published_conflict_from_row,
+    )
 }
 
 pub fn get_published_project_conflict(
     r: &dyn MetaRead,
     legacy_name: &str,
 ) -> Result<Option<PublishedProjectConflictRow>> {
-    let row = r.query_opt(
+    r.query_opt_map(
         "SELECT legacy_name, candidates_json, detected_at
          FROM published_project_conflicts WHERE legacy_name = ?1",
-        &[SqlVal::Text(legacy_name.to_owned())],
-    )?;
-    row.map(|r| {
-        Ok(PublishedProjectConflictRow {
-            legacy_name: r.get_str(0)?.to_owned(),
-            candidates: serde_json::from_str(r.get_str(1)?).unwrap_or_default(),
-            detected_at: r.get_i64(2)?,
-        })
-    })
-    .transpose()
+        sql_params!(legacy_name),
+        published_conflict_from_row,
+    )
 }
 
 pub fn upsert_published_project_conflict(
@@ -2194,11 +2042,7 @@ pub fn upsert_published_project_conflict(
          ON CONFLICT(legacy_name) DO UPDATE SET
             candidates_json = excluded.candidates_json,
             detected_at = excluded.detected_at",
-        &[
-            SqlVal::Text(legacy_name.to_owned()),
-            SqlVal::Text(json_str),
-            SqlVal::Int(detected_at),
-        ],
+        sql_params!(legacy_name, json_str, detected_at),
     )?;
     Ok(())
 }
@@ -2206,14 +2050,14 @@ pub fn upsert_published_project_conflict(
 pub fn delete_published_project_conflict(tx: &mut dyn MetaTx, legacy_name: &str) -> Result<usize> {
     tx.execute(
         "DELETE FROM published_project_conflicts WHERE legacy_name = ?1",
-        &[SqlVal::Text(legacy_name.to_owned())],
+        sql_params!(legacy_name),
     )
 }
 
 /// Lists sorted distinct canonical `project_key`s matching a short display name `project_name`
 /// across `sessions`, `herder_runs`, and canonical `memory_scopes`.
 pub fn distinct_project_keys_for_name(r: &dyn MetaRead, project_name: &str) -> Result<Vec<String>> {
-    let rows = r.query(
+    r.query_col(
         "SELECT DISTINCT project_key FROM sessions WHERE project = ?1 AND project_key IS NOT NULL
          UNION
          SELECT DISTINCT project_key FROM herder_runs WHERE repo = ?1 AND project_key IS NOT NULL
@@ -2222,11 +2066,8 @@ pub fn distinct_project_keys_for_name(r: &dyn MetaRead, project_name: &str) -> R
           WHERE kind = 'project' AND label = ?1
             AND (key LIKE 'repo:%' OR (key LIKE 'local:%:%' AND key NOT LIKE '%@%'))
          ORDER BY 1 ASC",
-        &[SqlVal::Text(project_name.to_owned())],
-    )?;
-    rows.into_iter()
-        .map(|row| Ok(row.get_str(0)?.to_owned()))
-        .collect()
+        sql_params!(project_name),
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2330,26 +2171,17 @@ pub fn migrate_published_projects_tx(
 /// Sweeps `kind = 'project'` rooms whose `archived_at IS NOT NULL AND archived_at <= cutoff_ms`
 /// (30-day retention window per RFC-008 §4.2.3).
 pub fn sweep_expired_archived_project_rooms(tx: &mut dyn MetaTx, cutoff_ms: i64) -> Result<usize> {
-    let rows = tx.query(
+    let names: Vec<String> = tx.query_col(
         "SELECT name FROM relay_rooms
          WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1",
-        &[SqlVal::Int(cutoff_ms)],
+        sql_params!(cutoff_ms),
     )?;
     let mut deleted = 0usize;
-    for row in rows {
-        let name = row.get_str(0)?.to_owned();
-        tx.execute(
-            "DELETE FROM relay_room_messages WHERE room = ?1",
-            &[SqlVal::Text(name.clone())],
-        )?;
-        tx.execute(
-            "DELETE FROM relay_room_members WHERE room = ?1",
-            &[SqlVal::Text(name.clone())],
-        )?;
-        deleted += tx.execute(
-            "DELETE FROM relay_rooms WHERE name = ?1",
-            &[SqlVal::Text(name)],
-        )?;
+    for name in names {
+        let p = sql_params!(&name);
+        tx.execute("DELETE FROM relay_room_messages WHERE room = ?1", p)?;
+        tx.execute("DELETE FROM relay_room_members WHERE room = ?1", p)?;
+        deleted += tx.execute("DELETE FROM relay_rooms WHERE name = ?1", p)?;
     }
     Ok(deleted)
 }
@@ -2363,11 +2195,7 @@ pub fn bump_derived_generation(tx: &mut dyn MetaTx) -> Result<u64> {
 }
 
 pub fn is_stream_deleted(r: &dyn MetaRead, key: &str) -> Result<bool> {
-    Ok(r.query_opt(
-        "SELECT 1 FROM deleted_streams WHERE key = ?1",
-        &[SqlVal::Text(key.to_owned())],
-    )?
-    .is_some())
+    r.exists("SELECT 1 FROM deleted_streams WHERE key = ?1", sql_params!(key))
 }
 
 pub fn filter_deleted_streams(r: &dyn MetaRead, keys: &[String]) -> Result<BTreeSet<String>> {
@@ -2375,22 +2203,15 @@ pub fn filter_deleted_streams(r: &dyn MetaRead, keys: &[String]) -> Result<BTree
     if keys.is_empty() {
         return Ok(out);
     }
-    let unique: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique = dedup_strs(keys);
     for chunk in chunk_params(&unique, 0, 1) {
         let sql = format!(
             "SELECT key FROM deleted_streams WHERE key IN ({})",
             placeholders(1, chunk.len())
         );
-        let params: Vec<SqlVal> = chunk.iter().map(|&k| SqlVal::Text(k.to_owned())).collect();
+        let params: Vec<SqlVal> = chunk.iter().map(|&k| k.into()).collect();
         assert_bind_limit(&params)?;
-        for row in r.query(&sql, &params)? {
-            out.insert(row.get_str(0)?.to_owned());
-        }
+        out.extend(r.query_col::<String>(&sql, &params)?);
     }
     Ok(out)
 }
@@ -2399,12 +2220,7 @@ pub fn insert_deleted_streams(tx: &mut dyn MetaTx, keys: &[String], now_ms: i64)
     if keys.is_empty() {
         return Ok(());
     }
-    let unique: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique = dedup_strs(keys);
     for chunk in chunk_params(&unique, 0, 2) {
         let sql = format!(
             "INSERT OR REPLACE INTO deleted_streams (key, deleted_at) VALUES {}",
@@ -2412,8 +2228,8 @@ pub fn insert_deleted_streams(tx: &mut dyn MetaTx, keys: &[String], now_ms: i64)
         );
         let mut params = Vec::with_capacity(chunk.len() * 2);
         for &k in chunk {
-            params.push(SqlVal::Text(k.to_owned()));
-            params.push(SqlVal::Int(now_ms));
+            params.push(k.into());
+            params.push(now_ms.into());
         }
         assert_bind_limit(&params)?;
         tx.execute(&sql, &params)?;
@@ -2437,14 +2253,7 @@ pub fn update_stream_ingest(
         "UPDATE streams
          SET length = ?2, line_count = ?3, meta = COALESCE(?4, meta), fold = ?5, fold_off = ?6
          WHERE id = ?1",
-        &[
-            SqlVal::Int(id),
-            SqlVal::Int(length),
-            SqlVal::Int(line_count),
-            meta.into(),
-            fold.map(<[u8]>::to_vec).into(),
-            SqlVal::Int(fold_off),
-        ],
+        sql_params!(id, length, line_count, meta, fold, fold_off),
     )?;
     Ok(())
 }
@@ -2464,13 +2273,7 @@ pub fn update_stream_seal(
         "UPDATE streams
          SET sealed_len = ?2, sealed_seq = ?3, fold = COALESCE(?4, fold), fold_off = ?5
          WHERE id = ?1",
-        &[
-            SqlVal::Int(id),
-            SqlVal::Int(sealed_len),
-            SqlVal::Int(sealed_seq),
-            fold.map(<[u8]>::to_vec).into(),
-            SqlVal::Int(fold_off),
-        ],
+        sql_params!(id, sealed_len, sealed_seq, fold, fold_off),
     )?;
     Ok(())
 }
@@ -2481,28 +2284,14 @@ pub fn list_segments_covering(
     start_off: i64,
     end_off: i64,
 ) -> Result<Vec<SegmentRow>> {
-    let rows = r.query(
-        "SELECT stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes
-         FROM segments
-         WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3
-         ORDER BY start_off ASC",
-        &[SqlVal::Int(stream_id), SqlVal::Int(start_off), SqlVal::Int(end_off)],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(SegmentRow {
-                stream_id: row.get_i64(0)?,
-                start_off: row.get_i64(1)?,
-                end_off: row.get_i64(2)?,
-                start_seq: row.get_i64(3)?,
-                end_seq: row.get_i64(4)?,
-                object: row.get_str(5)?.to_owned(),
-                sidecar: row.get_str(6)?.to_owned(),
-                pjl_bytes: row.get_u64(7)?,
-                pdx_bytes: row.get_u64(8)?,
-            })
-        })
-        .collect()
+    r.query_map(
+        &format!(
+            "SELECT {SEGMENT_COLS} FROM segments
+             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY start_off ASC"
+        ),
+        sql_params!(stream_id, start_off, end_off),
+        segment_from_row,
+    )
 }
 
 pub fn list_tail_chunks_range(
@@ -2511,39 +2300,22 @@ pub fn list_tail_chunks_range(
     start_off: i64,
     end_off: i64,
 ) -> Result<Vec<TailChunkRow>> {
-    let rows = r.query(
-        "SELECT stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, staged_bytes, line_index, facts
-         FROM tail_chunks
-         WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3
-         ORDER BY chunk_seq ASC",
-        &[SqlVal::Int(stream_id), SqlVal::Int(start_off), SqlVal::Int(end_off)],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(TailChunkRow {
-                stream_id: row.get_i64(0)?,
-                chunk_seq: row.get_i64(1)?,
-                start_off: row.get_i64(2)?,
-                end_off: row.get_i64(3)?,
-                inline_bytes: row.get_opt_blob(4)?.map(<[u8]>::to_vec),
-                staged_object: row.get_opt_str(5)?.map(str::to_owned),
-                staged_bytes: row.get_u64(6)?,
-                line_index: row.get_blob(7)?.to_vec(),
-                facts: row.get_blob(8)?.to_vec(),
-            })
-        })
-        .collect()
+    r.query_map(
+        &format!(
+            "SELECT {TAIL_CHUNK_COLS} FROM tail_chunks
+             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY chunk_seq ASC"
+        ),
+        sql_params!(stream_id, start_off, end_off),
+        tail_chunk_from_row,
+    )
 }
 
 pub fn max_tail_chunk_seq(r: &dyn MetaRead, stream_id: i64) -> Result<Option<i64>> {
-    let row = r.query_opt(
+    Ok(r.query_scalar::<Option<i64>>(
         "SELECT MAX(chunk_seq) FROM tail_chunks WHERE stream_id = ?1",
-        &[SqlVal::Int(stream_id)],
-    )?;
-    match row {
-        Some(r) => r.get_opt_i64(0),
-        None => Ok(None),
-    }
+        sql_params!(stream_id),
+    )?
+    .flatten())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2579,81 +2351,92 @@ pub struct SessionCatalogRow {
     pub price_gen: i64,
 }
 
-pub fn upsert_session(tx: &mut dyn MetaTx, s: &SessionCatalogRow) -> Result<()> {
-    tx.execute(
-        "INSERT INTO sessions (
-            sid, id, device, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
-            started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
-            cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-            ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-            ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
-         )
-         ON CONFLICT(sid) DO UPDATE SET
-            kind = excluded.kind,
-            project = excluded.project,
-            project_key = excluded.project_key,
-            cwd = excluded.cwd,
-            name = excluded.name,
-            title = excluded.title,
-            first_prompt = excluded.first_prompt,
-            version = excluded.version,
-            header_parent = excluded.header_parent,
-            started_at = excluded.started_at,
-            last_at = excluded.last_at,
-            entry_count = excluded.entry_count,
-            turn_count = excluded.turn_count,
-            models = excluded.models,
-            input = excluded.input,
-            output = excluded.output,
-            cache_read = excluded.cache_read,
-            cache_write = excluded.cache_write,
-            cost = excluded.cost,
-            parent_session_id = excluded.parent_session_id,
-            link = excluded.link,
-            is_child_link = excluded.is_child_link,
-            child_count = excluded.child_count,
-            herder_run_id = excluded.herder_run_id,
-            repository = excluded.repository,
-            price_gen = excluded.price_gen",
-        &[
-            SqlVal::Int(s.sid),
-            SqlVal::Text(s.id.clone()),
-            SqlVal::Text(s.device.clone()),
-            SqlVal::Text(if s.kind == "conversation" {
-                "conversation".to_owned()
-            } else {
-                "agent".to_owned()
-            }),
-            s.project.clone().into(),
-            s.project_key.clone().into(),
-            s.cwd.clone().into(),
-            s.name.clone().into(),
-            s.title.clone().into(),
-            s.first_prompt.clone().into(),
-            s.version.into(),
-            s.header_parent.clone().into(),
-            s.started_at.into(),
-            SqlVal::Int(s.last_at),
-            SqlVal::Int(s.entry_count),
-            SqlVal::Int(s.turn_count),
-            SqlVal::Text(s.models_json.clone()),
-            SqlVal::Int(s.input),
-            SqlVal::Int(s.output),
-            SqlVal::Int(s.cache_read),
-            SqlVal::Int(s.cache_write),
-            SqlVal::Real(s.cost),
-            s.parent_session_id.clone().into(),
-            s.link.clone().into(),
-            SqlVal::Int(i64::from(s.is_child_link)),
-            SqlVal::Int(s.child_count),
-            s.herder_run_id.clone().into(),
-            s.repository.clone().into(),
-            SqlVal::Int(s.price_gen),
-        ],
-    )?;
+macro_rules! session_upsert_sql {
+    ($cost_expr:literal) => {
+        concat!(
+            "INSERT INTO sessions (
+                sid, id, device, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
+                started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
+                cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
+             )
+             ON CONFLICT(sid) DO UPDATE SET
+                kind = excluded.kind, project = excluded.project, project_key = excluded.project_key,
+                cwd = excluded.cwd, name = excluded.name, title = excluded.title,
+                first_prompt = excluded.first_prompt, version = excluded.version,
+                header_parent = excluded.header_parent, started_at = excluded.started_at,
+                last_at = excluded.last_at, entry_count = excluded.entry_count,
+                turn_count = excluded.turn_count, models = excluded.models,
+                input = excluded.input, output = excluded.output,
+                cache_read = excluded.cache_read, cache_write = excluded.cache_write,
+                cost = ",
+            $cost_expr,
+            ", parent_session_id = excluded.parent_session_id, link = excluded.link,
+                is_child_link = excluded.is_child_link, child_count = excluded.child_count,
+                herder_run_id = excluded.herder_run_id, repository = excluded.repository,
+                price_gen = excluded.price_gen"
+        )
+    };
+}
+
+fn upsert_session_inner(
+    tx: &mut dyn MetaTx,
+    s: &SessionCatalogRow,
+    cost_delta: Option<f64>,
+) -> Result<()> {
+    let kind = if s.kind == "conversation" {
+        "conversation"
+    } else {
+        "agent"
+    };
+    let mut params = sql_params!(
+        s.sid,
+        &s.id,
+        &s.device,
+        kind,
+        s.project.as_deref(),
+        s.project_key.as_deref(),
+        s.cwd.as_deref(),
+        s.name.as_deref(),
+        s.title.as_deref(),
+        s.first_prompt.as_deref(),
+        s.version,
+        s.header_parent.as_deref(),
+        s.started_at,
+        s.last_at,
+        s.entry_count,
+        s.turn_count,
+        &s.models_json,
+        s.input,
+        s.output,
+        s.cache_read,
+        s.cache_write,
+        s.cost,
+        s.parent_session_id.as_deref(),
+        s.link.as_deref(),
+        s.is_child_link,
+        s.child_count,
+        s.herder_run_id.as_deref(),
+        s.repository.as_deref(),
+        s.price_gen,
+    )
+    .to_vec();
+    let sql = match cost_delta {
+        Some(delta) => {
+            params.push(delta.into());
+            session_upsert_sql!("MAX(0.0, sessions.cost + ?30)")
+        }
+        None => session_upsert_sql!("excluded.cost"),
+    };
+    tx.execute(sql, &params)?;
     Ok(())
+}
+
+pub fn upsert_session(tx: &mut dyn MetaTx, s: &SessionCatalogRow) -> Result<()> {
+    upsert_session_inner(tx, s, None)
 }
 
 /// Upserts a session row while adding only `recorded_cost_delta` to `sessions.cost` on conflict,
@@ -2663,97 +2446,20 @@ pub fn upsert_session_with_cost_delta(
     s: &SessionCatalogRow,
     recorded_cost_delta: f64,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT INTO sessions (
-            sid, id, device, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
-            started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
-            cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-            ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-            ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
-         )
-         ON CONFLICT(sid) DO UPDATE SET
-            kind = excluded.kind,
-            project = excluded.project,
-            project_key = excluded.project_key,
-            cwd = excluded.cwd,
-            name = excluded.name,
-            title = excluded.title,
-            first_prompt = excluded.first_prompt,
-            version = excluded.version,
-            header_parent = excluded.header_parent,
-            started_at = excluded.started_at,
-            last_at = excluded.last_at,
-            entry_count = excluded.entry_count,
-            turn_count = excluded.turn_count,
-            models = excluded.models,
-            input = excluded.input,
-            output = excluded.output,
-            cache_read = excluded.cache_read,
-            cache_write = excluded.cache_write,
-            cost = MAX(0.0, sessions.cost + ?30),
-            parent_session_id = excluded.parent_session_id,
-            link = excluded.link,
-            is_child_link = excluded.is_child_link,
-            child_count = excluded.child_count,
-            herder_run_id = excluded.herder_run_id,
-            repository = excluded.repository,
-            price_gen = excluded.price_gen",
-        &[
-            SqlVal::Int(s.sid),
-            SqlVal::Text(s.id.clone()),
-            SqlVal::Text(s.device.clone()),
-            SqlVal::Text(if s.kind == "conversation" {
-                "conversation".to_owned()
-            } else {
-                "agent".to_owned()
-            }),
-            s.project.clone().into(),
-            s.project_key.clone().into(),
-            s.cwd.clone().into(),
-            s.name.clone().into(),
-            s.title.clone().into(),
-            s.first_prompt.clone().into(),
-            s.version.into(),
-            s.header_parent.clone().into(),
-            s.started_at.into(),
-            SqlVal::Int(s.last_at),
-            SqlVal::Int(s.entry_count),
-            SqlVal::Int(s.turn_count),
-            SqlVal::Text(s.models_json.clone()),
-            SqlVal::Int(s.input),
-            SqlVal::Int(s.output),
-            SqlVal::Int(s.cache_read),
-            SqlVal::Int(s.cache_write),
-            SqlVal::Real(s.cost),
-            s.parent_session_id.clone().into(),
-            s.link.clone().into(),
-            SqlVal::Int(i64::from(s.is_child_link)),
-            SqlVal::Int(s.child_count),
-            s.herder_run_id.clone().into(),
-            s.repository.clone().into(),
-            SqlVal::Int(s.price_gen),
-            SqlVal::Real(recorded_cost_delta),
-        ],
-    )?;
-    Ok(())
+    upsert_session_inner(tx, s, Some(recorded_cost_delta))
 }
 
 pub fn count_children_of_session(r: &dyn MetaRead, parent_id: &str) -> Result<i64> {
-    let row = r
-        .query_opt(
-            "SELECT COUNT(*) FROM sessions WHERE parent_session_id = ?1",
-            &[SqlVal::Text(parent_id.to_owned())],
-        )?
-        .ok_or_else(|| anyhow::anyhow!("COUNT(*) returned no row"))?;
-    row.get_i64(0)
+    r.query_count(
+        "SELECT COUNT(*) FROM sessions WHERE parent_session_id = ?1",
+        sql_params!(parent_id),
+    )
 }
 
 pub fn adjust_session_child_count(tx: &mut dyn MetaTx, parent_id: &str, delta: i64) -> Result<()> {
     tx.execute(
         "UPDATE sessions SET child_count = MAX(0, child_count + ?2) WHERE id = ?1",
-        &[SqlVal::Text(parent_id.to_owned()), SqlVal::Int(delta)],
+        sql_params!(parent_id, delta),
     )?;
     Ok(())
 }
@@ -2761,7 +2467,7 @@ pub fn adjust_session_child_count(tx: &mut dyn MetaTx, parent_id: &str, delta: i
 pub fn recompute_session_child_count(tx: &mut dyn MetaTx, parent_id: &str) -> Result<()> {
     tx.execute(
         "UPDATE sessions SET child_count = (SELECT COUNT(*) FROM sessions WHERE parent_session_id = ?1) WHERE id = ?1",
-        &[SqlVal::Text(parent_id.to_owned())],
+        sql_params!(parent_id),
     )?;
     Ok(())
 }
@@ -2774,8 +2480,8 @@ pub fn insert_session_models(tx: &mut dyn MetaTx, sid: i64, models: &[String]) -
         );
         let mut params = Vec::with_capacity(chunk.len() * 2);
         for m in chunk {
-            params.push(SqlVal::Text(m.clone()));
-            params.push(SqlVal::Int(sid));
+            params.push(m.into());
+            params.push(sid.into());
         }
         assert_bind_limit(&params)?;
         tx.execute(&sql, &params)?;
@@ -2796,12 +2502,7 @@ pub fn record_session_assistant_id(
         "INSERT INTO session_assistant_ids (sid, entry_id, seq, turn_idx)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(sid, entry_id) DO UPDATE SET seq = NULL, turn_idx = NULL",
-        &[
-            SqlVal::Int(sid),
-            SqlVal::Text(entry_id.to_owned()),
-            SqlVal::Int(i64::from(seq)),
-            turn_idx.map(i64::from).into(),
-        ],
+        sql_params!(sid, entry_id, seq, turn_idx),
     )?;
     Ok(())
 }
@@ -2811,12 +2512,11 @@ pub fn get_session_assistant_id(
     sid: i64,
     entry_id: &str,
 ) -> Result<Option<(Option<u32>, Option<u32>)>> {
-    let row = r.query_opt(
+    r.query_opt_map(
         "SELECT seq, turn_idx FROM session_assistant_ids WHERE sid = ?1 AND entry_id = ?2",
-        &[SqlVal::Int(sid), SqlVal::Text(entry_id.to_owned())],
-    )?;
-    row.map(|r| Ok((r.get_opt_u32(0)?, r.get_opt_u32(1)?)))
-        .transpose()
+        sql_params!(sid, entry_id),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2845,16 +2545,16 @@ pub fn upsert_stream_tool_call_assistant(
             started_at = excluded.started_at,
             part = excluded.part,
             is_memory = MAX(stream_tool_calls.is_memory, excluded.is_memory)",
-        &[
-            SqlVal::Int(row.sid),
-            SqlVal::Text(row.call_id.clone()),
-            row.call_seq.map(i64::from).into(),
-            row.turn_idx.map(i64::from).into(),
-            row.name.clone().into(),
-            row.started_at.into(),
-            row.part.map(i64::from).into(),
-            SqlVal::Int(i64::from(row.is_memory)),
-        ],
+        sql_params!(
+            row.sid,
+            &row.call_id,
+            row.call_seq,
+            row.turn_idx,
+            row.name.as_deref(),
+            row.started_at,
+            row.part,
+            row.is_memory,
+        ),
     )?;
     Ok(())
 }
@@ -2872,13 +2572,7 @@ pub fn upsert_stream_tool_call_result(
          VALUES (?1, ?2, NULL, ?3, ?4, NULL, NULL, ?5)
          ON CONFLICT(sid, call_id) DO UPDATE SET
             is_memory = MAX(stream_tool_calls.is_memory, excluded.is_memory)",
-        &[
-            SqlVal::Int(sid),
-            SqlVal::Text(call_id.to_owned()),
-            turn_idx.map(i64::from).into(),
-            name.into(),
-            SqlVal::Int(i64::from(is_memory)),
-        ],
+        sql_params!(sid, call_id, turn_idx, name, is_memory),
     )?;
     Ok(())
 }
@@ -2888,41 +2582,23 @@ pub fn get_stream_tool_call(
     sid: i64,
     call_id: &str,
 ) -> Result<Option<StreamToolCallRow>> {
-    let row = r.query_opt(
+    r.query_opt_map(
         "SELECT sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory
          FROM stream_tool_calls WHERE sid = ?1 AND call_id = ?2",
-        &[SqlVal::Int(sid), SqlVal::Text(call_id.to_owned())],
-    )?;
-    row.map(|r| {
-        let part = r
-            .get_opt_u32(6)?
-            .map(u16::try_from)
-            .transpose()
-            .map_err(|_| anyhow::anyhow!("stream_tool_calls.part overflow"))?;
-        Ok(StreamToolCallRow {
-            sid: r.get_i64(0)?,
-            call_id: r.get_str(1)?.to_owned(),
-            call_seq: r.get_opt_u32(2)?,
-            turn_idx: r.get_opt_u32(3)?,
-            name: r.get_opt_str(4)?.map(str::to_owned),
-            started_at: r.get_opt_i64(5)?,
-            part,
-            is_memory: r.get_bool(7)?,
-        })
-    })
-    .transpose()
+        sql_params!(sid, call_id),
+        |row| decode_row!(row => StreamToolCallRow {
+            sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory,
+        }),
+    )
 }
 
 pub fn list_memory_call_ids(r: &dyn MetaRead, sid: i64) -> Result<BTreeSet<String>> {
-    let rows = r.query(
+    Ok(r.query_col::<String>(
         "SELECT call_id FROM stream_tool_calls WHERE sid = ?1 AND is_memory = 1",
-        &[SqlVal::Int(sid)],
-    )?;
-    let mut out = BTreeSet::new();
-    for row in rows {
-        out.insert(row.get_str(0)?.to_owned());
-    }
-    Ok(out)
+        sql_params!(sid),
+    )?
+    .into_iter()
+    .collect())
 }
 
 pub fn upsert_session_priced_calls_chunk(
@@ -2936,23 +2612,17 @@ pub fn upsert_session_priced_calls_chunk(
         "INSERT INTO session_priced_calls (sid, chunk_idx, calls_zst)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(sid, chunk_idx) DO UPDATE SET calls_zst = excluded.calls_zst",
-        &[
-            SqlVal::Int(sid),
-            SqlVal::Int(chunk_idx),
-            SqlVal::Blob(calls_zst.to_vec()),
-        ],
+        sql_params!(sid, chunk_idx, calls_zst),
     )?;
     Ok(())
 }
 
 pub fn list_session_priced_calls(r: &dyn MetaRead, sid: i64) -> Result<Vec<(i64, Vec<u8>)>> {
-    let rows = r.query(
+    r.query_map(
         "SELECT chunk_idx, calls_zst FROM session_priced_calls WHERE sid = ?1 ORDER BY chunk_idx ASC",
-        &[SqlVal::Int(sid)],
-    )?;
-    rows.into_iter()
-        .map(|r| Ok((r.get_i64(0)?, r.get_blob(1)?.to_vec())))
-        .collect()
+        sql_params!(sid),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2985,31 +2655,29 @@ pub fn upsert_session_link(tx: &mut dyn MetaTx, l: &SessionLinkRow) -> Result<()
             agent_id, parent_agent_id, workflow_id, agent_type, description,
             herder_run_id, herder_step_key, herder_step_id, herder_role, herder_attempt, herder_launch, data
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-            ?8, ?9, ?10, ?11, ?12,
-            ?13, ?14, ?15, ?16, ?17, ?18, ?19
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
          )",
-        &[
-            SqlVal::Int(l.sid),
-            SqlVal::Text(l.source.clone()),
-            l.seq.into(),
-            l.kind.clone().into(),
-            l.parent_session_id.clone().into(),
-            l.parent_session_file.clone().into(),
-            l.parent_tool_call_id.clone().into(),
-            l.agent_id.clone().into(),
-            l.parent_agent_id.clone().into(),
-            l.workflow_id.clone().into(),
-            l.agent_type.clone().into(),
-            l.description.clone().into(),
-            l.herder_run_id.clone().into(),
-            l.herder_step_key.clone().into(),
-            l.herder_step_id.clone().into(),
-            l.herder_role.clone().into(),
-            l.herder_attempt.into(),
-            l.herder_launch.into(),
-            l.data.clone().into(),
-        ],
+        sql_params!(
+            l.sid,
+            &l.source,
+            l.seq,
+            l.kind.as_deref(),
+            l.parent_session_id.as_deref(),
+            l.parent_session_file.as_deref(),
+            l.parent_tool_call_id.as_deref(),
+            l.agent_id.as_deref(),
+            l.parent_agent_id.as_deref(),
+            l.workflow_id.as_deref(),
+            l.agent_type.as_deref(),
+            l.description.as_deref(),
+            l.herder_run_id.as_deref(),
+            l.herder_step_key.as_deref(),
+            l.herder_step_id.as_deref(),
+            l.herder_role.as_deref(),
+            l.herder_attempt,
+            l.herder_launch,
+            l.data.as_deref(),
+        ),
     )?;
     Ok(())
 }
@@ -3045,50 +2713,38 @@ pub fn upsert_herder_run(tx: &mut dyn MetaTx, r: &HerderRunCatalogRow) -> Result
             verdict, goal_sha256, plan_sha256, goal_approved, delivered, finished_status,
             started_at, last_at, event_count, step_count
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
          )
          ON CONFLICT(rid) DO UPDATE SET
-            repo = excluded.repo,
-            project_key = excluded.project_key,
-            repo_path = excluded.repo_path,
-            title = excluded.title,
-            base = excluded.base,
-            session_id = excluded.session_id,
-            status = excluded.status,
-            verdict = excluded.verdict,
-            goal_sha256 = excluded.goal_sha256,
-            plan_sha256 = excluded.plan_sha256,
-            goal_approved = excluded.goal_approved,
-            delivered = excluded.delivered,
-            finished_status = excluded.finished_status,
-            started_at = excluded.started_at,
-            last_at = excluded.last_at,
-            event_count = excluded.event_count,
-            step_count = excluded.step_count",
-        &[
-            SqlVal::Int(r.rid),
-            SqlVal::Text(r.run_id.clone()),
-            SqlVal::Text(r.device.clone()),
-            r.repo.clone().into(),
-            r.project_key.clone().into(),
-            r.repo_path.clone().into(),
-            r.title.clone().into(),
-            r.base.clone().into(),
-            r.session_id.clone().into(),
-            SqlVal::Text(r.status.clone()),
-            r.verdict.clone().into(),
-            r.goal_sha256.clone().into(),
-            r.plan_sha256.clone().into(),
-            SqlVal::Int(i64::from(r.goal_approved)),
-            SqlVal::Int(i64::from(r.delivered)),
-            r.finished_status.clone().into(),
-            r.started_at.into(),
-            SqlVal::Int(r.last_at),
-            SqlVal::Int(r.event_count),
-            SqlVal::Int(r.step_count),
-        ],
+            repo = excluded.repo, project_key = excluded.project_key, repo_path = excluded.repo_path,
+            title = excluded.title, base = excluded.base, session_id = excluded.session_id,
+            status = excluded.status, verdict = excluded.verdict, goal_sha256 = excluded.goal_sha256,
+            plan_sha256 = excluded.plan_sha256, goal_approved = excluded.goal_approved,
+            delivered = excluded.delivered, finished_status = excluded.finished_status,
+            started_at = excluded.started_at, last_at = excluded.last_at,
+            event_count = excluded.event_count, step_count = excluded.step_count",
+        sql_params!(
+            r.rid,
+            &r.run_id,
+            &r.device,
+            r.repo.as_deref(),
+            r.project_key.as_deref(),
+            r.repo_path.as_deref(),
+            r.title.as_deref(),
+            r.base.as_deref(),
+            r.session_id.as_deref(),
+            &r.status,
+            r.verdict.as_deref(),
+            r.goal_sha256.as_deref(),
+            r.plan_sha256.as_deref(),
+            r.goal_approved,
+            r.delivered,
+            r.finished_status.as_deref(),
+            r.started_at,
+            r.last_at,
+            r.event_count,
+            r.step_count,
+        ),
     )?;
     Ok(())
 }
@@ -3120,28 +2776,27 @@ pub fn upsert_herder_step(tx: &mut dyn MetaTx, s: &HerderStepCatalogRow) -> Resu
             rid, key, id, task, role, label, phase, status, attempts, launch,
             session_id, session_file, commit_sha, error, started_at, ended_at, first_seq
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?17
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
          )",
-        &[
-            SqlVal::Int(s.rid),
-            SqlVal::Text(s.key.clone()),
-            s.id.clone().into(),
-            s.task.clone().into(),
-            s.role.clone().into(),
-            s.label.clone().into(),
-            s.phase.clone().into(),
-            SqlVal::Text(s.status.clone()),
-            SqlVal::Int(s.attempts),
-            s.launch.into(),
-            s.session_id.clone().into(),
-            s.session_file.clone().into(),
-            s.commit_sha.clone().into(),
-            s.error.clone().into(),
-            s.started_at.into(),
-            s.ended_at.into(),
-            SqlVal::Int(s.first_seq),
-        ],
+        sql_params!(
+            s.rid,
+            &s.key,
+            s.id.as_deref(),
+            s.task.as_deref(),
+            s.role.as_deref(),
+            s.label.as_deref(),
+            s.phase.as_deref(),
+            &s.status,
+            s.attempts,
+            s.launch,
+            s.session_id.as_deref(),
+            s.session_file.as_deref(),
+            s.commit_sha.as_deref(),
+            s.error.as_deref(),
+            s.started_at,
+            s.ended_at,
+            s.first_seq,
+        ),
     )?;
     Ok(())
 }
@@ -3172,21 +2827,17 @@ pub fn upsert_document(tx: &mut dyn MetaTx, d: &DocumentCatalogRow) -> Result<Op
         + 64;
     assert_row_bound("documents", approx)?;
 
-    let existing = tx.query_opt(
+    let old_object = match tx.query_opt(
         "SELECT sha256, object_key FROM documents WHERE key = ?1",
-        &[SqlVal::Text(d.key.clone())],
-    )?;
-    let old_object = match existing {
+        sql_params!(&d.key),
+    )? {
         Some(row) => {
             if row.get_str(0)? == d.sha256 {
                 return Ok(None);
             }
-            let prev_obj = row.get_opt_str(1)?.map(str::to_owned);
-            if prev_obj.as_deref() == d.object_key.as_deref() {
-                None
-            } else {
-                prev_obj
-            }
+            row.get_opt_str(1)?
+                .filter(|prev| Some(*prev) != d.object_key.as_deref())
+                .map(str::to_owned)
         }
         None => None,
     };
@@ -3195,26 +2846,22 @@ pub fn upsert_document(tx: &mut dyn MetaTx, d: &DocumentCatalogRow) -> Result<Op
         "INSERT INTO documents (key, kind, run_id, device, inline_content, object_key, object_bytes, sha256, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(key) DO UPDATE SET
-            kind = excluded.kind,
-            run_id = excluded.run_id,
-            device = excluded.device,
-            inline_content = excluded.inline_content,
-            object_key = excluded.object_key,
-            object_bytes = excluded.object_bytes,
-            sha256 = excluded.sha256,
+            kind = excluded.kind, run_id = excluded.run_id, device = excluded.device,
+            inline_content = excluded.inline_content, object_key = excluded.object_key,
+            object_bytes = excluded.object_bytes, sha256 = excluded.sha256,
             updated_at = excluded.updated_at
          WHERE documents.sha256 != excluded.sha256",
-        &[
-            SqlVal::Text(d.key.clone()),
-            SqlVal::Text(d.kind.clone()),
-            d.run_id.clone().into(),
-            SqlVal::Text(d.device.clone()),
-            d.inline_content.clone().into(),
-            d.object_key.clone().into(),
-            SqlVal::Int(i64::try_from(d.object_bytes)?),
-            SqlVal::Text(d.sha256.clone()),
-            SqlVal::Int(d.updated_at),
-        ],
+        sql_params!(
+            &d.key,
+            &d.kind,
+            d.run_id.as_deref(),
+            &d.device,
+            d.inline_content.as_deref(),
+            d.object_key.as_deref(),
+            i64::try_from(d.object_bytes)?,
+            &d.sha256,
+            d.updated_at,
+        ),
     )?;
     Ok(old_object)
 }
@@ -3226,16 +2873,10 @@ pub fn get_session_day_agg(
     bucket_kind: i64,
     model: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let row = r.query_opt(
+    r.query_scalar(
         "SELECT agg FROM session_day WHERE day = ?1 AND sid = ?2 AND bucket_kind = ?3 AND model = ?4",
-        &[
-            SqlVal::Int(day),
-            SqlVal::Int(sid),
-            SqlVal::Int(bucket_kind),
-            SqlVal::Text(model.to_owned()),
-        ],
-    )?;
-    row.map(|r| Ok(r.get_blob(0)?.to_vec())).transpose()
+        sql_params!(day, sid, bucket_kind, model),
+    )
 }
 
 pub fn upsert_session_day_agg(
@@ -3250,13 +2891,7 @@ pub fn upsert_session_day_agg(
         "INSERT INTO session_day (day, sid, bucket_kind, model, agg)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(day, sid, bucket_kind, model) DO UPDATE SET agg = excluded.agg",
-        &[
-            SqlVal::Int(day),
-            SqlVal::Int(sid),
-            SqlVal::Int(bucket_kind),
-            SqlVal::Text(model.to_owned()),
-            SqlVal::Blob(agg.to_vec()),
-        ],
+        sql_params!(day, sid, bucket_kind, model, agg),
     )?;
     Ok(())
 }
@@ -3264,7 +2899,7 @@ pub fn upsert_session_day_agg(
 pub fn insert_session_activity_day(tx: &mut dyn MetaTx, day: i64, sid: i64) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO session_activity_day (day, sid) VALUES (?1, ?2)",
-        &[SqlVal::Int(day), SqlVal::Int(sid)],
+        sql_params!(day, sid),
     )?;
     Ok(())
 }
@@ -3285,14 +2920,7 @@ pub fn upsert_tool_day(
             calls = tool_day.calls + excluded.calls,
             errors = tool_day.errors + excluded.errors,
             last_at = MAX(tool_day.last_at, excluded.last_at)",
-        &[
-            SqlVal::Int(day),
-            SqlVal::Int(sid),
-            SqlVal::Text(name.to_owned()),
-            SqlVal::Int(calls_delta),
-            SqlVal::Int(errors_delta),
-            SqlVal::Int(last_at),
-        ],
+        sql_params!(day, sid, name, calls_delta, errors_delta, last_at),
     )?;
     Ok(())
 }
@@ -3309,14 +2937,7 @@ pub fn insert_session_command(
     tx.execute(
         "INSERT OR REPLACE INTO session_commands (ts, sid, seq, command, kind, extension)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        &[
-            SqlVal::Int(ts),
-            SqlVal::Int(sid),
-            SqlVal::Int(seq),
-            SqlVal::Text(command.to_owned()),
-            SqlVal::Text(kind.to_owned()),
-            extension.into(),
-        ],
+        sql_params!(ts, sid, seq, command, kind, extension),
     )?;
     Ok(())
 }
@@ -3339,25 +2960,14 @@ pub struct SearchHotRow {
     pub text: String,
 }
 
-fn search_hot_from_row(r: &crate::traits::SqlRow) -> Result<SearchHotRow> {
-    let part = u16::try_from(r.get_u32(3)?)?;
-    let kind = u8::try_from(r.get_u32(5)?)?;
-    let hash_blob = r.get_blob(8)?;
-    if hash_blob.len() != 8 {
-        bail!("invalid search_hot.text_xxh3 length {}", hash_blob.len());
-    }
-    let text_xxh3 = u64::from_be_bytes(hash_blob.try_into().unwrap());
-    Ok(SearchHotRow {
-        hot_seq: r.get_i64(0)?,
-        sid: r.get_u32(1)?,
-        seq: r.get_u32(2)?,
-        part,
-        at_ms: r.get_i64(4)?,
-        kind,
-        entry_id: r.get_opt_str(6)?.map(str::to_owned),
-        rules_ver: r.get_u32(7)?,
-        text_xxh3,
-        text: r.get_str(9)?.to_owned(),
+const SEARCH_HOT_COLS: &str =
+    "hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text";
+
+fn search_hot_from_row(r: &SqlRow) -> Result<SearchHotRow> {
+    decode_row!(r => SearchHotRow {
+        hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver,
+        text_xxh3: |c| Ok(u64::from_be_bytes(blob_fixed::<8>(c, "search_hot.text_xxh3")?)),
+        text,
     })
 }
 
@@ -3372,13 +2982,12 @@ pub fn list_search_hot_after(
     let mut cursor = after_hot_seq;
     let mut bytes_acc = 0usize;
     let mut last_sid_seq: Option<(u32, u32)> = None;
+    let sql = format!(
+        "SELECT {SEARCH_HOT_COLS} FROM search_hot WHERE hot_seq > ?1 ORDER BY hot_seq ASC LIMIT ?2"
+    );
 
     'outer: loop {
-        let rows = r.query(
-            "SELECT hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text
-             FROM search_hot WHERE hot_seq > ?1 ORDER BY hot_seq ASC LIMIT ?2",
-            &[SqlVal::Int(cursor), SqlVal::Int(page_limit as i64)],
-        )?;
+        let rows = r.query(&sql, sql_params!(cursor, page_limit as i64))?;
         if rows.is_empty() {
             break;
         }
@@ -3410,19 +3019,20 @@ pub fn list_search_hot_desc(
     limit: usize,
 ) -> Result<Vec<SearchHotRow>> {
     let lim = limit.max(1) as i64;
-    let rows = match before_hot_seq {
-        Some(before) => r.query(
-            "SELECT hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text
-             FROM search_hot WHERE hot_seq < ?1 ORDER BY hot_seq DESC LIMIT ?2",
-            &[SqlVal::Int(before), SqlVal::Int(lim)],
-        )?,
-        None => r.query(
-            "SELECT hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text
-             FROM search_hot ORDER BY hot_seq DESC LIMIT ?1",
-            &[SqlVal::Int(lim)],
-        )?,
-    };
-    rows.iter().map(search_hot_from_row).collect()
+    match before_hot_seq {
+        Some(before) => r.query_map(
+            &format!(
+                "SELECT {SEARCH_HOT_COLS} FROM search_hot WHERE hot_seq < ?1 ORDER BY hot_seq DESC LIMIT ?2"
+            ),
+            sql_params!(before, lim),
+            search_hot_from_row,
+        ),
+        None => r.query_map(
+            &format!("SELECT {SEARCH_HOT_COLS} FROM search_hot ORDER BY hot_seq DESC LIMIT ?1"),
+            sql_params!(lim),
+            search_hot_from_row,
+        ),
+    }
 }
 
 pub fn list_search_hot_by_sid_seq(
@@ -3430,19 +3040,15 @@ pub fn list_search_hot_by_sid_seq(
     sid: u32,
     seq: u32,
 ) -> Result<Vec<SearchHotRow>> {
-    let rows = r.query(
-        "SELECT hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text
-         FROM search_hot WHERE sid = ?1 AND seq = ?2 ORDER BY part ASC",
-        &[SqlVal::Int(i64::from(sid)), SqlVal::Int(i64::from(seq))],
-    )?;
-    rows.iter().map(search_hot_from_row).collect()
+    r.query_map(
+        &format!("SELECT {SEARCH_HOT_COLS} FROM search_hot WHERE sid = ?1 AND seq = ?2 ORDER BY part ASC"),
+        sql_params!(sid, seq),
+        search_hot_from_row,
+    )
 }
 
 pub fn delete_search_hot_upto(tx: &mut dyn MetaTx, max_hot_seq: i64) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM search_hot WHERE hot_seq <= ?1",
-        &[SqlVal::Int(max_hot_seq)],
-    )
+    tx.execute("DELETE FROM search_hot WHERE hot_seq <= ?1", sql_params!(max_hot_seq))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3461,87 +3067,65 @@ pub struct IndexSegmentRow {
     pub built_gen: u64,
 }
 
-fn index_segment_from_row(r: &crate::traits::SqlRow) -> Result<IndexSegmentRow> {
-    let min_blob = r.get_blob(5)?;
-    let max_blob = r.get_blob(6)?;
-    if min_blob.len() != 18 || max_blob.len() != 18 {
-        bail!(
-            "invalid index_segments key lengths ({}, {})",
-            min_blob.len(),
-            max_blob.len()
-        );
-    }
-    Ok(IndexSegmentRow {
-        id: r.get_str(0)?.to_owned(),
-        byte_size: r.get_u64(1)?,
-        pix_bytes: r.get_u64(2)?,
-        ppos_bytes: r.get_u64(3)?,
-        pdc_bytes: r.get_u64(4)?,
-        min_key: min_blob.try_into().unwrap(),
-        max_key: max_blob.try_into().unwrap(),
-        docs: r.get_u32(7)?,
-        tokens: r.get_u64(8)?,
-        sid_bitmap: r.get_blob(9)?.to_vec(),
-        rules_ver: r.get_u32(10)?,
-        built_gen: r.get_u64(11)?,
+const INDEX_SEGMENT_COLS: &str =
+    "id, byte_size, pix_bytes, ppos_bytes, pdc_bytes, min_key, max_key, docs, tokens, sid_bitmap, rules_ver, built_gen";
+
+fn index_segment_from_row(r: &SqlRow) -> Result<IndexSegmentRow> {
+    decode_row!(r => IndexSegmentRow {
+        id, byte_size, pix_bytes, ppos_bytes, pdc_bytes,
+        min_key: |c| blob_fixed::<18>(c, "index_segments.min_key"),
+        max_key: |c| blob_fixed::<18>(c, "index_segments.max_key"),
+        docs, tokens, sid_bitmap, rules_ver, built_gen,
     })
 }
 
 pub fn insert_index_segment(tx: &mut dyn MetaTx, seg: &IndexSegmentRow) -> Result<()> {
-    let approx = seg.id.len() + seg.sid_bitmap.len() + 160;
-    assert_row_bound("index_segments", approx)?;
+    assert_row_bound("index_segments", seg.id.len() + seg.sid_bitmap.len() + 160)?;
     tx.execute(
-        "INSERT INTO index_segments (id, byte_size, pix_bytes, ppos_bytes, pdc_bytes, min_key, max_key, docs, tokens, sid_bitmap, rules_ver, built_gen)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        &[
-            SqlVal::Text(seg.id.clone()),
-            SqlVal::Int(i64::try_from(seg.byte_size)?),
-            SqlVal::Int(i64::try_from(seg.pix_bytes)?),
-            SqlVal::Int(i64::try_from(seg.ppos_bytes)?),
-            SqlVal::Int(i64::try_from(seg.pdc_bytes)?),
-            SqlVal::Blob(seg.min_key.to_vec()),
-            SqlVal::Blob(seg.max_key.to_vec()),
-            SqlVal::Int(i64::from(seg.docs)),
-            SqlVal::Int(i64::try_from(seg.tokens)?),
-            SqlVal::Blob(seg.sid_bitmap.clone()),
-            SqlVal::Int(i64::from(seg.rules_ver)),
-            SqlVal::Int(i64::try_from(seg.built_gen)?),
-        ],
+        &format!(
+            "INSERT INTO index_segments ({INDEX_SEGMENT_COLS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+        ),
+        sql_params!(
+            &seg.id,
+            i64::try_from(seg.byte_size)?,
+            i64::try_from(seg.pix_bytes)?,
+            i64::try_from(seg.ppos_bytes)?,
+            i64::try_from(seg.pdc_bytes)?,
+            seg.min_key.as_slice(),
+            seg.max_key.as_slice(),
+            seg.docs,
+            i64::try_from(seg.tokens)?,
+            &seg.sid_bitmap,
+            seg.rules_ver,
+            i64::try_from(seg.built_gen)?,
+        ),
     )?;
     Ok(())
 }
 
 pub fn list_index_segments(r: &dyn MetaRead) -> Result<Vec<IndexSegmentRow>> {
-    let rows = r.query(
-        "SELECT id, byte_size, pix_bytes, ppos_bytes, pdc_bytes, min_key, max_key, docs, tokens, sid_bitmap, rules_ver, built_gen
-         FROM index_segments ORDER BY max_key DESC, id DESC",
+    r.query_map(
+        &format!("SELECT {INDEX_SEGMENT_COLS} FROM index_segments ORDER BY max_key DESC, id DESC"),
         &[],
-    )?;
-    rows.iter().map(index_segment_from_row).collect()
+        index_segment_from_row,
+    )
 }
 
 pub fn count_index_segments_by_ids(r: &dyn MetaRead, ids: &[String]) -> Result<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let unique: Vec<&str> = ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique = dedup_strs(ids);
     let mut total = 0usize;
     for chunk in chunk_params(&unique, 0, 1) {
         let sql = format!(
             "SELECT COUNT(*) FROM index_segments WHERE id IN ({})",
             placeholders(1, chunk.len())
         );
-        let params: Vec<SqlVal> = chunk.iter().map(|&id| SqlVal::Text(id.to_owned())).collect();
+        let params: Vec<SqlVal> = chunk.iter().map(|&id| id.into()).collect();
         assert_bind_limit(&params)?;
-        let row = r
-            .query_opt(&sql, &params)?
-            .ok_or_else(|| anyhow::anyhow!("COUNT(*) returned no row"))?;
-        total += usize::try_from(row.get_i64(0)?)?;
+        total += usize::try_from(r.query_count(&sql, &params)?)?;
     }
     Ok(total)
 }
@@ -3550,23 +3134,7 @@ pub fn delete_index_segments(tx: &mut dyn MetaTx, ids: &[String]) -> Result<usiz
     if ids.is_empty() {
         return Ok(0);
     }
-    let unique: Vec<&str> = ids
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut deleted = 0usize;
-    for chunk in chunk_params(&unique, 0, 1) {
-        let sql = format!(
-            "DELETE FROM index_segments WHERE id IN ({})",
-            placeholders(1, chunk.len())
-        );
-        let params: Vec<SqlVal> = chunk.iter().map(|&id| SqlVal::Text(id.to_owned())).collect();
-        assert_bind_limit(&params)?;
-        deleted += tx.execute(&sql, &params)?;
-    }
-    Ok(deleted)
+    delete_in_chunks(tx, "DELETE FROM index_segments WHERE id IN", &dedup_strs(ids))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3582,43 +3150,36 @@ pub struct FlushLeaseRow {
     pub quarantined_at: Option<i64>,
 }
 
-fn flush_lease_from_row(r: &crate::traits::SqlRow) -> Result<FlushLeaseRow> {
-    Ok(FlushLeaseRow {
-        lease_id: r.get_str(0)?.to_owned(),
-        kind: r.get_str(1)?.to_owned(),
-        start_hot_seq: r.get_opt_i64(2)?,
-        max_hot_seq: r.get_opt_i64(3)?,
-        input_ids: r.get_opt_str(4)?.map(str::to_owned),
-        lease_gen: r.get_u64(5)?,
-        expires_at: r.get_i64(6)?,
-        attempt_count: r.get_i64(7)?,
-        quarantined_at: r.get_opt_i64(8)?,
+const FLUSH_LEASE_COLS: &str =
+    "lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at, attempt_count, quarantined_at";
+
+fn flush_lease_from_row(r: &SqlRow) -> Result<FlushLeaseRow> {
+    decode_row!(r => FlushLeaseRow {
+        lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at, attempt_count, quarantined_at,
     })
 }
 
 pub fn purge_expired_flush_leases(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
     tx.execute(
         "DELETE FROM flush_leases WHERE expires_at <= ?1 AND quarantined_at IS NULL",
-        &[SqlVal::Int(now_ms)],
+        sql_params!(now_ms),
     )
 }
 
 pub fn list_flush_leases(r: &dyn MetaRead) -> Result<Vec<FlushLeaseRow>> {
-    let rows = r.query(
-        "SELECT lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at, attempt_count, quarantined_at
-         FROM flush_leases ORDER BY lease_gen ASC, lease_id ASC",
+    r.query_map(
+        &format!("SELECT {FLUSH_LEASE_COLS} FROM flush_leases ORDER BY lease_gen ASC, lease_id ASC"),
         &[],
-    )?;
-    rows.iter().map(flush_lease_from_row).collect()
+        flush_lease_from_row,
+    )
 }
 
 pub fn get_flush_lease(r: &dyn MetaRead, lease_id: &str) -> Result<Option<FlushLeaseRow>> {
-    let row = r.query_opt(
-        "SELECT lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at, attempt_count, quarantined_at
-         FROM flush_leases WHERE lease_id = ?1",
-        &[SqlVal::Text(lease_id.to_owned())],
-    )?;
-    row.as_ref().map(flush_lease_from_row).transpose()
+    r.query_opt_map(
+        &format!("SELECT {FLUSH_LEASE_COLS} FROM flush_leases WHERE lease_id = ?1"),
+        sql_params!(lease_id),
+        flush_lease_from_row,
+    )
 }
 
 pub fn record_flush_lease_attempt(
@@ -3629,33 +3190,21 @@ pub fn record_flush_lease_attempt(
     let Some(row) = get_flush_lease(tx, lease_id)? else {
         return Ok(PoisonJobAction::Quarantined);
     };
-    if row.quarantined_at.is_some() {
-        return Ok(PoisonJobAction::Quarantined);
-    }
-    let next_attempt = row.attempt_count.saturating_add(1);
-    if next_attempt >= 3 {
-        tx.execute(
-            "UPDATE flush_leases SET attempt_count = ?2, quarantined_at = ?3 WHERE lease_id = ?1",
-            &[
-                SqlVal::Text(lease_id.to_owned()),
-                SqlVal::Int(next_attempt),
-                SqlVal::Int(now_ms),
-            ],
-        )?;
-        Ok(PoisonJobAction::Quarantined)
-    } else {
-        tx.execute(
-            "UPDATE flush_leases SET attempt_count = ?2 WHERE lease_id = ?1",
-            &[SqlVal::Text(lease_id.to_owned()), SqlVal::Int(next_attempt)],
-        )?;
-        Ok(PoisonJobAction::from_attempt_count(next_attempt, None))
-    }
+    record_poison_attempt(
+        tx,
+        "flush_leases",
+        "lease_id",
+        lease_id.into(),
+        row.attempt_count,
+        row.quarantined_at,
+        now_ms,
+    )
 }
 
 pub fn quarantine_flush_lease(tx: &mut dyn MetaTx, lease_id: &str, now_ms: i64) -> Result<()> {
     tx.execute(
         "UPDATE flush_leases SET attempt_count = MAX(attempt_count, 3), quarantined_at = COALESCE(quarantined_at, ?2) WHERE lease_id = ?1",
-        &[SqlVal::Text(lease_id.to_owned()), SqlVal::Int(now_ms)],
+        sql_params!(lease_id, now_ms),
     )?;
     Ok(())
 }
@@ -3670,23 +3219,19 @@ pub fn try_acquire_flush_lease(
     now_ms: i64,
 ) -> Result<bool> {
     purge_expired_flush_leases(tx, now_ms)?;
-    let existing = tx.query_opt(
-        "SELECT 1 FROM flush_leases WHERE kind = 'flush' LIMIT 1",
-        &[],
-    )?;
-    if existing.is_some() {
+    if tx.exists("SELECT 1 FROM flush_leases WHERE kind = 'flush' LIMIT 1", &[])? {
         return Ok(false);
     }
     tx.execute(
         "INSERT INTO flush_leases (lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at)
          VALUES (?1, 'flush', ?2, ?3, NULL, ?4, ?5)",
-        &[
-            SqlVal::Text(lease_id.to_owned()),
-            SqlVal::Int(start_hot_seq),
-            SqlVal::Int(max_hot_seq),
-            SqlVal::Int(i64::try_from(lease_gen)?),
-            SqlVal::Int(expires_at),
-        ],
+        sql_params!(
+            lease_id,
+            start_hot_seq,
+            max_hot_seq,
+            i64::try_from(lease_gen)?,
+            expires_at,
+        ),
     )?;
     Ok(true)
 }
@@ -3701,13 +3246,11 @@ pub fn try_acquire_merge_lease(
 ) -> Result<bool> {
     purge_expired_flush_leases(tx, now_ms)?;
     let wanted: BTreeSet<&str> = input_ids.iter().map(String::as_str).collect();
-    let existing = tx.query(
+    for raw in tx.query_col::<String>(
         "SELECT input_ids FROM flush_leases WHERE kind = 'merge' AND input_ids IS NOT NULL",
         &[],
-    )?;
-    for row in existing {
-        let raw = row.get_str(0)?;
-        let active: Vec<String> = serde_json::from_str(raw)?;
+    )? {
+        let active: Vec<String> = serde_json::from_str(&raw)?;
         if active.iter().any(|id| wanted.contains(id.as_str())) {
             return Ok(false);
         }
@@ -3717,29 +3260,18 @@ pub fn try_acquire_merge_lease(
     tx.execute(
         "INSERT INTO flush_leases (lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at)
          VALUES (?1, 'merge', NULL, NULL, ?2, ?3, ?4)",
-        &[
-            SqlVal::Text(lease_id.to_owned()),
-            SqlVal::Text(input_json),
-            SqlVal::Int(i64::try_from(lease_gen)?),
-            SqlVal::Int(expires_at),
-        ],
+        sql_params!(lease_id, input_json, i64::try_from(lease_gen)?, expires_at),
     )?;
     Ok(true)
 }
 
 pub fn delete_flush_lease(tx: &mut dyn MetaTx, lease_id: &str) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM flush_leases WHERE lease_id = ?1",
-        &[SqlVal::Text(lease_id.to_owned())],
-    )
+    tx.execute("DELETE FROM flush_leases WHERE lease_id = ?1", sql_params!(lease_id))
 }
 
 pub fn min_open_lease_gen(r: &dyn MetaRead) -> Result<Option<u64>> {
-    let row = r.query_opt("SELECT MIN(lease_gen) FROM flush_leases", &[])?;
-    match row {
-        Some(r) => r.get_opt_u64(0),
-        None => Ok(None),
-    }
+    Ok(r.query_scalar::<Option<u64>>("SELECT MIN(lease_gen) FROM flush_leases", &[])?
+        .flatten())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3760,92 +3292,45 @@ pub struct DeadDocRow {
 }
 
 pub fn list_dead_upto(r: &dyn MetaRead) -> Result<Vec<DeadUptoRow>> {
-    let rows = r.query(
+    r.query_map(
         "SELECT sid, upto_seq, gen, at FROM index_dead_upto ORDER BY sid ASC",
         &[],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(DeadUptoRow {
-                sid: row.get_u32(0)?,
-                upto_seq: row.get_u32(1)?,
-                dead_gen: row.get_u64(2)?,
-                at: row.get_i64(3)?,
-            })
-        })
-        .collect()
+        |row| decode_row!(row => DeadUptoRow { sid, upto_seq, dead_gen, at }),
+    )
 }
 
 pub fn list_dead_doc(r: &dyn MetaRead) -> Result<Vec<DeadDocRow>> {
-    let rows = r.query(
+    r.query_map(
         "SELECT sid, seq, part, gen, at FROM index_dead_doc ORDER BY sid ASC, seq ASC, part ASC",
         &[],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            let part = u16::try_from(row.get_u32(2)?)?;
-            Ok(DeadDocRow {
-                sid: row.get_u32(0)?,
-                seq: row.get_u32(1)?,
-                part,
-                dead_gen: row.get_u64(3)?,
-                at: row.get_i64(4)?,
-            })
-        })
-        .collect()
+        |row| decode_row!(row => DeadDocRow { sid, seq, part, dead_gen, at }),
+    )
 }
 
 pub fn delete_dead_upto_sids(tx: &mut dyn MetaTx, sids: &[u32]) -> Result<usize> {
     if sids.is_empty() {
         return Ok(0);
     }
-    let unique: Vec<u32> = sids
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut deleted = 0usize;
-    for chunk in chunk_params(&unique, 0, 1) {
-        let sql = format!(
-            "DELETE FROM index_dead_upto WHERE sid IN ({})",
-            placeholders(1, chunk.len())
-        );
-        let params: Vec<SqlVal> = chunk.iter().map(|&sid| SqlVal::Int(i64::from(sid))).collect();
-        assert_bind_limit(&params)?;
-        deleted += tx.execute(&sql, &params)?;
-    }
-    Ok(deleted)
+    let unique: Vec<u32> = sids.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    delete_in_chunks(tx, "DELETE FROM index_dead_upto WHERE sid IN", &unique)
 }
 
 pub fn delete_dead_doc_keys(tx: &mut dyn MetaTx, keys: &[(u32, u32, u16)]) -> Result<usize> {
     if keys.is_empty() {
         return Ok(0);
     }
-    let unique: Vec<(u32, u32, u16)> = keys
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique: Vec<(u32, u32, u16)> = keys.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
     let mut deleted = 0usize;
     for chunk in chunk_params(&unique, 0, 3) {
         let mut conds = Vec::with_capacity(chunk.len());
         let mut params = Vec::with_capacity(chunk.len() * 3);
         for (idx, &(sid, seq, part)) in chunk.iter().enumerate() {
             let base = idx * 3 + 1;
-            conds.push(format!(
-                "(sid = ?{base} AND seq = ?{} AND part = ?{})",
-                base + 1,
-                base + 2
-            ));
-            params.push(SqlVal::Int(i64::from(sid)));
-            params.push(SqlVal::Int(i64::from(seq)));
-            params.push(SqlVal::Int(i64::from(part)));
+            conds.push(format!("(sid = ?{base} AND seq = ?{} AND part = ?{})", base + 1, base + 2));
+            params.extend([SqlVal::from(sid), SqlVal::from(seq), SqlVal::from(part)]);
         }
         assert_bind_limit(&params)?;
-        let sql = format!("DELETE FROM index_dead_doc WHERE {}", conds.join(" OR "));
-        deleted += tx.execute(&sql, &params)?;
+        deleted += tx.execute(&format!("DELETE FROM index_dead_doc WHERE {}", conds.join(" OR ")), &params)?;
     }
     Ok(deleted)
 }
@@ -3867,55 +3352,47 @@ pub struct NodeRow {
     pub last_host: Option<String>,
 }
 
-fn node_from_row(r: &crate::traits::SqlRow) -> Result<NodeRow> {
-    Ok(NodeRow {
-        id: r.get_str(0)?.to_owned(),
-        name: r.get_str(1)?.to_owned(),
-        token_hash: r.get_str(2)?.to_owned(),
-        read_access: r.get_bool(3)?,
-        public_key: r.get_opt_str(4)?.map(str::to_owned),
-        legacy_device_ids_json: r.get_str(5)?.to_owned(),
-        created_at: r.get_i64(6)?,
-        last_seen_at: r.get_opt_i64(7)?,
-        last_host: r.get_opt_str(8)?.map(str::to_owned),
+const NODE_COLS: &str =
+    "id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host";
+
+fn node_from_row(r: &SqlRow) -> Result<NodeRow> {
+    decode_row!(r => NodeRow {
+        id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host,
     })
 }
 
 pub fn insert_node(tx: &mut dyn MetaTx, node: &NodeRow) -> Result<()> {
     tx.execute(
-        "INSERT INTO nodes (id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        &[
-            SqlVal::Text(node.id.clone()),
-            SqlVal::Text(node.name.clone()),
-            SqlVal::Text(node.token_hash.clone()),
-            SqlVal::Int(i64::from(node.read_access)),
-            node.public_key.clone().into(),
-            SqlVal::Text(node.legacy_device_ids_json.clone()),
-            SqlVal::Int(node.created_at),
-            node.last_seen_at.into(),
-            node.last_host.clone().into(),
-        ],
+        &format!("INSERT INTO nodes ({NODE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        sql_params!(
+            &node.id,
+            &node.name,
+            &node.token_hash,
+            node.read_access,
+            node.public_key.as_deref(),
+            &node.legacy_device_ids_json,
+            node.created_at,
+            node.last_seen_at,
+            node.last_host.as_deref(),
+        ),
     )?;
     Ok(())
 }
 
 pub fn get_node_by_id(r: &dyn MetaRead, id: &str) -> Result<Option<NodeRow>> {
-    let row = r.query_opt(
-        "SELECT id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host
-         FROM nodes WHERE id = ?1",
-        &[SqlVal::Text(id.to_owned())],
-    )?;
-    row.as_ref().map(node_from_row).transpose()
+    r.query_opt_map(
+        &format!("SELECT {NODE_COLS} FROM nodes WHERE id = ?1"),
+        sql_params!(id),
+        node_from_row,
+    )
 }
 
 pub fn get_node_by_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Option<NodeRow>> {
-    let row = r.query_opt(
-        "SELECT id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host
-         FROM nodes WHERE token_hash = ?1",
-        &[SqlVal::Text(token_hash.to_owned())],
-    )?;
-    row.as_ref().map(node_from_row).transpose()
+    r.query_opt_map(
+        &format!("SELECT {NODE_COLS} FROM nodes WHERE token_hash = ?1"),
+        sql_params!(token_hash),
+        node_from_row,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3928,14 +3405,9 @@ pub struct JoinTicketRow {
     pub claimed_at: Option<i64>,
 }
 
-fn join_ticket_from_row(r: &crate::traits::SqlRow) -> Result<JoinTicketRow> {
-    Ok(JoinTicketRow {
-        token_hash: r.get_str(0)?.to_owned(),
-        expires_at: r.get_i64(1)?,
-        created_at: r.get_i64(2)?,
-        claimed_node_spki_hash: r.get_opt_str(3)?.map(str::to_owned),
-        claimed_response_json: r.get_opt_str(4)?.map(str::to_owned),
-        claimed_at: r.get_opt_i64(5)?,
+fn join_ticket_from_row(r: &SqlRow) -> Result<JoinTicketRow> {
+    decode_row!(r => JoinTicketRow {
+        token_hash, expires_at, created_at, claimed_node_spki_hash, claimed_response_json, claimed_at,
     })
 }
 
@@ -3943,25 +3415,25 @@ pub fn insert_join_ticket(tx: &mut dyn MetaTx, row: &JoinTicketRow) -> Result<()
     tx.execute(
         "INSERT INTO join_tickets (token_hash, expires_at, created_at, claimed_node_spki_hash, claimed_response_json, claimed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        &[
-            SqlVal::Text(row.token_hash.clone()),
-            SqlVal::Int(row.expires_at),
-            SqlVal::Int(row.created_at),
-            row.claimed_node_spki_hash.clone().into(),
-            row.claimed_response_json.clone().into(),
-            row.claimed_at.into(),
-        ],
+        sql_params!(
+            &row.token_hash,
+            row.expires_at,
+            row.created_at,
+            row.claimed_node_spki_hash.as_deref(),
+            row.claimed_response_json.as_deref(),
+            row.claimed_at,
+        ),
     )?;
     Ok(())
 }
 
 pub fn get_join_ticket(r: &dyn MetaRead, token_hash: &str) -> Result<Option<JoinTicketRow>> {
-    let row = r.query_opt(
+    r.query_opt_map(
         "SELECT token_hash, expires_at, created_at, claimed_node_spki_hash, claimed_response_json, claimed_at
          FROM join_tickets WHERE token_hash = ?1",
-        &[SqlVal::Text(token_hash.to_owned())],
-    )?;
-    row.as_ref().map(join_ticket_from_row).transpose()
+        sql_params!(token_hash),
+        join_ticket_from_row,
+    )
 }
 
 pub fn claim_join_ticket(
@@ -3975,19 +3447,14 @@ pub fn claim_join_ticket(
         "UPDATE join_tickets
          SET claimed_node_spki_hash = ?2, claimed_response_json = ?3, claimed_at = ?4
          WHERE token_hash = ?1 AND claimed_at IS NULL",
-        &[
-            SqlVal::Text(token_hash.to_owned()),
-            SqlVal::Text(node_spki_hash.to_owned()),
-            SqlVal::Text(response_json.to_owned()),
-            SqlVal::Int(claimed_at),
-        ],
+        sql_params!(token_hash, node_spki_hash, response_json, claimed_at),
     )
 }
 
 pub fn prune_expired_join_tickets(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
     tx.execute(
         "DELETE FROM join_tickets WHERE expires_at <= ?1 AND (claimed_at IS NULL OR claimed_at + 60000 <= ?1)",
-        &[SqlVal::Int(now_ms)],
+        sql_params!(now_ms),
     )
 }
 
@@ -4007,11 +3474,7 @@ pub fn insert_pending_node_delete(
     tx.execute(
         "INSERT OR REPLACE INTO pending_node_deletes (node_id, root_session_id, created_at)
          VALUES (?1, ?2, ?3)",
-        &[
-            SqlVal::Text(node_id.to_owned()),
-            SqlVal::Text(root_session_id.to_owned()),
-            SqlVal::Int(created_at),
-        ],
+        sql_params!(node_id, root_session_id, created_at),
     )?;
     Ok(())
 }
@@ -4021,20 +3484,12 @@ pub fn list_pending_node_deletes(
     node_id: &str,
     limit: usize,
 ) -> Result<Vec<PendingNodeDeleteRow>> {
-    let rows = r.query(
+    r.query_map(
         "SELECT node_id, root_session_id, created_at
          FROM pending_node_deletes WHERE node_id = ?1 ORDER BY created_at ASC LIMIT ?2",
-        &[SqlVal::Text(node_id.to_owned()), SqlVal::Int(limit.max(1) as i64)],
-    )?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(PendingNodeDeleteRow {
-                node_id: row.get_str(0)?.to_owned(),
-                root_session_id: row.get_str(1)?.to_owned(),
-                created_at: row.get_i64(2)?,
-            })
-        })
-        .collect()
+        sql_params!(node_id, limit.max(1) as i64),
+        |row| decode_row!(row => PendingNodeDeleteRow { node_id, root_session_id, created_at }),
+    )
 }
 
 pub fn delete_pending_node_delete(
@@ -4044,10 +3499,7 @@ pub fn delete_pending_node_delete(
 ) -> Result<usize> {
     tx.execute(
         "DELETE FROM pending_node_deletes WHERE node_id = ?1 AND root_session_id = ?2",
-        &[
-            SqlVal::Text(node_id.to_owned()),
-            SqlVal::Text(root_session_id.to_owned()),
-        ],
+        sql_params!(node_id, root_session_id),
     )
 }
 

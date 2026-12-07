@@ -7,8 +7,8 @@ use crate::fold::{
     PricedCallTuple, SessionDayAgg, decode_priced_calls_chunk, pack_priced_calls_chunks,
 };
 use crate::pricing::{ESTIMATED, PriceTable, RECORDED, UNPRICED};
-use crate::traits::{MetaTx, SqlVal, ZstdCodec};
-use crate::{CoreError, CoreResult};
+use crate::traits::{MetaReadExt, MetaTx, ZstdCodec};
+use crate::{CoreError, CoreResult, sql_params};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepriceChunkResult {
@@ -86,22 +86,21 @@ pub fn reprice_session(
     // Re-pack `session_priced_calls` cleanly within 256 KiB chunks.
     tx.execute(
         "DELETE FROM session_priced_calls WHERE sid = ?1",
-        &[SqlVal::Int(sid_i64)],
+        sql_params![sid_i64],
     )?;
     for (chunk_idx, comp) in pack_priced_calls_chunks(codec, 0, &all_tuples)? {
         catalog::upsert_session_priced_calls_chunk(tx, sid_i64, chunk_idx, &comp)?;
     }
 
     // Update `sessions.cost` preserving any non-model summary usage costs and unchanged calls.
-    if let Some(row) = tx.query_opt(
+    if let Some(cur_cost) = tx.query_scalar::<f64>(
         "SELECT cost FROM sessions WHERE sid = ?1",
-        &[SqlVal::Int(sid_i64)],
+        sql_params![sid_i64],
     )? {
-        let cur_cost = row.get_f64(0)?;
         let updated_cost = (cur_cost + cost_delta).max(0.0);
         tx.execute(
             "UPDATE sessions SET cost = ?2 WHERE sid = ?1",
-            &[SqlVal::Int(sid_i64), SqlVal::Real(updated_cost)],
+            sql_params![sid_i64, updated_cost],
         )?;
     }
 
@@ -134,19 +133,18 @@ pub fn reprice_chunk(
     let limit_i64 = i64::try_from(limit.max(1))
         .map_err(|_| CoreError::BadRequest("reprice limit exceeds i64".to_owned()))?;
 
-    let rows = tx.query(
+    let sids = tx.query_col::<u32>(
         "SELECT sid FROM sessions WHERE price_gen < ?1 ORDER BY sid ASC LIMIT ?2",
-        &[SqlVal::Int(target_i64), SqlVal::Int(limit_i64)],
+        sql_params![target_i64, limit_i64],
     )?;
 
     let mut processed = 0usize;
     let mut changed_calls = 0usize;
-    for row in rows {
-        let sid = row.get_u32(0)?;
+    for sid in sids {
         let changed = reprice_session(tx, codec, table, sid)?;
         tx.execute(
             "UPDATE sessions SET price_gen = ?2 WHERE sid = ?1",
-            &[SqlVal::Int(i64::from(sid)), SqlVal::Int(target_i64)],
+            sql_params![sid, target_i64],
         )?;
         processed += 1;
         changed_calls += changed;
@@ -156,14 +154,10 @@ pub fn reprice_chunk(
         catalog::bump_derived_generation(tx)?;
     }
 
-    let has_more = tx
-        .query_opt(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
-            &[SqlVal::Int(target_i64)],
-        )?
-        .map(|r| r.get_bool(0))
-        .transpose()?
-        .unwrap_or(false);
+    let has_more = tx.exists(
+        "SELECT 1 FROM sessions WHERE price_gen < ?1",
+        sql_params![target_i64],
+    )?;
 
     Ok(RepriceChunkResult {
         processed,
