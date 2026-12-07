@@ -253,6 +253,50 @@
 	--shadow-float: 0 10px 26px -6px rgb(28 27 25 / 0.14), 0 2px 6px -2px rgb(28 27 25 / 0.06), 0 0 0 1px rgb(28 27 25 / 0.1);
 }
 
+/*
+ * Graphite Flat Compact motion tokens (`remote-zero-latency-motion-design.md` §5.1): restrained macOS deceleration
+ * curves with zero spring overshoot, emitted unconditionally (`@theme static`) for both Tailwind utilities and CSS rules.
+ */
+@theme static {
+	--ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+	--ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+	--ease-out-cubic: cubic-bezier(0.33, 1, 0.68, 1);
+	--ease-in-exit: cubic-bezier(0.4, 0, 1, 1);
+	--ease-exit: cubic-bezier(0.4, 0, 1, 1);
+	--ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+	/* Core semantic duration tiers. */
+	--dur-instant: 65ms;
+	--dur-fast: 120ms;
+	--dur-normal: 180ms;
+	--dur-deliberate: 240ms;
+
+	/* RTT-calibrated interaction durations. */
+	--dur-press: 65ms;
+	--dur-hover: 90ms;
+	--dur-exit: 95ms;
+	--dur-fade-out: 100ms;
+	--dur-dialog-out: 110ms;
+	--dur-micro: 120ms;
+	--dur-enter: 135ms;
+	--dur-collapse: 145ms;
+	--dur-dialog-in: 170ms;
+	--dur-check: 170ms;
+	--dur-panel: 180ms;
+	--dur-morph: 230ms;
+	--dur-nudge: 240ms;
+	--dur-meter: 320ms;
+	--dur-wash: 720ms;
+	--dur-spin: 900ms;
+
+	/* Spatial micro-offsets (auto-zeroed under reduced motion). */
+	--shift-xs: 3px;
+	--shift-sm: 4px;
+	--shift-md: 8px;
+	--scale-pop: 0.972;
+	--scale-press: 0.975;
+}
+
 [data-theme="dark"] {
 	--color-page: #171715;
 	--color-sidebar: #141413;
@@ -660,17 +704,185 @@
 	animation: hud-sonar 1.9s cubic-bezier(0, 0, 0.2, 1) infinite;
 }
 
+/* Zero-latency GPU-composited motion primitives (`remote-zero-latency-motion-design.md` §5). */
+@keyframes pika-bubble-morph {
+	from {
+		opacity: 0;
+		transform: translateY(var(--shift-md, 8px)) scale(0.985);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+}
+
+.pika-bubble-morph {
+	animation: pika-bubble-morph var(--dur-morph) var(--ease-out-quint) both;
+}
+
+@keyframes pika-approval-check {
+	from {
+		stroke-dashoffset: 20;
+	}
+	to {
+		stroke-dashoffset: 0;
+	}
+}
+
+.pika-approval-check {
+	stroke-dasharray: 20;
+	stroke-dashoffset: 0;
+	animation: pika-approval-check var(--dur-check) var(--ease-out-quint) both;
+}
+
+@keyframes pika-rollback-nudge {
+	0%,
+	100% {
+		transform: translateX(0);
+	}
+	22% {
+		transform: translateX(-3px);
+	}
+	48% {
+		transform: translateX(3px);
+	}
+	72% {
+		transform: translateX(-1.5px);
+	}
+}
+
+.pika-rollback-nudge {
+	animation: pika-rollback-nudge var(--dur-nudge) var(--ease-out-cubic);
+}
+
+@keyframes pika-hairline-sweep {
+	from {
+		transform: translateX(-110%);
+	}
+	to {
+		transform: translateX(260%);
+	}
+}
+
+.pika-hairline-sweep {
+	position: relative;
+	overflow: hidden;
+}
+
+.pika-hairline-sweep::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	width: 42%;
+	background: linear-gradient(90deg, transparent, var(--color-blue-glyph), transparent);
+	animation: pika-hairline-sweep 1150ms ease-in-out infinite;
+	will-change: transform;
+}
+
+@keyframes pika-working-turn {
+	from {
+		transform: rotate(0deg);
+	}
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+@keyframes pika-cursor-breath {
+	0%,
+	100% {
+		opacity: 0.72;
+	}
+	50% {
+		opacity: 0.18;
+	}
+}
+
+.pika-stream-cursor {
+	animation: pika-cursor-breath 920ms ease-in-out infinite;
+}
+
+@keyframes pika-val-roll {
+	from {
+		opacity: 0.45;
+		transform: translateY(2px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.pika-val-roll {
+	animation: pika-val-roll var(--dur-micro) var(--ease-out-expo);
+}
+
+@keyframes pika-restore-wash {
+	from {
+		background-color: var(--color-red-soft);
+	}
+	to {
+		background-color: transparent;
+	}
+}
+
+.pika-restore-wash {
+	animation: pika-restore-wash var(--dur-wash) var(--ease-out-expo);
+}
+
 @media (prefers-reduced-motion: reduce) {
+	:root {
+		--dur-instant: 0ms;
+		--dur-fast: 0ms;
+		--dur-normal: 0ms;
+		--dur-deliberate: 0ms;
+		--dur-press: 0ms;
+		--dur-hover: 0ms;
+		--dur-exit: 0ms;
+		--dur-fade-out: 0ms;
+		--dur-dialog-out: 0ms;
+		--dur-micro: 0ms;
+		--dur-enter: 0ms;
+		--dur-collapse: 0ms;
+		--dur-dialog-in: 0ms;
+		--dur-check: 0ms;
+		--dur-panel: 0ms;
+		--dur-morph: 0ms;
+		--dur-nudge: 0ms;
+		--dur-meter: 0ms;
+		--dur-wash: 0ms;
+		--dur-spin: 0ms;
+		--shift-xs: 0px;
+		--shift-sm: 0px;
+		--shift-md: 0px;
+		--scale-pop: 1;
+		--scale-press: 1;
+	}
 	.row-in,
 	.menu-in,
 	.running-dot,
 	.skeleton,
 	.hud-pop,
-	.hud-sonar-ring {
+	.hud-sonar-ring,
+	.pika-bubble-morph,
+	.pika-approval-check,
+	.pika-rollback-nudge,
+	.pika-hairline-sweep::after,
+	.pika-stream-cursor,
+	.pika-val-roll,
+	.pika-restore-wash {
 		animation: none;
 	}
-	* {
-		transition-duration: 0ms !important;
+	.pika-approval-check {
+		stroke-dashoffset: 0;
+	}
+	.pika-hairline-sweep::after {
+		width: 100%;
+		opacity: 0.45;
+		will-change: auto;
+	}
+	.pika-stream-cursor {
+		opacity: 0.5;
 	}
 }
 

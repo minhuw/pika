@@ -12,8 +12,11 @@ function CollapsibleTrigger({ className, ...props }: CollapsiblePrimitive.Trigge
 	return <CollapsiblePrimitive.Trigger data-slot="collapsible-trigger" className={cn(className)} {...props} />;
 }
 
+const COLLAPSIBLE_PANEL =
+	"h-(--collapsible-panel-height) overflow-hidden transition-[height,opacity] duration-(--dur-panel) ease-(--ease-out-quint) data-starting-style:h-0 data-starting-style:opacity-0 data-closed:duration-(--dur-collapse) data-closed:ease-(--ease-out-cubic) data-ending-style:h-0 data-ending-style:opacity-0 motion-reduce:transition-none";
+
 function CollapsiblePanel({ className, ...props }: CollapsiblePrimitive.Panel.Props) {
-	return <CollapsiblePrimitive.Panel data-slot="collapsible-panel" className={cn(className)} {...props} />;
+	return <CollapsiblePrimitive.Panel data-slot="collapsible-panel" className={cn(COLLAPSIBLE_PANEL, className)} {...props} />;
 }
 
 export { Collapsible, CollapsiblePanel, CollapsibleTrigger };

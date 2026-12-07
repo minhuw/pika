@@ -12,7 +12,7 @@ function Popover(props: PopoverPrimitive.Root.Props) {
 }
 
 const POPOVER_POPUP =
-	"z-50 max-h-(--available-height) overflow-y-auto rounded-[6px] border border-menu-line bg-float text-[13px] text-ink shadow-float outline-none";
+	"z-50 max-h-(--available-height) origin-(--transform-origin) overflow-y-auto rounded-[6px] border border-menu-line bg-float text-[13px] text-ink shadow-float outline-none transition-[opacity,scale,translate] duration-(--dur-enter) ease-(--ease-out-expo) data-starting-style:opacity-0 data-starting-style:scale-[var(--scale-pop)] data-[side=top]:data-starting-style:translate-y-1 data-[side=bottom]:data-starting-style:-translate-y-1 data-[side=right]:data-starting-style:-translate-x-1 data-[side=inline-end]:data-starting-style:-translate-x-1 data-[side=left]:data-starting-style:translate-x-1 data-[side=inline-start]:data-starting-style:translate-x-1 data-ending-style:opacity-0 data-ending-style:scale-[0.985] data-ending-style:duration-(--dur-exit) data-ending-style:ease-(--ease-exit) data-instant:duration-0 motion-reduce:transition-none";
 
 function PopoverContent({
 	anchor,

@@ -74,7 +74,7 @@ import {
 	type CheckoutMenuState,
 } from "./rail-menus";
 import { installRailTree } from "./rail-tree";
-import { markLabel, sectionMark, StatusGlyph, type PaneMark } from "./status";
+import { markLabel, sectionMark, StatusGlyph, WorkingRing, type PaneMark } from "./status";
 import { OTHER } from "./store";
 
 export type { AgentGroupBy } from "./agent-grouping";
@@ -2322,7 +2322,7 @@ export function NodeGlyph({ state, labelled = false }: { state: NodeLinkState; l
 			{state === "online" ? (
 				<span className="size-[6px] rounded-full bg-green-glyph" />
 			) : state === "connecting" ? (
-				<span className="ws-working-ring block size-[9px] rounded-full border-[1.5px] border-subtle border-t-transparent" />
+				<WorkingRing size={10} className="text-subtle" />
 			) : state === "error" ? (
 				<svg width="12" height="12" viewBox="0 0 12 12" className="text-red-glyph" aria-hidden="true">
 					<path d="M6 1 11.2 10.4H.8z" fill="currentColor" strokeLinejoin="round" />
@@ -3218,7 +3218,7 @@ function ThreadGlyph({ mark, unread = false }: { mark: PaneMark; unread?: boolea
 			{...(unread ? { "data-unread": "" } : {})}
 		>
 			{mark === "working" ? (
-				<span className="ws-working-ring block size-[10px] rounded-full border-[1.5px] border-blue-glyph border-t-transparent motion-reduce:border-t-blue-glyph/40" />
+				<WorkingRing size={11} />
 			) : mark === "stale" ? (
 				<span className="block size-[10px] rounded-full border-[1.5px] border-dashed border-subtle" />
 			) : mark === "waiting" ? (

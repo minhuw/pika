@@ -5,7 +5,7 @@
  */
 import { AlertDialog as AlertDialogPrimitive } from "@base-ui/react/alert-dialog";
 import type { ComponentProps } from "react";
-import { DIALOG_SHEET } from "./dialog";
+import { DIALOG_BACKDROP, DIALOG_SHEET } from "./dialog";
 import { usePortalContainer } from "./portal";
 import { cn } from "./utils";
 
@@ -17,7 +17,7 @@ function AlertDialogContent({ className, children, ...props }: AlertDialogPrimit
 	const container = usePortalContainer();
 	return (
 		<AlertDialogPrimitive.Portal container={container}>
-			<AlertDialogPrimitive.Backdrop data-slot="alert-dialog-overlay" className="fixed inset-0 isolate z-50 bg-black/30 dark:bg-black/50" />
+			<AlertDialogPrimitive.Backdrop data-slot="alert-dialog-overlay" className={DIALOG_BACKDROP} />
 			<AlertDialogPrimitive.Popup data-slot="alert-dialog-content" aria-modal="true" className={cn(DIALOG_SHEET, className)} {...props}>
 				{children}
 			</AlertDialogPrimitive.Popup>

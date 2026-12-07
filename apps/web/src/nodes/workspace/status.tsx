@@ -53,18 +53,57 @@ const MARK_LABELS: Record<PaneMark, string> = {
 
 export const markLabel = (mark: PaneMark): string => MARK_LABELS[mark];
 
-/** Starts every working ring at the same phase, so a column of them turns as one (Orca's `AgentWorkingSpinner`). */
-function syncPhase(event: AnimationEvent<HTMLSpanElement>): void {
-	if (event.animationName !== "blue-glyph-turn" || typeof event.currentTarget.getAnimations !== "function") return;
+/** Keyframe name shared with `.ws-working-ring` in `workspace.css` for phase-locked rotation. */
+export const WORKING_RING_ANIMATION = "ws-working-turn";
+
+/** Starts every working ring at the same phase, so every rail row, tab, and thread turns as one. */
+function syncPhase(event: AnimationEvent<SVGSVGElement>): void {
+	if (event.animationName !== WORKING_RING_ANIMATION || typeof event.currentTarget.getAnimations !== "function") return;
 	for (const animation of event.currentTarget.getAnimations()) {
-		if ("animationName" in animation && animation.animationName === "blue-glyph-turn") animation.startTime = 0;
+		if ("animationName" in animation && animation.animationName === WORKING_RING_ANIMATION) animation.startTime = 0;
 	}
 }
 
+export interface WorkingRingProps {
+	size?: number;
+	className?: string;
+}
+
 /**
- * A status glyph, one shape per state so colour is never the only cue (after Orca's `AgentStateDot`): a ring turning in
- * twelve steps while working (a dashed still ring when stale), a question bubble when it needs the user, a check when
- * done, a struck disc on failure, a hollow dot when idle, a dash when exited.
+ * Smooth GPU-composited SVG working ring (`ws-working-turn`, 900ms linear infinite), phase-locked across all
+ * mounted instances via `syncPhase`. Under reduced motion, renders a calm static 260° arc instead of spinning.
+ */
+export function WorkingRing({ size = 12, className }: WorkingRingProps) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 12 12"
+			fill="none"
+			aria-hidden="true"
+			data-working-ring=""
+			className={cx("ws-working-ring block shrink-0 text-blue-glyph motion-reduce:animate-none", className)}
+			onAnimationStart={syncPhase}
+		>
+			<circle cx="6" cy="6" r="4.4" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.5" className="motion-reduce:opacity-45" />
+			<circle
+				cx="6"
+				cy="6"
+				r="4.4"
+				stroke="currentColor"
+				strokeWidth="1.5"
+				strokeLinecap="round"
+				strokeDasharray="19 28"
+				className="motion-reduce:opacity-75"
+			/>
+		</svg>
+	);
+}
+
+/**
+ * A status glyph, one shape per state so colour is never the only cue (after Orca's `AgentStateDot`): a smooth
+ * phase-locked SVG ring while working (a dashed still ring when stale), a question bubble when it needs the user,
+ * a check when done, a struck disc on failure, a hollow dot when idle, a dash when exited.
  */
 export function StatusGlyph({ mark, className, size = 12 }: { mark: PaneMark; className?: string; size?: number }) {
 	const label = MARK_LABELS[mark];
@@ -78,10 +117,7 @@ export function StatusGlyph({ mark, className, size = 12 }: { mark: PaneMark; cl
 			data-pane-mark={mark}
 		>
 			{mark === "working" ? (
-				<span
-					className="ws-working-ring block size-[9px] rounded-full border-[1.5px] border-blue-glyph border-t-transparent motion-reduce:border-t-blue-glyph/40"
-					onAnimationStart={syncPhase}
-				/>
+				<WorkingRing size={size} />
 			) : mark === "stale" ? (
 				<svg width="10" height="10" viewBox="0 0 10 10" className="text-subtle" aria-hidden="true">
 					<circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeDasharray="2 1.8" />

@@ -81,23 +81,29 @@
 }
 
 /*
- * The working ring: twelve steps a second, all rings in phase, still under reduced motion. From Orca,
- * `src/renderer/src/assets/main.css` (`.agent-working-spinner`, MIT © 2026 Lovecast Inc.): one day per iteration, so
- * no animation event fires per turn; `status.tsx` anchors each ring's start at 0 so they turn together.
+ * Smooth GPU-composited working ring: linear 900ms rotation, all rings anchored to `animation.startTime = 0` in
+ * `status.tsx` (`syncPhase`) so every rail row, tab, and thread ring turns in exact phase lock; still under
+ * reduced motion.
  */
 @keyframes ws-working-turn {
+	from {
+		transform: rotate(0deg);
+	}
 	to {
-		transform: rotate(86400turn);
+		transform: rotate(360deg);
 	}
 }
 
 .ws-working-ring {
-	animation: ws-working-turn 86400s steps(1036800, end) infinite;
+	animation: ws-working-turn var(--dur-spin, 900ms) linear infinite;
+	transform-origin: center;
+	will-change: transform;
 }
 
 @media (prefers-reduced-motion: reduce) {
 	.ws-working-ring {
 		animation: none;
+		will-change: auto;
 	}
 	[data-workspace] .ws-ghost,
 	[data-workspace] .ws-nav-row,
@@ -144,8 +150,8 @@
 	[data-workspace] .ws-ghost {
 		color: var(--color-muted);
 		transition:
-			background-color 120ms ease,
-			color 120ms ease;
+			background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+			color var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 	[data-workspace] .ws-ghost:not(:disabled):hover {
 		background: var(--ws-hover);
@@ -161,9 +167,9 @@
 	[data-workspace] .ws-nav-row {
 		color: var(--color-muted);
 		transition:
-			background-color 120ms ease,
-			color 120ms ease,
-			box-shadow 120ms ease;
+			background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+			color var(--dur-fast, 120ms) var(--ease-standard, ease),
+			box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 	[data-workspace] .ws-nav-row:not(:disabled):hover {
 		background: var(--ws-hover);
@@ -179,11 +185,11 @@
 
 	[data-workspace] .ws-transition {
 		transition:
-			background-color 120ms ease,
-			border-color 120ms ease,
-			color 120ms ease,
-			opacity 120ms ease,
-			transform 120ms ease;
+			background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+			border-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+			color var(--dur-fast, 120ms) var(--ease-standard, ease),
+			opacity var(--dur-fast, 120ms) var(--ease-standard, ease),
+			transform var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 }
 

@@ -19,14 +19,11 @@ function ToastViewport({ className, ...props }: ToastPrimitive.Viewport.Props) {
 	);
 }
 
+const TOAST_ROOT =
+	"flex items-center gap-3 rounded-[6px] border border-menu-line bg-float px-3 py-2 text-[13px] text-ink shadow-float outline-none transition-[opacity,scale,translate] duration-(--dur-panel) ease-(--ease-out-quint) focus-visible:outline-2 focus-visible:outline-accent data-starting-style:opacity-0 data-starting-style:translate-y-2 data-starting-style:scale-[0.98] data-ending-style:opacity-0 data-ending-style:translate-y-1 data-ending-style:duration-(--dur-micro) data-ending-style:ease-(--ease-exit) motion-reduce:transition-none";
+
 function Toast({ className, ...props }: ToastPrimitive.Root.Props) {
-	return (
-		<ToastPrimitive.Root
-			data-slot="toast"
-			className={cn("flex items-center gap-3 rounded-[6px] border border-menu-line bg-float px-3 py-2 text-[13px] text-ink shadow-float outline-none focus-visible:outline-2 focus-visible:outline-accent", className)}
-			{...props}
-		/>
-	);
+	return <ToastPrimitive.Root data-slot="toast" className={cn(TOAST_ROOT, className)} {...props} />;
 }
 
 function ToastTitle({ className, ...props }: ToastPrimitive.Title.Props) {
