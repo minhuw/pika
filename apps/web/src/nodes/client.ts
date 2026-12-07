@@ -45,8 +45,41 @@ import {
 	type StopTaskTarget,
 	type TerminalInfo,
 } from "./contract";
+import { FileListCache, loadFilePathsSWR, sharedFileListCache } from "./file-list-cache";
 import { NodeFiles } from "./files";
 import { clientIdentity, webCryptoAvailable, type KeyStore, type PinnedNode } from "./identity";
+import {
+	agentLane,
+	buildResolvedApprovalRecord,
+	checkoutLane,
+	EMPTY_AGENT_MUTATION_META,
+	extractApprovalResolutionRequestId,
+	hasSelfdriveMode,
+	OptimisticLedger,
+	parseSelfdrivePromptIntent,
+	projectAgents,
+	projectCheckouts,
+	projectTerminals,
+	settleApprovalRecord,
+	settleApprovalRecordNotFound,
+	stopTaskTargetKey,
+	termLane,
+	type AgentMutationMeta,
+	type AgentRollbackInfo,
+	type ApprovalOutcomeTone,
+	type OptimisticMutation,
+	type ResolvedApprovalRecord,
+} from "./optimistic-ledger";
+import {
+	BUILTIN_AGENT_SLASH_COMMANDS,
+	BUILTIN_CONVERSATION_SLASH_COMMANDS,
+	builtinSlashCommands,
+	LearnedSlashCommandsStore,
+	resolveSlashCommands,
+	sanitizeSlashCommands,
+	slashCommandsEqual,
+	type SlashStorageLike,
+} from "./slash-commands";
 import { NodeSocket, OpenRefused, type NodeSocketOptions, type SocketCloseInfo, type SocketStatus } from "./socket";
 import {
 	AgentStreamStore,
@@ -58,11 +91,46 @@ import {
 
 export {
 	AgentStreamStore,
+	BUILTIN_AGENT_SLASH_COMMANDS,
+	BUILTIN_CONVERSATION_SLASH_COMMANDS,
+	builtinSlashCommands,
+	EMPTY_AGENT_MUTATION_META,
 	EMPTY_AGENT_STREAM_SNAPSHOT,
+	FileListCache,
+	loadFilePathsSWR,
+	OptimisticLedger,
+	resolveSlashCommands,
+	sharedFileListCache,
+	stopTaskTargetKey,
+	type AgentMutationMeta,
+	type AgentRollbackInfo,
 	type AgentStreamSnapshot,
+	type ApprovalOutcomeTone,
+	type OptimisticMutation,
+	type ResolvedApprovalRecord,
 	type StreamingBashState,
 	type StreamingMessageState,
 };
+
+/** Grace period before sending wire `agent.detach` after tab switch so rapid A <-> B <-> C switching is 0 RTT. */
+export const DETACH_GRACE_MS = 15_000;
+/** Maximum concurrent warm attachments per node before evicting the oldest grace-pending attachment. */
+export const MAX_WARM_ATTACHMENTS = 6;
+/** Bounded LRU count of warm hydrated `AgentThreadState` entries retained per node. */
+export const MAX_WARM_THREADS = 24;
+/** Approximate memory budget (~32 MiB) per node for warm threads, shedding `loadedEntries` blobs first. */
+export const MAX_WARM_THREAD_BUDGET_BYTES = 32 * 1024 * 1024;
+
+export type AgentThreadHydrationState = "unloaded" | "loading" | "hydrated";
+
+const CONVERSATION_TOOL_KEYS = ["memory", "web", "browser", "mcp"] as const;
+const DEFAULT_CONVERSATION_TOOLS: ConversationTools = {
+	memory: false,
+	web: false,
+	browser: false,
+	mcp: false,
+};
+const FS_MUTATING_TOOLS: ReadonlySet<string> = new Set(["write", "edit", "bash", "write_file", "edit_file", "multi_edit", "apply_patch"]);
 
 /** Channel closes after which the page opens a new channel on its own; any other close waits for the user. */
 const TRANSIENT = new Set(["disconnected", "node_offline", "client_gone"]);
@@ -97,6 +165,8 @@ export interface AgentHostExitState {
 export interface AgentThreadState {
 	agentId: string;
 	attached: boolean;
+	/** Suppresses empty-state flash while an uncached `agent.attach` is in flight. */
+	hydrationState?: AgentThreadHydrationState;
 	generation: number;
 	sessionId: string;
 	leafId: string | null;
@@ -115,6 +185,14 @@ export interface AgentThreadState {
 	loadedEntries: Record<string, string>;
 	notices: AgentNoticeItem[];
 	availableCommands?: AgentSlashCommand[];
+	/** Last non-empty authoritative slash command list observed for this thread. */
+	lastKnownCommands?: AgentSlashCommand[];
+	/** Persistent compact settled/in-flight approval records for this thread (Locked Decision #2). */
+	resolvedApprovals?: readonly ResolvedApprovalRecord[];
+	/** True while an atomic `/new`, `/fork`, or `navigate_tree` session swap is fetching fresh entries. */
+	rotating?: boolean;
+	/** True while a manual `compact` command is in flight. */
+	compacting?: boolean;
 }
 
 export interface NodeView {
@@ -131,6 +209,13 @@ export interface NodeView {
 	agentsListed?: boolean;
 	/** Paged/ranged DAG threads keyed by `agentId`. */
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
+	/** Per-agent optimistic mutation metadata projected from the unified `OptimisticLedger`. */
+	agentMutationMeta?: ReadonlyMap<string, AgentMutationMeta>;
+	/** Tier 1 learned slash commands per agent kind on this node. */
+	learnedCommands?: {
+		readonly agent?: readonly AgentSlashCommand[];
+		readonly conversation?: readonly AgentSlashCommand[];
+	};
 	/**
 	 * The node's checkouts (NODE.md, "Checkouts"), kept current by `checkouts.changed`; the last known ones while it is
 	 * not connected. Undefined until a channel lists them; empty from a daemon without the `checkouts` capability.
@@ -176,6 +261,26 @@ export interface NodesClientOptions {
 	label: string;
 	socket?: NodeSocketOptions;
 	localTrust?: LocalNodeTrustProvider;
+	/** Optional storage override for Tier 1 learned slash commands (defaults to `localStorage`). */
+	slashCommandStorage?: SlashStorageLike;
+}
+
+interface CoalescedWaiter<T> {
+	resolve: (value: T) => void;
+	reject: (error: unknown) => void;
+}
+
+interface ToolsCoalescerState {
+	inFlight: boolean;
+	dirty: boolean;
+	pendingWaiters: CoalescedWaiter<AgentInfo>[];
+}
+
+interface ArchiveCoalescerState {
+	inFlight: boolean;
+	dirty: boolean;
+	includePinned: boolean;
+	pendingWaiters: CoalescedWaiter<AgentInfo>[];
 }
 
 interface NodeEntry {
@@ -184,24 +289,41 @@ interface NodeEntry {
 	channel?: NodeChannel;
 	/** The ready channel's file layer, made on first use. */
 	files?: NodeFiles;
+	/** Authoritative server-confirmed terminals. */
+	rawTerminals: TerminalInfo[];
+	/** Projected terminals (`rawTerminals` + `OptimisticLedger`). */
 	terminals: TerminalInfo[];
 	/** The channel whose `term.list` answered last. */
 	listedBy?: NodeChannel;
+	/** Authoritative server-confirmed agents (NEVER holds unconfirmed optimistic overlays). */
+	rawAgents: AgentInfo[];
+	/** Projected agents (`rawAgents` + `OptimisticLedger` + `resolvedApprovals`). */
 	agents: AgentInfo[];
+	/** Per-agent mutation metadata derived from `OptimisticLedger`. */
+	agentMutationMeta: ReadonlyMap<string, AgentMutationMeta>;
 	/** The channel whose `agent.list` answered last. */
 	agentsListedBy?: NodeChannel;
+	/** Unified optimistic mutation ledger for this node. */
+	ledger: OptimisticLedger;
+	/** Bounded LRU warm threads (`MAX_WARM_THREADS = 24`). */
 	agentThreads: Map<string, AgentThreadState>;
+	/** Insertion-ordered LRU tracker of `agentId`s in `agentThreads` (oldest first). */
+	threadLru: Set<string>;
+	/** Agents currently attached on the wire (foreground + grace-warm). */
 	activeAgentAttachments: Set<string>;
+	/** Grace-delayed detach timers (`DETACH_GRACE_MS = 15_000`, oldest scheduled first). */
+	graceDetachTimers: Map<string, { timer: ReturnType<typeof setTimeout>; scheduledAt: number }>;
 	attachingAgents: Map<string, { channel: NodeChannel; promise: Promise<Results["agent.attach"]> }>;
+	prefetchingAgents: Map<string, { channel: NodeChannel; promise: Promise<Results["agent.attach"] | undefined> }>;
 	agentSyncAttemptedLeaf: Map<string, string>;
-	agentConfigSeq: Map<string, number>;
-	pendingAgentConfig: Map<
-		string,
-		{
-			seq: number;
-			patch: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">>;
-		}
-	>;
+	toolsCoalescers: Map<string, ToolsCoalescerState>;
+	archiveCoalescers: Map<string, ArchiveCoalescerState>;
+	inFlightCompact: Map<string, Promise<AgentCommandResponse>>;
+	inFlightAbort: Map<string, Promise<AgentCommandResponse>>;
+	inFlightStopTask: Map<string, Promise<AgentStopTaskResult>>;
+	/** Authoritative server-confirmed checkouts. */
+	rawCheckouts?: Checkout[];
+	/** Projected checkouts (`rawCheckouts` + `OptimisticLedger`). */
 	checkouts?: Checkout[];
 	checkoutsTruncated?: boolean;
 	error?: string;
@@ -279,6 +401,7 @@ function emptyThread(agentId: string, attached: boolean, agent?: AgentInfo): Age
 	return {
 		agentId,
 		attached,
+		hydrationState: "unloaded",
 		generation: agent?.generation ?? 0,
 		sessionId: agent?.sessionId ?? "",
 		leafId: agent?.leafId ?? null,
@@ -292,7 +415,54 @@ function emptyThread(agentId: string, attached: boolean, agent?: AgentInfo): Age
 		processes: [],
 		loadedEntries: {},
 		notices: [],
+		resolvedApprovals: [],
+		rotating: false,
+		compacting: false,
 	};
+}
+
+function estimateValueBytes(value: unknown, depth = 0): number {
+	if (value === null || value === undefined) return 8;
+	if (typeof value === "string") return value.length * 2 + 16;
+	if (typeof value === "number" || typeof value === "boolean") return 16;
+	if (depth >= 5) return 64;
+	if (Array.isArray(value)) {
+		let total = 32;
+		const limit = Math.min(value.length, 64);
+		for (let i = 0; i < limit; i++) total += estimateValueBytes(value[i], depth + 1);
+		if (value.length > limit) total += (value.length - limit) * 64;
+		return total;
+	}
+	if (typeof value === "object") {
+		let total = 48;
+		for (const v of Object.values(value as Record<string, unknown>)) {
+			total += estimateValueBytes(v, depth + 1);
+		}
+		return total;
+	}
+	return 16;
+}
+
+function estimateLoadedEntriesBytes(loadedEntries: Record<string, string>): number {
+	let bytes = 0;
+	for (const text of Object.values(loadedEntries)) {
+		bytes += text.length * 2 + 32;
+	}
+	return bytes;
+}
+
+function estimateThreadBytes(thread: AgentThreadState): number {
+	let bytes = estimateLoadedEntriesBytes(thread.loadedEntries);
+	for (const entry of thread.entries) {
+		bytes += estimateValueBytes(entry);
+	}
+	return bytes;
+}
+
+function extractAvailableCommands(payload: unknown): AgentSlashCommand[] | undefined {
+	const rec = asRecord(payload);
+	if (!rec || !Array.isArray(rec.availableCommands)) return undefined;
+	return sanitizeSlashCommands(rec.availableCommands);
 }
 
 function lastLoadedEntryId(thread: AgentThreadState | undefined): string | undefined {
@@ -616,6 +786,7 @@ export class NodesClient {
 	#socket: NodeSocket | undefined;
 	#entries = new Map<string, NodeEntry>();
 	#streamStore = new AgentStreamStore();
+	#learnedCommands: LearnedSlashCommandsStore;
 	#listeners = new Set<() => void>();
 	#eventListeners = new Set<(node: string, event: NodeEvent) => void>();
 	#snapshot: NodesSnapshot = { status: "loading", nodes: [] };
@@ -626,6 +797,9 @@ export class NodesClient {
 
 	constructor(options: NodesClientOptions) {
 		this.#options = options;
+		this.#learnedCommands = new LearnedSlashCommandsStore({
+			...(options.slashCommandStorage ? { storage: options.slashCommandStorage } : {}),
+		});
 	}
 
 	async start(): Promise<void> {
@@ -670,6 +844,8 @@ export class NodesClient {
 		for (const entry of this.#entries.values()) {
 			clearTimeout(entry.retryTimer);
 			entry.retryTimer = undefined;
+			this.#clearAllGraceTimers(entry);
+			entry.ledger.dispose();
 			entry.channel?.close("closed");
 		}
 		this.#streamStore.dispose();
@@ -694,6 +870,113 @@ export class NodesClient {
 	/** Records a persisted `entry.id -> liveKey` handoff mapping (e.g. optimistic user bubble or streaming message identity). */
 	recordAgentHandoffKey(node: string, agentId: string, entryId: string, liveKey: string): void {
 		this.#streamStore.recordHandoffKey(node, agentId, entryId, liveKey);
+	}
+
+	/** Returns per-agent optimistic mutation metadata from the unified `OptimisticLedger` (or `EMPTY_AGENT_MUTATION_META`). */
+	getAgentMutationMeta(node: string, agentId: string): AgentMutationMeta {
+		const entry = this.#entries.get(node);
+		return entry?.agentMutationMeta.get(agentId) ?? EMPTY_AGENT_MUTATION_META;
+	}
+
+	/** Returns the Tier 1 learned slash commands cached for `(node, kind)` (empty array if none learned yet). */
+	learnedCommands(node: string, kind: AgentKind = "agent"): readonly AgentSlashCommand[] {
+		return this.#learnedCommands.get(node, kind);
+	}
+
+	/**
+	 * Resolves effective slash commands across all 3 tiers:
+	 * live `thread.availableCommands` -> Tier 1 per-`(node, kind)` learned cache -> Tier 0 static built-ins.
+	 */
+	resolveCommands(node: string, agentId: string | undefined, kind: AgentKind = "agent"): readonly AgentSlashCommand[] {
+		const entry = this.#entries.get(node);
+		const thread = agentId ? entry?.agentThreads.get(agentId) : undefined;
+		const live = thread?.availableCommands ?? thread?.lastKnownCommands;
+		const resolvedKind: AgentKind =
+			agentId && entry?.agents.find((a) => a.agentId === agentId)?.kind === "conversation" ? "conversation" : kind;
+		return resolveSlashCommands(resolvedKind, live, this.#learnedCommands.get(node, resolvedKind));
+	}
+
+	/** Starts a seq-guarded optimistic agent name overlay for HTTP session renames (`PATCH /api/v1/sessions/:id`). */
+	beginOptimisticAgentName(
+		node: string,
+		agentId: string,
+		name: string | null,
+	): { commit: (confirmedName?: string | null) => void; rollback: (errorMessage?: string) => void } {
+		const entry = this.#entry(node);
+		const lane = agentLane(agentId, "name");
+		const mutation = entry.ledger.begin({
+			lane,
+			entityKind: "agent",
+			entityId: agentId,
+			patch: { kind: "name", name },
+		});
+		this.#reprojectAgents(entry);
+		this.#emit();
+		return {
+			commit: (confirmedName) => {
+				const finalName = confirmedName !== undefined ? confirmedName : name;
+				const idx = entry.rawAgents.findIndex((a) => a.agentId === agentId);
+				const active = entry.ledger.get(lane);
+				if (idx >= 0 && (active !== undefined || entry.ledger.currentSeq(lane) === mutation.seq)) {
+					const raw = entry.rawAgents[idx]!;
+					const cleaned = finalName ? sanitize(finalName).trim() : "";
+					const nextRaw = { ...raw };
+					if (cleaned) nextRaw.name = cleaned;
+					else delete nextRaw.name;
+					entry.rawAgents = entry.rawAgents.map((item, i) => (i === idx ? nextRaw : item));
+				}
+				entry.ledger.confirm(lane, mutation.seq);
+				this.#reprojectAgents(entry);
+				this.#emit();
+			},
+			rollback: (errorMessage) => {
+				if (entry.ledger.rollback(lane, mutation.seq, errorMessage)) {
+					this.#reprojectAgents(entry);
+					this.#emit();
+				}
+			},
+		};
+	}
+
+	/** Starts a seq-guarded optimistic `workspaceId` overlay for HTTP workspace moves. */
+	beginOptimisticAgentWorkspace(
+		node: string,
+		agentId: string,
+		workspaceId: string | null,
+	): { commit: () => void; rollback: (errorMessage?: string) => void } {
+		const entry = this.#entry(node);
+		const lane = agentLane(agentId, "workspaceId");
+		const mutation = entry.ledger.begin({
+			lane,
+			entityKind: "agent",
+			entityId: agentId,
+			patch: { kind: "workspaceId", workspaceId },
+		});
+		this.#reprojectAgents(entry);
+		this.#emit();
+		return {
+			commit: () => {
+				const idx = entry.rawAgents.findIndex((a) => a.agentId === agentId);
+				const active = entry.ledger.get(lane);
+				if (idx >= 0 && (active !== undefined || entry.ledger.currentSeq(lane) === mutation.seq)) {
+					const raw = entry.rawAgents[idx]!;
+					if (raw.kind !== "conversation") {
+						const { workspaceId: _old, ...rest } = raw;
+						const nextRaw = workspaceId ? { ...rest, workspaceId } : rest;
+						entry.rawAgents = entry.rawAgents.map((item, i) => (i === idx ? nextRaw : item));
+					}
+				}
+				entry.ledger.confirm(lane, mutation.seq);
+				this.#reprojectAgents(entry);
+				this.#emit();
+			},
+			rollback: (errorMessage) => {
+				if (entry.ledger.rollback(lane, mutation.seq, errorMessage)) {
+					this.#reprojectAgents(entry);
+					this.#emit();
+				}
+			},
+		};
 	}
 
 	/** The client's P-256 identity SPKI (base64url) once loaded. */
@@ -834,10 +1117,29 @@ export class NodesClient {
 		channel?.notify({ type: "pane.unread", terminalId }).catch((error: unknown) => this.#fail(node, error));
 	}
 
-	/** `term.rename`: the name every client shows for the terminal; null clears it. */
+	/** `term.rename`: the name every client shows for the terminal; null clears it (0ms optimistic + rollback). */
 	async renameTerminal(node: string, terminalId: string, label: string | null): Promise<void> {
-		const { terminal } = await this.#request(node, (channel) => channel.request("term.rename", { terminalId, label }));
-		this.#added(node, terminal);
+		const entry = this.#entry(node);
+		const lane = termLane(terminalId, "label");
+		const mutation = entry.ledger.begin({
+			lane,
+			entityKind: "terminal",
+			entityId: terminalId,
+			patch: { kind: "termLabel", label },
+		});
+		this.#reprojectTerminals(entry);
+		this.#emit();
+		try {
+			const { terminal } = await this.#request(node, (channel) => channel.request("term.rename", { terminalId, label }));
+			entry.ledger.confirm(lane, mutation.seq);
+			this.#added(node, terminal);
+		} catch (error) {
+			if (entry.ledger.rollback(lane, mutation.seq)) {
+				this.#reprojectTerminals(entry);
+				this.#emit();
+			}
+			throw error;
+		}
 	}
 
 	/** What the node's daemon offers (`welcome.capabilities`); empty while it is not connected. */
@@ -857,7 +1159,8 @@ export class NodesClient {
 		const channel = this.channel(node);
 		const { terminals } = await this.#request(node, (current) => current.request("term.list", {}));
 		const entry = this.#entry(node);
-		entry.terminals = terminals.map(cleanTerminal);
+		entry.rawTerminals = terminals.map(cleanTerminal);
+		this.#reprojectTerminals(entry);
 		if (channel && entry.channel === channel) entry.listedBy = channel;
 		this.#emit();
 	}
@@ -869,7 +1172,8 @@ export class NodesClient {
 		const entry = this.#entry(node);
 		const channel = this.channel(node);
 		if (!this.capabilities(node).has("agent")) {
-			entry.agents = [];
+			entry.rawAgents = [];
+			this.#reprojectAgents(entry);
 			if (channel && entry.channel === channel) entry.agentsListedBy = channel;
 			this.#emit();
 			return;
@@ -878,42 +1182,139 @@ export class NodesClient {
 			current.request("agent.list", includeArchived ? { includeArchived: true } : {}),
 		);
 		const cleanedAgents = agents.map(cleanAgent);
-		entry.agents = cleanedAgents;
+		entry.rawAgents = cleanedAgents;
 		const streamNotifiers: Array<(() => void) | null> = [];
 		for (const agent of cleanedAgents) {
+			entry.ledger.reconcile("agent", agent.agentId, agent);
 			streamNotifiers.push(this.#streamStore.setTelemetry(node, agent.agentId, agent.telemetry, agent.contextUsage, { sync: true }));
 		}
+		this.#reprojectAgents(entry);
 		if (channel && entry.channel === channel) entry.agentsListedBy = channel;
 		this.#emitWithStream(streamNotifiers);
 	}
 
 	/** `agent.spawn`: starts a managed headless `AgentSession` on `node`. */
 	async spawnAgent(node: string, params: Requests["agent.spawn"]): Promise<AgentInfo> {
-		const { agent } = await this.#ask(node, "agent.spawn", params);
-		const cleaned = cleanAgent(agent);
-		this.#upsertAgent(node, cleaned);
+		const res = await this.#ask(node, "agent.spawn", params);
+		const cleaned = cleanAgent(res.agent);
+		const cmds = extractAvailableCommands(res);
+		this.#upsertAgent(node, cleaned, { ...(cmds ? { incomingCommands: cmds } : {}) });
 		return cleaned;
 	}
 
 	/**
-	 * `agent.attach({ agentId, afterEntryId?, limit })`: attaches to an agent's paged/ranged DAG stream and
-	 * remembers it for automatic reconnect re-attach.
+	 * Read-only hover/focus prefetch: calls disk-only `agent.attach` (`0 MB` worker RAM) and caches the
+	 * hydrated entries in the bounded 24-thread LRU without leaking server-side stream subscriptions.
+	 * Deduplicated and skipped when the thread is already `hydrated`, `loading`, or attached.
+	 */
+	async prefetchAgent(
+		node: string,
+		agentId: string,
+		options: { limit?: number } = {},
+	): Promise<Results["agent.attach"] | undefined> {
+		const entry = this.#entry(node);
+		const channel = this.channel(node);
+		if (!channel || !this.capabilities(node).has("agent")) return undefined;
+
+		const existing = entry.agentThreads.get(agentId);
+		if (existing?.hydrationState === "hydrated" || existing?.hydrationState === "loading") {
+			return undefined;
+		}
+		if (entry.activeAgentAttachments.has(agentId)) return undefined;
+
+		const inFlightAttach = entry.attachingAgents.get(agentId);
+		if (inFlightAttach && inFlightAttach.channel === channel) return inFlightAttach.promise;
+
+		const inFlightPrefetch = entry.prefetchingAgents.get(agentId);
+		if (inFlightPrefetch && inFlightPrefetch.channel === channel) return inFlightPrefetch.promise;
+
+		const limit = options.limit ?? 80;
+		const promise = (async (): Promise<Results["agent.attach"] | undefined> => {
+			try {
+				const result = await this.#ask(node, "agent.attach", { agentId, limit });
+				const stillAttached = entry.activeAgentAttachments.has(agentId) && entry.channel === channel;
+				const hydrated = this.#commitAttachResult(node, entry, agentId, result, {
+					channel,
+					afterEntryId: undefined,
+					resetEntries: false,
+					stillAttached,
+				});
+				if (!stillAttached && entry.channel === channel) {
+					void channel.request("agent.detach", { agentId }).catch(() => {});
+				}
+				return hydrated;
+			} catch {
+				const promoted = entry.activeAgentAttachments.has(agentId);
+				if (promoted) {
+					const cur = entry.agentThreads.get(agentId);
+					if (cur?.hydrationState === "loading") {
+						const nextMap = new Map(entry.agentThreads);
+						nextMap.set(agentId, { ...cur, hydrationState: "unloaded" });
+						entry.agentThreads = nextMap;
+						this.#emit();
+					}
+				}
+				return undefined;
+			}
+		})();
+
+		entry.prefetchingAgents.set(agentId, { channel, promise });
+		try {
+			return await promise;
+		} finally {
+			if (entry.prefetchingAgents.get(agentId)?.promise === promise) {
+				entry.prefetchingAgents.delete(agentId);
+			}
+		}
+	}
+
+	/**
+	 * `agent.attach({ agentId, afterEntryId?, limit })`: attaches to an agent's paged/ranged DAG stream,
+	 * cancels any pending 15s grace detach (0 RTT when warm), and remembers it for automatic reconnect re-attach.
 	 */
 	async attachAgent(
 		node: string,
 		agentId: string,
-		options: { afterEntryId?: string; limit?: number; force?: boolean } = {},
+		options: { afterEntryId?: string; limit?: number; force?: boolean; resetEntries?: boolean } = {},
 	): Promise<Results["agent.attach"]> {
 		const entry = this.#entry(node);
 		const channel = this.channel(node);
+		this.#cancelGraceDetach(entry, agentId);
 		entry.activeAgentAttachments.add(agentId);
 		const existing = entry.agentThreads.get(agentId);
+		if (existing) {
+			this.#touchThreadLru(entry, agentId);
+		}
+		this.#enforceWarmAttachments(node, entry, agentId);
+
 		if (channel) {
 			const inFlight = entry.attachingAgents.get(agentId);
 			if (inFlight && inFlight.channel === channel) {
 				return inFlight.promise;
 			}
-			if (!options.force && existing?.attached && options.afterEntryId === undefined && options.limit === undefined) {
+			const inFlightPrefetch = entry.prefetchingAgents.get(agentId);
+			if (inFlightPrefetch && inFlightPrefetch.channel === channel && !options.force && !options.resetEntries) {
+				if (!existing || existing.hydrationState !== "hydrated") {
+					const rawAgent = entry.rawAgents.find((a) => a.agentId === agentId);
+					const base = existing ?? emptyThread(agentId, false, rawAgent);
+					const nextMap = new Map(entry.agentThreads);
+					nextMap.set(agentId, { ...base, hydrationState: "loading" });
+					entry.agentThreads = nextMap;
+					this.#touchThreadLru(entry, agentId);
+					this.#emit();
+				}
+				const prefetched = await inFlightPrefetch.promise;
+				if (prefetched) return prefetched;
+			}
+			if (
+				!options.force &&
+				!options.resetEntries &&
+				existing?.attached &&
+				existing.hydrationState === "hydrated" &&
+				!existing.rotating &&
+				options.afterEntryId === undefined &&
+				options.limit === undefined
+			) {
 				const existingAgent = entry.agents.find((a) => a.agentId === agentId);
 				return {
 					generation: existing.generation,
@@ -930,89 +1331,53 @@ export class NodesClient {
 				};
 			}
 		}
+
+		// Suppress empty-state flash while an uncached `agent.attach` is in flight.
+		if (!existing || existing.hydrationState !== "hydrated") {
+			const rawAgent = entry.rawAgents.find((a) => a.agentId === agentId);
+			const base = existing ?? emptyThread(agentId, false, rawAgent);
+			if (base.hydrationState !== "loading" || !existing) {
+				const nextMap = new Map(entry.agentThreads);
+				nextMap.set(agentId, { ...base, hydrationState: "loading" });
+				entry.agentThreads = nextMap;
+				this.#touchThreadLru(entry, agentId);
+				this.#emit();
+			}
+		}
+
 		// Never advance the incremental sync cursor from `existing.leafId` (which `agent.status`
-		// updates without delivering entries); always anchor on the last actually-loaded entry.
-		const afterEntryId = options.afterEntryId ?? lastLoadedEntryId(existing);
+		// updates without delivering entries) or from a pre-rotation session; always anchor on loaded entries.
+		const resetEntries = Boolean(options.resetEntries || existing?.rotating);
+		const afterEntryId = resetEntries ? undefined : (options.afterEntryId ?? lastLoadedEntryId(existing));
 		const limit = options.limit ?? 200;
 		const promise = (async () => {
-			const result = await this.#ask(node, "agent.attach", {
-				agentId,
-				...(afterEntryId ? { afterEntryId } : {}),
-				limit,
-			});
-			const cleanedPending = Array.isArray(result.pendingRequests)
-				? result.pendingRequests
-						.map((req) => parsePendingAgentUIRequest(req))
-						.filter((req): req is PendingAgentUIRequest => req !== undefined)
-				: [];
-			const cleanedCommands = parseSlashCommands(result.availableCommands);
-			const runState = normalizeRunState(result.runState);
-			if (result.agent) {
-				this.#upsertAgent(node, cleanAgent({ ...result.agent, runState, pendingRequests: cleanedPending }));
-			} else {
-				const idx = entry.agents.findIndex((a) => a.agentId === agentId);
-				if (idx >= 0) {
-					const existingAgent = entry.agents[idx]!;
-					entry.agents = entry.agents.map((item, i) =>
-						i === idx
-							? {
-									...existingAgent,
-									generation: result.generation,
-									sessionId:
-										typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : existingAgent.sessionId,
-									leafId: result.leafId !== undefined ? result.leafId : existingAgent.leafId,
-									runState,
-									pendingRequests: cleanedPending,
-								}
-							: item,
-					);
+			try {
+				const result = await this.#ask(node, "agent.attach", {
+					agentId,
+					...(afterEntryId ? { afterEntryId } : {}),
+					limit,
+				});
+				const stillAttached = entry.activeAgentAttachments.has(agentId) && (!channel || entry.channel === channel);
+				return this.#commitAttachResult(node, entry, agentId, result, {
+					channel,
+					afterEntryId,
+					resetEntries,
+					stillAttached,
+				});
+			} catch (error) {
+				const cur = entry.agentThreads.get(agentId);
+				if (cur && (cur.hydrationState === "loading" || cur.rotating)) {
+					const nextMap = new Map(entry.agentThreads);
+					nextMap.set(agentId, {
+						...cur,
+						...(cur.hydrationState === "loading" ? { hydrationState: "unloaded" as const } : {}),
+						rotating: false,
+					});
+					entry.agentThreads = nextMap;
+					this.#emit();
 				}
+				throw error;
 			}
-			const current = entry.agentThreads.get(agentId) ?? emptyThread(agentId, false, result.agent);
-			const stillAttached = entry.activeAgentAttachments.has(agentId) && (!channel || entry.channel === channel);
-			const nextEntries = result.resync || !afterEntryId ? [...result.entries] : mergeEntriesById(current.entries, result.entries, false);
-			const nextCommands = cleanedCommands !== undefined ? cleanedCommands : current.availableCommands;
-			const nextLeafId = result.leafId !== undefined ? result.leafId : current.leafId;
-			if (nextLeafId && hasEntryId(nextEntries, nextLeafId)) {
-				entry.agentSyncAttemptedLeaf.delete(agentId);
-			} else if (nextLeafId && result.entries.length === 0 && !result.resync) {
-				entry.agentSyncAttemptedLeaf.set(agentId, nextLeafId);
-			}
-			let notifyResync: (() => void) | null = null;
-			if (result.resync) {
-				notifyResync = this.#streamStore.prepareHandoffSync(node, agentId, { clearsStreaming: true, clearsBash: true });
-			}
-			const extras = this.#streamStore.peekExtras(node, agentId);
-			const nextThread: AgentThreadState = {
-				...current,
-				attached: stillAttached,
-				generation: result.generation,
-				sessionId: typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : current.sessionId,
-				leafId: nextLeafId,
-				entries: nextEntries,
-				hasMoreBefore: result.resync || !afterEntryId ? result.hasMoreBefore : current.hasMoreBefore,
-				resync: result.resync,
-				runState,
-				...(result.inflight ? { inflight: result.inflight } : { inflight: undefined }),
-				streamingMessages: result.resync ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
-				bashExecutions: result.resync ? [] : this.#streamStore.peekBashExecutions(node, agentId),
-				...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
-				herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : current.herderRuns,
-				...(extras.councils !== undefined ? { councils: extras.councils } : {}),
-				processes: extras.hasProcesses ? extras.processes : current.processes,
-				...(runState !== "interrupted" ? { hostExit: undefined } : {}),
-				...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
-			};
-			const nextMap = new Map(entry.agentThreads);
-			nextMap.set(agentId, nextThread);
-			entry.agentThreads = nextMap;
-			this.#emitWithStream([notifyResync]);
-			return {
-				...result,
-				pendingRequests: cleanedPending,
-				...(result.agent ? { agent: cleanAgent(result.agent) } : {}),
-				...(cleanedCommands !== undefined ? { availableCommands: cleanedCommands } : {}),
-			};
 		})();
 		if (channel) {
 			entry.attachingAgents.set(agentId, { channel, promise });
@@ -1024,6 +1389,148 @@ export class NodesClient {
 				entry.attachingAgents.delete(agentId);
 			}
 		}
+	}
+
+	#commitAttachResult(
+		node: string,
+		entry: NodeEntry,
+		agentId: string,
+		result: Results["agent.attach"],
+		meta: { channel?: NodeChannel; afterEntryId?: string; resetEntries: boolean; stillAttached: boolean },
+	): Results["agent.attach"] {
+		const cleanedPending = Array.isArray(result.pendingRequests)
+			? result.pendingRequests
+					.map((req) => parsePendingAgentUIRequest(req))
+					.filter((req): req is PendingAgentUIRequest => req !== undefined)
+			: [];
+		const cleanedCommands = parseSlashCommands(result.availableCommands);
+		const runState = normalizeRunState(result.runState);
+
+		if (result.agent) {
+			const cleanedAgent = cleanAgent({ ...result.agent, runState, pendingRequests: cleanedPending });
+			this.#upsertRawAgent(entry, cleanedAgent);
+			entry.ledger.reconcile("agent", agentId, cleanedAgent);
+		} else {
+			const idx = entry.rawAgents.findIndex((a) => a.agentId === agentId);
+			if (idx >= 0) {
+				const existingRaw = entry.rawAgents[idx]!;
+				const updatedRaw: AgentInfo = {
+					...existingRaw,
+					generation: result.generation,
+					sessionId:
+						typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : existingRaw.sessionId,
+					leafId: result.leafId !== undefined ? result.leafId : existingRaw.leafId,
+					runState,
+					pendingRequests: cleanedPending,
+				};
+				entry.rawAgents = entry.rawAgents.map((item, i) => (i === idx ? updatedRaw : item));
+				entry.ledger.reconcile("agent", agentId, updatedRaw);
+			}
+		}
+
+		const rawAgent = entry.rawAgents.find((a) => a.agentId === agentId);
+		const agentKind: AgentKind = rawAgent?.kind === "conversation" ? "conversation" : "agent";
+		if (cleanedCommands && cleanedCommands.length > 0) {
+			this.#learnedCommands.learn(node, agentKind, cleanedCommands);
+		}
+
+		const current = entry.agentThreads.get(agentId) ?? emptyThread(agentId, false, rawAgent);
+		const nextSessionId =
+			typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : current.sessionId;
+		const sessionChanged = Boolean(nextSessionId && current.sessionId && nextSessionId !== current.sessionId);
+		const replaceEntries = result.resync || meta.resetEntries || !meta.afterEntryId || sessionChanged;
+		const nextEntries = replaceEntries ? [...result.entries] : mergeEntriesById(current.entries, result.entries, false);
+		const nextCommands = cleanedCommands !== undefined ? cleanedCommands : current.availableCommands;
+		const nextLastKnownCommands =
+			cleanedCommands && cleanedCommands.length > 0
+				? cleanedCommands
+				: (current.lastKnownCommands ?? (nextCommands && nextCommands.length > 0 ? nextCommands : undefined));
+		const nextLeafId = result.leafId !== undefined ? result.leafId : current.leafId;
+
+		// Retire in-memory resolvedApprovals that now exist as persisted `pika.approval_resolution` entries.
+		const persistedApprovalIds = new Set<string>();
+		const approvalHandoffs: Array<{ entryId: string; liveKey: string }> = [];
+		for (const item of nextEntries) {
+			const reqId = extractApprovalResolutionRequestId(item);
+			if (reqId) {
+				persistedApprovalIds.add(reqId);
+				approvalHandoffs.push({ entryId: item.id, liveKey: `${agentId}:${reqId}` });
+			}
+		}
+		const baseResolved = sessionChanged ? [] : (current.resolvedApprovals ?? []);
+		const nextResolvedApprovals =
+			persistedApprovalIds.size > 0
+				? baseResolved.filter((rec) => !persistedApprovalIds.has(rec.requestId))
+				: baseResolved;
+
+		if (nextLeafId && hasEntryId(nextEntries, nextLeafId)) {
+			entry.agentSyncAttemptedLeaf.delete(agentId);
+		} else if (nextLeafId && result.entries.length === 0 && !result.resync) {
+			entry.agentSyncAttemptedLeaf.set(agentId, nextLeafId);
+		}
+		let notifyResync: (() => void) | null = null;
+		if (result.resync || sessionChanged || meta.resetEntries) {
+			notifyResync = this.#streamStore.prepareHandoffSync(node, agentId, { clearsStreaming: true, clearsBash: true });
+		}
+		const extras = this.#streamStore.peekExtras(node, agentId);
+		const nextThread: AgentThreadState = {
+			...current,
+			attached: meta.stillAttached,
+			hydrationState: "hydrated",
+			rotating: false,
+			generation: result.generation,
+			sessionId: nextSessionId,
+			leafId: nextLeafId,
+			entries: nextEntries,
+			hasMoreBefore: replaceEntries ? result.hasMoreBefore : current.hasMoreBefore,
+			resync: result.resync,
+			runState,
+			...(result.inflight ? { inflight: result.inflight } : { inflight: undefined }),
+			streamingMessages: result.resync || sessionChanged ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
+			bashExecutions: result.resync || sessionChanged ? [] : this.#streamStore.peekBashExecutions(node, agentId),
+			...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
+			herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : current.herderRuns,
+			...(extras.councils !== undefined ? { councils: extras.councils } : {}),
+			processes: extras.hasProcesses ? extras.processes : current.processes,
+			loadedEntries: sessionChanged ? {} : current.loadedEntries,
+			resolvedApprovals: nextResolvedApprovals,
+			...(runState !== "interrupted" ? { hostExit: undefined } : {}),
+			...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
+			...(nextLastKnownCommands !== undefined ? { lastKnownCommands: nextLastKnownCommands } : {}),
+		};
+		const nextMap = new Map(entry.agentThreads);
+		nextMap.set(agentId, nextThread);
+		entry.agentThreads = nextMap;
+		this.#touchThreadLru(entry, agentId);
+		this.#reprojectAgents(entry);
+
+		// Keep projected `thread.runState` coherent if an optimistic `respondAgent` cleared `waiting_approval`.
+		const projectedAgent = entry.agents.find((a) => a.agentId === agentId);
+		if (projectedAgent && projectedAgent.runState !== nextThread.runState) {
+			const syncedMap = new Map(entry.agentThreads);
+			syncedMap.set(agentId, { ...nextThread, runState: projectedAgent.runState });
+			entry.agentThreads = syncedMap;
+		}
+
+		this.#enforceThreadLru(node, entry, agentId);
+		const notifyTelemetry = projectedAgent
+			? this.#streamStore.setTelemetry(node, agentId, projectedAgent.telemetry, projectedAgent.contextUsage, { sync: true })
+			: null;
+		const notifyApprovalHandoffs =
+			approvalHandoffs.length > 0
+				? () => {
+						for (const h of approvalHandoffs) {
+							this.#streamStore.recordHandoffKey(node, agentId, h.entryId, h.liveKey, { sync: true });
+						}
+					}
+				: null;
+		this.#emitWithStream([notifyResync, notifyTelemetry, notifyApprovalHandoffs]);
+		return {
+			...result,
+			pendingRequests: projectedAgent?.pendingRequests ?? cleanedPending,
+			...(projectedAgent ? { agent: projectedAgent } : result.agent ? { agent: cleanAgent(result.agent) } : {}),
+			...(cleanedCommands !== undefined ? { availableCommands: cleanedCommands } : {}),
+		};
 	}
 
 	/** `agent.entries`: upward pagination of earlier `SessionEntry` items before `beforeEntryId`. */
@@ -1041,6 +1548,8 @@ export class NodesClient {
 			hasMoreBefore: result.hasMoreBefore,
 		});
 		entry.agentThreads = nextMap;
+		this.#touchThreadLru(entry, agentId);
+		this.#enforceThreadLru(node, entry, agentId);
 		this.#emit();
 		return result;
 	}
@@ -1090,134 +1599,436 @@ export class NodesClient {
 			loadedEntries: { ...current.loadedEntries, [entryId]: fullText },
 		});
 		entry.agentThreads = nextMap;
+		this.#touchThreadLru(entry, agentId);
+		this.#enforceThreadLru(node, entry, agentId);
 		this.#emit();
 		return fullText;
 	}
 
-	/** `agent.detach`: detaches from an agent's stream without stopping the worker. */
-	async detachAgent(node: string, agentId: string): Promise<void> {
+	/**
+	 * `agent.detach`: detaches from an agent's stream without stopping the worker.
+	 * Defaults to a 15s grace window (`DETACH_GRACE_MS`, capped at `MAX_WARM_ATTACHMENTS = 6`) so rapid
+	 * `A <-> B <-> C` switching costs 0 RTTs; pass `{ immediate: true }` to detach on the wire right away.
+	 */
+	async detachAgent(node: string, agentId: string, options: { immediate?: boolean } = {}): Promise<void> {
 		const entry = this.#entry(node);
-		entry.activeAgentAttachments.delete(agentId);
+		const channel = this.channel(node);
+		if (options.immediate || !channel) {
+			this.#cancelGraceDetach(entry, agentId);
+			await this.#commitWireDetach(node, entry, agentId);
+			return;
+		}
+		if (!entry.activeAgentAttachments.has(agentId) && !entry.attachingAgents.has(agentId)) {
+			return;
+		}
+		this.#cancelGraceDetach(entry, agentId);
+		const timer = setTimeout(() => {
+			entry.graceDetachTimers.delete(agentId);
+			if (this.#disposed) return;
+			void this.#commitWireDetach(node, entry, agentId);
+		}, DETACH_GRACE_MS);
+		entry.graceDetachTimers.set(agentId, { timer, scheduledAt: Date.now() });
+		this.#enforceWarmAttachments(node, entry);
+	}
+
+	async #commitWireDetach(node: string, entry: NodeEntry, agentId: string): Promise<void> {
+		const wasActive = entry.activeAgentAttachments.delete(agentId);
 		entry.attachingAgents.delete(agentId);
 		entry.agentSyncAttemptedLeaf.delete(agentId);
 		const thread = entry.agentThreads.get(agentId);
-		if (thread) {
+		if (thread?.attached) {
 			const nextMap = new Map(entry.agentThreads);
 			nextMap.set(agentId, { ...thread, attached: false });
 			entry.agentThreads = nextMap;
+			this.#enforceThreadLru(node, entry);
 			this.#emit();
+		} else {
+			this.#enforceThreadLru(node, entry);
 		}
 		const channel = this.channel(node);
-		if (channel) {
+		if (channel && (wasActive || thread?.attached)) {
 			await channel.request("agent.detach", { agentId }).catch(() => {});
 		}
 	}
 
-	#patchAgentFields(
-		node: string,
-		agentId: string,
-		patch: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">>,
-	): void {
-		const entry = this.#entry(node);
-		const idx = entry.agents.findIndex((a) => a.agentId === agentId);
-		if (idx < 0) return;
-		const existing = entry.agents[idx]!;
-		const next: AgentInfo = { ...existing };
-		if ("provider" in patch) {
-			if (patch.provider === undefined) delete next.provider;
-			else next.provider = sanitize(patch.provider);
+	#cancelGraceDetach(entry: NodeEntry, agentId: string): void {
+		const pending = entry.graceDetachTimers.get(agentId);
+		if (pending) {
+			clearTimeout(pending.timer);
+			entry.graceDetachTimers.delete(agentId);
 		}
-		if ("model" in patch) {
-			if (patch.model === undefined) delete next.model;
-			else next.model = sanitize(patch.model);
-		}
-		if ("thinking" in patch) {
-			if (patch.thinking === undefined) delete next.thinking;
-			else next.thinking = sanitize(patch.thinking);
-		}
-		if ("serviceTier" in patch) {
-			if (patch.serviceTier === undefined) delete next.serviceTier;
-			else next.serviceTier = patch.serviceTier;
-		}
-		entry.agents = entry.agents.map((item, i) => (i === idx ? next : item));
-		this.#emit();
 	}
 
-	/** `agent.command`: sends any of the 10 RFC-004 agent commands. */
-	async commandAgent(node: string, agentId: string, command: AgentCommand): Promise<AgentCommandResponse> {
-		const entry = this.#entry(node);
-		const currentAgent = entry.agents.find((a) => a.agentId === agentId);
-		let rollbackKey: string | undefined;
-		let rollbackSeq = 0;
-		let rollbackPatch: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">> | undefined;
-
-		if (command.type === "set_model" && currentAgent) {
-			rollbackKey = `${agentId}:model`;
-			rollbackSeq = (entry.agentConfigSeq.get(rollbackKey) ?? 0) + 1;
-			entry.agentConfigSeq.set(rollbackKey, rollbackSeq);
-			rollbackPatch = {
-				provider: currentAgent.provider,
-				model: currentAgent.model,
-				...(command.serviceTier ? { serviceTier: currentAgent.serviceTier } : {}),
-			};
-			const optimisticPatch = {
-				provider: command.provider,
-				model: command.modelId,
-				...(command.serviceTier ? { serviceTier: command.serviceTier } : {}),
-			};
-			entry.pendingAgentConfig.set(rollbackKey, { seq: rollbackSeq, patch: optimisticPatch });
-			this.#patchAgentFields(node, agentId, optimisticPatch);
-		} else if (command.type === "set_thinking_level" && currentAgent) {
-			rollbackKey = `${agentId}:thinking`;
-			rollbackSeq = (entry.agentConfigSeq.get(rollbackKey) ?? 0) + 1;
-			entry.agentConfigSeq.set(rollbackKey, rollbackSeq);
-			rollbackPatch = { thinking: currentAgent.thinking };
-			const optimisticPatch = { thinking: command.level };
-			entry.pendingAgentConfig.set(rollbackKey, { seq: rollbackSeq, patch: optimisticPatch });
-			this.#patchAgentFields(node, agentId, optimisticPatch);
-		} else if (command.type === "set_service_tier" && currentAgent) {
-			rollbackKey = `${agentId}:serviceTier`;
-			rollbackSeq = (entry.agentConfigSeq.get(rollbackKey) ?? 0) + 1;
-			entry.agentConfigSeq.set(rollbackKey, rollbackSeq);
-			rollbackPatch = { serviceTier: currentAgent.serviceTier };
-			const optimisticPatch = { serviceTier: command.serviceTier };
-			entry.pendingAgentConfig.set(rollbackKey, { seq: rollbackSeq, patch: optimisticPatch });
-			this.#patchAgentFields(node, agentId, optimisticPatch);
+	#clearAllGraceTimers(entry: NodeEntry): void {
+		for (const pending of entry.graceDetachTimers.values()) {
+			clearTimeout(pending.timer);
 		}
+		entry.graceDetachTimers.clear();
+	}
 
-		try {
-			const { response } = await this.#ask(node, "agent.command", { agentId, command });
-			if (rollbackKey && entry.agentConfigSeq.get(rollbackKey) === rollbackSeq) {
-				entry.pendingAgentConfig.delete(rollbackKey);
-				if (response.data) {
-					const data = response.data;
-					const confirmed: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">> = {};
-					if (typeof data.provider === "string") confirmed.provider = data.provider;
-					if (typeof data.model === "string") confirmed.model = data.model;
-					if (typeof data.thinking === "string") confirmed.thinking = data.thinking;
-					if (isServiceTier(data.serviceTier)) confirmed.serviceTier = data.serviceTier;
-					if (Object.keys(confirmed).length > 0) {
-						this.#patchAgentFields(node, agentId, confirmed);
+	#enforceWarmAttachments(node: string, entry: NodeEntry, keepAgentId?: string): void {
+		while (entry.activeAgentAttachments.size > MAX_WARM_ATTACHMENTS && entry.graceDetachTimers.size > 0) {
+			let victim: string | undefined;
+			for (const candidate of entry.graceDetachTimers.keys()) {
+				if (candidate !== keepAgentId) {
+					victim = candidate;
+					break;
+				}
+			}
+			if (!victim) break;
+			this.#cancelGraceDetach(entry, victim);
+			void this.#commitWireDetach(node, entry, victim);
+		}
+	}
+
+	#touchThreadLru(entry: NodeEntry, agentId: string): void {
+		if (entry.threadLru.has(agentId)) entry.threadLru.delete(agentId);
+		entry.threadLru.add(agentId);
+	}
+
+	#enforceThreadLru(node: string, entry: NodeEntry, pinnedAgentId?: string): void {
+		const isForeground = (id: string): boolean =>
+			id === pinnedAgentId ||
+			(entry.activeAgentAttachments.has(id) && !entry.graceDetachTimers.has(id)) ||
+			entry.attachingAgents.has(id) ||
+			entry.prefetchingAgents.has(id);
+
+		// Phase 1: Enforce ~32 MiB byte budget by shedding `loadedEntries` blobs first.
+		let totalBytes = 0;
+		const sizes = new Map<string, number>();
+		for (const [id, thread] of entry.agentThreads) {
+			const sz = estimateThreadBytes(thread);
+			sizes.set(id, sz);
+			totalBytes += sz;
+		}
+		if (totalBytes > MAX_WARM_THREAD_BUDGET_BYTES) {
+			let nextMap: Map<string, AgentThreadState> | undefined;
+			for (const id of entry.threadLru) {
+				if (totalBytes <= MAX_WARM_THREAD_BUDGET_BYTES) break;
+				if (isForeground(id)) continue;
+				const thread = (nextMap ?? entry.agentThreads).get(id);
+				if (!thread || Object.keys(thread.loadedEntries).length === 0) continue;
+				const blobBytes = estimateLoadedEntriesBytes(thread.loadedEntries);
+				if (blobBytes <= 0) continue;
+				nextMap ??= new Map(entry.agentThreads);
+				nextMap.set(id, { ...thread, loadedEntries: {} });
+				sizes.set(id, Math.max(0, (sizes.get(id) ?? 0) - blobBytes));
+				totalBytes -= blobBytes;
+			}
+			if (totalBytes > MAX_WARM_THREAD_BUDGET_BYTES) {
+				for (const id of [...entry.threadLru]) {
+					if (totalBytes <= MAX_WARM_THREAD_BUDGET_BYTES) break;
+					if (isForeground(id) || entry.activeAgentAttachments.has(id)) continue;
+					nextMap ??= new Map(entry.agentThreads);
+					if (nextMap.delete(id)) {
+						entry.threadLru.delete(id);
+						entry.agentSyncAttemptedLeaf.delete(id);
+						this.#streamStore.deleteAgent(node, id);
+						totalBytes -= sizes.get(id) ?? 0;
 					}
 				}
 			}
-			if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
-				const thread = entry.agentThreads.get(agentId);
-				if (thread?.hostExit) {
-					const nextMap = new Map(entry.agentThreads);
-					nextMap.set(agentId, { ...thread, hostExit: undefined });
-					entry.agentThreads = nextMap;
-					this.#emit();
+			if (nextMap) entry.agentThreads = nextMap;
+		}
+
+		// Phase 2: Enforce bounded 24-thread LRU count cap (evicting oldest detached threads first).
+		if (entry.agentThreads.size > MAX_WARM_THREADS) {
+			const nextMap = new Map(entry.agentThreads);
+			for (const id of [...entry.threadLru]) {
+				if (nextMap.size <= MAX_WARM_THREADS) break;
+				if (isForeground(id) || entry.activeAgentAttachments.has(id)) continue;
+				if (nextMap.delete(id)) {
+					entry.threadLru.delete(id);
+					entry.agentSyncAttemptedLeaf.delete(id);
+					this.#streamStore.deleteAgent(node, id);
 				}
 			}
-			return response;
-		} catch (error) {
-			if (rollbackKey && rollbackPatch && entry.agentConfigSeq.get(rollbackKey) === rollbackSeq) {
-				entry.pendingAgentConfig.delete(rollbackKey);
-				this.#patchAgentFields(node, agentId, rollbackPatch);
-			}
-			throw error;
+			entry.agentThreads = nextMap;
 		}
+	}
+
+	#applyConfirmedAgentFields(
+		entry: NodeEntry,
+		agentId: string,
+		fields: Partial<Pick<AgentInfo, "provider" | "model" | "thinking" | "serviceTier">>,
+	): void {
+		const idx = entry.rawAgents.findIndex((a) => a.agentId === agentId);
+		if (idx < 0) return;
+		const existing = entry.rawAgents[idx]!;
+		const next: AgentInfo = { ...existing };
+		if ("provider" in fields) {
+			if (fields.provider === undefined) delete next.provider;
+			else next.provider = sanitize(fields.provider);
+		}
+		if ("model" in fields) {
+			if (fields.model === undefined) delete next.model;
+			else next.model = sanitize(fields.model);
+		}
+		if ("thinking" in fields) {
+			if (fields.thinking === undefined) delete next.thinking;
+			else next.thinking = sanitize(fields.thinking);
+		}
+		if ("serviceTier" in fields) {
+			if (fields.serviceTier === undefined) delete next.serviceTier;
+			else next.serviceTier = fields.serviceTier;
+		}
+		entry.rawAgents = entry.rawAgents.map((item, i) => (i === idx ? next : item));
+	}
+
+	/** `agent.command`: sends any of the 10 RFC-004 agent commands with unified OptimisticLedger projection & dedup. */
+	async commandAgent(node: string, agentId: string, command: AgentCommand): Promise<AgentCommandResponse> {
+		const entry = this.#entry(node);
+
+		// In-flight dedup guards prevent double-click RPC storms on `compact` and `abort`.
+		if (command.type === "compact") {
+			const existingCompact = entry.inFlightCompact.get(agentId);
+			if (existingCompact) return existingCompact;
+		} else if (command.type === "abort") {
+			const existingAbort = entry.inFlightAbort.get(agentId);
+			if (existingAbort) return existingAbort;
+		}
+
+		const projectedAgent = entry.agents.find((a) => a.agentId === agentId);
+		const trackedLanes: Array<{ lane: string; seq: number; kind: string }> = [];
+		let startedRotation = false;
+		let startedCompact = false;
+
+		if (command.type === "set_model" && projectedAgent) {
+			const modelLane = agentLane(agentId, "model");
+			const m = entry.ledger.begin({
+				lane: modelLane,
+				entityKind: "agent",
+				entityId: agentId,
+				patch: { kind: "model", provider: command.provider, model: command.modelId },
+			});
+			trackedLanes.push({ lane: modelLane, seq: m.seq, kind: "model" });
+			if (command.serviceTier) {
+				const tierLane = agentLane(agentId, "serviceTier");
+				const t = entry.ledger.begin({
+					lane: tierLane,
+					entityKind: "agent",
+					entityId: agentId,
+					patch: { kind: "serviceTier", serviceTier: command.serviceTier },
+				});
+				trackedLanes.push({ lane: tierLane, seq: t.seq, kind: "serviceTier" });
+			}
+		} else if (command.type === "set_thinking_level" && projectedAgent) {
+			const thinkingLane = agentLane(agentId, "thinking");
+			const m = entry.ledger.begin({
+				lane: thinkingLane,
+				entityKind: "agent",
+				entityId: agentId,
+				patch: { kind: "thinking", thinking: command.level },
+			});
+			trackedLanes.push({ lane: thinkingLane, seq: m.seq, kind: "thinking" });
+		} else if (command.type === "set_service_tier" && projectedAgent) {
+			const tierLane = agentLane(agentId, "serviceTier");
+			const m = entry.ledger.begin({
+				lane: tierLane,
+				entityKind: "agent",
+				entityId: agentId,
+				patch: { kind: "serviceTier", serviceTier: command.serviceTier },
+			});
+			trackedLanes.push({ lane: tierLane, seq: m.seq, kind: "serviceTier" });
+		} else if (command.type === "prompt" && projectedAgent) {
+			const selfdriveIntent = parseSelfdrivePromptIntent(command.message, hasSelfdriveMode(projectedAgent));
+			if (selfdriveIntent !== undefined) {
+				const sdLane = agentLane(agentId, "selfdrive");
+				const m = entry.ledger.begin({
+					lane: sdLane,
+					entityKind: "agent",
+					entityId: agentId,
+					patch: { kind: "selfdrive", enabled: selfdriveIntent },
+					isConfirmedBy: (raw) => hasSelfdriveMode(raw as AgentInfo) === selfdriveIntent,
+					settleGraceMs: 1_500,
+				});
+				trackedLanes.push({ lane: sdLane, seq: m.seq, kind: "selfdrive" });
+			}
+		} else if (command.type === "compact") {
+			const compactLane = agentLane(agentId, "compact");
+			const m = entry.ledger.begin({
+				lane: compactLane,
+				entityKind: "agent",
+				entityId: agentId,
+				patch: { kind: "compact", compacting: true },
+			});
+			trackedLanes.push({ lane: compactLane, seq: m.seq, kind: "compact" });
+			startedCompact = true;
+			const thread = entry.agentThreads.get(agentId);
+			if (thread) {
+				const nextMap = new Map(entry.agentThreads);
+				nextMap.set(agentId, { ...thread, compacting: true });
+				entry.agentThreads = nextMap;
+			}
+		} else if (command.type === "abort") {
+			const abortLane = agentLane(agentId, "abort");
+			const m = entry.ledger.begin({
+				lane: abortLane,
+				entityKind: "agent",
+				entityId: agentId,
+				patch: { kind: "abort", aborting: true },
+			});
+			trackedLanes.push({ lane: abortLane, seq: m.seq, kind: "abort" });
+		} else if (command.type === "new_session" || command.type === "fork" || command.type === "navigate_tree") {
+			const thread = entry.agentThreads.get(agentId);
+			if (thread) {
+				startedRotation = true;
+				const nextMap = new Map(entry.agentThreads);
+				nextMap.set(agentId, { ...thread, rotating: true });
+				entry.agentThreads = nextMap;
+			}
+		}
+
+		if (trackedLanes.length > 0 || startedRotation) {
+			this.#reprojectAgents(entry);
+			this.#emit();
+		}
+
+		let tracked: Promise<AgentCommandResponse> | undefined;
+		const run = (async (): Promise<AgentCommandResponse> => {
+			try {
+				const { response } = await this.#ask(node, "agent.command", { agentId, command });
+				let changed = false;
+
+				for (const item of trackedLanes) {
+					const active = entry.ledger.get(item.lane);
+					const notSupersededByCompleted = active !== undefined || entry.ledger.currentSeq(item.lane) === item.seq;
+
+					if (item.kind === "model" && command.type === "set_model") {
+						if (notSupersededByCompleted) {
+							const data = response.data;
+							this.#applyConfirmedAgentFields(entry, agentId, {
+								provider: typeof data?.provider === "string" ? data.provider : command.provider,
+								model: typeof data?.model === "string" ? data.model : command.modelId,
+							});
+						}
+						entry.ledger.confirm(item.lane, item.seq);
+						changed = true;
+					} else if (item.kind === "serviceTier") {
+						if (notSupersededByCompleted) {
+							const data = response.data;
+							const confirmedTier = isServiceTier(data?.serviceTier)
+								? data.serviceTier
+								: command.type === "set_model"
+									? command.serviceTier
+									: command.type === "set_service_tier"
+										? command.serviceTier
+										: undefined;
+							if (confirmedTier) {
+								this.#applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
+							}
+						}
+						entry.ledger.confirm(item.lane, item.seq);
+						changed = true;
+					} else if (item.kind === "thinking" && command.type === "set_thinking_level") {
+						if (notSupersededByCompleted) {
+							const data = response.data;
+							this.#applyConfirmedAgentFields(entry, agentId, {
+								thinking: typeof data?.thinking === "string" ? data.thinking : command.level,
+							});
+						}
+						entry.ledger.confirm(item.lane, item.seq);
+						changed = true;
+					} else if (item.kind === "selfdrive") {
+						if (response.data?.disposition === "waiting_ui") {
+							entry.ledger.dropLane(item.lane);
+						} else {
+							entry.ledger.settle(item.lane, item.seq, 1_500);
+						}
+						changed = true;
+					} else if (item.kind === "compact" || item.kind === "abort") {
+						entry.ledger.confirm(item.lane, item.seq);
+						changed = true;
+					}
+				}
+
+				if (startedCompact) {
+					const thread = entry.agentThreads.get(agentId);
+					if (thread?.compacting) {
+						const nextMap = new Map(entry.agentThreads);
+						nextMap.set(agentId, { ...thread, compacting: false });
+						entry.agentThreads = nextMap;
+						changed = true;
+					}
+				}
+
+				if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
+					const thread = entry.agentThreads.get(agentId);
+					if (thread?.hostExit) {
+						const nextMap = new Map(entry.agentThreads);
+						nextMap.set(agentId, { ...thread, hostExit: undefined });
+						entry.agentThreads = nextMap;
+						changed = true;
+					}
+				}
+
+				if (changed) {
+					this.#reprojectAgents(entry);
+					this.#emit();
+				}
+
+				// Atomic `/new`, `/fork`, `navigate_tree` swap: fetch fresh entries before swapping `entries`.
+				if (startedRotation) {
+					const thread = entry.agentThreads.get(agentId);
+					if (thread?.rotating) {
+						if (thread.attached && entry.activeAgentAttachments.has(agentId) && this.channel(node)) {
+							if (!entry.attachingAgents.has(agentId)) {
+								void this.attachAgent(node, agentId, { force: true, resetEntries: true }).catch(() => {});
+							}
+						} else {
+							const nextMap = new Map(entry.agentThreads);
+							nextMap.set(agentId, { ...thread, rotating: false });
+							entry.agentThreads = nextMap;
+							this.#emit();
+						}
+					}
+				}
+
+				return response;
+			} catch (error) {
+				const errMsg = messageOf(error);
+				let rolledBack = false;
+				for (const item of trackedLanes) {
+					if (entry.ledger.rollback(item.lane, item.seq, errMsg)) {
+						rolledBack = true;
+					}
+				}
+				if (startedCompact) {
+					const thread = entry.agentThreads.get(agentId);
+					if (thread?.compacting) {
+						const nextMap = new Map(entry.agentThreads);
+						nextMap.set(agentId, { ...thread, compacting: false });
+						entry.agentThreads = nextMap;
+						rolledBack = true;
+					}
+				}
+				if (startedRotation) {
+					const thread = entry.agentThreads.get(agentId);
+					if (thread?.rotating) {
+						const nextMap = new Map(entry.agentThreads);
+						nextMap.set(agentId, { ...thread, rotating: false });
+						entry.agentThreads = nextMap;
+						rolledBack = true;
+					}
+				}
+				if (rolledBack) {
+					this.#reprojectAgents(entry);
+					this.#emit();
+				}
+				throw error;
+			} finally {
+				if (command.type === "compact" && entry.inFlightCompact.get(agentId) === tracked) {
+					entry.inFlightCompact.delete(agentId);
+				} else if (command.type === "abort" && entry.inFlightAbort.get(agentId) === tracked) {
+					entry.inFlightAbort.delete(agentId);
+				}
+			}
+		})();
+
+		tracked = run;
+		if (command.type === "compact") entry.inFlightCompact.set(agentId, run);
+		else if (command.type === "abort") entry.inFlightAbort.set(agentId, run);
+		return run;
 	}
 
 	/**
@@ -1227,59 +2038,293 @@ export class NodesClient {
 	 */
 	async setAgentServiceTier(node: string, agentId: string, serviceTier: ServiceTier): Promise<AgentInfo | undefined> {
 		const entry = this.#entry(node);
-		const currentAgent = entry.agents.find((a) => a.agentId === agentId);
-		const seqKey = `${agentId}:serviceTier`;
-		const seq = (entry.agentConfigSeq.get(seqKey) ?? 0) + 1;
-		entry.agentConfigSeq.set(seqKey, seq);
-		const prevTier = currentAgent?.serviceTier;
-		if (currentAgent) {
-			entry.pendingAgentConfig.set(seqKey, { seq, patch: { serviceTier } });
-			this.#patchAgentFields(node, agentId, { serviceTier });
+		const lane = agentLane(agentId, "serviceTier");
+		const hasAgent = entry.rawAgents.some((a) => a.agentId === agentId);
+		const mutation = hasAgent
+			? entry.ledger.begin({
+					lane,
+					entityKind: "agent",
+					entityId: agentId,
+					patch: { kind: "serviceTier", serviceTier },
+				})
+			: undefined;
+		if (mutation) {
+			this.#reprojectAgents(entry);
+			this.#emit();
 		}
 		try {
 			const { agent } = await this.#ask(node, "agent.set_service_tier", { agentId, serviceTier });
 			const cleaned = cleanAgent(agent);
-			if (entry.agentConfigSeq.get(seqKey) === seq) {
-				entry.pendingAgentConfig.delete(seqKey);
-				this.#upsertAgent(node, cleaned);
+			if (mutation) {
+				entry.ledger.confirm(lane, mutation.seq);
 			}
+			this.#upsertAgent(node, cleaned, { forceEmit: Boolean(mutation) });
 			return cleaned;
 		} catch (error) {
-			if (currentAgent && entry.agentConfigSeq.get(seqKey) === seq) {
-				entry.pendingAgentConfig.delete(seqKey);
-				this.#patchAgentFields(node, agentId, { serviceTier: prevTier });
-			}
-			if (
+			const unsupported =
 				error instanceof NodeRequestError &&
 				(error.code === "unsupported" ||
 					error.code === "unknown_method" ||
 					error.code === "not_implemented" ||
-					/unknown\s+(?:request|method)|unsupported/i.test(error.message))
-			) {
-				return undefined;
+					/unknown\s+(?:request|method)|unsupported/i.test(error.message));
+			if (mutation && entry.ledger.rollback(lane, mutation.seq, unsupported ? undefined : messageOf(error))) {
+				this.#reprojectAgents(entry);
+				this.#emit();
 			}
+			if (unsupported) return undefined;
 			throw error;
 		}
 	}
 
-	/** `agent.respond`: sends an explicit user response for `(agentId, requestId)` (never auto-approved). */
+	/**
+	 * `agent.respond`: sends an explicit user response for `(agentId, requestId)` (never auto-approved).
+	 * Dual-View Persistent Approval Lifecycle (Locked Decision #2):
+	 * - t=0ms: removes `requestId` from projected `pendingRequests` (clearing rail/tab amber badges) and
+	 *   appends an `in_flight` `ResolvedApprovalRecord` at `anchorEntryId`.
+	 * - ACK: transitions `phase -> "settled"`, drops `pendingSnapshot`, and retains the record permanently.
+	 * - Error: settles neutrally on `not_found`, or rolls back `in_flight` record restoring `pendingRequests`.
+	 */
 	async respondAgent(node: string, agentId: string, requestId: string, response: AgentUIResponse): Promise<AgentInfo> {
-		const { agent } = await this.#ask(node, "agent.respond", { agentId, requestId, response });
-		const cleaned = cleanAgent(agent);
-		this.#upsertAgent(node, cleaned);
-		return cleaned;
+		const entry = this.#entry(node);
+		const rawAgent = entry.rawAgents.find((a) => a.agentId === agentId);
+		const pendingReq = rawAgent?.pendingRequests.find((r) => r.id === requestId);
+		const existingThread = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId), rawAgent);
+		const anchorEntryId = lastLoadedEntryId(existingThread) ?? null;
+
+		const record = buildResolvedApprovalRecord({
+			requestId,
+			request: pendingReq,
+			response,
+			anchorEntryId,
+			now: entry.ledger.now(),
+			wallNow: entry.ledger.wallNow(),
+		});
+
+		const lane = agentLane(agentId, `respond:${requestId}`);
+		const mutation = entry.ledger.begin({
+			lane,
+			entityKind: "agent",
+			entityId: agentId,
+			patch: { kind: "respond", requestId },
+		});
+
+		const prevResolved = (existingThread.resolvedApprovals ?? []).filter((r) => r.requestId !== requestId);
+		const nextResolved = [...prevResolved, record];
+		const nextMap = new Map(entry.agentThreads);
+		nextMap.set(agentId, { ...existingThread, resolvedApprovals: nextResolved });
+		entry.agentThreads = nextMap;
+		this.#touchThreadLru(entry, agentId);
+		this.#reprojectAgents(entry);
+
+		// Sync projected `runState` onto the thread immediately so thread header clears `waiting_approval` at 0ms.
+		const projectedNow = entry.agents.find((a) => a.agentId === agentId);
+		if (projectedNow && projectedNow.runState !== existingThread.runState) {
+			const syncedMap = new Map(entry.agentThreads);
+			syncedMap.set(agentId, { ...nextMap.get(agentId)!, runState: projectedNow.runState });
+			entry.agentThreads = syncedMap;
+		}
+		this.#emit();
+
+		try {
+			const { agent } = await this.#ask(node, "agent.respond", { agentId, requestId, response });
+			const cleaned = cleanAgent(agent);
+			entry.ledger.confirm(lane, mutation.seq);
+			const latestThread = entry.agentThreads.get(agentId);
+			if (latestThread?.resolvedApprovals?.some((r) => r.requestId === requestId)) {
+				const settledList = latestThread.resolvedApprovals.map((r) =>
+					r.requestId === requestId ? settleApprovalRecord(r) : r,
+				);
+				const updatedMap = new Map(entry.agentThreads);
+				updatedMap.set(agentId, { ...latestThread, resolvedApprovals: settledList });
+				entry.agentThreads = updatedMap;
+			}
+			this.#upsertAgent(node, cleaned, { forceEmit: true });
+			return cleaned;
+		} catch (error) {
+			const isNotFound = error instanceof NodeRequestError && error.code === "not_found";
+			const latestThread = entry.agentThreads.get(agentId);
+			if (isNotFound) {
+				entry.ledger.confirm(lane, mutation.seq);
+				// Prune expired/already-resolved request from rawAgent too.
+				const rawIdx = entry.rawAgents.findIndex((a) => a.agentId === agentId);
+				if (rawIdx >= 0) {
+					const raw = entry.rawAgents[rawIdx]!;
+					if (raw.pendingRequests.some((r) => r.id === requestId)) {
+						const remaining = raw.pendingRequests.filter((r) => r.id !== requestId);
+						entry.rawAgents = entry.rawAgents.map((item, i) =>
+							i === rawIdx
+								? {
+										...raw,
+										pendingRequests: remaining,
+										...(remaining.length === 0 && raw.runState === "waiting_approval"
+											? { runState: "idle" as const }
+											: {}),
+									}
+								: item,
+						);
+					}
+				}
+				if (latestThread?.resolvedApprovals?.some((r) => r.requestId === requestId)) {
+					const settledList = latestThread.resolvedApprovals.map((r) =>
+						r.requestId === requestId ? settleApprovalRecordNotFound(r, entry.ledger.wallNow()) : r,
+					);
+					const updatedMap = new Map(entry.agentThreads);
+					updatedMap.set(agentId, { ...latestThread, resolvedApprovals: settledList });
+					entry.agentThreads = updatedMap;
+				}
+				this.#reprojectAgents(entry);
+				const projectedAfter = entry.agents.find((a) => a.agentId === agentId);
+				const curThread = entry.agentThreads.get(agentId);
+				if (curThread && projectedAfter && curThread.runState !== projectedAfter.runState) {
+					const updatedMap = new Map(entry.agentThreads);
+					updatedMap.set(agentId, { ...curThread, runState: projectedAfter.runState });
+					entry.agentThreads = updatedMap;
+				}
+				this.#emit();
+				throw error;
+			}
+
+			// Transient/network error: remove the `in_flight` record so `pendingRequests` + `waiting_approval` restore cleanly.
+			entry.ledger.rollback(lane, mutation.seq, messageOf(error));
+			if (latestThread?.resolvedApprovals?.some((r) => r.requestId === requestId && r.phase === "in_flight")) {
+				const filtered = latestThread.resolvedApprovals.filter((r) => r.requestId !== requestId);
+				const updatedMap = new Map(entry.agentThreads);
+				updatedMap.set(agentId, { ...latestThread, resolvedApprovals: filtered });
+				entry.agentThreads = updatedMap;
+			}
+			this.#reprojectAgents(entry);
+			const projectedAfter = entry.agents.find((a) => a.agentId === agentId);
+			const curThread = entry.agentThreads.get(agentId);
+			if (curThread && projectedAfter && curThread.runState !== projectedAfter.runState) {
+				const updatedMap = new Map(entry.agentThreads);
+				updatedMap.set(agentId, { ...curThread, runState: projectedAfter.runState });
+				entry.agentThreads = updatedMap;
+			}
+			this.#emit();
+			throw error;
+		}
 	}
 
-	/** `agent.archive`: toggles Workspace visibility and unloads the worker while keeping `.jsonl` intact. */
+	/**
+	 * `agent.archive`: toggles Workspace visibility and/or pin with 0ms optimistic projection,
+	 * single-flight coalescing, and seq-guarded rollback on error.
+	 */
 	async archiveAgent(node: string, agentId: string, archived: boolean, pinned?: boolean): Promise<AgentInfo> {
-		const { agent } = await this.#ask(node, "agent.archive", {
-			agentId,
-			archived,
-			...(pinned !== undefined ? { pinned } : {}),
+		const entry = this.#entry(node);
+		const projected = entry.agents.find((a) => a.agentId === agentId);
+		const aLane = agentLane(agentId, "archive");
+		const pLane = agentLane(agentId, "pin");
+
+		if (!projected || projected.archived !== archived || pinned === undefined) {
+			entry.ledger.begin({
+				lane: aLane,
+				entityKind: "agent",
+				entityId: agentId,
+				patch: { kind: "archive", archived },
+			});
+		}
+		if (pinned !== undefined) {
+			entry.ledger.begin({
+				lane: pLane,
+				entityKind: "agent",
+				entityId: agentId,
+				patch: { kind: "pin", pinned },
+			});
+		}
+		this.#reprojectAgents(entry);
+		this.#emit();
+
+		let coalescer = entry.archiveCoalescers.get(agentId);
+		if (!coalescer) {
+			coalescer = { inFlight: false, dirty: false, includePinned: false, pendingWaiters: [] };
+			entry.archiveCoalescers.set(agentId, coalescer);
+		}
+		if (pinned !== undefined) coalescer.includePinned = true;
+
+		const resultPromise = new Promise<AgentInfo>((resolve, reject) => {
+			coalescer!.pendingWaiters.push({ resolve, reject });
 		});
-		const cleaned = cleanAgent(agent);
-		this.#upsertAgent(node, cleaned);
-		return cleaned;
+
+		if (coalescer.inFlight) {
+			coalescer.dirty = true;
+			return resultPromise;
+		}
+
+		void this.#drainArchiveCoalescer(node, entry, agentId, coalescer);
+		return resultPromise;
+	}
+
+	/** Computes `!projected.pinned` against the latest projected state (immune to stale React closures). */
+	toggleAgentPin(node: string, agentId: string): Promise<AgentInfo> {
+		const entry = this.#entry(node);
+		const projected = entry.agents.find((a) => a.agentId === agentId);
+		return this.archiveAgent(node, agentId, projected?.archived ?? false, !(projected?.pinned ?? false));
+	}
+
+	async #drainArchiveCoalescer(
+		node: string,
+		entry: NodeEntry,
+		agentId: string,
+		coalescer: ArchiveCoalescerState,
+	): Promise<void> {
+		coalescer.inFlight = true;
+		const aLane = agentLane(agentId, "archive");
+		const pLane = agentLane(agentId, "pin");
+		try {
+			while (true) {
+				coalescer.dirty = false;
+				const waiters = coalescer.pendingWaiters.splice(0);
+				const sendPinned = coalescer.includePinned || entry.ledger.get(pLane) !== undefined;
+				coalescer.includePinned = false;
+
+				const projected = entry.agents.find((a) => a.agentId === agentId);
+				const raw = entry.rawAgents.find((a) => a.agentId === agentId);
+				const activeArchive = entry.ledger.get(aLane);
+				const activePin = entry.ledger.get(pLane);
+				const desiredArchived =
+					activeArchive?.patch.kind === "archive"
+						? activeArchive.patch.archived
+						: (projected?.archived ?? raw?.archived ?? false);
+				const desiredPinned =
+					activePin?.patch.kind === "pin" ? activePin.patch.pinned : (projected?.pinned ?? raw?.pinned ?? false);
+				const sentArchiveSeq = activeArchive?.seq;
+				const sentPinSeq = activePin?.seq;
+
+				try {
+					const { agent } = await this.#ask(node, "agent.archive", {
+						agentId,
+						archived: desiredArchived,
+						...(sendPinned ? { pinned: desiredPinned } : {}),
+					});
+					const cleaned = cleanAgent(agent);
+					if (sentArchiveSeq !== undefined) entry.ledger.confirm(aLane, sentArchiveSeq);
+					if (sentPinSeq !== undefined) entry.ledger.confirm(pLane, sentPinSeq);
+					this.#upsertAgent(node, cleaned, { forceEmit: true });
+					for (const waiter of waiters) waiter.resolve(cleaned);
+				} catch (error) {
+					const errMsg = messageOf(error);
+					let rolledBack = false;
+					if (sentArchiveSeq !== undefined && entry.ledger.rollback(aLane, sentArchiveSeq, errMsg)) {
+						rolledBack = true;
+					}
+					if (sentPinSeq !== undefined && entry.ledger.rollback(pLane, sentPinSeq, errMsg)) {
+						rolledBack = true;
+					}
+					if (rolledBack) {
+						this.#reprojectAgents(entry);
+						this.#emit();
+					}
+					for (const waiter of waiters) waiter.reject(error);
+				}
+
+				if (!coalescer.dirty && coalescer.pendingWaiters.length === 0) break;
+			}
+		} finally {
+			coalescer.inFlight = false;
+			if (entry.archiveCoalescers.get(agentId) === coalescer && !coalescer.dirty && coalescer.pendingWaiters.length === 0) {
+				entry.archiveCoalescers.delete(agentId);
+			}
+		}
 	}
 
 	/** `agent.resume`: header-verified resume of a historical session on its origin node (`origin_unavailable` if missing). */
@@ -1290,26 +2335,71 @@ export class NodesClient {
 		return cleaned;
 	}
 
-	/** `agent.delete`: admin-only deletion of local `.jsonl` lineage after owner-first `DELETE /api/v1/sessions/:id`. */
+	/**
+	 * `agent.delete`: admin-only deletion of local `.jsonl` lineage after owner-first `DELETE /api/v1/sessions/:id`.
+	 * Optimistically tombstones matching rows at 0ms and restores them cleanly at their exact index on failure.
+	 */
 	async deleteAgent(node: string, sessionId: string): Promise<Results["agent.delete"]> {
-		const res = await this.#ask(node, "agent.delete", { sessionId });
 		const entry = this.#entry(node);
-		const removedIds = new Set(
-			entry.agents.filter((a) => a.sessionId === sessionId || a.rootSessionId === sessionId).map((a) => a.agentId),
-		);
-		if (removedIds.size > 0) {
-			entry.agents = entry.agents.filter((a) => !removedIds.has(a.agentId));
-			const nextMap = new Map(entry.agentThreads);
-			for (const id of removedIds) {
-				entry.activeAgentAttachments.delete(id);
-				entry.attachingAgents.delete(id);
-				nextMap.delete(id);
-				this.#streamStore.deleteAgent(node, id);
-			}
-			entry.agentThreads = nextMap;
+		const matchingIds = entry.rawAgents
+			.filter((a) => a.sessionId === sessionId || a.rootSessionId === sessionId)
+			.map((a) => a.agentId);
+		const tombstones: Array<{ agentId: string; lane: string; seq: number }> = [];
+		for (const id of matchingIds) {
+			const lane = agentLane(id, "delete");
+			const m = entry.ledger.begin({
+				lane,
+				entityKind: "agent",
+				entityId: id,
+				patch: { kind: "delete", deleted: true },
+			});
+			tombstones.push({ agentId: id, lane, seq: m.seq });
+		}
+		if (tombstones.length > 0) {
+			this.#reprojectAgents(entry);
 			this.#emit();
 		}
-		return res;
+
+		try {
+			const res = await this.#ask(node, "agent.delete", { sessionId });
+			const removedIds = new Set<string>([
+				...matchingIds,
+				...entry.rawAgents.filter((a) => a.sessionId === sessionId || a.rootSessionId === sessionId).map((a) => a.agentId),
+			]);
+			for (const t of tombstones) {
+				entry.ledger.confirm(t.lane, t.seq);
+			}
+			if (removedIds.size > 0) {
+				entry.rawAgents = entry.rawAgents.filter((a) => !removedIds.has(a.agentId));
+				const nextMap = new Map(entry.agentThreads);
+				for (const id of removedIds) {
+					this.#cancelGraceDetach(entry, id);
+					entry.ledger.clearEntity("agent", id);
+					entry.activeAgentAttachments.delete(id);
+					entry.attachingAgents.delete(id);
+					entry.prefetchingAgents.delete(id);
+					entry.agentSyncAttemptedLeaf.delete(id);
+					entry.threadLru.delete(id);
+					nextMap.delete(id);
+					this.#streamStore.deleteAgent(node, id);
+				}
+				entry.agentThreads = nextMap;
+				this.#reprojectAgents(entry);
+				this.#emit();
+			}
+			return res;
+		} catch (error) {
+			const errMsg = messageOf(error);
+			let restored = false;
+			for (const t of tombstones) {
+				if (entry.ledger.rollback(t.lane, t.seq, errMsg)) restored = true;
+			}
+			if (restored) {
+				this.#reprojectAgents(entry);
+				this.#emit();
+			}
+			throw error;
+		}
 	}
 
 	/** `agent.stop`: stops a running agent worker (`SIGTERM` -> `SIGKILL` escalation on daemon). */
@@ -1317,38 +2407,181 @@ export class NodesClient {
 		await this.#ask(node, "agent.stop", { agentId, ...(signal ? { signal } : {}) });
 	}
 
-	/** RFC-008 `agent.stopTask`: stops a descendant task (`subagent` subtree, `herder_launch`, `herder_run`, or `council`). */
+	/** RFC-008 `agent.stopTask`: stops a descendant task with idempotent in-flight dedup & ledger tracking. */
 	async stopAgentTask(node: string, agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> {
-		return this.#ask(node, "agent.stopTask", { agentId, target });
+		const entry = this.#entry(node);
+		const targetKey = stopTaskTargetKey(target);
+		const dedupKey = `${agentId}\0${targetKey}`;
+		const existing = entry.inFlightStopTask.get(dedupKey);
+		if (existing) return existing;
+
+		const lane = agentLane(agentId, `stopTask:${targetKey}`);
+		const mutation = entry.ledger.begin({
+			lane,
+			entityKind: "agent",
+			entityId: agentId,
+			patch: { kind: "stopTask", targetKey },
+		});
+		this.#reprojectAgents(entry);
+		this.#emit();
+
+		let trackedStop: Promise<AgentStopTaskResult> | undefined;
+		const run = (async (): Promise<AgentStopTaskResult> => {
+			try {
+				const result = await this.#ask(node, "agent.stopTask", { agentId, target });
+				entry.ledger.confirm(lane, mutation.seq);
+				this.#reprojectAgents(entry);
+				this.#emit();
+				return result;
+			} catch (error) {
+				entry.ledger.rollback(lane, mutation.seq, messageOf(error));
+				this.#reprojectAgents(entry);
+				this.#emit();
+				throw error;
+			} finally {
+				if (entry.inFlightStopTask.get(dedupKey) === trackedStop) {
+					entry.inFlightStopTask.delete(dedupKey);
+				}
+			}
+		})();
+
+		trackedStop = run;
+		entry.inFlightStopTask.set(dedupKey, run);
+		return run;
 	}
 
 	/** RFC-008 `conversation.spawn`: starts an isolated repo-less Conversation on a capable node. */
 	async spawnConversation(node: string, params: Requests["conversation.spawn"] = {}): Promise<AgentInfo> {
-		const { agent } = await this.#ask(node, "conversation.spawn", params);
-		const cleaned = cleanAgent(agent);
-		this.#upsertAgent(node, cleaned);
+		const res = await this.#ask(node, "conversation.spawn", params);
+		const cleaned = cleanAgent(res.agent);
+		const cmds = extractAvailableCommands(res);
+		this.#upsertAgent(node, cleaned, { ...(cmds ? { incomingCommands: cmds } : {}) });
 		return cleaned;
 	}
 
-	/** RFC-008 `conversation.updateTools`: updates active `conversationTools` on an existing Conversation. */
+	/**
+	 * RFC-008 `conversation.updateTools`: updates active `conversationTools` with 0ms per-tool optimistic lanes
+	 * and a single-flight coalescer so rapid multi-tool toggles (e.g. Memory then Web) never clobber each other.
+	 */
 	async updateConversationTools(node: string, agentId: string, conversationTools: ConversationTools): Promise<AgentInfo> {
-		const { agent } = await this.#ask(node, "conversation.updateTools", { agentId, conversationTools });
-		const cleaned = cleanAgent(agent);
-		this.#upsertAgent(node, cleaned);
-		return cleaned;
+		const entry = this.#entry(node);
+		const projected = entry.agents.find((a) => a.agentId === agentId);
+		const currentTools = projected?.conversationTools ?? DEFAULT_CONVERSATION_TOOLS;
+
+		for (const key of CONVERSATION_TOOL_KEYS) {
+			const nextVal = Boolean(conversationTools[key]);
+			if (nextVal !== Boolean(currentTools[key])) {
+				entry.ledger.begin({
+					lane: agentLane(agentId, `conversationTools:${key}`),
+					entityKind: "agent",
+					entityId: agentId,
+					patch: { kind: "conversationTool", tool: key, enabled: nextVal },
+				});
+			}
+		}
+		this.#reprojectAgents(entry);
+		this.#emit();
+
+		let coalescer = entry.toolsCoalescers.get(agentId);
+		if (!coalescer) {
+			coalescer = { inFlight: false, dirty: false, pendingWaiters: [] };
+			entry.toolsCoalescers.set(agentId, coalescer);
+		}
+
+		const resultPromise = new Promise<AgentInfo>((resolve, reject) => {
+			coalescer!.pendingWaiters.push({ resolve, reject });
+		});
+
+		if (coalescer.inFlight) {
+			coalescer.dirty = true;
+			return resultPromise;
+		}
+
+		void this.#drainToolsCoalescer(node, entry, agentId, coalescer, conversationTools);
+		return resultPromise;
+	}
+
+	/** Convenience single-tool toggle computed against latest projected `conversationTools` (immune to stale closures). */
+	toggleConversationTool(node: string, agentId: string, tool: keyof ConversationTools): Promise<AgentInfo> {
+		const entry = this.#entry(node);
+		const projected = entry.agents.find((a) => a.agentId === agentId);
+		const base = projected?.conversationTools ?? DEFAULT_CONVERSATION_TOOLS;
+		return this.updateConversationTools(node, agentId, { ...base, [tool]: !base[tool] });
+	}
+
+	async #drainToolsCoalescer(
+		node: string,
+		entry: NodeEntry,
+		agentId: string,
+		coalescer: ToolsCoalescerState,
+		fallbackTools: ConversationTools,
+	): Promise<void> {
+		coalescer.inFlight = true;
+		try {
+			while (true) {
+				coalescer.dirty = false;
+				const waiters = coalescer.pendingWaiters.splice(0);
+				const projected = entry.agents.find((a) => a.agentId === agentId);
+				const desired: ConversationTools = {
+					...(projected?.conversationTools ?? fallbackTools),
+				};
+				const sentSeqs: Array<{ lane: string; seq: number }> = [];
+				for (const key of CONVERSATION_TOOL_KEYS) {
+					const lane = agentLane(agentId, `conversationTools:${key}`);
+					const active = entry.ledger.get(lane);
+					if (active) {
+						sentSeqs.push({ lane, seq: active.seq });
+					}
+				}
+
+				try {
+					const { agent } = await this.#ask(node, "conversation.updateTools", {
+						agentId,
+						conversationTools: desired,
+					});
+					const cleaned = cleanAgent(agent);
+					for (const item of sentSeqs) {
+						entry.ledger.confirm(item.lane, item.seq);
+					}
+					this.#upsertAgent(node, cleaned, { forceEmit: true });
+					for (const waiter of waiters) waiter.resolve(cleaned);
+				} catch (error) {
+					const errMsg = messageOf(error);
+					let rolledBack = false;
+					for (const item of sentSeqs) {
+						if (entry.ledger.rollback(item.lane, item.seq, errMsg)) {
+							rolledBack = true;
+						}
+					}
+					if (rolledBack) {
+						this.#reprojectAgents(entry);
+						this.#emit();
+					}
+					for (const waiter of waiters) waiter.reject(error);
+				}
+
+				if (!coalescer.dirty && coalescer.pendingWaiters.length === 0) break;
+			}
+		} finally {
+			coalescer.inFlight = false;
+			if (entry.toolsCoalescers.get(agentId) === coalescer && !coalescer.dirty && coalescer.pendingWaiters.length === 0) {
+				entry.toolsCoalescers.delete(agentId);
+			}
+		}
 	}
 
 	/** Updates the local cached `workspaceId` on a coding Agent right after server-authoritative `PUT /api/v1/workspaces/agents/...`. */
 	setAgentWorkspaceLocal(node: string, agentId: string, workspaceId: string | null): void {
 		const entry = this.#entries.get(node);
 		if (!entry) return;
-		const index = entry.agents.findIndex((item) => item.agentId === agentId);
+		const index = entry.rawAgents.findIndex((item) => item.agentId === agentId);
 		if (index < 0) return;
-		entry.agents = entry.agents.map((item, i) => {
+		entry.rawAgents = entry.rawAgents.map((item, i) => {
 			if (i !== index || item.kind === "conversation") return item;
 			const { workspaceId: _old, ...rest } = item;
 			return workspaceId ? { ...rest, workspaceId } : rest;
 		});
+		this.#reprojectAgents(entry);
 		this.#emit();
 	}
 
@@ -1521,6 +2754,7 @@ export class NodesClient {
 	async refreshCheckouts(node: string): Promise<void> {
 		const entry = this.#entry(node);
 		if (!this.capabilities(node).has("checkouts")) {
+			entry.rawCheckouts = [];
 			entry.checkouts = [];
 			entry.checkoutsTruncated = false;
 			this.#emit();
@@ -1551,12 +2785,33 @@ export class NodesClient {
 		return checkout;
 	}
 
-	/** `checkout.hide` ("Remove from Workspace"); `unhideCheckout` undoes it. Nothing on disk changes. */
+	/** `checkout.hide` ("Remove from Workspace"); `unhideCheckout` undoes it. Optimistic at 0ms with rollback on error. */
 	async hideCheckout(node: string, checkoutId: string): Promise<void> {
-		await this.#ask(node, "checkout.hide", { checkoutId });
 		const entry = this.#entry(node);
-		if (entry.checkouts) entry.checkouts = entry.checkouts.filter((item) => item.id !== checkoutId);
+		const lane = checkoutLane(checkoutId, "hide");
+		const mutation = entry.ledger.begin({
+			lane,
+			entityKind: "checkout",
+			entityId: checkoutId,
+			patch: { kind: "checkoutHide", hidden: true },
+		});
+		this.#reprojectCheckouts(entry);
 		this.#emit();
+		try {
+			await this.#ask(node, "checkout.hide", { checkoutId });
+			entry.ledger.confirm(lane, mutation.seq);
+			if (entry.rawCheckouts) {
+				entry.rawCheckouts = entry.rawCheckouts.filter((item) => item.id !== checkoutId);
+			}
+			this.#reprojectCheckouts(entry);
+			this.#emit();
+		} catch (error) {
+			if (entry.ledger.rollback(lane, mutation.seq)) {
+				this.#reprojectCheckouts(entry);
+				this.#emit();
+			}
+			throw error;
+		}
 	}
 
 	async unhideCheckout(node: string, checkoutId: string): Promise<Checkout> {
@@ -1565,11 +2820,35 @@ export class NodesClient {
 		return checkout;
 	}
 
-	/** `checkout.update`: the node's name for a checkout (null clears it), or its settings, replaced whole. */
+	/** `checkout.update`: the node's name for a checkout (null clears it), or its settings, replaced whole (0ms optimistic rename). */
 	async updateCheckout(node: string, checkoutId: string, change: { name?: string | null; settings?: CheckoutSettings }): Promise<Checkout> {
-		const { checkout } = await this.#ask(node, "checkout.update", { checkoutId, ...change });
-		this.#upsertCheckout(node, checkout);
-		return checkout;
+		const entry = this.#entry(node);
+		const lane = checkoutLane(checkoutId, "name");
+		const mutation =
+			change.name !== undefined
+				? entry.ledger.begin({
+						lane,
+						entityKind: "checkout",
+						entityId: checkoutId,
+						patch: { kind: "checkoutName", name: change.name },
+					})
+				: undefined;
+		if (mutation) {
+			this.#reprojectCheckouts(entry);
+			this.#emit();
+		}
+		try {
+			const { checkout } = await this.#ask(node, "checkout.update", { checkoutId, ...change });
+			if (mutation) entry.ledger.confirm(lane, mutation.seq);
+			this.#upsertCheckout(node, checkout);
+			return checkout;
+		} catch (error) {
+			if (mutation && entry.ledger.rollback(lane, mutation.seq)) {
+				this.#reprojectCheckouts(entry);
+				this.#emit();
+			}
+			throw error;
+		}
 	}
 
 	/** `worktree.create`: a new branch in a new worktree, and the terminal running the setup script when there is one. */
@@ -1596,17 +2875,37 @@ export class NodesClient {
 
 	#setCheckouts(node: string, checkouts: Checkout[], truncated: boolean): void {
 		const entry = this.#entry(node);
-		entry.checkouts = checkouts;
+		entry.rawCheckouts = checkouts;
 		entry.checkoutsTruncated = truncated;
+		this.#reprojectCheckouts(entry);
 		this.#emit();
 	}
 
 	/** A checkout a reply answered, in its place in the list (by name, case aside, then path), as the node orders it. */
 	#upsertCheckout(node: string, checkout: Checkout): void {
 		const entry = this.#entry(node);
-		const rest = (entry.checkouts ?? []).filter((item) => item.id !== checkout.id);
-		entry.checkouts = [...rest, checkout].sort(compareCheckouts);
+		const rest = (entry.rawCheckouts ?? []).filter((item) => item.id !== checkout.id);
+		entry.rawCheckouts = [...rest, checkout].sort(compareCheckouts);
+		this.#reprojectCheckouts(entry);
 		this.#emit();
+	}
+
+	#reprojectAgents(entry: NodeEntry): void {
+		entry.agents = projectAgents(entry.rawAgents, entry.ledger, entry.agentThreads);
+		entry.agentMutationMeta = entry.ledger.buildAgentMutationMetaMap();
+	}
+
+	#reprojectTerminals(entry: NodeEntry): void {
+		entry.terminals = projectTerminals(entry.rawTerminals, entry.ledger);
+	}
+
+	#reprojectCheckouts(entry: NodeEntry): void {
+		entry.checkouts = entry.rawCheckouts ? projectCheckouts(entry.rawCheckouts, entry.ledger) : undefined;
+	}
+
+	#upsertRawAgent(entry: NodeEntry, agent: AgentInfo): void {
+		const idx = entry.rawAgents.findIndex((item) => item.agentId === agent.agentId);
+		entry.rawAgents = idx < 0 ? [agent, ...entry.rawAgents] : entry.rawAgents.map((item, i) => (i === idx ? agent : item));
 	}
 
 	async #request<T>(node: string, run: (channel: NodeChannel) => Promise<T>): Promise<T> {
@@ -1636,33 +2935,62 @@ export class NodesClient {
 	#entry(node: string): NodeEntry {
 		let entry = this.#entries.get(node);
 		if (!entry) {
-			entry = {
+			const created: NodeEntry = {
 				link: { kind: "idle" },
+				rawTerminals: [],
 				terminals: [],
+				rawAgents: [],
 				agents: [],
+				agentMutationMeta: new Map(),
+				ledger: new OptimisticLedger({
+					onExpire: () => {
+						if (this.#disposed) return;
+						this.#reprojectAgents(created);
+						this.#reprojectTerminals(created);
+						this.#reprojectCheckouts(created);
+						this.#emit();
+					},
+				}),
 				agentThreads: new Map(),
+				threadLru: new Set(),
 				activeAgentAttachments: new Set(),
+				graceDetachTimers: new Map(),
 				attachingAgents: new Map(),
+				prefetchingAgents: new Map(),
 				agentSyncAttemptedLeaf: new Map(),
-				agentConfigSeq: new Map(),
-				pendingAgentConfig: new Map(),
+				toolsCoalescers: new Map(),
+				archiveCoalescers: new Map(),
+				inFlightCompact: new Map(),
+				inFlightAbort: new Map(),
+				inFlightStopTask: new Map(),
 				epoch: 0,
 				handshakeRetries: 0,
 			};
+			entry = created;
 			this.#entries.set(node, entry);
 		}
 		return entry;
 	}
 
 	#markThreadsDetached(entry: NodeEntry): void {
+		this.#clearAllGraceTimers(entry);
 		entry.attachingAgents.clear();
+		entry.prefetchingAgents.clear();
 		entry.agentSyncAttemptedLeaf.clear();
+		entry.inFlightCompact.clear();
+		entry.inFlightAbort.clear();
+		entry.inFlightStopTask.clear();
 		if (entry.agentThreads.size === 0) return;
 		let changed = false;
 		const nextMap = new Map<string, AgentThreadState>();
 		for (const [id, thread] of entry.agentThreads) {
-			if (thread.attached) {
-				nextMap.set(id, { ...thread, attached: false });
+			if (thread.attached || thread.hydrationState === "loading" || thread.rotating) {
+				nextMap.set(id, {
+					...thread,
+					attached: false,
+					...(thread.hydrationState === "loading" ? { hydrationState: "unloaded" as const } : {}),
+					rotating: false,
+				});
 				changed = true;
 			} else {
 				nextMap.set(id, thread);
@@ -1687,14 +3015,26 @@ export class NodesClient {
 					// Server authoritatively no longer lists this node (revoked/deleted): close any live channel
 					// and clear stale runtime state while retaining `entry.pin` in IndexedDB for TOFU safety
 					// so a compromised server cannot silently clear a pin by omitting a node.
-					if (entry.channel || entry.link.kind !== "idle" || entry.terminals.length > 0 || entry.agents.length > 0 || entry.checkouts) {
+					if (
+						entry.channel ||
+						entry.link.kind !== "idle" ||
+						entry.rawTerminals.length > 0 ||
+						entry.rawAgents.length > 0 ||
+						entry.rawCheckouts
+					) {
 						this.#drop(entry, "closed");
 						entry.link = { kind: "idle" };
+						entry.rawTerminals = [];
 						entry.terminals = [];
+						entry.rawAgents = [];
 						entry.agents = [];
+						entry.agentMutationMeta = new Map();
+						entry.ledger.clear();
 						entry.agentThreads = new Map();
+						entry.threadLru.clear();
 						entry.activeAgentAttachments.clear();
 						this.#streamStore.clearNode(id);
+						entry.rawCheckouts = undefined;
 						entry.checkouts = undefined;
 						entry.checkoutsTruncated = undefined;
 						entry.error = undefined;
@@ -1835,17 +3175,25 @@ export class NodesClient {
 	#apply(node: string, event: NodeEvent): void {
 		const entry = this.#entry(node);
 		const update = (terminalId: string, change: (info: TerminalInfo) => TerminalInfo): void => {
-			const index = entry.terminals.findIndex((item) => item.terminalId === terminalId);
+			const index = entry.rawTerminals.findIndex((item) => item.terminalId === terminalId);
 			if (index < 0) return;
-			entry.terminals = entry.terminals.map((item, i) => (i === index ? change(item) : item));
+			entry.rawTerminals = entry.rawTerminals.map((item, i) => (i === index ? change(item) : item));
+			this.#reprojectTerminals(entry);
 			this.#emit();
 		};
 		switch (event.type) {
+			case "fs.changed":
+				if (entry.files) {
+					sharedFileListCache.markAllStale(entry.files);
+				}
+				return;
 			case "term.created":
 				this.#added(node, event.terminal);
 				return;
 			case "term.removed":
-				entry.terminals = entry.terminals.filter((item) => item.terminalId !== event.terminalId);
+				entry.rawTerminals = entry.rawTerminals.filter((item) => item.terminalId !== event.terminalId);
+				entry.ledger.clearEntity("terminal", event.terminalId);
+				this.#reprojectTerminals(entry);
 				this.#emit();
 				return;
 			case "pane.status": {
@@ -1885,19 +3233,29 @@ export class NodesClient {
 				update(event.terminalId, (info) => ({ ...info, cols: event.cols, rows: event.rows }));
 				return;
 			case "agent.created":
-			case "agent.status":
-				this.#upsertAgent(node, cleanAgent(event.agent));
+			case "agent.status": {
+				const incomingCommands = extractAvailableCommands(event) ?? extractAvailableCommands(event.agent);
+				this.#upsertAgent(node, cleanAgent(event.agent), {
+					...(incomingCommands ? { incomingCommands } : {}),
+				});
 				return;
+			}
 			case "agent.removed": {
-				entry.agents = entry.agents.filter((item) => item.agentId !== event.agentId);
+				this.#cancelGraceDetach(entry, event.agentId);
+				entry.ledger.clearEntity("agent", event.agentId);
+				entry.rawAgents = entry.rawAgents.filter((item) => item.agentId !== event.agentId);
 				entry.activeAgentAttachments.delete(event.agentId);
 				entry.attachingAgents.delete(event.agentId);
+				entry.prefetchingAgents.delete(event.agentId);
+				entry.agentSyncAttemptedLeaf.delete(event.agentId);
+				entry.threadLru.delete(event.agentId);
 				if (entry.agentThreads.has(event.agentId)) {
 					const nextMap = new Map(entry.agentThreads);
 					nextMap.delete(event.agentId);
 					entry.agentThreads = nextMap;
 				}
 				this.#streamStore.deleteAgent(node, event.agentId);
+				this.#reprojectAgents(entry);
 				this.#emit();
 				return;
 			}
@@ -1918,8 +3276,10 @@ export class NodesClient {
 	#added(node: string, terminal: TerminalInfo): void {
 		const entry = this.#entry(node);
 		const info = cleanTerminal(terminal);
-		const index = entry.terminals.findIndex((item) => item.terminalId === info.terminalId);
-		entry.terminals = index < 0 ? [info, ...entry.terminals] : entry.terminals.map((item, i) => (i === index ? info : item));
+		const index = entry.rawTerminals.findIndex((item) => item.terminalId === info.terminalId);
+		entry.rawTerminals =
+			index < 0 ? [info, ...entry.rawTerminals] : entry.rawTerminals.map((item, i) => (i === index ? info : item));
+		this.#reprojectTerminals(entry);
 		this.#emit();
 	}
 
@@ -1940,28 +3300,46 @@ export class NodesClient {
 		void this.attachAgent(node, agentId, { ...(afterEntryId ? { afterEntryId } : {}), force: true }).catch(() => {});
 	}
 
-	#applyPendingConfig(entry: NodeEntry, agent: AgentInfo): AgentInfo {
-		let merged: AgentInfo | undefined;
-		for (const suffix of ["model", "thinking", "serviceTier"] as const) {
-			const pending = entry.pendingAgentConfig.get(`${agent.agentId}:${suffix}`);
-			if (!pending) continue;
-			merged ??= { ...agent };
-			if ("provider" in pending.patch && pending.patch.provider !== undefined) merged.provider = sanitize(pending.patch.provider);
-			if ("model" in pending.patch && pending.patch.model !== undefined) merged.model = sanitize(pending.patch.model);
-			if ("thinking" in pending.patch && pending.patch.thinking !== undefined) merged.thinking = sanitize(pending.patch.thinking);
-			if ("serviceTier" in pending.patch && pending.patch.serviceTier !== undefined) merged.serviceTier = pending.patch.serviceTier;
-		}
-		return merged ?? agent;
-	}
-
-	#upsertAgent(node: string, agent: AgentInfo): void {
+	#upsertAgent(
+		node: string,
+		agent: AgentInfo,
+		options: { incomingCommands?: AgentSlashCommand[]; forceEmit?: boolean } = {},
+	): void {
+		const { incomingCommands, forceEmit = false } = options;
 		const entry = this.#entry(node);
-		const effectiveAgent = this.#applyPendingConfig(entry, agent);
-		const index = entry.agents.findIndex((item) => item.agentId === effectiveAgent.agentId);
-		const prevAgent = index >= 0 ? entry.agents[index] : undefined;
+		const prevProjected = entry.agents.find((item) => item.agentId === agent.agentId);
 		const existingThread = entry.agentThreads.get(agent.agentId);
+		const reconciledLedger = entry.ledger.reconcile("agent", agent.agentId, agent);
+		this.#upsertRawAgent(entry, agent);
 
-		if (prevAgent && agentStructuralEqual(prevAgent, effectiveAgent)) {
+		const agentKind: AgentKind = agent.kind === "conversation" ? "conversation" : "agent";
+		const learnedChanged =
+			incomingCommands && incomingCommands.length > 0 ? this.#learnedCommands.learn(node, agentKind, incomingCommands) : false;
+
+		const nextAgents = projectAgents(entry.rawAgents, entry.ledger, entry.agentThreads);
+		const effectiveAgent = nextAgents.find((item) => item.agentId === agent.agentId);
+
+		// Agent is currently hidden by an active `delete` tombstone: keep `rawAgents` fresh without un-hiding.
+		if (!effectiveAgent) {
+			entry.agents = nextAgents;
+			entry.agentMutationMeta = entry.ledger.buildAgentMutationMetaMap();
+			if (forceEmit || reconciledLedger || learnedChanged) this.#emit();
+			return;
+		}
+
+		const commandsChanged =
+			incomingCommands !== undefined &&
+			existingThread !== undefined &&
+			!slashCommandsEqual(existingThread.availableCommands, incomingCommands);
+
+		if (
+			!forceEmit &&
+			prevProjected &&
+			!reconciledLedger &&
+			!learnedChanged &&
+			!commandsChanged &&
+			agentStructuralEqual(prevProjected, effectiveAgent)
+		) {
 			const threadInSync =
 				!existingThread ||
 				(existingThread.runState === effectiveAgent.runState &&
@@ -1970,13 +3348,13 @@ export class NodesClient {
 					(effectiveAgent.leafId === null || existingThread.leafId === effectiveAgent.leafId));
 			if (threadInSync) {
 				// Telemetry/contextUsage/updatedAt-only update: isolate into AgentStreamStore (rAF-batched)
-				// and keep entry.agents updated for future structural emits without calling root #emit().
+				// and keep `entry.agents` updated for future structural emits without calling root `#emit()`.
 				if (
-					prevAgent.updatedAt !== effectiveAgent.updatedAt ||
-					prevAgent.telemetry !== effectiveAgent.telemetry ||
-					prevAgent.contextUsage !== effectiveAgent.contextUsage
+					prevProjected.updatedAt !== effectiveAgent.updatedAt ||
+					prevProjected.telemetry !== effectiveAgent.telemetry ||
+					prevProjected.contextUsage !== effectiveAgent.contextUsage
 				) {
-					entry.agents = entry.agents.map((item, i) => (i === index ? effectiveAgent : item));
+					entry.agents = nextAgents;
 				}
 				this.#streamStore.setTelemetry(node, effectiveAgent.agentId, effectiveAgent.telemetry, effectiveAgent.contextUsage);
 				const nextLeafId = effectiveAgent.leafId ?? existingThread?.leafId;
@@ -1992,44 +3370,77 @@ export class NodesClient {
 			}
 		}
 
-		entry.agents =
-			index < 0 ? [effectiveAgent, ...entry.agents] : entry.agents.map((item, i) => (i === index ? effectiveAgent : item));
+		entry.agents = nextAgents;
+		entry.agentMutationMeta = entry.ledger.buildAgentMutationMetaMap();
 		let triggerResyncForRotation = false;
 		let catchUpLeafId: string | undefined;
 		let notifyStream: (() => void) | null = null;
 		if (existingThread) {
-			const rotatedSession = Boolean(agent.sessionId && existingThread.sessionId && agent.sessionId !== existingThread.sessionId);
+			const rotatedSession = Boolean(
+				effectiveAgent.sessionId && existingThread.sessionId && effectiveAgent.sessionId !== existingThread.sessionId,
+			);
+			const nextCommands = incomingCommands !== undefined ? incomingCommands : existingThread.availableCommands;
+			const nextLastKnown =
+				incomingCommands && incomingCommands.length > 0 ? incomingCommands : existingThread.lastKnownCommands;
 			const nextMap = new Map(entry.agentThreads);
 			if (rotatedSession) {
-				entry.agentSyncAttemptedLeaf.delete(agent.agentId);
-				notifyStream = this.#streamStore.prepareHandoffSync(node, agent.agentId, { clearsStreaming: true, clearsBash: true });
-				nextMap.set(agent.agentId, {
-					...existingThread,
-					generation: agent.generation,
-					sessionId: agent.sessionId,
-					leafId: agent.leafId ?? null,
-					entries: [],
-					hasMoreBefore: false,
-					resync: false,
-					streamingMessages: [],
-					bashExecutions: [],
-					loadedEntries: {},
-					runState: agent.runState,
-					...(agent.runState !== "interrupted" ? { hostExit: undefined } : {}),
+				entry.agentSyncAttemptedLeaf.delete(effectiveAgent.agentId);
+				notifyStream = this.#streamStore.prepareHandoffSync(node, effectiveAgent.agentId, {
+					clearsStreaming: true,
+					clearsBash: true,
 				});
-				triggerResyncForRotation = existingThread.attached && entry.activeAgentAttachments.has(agent.agentId);
+				const canAtomicSwap = existingThread.attached && entry.activeAgentAttachments.has(effectiveAgent.agentId) && Boolean(this.channel(node));
+				if (canAtomicSwap) {
+					// Atomic `/new` & `/fork` session swap: keep existing entries visible while fetching fresh ones (0 blank flash).
+					nextMap.set(effectiveAgent.agentId, {
+						...existingThread,
+						generation: effectiveAgent.generation,
+						sessionId: effectiveAgent.sessionId,
+						leafId: effectiveAgent.leafId ?? null,
+						rotating: true,
+						streamingMessages: [],
+						bashExecutions: [],
+						runState: effectiveAgent.runState,
+						...(effectiveAgent.runState !== "interrupted" ? { hostExit: undefined } : {}),
+						...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
+						...(nextLastKnown !== undefined ? { lastKnownCommands: nextLastKnown } : {}),
+					});
+					triggerResyncForRotation = true;
+				} else {
+					nextMap.set(effectiveAgent.agentId, {
+						...existingThread,
+						generation: effectiveAgent.generation,
+						sessionId: effectiveAgent.sessionId,
+						leafId: effectiveAgent.leafId ?? null,
+						entries: [],
+						hasMoreBefore: false,
+						resync: false,
+						hydrationState: "unloaded",
+						rotating: false,
+						streamingMessages: [],
+						bashExecutions: [],
+						loadedEntries: {},
+						resolvedApprovals: [],
+						runState: effectiveAgent.runState,
+						...(effectiveAgent.runState !== "interrupted" ? { hostExit: undefined } : {}),
+						...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
+						...(nextLastKnown !== undefined ? { lastKnownCommands: nextLastKnown } : {}),
+					});
+				}
 			} else {
-				const nextLeafId = agent.leafId ?? existingThread.leafId;
-				nextMap.set(agent.agentId, {
+				const nextLeafId = effectiveAgent.leafId ?? existingThread.leafId;
+				nextMap.set(effectiveAgent.agentId, {
 					...existingThread,
-					generation: agent.generation,
-					sessionId: agent.sessionId || existingThread.sessionId,
+					generation: effectiveAgent.generation,
+					sessionId: effectiveAgent.sessionId || existingThread.sessionId,
 					leafId: nextLeafId,
-					runState: agent.runState,
-					...(agent.runState !== "interrupted" ? { hostExit: undefined } : {}),
+					runState: effectiveAgent.runState,
+					...(effectiveAgent.runState !== "interrupted" ? { hostExit: undefined } : {}),
+					...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
+					...(nextLastKnown !== undefined ? { lastKnownCommands: nextLastKnown } : {}),
 				});
 				if (
-					agent.runState === "idle" &&
+					effectiveAgent.runState === "idle" &&
 					existingThread.attached &&
 					nextLeafId &&
 					!hasEntryId(existingThread.entries, nextLeafId)
@@ -2047,16 +3458,16 @@ export class NodesClient {
 			{ sync: true },
 		);
 		this.#emitWithStream([notifyStream ?? notifyTelemetry]);
-		if (triggerResyncForRotation && this.channel(node) && !entry.attachingAgents.has(agent.agentId)) {
-			void this.attachAgent(node, agent.agentId, { force: true }).catch(() => {});
+		if (triggerResyncForRotation && this.channel(node) && !entry.attachingAgents.has(effectiveAgent.agentId)) {
+			void this.attachAgent(node, effectiveAgent.agentId, { force: true, resetEntries: true }).catch(() => {});
 		} else if (catchUpLeafId) {
-			this.#maybeCatchUpThread(node, agent.agentId, catchUpLeafId);
+			this.#maybeCatchUpThread(node, effectiveAgent.agentId, catchUpLeafId);
 		}
 	}
 
 	#applyAgentEvent(node: string, agentId: string, event: AgentEventPayload): void {
-		// High-frequency ephemeral stream & descendant telemetry events update ONLY AgentStreamStore
-		// (rAF-batched) and never trigger a root NodesSnapshot clone / emit.
+		// High-frequency ephemeral stream, descendant telemetry, & cache invalidation events update ONLY
+		// AgentStreamStore / FileListCache and never trigger a root NodesSnapshot clone / emit.
 		switch (event.type) {
 			case "message_update": {
 				const messageId = typeof event.messageId === "string" ? event.messageId : "streaming";
@@ -2120,13 +3531,26 @@ export class NodesClient {
 				}
 				return;
 			}
+			case "tool_execution_end": {
+				const toolName = typeof event.toolName === "string" ? event.toolName.trim().toLowerCase() : "";
+				if (FS_MUTATING_TOOLS.has(toolName)) {
+					const entry = this.#entries.get(node);
+					if (entry?.files) {
+						const home = entry.link.kind === "ready" ? entry.link.welcome.home : undefined;
+						const cwd = entry.rawAgents.find((a) => a.agentId === agentId)?.cwd;
+						sharedFileListCache.markStale(entry.files, cwd, home ? { home } : undefined);
+					}
+				}
+				return;
+			}
 		}
 
 		const entry = this.#entry(node);
-		const agent = entry.agents.find((a) => a.agentId === agentId);
-		const existing = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId), agent);
+		const rawAgent = entry.rawAgents.find((a) => a.agentId === agentId);
+		const existing = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId), rawAgent);
 		let nextThread: AgentThreadState = existing;
 		let notifyStream: (() => void) | null = null;
+		let notifyApprovalHandoff: (() => void) | null = null;
 		let structuralChanged = false;
 
 		const withStreamExtras = (thread: AgentThreadState): AgentThreadState => {
@@ -2157,7 +3581,8 @@ export class NodesClient {
 							streamingMessages: this.#streamStore.peekStreamingMessages(node, agentId),
 							bashExecutions: this.#streamStore.peekBashExecutions(node, agentId),
 						});
-						entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+						entry.rawAgents = entry.rawAgents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+						this.#reprojectAgents(entry);
 						structuralChanged = true;
 						queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, record.id));
 						break;
@@ -2172,16 +3597,28 @@ export class NodesClient {
 							clearsBash,
 						});
 					}
+					// Zero-flicker handoff when a persisted `pika.approval_resolution` entry replaces an in-memory record.
+					const resolvedReqId = extractApprovalResolutionRequestId(record);
+					let nextResolvedApprovals = existing.resolvedApprovals ?? [];
+					if (resolvedReqId) {
+						notifyApprovalHandoff = () =>
+							this.#streamStore.recordHandoffKey(node, agentId, record.id, `${agentId}:${resolvedReqId}`, { sync: true });
+						if (nextResolvedApprovals.some((r) => r.requestId === resolvedReqId)) {
+							nextResolvedApprovals = nextResolvedApprovals.filter((r) => r.requestId !== resolvedReqId);
+						}
+					}
 					const entries = mergeEntriesById(existing.entries, [record], false);
 					entry.agentSyncAttemptedLeaf.delete(agentId);
 					nextThread = withStreamExtras({
 						...existing,
 						entries,
 						leafId: record.id,
+						resolvedApprovals: nextResolvedApprovals,
 						streamingMessages: clearsStreaming ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
 						bashExecutions: clearsBash ? [] : this.#streamStore.peekBashExecutions(node, agentId),
 					});
-					entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+					entry.rawAgents = entry.rawAgents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+					this.#reprojectAgents(entry);
 					structuralChanged = true;
 				}
 				break;
@@ -2225,6 +3662,10 @@ export class NodesClient {
 			case "turn_end":
 			case "agent_end":
 			case "agent_settled": {
+				if (event.type === "turn_end" && entry.files) {
+					const home = entry.link.kind === "ready" ? entry.link.welcome.home : undefined;
+					sharedFileListCache.markStale(entry.files, rawAgent?.cwd, home ? { home } : undefined);
+				}
 				const rawEntry = asRecord(event.entry);
 				let entries = existing.entries;
 				let leafId = existing.leafId;
@@ -2260,7 +3701,7 @@ export class NodesClient {
 					notices,
 				});
 				structuralChanged = true;
-				const expectedLeaf = leafId ?? agent?.leafId;
+				const expectedLeaf = leafId ?? rawAgent?.leafId;
 				if (expectedLeaf && !hasEntryId(entries, expectedLeaf)) {
 					queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, expectedLeaf));
 				}
@@ -2279,7 +3720,7 @@ export class NodesClient {
 					bashExecutions: [],
 					hostExit: { code, signal, lostRun },
 				});
-				entry.agents = entry.agents.map((item) =>
+				entry.rawAgents = entry.rawAgents.map((item) =>
 					item.agentId === agentId
 						? {
 								...item,
@@ -2289,20 +3730,25 @@ export class NodesClient {
 							}
 						: item,
 				);
+				this.#reprojectAgents(entry);
 				structuralChanged = true;
 				break;
 			}
 			case "extension_ui_request": {
 				const parsed = parsePendingAgentUIRequest(event.request ?? event);
 				if (parsed) {
-					entry.agents = entry.agents.map((item) => {
+					// If an extension command (e.g. `/selfdrive`) opened a UI prompt instead of flipping mode, drop optimistic selfdrive immediately.
+					entry.ledger.dropLane(agentLane(agentId, "selfdrive"));
+					entry.rawAgents = entry.rawAgents.map((item) => {
 						if (item.agentId !== agentId) return item;
 						const rest = item.pendingRequests.filter((req) => req.id !== parsed.id);
 						return { ...item, runState: "waiting_approval", pendingRequests: [...rest, parsed] };
 					});
+					this.#reprojectAgents(entry);
+					const projected = entry.agents.find((a) => a.agentId === agentId);
 					nextThread = withStreamExtras({
 						...existing,
-						runState: "waiting_approval",
+						runState: projected?.runState ?? "waiting_approval",
 						streamingMessages: this.#streamStore.peekStreamingMessages(node, agentId),
 						bashExecutions: this.#streamStore.peekBashExecutions(node, agentId),
 					});
@@ -2313,11 +3759,12 @@ export class NodesClient {
 			case "extension_ui_resolved": {
 				const reqId = typeof event.requestId === "string" ? event.requestId : typeof event.id === "string" ? event.id : undefined;
 				if (reqId) {
-					entry.agents = entry.agents.map((item) =>
+					entry.rawAgents = entry.rawAgents.map((item) =>
 						item.agentId === agentId && item.pendingRequests.some((req) => req.id === reqId)
 							? { ...item, pendingRequests: item.pendingRequests.filter((req) => req.id !== reqId) }
 							: item,
 					);
+					this.#reprojectAgents(entry);
 					structuralChanged = true;
 				}
 				break;
@@ -2343,11 +3790,12 @@ export class NodesClient {
 				return;
 		}
 
-		if (!structuralChanged && !notifyStream) return;
+		if (!structuralChanged && !notifyStream && !notifyApprovalHandoff) return;
 		const nextMap = new Map(entry.agentThreads);
 		nextMap.set(agentId, nextThread);
 		entry.agentThreads = nextMap;
-		this.#emitWithStream([notifyStream]);
+		this.#touchThreadLru(entry, agentId);
+		this.#emitWithStream([notifyStream, notifyApprovalHandoff]);
 	}
 
 	#rebuildSnapshot(): void {
@@ -2368,6 +3816,7 @@ export class NodesClient {
 			...(this.#identity ? { fingerprint: this.#identity.fingerprint, spki: toBase64Url(this.#identity.spki) } : {}),
 			nodes: [...online.values()].map((info) => {
 				const entry = this.#entry(info.id);
+				const learned = this.#learnedCommands.forNode(info.id);
 				return {
 					info: { ...info, name: sanitize(info.name), ...(info.host ? { host: sanitize(info.host) } : {}) },
 					...(entry.pin ? { pin: entry.pin } : {}),
@@ -2377,6 +3826,8 @@ export class NodesClient {
 					agents: entry.agents,
 					agentsListed: entry.link.kind === "ready" && entry.agentsListedBy !== undefined && entry.agentsListedBy === entry.channel,
 					agentThreads: entry.agentThreads,
+					agentMutationMeta: entry.agentMutationMeta,
+					...(learned ? { learnedCommands: learned } : {}),
 					...(entry.checkouts ? { checkouts: entry.checkouts, checkoutsTruncated: Boolean(entry.checkoutsTruncated) } : {}),
 					...(entry.error ? { error: entry.error } : {}),
 					...(entry.errorRequestId ? { errorRequestId: entry.errorRequestId } : {}),

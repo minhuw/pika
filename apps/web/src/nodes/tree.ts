@@ -21,15 +21,25 @@ export interface TreeSnapshot {
 /** Watches for directory listings never take more than these of a channel's 64, leaving the rest to open files. */
 export const TREE_WATCH_BUDGET = 40;
 
+/** Bounded LRU of collapsed directory listings retained for 0ms re-expand until invalidated. */
+export const TREE_DIR_CACHE_MAX = 256;
+
+interface CachedDirListing {
+	entries: DirEntry[];
+	truncated: boolean;
+}
+
 /**
  * The file tree under one root on one channel: directories load when expanded (`fs.readDir`), refresh on their
- * watch's `fs.changed`, and forget their listing when collapsed.
+ * watch's `fs.changed`, and retain their last ready listing when collapsed so re-expanding is 0ms while
+ * silently revalidating in the background (invalidated on `fs.changed` or manual refresh).
  */
 export class FileTree {
 	readonly files: NodeFiles;
 	readonly root: string;
 	#expanded = new Set<string>();
 	#dirs = new Map<string, DirView>();
+	#cache = new Map<string, CachedDirListing>();
 	#watches = new Map<string, () => void>();
 	#loads = new Map<string, number>();
 	#listeners = new Set<() => void>();
@@ -51,6 +61,24 @@ export class FileTree {
 
 	getSnapshot = (): TreeSnapshot => this.#snapshot;
 
+	/** True when `dir` has a retained listing ready for 0ms re-expand. */
+	hasCached(dir: string): boolean {
+		return this.#cache.has(dir);
+	}
+
+	/** Invalidates retained collapsed listings at or under `dir` (or all retained listings when omitted). */
+	invalidate(dir?: string): void {
+		if (!dir) {
+			this.#cache.clear();
+			return;
+		}
+		for (const cachedDir of [...this.#cache.keys()]) {
+			if (within(cachedDir, dir)) {
+				this.#cache.delete(cachedDir);
+			}
+		}
+	}
+
 	toggle(dir: string): void {
 		if (this.#expanded.has(dir)) this.collapse(dir);
 		else this.expand(dir);
@@ -59,11 +87,23 @@ export class FileTree {
 	expand(dir: string): void {
 		if (this.#disposed || this.#expanded.has(dir)) return;
 		this.#expanded.add(dir);
-		this.#dirs.set(dir, { status: "loading", entries: [], truncated: false, watched: false });
+		const cached = this.#cache.get(dir);
+		if (cached) {
+			this.#touchCache(dir, cached);
+			this.#dirs.set(dir, {
+				status: "ready",
+				entries: cached.entries,
+				truncated: cached.truncated,
+				watched: false,
+			});
+		} else {
+			this.#dirs.set(dir, { status: "loading", entries: [], truncated: false, watched: false });
+		}
 		this.#emit();
 		if (this.#watches.size < TREE_WATCH_BUDGET) {
 			const watch = this.files.watch(dir, (kind) => {
 				if (kind === "gone") this.#watches.delete(dir);
+				this.invalidate(dir);
 				void this.refresh(dir);
 			});
 			this.#watches.set(dir, watch.stop);
@@ -72,10 +112,14 @@ export class FileTree {
 		void this.refresh(dir);
 	}
 
-	/** Collapses `dir` and everything open below it. */
+	/** Collapses `dir` and everything open below it, retaining ready listings for 0ms re-expand. */
 	collapse(dir: string): void {
 		for (const open of [...this.#expanded]) {
 			if (!within(open, dir)) continue;
+			const view = this.#dirs.get(open);
+			if (view?.status === "ready") {
+				this.#touchCache(open, { entries: view.entries, truncated: view.truncated });
+			}
 			this.#expanded.delete(open);
 			this.#dirs.delete(open);
 			this.#watches.get(open)?.();
@@ -86,21 +130,28 @@ export class FileTree {
 
 	/** Lists `dir` again; a slower, older listing never replaces a newer one. */
 	async refresh(dir: string): Promise<void> {
-		if (!this.#expanded.has(dir)) return;
+		if (!this.#expanded.has(dir)) {
+			this.invalidate(dir);
+			return;
+		}
 		const load = (this.#loads.get(dir) ?? 0) + 1;
 		this.#loads.set(dir, load);
 		try {
 			const { entries, truncated } = await this.files.readDir(dir);
 			if (this.#loads.get(dir) !== load) return;
+			const nextEntries = Array.isArray(entries) ? entries : [];
+			const nextTruncated = Boolean(truncated);
+			this.#touchCache(dir, { entries: nextEntries, truncated: nextTruncated });
 			// Names stay as the node sent them, so paths built from them name the real files; views sanitize them.
 			this.#update(dir, {
 				status: "ready",
-				entries: Array.isArray(entries) ? entries : [],
-				truncated: Boolean(truncated),
+				entries: nextEntries,
+				truncated: nextTruncated,
 				error: undefined,
 			});
 		} catch (error) {
 			if (this.#loads.get(dir) !== load) return;
+			this.#cache.delete(dir);
 			const message = error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
 			this.#update(dir, { status: "failed", error: message });
 		}
@@ -110,7 +161,18 @@ export class FileTree {
 		this.#disposed = true;
 		for (const stop of this.#watches.values()) stop();
 		this.#watches.clear();
+		this.#cache.clear();
 		this.#listeners.clear();
+	}
+
+	#touchCache(dir: string, listing: CachedDirListing): void {
+		if (this.#cache.has(dir)) this.#cache.delete(dir);
+		this.#cache.set(dir, listing);
+		while (this.#cache.size > TREE_DIR_CACHE_MAX) {
+			const oldest = this.#cache.keys().next().value;
+			if (oldest === undefined || oldest === dir) break;
+			this.#cache.delete(oldest);
+		}
 	}
 
 	#update(dir: string, change: Partial<DirView>): void {

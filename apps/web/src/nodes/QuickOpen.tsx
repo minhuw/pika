@@ -4,21 +4,23 @@ import { Dialog, DialogContent } from "../components/ui-shadcn/dialog";
 import { NodeRequestError } from "./channel";
 import { homePath, paneCwd } from "./client";
 import { sanitize, type TerminalInfo } from "./contract";
+import { sharedFileListCache, type FileListCache } from "./file-list-cache";
 import { joinPath, type NodeFiles } from "./files";
 import { rankPaths } from "./fuzzy";
 import { rootFor } from "./tree";
+import { useDelayedPending } from "./workspace/useDelayedPending";
 
 type Listing =
 	| { status: "loading" }
-	| { status: "ready"; root: string; paths: string[]; truncated: boolean }
+	| { status: "ready"; root: string; paths: readonly string[]; truncated: boolean }
 	| { status: "failed"; root?: string; message: string };
 
 const SHOWN = 50;
 
 /**
  * Quick open: a fuzzy finder over the files of the worktree on screen (`root`), or, without one ("Other"), of the
- * innermost of the node's worktrees (`roots`) holding the pane's cwd, else of that cwd; listed once per opening with
- * `fs.list`. Enter opens the file.
+ * innermost of the node's worktrees (`roots`) holding the pane's cwd, else of that cwd; backed by the shared SWR
+ * `FileListCache` so warm openings render at 0ms while silently revalidating stale roots. Enter opens the file.
  */
 export function QuickOpen({
 	files,
@@ -26,6 +28,7 @@ export function QuickOpen({
 	root: place,
 	roots = [],
 	home,
+	cache = sharedFileListCache,
 	onPick,
 	onClose,
 }: {
@@ -37,30 +40,57 @@ export function QuickOpen({
 	/** The node's worktrees and folders, to find the pane's in. */
 	roots?: readonly string[];
 	home: string;
+	/** Optional override for the shared SWR file list cache (primarily for tests). */
+	cache?: FileListCache;
 	onPick: (path: string) => void;
 	onClose: () => void;
 }) {
-	const [listing, setListing] = useState<Listing>({ status: "loading" });
+	const [listing, setListing] = useState<Listing>(() => {
+		const knownRoot = place ?? (!terminal ? rootFor(roots.map((path) => ({ path })), undefined, home) : undefined);
+		if (knownRoot) {
+			const cached = cache.peek(files, knownRoot, { home });
+			if (cached) {
+				return { status: "ready", root: cached.root, paths: cached.paths, truncated: cached.truncated };
+			}
+		}
+		return { status: "loading" };
+	});
 	const [query, setQuery] = useState("");
 	const [selected, setSelected] = useState(0);
 	const input = useRef<HTMLInputElement>(null);
 	const list = useRef<HTMLUListElement>(null);
 	const listId = useId();
+	const showLoading = useDelayedPending(listing.status === "loading");
 
 	useEffect(() => {
 		let current = true;
 		void (async () => {
 			let root: string | undefined;
+			let hadWarmHit = false;
 			try {
 				if (place) root = place;
 				else {
 					const cwd = terminal ? await paneCwd((type, params) => files.request(type, params), terminal) : undefined;
 					root = rootFor(roots.map((path) => ({ path })), cwd, home);
 				}
-				const listed = await files.request("fs.list", { root });
-				if (current) setListing({ status: "ready", root, paths: listed.paths, truncated: listed.truncated });
+				const warm = cache.peek(files, root, { home });
+				if (warm && current) {
+					hadWarmHit = true;
+					setListing({ status: "ready", root: warm.root, paths: warm.paths, truncated: warm.truncated });
+				}
+				const listed = await cache.get(files, root, {
+					home,
+					onUpdate: (fresh) => {
+						if (current) {
+							setListing({ status: "ready", root: fresh.root, paths: fresh.paths, truncated: fresh.truncated });
+						}
+					},
+				});
+				if (current) {
+					setListing({ status: "ready", root: listed.root, paths: listed.paths, truncated: listed.truncated });
+				}
 			} catch (error) {
-				if (!current) return;
+				if (!current || hadWarmHit) return;
 				const message =
 					error instanceof NodeRequestError && error.code === "unsupported"
 						? "This pika-node has no fs.list; update it to use quick open."
@@ -76,7 +106,7 @@ export function QuickOpen({
 			current = false;
 		};
 		// Listed once per opening: the pane's later status changes do not list again.
-	}, [files, home]);
+	}, [cache, files, home]);
 
 	const paths = listing.status === "ready" ? listing.paths : undefined;
 	const results = useMemo(() => (paths ? rankPaths(query, paths, SHOWN) : []), [paths, query]);
@@ -133,7 +163,7 @@ export function QuickOpen({
 					}}
 					data-quick-open-input=""
 				/>
-				{listing.status === "loading" && (
+				{listing.status === "loading" && showLoading && (
 					<p className="px-3 py-2 text-[13px] text-muted" role="status">
 						Listing files…
 					</p>
