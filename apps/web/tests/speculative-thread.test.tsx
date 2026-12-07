@@ -16,6 +16,8 @@ import type {
 } from "../src/nodes/contract";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { ConversationCanvas } from "../src/nodes/workspace/ConversationsView";
+import { addTab, agentTab, tabOfAgent } from "../src/nodes/workspace/model";
+import { NodeWorkspaces } from "../src/nodes/workspace/store";
 import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
 import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { gitCheckout } from "./support/checkouts";
@@ -1246,6 +1248,315 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		expect(slotEl.style.transform).toBe("");
 		expect(slotEl.style.transition).toBe("");
 		expect(view.container.querySelector("[data-draft-header-exiting]")).toBeNull();
+
+		view.unmount();
+	});
+
+	it("preserves strict wire ordering (spawn -> attach -> /selfdrive -> initial prompt -> queued follow-ups) when follow-ups are sent during spawn and post-promotion attach", async () => {
+		const spawnGate = createDeferred<void>();
+		const attachGate = createDeferred<void>();
+		const spawned = makeAgent({
+			agentId: "ag-order-1",
+			sessionId: "sess-order-1",
+			rootSessionId: "sess-order-1",
+			name: "Ordered Agent",
+			runState: "running",
+		});
+		const wireLog: string[] = [];
+
+		const { agents, view } = await mountWorkspaceHarness({
+			onSpawn: (msg, node) => {
+				wireLog.push("agent.spawn");
+				agents.push(spawned);
+				void spawnGate.promise.then(() => {
+					void node.send({ type: "reply", id: msg.id, result: { agent: spawned } } as NodeMessage);
+					void node.send({ type: "agent.created", agent: spawned } as NodeMessage);
+				});
+			},
+			onAttach: (msg, node) => {
+				wireLog.push(`agent.attach:${msg.agentId}`);
+				void attachGate.promise.then(() => {
+					void node.send({
+						type: "reply",
+						id: msg.id,
+						result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "running" },
+					} as NodeMessage);
+				});
+			},
+			onCommand: (msg, node) => {
+				const text = "message" in msg.command ? msg.command.message : "";
+				wireLog.push(`agent.command:${msg.command.type}:${text}`);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { response: { command: msg.command.type } },
+				} as NodeMessage);
+			},
+		});
+
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!));
+		await waitFor(() => expect(document.querySelector("[data-draft-thread]")).not.toBeNull());
+
+		// Enable /selfdrive on Draft before submitting initial prompt.
+		fireEvent.click(document.querySelector<HTMLElement>("[data-mode-pill]")!);
+		const selfdriveOpt = await waitFor(() => document.querySelector<HTMLElement>("[data-mode-option='selfdrive']")!);
+		fireEvent.click(selfdriveOpt);
+
+		const composer = document.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!;
+		fireEvent.change(composer, { target: { value: "Initial task" } });
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+
+		await waitFor(() => expect(wireLog).toContain("agent.spawn"));
+		expect(document.querySelector("[data-agent-optimistic-prompt]")?.textContent).toContain("Initial task");
+
+		// Follow-up #1 typed while `pending:<nonce>` is STILL spawning!
+		fireEvent.change(composer, { target: { value: "Follow-up during spawn" } });
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+		await waitFor(() => expect(document.querySelectorAll("[data-agent-optimistic-prompt]").length).toBe(2));
+
+		// Resolve spawn while attach is STILL held -> follow-up #1 MUST NOT overtake attach / /selfdrive / initial prompt!
+		spawnGate.resolve();
+		await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-order-1']")).not.toBeNull());
+		await waitFor(() => expect(wireLog).toContain("agent.attach:ag-order-1"));
+		expect(wireLog.filter((item) => item.startsWith("agent.command:"))).toEqual([]);
+
+		// Follow-up #2 typed AFTER promotion while `agent.attach` is STILL in flight!
+		fireEvent.change(composer, { target: { value: "Follow-up during attach" } });
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+		await waitFor(() => expect(document.querySelectorAll("[data-agent-optimistic-prompt]").length).toBe(3));
+		expect(wireLog.filter((item) => item.startsWith("agent.command:"))).toEqual([]);
+
+		// Release attach -> verify STRICT wire order: spawn -> attach -> /selfdrive -> Initial task -> Follow-up #1 -> Follow-up #2!
+		attachGate.resolve();
+		await waitFor(() => expect(wireLog.filter((item) => item.startsWith("agent.command:")).length).toBe(4));
+
+		const commandLog = wireLog.filter((item) => item.startsWith("agent.command:"));
+		expect(commandLog).toEqual([
+			"agent.command:prompt:/selfdrive",
+			"agent.command:prompt:Initial task",
+			"agent.command:steer:Follow-up during spawn",
+			"agent.command:steer:Follow-up during attach",
+		]);
+		expect(wireLog.indexOf("agent.spawn")).toBeLessThan(wireLog.indexOf("agent.attach:ag-order-1"));
+		expect(wireLog.indexOf("agent.attach:ag-order-1")).toBeLessThan(wireLog.indexOf("agent.command:prompt:/selfdrive"));
+
+		view.unmount();
+	});
+
+	it("aborts cancelled Companion and Conversation mid-spawn cleanly without leaking speculative records, adding tabs, or re-waking stopped agents", async () => {
+		localStorage.setItem(
+			"pika.nodes.layout",
+			JSON.stringify({ domain: "agents", majorMode: "code", companionOpen: true, railOpen: true, sidebar: "files" }),
+		);
+
+		const compSpawnGate = createDeferred<void>();
+		const convSpawnGate = createDeferred<void>();
+		const compLate = makeAgent({
+			agentId: "ag-comp-cancelled",
+			sessionId: "sess-comp-cancelled",
+			rootSessionId: "sess-comp-cancelled",
+			name: "Cancelled Companion",
+			runState: "running",
+		});
+		const convLate = makeConversationAgent({
+			agentId: "conv-cancelled",
+			sessionId: "sess-conv-cancelled",
+			rootSessionId: "sess-conv-cancelled",
+			name: "Cancelled Conv",
+			runState: "running",
+		});
+		const stoppedIds: string[] = [];
+		const attachedIds: string[] = [];
+		const commandedIds: string[] = [];
+
+		const { client, agents, view } = await mountWorkspaceHarness({
+			capabilities: ["conversation"],
+			onSpawn: (msg, node) => {
+				agents.push(compLate);
+				void compSpawnGate.promise.then(() => {
+					void node.send({ type: "reply", id: msg.id, result: { agent: compLate } } as NodeMessage);
+				});
+			},
+			onSpawnConversation: (msg, node) => {
+				agents.push(convLate);
+				void convSpawnGate.promise.then(() => {
+					void node.send({ type: "reply", id: msg.id, result: { agent: convLate } } as NodeMessage);
+				});
+			},
+			onAttach: (msg, node) => {
+				attachedIds.push(msg.agentId);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "idle" },
+				} as NodeMessage);
+			},
+			onCommand: (msg, node) => {
+				commandedIds.push(msg.agentId);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { response: { command: msg.command.type } },
+				} as NodeMessage);
+			},
+			onStop: (msg, node) => {
+				stoppedIds.push(msg.agentId);
+				void node.send({ type: "reply", id: msg.id, result: { stopped: true } } as NodeMessage);
+			},
+		});
+
+		// 1. Companion mid-spawn abort via Stop button!
+		const companionPane = await waitFor(() => document.querySelector<HTMLElement>("[data-companion-agent]")!);
+		await waitFor(() => expect(companionPane.querySelector("[data-draft-thread]")).not.toBeNull());
+		fireEvent.change(companionPane.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!, {
+			target: { value: "Abort companion mid-spawn" },
+		});
+		fireEvent.click(companionPane.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+
+		const pendingCompId = await waitFor(() => {
+			const el = companionPane.querySelector<HTMLElement>("[data-agent-thread]");
+			const id = el?.getAttribute("data-agent-thread") ?? undefined;
+			if (!isSpeculativeAgentId(id)) throw new Error("pending companion not mounted");
+			return id!;
+		});
+
+		// Click Stop while spawning -> cancels speculative record cleanly.
+		fireEvent.click(await waitFor(() => companionPane.querySelector<HTMLButtonElement>("[data-composer-stop]")!));
+		await waitFor(() => expect(companionPane.querySelector(`[data-agent-thread='${pendingCompId}']`)).toBeNull());
+
+		// Late spawn resolves -> stops ag-comp-cancelled, does NOT attach, does NOT send prompt, does NOT leak pending record!
+		compSpawnGate.resolve();
+		await waitFor(() => expect(stoppedIds).toContain("ag-comp-cancelled"));
+		// Allow any post-spawn microtasks to run and verify zero attach / prompt / leaked pending agent!
+		await new Promise((r) => setTimeout(r, 30));
+		expect(attachedIds).not.toContain("ag-comp-cancelled");
+		expect(commandedIds).not.toContain("ag-comp-cancelled");
+		expect((client.getSnapshot().nodes[0]?.agents ?? []).some((a) => isSpeculativeAgentId(a.agentId))).toBe(false);
+		// Verify `speculativeByPendingId` was unconditionally deleted (no short-circuit leak): sending a command to `pendingCompId` rejects immediately instead of queueing on a leaked record!
+		await expect(client.commandAgent("n1", pendingCompId, { type: "prompt", message: "probe" })).rejects.toThrow(
+			/no longer active/i,
+		);
+
+		// 2. Conversation mid-spawn abort via Stop button!
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-rail-domain='conversations']")!));
+		await waitFor(() => expect(document.querySelector("[data-conversation-draft-empty]")).not.toBeNull());
+
+		const convInput = document.querySelector<HTMLTextAreaElement>("[data-conversation-input]")!;
+		fireEvent.change(convInput, { target: { value: "Abort conversation mid-spawn" } });
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-conversation-send]")!);
+		await waitFor(() => expect(document.querySelector("[data-conversation-abort]")).not.toBeNull());
+
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-conversation-abort]")!);
+		convSpawnGate.resolve();
+		await waitFor(() => expect(stoppedIds).toContain("conv-cancelled"));
+		await new Promise((r) => setTimeout(r, 30));
+		expect(commandedIds).not.toContain("conv-cancelled");
+
+		view.unmount();
+	});
+
+	it("does NOT leak failed draft text, error banner, or focus into another conversation when the user switches mid-spawn", async () => {
+		const convB = makeConversationAgent({
+			agentId: "conv-b",
+			sessionId: "sess-conv-b",
+			rootSessionId: "sess-conv-b",
+			name: "Existing Conv B",
+			runState: "idle",
+		});
+		const failGate = createDeferred<void>();
+
+		const { view } = await mountWorkspaceHarness({
+			capabilities: ["conversation"],
+			initialAgents: [convB],
+			onSpawnConversation: (msg, node) => {
+				void failGate.promise.then(() => {
+					void node.send({
+						type: "reply",
+						id: msg.id,
+						error: { code: "spawn_failed", message: "Draft A failed" },
+					} as NodeMessage);
+				});
+			},
+		});
+
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-rail-domain='conversations']")!));
+		await waitFor(() => expect(document.querySelector("[data-conversation-id='conv-b']")).not.toBeNull());
+
+		// Start New Conversation draft A and submit while spawn is held.
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-new-conversation]")!);
+		await waitFor(() => expect(document.querySelector("[data-conversation-draft-empty]")).not.toBeNull());
+		const input = document.querySelector<HTMLTextAreaElement>("[data-conversation-input]")!;
+		fireEvent.change(input, { target: { value: "Draft A should not leak into B" } });
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-conversation-send]")!);
+		await waitFor(() =>
+			expect(document.querySelector("[data-conversation-optimistic-prompt]")?.textContent).toContain(
+				"Draft A should not leak into B",
+			),
+		);
+
+		// Switch mid-spawn to Existing Conv B.
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-conversation-row='conv-b']")!);
+		await waitFor(() => expect(document.querySelector("[data-conversation-id='conv-b']")).not.toBeNull());
+		expect(input.value).toBe("");
+
+		// Reject Draft A -> MUST stay on Conv B with zero text/error leakage!
+		failGate.resolve();
+		await new Promise((r) => setTimeout(r, 40));
+
+		expect(document.querySelector("[data-conversation-id='conv-b']")).not.toBeNull();
+		expect(document.querySelector("[data-conversation-error]")).toBeNull();
+		expect(input.value).toBe("");
+
+		view.unmount();
+	});
+
+	it("preserves mountKey when same-place promoteAgentTab upgrades an existing realAgentId tab and promotes Companion on synchronous agent.created without effect lag", async () => {
+		// Part A: Same-place promoteAgentTab when realAgentId tab was already added by concurrent syncAgents.
+		const wsStore = new NodeWorkspaces("n1");
+		const place = "p1";
+		const draft = wsStore.openDraft(place, `${HOME}/repo`);
+		const mountKey = draft.mountKey ?? draft.id;
+		wsStore.replaceDraftWithAgent(place, draft.id, place, "pending:race-same-place", { activate: true, mountKey });
+		// Simulate concurrent N-1 syncAgents adding `agentTab("ag-same-place")` in the same place before promotion.
+		wsStore.update(place, (current) => addTab(current, agentTab("ag-same-place"), { activate: false }));
+		expect(tabOfAgent(wsStore.layout(place), "ag-same-place")?.mountKey).toBeUndefined();
+
+		const promo = wsStore.promoteAgentTab("pending:race-same-place", "ag-same-place", place);
+		expect(promo.found).toBe(true);
+		expect(promo.wasActive).toBe(true);
+		expect(tabOfAgent(wsStore.layout(place), "ag-same-place")?.mountKey).toBe(mountKey);
+
+		// Part B: Instant/synchronous `agent.created` inside CompanionAgentPane (no `boundAgentByNodeRef` effect lag).
+		localStorage.setItem(
+			"pika.nodes.layout",
+			JSON.stringify({ domain: "agents", majorMode: "code", companionOpen: true, railOpen: true, sidebar: "files" }),
+		);
+		const syncAgent = makeAgent({
+			agentId: "ag-sync-comp",
+			sessionId: "sess-sync-comp",
+			rootSessionId: "sess-sync-comp",
+			name: "Sync Companion",
+			runState: "running",
+		});
+		const { agents, view } = await mountWorkspaceHarness({
+			onSpawn: (msg, node) => {
+				agents.push(syncAgent);
+				// Send agent.created + reply immediately with zero artificial delay.
+				void node.send({ type: "agent.created", agent: syncAgent } as NodeMessage);
+				void node.send({ type: "reply", id: msg.id, result: { agent: syncAgent } } as NodeMessage);
+			},
+		});
+
+		const companionPane = await waitFor(() => document.querySelector<HTMLElement>("[data-companion-agent]")!);
+		await waitFor(() => expect(companionPane.querySelector("[data-draft-thread]")).not.toBeNull());
+		const dockBefore = companionPane.querySelector<HTMLElement>("[data-composer-dock]")!;
+		fireEvent.change(companionPane.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!, {
+			target: { value: "Instant companion promotion" },
+		});
+		fireEvent.click(companionPane.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+
+		await waitFor(() => expect(companionPane.querySelector("[data-agent-thread='ag-sync-comp']")).not.toBeNull());
+		expect(companionPane.querySelector("[data-composer-dock]")).toBe(dockBefore);
 
 		view.unmount();
 	});

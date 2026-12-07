@@ -1260,12 +1260,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					...prev,
 					[`${promotedNode}:${realAgent.agentId}`]: comp.surfaceKey,
 				}));
-				const stillOnPending = boundAgentByNodeRef.current[promotedNode] === pendingId;
-				if (stillOnPending) {
-					setBoundAgentByNode((current) =>
-						current[promotedNode] === pendingId ? { ...current, [promotedNode]: realAgent.agentId } : current,
-					);
-					setCompanionDraft(false);
+				setBoundAgentByNode((current) =>
+					current[promotedNode] === pendingId ? { ...current, [promotedNode]: realAgent.agentId } : current,
+				);
+				if (boundAgentByNodeRef.current[promotedNode] === pendingId) {
+					boundAgentByNodeRef.current = { ...boundAgentByNodeRef.current, [promotedNode]: realAgent.agentId };
 				}
 				return;
 			}
@@ -2096,6 +2095,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			const wasCancelled = tracked.cancelled || client.isSpeculativeCancelled(node, spec.nonce);
 			pendingSpawnsRef.current.delete(spec.nonce);
 			if (wasCancelled) {
+				client.releaseSpeculativeQueue(node, created.agentId, { rejectError: new Error("Thread cancelled before start.") });
 				targetWs.knowAgent(created.agentId);
 				const autoPlace = targetWs.placeOfAgent(created.agentId);
 				if (autoPlace) {
@@ -2128,7 +2128,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			try {
 				await client.attachAgent(node, created.agentId).catch(() => {});
 				if (params.selfdrive) {
-					await client.commandAgent(node, created.agentId, { type: "prompt", message: "/selfdrive" }, { skipOptimistic: true });
+					await client.commandAgent(
+						node,
+						created.agentId,
+						{ type: "prompt", message: "/selfdrive" },
+						{ skipOptimistic: true, bypassBootstrapQueue: true },
+					);
 				}
 				await client.commandAgent(
 					node,
@@ -2138,12 +2143,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						message: params.message,
 						...(params.images.length > 0 ? { images: params.images } : {}),
 					},
-					{ optimisticPromptId: spec.initialPromptId },
+					{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
 				);
 			} catch (error) {
 				reportActionError(error);
 			} finally {
 				client.clearSpeculativePhase(node, created.agentId);
+				client.releaseSpeculativeQueue(node, created.agentId);
 			}
 		},
 		[client, hub, navigate, placeFor, reportActionError],
@@ -2853,6 +2859,18 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				pendingConversationsRef.current.delete(spec.nonce);
 			}
 
+			// If the user aborted/cancelled mid-spawn, do NOT select or send the initial prompt (avoids re-waking the stopped agent).
+			if (client.isSpeculativeCancelled(targetNodeId, spec.nonce)) {
+				client.releaseSpeculativeQueue(targetNodeId, created.agentId, {
+					rejectError: new Error("Thread cancelled before start."),
+				});
+				if (selectedConversationKeyRef.current === pendingKey) {
+					setSelectedConversationKey(undefined);
+					setConversationDraft(true);
+				}
+				return;
+			}
+
 			// Fallback selection promotion if listener didn't run (idempotent; never yanks if user switched away).
 			const realKey = conversationKey(targetNodeId, created.agentId);
 			setSelectedConversationKey((current) => (current === pendingKey ? realKey : current));
@@ -2862,10 +2880,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					targetNodeId,
 					created.agentId,
 					{ type: "prompt", message: input.message },
-					{ optimisticPromptId: spec.initialPromptId },
+					{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
 				);
 			} finally {
 				client.clearSpeculativePhase(targetNodeId, created.agentId);
+				client.releaseSpeculativeQueue(targetNodeId, created.agentId);
 			}
 		},
 		[client],
@@ -3017,12 +3036,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			pendingCompanionSpawnsRef.current.set(spec.nonce, compTracked);
 			saveSessionMajorMode(`${node}:${spec.pendingId}`, layout.majorMode);
 			setCompanionAgentMountKey((prev) => ({ ...prev, [`${node}:${spec.pendingId}`]: surfaceKey }));
+			boundAgentByNodeRef.current = { ...boundAgentByNodeRef.current, [node]: spec.pendingId };
 			setBoundAgentByNode((current) => ({ ...current, [node]: spec.pendingId }));
 			setCompanionDraft(false);
 
-			const rollbackCompanion = () => {
+			const cleanupCompanionPending = (restoreDraft: boolean) => {
 				pendingCompanionSpawnsRef.current.delete(spec.nonce);
-				client.failSpeculativeThread(node, spec.nonce);
 				setCompanionAgentMountKey((prev) => {
 					if (!(`${node}:${spec.pendingId}` in prev)) return prev;
 					const next = { ...prev };
@@ -3036,8 +3055,16 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						delete next[node];
 						return next;
 					});
-					setCompanionDraft(true);
+					const nextRef = { ...boundAgentByNodeRef.current };
+					delete nextRef[node];
+					boundAgentByNodeRef.current = nextRef;
+					if (restoreDraft) setCompanionDraft(true);
 				}
+			};
+
+			const rollbackCompanion = () => {
+				client.failSpeculativeThread(node, spec.nonce);
+				cleanupCompanionPending(true);
 			};
 
 			if (params.createWorktreeBranch && params.checkoutId) {
@@ -3061,6 +3088,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					throw error;
 				} finally {
 					release();
+				}
+				if (client.isSpeculativeCancelled(node, spec.nonce)) {
+					cleanupCompanionPending(true);
+					return;
 				}
 				client.updateSpeculativeThread(node, spec.nonce, {
 					phase: "spawning",
@@ -3090,6 +3121,23 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				pendingCompanionSpawnsRef.current.delete(spec.nonce);
 			}
 
+			// If the user aborted/cancelled mid-spawn, do NOT add a tab or send prompts (avoids re-waking the stopped agent).
+			if (client.isSpeculativeCancelled(node, spec.nonce)) {
+				client.releaseSpeculativeQueue(node, created.agentId, {
+					rejectError: new Error("Thread cancelled before start."),
+				});
+				targetWs.knowAgent(created.agentId);
+				const autoPlace = targetWs.placeOfAgent(created.agentId);
+				if (autoPlace) {
+					const autoTab = tabOfAgent(targetWs.layout(autoPlace), created.agentId);
+					if (autoTab) {
+						targetWs.update(autoPlace, (current) => closeTab(current, autoTab.id, { forget: true }));
+					}
+				}
+				cleanupCompanionPending(true);
+				return;
+			}
+
 			const daemonPlace = placeFor(node, created);
 			const resolvedPlace = params.createWorktreeBranch ? targetPlace : daemonPlace !== OTHER ? daemonPlace : targetPlace;
 			targetWs.knowAgent(created.agentId);
@@ -3105,7 +3153,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			try {
 				await client.attachAgent(node, created.agentId).catch(() => {});
 				if (params.selfdrive) {
-					await client.commandAgent(node, created.agentId, { type: "prompt", message: "/selfdrive" }, { skipOptimistic: true });
+					await client.commandAgent(
+						node,
+						created.agentId,
+						{ type: "prompt", message: "/selfdrive" },
+						{ skipOptimistic: true, bypassBootstrapQueue: true },
+					);
 				}
 				await client.commandAgent(
 					node,
@@ -3115,12 +3168,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						message: params.message,
 						...(params.images.length > 0 ? { images: params.images } : {}),
 					},
-					{ optimisticPromptId: spec.initialPromptId },
+					{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
 				);
 			} catch (error) {
 				reportActionError(error);
 			} finally {
 				client.clearSpeculativePhase(node, created.agentId);
+				client.releaseSpeculativeQueue(node, created.agentId);
 			}
 		},
 		[client, companionDraftKeyByNode, hub, layout.majorMode, place, placeFor, ready, reportActionError],

@@ -228,6 +228,13 @@ export function addTab(ws: Workspace, tab: WorkspaceTab, options: AddOptions = {
 		let next = ws;
 		if (existing.kind === "file" && existing.preview && tab.kind === "file" && !tab.preview) next = promote(next, tab.id);
 		if (existing.kind === "diff" && tab.kind === "diff" && existing.from !== tab.from) next = { ...next, tabs: { ...next.tabs, [tab.id]: { ...existing, ...(tab.from ? { from: tab.from } : {}) } } };
+		if (
+			((existing.kind === "agent" && tab.kind === "agent") || (existing.kind === "draft" && tab.kind === "draft")) &&
+			tab.mountKey &&
+			existing.mountKey !== tab.mountKey
+		) {
+			next = { ...next, tabs: { ...next.tabs, [tab.id]: { ...existing, mountKey: tab.mountKey } } };
+		}
 		return shouldActivate ? activate(next, tab.id) : next;
 	}
 	const group = ws.groups[options.groupId ?? ws.activeGroupId] ?? ws.groups[ws.activeGroupId]!;

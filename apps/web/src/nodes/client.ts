@@ -167,6 +167,8 @@ export interface BeginSpeculativeThreadParams {
 	images?: readonly AgentImage[];
 	/** Initial speculative lifecycle phase (defaults to `"spawning"`). */
 	phase?: SpeculativePhase;
+	/** Hold post-promotion follow-up commands in a FIFO queue until `releaseSpeculativeQueue` is called (defaults to `true` when `message` or `selfdrive` is set). */
+	holdBootstrapQueue?: boolean;
 }
 
 export interface BeginSpeculativeThreadResult {
@@ -182,6 +184,8 @@ export interface CommandAgentOptions {
 	optimisticPromptId?: string;
 	/** Skip creating a store-owned optimistic user bubble (e.g. internal commands). */
 	skipOptimistic?: boolean;
+	/** Send immediately during speculative bootstrap (e.g. `/selfdrive` and initial prompt) ahead of queued follow-ups. */
+	bypassBootstrapQueue?: boolean;
 }
 
 export interface SpawnSpeculativeOptions {
@@ -376,6 +380,7 @@ interface SpeculativeThreadRecord {
 	phase: SpeculativePhase;
 	createdAt: number;
 	cancelled: boolean;
+	holdBootstrapQueue: boolean;
 	queuedCommands: QueuedSpeculativeCommand[];
 }
 
@@ -427,6 +432,10 @@ interface NodeEntry {
 	speculativeAliases: Map<string, string>;
 	/** Nonces cancelled mid-spawn (tab closed) so late-resolving spawns stop cleanly. */
 	cancelledNonces: Set<string>;
+	/** Promoted `realAgentId`s still awaiting initial bootstrap (`/selfdrive` + initial prompt) before queued follow-ups flush. */
+	bootstrapPendingAgents: Set<string>;
+	/** FIFO follow-up commands held per promoted `realAgentId` until `releaseSpeculativeQueue` runs. */
+	bootstrapQueues: Map<string, QueuedSpeculativeCommand[]>;
 	/** Authoritative server-confirmed checkouts. */
 	rawCheckouts?: Checkout[];
 	/** Projected checkouts (`rawCheckouts` + `OptimisticLedger`). */
@@ -1505,6 +1514,7 @@ export class NodesClient {
 			phase,
 			createdAt: now,
 			cancelled: false,
+			holdBootstrapQueue: params.holdBootstrapQueue ?? (hasInitialPrompt || Boolean(params.selfdrive)),
 			queuedCommands: [],
 		};
 
@@ -1608,11 +1618,18 @@ export class NodesClient {
 		const entry = this.#entry(node);
 		const cleaned = cleanAgent(realAgent);
 
-		// If the user closed/cancelled the speculative tab mid-spawn, stop the late-arriving agent cleanly.
+		// If the user closed/cancelled the speculative tab mid-spawn, stop the late-arriving agent cleanly
+		// without inserting a zombie row into the rail or auto-binding it into Companion/Conversations.
 		if (entry.cancelledNonces.has(nonce)) {
 			const cancelledPendingId = entry.pendingByNonce.get(nonce) ?? speculativeAgentId(nonce);
-			const hadPending = entry.pendingByNonce.delete(nonce) || entry.speculativeByPendingId.delete(cancelledPendingId);
-			this.#upsertAgent(node, cleaned, { ...(options.incomingCommands ? { incomingCommands: options.incomingCommands } : {}) });
+			const hadNonce = entry.pendingByNonce.delete(nonce);
+			const hadRecord = entry.speculativeByPendingId.delete(cancelledPendingId);
+			const hadPending = hadNonce || hadRecord;
+			entry.bootstrapPendingAgents.delete(cleaned.agentId);
+			if (hadPending) {
+				this.#reprojectAgents(entry);
+				this.#emit();
+			}
 			if (hadPending && cleaned.runState !== "hibernated" && !cleaned.exited) {
 				void this.stopAgent(node, cleaned.agentId).catch(() => {});
 			}
@@ -1737,6 +1754,19 @@ export class NodesClient {
 			{ sync: true },
 		);
 
+		// Migrate queued follow-up commands: hold behind the bootstrap gate until initial attach / `/selfdrive` / prompt complete.
+		const queued = record.queuedCommands.splice(0);
+		if (record.holdBootstrapQueue) {
+			entry.bootstrapPendingAgents.add(cleaned.agentId);
+			if (queued.length > 0) {
+				const existingQueue = entry.bootstrapQueues.get(cleaned.agentId) ?? [];
+				existingQueue.push(...queued);
+				entry.bootstrapQueues.set(cleaned.agentId, existingQueue);
+			}
+		} else if (queued.length > 0) {
+			this.#flushQueuedCommands(node, cleaned.agentId, queued);
+		}
+
 		// Notify workspace tab stores synchronously BEFORE `#emit()` so tabs swap `pending -> realId` in the same commit!
 		for (const listener of [...this.#speculativePromotedListeners]) {
 			listener(node, pendingId, projectedAgent, nonce);
@@ -1744,27 +1774,60 @@ export class NodesClient {
 
 		this.#emitWithStream([notifyTelemetry]);
 
-		// Flush any follow-up commands the user typed while `pending:<nonce>` was spawning.
-		if (record.queuedCommands.length > 0) {
-			const queued = record.queuedCommands.splice(0);
-			void (async () => {
-				for (const item of queued) {
-					try {
-						const resp = await this.commandAgent(
-							node,
-							cleaned.agentId,
-							item.command,
-							item.optPromptId ? { optimisticPromptId: item.optPromptId } : { skipOptimistic: true },
-						);
-						item.resolve(resp);
-					} catch (err) {
-						item.reject(err);
-					}
-				}
-			})();
-		}
-
 		return projectedAgent;
+	}
+
+	/**
+	 * Releases the post-promotion bootstrap queue gate for `agentId` once initial `attachAgent` / `/selfdrive` /
+	 * initial prompt have been dispatched, flushing any queued follow-ups in strict FIFO order (or rejecting them
+	 * if `options.rejectError` is provided, e.g. on cancellation).
+	 */
+	releaseSpeculativeQueue(node: string, agentId: string, options?: { rejectError?: unknown }): void {
+		const entry = this.#entries.get(node);
+		if (!entry) return;
+		const resolvedId = entry.speculativeAliases.get(agentId) ?? agentId;
+		entry.bootstrapPendingAgents.delete(resolvedId);
+		const queued = entry.bootstrapQueues.get(resolvedId);
+		entry.bootstrapQueues.delete(resolvedId);
+		if (!queued || queued.length === 0) return;
+		if (options?.rejectError !== undefined) {
+			const rejectIds = new Set(queued.map((item) => item.optPromptId).filter((id): id is string => Boolean(id)));
+			if (rejectIds.size > 0) {
+				const thread = entry.agentThreads.get(resolvedId);
+				if (thread?.optimisticPrompts?.some((p) => rejectIds.has(p.id))) {
+					const nextMap = new Map(entry.agentThreads);
+					nextMap.set(resolvedId, {
+						...thread,
+						optimisticPrompts: thread.optimisticPrompts.filter((p) => !rejectIds.has(p.id)),
+					});
+					entry.agentThreads = nextMap;
+					this.#emit();
+				}
+			}
+			for (const item of queued) item.reject(options.rejectError);
+			return;
+		}
+		this.#flushQueuedCommands(node, resolvedId, queued);
+	}
+
+	#flushQueuedCommands(node: string, agentId: string, queued: QueuedSpeculativeCommand[]): void {
+		void (async () => {
+			for (const item of queued) {
+				try {
+					const resp = await this.commandAgent(
+						node,
+						agentId,
+						item.command,
+						item.optPromptId
+							? { optimisticPromptId: item.optPromptId, bypassBootstrapQueue: true }
+							: { skipOptimistic: true, bypassBootstrapQueue: true },
+					);
+					item.resolve(resp);
+				} catch (err) {
+					item.reject(err);
+				}
+			}
+		})();
 	}
 
 	/** Cleanly removes a failed `pending:<nonce>` speculative thread without touching or corrupting real agents. */
@@ -2622,8 +2685,61 @@ export class NodesClient {
 				});
 			});
 		}
+		if (isSpeculativeAgentId(resolvedId)) {
+			throw new Error("Thread is no longer active.");
+		}
 
 		agentId = resolvedId;
+
+		// Hold follow-up/config commands submitted during post-promotion bootstrap (`attachAgent` / `/selfdrive` / initial prompt)
+		// so they NEVER overtake the initial prompt on the wire, while still rendering user bubbles at t = 0ms.
+		if (entry.bootstrapPendingAgents.has(agentId) && !options?.bypassBootstrapQueue) {
+			if (command.type === "abort") {
+				this.releaseSpeculativeQueue(node, agentId, { rejectError: new Error("Turn aborted.") });
+			} else {
+				let queuedOptId: string | undefined;
+				if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
+					const isSlash = command.message.trim().startsWith("/");
+					if (!isSlash && !options?.skipOptimistic) {
+						const projected = entry.agents.find((a) => a.agentId === agentId);
+						const existingThread =
+							entry.agentThreads.get(agentId) ??
+							emptyThread(agentId, entry.activeAgentAttachments.has(agentId), projected);
+						const optId = options?.optimisticPromptId ?? `opt-${Date.now()}-${++this.#optPromptSeq}`;
+						queuedOptId = optId;
+						if (!(existingThread.optimisticPrompts ?? []).some((p) => p.id === optId)) {
+							const nextPrompt: OptimisticUserPrompt = {
+								id: optId,
+								agentId,
+								text: command.message,
+								imageCount: command.images?.length ?? 0,
+								baselineLastEntryId: lastLoadedEntryId(existingThread) ?? null,
+								waking: true,
+								settled: false,
+							};
+							const nextMap = new Map(entry.agentThreads);
+							nextMap.set(agentId, {
+								...existingThread,
+								optimisticPrompts: [...(existingThread.optimisticPrompts ?? []), nextPrompt],
+							});
+							entry.agentThreads = nextMap;
+							this.#touchThreadLru(entry, agentId);
+							this.#emit();
+						}
+					}
+				}
+				return new Promise<AgentCommandResponse>((resolve, reject) => {
+					const queue = entry.bootstrapQueues.get(agentId) ?? [];
+					queue.push({
+						command,
+						...(queuedOptId ? { optPromptId: queuedOptId } : {}),
+						resolve,
+						reject,
+					});
+					entry.bootstrapQueues.set(agentId, queue);
+				});
+			}
+		}
 
 		// In-flight dedup guards prevent double-click RPC storms on `compact` and `abort`.
 		if (command.type === "compact") {
@@ -3938,6 +4054,8 @@ export class NodesClient {
 				promotedByNonce: new Map(),
 				speculativeAliases: new Map(),
 				cancelledNonces: new Set(),
+				bootstrapPendingAgents: new Set(),
+				bootstrapQueues: new Map(),
 				epoch: 0,
 				handshakeRetries: 0,
 			};
@@ -3955,6 +4073,14 @@ export class NodesClient {
 		entry.inFlightCompact.clear();
 		entry.inFlightAbort.clear();
 		entry.inFlightStopTask.clear();
+		entry.bootstrapPendingAgents.clear();
+		if (entry.bootstrapQueues.size > 0) {
+			const disconnectErr = new Error("Node disconnected before queued command could be sent.");
+			for (const queued of entry.bootstrapQueues.values()) {
+				for (const item of queued) item.reject(disconnectErr);
+			}
+			entry.bootstrapQueues.clear();
+		}
 		if (entry.agentThreads.size === 0) return;
 		let changed = false;
 		const nextMap = new Map<string, AgentThreadState>();

@@ -675,6 +675,9 @@ export function ConversationCanvas({
 	const composingRef = useRef(false);
 	const configSeqRef = useRef(0);
 	const prevActiveIdRef = useRef<string | undefined>(active?.agent.agentId);
+	const draftPendingRef = useRef<{ id: string; text: string } | null>(null);
+	const draftSpawnSeqRef = useRef(0);
+	const activePendingForSeqRef = useRef<{ seq: number; pendingId: string } | null>(null);
 	const slashListId = useId();
 
 	// Keep draft target node synced to an available capable node.
@@ -727,8 +730,15 @@ export function ConversationCanvas({
 			setError(undefined);
 		}
 		if (activeAgentId) {
-			setDraftPending((pending) => {
-				if (!pending) return null;
+			if (prevId === undefined && isSpeculativeAgentId(activeAgentId)) {
+				activePendingForSeqRef.current = { seq: draftSpawnSeqRef.current, pendingId: activeAgentId };
+			} else if (activePendingForSeqRef.current?.pendingId !== activeAgentId) {
+				activePendingForSeqRef.current = null;
+			}
+			const pending = draftPendingRef.current;
+			if (pending) {
+				draftPendingRef.current = null;
+				setDraftPending(null);
 				if (!usesStoreOptimistic) {
 					setLocalOptimisticPrompts((prev) =>
 						prev.some((item) => item.id === pending.id)
@@ -747,12 +757,14 @@ export function ConversationCanvas({
 								],
 					);
 				}
-				return null;
-			});
+			}
 			if (!prevWasSpec && prevId !== undefined) {
 				setLocalOptimisticPrompts([]);
 			}
 		} else {
+			if (!prevWasSpec) {
+				activePendingForSeqRef.current = null;
+			}
 			setLocalOptimisticPrompts([]);
 		}
 	}, [activeNodeId, activeAgentId, usesStoreOptimistic]);
@@ -1020,11 +1032,15 @@ export function ConversationCanvas({
 			const targetNode = effectiveNodeId;
 			if (!targetNode) return;
 			const draftOptId = `cdraft-${Date.now()}-${++configSeqRef.current}`;
+			const spawnSeq = ++draftSpawnSeqRef.current;
+			activePendingForSeqRef.current = null;
 			// Clear immediately at t = 0ms and render speculative bubble + delayed status until live thread mounts.
 			setMessage("");
 			setCaret(0);
 			setDismissedTriggerKey(null);
-			setDraftPending({ id: draftOptId, text: trimmed });
+			const nextPending = { id: draftOptId, text: trimmed };
+			draftPendingRef.current = nextPending;
+			setDraftPending(nextPending);
 			try {
 				await onSpawnConversation(targetNode, {
 					message: trimmed,
@@ -1035,15 +1051,27 @@ export function ConversationCanvas({
 					conversationTools: draftTools,
 				});
 			} catch (failure) {
-				setDraftPending(null);
-				setMessage((cur) => (cur === "" ? trimmed : cur));
-				setError(failure instanceof Error ? failure.message : String(failure));
-				queueMicrotask(() => textareaRef.current?.focus());
+				if (draftPendingRef.current?.id === draftOptId) {
+					draftPendingRef.current = null;
+					setDraftPending(null);
+				}
+				// Guard rollback restoration so a failed spawn NEVER injects draft text/error/focus into another conversation the user switched to mid-spawn.
+				const currentActive = prevActiveIdRef.current;
+				const bound = activePendingForSeqRef.current as { seq: number; pendingId: string } | null;
+				const stillOwnsView =
+					draftSpawnSeqRef.current === spawnSeq &&
+					(currentActive === undefined || (bound !== null && bound.seq === spawnSeq && currentActive === bound.pendingId));
+				if (stillOwnsView) {
+					setMessage((cur) => (cur === "" ? trimmed : cur));
+					setError(failure instanceof Error ? failure.message : String(failure));
+					queueMicrotask(() => textareaRef.current?.focus());
+				}
 			}
 			return;
 		}
 
 		if (!activeConnected) return;
+		const targetAgentId = active.agent.agentId;
 		const isSlashCommand = trimmed.startsWith("/");
 		const localOptId =
 			!usesStoreOptimistic && !isSlashCommand ? `copt-${Date.now()}-${++configSeqRef.current}` : undefined;
@@ -1052,7 +1080,7 @@ export function ConversationCanvas({
 				...prev,
 				{
 					id: localOptId,
-					agentId: active.agent.agentId,
+					agentId: targetAgentId,
 					text: trimmed,
 					imageCount: 0,
 					baselineLastEntryId: entries.at(-1)?.id ?? null,
@@ -1072,7 +1100,7 @@ export function ConversationCanvas({
 		setCaret(0);
 		setDismissedTriggerKey(null);
 		try {
-			await onCommand(active.node.info.id, active.agent.agentId, {
+			await onCommand(active.node.info.id, targetAgentId, {
 				type: running ? "steer" : "prompt",
 				message: trimmed,
 			});
@@ -1083,8 +1111,10 @@ export function ConversationCanvas({
 			if (localOptId) {
 				setLocalOptimisticPrompts((prev) => prev.filter((item) => item.id !== localOptId));
 			}
-			setMessage((cur) => (cur === "" ? trimmed : cur));
-			setError(failure instanceof Error ? failure.message : String(failure));
+			if (prevActiveIdRef.current === targetAgentId) {
+				setMessage((cur) => (cur === "" ? trimmed : cur));
+				setError(failure instanceof Error ? failure.message : String(failure));
+			}
 		}
 	};
 
