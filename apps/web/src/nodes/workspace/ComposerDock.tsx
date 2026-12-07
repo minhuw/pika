@@ -32,12 +32,13 @@ import { rankPaths } from "../fuzzy";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
 import { useOptionalTargetAgentStream } from "./AgentStreamContext";
-import { HudBezel } from "./hud/HudBezel";
+import { ContextTelemetryTrigger } from "./hud/HudBezel";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
-import { EffortBars, inferMaker, MakerLogo, makerColorVar, ServiceTierIcon } from "./hud/modelIcons";
+import { EffortBars, inferMaker, MakerLogo, ServiceTierIcon } from "./hud/modelIcons";
 import { ToolStatsPopover } from "./hud/ToolStatsPopover";
 import {
+	SERVICE_TIERS,
 	thinkingBarCount,
 	thinkingDisplayLabel,
 	thinkingToChartEffort,
@@ -47,7 +48,7 @@ import {
 } from "./hud/types";
 import { WaterfallPopover } from "./hud/WaterfallPopover";
 import { ModeStatusPill } from "./ModeStatusPill";
-import { ModelPickerPopover } from "./ModelPickerPopover";
+import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import {
 	extractContextImages,
@@ -137,7 +138,7 @@ export type AutocompleteTrigger =
 	| { kind: "file"; query: string; start: number; end: number }
 	| { kind: "slash"; query: string; start: number; end: number };
 
-type ActiveHudPopover = "model" | "waterfall" | "tools" | null;
+type ActiveHudPopover = "model" | "telemetry" | "waterfall" | "tools" | null;
 
 const MAX_AUTOCOMPLETE_ITEMS = 10;
 const MAX_TEXTAREA_HEIGHT_PX = 192; // max-h-48
@@ -396,7 +397,7 @@ export function ChangesReviewBar({
 
 	return (
 		<div
-			className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 text-[12px]"
+			className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[8px] bg-soft px-3 py-1.5 text-[12px]"
 			data-composer-diff-bar=""
 		>
 			<div className="flex min-w-0 items-center gap-2">
@@ -405,7 +406,7 @@ export function ChangesReviewBar({
 					{changedFiles.count} {fileWord} changed
 				</span>
 				{hasLineStats && (
-					<span className="flex shrink-0 items-center gap-1.5 font-mono text-[11.5px] text-subtle tnum" data-composer-diff-stats="">
+					<span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-subtle tnum" data-composer-diff-stats="">
 						{changedFiles.added !== undefined && <span style={{ color: "var(--color-green)" }}>+{changedFiles.added}</span>}
 						{changedFiles.removed !== undefined && <span style={{ color: "var(--color-red)" }}>-{changedFiles.removed}</span>}
 					</span>
@@ -416,7 +417,7 @@ export function ChangesReviewBar({
 					type="button"
 					disabled={disabled}
 					onClick={onReviewChanges}
-					className="inline-flex h-[22px] items-center rounded-[4px] px-2 text-[11.5px] font-medium ws-ghost disabled:opacity-45"
+					className="inline-flex h-[24px] items-center rounded-[6px] px-2 text-[11px] font-medium ws-ghost disabled:opacity-45"
 					data-composer-review-changes=""
 				>
 					Review
@@ -427,8 +428,7 @@ export function ChangesReviewBar({
 }
 
 /**
- * Compact monochrome context-window meter (`ring + tabular %`). Used in narrow `compact` panes
- * (full mode renders the proportional Context Memory Map directly in the top HUD bezel).
+ * Compact monochrome context-window meter (`ring + tabular %`). Used in narrow `compact` panes.
  */
 export function ContextUsageMeter({
 	usage,
@@ -470,7 +470,7 @@ export function ContextUsageMeter({
 			data-hud-compacting={compacting ? "true" : undefined}
 			data-tip={tipText}
 			className={cx(
-				"inline-flex h-[26px] items-center gap-1.5 rounded-[4px] px-1.5 text-[11.5px] text-muted transition-colors duration-100 outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+				"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
 				onCompact && !disabled && !compacting ? "hover:bg-hover hover:text-ink" : "opacity-75",
 			)}
 		>
@@ -482,7 +482,7 @@ export function ContextUsageMeter({
 			) : (
 				<>
 					<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0 -rotate-90">
-						<circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity={0.22} strokeWidth={1.6} />
+						<circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity={0.2} strokeWidth={1.6} />
 						<circle
 							cx="7"
 							cy="7"
@@ -580,15 +580,16 @@ export interface ComposerDockProps {
 }
 
 /**
- * Unified Gaming HUD Command Deck (`agent-view-hud-redesign` + `DESIGN_SYSTEM.md`):
- * - Optional above-composer `ChangesReviewBar`
- * - Mutually exclusive floating HUD popovers (`Live Turn Waterfall`, `Tool Execution & Latency`,
- *   hover-driven `Model Intelligence Picker`)
- * - Top 34px Single-Axis Telemetry Bezel (`tok/s` sparkline, `TTFT`, Waterfall button, Context Memory Map,
- *   Tool Stats pill, Cube + Total Tokens hover card, Receipt + Session Cost hover card)
+ * Serene Single-Layer ComposerDock:
+ * - Optional quiet borderless `ChangesReviewBar`
+ * - Mutually exclusive floating popovers (`ModelPickerPopover`, on-demand `ContextTelemetryTrigger` card,
+ *   `Live Turn Waterfall`, `Tool Execution & Latency`)
+ * - Single `.surface-composer` container (`rounded-[12px]`, subtle hairline border, gentle focus state)
  * - Auto-growing borderless textarea with `@file` mention and `/` slash-command autocomplete
- * - Bottom Loadout Bar: `+` attach, unified tactile `[Model Logo + Name | 5-bar Effort | Service Tier]` capsule
- *   (hover opens Model Picker!), `ModeStatusPill`, conditional Steer/Follow-up selector, and circular Send/Stop button
+ * - Borderless bottom toolbar: `+` attach, clean Model trigger (`MakerLogo` + cleaned title + optional quiet
+ *   context suffix), Thinking Effort trigger (hidden quietly on non-reasoning models), active Service Tier pill,
+ *   `ModeStatusPill`, quiet micro Context Ring + on-demand Telemetry popover, conditional Steer/Follow-up selector,
+ *   and crisp circular Send/Stop button
  */
 export function ComposerDock({
 	value: controlledValue,
@@ -644,6 +645,8 @@ export function ComposerDock({
 	const hudCtx = useHudTelemetry();
 	const telemetry = propTelemetry ?? hudCtx?.telemetry;
 	const effectiveServiceTier: ServiceTier = propServiceTier ?? hudCtx?.serviceTier ?? "standard";
+	const rawServiceTierHandler = propOnChangeServiceTier ?? hudCtx?.onChangeServiceTier;
+	const canChangeServiceTier = Boolean(rawServiceTierHandler);
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
 			const handler = propOnChangeServiceTier ?? hudCtx?.onChangeServiceTier;
@@ -704,10 +707,11 @@ export function ComposerDock({
 	const autocompleteListId = useId();
 
 	const modelPickerOpen = activePopover === "model";
+	const telemetryOpen = activePopover === "telemetry";
 	const waterfallOpen = activePopover === "waterfall";
 	const toolStatsOpen = activePopover === "tools";
 
-	const catalog = useModelCatalog(modelPickerOpen || Boolean(telemetry?.usage));
+	const catalog = useModelCatalog(modelPickerOpen || telemetryOpen || Boolean(telemetry?.usage));
 
 	const cancelModelOpenTimer = useCallback(() => {
 		if (modelOpenTimerRef.current !== null) {
@@ -839,8 +843,17 @@ export function ComposerDock({
 	}, [activeCatalogModel, effectiveServiceTier]);
 
 	const activeMaker = activeCatalogModel?.maker ?? inferMaker(provider, modelId);
-	const activeModelColor = modelId?.trim() ? makerColorVar(activeMaker) : "var(--color-muted)";
-	const activeModelLabel = activeModelMeta?.modelName ?? activeCatalogModel?.name ?? (modelId?.trim() || "Select model");
+	const activeCleanModel = useMemo(
+		() =>
+			cleanModelLabel(
+				activeModelMeta?.modelName,
+				modelId,
+				activeCatalogModel?.name,
+				activeModelMeta?.contextWindow,
+				activeCatalogModel?.contextLabel,
+			),
+		[activeCatalogModel?.contextLabel, activeCatalogModel?.name, activeModelMeta?.contextWindow, activeModelMeta?.modelName, modelId],
+	);
 	const chartEffort = thinkingToChartEffort(thinking);
 
 	const effectiveCaret = Math.min(caret, draft.length);
@@ -1267,7 +1280,7 @@ export function ComposerDock({
 				onThinkingChange={onThinkingChange}
 				supportsAtomicConfig={supportsAtomicConfig}
 				serviceTier={effectiveTierForModel}
-				onChangeServiceTier={handleChangeServiceTier}
+				onChangeServiceTier={canChangeServiceTier ? handleChangeServiceTier : undefined}
 				renderTrigger={false}
 				position={compact || dockNarrow ? "portal" : "inline-hud"}
 				anchor={compact || dockNarrow ? capsuleEl : null}
@@ -1284,45 +1297,18 @@ export function ComposerDock({
 				align="start"
 			/>
 
-			{/* Unified Gaming HUD Frame (NO overflow-hidden so hover Breakdown cards never clip!) */}
+			{/* Serene Single-Layer Composer Surface (NO overflow-hidden so on-demand popovers never clip) */}
 			<div
 				ref={composerBoxRef}
 				onDragOver={handleDragOver}
 				onDragLeave={handleDragLeave}
 				onDrop={handleDrop}
 				className={cx(
-					"rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--color-hud,var(--color-page))] shadow-[var(--ws-hud-shadow,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-accent",
-					dragActive && "ring-2 ring-accent/50",
+					"surface-composer rounded-[12px] border border-line-strong bg-raised shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25",
+					dragActive && "ring-2 ring-accent/40",
 				)}
 				data-composer-frame=""
 			>
-				{/* Top 34px Single-Axis Telemetry Bezel */}
-				{!compact && (
-					<HudBezel
-						telemetry={telemetry}
-						contextUsage={contextUsage}
-						onCompact={onCompact}
-						compacting={isCompacting}
-						activeCatalogModel={activeCatalogModel}
-						serviceTier={effectiveTierForModel}
-						chartEffort={chartEffort}
-						running={running}
-						disabled={disabled}
-						waterfallOpen={waterfallOpen}
-						onToggleWaterfall={() => {
-							cancelModelOpenTimer();
-							cancelModelCloseTimer();
-							setActivePopover((cur) => (cur === "waterfall" ? null : "waterfall"));
-						}}
-						toolStatsOpen={toolStatsOpen}
-						onToggleToolStats={() => {
-							cancelModelOpenTimer();
-							cancelModelCloseTimer();
-							setActivePopover((cur) => (cur === "tools" ? null : "tools"));
-						}}
-					/>
-				)}
-
 				<Popover open={autocompleteOpen} modal={false}>
 					<PopoverContent
 						anchor={composerBoxRef}
@@ -1331,7 +1317,7 @@ export function ComposerDock({
 						sideOffset={6}
 						initialFocus={false}
 						finalFocus={false}
-						className="w-[min(460px,calc(100vw-24px))] p-1"
+						className="surface-popover w-[min(460px,calc(100vw-24px))] rounded-[12px] border border-menu-line bg-float p-1 shadow-[var(--shadow-popover,var(--shadow-float))]"
 						data-composer-autocomplete={trigger?.kind}
 					>
 						<div
@@ -1360,15 +1346,15 @@ export function ComposerDock({
 											onMouseEnter={() => setAutocompleteIndex(index)}
 											onClick={() => applyAutocomplete(index)}
 											className={cx(
-												"flex h-[26px] cursor-default items-center gap-2 rounded-[4px] px-2 text-[12.5px] text-ink select-none",
+												"flex h-[28px] cursor-default items-center gap-2 rounded-[6px] px-2 text-[12px] text-ink select-none",
 												active && "bg-menu-hi",
 											)}
 										>
 											<Icon name="file" size={12} className="shrink-0 text-muted" />
 											<span className="shrink-0 font-mono text-[12px] font-medium text-ink">{fileName}</span>
-											{dirName && <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-subtle">{dirName}</span>}
+											{dirName && <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-subtle">{dirName}</span>}
 											{recentFilePathSet.has(filePath) && (
-												<span className="ml-auto shrink-0 rounded-[3px] bg-soft px-1 py-px text-[10px] font-medium text-subtle">
+												<span className="ml-auto shrink-0 rounded-[4px] bg-soft px-1.5 py-px text-[11px] font-medium text-subtle">
 													modified
 												</span>
 											)}
@@ -1378,7 +1364,7 @@ export function ComposerDock({
 
 							{showFileStatusRow && (
 								<div
-									className="flex h-[26px] items-center gap-2 px-2 text-[12px] text-subtle select-none"
+									className="flex h-[28px] items-center gap-2 px-2 text-[12px] text-subtle select-none"
 									data-autocomplete-status=""
 									{...(filePathsLoading ? { "data-autocomplete-loading": "" } : { "data-autocomplete-empty": "" })}
 								>
@@ -1404,7 +1390,7 @@ export function ComposerDock({
 											onMouseEnter={() => setAutocompleteIndex(index)}
 											onClick={() => applyAutocomplete(index)}
 											className={cx(
-												"flex min-h-[28px] cursor-default items-center gap-2 rounded-[4px] px-2 py-1 text-[12.5px] text-ink select-none",
+												"flex min-h-[28px] cursor-default items-center gap-2 rounded-[6px] px-2 py-1 text-[12px] text-ink select-none",
 												active && "bg-menu-hi",
 											)}
 										>
@@ -1412,7 +1398,7 @@ export function ComposerDock({
 											{cmd.description && (
 												<span className="min-w-0 flex-1 truncate text-[12px] text-muted">{sanitize(cmd.description)}</span>
 											)}
-											{cmd.source && <span className="ml-auto shrink-0 text-[10.5px] text-subtle">{cmd.source}</span>}
+											{cmd.source && <span className="ml-auto shrink-0 text-[11px] text-subtle">{cmd.source}</span>}
 										</div>
 									);
 								})}
@@ -1421,7 +1407,7 @@ export function ComposerDock({
 				</Popover>
 
 				{surfaceChips && surfaceChips.length > 0 && (
-					<div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5" data-surface-context-strip="">
+					<div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5" data-surface-context-strip="">
 						{surfaceChips.map((chip) => {
 							const cleanLabel = sanitize(chip.label.trim()) || chip.kind;
 							const chipImageCheck = chip.image
@@ -1436,7 +1422,7 @@ export function ComposerDock({
 									key={chip.id}
 									data-surface-chip={chip.id}
 									data-surface-chip-kind={chip.kind}
-									className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-[var(--ws-subtle,var(--color-soft))] py-0.5 pr-1.5 pl-2 text-[11.5px] text-muted"
+									className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-soft py-0.5 pr-1.5 pl-2.5 text-[11px] text-muted"
 								>
 									{chipThumb ? (
 										<img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" />
@@ -1463,7 +1449,7 @@ export function ComposerDock({
 				)}
 
 				{images.length > 0 && (
-					<div className="flex flex-wrap gap-1.5 px-3 pt-2.5" data-composer-images="">
+					<div className="flex flex-wrap gap-1.5 px-3.5 pt-2.5" data-composer-images="">
 						{images.map((img, index) => {
 							const check = classifyImageContent(img);
 							const safeUrl = check.kind === "allowed" ? check.src : undefined;
@@ -1471,18 +1457,18 @@ export function ComposerDock({
 							return (
 								<div
 									key={`${img.mimeType}-${index}`}
-									className="inline-flex items-center gap-1.5 rounded-[4px] border border-line bg-sidebar px-1.5 py-1 text-[11.5px] text-muted"
+									className="inline-flex items-center gap-1.5 rounded-[6px] bg-soft px-1.5 py-1 text-[11px] text-muted"
 									data-composer-image-chip={index}
 								>
-									{safeUrl && <img src={safeUrl} alt="" className="size-7 rounded-[3px] object-cover" />}
-									<span className="font-mono text-[10.5px] text-subtle">{shortMime}</span>
+									{safeUrl && <img src={safeUrl} alt="" className="size-7 rounded-[4px] object-cover" />}
+									<span className="font-mono text-[11px] text-subtle">{shortMime}</span>
 									<button
 										type="button"
 										disabled={disabled}
 										onClick={() => setImages((current) => current.filter((_, i) => i !== index))}
 										aria-label="Remove attached image"
 										data-remove-image={index}
-										className="inline-flex size-4 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink"
+										className="inline-flex size-4 items-center justify-center rounded-[4px] text-muted transition-colors hover:bg-hover hover:text-ink"
 									>
 										<ChipCloseGlyph />
 									</button>
@@ -1492,7 +1478,7 @@ export function ComposerDock({
 					</div>
 				)}
 
-				{/* HUD Center: Borderless Prompt Composer */}
+				{/* Borderless Prompt Composer */}
 				<textarea
 					ref={textareaRef}
 					value={draft}
@@ -1536,14 +1522,14 @@ export function ComposerDock({
 					data-composer-textarea=""
 					data-agent-composer=""
 					className={cx(
-						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3.5 font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
-						compact ? "min-h-[38px] pt-2 pb-1 text-[13px] leading-[1.5]" : "min-h-[44px] pt-2.5 pb-1 text-[14px] leading-[1.55]",
+						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
+						compact ? "min-h-[40px] px-3 pt-2.5 pb-1 text-[13px] leading-[1.5]" : "min-h-[46px] px-4 pt-3 pb-1.5 text-[14px] leading-[1.55]",
 					)}
 				/>
 
-				{/* HUD Bottom Loadout Bar */}
-				<div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2.5" data-composer-controls="">
-					<div className="flex flex-wrap items-center gap-1.5">
+				{/* Effortless Borderless Bottom Toolbar (38px, zero iron-box capsule!) */}
+				<div className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 px-2.5 pt-1 pb-2" data-composer-controls="">
+					<div className="flex flex-wrap items-center gap-0.5">
 						<input
 							ref={fileInputRef}
 							type="file"
@@ -1561,141 +1547,178 @@ export function ComposerDock({
 							aria-label="Attach image"
 							data-tip="Attach image"
 							data-composer-attach=""
-							className="inline-flex size-[28px] items-center justify-center rounded-[5px] text-muted transition-colors duration-100 outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
+							className="inline-flex size-[28px] items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
 						>
 							<Icon name="plus" size={14} />
 						</button>
 
-						{/* Tactile Unified [Model Logo + Name | 5-Bar Effort | Uniform SVG Tier Icon + Full Name] Capsule */}
+						{/* Clean Borderless Model Trigger (hover opens adaptive ModelPickerPopover) */}
 						<div
 							ref={setCapsuleEl}
-							role="group"
-							aria-label="Model loadout"
-							data-hud-loadout-capsule=""
 							onMouseEnter={handleCapsuleMouseEnter}
 							onMouseLeave={handleCapsuleMouseLeave}
-							className="relative inline-flex h-[28px] max-w-full items-center gap-0 overflow-hidden rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-soft text-[12px] select-none transition-colors"
+							className="relative inline-flex items-center"
 						>
-							{showSwitchingHairline && (
-								<span
-									aria-hidden="true"
-									data-model-switching-hairline=""
-									className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
-								/>
-							)}
-							{/* Segment 1: Model Logo + Name */}
 							<button
 								type="button"
 								disabled={disabled || !onSelectModel}
 								aria-haspopup="dialog"
 								aria-expanded={modelPickerOpen}
 								aria-busy={isModelSyncing || undefined}
-								aria-label={modelId?.trim() ? `Model: ${activeModelLabel}` : "Select model"}
+								aria-label={modelId?.trim() ? `Model: ${activeCleanModel.title}` : "Select model"}
 								data-model-picker-trigger=""
 								data-model-switching={isModelSyncing ? "true" : undefined}
-								data-tip={isModelSyncing ? "Switching model…" : "Model Intelligence Card"}
+								data-tip={isModelSyncing ? "Switching model…" : "Switch model"}
 								data-tip-keys="⌘⇧M"
 								onClick={handleModelTriggerClick}
-								className="inline-flex h-full max-w-[200px] items-center gap-1.5 px-2 transition-colors outline-none hover:bg-hover focus-visible:bg-hover disabled:opacity-45"
+								className={cx(
+									"relative inline-flex h-[28px] max-w-[240px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+									modelPickerOpen && "bg-hover",
+									modelId?.trim() ? "font-medium text-ink" : "text-muted hover:text-ink",
+								)}
 							>
+								{showSwitchingHairline && (
+									<span
+										aria-hidden="true"
+										data-model-switching-hairline=""
+										className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
+									/>
+								)}
 								<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
 									<MakerLogo maker={activeMaker} size={14} />
 								</span>
-								<span
-									className="hud-model-title truncate text-[12.5px] font-medium"
-									style={{ color: activeModelColor }}
-								>
-									{activeModelLabel}
+								<span className="hud-model-title truncate text-[12px] font-medium text-ink">
+									{activeCleanModel.title}
 								</span>
+								{!compact && activeCleanModel.contextTag && (
+									<span className="shrink-0 font-mono text-[11px] font-normal text-subtle tnum" data-model-trigger-context="">
+										{activeCleanModel.contextTag}
+									</span>
+								)}
+								<ChevronGlyph />
 							</button>
+						</div>
 
-							<span className="h-3.5 w-px shrink-0 bg-[var(--ws-line-strong,var(--color-line-strong))]" aria-hidden="true" />
-
-							{/* Segment 2: 5-Bar Effort + Label */}
-							{reasoningUnsupported ? (
-								<button
+						{/* Thinking Effort Trigger (omitted/hidden quietly when model does not support reasoning) */}
+						{reasoningUnsupported ? (
+							/* Hidden disabled anchor keeps non-reasoning keyboard/test invariants without visual noise. */
+							<button
+								type="button"
+								hidden
+								disabled
+								aria-hidden="true"
+								tabIndex={-1}
+								data-thinking-picker=""
+								data-thinking-unsupported="true"
+							/>
+						) : (
+							<DropdownMenu
+								open={effortMenuOpen}
+								onOpenChange={(next) => {
+									setEffortMenuOpen(next);
+									if (next) closeModelPicker();
+								}}
+							>
+								<DropdownMenuTrigger
 									type="button"
-									disabled
-									aria-disabled="true"
-									aria-label="Thinking not supported by this model"
+									disabled={disabled || !onThinkingChange}
+									aria-label={`Thinking effort: ${thinkingDisplayLabel(thinking)}`}
 									data-thinking-picker=""
-									data-thinking-unsupported="true"
-									data-tip="This model does not support extended thinking"
-									className="inline-flex h-full items-center gap-1.5 px-2 font-mono text-[11px] text-subtle/75 opacity-70"
+									data-thinking-level={thinking ?? "medium"}
+									data-tip="Thinking effort"
+									data-tip-keys="⌘⇧E"
+									className="inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
 								>
-									<EffortBars bars={0} muted />
-									<span>No thinking</span>
-								</button>
-							) : (
-								<DropdownMenu
-									open={effortMenuOpen}
-									onOpenChange={(next) => {
-										setEffortMenuOpen(next);
-										if (next) closeModelPicker();
-									}}
-								>
+									<EffortBars bars={thinkingBarCount(thinking)} />
+									<span className="truncate">{thinkingDisplayLabel(thinking)}</span>
+								</DropdownMenuTrigger>
+								<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[210px]" data-thinking-menu="">
+									<DropdownMenuGroup>
+										<DropdownMenuLabel>Thinking effort</DropdownMenuLabel>
+										{effortOptions.map((option) => {
+											const active = option.level === (thinking ?? "medium");
+											return (
+												<DropdownMenuItem
+													key={option.level}
+													onClick={() => onThinkingChange?.(option.level)}
+													data-thinking-option={option.level}
+													data-selected={active ? "true" : undefined}
+												>
+													<DropdownMenuIcon>{active ? <CheckGlyph /> : null}</DropdownMenuIcon>
+													<span className={cx("shrink-0", active && "font-medium")}>{option.label}</span>
+													<DropdownMenuHint className="ml-auto">{option.description}</DropdownMenuHint>
+												</DropdownMenuItem>
+											);
+										})}
+									</DropdownMenuGroup>
+								</DropdownMenuContent>
+							</DropdownMenu>
+						)}
+
+						{/* Service Tier Pill: shown compactly only when Fast / Flex is active (default Standard stays clutter-free) */}
+						{!compact && effectiveTierForModel !== "standard" &&
+							(canChangeServiceTier ? (
+								<DropdownMenu>
 									<DropdownMenuTrigger
 										type="button"
-										disabled={disabled || !onThinkingChange}
-										aria-label={`Thinking effort: ${thinkingDisplayLabel(thinking)}`}
-										data-thinking-picker=""
-										data-thinking-level={thinking ?? "medium"}
-										data-tip="Thinking effort"
-										data-tip-keys="⌘⇧E"
-										className="inline-flex h-full items-center gap-1.5 px-2 font-mono text-[11px] text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:bg-hover disabled:opacity-45"
+										disabled={disabled}
+										aria-label={`Service tier: ${TIER_META[effectiveTierForModel].name}`}
+										data-hud-tier-pill=""
+										data-service-tier={effectiveTierForModel}
+										className={cx(
+											"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+											effectiveTierForModel === "fast"
+												? "bg-yellow-soft text-yellow hover:opacity-85"
+												: "bg-green-soft text-green hover:opacity-85",
+										)}
 									>
-										<EffortBars bars={thinkingBarCount(thinking)} />
-										<span className="truncate">{thinkingDisplayLabel(thinking)}</span>
+										<ServiceTierIcon tier={effectiveTierForModel} size={11} />
+										<span>{TIER_META[effectiveTierForModel].name}</span>
+										<ChevronGlyph />
 									</DropdownMenuTrigger>
-									<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[210px]" data-thinking-menu="">
+									<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[180px]" data-service-tier-menu="">
 										<DropdownMenuGroup>
-											<DropdownMenuLabel>Thinking effort</DropdownMenuLabel>
-											{effortOptions.map((option) => {
-												const active = option.level === (thinking ?? "medium");
+											<DropdownMenuLabel>Service tier</DropdownMenuLabel>
+											{(activeCatalogModel?.tiers ?? SERVICE_TIERS).map((tier) => {
+												const active = tier === effectiveTierForModel;
 												return (
 													<DropdownMenuItem
-														key={option.level}
-														onClick={() => onThinkingChange?.(option.level)}
-														data-thinking-option={option.level}
+														key={tier}
+														onClick={() => handleChangeServiceTier(tier)}
+														data-service-tier-option={tier}
 														data-selected={active ? "true" : undefined}
 													>
 														<DropdownMenuIcon>{active ? <CheckGlyph /> : null}</DropdownMenuIcon>
-														<span className={cx("shrink-0", active && "font-medium")}>{option.label}</span>
-														<DropdownMenuHint className="ml-auto">{option.description}</DropdownMenuHint>
+														<ServiceTierIcon tier={tier} size={11} />
+														<span className={cx("shrink-0", active && "font-medium")}>{TIER_META[tier].name}</span>
+														{TIER_META[tier].tag && (
+															<DropdownMenuHint className="ml-auto">{TIER_META[tier].tag}</DropdownMenuHint>
+														)}
 													</DropdownMenuItem>
 												);
 											})}
 										</DropdownMenuGroup>
 									</DropdownMenuContent>
 								</DropdownMenu>
-							)}
-
-							{/* Segment 3: Uniform SVG Tier Icon + Full Name (Standard / Fast / Flex) */}
-							{!compact && (
-								<>
-									<span className="h-3.5 w-px shrink-0 bg-[var(--ws-line-strong,var(--color-line-strong))]" aria-hidden="true" />
-									<button
-										type="button"
-										disabled={disabled || !onSelectModel}
-										onClick={handleModelTriggerClick}
-										aria-label={`Service tier: ${TIER_META[effectiveTierForModel].name}`}
-										data-hud-tier-pill=""
-										data-service-tier={effectiveTierForModel}
-										className="inline-flex h-full items-center gap-1.5 px-2 text-[11px] font-medium transition-colors outline-none hover:bg-hover focus-visible:bg-hover disabled:opacity-45"
-										style={
-											effectiveTierForModel === "fast"
-												? { background: "var(--color-yellow-soft)", color: "var(--color-yellow)" }
-												: effectiveTierForModel === "flex"
-													? { background: "var(--color-green-soft)", color: "var(--color-green)" }
-													: { background: "transparent", color: "var(--color-muted)" }
-										}
-									>
-										<ServiceTierIcon tier={effectiveTierForModel} size={11} />
-										<span>{TIER_META[effectiveTierForModel].name}</span>
-									</button>
-								</>
-							)}
-						</div>
+							) : (
+								<button
+									type="button"
+									disabled={disabled || !onSelectModel}
+									onClick={handleModelTriggerClick}
+									aria-label={`Service tier: ${TIER_META[effectiveTierForModel].name}`}
+									data-hud-tier-pill=""
+									data-service-tier={effectiveTierForModel}
+									className={cx(
+										"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+										effectiveTierForModel === "fast"
+											? "bg-yellow-soft text-yellow hover:opacity-85"
+											: "bg-green-soft text-green hover:opacity-85",
+									)}
+								>
+									<ServiceTierIcon tier={effectiveTierForModel} size={11} />
+									<span>{TIER_META[effectiveTierForModel].name}</span>
+								</button>
+							))}
 
 						<ModeStatusPill
 							sessionModes={sessionModes}
@@ -1709,15 +1732,6 @@ export function ComposerDock({
 					</div>
 
 					<div className="ml-auto flex items-center gap-1.5">
-						{compact && (
-							<LiveCompactContextUsageMeter
-								fallbackUsage={contextUsage}
-								onCompact={onCompact}
-								compacting={isCompacting}
-								disabled={disabled}
-							/>
-						)}
-
 						{showDeliverySelector && (
 							<DropdownMenu>
 								<DropdownMenuTrigger
@@ -1726,7 +1740,7 @@ export function ComposerDock({
 									aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
 									data-composer-delivery=""
 									data-delivery-mode={delivery}
-									className="inline-flex h-[26px] items-center gap-1 rounded-[4px] border border-line bg-sidebar px-2 text-[11.5px] font-medium text-ink outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
+									className="inline-flex h-[28px] items-center gap-1 rounded-[6px] bg-soft px-2 text-[12px] font-medium text-ink transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
 								>
 									<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
 									<ChevronGlyph />
@@ -1746,6 +1760,46 @@ export function ComposerDock({
 							</DropdownMenu>
 						)}
 
+						{/* Quiet Micro Context Ring + On-Demand Telemetry Popover */}
+						{compact ? (
+							<LiveCompactContextUsageMeter
+								fallbackUsage={contextUsage}
+								onCompact={onCompact}
+								compacting={isCompacting}
+								disabled={disabled}
+							/>
+						) : (
+							<ContextTelemetryTrigger
+								telemetry={telemetry}
+								contextUsage={contextUsage}
+								onCompact={onCompact}
+								compacting={isCompacting}
+								activeCatalogModel={activeCatalogModel}
+								serviceTier={effectiveTierForModel}
+								chartEffort={chartEffort}
+								running={running}
+								disabled={disabled}
+								open={telemetryOpen}
+								onOpenChange={(next) => {
+									cancelModelOpenTimer();
+									cancelModelCloseTimer();
+									setActivePopover(next ? "telemetry" : null);
+								}}
+								waterfallOpen={waterfallOpen}
+								onToggleWaterfall={() => {
+									cancelModelOpenTimer();
+									cancelModelCloseTimer();
+									setActivePopover((cur) => (cur === "waterfall" ? null : "waterfall"));
+								}}
+								toolStatsOpen={toolStatsOpen}
+								onToggleToolStats={() => {
+									cancelModelOpenTimer();
+									cancelModelCloseTimer();
+									setActivePopover((cur) => (cur === "tools" ? null : "tools"));
+								}}
+							/>
+						)}
+
 						{showStopButton ? (
 							<button
 								type="button"
@@ -1760,10 +1814,10 @@ export function ComposerDock({
 								data-composer-stop=""
 								data-composer-aborting={isAborting ? "true" : undefined}
 								className={cx(
-									"inline-flex h-7 items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
+									"inline-flex h-[28px] items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
 									isAborting
-										? "border border-line-strong bg-soft px-2.5 text-[11.5px] font-medium text-muted"
-										: "w-7 bg-accent text-on-accent hover:opacity-85",
+										? "bg-soft px-2.5 text-[12px] font-medium text-muted"
+										: "size-[28px] bg-ink text-page hover:opacity-85",
 								)}
 							>
 								<StopSquareGlyph />
@@ -1780,8 +1834,8 @@ export function ComposerDock({
 								data-composer-send=""
 								data-agent-send=""
 								className={cx(
-									"inline-flex h-7 items-center justify-center gap-1 rounded-full bg-accent text-on-accent transition-opacity duration-100 outline-none not-disabled:hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-30",
-									running && hasDraft ? "px-2.5 text-[12px] font-medium" : "w-7",
+									"inline-flex h-[28px] items-center justify-center gap-1 rounded-full bg-ink text-page transition-[opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-25 motion-reduce:transition-none",
+									running && hasDraft ? "px-2.5 text-[12px] font-medium" : "size-[28px]",
 								)}
 							>
 								{running && hasDraft && <span>{delivery === "steer" ? "Steer" : "Queue"}</span>}

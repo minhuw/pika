@@ -7,7 +7,7 @@ export interface WaterfallPopoverProps {
 }
 
 function buildTurnDetail(turn: AgentTurnTelemetry): string {
-	if (turn.detail && turn.detail.trim()) return turn.detail;
+	if (turn.detail?.trim()) return turn.detail;
 	const parts: string[] = [`Turn #${turn.turnIndex}`];
 	parts.push(`TTFT ${fmtDurationMs(turn.ttftMs)}`);
 	if (turn.thinkingMs > 0) {
@@ -60,11 +60,11 @@ export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
 			role="dialog"
 			aria-label="Live Turn Waterfall"
 			data-hud-waterfall-popover=""
-			className="hud-pop absolute bottom-[calc(100%+10px)] left-0 z-30 w-full max-w-[560px] rounded-[6px] border border-menu-line bg-float p-3.5 text-[12px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+			className="surface-popover hud-pop absolute bottom-[calc(100%+10px)] left-0 z-30 w-full max-w-[540px] rounded-[14px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
 		>
-			<div className="flex items-center justify-between gap-2 border-b border-line pb-2">
+			<div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
 				<div className="flex items-center gap-2">
-					<span className="text-[12.5px] font-semibold text-ink">Live Turn Waterfall</span>
+					<span className="text-[13px] font-semibold text-ink">Live Turn Waterfall</span>
 					<span className="font-mono text-[11px] text-subtle">
 						{list.length > 0 ? "hover any segment to inspect step" : "no turns recorded yet"}
 					</span>
@@ -74,31 +74,31 @@ export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
 					onClick={onClose}
 					aria-label="Close Live Turn Waterfall"
 					data-close-waterfall=""
-					className="flex size-5 items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+					className="flex size-6 items-center justify-center rounded-[6px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 				>
 					✕
 				</button>
 			</div>
 
-			<div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-muted">
-				<span className="inline-flex items-center gap-1">
-					<span className="size-2 rounded-[2px]" style={{ background: "var(--color-yellow)" }} />
+			<div className="mt-2.5 flex flex-wrap items-center gap-3 text-[11px] text-muted">
+				<span className="inline-flex items-center gap-1.5">
+					<span className="size-2 rounded-full" style={{ background: "var(--color-yellow)" }} />
 					TTFT
 				</span>
-				<span className="inline-flex items-center gap-1">
-					<span className="size-2 rounded-[2px]" style={{ background: "var(--color-hud-think)" }} />
+				<span className="inline-flex items-center gap-1.5">
+					<span className="size-2 rounded-full" style={{ background: "var(--color-hud-think)" }} />
 					Thinking
 				</span>
-				<span className="inline-flex items-center gap-1">
-					<span className="size-2 rounded-[2px]" style={{ background: "var(--color-ink)" }} />
+				<span className="inline-flex items-center gap-1.5">
+					<span className="size-2 rounded-full" style={{ background: "var(--color-ink)" }} />
 					Output
 				</span>
-				<span className="inline-flex items-center gap-1">
-					<span className="size-2 rounded-[2px]" style={{ background: "var(--color-blue)" }} />
+				<span className="inline-flex items-center gap-1.5">
+					<span className="size-2 rounded-full" style={{ background: "var(--color-blue)" }} />
 					Tool Exec
 				</span>
 				{(stats.avgTps !== undefined || stats.p50TtftMs !== undefined) && (
-					<span className="ml-auto flex gap-3 font-mono text-[10.5px] text-subtle tnum">
+					<span className="ml-auto flex gap-3 font-mono text-[11px] text-subtle tnum">
 						{stats.avgTps !== undefined && <span>avg {stats.avgTps} tok/s</span>}
 						{stats.p50TtftMs !== undefined && <span>p50 TTFT {fmtDurationMs(stats.p50TtftMs)}</span>}
 					</span>
@@ -107,14 +107,14 @@ export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
 
 			{list.length === 0 ? (
 				<div
-					className="mt-2.5 rounded-[4px] border border-line bg-soft px-2.5 py-3 text-center text-[11.5px] text-subtle"
+					className="mt-3 rounded-[8px] bg-soft px-3 py-3.5 text-center text-[12px] text-subtle"
 					data-waterfall-empty=""
 				>
 					Send a prompt to inspect per-turn TTFT, thinking, output, and tool timing.
 				</div>
 			) : (
 				<>
-					<div className="mt-2.5 max-h-[220px] space-y-1.5 overflow-y-auto font-mono text-[11px] tnum" data-waterfall-list="">
+					<div className="mt-2.5 max-h-[220px] space-y-1 overflow-y-auto font-mono text-[11px] tnum" data-waterfall-list="">
 						{list.map((turn) => {
 							const totMs =
 								Math.max(0, turn.ttftMs) +
@@ -123,34 +123,34 @@ export function WaterfallPopover({ turns, onClose }: WaterfallPopoverProps) {
 								Math.max(0, turn.toolMs);
 							const widthOf = (ms: number) => (ms > 0 ? `${Math.max(2, (ms / stats.maxMs) * 100).toFixed(1)}%` : "0%");
 							return (
-								<div
+								<button
+									type="button"
 									key={turn.id}
 									data-waterfall-row={turn.id}
 									onMouseEnter={() => setHoveredId(turn.id)}
 									onFocus={() => setHoveredId(turn.id)}
-									tabIndex={0}
-									className="flex cursor-default items-center gap-2 rounded-[4px] px-1.5 py-1 transition-colors outline-none hover:bg-hover focus-visible:bg-hover"
+									className="flex w-full cursor-default items-center gap-2 rounded-[6px] px-2 py-1 text-left transition-colors outline-none hover:bg-hover focus-visible:bg-hover"
 								>
 									<span className="w-14 shrink-0 text-muted">Turn #{turn.turnIndex}</span>
-									<div className="flex h-2.5 flex-1 items-center gap-[2px] overflow-hidden rounded-[2px] border border-line bg-soft">
-										{turn.ttftMs > 0 && <div className="h-full" style={{ width: widthOf(turn.ttftMs), background: "var(--color-yellow)" }} />}
+									<div className="flex h-2 flex-1 items-center gap-[2px] overflow-hidden rounded-full bg-soft">
+										{turn.ttftMs > 0 && <div className="h-full rounded-full" style={{ width: widthOf(turn.ttftMs), background: "var(--color-yellow)" }} />}
 										{turn.thinkingMs > 0 && (
-											<div className="h-full" style={{ width: widthOf(turn.thinkingMs), background: "var(--color-hud-think)" }} />
+											<div className="h-full rounded-full" style={{ width: widthOf(turn.thinkingMs), background: "var(--color-hud-think)" }} />
 										)}
-										{turn.outputMs > 0 && <div className="h-full" style={{ width: widthOf(turn.outputMs), background: "var(--color-ink)" }} />}
-										{turn.toolMs > 0 && <div className="h-full" style={{ width: widthOf(turn.toolMs), background: "var(--color-blue)" }} />}
+										{turn.outputMs > 0 && <div className="h-full rounded-full" style={{ width: widthOf(turn.outputMs), background: "var(--color-ink)" }} />}
+										{turn.toolMs > 0 && <div className="h-full rounded-full" style={{ width: widthOf(turn.toolMs), background: "var(--color-blue)" }} />}
 									</div>
 									<span className="w-12 shrink-0 text-right text-subtle">{fmtDurationMs(totMs)}</span>
 									<span className="w-14 shrink-0 text-right text-ink">
 										{turn.tokensPerSec ? `${Math.round(turn.tokensPerSec)} t/s` : "—"}
 									</span>
-								</div>
+								</button>
 							);
 						})}
 					</div>
 
 					<div
-						className="mt-2.5 rounded-[4px] border border-line bg-soft px-2.5 py-2 font-mono text-[11px] text-muted tnum"
+						className="mt-3 rounded-[8px] bg-soft px-3 py-2 font-mono text-[11px] text-muted tnum"
 						data-waterfall-detail=""
 					>
 						{hoveredTurn

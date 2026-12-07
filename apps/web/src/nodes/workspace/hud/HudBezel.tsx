@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../../components/ui";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
@@ -28,24 +28,29 @@ export interface HudBezelProps {
 	chartEffort?: ChartEffort;
 	running?: boolean;
 	disabled?: boolean;
+	/** Optional controlled open state for mutual exclusion with sibling composer popovers. */
+	open?: boolean;
+	onOpenChange?: (open: boolean) => void;
 	waterfallOpen: boolean;
 	onToggleWaterfall: () => void;
 	toolStatsOpen: boolean;
 	onToggleToolStats: () => void;
 }
 
+export type ContextTelemetryTriggerProps = HudBezelProps;
+
 function buildSparklinePoints(samples: readonly number[] | undefined): { points: string; lastX: number; lastY: number; hasData: boolean } {
 	if (!samples || samples.length === 0) {
-		return { points: "0,12 48,12", lastX: 48, lastY: 12, hasData: false };
+		return { points: "0,12 44,12", lastX: 44, lastY: 12, hasData: false };
 	}
 	const clean = samples.map((v) => (Number.isFinite(v) && v >= 0 ? v : 0));
 	const maxVal = Math.max(120, ...clean);
 	if (clean.length === 1) {
 		const y = Math.round(12 - Math.min(10.5, (clean[0]! / maxVal) * 10.5));
-		return { points: `0,${y} 48,${y}`, lastX: 48, lastY: y, hasData: true };
+		return { points: `0,${y} 44,${y}`, lastX: 44, lastY: y, hasData: true };
 	}
 	const coords = clean.map((v, i) => {
-		const x = Math.round((i / (clean.length - 1)) * 48);
+		const x = Math.round((i / (clean.length - 1)) * 44);
 		const y = Number((12 - Math.min(10.5, (v / maxVal) * 10.5)).toFixed(1));
 		return { x, y };
 	});
@@ -58,7 +63,13 @@ function buildSparklinePoints(samples: readonly number[] | undefined): { points:
 	};
 }
 
-export function HudBezel({
+/**
+ * Quiet Micro Context Ring trigger (`14px SVG ring + tabular %`) in the bottom-right composer toolbar.
+ * Hovering or clicking reveals an on-demand `.surface-popover` Telemetry & Context Card containing
+ * Context Memory Map + Compact action, live `tok/s` sparkline + `TTFT`, Session Tokens & Cost, and
+ * 1-click links to Live Turn Waterfall and Tool Execution Stats.
+ */
+export function ContextTelemetryTrigger({
 	telemetry: propTelemetry,
 	contextUsage: propContextUsage,
 	streamTarget,
@@ -69,26 +80,38 @@ export function HudBezel({
 	chartEffort = "high",
 	running = false,
 	disabled = false,
+	open: controlledOpen,
+	onOpenChange,
 	waterfallOpen,
 	onToggleWaterfall,
 	toolStatsOpen,
 	onToggleToolStats,
-}: HudBezelProps) {
+}: ContextTelemetryTriggerProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
 	const telemetry = stream?.telemetry ?? propTelemetry;
 	const contextUsage = stream?.contextUsage ?? propContextUsage;
-	const [contextPinned, setContextPinned] = useState(false);
-	const contextWrapRef = useRef<HTMLDivElement>(null);
+	const [localOpen, setLocalOpen] = useState(false);
+	const isOpen = controlledOpen ?? localOpen;
+	const [detailTab, setDetailTab] = useState<"tokens" | "cost">("tokens");
+	const wrapRef = useRef<HTMLDivElement>(null);
+
+	const setOpen = useCallback(
+		(next: boolean) => {
+			if (controlledOpen === undefined) setLocalOpen(next);
+			onOpenChange?.(next);
+		},
+		[controlledOpen, onOpenChange],
+	);
 
 	useEffect(() => {
-		if (!contextPinned) return;
+		if (!isOpen) return;
 		const onPointerDown = (event: MouseEvent) => {
-			if (!contextWrapRef.current?.contains(event.target as Node)) {
-				setContextPinned(false);
+			if (!wrapRef.current?.contains(event.target as Node)) {
+				setOpen(false);
 			}
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === "Escape") setContextPinned(false);
+			if (event.key === "Escape") setOpen(false);
 		};
 		document.addEventListener("mousedown", onPointerDown);
 		document.addEventListener("keydown", onKeyDown);
@@ -96,7 +119,7 @@ export function HudBezel({
 			document.removeEventListener("mousedown", onPointerDown);
 			document.removeEventListener("keydown", onKeyDown);
 		};
-	}, [contextPinned]);
+	}, [isOpen, setOpen]);
 
 	const spark = useMemo(() => buildSparklinePoints(telemetry?.sparkline), [telemetry?.sparkline]);
 	const liveTps =
@@ -106,7 +129,7 @@ export function HudBezel({
 	const liveTtft =
 		typeof telemetry?.ttftMs === "number" && Number.isFinite(telemetry.ttftMs) ? fmtDurationMs(telemetry.ttftMs) : undefined;
 
-	// Context Memory Map (proportional 5-segment map when breakdown available, graceful single-bar fallback for legacy contextUsage)
+	// Proportional 5-segment Context Memory Map when breakdown available; graceful single-bar fallback for legacy contextUsage.
 	const contextMap = useMemo(() => {
 		const cb = telemetry?.contextBreakdown;
 		if (cb && cb.window > 0) {
@@ -161,7 +184,7 @@ export function HudBezel({
 		};
 	}, [contextUsage, telemetry?.contextBreakdown]);
 
-	// Usage & Cost Breakdown computations
+	// Session token & cost breakdown computations.
 	const usageStats = useMemo(() => {
 		const u = telemetry?.usage;
 		if (!u) return null;
@@ -185,7 +208,6 @@ export function HudBezel({
 			{ label: "Output", val: outTok, color: "var(--color-ink)" },
 		];
 
-		// Derive per-category cost from catalog pricing if available; respect telemetry.usage.costUsd when provided.
 		let cInput = 0;
 		let cCR = 0;
 		let cCW = 0;
@@ -207,7 +229,6 @@ export function HudBezel({
 		const estimatedTotal = cInput + cCR + cCW + cThink + cOut;
 		const totalCost = typeof u.costUsd === "number" && Number.isFinite(u.costUsd) ? u.costUsd : pm ? estimatedTotal : undefined;
 
-		// Scale category estimates proportionally if server reported an authoritative costUsd.
 		if (totalCost !== undefined && estimatedTotal > 0 && Math.abs(totalCost - estimatedTotal) > 1e-6) {
 			const ratio = totalCost / estimatedTotal;
 			cInput *= ratio;
@@ -246,213 +267,194 @@ export function HudBezel({
 	const toolDurationMs = toolStats?.totalDurationMs ?? 0;
 	const toolErrors = toolStats?.errorCount ?? 0;
 
+	// Stay completely absent on empty draft threads that have no context, telemetry, or compact action.
+	if (!contextMap.hasData && !telemetry && !onCompact) {
+		return null;
+	}
+
+	const radius = 5;
+	const circumference = 2 * Math.PI * radius;
+	const dashOffset = circumference * (1 - (contextMap.hasData ? contextMap.pct : 0) / 100);
+	const severityTone =
+		contextMap.hasData && contextMap.pct >= 90
+			? "text-red"
+			: contextMap.hasData && contextMap.pct >= 75
+				? "text-yellow"
+				: "text-muted";
+
 	return (
-		<div
-			data-hud-bezel=""
-			className="flex min-h-[34px] flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-t-[5px] border-b border-line bg-[var(--color-hud-bezel)] px-3 py-1.5 font-mono text-[11px] leading-none select-none tnum sm:flex-nowrap"
-		>
-			{/* 1. Left: Speed Meter (tok/s sparkline + TTFT + on-demand Waterfall Icon) */}
-			<div className="flex shrink-0 items-center gap-2.5">
-				<div className="inline-flex h-[22px] items-center gap-1.5" data-hud-speed-meter="">
-					<svg width="46" height="14" viewBox="0 0 48 14" aria-hidden="true" className="shrink-0 overflow-visible">
-						<line x1="0" y1="12.5" x2="48" y2="12.5" stroke="var(--color-line-strong)" strokeWidth={1} />
-						<polyline
-							fill="none"
-							stroke={spark.hasData ? "var(--color-ink)" : "var(--color-subtle)"}
-							strokeOpacity={spark.hasData ? 1 : 0.4}
-							strokeWidth={1.35}
-							strokeLinecap="round"
-							strokeLinejoin="round"
-							points={spark.points}
-						/>
-						<circle
-							cx={spark.lastX}
-							cy={spark.lastY}
-							r={2}
-							fill={running ? "var(--color-blue)" : spark.hasData ? "var(--color-blue)" : "var(--color-subtle)"}
-							opacity={spark.hasData || running ? 1 : 0.45}
-						/>
-					</svg>
-					<span className="font-semibold text-ink">
-						<span data-hud-tps="">{liveTps !== undefined ? liveTps : "—"}</span>{" "}
-						<span className="text-[10.5px] font-normal text-subtle">tok/s</span>
-					</span>
-				</div>
-
-				<span className="inline-flex h-[22px] items-center text-[11px] text-subtle" data-hud-ttft="">
-					TTFT&nbsp;<span className="text-muted">{liveTtft ?? "—"}</span>
-				</span>
-
-				<button
-					type="button"
-					onClick={onToggleWaterfall}
-					aria-label="Inspect live turn waterfall"
-					aria-expanded={waterfallOpen}
-					data-hud-wf-trigger=""
-					title="Inspect live turn waterfall"
-					className={cx(
-						"inline-flex h-[22px] w-[22px] items-center justify-center rounded-[4px] border border-line text-muted transition-colors hover:bg-hover hover:text-ink",
-						waterfallOpen && "border-line-strong bg-[var(--ws-active,var(--color-hover))] text-ink",
-					)}
-				>
-					<WaterfallIcon size={11} />
-				</button>
-			</div>
-
-			{/* 2. Center: Context Memory Map (Proportional Live Bar + Hover Context Breakdown Card with Compact Action) */}
-			<div
-				ref={contextWrapRef}
-				className="group/ctx relative flex h-[22px] min-w-[96px] max-w-[164px] flex-1 items-center"
-				data-hud-context-wrap=""
+		<div ref={wrapRef} className="group/telemetry relative inline-flex items-center" data-hud-telemetry-wrap="">
+			{/* Quiet Micro Context Ring Button */}
+			<button
+				type="button"
+				onClick={() => setOpen(!isOpen)}
+				aria-haspopup="dialog"
+				aria-expanded={isOpen}
+				aria-busy={compacting || undefined}
+				aria-label={
+					compacting
+						? "Compacting context…"
+						: contextMap.hasData
+							? `Context ${contextMap.pct}% used — open telemetry and context details`
+							: "Open telemetry and context details"
+				}
+				data-hud-telemetry-trigger=""
+				data-hud-compacting={compacting ? "true" : undefined}
+				className={cx(
+					"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+					severityTone,
+					isOpen && "bg-hover text-ink",
+				)}
 			>
-				<button
-					type="button"
-					onClick={() => {
-						if (contextMap.hasData) setContextPinned((cur) => !cur);
-					}}
-					aria-expanded={contextPinned}
-					aria-label={contextMap.hasData ? `Context window ${contextMap.pct}% used — hover or click for breakdown` : "Context Memory Map"}
-					data-hud-context-map=""
-					className={cx(
-						"flex h-[22px] w-full items-center gap-2 rounded-[4px] px-1 transition-colors outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-						contextMap.hasData ? "hover:bg-hover" : "cursor-default opacity-80",
-						contextPinned && "bg-hover",
-					)}
-				>
-					<div className="relative flex h-[9px] flex-1 gap-[1.5px] overflow-hidden rounded-[3px] border border-line-strong bg-page p-[1px]">
-						{contextMap.segments.map((seg) => (
-							<div
-								key={seg.key}
-								className="h-full rounded-[1px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
-								style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
-							/>
-						))}
-						{compacting && (
-							<span
-								aria-hidden="true"
-								data-hud-context-compacting=""
-								className="pika-hairline-sweep pointer-events-none absolute inset-0"
-							/>
+				{compacting ? (
+					<>
+						<WorkingRing size={12} />
+						<span className="text-[12px] text-muted">Compacting…</span>
+					</>
+				) : (
+					<>
+						<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0">
+							<g className="-rotate-90" style={{ transformOrigin: "7px 7px" }}>
+								<circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity={0.2} strokeWidth={1.6} />
+								{contextMap.hasData && (
+									<circle
+										cx="7"
+										cy="7"
+										r={radius}
+										fill="none"
+										stroke="currentColor"
+										strokeWidth={1.6}
+										strokeLinecap="round"
+										strokeDasharray={circumference}
+										strokeDashoffset={dashOffset}
+										className="transition-[stroke-dashoffset] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
+									/>
+								)}
+							</g>
+							{running && <circle cx="7" cy="7" r={1.6} fill="var(--color-blue)" className="running-dot" />}
+						</svg>
+						{contextMap.hasData && (
+							<span className={cx("text-[12px] tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
+								{contextMap.pct}%
+							</span>
 						)}
-					</div>
-					<span
-						className={cx(
-							"shrink-0 text-[11px]",
-							contextMap.hasData
-								? contextMap.pct >= 90
-									? "font-medium text-red"
-									: contextMap.pct >= 75
-										? "font-medium text-yellow"
-										: "text-muted"
-								: "text-subtle",
-						)}
-						data-hud-ctx-pct=""
-					>
-						{contextMap.hasData ? `${contextMap.pct}%` : "—"}
-					</span>
-				</button>
+					</>
+				)}
+			</button>
 
-				{/* Hover / Pinned Context Breakdown Floating Card (with dedicated Compact button on header right) */}
+			{/* On-Demand Telemetry & Context Card */}
+			<div
+				className={cx(
+					"absolute right-0 bottom-full z-40 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
+					isOpen
+						? "visible pointer-events-auto translate-y-0 opacity-100"
+						: "invisible pointer-events-none translate-y-1 opacity-0 group-focus-within/telemetry:visible group-focus-within/telemetry:pointer-events-auto group-focus-within/telemetry:translate-y-0 group-focus-within/telemetry:opacity-100 group-hover/telemetry:visible group-hover/telemetry:pointer-events-auto group-hover/telemetry:translate-y-0 group-hover/telemetry:opacity-100",
+				)}
+			>
 				<div
-					className={cx(
-						"absolute bottom-full left-1/2 z-40 -translate-x-1/2 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
-						contextPinned
-							? "pointer-events-auto translate-y-0 opacity-100"
-							: "pointer-events-none translate-y-1 opacity-0 group-focus-within/ctx:pointer-events-auto group-focus-within/ctx:translate-y-0 group-focus-within/ctx:opacity-100 group-hover/ctx:pointer-events-auto group-hover/ctx:translate-y-0 group-hover/ctx:opacity-100",
-					)}
+					role="dialog"
+					aria-label="Session telemetry and context"
+					data-hud-telemetry-popover=""
+					data-open={isOpen ? "true" : "false"}
+					className="surface-popover w-[316px] max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
 				>
-					<div
-						data-hud-context-breakdown=""
-						className="w-[288px] max-w-[calc(100vw-24px)] rounded-[6px] border border-menu-line bg-float p-3 text-[11.5px] leading-[1.45] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
-					>
+					{/* 1. Context Memory Map + Compact Action */}
+					<div data-hud-context-breakdown="">
+						<div className="flex items-center justify-between gap-2">
+							<div className="flex min-w-0 items-center gap-1.5">
+								<span className="text-[13px] font-semibold text-ink">Context</span>
+								{contextMap.hasData && (
+									<span
+										className={cx(
+											"rounded-[4px] px-1.5 py-0.5 font-mono text-[11px] font-medium tnum",
+											contextMap.pct >= 90
+												? "bg-red-soft text-red"
+												: contextMap.pct >= 75
+													? "bg-yellow-soft text-yellow"
+													: "bg-soft text-muted",
+										)}
+									>
+										{contextMap.pct}%
+									</span>
+								)}
+							</div>
+							{onCompact && (
+								<button
+									type="button"
+									disabled={disabled || compacting}
+									aria-busy={compacting || undefined}
+									onClick={() => {
+										if (compacting) return;
+										setOpen(false);
+										onCompact();
+									}}
+									aria-label={compacting ? "Compacting context…" : `Compact context (${contextMap.pct}% used)`}
+									data-hud-compact-btn=""
+									data-hud-compacting={compacting ? "true" : undefined}
+									data-context-usage-meter=""
+									className={cx(
+										"group/compact relative inline-flex h-[24px] shrink-0 items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[11px] font-medium transition-[background-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
+										compacting
+											? "bg-soft text-muted"
+											: contextMap.pct >= 75
+												? "bg-yellow-soft text-yellow hover:bg-yellow hover:text-page"
+												: "bg-soft text-ink hover:bg-ink hover:text-page",
+									)}
+								>
+									{compacting ? <WorkingRing size={10} /> : <CompactCompressIcon size={11} />}
+									<span>{compacting ? "Compacting…" : "Compact"}</span>
+									{!compacting && <span className="sr-only"> ({contextMap.pct}%)</span>}
+								</button>
+							)}
+						</div>
+
 						{contextMap.hasData ? (
 							<>
-								<div className="flex items-center justify-between gap-2 border-b border-line pb-2">
-									<div className="flex min-w-0 items-center gap-1.5">
-										<span className="text-[12px] font-semibold text-ink">Context Breakdown</span>
-										<span
-											className={cx(
-												"rounded-[3px] px-1 py-px font-mono text-[10.5px] font-medium tnum",
-												contextMap.pct >= 90
-													? "bg-red-soft text-red"
-													: contextMap.pct >= 75
-														? "bg-yellow-soft text-yellow"
-														: "bg-soft text-subtle",
-											)}
-										>
-											{contextMap.pct}%
-										</span>
-									</div>
-									{onCompact && (
-										<button
-											type="button"
-											disabled={disabled || compacting}
-											aria-busy={compacting || undefined}
-											onClick={() => {
-												if (compacting) return;
-												setContextPinned(false);
-												onCompact();
-											}}
-											aria-label={compacting ? "Compacting context…" : `Compact context (${contextMap.pct}% used)`}
-											data-hud-compact-btn=""
-											data-hud-compacting={compacting ? "true" : undefined}
-											data-context-usage-meter=""
-											className={cx(
-												"group/compact relative inline-flex h-[22px] shrink-0 items-center gap-1.5 overflow-hidden rounded-[4px] border px-2 text-[11px] font-medium transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
-												compacting
-													? "border-line-strong bg-soft text-muted"
-													: contextMap.pct >= 75
-														? "border-yellow/45 bg-yellow-soft text-yellow hover:border-yellow hover:bg-yellow hover:text-page"
-														: "border-line-strong bg-soft text-ink hover:border-accent hover:bg-accent hover:text-on-accent",
-											)}
-										>
-											{compacting ? <WorkingRing size={10} /> : <CompactCompressIcon size={11} />}
-											<span>{compacting ? "Compacting…" : "Compact"}</span>
-											{!compacting && <span className="sr-only"> ({contextMap.pct}%)</span>}
-										</button>
-									)}
-								</div>
-
-								{/* Proportional Memory Map Bar against Full Context Window */}
-								<div className="mt-2.5 mb-2.5 flex h-[8px] w-full gap-[1.5px] overflow-hidden rounded-[3px] border border-line bg-page p-[1px]">
+								<div className="relative mt-2.5 flex h-[7px] w-full gap-[1.5px] overflow-hidden rounded-full bg-soft">
 									{contextMap.segments.map((seg) => (
 										<div
 											key={seg.key}
-											className="h-full rounded-[1px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
+											className="h-full rounded-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
 											style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 										/>
 									))}
+									{compacting && (
+										<span
+											aria-hidden="true"
+											data-hud-context-compacting=""
+											className="pika-hairline-sweep pointer-events-none absolute inset-0"
+										/>
+									)}
 								</div>
 
-								{/* Per-category Context Usage Rows */}
-								<div className="space-y-0.5 tnum">
+								<div className="mt-2 space-y-0.5 text-[12px] tnum">
 									{contextMap.rows.map((row) => {
 										const sharePct = contextMap.window > 0 ? Math.round((row.val / contextMap.window) * 100) : 0;
 										return (
 											<div key={row.key} className="flex items-center justify-between py-0.5">
 												<span className="inline-flex items-center gap-2 text-muted">
 													<span
-														className="inline-block h-2.5 w-[2.5px] rounded-[1px]"
+														className="inline-block h-2.5 w-[2.5px] rounded-full"
 														style={{ background: row.color, opacity: row.opacity }}
 													/>
 													<span>{row.label}</span>
 												</span>
 												<span className="inline-flex items-baseline gap-2.5">
-													<span className="font-medium text-ink">{fmtTok(row.val)}</span>
-													<span className="w-7 text-right text-[10.5px] text-subtle">{sharePct}%</span>
+													<span className="font-mono text-[11px] font-medium text-ink">{fmtTok(row.val)}</span>
+													<span className="w-7 text-right font-mono text-[11px] text-subtle">{sharePct}%</span>
 												</span>
 											</div>
 										);
 									})}
 								</div>
 
-								<div className="mt-2 flex items-center justify-between border-t border-line pt-2 tnum">
-									<span className="text-subtle">
+								<div className="mt-2 flex items-center justify-between text-[11px] tnum">
+									<span className="font-mono text-subtle">
 										{fmtTok(contextMap.used)} / {formatContextWindow(contextMap.window) ?? fmtTok(contextMap.window)}
 									</span>
 									<span
 										className={cx(
-											"font-medium",
+											"font-mono font-medium",
 											contextMap.pct >= 90 ? "text-red" : contextMap.pct >= 75 ? "text-yellow" : "text-muted",
 										)}
 									>
@@ -461,185 +463,208 @@ export function HudBezel({
 								</div>
 							</>
 						) : (
-							<div className="text-center text-[11.5px] text-subtle">No context window usage recorded yet.</div>
+							<div className="mt-2 rounded-[6px] bg-soft px-2.5 py-2 text-[11px] text-subtle">
+								No context window usage recorded yet.
+							</div>
 						)}
 					</div>
-				</div>
-			</div>
 
-			{/* 3. Top-Right: Tool Stats | Cube + Total Tokens | Receipt + Total Session Cost */}
-			<div className="flex shrink-0 items-center gap-1.5">
-				<button
-					type="button"
-					onClick={onToggleToolStats}
-					aria-label="Inspect tool call count and execution latency"
-					aria-expanded={toolStatsOpen}
-					data-hud-tools-trigger=""
-					title="Inspect tool call count and execution latency"
-					className={cx(
-						"inline-flex h-[22px] items-center gap-1.5 rounded-[4px] border border-line px-2 text-[11px] leading-none text-muted transition-colors hover:bg-hover hover:text-ink",
-						toolStatsOpen && "border-line-strong bg-[var(--ws-active,var(--color-hover))] text-ink",
-					)}
-				>
-					<WrenchToolIcon size={11} />
-					<span className="text-ink" data-hud-tool-count="">
-						{toolCalls}
-					</span>
-					{toolDurationMs > 0 && <span data-hud-tool-duration="">{fmtDurationMs(toolDurationMs)}</span>}
-					{toolErrors > 0 && (
-						<span style={{ color: "var(--color-red)" }} data-hud-tool-errors="">
-							{toolErrors} err
-						</span>
-					)}
-				</button>
+					{/* 2. Live Speed Sparkline, TTFT & Waterfall Trigger */}
+					<div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-3">
+						<div className="flex min-w-0 items-center gap-2.5">
+							<div className="inline-flex items-center gap-1.5" data-hud-speed-meter="">
+								<svg width="44" height="14" viewBox="0 0 44 14" aria-hidden="true" className="shrink-0 overflow-visible">
+									<line x1="0" y1="12.5" x2="44" y2="12.5" stroke="var(--color-line)" strokeWidth={1} />
+									<polyline
+										fill="none"
+										stroke={spark.hasData ? "var(--color-ink)" : "var(--color-subtle)"}
+										strokeOpacity={spark.hasData ? 0.9 : 0.35}
+										strokeWidth={1.35}
+										strokeLinecap="round"
+										strokeLinejoin="round"
+										points={spark.points}
+									/>
+									<circle
+										cx={spark.lastX}
+										cy={spark.lastY}
+										r={2}
+										fill={running || spark.hasData ? "var(--color-blue)" : "var(--color-subtle)"}
+										opacity={spark.hasData || running ? 1 : 0.4}
+									/>
+								</svg>
+								<span className="font-mono text-[12px] font-semibold text-ink tnum">
+									<span data-hud-tps="">{liveTps !== undefined ? liveTps : "—"}</span>{" "}
+									<span className="text-[11px] font-normal text-subtle">tok/s</span>
+								</span>
+							</div>
+							<span className="font-mono text-[11px] text-subtle tnum" data-hud-ttft="">
+								TTFT <span className="text-muted">{liveTtft ?? "—"}</span>
+							</span>
+						</div>
 
-				<span className="mx-0.5 hidden h-3.5 w-px bg-line-strong sm:inline" aria-hidden="true" />
-
-				{/* Isometric Cube SVG + Total Tokens + Hover Token Breakdown Card */}
-				<div className="group relative hidden items-center sm:flex" data-hud-tokens-wrap="">
-					<button
-						type="button"
-						aria-label="Total session tokens"
-						data-hud-tokens-trigger=""
-						className="inline-flex h-[22px] cursor-default items-center gap-1.5 rounded-[4px] px-1.5 text-[11px] leading-none text-muted transition-colors hover:bg-hover"
-					>
-						<CubeTokensIcon size={12} />
-						<span className="font-medium text-ink" data-hud-total-tokens="">
-							{usageStats ? fmtTok(usageStats.totalTok) : "—"}
-						</span>
-					</button>
-
-					<div className="pointer-events-none absolute right-0 bottom-full z-40 translate-y-1 pb-2 font-sans opacity-0 transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 motion-reduce:transition-none">
-						<div
-							data-hud-token-breakdown=""
-							className="w-[252px] rounded-[6px] border border-menu-line bg-float p-3 text-[11.5px] leading-[1.45] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+						<button
+							type="button"
+							onClick={() => {
+								setOpen(false);
+								onToggleWaterfall();
+							}}
+							aria-label="Inspect live turn waterfall"
+							aria-expanded={waterfallOpen}
+							data-hud-wf-trigger=""
+							className={cx(
+								"inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink",
+								waterfallOpen && "bg-hover text-ink",
+							)}
 						>
-							{usageStats ? (
-								<>
-									<div className="flex items-center justify-between border-b border-line pb-2">
-										<span className="text-[12px] font-semibold text-ink">Token Breakdown</span>
-										<span className="text-[11px] font-medium tnum" style={{ color: "var(--color-green)" }}>
-											{usageStats.cacheHitPct}% cached
-										</span>
+							<WaterfallIcon size={11} />
+							<span>Waterfall</span>
+						</button>
+					</div>
+
+					{/* 3. Session Tokens, Cost & Tool Stats */}
+					<div className="mt-3 border-t border-line pt-3">
+						<div className="flex items-center justify-between gap-2">
+							<div className="flex items-center gap-1">
+								<button
+									type="button"
+									onClick={() => setDetailTab("tokens")}
+									aria-pressed={detailTab === "tokens"}
+									data-hud-tokens-trigger=""
+									className={cx(
+										"inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2 text-[11px] transition-colors",
+										detailTab === "tokens" && usageStats ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
+									)}
+								>
+									<CubeTokensIcon size={12} />
+									<span className="font-mono font-medium text-ink tnum" data-hud-total-tokens="">
+										{usageStats ? fmtTok(usageStats.totalTok) : "—"}
+									</span>
+								</button>
+								<button
+									type="button"
+									onClick={() => setDetailTab("cost")}
+									aria-pressed={detailTab === "cost"}
+									data-hud-cost-trigger=""
+									className={cx(
+										"inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2 text-[11px] transition-colors",
+										detailTab === "cost" && usageStats ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
+									)}
+								>
+									<ReceiptCostIcon size={12} />
+									<span className="font-mono font-medium text-ink tnum" data-hud-cost="">
+										{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
+									</span>
+								</button>
+							</div>
+
+							<button
+								type="button"
+								onClick={() => {
+									setOpen(false);
+									onToggleToolStats();
+								}}
+								aria-label="Inspect tool call count and execution latency"
+								aria-expanded={toolStatsOpen}
+								data-hud-tools-trigger=""
+								className={cx(
+									"inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 font-mono text-[11px] text-muted transition-colors tnum hover:bg-hover hover:text-ink",
+									toolStatsOpen && "bg-hover text-ink",
+								)}
+							>
+								<WrenchToolIcon size={11} />
+								<span className="text-ink" data-hud-tool-count="">
+									{toolCalls}
+								</span>
+								{toolDurationMs > 0 && <span data-hud-tool-duration="">{fmtDurationMs(toolDurationMs)}</span>}
+								{toolErrors > 0 && (
+									<span className="text-red" data-hud-tool-errors="">
+										{toolErrors} err
+									</span>
+								)}
+							</button>
+						</div>
+
+						{usageStats && (
+							<div className="mt-2.5">
+								{/* Token Breakdown panel */}
+								<div data-hud-token-breakdown="" className={cx(detailTab !== "tokens" && "hidden")}>
+									<div className="flex items-center justify-between text-[11px]">
+										<span className="text-subtle">Token Breakdown</span>
+										<span className="font-mono font-medium text-green tnum">{usageStats.cacheHitPct}% cached</span>
 									</div>
-									<div className="mt-2.5 mb-2 flex h-1.5 w-full gap-[1.5px] overflow-hidden rounded-[2px] bg-line">
-										{usageStats.tokenRows.map((row) => {
-											if (row.val <= 0 || usageStats.totalTok <= 0) return null;
-											const pct = Math.max(2, (row.val / usageStats.totalTok) * 100);
-											return (
-												<div
-													key={row.label}
-													className="h-full rounded-[1px]"
-													style={{ width: `${pct.toFixed(1)}%`, background: row.color }}
-												/>
-											);
-										})}
-									</div>
-									<div className="space-y-0.5 tnum">
+									<div className="mt-1.5 space-y-0.5 text-[11px] tnum">
 										{usageStats.tokenRows.map((row) => {
 											const pct = usageStats.totalTok > 0 ? Math.round((row.val / usageStats.totalTok) * 100) : 0;
 											return (
 												<div key={row.label} className="flex items-center justify-between py-0.5">
 													<span className="inline-flex items-center gap-2 text-muted">
-														<span className="inline-block h-2.5 w-[2.5px] rounded-[1px]" style={{ background: row.color }} />
+														<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: row.color }} />
 														<span>{row.label}</span>
 													</span>
-													<span className="inline-flex items-baseline gap-2.5">
+													<span className="inline-flex items-baseline gap-2.5 font-mono">
 														<span className="font-medium text-ink">{fmtTok(row.val)}</span>
-														<span className="w-7 text-right text-[10.5px] text-subtle">{pct}%</span>
+														<span className="w-7 text-right text-subtle">{pct}%</span>
 													</span>
 												</div>
 											);
 										})}
 									</div>
-									<div className="mt-2 flex items-center justify-between border-t border-line pt-2 tnum">
-										<span className="text-subtle">Total</span>
-										<span className="font-semibold text-ink">{fmtTok(usageStats.totalTok)} tokens</span>
-									</div>
-								</>
-							) : (
-								<div className="text-center text-[11.5px] text-subtle">No token usage recorded yet.</div>
-							)}
-						</div>
-					</div>
-				</div>
+								</div>
 
-				{/* Receipt SVG + Session Cost + Hover Cost Breakdown Card */}
-				<div className="group relative hidden items-center sm:flex" data-hud-cost-wrap="">
-					<button
-						type="button"
-						aria-label="Total session cost"
-						data-hud-cost-trigger=""
-						className="inline-flex h-[22px] cursor-default items-center gap-1.5 rounded-[4px] px-1.5 text-[11px] leading-none text-muted transition-colors hover:bg-hover"
-					>
-						<ReceiptCostIcon size={12} />
-						<span className="font-medium text-ink" data-hud-cost="">
-							{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
-						</span>
-					</button>
-
-					<div className="pointer-events-none absolute right-0 bottom-full z-40 translate-y-1 pb-2 font-sans opacity-0 transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 motion-reduce:transition-none">
-						<div
-							data-hud-cost-breakdown=""
-							className="w-[264px] rounded-[6px] border border-menu-line bg-float p-3 text-[11.5px] leading-[1.45] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
-						>
-							{usageStats && usageStats.totalCost !== undefined ? (
-								<>
-									<div className="flex items-center justify-between gap-2 border-b border-line pb-2">
-										<span className="text-[12px] font-semibold text-ink">Cost Breakdown</span>
-										<span className="inline-flex items-center gap-1 text-[10.5px] text-subtle">
-											<ServiceTierIcon tier={usageStats.resolvedTier} size={10} />
-											<span>{TIER_META[usageStats.resolvedTier].name}</span>
-										</span>
-									</div>
-									<div className="mt-2.5 mb-2 flex h-1.5 w-full gap-[1.5px] overflow-hidden rounded-[2px] bg-line">
-										{usageStats.costRows.map((row) => {
-											if (row.cost <= 0 || !usageStats.totalCost || usageStats.totalCost <= 0) return null;
-											const pct = Math.max(2, (row.cost / usageStats.totalCost) * 100);
-											return (
-												<div
-													key={row.label}
-													className="h-full rounded-[1px]"
-													style={{ width: `${pct.toFixed(1)}%`, background: row.color }}
-												/>
-											);
-										})}
-									</div>
-									<div className="space-y-0.5 tnum">
-										{usageStats.costRows.map((row) => {
-											const pct = usageStats.totalCost && usageStats.totalCost > 0 ? Math.round((row.cost / usageStats.totalCost) * 100) : 0;
-											return (
-												<div key={row.label} className="flex items-center justify-between py-0.5">
-													<span className="inline-flex items-center gap-2 text-muted">
-														<span className="inline-block h-2.5 w-[2.5px] rounded-[1px]" style={{ background: row.color }} />
-														<span>{row.label}</span>
-													</span>
-													<span className="inline-flex items-baseline gap-2.5">
-														<span className="text-[10.5px] text-subtle">{pct}%</span>
-														<span className="w-12 text-right font-medium text-ink">{fmtCost(row.cost)}</span>
-													</span>
-												</div>
-											);
-										})}
-									</div>
-									<div className="mt-2 flex items-center justify-between border-t border-line pt-2 text-[11px] tnum">
-										<span className="text-subtle">Cache Savings</span>
-										<span className="font-medium" style={{ color: "var(--color-green)" }}>
-											-{fmtCost(usageStats.cacheSaved)}
-										</span>
-									</div>
-									<div className="mt-1.5 flex items-center justify-between border-t border-line pt-1.5 tnum">
-										<span className="text-subtle">Session Total</span>
-										<span className="font-semibold text-ink">{fmtCost(usageStats.totalCost)}</span>
-									</div>
-								</>
-							) : (
-								<div className="text-center text-[11.5px] text-subtle">No session cost recorded yet.</div>
-							)}
-						</div>
+								{/* Cost Breakdown panel */}
+								<div data-hud-cost-breakdown="" className={cx(detailTab !== "cost" && "hidden")}>
+									{usageStats.totalCost !== undefined ? (
+										<>
+											<div className="flex items-center justify-between text-[11px]">
+												<span className="text-subtle">Cost Breakdown</span>
+												<span className="inline-flex items-center gap-1 text-muted">
+													<ServiceTierIcon tier={usageStats.resolvedTier} size={11} />
+													<span>{TIER_META[usageStats.resolvedTier].name}</span>
+												</span>
+											</div>
+											<div className="mt-1.5 space-y-0.5 text-[11px] tnum">
+												{usageStats.costRows.map((row) => {
+													const pct =
+														usageStats.totalCost && usageStats.totalCost > 0
+															? Math.round((row.cost / usageStats.totalCost) * 100)
+															: 0;
+													return (
+														<div key={row.label} className="flex items-center justify-between py-0.5">
+															<span className="inline-flex items-center gap-2 text-muted">
+																<span className="inline-block h-2 w-[2.5px] rounded-full" style={{ background: row.color }} />
+																<span>{row.label}</span>
+															</span>
+															<span className="inline-flex items-baseline gap-2.5 font-mono">
+																<span className="text-subtle">{pct}%</span>
+																<span className="w-12 text-right font-medium text-ink">{fmtCost(row.cost)}</span>
+															</span>
+														</div>
+													);
+												})}
+											</div>
+											<div className="mt-1.5 flex items-center justify-between border-t border-line pt-1.5 text-[11px] tnum">
+												<span className="text-subtle">Cache Savings</span>
+												<span className="font-mono font-medium text-green">-{fmtCost(usageStats.cacheSaved)}</span>
+											</div>
+											<div className="mt-1 flex items-center justify-between text-[11px] tnum">
+												<span className="text-subtle">Session Total</span>
+												<span className="font-mono font-semibold text-ink">{fmtCost(usageStats.totalCost)}</span>
+											</div>
+										</>
+									) : (
+										<div className="rounded-[6px] bg-soft px-2.5 py-2 text-center text-[11px] text-subtle">
+											No session cost recorded yet.
+										</div>
+									)}
+								</div>
+							</div>
+						)}
 					</div>
 				</div>
 			</div>
 		</div>
 	);
 }
+
+/** Backwards-compatible export alias for direct test/module imports. */
+export const HudBezel = ContextTelemetryTrigger;

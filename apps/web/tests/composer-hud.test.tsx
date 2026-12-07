@@ -16,6 +16,7 @@ import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlight
 import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
 import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
+import { cleanModelLabel, ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
 
@@ -132,11 +133,12 @@ const SAMPLE_TELEMETRY: AgentTelemetrySnapshot = {
 	],
 };
 
-describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", () => {
-	it("renders 34px HUD bezel with sparkline, TTFT, Context Memory Map, Tool Stats, Token/Cost breakdowns, and mutually exclusive popovers", () => {
+describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and adaptive ModelPickerPopover", () => {
+	it("renders serene single-layer composer at rest without permanent top bezel, and opens rich on-demand Telemetry & Context popover", () => {
 		const onCompact = vi.fn();
+		const onChangeServiceTier = vi.fn();
 
-		const { container } = render(
+		const { container, rerender } = render(
 			<ComposerDock
 				providers={PROVIDERS}
 				provider="anthropic"
@@ -145,46 +147,45 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 				serviceTier="fast"
 				telemetry={SAMPLE_TELEMETRY}
 				onCompact={onCompact}
+				onChangeServiceTier={onChangeServiceTier}
 				onSelectModel={() => {}}
 				onThinkingChange={() => {}}
 				onSubmit={() => {}}
 			/>,
 		);
 
-		// Outer HUD frame must NOT use overflow-hidden so hover Breakdown cards never clip.
+		// Single-layer `.surface-composer` frame must NOT use overflow-hidden and must NOT render the old permanent top HUD bezel.
 		const frame = container.querySelector<HTMLElement>("[data-composer-frame]")!;
+		expect(frame.className).toContain("surface-composer");
 		expect(frame.className).not.toContain("overflow-hidden");
+		expect(container.querySelector("[data-hud-bezel]")).toBeNull();
+		expect(container.querySelector("[data-hud-loadout-capsule]")).toBeNull();
+		expect(frame.textContent).not.toContain("·");
 
-		const bezel = container.querySelector<HTMLElement>("[data-hud-bezel]")!;
-		expect(bezel).not.toBeNull();
-		expect(bezel.textContent).not.toContain("·");
+		// Calm resting toolbar: borderless Model trigger, Thinking effort, active Fast pill, and quiet micro context ring.
+		const modelTrigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		expect(modelTrigger.textContent).toContain("Claude Fable 5.2");
+		expect(container.querySelector("[data-thinking-picker]")?.textContent).toContain("High");
+		expect(container.querySelector("[data-hud-effort-bars]")?.getAttribute("data-hud-effort-bars")).toBe("3");
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
 
-		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("84");
-		expect(container.querySelector("[data-hud-ttft]")?.textContent).toContain("620ms");
-		expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("39%");
-		expect(container.querySelector("[data-hud-tool-count]")?.textContent).toBe("11");
-		expect(container.querySelector("[data-hud-tool-errors]")?.textContent).toBe("1 err");
-		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
-		expect(container.querySelector("[data-hud-cost]")?.textContent).toBe("$0.56");
+		const telemetryTrigger = container.querySelector<HTMLButtonElement>("[data-hud-telemetry-trigger]")!;
+		expect(telemetryTrigger).not.toBeNull();
+		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("false");
+		expect(telemetryTrigger.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("39%");
 
-		// Token & Cost hover breakdown cards contain full breakdown and conditional Cached Write for Claude.
-		const tokCard = container.querySelector("[data-hud-token-breakdown]")!;
-		expect(tokCard.textContent).toContain("Token Breakdown");
-		expect(tokCard.textContent).toContain("Cached Read");
-		expect(tokCard.textContent).toContain("Cached Write");
-		expect(tokCard.textContent).toContain("75% cached");
+		const telemetryPopover = container.querySelector<HTMLElement>("[data-hud-telemetry-popover]")!;
+		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
 
-		const costCard = container.querySelector("[data-hud-cost-breakdown]")!;
-		expect(costCard.textContent).toContain("Cost Breakdown");
-		expect(costCard.textContent).toContain("Fast");
-		expect(costCard.textContent).toContain("Cache Savings");
-		expect(costCard.textContent).toContain("-$0.42");
-		expect(costCard.textContent).toContain("Session Total");
+		// Clicking the quiet micro ring opens the on-demand Telemetry & Context card without accidentally compacting.
+		fireEvent.click(telemetryTrigger);
+		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("true");
+		expect(telemetryPopover.getAttribute("data-open")).toBe("true");
+		expect(onCompact).not.toHaveBeenCalled();
 
-		// Context Breakdown hover/pinned card shows category rows, headroom, and dedicated Compact button.
-		const ctxBar = container.querySelector<HTMLButtonElement>("[data-hud-context-map]")!;
-		const ctxCard = container.querySelector<HTMLElement>("[data-hud-context-breakdown]")!;
-		expect(ctxCard.textContent).toContain("Context Breakdown");
+		// Context Memory Map + breakdown + headroom are revealed on demand.
+		const ctxCard = telemetryPopover.querySelector<HTMLElement>("[data-hud-context-breakdown]")!;
+		expect(ctxCard.textContent).toContain("Context");
 		expect(ctxCard.textContent).toContain("System");
 		expect(ctxCard.textContent).toContain("Cached Read");
 		expect(ctxCard.textContent).toContain("Input");
@@ -193,32 +194,64 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 		expect(ctxCard.textContent).toContain("96.3k / 250k");
 		expect(ctxCard.textContent).toContain("153.7k free");
 
-		// Clicking the context bar pins/unpins the breakdown without accidentally firing Compact.
-		expect(ctxBar.getAttribute("aria-expanded")).toBe("false");
-		fireEvent.click(ctxBar);
-		expect(ctxBar.getAttribute("aria-expanded")).toBe("true");
-		expect(onCompact).not.toHaveBeenCalled();
+		// Live speed, TTFT, tokens, cost, and tool counts live cleanly inside the Telemetry card.
+		expect(telemetryPopover.querySelector("[data-hud-tps]")?.textContent).toBe("84");
+		expect(telemetryPopover.querySelector("[data-hud-ttft]")?.textContent).toContain("620ms");
+		expect(telemetryPopover.querySelector("[data-hud-tool-count]")?.textContent).toBe("11");
+		expect(telemetryPopover.querySelector("[data-hud-tool-errors]")?.textContent).toBe("1 err");
+		expect(telemetryPopover.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
+		expect(telemetryPopover.querySelector("[data-hud-cost]")?.textContent).toBe("$0.56");
 
-		// Clicking the dedicated Compact button inside Context Breakdown fires onCompact and unpins.
-		const compactBtn = container.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
-		expect(compactBtn).not.toBeNull();
+		// Token & Cost breakdowns switch cleanly on demand inside the card.
+		const tokCard = telemetryPopover.querySelector("[data-hud-token-breakdown]")!;
+		expect(tokCard.textContent).toContain("Token Breakdown");
+		expect(tokCard.textContent).toContain("Cached Read");
+		expect(tokCard.textContent).toContain("Cached Write");
+		expect(tokCard.textContent).toContain("75% cached");
+
+		fireEvent.click(telemetryPopover.querySelector("[data-hud-cost-trigger]")!);
+		const costCard = telemetryPopover.querySelector("[data-hud-cost-breakdown]")!;
+		expect(costCard.textContent).toContain("Cost Breakdown");
+		expect(costCard.textContent).toContain("Fast");
+		expect(costCard.textContent).toContain("Cache Savings");
+		expect(costCard.textContent).toContain("-$0.42");
+		expect(costCard.textContent).toContain("Session Total");
+
+		// Clicking Compact inside the Telemetry card invokes onCompact and closes the popover.
+		const compactBtn = telemetryPopover.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
 		expect(compactBtn.textContent).toContain("Compact");
 		expect(compactBtn.getAttribute("data-context-usage-meter")).toBe("");
 		fireEvent.click(compactBtn);
 		expect(onCompact).toHaveBeenCalledTimes(1);
-		expect(ctxBar.getAttribute("aria-expanded")).toBe("false");
+		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("false");
 
-		// Unified bottom Loadout capsule shows Model, 5-bar Effort, and Full Tier Name ("Fast").
-		const capsule = container.querySelector("[data-hud-loadout-capsule]")!;
-		expect(capsule.textContent).toContain("Claude Fable 5.2");
-		expect(capsule.textContent).toContain("High");
-		expect(capsule.querySelector("[data-hud-effort-bars]")?.getAttribute("data-hud-effort-bars")).toBe("3");
-		expect(capsule.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		// Compacting state shows subtle tactile Compacting… feedback on both trigger and button.
+		rerender(
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				thinking="high"
+				serviceTier="fast"
+				telemetry={SAMPLE_TELEMETRY}
+				onCompact={onCompact}
+				compacting
+				onChangeServiceTier={onChangeServiceTier}
+				onSelectModel={() => {}}
+				onThinkingChange={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+		expect(container.querySelector("[data-hud-telemetry-trigger]")?.textContent).toContain("Compacting…");
+		expect(container.querySelector("[data-hud-context-compacting]")).not.toBeNull();
+		expect(container.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")?.disabled).toBe(true);
 
-		// Open Live Turn Waterfall popover and inspect turn on hover.
+		// Open Live Turn Waterfall popover from Telemetry card and inspect turn on hover.
+		fireEvent.click(container.querySelector("[data-hud-telemetry-trigger]")!);
 		fireEvent.click(container.querySelector("[data-hud-wf-trigger]")!);
 		const wfPop = container.querySelector("[data-hud-waterfall-popover]")!;
 		expect(wfPop).not.toBeNull();
+		expect(container.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).toBe("false");
 		fireEvent.mouseEnter(wfPop.querySelector("[data-waterfall-row='t-2']")!);
 		expect(wfPop.querySelector("[data-waterfall-detail]")?.textContent).toContain("Turn #2");
 		expect(wfPop.querySelector("[data-waterfall-detail]")?.textContent).toContain("84 tok/s");
@@ -237,6 +270,91 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 		expect(container.querySelector("[data-hud-tools-popover]")).toBeNull();
 	});
 
+	it("cleans messy gateway model names like 'Grok 4.7 @ 500k', renders compact single-column picker for unmatched models, and expands benchmarks only for catalog-matched models", () => {
+		// Unit checks for smart model name splitting.
+		expect(cleanModelLabel("Grok 4.7 @ 500k", "gateway/grok-4.7-custom")).toEqual({
+			title: "Grok 4.7",
+			contextTag: "500k",
+			extractedContext: "500k",
+		});
+		expect(cleanModelLabel("Custom Model (200K)", "gateway/custom-200k")).toEqual({
+			title: "Custom Model",
+			contextTag: "200k",
+			extractedContext: "200k",
+		});
+
+		const messyProviders: HarnessModelProvider[] = [
+			{
+				providerId: "gateway",
+				name: "Custom Gateway",
+				configured: true,
+				models: [
+					{ id: "xai-custom-unmatched", name: "Grok 4.7 @ 500k", reasoning: false },
+					{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 },
+				],
+			},
+		];
+
+		// 1. ComposerDock cleans "Grok 4.7 @ 500k" -> title "Grok 4.7" + quiet "500k" suffix, hides noisy "No thinking", hides default Standard pill.
+		const { container } = render(
+			<ComposerDock
+				providers={messyProviders}
+				provider="gateway"
+				modelId="xai-custom-unmatched"
+				serviceTier="standard"
+				onSelectModel={() => {}}
+				onThinkingChange={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+
+		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		expect(trigger.textContent).toContain("Grok 4.7");
+		expect(trigger.textContent).not.toContain("@ 500k");
+		expect(trigger.querySelector("[data-model-trigger-context]")?.textContent).toBe("500k");
+		// Non-reasoning model hides thinking button cleanly (no boxed "No thinking" text) and default Standard tier adds zero clutter.
+		expect(container.textContent).not.toContain("No thinking");
+		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
+
+		// 2. Opening ModelPickerPopover on an unmatched custom model renders compact single-column with ZERO empty dashed chart void!
+		fireEvent.click(trigger);
+		const popover = container.querySelector<HTMLElement>("[data-model-picker-popover]")!;
+		expect(popover).not.toBeNull();
+		expect(popover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("single");
+		expect(popover.querySelector("[data-model-right-pane]")).toBeNull();
+		expect(popover.querySelector("[data-model-chart-unavailable]")).toBeNull();
+
+		const grokRow = popover.querySelector<HTMLElement>("[data-model-option='gateway/xai-custom-unmatched']")!;
+		expect(grokRow).not.toBeNull();
+		expect(grokRow.textContent).toContain("Grok 4.7");
+		expect(grokRow.textContent).not.toContain("@ 500k");
+		expect(grokRow.querySelector("[data-model-context]")?.textContent).toBe("500k");
+
+		// 3. Standalone ModelPickerPopover on a catalog-matched model renders the progressive 2-pane Intelligence Card + toggle!
+		const matchedView = render(
+			<ModelPickerPopover
+				providers={messyProviders}
+				provider="gateway"
+				modelId="claude-fable-5-2"
+				onSelect={() => {}}
+			/>,
+		);
+		fireEvent.click(matchedView.container.querySelector("[data-model-picker-trigger]")!);
+		const matchedPopover = document.querySelector<HTMLElement>("[data-model-picker-popover][class*='menu-in']")!;
+		expect(matchedPopover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("split");
+		expect(matchedPopover.querySelector("[data-model-right-pane]")).not.toBeNull();
+		expect(matchedPopover.querySelector("[data-model-chart-svg]")).not.toBeNull();
+
+		// Clicking Benchmarks toggle collapses cleanly to single-column and expands back on demand.
+		const benchToggle = matchedPopover.querySelector<HTMLButtonElement>("[data-model-benchmarks-toggle]")!;
+		fireEvent.click(benchToggle);
+		expect(matchedPopover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("single");
+		expect(matchedPopover.querySelector("[data-model-right-pane]")).toBeNull();
+		fireEvent.click(benchToggle);
+		expect(matchedPopover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("split");
+		expect(matchedPopover.querySelector("[data-model-right-pane]")).not.toBeNull();
+	});
+
 	it("degrades gracefully on older nodes without telemetry (falls back to legacy contextUsage and clean placeholders)", () => {
 		const { container } = render(
 			<ComposerDock
@@ -249,12 +367,16 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 			/>,
 		);
 
-		// No fake hardcoded tok/s, TTFT, tokens, or cost!
+		// Resting micro ring shows legacy 25% without fake tok/s or permanent bezel.
+		expect(container.querySelector("[data-hud-bezel]")).toBeNull();
+		expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("25%");
+
+		// Open on-demand Telemetry popover -> clean placeholders, no fake hardcoded metrics.
+		fireEvent.click(container.querySelector("[data-hud-telemetry-trigger]")!);
 		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("—");
 		expect(container.querySelector("[data-hud-ttft]")?.textContent).toContain("—");
 		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("—");
 		expect(container.querySelector("[data-hud-cost]")?.textContent).toBe("—");
-		expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("25%");
 
 		// Opening Waterfall / Tool Stats without telemetry renders clean empty states.
 		fireEvent.click(container.querySelector("[data-hud-wf-trigger]")!);
@@ -276,14 +398,14 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 			/>,
 		);
 
-		const capsule = container.querySelector<HTMLElement>("[data-hud-loadout-capsule]")!;
 		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
-		vi.spyOn(capsule, "getBoundingClientRect").mockReturnValue({
+		const triggerWrap = trigger.parentElement!;
+		vi.spyOn(triggerWrap, "getBoundingClientRect").mockReturnValue({
 			top: 500,
 			bottom: 528,
 			left: 40,
-			right: 360,
-			width: 320,
+			right: 260,
+			width: 220,
 			height: 28,
 			x: 40,
 			y: 500,
@@ -291,7 +413,7 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 		});
 
 		// Hover opens after 90ms intent delay.
-		fireEvent.mouseEnter(capsule);
+		fireEvent.mouseEnter(triggerWrap);
 		act(() => {
 			vi.advanceTimersByTime(HUD_HOVER_OPEN_DELAY_MS - 10);
 		});
@@ -308,8 +430,8 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 		fireEvent.click(trigger);
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 
-		// Leaving capsule upward gets generous 560ms travel grace; entering popover cancels close.
-		fireEvent.mouseLeave(capsule, { clientY: 480 });
+		// Leaving trigger upward gets generous 560ms travel grace; entering popover cancels close.
+		fireEvent.mouseLeave(triggerWrap, { clientY: 480 });
 		act(() => {
 			vi.advanceTimersByTime(HUD_UPWARD_TRAVEL_GRACE_MS - 60);
 		});
@@ -330,7 +452,7 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
 
 		// After >450ms post hover-open, clicking trigger toggles closed normally.
-		fireEvent.mouseEnter(capsule);
+		fireEvent.mouseEnter(triggerWrap);
 		act(() => {
 			vi.advanceTimersByTime(HUD_HOVER_OPEN_DELAY_MS + HUD_CLICK_AFTER_HOVER_GUARD_MS + 50);
 		});
@@ -353,9 +475,8 @@ describe("Gaming HUD ComposerDock bezel, breakdown hover cards, and popovers", (
 			/>,
 		);
 
-		const capsule = container.querySelector<HTMLElement>("[data-hud-loadout-capsule]")!;
 		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
-		expect(capsule).not.toBeNull();
+		expect(trigger).not.toBeNull();
 
 		// Open in compact mode -> renders portaled popover outside the composer dock.
 		fireEvent.click(trigger);
@@ -643,7 +764,8 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		);
 
 		const { container, rerender } = render(renderView("standard"));
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+		// Calm default Standard tier stays clutter-free in the resting toolbar.
+		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 
 		// Open Model Picker and switch Standard -> Fast: delegates to ledger/parent handler without local shadowing.
 		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
@@ -656,7 +778,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		rerender(renderView("flex"));
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Flex");
 		rerender(renderView("standard"));
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 	});
 
 	it("AgentThreadView respects HudTelemetryContext without shadowing with stale agent metadata", () => {
@@ -864,7 +986,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(onSelectChatroom).toHaveBeenCalledWith("live-ws-room");
 
 		// Service tier changes delegate to parent/ledger and surface RPC rejections via onError without stale local shadow state.
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
 		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
 		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-shadow-1", "fast");
@@ -874,7 +996,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		});
 		await waitFor(() => {
 			expect(onError).toHaveBeenCalledTimes(1);
-			expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
+			expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 		});
 	});
 });

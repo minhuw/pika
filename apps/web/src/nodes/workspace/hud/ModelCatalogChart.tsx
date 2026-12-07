@@ -385,7 +385,16 @@ export function ModelCatalogChart({
 }: ModelCatalogChartProps) {
 	const wrapRef = useRef<HTMLDivElement>(null);
 	const [dims, setDims] = useState<{ width: number; height: number }>({ width: 484, height: 328 });
-	const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+	const hoverScopeKey = `${model.familyId}:${tier}:${chartMode}:${showPareto}:${comparedModels.map((m) => m.familyId).join(",")}`;
+	const [hoveredState, setHoveredState] = useState<{ scope: string; key: string } | null>(null);
+	const hoveredKey = hoveredState?.scope === hoverScopeKey ? hoveredState.key : null;
+	const setHoveredKey = (next: string | null | ((cur: string | null) => string | null)) => {
+		setHoveredState((prev) => {
+			const current = prev?.scope === hoverScopeKey ? prev.key : null;
+			const resolved = typeof next === "function" ? next(current) : next;
+			return resolved ? { scope: hoverScopeKey, key: resolved } : null;
+		});
+	};
 
 	useEffect(() => {
 		const el = wrapRef.current;
@@ -410,11 +419,6 @@ export function ModelCatalogChart({
 		observer.observe(el);
 		return () => observer.disconnect();
 	}, []);
-
-	// Clear hover tooltip when inspected model/mode/tier changes.
-	useEffect(() => {
-		setHoveredKey(null);
-	}, [model.familyId, tier, chartMode, showPareto, comparedModels]);
 
 	const W = dims.width;
 	const H = dims.height;
@@ -694,7 +698,7 @@ export function ModelCatalogChart({
 					return (
 						<g key={`y-${val}`}>
 							<line x1={padL} y1={y} x2={W - padR} y2={y} stroke="var(--color-line)" strokeDasharray="2 3" />
-							<text x={padL - 7} y={y + 3.5} textAnchor="end" fill="var(--color-subtle)" fontSize={10.5} fontWeight={500}>
+							<text x={padL - 7} y={y + 3.5} textAnchor="end" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
 								{val}
 							</text>
 						</g>
@@ -706,7 +710,7 @@ export function ModelCatalogChart({
 				{layout.xTicks.map((tk) => (
 					<g key={`x-${tk.label}`}>
 						<line x1={tk.x} y1={H - padB} x2={tk.x} y2={H - padB + 3.5} stroke="var(--color-line-strong)" />
-						<text x={tk.x} y={H - 3} textAnchor="middle" fill="var(--color-subtle)" fontSize={10.5} fontWeight={500}>
+						<text x={tk.x} y={H - 3} textAnchor="middle" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
 							{tk.label}
 						</text>
 					</g>
@@ -870,7 +874,7 @@ export function ModelCatalogChart({
 								textAnchor={lbl.textAnchor}
 								fill={lbl.color}
 								opacity={lbl.opacity}
-								fontSize={10}
+								fontSize={11}
 								fontWeight={lbl.weight}
 								paintOrder="stroke"
 								stroke="var(--color-hud-float, var(--color-float))"
@@ -918,7 +922,7 @@ export function ModelCatalogChart({
 								strokeOpacity={0.65}
 								strokeWidth={1}
 							/>
-							<text x={(padL - 3) / 2} y={hoveredPt.y + 3.5} textAnchor="middle" fill="var(--color-ink)" fontSize={9.5} fontWeight={600}>
+							<text x={(padL - 3) / 2} y={hoveredPt.y + 3.5} textAnchor="middle" fill="var(--color-ink)" fontSize={11} fontWeight={600}>
 								{hoveredMetrics.score}
 							</text>
 						</g>
@@ -928,18 +932,18 @@ export function ModelCatalogChart({
 								y={H - padB + 3}
 								width={xPillW}
 								height={16}
-								rx={3}
+								rx={4}
 								fill="var(--color-raised)"
 								stroke={hoveredColor}
-								strokeOpacity={0.65}
+								strokeOpacity={0.55}
 								strokeWidth={1}
 							/>
 							<text
 								x={xPillX + xPillW / 2}
-								y={H - padB + 14.2}
+								y={H - padB + 14.5}
 								textAnchor="middle"
 								fill="var(--color-ink)"
-								fontSize={9.5}
+								fontSize={11}
 								fontWeight={600}
 							>
 								{xAxisVal}
@@ -955,7 +959,7 @@ export function ModelCatalogChart({
 			{hoveredPt && hoveredMetrics && tooltipPos && (
 				<div
 					data-chart-tooltip=""
-					className="pointer-events-none absolute z-30 w-[212px] overflow-hidden rounded-[6px] border border-menu-line text-[11px] text-ink shadow-[var(--shadow-hud-float,var(--shadow-float))] transition-[left,top] duration-100 ease-out"
+					className="surface-popover pointer-events-none absolute z-30 w-[220px] overflow-hidden rounded-[12px] border border-menu-line text-[11px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))] transition-[left,top] duration-100 ease-out"
 					style={{
 						left: `${tooltipPos.left.toFixed(1)}px`,
 						top: `${tooltipPos.top.toFixed(1)}px`,
@@ -964,24 +968,24 @@ export function ModelCatalogChart({
 						WebkitBackdropFilter: "blur(10px)",
 					}}
 				>
-					<div style={{ borderLeft: `2.5px solid ${hoveredColor}` }}>
+					<div>
 						<div
-							className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-1.5"
+							className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-2"
 							style={{ background: "var(--color-tip-head)" }}
 						>
 							<div className="flex min-w-0 items-center gap-1.5">
 								<MakerLogo maker={hoveredPt.model.maker} size={13} />
-								<span className="hud-model-title truncate text-[11.5px] font-semibold text-ink">{hoveredPt.model.short}</span>
+								<span className="hud-model-title truncate text-[12px] font-semibold text-ink">{hoveredPt.model.short}</span>
 							</div>
 							<div className="flex shrink-0 items-center gap-1">
 								{!isSameAsEquipped && dScore !== 0 && (
-									<span className="text-[10px] font-medium tnum" style={{ color: dScore > 0 ? "var(--color-green)" : "var(--color-red)" }}>
+									<span className="text-[11px] font-medium tnum" style={{ color: dScore > 0 ? "var(--color-green)" : "var(--color-red)" }}>
 										{dScore > 0 ? "+" : ""}
 										{dScore}
 									</span>
 								)}
 								<span
-									className="inline-flex h-[19px] min-w-[24px] items-center justify-center rounded-[4px] border border-line-strong bg-raised px-1 text-[11.5px] font-bold leading-none tnum"
+									className="inline-flex h-[20px] min-w-[26px] items-center justify-center rounded-[4px] bg-soft px-1.5 text-[12px] leading-none font-semibold tnum"
 									style={{ color: hoveredColor }}
 								>
 									{hoveredMetrics.score}
@@ -989,19 +993,19 @@ export function ModelCatalogChart({
 							</div>
 						</div>
 
-						<div className="flex items-center gap-1.5 px-2.5 pt-1.5">
-							<span className="rounded-[3px] bg-[var(--ws-active,var(--color-hover))] px-1.5 py-px text-[9.5px] font-medium text-muted">
+						<div className="flex items-center gap-1.5 px-2.5 pt-2">
+							<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] font-medium text-muted">
 								{EFFORT_LABELS[hoveredPt.effort]}
 							</span>
 							<span
-								className="inline-flex items-center gap-0.5 rounded-[3px] px-1 py-px text-[9.5px] font-medium"
+								className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium"
 								style={{
 									background:
 										hoveredMetrics.tier === "fast"
 											? "var(--color-yellow-soft)"
 											: hoveredMetrics.tier === "flex"
 												? "var(--color-green-soft)"
-												: "var(--ws-subtle,var(--color-soft))",
+												: "var(--color-soft)",
 									color:
 										hoveredMetrics.tier === "fast"
 											? "var(--color-yellow)"
@@ -1010,18 +1014,18 @@ export function ModelCatalogChart({
 												: "var(--color-subtle)",
 								}}
 							>
-								<ServiceTierIcon tier={hoveredMetrics.tier} size={9} />
+								<ServiceTierIcon tier={hoveredMetrics.tier} size={10} />
 								<span>{TIER_META[hoveredMetrics.tier].name}</span>
 							</span>
 						</div>
 
-						<div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 px-2.5 py-2 text-[10.5px]">
+						<div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 px-2.5 py-2 text-[11px]">
 							<div>
-								<div className="text-[9px] text-subtle">Cost per Task</div>
+								<div className="text-[11px] text-subtle">Cost / Task</div>
 								<div className="flex items-baseline gap-1 tnum">
-									<span className="text-[11px] font-semibold text-ink">{fmtCost(hoveredMetrics.taskCost)}</span>
+									<span className="text-[12px] font-semibold text-ink">{fmtCost(hoveredMetrics.taskCost)}</span>
 									{!isSameAsEquipped && dCostPct !== 0 && (
-										<span className="text-[10px]" style={{ color: dCostPct < 0 ? "var(--color-green)" : "var(--color-red)" }}>
+										<span className="text-[11px]" style={{ color: dCostPct < 0 ? "var(--color-green)" : "var(--color-red)" }}>
 											{dCostPct > 0 ? "+" : ""}
 											{dCostPct}%
 										</span>
@@ -1029,11 +1033,11 @@ export function ModelCatalogChart({
 								</div>
 							</div>
 							<div>
-								<div className="text-[9px] text-subtle">Output Speed</div>
+								<div className="text-[11px] text-subtle">Speed</div>
 								<div className="flex items-baseline gap-1 tnum">
-									<span className="text-[11px] font-semibold text-ink">{hoveredMetrics.tps} tok/s</span>
+									<span className="text-[12px] font-semibold text-ink">{hoveredMetrics.tps} tok/s</span>
 									{!isSameAsEquipped && dTps !== 0 && (
-										<span className="text-[10px]" style={{ color: dTps > 0 ? "var(--color-green)" : "var(--color-red)" }}>
+										<span className="text-[11px]" style={{ color: dTps > 0 ? "var(--color-green)" : "var(--color-red)" }}>
 											{dTps > 0 ? "+" : ""}
 											{dTps}
 										</span>
@@ -1041,14 +1045,14 @@ export function ModelCatalogChart({
 								</div>
 							</div>
 							<div>
-								<div className="text-[9px] text-subtle">Duration / TTFT</div>
-								<div className="text-muted tnum">
+								<div className="text-[11px] text-subtle">Duration / TTFT</div>
+								<div className="text-[11px] text-muted tnum">
 									{fmtSec(hoveredMetrics.taskSec)} / {hoveredMetrics.ttft.toFixed(2)}s
 								</div>
 							</div>
 							<div>
-								<div className="text-[9px] text-subtle">Thinking Tokens</div>
-								<div className="text-muted tnum">{hoveredPt.model.thinkTokByEffort[hoveredPt.effort]}</div>
+								<div className="text-[11px] text-subtle">Thinking</div>
+								<div className="text-[11px] text-muted tnum">{hoveredPt.model.thinkTokByEffort[hoveredPt.effort]}</div>
 							</div>
 						</div>
 					</div>

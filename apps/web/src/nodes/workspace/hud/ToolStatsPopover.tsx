@@ -62,11 +62,11 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 			role="dialog"
 			aria-label="Tool Execution and Latency"
 			data-hud-tools-popover=""
-			className="hud-pop absolute right-0 bottom-[calc(100%+10px)] z-30 w-full max-w-[490px] rounded-[6px] border border-menu-line bg-float p-3.5 text-[12px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
+			className="surface-popover hud-pop absolute right-0 bottom-[calc(100%+10px)] z-30 w-full max-w-[480px] rounded-[14px] border border-menu-line bg-float p-4 text-[12px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
 		>
-			<div className="flex items-center justify-between gap-2 border-b border-line pb-2">
+			<div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
 				<div className="flex items-center gap-2">
-					<span className="text-[12.5px] font-semibold text-ink">Tool Execution &amp; Latency</span>
+					<span className="text-[13px] font-semibold text-ink">Tool Execution &amp; Latency</span>
 					{totalCalls > 0 && (
 						<span className="font-mono text-[11px] text-subtle tnum">
 							{totalCalls} {totalCalls === 1 ? "call" : "calls"} {fmtDurationMs(totalDurationMs)}
@@ -78,7 +78,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 					onClick={onClose}
 					aria-label="Close Tool Execution and Latency"
 					data-close-tool-stats=""
-					className="flex size-5 items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+					className="flex size-6 items-center justify-center rounded-[6px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 				>
 					✕
 				</button>
@@ -86,7 +86,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 
 			{totalCalls === 0 && !wallSplit ? (
 				<div
-					className="mt-2.5 rounded-[4px] border border-line bg-soft px-2.5 py-3 text-center text-[11.5px] text-subtle"
+					className="mt-3 rounded-[8px] bg-soft px-3 py-3.5 text-center text-[12px] text-subtle"
 					data-tool-stats-empty=""
 				>
 					No tool executions recorded in this session yet.
@@ -94,12 +94,12 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 			) : (
 				<>
 					{wallSplit && (
-						<div className="mt-2.5 space-y-1" data-tool-wall-split="">
+						<div className="mt-3 space-y-1.5" data-tool-wall-split="">
 							<div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
 								<span>
 									Session Wall Time Split (<strong className="font-mono text-ink tnum">{fmtDurationMs(wallSplit.totalMs)}</strong>)
 								</span>
-								<span className="flex gap-2.5 font-mono text-[10.5px] tnum">
+								<span className="flex gap-2.5 font-mono text-[11px] tnum">
 									<span>
 										Tools <strong style={{ color: "var(--color-blue)" }}>{wallSplit.toolPct}%</strong>
 									</span>
@@ -114,7 +114,7 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 									</span>
 								</span>
 							</div>
-							<div className="flex h-2 w-full gap-px overflow-hidden rounded-full bg-line">
+							<div className="flex h-2 w-full gap-px overflow-hidden rounded-full bg-soft">
 								{wallSplit.ttftPct > 0 && <div style={{ width: `${wallSplit.ttftPct}%`, background: "var(--color-yellow)" }} />}
 								{wallSplit.thinkPct > 0 && <div style={{ width: `${wallSplit.thinkPct}%`, background: "var(--color-hud-think)" }} />}
 								{wallSplit.outPct > 0 && <div style={{ width: `${wallSplit.outPct}%`, background: "var(--color-ink)" }} />}
@@ -124,14 +124,14 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 					)}
 
 					{sortedTools.length > 0 && (
-						<div className="mt-3 space-y-1.5" data-tool-breakdown-list="">
-							<div className="grid grid-cols-12 px-1 font-mono text-[10.5px] tracking-wider text-subtle uppercase">
+						<div className="mt-3.5 space-y-1.5" data-tool-breakdown-list="">
+							<div className="grid grid-cols-12 px-1.5 font-mono text-[11px] text-subtle">
 								<span className="col-span-3">Tool</span>
 								<span className="col-span-4">Time Share</span>
 								<span className="col-span-2 text-right">Calls</span>
 								<span className="col-span-3 text-right">Total / Avg</span>
 							</div>
-							<div className="space-y-1 font-mono text-[11px] tnum">
+							<div className="space-y-0.5 font-mono text-[11px] tnum">
 								{sortedTools.map((entry) => {
 									const sharePct = totalDurationMs > 0 ? Math.max(2, Math.round((entry.totalMs / totalDurationMs) * 100)) : 0;
 									const avgMs = entry.calls > 0 ? entry.totalMs / entry.calls : 0;
@@ -139,11 +139,11 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 										<div
 											key={entry.name}
 											data-tool-stat-row={entry.name}
-											className="grid grid-cols-12 items-center rounded-[4px] px-1 py-1 transition-colors hover:bg-hover"
+											className="grid grid-cols-12 items-center rounded-[6px] px-1.5 py-1 transition-colors hover:bg-hover"
 										>
 											<span className="col-span-3 truncate font-medium text-ink">{sanitize(entry.name)}</span>
 											<div className="col-span-4 pr-2">
-												<div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
+												<div className="h-1.5 w-full overflow-hidden rounded-full bg-soft">
 													<div
 														className="h-full rounded-full"
 														style={{ width: `${sharePct}%`, background: toolAccentVar(entry.name) }}
@@ -171,15 +171,15 @@ export function ToolStatsPopover({ toolStats, turns, onSelectHotspot, onClose }:
 
 					{hotspots.length > 0 && (
 						<div className="mt-3 border-t border-line pt-2.5" data-tool-hotspots="">
-							<div className="mb-1.5 font-mono text-[10.5px] tracking-wider text-subtle uppercase">Slowest Hotspots</div>
-							<div className="space-y-1 font-mono text-[11px] tnum">
+							<div className="mb-1.5 font-mono text-[11px] text-subtle">Slowest Hotspots</div>
+							<div className="space-y-0.5 font-mono text-[11px] tnum">
 								{hotspots.map((spot) => (
 									<button
 										key={spot.callId}
 										type="button"
 										onClick={() => onSelectHotspot?.(spot.callId)}
 										data-tool-hotspot={spot.callId}
-										className="flex w-full items-center justify-between gap-2 rounded-[4px] px-1.5 py-1 text-left transition-colors hover:bg-hover"
+										className="flex w-full items-center justify-between gap-2 rounded-[6px] px-1.5 py-1 text-left transition-colors hover:bg-hover"
 									>
 										<span className="min-w-0 truncate">
 											<span style={{ color: toolAccentVar(spot.name, spot.isError) }}>

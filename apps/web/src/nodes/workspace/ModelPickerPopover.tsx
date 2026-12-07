@@ -42,6 +42,7 @@ import {
 } from "./hud/safeTriangle";
 import {
 	fmtPrice,
+	SERVICE_TIERS,
 	thinkingToChartEffort,
 	TIER_META,
 	type ChartEffort,
@@ -62,6 +63,75 @@ import {
 } from "./modelPreferences";
 
 export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
+
+export interface CleanedModelLabel {
+	/** Clean human-readable model title without noisy `@ 500k` or `(200k)` gateway suffixes. */
+	title: string;
+	/** Clean compact context window tag (e.g. `"500k"`, `"200k"`, `"1M"`). */
+	contextTag?: string;
+	/** Context suffix extracted directly from a noisy gateway model name/ID (e.g. `"500k"` from `"Grok 4.7 @ 500k"`). */
+	extractedContext?: string;
+}
+
+function normalizeContextToken(raw: string): string {
+	const compact = raw.trim().replace(/\s+/g, "");
+	const match = /^(\d+(?:\.\d+)?)([kKmM])$/.exec(compact);
+	if (!match) return compact;
+	return `${match[1]}${match[2]!.toLowerCase() === "m" ? "M" : "k"}`;
+}
+
+function splitNoisyContextSuffix(input: string): { base: string; extractedContext?: string } {
+	const trimmed = input.trim();
+	if (!trimmed) return { base: "" };
+
+	const atMatch = /^(.*?)\s*@\s*(\d+(?:\.\d+)?\s*[kKmM])(?:\s*(?:ctx|context|tokens?))?\s*$/i.exec(trimmed);
+	if (atMatch?.[1]?.trim() && atMatch[2]) {
+		return { base: atMatch[1].trim(), extractedContext: normalizeContextToken(atMatch[2]) };
+	}
+
+	const parenMatch = /^(.*?)\s*\(\s*(\d+(?:\.\d+)?\s*[kKmM])(?:\s*(?:ctx|context|tokens?))?\s*\)\s*$/i.exec(trimmed);
+	if (parenMatch?.[1]?.trim() && parenMatch[2]) {
+		return { base: parenMatch[1].trim(), extractedContext: normalizeContextToken(parenMatch[2]) };
+	}
+
+	return { base: trimmed };
+}
+
+/**
+ * Splits messy custom gateway model labels like `"Grok 4.7 @ 500k"` into a crisp title (`"Grok 4.7"`)
+ * and quiet muted context tag (`"500k"`), while falling back cleanly to catalog names for raw slugs.
+ */
+export function cleanModelLabel(
+	rawName: string | undefined,
+	modelId: string | undefined,
+	catalogName?: string,
+	contextWindow?: number,
+	catalogContextLabel?: string,
+): CleanedModelLabel {
+	const rawId = modelId?.trim() ?? "";
+	const splitName = splitNoisyContextSuffix(rawName ?? "");
+	const splitId = splitNoisyContextSuffix(rawId);
+	const candidate = splitName.base;
+	const extractedContext = splitName.extractedContext ?? splitId.extractedContext;
+
+	const looksLikeRawSlug =
+		!candidate ||
+		candidate === rawId ||
+		candidate === splitId.base ||
+		candidate.startsWith("~") ||
+		candidate.includes("/") ||
+		candidate.includes("@") ||
+		(/^[a-z0-9._:-]+$/.test(candidate) && candidate.includes("-"));
+
+	const title = !looksLikeRawSlug ? candidate : (catalogName ?? (candidate || splitId.base || rawId || "Select model"));
+	const contextTag = extractedContext ?? formatContextWindow(contextWindow) ?? catalogContextLabel;
+
+	return {
+		title,
+		...(contextTag ? { contextTag } : {}),
+		...(extractedContext ? { extractedContext } : {}),
+	};
+}
 
 interface FlatModelRow {
 	rowKey: string;
@@ -92,11 +162,11 @@ export interface ModelPickerPopoverProps {
 	/** Optional active service tier & callback. */
 	serviceTier?: ServiceTier;
 	onChangeServiceTier?: (tier: ServiceTier) => void;
-	/** When `false`, suppresses the built-in trigger button so a parent HUD capsule acts as the trigger. */
+	/** When `false`, suppresses the built-in trigger button so a parent composer button acts as the trigger. */
 	renderTrigger?: boolean;
-	/** Render inline above a HUD composer dock (`inline-hud`) or portaled via Base UI Popover (`portal`, default). */
+	/** Render inline above a composer dock (`inline-hud`) or portaled via Base UI Popover (`portal`, default). */
 	position?: "portal" | "inline-hud";
-	/** Optional external anchor element used when `renderTrigger={false}` and `position="portal"` (e.g. compact HUD capsule). */
+	/** Optional external anchor element used when `renderTrigger={false}` and `position="portal"`. */
 	anchor?: HTMLElement | null;
 	/** Whether the popover was opened via hover (avoids stealing textarea focus when hovering). */
 	openedByHover?: boolean;
@@ -138,21 +208,6 @@ function modelIdCleanliness(id: string, familyId?: string): number {
 	return penalty + Math.min(20, trimmed.length * 0.2);
 }
 
-function formatModelDisplayName(model: HarnessModelOption, catalog?: ModelCatalogEntry): string {
-	const rawName = model.name?.trim() ?? "";
-	const rawId = model.id.trim();
-	const looksLikeRawSlug =
-		!rawName ||
-		rawName === rawId ||
-		rawName.startsWith("~") ||
-		rawName.includes("/") ||
-		rawName.includes("@") ||
-		(/^[a-z0-9._:-]+$/.test(rawName) && rawName.includes("-"));
-	if (!looksLikeRawSlug) return rawName;
-	if (catalog?.name) return catalog.name;
-	return rawName || rawId;
-}
-
 function matchesSearch(
 	tokens: readonly string[],
 	providerId: string,
@@ -165,11 +220,51 @@ function matchesSearch(
 	return tokens.every((token) => haystack.includes(token));
 }
 
+function SearchGlyph() {
+	return (
+		<svg
+			width="13"
+			height="13"
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.5}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className="shrink-0 text-subtle"
+		>
+			<circle cx="7" cy="7" r="4.5" />
+			<path d="m10.5 10.5 3 3" />
+		</svg>
+	);
+}
+
+function BenchmarksGlyph() {
+	return (
+		<svg
+			width="12"
+			height="12"
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.5}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			className="shrink-0"
+		>
+			<path d="M2.5 13.5h11" />
+			<path d="M4.5 10.5v-3M8 10.5V4.5M11.5 10.5V7" />
+		</svg>
+	);
+}
+
 function ChevronGlyph({ className }: { className?: string }) {
 	return (
 		<svg
-			width="8"
-			height="8"
+			width="9"
+			height="9"
 			viewBox="0 0 10 10"
 			fill="none"
 			stroke="currentColor"
@@ -221,11 +316,11 @@ function StarGlyph({ filled }: { filled: boolean }) {
 	);
 }
 
-function ReasoningGlyph() {
+function ReasoningDotGlyph() {
 	return (
 		<svg
-			width="10"
-			height="10"
+			width="11"
+			height="11"
 			viewBox="0 0 16 16"
 			fill="none"
 			stroke="currentColor"
@@ -235,19 +330,18 @@ function ReasoningGlyph() {
 			aria-hidden="true"
 			className="shrink-0"
 		>
-			<path d="M8 2.2 9.3 6.2 13.3 7.5 9.3 8.8 8 12.8 6.7 8.8 2.7 7.5 6.7 6.2 8 2.2Z" />
+			<path d="M8 2.4 9.2 6.3 13.1 7.5 9.2 8.7 8 12.6 6.8 8.7 2.9 7.5 6.8 6.3 8 2.4Z" />
 		</svg>
 	);
 }
 
 /**
- * Interactive Model Intelligence Picker (`agent-view-hud-redesign`):
- * - Two-pane rock-solid zero-jitter layout (`md:grid-cols-[264px_1fr] md:h-[492px]`)
- * - Left pane: searchable live-provider model list with boxed AA scores, live tier-adjusted pricing, favorites/recents,
- *   collapsible unconfigured providers, Connect provider & Custom model ID escape hatches, 120Hz-aware Ben Kamens
- *   Safe-Triangle hover preview, and instant click-to-select (no Select button)
- * - Right pane: 46px lockup header, 28px hairline pricing strip, 26px toolbar (`Score vs. Cost/Speed`, Service Tier switch,
- *   strictly conditional `Pareto` toggle, `Compare` dropdown), and 1:1 `ResizeObserver` interactive scatter chart
+ * Real-Data-First Adaptive Model Picker:
+ * - Cleans noisy custom gateway model names (e.g. `"Grok 4.7 @ 500k"` -> `"Grok 4.7"` + quiet `"500k"` tag)
+ * - Compact serene single-column `.surface-popover` (`356px`, `rounded-[14px]`, borderless rows) when
+ *   previewing unmatched custom/local models — zero giant dashed empty-state box!
+ * - Progressively expands into a 2-pane Intelligence Card (`720px`) ONLY when the previewed model has real
+ *   catalog benchmark data (and can be collapsed/expanded anytime via the Benchmarks toggle)
  */
 export function ModelPickerPopover({
 	providers,
@@ -293,7 +387,8 @@ export function ModelPickerPopover({
 	const [customModelId, setCustomModelId] = useState(modelId ?? "");
 	const [customError, setCustomError] = useState<string>();
 
-	// Right-pane interactive intelligence state
+	// Progressive right-pane Intelligence state (only visible when previewed model has real catalog benchmarks)
+	const [showBenchmarks, setShowBenchmarks] = useState(true);
 	const [previewKey, setPreviewKey] = useState<string | null>(null);
 	const [previewTier, setPreviewTier] = useState<ServiceTier>(serviceTier);
 	const [chartMode, setChartMode] = useState<ChartMode>("cost");
@@ -345,13 +440,10 @@ export function ModelPickerPopover({
 	const activeEquippedKey = provider && modelId ? formatModelKey(provider, modelId) : "";
 	const activeEffort: ChartEffort = thinkingToChartEffort(thinking);
 
-	// Keep right-pane preview tier synced when authoritative `serviceTier` updates (e.g. optimistic ledger rollback).
 	useEffect(() => {
 		setPreviewTier(serviceTier);
 	}, [serviceTier]);
 
-	// Reset transient search, menus & preview state ONLY on the closed -> open transition
-	// so starring favorites or toggling Service Tier while open never wipes query or previewKey.
 	useEffect(() => {
 		const justOpened = isOpen && !wasOpenRef.current;
 		wasOpenRef.current = isOpen;
@@ -475,8 +567,6 @@ export function ModelPickerPopover({
 			}));
 
 			if (entry.configured) {
-				// Sort catalog-matched frontier models to the top by Intelligence Score descending,
-				// preserving original provider order among equally-ranked non-catalog models.
 				indexedRows.sort((a, b) => {
 					const aScore = a.row.catalog?.scoreByEffort.max ?? -1;
 					const bScore = b.row.catalog?.scoreByEffort.max ?? -1;
@@ -498,16 +588,12 @@ export function ModelPickerPopover({
 
 				const allSorted = indexedRows.map((item) => item.row);
 				if (!isSearching && allSorted.length > CURATED_PROVIDER_THRESHOLD) {
-					// For large gateway catalogs (e.g. Magpie), curate the initial view to 1 canonical row per
-					// frontier family + active model so the default list matches the clean Intelligence design,
-					// folding regional/variant/long-tail models into an expandable drawer (always searched live).
 					const featured: FlatModelRow[] = [];
 					const overflow: FlatModelRow[] = [];
 					const seenFamilies = new Set<string>();
 					const seenBareUncataloged = new Set<string>();
 					let extraCleanCount = 0;
 
-					// Ensure the currently equipped model always stays visible in the primary list.
 					for (const row of allSorted) {
 						const isEq = formatModelKey(row.providerId, row.model.id) === activeEquippedKey;
 						if (row.catalog) {
@@ -583,8 +669,6 @@ export function ModelPickerPopover({
 		return map;
 	}, [navigableRows]);
 
-	// Index all live provider models by catalog familyId (preferring configured providers and cleanest canonical IDs)
-	// so scatter point clicks resolve cleanly back to canonical live node models.
 	const liveByFamilyId = useMemo(() => {
 		const map = new Map<string, { providerId: string; modelId: string; configured: boolean; rank: number }>();
 		for (const pass of [true, false]) {
@@ -606,7 +690,6 @@ export function ModelPickerPopover({
 
 	const activeIndex = navigableRows.length > 0 ? Math.min(highlightedIndex, navigableRows.length - 1) : -1;
 
-	// Resolve currently previewed row for the right intelligence pane.
 	const previewRow = useMemo<FlatModelRow | undefined>(() => {
 		if (previewKey) {
 			const exact = navigableRows.find((r) => formatModelKey(r.providerId, r.model.id) === previewKey);
@@ -625,6 +708,10 @@ export function ModelPickerPopover({
 		[catalog.models, modelId, provider],
 	);
 
+	// Adaptive layout: NEVER render a giant dashed empty-state box for unmatched models!
+	const hasBenchmarkData = Boolean(previewCatalog);
+	const showRightPane = hasBenchmarkData && showBenchmarks;
+
 	const effectivePreviewTier: ServiceTier = useMemo(() => {
 		if (!previewCatalog) return previewTier;
 		return previewCatalog.tiers.includes(previewTier) ? previewTier : "standard";
@@ -635,7 +722,6 @@ export function ModelPickerPopover({
 		return modelMetrics(previewCatalog, effectivePreviewTier, activeEffort);
 	}, [activeEffort, effectivePreviewTier, previewCatalog]);
 
-	// Peers available in Compare dropdown (prefer live catalog-matched models first, then remaining catalog peers).
 	const comparePeers = useMemo(() => {
 		if (!previewCatalog) return [] as ModelCatalogEntry[];
 		const peers = catalog.models.filter((m) => m.familyId !== previewCatalog.familyId);
@@ -670,7 +756,6 @@ export function ModelPickerPopover({
 		el?.scrollIntoView?.({ block: "nearest" });
 	}, [activeIndex, isOpen]);
 
-	// Global Escape dismissal for inline-hud mode.
 	useEffect(() => {
 		if (!isOpen || position !== "inline-hud") return;
 		const onKeyDown = (event: KeyboardEvent) => {
@@ -697,17 +782,18 @@ export function ModelPickerPopover({
 		const p = nextProvider.trim();
 		const m = nextModelId.trim();
 		if (!p || !m) return;
-		const updated = opts?.tier || opts?.effort
-			? saveLastSelection(
-					{
-						provider: p,
-						modelId: m,
-						...(opts.effort ? { thinking: opts.effort } : {}),
-						...(opts.tier ? { serviceTier: opts.tier } : {}),
-					},
-					prefs,
-				)
-			: recordRecentModel(p, m, prefs);
+		const updated =
+			opts?.tier || opts?.effort
+				? saveLastSelection(
+						{
+							provider: p,
+							modelId: m,
+							...(opts.effort ? { thinking: opts.effort } : {}),
+							...(opts.tier ? { serviceTier: opts.tier } : {}),
+						},
+						prefs,
+					)
+				: recordRecentModel(p, m, prefs);
 		updatePrefs(updated);
 		if (supportsAtomicConfig && opts?.effort !== undefined) {
 			onSelect(p, m, opts.tier, opts.effort);
@@ -825,12 +911,10 @@ export function ModelPickerPopover({
 	};
 
 	const handleSelectChartPoint = (clickedModel: ModelCatalogEntry, clickedTier: ServiceTier, clickedEffort: ChartEffort) => {
-		// If clicking a point on the currently previewed live row, select it directly.
 		if (previewRow && previewCatalog && clickedModel.familyId === previewCatalog.familyId) {
 			commitSelection(previewRow.providerId, previewRow.model.id, { tier: clickedTier, effort: clickedEffort });
 			return;
 		}
-		// Otherwise resolve the live provider model matching the clicked peer (so users only select node-available models).
 		const liveTarget = liveByFamilyId.get(clickedModel.familyId);
 		if (liveTarget) {
 			commitSelection(liveTarget.providerId, liveTarget.modelId, { tier: clickedTier, effort: clickedEffort });
@@ -838,9 +922,17 @@ export function ModelPickerPopover({
 	};
 
 	const activeMeta = findModelMetadata(providers, provider, modelId);
-	const triggerLabel = activeMeta?.modelName ?? (modelId?.trim() || "Select model");
+	const cleanTrigger = cleanModelLabel(
+		activeMeta?.modelName,
+		modelId,
+		equippedCatalog?.name,
+		activeMeta?.contextWindow,
+		equippedCatalog?.contextLabel,
+	);
 	const hasSelection = Boolean(modelId?.trim());
 	const triggerMaker = equippedCatalog?.maker ?? inferMaker(provider, modelId);
+
+	const showProviderGroupHeaders = sections.configuredGroups.length > 1;
 
 	const renderRow = (row: FlatModelRow, showProviderHint: boolean) => {
 		const flatIdx = rowIndexByKey.get(row.rowKey) ?? -1;
@@ -849,12 +941,18 @@ export function ModelPickerPopover({
 		const isPreview = previewRow ? formatModelKey(previewRow.providerId, previewRow.model.id) === canonicalKey : false;
 		const isSelected = provider === row.providerId && modelId === row.model.id;
 		const isFavorite = favoriteSet.has(canonicalKey);
-		const ctxLabel = formatContextWindow(row.model.contextWindow) ?? row.catalog?.contextLabel;
-		const displayName = formatModelDisplayName(row.model, row.catalog);
+		const cleaned = cleanModelLabel(
+			row.model.name,
+			row.model.id,
+			row.catalog?.name,
+			row.model.contextWindow,
+			row.catalog?.contextLabel,
+		);
 		const rowTier: ServiceTier = isPreview ? effectivePreviewTier : isSelected ? serviceTier : "standard";
 		const rowMetrics = row.catalog ? modelMetrics(row.catalog, rowTier, activeEffort) : undefined;
 		const rowPriceIn = rowMetrics?.priceIn ?? row.model.cost?.input;
 		const rowPriceOut = rowMetrics?.priceOut ?? row.model.cost?.output;
+		const hasSubMeta = (rowPriceIn !== undefined && rowPriceOut !== undefined) || showProviderHint;
 
 		return (
 			<div
@@ -864,6 +962,7 @@ export function ModelPickerPopover({
 				tabIndex={-1}
 				aria-selected={isSelected}
 				data-model-row={`${row.providerId}/${row.model.id}`}
+				data-model-option={`${row.providerId}/${row.model.id}`}
 				data-model-row-index={flatIdx >= 0 ? flatIdx : undefined}
 				data-highlighted={isHighlighted ? "" : undefined}
 				data-previewed={isPreview ? "true" : undefined}
@@ -877,68 +976,59 @@ export function ModelPickerPopover({
 					const chosenTier = isPreview ? effectivePreviewTier : isSelected ? serviceTier : "standard";
 					commitSelection(row.providerId, row.model.id, row.catalog ? { tier: chosenTier } : undefined);
 				}}
-				style={{
-					background: isPreview ? "var(--ws-active,var(--color-hover))" : isHighlighted ? "var(--color-menu-hi)" : "transparent",
-					borderColor: isPreview ? "var(--color-line-strong)" : "transparent",
-					boxShadow: isPreview ? `inset 2px 0 0 ${row.colorVar}` : "none",
-				}}
 				className={cx(
-					"group/row flex w-full cursor-default items-center gap-2 rounded-[5px] border px-2 py-1.5 text-left transition-colors select-none hover:bg-hover",
-					!row.configured && "opacity-65",
+					"group/row flex w-full cursor-default items-center gap-2 rounded-[6px] px-2.5 text-left transition-colors duration-[100ms] select-none hover:bg-hover",
+					hasSubMeta ? "min-h-[40px] py-1.5" : "h-[32px]",
+					isSelected && "bg-soft font-medium text-ink",
+					!isSelected && (isPreview || isHighlighted) && "bg-hover text-ink",
+					!isSelected && !isPreview && !isHighlighted && "text-ink",
+					!row.configured && "opacity-60",
 				)}
 			>
 				<span className="shrink-0">
-					<MakerLogo maker={row.maker} size={16} />
+					<MakerLogo maker={row.maker} size={15} />
 				</span>
 				<span className="min-w-0 flex-1">
 					<span className="flex items-center gap-1.5">
 						<span
-							className="hud-model-title truncate text-[13px] leading-snug font-medium"
-							style={{ color: isPreview || isSelected ? "var(--color-ink)" : "var(--color-muted)" }}
+							className={cx(
+								"hud-model-title truncate text-[13px] leading-snug",
+								isSelected || isPreview ? "font-medium text-ink" : "font-normal text-ink",
+							)}
 						>
-							{displayName}
+							{cleaned.title}
 						</span>
 						{rowMetrics && rowMetrics.tier === "fast" && (
-							<span
-								className="inline-flex shrink-0 items-center gap-0.5 rounded-[3px] px-1 py-px text-[9.5px] font-medium"
-								style={{ background: "var(--color-yellow-soft)", color: "var(--color-yellow)" }}
-							>
-								<ServiceTierIcon tier="fast" size={9} />
+							<span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-yellow-soft px-1.5 py-px text-[11px] font-medium text-yellow">
+								<ServiceTierIcon tier="fast" size={10} />
 								<span>Fast</span>
 							</span>
 						)}
 						{rowMetrics && rowMetrics.tier === "flex" && (
-							<span
-								className="inline-flex shrink-0 items-center gap-0.5 rounded-[3px] px-1 py-px text-[9.5px] font-medium"
-								style={{ background: "var(--color-green-soft)", color: "var(--color-green)" }}
-							>
-								<ServiceTierIcon tier="flex" size={9} />
+							<span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-green-soft px-1.5 py-px text-[11px] font-medium text-green">
+								<ServiceTierIcon tier="flex" size={10} />
 								<span>Flex</span>
 							</span>
 						)}
 						{isSelected && <GreenCheckIcon size={11} />}
 					</span>
-					<span className="mt-0.5 flex items-center gap-2.5 text-[11px] text-subtle tnum">
-						{rowPriceIn !== undefined && rowPriceOut !== undefined && (
-							<span data-model-price="">
-								{fmtPrice(rowPriceIn)} / {fmtPrice(rowPriceOut)}
-							</span>
-						)}
-						{ctxLabel && <span data-model-context="">{ctxLabel}</span>}
-						{showProviderHint && <span className="truncate opacity-80">{row.providerName}</span>}
-						{row.model.reasoning && (
-							<span className="inline-flex items-center text-subtle opacity-55" data-model-reasoning="" title="Supports extended reasoning">
-								<ReasoningGlyph />
-							</span>
-						)}
-					</span>
+					{hasSubMeta && (
+						<span className="mt-0.5 flex items-center gap-2 text-[11px] text-subtle tnum">
+							{rowPriceIn !== undefined && rowPriceOut !== undefined && (
+								<span data-model-price="">
+									{fmtPrice(rowPriceIn)} / {fmtPrice(rowPriceOut)}
+								</span>
+							)}
+							{showProviderHint && <span className="truncate">{row.providerName}</span>}
+						</span>
+					)}
 				</span>
 
-				<span className="flex shrink-0 items-center gap-1">
+				<span className="flex shrink-0 items-center gap-1.5">
 					<button
 						type="button"
 						tabIndex={-1}
-						aria-label={isFavorite ? `Remove ${displayName} from favorites` : `Add ${displayName} to favorites`}
+						aria-label={isFavorite ? `Remove ${cleaned.title} from favorites` : `Add ${cleaned.title} to favorites`}
 						aria-pressed={isFavorite}
 						data-model-favorite-toggle={`${row.providerId}/${row.model.id}`}
 						onClick={(event) => {
@@ -946,7 +1036,7 @@ export function ModelPickerPopover({
 							handleToggleFavorite(row.providerId, row.model.id);
 						}}
 						className={cx(
-							"inline-flex h-5 items-center justify-center overflow-hidden rounded-[3px] transition-all outline-none hover:bg-hover focus-visible:w-5 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent",
+							"inline-flex size-5 items-center justify-center overflow-hidden rounded-[4px] transition-all outline-none hover:bg-hover focus-visible:w-5 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent",
 							isFavorite
 								? "w-5 text-ink opacity-100"
 								: "w-0 text-subtle opacity-0 group-hover/row:w-5 group-hover/row:opacity-100 group-focus-within/row:w-5 group-focus-within/row:opacity-100",
@@ -954,15 +1044,27 @@ export function ModelPickerPopover({
 					>
 						<StarGlyph filled={isFavorite} />
 					</button>
+					{row.model.reasoning && (
+						<span
+							className="inline-flex items-center text-subtle/70"
+							data-model-reasoning=""
+							title="Supports extended reasoning"
+						>
+							<ReasoningDotGlyph />
+						</span>
+					)}
+					{cleaned.contextTag && (
+						<span className="font-mono text-[11px] text-subtle tnum" data-model-context="">
+							{cleaned.contextTag}
+						</span>
+					)}
 					{row.catalog && (
 						<span
 							data-model-score=""
-							className="inline-flex h-[22px] min-w-[30px] shrink-0 items-center justify-center rounded-[4px] border px-1.5 text-[11.5px] font-semibold tnum"
-							style={{
-								background: isPreview ? "var(--color-raised)" : "var(--ws-subtle,var(--color-soft))",
-								borderColor: isPreview ? "var(--color-line-strong)" : "var(--color-line)",
-								color: isPreview ? "var(--color-ink)" : "var(--color-muted)",
-							}}
+							className={cx(
+								"inline-flex h-[20px] min-w-[26px] shrink-0 items-center justify-center rounded-[4px] px-1.5 font-mono text-[11px] font-medium tnum",
+								isPreview || isSelected ? "bg-hover text-ink" : "bg-soft text-muted",
+							)}
 						>
 							{row.catalog.scoreByEffort.max}
 						</span>
@@ -979,19 +1081,26 @@ export function ModelPickerPopover({
 		sections.configuredGroups.length > 0 ||
 		sections.unconfiguredGroups.length > 0;
 
+	const headerClean = previewRow
+		? cleanModelLabel(
+				previewRow.model.name,
+				previewRow.model.id,
+				previewCatalog?.name,
+				previewRow.model.contextWindow,
+				previewCatalog?.contextLabel,
+			)
+		: { title: previewCatalog?.name ?? "Model Intelligence", contextTag: previewCatalog?.contextLabel };
 	const headerMaker = previewRow?.maker ?? previewCatalog?.maker ?? "other";
-	const headerTitle = previewRow ? formatModelDisplayName(previewRow.model, previewCatalog) : (previewCatalog?.name ?? "Model Intelligence");
 	const headerCompany = previewCatalog?.company ?? makerCompanyName(headerMaker) ?? previewRow?.providerName ?? "";
-	const headerContextLabel =
-		formatContextWindow(previewRow?.model.contextWindow) ?? previewCatalog?.contextLabel;
 	const headerModelId = previewRow?.model.id ?? previewCatalog?.familyId ?? "";
-	const showHeaderModelId = Boolean(headerModelId) && (headerModelId !== headerTitle || !headerContextLabel);
+	const showHeaderModelId = Boolean(headerModelId) && (headerModelId !== headerClean.title || !headerClean.contextTag);
 	const headerViaGateway =
 		previewRow && headerCompany && previewRow.providerName.toLowerCase() !== headerCompany.toLowerCase()
 			? previewRow.providerName
 			: undefined;
-	const fallbackCost = previewMetrics ? undefined : previewRow?.model.cost;
 	const tierTag = previewMetrics ? TIER_META[previewMetrics.tier].tag : "";
+	const inlineTierOptions: readonly ServiceTier[] =
+		previewCatalog && previewCatalog.tiers.length > 1 ? previewCatalog.tiers : SERVICE_TIERS;
 
 	const panelContent = (
 		<div
@@ -1002,12 +1111,23 @@ export function ModelPickerPopover({
 				if (axisMenuOpen) setAxisMenuOpen(false);
 				if (compareMenuOpen) setCompareMenuOpen(false);
 			}}
-			className="grid overflow-hidden text-[12px] @[680px]:h-[492px] @[680px]:grid-cols-[264px_1fr]"
+			className={cx(
+				"grid overflow-hidden text-[12px]",
+				showRightPane ? "@[640px]:h-[472px] @[640px]:grid-cols-[276px_1fr]" : "grid-cols-1",
+			)}
 			data-model-intelligence-panel=""
+			data-picker-layout={showRightPane ? "split" : "single"}
 		>
-			{/* Left Pane: Search + 1 Row per Model + Crisp Footer */}
-			<div className="flex min-h-0 flex-col border-b border-line bg-sidebar @[680px]:border-r @[680px]:border-b-0">
-				<div className="shrink-0 border-b border-line p-3">
+			{/* Primary Model List Pane */}
+			<div
+				className={cx(
+					"flex min-h-0 flex-col bg-float",
+					showRightPane && "border-b border-line @[640px]:border-r @[640px]:border-b-0",
+				)}
+			>
+				{/* Clean Borderless Search Header */}
+				<div className="flex h-[38px] shrink-0 items-center gap-2 border-b border-line px-3">
+					<SearchGlyph />
 					<input
 						ref={searchInputRef}
 						type="search"
@@ -1025,26 +1145,56 @@ export function ModelPickerPopover({
 						aria-controls={listId}
 						aria-activedescendant={activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
 						data-model-picker-search=""
-						className="h-[30px] w-full rounded-[5px] border border-line-strong bg-page px-2.5 text-[12px] text-ink outline-none placeholder:text-subtle focus:border-accent"
+						className="h-full min-w-0 flex-1 border-0 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
 					/>
+					{hasBenchmarkData && (
+						<button
+							type="button"
+							onClick={(event) => {
+								event.stopPropagation();
+								setShowBenchmarks((prev) => !prev);
+							}}
+							aria-pressed={showBenchmarks}
+							aria-label={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
+							title={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
+							data-model-benchmarks-toggle=""
+							className={cx(
+								"inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium transition-colors",
+								showBenchmarks ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
+							)}
+						>
+							<BenchmarksGlyph />
+							{!showRightPane && <span>Benchmarks</span>}
+						</button>
+					)}
+					{!showRightPane && (
+						<button
+							type="button"
+							onClick={() => closePopover(true)}
+							aria-label="Close Model Picker"
+							data-model-picker-close=""
+							className="flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[12px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+						>
+							✕
+						</button>
+					)}
 				</div>
 
-				<div className="flex shrink-0 items-center justify-between px-3.5 pt-2.5 pb-1.5 text-[10px] font-medium tracking-[0.06em] text-subtle uppercase">
-					<span>Model</span>
-					<span>Score</span>
-				</div>
-
+				{/* Scrollable Borderless Model Rows */}
 				<div
 					ref={listRef}
 					id={listId}
 					role="listbox"
 					aria-label="Models"
 					onMouseLeave={clearHoverIntent}
-					className="no-scrollbar max-h-[260px] min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2.5 @[680px]:max-h-none"
+					className={cx(
+						"no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5",
+						showRightPane ? "max-h-[260px] @[640px]:max-h-none" : "max-h-[340px]",
+					)}
 					data-model-picker-list=""
 				>
 					{!hasAnyCatalogMatches && (
-						<div className="px-2.5 py-4 text-center text-[12px] text-subtle" data-model-picker-empty="">
+						<div className="px-3 py-5 text-center text-[12px] text-subtle" data-model-picker-empty="">
 							{providers.length === 0 ? "No provider models loaded." : "No matching models."}
 						</div>
 					)}
@@ -1053,9 +1203,9 @@ export function ModelPickerPopover({
 						sections.configuredGroups.length === 0 &&
 						sections.favoriteRows.length === 0 &&
 						sections.recentRows.length === 0 && (
-							<div className="mb-1 border-b border-line bg-sidebar/55 px-2.5 py-2.5" data-model-picker-unconfigured-cta="">
+							<div className="mb-1.5 rounded-[8px] bg-soft px-3 py-2.5" data-model-picker-unconfigured-cta="">
 								<div className="text-[12px] font-medium text-ink">No model providers configured</div>
-								<p className="mt-0.5 text-[11.5px] leading-snug text-muted">
+								<p className="mt-0.5 text-[11px] leading-snug text-muted">
 									Configure your Magpie gateway once in Settings to sync models across all nodes, or sign in to a direct provider.
 								</p>
 								{canManageProviders && onConnectProvider && (
@@ -1066,7 +1216,7 @@ export function ModelPickerPopover({
 											closePopover(false);
 											onConnectProvider("magpie");
 										}}
-										className="mt-2 inline-flex h-7 items-center rounded-[4px] bg-ink px-2.5 text-[11.5px] font-medium text-page transition-opacity hover:opacity-90"
+										className="mt-2 inline-flex h-[28px] items-center rounded-[6px] bg-ink px-2.5 text-[12px] font-medium text-page transition-opacity hover:opacity-90"
 									>
 										Configure Magpie &amp; Models →
 									</button>
@@ -1076,14 +1226,14 @@ export function ModelPickerPopover({
 
 					{sections.favoriteRows.length > 0 && (
 						<div className="mb-1 space-y-0.5" data-model-section="favorites">
-							<div className="px-2 pt-1 pb-0.5 text-[10.5px] font-semibold text-subtle">Favorites</div>
+							<div className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-medium text-subtle">Favorites</div>
 							{sections.favoriteRows.map((row) => renderRow(row, true))}
 						</div>
 					)}
 
 					{sections.recentRows.length > 0 && (
 						<div className="mb-1 space-y-0.5" data-model-section="recent">
-							<div className="px-2 pt-1 pb-0.5 text-[10.5px] font-semibold text-subtle">Recent</div>
+							<div className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-medium text-subtle">Recent</div>
 							{sections.recentRows.map((row) => renderRow(row, true))}
 						</div>
 					)}
@@ -1092,6 +1242,9 @@ export function ModelPickerPopover({
 						const moreOpen = expandedProviders.has(entry.providerId);
 						return (
 							<div key={entry.providerId} className="space-y-0.5" data-model-section={`provider:${entry.providerId}`}>
+								{showProviderGroupHeaders && (
+									<div className="px-2.5 pt-2 pb-0.5 text-[11px] font-medium text-subtle">{entry.name}</div>
+								)}
 								{rows.map((row) => renderRow(row, false))}
 								{overflowRows.length > 0 && (
 									<Collapsible
@@ -1110,11 +1263,11 @@ export function ModelPickerPopover({
 										<CollapsibleTrigger
 											type="button"
 											data-provider-more-toggle={entry.providerId}
-											className="flex h-[26px] w-full items-center gap-1.5 rounded-[4px] px-2 text-left text-[11px] font-medium text-subtle hover:bg-hover hover:text-muted"
+											className="flex h-[28px] w-full items-center gap-1.5 rounded-[6px] px-2.5 text-left text-[11px] font-medium text-subtle transition-colors hover:bg-hover hover:text-muted"
 										>
 											<SideChevronGlyph open={moreOpen} />
 											<span className="truncate">All {entry.name} models</span>
-											<span className="ml-auto font-normal text-subtle tnum">+{overflowRows.length}</span>
+											<span className="ml-auto font-mono font-normal text-subtle tnum">+{overflowRows.length}</span>
 										</CollapsibleTrigger>
 										<CollapsiblePanel className="mt-0.5 space-y-0.5">
 											{overflowRows.map((row) => renderRow(row, false))}
@@ -1129,23 +1282,23 @@ export function ModelPickerPopover({
 						<Collapsible
 							open={effectiveUnconfiguredOpen}
 							onOpenChange={setUnconfiguredOpen}
-							className="mt-1 border-t border-line pt-1"
+							className="mt-1.5 border-t border-line pt-1.5"
 							data-model-section="unconfigured"
 						>
 							<CollapsibleTrigger
 								type="button"
 								data-unconfigured-toggle=""
-								className="flex h-[26px] w-full items-center gap-1.5 rounded-[4px] px-2 text-left text-[11px] font-semibold text-subtle hover:bg-hover hover:text-muted"
+								className="flex h-[28px] w-full items-center gap-1.5 rounded-[6px] px-2.5 text-left text-[11px] font-medium text-subtle transition-colors hover:bg-hover hover:text-muted"
 							>
 								<SideChevronGlyph open={effectiveUnconfiguredOpen} />
 								<span>Unconfigured providers</span>
-								<span className="ml-auto font-normal text-subtle tnum">{totalUnconfiguredModels}</span>
+								<span className="ml-auto font-mono font-normal text-subtle tnum">{totalUnconfiguredModels}</span>
 							</CollapsibleTrigger>
 							<CollapsiblePanel className="mt-0.5 space-y-1">
 								{sections.unconfiguredGroups.map(({ provider: entry, rows }) => (
 									<div key={entry.providerId} data-unconfigured-provider={entry.providerId}>
-										<div className="flex items-center justify-between px-2 pt-1 pb-0.5 text-[11px] text-subtle">
-											<span className="truncate font-medium opacity-75">{entry.name}</span>
+										<div className="flex items-center justify-between px-2.5 pt-1.5 pb-0.5 text-[11px] text-subtle">
+											<span className="truncate font-medium">{entry.name}</span>
 											{canManageProviders && (
 												<button
 													type="button"
@@ -1154,7 +1307,7 @@ export function ModelPickerPopover({
 														closePopover(false);
 														onConnectProvider?.(entry.providerId);
 													}}
-													className="rounded-[3px] px-1 text-[11px] font-medium text-accent hover:bg-accent-soft"
+													className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
 												>
 													Connect
 												</button>
@@ -1168,8 +1321,43 @@ export function ModelPickerPopover({
 					)}
 				</div>
 
+				{/* Compact Service Tier Row in Single-Column Mode when model supports multiple tiers or a non-standard tier is active */}
+				{!showRightPane && onChangeServiceTier && ((previewCatalog && previewCatalog.tiers.length > 1) || serviceTier !== "standard") && (
+					<div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-3 py-1.5" data-mc-tier-switch="">
+						<span className="text-[11px] text-subtle">Tier</span>
+						<div className="inline-flex items-center gap-0.5 rounded-[6px] bg-soft p-0.5 text-[11px]">
+							{inlineTierOptions.map((t) => {
+								const sel = t === effectivePreviewTier;
+								const activeCol =
+									t === "fast" ? "var(--color-yellow)" : t === "flex" ? "var(--color-green)" : "var(--color-ink)";
+								return (
+									<button
+										key={t}
+										type="button"
+										data-switch-tier={t}
+										aria-pressed={sel}
+										onClick={(event) => {
+											event.stopPropagation();
+											setPreviewTier(t);
+											onChangeServiceTier(t);
+										}}
+										className={cx(
+											"inline-flex h-[22px] items-center gap-1 rounded-[4px] px-2 leading-none whitespace-nowrap transition-colors",
+											sel ? "bg-raised font-medium" : "text-subtle hover:text-ink",
+										)}
+										style={sel ? { color: activeCol } : undefined}
+									>
+										<ServiceTierIcon tier={t} size={11} />
+										<span>{TIER_META[t].name}</span>
+									</button>
+								);
+							})}
+						</div>
+					</div>
+				)}
+
 				{/* Quiet Flat Hairline Footer: Connect provider & Custom model ID */}
-				<div className="shrink-0 border-t border-line bg-sidebar px-2.5 py-1" data-model-picker-footer="">
+				<div className="shrink-0 border-t border-line px-2.5 py-1.5" data-model-picker-footer="">
 					<div className="flex items-center justify-between gap-2">
 						{canManageProviders && onConnectProvider ? (
 							<button
@@ -1179,7 +1367,7 @@ export function ModelPickerPopover({
 									closePopover(false);
 									onConnectProvider();
 								}}
-								className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+								className="rounded-[6px] px-2 py-1 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 							>
 								Connect provider…
 							</button>
@@ -1194,7 +1382,7 @@ export function ModelPickerPopover({
 								setShowCustomForm((prev) => !prev);
 								setCustomError(undefined);
 							}}
-							className="rounded-[4px] px-1.5 py-0.5 text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+							className="rounded-[6px] px-2 py-1 text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 						>
 							Custom model ID…
 						</button>
@@ -1244,371 +1432,320 @@ export function ModelPickerPopover({
 				</div>
 			</div>
 
-			{/* Right Pane: Rock-Solid Zero-Jitter Model Intelligence Card */}
-			<div
-				ref={rightPaneRef}
-				onMouseEnter={clearHoverIntent}
-				className="flex min-h-0 min-w-0 flex-col bg-[var(--color-hud-float,var(--color-float))] p-4"
-				data-model-right-pane=""
-			>
-				{/* Fixed 46px Header Lockup */}
-				<div className="flex h-[46px] shrink-0 items-start justify-between gap-3">
-					<button
-						type="button"
-						disabled={!previewRow}
-						onClick={() => {
-							if (!previewRow) return;
-							commitSelection(
-								previewRow.providerId,
-								previewRow.model.id,
-								previewCatalog ? { tier: effectivePreviewTier } : undefined,
-							);
-						}}
-						title="Click to select this model"
-						data-mc-header-select=""
-						className="-mt-0.5 -ml-1.5 flex min-w-0 items-center gap-3 rounded-[6px] px-1.5 py-1 text-left transition-colors hover:bg-hover disabled:pointer-events-none"
-					>
-						<div className="flex size-8 shrink-0 items-center justify-center rounded-[6px] border border-line bg-[var(--ws-subtle,var(--color-soft))] text-ink">
-							<MakerLogo maker={headerMaker} size={18} />
-						</div>
-						<div className="min-w-0">
-							<div className="flex items-baseline gap-x-2 whitespace-nowrap">
-								<h3 className="hud-model-title truncate text-[16px] leading-tight font-semibold text-ink" data-mc-name="">
-									{headerTitle}
-								</h3>
-								{headerCompany && (
-									<span className="inline-flex shrink-0 items-center gap-1 text-[12px] leading-none text-subtle" data-mc-company="">
-										<span>by</span>
-										<span className="inline-flex items-center gap-1 font-medium text-muted">
-											<CompanyLogo company={headerCompany} size={11} />
-											<span>{headerCompany}</span>
-										</span>
-									</span>
-								)}
-							</div>
-							<div className="mt-1 flex items-center gap-x-3 text-[11px] whitespace-nowrap text-subtle" data-mc-meta="">
-								{previewCatalog?.released && <span>Released {previewCatalog.released}</span>}
-								{headerContextLabel && <span>{headerContextLabel} context</span>}
-								{headerViaGateway && <span>via {headerViaGateway}</span>}
-								{showHeaderModelId && <span className="truncate font-mono text-[10.5px] opacity-80">{headerModelId}</span>}
-							</div>
-						</div>
-					</button>
-
-					<button
-						type="button"
-						onClick={() => closePopover(true)}
-						aria-label="Close Model Picker"
-						data-model-picker-close=""
-						className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-hover hover:text-ink"
-					>
-						✕
-					</button>
-				</div>
-
-				{/* Fixed 28px Flat Hairline Pricing Strip (Zero Wrap / Zero Jitter!) */}
+			{/* Progressive Right Pane: Model Intelligence & Benchmark Card (ONLY when catalog data exists!) */}
+			{showRightPane && previewCatalog && (
 				<div
-					className="mt-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-line pb-2.5 whitespace-nowrap tnum"
-					data-mc-pricing-strip=""
+					ref={rightPaneRef}
+					onMouseEnter={clearHoverIntent}
+					className="flex min-h-0 min-w-0 flex-col bg-float p-4"
+					data-model-right-pane=""
 				>
-					{previewMetrics ? (
-						<>
-							<div className="flex min-w-0 flex-nowrap items-baseline gap-x-2.5">
+					{/* Clean Header Lockup */}
+					<div className="flex h-[46px] shrink-0 items-start justify-between gap-3">
+						<button
+							type="button"
+							disabled={!previewRow}
+							onClick={() => {
+								if (!previewRow) return;
+								commitSelection(previewRow.providerId, previewRow.model.id, { tier: effectivePreviewTier });
+							}}
+							title="Click to select this model"
+							data-mc-header-select=""
+							className="-mt-0.5 -ml-1.5 flex min-w-0 items-center gap-3 rounded-[8px] px-1.5 py-1 text-left transition-colors hover:bg-hover disabled:pointer-events-none"
+						>
+							<div className="flex size-8 shrink-0 items-center justify-center rounded-[8px] bg-soft text-ink">
+								<MakerLogo maker={headerMaker} size={18} />
+							</div>
+							<div className="min-w-0">
+								<div className="flex items-baseline gap-x-2 whitespace-nowrap">
+									<h3 className="hud-model-title truncate text-[16px] leading-tight font-semibold text-ink" data-mc-name="">
+										{headerClean.title}
+									</h3>
+									{headerCompany && (
+										<span className="inline-flex shrink-0 items-center gap-1 text-[12px] leading-none text-subtle" data-mc-company="">
+											<span>by</span>
+											<span className="inline-flex items-center gap-1 font-medium text-muted">
+												<CompanyLogo company={headerCompany} size={11} />
+												<span>{headerCompany}</span>
+											</span>
+										</span>
+									)}
+								</div>
+								<div className="mt-1 flex items-center gap-x-3 text-[11px] whitespace-nowrap text-subtle" data-mc-meta="">
+									{previewCatalog.released && <span>Released {previewCatalog.released}</span>}
+									{headerClean.contextTag && <span>{headerClean.contextTag} context</span>}
+									{headerViaGateway && <span>via {headerViaGateway}</span>}
+									{showHeaderModelId && <span className="truncate font-mono text-[11px] opacity-80">{headerModelId}</span>}
+								</div>
+							</div>
+						</button>
+
+						<button
+							type="button"
+							onClick={() => closePopover(true)}
+							aria-label="Close Model Picker"
+							data-model-picker-close=""
+							className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[12px] text-subtle transition-colors hover:bg-hover hover:text-ink"
+						>
+							✕
+						</button>
+					</div>
+
+					{/* Flat Hairline Pricing Strip */}
+					{previewMetrics && (
+						<div
+							className="mt-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-line pb-2.5 whitespace-nowrap tnum"
+							data-mc-pricing-strip=""
+						>
+							<div className="flex min-w-0 flex-nowrap items-baseline gap-x-3">
 								<span className="inline-flex items-baseline gap-1">
-									<span className="text-[10.5px] text-subtle">Input</span>
-									<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-in="">
+									<span className="text-[11px] text-subtle">Input</span>
+									<strong className="text-[12px] font-semibold text-ink" data-mc-price-in="">
 										{fmtPrice(previewMetrics.priceIn)}
 									</strong>
 								</span>
 								<span className="inline-flex items-baseline gap-1">
-									<span className="text-[10.5px] text-subtle">Output</span>
-									<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-out="">
+									<span className="text-[11px] text-subtle">Output</span>
+									<strong className="text-[12px] font-semibold text-ink" data-mc-price-out="">
 										{fmtPrice(previewMetrics.priceOut)}
 									</strong>
 								</span>
 								<span className="inline-flex items-baseline gap-1">
-									<span className="text-[10.5px] text-subtle">Cached Read</span>
-									<strong className="text-[11.5px] font-semibold" style={{ color: "var(--color-green)" }} data-mc-price-cache-read="">
+									<span className="text-[11px] text-subtle">Cached Read</span>
+									<strong className="text-[12px] font-semibold text-green" data-mc-price-cache-read="">
 										{fmtPrice(previewMetrics.priceCacheRead)}
 									</strong>
 								</span>
 								{previewMetrics.priceCacheWrite != null && (
 									<span className="inline-flex items-baseline gap-1" data-mc-cache-write="">
-										<span className="text-[10.5px] text-subtle">Cached Write</span>
-										<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-cache-write="">
+										<span className="text-[11px] text-subtle">Cached Write</span>
+										<strong className="text-[12px] font-semibold text-ink" data-mc-price-cache-write="">
 											{fmtPrice(previewMetrics.priceCacheWrite)}
 										</strong>
 									</span>
 								)}
 							</div>
-							<div className="flex shrink-0 items-center gap-1 text-[10.5px] text-subtle">
+							<div className="flex shrink-0 items-center gap-1.5 text-[11px] text-subtle">
 								{tierTag && (
 									<span
 										data-mc-tier-mult=""
-										className="rounded-[3px] px-1 py-px text-[10px] font-medium"
-										style={{
-											background: effectivePreviewTier === "fast" ? "var(--color-yellow-soft)" : "var(--color-green-soft)",
-											color: effectivePreviewTier === "fast" ? "var(--color-yellow)" : "var(--color-green)",
-										}}
+										className={cx(
+											"rounded-[4px] px-1.5 py-px text-[11px] font-medium",
+											effectivePreviewTier === "fast" ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
+										)}
 									>
 										{tierTag}
 									</span>
 								)}
-								<span>per 1M tokens</span>
+								<span>/ 1M</span>
 							</div>
-						</>
-					) : fallbackCost ? (
-						<>
-							<div className="flex min-w-0 flex-nowrap items-baseline gap-x-2.5">
-								<span className="inline-flex items-baseline gap-1">
-									<span className="text-[10.5px] text-subtle">Input</span>
-									<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-in="">
-										{fmtPrice(fallbackCost.input)}
-									</strong>
-								</span>
-								<span className="inline-flex items-baseline gap-1">
-									<span className="text-[10.5px] text-subtle">Output</span>
-									<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-out="">
-										{fmtPrice(fallbackCost.output)}
-									</strong>
-								</span>
-								{fallbackCost.cacheRead !== undefined && fallbackCost.cacheRead > 0 && (
-									<span className="inline-flex items-baseline gap-1">
-										<span className="text-[10.5px] text-subtle">Cached Read</span>
-										<strong className="text-[11.5px] font-semibold" style={{ color: "var(--color-green)" }} data-mc-price-cache-read="">
-											{fmtPrice(fallbackCost.cacheRead)}
-										</strong>
-									</span>
-								)}
-								{fallbackCost.cacheWrite !== undefined && fallbackCost.cacheWrite > 0 && (
-									<span className="inline-flex items-baseline gap-1" data-mc-cache-write="">
-										<span className="text-[10.5px] text-subtle">Cached Write</span>
-										<strong className="text-[11.5px] font-semibold text-ink" data-mc-price-cache-write="">
-											{fmtPrice(fallbackCost.cacheWrite)}
-										</strong>
-									</span>
-								)}
-							</div>
-							<div className="flex shrink-0 items-center gap-1 text-[10.5px] text-subtle">
-								<span>per 1M tokens</span>
-							</div>
-						</>
-					) : (
-						<span className="text-[11px] text-subtle">Catalog pricing unavailable for this model</span>
+						</div>
 					)}
-				</div>
 
-				{/* Fixed 26px Single-Line Toolbar + Full-Bleed Chart */}
-				<div className="mt-3 flex min-h-0 flex-1 flex-col">
-					<div className="relative mb-2.5 flex h-[26px] shrink-0 flex-nowrap items-center justify-between gap-1.5 whitespace-nowrap">
-						<div className="flex min-w-0 flex-nowrap items-center gap-1.5">
-							{/* Axis Dropdown (Score vs. Cost | Score vs. Speed) */}
-							<div className="relative shrink-0">
-								<button
-									type="button"
-									disabled={!previewCatalog}
-									onClick={(event) => {
-										event.stopPropagation();
-										setCompareMenuOpen(false);
-										setAxisMenuOpen((open) => !open);
-									}}
-									data-axis-dropdown-btn=""
-									className="inline-flex h-[26px] items-center gap-1 rounded-[5px] border border-line-strong bg-soft px-2 text-[11px] font-medium whitespace-nowrap text-ink transition-colors hover:bg-hover disabled:opacity-45"
-								>
-									<span>{AXIS_LABELS[chartMode]}</span>
-									<ChevronGlyph />
-								</button>
-								{axisMenuOpen && (
-									<div
-										onClick={(event) => event.stopPropagation()}
-										data-axis-dropdown-menu=""
-										className="absolute top-[calc(100%+4px)] left-0 z-40 min-w-[142px] rounded-[5px] border border-menu-line bg-[var(--color-hud-float,var(--color-float))] p-1 text-[11.5px] shadow-[var(--shadow-hud-float,var(--shadow-float))]"
+					{/* Borderless Toolbar + Scatter Chart */}
+					<div className="mt-3 flex min-h-0 flex-1 flex-col">
+						<div className="relative mb-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-1.5 whitespace-nowrap">
+							<div className="flex min-w-0 flex-nowrap items-center gap-1.5">
+								{/* Axis Dropdown */}
+								<div className="relative shrink-0">
+									<button
+										type="button"
+										onClick={(event) => {
+											event.stopPropagation();
+											setCompareMenuOpen(false);
+											setAxisMenuOpen((open) => !open);
+										}}
+										data-axis-dropdown-btn=""
+										className="inline-flex h-[26px] items-center gap-1 rounded-[6px] bg-soft px-2 text-[11px] font-medium whitespace-nowrap text-ink transition-colors hover:bg-hover"
 									>
-										{(["cost", "speed"] as const).map((mode) => (
-											<button
-												key={mode}
-												type="button"
-												data-axis-opt={mode}
-												onClick={() => {
-													setChartMode(mode);
-													setAxisMenuOpen(false);
-												}}
-												className="flex w-full items-center justify-between rounded-[3px] px-2 py-1.5 text-left text-ink hover:bg-hover"
-											>
-												<span>{AXIS_LABELS[mode]}</span>
-												{chartMode === mode && (
-													<span className="text-[10px]" style={{ color: "var(--color-green)" }}>
-														✓
-													</span>
-												)}
-											</button>
-										))}
+										<span>{AXIS_LABELS[chartMode]}</span>
+										<ChevronGlyph />
+									</button>
+									{axisMenuOpen && (
+										<div
+											onClick={(event) => event.stopPropagation()}
+											data-axis-dropdown-menu=""
+											className="surface-popover absolute top-[calc(100%+4px)] left-0 z-40 min-w-[148px] rounded-[10px] border border-menu-line bg-float p-1 text-[12px] shadow-[var(--shadow-popover,var(--shadow-float))]"
+										>
+											{(["cost", "speed"] as const).map((mode) => (
+												<button
+													key={mode}
+													type="button"
+													data-axis-opt={mode}
+													onClick={() => {
+														setChartMode(mode);
+														setAxisMenuOpen(false);
+													}}
+													className="flex w-full items-center justify-between rounded-[6px] px-2 py-1.5 text-left text-ink transition-colors hover:bg-hover"
+												>
+													<span>{AXIS_LABELS[mode]}</span>
+													{chartMode === mode && <span className="text-[11px] text-green">✓</span>}
+												</button>
+											))}
+										</div>
+									)}
+								</div>
+
+								{/* Service Tier Segmented Switch */}
+								{previewCatalog.tiers.length > 1 && (
+									<div
+										data-mc-tier-switch=""
+										title="Service tier (switching resets prompt cache)"
+										className="inline-flex h-[26px] shrink-0 items-center gap-0.5 rounded-[6px] bg-soft p-0.5 text-[11px]"
+									>
+										{previewCatalog.tiers.map((t) => {
+											const sel = t === effectivePreviewTier;
+											const activeCol =
+												t === "fast" ? "var(--color-yellow)" : t === "flex" ? "var(--color-green)" : "var(--color-ink)";
+											return (
+												<button
+													key={t}
+													type="button"
+													data-switch-tier={t}
+													aria-pressed={sel}
+													onClick={(event) => {
+														event.stopPropagation();
+														setPreviewTier(t);
+														if (previewRow && formatModelKey(previewRow.providerId, previewRow.model.id) === activeEquippedKey) {
+															onChangeServiceTier?.(t);
+														}
+													}}
+													className={cx(
+														"inline-flex h-full items-center gap-1 rounded-[4px] px-2 leading-none whitespace-nowrap transition-colors",
+														sel ? "bg-raised font-medium" : "text-subtle hover:text-ink",
+													)}
+													style={sel ? { color: activeCol } : undefined}
+												>
+													<ServiceTierIcon tier={t} size={11} />
+													<span>{TIER_META[t].name}</span>
+												</button>
+											);
+										})}
 									</div>
 								)}
 							</div>
 
-							{/* Service Tier Switch (uniform 1.5px stroke SVG icons + full names) */}
-							{previewCatalog && previewCatalog.tiers.length > 1 && (
-								<div
-									data-mc-tier-switch=""
-									title="Service tier (switching resets prompt cache)"
-									className="inline-flex h-[26px] shrink-0 items-center gap-0.5 rounded-[5px] border border-line-strong bg-sidebar p-0.5 text-[10.5px]"
-								>
-									{previewCatalog.tiers.map((t) => {
-										const sel = t === effectivePreviewTier;
-										const activeCol =
-											t === "fast" ? "var(--color-yellow)" : t === "flex" ? "var(--color-green)" : "var(--color-ink)";
-										return (
-											<button
-												key={t}
-												type="button"
-												data-switch-tier={t}
-												aria-pressed={sel}
-												onClick={(event) => {
-													event.stopPropagation();
-													setPreviewTier(t);
-													if (previewRow && formatModelKey(previewRow.providerId, previewRow.model.id) === activeEquippedKey) {
-														onChangeServiceTier?.(t);
-													}
-												}}
-												className="inline-flex h-full items-center gap-1 rounded-[3px] border px-1.5 leading-none whitespace-nowrap transition-colors"
-												style={{
-													background: sel ? "var(--color-page)" : "transparent",
-													color: sel ? activeCol : "var(--color-subtle)",
-													fontWeight: sel ? 600 : 400,
-													borderColor: sel ? "var(--color-line-strong)" : "transparent",
-												}}
-											>
-												<ServiceTierIcon tier={t} size={10.5} />
-												<span>{TIER_META[t].name}</span>
-											</button>
-										);
-									})}
-								</div>
-							)}
-						</div>
-
-						{/* Right Toolbar Controls: Strictly Conditional Pareto Toggle + Compare Dropdown */}
-						<div className="flex shrink-0 items-center gap-1.5">
-							{isComparing && (
-								<button
-									type="button"
-									data-pareto-toggle=""
-									aria-pressed={effectiveShowPareto}
-									onClick={(event) => {
-										event.stopPropagation();
-										setAxisMenuOpen(false);
-										setCompareMenuOpen(false);
-										setShowPareto((prev) => !prev);
-									}}
-									title="Highlight Pareto frontier and fade dominated points"
-									className="inline-flex h-[26px] items-center gap-1 rounded-[5px] border px-2 text-[11px] whitespace-nowrap transition-colors hover:bg-hover"
-									style={{
-										borderColor: effectiveShowPareto ? "var(--color-ink)" : "var(--color-line-strong)",
-										background: effectiveShowPareto ? "var(--ws-active,var(--color-hover))" : "var(--color-soft)",
-										color: effectiveShowPareto ? "var(--color-ink)" : "var(--color-muted)",
-										fontWeight: effectiveShowPareto ? 600 : 400,
-									}}
-								>
-									<ParetoIcon size={11} />
-									<span>Pareto</span>
-								</button>
-							)}
-
-							{previewCatalog && comparePeers.length > 0 && (
-								<div className="relative">
+							{/* Right Controls: Strictly Conditional Pareto Toggle + Compare Dropdown */}
+							<div className="flex shrink-0 items-center gap-1.5">
+								{isComparing && (
 									<button
 										type="button"
-										data-compare-dropdown-btn=""
+										data-pareto-toggle=""
+										aria-pressed={effectiveShowPareto}
 										onClick={(event) => {
 											event.stopPropagation();
 											setAxisMenuOpen(false);
-											setCompareMenuOpen((open) => !open);
+											setCompareMenuOpen(false);
+											setShowPareto((prev) => !prev);
 										}}
-										className="inline-flex h-[26px] items-center gap-1 rounded-[5px] border border-line-strong bg-soft px-2 text-[11px] whitespace-nowrap text-muted transition-colors hover:bg-hover hover:text-ink"
+										title="Highlight Pareto frontier and fade dominated points"
+										className={cx(
+											"inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-[11px] whitespace-nowrap transition-colors",
+											effectiveShowPareto
+												? "bg-hover font-semibold text-ink"
+												: "bg-soft font-normal text-muted hover:bg-hover hover:text-ink",
+										)}
 									>
-										<CompareIcon size={11} />
-										<span>{isComparing ? `Compare (${activeComparedModels.length})` : "Compare"}</span>
-										<ChevronGlyph />
+										<ParetoIcon size={11} />
+										<span>Pareto</span>
 									</button>
+								)}
 
-									{compareMenuOpen && (
-										<div
-											onClick={(event) => event.stopPropagation()}
-											data-compare-dropdown-menu=""
-											className="no-scrollbar absolute top-[calc(100%+4px)] right-0 z-40 max-h-[250px] w-[224px] overflow-y-auto rounded-[5px] border border-menu-line bg-[var(--color-hud-float,var(--color-float))] p-1 text-[11.5px] shadow-[var(--shadow-hud-float,var(--shadow-float))]"
+								{comparePeers.length > 0 && (
+									<div className="relative">
+										<button
+											type="button"
+											data-compare-dropdown-btn=""
+											onClick={(event) => {
+												event.stopPropagation();
+												setAxisMenuOpen(false);
+												setCompareMenuOpen((open) => !open);
+											}}
+											className="inline-flex h-[26px] items-center gap-1 rounded-[6px] bg-soft px-2 text-[11px] whitespace-nowrap text-muted transition-colors hover:bg-hover hover:text-ink"
 										>
-											<div className="mb-1 flex items-center justify-between border-b border-line px-2 py-1 text-[10.5px] text-subtle">
-												<span>Models</span>
-												<span className="flex items-center gap-2">
-													<button
-														type="button"
-														data-compare-all=""
-														onClick={() => setComparedIds(comparePeers.map((m) => m.familyId))}
-														className="text-muted hover:underline"
-													>
-														All
-													</button>
-													<button
-														type="button"
-														data-compare-clear=""
-														onClick={() => {
-															setComparedIds([]);
-															setShowPareto(false);
-														}}
-														className="text-muted hover:underline"
-													>
-														Clear
-													</button>
-												</span>
-											</div>
+											<CompareIcon size={11} />
+											<span>{isComparing ? `Compare (${activeComparedModels.length})` : "Compare"}</span>
+											<ChevronGlyph />
+										</button>
 
-											{comparePeers.map((peer) => {
-												const checked = comparedIds.includes(peer.familyId);
-												const peerColor = makerColorVar(peer.maker);
-												return (
-													<button
-														key={peer.familyId}
-														type="button"
-														data-compare-opt={peer.familyId}
-														onClick={() => {
-															setComparedIds((prev) =>
-																prev.includes(peer.familyId)
-																	? prev.filter((id) => id !== peer.familyId)
-																	: [...prev.filter((id) => id !== previewCatalog.familyId), peer.familyId],
-															);
-														}}
-														className="flex w-full items-center gap-2 rounded-[3px] px-2 py-1.5 text-left hover:bg-hover"
-													>
-														<span
-															className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-[3px] text-[9px]"
-															style={{
-																border: `1px solid ${checked ? peerColor : "var(--color-line-strong)"}`,
-																background: checked ? peerColor : "transparent",
-																color: "var(--color-page)",
-															}}
+										{compareMenuOpen && (
+											<div
+												onClick={(event) => event.stopPropagation()}
+												data-compare-dropdown-menu=""
+												className="surface-popover no-scrollbar absolute top-[calc(100%+4px)] right-0 z-40 max-h-[250px] w-[228px] overflow-y-auto rounded-[10px] border border-menu-line bg-float p-1 text-[12px] shadow-[var(--shadow-popover,var(--shadow-float))]"
+											>
+												<div className="mb-1 flex items-center justify-between border-b border-line px-2 py-1 text-[11px] text-subtle">
+													<span>Models</span>
+													<span className="flex items-center gap-2">
+														<button
+															type="button"
+															data-compare-all=""
+															onClick={() => setComparedIds(comparePeers.map((m) => m.familyId))}
+															className="text-muted hover:text-ink"
 														>
-															{checked ? "✓" : ""}
-														</span>
-														<MakerLogo maker={peer.maker} size={13} />
-														<span className="min-w-0 flex-1 truncate" style={{ color: checked ? "var(--color-ink)" : "var(--color-muted)" }}>
-															{peer.short}
-														</span>
-														<span className="inline-flex h-[18px] min-w-[26px] shrink-0 items-center justify-center rounded-[3px] border border-line bg-[var(--ws-subtle,var(--color-soft))] px-1 text-[10.5px] font-medium text-muted tnum">
-															{peer.scoreByEffort.max}
-														</span>
-													</button>
-												);
-											})}
-										</div>
-									)}
-								</div>
-							)}
-						</div>
-					</div>
+															All
+														</button>
+														<button
+															type="button"
+															data-compare-clear=""
+															onClick={() => {
+																setComparedIds([]);
+																setShowPareto(false);
+															}}
+															className="text-muted hover:text-ink"
+														>
+															Clear
+														</button>
+													</span>
+												</div>
 
-					{/* Full-Bleed 1:1 ResizeObserver Chart or Clean Empty State */}
-					{previewCatalog ? (
+												{comparePeers.map((peer) => {
+													const checked = comparedIds.includes(peer.familyId);
+													const peerColor = makerColorVar(peer.maker);
+													return (
+														<button
+															key={peer.familyId}
+															type="button"
+															data-compare-opt={peer.familyId}
+															onClick={() => {
+																setComparedIds((prev) =>
+																	prev.includes(peer.familyId)
+																		? prev.filter((id) => id !== peer.familyId)
+																		: [...prev.filter((id) => id !== previewCatalog.familyId), peer.familyId],
+																);
+															}}
+															className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left transition-colors hover:bg-hover"
+														>
+															<span
+																className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-[4px] text-[11px] leading-none"
+																style={{
+																	border: `1px solid ${checked ? peerColor : "var(--color-line-strong)"}`,
+																	background: checked ? peerColor : "transparent",
+																	color: "var(--color-page)",
+																}}
+															>
+																{checked ? "✓" : ""}
+															</span>
+															<MakerLogo maker={peer.maker} size={13} />
+															<span
+																className="min-w-0 flex-1 truncate text-[12px]"
+																style={{ color: checked ? "var(--color-ink)" : "var(--color-muted)" }}
+															>
+																{peer.short}
+															</span>
+															<span className="inline-flex h-[20px] min-w-[26px] shrink-0 items-center justify-center rounded-[4px] bg-soft px-1.5 font-mono text-[11px] font-medium text-muted tnum">
+																{peer.scoreByEffort.max}
+															</span>
+														</button>
+													);
+												})}
+											</div>
+										)}
+									</div>
+								)}
+							</div>
+						</div>
+
 						<ModelCatalogChart
 							model={previewCatalog}
 							tier={effectivePreviewTier}
@@ -1623,41 +1760,9 @@ export function ModelPickerPopover({
 							equippedModel={equippedCatalog}
 							onSelectPoint={handleSelectChartPoint}
 						/>
-					) : (
-						<div
-							data-model-chart-unavailable=""
-							className="flex min-h-[320px] flex-1 flex-col items-center justify-center rounded-[6px] border border-dashed border-line bg-soft/45 px-6 text-center"
-						>
-							<div className="mb-2.5 flex size-9 items-center justify-center rounded-[8px] border border-line bg-[var(--ws-subtle,var(--color-soft))] text-ink">
-								<MakerLogo maker={headerMaker} size={18} />
-							</div>
-							<div className="hud-model-title text-[13px] font-semibold text-ink">
-								{previewRow ? formatModelDisplayName(previewRow.model, previewCatalog) : "Select a model"}
-							</div>
-							{previewRow && (
-								<div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5 text-[10.5px] text-muted">
-									{headerContextLabel && (
-										<span className="rounded-[4px] border border-line bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 tnum">
-											{headerContextLabel} context
-										</span>
-									)}
-									{previewRow.model.reasoning && (
-										<span className="rounded-[4px] border border-line bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5">
-											Reasoning
-										</span>
-									)}
-									<span className="rounded-[4px] border border-line bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5">
-										{previewRow.providerName}
-									</span>
-								</div>
-							)}
-							<p className="mt-2.5 max-w-[280px] text-[11px] leading-relaxed text-subtle">
-								Artificial Analysis Intelligence Index curves appear automatically for catalog-matched frontier models.
-							</p>
-						</div>
-					)}
+					</div>
 				</div>
-			</div>
+			)}
 		</div>
 	);
 
@@ -1666,10 +1771,11 @@ export function ModelPickerPopover({
 		return (
 			<div
 				role="dialog"
-				aria-label="Model Intelligence Picker"
+				aria-label="Model Picker"
 				data-model-picker-popover=""
 				className={cx(
-					"hud-pop @container absolute right-0 bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-[8px] border border-menu-line bg-[var(--color-hud-float,var(--color-float))] shadow-[var(--shadow-hud-float,var(--shadow-float))]",
+					"surface-popover hud-pop @container absolute bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-[14px] border border-menu-line bg-float shadow-[var(--shadow-popover,var(--shadow-float))] transition-[width] duration-(--dur-panel) ease-(--ease-out-expo) motion-reduce:transition-none",
+					showRightPane ? "w-[min(720px,100%)]" : "w-[min(356px,100%)]",
 					className,
 				)}
 			>
@@ -1687,18 +1793,23 @@ export function ModelPickerPopover({
 					disabled={disabled}
 					aria-haspopup="dialog"
 					aria-expanded={isOpen}
-					aria-label={hasSelection ? `Model: ${triggerLabel}` : "Select model"}
+					aria-label={hasSelection ? `Model: ${cleanTrigger.title}` : "Select model"}
 					data-model-picker-trigger=""
 					data-tip="Switch model"
 					data-tip-keys="⌘⇧M"
 					onClick={() => setOpen(!isOpen)}
 					className={cx(
-						"inline-flex h-[26px] max-w-[220px] items-center gap-1.5 rounded-[4px] px-1.5 text-[12px] transition-colors duration-100 outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+						"inline-flex h-[28px] max-w-[240px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 						hasSelection ? "font-medium text-ink" : "text-muted hover:text-ink",
 					)}
 				>
-					{modelId && <MakerLogo maker={triggerMaker} size={13} />}
-					<span className="min-w-0 truncate">{triggerLabel}</span>
+					{modelId && <MakerLogo maker={triggerMaker} size={14} />}
+					<span className="min-w-0 truncate">{cleanTrigger.title}</span>
+					{cleanTrigger.extractedContext && (
+						<span className="shrink-0 font-mono text-[11px] font-normal text-subtle tnum">
+							{cleanTrigger.extractedContext}
+						</span>
+					)}
 					<ChevronGlyph className={cx("transition-transform duration-100", isOpen && "rotate-180")} />
 				</button>
 			)}
@@ -1728,7 +1839,10 @@ export function ModelPickerPopover({
 								closePopover(true);
 							}
 						}}
-						className="menu-in @container w-[min(780px,calc(100vw-24px))] max-w-[calc(100vw-16px)] overflow-hidden rounded-[8px] bg-[var(--color-hud-float,var(--color-float))] p-0 shadow-[var(--shadow-hud-float,var(--shadow-float))]"
+						className={cx(
+							"surface-popover menu-in @container max-w-[calc(100vw-16px)] overflow-hidden rounded-[14px] border border-menu-line bg-float p-0 shadow-[var(--shadow-popover,var(--shadow-float))]",
+							showRightPane ? "w-[min(720px,calc(100vw-24px))]" : "w-[min(356px,calc(100vw-24px))]",
+						)}
 						data-model-picker-popover=""
 					>
 						{panelContent}
