@@ -57,12 +57,12 @@ function SearchGlyph() {
 	);
 }
 
-function HighlightsGlyph() {
+function HighlightsGlyph({ open = false }: { open?: boolean }) {
 	return (
-		<StripSvg size={14}>
-			<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
-			<path d="M14.5 4.5v15" />
-			<path d="M7.5 9.5h3.5M7.5 13h2.5" />
+		<StripSvg size={15}>
+			<rect x="3" y="4" width="18" height="16" rx="2.5" />
+			<path d="M15 4v16" />
+			{open && <rect x="16" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" opacity="0.22" />}
 		</StripSvg>
 	);
 }
@@ -245,16 +245,25 @@ export function WorkspaceTopStrip({
 
 				{studioLeft ?? (
 					<>
-						{(statusBadge || title) && (
+						{(title || statusBadge) && (
 							<div className="flex min-w-0 items-center gap-2">
-								{statusBadge}
 								{title && (
-									<span className="min-w-0 truncate text-[13px] font-medium text-ink" data-workspace-title="">
+									<span
+										className="min-w-0 truncate font-reading text-[13.5px] font-medium tracking-[-0.01em] text-ink"
+										data-workspace-title=""
+									>
 										{title}
+									</span>
+								)}
+								{statusBadge && (
+									<span className="inline-flex h-[20px] shrink-0 items-center rounded-full border border-line bg-[var(--ws-subtle,var(--color-soft))] px-2 [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[11px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none">
+										{statusBadge}
 									</span>
 								)}
 							</div>
 						)}
+
+						{place && (title || statusBadge) && <span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />}
 
 						{place && (
 							<button
@@ -264,7 +273,7 @@ export function WorkspaceTopStrip({
 								aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
 								onClick={(event) => place.onOpen?.(event.currentTarget)}
 								className={cx(
-									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-60",
+									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[5px] px-2 text-[12px] ws-ghost disabled:opacity-60",
 									place.open && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 								)}
 								{...tip(place.title ?? place.label)}
@@ -362,7 +371,7 @@ export function WorkspaceTopStrip({
 							highlightsKeys ? `Session highlights (${highlightsKeys})` : "Session highlights",
 						)}
 					>
-						<HighlightsGlyph />
+						<HighlightsGlyph open={highlights.open} />
 					</button>
 				)}
 

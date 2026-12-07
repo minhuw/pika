@@ -1300,6 +1300,16 @@ export class LocalNodeController {
 		return undefined;
 	}
 
+	/**
+	 * Returns true when local `$PIKA_NODE_HOME/config.json` already has a valid `pkn_` credential
+	 * registered against the same server URL so desktop re-pairing does not re-enroll a duplicate node.
+	 */
+	isRegisteredForServer(serverUrl: string): boolean {
+		const registered = this.readRegisteredServerUrl();
+		if (!registered) return false;
+		return registered === serverUrl.trim().replace(/\/+$/, "");
+	}
+
 	private reloadLaunchdService(targetPath: string): void {
 		this.execFn("launchctl", ["unload", targetPath]);
 		const loaded = this.execFn("launchctl", ["load", "-w", targetPath]);

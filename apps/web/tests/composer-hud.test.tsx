@@ -418,6 +418,51 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
 	});
 
+	it("separates UI-sans section headings from reading-font content rows, supports collapsing sections, and caps >4 items behind See all", () => {
+		const manyFiles = Array.from({ length: 6 }, (_, i) => ({
+			path: `src/file-${i + 1}.ts`,
+			insertions: 10 + i,
+			deletions: 2 + i,
+		}));
+
+		const { container } = render(
+			<FloatingHighlightsCard
+				open
+				onClose={() => {}}
+				modeLabel="Interactive"
+				runState="idle"
+				changedFiles={manyFiles}
+			/>,
+		);
+
+		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		const changesSection = card.querySelector<HTMLElement>('[data-highlights-section="changes"]')!;
+		const heading = changesSection.querySelector("h3")!;
+		expect(heading.className).toContain("font-sans");
+		expect(changesSection.textContent).toContain("+75 -27");
+
+		// Capped to 4 preview rows by default, rendered in Google Sans (`font-reading`).
+		const initialRows = changesSection.querySelectorAll<HTMLButtonElement>("[data-highlights-file]");
+		expect(initialRows).toHaveLength(4);
+		expect(initialRows[0]?.innerHTML).toContain("font-reading");
+
+		// Clicking "See all" reveals all 6 files; clicking "Show less" collapses back to 4.
+		const seeAllBtn = changesSection.querySelector<HTMLButtonElement>('[data-highlights-see-all="changes"]')!;
+		expect(seeAllBtn.textContent).toContain("See all (6)");
+		fireEvent.click(seeAllBtn);
+		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(6);
+		expect(seeAllBtn.textContent).toBe("Show less");
+		fireEvent.click(seeAllBtn);
+		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(4);
+
+		// Clicking the section header collapses the section body while keeping the title & count pill visible.
+		const toggleBtn = changesSection.querySelector<HTMLButtonElement>('[data-highlights-toggle="changes"]')!;
+		expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+		fireEvent.click(toggleBtn);
+		expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(0);
+	});
+
 	it("threads optional telemetry, serviceTier, and chatrooms through WorkspaceView into ComposerDock and FloatingHighlightsCard", () => {
 		const onSelectChatroom = vi.fn();
 		const onChangeServiceTier = vi.fn();

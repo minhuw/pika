@@ -103,9 +103,9 @@ export function StatusGlyph({ mark, className, size = 12 }: { mark: PaneMark; cl
 					<path d="M4.2 4.2l3.6 3.6M7.8 4.2 4.2 7.8" stroke="var(--color-page)" strokeWidth="1.4" strokeLinecap="round" />
 				</svg>
 			) : mark === "exited" ? (
-				<span className="block h-[1.5px] w-2 rounded-full bg-subtle" />
+				<span className="block size-[6px] rounded-full bg-subtle/45" />
 			) : (
-				<span className="block size-[7px] rounded-full border-[1.5px] border-subtle" />
+				<span className="block size-[6.5px] rounded-full border-[1.4px] border-subtle/80" />
 			)}
 		</span>
 	);

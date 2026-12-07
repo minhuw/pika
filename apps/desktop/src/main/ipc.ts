@@ -320,7 +320,13 @@ export class DesktopStateController {
 		const targetBasePath = server.basePath;
 		const targetServerUrl = formatServerUrl(targetOrigin, targetBasePath);
 
-		const requestLocalJoinTicket = options?.requestLocalJoinTicket ?? Boolean(this.localNode);
+		const alreadyRegisteredForServer = Boolean(this.localNode?.isRegisteredForServer(targetServerUrl));
+		// Never re-enroll a duplicate localhost node when `$PIKA_NODE_HOME/config.json` is already
+		// registered against the same server (e.g., re-pairing Desktop or launching an isolated `dev:hmr` profile).
+		const requestLocalJoinTicket =
+			options?.requestLocalJoinTicket !== undefined
+				? options.requestLocalJoinTicket
+				: Boolean(this.localNode) && !alreadyRegisteredForServer;
 		const outcome = await this.pairing.startPairing({
 			origin: targetOrigin,
 			basePath: targetBasePath,
@@ -379,6 +385,30 @@ export class DesktopStateController {
 				...(serviceStarted !== undefined ? { serviceStarted } : {}),
 				...(serviceError ? { serviceError } : {}),
 				...(joined.error ? { error: joined.error } : {}),
+			};
+		} else if (alreadyRegisteredForServer && this.localNode) {
+			// Local node is already enrolled against this server: only trust this Desktop profile's
+			// local P-256 admin key in `$PIKA_NODE_HOME/clients.json` (and ensure the service is up).
+			const adminBootstrap = await this.localNode.bootstrapLocalAdminKey(effectiveClientName);
+			let serviceStarted: boolean | undefined;
+			let serviceError: string | undefined;
+			if (adminBootstrap.ok && this.autoStartLocalNode) {
+				const started = await this.localNode.ensureRunning({
+					requireRegistered: true,
+					expectedServerUrl: targetServerUrl,
+				});
+				serviceStarted = started.ok;
+				if (!started.ok && started.error) {
+					serviceError = started.error;
+					console.warn("[pika-desktop] local pika-node ensureRunning after re-pair failed:", started.error);
+				}
+			}
+			localNodeBootstrap = {
+				ok: adminBootstrap.ok,
+				...(adminBootstrap.fingerprint ? { adminKeyFingerprint: adminBootstrap.fingerprint } : {}),
+				...(serviceStarted !== undefined ? { serviceStarted } : {}),
+				...(serviceError ? { serviceError } : {}),
+				...(adminBootstrap.error ? { error: adminBootstrap.error } : {}),
 			};
 		}
 

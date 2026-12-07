@@ -1044,7 +1044,7 @@ export function ConversationCanvas({
 							{visibleOptimisticPrompts.map((prompt) => (
 								<div
 									key={prompt.id}
-									className="row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-[15px] leading-[1.6] text-ink"
+									className="row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-[15px] leading-[1.6] text-ink"
 									data-agent-user-prompt=""
 									data-conversation-optimistic-prompt={prompt.id}
 								>
@@ -1063,7 +1063,7 @@ export function ConversationCanvas({
 							)}
 
 							{streamingMessages.map((msg) => (
-								<div key={msg.messageId} className="space-y-2 py-1 text-[15px] leading-[1.68] text-ink" data-conversation-streaming={msg.messageId}>
+								<div key={msg.messageId} className="space-y-2 py-1 font-reading text-[15px] leading-[1.68] text-ink" data-conversation-streaming={msg.messageId}>
 									{msg.thinking && (
 										<details open className="rounded-[6px] border border-line bg-sidebar/50 px-2.5 py-1.5 text-[12px] text-muted">
 											<summary className="cursor-pointer font-medium">Thinking…</summary>
@@ -1130,7 +1130,7 @@ export function ConversationCanvas({
 						}
 						aria-label="Conversation message"
 						data-conversation-input=""
-						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
+						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent font-reading text-[14px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
 					/>
 
 					<div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ws-line,var(--color-line))] pt-2">

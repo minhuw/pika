@@ -782,6 +782,26 @@ describe("Deck client", () => {
 		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.provider).toBe("magpie");
 		expect(c.getSnapshot().nodes[0]?.agents?.[0]?.model).toBe("grok/grok-4.7@500k");
 	});
+
+	it("hides revoked pinned nodes once the server sends an authoritative node list while preserving the TOFU pin in storage", async () => {
+		const { server, node, store, client: c } = await setup();
+		node.allowed.add(c.getSnapshot().fingerprint!);
+		c.pair("node-1");
+		await settle();
+		await c.confirmPin("node-1");
+		await settle();
+		expect(c.getSnapshot().nodes.map((n) => n.info.id)).toEqual(["node-1"]);
+
+		// Server revokes `node-1` and broadcasts an updated authoritative `nodes` list omitting it.
+		server.nodes.delete("node-1");
+		server.socket?.emit({ type: "nodes", items: [] });
+		await settle();
+
+		// Revoked node disappears immediately from the UI snapshot (no ghost offline node).
+		expect(c.getSnapshot().nodes).toEqual([]);
+		// Cryptographic TOFU pin stays preserved in storage so a compromised server cannot erase it by omission.
+		expect((await store.pins()).map((p) => p.node)).toEqual(["node-1"]);
+	});
 });
 
 describe("liveBridge", () => {

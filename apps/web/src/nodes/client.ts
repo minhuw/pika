@@ -1607,6 +1607,27 @@ export class NodesClient {
 			this.#fatalClose = socket.fatalClose;
 			this.#failure = formatFatalClose(socket.fatalClose);
 		} else if (socket.status === "open") {
+			if (socket.nodesReceived) {
+				const listedIds = new Set(socket.nodes.map((n) => n.id));
+				for (const [id, entry] of this.#entries) {
+					if (listedIds.has(id)) continue;
+					// Server authoritatively no longer lists this node (revoked/deleted): close any live channel
+					// and clear stale runtime state while retaining `entry.pin` in IndexedDB for TOFU safety
+					// so a compromised server cannot silently clear a pin by omitting a node.
+					if (entry.channel || entry.link.kind !== "idle" || entry.terminals.length > 0 || entry.agents.length > 0 || entry.checkouts) {
+						this.#drop(entry, "closed");
+						entry.link = { kind: "idle" };
+						entry.terminals = [];
+						entry.agents = [];
+						entry.agentThreads = new Map();
+						entry.activeAgentAttachments.clear();
+						entry.checkouts = undefined;
+						entry.checkoutsTruncated = undefined;
+						entry.error = undefined;
+						entry.errorRequestId = undefined;
+					}
+				}
+			}
 			for (const info of socket.nodes) {
 				const entry = this.#entry(info.id);
 				if (!entry.pin && this.#localTrust && info.publicKey && info.publicKey === this.#localTrust.nodePublicKey) {
@@ -2223,10 +2244,15 @@ export class NodesClient {
 	}
 
 	#emit(): void {
+		const authoritative = this.#socket?.status === "open" && this.#socket.nodesReceived;
 		const online = new Map((this.#socket?.nodes ?? []).map((info) => [info.id, info]));
-		// Pinned nodes the server no longer lists stay visible, offline, so their pins can be seen and removed.
-		for (const [id, entry] of this.#entries) {
-			if (!online.has(id) && entry.pin) online.set(id, { id, name: entry.pin.name, online: false });
+		// Before the server's authoritative node list arrives (connecting/offline), keep pinned nodes
+		// visible as offline placeholders; once the server sends its full enrolled list (which includes
+		// both online and offline nodes), never resurrect revoked nodes as ghost entries in the sidebar.
+		if (!authoritative) {
+			for (const [id, entry] of this.#entries) {
+				if (!online.has(id) && entry.pin) online.set(id, { id, name: entry.pin.name, online: false });
+			}
 		}
 		this.#snapshot = {
 			status: this.#status,

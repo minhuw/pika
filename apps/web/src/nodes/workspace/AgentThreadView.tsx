@@ -633,7 +633,7 @@ export function AssistantProseView({
 	return (
 		<div
 			className={cx(
-				"group/entry space-y-2 py-1 text-ink",
+				"group/entry space-y-2 py-1 font-reading text-ink",
 				compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]",
 			)}
 			data-agent-assistant=""
@@ -730,7 +730,7 @@ export function SessionEntryView({
 		return (
 			<div
 				className={cx(
-					"group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-ink",
+					"group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
 					compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
 				)}
 				data-agent-user-prompt=""
@@ -1457,7 +1457,7 @@ export function AgentThreadView({
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
 							compact ? "px-3 py-3" : "px-5 py-5",
-							!compact && effectiveHighlightsOpen && !liveInspectedDescendant && "lg:pr-[252px] 2xl:pr-5",
+							!compact && effectiveHighlightsOpen && !liveInspectedDescendant && "lg:pr-[276px] 2xl:pr-5",
 						)}
 						data-agent-stream=""
 					>
@@ -1532,7 +1532,7 @@ export function AgentThreadView({
 						<div
 							key={prompt.id}
 							className={cx(
-								"row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 text-ink",
+								"row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
 								compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
 							)}
 							data-agent-user-prompt=""
@@ -1556,7 +1556,7 @@ export function AgentThreadView({
 					{streamingMessages.map((msg) => (
 						<div
 							key={msg.messageId}
-							className={cx("space-y-2 py-1 text-ink", compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]")}
+							className={cx("space-y-2 py-1 font-reading text-ink", compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]")}
 							data-agent-streaming={msg.messageId}
 						>
 							{msg.thinking && <StreamingThinkingBlock thinking={msg.thinking} />}

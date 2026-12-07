@@ -999,4 +999,91 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 		const otherResp = devHmr.runHeadersReceived("https://evil.example/api/v1/me", "GET");
 		expect(otherResp.responseHeaders?.["Access-Control-Allow-Origin"]).toBeUndefined();
 	});
+
+	it("skips duplicate localJoinTicket enrollment when local pika-node is already registered for the same server", async () => {
+		const mintedToken = `pko_${"q".repeat(43)}`;
+		let seenTokenBody = "";
+		const server: Server = createServer((req, res) => {
+			if (req.url === "/api/v1/me") {
+				res.writeHead(401).end();
+				return;
+			}
+			if (req.url === "/api/v1/auth/clients/token" && req.method === "POST") {
+				req.on("data", (chunk) => {
+					seenTokenBody += String(chunk);
+				});
+				req.on("end", () => {
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(JSON.stringify({ id: "c-dup", name: "pika Desktop", token: mintedToken }));
+				});
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const srvUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+		const dir = makeTempDir("pika-dedup-node-");
+		const store = new TokenStore(dir, {
+			isEncryptionAvailable: () => false,
+			getSelectedStorageBackend: () => "basic_text",
+			encryptString: (t) => Buffer.from(t),
+			decryptString: (b) => b.toString("utf8"),
+		});
+		store.load();
+
+		const pairing = new PkcePairingController();
+		const wsBridge = new WebSocketBridge(store, vi.fn());
+		const macos = {
+			setBadgeCount: vi.fn(),
+			notify: vi.fn(),
+			closeNotification: vi.fn(),
+		} as unknown as MacOsIntegration;
+
+		const redeemLocalJoinTicket = vi.fn();
+		const bootstrapLocalAdminKey = vi.fn(async () => ({
+			ok: true,
+			fingerprint: "fp-admin-1",
+			publicKey: "spki-1",
+			label: "pika Desktop",
+			clientsPath: join(dir, "clients.json"),
+		}));
+		const ensureRunning = vi.fn(async () => ({ ok: true }));
+		const fakeLocalNode = {
+			isRegisteredForServer: vi.fn((url: string) => url === srvUrl),
+			redeemLocalJoinTicket,
+			bootstrapLocalAdminKey,
+			ensureRunning,
+		} as unknown as import("../../src/main/localNode").LocalNodeController;
+
+		const stateCtrl = new DesktopStateController(store, pairing, wsBridge, macos, () => null, fakeLocalNode, {
+			autoStartLocalNode: false,
+		});
+		(globalThis as Record<string, unknown>).__lastExternalUrl = null;
+
+		try {
+			const pairPromise = stateCtrl.startPairing(srvUrl);
+			for (let i = 0; i < 100 && !(globalThis as Record<string, unknown>).__lastExternalUrl; i++) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			const authUrl = (globalThis as Record<string, unknown>).__lastExternalUrl as string;
+			const u = new URL(authUrl);
+			const cbResp = await fetch(
+				`${u.searchParams.get("redirect_uri")}?code=ok-code&state=${encodeURIComponent(u.searchParams.get("state")!)}`,
+			);
+			expect(cbResp.status).toBe(200);
+
+			const res = await pairPromise;
+			expect(res.ok).toBe(true);
+			expect(res.localNodeBootstrap).toMatchObject({ ok: true, adminKeyFingerprint: "fp-admin-1" });
+			expect(seenTokenBody).not.toContain('"requestLocalJoinTicket":true');
+			expect(redeemLocalJoinTicket).not.toHaveBeenCalled();
+			expect(bootstrapLocalAdminKey).toHaveBeenCalledTimes(1);
+			expect(ensureRunning).not.toHaveBeenCalled();
+		} finally {
+			pairing.cancel();
+			wsBridge.closeAll(1000, "cleanup");
+			await new Promise<void>((r) => server.close(() => r()));
+		}
+	});
 });

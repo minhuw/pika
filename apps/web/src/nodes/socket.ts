@@ -64,6 +64,7 @@ export class NodeSocket {
 	#ws: WebSocketLike | undefined;
 	#status: SocketStatus = "connecting";
 	#nodes: NodeInfo[] = [];
+	#nodesReceived = false;
 	#listeners = new Set<() => void>();
 	#opening = new Map<string, { resolve: (route: ChannelRoute) => void; reject: (error: Error) => void }>();
 	#routes = new Map<string, ChannelRoute>();
@@ -109,6 +110,10 @@ export class NodeSocket {
 
 	get nodes(): readonly NodeInfo[] {
 		return this.#nodes;
+	}
+
+	get nodesReceived(): boolean {
+		return this.#nodesReceived;
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -271,6 +276,7 @@ export class NodeSocket {
 				return;
 			case "nodes":
 				this.#nodes = frame.items;
+				this.#nodesReceived = true;
 				this.#emit();
 				return;
 			case "ping":
