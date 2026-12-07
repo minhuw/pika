@@ -1524,8 +1524,10 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 		"Hand Back & Continue resume prompt",
 	);
 
-	// 3. Navigate to `/devices` (v2 Nodes UI) -> test CloneCheckoutDialog & ModelsPanel cancelable login!
+	// 3. Navigate to `/devices` (redirects to `/settings/nodes`) -> drill into node detail -> test CloneCheckoutDialog & ModelsPanel cancelable login!
 	await desktop.page.goto("app://pika/devices");
+	await desktop.page.waitForSelector(`[data-open-node="${hub.nodeId}"]`, { timeout: 15_000 });
+	await desktop.page.click(`[data-open-node="${hub.nodeId}"]`);
 	await desktop.page.waitForSelector(`[data-clone-node="${hub.nodeId}"]`, { timeout: 15_000 });
 
 	// CloneCheckoutDialog: invalid file:// URL rejected, valid https:// URL sends `checkout.clone`.
@@ -1541,8 +1543,8 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 	await desktop.page.waitForSelector("[data-clone-checkout-dialog]", { state: "hidden", timeout: 10_000 });
 	expect(hub.receivedRpc.some((m) => m.type === "checkout.clone" && m.url === "https://github.com/example/demo.git")).toBe(true);
 
-	// ModelsPanel: select node -> Sign in -> prompt appears -> Cancel sends `models.login_cancel`.
-	await desktop.page.click(`[data-manage-node="${hub.nodeId}"]`);
+	// ModelsPanel: expand Direct model providers -> Sign in -> prompt appears -> Cancel sends `models.login_cancel`.
+	await desktop.page.click("[data-toggle-node-providers]");
 	await desktop.page.waitForSelector(`[data-models-panel="${hub.nodeId}"]`, { timeout: 10_000 });
 	await desktop.page.click('[data-provider-login="anthropic"]');
 	await desktop.page.waitForSelector('[data-models-login-prompt="prompt-api-key"]', { timeout: 10_000 });

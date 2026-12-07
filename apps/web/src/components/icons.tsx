@@ -315,6 +315,113 @@ export const Icons = {
 			<path d="M3 4.5h10M6 4.5V3c0-.3.2-.5.5-.5h3c.3 0 .5.2.5.5v1.5M4.5 4.5l.6 8.5c0 .6.4 1 1 1h3.8c.6 0 1-.4 1-1l.6-8.5" />
 		</Svg>
 	),
+	lock: (p: IconProps) => (
+		<Svg {...p}>
+			<rect x="3.5" y="7.5" width="9" height="6.5" rx="1.3" />
+			<path d="M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5" />
+		</Svg>
+	),
+	shield: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M8 1.8 13.5 4v3.8c0 3.4-2.3 5.7-5.5 6.8-3.2-1.1-5.5-3.4-5.5-6.8V4z" />
+		</Svg>
+	),
+	bell: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M12 5.8a4 4 0 0 0-8 0c0 4-1.5 5.4-1.5 5.4h11S12 9.8 12 5.8Z" />
+			<path d="M6.8 13.2a1.3 1.3 0 0 0 2.4 0" />
+		</Svg>
+	),
+	star: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="m8 2 1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4-2.9-2.8 4-.6z" />
+		</Svg>
+	),
+	starFill: (p: IconProps) => (
+		<Svg fill="currentColor" {...p}>
+			<path d="m8 2 1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4-2.9-2.8 4-.6z" />
+		</Svg>
+	),
+	refresh: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M13.5 8a5.5 5.5 0 0 0-9.4-3.9L2.5 5.7M2.5 2.5v3.2h3.2M2.5 8a5.5 5.5 0 0 0 9.4 3.9l1.6-1.6M13.5 13.5v-3.2h-3.2" />
+		</Svg>
+	),
+	rotateCcw: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9L2.5 5.7M2.5 2.5v3.2h3.2" />
+		</Svg>
+	),
+	chevronRight: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="m6 4 4 4-4 4" />
+		</Svg>
+	),
+	chevronDown: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="m4 6 4 4 4-4" />
+		</Svg>
+	),
+	server: (p: IconProps) => (
+		<Svg {...p}>
+			<rect x="2.2" y="2.8" width="11.6" height="4.2" rx="1.1" />
+			<rect x="2.2" y="9" width="11.6" height="4.2" rx="1.1" />
+			<path d="M4.8 4.9h.01M4.8 11.1h.01" />
+		</Svg>
+	),
+	keyboard: (p: IconProps) => (
+		<Svg {...p}>
+			<rect x="1.8" y="3.8" width="12.4" height="8.4" rx="1.3" />
+			<path d="M4.5 6.4h.01M6.8 6.4h.01M9.2 6.4h.01M11.5 6.4h.01M5.5 9.6h5" />
+		</Svg>
+	),
+	laptop: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M3 4.2A1.2 1.2 0 0 1 4.2 3h7.6A1.2 1.2 0 0 1 13 4.2V11H3zM1.5 13h13" />
+		</Svg>
+	),
+	tablet: (p: IconProps) => (
+		<Svg {...p}>
+			<rect x="3.5" y="2" width="9" height="12" rx="1.3" />
+			<path d="M8 11.6h.01" />
+		</Svg>
+	),
+	logIn: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M9.5 2.5h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-3M9 8H2.5M6.5 5 9.5 8l-3 3" />
+		</Svg>
+	),
+	link: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M6.8 9.2a3.2 3.2 0 0 0 4.5 0l1.6-1.6a3.2 3.2 0 0 0-4.5-4.5L7.3 4.2M9.2 6.8a3.2 3.2 0 0 0-4.5 0L3.1 8.4a3.2 3.2 0 0 0 4.5 4.5l1.1-1.1" />
+		</Svg>
+	),
+	wifi: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M3.4 8.5a6.5 6.5 0 0 1 9.2 0M1.5 6a9.2 9.2 0 0 1 13 0M5.7 10.8a3.3 3.3 0 0 1 4.6 0M8 13h.01" />
+		</Svg>
+	),
+	play: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="m4.5 3.2 8.2 4.8-8.2 4.8z" />
+		</Svg>
+	),
+	square: (p: IconProps) => (
+		<Svg {...p}>
+			<rect x="4" y="4" width="8" height="8" rx="1" />
+		</Svg>
+	),
+	checkCircle: (p: IconProps) => (
+		<Svg {...p}>
+			<circle cx="8" cy="8" r="5.8" />
+			<path d="m5.5 8.2 1.7 1.7 3.4-3.6" />
+		</Svg>
+	),
+	arrowRight: (p: IconProps) => (
+		<Svg {...p}>
+			<path d="M3 8h10M9.5 4.5 13 8l-3.5 3.5" />
+		</Svg>
+	),
 };
 
 export type IconName = keyof typeof Icons;

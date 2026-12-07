@@ -184,6 +184,43 @@ const PUNCTUATION_CODES: Record<string, string> = {
 	"/": "Slash", "\\": "Backslash", ".": "Period", ",": "Comma", ";": "Semicolon", "'": "Quote", "`": "Backquote",
 	"[": "BracketLeft", "]": "BracketRight", "-": "Minus", "=": "Equal",
 };
+const CODE_TO_PUNCTUATION: Record<string, string> = Object.fromEntries(
+	Object.entries(PUNCTUATION_CODES).map(([ch, code]) => [code, ch]),
+);
+
+const MODIFIER_ONLY_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "OS", "AltGraph", "CapsLock", "Dead", "Process"]);
+
+/** Converts a live `KeyboardEvent` into a canonical chord string (`Cmd+Shift+K`, `F7`, `?`), or undefined for bare modifiers. */
+export function chordFromEvent(event: KeyEventLike): string | undefined {
+	if (MODIFIER_ONLY_KEYS.has(event.key)) return undefined;
+	let key = "";
+	const code = event.code ?? "";
+	if (/^Key[A-Z]$/.test(code)) {
+		key = code.slice(3).toLowerCase();
+	} else if (/^Digit[0-9]$/.test(code)) {
+		key = code.slice(5);
+	} else if (code in CODE_TO_PUNCTUATION) {
+		key = CODE_TO_PUNCTUATION[code]!;
+	} else if (event.key === " " || code === "Space") {
+		key = "Space";
+	} else if (event.key.length === 1) {
+		if (/\s/.test(event.key)) return undefined;
+		key = event.key.toLowerCase();
+	} else {
+		const named = NAMED.get(event.key.toLowerCase()) ?? ALIASES[event.key.toLowerCase()];
+		if (!named) return undefined;
+		key = named;
+	}
+	const chord: Chord = {
+		meta: event.metaKey,
+		ctrl: event.ctrlKey,
+		alt: event.altKey,
+		shift: isShifted(key) ? false : event.shiftKey,
+		key,
+	};
+	const id = chordId(chord);
+	return parseChord(id) ? id : undefined;
+}
 
 const isLetter = (key: string) => /^[a-z]$/.test(key);
 const isDigit = (key: string) => /^[0-9]$/.test(key);

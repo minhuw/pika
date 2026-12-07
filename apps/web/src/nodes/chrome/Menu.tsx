@@ -344,12 +344,6 @@ const GLYPHS: Record<Exclude<MenuGlyph, IconName> | "check", ReactNode> = {
 			<path d="M5 5h.01M5 11h.01" />
 		</>
 	),
-	keyboard: (
-		<>
-			<rect x="1.75" y="4" width="12.5" height="8" rx="1.5" />
-			<path d="M4.5 6.75h.01M7 6.75h.01M9 6.75h.01M11.5 6.75h.01M5.5 9.5h5" />
-		</>
-	),
 	reveal: (
 		<>
 			<path d="M2.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h4.5a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z" />

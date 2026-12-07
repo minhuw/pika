@@ -3,6 +3,7 @@ import { useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEven
 import { useSearchParams } from "react-router";
 import { ModelName, modelMaker, type ModelMaker } from "../components/ModelName";
 import { SystemCostView } from "../components/SystemCostView";
+import { VisitorOriginsSection } from "../components/VisitorOrigins";
 import { BUTTON, cx, EmptyState, ErrorState, Page, PageTitle, Segmented, Skeleton } from "../components/ui";
 import { cacheReadShare, completionShare, UsageBreakdowns } from "../components/UsageBreakdowns";
 import { useApi } from "../lib/api";
@@ -12,7 +13,7 @@ import type { Tokens, UsageDay, UsageGroup, UsagePeriod, UsageReport, UsageReque
 
 const RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["all", "All time"]] as const;
 const TELEMETRY_RANGES = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"]] as const;
-const VIEWS = [["usage", "Model Usage"], ["system", "System & Cost"]] as const;
+const VIEWS = [["usage", "Model Usage"], ["system", "System & Cost"], ["visitors", "Visitors"]] as const;
 type Range = (typeof RANGES)[number][0];
 type StatsView = (typeof VIEWS)[number][0];
 
@@ -580,7 +581,7 @@ export function StatisticsPage() {
 	const api = useApi();
 	const [params, setParams] = useSearchParams();
 	const rawView = params.get("view");
-	const view: StatsView = !api.publicView && rawView === "system" ? "system" : "usage";
+	const view: StatsView = !api.publicView && rawView === "system" ? "system" : !api.publicView && rawView === "visitors" ? "visitors" : "usage";
 	const rawDays = params.get("days") ?? "30";
 	const days: Range = RANGES.find(([value]) => value === rawDays)?.[0] ?? "30";
 	const telemetryDays: 7 | 30 | 90 = days === "7" ? 7 : days === "90" ? 90 : 30;
@@ -629,9 +630,13 @@ export function StatisticsPage() {
 							<p className="tnum mt-1.5 text-[13px] text-muted" data-usage-range="">
 								{data ? `${formatDateRange(data.from, data.to)} · ${plural(data.daily.length, "UTC day")}` : "Dates are UTC days"}
 							</p>
-						) : (
+						) : view === "system" ? (
 							<p className="mt-1.5 text-[13px] text-muted">
 								Owner-only DO SQLite runway, R2 efficiency, QueryTag hot paths, WebSocket &amp; WebRTC accounting, and gross USD estimates.
+							</p>
+						) : (
+							<p className="mt-1.5 text-[13px] text-muted">
+								Owner-only public gallery and trajectory traffic over the last 30 UTC days.
 							</p>
 						)}
 					</div>
@@ -651,18 +656,22 @@ export function StatisticsPage() {
 								</button>
 								<Segmented label="Usage period" value={days} options={RANGES} onChange={(value) => change("days", value)} />
 							</>
-						) : (
+						) : view === "system" ? (
 							<Segmented
 								label="Telemetry period"
 								value={String(telemetryDays) as "7" | "30" | "90"}
 								options={TELEMETRY_RANGES}
 								onChange={(value) => change("days", value)}
 							/>
-						)}
+						) : null}
 					</div>
 				</div>
 				{!api.publicView && view === "system" ? (
 					<SystemCostView days={telemetryDays} />
+				) : !api.publicView && view === "visitors" ? (
+					<div className="mt-2" data-statistics-visitors="">
+						<VisitorOriginsSection />
+					</div>
 				) : statistics.isPending ? (
 					<LoadingFigures />
 				) : statistics.isError ? (

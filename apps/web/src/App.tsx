@@ -14,7 +14,6 @@ import { useHealth } from "./lib/relay";
 import { isDashboardPath, isWorkspacePath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
 import { ActiveSessionsPage } from "./pages/ActiveSessions";
 import { ChatroomsPage } from "./pages/Chatrooms";
-import { DevicesPage } from "./pages/Devices";
 import { ExtensionsPage } from "./pages/Extensions";
 import { NotFoundPage } from "./pages/NotFound";
 import { HerderRunPage, HerderRunsPage } from "./pages/HerderRuns";
@@ -107,7 +106,12 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 
 	if (isWorkspacePath(location.pathname)) {
 		lastWorkspaceRef.current = location.pathname + location.search;
-	} else if (isDashboardPath(location.pathname) && !(isDesktop && location.pathname === "/")) {
+	} else if (
+		isDashboardPath(location.pathname) &&
+		!(isDesktop && location.pathname === "/") &&
+		location.pathname !== "/settings" &&
+		!location.pathname.startsWith("/settings/")
+	) {
 		lastDashboardRef.current = location.pathname + location.search;
 	}
 
@@ -162,8 +166,9 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 		if (!bridge) return;
 		const offNav = bridge.onNavigate((route) => {
 			if (typeof route !== "string" || !route.startsWith("/")) return;
-			if (route === "/settings" && isWorkspacePath(pathnameRef.current)) {
-				window.dispatchEvent(new CustomEvent("pika:open-settings"));
+			if ((route === "/settings" || route.startsWith("/settings/")) && isWorkspacePath(pathnameRef.current)) {
+				const section = route.startsWith("/settings/") ? route.slice("/settings/".length).split("/")[0] : "general";
+				window.dispatchEvent(new CustomEvent("pika:open-settings", { detail: { section } }));
 				return;
 			}
 			navigate(route);
@@ -235,6 +240,12 @@ export function AppRoutes() {
 					<Route path="workspace/:node?/:terminal?" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
 					<Route path="deck/*" element={<LegacyDeckRedirect />} />
 					<Route path="deck" element={<LegacyDeckRedirect />} />
+					{/* Full-viewport unified Settings shell (shared with Workspace ClientSettingsView, no Dashboard masthead). */}
+					<Route path="settings" element={<SettingsPage />} />
+					<Route path="settings/nodes/:nodeId" element={<SettingsPage initialTab="nodes" />} />
+					<Route path="settings/:section" element={<SettingsPage />} />
+					<Route path="nodes" element={<Navigate to="/settings/nodes" replace />} />
+					<Route path="devices" element={<Navigate to="/settings/nodes" replace />} />
 					<Route element={<Layout />}>
 						<Route index element={isDesktop ? <Navigate to="/workspace" replace /> : <SessionListPage />} />
 						<Route path="sessions" element={<SessionListPage />} />
@@ -255,10 +266,7 @@ export function AppRoutes() {
 						<Route path="active" element={<ActiveSessionsPage />} />
 						<Route path="chatrooms" element={<ChatroomsPage />} />
 						<Route path="chatrooms/:room" element={<ChatroomsPage />} />
-						<Route path="nodes" element={<DevicesPage />} />
-						<Route path="devices" element={<DevicesPage />} />
 						<Route path="memory" element={<MemoryPage />} />
-						<Route path="settings" element={<SettingsPage />} />
 						<Route path="search" element={<SearchPage />} />
 						<Route path="*" element={<NotFoundPage />} />
 					</Route>

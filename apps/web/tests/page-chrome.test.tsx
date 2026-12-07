@@ -113,11 +113,17 @@ describe("page width", () => {
 		["/runs", "Herder runs"],
 		["/runs/r-1", "Add pika search"],
 		["/search", "Search"],
-		["/nodes", "Nodes"],
-		["/devices", "Nodes"],
 		["/active", "Active sessions"],
 		["/nowhere", "This page doesn’t exist"],
 	];
+
+	it.each(["/settings", "/nodes", "/devices"] as const)("renders %s in the full-viewport Settings shell without the Dashboard masthead", async (path) => {
+		const server = createFakeServer({});
+		renderApp(path, server.fetch);
+		const expectedSection = path === "/settings" ? "general" : "nodes";
+		await waitFor(() => expect(document.querySelector(`[data-client-settings='${expectedSection}']`)).not.toBeNull());
+		expect(document.querySelector("[data-sign-band]")).toBeNull();
+	});
 
 	it.each(routes)("puts %s in the shared page column", async (path, title) => {
 		const server = createFakeServer({ sessions: [{ detail: summary("s1", { title: "Fix the parser" }), turns: [], entries: [] }], runs: [run()] });

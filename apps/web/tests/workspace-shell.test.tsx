@@ -31,7 +31,9 @@ describe("Workspace's frame", () => {
 		const archiveSidebar = document.querySelector("[data-pika-archive-sidebar]")!;
 		expect(archiveSidebar).not.toBeNull();
 		const sectionLabels = [...archiveSidebar.querySelectorAll("[data-pika-section]")].map((el) => el.textContent);
-		expect(sectionLabels).toEqual(expect.arrayContaining(["Sessions", "Statistics", "Devices", "Publishing"]));
+		expect(sectionLabels).toEqual(expect.arrayContaining(["Sessions", "Statistics", "Search"]));
+		expect(sectionLabels).not.toContain("Devices");
+		expect(sectionLabels).not.toContain("Publishing");
 		expect(sectionLabels).not.toContain("Settings");
 		expect(sectionLabels).not.toContain("Active fleet");
 
@@ -39,11 +41,11 @@ describe("Workspace's frame", () => {
 		await waitFor(() => expect(document.querySelector("[data-pika-archive-canvas='statistics']")).not.toBeNull());
 		expect(document.querySelector("[data-workspace-bar]")).not.toBeNull();
 
-		// App menu in the Activity Rail still reaches Documentation cleanly.
+		// Clicking Settings on the Activity Rail opens Settings directly, whose footer reaches Documentation cleanly.
 		fireEvent.click(document.querySelector("[data-app-menu-open]")!);
 		const docsItem = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-menu-item='docs']");
-			if (!el) throw new Error("app menu not open");
+			const el = document.querySelector<HTMLElement>("[data-settings-docs]");
+			if (!el) throw new Error("settings footer docs button not open");
 			return el;
 		});
 		fireEvent.click(docsItem);
@@ -53,7 +55,7 @@ describe("Workspace's frame", () => {
 
 	it("is the band's Workspace tab while nodes are on, and redirects legacy /deck routes", async () => {
 		const server = createFakeServer({ features: ["nodes"] });
-		renderApp("/devices", server.fetch);
+		renderApp("/", server.fetch);
 		const tab = await screen.findByRole("link", { name: "Workspace" });
 		expect(tab.getAttribute("href")).toBe("/workspace");
 	});

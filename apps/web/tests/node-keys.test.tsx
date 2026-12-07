@@ -264,11 +264,42 @@ describe("the shortcuts overlay", () => {
 		fireEvent.click(container.querySelector("[data-keys-save]")!);
 		expect(localStorage.getItem(KEYS_KEY)).toBe('{"bindings":{"pane.next":"F2","pane.previous":"F2"}}');
 		expect(screen.getByText(/Some key settings were not applied/)).toBeTruthy();
-		expect(container.querySelector("[data-key-action='pane.next']")!.textContent).toContain("(yours)");
+		expect(container.querySelector("[data-key-custom='pane.next']")).not.toBeNull();
+		expect(container.querySelector("[data-reset-key='pane.next']")).not.toBeNull();
 
 		fireEvent.click(container.querySelector("[data-keys-edit]")!);
 		fireEvent.click(container.querySelector("[data-keys-reset]")!);
 		expect(localStorage.getItem(KEYS_KEY)).toBeNull();
 		expect(container.querySelector("[data-keys-problems]")).toBeNull();
+	});
+
+	it("supports inline click-to-record capture, Escape cancellation, single-row reset, and live filtering", () => {
+		render(<KeysHelp onClose={() => {}} />);
+		const container = document.body;
+
+		// Clicking a shortcut enters recording state; Escape cancels without saving.
+		fireEvent.click(container.querySelector("[data-record-key='pane.next']")!);
+		expect(container.querySelector("[data-keys-recording='pane.next']")).not.toBeNull();
+		fireEvent.keyDown(window, { key: "Escape" });
+		expect(container.querySelector("[data-keys-recording]")).toBeNull();
+		expect(localStorage.getItem(KEYS_KEY)).toBeNull();
+
+		// Recording a new chord saves immediately and shows the custom indicator + per-row reset.
+		fireEvent.click(container.querySelector("[data-record-key='pane.next']")!);
+		fireEvent.keyDown(window, { key: "F3" });
+		expect(container.querySelector("[data-keys-recording]")).toBeNull();
+		expect(JSON.parse(localStorage.getItem(KEYS_KEY) ?? "{}")).toEqual({ bindings: { "pane.next": "F3" } });
+		expect(container.querySelector("[data-key-custom='pane.next']")).not.toBeNull();
+
+		// Per-row reset restores the default and clears storage when no custom overrides remain.
+		fireEvent.click(container.querySelector("[data-reset-key='pane.next']")!);
+		expect(localStorage.getItem(KEYS_KEY)).toBeNull();
+		expect(container.querySelector("[data-key-custom='pane.next']")).toBeNull();
+
+		// Filtering narrows the visible action list.
+		const filter = container.querySelector<HTMLInputElement>("[data-keys-filter]")!;
+		fireEvent.change(filter, { target: { value: "settings" } });
+		expect(container.querySelector("[data-key-action='settings']")).not.toBeNull();
+		expect(container.querySelector("[data-key-action='pane.next']")).toBeNull();
 	});
 });

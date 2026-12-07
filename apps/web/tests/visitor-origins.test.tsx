@@ -88,4 +88,24 @@ describe("visitor origins dashboard", () => {
 		expect(await screen.findByText("unavailable")).toBeTruthy();
 		expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
 	});
+
+	it("mounts as the owner-only Visitors tab inside Statistics and stays hidden in public view", async () => {
+		const source = createFakeServer({ password: "secret", authenticated: true });
+		const ownerFetch: typeof fetch = async (input, init) => {
+			if (String(input) === "/api/v1/visitor-origins") return json(data);
+			return source.fetch(input, init);
+		};
+		const ownerView = renderApp("/statistics?view=visitors", ownerFetch);
+		expect(await screen.findByRole("button", { name: "Visitors" })).toBeTruthy();
+		expect(await screen.findByText("United States")).toBeTruthy();
+		ownerView.unmount();
+
+		renderApp("/public/statistics", async (input, init) => {
+			const url = String(input);
+			if (url === "/api/public/v1/visitor-view") return new Response(null, { status: 204 });
+			return source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
+		});
+		await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics", level: 1 })).toBeTruthy());
+		expect(screen.queryByRole("button", { name: "Visitors" })).toBeNull();
+	});
 });

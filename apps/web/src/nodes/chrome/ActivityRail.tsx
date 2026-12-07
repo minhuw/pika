@@ -8,15 +8,6 @@
 
 import { useRef, useState, type ReactNode } from "react";
 import { cx } from "../../components/ui";
-import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuIcon,
-	DropdownMenuItem,
-	DropdownMenuSeparator,
-	DropdownMenuShortcut,
-	DropdownMenuTrigger,
-} from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import type { Theme } from "../../lib/theme";
 import { actionShortcut } from "../keys";
@@ -67,10 +58,8 @@ export interface ActivityRailProps {
 	theme: Theme;
 	onTheme: () => void;
 	onSettings?: () => void;
-	onModels?: () => void;
-	onHelp: () => void;
-	onDocs?: () => void;
-	onSignOut?: () => void;
+	/** Highlights the bottom-left Settings gear button while Client Settings is open. */
+	settingsOpen?: boolean;
 	className?: string;
 }
 
@@ -178,43 +167,6 @@ function SettingsGlyph({ size = 18 }: { size?: number }) {
 	);
 }
 
-function ModelsGlyph() {
-	return (
-		<RailSvg size={14}>
-			<rect x="6" y="6" width="12" height="12" rx="2" />
-			<path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
-		</RailSvg>
-	);
-}
-
-function KeyboardGlyph() {
-	return (
-		<RailSvg size={14}>
-			<rect x="2.5" y="5.5" width="19" height="13" rx="2" />
-			<path d="M6.5 9.5h.01M10.2 9.5h.01M13.8 9.5h.01M17.5 9.5h.01M8 14h8" />
-		</RailSvg>
-	);
-}
-
-function DocsGlyph() {
-	return (
-		<RailSvg size={14}>
-			<path d="M14.5 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7.5Z" />
-			<path d="M14 2.5v5h5" />
-		</RailSvg>
-	);
-}
-
-function SignOutGlyph() {
-	return (
-		<RailSvg size={14}>
-			<path d="M9.5 3.5H5.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h4" />
-			<path d="M10.5 12h10" />
-			<path d="m16.5 8 4 4-4 4" />
-		</RailSvg>
-	);
-}
-
 function connectionLabel(socket: string): string {
 	if (socket === "open") return "Connected";
 	if (socket === "closed") return "Reconnecting…";
@@ -274,10 +226,7 @@ export function ActivityRail({
 	theme,
 	onTheme,
 	onSettings,
-	onModels,
-	onHelp,
-	onDocs,
-	onSignOut,
+	settingsOpen = false,
 	className,
 }: ActivityRailProps) {
 	const [healthOpen, setHealthOpen] = useState(false);
@@ -289,7 +238,6 @@ export function ActivityRail({
 	const allNodesOffline = connected && nodes > 0 && online === 0;
 	const rendererNote = renderer ? DOM_RENDERER[renderer] : undefined;
 	const settingsShortcut = actionShortcut("settings");
-	const helpShortcut = actionShortcut("help");
 
 	const nodesText =
 		nodes === 0
@@ -550,69 +498,18 @@ export function ActivityRail({
 					{theme === "dark" ? <SunGlyph /> : <MoonGlyph />}
 				</button>
 
-				<DropdownMenu modal={false}>
-					<DropdownMenuTrigger
-						type="button"
-						aria-label="Settings and application menu"
-						data-app-menu-open=""
-						{...tip("Settings & menu")}
-						className={cx(RAIL_UTILITY_BUTTON, "data-popup-open:bg-[var(--ws-pill,var(--color-raised))] data-popup-open:text-ink data-popup-open:shadow-[var(--ws-pill-shadow)]")}
-					>
-						<SettingsGlyph size={18} />
-					</DropdownMenuTrigger>
-					<DropdownMenuContent
-						side="right"
-						align="end"
-						sideOffset={8}
-						aria-label="Application menu"
-						data-app-menu=""
-						className="min-w-[216px]"
-					>
-						<DropdownMenuItem onClick={() => onSettings?.()} data-menu-item="settings">
-							<DropdownMenuIcon>
-								<SettingsGlyph size={14} />
-							</DropdownMenuIcon>
-							<span className="min-w-0 shrink truncate">Settings</span>
-							{settingsShortcut && <DropdownMenuShortcut aria-hidden="true">{settingsShortcut}</DropdownMenuShortcut>}
-						</DropdownMenuItem>
-
-						{onModels && (
-							<DropdownMenuItem onClick={onModels} data-menu-item="models">
-								<DropdownMenuIcon>
-									<ModelsGlyph />
-								</DropdownMenuIcon>
-								<span className="min-w-0 shrink truncate">Providers &amp; Models</span>
-							</DropdownMenuItem>
-						)}
-
-						<DropdownMenuItem onClick={onHelp} data-keys-open="" data-menu-item="help">
-							<DropdownMenuIcon>
-								<KeyboardGlyph />
-							</DropdownMenuIcon>
-							<span className="min-w-0 shrink truncate">Keyboard shortcuts</span>
-							{helpShortcut && <DropdownMenuShortcut>{helpShortcut}</DropdownMenuShortcut>}
-						</DropdownMenuItem>
-
-						<DropdownMenuItem onClick={() => onDocs?.()} data-menu-item="docs">
-							<DropdownMenuIcon>
-								<DocsGlyph />
-							</DropdownMenuIcon>
-							<span className="min-w-0 shrink truncate">Documentation</span>
-						</DropdownMenuItem>
-
-						{onSignOut && (
-							<>
-								<DropdownMenuSeparator />
-								<DropdownMenuItem onClick={() => void onSignOut()} data-sign-out="" data-menu-item="sign-out">
-									<DropdownMenuIcon>
-										<SignOutGlyph />
-									</DropdownMenuIcon>
-									<span className="min-w-0 shrink truncate">Sign out</span>
-								</DropdownMenuItem>
-							</>
-						)}
-					</DropdownMenuContent>
-				</DropdownMenu>
+				<button
+					type="button"
+					aria-label="Settings"
+					aria-pressed={Boolean(settingsOpen)}
+					data-app-menu-open=""
+					data-settings-open={settingsOpen ? "true" : undefined}
+					onClick={() => onSettings?.()}
+					{...tip(settingsShortcut ? `Settings (${settingsShortcut})` : "Settings")}
+					className={cx(RAIL_UTILITY_BUTTON, settingsOpen && RAIL_DOMAIN_ACTIVE)}
+				>
+					<SettingsGlyph size={18} />
+				</button>
 			</div>
 			</div>
 		</aside>

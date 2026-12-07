@@ -157,7 +157,7 @@ describe("RFC-008 Settings: publishing conflicts, Adopt Local, & crossProjectChi
 			return source.fetch(input, init);
 		};
 
-		renderApp("/settings", fetchImpl);
+		renderApp("/settings/publishing", fetchImpl);
 		const conflictCard = await waitFor(() => {
 			const el = document.querySelector<HTMLElement>("[data-publishing-conflict='api']");
 			expect(el).not.toBeNull();
@@ -198,7 +198,7 @@ describe("RFC-008 Settings: publishing conflicts, Adopt Local, & crossProjectChi
 			return source.fetch(input, init);
 		};
 
-		renderApp("/settings", fetchImpl);
+		renderApp("/settings/publishing", fetchImpl);
 		const dismissBtn = await waitFor(() => {
 			const el = document.querySelector<HTMLButtonElement>("[data-conflict-dismiss='shared']");
 			expect(el).not.toBeNull();
@@ -243,7 +243,7 @@ describe("RFC-008 Settings: publishing conflicts, Adopt Local, & crossProjectChi
 			return source.fetch(input, init);
 		};
 
-		renderApp("/settings", fetchImpl);
+		renderApp("/settings/publishing", fetchImpl);
 		const btn = await waitFor(() => {
 			const el = document.querySelector<HTMLButtonElement>("[data-adopt-local-btn='local:mac:abc123']");
 			expect(el).not.toBeNull();
@@ -314,7 +314,7 @@ describe("RFC-008 Settings: publishing conflicts, Adopt Local, & crossProjectChi
 			return source.fetch(input, init);
 		};
 
-		renderApp("/settings", fetchImpl);
+		renderApp("/settings/publishing", fetchImpl);
 		// 1. Canonical projectKey delete preview shows crossProjectChildren explicitly and deletes by projectKey.
 		fireEvent.click(await screen.findByRole("button", { name: "Delete project api" }));
 		const dialog = await screen.findByRole("dialog");

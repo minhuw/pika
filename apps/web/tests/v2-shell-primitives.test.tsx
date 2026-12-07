@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { storageKey } from "../src/lib/storage";
 import { ActivityRail, type ActivityRailProps } from "../src/nodes/chrome/ActivityRail";
@@ -128,7 +128,6 @@ function railProps(overrides: Partial<ActivityRailProps> = {}): ActivityRailProp
 		nodes: 2,
 		theme: "light",
 		onTheme: vi.fn(),
-		onHelp: vi.fn(),
 		...overrides,
 	};
 }
@@ -248,13 +247,9 @@ describe("ActivityRail", () => {
 		expect(reconnectingTrigger.querySelector('[data-health-dot="reconnecting"]')?.className).toContain("border-dashed");
 	});
 
-	it("toggles theme and exposes Settings, Providers & Models, Keyboard shortcuts, Documentation, and Sign out in the app menu", async () => {
+	it("toggles theme and opens Settings directly from the bottom rail button", () => {
 		const onTheme = vi.fn();
 		const onSettings = vi.fn();
-		const onModels = vi.fn();
-		const onHelp = vi.fn();
-		const onDocs = vi.fn();
-		const onSignOut = vi.fn();
 
 		const { rerender } = render(
 			<ActivityRail
@@ -262,10 +257,7 @@ describe("ActivityRail", () => {
 					theme: "light",
 					onTheme,
 					onSettings,
-					onModels,
-					onHelp,
-					onDocs,
-					onSignOut,
+					settingsOpen: false,
 				})}
 			/>,
 		);
@@ -275,65 +267,31 @@ describe("ActivityRail", () => {
 		fireEvent.click(themeBtn);
 		expect(onTheme).toHaveBeenCalledTimes(1);
 
+		const settingsBtn = document.querySelector<HTMLButtonElement>("[data-app-menu-open]")!;
+		expect(settingsBtn.getAttribute("aria-pressed")).toBe("false");
+		expect(settingsBtn.dataset.settingsOpen).toBeUndefined();
+		fireEvent.click(settingsBtn);
+		expect(onSettings).toHaveBeenCalledTimes(1);
+
 		rerender(
 			<ActivityRail
 				{...railProps({
 					theme: "dark",
 					onTheme,
 					onSettings,
-					onModels,
-					onHelp,
-					onDocs,
-					onSignOut,
+					settingsOpen: true,
 				})}
 			/>,
 		);
 		expect(document.querySelector<HTMLButtonElement>("[data-theme-toggle]")?.getAttribute("aria-label")).toBe("Switch to light theme");
-
-		const openAppMenu = async () => {
-			fireEvent.click(document.querySelector<HTMLButtonElement>("[data-app-menu-open]")!);
-			return waitFor(() => {
-				const el = document.querySelector<HTMLElement>("[data-app-menu]");
-				if (!el) throw new Error("app menu did not open");
-				return el;
-			});
-		};
-
-		let menu = await openAppMenu();
-		expect(menu.textContent).not.toMatch(FORBIDDEN_GLYPHS);
-		fireEvent.click(within(menu).getByRole("menuitem", { name: "Settings" }));
-		expect(onSettings).toHaveBeenCalledTimes(1);
-
-		menu = await openAppMenu();
-		fireEvent.click(within(menu).getByRole("menuitem", { name: "Providers & Models" }));
-		expect(onModels).toHaveBeenCalledTimes(1);
-
-		menu = await openAppMenu();
-		const keysItem = menu.querySelector<HTMLElement>("[data-keys-open]")!;
-		expect(keysItem).not.toBeNull();
-		fireEvent.click(keysItem);
-		expect(onHelp).toHaveBeenCalledTimes(1);
-
-		menu = await openAppMenu();
-		fireEvent.click(within(menu).getByRole("menuitem", { name: "Documentation" }));
-		expect(onDocs).toHaveBeenCalledTimes(1);
-
-		menu = await openAppMenu();
-		const signOutItem = menu.querySelector<HTMLElement>("[data-sign-out]")!;
-		expect(signOutItem).not.toBeNull();
-		fireEvent.click(signOutItem);
-		expect(onSignOut).toHaveBeenCalledTimes(1);
-
-		// Optional callbacks omitted -> Providers & Models and Sign out are omitted cleanly.
-		rerender(<ActivityRail {...railProps({ onHelp })} />);
-		menu = await openAppMenu();
-		expect(within(menu).queryByRole("menuitem", { name: "Providers & Models" })).toBeNull();
-		expect(menu.querySelector("[data-sign-out]")).toBeNull();
+		const openBtn = document.querySelector<HTMLButtonElement>("[data-app-menu-open]")!;
+		expect(openBtn.getAttribute("aria-pressed")).toBe("true");
+		expect(openBtn.dataset.settingsOpen).toBe("true");
 	});
 });
 
 describe("PikaArchiveView", () => {
-	it("renders PikaArchiveSidebar with all 9 flat sections and plain tabular online count beside Active fleet", () => {
+	it("renders PikaArchiveSidebar with all 7 read/analytics sections and plain tabular online count beside Active fleet", () => {
 		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual([
 			"sessions",
 			"active",
@@ -341,16 +299,16 @@ describe("PikaArchiveView", () => {
 			"memory",
 			"statistics",
 			"extensions",
-			"devices",
 			"search",
-			"publishing",
 		]);
 		expect(isPikaArchiveSection("sessions")).toBe(true);
-		expect(isPikaArchiveSection("publishing")).toBe(true);
+		expect(isPikaArchiveSection("search")).toBe(true);
+		expect(isPikaArchiveSection("devices")).toBe(false);
+		expect(isPikaArchiveSection("publishing")).toBe(false);
 		expect(isPikaArchiveSection("settings")).toBe(false);
 		expect(isPikaArchiveSection("unknown")).toBe(false);
 		expect(getPikaArchiveSectionLabel("active")).toBe("Active fleet");
-		expect(getPikaArchiveSectionLabel("publishing")).toBe("Publishing");
+		expect(getPikaArchiveSectionLabel("search")).toBe("Search");
 
 		const onSelectSection = vi.fn();
 		const onCollapse = vi.fn();
@@ -377,10 +335,12 @@ describe("PikaArchiveView", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
 		expect(onCollapse).toHaveBeenCalledTimes(1);
 
-		rerender(<PikaArchiveSidebar section="publishing" onSelectSection={onSelectSection} onlineSessions={0} showActive={false} />);
+		rerender(<PikaArchiveSidebar section="search" onSelectSection={onSelectSection} onlineSessions={0} showActive={false} />);
 		expect(container.querySelector('[data-pika-section="active"]')).toBeNull();
 		expect(container.querySelector('[data-pika-section="settings"]')).toBeNull();
-		expect(container.querySelector('[data-pika-section="publishing"]')?.getAttribute("aria-current")).toBe("page");
+		expect(container.querySelector('[data-pika-section="devices"]')).toBeNull();
+		expect(container.querySelector('[data-pika-section="publishing"]')).toBeNull();
+		expect(container.querySelector('[data-pika-section="search"]')?.getAttribute("aria-current")).toBe("page");
 	});
 
 	it("renders embedded dashboard pages cleanly inside PikaArchiveCanvas with ScrollRootContext", async () => {
@@ -393,9 +353,7 @@ describe("PikaArchiveView", () => {
 			{ section: "memory", heading: /^Memory$/i },
 			{ section: "statistics", heading: /^Statistics$/i },
 			{ section: "extensions", heading: /^Extensions$/i },
-			{ section: "devices", heading: /^Nodes$/i },
 			{ section: "search", heading: /^Search$/i },
-			{ section: "publishing", heading: /^Publishing$/i },
 		];
 
 		for (const item of cases) {

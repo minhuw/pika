@@ -144,30 +144,23 @@ describe("ClientSettingsView", () => {
 		expect(document.querySelector("[data-rail-domain='agents']")?.getAttribute("data-active")).toBe("true");
 		expect(document.querySelector("[data-client-settings]")).toBeNull();
 
-		// Open Settings from ActivityRail app menu
+		// Open Settings directly from ActivityRail Settings button
 		fireEvent.click(document.querySelector("[data-app-menu-open]")!);
-		const settingsItem = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-menu-item='settings']");
-			if (!el) throw new Error("settings menu item not found");
-			return el;
-		});
-		fireEvent.click(settingsItem);
 
-		// Full-window Client Settings opens on General & Appearance, leaving Agents domain untouched underneath
+		// Full-window Client Settings opens on General, leaving Agents domain untouched underneath
 		await waitFor(() => expect(document.querySelector("[data-client-settings='general']")).not.toBeNull());
 		expect(document.querySelector("[data-rail-domain='agents']")?.getAttribute("data-active")).toBe("true");
 		expect(document.querySelector("[data-pika-archive-sidebar]")).toBeNull();
 
-		// Persist default Thinking Effort & Service Tier directly from Client Settings
+		// Switch to Models & Providers and persist default Thinking Effort & Service Tier
+		fireEvent.click(document.querySelector("[data-client-settings-nav='models']")!);
+		await waitFor(() => expect(document.querySelector("[data-client-settings-panel='models']")).not.toBeNull());
 		fireEvent.click(document.querySelector("[data-default-thinking='xhigh']")!);
 		fireEvent.click(document.querySelector("[data-default-tier='fast']")!);
 		expect(loadModelPreferences().lastThinking).toBe("xhigh");
 		expect(loadModelPreferences().lastServiceTier).toBe("fast");
 
-		// Switch to Models & Providers and Keyboard Shortcuts inside Client Settings
-		fireEvent.click(document.querySelector("[data-client-settings-nav='models']")!);
-		await waitFor(() => expect(document.querySelector("[data-client-settings-panel='models']")).not.toBeNull());
-
+		// Switch to Keyboard Shortcuts inside Client Settings
 		fireEvent.click(document.querySelector("[data-client-settings-nav='shortcuts']")!);
 		await waitFor(() => expect(document.querySelector("[data-client-settings-panel='shortcuts']")).not.toBeNull());
 		expect(document.querySelector("[data-key-action='settings']")).not.toBeNull();
@@ -231,8 +224,6 @@ describe("ClientSettingsView", () => {
 
 		const { rerender } = render(wrap(current));
 
-		expect(screen.getByText("https://pika.example")).toBeTruthy();
-		expect(screen.getByText("Alice MacBook")).toBeTruthy();
 		await waitFor(() => expect(document.querySelector("[data-local-node-pill]")?.textContent).toBe("Running"));
 
 		// Toggle Stop local node on quit
@@ -255,6 +246,12 @@ describe("ClientSettingsView", () => {
 		// Install RTC Screen Capture Helper
 		fireEvent.click(document.querySelector("[data-local-node-install-rtc]")!);
 		await waitFor(() => expect(localNode.installRtcHelper).toHaveBeenCalledTimes(1));
+
+		// Desktop server pairing info lives in Account & Sessions
+		rerender(wrap("sessions"));
+		expect(document.querySelector("[data-client-settings-panel='sessions']")).not.toBeNull();
+		expect(screen.getByText("https://pika.example")).toBeTruthy();
+		expect(screen.getByText("Alice MacBook")).toBeTruthy();
 
 		rerender(wrap("about"));
 		expect(document.querySelector("[data-client-settings-panel='about']")).not.toBeNull();
@@ -343,5 +340,113 @@ describe("ClientSettingsView", () => {
 		expect(manageBtn).not.toBeNull();
 		fireEvent.click(manageBtn);
 		expect(openExternal).toHaveBeenCalledWith("https://pika.example/nodes");
+	});
+
+	it("filters settings via live sidebar Search and jumps directly to the matching section", async () => {
+		const server = createFakeServer({ features: ["nodes"] });
+		let active: ClientSettingsSection = "general";
+		const onSelectSection = vi.fn((next: ClientSettingsSection) => {
+			active = next;
+		});
+
+		renderWithApi(
+			<ClientSettingsView section={active} onSelectSection={onSelectSection} onClose={() => {}} />,
+			server.fetch,
+			"/settings",
+		);
+
+		const searchInput = document.querySelector<HTMLInputElement>("[data-settings-search]")!;
+		// Pressing `/` focuses the search input.
+		fireEvent.keyDown(window, { key: "/" });
+		expect(document.activeElement).toBe(searchInput);
+
+		fireEvent.change(searchInput, { target: { value: "magpie" } });
+		const hit = await waitFor(() => {
+			const el = document.querySelector<HTMLButtonElement>("[data-settings-search-hit='magpie']");
+			if (!el) throw new Error("magpie hit not rendered");
+			return el;
+		});
+		fireEvent.click(hit);
+		expect(onSelectSection).toHaveBeenCalledWith("models");
+		expect(searchInput.value).toBe("");
+	});
+
+	it("supports interactive Default Model selection and Favorites starring inside Models & Providers", async () => {
+		const server = createFakeServer({ features: ["nodes"] });
+		renderWithApi(
+			<ClientSettingsView
+				section="models"
+				onSelectSection={() => {}}
+				onClose={() => {}}
+				workspace={{
+					providers: [
+						{
+							providerId: "anthropic",
+							name: "Anthropic",
+							configured: true,
+							models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", contextWindow: 200_000 }],
+						},
+						{
+							providerId: "openai",
+							name: "OpenAI",
+							configured: true,
+							models: [{ id: "gpt-5", name: "GPT-5", contextWindow: 400_000 }],
+						},
+					],
+				}}
+			/>,
+			server.fetch,
+			"/workspace",
+		);
+
+		fireEvent.click(document.querySelector("[data-default-model-trigger]")!);
+		fireEvent.click(document.querySelector("[data-toggle-favorite-model='anthropic/claude-sonnet-4-5']")!);
+		expect(loadModelPreferences().favorites).toEqual(["anthropic/claude-sonnet-4-5"]);
+		expect(document.querySelector("[data-favorite-model-chip='anthropic/claude-sonnet-4-5']")).not.toBeNull();
+
+		fireEvent.click(document.querySelector("[data-pick-default-model='openai/gpt-5']")!);
+		expect(loadModelPreferences().lastModel).toEqual({ provider: "openai", modelId: "gpt-5" });
+		expect(document.querySelector("[data-last-model]")?.textContent).toBe("GPT-5");
+	});
+
+	it("steps back from Node detail to Paired Fleet on first Esc, then closes Settings on second Esc", async () => {
+		const server = createFakeServer({
+			password: "secret",
+			authenticated: true,
+			nodes: [
+				{
+					id: "node-1",
+					name: "Studio Mac",
+					online: true,
+					readAccess: false,
+					legacyDeviceIds: [],
+					host: "studio.local",
+					lastSeenAt: "2026-12-01T10:00:00Z",
+				},
+			],
+		});
+		const onClose = vi.fn();
+		renderWithApi(
+			<ClientSettingsView section="nodes" onSelectSection={() => {}} onClose={onClose} />,
+			server.fetch,
+			"/settings/nodes",
+		);
+
+		const openNode = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-open-node='node-1']");
+			if (!btn) throw new Error("node row not ready");
+			return btn;
+		});
+		fireEvent.click(openNode);
+		await waitFor(() => expect(document.querySelector("[data-node-detail='node-1']")).not.toBeNull());
+
+		// First Esc steps back to the paired fleet list without closing Settings.
+		fireEvent.keyDown(window, { key: "Escape" });
+		await waitFor(() => expect(document.querySelector("[data-node-detail='node-1']")).toBeNull());
+		expect(onClose).not.toHaveBeenCalled();
+
+		// Second Esc closes Settings.
+		fireEvent.keyDown(window, { key: "Escape" });
+		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 });

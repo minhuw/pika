@@ -53,8 +53,8 @@ describe("project publishing", () => {
 			}
 			return source.fetch(input, init);
 		};
-		renderApp("/settings", fetchImpl);
-		expect(await screen.findByRole("heading", { name: "Settings", level: 1 })).toBeTruthy();
+		renderApp("/settings/publishing", fetchImpl);
+		expect(await screen.findByRole("heading", { name: "Publishing & Data", level: 1 })).toBeTruthy();
 		const toggle = await screen.findByRole("switch", { name: "Publish pika" });
 		expect(toggle.getAttribute("aria-checked")).toBe("false");
 		fireEvent.click(toggle);
@@ -63,7 +63,7 @@ describe("project publishing", () => {
 		fireEvent.click(toggle);
 		await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
 		expect(mutations).toEqual([{ project: "pika", published: true }, { project: "pika", published: false }]);
-		expect(screen.getByText(/Matching names across machines/)).toBeTruthy();
+		expect(screen.getByText(/Publishing includes existing and future trajectories/)).toBeTruthy();
 	});
 
 	it("shows a failed publication without marking the project public", async () => {
@@ -71,7 +71,7 @@ describe("project publishing", () => {
 		const fetchImpl: typeof fetch = async (input, init) => String(input) === "/api/v1/settings/publishing"
 			? init?.method === "PATCH" ? json({ error: "failed_to_save" }, 500) : json({ projects: [{ project: "pika", sessionCount: 1, published: false }] })
 			: source.fetch(input, init);
-		renderApp("/settings", fetchImpl);
+		renderApp("/settings/publishing", fetchImpl);
 		fireEvent.click(await screen.findByRole("switch", { name: "Publish pika" }));
 		expect(await screen.findByText("failed_to_save")).toBeTruthy();
 		expect(screen.getByRole("switch", { name: "Publish pika" }).getAttribute("aria-checked")).toBe("false");
@@ -222,7 +222,7 @@ describe("the owner's guest view", () => {
 		const list = renderApp("/?project=pika", server.fetch);
 		expect((await screen.findByRole("link", { name: "View as guest" })).getAttribute("href")).toBe("/public?project=pika");
 		list.unmount();
-		renderApp("/settings", server.fetch);
+		renderApp("/memory", server.fetch);
 		expect((await screen.findByRole("link", { name: "View as guest" })).getAttribute("href")).toBe("/public");
 	});
 });

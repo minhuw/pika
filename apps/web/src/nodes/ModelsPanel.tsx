@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BUTTON, Callout, cx, Pill } from "../components/ui";
+import { Icon } from "../components/icons";
+import { Callout, cx } from "../components/ui";
+import { Button } from "../components/ui-shadcn/button";
+import { Input } from "../components/ui-shadcn/input";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
 import type { ModelAuthType, ModelLoginEventPayload, ModelLoginPromptSpec, ModelProviderStatus } from "./contract";
@@ -8,10 +11,12 @@ export interface ModelsPanelProps {
 	nodeId: string;
 	nodeName: string;
 	client: NodesClient;
-	/** Invoked whenever provider credentials change (login completes, logout, or Magpie sync). */
+	/** Invoked whenever provider credentials change (login completes or logout). */
 	onChanged?: () => void;
-	/** When true, omits the outer card frame/title (e.g. when embedded inside a Dialog). */
+	/** When true, omits the outer section title (e.g. when embedded inside Settings or Node detail). */
 	embedded?: boolean;
+	/** Optional toast feedback callback. */
+	onFeedback?: (message: string) => void;
 }
 
 interface LoginProgressState {
@@ -23,12 +28,14 @@ interface LoginProgressState {
 }
 
 /**
- * RFC-004 Phase 3 cancelable Models & Providers panel (`models.*`) plus
- * "Sync Magpie to Nodes" (pushing freshly entered credentials only).
+ * Per-node cancelable Direct Providers panel (`models.*` over E2E encrypted RPC).
+ * Fleet-wide Magpie gateway configuration lives in `MagpieSettingsSection`.
  */
-export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = false }: ModelsPanelProps) {
+export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = false, onFeedback }: ModelsPanelProps) {
 	const onChangedRef = useRef(onChanged);
 	onChangedRef.current = onChanged;
+	const onFeedbackRef = useRef(onFeedback);
+	onFeedbackRef.current = onFeedback;
 	const [providers, setProviders] = useState<ModelProviderStatus[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
@@ -36,13 +43,6 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 	const [login, setLogin] = useState<LoginProgressState | null>(null);
 	const [promptValue, setPromptValue] = useState("");
 	const [busy, setBusy] = useState(false);
-
-	// Sync Magpie to Nodes (freshly entered credentials only — never reads existing disk secrets).
-	const [showMagpie, setShowMagpie] = useState(false);
-	const [magpieProvider, setMagpieProvider] = useState("magpie");
-	const [magpieApiKey, setMagpieApiKey] = useState("");
-	const [magpieBaseUrl, setMagpieBaseUrl] = useState("");
-	const [magpieResult, setMagpieResult] = useState<string | null>(null);
 
 	const loadStatus = useCallback(async () => {
 		setLoading(true);
@@ -94,6 +94,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 				if (payload.type === "complete") {
 					void loadStatus();
 					onChangedRef.current?.();
+					onFeedbackRef.current?.(`Authenticated ${payload.providerId} on ${nodeName}`);
 				}
 			} else if (event.type === "models.login_prompt") {
 				setLogin((prev) => {
@@ -114,7 +115,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 				});
 			}
 		});
-	}, [client, nodeId, loadStatus]);
+	}, [client, nodeId, nodeName, loadStatus]);
 
 	const startLogin = async (providerId: string, authType: ModelAuthType) => {
 		setBusy(true);
@@ -173,36 +174,7 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 			await client.modelsLogout(nodeId, providerId);
 			await loadStatus();
 			onChanged?.();
-		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	const syncMagpie = async () => {
-		if (!magpieApiKey.trim()) return;
-		setBusy(true);
-		setError(null);
-		setMagpieResult(null);
-		try {
-			const res = await client.modelsSyncMagpie(nodeId, {
-				providerId: magpieProvider.trim() || undefined,
-				apiKey: magpieApiKey.trim(),
-				...(magpieBaseUrl.trim() ? { baseUrl: magpieBaseUrl.trim() } : {}),
-			});
-			setMagpieApiKey("");
-			const modelSuffix =
-				typeof res.modelCount === "number" && res.modelCount > 0 ? ` (${res.modelCount} models discovered)` : "";
-			setMagpieResult(
-				res.synced
-					? res.error
-						? `Synced ${res.providerId ?? magpieProvider} to ${nodeName}, but discovery reported: ${res.error}`
-						: `Synced freshly entered ${res.providerId ?? magpieProvider} credential to ${nodeName}${modelSuffix}.`
-					: "Credential was not synced.",
-			);
-			await loadStatus();
-			if (res.synced) onChanged?.();
+			onFeedbackRef.current?.(`Logged out ${providerId} on ${nodeName}`);
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
@@ -211,216 +183,207 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 	};
 
 	return (
-		<section className={cx(embedded ? "space-y-3" : "border-t border-line pt-4")} data-models-panel={nodeId}>
-			<div className="flex flex-wrap items-center justify-between gap-2">
-				{!embedded ? (
+		<section className={cx(embedded ? "space-y-2.5" : "border-t border-line pt-4")} data-models-panel={nodeId}>
+			{!embedded && (
+				<div className="flex items-center justify-between gap-2">
 					<div>
-						<h3 className="text-[13.5px] font-semibold text-ink">Direct Providers · {nodeName}</h3>
-						<p className="text-[12px] text-muted">Configure provider credentials directly on this node over E2E encrypted RPC.</p>
+						<h3 className="text-[14px] font-semibold text-ink">Direct providers · {nodeName}</h3>
+						<p className="text-[12px] text-muted">Local OAuth or API-key credentials stored on this node over E2E RPC.</p>
 					</div>
-				) : (
-					<div className="text-[12px] text-muted">Configure provider credentials on {nodeName} over E2E encrypted RPC.</div>
-				)}
-				<div className="flex items-center gap-2">
 					<button
 						type="button"
-						className={cx(BUTTON.secondary, "h-7 px-2.5 text-[12px]")}
-						onClick={() => setShowMagpie((v) => !v)}
-						data-toggle-magpie=""
+						disabled={loading}
+						onClick={() => void loadStatus()}
+						title="Refresh providers"
+						aria-label="Refresh providers"
+						className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 					>
-						Push Credential to Node
-					</button>
-					<button type="button" className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")} disabled={loading} onClick={() => void loadStatus()}>
-						Refresh
+						<Icon name="refresh" size={13} />
 					</button>
 				</div>
-			</div>
+			)}
 
 			{error && (
-				<div className="mt-3">
-					<Callout tone="red">
-						{error}
-						{errorReqId && (
-							<span className="ml-2 font-mono text-[11px]" data-models-error-req-id={errorReqId}>
-								Request ID: {errorReqId}
-							</span>
+				<Callout tone="red">
+					<span className="text-[12px]">{error}</span>
+					{errorReqId && (
+						<span className="ml-2 font-mono text-[11px] text-muted" data-models-error-req-id={errorReqId}>
+							Request ID: {errorReqId}
+						</span>
+					)}
+				</Callout>
+			)}
+
+			{login && (
+				<div data-models-login-flow={login.loginId}>
+					<Callout
+						tone={login.status === "error" ? "red" : login.status === "complete" ? "green" : "neutral"}
+						title={
+							<div className="flex items-center justify-between gap-2">
+								<span className="text-[12px] font-medium text-ink">
+									Login: {login.providerId} · <span className="capitalize">{login.status}</span>
+								</span>
+								{login.status === "running" ? (
+									<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void cancelLogin()} data-models-login-cancel="">
+										Cancel
+									</Button>
+								) : (
+									<Button type="button" variant="ghost" size="sm" onClick={() => setLogin(null)}>
+										Dismiss
+									</Button>
+								)}
+							</div>
+						}
+					>
+						{login.events.length > 0 && (
+							<ul className="mt-1 space-y-1 text-[12px]">
+								{login.events.map((ev, index) => (
+									<li key={index} className="text-muted">
+										{ev.type === "auth_url" ? (
+											<>
+												<a href={ev.url} target="_blank" rel="noreferrer" className="text-ink underline underline-offset-2">
+													{ev.url}
+												</a>
+												{ev.instructions && <span className="ml-1.5">{ev.instructions}</span>}
+											</>
+										) : ev.type === "device_code" ? (
+											<>
+												Code <code className="code-chip">{ev.userCode}</code> at{" "}
+												<a href={ev.verificationUri} target="_blank" rel="noreferrer" className="text-ink underline underline-offset-2">
+													{ev.verificationUri}
+												</a>
+											</>
+										) : ev.type === "info" || ev.type === "progress" || ev.type === "error" ? (
+											<span>{ev.message}</span>
+										) : ev.type === "complete" ? (
+											<span className="text-green">Authenticated {ev.providerId} ({ev.authType}).</span>
+										) : (
+											<span>Cancelled{ev.reason ? `: ${ev.reason}` : "."}</span>
+										)}
+									</li>
+								))}
+							</ul>
+						)}
+						{login.prompt && (
+							<form
+								className="mt-2.5 flex flex-wrap items-center gap-2"
+								onSubmit={(event) => {
+									event.preventDefault();
+									void respondPrompt(false);
+								}}
+								data-models-login-prompt={login.prompt.promptId}
+							>
+								<label className="w-full text-[12px] font-medium text-ink">{login.prompt.spec.message}</label>
+								{login.prompt.spec.type === "select" ? (
+									<select
+										value={promptValue}
+										onChange={(event) => setPromptValue(event.target.value)}
+										className="h-7 rounded-[4px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
+									>
+										<option value="">Choose…</option>
+										{login.prompt.spec.options.map((opt) => (
+											<option key={opt.id} value={opt.id}>
+												{opt.label}
+											</option>
+										))}
+									</select>
+								) : (
+									<Input
+										type={login.prompt.spec.type === "secret" ? "password" : "text"}
+										value={promptValue}
+										onChange={(event) => setPromptValue(event.target.value)}
+										placeholder={login.prompt.spec.placeholder ?? "Enter response…"}
+										className="min-w-[180px] flex-1"
+									/>
+								)}
+								<Button type="submit" disabled={busy}>
+									Submit
+								</Button>
+								<Button type="button" variant="outline" disabled={busy} onClick={() => void respondPrompt(true)}>
+									Cancel
+								</Button>
+							</form>
 						)}
 					</Callout>
 				</div>
 			)}
 
-			{login && (
-				<div className="mt-3 rounded-sm border border-accent/40 bg-accent-soft/20 p-3 text-[12.5px]" data-models-login-flow={login.loginId}>
-					<div className="flex items-center justify-between gap-2">
-						<span className="font-medium text-ink">
-							Login: {login.providerId} · <span className="capitalize">{login.status}</span>
-						</span>
-						{login.status === "running" ? (
-							<button type="button" className={cx(BUTTON.secondary, "h-6 px-2 text-[11.5px]")} disabled={busy} onClick={() => void cancelLogin()} data-models-login-cancel="">
-								Cancel
-							</button>
-						) : (
-							<button type="button" className={cx(BUTTON.quiet, "h-6 px-2 text-[11.5px]")} onClick={() => setLogin(null)}>
-								Dismiss
-							</button>
-						)}
-					</div>
-					{login.events.length > 0 && (
-						<ul className="mt-2 space-y-1 text-[12px]">
-							{login.events.map((ev, index) => (
-								<li key={index} className="text-muted">
-									{ev.type === "auth_url" ? (
-										<>
-											<a href={ev.url} target="_blank" rel="noreferrer" className="text-accent underline">
-												{ev.url}
-											</a>
-											{ev.instructions && <span className="ml-1.5">{ev.instructions}</span>}
-										</>
-									) : ev.type === "device_code" ? (
-										<>
-											Code <code className="code-chip">{ev.userCode}</code> at{" "}
-											<a href={ev.verificationUri} target="_blank" rel="noreferrer" className="text-accent underline">
-												{ev.verificationUri}
-											</a>
-										</>
-									) : ev.type === "info" || ev.type === "progress" || ev.type === "error" ? (
-										<span>{ev.message}</span>
-									) : ev.type === "complete" ? (
-										<span className="text-green">Authenticated {ev.providerId} ({ev.authType}).</span>
-									) : (
-										<span>Cancelled{ev.reason ? `: ${ev.reason}` : "."}</span>
-									)}
-								</li>
-							))}
-						</ul>
-					)}
-					{login.prompt && (
-						<form
-							className="mt-2.5 flex flex-wrap items-center gap-2"
-							onSubmit={(event) => {
-								event.preventDefault();
-								void respondPrompt(false);
-							}}
-							data-models-login-prompt={login.prompt.promptId}
-						>
-							<label className="w-full text-[12px] font-medium text-ink">{login.prompt.spec.message}</label>
-							{login.prompt.spec.type === "select" ? (
-								<select
-									value={promptValue}
-									onChange={(event) => setPromptValue(event.target.value)}
-									className="h-8 rounded-sm border border-line-strong bg-page px-2 text-[12.5px]"
-								>
-									<option value="">Choose…</option>
-									{login.prompt.spec.options.map((opt) => (
-										<option key={opt.id} value={opt.id}>
-											{opt.label}
-										</option>
-									))}
-								</select>
-							) : (
-								<input
-									type={login.prompt.spec.type === "secret" ? "password" : "text"}
-									value={promptValue}
-									onChange={(event) => setPromptValue(event.target.value)}
-									placeholder={login.prompt.spec.placeholder ?? "Enter response…"}
-									className="h-8 min-w-[200px] flex-1 rounded-sm border border-line-strong bg-page px-2.5 text-[12.5px]"
-								/>
-							)}
-							<button type="submit" className={cx(BUTTON.primary, "h-8 px-3 text-[12px]")} disabled={busy}>
-								Submit
-							</button>
-							<button type="button" className={cx(BUTTON.secondary, "h-8 px-2.5 text-[12px]")} disabled={busy} onClick={() => void respondPrompt(true)}>
-								Cancel prompt
-							</button>
-						</form>
-					)}
-				</div>
-			)}
-
-			{showMagpie && (
-				<div className="mt-3 border-y border-line bg-sidebar/45 px-3 py-3 text-[12.5px]" data-magpie-sync-form="">
-					<div className="font-medium text-ink">Push Direct API Key to {nodeName}</div>
-					<p className="mt-0.5 text-[11.5px] text-muted">
-						Pushes freshly entered credentials directly to this node only; existing credentials on disk are never read back or exported.
-					</p>
-					<div className="mt-2 grid gap-2 sm:grid-cols-3">
-						<input
-							value={magpieProvider}
-							onChange={(event) => setMagpieProvider(event.target.value)}
-							placeholder="Provider (e.g. magpie)"
-							aria-label="Magpie provider"
-							className="h-8 rounded-[4px] border border-line-strong bg-page px-2 text-[12.5px] outline-none focus:border-accent"
-						/>
-						<input
-							type="password"
-							value={magpieApiKey}
-							onChange={(event) => setMagpieApiKey(event.target.value)}
-							placeholder="Fresh API key / token"
-							aria-label="Magpie API key"
-							className="h-8 rounded-[4px] border border-line-strong bg-page px-2 text-[12.5px] outline-none focus:border-accent"
-						/>
-						<input
-							value={magpieBaseUrl}
-							onChange={(event) => setMagpieBaseUrl(event.target.value)}
-							placeholder="Optional base URL"
-							aria-label="Magpie base URL"
-							className="h-8 rounded-[4px] border border-line-strong bg-page px-2 text-[12.5px] outline-none focus:border-accent"
-						/>
-					</div>
-					<div className="mt-2 flex items-center gap-2">
-						<button type="button" className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")} disabled={busy || !magpieApiKey.trim()} onClick={() => void syncMagpie()} data-magpie-sync-submit="">
-							Push credential
-						</button>
-						{magpieResult && <span className="text-[12px] text-green">{magpieResult}</span>}
-					</div>
-				</div>
-			)}
-
-			<div className="mt-3 border-t border-line">
+			<div className="border-t border-line">
 				{loading ? (
-					<div className="py-3 text-[12.5px] text-muted">Loading providers…</div>
+					<div className="py-3 text-[12px] text-muted">Loading providers…</div>
 				) : providers.length === 0 ? (
-					<div className="py-3 text-[12.5px] text-muted">No model providers reported by this node.</div>
+					<div className="py-3 text-[12px] text-muted">No model providers reported by this node.</div>
 				) : (
 					providers.map((item) => {
 						const defaultAuth: ModelAuthType = item.authTypes.includes("oauth") ? "oauth" : (item.authTypes[0] ?? "api_key");
 						return (
-							<div key={item.providerId} className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-1 py-2 text-[12.5px] hover:bg-hover/60" data-model-provider={item.providerId}>
-								<div className="min-w-0">
+							<div
+								key={item.providerId}
+								data-model-provider={item.providerId}
+								className="flex items-center justify-between gap-3 border-b border-line py-2.5 text-[13px]"
+							>
+								<div className="min-w-0 flex-1">
 									<div className="flex items-center gap-2">
-										<span className="font-medium text-ink">{item.name || item.providerId}</span>
-										<Pill tone={item.configured ? "green" : "neutral"}>{item.configured ? "Configured" : "Not configured"}</Pill>
-										{item.activeType && <span className="text-[11px] text-muted">{item.activeType}</span>}
+										<span
+											className={cx("size-1.5 shrink-0 rounded-full", item.configured ? "bg-green" : "bg-subtle/45")}
+											title={item.configured ? "Connected" : "Not configured"}
+										/>
+										<span className="truncate font-medium text-ink">{item.name || item.providerId}</span>
+										{item.configured && item.activeType && (
+											<span
+												className="inline-flex items-center text-subtle"
+												title={`Authenticated via ${item.activeType}`}
+											>
+												<Icon name={item.activeType === "oauth" ? "shield" : "key"} size={12} />
+											</span>
+										)}
 									</div>
 									{item.models && item.models.length > 0 && (
-										<div className="mt-0.5 font-mono text-[11px] text-muted">
+										<div className="mt-0.5 truncate pl-3.5 font-mono text-[11px] text-subtle">
 											{item.models
-												.slice(0, 3)
+												.slice(0, 4)
 												.map((m) => m.id)
 												.join(", ")}
 										</div>
 									)}
 								</div>
-								<div className="flex items-center gap-1.5">
-									<button
-										type="button"
-										className={cx(BUTTON.secondary, "h-7 px-2.5 text-[12px]")}
-										disabled={busy || login?.status === "running"}
-										onClick={() => void startLogin(item.providerId, defaultAuth)}
-										data-provider-login={item.providerId}
-									>
-										{item.configured ? "Re-authenticate" : "Sign in"}
-									</button>
-									{item.configured && (
-										<button
+								<div className="flex shrink-0 items-center gap-1">
+									{item.configured ? (
+										<>
+											<button
+												type="button"
+												disabled={busy || login?.status === "running"}
+												onClick={() => void startLogin(item.providerId, defaultAuth)}
+												title={`Re-authenticate ${item.name || item.providerId}`}
+												aria-label={`Re-authenticate ${item.name || item.providerId}`}
+												data-provider-login={item.providerId}
+												className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+											>
+												<Icon name="refresh" size={13} />
+											</button>
+											<button
+												type="button"
+												disabled={busy}
+												onClick={() => void logoutProvider(item.providerId)}
+												title={`Log out ${item.name || item.providerId}`}
+												aria-label={`Log out ${item.name || item.providerId}`}
+												data-provider-logout={item.providerId}
+												className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:opacity-50"
+											>
+												<Icon name="signOut" size={13} />
+											</button>
+										</>
+									) : (
+										<Button
 											type="button"
-											className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-											disabled={busy}
-											onClick={() => void logoutProvider(item.providerId)}
-											data-provider-logout={item.providerId}
+											variant="outline"
+											disabled={busy || login?.status === "running"}
+											onClick={() => void startLogin(item.providerId, defaultAuth)}
+											data-provider-login={item.providerId}
 										>
-											Log out
-										</button>
+											<Icon name="logIn" size={13} />
+											<span>Sign in</span>
+										</Button>
 									)}
 								</div>
 							</div>

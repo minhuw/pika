@@ -224,7 +224,7 @@ describe("deleting a project", () => {
 
 	it("asks for the project's name and states what goes", async () => {
 		const server = settingsServer();
-		renderApp("/settings", server.fetch);
+		renderApp("/settings/publishing", server.fetch);
 		const pikaRow = await waitFor(() => {
 			const element = document.querySelector('[data-publishing-project="pika"]');
 			expect(element).toBeTruthy();
@@ -253,7 +253,7 @@ describe("deleting a project", () => {
 	it("ignores Cancel, Escape, and the backdrop while the deletion runs", async () => {
 		const server = settingsServer();
 		const holding = holdingDeletes(server.fetch);
-		renderApp("/settings", holding.fetch);
+		renderApp("/settings/publishing", holding.fetch);
 		fireEvent.click(await screen.findByRole("button", { name: "Delete project my widgets" }));
 		const dialog = await screen.findByRole("dialog");
 		await waitFor(() => expect(dialog.textContent).toMatch(/This deletes 1 session/));
@@ -272,7 +272,7 @@ describe("deleting a project", () => {
 
 	it("closes on Escape without deleting", async () => {
 		const server = settingsServer();
-		renderApp("/settings", server.fetch);
+		renderApp("/settings/publishing", server.fetch);
 		fireEvent.click(await screen.findByRole("button", { name: "Delete project pika" }));
 		await screen.findByRole("dialog");
 		fireEvent.keyDown(window, { key: "Escape" });

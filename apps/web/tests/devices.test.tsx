@@ -41,20 +41,23 @@ afterEach(() => {
 });
 
 describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
-	it("is linked from the band's More menu as Nodes and keeps /devices compatible", async () => {
-		renderApp("/", createFakeServer({}).fetch);
+	it("links Settings from the band's More menu and redirects /nodes and /devices to /settings/nodes", async () => {
+		const view = renderApp("/", createFakeServer({}).fetch);
 		const nav = await screen.findByRole("navigation", { name: "Main" });
 		await within(nav).findByRole("link", { name: "Active sessions" });
 		const more = within(nav).getByRole("button", { name: "More" });
 		fireEvent.click(more);
 		const items = (await screen.findAllByRole("menuitem")).map((el) => el.textContent);
-		expect(items).toEqual(["Chatrooms", "Memory", "Extensions", "Nodes", "Documentation", "Settings"]);
-		fireEvent.click(screen.getByRole("menuitem", { name: "Nodes" }));
-		expect(await screen.findByRole("heading", { name: "Nodes", level: 1 })).toBeTruthy();
-		expect(within(nav).getByRole("button", { name: "More" }).getAttribute("aria-current")).toBe("true");
+		expect(items).toEqual(["Chatrooms", "Memory", "Extensions", "Documentation", "Settings"]);
+		fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
+		await waitFor(() => expect(document.querySelector("[data-client-settings='general']")).not.toBeNull());
+		view.unmount();
+
+		renderApp("/devices", createFakeServer({}).fetch);
+		await waitFor(() => expect(document.querySelector("[data-client-settings='nodes']")).not.toBeNull());
 	});
 
-	it("lists v2 nodes, toggles readAccess (defaulting off), renames, revokes, and adopts legacy v26 devices", async () => {
+	it("lists v2 nodes, drills into node detail, toggles readAccess (defaulting off), renames inline, revokes, and adopts legacy v26 devices", async () => {
 		const server = signedIn({
 			nodes: [
 				makeNode("node-alpha", { name: "Alpha Mac", readAccess: false }),
@@ -64,22 +67,23 @@ describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
 		renderApp("/nodes", server.fetch);
 		await waitFor(() => expect(document.querySelectorAll("[data-node]")).toHaveLength(2));
 
-		const alphaRow = document.querySelector<HTMLElement>("[data-node='node-alpha']")!;
-		expect(alphaRow.querySelector("[data-read-access]")!.getAttribute("data-read-access")).toBe("off");
+		// Drill down into Alpha Mac
+		fireEvent.click(document.querySelector("[data-open-node='node-alpha']")!);
+		await waitFor(() => expect(document.querySelector("[data-node-detail='node-alpha']")).not.toBeNull());
+		expect(document.querySelector("[data-read-access]")!.getAttribute("data-read-access")).toBe("off");
 
 		// Toggle readAccess ON -> PATCH /api/v1/nodes/node-alpha
-		fireEvent.click(within(alphaRow).getByRole("switch", { name: "Agents can read on Alpha Mac" }));
-		await waitFor(() => expect(alphaRow.querySelector("[data-read-access]")!.getAttribute("data-read-access")).toBe("on"));
+		fireEvent.click(screen.getByRole("switch", { name: "Agents can read on Alpha Mac" }));
+		await waitFor(() => expect(document.querySelector("[data-read-access]")!.getAttribute("data-read-access")).toBe("on"));
 		expect(server.mutations).toContainEqual(
 			expect.objectContaining({ method: "PATCH", path: "/api/v1/nodes/node-alpha", body: { readAccess: true } }),
 		);
 
-		// Rename Alpha Mac -> Studio Alpha
-		fireEvent.click(within(alphaRow).getByRole("button", { name: "Rename Alpha Mac" }));
-		const renameDialog = await screen.findByRole("dialog");
-		fireEvent.change(within(renameDialog).getByLabelText("Node name"), { target: { value: "Studio Alpha" } });
-		fireEvent.click(within(renameDialog).getByRole("button", { name: "Rename" }));
-		await waitFor(() => expect(screen.getByText("Studio Alpha")).toBeTruthy());
+		// Inline rename Alpha Mac -> Studio Alpha
+		fireEvent.click(document.querySelector("[data-rename-node-btn='node-alpha']")!);
+		fireEvent.change(document.querySelector("[data-rename-node-input]")!, { target: { value: "Studio Alpha" } });
+		fireEvent.click(document.querySelector("[data-rename-node-save]")!);
+		await waitFor(() => expect(screen.getByRole("heading", { name: "Studio Alpha", level: 2 })).toBeTruthy());
 
 		// Adopt legacy v26 device -> POST /api/v1/nodes/node-alpha/adopt-device
 		fireEvent.click(document.querySelector("[data-adopt-device-btn='node-alpha']")!);
@@ -89,10 +93,13 @@ describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
 		await waitFor(() => expect(screen.getByText(/4 sessions, 2 memory scopes rebound/i)).toBeTruthy());
 		expect(document.querySelector("[data-adopted-devices='dev-v26-old']")).not.toBeNull();
 
-		// Revoke Beta Linux -> DELETE /api/v1/nodes/node-beta
-		fireEvent.click(screen.getByRole("button", { name: "Revoke Beta Linux" }));
-		const revokeDialog = await screen.findByRole("dialog");
-		fireEvent.click(within(revokeDialog).getByRole("button", { name: "Revoke" }));
+		// Return to fleet list via breadcrumb, drill into Beta Linux, and revoke -> DELETE /api/v1/nodes/node-beta
+		fireEvent.click(document.querySelector("[data-node-detail-back]")!);
+		await waitFor(() => expect(document.querySelector("[data-open-node='node-beta']")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-open-node='node-beta']")!);
+		await waitFor(() => expect(document.querySelector("[data-node-detail='node-beta']")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-revoke-node-btn='node-beta']")!);
+		fireEvent.click(document.querySelector("[data-confirm-revoke-node]")!);
 		await waitFor(() => expect(document.querySelector("[data-node='node-beta']")).toBeNull());
 	});
 
@@ -159,7 +166,7 @@ describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
 		expect(banner.textContent).toContain("loginctl enable-linger");
 	});
 
-	it("lists browser sessions and signs out another browser", async () => {
+	it("lists browser sessions in Settings › Account & Sessions and signs out another browser", async () => {
 		const server = signedIn({
 			nodes: [],
 			browserSessions: [
@@ -167,7 +174,7 @@ describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
 				browserSession("other", { userAgent: SAFARI_MAC, ip: "10.0.0.9" }),
 			],
 		});
-		renderApp("/nodes", server.fetch);
+		renderApp("/settings/sessions", server.fetch);
 		await waitFor(() => expect(document.querySelectorAll("[data-browser-session]")).toHaveLength(2));
 		fireEvent.click(screen.getByRole("button", { name: "Sign out Safari 18 on macOS" }));
 		await waitFor(() => expect(document.querySelectorAll("[data-browser-session]")).toHaveLength(1));
@@ -233,7 +240,7 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		client.dispose();
 	});
 
-	it("runs cancelable Models & Providers login flow (events + prompt + cancel) and Sync Magpie to Nodes", async () => {
+	it("runs cancelable Models & Providers login flow (events + prompt + cancel)", async () => {
 		const calls: ClientMessage[] = [];
 		const { fake, client } = await connectedClient((msg, node) => {
 			if (!("id" in msg)) return;
@@ -251,9 +258,6 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 			} else if (msg.type === "models.login_respond" || msg.type === "models.login_cancel") {
 				calls.push(msg);
 				void node.send({ type: "reply", id: msg.id, result: {} } as NodeMessage);
-			} else if (msg.type === "models.sync_magpie") {
-				calls.push(msg);
-				void node.send({ type: "reply", id: msg.id, result: { synced: true, providerId: "anthropic" } } as NodeMessage);
 			}
 		});
 
@@ -273,14 +277,6 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 
 		fireEvent.click(document.querySelector("[data-models-login-cancel]")!);
 		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "models.login_cancel", loginId: "login-9" })));
-
-		// Sync Magpie to Nodes (freshly entered credentials only)
-		fireEvent.click(document.querySelector("[data-toggle-magpie]")!);
-		fireEvent.change(screen.getByLabelText("Magpie API key"), { target: { value: "sk-ant-fresh-123" } });
-		fireEvent.click(document.querySelector("[data-magpie-sync-submit]")!);
-		await waitFor(() =>
-			expect(calls).toContainEqual(expect.objectContaining({ type: "models.sync_magpie", apiKey: "sk-ant-fresh-123" })),
-		);
 		client.dispose();
 	});
 

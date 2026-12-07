@@ -110,11 +110,15 @@ describe("SettingsPage & MagpieSettingsSection", () => {
 
 		const urlInput = (await screen.findByLabelText("Default Gateway URL")) as HTMLInputElement;
 		const keyInput = screen.getByLabelText("API Key") as HTMLInputElement;
+		// Per-node URL overrides start collapsed; expand to edit per-node overrides.
+		fireEvent.click(document.querySelector("[data-magpie-overrides-toggle]")!);
 		const macOverride = screen.getByLabelText("Gateway URL override for MacBook Pro") as HTMLInputElement;
 
 		fireEvent.change(urlInput, { target: { value: "https://magpie.example.dev" } });
 		fireEvent.change(keyInput, { target: { value: "mgp_test_key_4321" } });
 		fireEvent.change(macOverride, { target: { value: "http://127.0.0.1:3425" } });
+		// Dirty state reveals the floating unsaved-changes bar.
+		expect(document.querySelector("[data-magpie-sticky-bar]")).not.toBeNull();
 		fireEvent.click(screen.getByRole("button", { name: "Save & Sync All Nodes" }));
 
 		await waitFor(() => expect(sentPuts).toHaveLength(1));
@@ -131,8 +135,9 @@ describe("SettingsPage & MagpieSettingsSection", () => {
 		await waitFor(() => expect(keyInput.value).toBe(""));
 		expect(document.body.textContent).not.toContain("mgp_test_key_4321");
 		expect(document.body.textContent).toContain("••••4321");
-		expect(document.body.textContent).toContain("Synced · rev #1 · 9 models");
-		expect(document.body.textContent).toContain("Pending · syncs on connect");
+		expect(document.querySelector("[data-magpie-sync-summary]")?.textContent).toBe("1/2 synced");
+		expect(document.querySelector("[data-magpie-node-status='node-mac']")?.getAttribute("aria-label")).toBe("Synced · rev #1 · 9 models");
+		expect(document.querySelector("[data-magpie-node-status='node-linux']")?.getAttribute("aria-label")).toBe("Pending · syncs on connect");
 		expect(onRefreshAllModels).toHaveBeenCalled();
 
 		// Disconnect clears vault state
@@ -140,8 +145,8 @@ describe("SettingsPage & MagpieSettingsSection", () => {
 		await waitFor(() => expect(deletedCount).toBe(1));
 		await waitFor(() => expect(urlInput.value).toBe(""));
 
-		// Appearance tab switches theme immediately
-		fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+		// General section switches theme immediately
+		fireEvent.click(document.querySelector("[data-client-settings-nav='general']")!);
 		fireEvent.click(await screen.findByRole("radio", { name: "Dark" }));
 		expect(document.documentElement.dataset.theme).toBe("dark");
 		expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");

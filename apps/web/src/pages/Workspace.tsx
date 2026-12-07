@@ -3,7 +3,6 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 import { useSignOut } from "../components/Layout";
 import { ModelMark } from "../components/ModelName";
 import { BUTTON, Callout, cx } from "../components/ui";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../components/ui-shadcn/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../components/ui-shadcn/dropdown-menu";
 import { PortalContainer } from "../components/ui-shadcn/portal";
 import { useApi, type PikaApi } from "../lib/api";
@@ -43,7 +42,6 @@ import {
 	type ServiceTier,
 	type TerminalInfo,
 } from "../nodes/contract";
-import { ModelsPanel } from "../nodes/ModelsPanel";
 import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
 import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChanges, usePageVisible } from "../nodes/FilePanel";
@@ -68,7 +66,7 @@ import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from 
 import { Splitter } from "../nodes/Splitter";
 import { ActivityRail } from "../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, SidebarGlyph, WorkspaceTopStrip } from "../nodes/chrome/Chrome";
-import { ClientSettingsView, type ClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
+import { ClientSettingsView, isClientSettingsSection, type ClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
 import {
 	buildQuickRoots,
 	extractLocalNodeIdentity,
@@ -89,7 +87,6 @@ import {
 	AddCheckoutDialog,
 	CheckoutSettingsDialog,
 	ConfirmDialog,
-	KeysHelp,
 	NewWorktreeDialog,
 	preloadOverlays,
 	QuickOpen,
@@ -224,7 +221,6 @@ function WorkspacePageInner() {
 	const signOut = useSignOut();
 	const { theme, toggle } = useTheme();
 	const { pathname } = useLocation();
-	const [help, setHelp] = useState(false);
 	const [fallbackDomain, setFallbackDomain] = useState<ShellDomain>("agents");
 	const [fallbackPikaSection, setFallbackPikaSection] = useState<PikaArchiveSection>("sessions");
 	const [fallbackSidebarOpen, setFallbackSidebarOpen] = useState(true);
@@ -240,14 +236,26 @@ function WorkspacePageInner() {
 	const isFallback = routeView === "workspace" && (health.isPending || !health.data?.features?.includes("nodes"));
 	useEffect(() => {
 		if (!isFallback) return;
-		const onOpenSettings = () => setFallbackSettingsSection("general");
+		const onOpenSettings = (event: Event) => {
+			const detail = (event as CustomEvent<{ section?: unknown }>).detail;
+			const next = isClientSettingsSection(detail?.section) ? detail.section : "general";
+			setFallbackSettingsSection(next);
+		};
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || event.isComposing) return;
+			if (document.querySelector("[data-keys-recording]")) return;
 			const action = resolveKey(currentKeymap(), event, focusOf(event.target));
-			if (action !== "settings") return;
-			event.preventDefault();
-			event.stopPropagation();
-			setFallbackSettingsSection((current) => (current ? null : "general"));
+			if (action === "settings") {
+				event.preventDefault();
+				event.stopPropagation();
+				setFallbackSettingsSection((current) => (current ? null : "general"));
+				return;
+			}
+			if (action === "help" && !document.querySelector("[data-client-settings]")) {
+				event.preventDefault();
+				event.stopPropagation();
+				setFallbackSettingsSection("shortcuts");
+			}
 		};
 		window.addEventListener("pika:open-settings", onOpenSettings);
 		window.addEventListener("keydown", onKeyDown, true);
@@ -280,10 +288,8 @@ function WorkspacePageInner() {
 						{...(health.data?.revision ? { revision: health.data.revision } : {})}
 						theme={theme}
 						onTheme={toggle}
-						onSettings={() => setFallbackSettingsSection("general")}
-						onHelp={() => setHelp(true)}
-						onDocs={() => navigate("/docs")}
-						{...(signOut ? { onSignOut: () => void signOut() } : {})}
+						settingsOpen={Boolean(fallbackSettingsSection)}
+						onSettings={() => setFallbackSettingsSection((current) => (current ? null : "general"))}
 					/>
 				}
 				sidebar={
@@ -318,27 +324,31 @@ function WorkspacePageInner() {
 					/>
 				}
 				overlays={
-					<>
-						{fallbackSettingsSection && (
-							<ClientSettingsView
-								section={fallbackSettingsSection}
-								onSelectSection={setFallbackSettingsSection}
-								onClose={() => setFallbackSettingsSection(null)}
-								darwinDesktop={darwinDesktop}
-								socket="loading"
-								onlineNodes={0}
-								totalNodes={0}
-								{...(health.data?.version ? { version: health.data.version } : {})}
-								{...(health.data?.revision ? { revision: health.data.revision } : {})}
-								onDocs={() => {
-									setFallbackSettingsSection(null);
-									navigate("/docs");
-								}}
-								{...(signOut ? { onSignOut: () => void signOut() } : {})}
-							/>
-						)}
-						{help && <KeysHelp onClose={() => setHelp(false)} />}
-					</>
+					fallbackSettingsSection ? (
+						<ClientSettingsView
+							section={fallbackSettingsSection}
+							onSelectSection={setFallbackSettingsSection}
+							onClose={() => setFallbackSettingsSection(null)}
+							darwinDesktop={darwinDesktop}
+							socket="loading"
+							onlineNodes={0}
+							totalNodes={0}
+							{...(health.data?.version ? { version: health.data.version } : {})}
+							{...(health.data?.revision ? { revision: health.data.revision } : {})}
+							onDocs={() => {
+								setFallbackSettingsSection(null);
+								navigate("/docs");
+							}}
+							onOpenStatisticsVisitors={() => {
+								setFallbackSettingsSection(null);
+								setFallbackDomain("pika");
+								setFallbackPikaSection("statistics");
+								setFallbackSidebarOpen(true);
+								navigate("/workspace?view=visitors");
+							}}
+							{...(signOut ? { onSignOut: () => void signOut() } : {})}
+						/>
+					) : undefined
 				}
 			>
 				{fallbackDomain === "pika" ? (
@@ -592,7 +602,7 @@ function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
 				if (action !== "mode.switcher" || !document.querySelector("[data-mode-arc-overlay]")) return;
 			}
 			if (document.querySelector("[data-client-settings]")) {
-				if (action !== "settings") return;
+				if (document.querySelector("[data-keys-recording]") || action !== "settings") return;
 			}
 			const run = action && commands.current[action];
 			if (!run || run() === false) return;
@@ -979,7 +989,6 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		// keysVersion: a key learned regroups.
 	}, [snapshot, keys, keysVersion, workspaceProjects]);
 	const [quickOpen, setQuickOpen] = useState(false);
-	const [help, setHelp] = useState(false);
 	const [modeSwitcherOpen, setModeSwitcherOpen] = useState(false);
 	const [codeTermOpen, setCodeTermOpen] = useState(false);
 	const [companionWidth, setCompanionWidth] = useState(DEFAULT_COMPANION_WIDTH);
@@ -1014,8 +1023,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [removingWorktree, setRemovingWorktree] = useState<RemovingWorktree | null>(null);
 	const [editingSettings, setEditingSettings] = useState<{ node: string; checkoutId: string } | null>(null);
 	const [spawningAgent, setSpawningAgent] = useState<{ node: string; place: string } | null>(null);
-	const [managingModels, setManagingModels] = useState<{ node: string; providerId?: string } | null>(null);
 	const [clientSettingsSection, setClientSettingsSection] = useState<ClientSettingsSection | null>(null);
+	const [settingsDirectNodeId, setSettingsDirectNodeId] = useState<string | undefined>(undefined);
 	const [deletingAgent, setDeletingAgent] = useState<{ node: string; agent: AgentInfo } | null>(null);
 	const [unreadAgents, setUnreadAgents] = useState<ReadonlySet<string>>(() => new Set());
 	const [repairing, setRepairing] = useState<string | null>(null);
@@ -1028,14 +1037,28 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 	const [permission, requestPermission] = useNotificationPermission();
 	const { catalogs: modelCatalogs, refreshModels } = useNodeModelCatalog(client, snapshot);
-	const openClientSettings = useCallback((section: ClientSettingsSection = "general") => {
+	const aggregatedModelProviders = useMemo(() => {
+		const list: AgentModelProviderCatalog[] = [];
+		for (const providers of modelCatalogs.values()) list.push(...providers);
+		return list;
+	}, [modelCatalogs]);
+	const openClientSettings = useCallback((section: ClientSettingsSection = "general", directNodeId?: string) => {
+		setSettingsDirectNodeId(directNodeId);
 		setClientSettingsSection(section);
 	}, []);
+	const closeClientSettings = useCallback(() => {
+		setClientSettingsSection(null);
+		setSettingsDirectNodeId(undefined);
+	}, []);
 	useEffect(() => {
-		const onOpenSettings = () => setClientSettingsSection("general");
+		const onOpenSettings = (event: Event) => {
+			const detail = (event as CustomEvent<{ section?: unknown }>).detail;
+			const next = isClientSettingsSection(detail?.section) ? detail.section : "general";
+			openClientSettings(next);
+		};
 		window.addEventListener("pika:open-settings", onOpenSettings);
 		return () => window.removeEventListener("pika:open-settings", onOpenSettings);
-	}, []);
+	}, [openClientSettings]);
 	const refreshAllModels = useCallback(() => {
 		for (const view of snapshot.nodes) {
 			if (view.link.kind === "ready") void refreshModels(view.info.id);
@@ -1043,11 +1066,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	}, [refreshModels, snapshot.nodes]);
 	const handleConnectProvider = useCallback(
 		(nodeId: string, providerId?: string) => {
-			if (providerId === "magpie") {
-				openClientSettings("models");
-				return;
-			}
-			setManagingModels({ node: nodeId, ...(providerId ? { providerId } : {}) });
+			openClientSettings("models", providerId === "magpie" ? undefined : nodeId);
 		},
 		[openClientSettings],
 	);
@@ -1911,7 +1930,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		const { node, terminalId } = splitKey(key);
 		showPane(node, terminalId);
 	};
-	page.help = () => setHelp(true);
+	page.help = () => openClientSettings("shortcuts");
 	// Taken even when there is nothing to open, so the browser's print dialog never shows on this page.
 	page.quickOpen = () => {
 		if (readyFiles) setQuickOpen(true);
@@ -2987,30 +3006,31 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			{...(health.data?.revision ? { revision: health.data.revision } : {})}
 			theme={theme}
 			onTheme={onTheme}
-			onSettings={() => openClientSettings("general")}
-			{...(ready || snapshot.nodes[0]
-				? {
-						onModels: () => setManagingModels({ node: (ready ?? snapshot.nodes[0]!).info.id }),
-					}
-				: {})}
-			onHelp={() => setHelp(true)}
-			onDocs={() => navigate("/docs")}
-			{...(signOut ? { onSignOut: () => void signOut() } : {})}
+			settingsOpen={Boolean(clientSettingsSection)}
+			onSettings={() => {
+				if (clientSettingsSection) closeClientSettings();
+				else openClientSettings("general");
+			}}
 		/>
 	);
 
 	const clientSettingsOverlay = clientSettingsSection ? (
 		<ClientSettingsView
 			section={clientSettingsSection}
-			onSelectSection={setClientSettingsSection}
-			onClose={() => setClientSettingsSection(null)}
+			onSelectSection={(next) => {
+				setSettingsDirectNodeId(undefined);
+				setClientSettingsSection(next);
+			}}
+			onClose={closeClientSettings}
 			darwinDesktop={darwinDesktop}
 			workspace={{
 				client,
 				nodes: snapshot.nodes,
+				providers: aggregatedModelProviders,
 				onRefreshAllModels: refreshAllModels,
 				onAddNode: () => setAddNodeOpen(true),
 			}}
+			{...(settingsDirectNodeId ? { initialDirectProvidersNodeId: settingsDirectNodeId } : {})}
 			notificationPermission={permission}
 			onEnableNotifications={requestPermission}
 			socket={snapshot.status}
@@ -3020,8 +3040,15 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			{...(health.data?.version ? { version: health.data.version } : {})}
 			{...(health.data?.revision ? { revision: health.data.revision } : {})}
 			onDocs={() => {
-				setClientSettingsSection(null);
+				closeClientSettings();
 				navigate("/docs");
+			}}
+			onOpenStatisticsVisitors={() => {
+				closeClientSettings();
+				setDomain("pika");
+				setPikaSection("statistics");
+				setLayout({ domain: "pika", railOpen: true });
+				navigate("/workspace?view=visitors");
 			}}
 			{...(signOut ? { onSignOut: () => void signOut() } : {})}
 		/>
@@ -3041,12 +3068,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						title={domain === "conversations" ? "Conversations" : "Agents"}
 					/>
 				}
-				overlays={
-					<>
-						{clientSettingsOverlay}
-						{help && <KeysHelp onClose={() => setHelp(false)} />}
-					</>
-				}
+				overlays={clientSettingsOverlay}
 			>
 				<div className="p-8">
 					{snapshot.status === "insecure" ? (
@@ -3493,12 +3515,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						}}
 						{...(ready && place && canAgent ? { onNewThread: () => openDraftThread(ready.info.id, place), canNewThread: !busy } : {})}
 						onAddNode={() => setAddNodeOpen(true)}
-						onManageNodes={() => {
-							setDomain("pika");
-							setPikaSection("devices");
-							setLayout({ domain: "pika", railOpen: true });
-							if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
-						}}
+						onManageNodes={() => openClientSettings("nodes")}
 						activeFleetCount={Math.max(inbox.layout.working.length, onlineSessions)}
 						activeFleetLabel={relayOn ? "Active fleet" : "Sessions"}
 						onOpenActiveFleet={() => {
@@ -3538,7 +3555,6 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const overlays = (
 		<>
 			{placeMenu.menu}
-			{help && <KeysHelp onClose={() => setHelp(false)} />}
 			{quickOpen && ready && readyFiles && (
 				<QuickOpen
 					key={ready.info.id}
@@ -3607,49 +3623,6 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					/>
 				);
 			})()}
-			{managingModels && client && (
-				<Dialog
-					open
-					onOpenChange={(open) => {
-						if (!open) {
-							const targetNode = managingModels.node;
-							setManagingModels(null);
-							void refreshModels(targetNode);
-						}
-					}}
-				>
-					<DialogContent className="max-w-[680px]" data-workspace-models-dialog="">
-						<DialogTitle>Providers &amp; Models · {viewOf(managingModels.node)?.info.name ?? managingModels.node}</DialogTitle>
-						<DialogDescription>
-							Connect or manage model providers on {viewOf(managingModels.node)?.info.name ?? managingModels.node}. Newly authenticated
-							providers appear at the top of the model picker.
-						</DialogDescription>
-						<div className="mt-2 flex items-center justify-between gap-2 border-y border-line bg-sidebar/45 px-2.5 py-1.5 text-[12px]">
-							<span className="text-muted">Want Magpie synced to all nodes automatically?</span>
-							<button
-								type="button"
-								onClick={() => {
-									setManagingModels(null);
-									openClientSettings("models");
-								}}
-								data-open-magpie-settings=""
-								className="shrink-0 font-medium text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
-							>
-								Configure in Settings →
-							</button>
-						</div>
-						<div className="mt-3 max-h-[65vh] overflow-y-auto pr-0.5">
-							<ModelsPanel
-								nodeId={managingModels.node}
-								nodeName={viewOf(managingModels.node)?.info.name ?? managingModels.node}
-								client={client}
-								embedded
-								onChanged={() => void refreshModels(managingModels.node)}
-							/>
-						</div>
-					</DialogContent>
-				</Dialog>
-			)}
 			{closing && (
 				<ConfirmDialog
 					title={`Close ${closing.name}?`}
@@ -3936,12 +3909,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						providersByNode={modelCatalogs}
 						clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
 						onConnectProvider={(providerId, targetNodeId) => {
-							if (providerId === "magpie") {
-								openClientSettings("models");
-								return;
-							}
 							const targetNode = targetNodeId ?? activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;
-							if (targetNode) setManagingModels({ node: targetNode, ...(providerId ? { providerId } : {}) });
+							openClientSettings("models", providerId === "magpie" ? undefined : targetNode);
 						}}
 						onSpawnConversation={handleSpawnConversation}
 						onChangeServiceTier={handleChangeServiceTier}

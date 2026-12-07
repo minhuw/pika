@@ -1,28 +1,32 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { BUTTON, Callout, cx, ErrorState, Pill, SkeletonLines } from "./ui";
-import { ApiError, useApi, type MagpieSettingsResponse, type PutMagpieSettingsRequest } from "../lib/api";
+import { ApiError, type MagpieSettingsResponse, type PutMagpieSettingsRequest, useApi } from "../lib/api";
+import { Icon } from "./icons";
+import { Callout, cx, ErrorState, Pill, SkeletonLines } from "./ui";
+import { Button } from "./ui-shadcn/button";
+import { Input } from "./ui-shadcn/input";
 
 export const MAGPIE_SETTINGS_KEY = ["settings", "magpie"] as const;
-
-const INPUT =
-	"h-8 w-full rounded-[4px] border border-line-strong bg-page px-2.5 text-[12.5px] text-ink outline-none placeholder:text-subtle focus:border-accent disabled:opacity-55";
-
-const OVERRIDE_INPUT =
-	"h-7 w-full rounded-[4px] border border-line bg-page px-2 font-mono text-[11.5px] text-ink outline-none placeholder:text-subtle focus:border-accent disabled:opacity-55";
 
 export interface MagpieSettingsSectionProps {
 	/** Optional callback invoked after saving/clearing Magpie settings so live node model pickers refresh. */
 	onSynced?: () => void;
+	/** Optional toast feedback callback. */
+	onFeedback?: (message: string) => void;
+	/** Pre-expand the per-node URL overrides disclosure (e.g., when jumping from Nodes › <node>). */
+	defaultOverridesOpen?: boolean;
 }
 
-export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) {
+export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOpen = false }: MagpieSettingsSectionProps) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const onSyncedRef = useRef(onSynced);
 	onSyncedRef.current = onSynced;
+	const onFeedbackRef = useRef(onFeedback);
+	onFeedbackRef.current = onFeedback;
 	const timersRef = useRef<number[]>([]);
 
+	const formId = useId();
 	const urlInputId = useId();
 	const keyInputId = useId();
 
@@ -43,25 +47,45 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 	const [apiKey, setApiKey] = useState("");
 	const [clearApiKey, setClearApiKey] = useState(false);
 	const [overrides, setOverrides] = useState<Record<string, string>>({});
+	const [overridesOpen, setOverridesOpen] = useState(defaultOverridesOpen);
 	const [dirty, setDirty] = useState(false);
 	const [notice, setNotice] = useState<string | null>(null);
 	const [formError, setFormError] = useState<string | null>(null);
+	const initializedOverridesOpen = useRef(defaultOverridesOpen);
 
 	const data = query.data;
+
+	useEffect(() => {
+		if (defaultOverridesOpen) setOverridesOpen(true);
+	}, [defaultOverridesOpen]);
+
+	const syncDraftFromServer = (source: MagpieSettingsResponse) => {
+		setBaseUrl(source.baseUrl ?? "");
+		setApiKey("");
+		setClearApiKey(false);
+		const nextOverrides: Record<string, string> = {};
+		let hasAnyOverride = false;
+		for (const node of source.nodes ?? []) {
+			nextOverrides[node.nodeId] = node.overrideBaseUrl ?? "";
+			if (node.overrideBaseUrl?.trim()) hasAnyOverride = true;
+		}
+		for (const [nodeId, entry] of Object.entries(source.nodeOverrides ?? {})) {
+			if (entry?.baseUrl) {
+				nextOverrides[nodeId] = entry.baseUrl;
+				hasAnyOverride = true;
+			}
+		}
+		setOverrides(nextOverrides);
+		if (!initializedOverridesOpen.current && hasAnyOverride) {
+			initializedOverridesOpen.current = true;
+			setOverridesOpen(true);
+		}
+	};
 
 	// Sync server values into local draft when first loaded or when not locally dirty.
 	useEffect(() => {
 		if (!data || dirty) return;
-		setBaseUrl(data.baseUrl ?? "");
-		setClearApiKey(false);
-		const nextOverrides: Record<string, string> = {};
-		for (const node of data.nodes) {
-			nextOverrides[node.nodeId] = node.overrideBaseUrl ?? "";
-		}
-		for (const [nodeId, entry] of Object.entries(data.nodeOverrides ?? {})) {
-			if (entry?.baseUrl) nextOverrides[nodeId] = entry.baseUrl;
-		}
-		setOverrides(nextOverrides);
+		syncDraftFromServer(data);
 	}, [data, dirty]);
 
 	useEffect(() => {
@@ -88,22 +112,20 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 		mutationFn: (payload: PutMagpieSettingsRequest) => api.saveMagpieSettings(payload),
 		onSuccess: (updated: MagpieSettingsResponse) => {
 			queryClient.setQueryData(MAGPIE_SETTINGS_KEY, updated);
-			setApiKey("");
-			setClearApiKey(false);
-			setBaseUrl(updated.baseUrl ?? "");
-			const nextOverrides: Record<string, string> = {};
-			for (const node of updated.nodes) {
-				nextOverrides[node.nodeId] = node.overrideBaseUrl ?? "";
-			}
-			setOverrides(nextOverrides);
+			syncDraftFromServer(updated);
 			setDirty(false);
 			setFormError(null);
-			const onlineCount = updated.nodes.filter((n) => n.online).length;
-			setNotice(
+			const onlineCount = (updated.nodes ?? []).filter((n) => n.online).length;
+			const message =
 				onlineCount > 0
 					? `Saved revision #${updated.revision} — pushing to ${onlineCount} online ${onlineCount === 1 ? "node" : "nodes"}.`
-					: `Saved revision #${updated.revision} — will sync automatically when nodes connect.`,
-			);
+					: `Saved revision #${updated.revision} — will sync automatically when nodes connect.`;
+			if (onFeedbackRef.current) {
+				setNotice(null);
+				onFeedbackRef.current(message);
+			} else {
+				setNotice(message);
+			}
 			schedulePostSyncRefresh();
 		},
 		onError: (cause: unknown) => {
@@ -121,7 +143,13 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 			setOverrides({});
 			setDirty(false);
 			setFormError(null);
-			setNotice(`Cleared Magpie settings (revision #${updated.revision}). Nodes will remove cached Magpie credentials.`);
+			const message = `Cleared Magpie settings (revision #${updated.revision}). Nodes will remove cached Magpie credentials.`;
+			if (onFeedbackRef.current) {
+				setNotice(null);
+				onFeedbackRef.current("Disconnected Magpie gateway");
+			} else {
+				setNotice(message);
+			}
 			schedulePostSyncRefresh();
 		},
 		onError: (cause: unknown) => {
@@ -133,8 +161,13 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 
 	const syncedNodeCount = useMemo(() => {
 		if (!data || !data.configured || data.revision <= 0) return 0;
-		return data.nodes.filter((n) => n.syncedRevision === data.revision && !n.error).length;
+		return (data.nodes ?? []).filter((n) => n.syncedRevision === data.revision && !n.error).length;
 	}, [data]);
+
+	const activeOverridesCount = useMemo(
+		() => Object.values(overrides).filter((val) => val.trim().length > 0).length,
+		[overrides],
+	);
 
 	const handleSubmit = (event: React.FormEvent) => {
 		event.preventDefault();
@@ -143,14 +176,10 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 		setNotice(null);
 
 		const nodeOverrides: Record<string, { baseUrl: string | null }> = {};
-		const nodeIds = new Set<string>([...Object.keys(overrides), ...(data?.nodes.map((n) => n.nodeId) ?? [])]);
+		const nodeIds = new Set<string>([...Object.keys(overrides), ...(data?.nodes?.map((n) => n.nodeId) ?? [])]);
 		for (const nodeId of nodeIds) {
 			const val = (overrides[nodeId] ?? "").trim();
-			if (val) {
-				nodeOverrides[nodeId] = { baseUrl: val };
-			} else {
-				nodeOverrides[nodeId] = { baseUrl: null };
-			}
+			nodeOverrides[nodeId] = { baseUrl: val || null };
 		}
 
 		const payload: PutMagpieSettingsRequest = {
@@ -161,13 +190,21 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 		saveMutation.mutate(payload);
 	};
 
+	const handleDiscard = () => {
+		if (!data) return;
+		syncDraftFromServer(data);
+		setDirty(false);
+		setFormError(null);
+		onFeedbackRef.current?.("Discarded unsaved Magpie changes");
+	};
+
 	if (query.isPending) {
 		return (
 			<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
 				<h2 id="magpie-settings-title" className="text-[14px] font-semibold text-ink">
 					Magpie Gateway
 				</h2>
-				<div className="mt-4">
+				<div className="mt-3">
 					<SkeletonLines lines={3} />
 				</div>
 			</section>
@@ -193,12 +230,15 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 				<h2 id="magpie-settings-title" className="text-[14px] font-semibold text-ink">
 					Magpie Gateway
 				</h2>
-				<p className="mt-1 text-[13px] text-muted">
+				<p className="mt-1 text-[12px] text-muted">
 					This server version does not support synced Magpie vault settings yet. Update the Pika server or Worker to enable multi-node sync.
 				</p>
 			</section>
 		);
 	}
+
+	const magpieNodes = data.nodes ?? [];
+	const onlineCount = magpieNodes.filter((n) => n.online).length;
 
 	return (
 		<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
@@ -210,40 +250,50 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 					{!data.vaultConfigured ? (
 						<Pill tone="yellow">Vault key not set</Pill>
 					) : data.configured ? (
-						<Pill tone="green">
-							AES-256-GCM · rev #{data.revision}
+						<Pill tone="green" title={`AES-256-GCM encrypted · rev #${data.revision}`}>
+							<span data-magpie-sync-summary="">
+								{magpieNodes.length > 0 ? `${syncedNodeCount}/${magpieNodes.length} synced` : `rev #${data.revision}`}
+							</span>
 						</Pill>
 					) : (
 						<Pill tone="neutral">Not configured</Pill>
 					)}
-					{data.configured && data.nodes.length > 0 && (
-						<span className="text-[11.5px] text-subtle tnum" data-magpie-sync-summary="">
-							{syncedNodeCount}/{data.nodes.length} nodes synced
+				</div>
+				<div className="flex items-center gap-2">
+					{data.configured && (
+						<span
+							className="inline-flex items-center gap-1 text-[11px] text-subtle tnum"
+							title={`AES-256-GCM encrypted vault · rev #${data.revision}`}
+						>
+							<Icon name="lock" size={12} />
+							<span>rev #{data.revision}</span>
 						</span>
 					)}
+					<button
+						type="button"
+						disabled={query.isFetching || busy}
+						onClick={() => {
+							void query.refetch();
+							onSyncedRef.current?.();
+						}}
+						title={query.isFetching ? "Refreshing…" : "Refresh sync status"}
+						aria-label="Refresh status"
+						data-magpie-refresh=""
+						className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+					>
+						<Icon name="refresh" size={13} />
+					</button>
 				</div>
-				<button
-					type="button"
-					disabled={query.isFetching || busy}
-					onClick={() => {
-						void query.refetch();
-						onSyncedRef.current?.();
-					}}
-					className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
-					data-magpie-refresh=""
-				>
-					{query.isFetching ? "Refreshing…" : "Refresh status"}
-				</button>
 			</div>
 
-			<p className="mt-1 max-w-[72ch] text-[13px] text-muted">
-				Configure Magpie once for your entire fleet. API keys are encrypted at rest with AES-256-GCM and synced automatically to online, reconnecting, and newly paired nodes.
+			<p className="mt-1 text-[12px] text-muted">
+				Configure once for your fleet. API keys are encrypted at rest with AES-256-GCM and synced automatically to online, reconnecting, and newly paired nodes.
 			</p>
 
 			{!data.vaultConfigured && (
-				<div className="mt-3 max-w-[820px]">
+				<div className="mt-3">
 					<Callout tone="yellow" title="PIKA_VAULT_KEY is not configured on the server">
-						<p className="text-[12.5px]">
+						<p className="text-[12px]">
 							Set the <code className="code-chip">PIKA_VAULT_KEY</code> Worker secret (or server env var) to encrypt and sync API keys. Local loopback gateways without an API key can still be saved.
 						</p>
 					</Callout>
@@ -251,134 +301,148 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 			)}
 
 			{notice && (
-				<div className="mt-3 max-w-[820px]" role="status" data-magpie-notice="">
+				<div className="mt-3" role="status" data-magpie-notice="">
 					<Callout title={notice} />
 				</div>
 			)}
 
 			{formError && (
-				<div className="mt-3 max-w-[820px]" role="alert" data-magpie-error="">
+				<div className="mt-3" role="alert" data-magpie-error="">
 					<Callout tone="red">{formError}</Callout>
 				</div>
 			)}
 
-			<form onSubmit={handleSubmit} className="mt-4 max-w-[820px]" data-magpie-form="">
-				<div className="grid gap-3 sm:grid-cols-2">
-					<div>
-						<label htmlFor={urlInputId} className="mb-1 block text-[12px] font-medium text-ink">
-							Default Gateway URL
-						</label>
-						<input
-							id={urlInputId}
-							type="url"
-							value={baseUrl}
-							disabled={busy}
-							onChange={(event) => {
-								setBaseUrl(event.target.value);
-								setDirty(true);
-							}}
-							placeholder="https://magpie.example.com or http://127.0.0.1:3425"
-							spellCheck={false}
-							autoComplete="off"
-							data-magpie-base-url=""
-							className={cx(INPUT, "font-mono")}
-						/>
-						<p className="mt-1 text-[11px] text-subtle">
-							Origin only (trailing <code className="font-mono">/v1</code> is stripped automatically).
-						</p>
-					</div>
+			<form id={formId} onSubmit={handleSubmit} className="mt-3 border-t border-line" data-magpie-form="">
+				<div className="border-b border-line py-3.5">
+					<div className="grid gap-3 sm:grid-cols-2">
+						<div className="min-w-0">
+							<label htmlFor={urlInputId} className="mb-1 block text-[12px] font-medium text-ink">
+								Default Gateway URL
+							</label>
+							<Input
+								id={urlInputId}
+								type="url"
+								value={baseUrl}
+								disabled={busy}
+								onChange={(event) => {
+									setBaseUrl(event.target.value);
+									setDirty(true);
+								}}
+								placeholder="https://magpie.example.com or http://127.0.0.1:3425"
+								spellCheck={false}
+								autoComplete="off"
+								data-magpie-base-url=""
+							/>
+							<p className="mt-1 text-[11px] text-subtle">
+								Origin only (trailing <code className="font-mono">/v1</code> is stripped automatically).
+							</p>
+						</div>
 
-					<div>
-						<div className="mb-1 flex items-center justify-between gap-2">
-							<label htmlFor={keyInputId} className="text-[12px] font-medium text-ink">
+						<div className="min-w-0">
+							<label htmlFor={keyInputId} className="mb-1 block text-[12px] font-medium text-ink">
 								API Key
 							</label>
-							{data.hasApiKey && (
-								<button
-									type="button"
-									disabled={busy}
-									onClick={() => {
-										setClearApiKey((v) => !v);
-										setApiKey("");
+							<div className="relative flex items-center">
+								<Input
+									id={keyInputId}
+									type="password"
+									value={apiKey}
+									disabled={busy || clearApiKey}
+									onChange={(event) => {
+										setApiKey(event.target.value);
 										setDirty(true);
 									}}
-									data-magpie-clear-key-toggle=""
-									className="text-[11px] text-muted underline decoration-line-strong underline-offset-2 hover:text-ink"
-								>
-									{clearApiKey ? "Keep saved key" : `Clear saved (${data.keyHint ?? "••••"})`}
-								</button>
-							)}
+									placeholder={
+										clearApiKey
+											? "Saved key will be removed on save"
+											: data.hasApiKey
+												? `Saved (${data.keyHint ?? "••••"}) — leave blank to keep`
+												: "sk-... (optional for local loopback)"
+									}
+									spellCheck={false}
+									autoComplete="new-password"
+									data-magpie-api-key=""
+									className={data.hasApiKey ? "pr-7" : undefined}
+								/>
+								{data.hasApiKey && (
+									<button
+										type="button"
+										disabled={busy}
+										onClick={() => {
+											setClearApiKey((v) => !v);
+											setApiKey("");
+											setDirty(true);
+										}}
+										title={clearApiKey ? "Keep saved key" : `Clear saved key (${data.keyHint ?? "••••"})`}
+										aria-label={clearApiKey ? "Keep saved key" : `Clear saved (${data.keyHint ?? "••••"})`}
+										data-magpie-clear-key-toggle=""
+										className="absolute right-0.5 inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+									>
+										<Icon name={clearApiKey ? "rotateCcw" : "close"} size={12} />
+									</button>
+								)}
+							</div>
+							<p className="mt-1 text-[11px] text-subtle">
+								{data.hasApiKey && !clearApiKey
+									? `Saved (${data.keyHint ?? "••••"}) · write-only from browser.`
+									: "Write-only from browser — plaintext is never returned after saving."}
+							</p>
 						</div>
-						<input
-							id={keyInputId}
-							type="password"
-							value={apiKey}
-							disabled={busy || clearApiKey}
-							onChange={(event) => {
-								setApiKey(event.target.value);
-								setDirty(true);
-							}}
-							placeholder={
-								clearApiKey
-									? "Saved key will be removed on save"
-									: data.hasApiKey
-										? `Saved (${data.keyHint ?? "••••"}) — leave blank to keep`
-										: "sk-... (optional for local loopback)"
-							}
-							spellCheck={false}
-							autoComplete="new-password"
-							data-magpie-api-key=""
-							className={cx(INPUT, "font-mono")}
-						/>
-						<p className="mt-1 text-[11px] text-subtle">
-							Write-only from browser — plaintext is never returned after saving.
-						</p>
 					</div>
 				</div>
 
-				{/* Per-node sync status & optional URL override table (flat hairline style) */}
-				<div className="mt-5 border-t border-line pt-4">
-					<div className="flex items-baseline justify-between gap-2">
-						<h3 className="text-[12.5px] font-semibold text-ink">Per-Node Sync &amp; URL Overrides</h3>
-						<span className="text-[11px] text-subtle">
-							Optional per-node override (e.g. <code className="font-mono">http://127.0.0.1:3425</code> on a local Mac)
+				{/* Collapsible Per-node URL Overrides with fixed right status column */}
+				<div className="border-b border-line py-2.5">
+					<button
+						type="button"
+						onClick={() => setOverridesOpen((open) => !open)}
+						aria-expanded={overridesOpen}
+						data-magpie-overrides-toggle=""
+						className="-mx-1 flex h-7 w-[calc(100%+8px)] items-center justify-between gap-2 rounded-[4px] px-1 text-left transition-colors duration-[120ms] hover:bg-hover"
+					>
+						<span className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
+							<Icon name={overridesOpen ? "chevronDown" : "chevronRight"} size={13} className="text-muted" />
+							<span>Per-node URL overrides</span>
+							{activeOverridesCount > 0 && <Pill tone="neutral">{activeOverridesCount}</Pill>}
 						</span>
-					</div>
+						<span className="hidden text-[11px] text-subtle sm:inline">Optional loopback or LAN gateway per node</span>
+					</button>
 
-					{data.nodes.length === 0 ? (
-						<p className="mt-2 text-[12px] text-muted" data-magpie-no-nodes="">
-							No nodes paired yet. Once saved, settings will sync automatically to any node you join.
-						</p>
-					) : (
-						<div className="mt-2.5" data-magpie-nodes-table="">
-							<div
-								className="hidden grid-cols-[minmax(130px,180px)_minmax(0,1fr)_minmax(160px,220px)] items-end gap-3 border-b border-line-strong pb-1.5 text-[11px] font-medium text-subtle sm:grid"
-								aria-hidden="true"
-							>
-								<span>Node</span>
-								<span>Gateway URL Override</span>
-								<span className="text-right">Sync Status</span>
-							</div>
-							<ul>
-								{data.nodes.map((node) => {
-									const isSyncedCurrent = data.configured && data.revision > 0 && node.syncedRevision === data.revision && !node.error;
-									return (
-										<li
-											key={node.nodeId}
-											data-magpie-node-row={node.nodeId}
-											className="grid grid-cols-1 items-center gap-2 border-b border-line py-2 text-[12.5px] sm:grid-cols-[minmax(130px,180px)_minmax(0,1fr)_minmax(160px,220px)] sm:gap-3"
-										>
-											<div className="flex min-w-0 items-center gap-2">
-												<span
-													className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")}
-													title={node.online ? "Online" : "Offline"}
-												/>
-												<span className="min-w-0 truncate font-medium text-ink">{node.name}</span>
-												{!node.online && <span className="shrink-0 text-[11px] text-subtle">offline</span>}
-											</div>
+					{overridesOpen && (
+						<div className="mt-2.5 pl-5" data-magpie-nodes-table="">
+							{magpieNodes.length === 0 ? (
+								<p className="py-1 text-[12px] text-muted" data-magpie-no-nodes="">
+									No nodes paired yet. Once saved, settings will sync automatically to any node you join.
+								</p>
+							) : (
+								<ul className="space-y-2">
+									{magpieNodes.map((node) => {
+										const isSyncedCurrent =
+											data.configured && data.revision > 0 && node.syncedRevision === data.revision && !node.error;
+										const statusTitle = node.error
+											? `rev #${node.syncedRevision ?? "?"} · ${node.error}`
+											: isSyncedCurrent
+												? `Synced · rev #${node.syncedRevision}${node.modelCount != null ? ` · ${node.modelCount} ${node.modelCount === 1 ? "model" : "models"}` : ""}`
+												: data.configured
+													? node.online
+														? "Syncing…"
+														: "Pending · syncs on connect"
+													: "Not configured";
+										return (
+											<li
+												key={node.nodeId}
+												data-magpie-node-row={node.nodeId}
+												className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[136px_minmax(0,1fr)_72px] sm:gap-2.5"
+											>
+												<div className="flex min-w-0 items-center gap-2">
+													<span
+														className={cx("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")}
+														title={node.online ? "Online" : "Offline"}
+													/>
+													<span className="min-w-0 truncate text-[12px] font-medium text-ink">{node.name}</span>
+												</div>
 
-											<div className="min-w-0">
-												<input
+												<Input
 													type="url"
 													value={overrides[node.nodeId] ?? ""}
 													disabled={busy}
@@ -392,62 +456,97 @@ export function MagpieSettingsSection({ onSynced }: MagpieSettingsSectionProps) 
 													spellCheck={false}
 													autoComplete="off"
 													data-magpie-node-override={node.nodeId}
-													className={OVERRIDE_INPUT}
 												/>
-											</div>
 
-											<div className="text-left text-[11.5px] tnum sm:text-right" data-magpie-node-status={node.nodeId}>
-												{node.error ? (
-													<span className="text-red" title={node.error}>
-														rev #{node.syncedRevision ?? "?"} · {node.error}
-													</span>
-												) : isSyncedCurrent ? (
-													<span className="text-green">
-														Synced · rev #{node.syncedRevision}
-														{node.modelCount != null ? ` · ${node.modelCount} ${node.modelCount === 1 ? "model" : "models"}` : ""}
-													</span>
-												) : data.configured ? (
-													<span className={node.online ? "text-muted" : "text-subtle"}>
-														{node.online ? "Syncing…" : "Pending · syncs on connect"}
-													</span>
-												) : (
-													<span className="text-subtle">—</span>
-												)}
-											</div>
-										</li>
-									);
-								})}
-							</ul>
+												<div
+													className="flex items-center gap-1 text-[11px] tnum sm:justify-end"
+													data-magpie-node-status={node.nodeId}
+													title={statusTitle}
+													aria-label={statusTitle}
+												>
+													{node.error ? (
+														<span className="inline-flex items-center gap-1 truncate text-red">
+															<Icon name="alert" size={12} />
+															<span className="truncate">Error</span>
+														</span>
+													) : isSyncedCurrent ? (
+														<span className="inline-flex items-center gap-1 text-green">
+															<Icon name="checkCircle" size={12} />
+															<span>{node.modelCount ?? "OK"}</span>
+														</span>
+													) : data.configured ? (
+														<span className={cx("inline-flex items-center gap-1", node.online ? "text-muted" : "text-subtle")}>
+															<Icon name="clock" size={12} />
+															<span>{node.online ? "Syncing" : "Pending"}</span>
+														</span>
+													) : (
+														<span className="text-subtle">—</span>
+													)}
+												</div>
+											</li>
+										);
+									})}
+								</ul>
+							)}
 						</div>
 					)}
 				</div>
 
-				<div className="mt-4 flex flex-wrap items-center gap-2">
-					<button
-						type="submit"
-						disabled={busy}
-						data-magpie-save=""
-						className={cx(BUTTON.primary, "h-8 px-3.5 text-[12.5px]")}
-					>
-						{saveMutation.isPending ? "Encrypting & Syncing…" : "Save & Sync All Nodes"}
-					</button>
-					{data.configured && (
-						<button
-							type="button"
-							disabled={busy}
-							onClick={() => {
-								setFormError(null);
-								setNotice(null);
-								clearMutation.mutate();
-							}}
-							data-magpie-disconnect=""
-							className={cx(BUTTON.quiet, "h-8 px-2.5 text-[12px] text-red hover:bg-red-soft")}
-						>
-							{clearMutation.isPending ? "Clearing…" : "Clear & Disconnect"}
-						</button>
-					)}
+				{/* Footer row: online node summary + disconnect (and inline save when dirty or untouched) */}
+				<div className="flex flex-wrap items-center justify-between gap-2 border-b border-line py-2.5">
+					<span className="inline-flex items-center gap-1.5 text-[12px] text-muted tnum">
+						<Icon name="wifi" size={13} className="text-subtle" />
+						<span>
+							{onlineCount}/{magpieNodes.length} {magpieNodes.length === 1 ? "node" : "nodes"} online
+						</span>
+					</span>
+					<div className="flex items-center gap-2">
+						{data.configured && (
+							<Button
+								type="button"
+								variant="ghost"
+								disabled={busy}
+								onClick={() => {
+									setFormError(null);
+									setNotice(null);
+									clearMutation.mutate();
+								}}
+								data-magpie-disconnect=""
+								className="text-red hover:bg-red-soft hover:text-red"
+							>
+								<Icon name="trash" size={13} />
+								<span>{clearMutation.isPending ? "Clearing…" : "Clear & Disconnect"}</span>
+							</Button>
+						)}
+						{!dirty && (
+							<Button type="submit" variant="outline" disabled={busy} data-magpie-save="">
+								{saveMutation.isPending ? "Encrypting & Syncing…" : "Save & Sync All Nodes"}
+							</Button>
+						)}
+					</div>
 				</div>
 			</form>
+
+			{/* Floating sticky unsaved changes bar when user edits any Magpie field */}
+			{dirty && (
+				<div
+					data-magpie-sticky-bar=""
+					className="sticky bottom-4 z-30 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-line-strong bg-float px-3.5 py-2 shadow-float"
+				>
+					<div className="flex items-center gap-2 text-[12px]">
+						<span className="size-1.5 shrink-0 rounded-full bg-yellow-glyph" />
+						<span className="font-medium text-ink">Unsaved Magpie changes</span>
+					</div>
+					<div className="flex items-center gap-1.5">
+						<Button type="button" variant="outline" disabled={busy} onClick={handleDiscard} data-magpie-discard="">
+							Discard
+						</Button>
+						<Button type="submit" form={formId} disabled={busy} data-magpie-save="">
+							{saveMutation.isPending ? "Encrypting & Syncing…" : "Save & Sync All Nodes"}
+						</Button>
+					</div>
+				</div>
+			)}
 		</section>
 	);
 }

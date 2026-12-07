@@ -772,7 +772,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		});
 		expect(document.querySelector("[data-agent-spawn-dialog]")).toBeNull();
 
-		// Open ModelPickerPopover -> click "Connect provider…" -> opens inline Providers & Models dialog.
+		// Open ModelPickerPopover -> click "Connect provider…" -> opens ClientSettingsView on Models & Providers with Direct Providers expanded.
 		fireEvent.click(draftEl.querySelector("[data-model-picker-trigger]")!);
 		const connectBtn = await waitFor(() => {
 			const btn = document.querySelector<HTMLButtonElement>("[data-model-connect-provider]");
@@ -781,25 +781,25 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		});
 		fireEvent.click(connectBtn);
 
-		const modelsDialog = await waitFor(() => {
-			const dialog = document.querySelector("[data-workspace-models-dialog]");
-			if (!dialog) throw new Error("models dialog not open");
-			return dialog;
+		const modelsSettings = await waitFor(() => {
+			const el = document.querySelector("[data-client-settings='models']");
+			if (!el) throw new Error("models settings view not open");
+			return el;
 		});
 		const callsBeforeLogin = catalogCalls;
 
 		// Trigger login for OpenAI inside embedded ModelsPanel -> completes -> triggers immediate agent.models refresh!
 		const openAiLoginBtn = await waitFor(() => {
-			const btn = modelsDialog.querySelector<HTMLButtonElement>("[data-provider-login='openai']");
+			const btn = modelsSettings.querySelector<HTMLButtonElement>("[data-provider-login='openai']");
 			if (!btn) throw new Error("openai login button not ready");
 			return btn;
 		});
 		fireEvent.click(openAiLoginBtn);
 		await waitFor(() => expect(catalogCalls).toBeGreaterThan(callsBeforeLogin));
 
-		// Close Providers dialog -> OpenAI is now configured and selectable at top of Model Picker!
-		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-		await waitFor(() => expect(document.querySelector("[data-workspace-models-dialog]")).toBeNull());
+		// Close Client Settings -> OpenAI is now configured and selectable at top of Model Picker!
+		fireEvent.keyDown(window, { key: "Escape" });
+		await waitFor(() => expect(document.querySelector("[data-client-settings]")).toBeNull());
 
 		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
 		const gpt5Row = await waitFor(() => {

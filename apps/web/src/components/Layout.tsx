@@ -285,9 +285,8 @@ const MORE_ROUTES: readonly MoreRoute[] = [
 	{ to: "/chatrooms", label: "Chatrooms", icon: "message", within: ["/chatrooms/"] },
 	{ to: "/memory", label: "Memory", icon: "memory" },
 	{ to: "/extensions", label: "Extensions", icon: "tool" },
-	{ to: "/nodes", label: "Nodes", icon: "device", within: ["/devices"] },
 	{ to: "/docs", label: "Documentation", icon: "file", within: ["/docs/"], group: "admin" },
-	{ to: "/settings", label: "Settings", icon: "settings", group: "admin" },
+	{ to: "/settings", label: "Settings", icon: "settings", within: ["/settings/"], group: "admin" },
 ];
 
 function matchRoute(pathname: string, route: MoreRoute): "page" | "true" | undefined {

@@ -2,8 +2,9 @@
  * Embedded Pika Archive / Dashboard domain inside the unified Workspace v2 shell
  * (`docs/specs/DESIGN.workspace.v2.md` §1.1, §2.1–§2.2).
  *
- * Keeps the user inside the inset desktop canvas while switching between Sessions, Active fleet,
- * Herder runs, Memory, Statistics, Extensions, Devices, Search, and Publishing.
+ * Keeps the user inside the inset desktop canvas while switching between read & analytics views:
+ * Sessions, Active fleet, Herder runs, Memory, Statistics (including owner-only Visitors),
+ * Extensions, and Search. Configuration surfaces (Nodes, Publishing, Models) live in Settings.
  */
 
 import { lazy, Suspense, useState } from "react";
@@ -11,13 +12,11 @@ import { Icon, type IconName } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
 import { cx, Skeleton, SkeletonLines } from "../../components/ui";
 import { ActiveSessionsPage } from "../../pages/ActiveSessions";
-import { DevicesPage } from "../../pages/Devices";
 import { ExtensionsPage } from "../../pages/Extensions";
 import { HerderRunsPage } from "../../pages/HerderRuns";
 import { MemoryPage } from "../../pages/Memory";
 import { SearchPage } from "../../pages/Search";
 import { SessionListPage } from "../../pages/SessionList";
-import { ArchivePublishingPage } from "../../pages/Settings";
 import { tip } from "./Tooltips";
 
 const StatisticsPage = lazy(() => import("../../pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
@@ -29,15 +28,13 @@ export type PikaArchiveSection =
 	| "memory"
 	| "statistics"
 	| "extensions"
-	| "devices"
-	| "search"
-	| "publishing";
+	| "search";
 
 export interface PikaArchiveSectionMeta {
 	id: PikaArchiveSection;
 	label: string;
 	icon: IconName;
-	group: "archive" | "system";
+	group: "archive";
 	relayOnly?: boolean;
 }
 
@@ -48,9 +45,7 @@ export const PIKA_ARCHIVE_SECTIONS: readonly PikaArchiveSectionMeta[] = [
 	{ id: "memory", label: "Memory", icon: "memory", group: "archive" },
 	{ id: "statistics", label: "Statistics", icon: "statistics", group: "archive" },
 	{ id: "extensions", label: "Extensions", icon: "tool", group: "archive" },
-	{ id: "devices", label: "Devices", icon: "device", group: "archive" },
 	{ id: "search", label: "Search", icon: "search", group: "archive" },
-	{ id: "publishing", label: "Publishing", icon: "globe", group: "system" },
 ] as const;
 
 const SECTION_SET: ReadonlySet<string> = new Set<PikaArchiveSection>(PIKA_ARCHIVE_SECTIONS.map((s) => s.id));
@@ -110,8 +105,6 @@ export function PikaArchiveSidebar({
 	className,
 }: PikaArchiveSidebarProps) {
 	const visibleSections = PIKA_ARCHIVE_SECTIONS.filter((item) => showActive || !item.relayOnly);
-	const archiveItems = visibleSections.filter((item) => item.group === "archive");
-	const systemItems = visibleSections.filter((item) => item.group === "system");
 
 	const renderRow = (item: PikaArchiveSectionMeta) => {
 		const active = section === item.id;
@@ -162,12 +155,7 @@ export function PikaArchiveSidebar({
 			</div>
 
 			<nav className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3" aria-label="Pika Archive sections">
-				<div className="space-y-0.5 py-1 ws-card">{archiveItems.map(renderRow)}</div>
-				{systemItems.length > 0 && (
-					<div className="space-y-0.5 py-1 ws-card" role="group" aria-label="System">
-						{systemItems.map(renderRow)}
-					</div>
-				)}
+				<div className="space-y-0.5 py-1 ws-card">{visibleSections.map(renderRow)}</div>
 			</nav>
 		</div>
 	);
@@ -220,12 +208,8 @@ export function PikaArchiveCanvas({
 					</Suspense>
 				) : section === "extensions" ? (
 					<ExtensionsPage />
-				) : section === "devices" ? (
-					<DevicesPage />
-				) : section === "search" ? (
-					<SearchPage />
 				) : (
-					<ArchivePublishingPage />
+					<SearchPage />
 				)}
 			</ScrollRootContext.Provider>
 		</div>
