@@ -23,7 +23,7 @@ Every session datum has **one primary home**. Never duplicate live status, mode,
 
 | Datum | Primary Home | Secondary / On-Demand Home | Forbidden Duplication |
 | --- | --- | --- | --- |
-| **Thread Title & Run Status** | Top Chrome Strip (`Chrome.tsx`, borderless inline glyph + label) | Left Sidebar row glyph | Never repeat `Status` inside the right Inspector card |
+| **Thread Title & Run Status** | Top Chrome Strip (`Chrome.tsx`): pure identity breadcrumb (`Title \| Branch`) on the left; `AgentStatusBadge` in the right cluster before action controls (`Idle` hidden, `Hibernated` quiet sleep icon + hover tooltip, active/alert states full glyph + label) | Left Sidebar row glyph | Never wedge status between Title and Branch, never show noisy `Idle` prose in top chrome, and never repeat `Status` inside the right Inspector card |
 | **Worktree / Node Place** | Top Chrome Strip (`Chrome.tsx`, borderless ghost trigger) | Draft thread header | Never repeat cwd/branch in composer toolbar |
 | **Active Model, Effort, Tier & Mode (`Interactive` / `Selfdrive`)** | Bottom `ComposerDock` borderless toolbar | Model Picker popover | Never repeat `Mode` inside the right Inspector card |
 | **Context Window % & Telemetry (`tok/s`, `TTFT`, cost, tools)** | Integrated `30px` top hairline status strip inside `.surface-composer` (`HudBezel`, single-layer card, absent on empty drafts) | Five separate hover-to-peek / click-to-pin `.surface-popover` cards (Performance Waterfall, Context Breakdown, Tool Stats, split Token Breakdown, split Cost Breakdown) | Never merge Token/Cost into Context, never duplicate `%` in the bottom-right composer toolbar, and never repeat `Context` in the Inspector |

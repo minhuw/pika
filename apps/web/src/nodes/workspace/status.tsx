@@ -1,6 +1,9 @@
+import { Moon } from "lucide-react";
 import type { AnimationEvent } from "react";
+import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
-import type { AgentInfo, TerminalInfo } from "../contract";
+import { tip } from "../chrome/Tooltips";
+import type { AgentInfo, AgentRunState, TerminalInfo } from "../contract";
 import { agentRawSection, rawSection, type Section } from "./inbox";
 
 /** A pane's state as the agent rail and the tabs mark it. `stale` is a working agent with no news for 30 minutes. */
@@ -143,6 +146,62 @@ export function StatusGlyph({ mark, className, size = 12 }: { mark: PaneMark; cl
 			) : (
 				<span className="block size-[6.5px] rounded-full border-[1.4px] border-subtle/80" />
 			)}
+		</span>
+	);
+}
+
+export const AGENT_HEADER_STATUS_LABELS: Readonly<Record<AgentRunState, string>> = {
+	idle: "Idle",
+	running: "Working",
+	waiting_input: "Ready",
+	waiting_approval: "Needs approval",
+	interrupted: "Interrupted",
+	hibernated: "Hibernated",
+	queued: "Queued",
+};
+
+/**
+ * Quiet runtime status indicator for the top chrome's right-hand status slot (`docs/specs/DESIGN_SYSTEM.md`).
+ * - Quiet resting states (`idle`, `waiting_input` with no pending requests) return `null` so calm threads stay clutter-free.
+ * - `hibernated` renders a subtle monochrome sleep icon with an explanatory hover tooltip (`0 MB RAM`, wakes on type).
+ * - Live / actionable states (`running`, `queued`, `waiting_approval`, `interrupted`) render semantic glyph + short label.
+ */
+export function AgentStatusBadge({ agent, runState }: { agent: AgentInfo; runState: AgentRunState }) {
+	const mark = agentMark({ ...agent, runState });
+	if (mark === "idle") return null;
+
+	if (runState === "hibernated" && mark === "exited") {
+		return (
+			<span
+				role="status"
+				aria-label="Hibernated · 0 MB RAM · wakes automatically when you type"
+				data-pane-badge={mark}
+				data-agent-header-status={runState}
+				{...tip("Hibernated · 0 MB RAM · wakes automatically when you type")}
+				className="inline-flex h-7 w-7 shrink-0 cursor-default items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-muted"
+			>
+				<Moon size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+			</span>
+		);
+	}
+
+	const ink: Partial<Record<PaneMark, string>> = {
+		waiting: "text-yellow",
+		error: "text-red",
+		done: "text-green",
+		working: "text-blue",
+	};
+	const label = mark === "waiting" ? "Needs approval" : mark === "error" ? "Interrupted" : AGENT_HEADER_STATUS_LABELS[runState];
+
+	return (
+		<span
+			role="status"
+			className={cx("inline-flex h-7 shrink-0 items-center gap-1.5 px-1.5 text-[12px] font-medium", ink[mark] ?? "text-muted")}
+			data-pane-badge={mark}
+			data-agent-header-status={runState}
+		>
+			<StatusGlyph mark={mark} size={11} />
+			<span>{label}</span>
 		</span>
 	);
 }

@@ -10,7 +10,6 @@ import type { AgentThreadState, NodeView } from "../nodes/client";
 import type {
 	AgentCommand,
 	AgentInfo,
-	AgentRunState,
 	AgentThinkingLevel,
 	Checkout,
 	PendingAgentUIRequest,
@@ -26,7 +25,7 @@ import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../nodes/work
 import type { MajorMode, ShellDomain } from "../nodes/workspace/majorMode";
 import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { placeKey, railNode } from "../nodes/workspace/places";
-import { agentMark, StatusGlyph, type PaneMark } from "../nodes/workspace/status";
+import { AgentStatusBadge } from "../nodes/workspace/status";
 
 type StudioPreset = "messy" | "empty" | "dense";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
@@ -44,16 +43,6 @@ const STATES: readonly { id: StudioState; label: string }[] = [
 	{ id: "telemetry", label: "Telemetry" },
 	{ id: "inspector", label: "Inspector" },
 ];
-
-const AGENT_STATUS_LABELS: Readonly<Record<AgentRunState, string>> = {
-	idle: "Idle",
-	queued: "Queued",
-	running: "Working",
-	waiting_input: "Waiting",
-	waiting_approval: "Needs approval",
-	hibernated: "Hibernated",
-	interrupted: "Interrupted",
-};
 
 // Synchronously seed the L2 model catalog cache so `useModelCatalog()` reads fresh local catalog data
 // without issuing `/api/v1/model-catalog` proxy requests when running Vite dev without a backend.
@@ -922,26 +911,6 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 	};
 }
 
-function StudioAgentBadge({ agent, runState }: { agent: AgentInfo; runState: AgentRunState }) {
-	const mark = agentMark({ ...agent, runState });
-	const ink: Partial<Record<PaneMark, string>> = {
-		waiting: "text-yellow",
-		error: "text-red",
-		done: "text-green",
-		working: "text-blue",
-	};
-	return (
-		<span
-			className={cx("inline-flex shrink-0 items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")}
-			data-pane-badge={mark}
-			data-agent-header-status={runState}
-		>
-			<StatusGlyph mark={mark} size={11} />
-			{AGENT_STATUS_LABELS[runState]}
-		</span>
-	);
-}
-
 /**
  * Dev-only Live Design Studio (`/ __design`, strictly tree-shaken to 0 bytes in production builds).
  * Renders the REAL `ActivityRail`, `AgentRail`, `WorkspaceTopStrip`, `AgentThreadView`, `ComposerDock`,
@@ -1318,7 +1287,7 @@ export function DesignPlayground() {
 							sidebarOpen={sidebarOpen}
 							onToggleSidebar={() => setSidebarOpen((open) => !open)}
 							title={scenario.title}
-							statusBadge={<StudioAgentBadge agent={agentWithRequests} runState={agentWithRequests.runState} />}
+							statusBadge={<AgentStatusBadge agent={agentWithRequests} runState={agentWithRequests.runState} />}
 							place={{
 								label: scenario.placeLabel,
 								detail: scenario.placeDetail,

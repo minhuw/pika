@@ -78,7 +78,7 @@ export interface WorkspaceTopStripProps {
 	darwinDesktop?: boolean;
 	/** Quiet title on the left (active thread name, file name, or domain heading). */
 	title?: string;
-	/** Optional subtle status indicator placed next to the title. */
+	/** Optional subtle runtime status indicator placed in the right-hand cluster before action controls. */
 	statusBadge?: ReactNode;
 	/** Optional borderless worktree/node selector button (`data-workspace-place=""`). */
 	place?: WorkspacePlaceControl;
@@ -160,7 +160,7 @@ export function WorkspaceTopStrip({
 			data-major-mode-strip={domain === "agents" ? majorMode : undefined}
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 		>
-			<div className="flex min-w-0 flex-1 items-center gap-1.5">
+			<div className="flex min-w-0 flex-1 items-center gap-1.5" data-workspace-identity="">
 				{!sidebarOpen && onToggleSidebar && (
 					<button
 						type="button"
@@ -178,25 +178,16 @@ export function WorkspaceTopStrip({
 
 				{studioLeft ?? (
 					<>
-						{(title || statusBadge) && (
-							<div className="flex min-w-0 items-center gap-2">
-								{title && (
-									<span
-										className="min-w-0 truncate font-sans text-[14px] font-semibold tracking-[-0.014em] text-ink"
-										data-workspace-title=""
-									>
-										{title}
-									</span>
-								)}
-								{statusBadge && (
-									<span className="inline-flex h-7 shrink-0 items-center px-0.5 text-muted [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[12px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none">
-										{statusBadge}
-									</span>
-								)}
-							</div>
+						{title && (
+							<span
+								className="min-w-0 truncate font-sans text-[14px] font-semibold tracking-[-0.014em] text-ink"
+								data-workspace-title=""
+							>
+								{title}
+							</span>
 						)}
 
-						{place && (title || statusBadge) && <span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />}
+						{place && title && <span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />}
 
 						{place && (
 							<button
@@ -224,7 +215,16 @@ export function WorkspaceTopStrip({
 				)}
 			</div>
 
-			<div className="flex shrink-0 items-center gap-1">
+			<div className="flex shrink-0 items-center gap-1" data-workspace-right="">
+				{statusBadge && (
+					<span
+						data-workspace-status-slot=""
+						className="mr-1 inline-flex h-7 shrink-0 items-center text-muted empty:hidden [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[12px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none"
+					>
+						{statusBadge}
+					</span>
+				)}
+
 				{studioActions}
 
 				{renderQuickOpen && (

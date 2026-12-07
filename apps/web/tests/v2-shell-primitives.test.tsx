@@ -11,7 +11,9 @@ import {
 	PikaArchiveSidebar,
 	type PikaArchiveSection,
 } from "../src/nodes/chrome/PikaArchiveView";
+import type { AgentInfo } from "../src/nodes/contract";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
+import { AgentStatusBadge } from "../src/nodes/workspace/status";
 import {
 	DEFAULT_MAJOR_MODE,
 	DEFAULT_SHELL_DOMAIN,
@@ -523,5 +525,86 @@ describe("WorkspaceTopStrip", () => {
 			/>,
 		);
 		expect(container.querySelector("[data-highlights-activity-dot]")).toBeNull();
+	});
+
+	it("keeps title and branch identity on the left, places runtime status in the right cluster, hides Idle, and renders a quiet sleep icon for Hibernated", () => {
+		const baseAgent: AgentInfo = {
+			agentId: "ag-top-1",
+			sessionId: "sess-top-1",
+			rootSessionId: "sess-top-1",
+			kind: "agent",
+			name: "carrel",
+			cwd: "/Users/dev/Code/carrel",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			createdAt: Date.now() - 60_000,
+			updatedAt: Date.now(),
+		};
+
+		const { container, rerender } = render(
+			<WorkspaceTopStrip
+				domain="agents"
+				majorMode="agent"
+				sidebarOpen
+				title="carrel"
+				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
+				statusBadge={<AgentStatusBadge agent={baseAgent} runState="idle" />}
+			/>,
+		);
+
+		const identity = container.querySelector<HTMLElement>("[data-workspace-identity]")!;
+		const right = container.querySelector<HTMLElement>("[data-workspace-right]")!;
+		expect(identity.querySelector("[data-workspace-title]")?.textContent).toBe("carrel");
+		expect(identity.querySelector("[data-workspace-place]")?.textContent).toContain("79c8869 carrel");
+		expect(identity.querySelector("[data-pane-badge]")).toBeNull();
+		// Quiet resting states (`idle` / `waiting_input`) render nothing.
+		expect(right.querySelector("[data-agent-header-status]")).toBeNull();
+
+		// Hibernated renders a quiet icon-only tooltip indicator in the right cluster (no noisy text).
+		rerender(
+			<WorkspaceTopStrip
+				domain="agents"
+				majorMode="agent"
+				sidebarOpen
+				title="carrel"
+				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
+				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState: "hibernated" }} runState="hibernated" />}
+			/>,
+		);
+		expect(identity.querySelector("[data-agent-header-status]")).toBeNull();
+		const hibBadge = right.querySelector<HTMLElement>("[data-agent-header-status='hibernated']")!;
+		expect(hibBadge).not.toBeNull();
+		expect(hibBadge.textContent?.trim()).toBe("");
+		expect(hibBadge.getAttribute("data-tip")).toContain("Hibernated");
+		expect(hibBadge.getAttribute("data-tip")).toContain("0 MB RAM");
+
+		// Live / actionable states render full semantic glyph + label in the right cluster.
+		rerender(
+			<WorkspaceTopStrip
+				domain="agents"
+				majorMode="agent"
+				sidebarOpen
+				title="carrel"
+				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
+				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState: "running" }} runState="running" />}
+			/>,
+		);
+		expect(right.querySelector("[data-agent-header-status='running']")?.textContent).toContain("Working");
+
+		rerender(
+			<WorkspaceTopStrip
+				domain="agents"
+				majorMode="agent"
+				sidebarOpen
+				title="carrel"
+				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
+				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState: "waiting_approval" }} runState="waiting_approval" />}
+			/>,
+		);
+		expect(right.querySelector("[data-agent-header-status='waiting_approval']")?.textContent).toContain("Needs approval");
 	});
 });

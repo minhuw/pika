@@ -126,7 +126,7 @@ import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingH
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode, type MajorMode, type ShellDomain } from "../nodes/workspace/majorMode";
 import type { ReviewComment } from "../nodes/workspace/reviewComments";
-import { agentMark, markLabel, paneMark, StatusGlyph, type PaneMark } from "../nodes/workspace/status";
+import { agentMark, AgentStatusBadge, markLabel, paneMark, StatusGlyph, type PaneMark } from "../nodes/workspace/status";
 import {
 	BrowserTopActions,
 	BrowserTopLeft,
@@ -3812,7 +3812,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const stripStatusBadge =
 		domain === "agents" ? (
 			activeAgentInfo && activeAgentRunState ? (
-				<AgentBadge agent={activeAgentInfo} runState={activeAgentRunState} />
+				<AgentStatusBadge agent={activeAgentInfo} runState={activeAgentRunState} />
 			) : onScreenInfo ? (
 				<PaneBadge terminal={onScreenInfo} />
 			) : undefined
@@ -5091,32 +5091,6 @@ function WorkspaceOverflowMenu({
 				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
-	);
-}
-
-const AGENT_STATUS_LABELS: Record<AgentInfo["runState"], string> = {
-	idle: "Idle",
-	running: "Working",
-	waiting_input: "Waiting",
-	waiting_approval: "Waiting for approval",
-	interrupted: "Interrupted",
-	hibernated: "Hibernated",
-	queued: "Queued",
-};
-
-/** The focused agent's state in the header: its glyph and what it means, in the state's own ink. */
-function AgentBadge({ agent, runState }: { agent: AgentInfo; runState: AgentInfo["runState"] }) {
-	const mark = agentMark({ ...agent, runState });
-	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
-	return (
-		<span
-			className={cx("inline-flex shrink-0 items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")}
-			data-pane-badge={mark}
-			data-agent-header-status={runState}
-		>
-			<StatusGlyph mark={mark} size={11} />
-			{AGENT_STATUS_LABELS[runState]}
-		</span>
 	);
 }
 
