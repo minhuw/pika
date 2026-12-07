@@ -898,8 +898,8 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 	return (
 		<div
 			className={cx(
-				"group/entry space-y-2 py-1 font-reading text-ink",
-				compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]",
+				"group/entry space-y-1.5 font-reading text-ink",
+				compact ? "text-[13px] leading-[1.52]" : "text-[14px] leading-[1.58]",
 			)}
 			data-assistant-surface={surfaceId}
 			{...(streaming
@@ -926,13 +926,13 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				</div>
 			)}
 			<div
-				className="relative mt-1.5 flex h-[20px] items-center"
+				className="relative mt-0.5 -mb-1 flex h-[16px] items-center"
 				data-assistant-footer-slot={streaming ? "streaming" : "settled"}
 			>
 				<span
 					aria-hidden={!streaming}
 					className={cx(
-						"inline-flex h-[20px] items-center gap-1.5 text-[11px] leading-none text-subtle transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
+						"inline-flex h-[16px] items-center gap-1.5 text-[11px] leading-none text-subtle transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
 						streaming ? "opacity-100" : "pointer-events-none opacity-0",
 					)}
 				>
@@ -951,7 +951,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 							connected={connected}
 							onFork={onFork}
 							onNavigateTree={onNavigateTree}
-							className="mt-0 h-[20px]"
+							className="mt-0 h-[16px]"
 						/>
 					</div>
 				)}
@@ -1022,7 +1022,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 }: UserPromptBubbleProps) {
 	return (
 		<div
-			className={cx("group/entry flex flex-col items-end", optimistic && "pika-bubble-morph")}
+			className={cx("group/entry relative mt-2.5 flex flex-col items-end first:mt-0", optimistic && "pika-bubble-morph")}
 			data-user-surface={surfaceId}
 			data-agent-user-prompt=""
 			{...(optimistic
@@ -1035,19 +1035,19 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 		>
 			<div
 				className={cx(
-					"w-fit max-w-[85%] rounded-[14px] bg-[var(--ws-subtle,var(--color-soft))] px-3.5 py-2 font-reading text-ink",
-					compact ? "text-[13.5px] leading-[1.55]" : "text-[14.5px] leading-[1.58]",
+					"w-fit max-w-[82%] rounded-[10px] border border-line/70 bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 font-reading text-ink",
+					compact ? "text-[13px] leading-[1.48]" : "text-[14px] leading-[1.52]",
 				)}
 			>
 				{text && <p className="whitespace-pre-wrap break-words">{text}</p>}
 				{imageCount > 0 && (
-					<p className={cx("mt-1 text-muted", optimistic ? "text-[12px]" : "text-[11.5px]")}>
+					<p className={cx("mt-1 text-muted", optimistic ? "text-[11.5px]" : "text-[11px]")}>
 						{imageCount} attached image(s)
 					</p>
 				)}
 			</div>
-			<div className="mt-1 -mb-1 flex h-[16px] items-center justify-end px-1">
-				{!optimistic && entryId && onFork && onNavigateTree && (
+			{!optimistic && entryId && onFork && onNavigateTree && (
+				<div className="absolute top-full right-1 z-10 flex h-[18px] items-center pt-0.5">
 					<EntryActionBar
 						entryId={entryId}
 						copyTextValue={text || undefined}
@@ -1056,8 +1056,8 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 						onNavigateTree={onNavigateTree}
 						className="mt-0"
 					/>
-				)}
-			</div>
+				</div>
+			)}
 		</div>
 	);
 });
@@ -2317,12 +2317,12 @@ export function AgentThreadTranscriptBody({
 						ref={scrollRef}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
-							compact ? "px-3 py-3" : "px-5 py-5",
+							compact ? "px-3 py-3" : "px-5 py-4",
 							!compact && effectiveHighlightsOpen && !inspectedDescendant && "lg:pr-[276px] 2xl:pr-5",
 						)}
 						data-agent-stream=""
 					>
-						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", compact ? "gap-3" : "max-w-[780px] gap-5")}>
+						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", compact ? "gap-2" : "max-w-[780px] gap-2.5")}>
 							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 								<div className="flex justify-center">
 									<button

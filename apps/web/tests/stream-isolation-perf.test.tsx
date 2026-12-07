@@ -527,7 +527,7 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		// Capture live AssistantMessageSurface DOM node and fixed 20px footer slot before handoff.
 		const prevSurfaceEl = container.querySelector<HTMLElement>("[data-agent-streaming='msg-live-1']")!;
 		const prevFooter = prevSurfaceEl.querySelector<HTMLElement>("[data-assistant-footer-slot='streaming']")!;
-		expect(prevFooter.className).toContain("h-[20px]");
+		expect(prevFooter.className).toContain("h-[16px]");
 
 		// Deliver persisted assistant entry_appended -> synchronous handoff.
 		await fake.send({
@@ -564,7 +564,7 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		// Fixed 20px footer slot crossfaded cleanly to settled action bar with 0px shift.
 		const nextFooter = nextSurfaceEl.querySelector<HTMLElement>("[data-assistant-footer-slot='settled']")!;
 		expect(nextFooter).toBe(prevFooter);
-		expect(nextFooter.className).toContain("h-[20px]");
+		expect(nextFooter.className).toContain("h-[16px]");
 
 		// Controlled thinking disclosure carried seamlessly from StreamingThinkingBlock -> WorklogGroupView!
 		const settledWorklog = container.querySelector<HTMLElement>("[data-worklog-group]")!;

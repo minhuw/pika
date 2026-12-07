@@ -272,8 +272,8 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		const fullColumn = document.querySelector<HTMLElement>("[data-agent-stream] > div")!;
 		expect(fullColumn.className).toContain("max-w-[780px]");
 		const fullAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
-		expect(fullAssistant.className).toContain("text-[15px]");
-		expect(fullAssistant.className).toContain("leading-[1.68]");
+		expect(fullAssistant.className).toContain("text-[14px]");
+		expect(fullAssistant.className).toContain("leading-[1.58]");
 
 		rerender(
 			<AgentThreadView
@@ -293,8 +293,8 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		);
 
 		const compactAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
-		expect(compactAssistant.className).toContain("text-[13.5px]");
-		expect(compactAssistant.className).toContain("leading-[1.58]");
+		expect(compactAssistant.className).toContain("text-[13px]");
+		expect(compactAssistant.className).toContain("leading-[1.52]");
 	});
 
 	it("shows host_exit interrupted recovery banner with explicit Continue (never auto-replaying)", async () => {

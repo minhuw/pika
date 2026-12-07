@@ -1391,11 +1391,11 @@ export function ConversationCanvas({
 			)}
 
 			<div className="relative flex min-h-0 flex-1 flex-col">
-				<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text" data-conversation-stream="">
-					<div ref={contentRef} className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+				<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-4 select-text" data-conversation-stream="">
+					<div ref={contentRef} className="mx-auto flex w-full max-w-[740px] flex-col gap-2.5">
 						{!active ? (
 							draftPending ? (
-								<div className="flex flex-col gap-5" data-conversation-speculative-draft="">
+								<div className="flex flex-col gap-2.5" data-conversation-speculative-draft="">
 									<UserPromptBubble
 										key={draftPending.id}
 										surfaceId={draftPending.id}

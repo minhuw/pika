@@ -1066,7 +1066,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 			<CollapsibleTrigger
 				type="button"
 				data-worklog-summary=""
-				className="-mx-2 flex min-h-[28px] w-[calc(100%+16px)] items-center gap-3 rounded-[4px] px-2 py-1 text-left text-[12px] text-muted outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+				className="group/wl -ml-1.5 inline-flex max-w-full min-h-[24px] items-center gap-2 rounded-[5px] px-1.5 py-0.5 text-left text-[12px] text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
 			>
 				<ChevronGlyph open={expanded} size={10} />
 				{isLive ? (
@@ -1076,7 +1076,10 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				) : null}
 
 				{stats.thinkingCount > 0 && (
-					<span className="shrink-0 font-medium text-ink tnum" data-worklog-thinking-summary="">
+					<span
+						className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")}
+						data-worklog-thinking-summary=""
+					>
 						{isLive && stats.toolCount === 0
 							? stats.thinkingDurationMs !== undefined
 								? `Thinking ${formatSpan(stats.thinkingDurationMs)}`
@@ -1089,7 +1092,10 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 
 				{stats.toolCount > 0 && (
 					<span
-						className={cx("shrink-0 tnum", stats.thinkingCount === 0 ? "font-medium text-ink" : "text-muted")}
+						className={cx(
+							"shrink-0 tnum transition-colors",
+							stats.thinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted",
+						)}
 						data-worklog-tools-summary=""
 					>
 						{stats.toolCount} {stats.toolCount === 1 ? "tool" : "tools"}
@@ -1111,10 +1117,13 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				)}
 
 				{isLive && !expanded && latestRunningStep && (
-					<span className="min-w-0 flex-1 truncate font-mono text-[11px] text-subtle">{stepLivePreview(latestRunningStep)}</span>
+					<span className="min-w-0 truncate font-mono text-[11px] text-subtle">{stepLivePreview(latestRunningStep)}</span>
 				)}
 
-				<span className="ml-auto shrink-0 text-[11px] text-subtle" data-worklog-toggle-label="">
+				<span
+					className="shrink-0 text-[11px] text-subtle/80 opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100"
+					data-worklog-toggle-label=""
+				>
 					{expanded ? "Collapse" : "Expand"}
 				</span>
 			</CollapsibleTrigger>
@@ -1210,17 +1219,19 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 			<CollapsibleTrigger
 				type="button"
 				data-thinking-trigger=""
-				className="-mx-2 flex min-h-[28px] w-[calc(100%+16px)] items-center gap-2.5 rounded-[4px] px-2 py-1 text-left text-[12px] text-muted outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+				className="group/wl -ml-1.5 inline-flex max-w-full min-h-[24px] items-center gap-2 rounded-[5px] px-1.5 py-0.5 text-left text-[12px] text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
 			>
 				<ChevronGlyph open={open} size={10} />
 				<StatusGlyph mark="working" size={11} />
 				<span className="shrink-0 font-medium text-ink tnum">
 					{durationMs !== undefined ? `Thinking ${formatSpan(durationMs)}` : "Thinking"}
 				</span>
-				{!open && preview && <span className="min-w-0 flex-1 truncate text-[11px] text-subtle">{preview}</span>}
-				<span className="ml-auto flex shrink-0 items-center gap-2 text-[11px] text-subtle tnum">
+				{!open && preview && <span className="min-w-0 truncate text-[11px] text-subtle">{preview}</span>}
+				<span className="flex shrink-0 items-center gap-2 text-[11px] text-subtle tnum">
 					{tokens !== undefined && <span className="font-mono">{formatCount(tokens)} tok</span>}
-					<span>{open ? "Collapse" : "Expand"}</span>
+					<span className="opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100">
+						{open ? "Collapse" : "Expand"}
+					</span>
 				</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-thinking-body="">
