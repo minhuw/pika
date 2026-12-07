@@ -1,6 +1,7 @@
 import {
 	useCallback,
 	useEffect,
+	useEffectEvent,
 	useId,
 	useMemo,
 	useRef,
@@ -25,6 +26,7 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { classifyImageContent } from "../../lib/safe-image";
+import { PREWARM_DEBOUNCE_MS } from "../client";
 import { LIMITS, sanitize, type AgentImage, type AgentKind, type AgentThinkingLevel } from "../contract";
 import { rankPaths } from "../fuzzy";
 import type { AgentMutationMeta } from "../optimistic-ledger";
@@ -513,7 +515,14 @@ export interface ComposerDockProps {
 	provider?: string;
 	modelId?: string;
 	switchingModel?: boolean;
-	onSelectModel?: (provider: string, modelId: string, serviceTier?: ServiceTier) => void;
+	onSelectModel?: (
+		provider: string,
+		modelId: string,
+		serviceTier?: ServiceTier,
+		thinking?: AgentThinkingLevel,
+	) => void;
+	/** True when the connected daemon advertises `"agent.atomic_config"`, enabling 1-RPC `set_model` with `thinking`. */
+	supportsAtomicConfig?: boolean;
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
 	thinking?: AgentThinkingLevel;
@@ -557,6 +566,12 @@ export interface ComposerDockProps {
 	error?: string;
 	onSubmit: (payload: ComposerSubmitPayload) => void | Promise<void>;
 	onAbort?: () => void;
+	/** Silent typing-triggered pre-warm callback for hibernated agents (Locked Decision #1). */
+	onPrewarm?: () => void;
+	/** True when `connected && runState === "hibernated" && !agent.archived`. */
+	canPrewarm?: boolean;
+	/** Optional agent scope key so switching agents inside a mounted dock cancels any pending pre-warm timer. */
+	prewarmScopeKey?: string;
 	modelPreferences?: ModelPreferences;
 	onModelPreferencesChange?: (prefs: ModelPreferences) => void;
 	/** Compact mode for narrow docked sidebars (e.g. `CompanionAgentPane` at 340px). */
@@ -586,6 +601,7 @@ export function ComposerDock({
 	modelId,
 	switchingModel = false,
 	onSelectModel,
+	supportsAtomicConfig = false,
 	canManageProviders = false,
 	onConnectProvider,
 	thinking,
@@ -617,6 +633,9 @@ export function ComposerDock({
 	error,
 	onSubmit,
 	onAbort,
+	onPrewarm,
+	canPrewarm = false,
+	prewarmScopeKey,
 	modelPreferences,
 	onModelPreferencesChange,
 	compact = false,
@@ -987,8 +1006,46 @@ export function ComposerDock({
 	const showStopButton = running && !hasDraft;
 	const showDeliverySelector = running && hasTextDraft;
 
+	const firePrewarm = useEffectEvent(() => {
+		onPrewarm?.();
+	});
+	const prewarmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const prevHasDraftRef = useRef(false);
+	const prevPrewarmScopeRef = useRef(prewarmScopeKey);
+
+	const cancelPrewarmTimer = useCallback(() => {
+		if (prewarmTimerRef.current !== null) {
+			clearTimeout(prewarmTimerRef.current);
+			prewarmTimerRef.current = null;
+		}
+	}, []);
+
+	useEffect(() => {
+		if (prevPrewarmScopeRef.current !== prewarmScopeKey) {
+			prevPrewarmScopeRef.current = prewarmScopeKey;
+			cancelPrewarmTimer();
+			prevHasDraftRef.current = hasDraft;
+			return;
+		}
+		const wasNonEmpty = prevHasDraftRef.current;
+		prevHasDraftRef.current = hasDraft;
+		if (!canPrewarm || disabled || !onPrewarm || !hasDraft) {
+			cancelPrewarmTimer();
+			return;
+		}
+		if (!wasNonEmpty && prewarmTimerRef.current === null) {
+			prewarmTimerRef.current = setTimeout(() => {
+				prewarmTimerRef.current = null;
+				firePrewarm();
+			}, PREWARM_DEBOUNCE_MS);
+		}
+	}, [canPrewarm, cancelPrewarmTimer, disabled, hasDraft, onPrewarm, prewarmScopeKey]);
+
+	useEffect(() => () => cancelPrewarmTimer(), [cancelPrewarmTimer]);
+
 	const submitPrompt = async () => {
 		if (!canSubmit) return;
+		cancelPrewarmTimer();
 		const rawDraft = draft;
 		const prevImages = [...images];
 		const activeChips = surfaceChips ?? [];
@@ -1195,15 +1252,20 @@ export function ComposerDock({
 					if (next) openModelPicker(false);
 					else closeModelPicker();
 				}}
-				onSelect={(nextProvider, nextModelId, nextServiceTier) => {
-					if (nextServiceTier !== undefined && nextServiceTier !== effectiveTierForModel) {
-						onSelectModel?.(nextProvider, nextModelId, nextServiceTier);
+				onSelect={(nextProvider, nextModelId, nextServiceTier, nextThinking) => {
+					const tierToSend =
+						nextServiceTier !== undefined && nextServiceTier !== effectiveTierForModel ? nextServiceTier : undefined;
+					if (supportsAtomicConfig && nextThinking !== undefined) {
+						onSelectModel?.(nextProvider, nextModelId, tierToSend, nextThinking);
+					} else if (tierToSend !== undefined) {
+						onSelectModel?.(nextProvider, nextModelId, tierToSend);
 					} else {
 						onSelectModel?.(nextProvider, nextModelId);
 					}
 				}}
 				thinking={thinking}
 				onThinkingChange={onThinkingChange}
+				supportsAtomicConfig={supportsAtomicConfig}
 				serviceTier={effectiveTierForModel}
 				onChangeServiceTier={handleChangeServiceTier}
 				renderTrigger={false}

@@ -83,10 +83,12 @@ export interface ModelPickerPopoverProps {
 	/** Controlled open state (allows parent to wire `⌘⇧M` and hover-to-open). */
 	open?: boolean;
 	onOpenChange?: (open: boolean) => void;
-	onSelect: (provider: string, modelId: string, serviceTier?: ServiceTier) => void;
+	onSelect: (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => void;
 	/** Optional active thinking effort & callback for 1-click scatter point loadout selection. */
 	thinking?: AgentThinkingLevel;
 	onThinkingChange?: (level: AgentThinkingLevel) => void;
+	/** True when the connected daemon advertises `"agent.atomic_config"`, allowing `onSelect` to pass `thinking` atomically instead of firing a separate `onThinkingChange` RPC. */
+	supportsAtomicConfig?: boolean;
 	/** Optional active service tier & callback. */
 	serviceTier?: ServiceTier;
 	onChangeServiceTier?: (tier: ServiceTier) => void;
@@ -257,6 +259,7 @@ export function ModelPickerPopover({
 	onSelect,
 	thinking,
 	onThinkingChange,
+	supportsAtomicConfig = false,
 	serviceTier = "standard",
 	onChangeServiceTier,
 	renderTrigger = true,
@@ -706,12 +709,16 @@ export function ModelPickerPopover({
 				)
 			: recordRecentModel(p, m, prefs);
 		updatePrefs(updated);
-		if (opts?.tier !== undefined) {
-			onSelect(p, m, opts.tier);
+		if (supportsAtomicConfig && opts?.effort !== undefined) {
+			onSelect(p, m, opts.tier, opts.effort);
 		} else {
-			onSelect(p, m);
+			if (opts?.tier !== undefined) {
+				onSelect(p, m, opts.tier);
+			} else {
+				onSelect(p, m);
+			}
+			if (opts?.effort) onThinkingChange?.(opts.effort);
 		}
-		if (opts?.effort) onThinkingChange?.(opts.effort);
 		closePopover(true);
 	};
 

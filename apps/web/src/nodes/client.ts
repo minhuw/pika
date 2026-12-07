@@ -15,6 +15,7 @@ import {
 	type AgentInfo,
 	type AgentKind,
 	type AgentModelProviderCatalog,
+	type AgentPrewarmStatus,
 	type AgentRunState,
 	type AgentSignal,
 	type AgentSlashCommand,
@@ -104,6 +105,7 @@ export {
 	sharedFileListCache,
 	stopTaskTargetKey,
 	type AgentMutationMeta,
+	type AgentPrewarmStatus,
 	type AgentRollbackInfo,
 	type AgentStreamSnapshot,
 	type ApprovalOutcomeTone,
@@ -121,6 +123,12 @@ export const MAX_WARM_ATTACHMENTS = 6;
 export const MAX_WARM_THREADS = 24;
 /** Approximate memory budget (~32 MiB) per node for warm threads, shedding `loadedEntries` blobs first. */
 export const MAX_WARM_THREAD_BUDGET_BYTES = 32 * 1024 * 1024;
+/** Silent typing debounce before sending `agent.prewarm` for a hibernated agent (Locked Decision #1). */
+export const PREWARM_DEBOUNCE_MS = 500;
+/** Normal per-agent cooldown after `agent.prewarm` so repeated edits never spam the daemon. */
+export const PREWARM_COOLDOWN_MS = 30_000;
+/** Extended per-agent cooldown when `agent.prewarm` returns `"skipped_headroom"`. */
+export const PREWARM_HEADROOM_COOLDOWN_MS = 60_000;
 
 export type AgentThreadHydrationState = "unloaded" | "loading" | "hydrated";
 export type SpeculativePhase = "creating_worktree" | "spawning" | "attaching" | "hydrating" | "queued";
@@ -193,6 +201,14 @@ export interface SpawnSpeculativeOptions {
 	speculativeNonce?: string;
 }
 
+export interface SpawnAgentDetailedResult {
+	agent: AgentInfo;
+	clientNonce?: string;
+	attached: boolean;
+	promptAccepted: boolean;
+	availableCommands?: AgentSlashCommand[];
+}
+
 export type SpeculativePromotedListener = (
 	node: string,
 	pendingId: string,
@@ -208,6 +224,7 @@ const DEFAULT_CONVERSATION_TOOLS: ConversationTools = {
 	mcp: false,
 };
 const FS_MUTATING_TOOLS: ReadonlySet<string> = new Set(["write", "edit", "bash", "write_file", "edit_file", "multi_edit", "apply_patch"]);
+const EMPTY_CAPABILITIES: ReadonlySet<string> = new Set();
 
 /** Channel closes after which the page opens a new channel on its own; any other close waits for the user. */
 const TRANSIENT = new Set(["disconnected", "node_offline", "client_gone"]);
@@ -312,6 +329,8 @@ export interface NodeView {
 	errorRequestId?: string;
 	/** The current channel's number, which changes with every new channel: terminal views attach again. */
 	epoch: number;
+	/** Capabilities advertised by the connected daemon (`welcome.capabilities`), when ready. */
+	capabilities?: ReadonlySet<string>;
 }
 
 export interface NodesSnapshot {
@@ -436,6 +455,12 @@ interface NodeEntry {
 	bootstrapPendingAgents: Set<string>;
 	/** FIFO follow-up commands held per promoted `realAgentId` until `releaseSpeculativeQueue` runs. */
 	bootstrapQueues: Map<string, QueuedSpeculativeCommand[]>;
+	/** In-flight `agent.prewarm` requests per `agentId` (max 1 concurrent per agent). */
+	prewarmInFlight: Set<string>;
+	/** Per-agent epoch ms until which subsequent `agent.prewarm` attempts are suppressed. */
+	prewarmCooldownUntil: Map<string, number>;
+	/** Cached `ReadonlySet<string>` derived from the active `welcome.capabilities` array. */
+	cachedCapabilities?: { source: readonly string[]; set: ReadonlySet<string> };
 	/** Authoritative server-confirmed checkouts. */
 	rawCheckouts?: Checkout[];
 	/** Projected checkouts (`rawCheckouts` + `OptimisticLedger`). */
@@ -993,9 +1018,14 @@ export function isConversationAgent(agent: Pick<AgentInfo, "kind"> | undefined):
 	return agent?.kind === "conversation";
 }
 
+/** True iff `view` is connected and advertises `capability` in `welcome.capabilities`. */
+export function nodeHasCapability(view: Pick<NodeView, "link"> | undefined, capability: string): boolean {
+	return view?.link.kind === "ready" && view.link.welcome.capabilities.includes(capability);
+}
+
 /** True iff `view` is connected and advertises `"conversation"` in `welcome.capabilities` (`RFC-008`). */
 export function nodeSupportsConversation(view: Pick<NodeView, "link"> | undefined): boolean {
-	return view?.link.kind === "ready" && view.link.welcome.capabilities.includes("conversation");
+	return nodeHasCapability(view, "conversation");
 }
 
 /**
@@ -1081,6 +1111,8 @@ export class NodesClient {
 			entry.promotedByNonce.clear();
 			entry.speculativeAliases.clear();
 			entry.cancelledNonces.clear();
+			entry.prewarmInFlight.clear();
+			entry.prewarmCooldownUntil.clear();
 			entry.ledger.dispose();
 			entry.channel?.close("closed");
 		}
@@ -1389,14 +1421,25 @@ export class NodesClient {
 
 	/** What the node's daemon offers (`welcome.capabilities`); empty while it is not connected. */
 	capabilities(node: string): ReadonlySet<string> {
+		const entry = this.#entries.get(node);
+		const link = entry?.link;
+		if (!entry || link?.kind !== "ready") return EMPTY_CAPABILITIES;
+		const caps = link.welcome.capabilities;
+		if (entry.cachedCapabilities?.source === caps) return entry.cachedCapabilities.set;
+		const set: ReadonlySet<string> = new Set(caps);
+		entry.cachedCapabilities = { source: caps, set };
+		return set;
+	}
+
+	/** True iff `node` is connected and advertises `capability` in `welcome.capabilities`. */
+	hasCapability(node: string, capability: string): boolean {
 		const link = this.#entries.get(node)?.link;
-		return new Set(link?.kind === "ready" ? link.welcome.capabilities : []);
+		return link?.kind === "ready" && link.welcome.capabilities.includes(capability);
 	}
 
 	/** RFC-008: true iff `node` is connected and advertises `"conversation"` in `welcome.capabilities`. */
 	supportsConversation(node: string): boolean {
-		const link = this.#entries.get(node)?.link;
-		return link?.kind === "ready" && link.welcome.capabilities.includes("conversation");
+		return this.hasCapability(node, "conversation");
 	}
 
 	/** The one `term.list` per channel; events keep the list current after it. */
@@ -1427,6 +1470,13 @@ export class NodesClient {
 			current.request("agent.list", includeArchived ? { includeArchived: true } : {}),
 		);
 		const cleanedAgents = agents.map(cleanAgent);
+		const prevRunStateById = new Map(entry.rawAgents.map((a) => [a.agentId, a.runState] as const));
+		for (const agent of cleanedAgents) {
+			const prevState = prevRunStateById.get(agent.agentId);
+			if (prevState !== undefined && prevState !== "hibernated" && agent.runState === "hibernated") {
+				entry.prewarmCooldownUntil.delete(agent.agentId);
+			}
+		}
 		entry.rawAgents = cleanedAgents;
 		const streamNotifiers: Array<(() => void) | null> = [];
 		for (const agent of cleanedAgents) {
@@ -1613,10 +1663,17 @@ export class NodesClient {
 		node: string,
 		nonce: string,
 		realAgent: AgentInfo,
-		options: { incomingCommands?: AgentSlashCommand[]; phase?: SpeculativePhase } = {},
+		options: {
+			incomingCommands?: AgentSlashCommand[];
+			phase?: SpeculativePhase;
+			attached?: boolean;
+			promptAccepted?: boolean;
+			channel?: NodeChannel;
+		} = {},
 	): AgentInfo {
 		const entry = this.#entry(node);
 		const cleaned = cleanAgent(realAgent);
+		const attachAccepted = Boolean(options.attached && (!options.channel || entry.channel === options.channel));
 
 		// If the user closed/cancelled the speculative tab mid-spawn, stop the late-arriving agent cleanly
 		// without inserting a zombie row into the rail or auto-binding it into Companion/Conversations.
@@ -1630,6 +1687,9 @@ export class NodesClient {
 				this.#reprojectAgents(entry);
 				this.#emit();
 			}
+			if (attachAccepted && options.channel) {
+				void options.channel.request("agent.detach", { agentId: cleaned.agentId }).catch(() => {});
+			}
 			if (hadPending && cleaned.runState !== "hibernated" && !cleaned.exited) {
 				void this.stopAgent(node, cleaned.agentId).catch(() => {});
 			}
@@ -1642,14 +1702,52 @@ export class NodesClient {
 			this.#upsertAgent(node, cleaned, {
 				...(options.incomingCommands ? { incomingCommands: options.incomingCommands } : {}),
 			});
-			if (options.phase !== undefined) {
-				const existingThread = entry.agentThreads.get(cleaned.agentId);
-				if (existingThread && existingThread.speculativePhase !== options.phase && existingThread.entries.length === 0) {
-					const nextMap = new Map(entry.agentThreads);
-					nextMap.set(cleaned.agentId, { ...existingThread, speculativePhase: options.phase });
-					entry.agentThreads = nextMap;
-					this.#emit();
+			let threadChanged = false;
+			let existingThread = entry.agentThreads.get(cleaned.agentId);
+			if (attachAccepted) {
+				this.#cancelGraceDetach(entry, cleaned.agentId);
+				entry.activeAgentAttachments.add(cleaned.agentId);
+				this.#enforceWarmAttachments(node, entry, cleaned.agentId);
+				existingThread ??= emptyThread(cleaned.agentId, true, cleaned);
+				const nextCommands = options.incomingCommands ?? existingThread.availableCommands;
+				const nextLastKnown =
+					options.incomingCommands && options.incomingCommands.length > 0
+						? options.incomingCommands
+						: existingThread.lastKnownCommands;
+				existingThread = {
+					...existingThread,
+					attached: true,
+					hydrationState: "hydrated",
+					...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
+					...(nextLastKnown !== undefined ? { lastKnownCommands: nextLastKnown } : {}),
+				};
+				threadChanged = true;
+			}
+			if (existingThread && options.promptAccepted && (existingThread.optimisticPrompts?.length ?? 0) > 0) {
+				const marked = (existingThread.optimisticPrompts ?? []).map((p) => (p.settled ? p : { ...p, settled: true }));
+				const reconciled = reconcileOptimisticPromptsWithEntries(marked, cleaned.agentId, existingThread.entries);
+				for (const m of reconciled.matched) {
+					this.#streamStore.recordHandoffKey(node, cleaned.agentId, m.entryId, m.promptId, { sync: true });
 				}
+				existingThread = {
+					...existingThread,
+					optimisticPrompts: reconciled.remaining,
+				};
+				threadChanged = true;
+			}
+			if (existingThread && options.phase !== undefined && existingThread.entries.length === 0) {
+				const nextPhase = cleaned.runState === "queued" ? "queued" : options.phase;
+				if (existingThread.speculativePhase !== nextPhase) {
+					existingThread = { ...existingThread, speculativePhase: nextPhase };
+					threadChanged = true;
+				}
+			}
+			if (threadChanged && existingThread) {
+				const nextMap = new Map(entry.agentThreads);
+				nextMap.set(cleaned.agentId, existingThread);
+				entry.agentThreads = nextMap;
+				this.#touchThreadLru(entry, cleaned.agentId);
+				this.#emit();
 			}
 			return entry.agents.find((a) => a.agentId === cleaned.agentId) ?? cleaned;
 		}
@@ -1657,8 +1755,14 @@ export class NodesClient {
 		const pendingId = entry.pendingByNonce.get(nonce) ?? speculativeAgentId(nonce);
 		const record = entry.speculativeByPendingId.get(pendingId);
 		if (!record) {
+			if (attachAccepted) {
+				this.#applyFastSpawnAttachState(node, entry, cleaned, {
+					...(options.incomingCommands ? { incomingCommands: options.incomingCommands } : {}),
+				});
+			}
 			this.#upsertAgent(node, cleaned, {
 				...(options.incomingCommands ? { incomingCommands: options.incomingCommands } : {}),
+				...(attachAccepted ? { forceEmit: true } : {}),
 			});
 			return entry.agents.find((a) => a.agentId === cleaned.agentId) ?? cleaned;
 		}
@@ -1668,6 +1772,12 @@ export class NodesClient {
 		entry.promotedByNonce.set(nonce, cleaned.agentId);
 		entry.speculativeAliases.set(pendingId, cleaned.agentId);
 
+		if (attachAccepted) {
+			this.#cancelGraceDetach(entry, cleaned.agentId);
+			entry.activeAgentAttachments.add(cleaned.agentId);
+			this.#enforceWarmAttachments(node, entry, cleaned.agentId);
+		}
+
 		// Migrate AgentThreadState (optimisticPrompts, resolvedApprovals, speculativeNonce, notices, entries).
 		const pendingThread = entry.agentThreads.get(pendingId);
 		const existingRealThread = entry.agentThreads.get(cleaned.agentId);
@@ -1676,12 +1786,20 @@ export class NodesClient {
 		for (const p of pendingThread?.optimisticPrompts ?? []) {
 			if (seenPromptIds.has(p.id)) continue;
 			seenPromptIds.add(p.id);
-			migratedPrompts.push({ ...p, agentId: cleaned.agentId });
+			migratedPrompts.push({
+				...p,
+				agentId: cleaned.agentId,
+				...(options.promptAccepted ? { settled: true } : {}),
+			});
 		}
 		for (const p of existingRealThread?.optimisticPrompts ?? []) {
 			if (seenPromptIds.has(p.id)) continue;
 			seenPromptIds.add(p.id);
-			migratedPrompts.push({ ...p, agentId: cleaned.agentId });
+			migratedPrompts.push({
+				...p,
+				agentId: cleaned.agentId,
+				...(options.promptAccepted ? { settled: true } : {}),
+			});
 		}
 
 		const migratedApprovals: ResolvedApprovalRecord[] = [];
@@ -1701,14 +1819,14 @@ export class NodesClient {
 			? undefined
 			: cleaned.runState === "queued"
 				? "queued"
-				: (options.phase ?? "attaching");
+				: (options.phase ?? (attachAccepted ? "hydrating" : "attaching"));
 
 		const agentKind: AgentKind = cleaned.kind === "conversation" ? "conversation" : "agent";
 		if (options.incomingCommands && options.incomingCommands.length > 0) {
 			this.#learnedCommands.learn(node, agentKind, options.incomingCommands);
 		}
 
-		const baseThread = existingRealThread ?? emptyThread(cleaned.agentId, false, cleaned);
+		const baseThread = existingRealThread ?? emptyThread(cleaned.agentId, attachAccepted, cleaned);
 		const nextCommands = options.incomingCommands ?? baseThread.availableCommands ?? pendingThread?.availableCommands;
 		const nextLastKnown =
 			options.incomingCommands && options.incomingCommands.length > 0
@@ -1717,6 +1835,8 @@ export class NodesClient {
 		const migratedThread: AgentThreadState = {
 			...baseThread,
 			agentId: cleaned.agentId,
+			attached: attachAccepted ? true : baseThread.attached,
+			hydrationState: attachAccepted ? "hydrated" : baseThread.hydrationState,
 			generation: cleaned.generation,
 			sessionId: cleaned.sessionId || baseThread.sessionId,
 			leafId: cleaned.leafId ?? baseThread.leafId,
@@ -1980,22 +2100,131 @@ export class NodesClient {
 		this.#streamStore.deleteAgent(node, fromAgentId);
 	}
 
+	#applyFastSpawnAttachState(
+		node: string,
+		entry: NodeEntry,
+		agent: AgentInfo,
+		options: { incomingCommands?: AgentSlashCommand[] } = {},
+	): void {
+		this.#cancelGraceDetach(entry, agent.agentId);
+		entry.activeAgentAttachments.add(agent.agentId);
+		this.#enforceWarmAttachments(node, entry, agent.agentId);
+		const existing = entry.agentThreads.get(agent.agentId) ?? emptyThread(agent.agentId, true, agent);
+		const nextCommands = options.incomingCommands ?? existing.availableCommands;
+		const nextLastKnown =
+			options.incomingCommands && options.incomingCommands.length > 0 ? options.incomingCommands : existing.lastKnownCommands;
+		const nextMap = new Map(entry.agentThreads);
+		nextMap.set(agent.agentId, {
+			...existing,
+			attached: true,
+			hydrationState: "hydrated",
+			generation: agent.generation,
+			sessionId: agent.sessionId || existing.sessionId,
+			leafId: agent.leafId ?? existing.leafId,
+			runState: agent.runState,
+			...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
+			...(nextLastKnown !== undefined ? { lastKnownCommands: nextLastKnown } : {}),
+		});
+		entry.agentThreads = nextMap;
+		this.#touchThreadLru(entry, agent.agentId);
+	}
+
+	/** `agent.spawn` returning full `"agent.fast_spawn"` metadata (`attached`, `promptAccepted`, `availableCommands`, `clientNonce`). */
+	async spawnAgentDetailed(
+		node: string,
+		params: Requests["agent.spawn"],
+		options?: SpawnSpeculativeOptions,
+	): Promise<SpawnAgentDetailedResult> {
+		const spawnChannel = this.channel(node);
+		const res = await this.#ask(node, "agent.spawn", params);
+		const entry = this.#entry(node);
+		const cleaned = cleanAgent(res.agent);
+		const cmds = extractAvailableCommands(res);
+		const replyNonce = typeof res.clientNonce === "string" && res.clientNonce.length > 0 ? res.clientNonce : undefined;
+		const nonce = options?.speculativeNonce ?? replyNonce;
+		const attachedOnSameChannel = res.attached === true && Boolean(spawnChannel && entry.channel === spawnChannel);
+		const promptAccepted = res.promptAccepted === true;
+
+		if (nonce) {
+			const wasCancelled = entry.cancelledNonces.has(nonce);
+			const promoted = this.promoteSpeculativeThread(node, nonce, cleaned, {
+				...(cmds ? { incomingCommands: cmds } : {}),
+				attached: attachedOnSameChannel,
+				promptAccepted,
+				...(spawnChannel ? { channel: spawnChannel } : {}),
+				...(attachedOnSameChannel ? { phase: cleaned.runState === "queued" ? "queued" : "hydrating" } : {}),
+			});
+			return {
+				agent: promoted,
+				...(replyNonce ? { clientNonce: replyNonce } : {}),
+				attached: !wasCancelled && attachedOnSameChannel,
+				promptAccepted: !wasCancelled && promptAccepted,
+				...(cmds ? { availableCommands: cmds } : {}),
+			};
+		}
+
+		if (attachedOnSameChannel) {
+			this.#applyFastSpawnAttachState(node, entry, cleaned, { ...(cmds ? { incomingCommands: cmds } : {}) });
+		}
+		this.#upsertAgent(node, cleaned, {
+			...(cmds ? { incomingCommands: cmds } : {}),
+			...(attachedOnSameChannel ? { forceEmit: true } : {}),
+		});
+		return {
+			agent: entry.agents.find((a) => a.agentId === cleaned.agentId) ?? cleaned,
+			...(replyNonce ? { clientNonce: replyNonce } : {}),
+			attached: attachedOnSameChannel,
+			promptAccepted,
+			...(cmds ? { availableCommands: cmds } : {}),
+		};
+	}
+
 	/** `agent.spawn`: starts a managed headless `AgentSession` on `node`. */
 	async spawnAgent(
 		node: string,
 		params: Requests["agent.spawn"],
 		options?: SpawnSpeculativeOptions,
 	): Promise<AgentInfo> {
-		const res = await this.#ask(node, "agent.spawn", params);
-		const cleaned = cleanAgent(res.agent);
-		const cmds = extractAvailableCommands(res);
-		if (options?.speculativeNonce) {
-			return this.promoteSpeculativeThread(node, options.speculativeNonce, cleaned, {
-				...(cmds ? { incomingCommands: cmds } : {}),
-			});
+		const res = await this.spawnAgentDetailed(node, params, options);
+		return res.agent;
+	}
+
+	/**
+	 * Silent typing-triggered `"agent.prewarm"` for hibernated agents (Locked Decision #1):
+	 * - 0 wire traffic on N-1 daemons without `"agent.prewarm"` capability.
+	 * - Deduplicated (max 1 in-flight per `agentId`) with `30s` normal / `60s` `"skipped_headroom"` cooldown.
+	 * - Swallows all errors silently (never sets `entry.error`, never flips `runState`, never emits).
+	 */
+	async prewarmAgent(node: string, agentId: string): Promise<AgentPrewarmStatus | undefined> {
+		if (this.#disposed || !agentId || isSpeculativeAgentId(agentId)) return undefined;
+		if (!this.hasCapability(node, "agent.prewarm")) return undefined;
+		const channel = this.channel(node);
+		if (!channel) return undefined;
+		const entry = this.#entries.get(node);
+		if (!entry) return undefined;
+		const agent = entry.agents.find((a) => a.agentId === agentId);
+		if (!agent || agent.archived || agent.runState !== "hibernated") return undefined;
+		if (entry.prewarmInFlight.has(agentId)) return undefined;
+		const cooldownUntil = entry.prewarmCooldownUntil.get(agentId) ?? 0;
+		if (Date.now() < cooldownUntil) return undefined;
+
+		entry.prewarmInFlight.add(agentId);
+		try {
+			const res = await channel.request("agent.prewarm", { agentId });
+			const status = res.status;
+			const cooldownMs = status === "skipped_headroom" ? PREWARM_HEADROOM_COOLDOWN_MS : PREWARM_COOLDOWN_MS;
+			if (entry.channel === channel) {
+				entry.prewarmCooldownUntil.set(agentId, Date.now() + cooldownMs);
+			}
+			return status;
+		} catch {
+			if (entry.channel === channel) {
+				entry.prewarmCooldownUntil.set(agentId, Date.now() + PREWARM_COOLDOWN_MS);
+			}
+			return undefined;
+		} finally {
+			entry.prewarmInFlight.delete(agentId);
 		}
-		this.#upsertAgent(node, cleaned, { ...(cmds ? { incomingCommands: cmds } : {}) });
-		return cleaned;
 	}
 
 	/**
@@ -2126,7 +2355,7 @@ export class NodesClient {
 				existing?.attached &&
 				existing.hydrationState === "hydrated" &&
 				!existing.rotating &&
-				options.afterEntryId === undefined &&
+				(options.afterEntryId === undefined || options.afterEntryId === lastLoadedEntryId(existing)) &&
 				options.limit === undefined
 			) {
 				const existingAgent = entry.agents.find((a) => a.agentId === agentId);
@@ -2219,6 +2448,10 @@ export class NodesClient {
 			: [];
 		const cleanedCommands = parseSlashCommands(result.availableCommands);
 		const runState = normalizeRunState(result.runState);
+		const prevRawBeforeAttach = entry.rawAgents.find((a) => a.agentId === agentId);
+		if (prevRawBeforeAttach && prevRawBeforeAttach.runState !== "hibernated" && runState === "hibernated") {
+			entry.prewarmCooldownUntil.delete(agentId);
+		}
 
 		if (result.agent) {
 			const cleanedAgent = cleanAgent({ ...result.agent, runState, pendingRequests: cleanedPending });
@@ -2663,6 +2896,7 @@ export class NodesClient {
 					...speculative.agent,
 					provider: sanitize(command.provider),
 					model: sanitize(command.modelId),
+					...(command.thinking ? { thinking: sanitize(command.thinking) } : {}),
 					...(command.serviceTier ? { serviceTier: command.serviceTier } : {}),
 				};
 				this.#reprojectAgents(entry);
@@ -2803,6 +3037,16 @@ export class NodesClient {
 				patch: { kind: "model", provider: command.provider, model: command.modelId },
 			});
 			trackedLanes.push({ lane: modelLane, seq: m.seq, kind: "model" });
+			if (command.thinking) {
+				const thinkingLane = agentLane(agentId, "thinking");
+				const th = entry.ledger.begin({
+					lane: thinkingLane,
+					entityKind: "agent",
+					entityId: agentId,
+					patch: { kind: "thinking", thinking: command.thinking },
+				});
+				trackedLanes.push({ lane: thinkingLane, seq: th.seq, kind: "thinking" });
+			}
 			if (command.serviceTier) {
 				const tierLane = agentLane(agentId, "serviceTier");
 				const t = entry.ledger.begin({
@@ -2918,12 +3162,20 @@ export class NodesClient {
 						}
 						entry.ledger.confirm(item.lane, item.seq);
 						changed = true;
-					} else if (item.kind === "thinking" && command.type === "set_thinking_level") {
+					} else if (item.kind === "thinking") {
 						if (entry.ledger.markConfirmed(item.lane, item.seq)) {
 							const data = response.data;
-							this.#applyConfirmedAgentFields(entry, agentId, {
-								thinking: typeof data?.thinking === "string" ? data.thinking : command.level,
-							});
+							const confirmedThinking =
+								typeof data?.thinking === "string"
+									? data.thinking
+									: command.type === "set_thinking_level"
+										? command.level
+										: command.type === "set_model"
+											? command.thinking
+											: undefined;
+							if (confirmedThinking) {
+								this.#applyConfirmedAgentFields(entry, agentId, { thinking: confirmedThinking });
+							}
 						}
 						entry.ledger.confirm(item.lane, item.seq);
 						changed = true;
@@ -3436,6 +3688,8 @@ export class NodesClient {
 					entry.attachingAgents.delete(id);
 					entry.prefetchingAgents.delete(id);
 					entry.agentSyncAttemptedLeaf.delete(id);
+					entry.prewarmInFlight.delete(id);
+					entry.prewarmCooldownUntil.delete(id);
 					entry.threadLru.delete(id);
 					nextMap.delete(id);
 					this.#streamStore.deleteAgent(node, id);
@@ -3515,22 +3769,64 @@ export class NodesClient {
 		return run;
 	}
 
+	/** RFC-008 `conversation.spawn` returning full `"agent.fast_spawn"` metadata (`attached`, `promptAccepted`, `availableCommands`, `clientNonce`). */
+	async spawnConversationDetailed(
+		node: string,
+		params: Requests["conversation.spawn"] = {},
+		options?: SpawnSpeculativeOptions,
+	): Promise<SpawnAgentDetailedResult> {
+		const spawnChannel = this.channel(node);
+		const res = await this.#ask(node, "conversation.spawn", params);
+		const entry = this.#entry(node);
+		const cleaned = cleanAgent(res.agent);
+		const cmds = extractAvailableCommands(res);
+		const replyNonce = typeof res.clientNonce === "string" && res.clientNonce.length > 0 ? res.clientNonce : undefined;
+		const nonce = options?.speculativeNonce ?? replyNonce;
+		const attachedOnSameChannel = res.attached === true && Boolean(spawnChannel && entry.channel === spawnChannel);
+		const promptAccepted = res.promptAccepted === true;
+
+		if (nonce) {
+			const wasCancelled = entry.cancelledNonces.has(nonce);
+			const promoted = this.promoteSpeculativeThread(node, nonce, cleaned, {
+				...(cmds ? { incomingCommands: cmds } : {}),
+				attached: attachedOnSameChannel,
+				promptAccepted,
+				...(spawnChannel ? { channel: spawnChannel } : {}),
+				...(attachedOnSameChannel ? { phase: cleaned.runState === "queued" ? "queued" : "hydrating" } : {}),
+			});
+			return {
+				agent: promoted,
+				...(replyNonce ? { clientNonce: replyNonce } : {}),
+				attached: !wasCancelled && attachedOnSameChannel,
+				promptAccepted: !wasCancelled && promptAccepted,
+				...(cmds ? { availableCommands: cmds } : {}),
+			};
+		}
+
+		if (attachedOnSameChannel) {
+			this.#applyFastSpawnAttachState(node, entry, cleaned, { ...(cmds ? { incomingCommands: cmds } : {}) });
+		}
+		this.#upsertAgent(node, cleaned, {
+			...(cmds ? { incomingCommands: cmds } : {}),
+			...(attachedOnSameChannel ? { forceEmit: true } : {}),
+		});
+		return {
+			agent: entry.agents.find((a) => a.agentId === cleaned.agentId) ?? cleaned,
+			...(replyNonce ? { clientNonce: replyNonce } : {}),
+			attached: attachedOnSameChannel,
+			promptAccepted,
+			...(cmds ? { availableCommands: cmds } : {}),
+		};
+	}
+
 	/** RFC-008 `conversation.spawn`: starts an isolated repo-less Conversation on a capable node. */
 	async spawnConversation(
 		node: string,
 		params: Requests["conversation.spawn"] = {},
 		options?: SpawnSpeculativeOptions,
 	): Promise<AgentInfo> {
-		const res = await this.#ask(node, "conversation.spawn", params);
-		const cleaned = cleanAgent(res.agent);
-		const cmds = extractAvailableCommands(res);
-		if (options?.speculativeNonce) {
-			return this.promoteSpeculativeThread(node, options.speculativeNonce, cleaned, {
-				...(cmds ? { incomingCommands: cmds } : {}),
-			});
-		}
-		this.#upsertAgent(node, cleaned, { ...(cmds ? { incomingCommands: cmds } : {}) });
-		return cleaned;
+		const res = await this.spawnConversationDetailed(node, params, options);
+		return res.agent;
 	}
 
 	/**
@@ -4056,6 +4352,8 @@ export class NodesClient {
 				cancelledNonces: new Set(),
 				bootstrapPendingAgents: new Set(),
 				bootstrapQueues: new Map(),
+				prewarmInFlight: new Set(),
+				prewarmCooldownUntil: new Map(),
 				epoch: 0,
 				handshakeRetries: 0,
 			};
@@ -4073,6 +4371,9 @@ export class NodesClient {
 		entry.inFlightCompact.clear();
 		entry.inFlightAbort.clear();
 		entry.inFlightStopTask.clear();
+		entry.prewarmInFlight.clear();
+		entry.prewarmCooldownUntil.clear();
+		entry.cachedCapabilities = undefined;
 		entry.bootstrapPendingAgents.clear();
 		if (entry.bootstrapQueues.size > 0) {
 			const disconnectErr = new Error("Node disconnected before queued command could be sent.");
@@ -4139,6 +4440,9 @@ export class NodesClient {
 						entry.promotedByNonce.clear();
 						entry.speculativeAliases.clear();
 						entry.cancelledNonces.clear();
+						entry.prewarmInFlight.clear();
+						entry.prewarmCooldownUntil.clear();
+						entry.cachedCapabilities = undefined;
 						this.#streamStore.clearNode(id);
 						entry.rawCheckouts = undefined;
 						entry.checkouts = undefined;
@@ -4342,9 +4646,7 @@ export class NodesClient {
 				const incomingCommands = extractAvailableCommands(event) ?? extractAvailableCommands(event.agent);
 				const cleaned = cleanAgent(event.agent);
 				const eventNonce =
-					typeof (event as Record<string, unknown>).clientNonce === "string"
-						? ((event as Record<string, unknown>).clientNonce as string)
-						: undefined;
+					typeof event.clientNonce === "string" && event.clientNonce.length > 0 ? event.clientNonce : undefined;
 				if (eventNonce && (entry.pendingByNonce.has(eventNonce) || entry.cancelledNonces.has(eventNonce) || entry.promotedByNonce.has(eventNonce))) {
 					this.promoteSpeculativeThread(node, eventNonce, cleaned, {
 						...(incomingCommands ? { incomingCommands } : {}),
@@ -4391,6 +4693,8 @@ export class NodesClient {
 				entry.attachingAgents.delete(event.agentId);
 				entry.prefetchingAgents.delete(event.agentId);
 				entry.agentSyncAttemptedLeaf.delete(event.agentId);
+				entry.prewarmInFlight.delete(event.agentId);
+				entry.prewarmCooldownUntil.delete(event.agentId);
 				entry.threadLru.delete(event.agentId);
 				if (entry.agentThreads.has(event.agentId)) {
 					const nextMap = new Map(entry.agentThreads);
@@ -4450,6 +4754,10 @@ export class NodesClient {
 	): void {
 		const { incomingCommands, forceEmit = false } = options;
 		const entry = this.#entry(node);
+		const prevRaw = entry.rawAgents.find((item) => item.agentId === agent.agentId);
+		if (prevRaw && prevRaw.runState !== "hibernated" && agent.runState === "hibernated") {
+			entry.prewarmCooldownUntil.delete(agent.agentId);
+		}
 		const prevProjected = entry.agents.find((item) => item.agentId === agent.agentId);
 		const existingThread = entry.agentThreads.get(agent.agentId);
 		const reconciledLedger = entry.ledger.reconcile("agent", agent.agentId, agent);
@@ -4572,12 +4880,25 @@ export class NodesClient {
 				}
 			} else {
 				const nextLeafId = effectiveAgent.leafId ?? existingThread.leafId;
+				const nextSpeculativePhase: SpeculativePhase | undefined =
+					existingThread.speculativePhase === undefined
+						? undefined
+						: effectiveAgent.runState === "queued"
+							? "queued"
+							: effectiveAgent.runState === "idle" ||
+								  effectiveAgent.runState === "waiting_input" ||
+								  effectiveAgent.runState === "waiting_approval" ||
+								  effectiveAgent.runState === "interrupted" ||
+								  effectiveAgent.runState === "hibernated"
+								? undefined
+								: existingThread.speculativePhase;
 				nextMap.set(effectiveAgent.agentId, {
 					...existingThread,
 					generation: effectiveAgent.generation,
 					sessionId: effectiveAgent.sessionId || existingThread.sessionId,
 					leafId: nextLeafId,
 					runState: effectiveAgent.runState,
+					speculativePhase: nextSpeculativePhase,
 					...(effectiveAgent.runState !== "interrupted" ? { hostExit: undefined } : {}),
 					...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
 					...(nextLastKnown !== undefined ? { lastKnownCommands: nextLastKnown } : {}),
@@ -5005,6 +5326,7 @@ export class NodesClient {
 					...(entry.error ? { error: entry.error } : {}),
 					...(entry.errorRequestId ? { errorRequestId: entry.errorRequestId } : {}),
 					epoch: entry.epoch,
+					...(entry.link.kind === "ready" ? { capabilities: this.capabilities(info.id) } : {}),
 				};
 			}),
 		};

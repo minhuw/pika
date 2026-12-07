@@ -823,13 +823,15 @@ export function settleApprovalRecordNotFound(record: ResolvedApprovalRecord, wal
 	});
 }
 
-/** Extracts `requestId` from a Phase 4 `pika.approval_resolution` custom session entry for zero-flicker dedup. */
+/** Extracts `requestId` from a Phase 4 `pika.approval_resolution` (`v: 1`) custom session entry for zero-flicker dedup. */
 export function extractApprovalResolutionRequestId(entry: unknown): string | undefined {
 	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
 	const rec = entry as Record<string, unknown>;
 	if (rec.type !== "custom" || rec.customType !== "pika.approval_resolution") return undefined;
 	const data = rec.data;
 	if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
-	const requestId = (data as Record<string, unknown>).requestId;
+	const payload = data as Record<string, unknown>;
+	if (payload.v !== 1) return undefined;
+	const requestId = payload.requestId;
 	return typeof requestId === "string" && requestId.length > 0 ? requestId : undefined;
 }

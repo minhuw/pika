@@ -2070,9 +2070,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				});
 			}
 
-			let created: AgentInfo;
+			const useFastSpawn = client.hasCapability(node, "agent.fast_spawn");
+			let spawnRes: Awaited<ReturnType<NodesClient["spawnAgentDetailed"]>>;
 			try {
-				created = await client.spawnAgent(
+				spawnRes = await client.spawnAgentDetailed(
 					node,
 					{
 						cwd,
@@ -2080,6 +2081,18 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						...(params.model ? { model: params.model } : {}),
 						...(params.thinking ? { thinking: params.thinking } : {}),
 						...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+						...(useFastSpawn
+							? {
+									clientNonce: spec.nonce,
+									autoAttach: true,
+									deferHydration: true,
+									...(params.selfdrive ? { selfdrive: true } : {}),
+									initialPrompt: {
+										message: params.message,
+										...(params.images.length > 0 ? { images: params.images } : {}),
+									},
+								}
+							: {}),
 					},
 					{ speculativeNonce: spec.nonce },
 				);
@@ -2091,6 +2104,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				}
 				throw error;
 			}
+			const created = spawnRes.agent;
 
 			const wasCancelled = tracked.cancelled || client.isSpeculativeCancelled(node, spec.nonce);
 			pendingSpawnsRef.current.delete(spec.nonce);
@@ -2125,30 +2139,38 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				}
 			}
 
+			let clearPhase = !spawnRes.promptAccepted;
 			try {
-				await client.attachAgent(node, created.agentId).catch(() => {});
-				if (params.selfdrive) {
+				if (!spawnRes.attached) {
+					await client.attachAgent(node, created.agentId).catch(() => {});
+				}
+				if (!spawnRes.promptAccepted) {
+					if (params.selfdrive) {
+						await client.commandAgent(
+							node,
+							created.agentId,
+							{ type: "prompt", message: "/selfdrive" },
+							{ skipOptimistic: true, bypassBootstrapQueue: true },
+						);
+					}
 					await client.commandAgent(
 						node,
 						created.agentId,
-						{ type: "prompt", message: "/selfdrive" },
-						{ skipOptimistic: true, bypassBootstrapQueue: true },
+						{
+							type: "prompt",
+							message: params.message,
+							...(params.images.length > 0 ? { images: params.images } : {}),
+						},
+						{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
 					);
 				}
-				await client.commandAgent(
-					node,
-					created.agentId,
-					{
-						type: "prompt",
-						message: params.message,
-						...(params.images.length > 0 ? { images: params.images } : {}),
-					},
-					{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
-				);
 			} catch (error) {
+				clearPhase = true;
 				reportActionError(error);
 			} finally {
-				client.clearSpeculativePhase(node, created.agentId);
+				if (clearPhase) {
+					client.clearSpeculativePhase(node, created.agentId);
+				}
 				client.releaseSpeculativeQueue(node, created.agentId);
 			}
 		},
@@ -2600,6 +2622,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						command: async (agentId, command) => {
 							await client.commandAgent(readyNodeId, agentId, command);
 						},
+						prewarm: (agentId) => {
+							void client.prewarmAgent(readyNodeId, agentId);
+						},
 						respond: async (agentId, requestId, response) => {
 							await client.respondAgent(readyNodeId, agentId, requestId, response);
 						},
@@ -2834,9 +2859,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			setConversationDraft(false);
 			setSelectedConversationKey(pendingKey);
 
-			let created: AgentInfo;
+			const useFastSpawn = client.hasCapability(targetNodeId, "agent.fast_spawn");
+			let spawnRes: Awaited<ReturnType<NodesClient["spawnConversationDetailed"]>>;
 			try {
-				created = await client.spawnConversation(
+				spawnRes = await client.spawnConversationDetailed(
 					targetNodeId,
 					{
 						...(input.provider ? { provider: input.provider } : {}),
@@ -2844,6 +2870,14 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						...(input.thinking ? { thinking: input.thinking } : {}),
 						...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
 						conversationTools: input.conversationTools,
+						...(useFastSpawn
+							? {
+									clientNonce: spec.nonce,
+									autoAttach: true,
+									deferHydration: true,
+									initialPrompt: { message: input.message },
+								}
+							: {}),
 					},
 					{ speculativeNonce: spec.nonce },
 				);
@@ -2858,6 +2892,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			} finally {
 				pendingConversationsRef.current.delete(spec.nonce);
 			}
+			const created = spawnRes.agent;
 
 			// If the user aborted/cancelled mid-spawn, do NOT select or send the initial prompt (avoids re-waking the stopped agent).
 			if (client.isSpeculativeCancelled(targetNodeId, spec.nonce)) {
@@ -2875,15 +2910,23 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			const realKey = conversationKey(targetNodeId, created.agentId);
 			setSelectedConversationKey((current) => (current === pendingKey ? realKey : current));
 
+			let clearPhase = !spawnRes.promptAccepted;
 			try {
-				await client.commandAgent(
-					targetNodeId,
-					created.agentId,
-					{ type: "prompt", message: input.message },
-					{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
-				);
+				if (!spawnRes.promptAccepted) {
+					await client.commandAgent(
+						targetNodeId,
+						created.agentId,
+						{ type: "prompt", message: input.message },
+						{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
+					);
+				}
+			} catch (error) {
+				clearPhase = true;
+				throw error;
 			} finally {
-				client.clearSpeculativePhase(targetNodeId, created.agentId);
+				if (clearPhase) {
+					client.clearSpeculativePhase(targetNodeId, created.agentId);
+				}
 				client.releaseSpeculativeQueue(targetNodeId, created.agentId);
 			}
 		},
@@ -3101,9 +3144,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				});
 			}
 
-			let created: AgentInfo;
+			const useFastSpawn = client.hasCapability(node, "agent.fast_spawn");
+			let spawnRes: Awaited<ReturnType<NodesClient["spawnAgentDetailed"]>>;
 			try {
-				created = await client.spawnAgent(
+				spawnRes = await client.spawnAgentDetailed(
 					node,
 					{
 						cwd,
@@ -3111,6 +3155,18 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						...(params.model ? { model: params.model } : {}),
 						...(params.thinking ? { thinking: params.thinking } : {}),
 						...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+						...(useFastSpawn
+							? {
+									clientNonce: spec.nonce,
+									autoAttach: true,
+									deferHydration: true,
+									...(params.selfdrive ? { selfdrive: true } : {}),
+									initialPrompt: {
+										message: params.message,
+										...(params.images.length > 0 ? { images: params.images } : {}),
+									},
+								}
+							: {}),
 					},
 					{ speculativeNonce: spec.nonce },
 				);
@@ -3120,6 +3176,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			} finally {
 				pendingCompanionSpawnsRef.current.delete(spec.nonce);
 			}
+			const created = spawnRes.agent;
 
 			// If the user aborted/cancelled mid-spawn, do NOT add a tab or send prompts (avoids re-waking the stopped agent).
 			if (client.isSpeculativeCancelled(node, spec.nonce)) {
@@ -3150,30 +3207,38 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				current[node] === spec.pendingId ? { ...current, [node]: created.agentId } : current,
 			);
 
+			let clearPhase = !spawnRes.promptAccepted;
 			try {
-				await client.attachAgent(node, created.agentId).catch(() => {});
-				if (params.selfdrive) {
+				if (!spawnRes.attached) {
+					await client.attachAgent(node, created.agentId).catch(() => {});
+				}
+				if (!spawnRes.promptAccepted) {
+					if (params.selfdrive) {
+						await client.commandAgent(
+							node,
+							created.agentId,
+							{ type: "prompt", message: "/selfdrive" },
+							{ skipOptimistic: true, bypassBootstrapQueue: true },
+						);
+					}
 					await client.commandAgent(
 						node,
 						created.agentId,
-						{ type: "prompt", message: "/selfdrive" },
-						{ skipOptimistic: true, bypassBootstrapQueue: true },
+						{
+							type: "prompt",
+							message: params.message,
+							...(params.images.length > 0 ? { images: params.images } : {}),
+						},
+						{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
 					);
 				}
-				await client.commandAgent(
-					node,
-					created.agentId,
-					{
-						type: "prompt",
-						message: params.message,
-						...(params.images.length > 0 ? { images: params.images } : {}),
-					},
-					{ optimisticPromptId: spec.initialPromptId, bypassBootstrapQueue: true },
-				);
 			} catch (error) {
+				clearPhase = true;
 				reportActionError(error);
 			} finally {
-				client.clearSpeculativePhase(node, created.agentId);
+				if (clearPhase) {
+					client.clearSpeculativePhase(node, created.agentId);
+				}
 				client.releaseSpeculativeQueue(node, created.agentId);
 			}
 		},
@@ -4492,6 +4557,9 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						onCommand={async (targetNodeId, agentId, command) => {
 							await client?.commandAgent(targetNodeId, agentId, command);
 						}}
+						onPrewarm={(targetNodeId, agentId) => {
+							void client?.prewarmAgent(targetNodeId, agentId);
+						}}
 						onRespond={async (targetNodeId, agentId, requestId, response) => {
 							await client?.respondAgent(targetNodeId, agentId, requestId, response);
 						}}
@@ -4625,6 +4693,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										learnedCommands={client?.learnedCommands(ready.info.id, "agent") ?? ready.learnedCommands?.agent}
 										agentConnected={Boolean(client?.channel(ready.info.id))}
 										storeOwnedOptimistic={Boolean(client)}
+										supportsAtomicConfig={Boolean(client?.hasCapability(ready.info.id, "agent.atomic_config"))}
 										{...(agentActions ? { agentActions } : {})}
 										editors={editors}
 										editorSnapshot={editorSnapshot}
@@ -4784,6 +4853,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 											? { mutationMeta: ready.agentMutationMeta.get(boundAgentInfo.agentId) }
 											: {})}
 										storeOwnedOptimistic={Boolean(client)}
+										supportsAtomicConfig={Boolean(client?.hasCapability(ready.info.id, "agent.atomic_config"))}
 										surfaceChips={activeSurfaceChips}
 										onDismissSurfaceChip={dismissSurfaceChip}
 										onConnectProvider={(providerId) => handleConnectProvider(ready.info.id, providerId)}
@@ -4794,6 +4864,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 													...(agentActions.loadMore ? { onLoadMore: agentActions.loadMore } : {}),
 													...(agentActions.readEntry ? { onReadEntry: agentActions.readEntry } : {}),
 													onCommand: agentActions.command,
+													...(agentActions.prewarm ? { onPrewarm: agentActions.prewarm } : {}),
 													onRespond: agentActions.respond,
 													onStop: agentActions.stop,
 													...(agentActions.stopTask ? { onStopTask: agentActions.stopTask } : {}),

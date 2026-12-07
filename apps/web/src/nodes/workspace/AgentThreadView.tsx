@@ -75,6 +75,7 @@ import {
 	StreamingBashBlock,
 	StreamingThinkingBlock,
 	WorklogGroupView,
+	type ApprovalResolutionItem,
 	type AssistantProseItem,
 	type TranscriptGroupItem,
 } from "./WorklogGroup";
@@ -108,6 +109,10 @@ export interface AgentThreadViewProps {
 	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
 	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
+	/** Silent typing-triggered pre-warm callback for hibernated agents (Locked Decision #1). */
+	onPrewarm?: (agentId: string) => void;
+	/** True when the connected daemon advertises `"agent.atomic_config"`, enabling 1-RPC `set_model` with `thinking`. */
+	supportsAtomicConfig?: boolean;
 	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
 	/** RFC-008 typed Stop control (`agent.stopTask`) for subagents, Herder launch/run, and Council deliberations. */
@@ -187,7 +192,13 @@ function extractTextFromContent(content: unknown): {
 // Dual-View Persistent Compact 32px Settled Confirmation Row (Locked Decision #2)
 // =========================================================================
 
-function ApprovalOutcomeGlyph({ tone }: { tone: ResolvedApprovalRecord["outcomeTone"] }) {
+function ApprovalOutcomeGlyph({
+	tone,
+	animate = true,
+}: {
+	tone: ResolvedApprovalRecord["outcomeTone"];
+	animate?: boolean;
+}) {
 	if (tone === "positive") {
 		return (
 			<svg
@@ -202,7 +213,7 @@ function ApprovalOutcomeGlyph({ tone }: { tone: ResolvedApprovalRecord["outcomeT
 				aria-hidden="true"
 				className="shrink-0"
 			>
-				<path className="pika-approval-check" d="M3.2 8.4 6.5 11.6 12.8 4.6" />
+				<path className={animate ? "pika-approval-check" : undefined} d="M3.2 8.4 6.5 11.6 12.8 4.6" />
 			</svg>
 		);
 	}
@@ -241,12 +252,77 @@ function ApprovalOutcomeGlyph({ tone }: { tone: ResolvedApprovalRecord["outcomeT
 	);
 }
 
+export interface SettledApprovalRowProps {
+	tone: ResolvedApprovalRecord["outcomeTone"];
+	decisionLabel: string;
+	title: string;
+	summary?: string;
+	note?: string;
+	syncing?: boolean;
+	animateCheck?: boolean;
+	className?: string;
+}
+
+/**
+ * Shared 32px monochrome Graphite Flat Compact settled approval confirmation row (Locked Decision #2).
+ * Used identically for both live-resolved `ApprovalCard` records and persisted `pika.approval_resolution` entries.
+ */
+export const SettledApprovalRow = memo(function SettledApprovalRow({
+	tone,
+	decisionLabel,
+	title,
+	summary,
+	note,
+	syncing = false,
+	animateCheck = true,
+	className,
+}: SettledApprovalRowProps) {
+	return (
+		<div
+			role="status"
+			className={cx("flex min-h-[32px] items-center gap-2 px-2.5 py-1.5 text-[12px] leading-[1.35]", className)}
+			data-approval-settled-row=""
+			data-approval-tone={tone}
+		>
+			<ApprovalOutcomeGlyph tone={tone} animate={animateCheck} />
+			<span className="shrink-0 font-medium text-ink" data-approval-decision="">
+				{decisionLabel}
+			</span>
+			<span className="shrink-0 text-subtle" aria-hidden="true">
+				·
+			</span>
+			<span className="min-w-0 truncate text-muted" data-approval-title="">
+				{title}
+			</span>
+			{summary && summary !== title && (
+				<span className="hidden min-w-0 truncate font-mono text-[11px] text-subtle sm:inline" data-approval-summary="">
+					{summary}
+				</span>
+			)}
+			{note && (
+				<span className="min-w-0 truncate text-[11px] italic text-subtle" data-approval-note="">
+					“{note}”
+				</span>
+			)}
+			{syncing && (
+				<span className="ml-auto shrink-0 text-[11px] text-subtle" data-approval-syncing="">
+					Syncing…
+				</span>
+			)}
+		</div>
+	);
+});
+
 export interface ApprovalCardProps {
 	agentId: string;
 	/** Active pending request (present while awaiting decision, or via `resolved.pendingSnapshot` while in flight). */
 	request?: PendingAgentUIRequest;
 	/** Persistent resolved approval record (`in_flight` -> `settled`, retained permanently in transcript). */
 	resolved?: ResolvedApprovalRecord;
+	/** Persisted `pika.approval_resolution` session entry ID when backed by JSONL on disk. */
+	entryId?: string;
+	/** True when rendered directly from a persisted `pika.approval_resolution` entry (skips re-drawing check stroke on cold reload). */
+	persisted?: boolean;
 	/** Optional rollback error surfaced from `AgentMutationMeta` or direct `onRespond` failure. */
 	rollbackError?: string;
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
@@ -255,7 +331,7 @@ export interface ApprovalCardProps {
 const APPROVAL_BTN_PRESS =
 	"transition-[background-color,border-color,color,scale] duration-(--dur-press) ease-(--ease-out-cubic) active:scale-[var(--scale-press)] motion-reduce:transition-none";
 
-export function ApprovalCard({ agentId, request, resolved, rollbackError, onRespond }: ApprovalCardProps) {
+export function ApprovalCard({ agentId, request, resolved, entryId, persisted = false, rollbackError, onRespond }: ApprovalCardProps) {
 	const effectiveRequest = request ?? resolved?.pendingSnapshot;
 	const requestId = request?.id ?? resolved?.requestId ?? "";
 	const method = effectiveRequest?.method ?? resolved?.method ?? "confirm";
@@ -321,6 +397,7 @@ export function ApprovalCard({ agentId, request, resolved, rollbackError, onResp
 			data-agent-id={agentId}
 			data-approval-method={method}
 			data-approval-phase={resolved ? resolved.phase : "pending"}
+			{...(entryId ? { "data-entry-id": entryId } : {})}
 		>
 			{isInFlight && showSyncing && (
 				<span
@@ -331,38 +408,15 @@ export function ApprovalCard({ agentId, request, resolved, rollbackError, onResp
 			)}
 
 			{resolved && (
-				<div
-					role="status"
-					className="flex min-h-[32px] items-center gap-2 px-2.5 py-1.5 text-[12px] leading-[1.35]"
-					data-approval-settled-row=""
-					data-approval-tone={resolved.outcomeTone}
-				>
-					<ApprovalOutcomeGlyph tone={resolved.outcomeTone} />
-					<span className="shrink-0 font-medium text-ink" data-approval-decision="">
-						{resolved.decisionLabel}
-					</span>
-					<span className="shrink-0 text-subtle" aria-hidden="true">
-						·
-					</span>
-					<span className="min-w-0 truncate text-muted" data-approval-title="">
-						{resolved.title}
-					</span>
-					{resolved.summary && resolved.summary !== resolved.title && (
-						<span className="hidden min-w-0 truncate font-mono text-[11px] text-subtle sm:inline" data-approval-summary="">
-							{resolved.summary}
-						</span>
-					)}
-					{resolved.note && (
-						<span className="min-w-0 truncate text-[11px] italic text-subtle" data-approval-note="">
-							“{resolved.note}”
-						</span>
-					)}
-					{isInFlight && showSyncing && (
-						<span className="ml-auto shrink-0 text-[11px] text-subtle" data-approval-syncing="">
-							Syncing…
-						</span>
-					)}
-				</div>
+				<SettledApprovalRow
+					tone={resolved.outcomeTone}
+					decisionLabel={resolved.decisionLabel}
+					title={resolved.title}
+					{...(resolved.summary ? { summary: resolved.summary } : {})}
+					{...(resolved.note ? { note: resolved.note } : {})}
+					syncing={isInFlight && showSyncing}
+					animateCheck={!persisted}
+				/>
 			)}
 
 			<div
@@ -1198,6 +1252,21 @@ interface ApprovalRenderItem {
 	anchorEntryId: string | null;
 }
 
+function approvalResolutionToRecord(item: ApprovalResolutionItem): ResolvedApprovalRecord {
+	return {
+		requestId: item.requestId,
+		method: item.method,
+		title: item.title,
+		...(item.summary ? { summary: item.summary } : {}),
+		outcomeTone: item.outcomeTone,
+		decisionLabel: item.decisionLabel,
+		...(item.note ? { note: item.note } : {}),
+		anchorEntryId: null,
+		resolvedAt: item.resolvedAt,
+		phase: "settled",
+	};
+}
+
 /**
  * Isolated leaf transcript region subscribing directly to `AgentStreamStore` via `useSyncExternalStore`.
  * - High-frequency `message_update` / `bash_execution_update` ticks re-render ONLY this leaf and the active
@@ -1295,6 +1364,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 
 	const { anchoredApprovals, trailingApprovals } = useMemo(() => {
 		const entryIdToGroupIndex = new Map<string, number>();
+		const persistedApprovalRequestIds = new Set<string>();
 		for (let i = 0; i < grouped.length; i++) {
 			const item = grouped[i]!;
 			if (item.kind === "worklog") {
@@ -1306,14 +1376,18 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 				}
 			} else if (item.kind === "assistant") {
 				entryIdToGroupIndex.set(item.id, i);
+			} else if (item.kind === "approval_resolution") {
+				entryIdToGroupIndex.set(item.entryId, i);
+				persistedApprovalRequestIds.add(item.requestId);
 			} else {
 				entryIdToGroupIndex.set(item.entry.id, i);
 			}
 		}
 
 		const merged: ApprovalRenderItem[] = [];
-		const seenIds = new Set<string>();
+		const seenIds = new Set<string>(persistedApprovalRequestIds);
 		for (const rec of resolvedApprovals) {
+			if (seenIds.has(rec.requestId)) continue;
 			seenIds.add(rec.requestId);
 			merged.push({
 				requestId: rec.requestId,
@@ -1449,6 +1523,18 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 					compact={compact}
 					onFork={onFork}
 					onNavigateTree={onNavigateTree}
+				/>,
+			);
+		} else if (item.kind === "approval_resolution") {
+			const approvalKey = handoffKeys.get(item.entryId) ?? item.id;
+			const persistedRecord = approvalResolutionToRecord(item);
+			nodes.push(
+				<ApprovalCard
+					key={approvalKey}
+					agentId={agentId}
+					entryId={item.entryId}
+					persisted
+					resolved={persistedRecord}
 				/>,
 			);
 		} else {
@@ -2329,6 +2415,8 @@ export function AgentThreadView({
 	onLoadMore,
 	onReadEntry,
 	onCommand,
+	onPrewarm,
+	supportsAtomicConfig = false,
 	onRespond,
 	onStop,
 	onStopTask,
@@ -2498,15 +2586,22 @@ export function AgentThreadView({
 		(isServiceTier(agentHudMeta.serviceTier) ? agentHudMeta.serviceTier : undefined);
 	const resolvedOnChangeServiceTier = onChangeServiceTier ?? hudCtx?.onChangeServiceTier;
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
+	const handleSelectModel = (
+		nextProvider: string,
+		nextModelId: string,
+		nextServiceTier?: ServiceTier,
+		nextThinking?: AgentThinkingLevel,
+	) => {
 		const currentTier = resolvedServiceTier ?? "standard";
 		const includeTier = nextServiceTier !== undefined && nextServiceTier !== currentTier;
+		const includeThinking = Boolean(supportsAtomicConfig && nextThinking !== undefined);
 		setModelPrefs((current) =>
 			saveLastSelection(
 				{
 					provider: nextProvider,
 					modelId: nextModelId,
 					...(includeTier ? { serviceTier: nextServiceTier } : {}),
+					...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
 				},
 				current,
 			),
@@ -2516,7 +2611,11 @@ export function AgentThreadView({
 			provider: nextProvider,
 			modelId: nextModelId,
 			...(includeTier ? { serviceTier: nextServiceTier } : {}),
+			...(includeThinking ? { thinking: nextThinking } : {}),
 		});
+		if (!includeThinking && nextThinking !== undefined) {
+			void runCmd({ type: "set_thinking_level", level: nextThinking });
+		}
 	};
 
 	const handleSelectThinking = (level: AgentThinkingLevel) => {
@@ -2645,6 +2744,7 @@ export function AgentThreadView({
 					provider={displayProvider}
 					modelId={displayModelId}
 					onSelectModel={handleSelectModel}
+					supportsAtomicConfig={supportsAtomicConfig}
 					canManageProviders={clientRole === "admin"}
 					onConnectProvider={onConnectProvider}
 					thinking={activeThinking}
@@ -2668,6 +2768,15 @@ export function AgentThreadView({
 					disabled={!connected}
 					onSubmit={handleComposerSubmit}
 					onAbort={() => void runCmd({ type: "abort" })}
+					{...(onPrewarm ? { onPrewarm: () => onPrewarm(agent.agentId) } : {})}
+					canPrewarm={
+						connected &&
+						!isSpeculativeAgentId(agent.agentId) &&
+						!agent.archived &&
+						runState === "hibernated" &&
+						Boolean(onPrewarm)
+					}
+					prewarmScopeKey={agent.agentId}
 					modelPreferences={modelPrefs}
 					onModelPreferencesChange={setModelPrefs}
 					compact={compact}

@@ -376,16 +376,23 @@ export function useDraftTargetController({
 		}
 	};
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
+	const handleSelectModel = (
+		nextProvider: string,
+		nextModelId: string,
+		nextServiceTier?: ServiceTier,
+		nextThinking?: AgentThinkingLevel,
+	) => {
 		setProvider(nextProvider);
 		setModelId(nextModelId);
 		if (nextServiceTier) setServiceTier(nextServiceTier);
+		if (nextThinking) setThinking(nextThinking);
 		setPrefs((current) =>
 			saveLastSelection(
 				{
 					provider: nextProvider,
 					modelId: nextModelId,
 					...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
+					...(nextThinking ? { thinking: nextThinking } : {}),
 				},
 				current,
 			),

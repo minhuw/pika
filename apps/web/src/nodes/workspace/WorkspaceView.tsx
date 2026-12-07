@@ -87,6 +87,7 @@ export interface AgentThreadActions {
 	loadMore?(agentId: string, beforeEntryId: string): Promise<void>;
 	readEntry?(agentId: string, entryId: string): Promise<string>;
 	command(agentId: string, command: AgentCommand): Promise<void>;
+	prewarm?(agentId: string): void;
 	respond(agentId: string, requestId: string, response: AgentUIResponse): Promise<void>;
 	stop(agentId: string, signal?: AgentSignal): Promise<void>;
 	stopTask?(agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult>;
@@ -140,6 +141,8 @@ export interface WorkspaceViewProps {
 	streamSource?: AgentStreamSource | null;
 	/** True when `agentActions.command` persists optimistic prompts in `NodesClient` (`AgentThreadState.optimisticPrompts`). */
 	storeOwnedOptimistic?: boolean;
+	/** True when the connected daemon advertises `"agent.atomic_config"`, enabling 1-RPC `set_model` with `thinking`. */
+	supportsAtomicConfig?: boolean;
 	editors: EditorStore;
 	editorSnapshot: EditorSnapshot;
 	/** Every editor key open on the node, for Monaco's models. */
@@ -647,6 +650,8 @@ function ThreadTabShellBody({
 					{...(view.agentActions?.loadMore ? { onLoadMore: view.agentActions.loadMore } : {})}
 					{...(view.agentActions?.readEntry ? { onReadEntry: view.agentActions.readEntry } : {})}
 					onCommand={(id, cmd) => view.agentActions?.command(id, cmd) ?? Promise.resolve()}
+					{...(view.agentActions?.prewarm ? { onPrewarm: view.agentActions.prewarm } : {})}
+					supportsAtomicConfig={Boolean(view.supportsAtomicConfig)}
 					onRespond={(id, reqId, resp) => view.agentActions?.respond(id, reqId, resp) ?? Promise.resolve()}
 					onStop={(id, signal) => view.agentActions?.stop(id, signal) ?? Promise.resolve()}
 					{...(view.agentActions?.stopTask ? { onStopTask: view.agentActions.stopTask } : {})}

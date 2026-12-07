@@ -7,7 +7,14 @@ import type { ImageContent, TextContent, ToolCall, ToolResultMessage } from "../
 import { editDiffCounts, findToolRenderer, parseToolName } from "../../session/tools/registry";
 import { ToolErrorCallout } from "../../session/tools/shared";
 import { formatSpan } from "../../trace/format";
-import { sanitize, type AgentAttachEntry, type AgentImage, type OversizedSessionEntryStub, type SessionEntryRecord } from "../contract";
+import {
+	sanitize,
+	type AgentAttachEntry,
+	type AgentImage,
+	type OversizedSessionEntryStub,
+	type PendingAgentUIRequest,
+	type SessionEntryRecord,
+} from "../contract";
 import { StatusGlyph, type PaneMark } from "./status";
 
 export type WorklogStepKind = "thinking" | "tool";
@@ -77,13 +84,99 @@ export interface AssistantProseItem {
 	images: AgentImage[];
 }
 
+export interface ApprovalResolutionItem {
+	kind: "approval_resolution";
+	/** Entry ID of the persisted `pika.approval_resolution` custom session entry. */
+	id: string;
+	entryId: string;
+	entry: SessionEntryRecord;
+	requestId: string;
+	method: PendingAgentUIRequest["method"];
+	title: string;
+	outcomeTone: "positive" | "neutral" | "negative";
+	decisionLabel: string;
+	summary?: string;
+	note?: string;
+	path?: string;
+	tool?: "edit" | "write";
+	resolvedAt: number;
+}
+
 export interface PassthroughEntryItem {
 	kind: "entry";
 	id: string;
 	entry: AgentAttachEntry;
 }
 
-export type TranscriptGroupItem = WorklogBlock | AssistantProseItem | PassthroughEntryItem;
+export type TranscriptGroupItem = WorklogBlock | AssistantProseItem | ApprovalResolutionItem | PassthroughEntryItem;
+
+const APPROVAL_RESOLUTION_METHODS: ReadonlySet<PendingAgentUIRequest["method"]> = new Set([
+	"select",
+	"confirm",
+	"input",
+	"editor",
+	"diff_review",
+	"findings_picker",
+	"herder_review",
+]);
+
+const APPROVAL_OUTCOME_TONES: ReadonlySet<ApprovalResolutionItem["outcomeTone"]> = new Set([
+	"positive",
+	"neutral",
+	"negative",
+]);
+
+/**
+ * Parses a persisted Phase 4 `pika.approval_resolution` (`v: 1`) Pi custom session entry into a
+ * first-class `ApprovalResolutionItem` so resolved approvals survive reloads, hibernation, and multi-device attach.
+ */
+export function parseApprovalResolutionEntry(rec: SessionEntryRecord): ApprovalResolutionItem | undefined {
+	if (rec.type !== "custom" || rec.customType !== "pika.approval_resolution") return undefined;
+	const data = asRecord(rec.data);
+	if (!data || data.v !== 1) return undefined;
+	const requestId = typeof data.requestId === "string" ? sanitize(data.requestId).trim() : "";
+	if (!requestId) return undefined;
+	const outcome = asRecord(data.outcome);
+	if (!outcome) return undefined;
+	const rawTone = outcome.tone;
+	if (typeof rawTone !== "string" || !APPROVAL_OUTCOME_TONES.has(rawTone as ApprovalResolutionItem["outcomeTone"])) {
+		return undefined;
+	}
+	const decisionLabel = typeof outcome.decisionLabel === "string" ? sanitize(outcome.decisionLabel).trim() : "";
+	if (!decisionLabel) return undefined;
+
+	const rawMethod = data.method;
+	const method: PendingAgentUIRequest["method"] =
+		typeof rawMethod === "string" && APPROVAL_RESOLUTION_METHODS.has(rawMethod as PendingAgentUIRequest["method"])
+			? (rawMethod as PendingAgentUIRequest["method"])
+			: "confirm";
+	const title = (typeof data.title === "string" ? sanitize(data.title).trim() : "") || "Approval request";
+	const path = typeof data.path === "string" && sanitize(data.path).trim() ? sanitize(data.path).trim() : undefined;
+	const tool = data.tool === "edit" || data.tool === "write" ? data.tool : undefined;
+	const summary =
+		(typeof outcome.summary === "string" && sanitize(outcome.summary).trim() ? sanitize(outcome.summary).trim() : undefined) ??
+		path;
+	const note = typeof outcome.note === "string" && sanitize(outcome.note).trim() ? sanitize(outcome.note).trim() : undefined;
+	const resolvedAt =
+		typeof data.resolvedAt === "number" && Number.isFinite(data.resolvedAt) && data.resolvedAt >= 0 ? data.resolvedAt : 0;
+
+	return {
+		kind: "approval_resolution",
+		id: rec.id,
+		entryId: rec.id,
+		entry: rec,
+		requestId,
+		method,
+		title,
+		outcomeTone: rawTone as ApprovalResolutionItem["outcomeTone"],
+		decisionLabel,
+		...(summary ? { summary } : {}),
+		...(note ? { note } : {}),
+		...(path ? { path } : {}),
+		...(tool ? { tool } : {}),
+		resolvedAt,
+	};
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -464,6 +557,7 @@ function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): W
 export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): TranscriptGroupItem[] {
 	const items: TranscriptGroupItem[] = [];
 	let openWorklog: { steps: WorklogStep[]; entryIds: string[] } | null = null;
+	const deferredAfterWorklog: ApprovalResolutionItem[] = [];
 
 	const ensureWorklog = (): { steps: WorklogStep[]; entryIds: string[] } => {
 		if (!openWorklog) openWorklog = { steps: [], entryIds: [] };
@@ -474,13 +568,16 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 		if (wl.entryIds[wl.entryIds.length - 1] !== id) wl.entryIds.push(id);
 	};
 
+	const hasOpenWorklog = (): boolean => openWorklog !== null && openWorklog.steps.length > 0;
+
 	const flushWorklog = () => {
-		if (!openWorklog || openWorklog.steps.length === 0) {
-			openWorklog = null;
-			return;
+		if (openWorklog && openWorklog.steps.length > 0) {
+			items.push(finalizeWorklog(openWorklog));
 		}
-		items.push(finalizeWorklog(openWorklog));
 		openWorklog = null;
+		if (deferredAfterWorklog.length > 0) {
+			items.push(...deferredAfterWorklog.splice(0));
+		}
 	};
 
 	for (const entry of entries) {
@@ -494,6 +591,18 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 		if (rec.type === "compaction") {
 			flushWorklog();
 			items.push({ kind: "entry", id: rec.id, entry: rec });
+			continue;
+		}
+
+		// First-class Phase 4 persisted `pika.approval_resolution` entry: emit directly outside a worklog,
+		// or defer until the enclosing worklog flushes so mid-worklog `toolCall <-> toolResult` pairing stays intact.
+		const approvalResolution = parseApprovalResolutionEntry(rec);
+		if (approvalResolution) {
+			if (hasOpenWorklog()) {
+				deferredAfterWorklog.push(approvalResolution);
+			} else {
+				items.push(approvalResolution);
+			}
 			continue;
 		}
 
@@ -653,12 +762,12 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 
 /**
  * Returns true when at least one grouped transcript item renders visible UI (`worklog`, `assistant`,
- * `user` message, `compaction` divider, or oversized stub), excluding invisible session metadata
- * entries such as `model_change`, `thinking_level_change`, `system`, and `custom`.
+ * `approval_resolution`, `user` message, `compaction` divider, or oversized stub), excluding invisible
+ * session metadata entries such as `model_change`, `thinking_level_change`, `system`, and unknown `custom`.
  */
 export function hasVisibleTranscriptItems(items: readonly TranscriptGroupItem[]): boolean {
 	for (const item of items) {
-		if (item.kind === "worklog" || item.kind === "assistant") return true;
+		if (item.kind === "worklog" || item.kind === "assistant" || item.kind === "approval_resolution") return true;
 		if (isOversizedStub(item.entry)) return true;
 		const rec = item.entry as SessionEntryRecord;
 		if (rec.type === "compaction") return true;

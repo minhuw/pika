@@ -1560,4 +1560,307 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 
 		view.unmount();
 	});
+
+	it("uses 1-RTT agent.fast_spawn (autoAttach + deferHydration + selfdrive + initialPrompt + clientNonce) with 0 agent.attach and 0 agent.command RPCs, and flushes queued follow-ups cleanly", async () => {
+		const spawnMessages: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
+		const attachCalls: string[] = [];
+		const commandMessages: Array<Extract<ClientMessage, { type: "agent.command" }>> = [];
+		const spawnGate = createDeferred<void>();
+		const fastAgent = makeAgent({
+			agentId: "ag-fast-1",
+			sessionId: "sess-fast-1",
+			rootSessionId: "sess-fast-1",
+			name: "Fast Spawn Thread",
+			runState: "running",
+			sessionModes: ["selfdrive"],
+		});
+
+		const { fake, client, agents, view } = await mountWorkspaceHarness({
+			capabilities: ["agent.fast_spawn"],
+			onSpawn: (msg, node) => {
+				spawnMessages.push(msg);
+				agents.push(fastAgent);
+				void spawnGate.promise.then(() => {
+					void node.send({
+						type: "reply",
+						id: msg.id,
+						result: {
+							agent: fastAgent,
+							clientNonce: msg.clientNonce,
+							attached: true,
+							promptAccepted: true,
+							availableCommands: [
+								{ name: "compact", description: "Compact", source: "builtin" },
+								{ name: "deploy-fast", description: "Custom fast skill", source: "skill" },
+							],
+						},
+					} as NodeMessage);
+				});
+			},
+			onAttach: (msg, node) => {
+				attachCalls.push(msg.agentId);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "running" },
+				} as NodeMessage);
+			},
+			onCommand: (msg, node) => {
+				commandMessages.push(msg);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { response: { command: msg.command.type } },
+				} as NodeMessage);
+			},
+		});
+
+		expect(client.hasCapability("n1", "agent.fast_spawn")).toBe(true);
+
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!));
+		await waitFor(() => expect(document.querySelector("[data-draft-thread]")).not.toBeNull());
+
+		const dockBefore = document.querySelector<HTMLElement>("[data-composer-dock]")!;
+		const textarea = document.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!;
+		const fileInput = document.querySelector<HTMLInputElement>("[data-composer-file-input]")!;
+
+		// Enable /selfdrive + attach image + type initial prompt.
+		fireEvent.click(document.querySelector<HTMLElement>("[data-mode-pill]")!);
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLElement>("[data-mode-option='selfdrive']")!));
+		const pngFile = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], "spec.png", { type: "image/png" });
+		fireEvent.change(fileInput, { target: { files: [pngFile] } });
+		await waitFor(() => expect(document.querySelector("[data-composer-image-chip='0']")).not.toBeNull());
+
+		textarea.focus();
+		fireEvent.change(textarea, { target: { value: "Ship fast_spawn now" } });
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+
+		await waitFor(() => expect(spawnMessages).toHaveLength(1));
+		const spawnReq = spawnMessages[0]!;
+		expect(spawnReq.clientNonce).toBeTruthy();
+		expect(spawnReq.autoAttach).toBe(true);
+		expect(spawnReq.deferHydration).toBe(true);
+		expect(spawnReq.selfdrive).toBe(true);
+		expect(spawnReq.initialPrompt?.message).toBe("Ship fast_spawn now");
+		expect(spawnReq.initialPrompt?.images).toHaveLength(1);
+
+		// Capture 0ms optimistic bubble DOM node and queue a follow-up while spawn is in flight.
+		const initialBubble = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-agent-optimistic-prompt]");
+			if (!el) throw new Error("initial bubble missing");
+			return el;
+		});
+		fireEvent.change(textarea, { target: { value: "Follow-up after fast spawn" } });
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+		await waitFor(() => expect(document.querySelectorAll("[data-agent-optimistic-prompt]").length).toBe(2));
+
+		// Resolve 1-RTT fast_spawn reply!
+		spawnGate.resolve();
+		await waitFor(() => expect(document.querySelector("[data-agent-thread='ag-fast-1']")).not.toBeNull());
+
+		// Wait for queued follow-up to flush and verify ZERO agent.attach and ONLY the queued follow-up in agent.command!
+		await waitFor(() => expect(commandMessages).toHaveLength(1));
+		expect(attachCalls).toEqual([]);
+		expect(commandMessages[0]!.agentId).toBe("ag-fast-1");
+		expect(commandMessages[0]!.command).toMatchObject({ type: "steer", message: "Follow-up after fast spawn" });
+
+		// Same ComposerDock, same textarea, zero duplicate rail rows, hydrated thread state & availableCommands applied!
+		expect(document.querySelector("[data-composer-dock]")).toBe(dockBefore);
+		expect(document.querySelector("[data-agent-composer]")).toBe(textarea);
+		expect(document.querySelectorAll("[data-agent-row]").length).toBe(1);
+		const thread = client.getSnapshot().nodes[0]?.agentThreads?.get("ag-fast-1");
+		expect(thread?.attached).toBe(true);
+		expect(thread?.hydrationState).toBe("hydrated");
+		expect(thread?.speculativePhase).toBe("hydrating");
+		expect(thread?.availableCommands?.some((c) => c.name === "deploy-fast")).toBe(true);
+		expect(client.resolveCommands("n1", "ag-fast-1", "agent").some((c) => c.name === "deploy-fast")).toBe(true);
+
+		// Daemon emits persisted user entry_appended -> handoffKeys preserves exact bubble DOM node; assistant delta clears speculativePhase!
+		await act(async () => {
+			await fake.send({
+				type: "agent.event",
+				agentId: "ag-fast-1",
+				generation: 1,
+				event: { type: "entry_appended", entry: makeUserEntry("u-fast-1", "Ship fast_spawn now") },
+			} as NodeMessage);
+		});
+		await waitFor(() => expect(document.querySelector("[data-entry-id='u-fast-1']")).not.toBeNull());
+		expect(document.querySelector("[data-entry-id='u-fast-1']")).toBe(initialBubble);
+
+		await act(async () => {
+			await fake.send({
+				type: "agent.event",
+				agentId: "ag-fast-1",
+				generation: 1,
+				event: {
+					type: "entry_appended",
+					entry: {
+						id: "a-fast-1",
+						parentId: "u-fast-1",
+						type: "message",
+						message: { role: "assistant", content: [{ type: "text", text: "Done!" }] },
+					},
+				},
+			} as NodeMessage);
+		});
+		await waitFor(() => expect(client.getSnapshot().nodes[0]?.agentThreads?.get("ag-fast-1")?.speculativePhase).toBeUndefined());
+
+		// Also verify ZERO attach RPCs happened even after entries arrived.
+		expect(attachCalls).toEqual([]);
+		view.unmount();
+	});
+
+	it("uses 1-RTT agent.fast_spawn for ConversationCanvas and CompanionAgentPane, and falls back seamlessly on N-1 daemons or partial replies", async () => {
+		// Part A: 1-RTT Conversation & Companion fast_spawn (0 agent.attach, 0 agent.command).
+		localStorage.setItem(
+			"pika.nodes.layout",
+			JSON.stringify({ domain: "agents", majorMode: "code", companionOpen: true, railOpen: true, sidebar: "files" }),
+		);
+		const compSpawnMsgs: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
+		const convSpawnMsgs: Array<Extract<ClientMessage, { type: "conversation.spawn" }>> = [];
+		const fastAttachCalls: string[] = [];
+		const fastCommandCalls: string[] = [];
+
+		const compFast = makeAgent({ agentId: "ag-comp-fast", sessionId: "s-cf", rootSessionId: "s-cf", runState: "running" });
+		const convFast = makeConversationAgent({ agentId: "conv-fast-1", sessionId: "s-convf", rootSessionId: "s-convf", runState: "running" });
+
+		const fastHarness = await mountWorkspaceHarness({
+			capabilities: ["conversation", "agent.fast_spawn"],
+			onSpawn: (msg, node) => {
+				compSpawnMsgs.push(msg);
+				fastHarness.agents.push(compFast);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { agent: compFast, clientNonce: msg.clientNonce, attached: true, promptAccepted: true },
+				} as NodeMessage);
+			},
+			onSpawnConversation: (msg, node) => {
+				convSpawnMsgs.push(msg);
+				fastHarness.agents.push(convFast);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { agent: convFast, clientNonce: msg.clientNonce, attached: true, promptAccepted: true },
+				} as NodeMessage);
+			},
+			onAttach: (msg, node) => {
+				fastAttachCalls.push(msg.agentId);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "running" },
+				} as NodeMessage);
+			},
+			onCommand: (msg, node) => {
+				fastCommandCalls.push(`${msg.agentId}:${msg.command.type}`);
+				void node.send({
+					type: "reply",
+					id: msg.id,
+					result: { response: { command: msg.command.type } },
+				} as NodeMessage);
+			},
+		});
+
+		// Companion 1-RTT fast_spawn
+		const companionPane = await waitFor(() => document.querySelector<HTMLElement>("[data-companion-agent]")!);
+		await waitFor(() => expect(companionPane.querySelector("[data-draft-thread]")).not.toBeNull());
+		fireEvent.change(companionPane.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!, {
+			target: { value: "Fast companion prompt" },
+		});
+		fireEvent.click(companionPane.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+		await waitFor(() => expect(companionPane.querySelector("[data-agent-thread='ag-comp-fast']")).not.toBeNull());
+
+		expect(compSpawnMsgs).toHaveLength(1);
+		expect(compSpawnMsgs[0]).toMatchObject({
+			autoAttach: true,
+			deferHydration: true,
+			initialPrompt: { message: "Fast companion prompt" },
+		});
+		expect(compSpawnMsgs[0]!.clientNonce).toBeTruthy();
+
+		// Conversation 1-RTT fast_spawn
+		fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-rail-domain='conversations']")!));
+		await waitFor(() => expect(document.querySelector("[data-conversation-draft-empty]")).not.toBeNull());
+		fireEvent.change(document.querySelector<HTMLTextAreaElement>("[data-conversation-input]")!, {
+			target: { value: "Fast conversation prompt" },
+		});
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-conversation-send]")!);
+		await waitFor(() => expect(document.querySelector("[data-conversation-id='conv-fast-1']")).not.toBeNull());
+
+		expect(convSpawnMsgs).toHaveLength(1);
+		expect(convSpawnMsgs[0]).toMatchObject({
+			autoAttach: true,
+			deferHydration: true,
+			initialPrompt: { message: "Fast conversation prompt" },
+		});
+		expect(convSpawnMsgs[0]!.clientNonce).toBeTruthy();
+
+		// Allow microtasks/effects to settle and confirm ZERO redundant attach/command RPCs!
+		await new Promise((r) => setTimeout(r, 30));
+		expect(fastAttachCalls).toEqual([]);
+		expect(fastCommandCalls).toEqual([]);
+		fastHarness.view.unmount();
+
+		// Part B: N-1 fallback when daemon lacks `agent.fast_spawn` (omits additive fields, runs spawn -> attach -> prompt)
+		// AND defensive fallback when daemon replies without `attached`/`promptAccepted`.
+		for (const advertiseCap of [false, true]) {
+			localStorage.clear();
+			const spawnReqs: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
+			const wireOrder: string[] = [];
+			const fbAgent = makeAgent({
+				agentId: advertiseCap ? "ag-partial-fb" : "ag-n1-fb",
+				sessionId: "s-fb",
+				rootSessionId: "s-fb",
+				runState: "running",
+			});
+
+			const fbHarness = await mountWorkspaceHarness({
+				capabilities: advertiseCap ? ["agent.fast_spawn"] : [],
+				onSpawn: (msg, node) => {
+					spawnReqs.push(msg);
+					wireOrder.push("spawn");
+					fbHarness.agents.push(fbAgent);
+					// Reply omits `attached` and `promptAccepted` (N-1 / partial daemon behavior).
+					void node.send({ type: "reply", id: msg.id, result: { agent: fbAgent } } as NodeMessage);
+				},
+				onAttach: (msg, node) => {
+					wireOrder.push("attach");
+					void node.send({
+						type: "reply",
+						id: msg.id,
+						result: { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "running" },
+					} as NodeMessage);
+				},
+				onCommand: (msg, node) => {
+					wireOrder.push(`command:${msg.command.type}`);
+					void node.send({
+						type: "reply",
+						id: msg.id,
+						result: { response: { command: msg.command.type } },
+					} as NodeMessage);
+				},
+			});
+
+			fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!));
+			await waitFor(() => expect(document.querySelector("[data-draft-thread]")).not.toBeNull());
+			fireEvent.change(document.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!, {
+				target: { value: "Fallback check" },
+			});
+			fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+
+			await waitFor(() => expect(wireOrder).toContain("command:prompt"));
+			expect(wireOrder).toEqual(["spawn", "attach", "command:prompt"]);
+			if (!advertiseCap) {
+				expect(spawnReqs[0]!.clientNonce).toBeUndefined();
+				expect(spawnReqs[0]!.autoAttach).toBeUndefined();
+				expect(spawnReqs[0]!.deferHydration).toBeUndefined();
+				expect(spawnReqs[0]!.initialPrompt).toBeUndefined();
+			} else {
+				expect(spawnReqs[0]!.autoAttach).toBe(true);
+				expect(spawnReqs[0]!.initialPrompt?.message).toBe("Fallback check");
+			}
+			fbHarness.view.unmount();
+		}
+	});
 });

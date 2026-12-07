@@ -95,6 +95,9 @@ export interface ThreadTabShellProps {
 	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
 	onCommand?: (agentId: string, command: AgentCommand) => Promise<void>;
+	onPrewarm?: (agentId: string) => void;
+	/** True when the connected daemon advertises `"agent.atomic_config"`, enabling 1-RPC `set_model` with `thinking`. */
+	supportsAtomicConfig?: boolean;
 	onRespond?: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop?: (agentId: string, signal?: AgentSignal) => Promise<void>;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
@@ -164,6 +167,8 @@ export function ThreadTabShell({
 	onLoadMore,
 	onReadEntry,
 	onCommand = NOOP_ASYNC,
+	onPrewarm,
+	supportsAtomicConfig = false,
 	onRespond = NOOP_ASYNC,
 	onStop = NOOP_ASYNC,
 	onStopTask,
@@ -428,15 +433,22 @@ export function ThreadTabShell({
 		[changedFileItems, isDraft],
 	);
 
-	const handleAgentSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
+	const handleAgentSelectModel = (
+		nextProvider: string,
+		nextModelId: string,
+		nextServiceTier?: ServiceTier,
+		nextThinking?: AgentThinkingLevel,
+	) => {
 		const currentTier = resolvedServiceTier ?? "standard";
 		const includeTier = nextServiceTier !== undefined && nextServiceTier !== currentTier;
+		const includeThinking = Boolean(supportsAtomicConfig && nextThinking !== undefined);
 		setAgentModelPrefs((current) =>
 			saveLastSelection(
 				{
 					provider: nextProvider,
 					modelId: nextModelId,
 					...(includeTier ? { serviceTier: nextServiceTier } : {}),
+					...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
 				},
 				current,
 			),
@@ -446,7 +458,11 @@ export function ThreadTabShell({
 			provider: nextProvider,
 			modelId: nextModelId,
 			...(includeTier ? { serviceTier: nextServiceTier } : {}),
+			...(includeThinking ? { thinking: nextThinking } : {}),
 		});
+		if (!includeThinking && nextThinking !== undefined) {
+			void runAgentCmd({ type: "set_thinking_level", level: nextThinking });
+		}
 	};
 
 	const handleAgentSelectThinking = (level: AgentThinkingLevel) => {
@@ -595,6 +611,15 @@ export function ThreadTabShell({
 			? agent.thinking
 			: undefined;
 
+	const canPrewarm =
+		!isDraft &&
+		connected &&
+		Boolean(agent) &&
+		!isSpeculativeAgentId(agent?.agentId) &&
+		!agent?.archived &&
+		runState === "hibernated" &&
+		Boolean(onPrewarm);
+
 	const composerHudProps = {
 		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
 		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
@@ -736,6 +761,7 @@ export function ThreadTabShell({
 							provider={activeProvider}
 							modelId={activeModelId}
 							onSelectModel={isDraft ? draftController.handleSelectModel : handleAgentSelectModel}
+							supportsAtomicConfig={!isDraft && supportsAtomicConfig}
 							canManageProviders={clientRole === "admin"}
 							onConnectProvider={onConnectProvider}
 							thinking={activeThinking}
@@ -755,6 +781,9 @@ export function ThreadTabShell({
 										changedFiles: compact ? undefined : changedFiles,
 										onReviewChanges,
 										onAbort: () => void runAgentCmd({ type: "abort" }),
+										...(agentId && onPrewarm ? { onPrewarm: () => onPrewarm(agentId) } : {}),
+										canPrewarm,
+										...(agentId ? { prewarmScopeKey: agentId } : {}),
 									})}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}

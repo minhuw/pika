@@ -12,7 +12,16 @@ import { copyText } from "../../lib/clipboard";
 import { SidebarGlyph } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
-import { agentLabel, isConversationAgent, isSpeculativeAgentId, nodeSupportsConversation, type AgentThreadState, type NodeView } from "../client";
+import {
+	agentLabel,
+	isConversationAgent,
+	isSpeculativeAgentId,
+	nodeHasCapability,
+	nodeSupportsConversation,
+	PREWARM_DEBOUNCE_MS,
+	type AgentThreadState,
+	type NodeView,
+} from "../client";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
 	sanitize,
@@ -605,6 +614,10 @@ export interface ConversationCanvasProps {
 	onLoadMore?: (nodeId: string, agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (nodeId: string, agentId: string, entryId: string) => Promise<string>;
 	onCommand: (nodeId: string, agentId: string, command: AgentCommand) => Promise<void>;
+	/** Silent typing-triggered pre-warm callback for hibernated Conversations (Locked Decision #1). */
+	onPrewarm?: (nodeId: string, agentId: string) => void;
+	/** Optional override for `"agent.atomic_config"` capability (defaults to `active.node` welcome capabilities). */
+	supportsAtomicConfig?: boolean;
 	onRespond: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop: (nodeId: string, agentId: string, signal?: AgentSignal) => Promise<void>;
 	onTogglePin?: (nodeId: string, agent: AgentInfo) => void;
@@ -637,6 +650,8 @@ export function ConversationCanvas({
 	onLoadMore,
 	onReadEntry,
 	onCommand,
+	onPrewarm,
+	supportsAtomicConfig,
 	onRespond,
 	onStop,
 	onTogglePin,
@@ -891,6 +906,54 @@ export function ConversationCanvas({
 	const runState = thread?.runState ?? active?.agent.runState ?? "idle";
 	const running = active !== undefined && (runState === "running" || runState === "waiting_approval" || runState === "queued");
 	const interrupted = active !== undefined && (runState === "interrupted" || Boolean(thread?.hostExit));
+	const canPrewarm = Boolean(
+		active &&
+			activeConnected &&
+			!isSpeculativeActive &&
+			!active.agent.archived &&
+			runState === "hibernated" &&
+			onPrewarm,
+	);
+	const atomicConfigSupported = supportsAtomicConfig ?? nodeHasCapability(active?.node, "agent.atomic_config");
+	const hasDraftMessage = message.trim().length > 0;
+
+	const firePrewarm = useEffectEvent(() => {
+		if (activeNodeId && activeAgentId) onPrewarm?.(activeNodeId, activeAgentId);
+	});
+	const prewarmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const prevHasDraftRef = useRef(false);
+	const prevPrewarmScopeRef = useRef<string | undefined>(activeNodeId && activeAgentId ? `${activeNodeId}:${activeAgentId}` : undefined);
+
+	const cancelPrewarmTimer = useCallback(() => {
+		if (prewarmTimerRef.current !== null) {
+			clearTimeout(prewarmTimerRef.current);
+			prewarmTimerRef.current = null;
+		}
+	}, []);
+
+	const prewarmScopeKey = activeNodeId && activeAgentId ? `${activeNodeId}:${activeAgentId}` : undefined;
+	useEffect(() => {
+		if (prevPrewarmScopeRef.current !== prewarmScopeKey) {
+			prevPrewarmScopeRef.current = prewarmScopeKey;
+			cancelPrewarmTimer();
+			prevHasDraftRef.current = hasDraftMessage;
+			return;
+		}
+		const wasNonEmpty = prevHasDraftRef.current;
+		prevHasDraftRef.current = hasDraftMessage;
+		if (!canPrewarm || composerDisabled || !hasDraftMessage) {
+			cancelPrewarmTimer();
+			return;
+		}
+		if (!wasNonEmpty && prewarmTimerRef.current === null) {
+			prewarmTimerRef.current = setTimeout(() => {
+				prewarmTimerRef.current = null;
+				firePrewarm();
+			}, PREWARM_DEBOUNCE_MS);
+		}
+	}, [canPrewarm, cancelPrewarmTimer, composerDisabled, hasDraftMessage, prewarmScopeKey]);
+
+	useEffect(() => () => cancelPrewarmTimer(), [cancelPrewarmTimer]);
 	const attaching = Boolean(
 		active &&
 			activeConnected &&
@@ -959,14 +1022,21 @@ export function ConversationCanvas({
 		[activeAgentId, activeNodeId, onRespond],
 	);
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
+	const handleSelectModel = (
+		nextProvider: string,
+		nextModelId: string,
+		nextServiceTier?: ServiceTier,
+		nextThinking?: AgentThinkingLevel,
+	) => {
 		const includeTier = nextServiceTier !== undefined && nextServiceTier !== (currentServiceTier ?? "standard");
+		const includeThinking = Boolean(active && atomicConfigSupported && nextThinking !== undefined);
 		setModelPrefs((current) =>
 			saveLastSelection(
 				{
 					provider: nextProvider,
 					modelId: nextModelId,
 					...(includeTier ? { serviceTier: nextServiceTier } : {}),
+					...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
 				},
 				current,
 			),
@@ -977,11 +1047,16 @@ export function ConversationCanvas({
 				provider: nextProvider,
 				modelId: nextModelId,
 				...(includeTier ? { serviceTier: nextServiceTier } : {}),
+				...(includeThinking ? { thinking: nextThinking } : {}),
 			});
+			if (!includeThinking && nextThinking !== undefined) {
+				void runActiveCmd({ type: "set_thinking_level", level: nextThinking });
+			}
 		} else {
 			setDraftProvider(nextProvider);
 			setDraftModelId(nextModelId);
 			if (nextServiceTier) setDraftServiceTier(nextServiceTier);
+			if (nextThinking) setDraftThinking(nextThinking);
 		}
 	};
 
@@ -1026,6 +1101,7 @@ export function ConversationCanvas({
 	const handleSubmit = async () => {
 		const trimmed = message.trim();
 		if (!trimmed) return;
+		cancelPrewarmTimer();
 		setError(undefined);
 		if (!active) {
 			if (draftPending) return;
@@ -1530,6 +1606,9 @@ export function ConversationCanvas({
 								modelId={currentModelId}
 								disabled={active ? !activeConnected : capableNodes.length === 0}
 								onSelect={handleSelectModel}
+								thinking={currentThinking}
+								onThinkingChange={handleSelectThinking}
+								supportsAtomicConfig={Boolean(active && atomicConfigSupported)}
 								{...(currentServiceTier ? { serviceTier: currentServiceTier } : {})}
 								onChangeServiceTier={handleSelectServiceTier}
 								canManageProviders={resolvedClientRole === "admin"}
