@@ -403,6 +403,8 @@ export function ModelPickerPopover({
 	const rightPaneRef = useRef<HTMLDivElement>(null);
 	const wasOpenRef = useRef(false);
 	const mouseLocsRef = useRef<PointerSample[]>([]);
+	const lastNavSourceRef = useRef<"keyboard" | "pointer">("keyboard");
+	const lastHoverPointerRef = useRef<{ x: number; y: number } | null>(null);
 	const hoverIntentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingHoverKeyRef = useRef<string | null>(null);
 	const listId = useId();
@@ -423,6 +425,7 @@ export function ModelPickerPopover({
 		(next: boolean) => {
 			if (!next) {
 				clearHoverIntent();
+				lastHoverPointerRef.current = null;
 				setAxisMenuOpen(false);
 				setCompareMenuOpen(false);
 			}
@@ -709,8 +712,12 @@ export function ModelPickerPopover({
 	);
 
 	// Adaptive layout: NEVER render a giant dashed empty-state box for unmatched models!
+	// When the list contains any catalog-matched model and benchmarks are enabled, lock the left
+	// list width & panel height identically across single/split states so hovering between matched
+	// (e.g. DeepSeek) and unmatched rows NEVER shifts rows underneath the user's cursor.
 	const hasBenchmarkData = Boolean(previewCatalog);
 	const showRightPane = hasBenchmarkData && showBenchmarks;
+	const lockSplitGeometry = liveByFamilyId.size > 0 && showBenchmarks;
 
 	const effectivePreviewTier: ServiceTier = useMemo(() => {
 		if (!previewCatalog) return previewTier;
@@ -751,7 +758,7 @@ export function ModelPickerPopover({
 	}, [isComparing, showPareto]);
 
 	useEffect(() => {
-		if (!isOpen || activeIndex < 0) return;
+		if (!isOpen || activeIndex < 0 || lastNavSourceRef.current !== "keyboard") return;
 		const el = listRef.current?.querySelector<HTMLElement>(`[data-model-row-index="${activeIndex}"]`);
 		el?.scrollIntoView?.({ block: "nearest" });
 	}, [activeIndex, isOpen]);
@@ -822,7 +829,16 @@ export function ModelPickerPopover({
 	);
 
 	const schedulePreviewRow = useCallback(
-		(row: FlatModelRow, flatIdx: number) => {
+		(row: FlatModelRow, flatIdx: number, pointer?: { x: number; y: number }) => {
+			// Guard against synthetic mouseenter/mousemove events fired when layout changes under a stationary cursor.
+			if (pointer && (pointer.x !== 0 || pointer.y !== 0)) {
+				const prev = lastHoverPointerRef.current;
+				if (prev && Math.abs(pointer.x - prev.x) < 1 && Math.abs(pointer.y - prev.y) < 1) {
+					return;
+				}
+				lastHoverPointerRef.current = pointer;
+			}
+			lastNavSourceRef.current = "pointer";
 			if (flatIdx >= 0 && flatIdx !== highlightedIndex) {
 				setHighlightedIndex(flatIdx);
 			}
@@ -876,6 +892,7 @@ export function ModelPickerPopover({
 		if (event.key === "ArrowDown") {
 			event.preventDefault();
 			if (navigableRows.length === 0) return;
+			lastNavSourceRef.current = "keyboard";
 			const nextIdx = (activeIndex + 1) % navigableRows.length;
 			setHighlightedIndex(nextIdx);
 			const nextRow = navigableRows[nextIdx];
@@ -885,6 +902,7 @@ export function ModelPickerPopover({
 		if (event.key === "ArrowUp") {
 			event.preventDefault();
 			if (navigableRows.length === 0) return;
+			lastNavSourceRef.current = "keyboard";
 			const nextIdx = (activeIndex - 1 + navigableRows.length) % navigableRows.length;
 			setHighlightedIndex(nextIdx);
 			const nextRow = navigableRows[nextIdx];
@@ -966,10 +984,10 @@ export function ModelPickerPopover({
 				data-model-row-index={flatIdx >= 0 ? flatIdx : undefined}
 				data-highlighted={isHighlighted ? "" : undefined}
 				data-previewed={isPreview ? "true" : undefined}
-				onMouseEnter={() => schedulePreviewRow(row, flatIdx)}
-				onMouseMove={() => {
+				onMouseEnter={(event) => schedulePreviewRow(row, flatIdx, { x: event.clientX, y: event.clientY })}
+				onMouseMove={(event) => {
 					if (previewKey !== canonicalKey && hoverIntentTimerRef.current === null) {
-						schedulePreviewRow(row, flatIdx);
+						schedulePreviewRow(row, flatIdx, { x: event.clientX, y: event.clientY });
 					}
 				}}
 				onClick={() => {
@@ -1124,17 +1142,21 @@ export function ModelPickerPopover({
 				if (compareMenuOpen) setCompareMenuOpen(false);
 			}}
 			className={cx(
-				"grid overflow-hidden text-[12px]",
-				showRightPane ? "@[640px]:h-[472px] @[640px]:grid-cols-[280px_1fr]" : "grid-cols-1",
+				"flex overflow-hidden text-[12px]",
+				lockSplitGeometry
+					? "h-[min(468px,calc(100vh-120px))] flex-row"
+					: "flex-col",
 			)}
 			data-model-intelligence-panel=""
 			data-picker-layout={showRightPane ? "split" : "single"}
+			data-locked-geometry={lockSplitGeometry ? "true" : undefined}
 		>
 			{/* Primary Model List Pane */}
 			<div
 				className={cx(
 					"flex min-h-0 flex-col bg-float",
-					showRightPane && "border-b border-line @[640px]:border-r @[640px]:border-b-0",
+					lockSplitGeometry ? "w-[min(296px,100%)] shrink-0" : "w-full",
+					showRightPane && "border-r border-line",
 				)}
 			>
 				{/* Clean Borderless Search Header */}
@@ -1201,7 +1223,7 @@ export function ModelPickerPopover({
 					onMouseLeave={clearHoverIntent}
 					className={cx(
 						"no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5",
-						showRightPane ? "max-h-[260px] @[640px]:max-h-none" : "max-h-[340px]",
+						!lockSplitGeometry && "max-h-[340px]",
 					)}
 					data-model-picker-list=""
 				>
@@ -1448,8 +1470,11 @@ export function ModelPickerPopover({
 			{showRightPane && previewCatalog && (
 				<div
 					ref={rightPaneRef}
-					onMouseEnter={clearHoverIntent}
-					className="flex min-h-0 min-w-0 flex-col bg-float p-4"
+					onMouseEnter={() => {
+						clearHoverIntent();
+						lastHoverPointerRef.current = null;
+					}}
+					className="flex min-h-0 min-w-0 flex-1 flex-col bg-float p-4"
 					data-model-right-pane=""
 				>
 					{/* Clean Header Lockup */}
@@ -1786,8 +1811,12 @@ export function ModelPickerPopover({
 				aria-label="Model Picker"
 				data-model-picker-popover=""
 				className={cx(
-					"surface-popover hud-pop @container absolute bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-[14px] border border-menu-line bg-float shadow-[var(--shadow-popover,var(--shadow-float))] transition-[width] duration-(--dur-panel) ease-(--ease-out-expo) motion-reduce:transition-none",
-					showRightPane ? "w-[min(768px,100%)]" : "w-[min(356px,100%)]",
+					"surface-popover hud-pop absolute bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-[14px] border border-menu-line bg-float shadow-[var(--shadow-popover,var(--shadow-float))]",
+					showRightPane
+						? "w-[min(768px,100%)]"
+						: lockSplitGeometry
+							? "w-[min(296px,100%)]"
+							: "w-[min(356px,100%)]",
 					className,
 				)}
 			>
@@ -1811,7 +1840,7 @@ export function ModelPickerPopover({
 					data-tip-keys="⌘⇧M"
 					onClick={() => setOpen(!isOpen)}
 					className={cx(
-						"inline-flex h-[28px] max-w-[240px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+						"inline-flex h-[28px] max-w-[248px] items-center gap-1.5 rounded-[6px] px-2 text-[13px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 						hasSelection ? "font-medium text-ink" : "text-muted hover:text-ink",
 					)}
 				>
@@ -1852,8 +1881,12 @@ export function ModelPickerPopover({
 							}
 						}}
 						className={cx(
-							"surface-popover menu-in @container max-w-[calc(100vw-16px)] overflow-hidden rounded-[14px] border border-menu-line bg-float p-0 shadow-[var(--shadow-popover,var(--shadow-float))]",
-							showRightPane ? "w-[min(768px,calc(100vw-24px))]" : "w-[min(356px,calc(100vw-24px))]",
+							"surface-popover menu-in max-w-[calc(100vw-16px)] overflow-hidden rounded-[14px] border border-menu-line bg-float p-0 shadow-[var(--shadow-popover,var(--shadow-float))]",
+							showRightPane
+								? "w-[min(768px,calc(100vw-24px))]"
+								: lockSplitGeometry
+									? "w-[min(296px,calc(100vw-24px))]"
+									: "w-[min(356px,calc(100vw-24px))]",
 						)}
 						data-model-picker-popover=""
 					>

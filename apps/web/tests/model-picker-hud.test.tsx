@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	chooseTooltipCorner,
@@ -545,5 +545,81 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		// Searching a regional variant still finds it immediately.
 		fireEvent.change(search, { target: { value: "@eu" } });
 		expect(popover.querySelector("[data-model-row='magpie/claude-opus-5-5@eu']")).not.toBeNull();
+	});
+
+	it("locks left-pane geometry across matched/unmatched hover transitions and ignores stationary synthetic mouseenter oscillation", () => {
+		vi.useFakeTimers();
+		const mixedProviders: HarnessModelProvider[] = [
+			{
+				providerId: "magpie",
+				name: "Magpie",
+				configured: true,
+				models: [
+					{ id: "deepseek-r1-custom", name: "DeepSeek R1 Custom", contextWindow: 128_000, reasoning: true },
+					{ id: "deepseek-flash", name: "DeepSeek V4 Flash", reasoning: true },
+				],
+			},
+		];
+
+		const scrollSpy = vi.fn();
+		const origScrollIntoView = Element.prototype.scrollIntoView;
+		Element.prototype.scrollIntoView = scrollSpy;
+		try {
+			const { container } = render(
+				<ModelPickerPopover
+					providers={mixedProviders}
+					provider="magpie"
+					modelId="deepseek-r1-custom"
+					open
+					position="inline-hud"
+					renderTrigger={false}
+					onSelect={vi.fn()}
+				/>,
+			);
+
+			const popover = container.querySelector<HTMLElement>("[data-model-picker-popover]")!;
+			const panel = popover.querySelector<HTMLElement>("[data-model-intelligence-panel]")!;
+			// Mixed list locks height + left column width identically in both single and split layouts.
+			expect(panel.getAttribute("data-locked-geometry")).toBe("true");
+			expect(panel.getAttribute("data-picker-layout")).toBe("single");
+			expect(popover.className).not.toContain("transition-[width]");
+			expect(popover.className).toContain("w-[min(296px,100%)]");
+
+			const matchedRow = popover.querySelector<HTMLElement>("[data-model-row='magpie/deepseek-flash']")!;
+			const unmatchedRow = popover.querySelector<HTMLElement>("[data-model-row='magpie/deepseek-r1-custom']")!;
+
+			// Hovering onto the matched model with real pointer coordinates expands rightward without calling scrollIntoView.
+			scrollSpy.mockClear();
+			fireEvent.mouseEnter(matchedRow, { clientX: 120, clientY: 220 });
+			act(() => {
+				vi.advanceTimersByTime(100);
+			});
+			expect(panel.getAttribute("data-picker-layout")).toBe("split");
+			expect(panel.getAttribute("data-locked-geometry")).toBe("true");
+			expect(popover.className).toContain("w-[min(768px,100%)]");
+			expect(scrollSpy).not.toHaveBeenCalled();
+
+			// A synthetic mouseenter on a neighbor at the exact same stationary pointer coordinate must NOT oscillate back.
+			fireEvent.mouseEnter(unmatchedRow, { clientX: 120, clientY: 220 });
+			act(() => {
+				vi.advanceTimersByTime(100);
+			});
+			expect(panel.getAttribute("data-picker-layout")).toBe("split");
+
+			// Genuine pointer movement to the unmatched row smoothly switches back to single layout.
+			fireEvent.mouseEnter(unmatchedRow, { clientX: 120, clientY: 180 });
+			act(() => {
+				vi.advanceTimersByTime(100);
+			});
+			expect(panel.getAttribute("data-picker-layout")).toBe("single");
+
+			// Keyboard navigation still calls scrollIntoView.
+			const search = popover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+			fireEvent.keyDown(search, { key: "ArrowDown" });
+			expect(scrollSpy).toHaveBeenCalled();
+		} finally {
+			Element.prototype.scrollIntoView = origScrollIntoView;
+			vi.useRealTimers();
+		}
 	});
 });
