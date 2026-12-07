@@ -571,7 +571,9 @@ export class Daemon {
 			case "agent.list":
 				return this.agents.list({ includeArchived: request.includeArchived });
 			case "agent.spawn":
-				return { agent: await this.agents.spawn(peer, request) };
+				return await this.agents.spawn(peer, request);
+			case "agent.prewarm":
+				return this.agents.prewarm(request.agentId);
 			case "agent.attach":
 				return this.agents.attach(peer, request);
 			case "agent.entries":
@@ -603,7 +605,7 @@ export class Daemon {
 			case "agent.models":
 				return await this.models.catalog();
 			case "conversation.spawn":
-				return { agent: await this.agents.spawnConversation(peer, request) };
+				return await this.agents.spawnConversation(peer, request);
 			case "conversation.updateTools":
 				return { agent: await this.agents.updateConversationTools(request.agentId, request.conversationTools) };
 

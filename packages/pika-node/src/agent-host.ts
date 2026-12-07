@@ -63,10 +63,13 @@ import {
 	DEFAULT_CONVERSATION_TOOLS,
 	isServiceTier,
 	LIMITS,
+	sanitize,
 	type AgentAttachEntry,
 	type AgentCommand,
 	type AgentContextUsage,
 	type AgentEventPayload,
+	type AgentImage,
+	type AgentInitialPrompt,
 	type AgentKind,
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
@@ -104,7 +107,25 @@ export {
 };
 
 export const IDLE_HIBERNATE_MS = 15 * 60_000;
+export const PREWARM_IDLE_HIBERNATE_MS = 2 * 60_000;
 export const DEFAULT_COALESCE_MS = 33;
+export const APPROVAL_RESOLUTION_CUSTOM_TYPE = "pika.approval_resolution";
+
+export interface ApprovalResolutionEntryData {
+	v: 1;
+	requestId: string;
+	method: PendingAgentUIRequest["method"];
+	title: string;
+	path?: string;
+	tool?: "edit" | "write";
+	outcome: {
+		tone: "positive" | "neutral" | "negative";
+		decisionLabel: string;
+		summary?: string;
+		note?: string;
+	};
+	resolvedAt: number;
+}
 
 export const BARRIER_EVENT_TYPES = new Set(["message_end", "entry_appended", "turn_end", "extension_ui_request", "host_exit", "agent_end"]);
 
@@ -135,6 +156,12 @@ export interface WorkerInitMessage {
 	browserLeases?: Record<string, unknown>;
 	desktopLease?: unknown;
 	idleHibernateMs?: number;
+	/** Shorter initial idle timeout for prewarmed workers; promoted permanently to `idleHibernateMs` on first `command`. */
+	initialIdleHibernateMs?: number;
+	/** Optional initial `/selfdrive` enablement dispatched right after `bindSession()` + `ready` (coding agents only). */
+	initialSelfdrive?: boolean;
+	/** Optional initial prompt dispatched right after `bindSession()` + `ready` (and optional `initialSelfdrive`). */
+	initialPrompt?: AgentInitialPrompt;
 	coalesceMs?: number;
 	telemetryThrottleMs?: number;
 	readOnlyDream?: boolean;
@@ -226,7 +253,9 @@ export type WorkerToParentMessage =
 			activeDescendants?: number;
 	  }
 	| { type: "hibernating" }
-	| { type: "hibernate_declined"; reqId?: string; activeDescendants: number; reason: string };
+	| { type: "hibernate_declined"; reqId?: string; activeDescendants: number; reason: string }
+	| { type: "initial_prompt_done" }
+	| { type: "initial_prompt_error"; message: string };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Delta-only 33 ms coalescer (RFC-004 §3.2.3)
@@ -963,6 +992,117 @@ export function collectAvailableCommands(
 	return [...builtins, ...extensions, ...prompts, ...skills].slice(0, maxItems).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+const MAX_APPROVAL_TITLE_CHARS = 512;
+const MAX_APPROVAL_SUMMARY_CHARS = 160;
+const MAX_APPROVAL_NOTE_CHARS = 240;
+
+function truncateApprovalText(value: string, maxChars: number): string {
+	const clean = sanitize(value).replace(/\s+/g, " ").trim();
+	if (clean.length <= maxChars) return clean;
+	return `${clean.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/**
+ * Builds the persisted `pika.approval_resolution` custom JSONL entry payload for a resolved UI request.
+ * Pi SDK strictly excludes `type: "custom"` entries from LLM prompt context while preserving chronological
+ * branch order across reloads, hibernation, and multi-device `agent.attach`.
+ */
+export function buildApprovalResolutionEntryData(
+	request: PendingAgentUIRequest,
+	response: AgentUIResponse,
+	resolvedAt: number = Date.now(),
+): ApprovalResolutionEntryData {
+	const title = truncateApprovalText(request.title?.trim() || "Approval request", MAX_APPROVAL_TITLE_CHARS) || "Approval request";
+	const path = request.method === "diff_review" && request.payload.path ? truncateApprovalText(request.payload.path, 512) : undefined;
+	const tool =
+		request.method === "diff_review" && (request.payload.tool === "edit" || request.payload.tool === "write")
+			? request.payload.tool
+			: undefined;
+
+	let tone: "positive" | "neutral" | "negative" = "positive";
+	let decisionLabel = "Submitted";
+	let summary: string | undefined;
+	let note: string | undefined;
+
+	if ("note" in response && typeof response.note === "string") {
+		const cleanNote = truncateApprovalText(response.note, MAX_APPROVAL_NOTE_CHARS);
+		if (cleanNote) note = cleanNote;
+	}
+
+	if ("cancelled" in response && response.cancelled === true) {
+		tone = "neutral";
+		decisionLabel = "Cancelled";
+	} else if ("choice" in response) {
+		if (response.choice === "apply") {
+			tone = "positive";
+			decisionLabel = "Applied";
+		} else if (response.choice === "approve") {
+			tone = "positive";
+			decisionLabel = "Approved";
+		} else {
+			tone = "negative";
+			decisionLabel = "Denied";
+		}
+	} else if ("confirmed" in response) {
+		if (response.confirmed) {
+			tone = "positive";
+			decisionLabel = "Approved";
+		} else {
+			tone = "negative";
+			decisionLabel = "Denied";
+		}
+	} else if ("selected" in response) {
+		tone = "positive";
+		decisionLabel = "Submitted";
+		const total = request.method === "findings_picker" ? request.payload.findings.length : undefined;
+		summary = total !== undefined ? `${response.selected.length} of ${total} selected` : `${response.selected.length} selected`;
+	} else if ("value" in response) {
+		tone = "positive";
+		decisionLabel = request.method === "select" ? "Selected" : "Submitted";
+		const trimmed = truncateApprovalText(response.value, MAX_APPROVAL_SUMMARY_CHARS);
+		if (trimmed) summary = trimmed;
+	}
+
+	if (!summary) {
+		switch (request.method) {
+			case "diff_review":
+				if (path) summary = truncateApprovalText(path, MAX_APPROVAL_SUMMARY_CHARS);
+				break;
+			case "herder_review": {
+				const text = request.payload.summary || (request.payload.kind ? `${request.payload.kind} review` : undefined);
+				if (text) summary = truncateApprovalText(text, MAX_APPROVAL_SUMMARY_CHARS);
+				break;
+			}
+			case "confirm":
+				if (request.message) summary = truncateApprovalText(request.message, MAX_APPROVAL_SUMMARY_CHARS);
+				break;
+			case "findings_picker":
+				if (request.payload.title) summary = truncateApprovalText(request.payload.title, MAX_APPROVAL_SUMMARY_CHARS);
+				break;
+			case "select":
+			case "input":
+			case "editor":
+				break;
+		}
+	}
+
+	return {
+		v: 1,
+		requestId: request.id,
+		method: request.method,
+		title,
+		...(path ? { path } : {}),
+		...(tool ? { tool } : {}),
+		outcome: {
+			tone,
+			decisionLabel,
+			...(summary ? { summary } : {}),
+			...(note ? { note } : {}),
+		},
+		resolvedAt,
+	};
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Worker main runtime (executed when spawned as child process)
 
@@ -974,6 +1114,29 @@ function sendToParent(msg: WorkerToParentMessage): void {
 			// Parent already disconnected.
 		}
 	}
+}
+
+function sendToParentAndExit(msg: WorkerToParentMessage, exitCode: number): void {
+	if (typeof process.send === "function" && process.connected) {
+		let exited = false;
+		const done = () => {
+			if (exited) return;
+			exited = true;
+			process.exit(exitCode);
+		};
+		const fallback = setTimeout(done, 250);
+		fallback.unref();
+		try {
+			process.send(msg, undefined, undefined, () => {
+				clearTimeout(fallback);
+				done();
+			});
+			return;
+		} catch {
+			clearTimeout(fallback);
+		}
+	}
+	process.exit(exitCode);
 }
 
 function isRunningAsEntrypoint(): boolean {
@@ -1000,6 +1163,7 @@ async function runWorkerMain(): Promise<void> {
 	const pendingUi = new Map<
 		string,
 		{
+			request: PendingAgentUIRequest;
 			method: PendingAgentUIRequest["method"];
 			resolve: (response: AgentUIResponse) => void;
 			timer?: NodeJS.Timeout;
@@ -1015,7 +1179,9 @@ async function runWorkerMain(): Promise<void> {
 	let sessionKind: AgentKind = "agent";
 	let currentConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 	let loadedConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
+	let steadyIdleHibernateMs = IDLE_HIBERNATE_MS;
 	let idleHibernateMs = IDLE_HIBERNATE_MS;
+	let promotedFromPrewarm = true;
 	let idleTimer: NodeJS.Timeout | undefined;
 	let activeOneShotProcesses = 0;
 	let activeServiceProcesses = 0;
@@ -1027,6 +1193,7 @@ async function runWorkerMain(): Promise<void> {
 	let flushSessionEntries: () => void = () => {};
 	let seedSessionEntries: () => void = () => {};
 	let ensureProjectTrust: (session: AgentSession) => Promise<void> = async () => {};
+	let initialBootstrapPromise: Promise<void> | undefined;
 
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
@@ -1138,6 +1305,13 @@ async function runWorkerMain(): Promise<void> {
 		idleTimer.unref();
 	};
 
+	const promoteIdleTimer = (): void => {
+		if (promotedFromPrewarm) return;
+		promotedFromPrewarm = true;
+		idleHibernateMs = steadyIdleHibernateMs;
+		resetIdleTimer();
+	};
+
 	const requestUi = (req: PendingAgentUIRequest, signal?: AbortSignal): Promise<AgentUIResponse> => {
 		if (signal?.aborted) return Promise.resolve({ cancelled: true });
 		return new Promise((resolvePromise) => {
@@ -1156,7 +1330,7 @@ async function runWorkerMain(): Promise<void> {
 			const timeoutMs = "timeout" in req && typeof req.timeout === "number" && req.timeout > 0 ? req.timeout : undefined;
 			const timer = timeoutMs !== undefined ? setTimeout(() => cleanup({ cancelled: true }), timeoutMs) : undefined;
 			timer?.unref();
-			pendingUi.set(req.id, { method: req.method, resolve: cleanup, ...(timer ? { timer } : {}) });
+			pendingUi.set(req.id, { request: req, method: req.method, resolve: cleanup, ...(timer ? { timer } : {}) });
 			signal?.addEventListener("abort", () => cleanup({ cancelled: true }), { once: true });
 			sendToParent({ type: "ui_request", request: req });
 			coalescer?.push({ type: "extension_ui_request", agentId, request: req });
@@ -1265,7 +1439,13 @@ async function runWorkerMain(): Promise<void> {
 		sessionKind = init.sessionKind ?? init.hostConfig.sessionKind ?? "agent";
 		currentConversationTools = normalizeConversationTools(init.conversationTools ?? init.hostConfig.conversationTools);
 		loadedConversationTools = { ...currentConversationTools };
-		idleHibernateMs = init.idleHibernateMs ?? IDLE_HIBERNATE_MS;
+		steadyIdleHibernateMs = init.idleHibernateMs ?? IDLE_HIBERNATE_MS;
+		const hasInitialIdleOverride =
+			typeof init.initialIdleHibernateMs === "number" &&
+			Number.isFinite(init.initialIdleHibernateMs) &&
+			init.initialIdleHibernateMs > 0;
+		idleHibernateMs = hasInitialIdleOverride ? init.initialIdleHibernateMs! : steadyIdleHibernateMs;
+		promotedFromPrewarm = !hasInitialIdleOverride;
 		coalescer = new DeltaCoalescer(
 			(ev) => emitEvent(ev, runtime?.session.sessionManager.getLeafId()),
 			init.coalesceMs ?? DEFAULT_COALESCE_MS,
@@ -1452,12 +1632,12 @@ async function runWorkerMain(): Promise<void> {
 			refreshOnCreate: false,
 		});
 		const trustStore = new ProjectTrustStore(init.agentDir);
-		const settingsManager = SettingsManager.create(init.cwd, init.agentDir);
-
 		const isConversation = sessionKind === "conversation";
-		if (!isConversation && trustStore.get(init.cwd) === true) {
-			settingsManager.setProjectTrusted(true);
-		}
+		const initialProjectTrusted =
+			!isConversation && (trustStore.get(init.cwd) === true || !hasTrustRequiringProjectResources(init.cwd));
+		const settingsManager = SettingsManager.create(init.cwd, init.agentDir, {
+			projectTrusted: initialProjectTrusted,
+		});
 		let projectTrustPromise: Promise<void> | undefined;
 		ensureProjectTrust = async (session: AgentSession): Promise<void> => {
 			if (isConversation) return;
@@ -1930,6 +2110,182 @@ async function runWorkerMain(): Promise<void> {
 			chdirDisabled: Boolean((process.chdir as unknown as { disabled?: boolean }).disabled),
 		});
 		resetIdleTimer();
+
+		if ((init.initialSelfdrive && !isConversation) || init.initialPrompt) {
+			let resolveBootstrap!: () => void;
+			initialBootstrapPromise = new Promise<void>((res) => {
+				resolveBootstrap = res;
+			});
+			void (async () => {
+				try {
+					if (init.initialSelfdrive && !isConversation) {
+						await runPromptCommand({ message: "/selfdrive" });
+					}
+					if (init.initialPrompt) {
+						let settledTurn: Promise<void> | undefined;
+						await runPromptCommand(
+							{
+								message: init.initialPrompt.message,
+								...(init.initialPrompt.images ? { images: init.initialPrompt.images } : {}),
+							},
+							{
+								onTurnPromise: (turnPromise) => {
+									settledTurn = turnPromise;
+								},
+							},
+						);
+						resolveBootstrap();
+						if (settledTurn) {
+							await settledTurn;
+						}
+					} else {
+						resolveBootstrap();
+					}
+					sendToParent({ type: "initial_prompt_done" });
+				} catch (error) {
+					resolveBootstrap();
+					const message = error instanceof Error ? error.message : String(error);
+					coalescer?.flush();
+					flushSessionEntries();
+					sendToParentAndExit({ type: "initial_prompt_error", message }, 1);
+				}
+			})();
+		}
+	};
+
+	const runPromptCommand = (
+		command: { message: string; images?: AgentImage[]; streamingBehavior?: "steer" | "followUp" },
+		options?: { onTurnPromise?: (promise: Promise<void>) => void },
+	): Promise<Record<string, unknown>> => {
+		if (!runtime) {
+			return Promise.reject(new Error("worker not initialized"));
+		}
+		const session = runtime.session;
+		// Ensure any unmatched trailing toolCall from a prior crash is closed with a synthetic interrupted result
+		repairUnmatchedTrailingToolCalls(session.sessionManager);
+		flushSessionEntries();
+
+		// Support core headless built-in slash commands (`/compact [instructions]`, `/new`) when not overridden by an extension command.
+		const trimmed = command.message.trim();
+		if (trimmed.startsWith("/")) {
+			const spaceIdx = trimmed.indexOf(" ");
+			const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
+			const cmdArgs = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+			const hasExtCmd = Boolean(session.extensionRunner?.getCommand?.(cmdName));
+			if (!hasExtCmd && cmdName === "compact") {
+				return (async () => {
+					const result = await session.compact(cmdArgs || undefined);
+					flushSessionEntries();
+					emitStatus(lastRunState, session);
+					return {
+						handledCommand: "compact",
+						summary: result.summary,
+						firstKeptEntryId: result.firstKeptEntryId,
+						leafId: session.sessionManager.getLeafId(),
+					};
+				})();
+			}
+			if (!hasExtCmd && cmdName === "new") {
+				return (async () => {
+					const res = await runtime!.newSession();
+					if (!res.cancelled) isBusy = false;
+					emitStatus(isBusy ? lastRunState : "idle", runtime!.session, {
+						availableCommands: collectAvailableCommands(runtime!.session),
+					});
+					resetIdleTimer();
+					return {
+						handledCommand: "new",
+						cancelled: res.cancelled,
+						sessionId: runtime!.session.sessionId,
+						...(runtime!.session.sessionFile ? { sessionFile: runtime!.session.sessionFile } : {}),
+						leafId: runtime!.session.sessionManager.getLeafId(),
+					};
+				})();
+			}
+		}
+
+		const promptText = trimmed.startsWith("/") ? trimmed : command.message;
+		return new Promise<Record<string, unknown>>((resolveAck, rejectAck) => {
+			let replied = false;
+			const replyOk = (extra: Record<string, unknown> = {}) => {
+				if (replied) return;
+				replied = true;
+				resolveAck({ leafId: session.sessionManager.getLeafId(), ...extra });
+			};
+			const replyErr = (error: unknown) => {
+				if (replied) return;
+				replied = true;
+				rejectAck(error instanceof Error ? error : new Error(String(error)));
+			};
+
+			// If an extension slash command (e.g. `/selfdrive`) awaits a UI dialog before returning,
+			// acknowledge the prompt RPC immediately so the caller never times out while the user decides.
+			const onUi = () => replyOk({ disposition: "waiting_ui" });
+			promptUiListeners.add(onUi);
+
+			const turnPromise = (async () => {
+				await ensureProjectTrust(session);
+				await session.prompt(promptText, {
+					...(command.images ? { images: command.images } : {}),
+					...(command.streamingBehavior ? { streamingBehavior: command.streamingBehavior } : {}),
+					source: "rpc",
+					preflightResult: (disposition) => {
+						if (disposition === "started") {
+							isBusy = true;
+							if (idleTimer) {
+								clearTimeout(idleTimer);
+								idleTimer = undefined;
+							}
+							emitStatus("running", session);
+						} else if (disposition === "handled" && !session.isStreaming && pendingUi.size === 0) {
+							isBusy = false;
+							emitStatus("idle", session);
+							resetIdleTimer();
+						}
+						replyOk({ disposition });
+					},
+				});
+			})()
+				.then(() => {
+					flushSessionEntries();
+					if (!replied) {
+						if (!session.isStreaming && pendingUi.size === 0) {
+							isBusy = false;
+							emitStatus("idle", session);
+							resetIdleTimer();
+						}
+						replyOk();
+					} else if (!session.isStreaming && pendingUi.size === 0 && (isBusy || lastRunState !== "idle")) {
+						isBusy = false;
+						emitStatus("idle", session);
+						resetIdleTimer();
+					}
+				})
+				.catch((error) => {
+					if (!replied) {
+						replyErr(error);
+					} else if (options?.onTurnPromise) {
+						if (!session.isStreaming && pendingUi.size === 0) {
+							isBusy = false;
+							emitStatus("idle", session);
+							resetIdleTimer();
+						}
+						throw error;
+					} else {
+						process.stderr.write(`agent-host prompt error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+					}
+					if (!session.isStreaming && pendingUi.size === 0) {
+						isBusy = false;
+						emitStatus("idle", session);
+						resetIdleTimer();
+					}
+				})
+				.finally(() => {
+					promptUiListeners.delete(onUi);
+				});
+
+			options?.onTurnPromise?.(turnPromise);
+		});
 	};
 
 	const executeCommand = async (reqId: string, command: AgentCommand): Promise<void> => {
@@ -1937,143 +2293,15 @@ async function runWorkerMain(): Promise<void> {
 			sendToParent({ type: "command_reply", reqId, ok: false, code: "io", message: "worker not initialized" });
 			return;
 		}
+		if (command.type !== "abort" && initialBootstrapPromise) {
+			await initialBootstrapPromise.catch(() => {});
+		}
 		const session = runtime.session;
 		try {
 			switch (command.type) {
 				case "prompt": {
-					// Ensure any unmatched trailing toolCall from a prior crash is closed with a synthetic interrupted result
-					repairUnmatchedTrailingToolCalls(session.sessionManager);
-					flushSessionEntries();
-
-					// Support core headless built-in slash commands (`/compact [instructions]`, `/new`) when not overridden by an extension command.
-					const trimmed = command.message.trim();
-					if (trimmed.startsWith("/")) {
-						const spaceIdx = trimmed.indexOf(" ");
-						const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
-						const cmdArgs = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
-						const hasExtCmd = Boolean(session.extensionRunner?.getCommand?.(cmdName));
-						if (!hasExtCmd && cmdName === "compact") {
-							const result = await session.compact(cmdArgs || undefined);
-							flushSessionEntries();
-							emitStatus(lastRunState, session);
-							sendToParent({
-								type: "command_reply",
-								reqId,
-								ok: true,
-								data: {
-									handledCommand: "compact",
-									summary: result.summary,
-									firstKeptEntryId: result.firstKeptEntryId,
-									leafId: session.sessionManager.getLeafId(),
-								},
-							});
-							return;
-						}
-						if (!hasExtCmd && cmdName === "new") {
-							const res = await runtime.newSession();
-							if (!res.cancelled) isBusy = false;
-							emitStatus(isBusy ? lastRunState : "idle", runtime.session, {
-								availableCommands: collectAvailableCommands(runtime.session),
-							});
-							resetIdleTimer();
-							sendToParent({
-								type: "command_reply",
-								reqId,
-								ok: true,
-								data: {
-									handledCommand: "new",
-									cancelled: res.cancelled,
-									sessionId: runtime.session.sessionId,
-									...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
-									leafId: runtime.session.sessionManager.getLeafId(),
-								},
-							});
-							return;
-						}
-					}
-
-					const promptText = trimmed.startsWith("/") ? trimmed : command.message;
-					let replied = false;
-					const replyOk = (extra: Record<string, unknown> = {}) => {
-						if (replied) return;
-						replied = true;
-						sendToParent({
-							type: "command_reply",
-							reqId,
-							ok: true,
-							data: { leafId: session.sessionManager.getLeafId(), ...extra },
-						});
-					};
-					const replyErr = (error: unknown) => {
-						if (replied) return;
-						replied = true;
-						sendToParent({
-							type: "command_reply",
-							reqId,
-							ok: false,
-							code: "io",
-							message: error instanceof Error ? error.message : String(error),
-						});
-					};
-
-					// If an extension slash command (e.g. `/selfdrive`) awaits a UI dialog before returning,
-					// acknowledge the prompt RPC immediately so the caller never times out while the user decides.
-					const onUi = () => replyOk({ disposition: "waiting_ui" });
-					promptUiListeners.add(onUi);
-
-					void (async () => {
-						await ensureProjectTrust(session);
-						await session.prompt(promptText, {
-							...(command.images ? { images: command.images } : {}),
-							...(command.streamingBehavior ? { streamingBehavior: command.streamingBehavior } : {}),
-							source: "rpc",
-							preflightResult: (disposition) => {
-								if (disposition === "started") {
-									isBusy = true;
-									if (idleTimer) {
-										clearTimeout(idleTimer);
-										idleTimer = undefined;
-									}
-									emitStatus("running", session);
-								} else if (disposition === "handled" && !session.isStreaming && pendingUi.size === 0) {
-									isBusy = false;
-									emitStatus("idle", session);
-									resetIdleTimer();
-								}
-								replyOk({ disposition });
-							},
-						});
-					})()
-						.then(() => {
-							flushSessionEntries();
-							if (!replied) {
-								if (!session.isStreaming && pendingUi.size === 0) {
-									isBusy = false;
-									emitStatus("idle", session);
-									resetIdleTimer();
-								}
-								replyOk();
-							} else if (!session.isStreaming && pendingUi.size === 0 && (isBusy || lastRunState !== "idle")) {
-								isBusy = false;
-								emitStatus("idle", session);
-								resetIdleTimer();
-							}
-						})
-						.catch((error) => {
-							if (!replied) {
-								replyErr(error);
-							} else {
-								process.stderr.write(`agent-host prompt error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
-							}
-							if (!session.isStreaming && pendingUi.size === 0) {
-								isBusy = false;
-								emitStatus("idle", session);
-								resetIdleTimer();
-							}
-						})
-						.finally(() => {
-							promptUiListeners.delete(onUi);
-						});
+					const data = await runPromptCommand(command);
+					sendToParent({ type: "command_reply", reqId, ok: true, data });
 					return;
 				}
 				case "steer": {
@@ -2119,6 +2347,9 @@ async function runWorkerMain(): Promise<void> {
 						return;
 					}
 					await session.setModel(found);
+					if (command.thinking !== undefined) {
+						session.setThinkingLevel(command.thinking as never);
+					}
 					if (command.serviceTier && isServiceTier(command.serviceTier)) {
 						currentServiceTier = command.serviceTier;
 						forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
@@ -2132,6 +2363,7 @@ async function runWorkerMain(): Promise<void> {
 						data: {
 							provider: found.provider,
 							model: found.id,
+							...(session.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
 							...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
 						},
 					});
@@ -2240,14 +2472,17 @@ async function runWorkerMain(): Promise<void> {
 		switch (msg.type) {
 			case "init":
 				void initWorker(msg).catch((error) => {
-					sendToParent({
-						type: "init_error",
-						message: error instanceof Error ? (error.stack ?? error.message) : String(error),
-					});
-					process.exit(1);
+					sendToParentAndExit(
+						{
+							type: "init_error",
+							message: error instanceof Error ? (error.stack ?? error.message) : String(error),
+						},
+						1,
+					);
 				});
 				return;
 			case "command":
+				promoteIdleTimer();
 				void executeCommand(msg.reqId, msg.command);
 				return;
 			case "set_service_tier": {
@@ -2314,7 +2549,20 @@ async function runWorkerMain(): Promise<void> {
 			}
 			case "ui_response": {
 				const pending = pendingUi.get(msg.requestId);
-				if (pending) pending.resolve(msg.response);
+				if (pending) {
+					if (runtime) {
+						try {
+							const entryData = buildApprovalResolutionEntryData(pending.request, msg.response, Date.now());
+							runtime.session.sessionManager.appendCustomEntry(APPROVAL_RESOLUTION_CUSTOM_TYPE, entryData);
+							flushSessionEntries();
+						} catch (error) {
+							process.stderr.write(
+								`agent-host approval resolution persist error: ${error instanceof Error ? error.message : String(error)}\n`,
+							);
+						}
+					}
+					pending.resolve(msg.response);
+				}
 				return;
 			}
 			case "fff.reply": {

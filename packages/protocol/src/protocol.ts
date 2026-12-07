@@ -109,13 +109,18 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * `worktreePath`), `term.rename`, `pane.unread`, `term.restart` (`term.restart`, `term.removed.replacedBy`), `agent`,
  * `models`, `browser`, `rtc`, `diagnostics`, `upgrade`, `conversation` (`conversation.spawn`,
  * `conversation.updateTools`, `AgentInfo.kind === "conversation"`, and `AgentInfo.conversationTools`),
- * `agent.telemetry` (`AgentInfo.telemetry` live HUD snapshot and tool execution `durationMs`), and
- * `agent.service_tier` (`AgentInfo.serviceTier`, `agent.set_service_tier`, and `serviceTier` on spawn/model commands).
+ * `agent.telemetry` (`AgentInfo.telemetry` live HUD snapshot and tool execution `durationMs`),
+ * `agent.service_tier` (`AgentInfo.serviceTier`, `agent.set_service_tier`, and `serviceTier` on spawn/model commands),
+ * `agent.fast_spawn` (1-RTT `clientNonce`, `autoAttach`, `selfdrive`, `initialPrompt`, `deferHydration` on
+ * `agent.spawn`/`conversation.spawn`, `clientNonce` on `agent.created`, and `availableCommands` on `agent.status`),
+ * `agent.prewarm` (silent headroom-guarded typing pre-warm RPC `agent.prewarm`), and
+ * `agent.atomic_config` (optional `thinking` on `AgentCommand.set_model`).
  */
 export const CAPABILITIES = [
     "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
     "agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
     "agent.telemetry", "agent.service_tier",
+    "agent.fast_spawn", "agent.prewarm", "agent.atomic_config",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -535,12 +540,14 @@ export type SessionEntryRecord = Record<string, unknown> & {
 export type AgentAttachEntry = SessionEntryRecord | OversizedSessionEntryStub;
 
 export interface AgentImage { type: "image"; data: string; mimeType: string }
+export interface AgentInitialPrompt { message: string; images?: AgentImage[] }
+export type AgentPrewarmStatus = "already_warm" | "hydrating" | "skipped_headroom" | "skipped_state";
 export type AgentCommand =
     | { type: "prompt"; message: string; images?: AgentImage[]; streamingBehavior?: "steer" | "followUp" }
     | { type: "steer"; message: string; images?: AgentImage[] }
     | { type: "follow_up"; message: string; images?: AgentImage[] }
     | { type: "abort" }
-    | { type: "set_model"; provider: string; modelId: string; serviceTier?: ServiceTier }
+    | { type: "set_model"; provider: string; modelId: string; thinking?: AgentThinkingLevel; serviceTier?: ServiceTier }
     | { type: "set_thinking_level"; level: AgentThinkingLevel }
     | { type: "set_service_tier"; serviceTier: ServiceTier }
     | { type: "compact"; customInstructions?: string }
@@ -739,7 +746,20 @@ export interface Requests {
     "clients.allow": { fingerprint: string; role?: ClientRole; label?: string };
     "clients.remove": { fingerprint: string };
     "agent.list": { includeArchived?: boolean };
-    "agent.spawn": { cwd: string; name?: string; provider?: string; model?: string; thinking?: string; serviceTier?: ServiceTier };
+    "agent.spawn": {
+        cwd: string;
+        name?: string;
+        provider?: string;
+        model?: string;
+        thinking?: string;
+        serviceTier?: ServiceTier;
+        clientNonce?: string;
+        autoAttach?: boolean;
+        selfdrive?: boolean;
+        initialPrompt?: AgentInitialPrompt;
+        deferHydration?: boolean;
+    };
+    "agent.prewarm": { agentId: string };
     "agent.attach": { agentId: string; afterEntryId?: string; limit?: number };
     "agent.entries": { agentId: string; beforeEntryId: string; limit: number };
     "agent.entry_read": { agentId: string; entryId: string; offset: number; length: number };
@@ -753,7 +773,18 @@ export interface Requests {
     "agent.stop": { agentId: string; signal?: AgentSignal };
     "agent.stopTask": { agentId: string; target: StopTaskTarget };
     "agent.models": Record<never, never>;
-    "conversation.spawn": { name?: string; provider?: string; model?: string; thinking?: string; serviceTier?: ServiceTier; conversationTools?: ConversationTools };
+    "conversation.spawn": {
+        name?: string;
+        provider?: string;
+        model?: string;
+        thinking?: string;
+        serviceTier?: ServiceTier;
+        conversationTools?: ConversationTools;
+        clientNonce?: string;
+        autoAttach?: boolean;
+        initialPrompt?: AgentInitialPrompt;
+        deferHydration?: boolean;
+    };
     "conversation.updateTools": { agentId: string; conversationTools: ConversationTools };
     "models.status": Record<never, never>;
     "models.login_start": { providerId: string; authType: ModelAuthType };
@@ -808,7 +839,14 @@ export interface Results {
     "clients.allow": { client: ClientKey };
     "clients.remove": { removed?: boolean };
     "agent.list": { agents: AgentInfo[]; truncated?: boolean };
-    "agent.spawn": { agent: AgentInfo };
+    "agent.spawn": {
+        agent: AgentInfo;
+        clientNonce?: string;
+        attached?: boolean;
+        promptAccepted?: boolean;
+        availableCommands?: AgentSlashCommand[];
+    };
+    "agent.prewarm": { status: AgentPrewarmStatus; agentId: string };
     "agent.attach": {
         generation: number;
         sessionId: string;
@@ -834,7 +872,13 @@ export interface Results {
     "agent.stop": Record<never, never>;
     "agent.stopTask": AgentStopTaskResult;
     "agent.models": { providers: AgentModelProviderCatalog[] };
-    "conversation.spawn": { agent: AgentInfo };
+    "conversation.spawn": {
+        agent: AgentInfo;
+        clientNonce?: string;
+        attached?: boolean;
+        promptAccepted?: boolean;
+        availableCommands?: AgentSlashCommand[];
+    };
     "conversation.updateTools": { agent: AgentInfo };
     "models.status": { providers: ModelProviderStatus[] };
     "models.login_start": { loginId: string; providerId: string; authType: ModelAuthType };
@@ -939,8 +983,8 @@ export type NodeEvent =
     | { type: "pane.status"; terminalId: string; status: PaneView | null }
     | { type: "pane.open"; terminalId: string; path: string; line?: number; column?: number }
     | { type: "pane.diff"; terminalId: string; path: string; staged: boolean }
-    | { type: "agent.created"; agent: AgentInfo }
-    | { type: "agent.status"; agent: AgentInfo }
+    | { type: "agent.created"; agent: AgentInfo; clientNonce?: string }
+    | { type: "agent.status"; agent: AgentInfo; availableCommands?: AgentSlashCommand[] }
     | { type: "agent.removed"; agentId: string }
     | { type: "agent.event"; agentId: string; generation?: number; seq?: number; event: AgentEventPayload }
     | { type: "models.login_event"; loginId: string; event: ModelLoginEventPayload }
@@ -1368,6 +1412,15 @@ export const isOversizedSessionEntryStub: Check = object({
 });
 
 const agentImage = object({ type: literal("image"), data: nonEmptyBounded(LIMITS.maxAgentCommandBytes), mimeType: label(128) });
+const agentInitialPrompt = object({
+    message: nonEmptyBounded(LIMITS.maxAgentCommandBytes),
+    "?images": arrayOf(agentImage, LIMITS.maxAgentImages),
+});
+const agentPrewarmStatus = literal("already_warm", "hydrating", "skipped_headroom", "skipped_state");
+export const isAgentPrewarmResult: Check = object({
+    status: agentPrewarmStatus,
+    agentId: id,
+});
 const agentCommand: Check = value => {
     const type = data(value, "type");
     if (type === "prompt") {
@@ -1387,7 +1440,13 @@ const agentCommand: Check = value => {
     }
     if (type === "abort") return fields({ type: literal("abort") }, value) !== undefined;
     if (type === "set_model") {
-        return fields({ type: literal("set_model"), provider: agentIdent, modelId: agentModelId, "?serviceTier": serviceTier }, value) !== undefined;
+        return fields({
+            type: literal("set_model"),
+            provider: agentIdent,
+            modelId: agentModelId,
+            "?thinking": agentThinkingLevel,
+            "?serviceTier": serviceTier,
+        }, value) !== undefined;
     }
     if (type === "set_thinking_level") {
         return fields({ type: literal("set_thinking_level"), level: agentThinkingLevel }, value) !== undefined;
@@ -1502,7 +1561,21 @@ export const parseClientMessage = parser<ClientMessage>({
     "clients.allow": { id: requestId, fingerprint: hex64, "?role": clientRole, "?label": label(64) },
     "clients.remove": { id: requestId, fingerprint: hex64 },
     "agent.list": { id: requestId, "?includeArchived": bool },
-    "agent.spawn": { id: requestId, cwd: isAbsolutePath, "?name": label(LIMITS.maxAgentName), "?provider": agentIdent, "?model": agentModelId, "?thinking": agentIdent, "?serviceTier": serviceTier },
+    "agent.spawn": {
+        id: requestId,
+        cwd: isAbsolutePath,
+        "?name": label(LIMITS.maxAgentName),
+        "?provider": agentIdent,
+        "?model": agentModelId,
+        "?thinking": agentIdent,
+        "?serviceTier": serviceTier,
+        "?clientNonce": safeId,
+        "?autoAttach": bool,
+        "?selfdrive": bool,
+        "?initialPrompt": agentInitialPrompt,
+        "?deferHydration": bool,
+    },
+    "agent.prewarm": { id: requestId, agentId: id },
     "agent.attach": { id: requestId, agentId: id, "?afterEntryId": safeId, "?limit": int(1, LIMITS.maxAgentPageLimit) },
     "agent.entries": { id: requestId, agentId: id, beforeEntryId: safeId, limit: int(1, LIMITS.maxAgentPageLimit) },
     "agent.entry_read": { id: requestId, agentId: id, entryId: safeId, offset: int(0), length: int(1, LIMITS.maxEntryReadBytes) },
@@ -1524,6 +1597,10 @@ export const parseClientMessage = parser<ClientMessage>({
         "?thinking": agentIdent,
         "?serviceTier": serviceTier,
         "?conversationTools": conversationTools,
+        "?clientNonce": safeId,
+        "?autoAttach": bool,
+        "?initialPrompt": agentInitialPrompt,
+        "?deferHydration": bool,
     },
     "conversation.updateTools": { id: requestId, agentId: id, conversationTools },
     "models.status": { id: requestId },
@@ -1968,8 +2045,8 @@ export const parseNodeMessage = parser<NodeMessage>({
     "pane.status": { terminalId, status: nullable(paneView) },
     "pane.open": { terminalId, path: isAbsolutePath, "?line": int(1), "?column": int(1) },
     "pane.diff": { terminalId, path: isAbsolutePath, staged: bool },
-    "agent.created": { agent: agentInfo },
-    "agent.status": { agent: agentInfo },
+    "agent.created": { agent: agentInfo, "?clientNonce": safeId },
+    "agent.status": { agent: agentInfo, "?availableCommands": arrayOf(agentSlashCommand, LIMITS.maxAvailableCommands) },
     "agent.removed": { agentId: id },
     "agent.event": { agentId: id, "?generation": int(0), "?seq": int(1), event: agentEventPayload },
     "models.login_event": { loginId: id, event: modelLoginEventPayload },

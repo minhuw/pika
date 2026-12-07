@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-    AGENT_KINDS, becameDone, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentChatroomSummary, isAgentContextUsage, isAgentInfo, isAgentKind, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentSlashCommand, isAgentStopTaskResult, isAgentTelemetrySnapshot, isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isConversationTools, isOversizedSessionEntryStub, isServiceTier, isStopTaskTarget, isWorktree,
+    AGENT_KINDS, becameDone, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, ERROR_CODES, isAgentAttachResult, isAgentChatroomSummary, isAgentContextUsage, isAgentInfo, isAgentKind, isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentPrewarmResult, isAgentSlashCommand, isAgentStopTaskResult, isAgentTelemetrySnapshot, isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isConversationTools, isOversizedSessionEntryStub, isServiceTier, isStopTaskTarget, isWorktree,
     encodeLine, fromBase64Url, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, SERVICE_TIERS, SETUP_ROLE, STOP_TASK_KINDS,
     parseBridgeMessage, parseChannelBody, parseClientMessage, parseClientToServer, parseDaemonToBridge, parseNodeMessage,
     parseNodeToServer, parseProgramStatus, parseServerToClient, parseServerToNode, toBase64Url, utf8Length, verifySdpSingleFingerprint,
-    type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentKind, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot, type AgentToolStatEntry, type AgentTurnTelemetry, type BridgeStatus, type ClientKey, type ConversationTools, type NodeEvent, type ProgramStatus, type Request, type Results, type ServiceTier, type StopTaskTarget,
+    type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentInitialPrompt, type AgentKind, type AgentPrewarmStatus, type AgentSlashCommand, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot, type AgentToolStatEntry, type AgentTurnTelemetry, type BridgeStatus, type ClientKey, type ConversationTools, type NodeEvent, type ProgramStatus, type Request, type Results, type ServiceTier, type StopTaskTarget,
 } from "../src/index.ts";
 
 const b64 = (length: number, fill = 7) => toBase64Url(new Uint8Array(length).fill(fill));
@@ -362,6 +362,7 @@ describe("checkouts", () => {
             "terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
             "agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
             "agent.telemetry", "agent.service_tier",
+            "agent.fast_spawn", "agent.prewarm", "agent.atomic_config",
         ]);
         expect(ERROR_CODES).toContain("busy");
         expect(ERROR_CODES).toContain("forbidden");
@@ -1731,5 +1732,196 @@ describe("Agent HUD telemetry & Service Tier additive wire contract", () => {
             agentId: "a1",
             command: { type: "set_service_tier", serviceTier: "invalid" },
         }).ok).toBe(false);
+    });
+});
+
+describe("Phase 4 additive protocol bundle (agent.fast_spawn, agent.prewarm, agent.atomic_config)", () => {
+    const roundTrip = <T,>(value: T): unknown => JSON.parse(JSON.stringify(value));
+
+    const baseAgent: AgentInfo = {
+        agentId: "a-p4-1",
+        sessionId: "sess-p4-1",
+        rootSessionId: "sess-p4-1",
+        cwd: "/work/repo",
+        runState: "idle",
+        archived: false,
+        pinned: false,
+        generation: 1,
+        leafId: null,
+        pendingRequests: [],
+    };
+
+    it("keeps PROTOCOL_VERSION = 1 and advertises agent.fast_spawn, agent.prewarm, and agent.atomic_config", () => {
+        expect(PROTOCOL_VERSION).toBe(1);
+        expect(PROTOCOL_VERSIONS).toEqual([1]);
+        expect(CAPABILITIES).toContain("agent.fast_spawn");
+        expect(CAPABILITIES).toContain("agent.prewarm");
+        expect(CAPABILITIES).toContain("agent.atomic_config");
+    });
+
+    it("validates additive agent.fast_spawn fields on agent.spawn, conversation.spawn, agent.created, and agent.status", () => {
+        const initialPrompt: AgentInitialPrompt = {
+            message: "Summarize recent changes",
+            images: [{ type: "image", data: "YWJj", mimeType: "image/png" }],
+        };
+
+        const fastAgentSpawn: Request<"agent.spawn"> = {
+            type: "agent.spawn",
+            id: "fs-1",
+            cwd: "/work/repo",
+            name: "Fast Thread",
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+            thinking: "high",
+            serviceTier: "fast",
+            clientNonce: "nonce-1234",
+            autoAttach: true,
+            selfdrive: true,
+            initialPrompt,
+            deferHydration: true,
+        };
+        expect(parseClientMessage(roundTrip(fastAgentSpawn))).toEqual({ ok: true, message: fastAgentSpawn });
+
+        const fastConvSpawn: Request<"conversation.spawn"> = {
+            type: "conversation.spawn",
+            id: "fs-2",
+            name: "Fast Conv",
+            conversationTools: { browser: false, mcp: false, memory: true, web: true },
+            clientNonce: "conv-nonce-1",
+            autoAttach: true,
+            initialPrompt: { message: "Hello conversation" },
+            deferHydration: true,
+        };
+        expect(parseClientMessage(roundTrip(fastConvSpawn))).toEqual({ ok: true, message: fastConvSpawn });
+
+        // Unknown selfdrive on conversation.spawn is cleanly stripped (coding agent only).
+        const convWithSelfdrive = parseClientMessage({ ...fastConvSpawn, selfdrive: true });
+        expect(convWithSelfdrive).toEqual({ ok: true, message: fastConvSpawn });
+
+        // Invalid additive fields are rejected with preserved request id.
+        for (const bad of [
+            { ...fastAgentSpawn, clientNonce: "../escape" },
+            { ...fastAgentSpawn, clientNonce: "" },
+            { ...fastAgentSpawn, autoAttach: "yes" },
+            { ...fastAgentSpawn, selfdrive: "yes" },
+            { ...fastAgentSpawn, deferHydration: 1 },
+            { ...fastAgentSpawn, initialPrompt: { message: "" } },
+            { ...fastAgentSpawn, initialPrompt: { message: "x".repeat(LIMITS.maxAgentCommandBytes + 1) } },
+            {
+                ...fastAgentSpawn,
+                initialPrompt: {
+                    message: "too many images",
+                    images: Array.from({ length: LIMITS.maxAgentImages + 1 }, () => ({ type: "image", data: "YQ", mimeType: "image/png" })),
+                },
+            },
+            { ...fastAgentSpawn, initialPrompt: { message: "bad image", images: [{ type: "image", data: "", mimeType: "image/png" }] } },
+            { ...fastConvSpawn, clientNonce: "bad space" },
+            { ...fastConvSpawn, initialPrompt: { message: "" } },
+            { ...fastConvSpawn, deferHydration: "true" },
+        ]) {
+            expect(parseClientMessage(bad), JSON.stringify(bad)).toMatchObject({ ok: false, reason: "invalid" });
+        }
+
+        // Legacy N-1 spawn without additive fields remains valid.
+        expect(parseClientMessage({ type: "agent.spawn", id: "leg-1", cwd: "/work/repo" })).toEqual({
+            ok: true,
+            message: { type: "agent.spawn", id: "leg-1", cwd: "/work/repo" },
+        });
+        expect(parseClientMessage({ type: "conversation.spawn", id: "leg-2" })).toEqual({
+            ok: true,
+            message: { type: "conversation.spawn", id: "leg-2" },
+        });
+
+        // Results typing & wire reply round-trip.
+        const commands: AgentSlashCommand[] = [
+            { name: "compact", description: "Compact context", source: "builtin" },
+            { name: "selfdrive", description: "Autonomous mode", source: "extension" },
+        ];
+        const spawnResult: Results["agent.spawn"] = {
+            agent: baseAgent,
+            clientNonce: "nonce-1234",
+            attached: true,
+            promptAccepted: true,
+            availableCommands: commands,
+        };
+        const convSpawnResult: Results["conversation.spawn"] = {
+            agent: { ...baseAgent, kind: "conversation", conversationTools: { ...DEFAULT_CONVERSATION_TOOLS } },
+            clientNonce: "conv-nonce-1",
+            attached: true,
+            promptAccepted: true,
+        };
+        expect(parseNodeMessage(roundTrip({ type: "reply", id: "fs-1", result: spawnResult })).ok).toBe(true);
+        expect(parseNodeMessage(roundTrip({ type: "reply", id: "fs-2", result: convSpawnResult })).ok).toBe(true);
+
+        // agent.created with optional clientNonce.
+        const createdEvt: NodeEvent = { type: "agent.created", agent: baseAgent, clientNonce: "nonce-1234" };
+        expect(parseNodeMessage(roundTrip(createdEvt))).toEqual({ ok: true, message: createdEvt });
+        expect(parseNodeMessage({ type: "agent.created", agent: baseAgent, clientNonce: "../bad" }).ok).toBe(false);
+        expect(parseNodeMessage({ type: "agent.created", agent: baseAgent })).toEqual({
+            ok: true,
+            message: { type: "agent.created", agent: baseAgent },
+        });
+
+        // agent.status with optional availableCommands.
+        const statusEvt: NodeEvent = { type: "agent.status", agent: baseAgent, availableCommands: commands };
+        expect(parseNodeMessage(roundTrip(statusEvt))).toEqual({ ok: true, message: statusEvt });
+        expect(parseNodeMessage({ type: "agent.status", agent: baseAgent, availableCommands: [{ name: "bad name" }] }).ok).toBe(false);
+        expect(parseNodeMessage({ type: "agent.status", agent: baseAgent })).toEqual({
+            ok: true,
+            message: { type: "agent.status", agent: baseAgent },
+        });
+    });
+
+    it("validates agent.prewarm requests and results", () => {
+        const prewarmReq: Request<"agent.prewarm"> = {
+            type: "agent.prewarm",
+            id: "pw-1",
+            agentId: "a-p4-1",
+        };
+        expect(parseClientMessage(roundTrip(prewarmReq))).toEqual({ ok: true, message: prewarmReq });
+
+        for (const bad of [
+            { type: "agent.prewarm", id: "pw-2" },
+            { type: "agent.prewarm", id: "pw-2", agentId: "" },
+            { type: "agent.prewarm", id: "pw-2", agentId: "../bad" },
+            { type: "agent.prewarm", id: "pw-2", agentId: "bad id" },
+        ]) {
+            expect(parseClientMessage(bad), JSON.stringify(bad)).toMatchObject({ ok: false, reason: "invalid", type: "agent.prewarm", id: "pw-2" });
+        }
+
+        const statuses: AgentPrewarmStatus[] = ["already_warm", "hydrating", "skipped_headroom", "skipped_state"];
+        for (const status of statuses) {
+            const res: Results["agent.prewarm"] = { status, agentId: "a-p4-1" };
+            expect(isAgentPrewarmResult(roundTrip(res))).toBe(true);
+            expect(parseNodeMessage(roundTrip({ type: "reply", id: "pw-1", result: res })).ok).toBe(true);
+        }
+        expect(isAgentPrewarmResult({ status: "evicted", agentId: "a-p4-1" })).toBe(false);
+        expect(isAgentPrewarmResult({ status: "hydrating", agentId: "bad id" })).toBe(false);
+    });
+
+    it("validates agent.atomic_config optional thinking on AgentCommand set_model", () => {
+        for (const thinking of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+            const cmd: AgentCommand = {
+                type: "set_model",
+                provider: "anthropic",
+                modelId: "claude-opus-4-6",
+                thinking,
+                serviceTier: "fast",
+            };
+            expect(parseClientMessage(roundTrip({ type: "agent.command", id: "ac-1", agentId: "a1", command: cmd }))).toEqual({
+                ok: true,
+                message: { type: "agent.command", id: "ac-1", agentId: "a1", command: cmd },
+            });
+        }
+        // thinking alone without serviceTier is valid.
+        const thinkingOnly: AgentCommand = { type: "set_model", provider: "openai", modelId: "gpt-5", thinking: "high" };
+        expect(parseClientMessage(roundTrip({ type: "agent.command", id: "ac-2", agentId: "a1", command: thinkingOnly })).ok).toBe(true);
+        // Invalid thinking level is rejected.
+        expect(parseClientMessage({
+            type: "agent.command",
+            id: "ac-3",
+            agentId: "a1",
+            command: { type: "set_model", provider: "openai", modelId: "gpt-5", thinking: "turbo" },
+        })).toEqual({ ok: false, reason: "invalid", type: "agent.command", id: "ac-3" });
     });
 });
