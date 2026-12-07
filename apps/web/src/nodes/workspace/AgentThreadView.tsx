@@ -899,7 +899,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 		<div
 			className={cx(
 				"group/entry space-y-1.5 font-reading text-ink",
-				compact ? "text-[13px] leading-[1.52]" : "text-[14px] leading-[1.58]",
+				compact ? "text-[13px] leading-[1.52]" : "text-[14px] leading-[1.6]",
 			)}
 			data-assistant-surface={surfaceId}
 			{...(streaming

@@ -34,12 +34,13 @@ Every session datum has **one primary home**. Never duplicate live status, mode,
 
 ## 3. Typography
 
-UI chrome and reading prose use crisp native macOS/system typography with self-hosted offline fallbacks (`apps/web/src/assets/fonts/`, SIL OFL 1.1 — zero external CDN requests). Code and terminal surfaces always use self-hosted **Google Sans Code**.
+UI chrome and reading prose prioritize **SF Pro Text / SF Pro Display** (placed ahead of `-apple-system` so Chromium/Electron selects true optical `400 / 500 / 600` cuts instead of collapsing Medium into Regular) with Apple HIG optical tracking (`-0.006em` UI chrome, `-0.011em` reading prose, `-0.02em` display headings), theme-aware macOS font smoothing (`auto` stem darkening in light mode, `antialiased` in dark mode), and self-hosted offline fallbacks (`apps/web/src/assets/fonts/`, SIL OFL 1.1 — zero external CDN requests). Code and terminal surfaces always use self-hosted **Google Sans Code**.
 
 | Role | Token | Font Stack |
 | --- | --- | --- |
-| **UI Chrome** | `--font-sans` | `-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif` |
-| **Reading Prose & Composer** | `--font-reading` | `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Google Sans", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif` |
+| **UI Chrome** | `--font-sans` | `"SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif` |
+| **Reading Prose & Composer** | `--font-reading` | `"SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Google Sans", "Segoe UI", Roboto, sans-serif` |
+| **Display Headings (`16px+`)** | `--font-display` | `"SF Pro Display", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif` |
 | **Code, Paths, Branches, Terminal** | `--font-mono` | `"Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace` |
 | **Brand Wordmark** | `--font-brand` | `"Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif` |
 
